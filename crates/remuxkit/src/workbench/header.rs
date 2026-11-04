@@ -104,7 +104,8 @@ pub(super) fn header<'a>(
     column![line, facts].spacing(9).width(Fill).into()
 }
 
-/// `4K HEVC 10-bit` · `DV P8.1` · `Atmos 7.1` · `3:08:36 · 31.9 GiB` · `1 warning`
+/// `4K HEVC 10-bit` · `DV P8.1` · `Atmos 7.1` · `3:08:36 · 31.9 GiB` ·
+/// `1 warning` · `MP4 not read`
 fn facts(info: &MediaInfo) -> Vec<Chip> {
     let mut facts = Vec::new();
 
@@ -169,6 +170,11 @@ fn facts(info: &MediaInfo) -> Vec<Chip> {
         0 => {}
         1 => facts.push(Chip::new("1 warning", |t| t.warning)),
         n => facts.push(Chip::new(format!("{n} warnings"), |t| t.warning)),
+    }
+
+    // the reason is the file's, and no row shows it
+    if let Some(note) = c.mp4_reader_note() {
+        facts.push(Chip::new("MP4 not read", |t| t.warning).tip(Some(note)));
     }
 
     facts

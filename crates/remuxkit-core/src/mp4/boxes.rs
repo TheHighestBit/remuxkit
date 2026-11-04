@@ -4,7 +4,7 @@ use super::Mp4Error;
 
 /// A box's type, four bytes that are mostly ASCII letters
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct FourCc(pub(crate) [u8; 4]);
+pub struct FourCc(pub(crate) [u8; 4]);
 
 impl fmt::Display for FourCc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

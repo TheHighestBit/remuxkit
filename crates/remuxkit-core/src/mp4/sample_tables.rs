@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::ops::Range;
 
 use super::Mp4Error;
@@ -116,14 +117,27 @@ impl SampleSizes {
 }
 
 /// The sample counts of a track's tables, when they disagree
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SampleCountMismatch {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SampleCountMismatch {
     /// The samples `stsz` or `stz2` gives a size
     pub(crate) sized: u32,
     /// The samples `stts` gives a duration
     pub(crate) timed: u64,
     /// The samples `stsc` puts in the chunks of `stco` or `co64`
     pub(crate) chunked: u64,
+}
+
+/// The three counts: "3 sizes, 2 durations, 3 in chunks"
+impl fmt::Display for SampleCountMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SampleCountMismatch {
+            sized,
+            timed,
+            chunked,
+        } = self;
+
+        write!(f, "{sized} sizes, {timed} durations, {chunked} in chunks")
+    }
 }
 
 /// A track's sample tables, kept as their runs
@@ -174,8 +188,6 @@ impl SampleTables {
     /// least of them, so no sample lacks a size, a duration or a chunk.
     /// mkvmerge drops the samples past the durations (`r_qtmp4.cpp:2642-2646`),
     /// and ffmpeg those past the chunks (`mov.c`, `mov_build_index`)
-    // TODO: step 3 (the probe) warns of it
-    #[allow(dead_code)]
     pub(crate) fn mismatch(&self) -> Option<SampleCountMismatch> {
         self.mismatch
     }

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use super::bake::{baked_hdr10, written_level6};
+use super::encode::frames_ffmpeg_reads;
 use crate::backends::ffmpeg::{known_siting, whole_mastering_display};
 use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
 use crate::spec::{Intents, RpuSource, bakes_fel, carries_rpu};
@@ -8,10 +9,27 @@ use crate::spec::{Intents, RpuSource, bakes_fel, carries_rpu};
 /// The track the encode in `intents` starts from. It is `source` as its
 /// bake describes it when `intents` bake the FEL. It is `source` with the
 /// static values of `level6_static_values` when the encode takes them from
-/// L6. It is `source` itself otherwise. `container` is the file
-/// `source` is in. `into_webm` says whether the output is a WebM file that
-/// keeps the track
+/// L6. It is `source` itself otherwise. Its frames are those ffmpeg reads
+/// (`frames_ffmpeg_reads`). `container` is the file `source` is in.
+/// `into_webm` says whether the output is a WebM file that keeps the track
 pub(crate) fn source_of_encode<'a>(
+    intents: &Intents,
+    source: &'a VideoTrack,
+    container: &ContainerInfo,
+    into_webm: bool,
+) -> Cow<'a, VideoTrack> {
+    let mut encoded_from = described_source(intents, source, container, into_webm);
+    let frames = frames_ffmpeg_reads(&source.common, container);
+    if encoded_from.common.frames != frames {
+        encoded_from.to_mut().common.frames = frames;
+    }
+
+    encoded_from
+}
+
+/// `source` as the bake or the static values of the encode in `intents`
+/// describe it, as `source_of_encode` takes it
+fn described_source<'a>(
     intents: &Intents,
     source: &'a VideoTrack,
     container: &ContainerInfo,

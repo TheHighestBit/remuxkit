@@ -198,6 +198,7 @@ pub(super) fn on_key(
         CursorRow::Attachments => attachments_message(edits, info, key),
         CursorRow::Attachment(id) => match key {
             TableKey::Keep => Some(Message::ToggleAttachment(*id)),
+            // TODO: step 6 (extraction) extracts an MP4 file's covers
             TableKey::Extract if info.container.is_matroska() => {
                 Some(Message::ExtractAttachment(*id))
             }

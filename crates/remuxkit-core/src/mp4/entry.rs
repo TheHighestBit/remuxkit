@@ -11,7 +11,7 @@ use super::movie::{Movie, Track};
 use super::payload::PayloadChange;
 use super::sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields};
 use crate::matroska::BlockAdditionMapping;
-use crate::probe::{DoviInfo, ac3_channels};
+use crate::probe::{DoviInfo, ProjectionPose, ac3_channels};
 
 /// The most of a track's first sample read for the facts its frame header
 /// gives. An E-AC-3 access unit of eight substreams fits
@@ -93,16 +93,6 @@ pub(crate) struct Colour {
     pub(crate) full_range: Option<bool>,
 }
 
-/// How mkvmerge turns a track's picture for display, from the track's
-/// matrix times the movie's (`r_qtmp4.cpp:1583-1645`)
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ProjectionPose {
-    /// 180 when the picture is flipped left to right, else 0
-    pub(crate) yaw: f64,
-    /// In degrees
-    pub(crate) roll: f64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AudioFacts {
     /// From the codec's own configuration where it states the rate. The
@@ -138,8 +128,8 @@ impl DolbyVisionRecord {
 }
 
 /// Why a track has no Matroska entry
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum EntryRefusal {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EntryRefusal {
     #[error("the track's sample entry is {0}, which remuxkit does not read")]
     UnknownEntry(FourCc),
     #[error(
@@ -201,8 +191,6 @@ impl Codec {
     }
 }
 
-// TODO: steps 3 (the probe), 6 (extraction) and 8 (the pass) make MP4 entries through it
-#[allow(dead_code)]
 impl MatroskaEntry {
     /// The entry of `track`, a track of `movie`, a file `input` reads. The
     /// channels of AC-3 and E-AC-3 and the layer of MPEG audio come from
@@ -449,7 +437,7 @@ fn configuration_box<'a>(entry: &'a SampleEntry, kind: &[u8; 4]) -> Option<&'a [
 /// (`isom.c:51-54`)
 fn mpeg_audio_layer(first: Option<&[u8]>) -> Result<&'static str, EntryRefusal> {
     let missing = EntryRefusal::NoFrameHeader("MPEG audio");
-    let [sync, layer_byte, ..] = *first.ok_or(missing.clone())? else {
+    let [sync, layer_byte, ..] = *first.ok_or(missing)? else {
         return Err(missing);
     };
     if sync != 0xFF || layer_byte & 0xE0 != 0xE0 {
@@ -764,7 +752,7 @@ fn parse_colr(colr: &[u8]) -> Option<Colour> {
 /// `track` in a movie whose matrix is `movie`. `None` for a picture that
 /// is not turned, and for a matrix mkvmerge leaves alone: one that is no
 /// multiple of a turn, with or without a flip
-fn projection_pose(track: &[i32; 9], movie: &[i32; 9]) -> Option<ProjectionPose> {
+pub(crate) fn projection_pose(track: &[i32; 9], movie: &[i32; 9]) -> Option<ProjectionPose> {
     // the first two columns are 16.16 fixed point, the third 2.30
     const SHIFTS: [u32; 3] = [16, 16, 30];
     let mut m = [[0i64; 3]; 3];

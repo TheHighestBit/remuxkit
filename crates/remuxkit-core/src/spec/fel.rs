@@ -23,6 +23,7 @@ pub(crate) fn has_bakeable_layers(video: &VideoTrack, container: &ContainerInfo)
         .rpu
         .is_some_and(|rpu| rpu.profile == 7 && rpu.el_units);
 
+    // TODO: step 11 (the bake) asks an MP4 track's `Mp4Feature::Bake` answer
     layered && container.is_matroska() && is_hevc(video)
 }
 

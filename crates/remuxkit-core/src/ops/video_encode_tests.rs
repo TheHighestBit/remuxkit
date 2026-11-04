@@ -1741,3 +1741,45 @@ async fn an_av1_encode_of_a_track_with_a_rounded_frame_duration_is_extracted_ali
         "the IVF file extracted alone and the one kept beside differ"
     );
 }
+
+/// ffmpeg's encode of an MP4 track leaves out the frames outside its edit
+/// list. The probe counts the blocks mkvmerge keeps, so neither the
+/// progress nor verify takes the probe's count for the encode's
+#[test]
+fn an_mp4_encode_is_not_counted_by_the_probes_frames() {
+    let matroska = plain_film();
+    let mut mp4 = matroska.clone();
+    mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    let encoded = |probe: &MediaInfo| {
+        let spec = through_mkvmerge(encoding(probe, x265_encode()));
+        let graph = compiled(&spec, probe);
+        let order = graph.order().unwrap();
+        let Step::Encode { counted, .. } = graph[order[0]].step else {
+            panic!("an encode first");
+        };
+        (spec, counted)
+    };
+    let mut done = matroska.clone();
+    edit_video(&mut done, |video| {
+        video.common.uid = Some(999);
+        video.common.frames = Some(900);
+        video.header.as_mut().unwrap().default_duration = Some(41_708_000);
+    });
+    let frames = |spec: &RemuxSpec, probe: &MediaInfo| {
+        let found = verified(spec, probe, &done);
+        found
+            .into_iter()
+            .filter(|d| d.contains("frames"))
+            .collect::<Vec<_>>()
+    };
+
+    let (spec, counted) = encoded(&matroska);
+    assert_eq!(counted, Some((VIDEO, 1000)));
+    assert_eq!(
+        frames(&spec, &matroska),
+        ["track 0 frames: expected 1000, got 900"]
+    );
+    let (spec, counted) = encoded(&mp4);
+    assert_eq!(counted, None);
+    assert_eq!(frames(&spec, &mp4), Vec::<String>::new());
+}

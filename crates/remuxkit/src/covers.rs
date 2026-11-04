@@ -69,6 +69,7 @@ impl Covers {
 /// The key of an input attachment that shows as a cover: an image with a
 /// UID in a Matroska file
 pub fn key_for(info: &MediaInfo, a: &Attachment) -> Option<CoverKey> {
+    // TODO: step 6 (extraction) keys an MP4 cover by its file and its place
     (info.container.is_matroska() && a.is_image())
         .then_some(a.uid?)
         .map(CoverKey::Uid)

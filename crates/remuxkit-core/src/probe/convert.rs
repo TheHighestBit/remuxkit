@@ -19,6 +19,8 @@ impl From<RawFormat> for ContainerInfo {
             title: raw.tags.get("title").cloned(),
             // from the streams, set later
             mkvmerge_reads: None,
+            // from remuxkit's own read of an MP4 file, set later
+            mp4_reader_failure: None,
         }
     }
 }
@@ -380,6 +382,7 @@ impl From<RawStream> for Track {
                     cropping: container_crop(&raw),
                     sample_aspect: sample_aspect(&raw),
                     turned_by_container: turned_by_container(&raw),
+                    pose: None, // from remuxkit's own read of an MP4 file, attached later
                     pix_fmt: raw.pix_fmt.clone(),
                     bit_depth: raw
                         .bits_per_raw_sample
@@ -452,6 +455,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         content_encodings: Vec::new(),     // from the Matroska entry, attached later
         block_additions: false,            // from the Matroska entry, attached later
         ffprobe: None,                     // the whole stream object, attached by `parse`
+        mp4: None, // from remuxkit's own read of an MP4 file, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,
@@ -561,22 +565,44 @@ fn sample_aspect(raw: &RawStream) -> Option<Rational> {
     (num > 0 && den > 0).then_some(Rational { num, den })
 }
 
-/// The display matrix that leaves a picture as it is
-const IDENTITY_MATRIX: [i64; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
-
-/// Whether the stream has a display matrix that turns or flips its
-/// picture. A matrix whose numbers cannot be read counts by its rotation
+/// Whether the stream has a display matrix by which ffmpeg turns or flips
+/// the picture it decodes. A matrix whose numbers cannot be read counts by
+/// its rotation
 fn turned_by_container(raw: &RawStream) -> bool {
     raw.side_data_list.iter().any(|sd| match sd {
         SideData::DisplayMatrix(matrix) => {
             let numbers = matrix.displaymatrix.as_deref().and_then(matrix_numbers);
             match numbers {
-                Some(numbers) => numbers != IDENTITY_MATRIX,
+                Some(numbers) => ffmpeg_turns_picture(&numbers),
                 None => matrix.rotation.is_some_and(|degrees| degrees.abs() >= 1.0),
             }
         }
         _ => false,
     })
+}
+
+/// Whether ffmpeg's autorotation changes a picture by the display matrix
+/// `matrix` (`fftools/ffmpeg_filter.c`, `configure_input_video_filter`).
+/// It turns the picture by the matrix's rotation in whole degrees, unless
+/// that is 0 or 1 degree. It flips an unturned picture upside down when
+/// `matrix[4]` is negative. A translation or a scale changes nothing
+fn ffmpeg_turns_picture(matrix: &[i64; 9]) -> bool {
+    // `av_display_rotation_get` takes each column's scale out. A column of
+    // no length gives no rotation
+    let fixed = |at: usize| matrix[at] as f64 / f64::from(1 << 16);
+    let scales = [fixed(0).hypot(fixed(3)), fixed(1).hypot(fixed(4))];
+    if scales.contains(&0.0) {
+        return false;
+    }
+
+    let rotation = -(fixed(1) / scales[1])
+        .atan2(fixed(0) / scales[0])
+        .to_degrees();
+    // `get_rotation` rounds it, and brings it into 0 to 359
+    let theta = -rotation.round();
+    let theta = theta - 360.0 * (theta / 360.0 + 0.9 / 360.0).floor();
+
+    theta.abs() > 1.0 || (theta == 0.0 && matrix[4] < 0)
 }
 
 /// The nine numbers of a display matrix as ffprobe prints it
@@ -1331,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_display_matrix_that_is_not_the_identity_turns_the_picture() {
+    fn a_display_matrix_turns_the_picture_as_ffmpeg_turns_it() {
         let with_matrix = |displaymatrix: Option<&str>, rotation: Option<f64>| {
             let mut r = raw_video();
             r.side_data_list = vec![SideData::DisplayMatrix(RawDisplayMatrix {
@@ -1340,14 +1366,28 @@ mod tests {
             })];
             video(r).turned_by_container
         };
-        let quarter_turn = "\n00000000:            0       65536           0\n00000001:       -65536           0           0\n00000002:            0           0  1073741824\n";
-        let identity = "\n00000000:        65536           0           0\n00000001:            0       65536           0\n00000002:            0           0  1073741824\n";
+        let printed = |rows: [[i64; 3]; 3]| {
+            let row =
+                |(at, [a, b, c]): (usize, [i64; 3])| format!("{at:08}: {a:12} {b:12} {c:12}\n");
+            let rows: String = rows.into_iter().enumerate().map(row).collect();
+            format!("\n{rows}")
+        };
+        let w = 1 << 30;
+        let quarter_turn = printed([[0, 65536, 0], [-65536, 0, 0], [0, 0, w]]);
+        let identity = printed([[65536, 0, 0], [0, 65536, 0], [0, 0, w]]);
         // a flip has no rotation, and ffmpeg applies it all the same
-        let flip = "\n00000000:        65536           0           0\n00000001:            0      -65536           0\n00000002:            0           0  1073741824\n";
+        let flip = printed([[65536, 0, 0], [0, -65536, 0], [0, 0, w]]);
+        // ffmpeg takes each column's scale out of the rotation
+        let scaled_turn = printed([[0, -131072, 0], [65536, 0, 0], [0, 0, w]]);
+        let shifted = printed([[65536, 0, 0], [0, 65536, 0], [20 << 16, 0, w]]);
+        let scaled = printed([[131072, 0, 0], [0, 65536, 0], [0, 0, w]]);
 
-        assert!(with_matrix(Some(quarter_turn), Some(-90.0)));
-        assert!(with_matrix(Some(flip), Some(0.0)));
-        assert!(!with_matrix(Some(identity), Some(0.0)));
+        assert!(with_matrix(Some(&quarter_turn), Some(-90.0)));
+        assert!(with_matrix(Some(&flip), Some(0.0)));
+        assert!(with_matrix(Some(&scaled_turn), Some(90.0)));
+        assert!(!with_matrix(Some(&identity), Some(0.0)));
+        assert!(!with_matrix(Some(&shifted), Some(0.0)));
+        assert!(!with_matrix(Some(&scaled), Some(0.0)));
         assert!(with_matrix(None, Some(180.0)), "the rotation alone");
         assert!(!with_matrix(None, None));
         assert!(!video(raw_video()).turned_by_container);

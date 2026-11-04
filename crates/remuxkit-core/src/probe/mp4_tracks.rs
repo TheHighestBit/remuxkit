@@ -1,0 +1,297 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::panic;
+use std::path::Path;
+
+use super::av1::av1_track_start;
+use super::mp4_answers::{Mp4Facts, Mp4Refusal};
+use super::{
+    FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackStart, member,
+};
+use crate::dovi::hevc_start_of_record;
+use crate::matroska::{Frame, FrameBuf};
+use crate::mp4::{
+    self, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, Move, Movie, Mp4Error, Packing,
+    PayloadChange, Refusal, TrackClock, projection_pose,
+};
+use crate::spec::VideoCodec;
+
+/// The most bytes of a video track's first frame the probe reads
+const MOST_FIRST_FRAME_BYTES: u64 = 64 << 20;
+
+/// The bytes of a `tx3g` sample of no text: its 16-bit length alone.
+/// mkvmerge drops such a sample, as it drops one whose length is 0
+/// (`timed_text_to_text_utf8_converter.cpp:28-37`)
+const EMPTY_TEXT_BYTES: u64 = 2;
+
+/// What the probe reads of one track of an MP4 file itself
+#[derive(Debug)]
+pub(super) struct Mp4TrackRead {
+    /// The `tkhd` track_ID
+    track_id: u32,
+    /// The Matroska CodecID of the track's entry. `None` for a track whose
+    /// entry the reader refuses
+    codec_id: Option<&'static str>,
+    /// The blocks the track's edit keeps. A `tx3g` sample of 2 bytes or
+    /// fewer makes none. `None` for a track the reader refuses
+    frames: Option<u64>,
+    /// From `udta/name`
+    title: Option<String>,
+    /// From `tkhd`'s matrix times the movie's
+    pose: Option<ProjectionPose>,
+    /// What the reader serves of the track
+    facts: Mp4Facts,
+    /// What the start of an HEVC or AV1 track's stream says
+    start: Option<TrackStart>,
+}
+
+/// Each track of the MP4 file `input` as remuxkit's reader reads it. Fails
+/// with the reader's error when it reads none of them
+pub(super) fn read_mp4_tracks(input: &Path) -> Result<Vec<Mp4TrackRead>, Mp4Error> {
+    read_tracks_from(&mut File::open(input)?)
+}
+
+/// Each track of the MP4 file on `input`, as `read_mp4_tracks` reads them
+pub(super) fn read_tracks_from<R: Read + Seek>(
+    input: &mut R,
+) -> Result<Vec<Mp4TrackRead>, Mp4Error> {
+    let movie = Movie::read(input)?;
+
+    (movie.tracks.iter())
+        .map(|track| read_track(&movie, track, input))
+        .collect()
+}
+
+/// What the probe reads of `track`, a track of `movie`, out of the file
+/// `input`. Fails when the file cannot be read
+fn read_track<R: Read + Seek>(
+    movie: &Movie,
+    track: &mp4::Track,
+    input: &mut R,
+) -> Result<Mp4TrackRead, Mp4Error> {
+    let entry = match MatroskaEntry::read(movie, track, input) {
+        Ok(entry) => Ok(entry),
+        Err(EntryError::Refused(refusal)) => Err(refusal),
+        Err(EntryError::Read(error)) => return Err(error),
+    };
+    // mkvmerge may mux a track that has no entry. Its samples are its
+    // blocks, since only PCM is packed by chunks
+    let packing = entry
+        .as_ref()
+        .map_or(Packing::Samples, |entry| entry.packing);
+    let clock = TrackClock::of(track, movie.timescale, packing);
+    let entry = entry.as_ref();
+    let codec = entry.ok().and_then(video_codec);
+    let start = match (codec, entry) {
+        (Some(codec), Ok(entry)) => {
+            let first_frame = first_frame(track, clock.as_ref().ok(), movie.file_length, input)?;
+            // a panic of the stream's parsers costs the track its start
+            // alone. Each Matroska track's start is read in a task of its own
+            let read = panic::catch_unwind(|| stream_start(codec, entry, first_frame.as_deref()));
+            Some(read.unwrap_or_default())
+        }
+        _ => None,
+    };
+    let frames = clock
+        .as_ref()
+        .ok()
+        .map(|clock| match entry.map(|entry| entry.payload) {
+            Ok(PayloadChange::TimedText) => (clock.blocks(Move::default()))
+                .filter(|block| block.size > EMPTY_TEXT_BYTES)
+                .count() as u64,
+            _ => clock.block_count().into(),
+        });
+    let rpu = start.as_ref().and_then(|start| start.rpu);
+
+    Ok(Mp4TrackRead {
+        track_id: track.header.track_id,
+        codec_id: entry.ok().map(|entry| entry.codec_id),
+        frames,
+        title: track.name.as_deref().and_then(track_name),
+        pose: projection_pose(&track.header.matrix, &movie.matrix),
+        facts: mp4_facts(track, entry, clock.as_ref(), codec, rpu),
+        start,
+    })
+}
+
+/// The codec of the video track of `entry`, when the pass reads it
+fn video_codec(entry: &MatroskaEntry) -> Option<VideoCodec> {
+    if !matches!(entry.media, MediaFacts::Video(_)) {
+        return None;
+    }
+
+    (VideoCodec::ALL.into_iter()).find(|codec| codec.codec_id() == entry.codec_id)
+}
+
+/// The track's first frame: the first block its edit keeps, else its
+/// first sample. `clock` is the track's clock, and `file_length` the
+/// length of the file `input` reads. `None` for a track of no samples, and
+/// for a frame past the file's end or larger than `MOST_FIRST_FRAME_BYTES`
+fn first_frame<R: Read + Seek>(
+    track: &mp4::Track,
+    clock: Option<&TrackClock>,
+    file_length: u64,
+    input: &mut R,
+) -> Result<Option<FrameBuf>, Mp4Error> {
+    let first = match clock {
+        Some(clock) => {
+            (clock.blocks(Move::default()).next()).map(|block| (block.offset, block.size))
+        }
+        None => (track.tables.samples().next()).map(|sample| (sample.offset, sample.size.into())),
+    };
+    let Some((offset, size)) = first else {
+        return Ok(None);
+    };
+    if size > MOST_FIRST_FRAME_BYTES || offset.saturating_add(size) > file_length {
+        return Ok(None);
+    }
+
+    // the size is below `MOST_FIRST_FRAME_BYTES`, so it fits a usize
+    let mut frame = vec![0; size as usize];
+    input.seek(SeekFrom::Start(offset))?;
+    input.read_exact(&mut frame)?;
+
+    Ok(Some(frame))
+}
+
+/// What the start of the stream of a track of `codec` says. `entry` is the
+/// track's entry, and `first_frame` its first frame
+fn stream_start(
+    codec: VideoCodec,
+    entry: &MatroskaEntry,
+    first_frame: Option<Frame>,
+) -> TrackStart {
+    let codec_private = entry.codec_private.as_deref();
+    match codec {
+        VideoCodec::Hevc => {
+            hevc_start_of_record(codec_private.unwrap_or_default(), first_frame).into()
+        }
+        VideoCodec::Av1 => av1_track_start(codec_private, first_frame),
+    }
+}
+
+/// What the reader serves of `track`, whose entry is `entry` and whose
+/// clock is `clock`. `codec` is the track's when the pass reads it, and
+/// `rpu` the track's first RPU. The track's refusal goes before its
+/// entry's
+fn mp4_facts(
+    track: &mp4::Track,
+    entry: Result<&MatroskaEntry, &EntryRefusal>,
+    clock: Result<&TrackClock, &Refusal>,
+    codec: Option<VideoCodec>,
+    rpu: Option<RpuInfo>,
+) -> Mp4Facts {
+    let extraction = match (clock, entry) {
+        (Err(refusal), _) => Err(Mp4Refusal::Track(*refusal)),
+        (_, Err(refusal)) => Err(Mp4Refusal::Entry(*refusal)),
+        (Ok(_), Ok(_)) => Ok(()),
+    };
+    let video = match codec {
+        Some(_) => Ok(()),
+        None => Err(Mp4Refusal::NotHevcOrAv1),
+    };
+    let pass = extraction.and(video);
+    let carry_edit = match clock.ok().and_then(TrackClock::carry_edit_refusal) {
+        Some(refusal) => Err(Mp4Refusal::CarryEdit(refusal)),
+        None => Ok(()),
+    };
+    let carry = pass.and(carry_edit);
+    // the bake composes the layers of profile 7, which is HEVC's
+    let layered = rpu.is_some_and(|rpu| rpu.profile == 7 && rpu.el_units);
+    let layers = if codec == Some(VideoCodec::Hevc) && layered {
+        Ok(())
+    } else {
+        Err(Mp4Refusal::NoEnhancementLayer)
+    };
+    let bake = pass.and(layers);
+
+    Mp4Facts {
+        start_nanos: clock.ok().and_then(TrackClock::start),
+        extraction: extraction.into(),
+        pass: pass.into(),
+        carry: carry.into(),
+        bake: bake.into(),
+        table_mismatch: track.tables.mismatch(),
+        quicktime_text: matches!(entry, Err(EntryRefusal::QuickTimeText)),
+    }
+}
+
+/// The text of a `udta/name` body as mkvmerge takes it, with blanks, tabs,
+/// line ends and NULs taken off both ends (`r_qtmp4.cpp:993-994`). `None`
+/// when no text is left
+pub(super) fn track_name(body: &[u8]) -> Option<String> {
+    let padding = |byte: &u8| matches!(byte, 0 | b' ' | b'\t' | b'\r' | b'\n');
+    let first = body.iter().position(|byte| !padding(byte))?;
+    let last = body.iter().rposition(|byte| !padding(byte))?;
+
+    Some(String::from_utf8_lossy(&body[first..=last]).into_owned())
+}
+
+/// Gives each track of `info`, the probe of an MP4 file, what remuxkit's
+/// reader read of it: `read`, or the reason the reader read none of the
+/// file. A track ties to the reader's by ffprobe's stream id, which is the
+/// `tkhd` track_ID (`libavformat/mov.c:5617`). Returns what the start of
+/// each HEVC and AV1 track's stream says, by the track's place among the
+/// video tracks
+pub(super) fn attach_mp4_tracks(
+    info: &mut MediaInfo,
+    read: Result<Vec<Mp4TrackRead>, String>,
+) -> Vec<(usize, TrackStart)> {
+    let mut read = match read {
+        Ok(read) => read,
+        Err(reason) => {
+            info.container.mp4_reader_failure = Some(reason);
+            return Vec::new();
+        }
+    };
+
+    let mut starts = Vec::new();
+    let mut nth_video = 0;
+    for track in &mut info.tracks {
+        let is_video = matches!(track, Track::Video(_));
+        if let Some(start) = attach_track(track, &mut read)
+            && is_video
+        {
+            starts.push((nth_video, start));
+        }
+
+        nth_video += usize::from(is_video);
+    }
+
+    starts
+}
+
+/// Gives `track` what the reader read of its own track among `read`, and
+/// takes that out of `read`. Returns what the start of the track's stream
+/// says. A track the reader has none of is refused for every feature
+fn attach_track(track: &mut Track, read: &mut Vec<Mp4TrackRead>) -> Option<TrackStart> {
+    let common = track.common_mut()?;
+    let place = stream_track_id(common.ffprobe.as_deref())
+        .and_then(|id| read.iter().position(|read| read.track_id == id));
+    let Some(place) = place else {
+        common.mp4 = Some(Mp4Facts::refused(Mp4Refusal::NoTrack));
+        return None;
+    };
+
+    let tied = read.swap_remove(place);
+    common.number = Some(tied.track_id.into());
+    common.codec_id = tied.codec_id.map(str::to_owned);
+    common.frames = tied.frames;
+    common.title = tied.title.or(common.title.take());
+    common.mp4 = Some(tied.facts);
+    if let Track::Video(video) = track {
+        video.pose = tied.pose;
+    }
+
+    tied.start
+}
+
+/// The track_ID of a stream ffprobe printed as `stream`. ffprobe prints
+/// an MP4 stream's id in hexadecimal, as `0x1`
+pub(super) fn stream_track_id(stream: Option<&FfprobeMembers>) -> Option<u32> {
+    let FfprobeValue::Scalar(serde_json::Value::String(id)) = member(stream?, "id")? else {
+        return None;
+    };
+
+    u32::from_str_radix(id.strip_prefix("0x")?, 16).ok()
+}

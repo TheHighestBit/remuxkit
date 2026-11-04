@@ -585,9 +585,9 @@ async fn webm_output_enforces_webm_compliance() {
         "nothing may be left behind"
     );
 
-    // mkvmerge names no codec of an MP4's tracks. The HEVC video is
-    // refused by the codec it probes as. mkvmerge's own refusal of the AC-3
-    // tracks in WebM is what stops the job without it
+    // remuxkit's MP4 reader names the codec of each track of an MP4, as a
+    // Matroska entry does. The HEVC video and the AC-3 tracks are refused
+    // before mkvmerge runs
     let mp4 = dir.join("input.mp4");
     let status = tools
         .ffmpeg
@@ -601,13 +601,51 @@ async fn webm_output_enforces_webm_compliance() {
         .expect("ffmpeg launches");
     assert!(status.success(), "ffmpeg copies the input into an MP4");
     let info = probe::probe_with(&tools, &mp4).await.unwrap();
-    let mut spec = RemuxSpec::keeping_all(&info, mp4.clone(), dir.join("out.webm"));
-    let refused = SpecError::NotInWebm {
-        track: TrackRef::input(0),
-        codec: "hevc".to_owned(),
+    let spec = RemuxSpec::keeping_all(&info, mp4.clone(), dir.join("out.webm"));
+    let refused = |id, codec: &str| SpecError::NotInWebm {
+        track: TrackRef::input(id),
+        codec: codec.to_owned(),
     };
     match job::run(&tools, &spec).wait().await {
-        Err(Error::InvalidSpec { errors }) => assert_eq!(errors, [refused]),
+        Err(Error::InvalidSpec { errors }) => assert_eq!(
+            errors,
+            [refused(0, "hevc"), refused(1, "ac3"), refused(2, "ac3")]
+        ),
+        other => panic!("expected every track to be refused, got: {other:?}"),
+    }
+    assert!(!dir.join("out.webm").exists(), "nothing may be left behind");
+
+    // the reader refuses a fragmented MP4, so its tracks name no codec. The
+    // HEVC video is refused by the codec it probes as. mkvmerge's own
+    // refusal of the AC-3 tracks in WebM is what stops the job without it.
+    // ffmpeg writes AC-3 into a fragmented MP4 only with `delay_moov`
+    let fragmented = dir.join("input-fragmented.mp4");
+    let status = tools
+        .ffmpeg
+        .command()
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&input)
+        .args([
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-movflags",
+            "frag_keyframe+empty_moov+delay_moov",
+        ])
+        .arg(&fragmented)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(
+        status.success(),
+        "ffmpeg copies the input into a fragmented MP4"
+    );
+    let info = probe::probe_with(&tools, &fragmented).await.unwrap();
+    assert!(info.container.mp4_reader_failure.is_some());
+    let mut spec = RemuxSpec::keeping_all(&info, fragmented.clone(), dir.join("out.webm"));
+    match job::run(&tools, &spec).wait().await {
+        Err(Error::InvalidSpec { errors }) => assert_eq!(errors, [refused(0, "hevc")]),
         other => panic!("expected the video to be refused, got: {other:?}"),
     }
 
@@ -619,7 +657,10 @@ async fn webm_output_enforces_webm_compliance() {
         Err(Error::Job(JobError::Failed { .. })) => {}
         other => panic!("expected mkvmerge to refuse, got: {other:?}"),
     }
-    assert!(!dir.join("out.webm").exists(), "nothing may be left behind");
+    assert!(
+        !dir.join("out.webm").exists() && !dir.join("out.webm.remuxkit-tmp").exists(),
+        "nothing may be left behind"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

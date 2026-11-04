@@ -137,6 +137,10 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
         out.push_str(&header_line(th, "Size", Span::text(value)));
     }
 
+    if let Some(note) = c.mp4_reader_note() {
+        out.push_str(&format!("{}\n", th.paint(WARN, format!("! {note}"))));
+    }
+
     if !out.is_empty() {
         out.push('\n');
     }
@@ -358,6 +362,7 @@ mod tests {
             cropping: None,
             sample_aspect: None,
             turned_by_container: false,
+            pose: None,
             pix_fmt: Some("yuv420p10le".to_owned()),
             bit_depth: Some(10),
             profile: None,
@@ -437,6 +442,7 @@ mod tests {
             cropping: None,
             sample_aspect: None,
             turned_by_container: false,
+            pose: None,
             pix_fmt: None,
             bit_depth: None,
             profile: None,
@@ -478,6 +484,7 @@ mod tests {
                 bit_rate: Some(24_189_987),
                 title: Some("The Green Mile (1999)".to_owned()),
                 mkvmerge_reads: None,
+                mp4_reader_failure: None,
             },
             tracks: vec![audio(common(0, "ac3"))],
         };
@@ -494,6 +501,30 @@ mod tests {
             )),
             "got: {out:?}"
         );
+    }
+
+    #[test]
+    fn the_mp4_readers_reason_shows_once_under_the_header() {
+        let info = MediaInfo {
+            attachments: Vec::new(),
+            container: ContainerInfo {
+                format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
+                duration_secs: Some(60.0),
+                mp4_reader_failure: Some("the file is fragmented".to_owned()),
+                ..ContainerInfo::default()
+            },
+            tracks: vec![audio(common(0, "aac")), audio(common(1, "aac"))],
+        };
+
+        let out = render(&info, &Theme::plain());
+        let note = info.container.mp4_reader_note().unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "Container  mov,mp4,m4a,3gp,3g2,mj2\nDuration   0:01:00\n! {note}\n\n#0  audio"
+            )),
+            "got: {out:?}"
+        );
+        assert_eq!(out.matches(&note).count(), 1);
     }
 
     #[test]
@@ -586,6 +617,7 @@ mod tests {
             cropping: None,
             sample_aspect: None,
             turned_by_container: false,
+            pose: None,
             pix_fmt: None,
             bit_depth: None,
             profile: None,

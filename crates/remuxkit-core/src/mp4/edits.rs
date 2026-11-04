@@ -32,7 +32,7 @@ pub(crate) struct MediaEdit {
 /// Why the clock does not take a track's edit list. A message has no
 /// subject: "plays 2 parts of the media"
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum EditRefusal {
+pub enum EditRefusal {
     #[error("plays {0} parts of the media")]
     SeveralMediaEdits(usize),
     #[error("holds a frame still")]

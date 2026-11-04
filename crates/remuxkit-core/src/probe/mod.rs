@@ -10,7 +10,11 @@ pub mod display;
 mod ffprobe_object;
 mod level;
 mod matroska_identity;
+mod mp4_answers;
 mod mp4_covers;
+mod mp4_tracks;
+#[cfg(test)]
+mod mp4_tracks_tests;
 mod types;
 
 pub(crate) use audio_facts::ac3_channels;
@@ -20,17 +24,19 @@ pub(crate) use ffprobe_object::member;
 pub use ffprobe_object::{FfprobeMembers, FfprobeObject, FfprobeValue};
 pub(crate) use level::CodedLevel;
 pub use level::{Tier, VideoLevel};
+pub use mp4_answers::{Mp4Answer, Mp4Facts, Mp4Feature, Mp4Refusal};
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
+use mp4_tracks::{Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::backends::{ffmpeg, ffprobe, mkvmerge};
-use crate::dovi::{self, StreamFormat};
+use crate::dovi::{self, HevcStart, StreamFormat};
 use crate::error::{Error, ProbeError};
 use crate::matroska::{self, Identity};
 use crate::spec::{PictureCrop, VideoCodec};
@@ -48,13 +54,20 @@ struct RawProbeOutput {
 /// Ceiling for the best-effort enrichment probes
 const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The reason of an MP4 file whose read runs past `SOFT_TIMEOUT`, or stops
+/// short
+const UNFINISHED_READ: &str = "the read did not finish";
+
 /// Probe `input` with specific tool executables.
 ///
 /// ffprobe reads the streams and the format, and the probe fails without
 /// it. The reads below are best-effort.
 ///
 /// - Beside ffprobe: the first frame of the first video track, a Matroska
-///   file's entries and attachments, and an MP4 file's covers.
+///   file's entries and attachments, and an MP4 file's covers and tracks.
+///   remuxkit's own reader reads the MP4's tracks, and the start of each
+///   HEVC and AV1 track's stream. A file it cannot read keeps ffprobe's
+///   view, with the reader's reason on the container.
 /// - Then, beside each other: the first frames of each AC-3, E-AC-3,
 ///   TrueHD and DTS track, the first frame of each further video track,
 ///   and the start of each video track (`read_track_starts`).
@@ -83,14 +96,14 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     let (metadata, frame, container_read) = tokio::join!(
         ffprobe::run(tools, METADATA_ARGS, input),
         frame_probe(tools, input, 0),
-        tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_covers(input.to_owned())),
+        tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_mp4(input.to_owned())),
     );
 
     let metadata = metadata.map_err(|e| e.at(input))?;
     let container_read = container_read.ok().flatten();
     let writing_app = writing_app(container_read.as_ref());
     let mut info = parse(&metadata, writing_app).map_err(|e| e.at(input))?;
-    attach_container_read(&mut info, container_read);
+    let mp4_starts = attach_container_read(&mut info, container_read);
     let audio_tracks = audio_fact_tracks(&info.tracks);
     let video_count = video_tracks(&info.tracks);
     let further_video_frames = async {
@@ -111,6 +124,8 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         .collect();
     enrich(&mut info, &frames, &audio_frames, &[]);
     attach_track_starts(&mut info.tracks, track_starts);
+    // TODO: step 8 (the pass) reads an MP4 track's start once, here or in `read_track_starts`
+    attach_track_starts(&mut info.tracks, mp4_starts);
     if info.container.is_ivf() {
         set_ivf_length_from_frame_times(input, &mut info).await;
     }
@@ -190,6 +205,7 @@ pub async fn detect_crop(
 ///   OBUs.
 /// - A bare HEVC stream gets its frame duration from its first SPS.
 async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackStart)> {
+    // TODO: step 8 (the pass) gives MP4 a `StreamFormat`, and the container read holds an MP4 track's start
     let Some(format) = StreamFormat::of(&info.container) else {
         return Vec::new();
     };
@@ -214,18 +230,16 @@ async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackS
                 // a bare stream of this format is HEVC
                 (VideoCodec::Av1, StreamFormat::Raw, _) => TrackStart::default(),
                 (VideoCodec::Hevc, format, number) => {
-                    let start = dovi::hevc_track_start(&input, format, number);
+                    let start = TrackStart::from(dovi::hevc_track_start(&input, format, number));
                     // without its number, a Matroska track's read is of the
                     // file's first HEVC track, which need not be this one.
                     // Its RPU says what it always said: a file of one HEVC
                     // track is the usual case
                     let own = format != StreamFormat::Matroska || number.is_some();
                     TrackStart {
-                        rpu: start.rpu,
-                        frame_duration: start.frame_duration,
                         level: start.level.filter(|_| own),
                         coded: start.coded.filter(|_| own),
-                        ..TrackStart::default()
+                        ..start
                     }
                 }
             };
@@ -270,7 +284,8 @@ fn attach_track_starts(tracks: &mut [Track], starts: Vec<(usize, TrackStart)>) {
 #[derive(Debug, Default, PartialEq)]
 struct TrackStart {
     rpu: Option<RpuInfo>,
-    /// What an AV1 track of a Matroska file carries in its own stream
+    /// What an AV1 track of a Matroska or an MP4 file carries in its own
+    /// stream
     in_band: Option<Av1InBand>,
     /// Whether an AV1 track's first unit belongs to a scalable stream
     scalable: bool,
@@ -283,25 +298,52 @@ struct TrackStart {
     coded: Option<CodedHeaders>,
 }
 
+impl From<HevcStart> for TrackStart {
+    fn from(start: HevcStart) -> TrackStart {
+        let HevcStart {
+            rpu,
+            frame_duration,
+            level,
+            coded,
+        } = start;
+
+        TrackStart {
+            rpu,
+            frame_duration,
+            level,
+            coded,
+            ..TrackStart::default()
+        }
+    }
+}
+
 /// What the probe reads of a container itself, beside ffprobe
 #[derive(Debug)]
 enum ContainerRead {
     /// A Matroska file's entries and attachments
     Matroska(Identity),
-    /// An MP4 file's covers, as attachments
-    Mp4Covers(Vec<Attachment>),
+    /// An MP4 file's covers, as attachments, and its tracks as remuxkit's
+    /// reader reads them. `covers` is `None` when they cannot be read.
+    /// `tracks` fails with the reader's reason
+    Mp4 {
+        covers: Option<Vec<Attachment>>,
+        tracks: Result<Vec<Mp4TrackRead>, String>,
+    },
 }
 
-/// The Matroska entries and attachments of `input`, or its MP4 covers,
-/// read on the blocking pool. `None` for a file that is neither Matroska
-/// nor MP4, and for one that cannot be read
-async fn read_entries_or_covers(input: PathBuf) -> Option<ContainerRead> {
+/// The Matroska entries and attachments of `input`, else its MP4 covers
+/// and tracks, read on the blocking pool. A file that is neither gives an
+/// `Mp4` read whose tracks fail. `None` when the read stops short
+async fn read_entries_or_mp4(input: PathBuf) -> Option<ContainerRead> {
     let read = tokio::task::spawn_blocking(move || match matroska::identify(&input) {
-        Ok(identity) => Some(ContainerRead::Matroska(identity)),
-        Err(_) => mp4_covers::covers(&input).map(ContainerRead::Mp4Covers),
+        Ok(identity) => ContainerRead::Matroska(identity),
+        Err(_) => ContainerRead::Mp4 {
+            covers: mp4_covers::covers(&input),
+            tracks: read_mp4_tracks(&input).map_err(|error| error.to_string()),
+        },
     });
 
-    read.await.ok().flatten()
+    read.await.ok()
 }
 
 /// Each audio track's index and codec name, by its place among the audio
@@ -375,16 +417,28 @@ pub fn assemble(
     Ok(info)
 }
 
-/// A Matroska file's entries and attachments, or an MP4 file's covers
-fn attach_container_read(info: &mut MediaInfo, container_read: Option<ContainerRead>) {
+/// A Matroska file's entries and attachments, or an MP4 file's covers and
+/// tracks. `None` is a read that stopped short. Returns what the start of
+/// each HEVC and AV1 track of an MP4 file's stream says, by the track's
+/// place among the video tracks
+fn attach_container_read(
+    info: &mut MediaInfo,
+    container_read: Option<ContainerRead>,
+) -> Vec<(usize, TrackStart)> {
     match container_read {
         Some(ContainerRead::Matroska(identity)) if info.container.is_matroska() => {
             matroska_identity::attach_matroska_identity(info, &identity);
+            Vec::new()
         }
-        Some(ContainerRead::Mp4Covers(covers)) if info.container.is_mp4() => {
-            info.attachments = covers;
+        Some(ContainerRead::Mp4 { covers, tracks }) if info.container.is_mp4() => {
+            if let Some(covers) = covers {
+                info.attachments = covers;
+            }
+
+            attach_mp4_tracks(info, tracks)
         }
-        _ => {}
+        None if info.container.is_mp4() => attach_mp4_tracks(info, Err(UNFINISHED_READ.to_owned())),
+        _ => Vec::new(),
     }
 }
 
@@ -415,7 +469,7 @@ fn enrich(
 fn writing_app(container_read: Option<&ContainerRead>) -> Option<&str> {
     match container_read? {
         ContainerRead::Matroska(identity) => identity.writing_app.as_deref(),
-        ContainerRead::Mp4Covers(_) => None,
+        ContainerRead::Mp4 { .. } => None,
     }
 }
 

@@ -142,8 +142,6 @@ pub(crate) struct TrackClock<'a> {
     bytes: u64,
 }
 
-// TODO: steps 3 (the probe), 4 (the move) and 6 (extraction) time MP4 tracks through it
-#[allow(dead_code)]
 impl<'a> TrackClock<'a> {
     /// The clock of `track` in a movie of `movie_timescale`, its samples
     /// packed by `packing`. Fails with the track's refusal
@@ -337,7 +335,7 @@ fn kept_by_edit(
 /// Why ffmpeg's encode of a video track would not keep the times the
 /// reader gives it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum CarryEditRefusal {
+pub enum CarryEditRefusal {
     #[error("the track's edit list starts it after an empty edit")]
     EmptyEdit,
     #[error("the track's edit list does not start the media at its first frame")]

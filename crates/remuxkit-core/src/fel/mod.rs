@@ -147,6 +147,7 @@ pub(crate) fn compose_track(
     frame: &mut ReceiveComposedFrame,
 ) -> Result<ComposedTrack, DecodeFailure> {
     // TODO: a bare profile 7 stream
+    // TODO: step 11 (the bake) composes an MP4 track
     if track.format != StreamFormat::Matroska {
         let bare = format!(
             "{} is a bare stream. Only a Matroska track is composed",

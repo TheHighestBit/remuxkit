@@ -6,7 +6,7 @@ use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::job::Divergence;
 use crate::matroska::extract::{SourceExtraction, TrackExtraction};
-use crate::probe::{AudioTrack, MediaInfo, TrackCommon};
+use crate::probe::{AudioTrack, ContainerInfo, MediaInfo, TrackCommon};
 use crate::spec::{
     AudioCodec, AudioEncode, Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection,
     bakes_fel,
@@ -200,7 +200,10 @@ pub(crate) fn add(
     });
     let counted = first_video
         .filter(|(track, _)| !carried.contains(track))
-        .and_then(|(track, source)| Some((track, source.common.frames?)));
+        .and_then(|(track, source)| {
+            let frames = frames_ffmpeg_reads(&source.common, &probe.container)?;
+            Some((track, frames))
+        });
     let video_encoders = made.iter().filter_map(|(_, made)| made.video_encoder());
     let videos = (made.iter()).filter_map(|(track, made)| Some((*track, made.decoded_stream()?)));
     let files = (written_by_ffmpeg.iter()).map(|(path, ..)| path.to_path_buf());
@@ -252,6 +255,15 @@ pub(crate) fn add(
     }
 
     Some(scratch)
+}
+
+/// The frames of `source`, a track of a file in `container`, that ffmpeg's
+/// encode reads. ffmpeg leaves out an MP4 track's frames outside its edit
+/// list (`mov_fix_index`). The probe counts the blocks mkvmerge keeps of
+/// it, so they are `None` for an MP4 track
+// TODO: step 10 (the carry) counts them on the edits it takes, where ffmpeg keeps every frame
+pub(crate) fn frames_ffmpeg_reads(source: &TrackCommon, container: &ContainerInfo) -> Option<u64> {
+    source.frames.filter(|_| !container.is_mp4())
 }
 
 /// How far mkvmerge moves the times of the tracks `spec` selects from
@@ -420,15 +432,18 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use crate::changes::{Change, changes};
     use crate::ops::tests::render;
     use crate::ops::{compile, graph};
     use crate::plan::{PlanContext, StepInfo, StepKind};
-    use crate::probe::Track;
+    use crate::probe::{Track, TrackKind};
     use crate::spec::{
-        AudioCodec, AudioIntents, DolbyVision, DvTarget, Intents, TrackSync, TrackTransform,
+        AudioCodec, AudioIntents, DolbyVision, DvTarget, Edit, Intents, TrackSync, TrackTransform,
         VideoIntents,
     };
-    use crate::testing::{audio, dolby_vision_7, matroska_info, plan_context, subtitle, video};
+    use crate::testing::{
+        audio, dolby_vision_7, ffmpeg_to_file, matroska_info, plan_context, subtitle, video,
+    };
 
     /// A probed audio track of `codec`, with `secs` of `channels` channels
     fn sound(index: u32, codec: &str, channels: u32, layout: &str, secs: f64) -> Track {
@@ -501,6 +516,32 @@ mod tests {
         let rendered = render(&compiled(&spec, &probe));
         assert!(!rendered.contains("-output_ts_offset"), "{rendered}");
         assert!(rendered.contains("--sync 0:83"), "{rendered}");
+    }
+
+    /// An MP4 track's name is its `udta/name`, which mkvmerge gives its
+    /// copy. ffmpeg writes no name into an encode
+    #[test]
+    fn an_encoded_mp4_track_is_named_as_mkvmerge_names_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let sine = ["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "aac"];
+        let titled = ["-metadata:s:a:0", "title=Commentary"];
+        let path = ffmpeg_to_file(dir.path(), "in.mp4", &[&sine[..], &titled].concat());
+        let probe = crate::testing::probed(&path);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+        spec.transforms = vec![encoding(TrackRef::input(0), AudioCodec::Flac, None)];
+
+        let rendered = render(&compiled(&spec, &probe));
+        assert!(rendered.contains("--track-name 0:Commentary"), "{rendered}");
+
+        // the name a clear takes off is the copy's
+        spec.tracks[0].name = Edit::Clear;
+        let cleared = Change::Name {
+            track: TrackRef::input(0),
+            kind: TrackKind::Audio,
+            from: Some("Commentary".to_owned()),
+            to: None,
+        };
+        assert!(changes(&spec, &plan_context(&probe)).contains(&cleared));
     }
 
     #[test]

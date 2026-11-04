@@ -50,6 +50,7 @@ pub(super) fn attachment_counts(info: &MediaInfo, spec: &RemuxSpec) -> Attachmen
         kept: info.attachments.iter().filter(|a| is_kept(a)).count(),
         added: spec.attached_files().count(),
         // the extraction reads only Matroska
+        // TODO: step 6 (extraction) extracts an MP4 file's covers
         extractable: info.container.is_matroska(),
         clear: info.attachments.iter().any(|a| !extracted(a)),
         set: info.attachments.iter().any(extracted),

@@ -35,22 +35,26 @@ mod sample_tables_tests;
 
 use std::io;
 
-// TODO: step 3 (the probe) and the steps after it use the reader through these
+pub(crate) use self::{
+    clock::{CarryEditRefusal, Move, Packing, TrackClock},
+    entry::{EntryError, EntryRefusal, MatroskaEntry, MediaFacts, projection_pose},
+    movie::{Movie, Refusal, Track},
+    payload::PayloadChange,
+    sample_tables::SampleCountMismatch,
+};
+
+// TODO: steps 4 to 11 use the rest of the reader through these
 #[allow(unused_imports)]
 pub(crate) use self::{
     boxes::{ChildBox, FourCc},
-    clock::{CarryEditRefusal, Move, Packing, TimedBlock, TimedBlocks, TrackClock},
+    clock::{TimedBlock, TimedBlocks},
     edits::{EditList, EditRefusal, MediaEdit},
     enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
-    entry::{
-        AudioFacts, Colour, DolbyVisionRecord, EntryError, EntryRefusal, MatroskaEntry, MediaFacts,
-        ProjectionPose, VideoFacts,
-    },
+    entry::{AudioFacts, Colour, DolbyVisionRecord, VideoFacts},
     file_order::{FileOrderReader, Mp4Frame, TrackBlocks},
-    movie::{MediaHeader, Movie, Refusal, Track, TrackHeader, TrackReference},
-    payload::PayloadChange,
+    movie::{MediaHeader, TrackHeader, TrackReference},
     sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields},
-    sample_tables::{ChunkSamples, Chunks, Sample, SampleCountMismatch, SampleTables, Samples},
+    sample_tables::{ChunkSamples, Chunks, Sample, SampleTables, Samples},
 };
 
 /// Why an MP4 file cannot be read

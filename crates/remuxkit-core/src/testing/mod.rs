@@ -484,6 +484,7 @@ pub fn common(index: u32) -> TrackCommon {
         content_encodings: Vec::new(),
         block_additions: false,
         ffprobe: None,
+        mp4: None,
     }
 }
 
@@ -495,6 +496,7 @@ pub fn video(index: u32) -> Track {
         cropping: None,
         sample_aspect: None,
         turned_by_container: false,
+        pose: None,
         pix_fmt: None,
         bit_depth: None,
         profile: None,

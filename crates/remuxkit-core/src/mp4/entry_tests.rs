@@ -1,16 +1,14 @@
 use std::io::Cursor;
 
 use super::clock::{Move, Packing, TrackClock};
-use super::entry::{
-    AudioFacts, Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, ProjectionPose,
-};
+use super::entry::{AudioFacts, Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts};
 use super::file_order::{FileOrderReader, TrackBlocks};
 use super::movie::Movie;
 use super::payload::PayloadChange;
 use super::{FourCc, Mp4Error};
 use crate::matroska::extract::SourceTrack;
 use crate::matroska::{ebml, id, write_feed_frame, write_feed_start};
-use crate::probe::DoviInfo;
+use crate::probe::{DoviInfo, ProjectionPose};
 use crate::testing::{
     self, Mp4File, Mp4Sample, Mp4Track, alac_box, colr, dfla, dolby_vision_box, dops, enda, esds,
     ffmpeg_to_file, hevc_source, hvcc, mp4_box, mp4_full_box, pcmc, run_tool, sample_entry,

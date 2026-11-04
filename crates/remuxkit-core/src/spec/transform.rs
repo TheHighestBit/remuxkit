@@ -1115,6 +1115,7 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
     }
     // the pass reads HEVC and AV1, out of Matroska and a bare stream alone.
     // It reads no unit of a scalable AV1 stream
+    // TODO: steps 8 (the pass) and 9 (the measure) ask the `Mp4Feature::Pass` answer
     let read = container.is_matroska() || container.is_bare_stream();
     if !read || VideoCodec::of(video).is_none() || video.av1_scalable {
         return out;
@@ -1195,6 +1196,7 @@ pub(crate) fn encode_carries_dynamic_metadata(
     container: &ContainerInfo,
 ) -> bool {
     match intents.and_then(|set| set.encode) {
+        // TODO: step 10 (the carry) asks an MP4 track's `Mp4Feature::Carry` answer
         Some(_) => container.is_matroska() && VideoCodec::of(video).is_some(),
         None => true,
     }

@@ -198,6 +198,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         let Some(source) = spec.source_path(c.track.source) else {
             continue;
         };
+        // TODO: step 8 (the pass) reads an MP4 track as `StreamFormat::Mp4`
         let format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Raw);
         let number = probe.video(c.track.id).and_then(|v| v.common.number);
 

@@ -48,6 +48,7 @@ fn build_spec(
     // ffmpeg reads containers other than Matroska. `extractable` still
     // refuses such a file for a track without an encode
     let any_encode = !opts.encode.encode.is_empty();
+    // TODO: step 6 (extraction) takes MP4 tracks and covers, step 8 (the pass) their metadata
     anyhow::ensure!(
         container.is_matroska() || stream_for_the_pass || any_encode,
         "`{}` is not a Matroska file",
@@ -174,6 +175,7 @@ fn attachment<'p>(
                 spec.input.display()
             )
         })?;
+    // TODO: step 6 (extraction) takes an MP4 file's covers
     anyhow::ensure!(
         probes[0].container.is_matroska(),
         "attachment {id}: `{}` is not a Matroska file",
@@ -228,6 +230,7 @@ fn extractable<'p>(
         !track.is_derived() || encoded,
         "track {track} has no --encode"
     );
+    // TODO: step 6 (extraction) asks an MP4 track's `Mp4Feature::Extraction` answer
     anyhow::ensure!(
         probe.container.is_matroska() || converted_stream || encoded,
         "track {track}: `{}` is not a Matroska file",

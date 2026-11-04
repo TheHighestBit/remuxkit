@@ -1,3 +1,5 @@
+use std::panic;
+
 use dolby_vision::rpu::ConversionMode;
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::extension_metadata::blocks::{ExtMetadataBlock, ExtMetadataBlockLevel6};
@@ -8,11 +10,13 @@ use super::{Nal, NalBuf};
 use crate::probe::{Enhancement, Level6, RpuInfo};
 use crate::spec::{ActiveArea, CmVersion, DolbyVision, DvTarget};
 
-/// What one RPU NAL says. `None` when the bytes are not an RPU
+/// What one RPU NAL says. `None` when the bytes are not an RPU, and for an
+/// RPU the dolby_vision crate cannot read. The crate panics on some
+/// damaged RPUs
 pub(crate) fn rpu_info(nal: Nal) -> Option<RpuInfo> {
-    DoviRpu::parse_unspec62_nalu(nal)
-        .ok()
-        .map(|rpu| describe(&rpu))
+    let parsed = panic::catch_unwind(|| DoviRpu::parse_unspec62_nalu(nal));
+
+    parsed.ok()?.ok().map(|rpu| describe(&rpu))
 }
 
 pub(crate) fn describe(rpu: &DoviRpu) -> RpuInfo {

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::{CodedHeaders, FfprobeObject, VideoLevel};
+use super::{CodedHeaders, FfprobeObject, Mp4Facts, Mp4Refusal, VideoLevel};
 
 /// Represents one stream element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -295,6 +295,11 @@ pub struct ContainerInfo {
     /// `None` when ffprobe names no format
     #[serde(skip)]
     pub mkvmerge_reads: Option<bool>,
+    /// Why remuxkit's own reader reads none of the MP4 file's tracks, as
+    /// its error says it: "the file is fragmented". `None` for a file it
+    /// reads, and for a file that is no MP4
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mp4_reader_failure: Option<String>,
 }
 
 impl ContainerInfo {
@@ -310,6 +315,14 @@ impl ContainerInfo {
         self.format
             .as_deref()
             .is_some_and(|f| f.split(',').any(|name| matches!(name, "mp4" | "mov")))
+    }
+
+    /// Why remuxkit's MP4 reader reads none of the file's tracks, as a
+    /// sentence. `None` for a file it reads, and for a file that is no MP4
+    pub fn mp4_reader_note(&self) -> Option<String> {
+        let reason = self.mp4_reader_failure.as_deref()?;
+
+        Some(format!("{}: {reason}", Mp4Refusal::FileUnread))
     }
 
     /// Whether the file is a bare HEVC stream
@@ -436,6 +449,11 @@ pub struct TrackCommon {
     /// itself prints it, so `--json` leaves it out
     #[serde(skip)]
     pub ffprobe: Option<FfprobeObject>,
+    /// What remuxkit's own reader of an MP4 file says of the track. `None`
+    /// for a track of another container, for a track of an MP4 file the
+    /// reader does not read, and for a derived track
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mp4: Option<Mp4Facts>,
 }
 
 /// A ContentEncoding of a Matroska entry
@@ -509,8 +527,14 @@ pub struct VideoTrack {
     /// The shape of one pixel: its width over its height
     pub sample_aspect: Option<Rational>,
     /// Whether the container turns or flips the picture with a display
-    /// matrix. ffmpeg applies the matrix to the picture it decodes
+    /// matrix, by ffmpeg's rule. ffmpeg applies the matrix to the picture
+    /// it decodes
     pub turned_by_container: bool,
+    /// How the container turns the picture, as mkvmerge reads it. `None`
+    /// for a matrix mkvmerge writes no pose of, and for a track of another
+    /// container than MP4
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<ProjectionPose>,
     pub pix_fmt: Option<String>,
     pub bit_depth: Option<u8>, // from bits_per_raw_sample
     /// The codec profile the stream declares by ffprobe's name, such as
@@ -531,13 +555,14 @@ pub struct VideoTrack {
     pub rpu: Option<RpuInfo>,
     /// What the stream's own headers code of its colour and its static
     /// HDR10 values. `None` when the probe did not read the stream: the
-    /// stream of an MP4 or a TS file, and one that cannot be read
+    /// stream of a TS file, and one that cannot be read
     pub coded: Option<CodedHeaders>,
     /// What the track's entry declares, see `TrackHeader`. `None` when the
     /// file has no entry for the track
     pub header: Option<TrackHeader>,
-    /// What an AV1 track of a Matroska file carries in its own stream.
-    /// `None` for another track, and when the stream could not be read
+    /// What an AV1 track of a Matroska or an MP4 file carries in its own
+    /// stream. `None` for another track, and when the stream could not be
+    /// read
     pub av1_in_band: Option<Av1InBand>,
     /// Whether the track is a scalable AV1 stream: its first unit has an
     /// extension header on a frame header, a tile group or a frame. Each
@@ -567,6 +592,17 @@ pub struct ContainerCrop {
     pub right: u32,
     pub top: u32,
     pub bottom: u32,
+}
+
+/// How mkvmerge turns a track's picture for display. It writes the pose
+/// into the track's Projection. An MP4 track's comes from its matrix times
+/// the movie's (`r_qtmp4.cpp:1583-1645`)
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ProjectionPose {
+    /// 180 when the picture is flipped left to right, else 0
+    pub yaw: f64,
+    /// In degrees
+    pub roll: f64,
 }
 
 /// What a video track's entry declares of its frames and its colour. On
@@ -788,10 +824,10 @@ impl HdrFormat {
     }
 }
 
-/// What an AV1 track of a Matroska file carries in its own stream, read
-/// from its av1C and its first block. ffmpeg's decoder gives each frame
-/// the container's mastering display and siting, so the first frame
-/// ffprobe decodes shows them even where the stream lacks them
+/// What an AV1 track of a Matroska or an MP4 file carries in its own
+/// stream, read from its av1C and its first frame. ffmpeg's decoder gives
+/// each frame the container's mastering display and siting, so the first
+/// frame ffprobe decodes shows them even where the stream lacks them
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Av1InBand {
     /// The av1C's `chroma_sample_position`: 0 for unknown, 1 for left and

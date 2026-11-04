@@ -20,18 +20,10 @@ use crate::static_hdr10::{
 /// red's, green's, blue's and the white point's
 const MDCV_COORDINATES_LEN: usize = 16;
 
-/// The start of AV1 track `number` of the Matroska file `input`: its first
-/// RPU, what the track carries in its own stream, whether its first block
-/// belongs to a scalable stream, its level and its coded headers. One read
-/// of the track's start gives them all. They are `None` and false when the
-/// file cannot be read, and when the track is not AV1.
-///
-/// Without a first block, as `read_av1_track_start` gives it, the av1C
-/// alone gives the level and the coded headers. The RPU is `None` without
-/// one in the first block. What the stream carries is `None` without an
-/// av1C, and for bytes that are no av1C of version 1. It is `None` too for
-/// config OBUs that cannot be read, and for a block that cannot be split
-/// into OBUs
+/// The start of AV1 track `number` of the Matroska file `input`, as
+/// `av1_track_start` reads it out of the track's av1C and first block. One
+/// read of the track's start gives them. Every value is `None` and false
+/// when the file cannot be read, and when the track is not AV1
 pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart {
     let Ok(Av1TrackStart {
         codec_private,
@@ -40,11 +32,27 @@ pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart
     else {
         return TrackStart::default();
     };
-    let av1c = codec_private
-        .as_deref()
-        .and_then(|av1c| Av1c::read(av1c).ok());
+
+    av1_track_start(codec_private.as_deref(), first_unit.as_deref())
+}
+
+/// The start of an AV1 track whose av1C is `codec_private` and whose first
+/// temporal unit is `first_unit`: its first RPU, what the track carries in
+/// its own stream, whether its first unit belongs to a scalable stream,
+/// its level and its coded headers.
+///
+/// Without a first unit, the av1C alone gives the level and the coded
+/// headers. The RPU is `None` without one in the first unit. What the
+/// stream carries is `None` without an av1C, and for bytes that are no
+/// av1C of version 1. It is `None` too for config OBUs that cannot be
+/// read, and for a unit that cannot be split into OBUs
+pub(super) fn av1_track_start(
+    codec_private: Option<&[u8]>,
+    first_unit: Option<TemporalUnit>,
+) -> TrackStart {
+    let av1c = codec_private.and_then(|av1c| Av1c::read(av1c).ok());
     let config_obus = av1c.map(|av1c| av1c.config_obus);
-    let (level, coded) = coded_start(config_obus, first_unit.as_deref());
+    let (level, coded) = coded_start(config_obus, first_unit);
     // the av1C repeats the first operating point's level
     let level = level.or(av1c.map(|av1c| av1c.level));
     let Some(first_unit) = first_unit else {
@@ -56,9 +64,9 @@ pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart
     };
 
     TrackStart {
-        rpu: av1_unit_rpu(&first_unit),
-        in_band: codec_private.and_then(|av1c| in_band_of(&av1c, &first_unit)),
-        scalable: is_scalable_unit(&first_unit),
+        rpu: av1_unit_rpu(first_unit),
+        in_band: codec_private.and_then(|av1c| in_band_of(av1c, first_unit)),
+        scalable: is_scalable_unit(first_unit),
         frame_duration: None,
         level,
         coded,

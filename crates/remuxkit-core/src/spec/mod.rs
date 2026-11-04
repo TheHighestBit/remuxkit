@@ -792,7 +792,8 @@ impl TrackSelection {
 /// The values of a derived track before the edits of its selection. They
 /// are the values of `source`, the track it is derived from. Its default
 /// flag is off. Its name, UID, number, size, bit rate and frame count are
-/// unset, because no file holds the track yet
+/// unset, because no file holds the track yet. So is what an MP4 reader
+/// says of it
 pub fn derived_baseline(source: &TrackCommon) -> TrackCommon {
     TrackCommon {
         title: None,
@@ -802,6 +803,7 @@ pub fn derived_baseline(source: &TrackCommon) -> TrackCommon {
         size_bytes: None,
         bit_rate: None,
         frames: None,
+        mp4: None,
         ..source.clone()
     }
 }

@@ -1,8 +1,8 @@
 use super::convert::is_dropped_statistics_tag;
 use super::display::{format_atmos_mix, format_bitrate, format_duration, format_size};
 use super::{
-    AudioTrack, ContainerInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon,
-    TrackEncoding,
+    AudioTrack, ContainerInfo, Mp4Answer, Mp4Facts, SpatialAudio, SubtitleKind, SubtitleTrack,
+    Track, TrackCommon, TrackEncoding,
 };
 use super::{FfprobeValue, member};
 use crate::spec::TrackFlag;
@@ -292,7 +292,9 @@ fn audio_sections(audio: &AudioTrack) -> Vec<Section> {
     );
     fields.maybe("dialnorm", dialnorm.map(|db| format!("{db} dB")));
 
-    let mut sections = vec![common_section(common), fields.section("AUDIO")];
+    let mut sections = vec![common_section(common)];
+    sections.extend(common.mp4.as_ref().map(mp4_section));
+    sections.push(fields.section("AUDIO"));
     sections.extend(ffprobe_section("FFPROBE STREAM", common.ffprobe.as_deref()));
     sections
 }
@@ -310,7 +312,9 @@ fn subtitle_sections(subtitle: &SubtitleTrack) -> Vec<Section> {
         },
     );
 
-    let mut sections = vec![common_section(common), fields.section("SUBTITLE")];
+    let mut sections = vec![common_section(common)];
+    sections.extend(common.mp4.as_ref().map(mp4_section));
+    sections.push(fields.section("SUBTITLE"));
     sections.extend(ffprobe_section("FFPROBE STREAM", common.ffprobe.as_deref()));
     sections
 }
@@ -344,6 +348,8 @@ fn common_section(common: &TrackCommon) -> Section {
         block_additions,
         // the section of ffprobe's stream lists it
         ffprobe: _,
+        // a section of its own lists it
+        mp4,
     } = common;
 
     let mut fields = Fields::default();
@@ -379,7 +385,11 @@ fn common_section(common: &TrackCommon) -> Section {
     );
     fields.maybe("frames", frames.map(|n| n.to_string()));
     fields.text("statistics tags", statistics_text(common));
-    fields.maybe("Matroska number", number.map(|n| n.to_string()));
+    let number_name = match mp4 {
+        Some(_) => "MP4 track ID",
+        None => "Matroska number",
+    };
+    fields.maybe(number_name, number.map(|n| n.to_string()));
     fields.maybe("Matroska UID", uid.map(|uid| uid.to_string()));
     fields.text("content encodings", encodings_text(content_encodings));
     fields.maybe(
@@ -389,6 +399,44 @@ fn common_section(common: &TrackCommon) -> Section {
     fields.yes_no("block additions", *block_additions);
 
     fields.section("TRACK")
+}
+
+/// What remuxkit's own reader of an MP4 file says of a track: where its
+/// edit starts it, and whether it serves each feature, or why not
+fn mp4_section(facts: &Mp4Facts) -> Section {
+    let Mp4Facts {
+        start_nanos,
+        extraction,
+        pass,
+        carry,
+        bake,
+        table_mismatch,
+        quicktime_text,
+    } = facts;
+    let answer_text = |served: &Mp4Answer| match served {
+        Mp4Answer::Served => "yes".to_owned(),
+        Mp4Answer::Refused(refusal) => format!("no: {refusal}"),
+    };
+
+    let mut fields = Fields::default();
+    fields.maybe(
+        "start after the edit",
+        start_nanos.map(|nanos| format!("{nanos} ns")),
+    );
+    let tables = table_mismatch.map(|counts| counts.to_string());
+    fields.text(
+        "sample tables",
+        tables.unwrap_or_else(|| "agree".to_owned()),
+    );
+    if *quicktime_text {
+        fields.text("QuickTime text", "mkvmerge leaves it out");
+    }
+    fields.text("extraction", answer_text(extraction));
+    fields.text("pass and measure", answer_text(pass));
+    fields.text("carry", answer_text(carry));
+    fields.text("bake", answer_text(bake));
+
+    fields.section("MP4 READER")
 }
 
 /// What became of the statistics tags of the track: the bit rate, the byte

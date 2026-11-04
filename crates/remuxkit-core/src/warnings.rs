@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::backends::ffmpeg::whole_mastering_display;
 use crate::cover::is_cover_name;
+use crate::mp4::SampleCountMismatch;
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
@@ -93,6 +94,18 @@ pub enum Warning {
     /// IPT, which shows in wrong colours without it. `picture` is the
     /// track's profile
     IptPictureLosesDolbyVision { track: TrackRef, picture: DvProfile },
+    /// A kept QuickTime text track of an MP4 file. mkvmerge reads no
+    /// QuickTime text as subtitles, and leaves the track out of the output
+    /// (`codec.cpp:184`)
+    QuickTimeTextLeftOut { track: TrackRef, kind: TrackKind },
+    /// A kept track of an MP4 file whose sample tables disagree on its
+    /// sample count. mkvmerge drops the samples past the durations
+    /// (`r_qtmp4.cpp:2642-2646`)
+    Mp4TablesDisagree {
+        track: TrackRef,
+        kind: TrackKind,
+        counts: SampleCountMismatch,
+    },
 }
 
 /// What leaves a track's FEL out of its output
@@ -109,6 +122,7 @@ pub enum FelDroppedBy {
 pub enum MetadataLossCause {
     /// The pass reads the metadata only out of an HEVC or AV1 track of a
     /// Matroska file
+    // TODO: step 10 (the carry) names the refusal of an MP4 track's `Mp4Feature::Carry` answer
     UnreadSource,
     /// The output is a WebM file. mkvmerge writes no Dolby Vision record
     /// into one. An encode leaves the track's own RPUs out of it too
@@ -159,7 +173,9 @@ impl Warning {
             | Warning::DynamicMetadataLost { track, .. }
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
             | Warning::BrighterFelDropped { track, .. }
-            | Warning::IptPictureLosesDolbyVision { track, .. } => Some(*track),
+            | Warning::IptPictureLosesDolbyVision { track, .. }
+            | Warning::QuickTimeTextLeftOut { track, .. }
+            | Warning::Mp4TablesDisagree { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
             }
@@ -178,6 +194,8 @@ impl Warning {
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. }
             | Warning::BrighterFelDropped { .. }
             | Warning::IptPictureLosesDolbyVision { .. }
+            | Warning::QuickTimeTextLeftOut { .. }
+            | Warning::Mp4TablesDisagree { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
@@ -280,6 +298,12 @@ impl Warning {
                 "loses its Dolby Vision: its {} picture is IPT, which shows in wrong colours without it",
                 crate::changes::profile(*picture)
             ),
+            Warning::QuickTimeTextLeftOut { .. } => {
+                "is QuickTime text, which mkvmerge leaves out of the output".to_owned()
+            }
+            Warning::Mp4TablesDisagree { counts, .. } => {
+                format!("has sample tables that disagree: {counts}")
+            }
         }
     }
 }
@@ -287,7 +311,9 @@ impl Warning {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Warning::DurationGap { track, kind, .. } => {
+            Warning::DurationGap { track, kind, .. }
+            | Warning::QuickTimeTextLeftOut { track, kind }
+            | Warning::Mp4TablesDisagree { track, kind, .. } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
             Warning::NoDefaultAudio => write!(f, "{}: {}", TrackKind::Audio, self.detail()),
@@ -324,6 +350,37 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
         out.extend(no_default_audio(spec, probes));
         out.extend(cover_naming(spec, probes));
         out.extend(name_clashes(spec, probes));
+        out.extend(mp4_tracks_made_less(spec, probes));
+    }
+
+    out
+}
+
+/// The kept tracks of MP4 files that the output holds less of: a QuickTime
+/// text track, which mkvmerge leaves out, and a track whose sample tables
+/// disagree
+fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for track in spec.tracks.iter().map(TrackSelection::track_ref) {
+        // a derived track is the encode's
+        let probed = probes.get(track.source).and_then(|p| p.track(track.id));
+        let Some((kind, common)) = probed.filter(|_| !track.is_derived()) else {
+            continue;
+        };
+        let Some(facts) = common.mp4 else {
+            continue;
+        };
+
+        if facts.quicktime_text {
+            out.push(Warning::QuickTimeTextLeftOut { track, kind });
+        }
+        if let Some(counts) = facts.table_mismatch {
+            out.push(Warning::Mp4TablesDisagree {
+                track,
+                kind,
+                counts,
+            });
+        }
     }
 
     out
@@ -429,14 +486,13 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 /// The Dolby Vision and the HDR10+ each video track the output keeps or
 /// encodes leaves behind. The pass carries them across an encode only from
 /// an HEVC or AV1 track of a Matroska file. The track's HDR format and its
-/// first frame say what it has. The probe reads no RPU out of an MP4 file.
-/// mkvmerge writes no Dolby Vision record into a WebM file, so an encode
-/// leaves the track's own RPUs out of one, and out of the encode's
-/// extraction beside it. Validation refuses a copy with Dolby Vision into
-/// one. An encode carries the track's own HDR10+ only at version 1. A
-/// Dolby Vision intent stops the WebM loss, and an HDR10+ intent stops the
-/// version loss. An IPT picture's own warning names the loss of its Dolby
-/// Vision
+/// first frame say what it has. mkvmerge writes no Dolby Vision record
+/// into a WebM file, so an encode leaves the track's own RPUs out of one,
+/// and out of the encode's extraction beside it. Validation refuses a copy
+/// with Dolby Vision into one. An encode carries the track's own HDR10+
+/// only at version 1. A Dolby Vision intent stops the WebM loss, and an
+/// HDR10+ intent stops the version loss. An IPT picture's own warning
+/// names the loss of its Dolby Vision
 fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for track in kept_or_transformed(spec) {

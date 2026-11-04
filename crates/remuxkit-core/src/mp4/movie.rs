@@ -111,7 +111,7 @@ fn references_in(tref: &[u8]) -> impl Iterator<Item = TrackReference<'_>> {
 
 /// Why the reader serves none of a track's samples
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     #[error("the track is encrypted")]
     Encrypted,
     #[error("the track has {0} sample descriptions")]
@@ -125,8 +125,6 @@ pub(crate) enum Refusal {
     Edits(EditRefusal),
 }
 
-// TODO: step 3 (the probe) and step 6 (extraction) read MP4 files through it
-#[allow(dead_code)]
 impl Movie {
     /// Reads the `moov` of the MP4 file on `input`
     pub(crate) fn read<R: Read + Seek>(input: &mut R) -> Result<Movie, Mp4Error> {
@@ -136,6 +134,8 @@ impl Movie {
     }
 
     /// The track keyed `track_id`
+    // TODO: step 6 (extraction) finds the tracks a job extracts through it
+    #[allow(dead_code)]
     pub(crate) fn track(&self, track_id: u32) -> Option<&Track> {
         (self.tracks.iter()).find(|track| track.header.track_id == track_id)
     }

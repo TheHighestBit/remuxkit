@@ -1,11 +1,11 @@
 use super::compared::{SOURCES, colour_section, decimal_text, point_pair, static_hdr10_rows};
 use super::ffprobe::ffprobe_section;
-use super::{FieldValue, Fields, Section, SectionBody, common_section, yes_no};
+use super::{FieldValue, Fields, Section, SectionBody, common_section, mp4_section, yes_no};
 use crate::probe::convert::declared_hdr10;
 use crate::probe::display::format_fps;
 use crate::probe::{
     Av1InBand, BitstreamInfo, ContainerCrop, ContainerInfo, DoviInfo, Enhancement, Hdr10Info,
-    Level6, MasteringPrimaries, RpuInfo, TrackHeader, VideoLevel, VideoTrack,
+    Level6, MasteringPrimaries, ProjectionPose, RpuInfo, TrackHeader, VideoLevel, VideoTrack,
 };
 
 pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> Vec<Section> {
@@ -16,6 +16,7 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
         cropping,
         sample_aspect,
         turned_by_container,
+        pose,
         pix_fmt,
         bit_depth,
         profile,
@@ -69,6 +70,7 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
     } = header;
 
     let mut sections = vec![common_section(common)];
+    sections.extend(common.mp4.as_ref().map(mp4_section));
 
     let mut picture = Fields::default();
     picture.text("stored size", format!("{width}×{height}"));
@@ -80,6 +82,9 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
         sample_aspect.map(|r| format!("{}:{}", r.num, r.den)),
     );
     picture.yes_no("turned by container", *turned_by_container);
+    if let Some(ProjectionPose { yaw, roll }) = pose {
+        picture.text("pose", format!("yaw {yaw}° · roll {roll}°"));
+    }
     picture.maybe("pixel format", pix_fmt.as_deref());
     picture.maybe("bit depth", bit_depth.map(|depth| depth.to_string()));
     picture.maybe("profile", profile.as_deref());

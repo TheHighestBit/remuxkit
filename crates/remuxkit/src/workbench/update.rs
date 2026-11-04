@@ -338,6 +338,7 @@ pub fn update(
             }
         }
         Message::ExtractAttachment(id) => {
+            // TODO: step 6 (extraction) extracts an MP4 file's covers
             if !drop_extraction(spec, ExtractRef::Attachment(id))
                 && sources[0].container.is_matroska()
                 && let Some(a) = sources[0].attachments.iter().find(|a| a.id == id)
@@ -373,6 +374,7 @@ pub fn update(
             }
         }
         Message::ExtractAllAttachments => {
+            // TODO: step 6 (extraction) extracts an MP4 file's covers
             if sources[0].container.is_matroska() {
                 for a in &sources[0].attachments {
                     let set = spec

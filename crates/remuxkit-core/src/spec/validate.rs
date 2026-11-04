@@ -859,6 +859,7 @@ impl RemuxSpec {
                     if !probes[0].attachments.iter().any(|a| a.id == id) {
                         errors.push(SpecError::UnknownAttachment { id });
                     } else if !probes[0].container.is_matroska() {
+                        // TODO: step 6 (extraction) extracts an MP4 file's covers
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
@@ -891,6 +892,7 @@ impl RemuxSpec {
                         }
                         // the pass reads the metadata out of the stream, and
                         // only Matroska and a bare stream hand it over
+                        // TODO: step 8 (the pass) asks an MP4 track's `Mp4Feature::Pass` answer
                         Some(_)
                             if !probes[track.source].container.is_matroska()
                                 && !probes[track.source].container.is_bare_stream() =>
@@ -1082,6 +1084,7 @@ impl RemuxSpec {
                     }
                     // the conversion reads and writes the stream itself, in
                     // Matroska or a bare stream alone
+                    // TODO: steps 8 (the pass) and 9 (the measure) ask an MP4 track's answer
                     if !container.is_matroska() && !container.is_bare_stream() {
                         errors.push(SpecError::TransformNotMatroska { track });
                         continue;
@@ -1103,6 +1106,7 @@ impl RemuxSpec {
                     // carry's does
                     let own_file = ExtractRef::Track(track);
                     let extracted = self.extracts.iter().any(|e| e.subject() == own_file);
+                    // TODO: step 8 (the pass) writes the IVF of an MP4 track the pass reads
                     let ivf_by_the_pass = extracted
                         && !encoded
                         && container.is_matroska()

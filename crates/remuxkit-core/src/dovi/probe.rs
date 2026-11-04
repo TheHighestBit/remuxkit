@@ -9,9 +9,10 @@ use hevc_parser::hevc::{
 use hevc_parser::io::IoProcessor;
 
 use super::bare_hevc::{self, Counted};
-use super::matroska::Source;
+use super::matroska::{Record, Source, units};
 use super::obu::{self, DynamicMetadata};
-use super::{CHUNK, Nal, NalBuf, StreamFormat, T35, TemporalUnit, rpu_info, sei, sps, t35};
+use super::{CHUNK, Nal, NalBuf, StreamFormat, T35, TemporalUnit, Unit, rpu_info, sei, sps, t35};
+use crate::matroska::Frame;
 use crate::probe::colour_names::sample_location_name;
 use crate::probe::{CodedHeaders, CodedLevel, RpuInfo};
 
@@ -28,12 +29,12 @@ pub(crate) struct HevcStart {
     /// Nanoseconds a frame lasts by the first SPS's timing. Only a bare
     /// stream gives it, since a container declares its own
     pub(crate) frame_duration: Option<u64>,
-    /// The tier and the level of the first SPS. A Matroska track's SPS is
-    /// the one in its configuration record
+    /// The tier and the level of the first SPS. A track's SPS is the one
+    /// in its configuration record, else the first access unit's
     pub(crate) level: Option<CodedLevel>,
     /// What the first SPS and the SEI of the first access unit code. A
-    /// Matroska track adds the SEI of its configuration record. `None` when
-    /// the stream cannot be read
+    /// track adds the SEI of its configuration record. `None` when the
+    /// stream cannot be read
     pub(crate) coded: Option<CodedHeaders>,
 }
 
@@ -54,35 +55,70 @@ pub(crate) fn hevc_track_start(
     }
 }
 
-/// The first RPU of the first block of Matroska track `track` of `input`,
-/// and the level of the SPS in the track's configuration record. The coded
-/// headers are that SPS's, with the SEI of the record and of the first
-/// block. Without a block, the record alone gives the level and the coded
-/// headers
+/// The start of Matroska track `track` of `input`, as `hevc_start` reads
+/// it out of the track's configuration record and its first block
 fn matroska_hevc_start(input: &Path, track: Option<u64>) -> HevcStart {
     let Ok(mut source) = Source::open(input, track) else {
         return HevcStart::default();
     };
-    let sps = (source.parameter_sets().iter())
-        .find(|nal| is_type(nal, NAL_SPS))
-        .cloned();
-    let level = sps.as_deref().and_then(sps::coded_level);
+    let parameter_sets = source.parameter_sets().to_vec();
     let record_seis = source.prefix_seis().to_vec();
-    let Ok(Some(block)) = source.next() else {
+    let block = source.next().ok().flatten();
+
+    hevc_start(
+        &parameter_sets,
+        &record_seis,
+        block.as_ref().map(|block| &block.nals[..]),
+    )
+}
+
+/// The start of an HEVC track whose configuration record is `hvcc` and
+/// whose first frame is `first_frame`, as `hevc_start` reads it. Every
+/// value is `None` for a record that cannot be read
+pub(crate) fn hevc_start_of_record(hvcc: &[u8], first_frame: Option<Frame>) -> HevcStart {
+    let Ok(record) = Record::parse(hvcc) else {
+        return HevcStart::default();
+    };
+    let first_unit = first_frame.map(|frame| units(frame, record.length_size));
+
+    hevc_start(
+        &record.parameter_sets,
+        &record.prefix_seis,
+        first_unit.as_deref(),
+    )
+}
+
+/// The first RPU of an HEVC track's first access unit `first_unit`, and
+/// the level of the first SPS. `parameter_sets` and `record_seis` are the
+/// configuration record's. The SPS is the record's first, else the access
+/// unit's. A record of `hev1` may hold no SPS. The coded headers are that
+/// SPS's, with the SEI of the record and of the access unit. Without an
+/// access unit, the record alone gives the level and the coded headers
+fn hevc_start(
+    parameter_sets: &[NalBuf],
+    record_seis: &[NalBuf],
+    first_unit: Option<Unit>,
+) -> HevcStart {
+    let in_band = first_unit.into_iter().flatten().copied();
+    let sps = (parameter_sets.iter().map(Vec::as_slice))
+        .chain(in_band)
+        .find(|nal| is_type(nal, NAL_SPS));
+    let level = sps.and_then(sps::coded_level);
+    let Some(first_unit) = first_unit else {
         return HevcStart {
             level,
-            coded: Some(coded_headers(sps.as_deref(), record_seis.iter())),
+            coded: Some(coded_headers(sps, record_seis.iter())),
             ..HevcStart::default()
         };
     };
-    let block_seis = (block.nals.iter()).filter(|nal| is_type(nal, NAL_SEI_PREFIX));
-    let seis: Vec<NalBuf> = (block_seis.map(|nal| nal.to_vec()))
-        .chain(record_seis)
+    let unit_seis = (first_unit.iter()).filter(|nal| is_type(nal, NAL_SEI_PREFIX));
+    let seis: Vec<NalBuf> = (unit_seis.map(|nal| nal.to_vec()))
+        .chain(record_seis.iter().cloned())
         .collect();
-    let coded = coded_headers(sps.as_deref(), seis.iter());
+    let coded = coded_headers(sps, seis.iter());
 
-    let rpus = || (block.nals.iter().copied()).filter(|&nal| is_rpu(nal));
-    let el_units = block.nals.iter().copied().any(is_el_unit);
+    let rpus = || (first_unit.iter().copied()).filter(|&nal| is_rpu(nal));
+    let el_units = first_unit.iter().copied().any(is_el_unit);
     let rpu = rpus().find_map(rpu_info).map(|rpu| RpuInfo {
         el_units,
         rpus_in_access_unit: u8::try_from(rpus().count()).unwrap_or(u8::MAX),

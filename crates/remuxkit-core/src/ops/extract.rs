@@ -176,6 +176,7 @@ pub fn extraction_refusal(
         return None;
     }
     // ffmpeg writes an encoded track, and reads more than Matroska
+    // TODO: step 6 (extraction) asks an MP4 track's `Mp4Feature::Extraction` answer
     if !probe.container.is_matroska() && !encoded {
         let subject = ExtractRef::Track(track);
         return Some(SpecError::ExtractNotMatroska { subject });
