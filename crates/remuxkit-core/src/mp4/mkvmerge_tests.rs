@@ -15,7 +15,7 @@ use crate::fel::compose_track_tests::DualLayerSource;
 use crate::matroska::identify;
 use crate::testing::{
     self, Mp4File, Mp4Sample, Mp4Track, dev_tool, ffmpeg_to_file, hevc_frame, run_mkvmerge,
-    timed_text_entry, timed_text_sample,
+    timed_text_entry, timed_text_sample, tone_inputs,
 };
 
 /// The nanoseconds of a millisecond, mkvmerge's timestamp scale of a file
@@ -284,16 +284,6 @@ fn assert_read_as_mkvmerge(
     read
 }
 
-/// ffmpeg's tone of `seconds` at `rate`, in `layout`, as ffmpeg's inputs
-fn tone(seconds: u32, rate: u32, layout: &str) -> Vec<String> {
-    let source = format!("sine=frequency=440:sample_rate={rate}:duration={seconds}");
-    let to_layout = format!("aformat=channel_layouts={layout}");
-
-    ["-f", "lavfi", "-i", &source, "-af", &to_layout]
-        .map(str::to_owned)
-        .to_vec()
-}
-
 #[test]
 fn an_mp4_of_hevc_aac_and_timed_text_is_read_as_mkvmerge_writes_it() {
     let Some(mkvmerge) = dev_tool("mkvmerge") else {
@@ -403,7 +393,7 @@ fn audio_in_mp4_is_read_as_mkvmerge_writes_it() {
         ("mp2.mp4", "stereo", &["-c:a", "mp2"], Difference::Same),
     ];
     for (name, layout, codec, difference) in cases {
-        let input = tone(1, 48000, layout);
+        let input = tone_inputs(1, 48000, layout);
         let args: Vec<&str> = input
             .iter()
             .map(String::as_str)
@@ -424,7 +414,7 @@ fn pcm_in_quicktime_is_read_as_mkvmerge_writes_it() {
         ("sowt.mov", "pcm_s16le", "A_PCM/INT/LIT"),
         ("twos.mov", "pcm_s16be", "A_PCM/INT/BIG"),
     ] {
-        let input = tone(1, 48000, "stereo");
+        let input = tone_inputs(1, 48000, "stereo");
         let args: Vec<&str> = (input.iter().map(String::as_str))
             .chain(["-c:a", codec])
             .collect();
@@ -506,7 +496,7 @@ fn the_tracks_mkvmerge_mislabels_get_their_ids_from_the_reader() {
         ),
     ];
     for (name, codec, codec_id, mislabel, width) in cases {
-        let input = tone(1, 48000, "stereo");
+        let input = tone_inputs(1, 48000, "stereo");
         let codec = ["-c:a", codec, "-strict", "experimental"];
         let args: Vec<&str> = input.iter().map(String::as_str).chain(codec).collect();
         let file = ffmpeg_to_file(dir.path(), name, &args);
@@ -533,7 +523,7 @@ fn the_tracks_mkvmerge_mislabels_get_their_ids_from_the_reader() {
         assert!(ours == theirs, "{name}: the samples differ");
     }
 
-    let input = tone(1, 48000, "5.1");
+    let input = tone_inputs(1, 48000, "5.1");
     let codec = ["-c:a", "dca", "-strict", "experimental"];
     let args: Vec<&str> = input.iter().map(String::as_str).chain(codec).collect();
     let file = ffmpeg_to_file(dir.path(), "dts.mp4", &args);

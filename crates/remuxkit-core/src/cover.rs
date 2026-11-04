@@ -41,10 +41,20 @@ pub fn cover_mime(filename: &str) -> Option<&'static str> {
 /// The bytes of the attachment `id`, its place from 1, of the Matroska file
 /// `source`. Fails for one of more than `most` bytes
 pub fn attached_file(source: &Path, id: u64, most: u64) -> io::Result<Vec<u8>> {
-    extract::read_attachment(source, id, most).map_err(|error| match error {
+    extract::read_attachment(source, id, most).map_err(io_error)
+}
+
+/// The bytes of the cover `id`, its place from 1, of the MP4 file `source`:
+/// its `covr` image. Fails for one of more than `most` bytes
+pub fn mp4_cover(source: &Path, id: u64, most: u64) -> io::Result<Vec<u8>> {
+    extract::read_mp4_cover(source, id, most).map_err(io_error)
+}
+
+fn io_error(error: ExtractError) -> io::Error {
+    match error {
         ExtractError::Io(error) => error,
         other => io::Error::other(other.to_string()),
-    })
+    }
 }
 
 /// The MIME type of the JPEG or the PNG that `bytes` start. `None` for

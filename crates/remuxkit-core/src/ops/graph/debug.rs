@@ -8,6 +8,7 @@ use crate::dovi::{Carry, Conversion, Generate, GpuStreamPass, ShotPeakSource, St
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
+use crate::matroska::extract::SourceContainer;
 use crate::matroska::{
     BlockAdditionMapping, CodecPrivateEdit, CopyEdits, EntryEdits, InPlaceEdits, MappingEdits,
     OutputTrack,
@@ -27,6 +28,9 @@ impl fmt::Display for Node {
 
         match &self.step {
             Step::Extract(extraction) => {
+                if let SourceContainer::Mp4 { moved_nanos } = extraction.container {
+                    field(f, "mp4 move", [format!("{moved_nanos} ns")])?;
+                }
                 let tracks = (extraction.tracks.iter())
                     .map(|t| format!("{} -> {}", t.label, t.path.display()));
                 field(f, "tracks", tracks)?;

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
+use super::mkvmerge_move::{mkvmerge_move_nanos, moves_by_ffprobe_starts};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
@@ -10,12 +11,13 @@ use crate::dovi::{self, IvfHeader};
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::matroska::extract::{
-    AttachmentExtraction, Route, SourceExtraction, TrackExtraction, route, unread_encoding,
+    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, holds_times,
+    route, unread_encoding,
 };
 use crate::plan::PlanContext;
 use crate::probe::{
-    self, Attachment, AudioTrack, ContainerInfo, HdrMetadataFile, MediaInfo, Rational, TrackCommon,
-    TrackKind, VideoTrack,
+    self, Attachment, AudioTrack, ContainerInfo, HdrMetadataFile, MediaInfo, Mp4Answer, Mp4Feature,
+    Rational, TrackCommon, TrackKind, VideoTrack,
 };
 use crate::spec::{
     AudioEncode, Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
@@ -72,8 +74,17 @@ pub(crate) fn nodes(
         return Vec::new();
     };
 
+    // an MP4's extracted tracks line up with the output's copies of the
+    // file's tracks
+    let container = match probes.get(source) {
+        Some(probe) if probe.container.is_mp4() => SourceContainer::Mp4 {
+            moved_nanos: mkvmerge_move_nanos(spec, probe, source),
+        },
+        _ => SourceContainer::Matroska,
+    };
     let mut in_process = SourceExtraction {
         source: input.to_owned(),
+        container,
         ..SourceExtraction::default()
     };
     let mut in_process_writes = Vec::new();
@@ -175,11 +186,19 @@ pub fn extraction_refusal(
     if probe.container.is_bare_or_obu_stream() && intents.is_some() {
         return None;
     }
-    // ffmpeg writes an encoded track, and reads more than Matroska
-    // TODO: step 6 (extraction) asks an MP4 track's `Mp4Feature::Extraction` answer
+    // ffmpeg writes an encoded track, and reads more than Matroska.
+    // remuxkit's MP4 reader says which tracks of an MP4 it reads
     if !probe.container.is_matroska() && !encoded {
-        let subject = ExtractRef::Track(track);
-        return Some(SpecError::ExtractNotMatroska { subject });
+        match common.mp4_answer(&probe.container, Mp4Feature::Extraction) {
+            Some(Mp4Answer::Served) => {}
+            Some(Mp4Answer::Refused(refusal)) => {
+                return Some(SpecError::ExtractMp4Refused { track, refusal });
+            }
+            None => {
+                let subject = ExtractRef::Track(track);
+                return Some(SpecError::ExtractNotMatroska { subject });
+            }
+        }
     }
 
     let codec_id = output_codec_id(spec, track, common);
@@ -211,6 +230,26 @@ pub fn extraction_refusal(
             .find_map(|e| unread_encoding(e.kind, e.algorithm))
             .map(|reason| SpecError::ExtractEncoded { track, reason }),
     }
+}
+
+/// Whether remuxkit's MP4 reader extracts `track` of `probe`, as the output
+/// of `spec` carries it, into a file whose times move by ffprobe's starts.
+/// That move stands in when the reader does not time a track the move
+/// counts. ffprobe's start of a track can differ from mkvmerge's
+pub(crate) fn moved_by_ffprobe_starts(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    track: TrackRef,
+    common: &TrackCommon,
+) -> bool {
+    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+    let holds_times = output_codec_id(spec, track, common).is_some_and(holds_times);
+
+    probe.container.is_mp4()
+        && !encoded
+        && holds_times
+        && extraction_refusal(spec, probe, track, common).is_none()
+        && moves_by_ffprobe_starts(spec, probe, track.source)
 }
 
 /// The frame rate of `video`: the probed one, else the one its entry's
@@ -796,19 +835,25 @@ enum Found {
 
 /// The kind of `track` and the ffprobe codec name of its extraction. The
 /// name is its encode's when `spec` has one, and its source's otherwise.
-/// `probes` holds one probe per source
+/// An MPEG audio track of an MP4 takes the name of the layer its CodecID
+/// names. `probes` holds one probe per source
 fn extracted_codec<'a>(
     spec: &RemuxSpec,
     probes: &'a [MediaInfo],
     track: TrackRef,
 ) -> Option<(TrackKind, &'a str)> {
-    let (kind, common) = probes.get(track.source)?.track(track.id)?;
+    let probe = probes.get(track.source)?;
+    let (kind, common) = probe.track(track.id)?;
     let encode = spec.transform(track).and_then(Intents::encode);
+    // ffmpeg names every MPEG audio track of an MP4 `mp3` (`isom.c:51-54`).
+    // The reader's CodecID names the layer of its frames
+    let source = match common.codec_id.as_deref() {
+        Some("A_MPEG/L1") if probe.container.is_mp4() => "mp1",
+        Some("A_MPEG/L2") if probe.container.is_mp4() => "mp2",
+        _ => common.codec.as_str(),
+    };
 
-    Some((
-        kind,
-        encode.map_or(common.codec.as_str(), |encode| encode.probe_name()),
-    ))
+    Some((kind, encode.map_or(source, |encode| encode.probe_name())))
 }
 
 /// An extracted file against the track it came from. `made` is the
@@ -951,12 +996,14 @@ fn same_codec(source: &str, extracted: &str) -> bool {
         || source == "unknown"
         || matches!(
             (source, extracted),
-            // S_TEXT/ASCII is `text` in Matroska and SubRip on its own;
-            // big-endian PCM is byte-swapped into WAV
-            ("text", "subrip")
+            // S_TEXT/ASCII is `text` in Matroska and SubRip on its own, as
+            // an MP4's timed text is. Big-endian PCM is byte-swapped into WAV
+            ("text" | "mov_text", "subrip")
                 | ("pcm_s16be", "pcm_s16le")
                 | ("pcm_s24be", "pcm_s24le")
                 | ("pcm_s32be", "pcm_s32le")
+                | ("pcm_f32be", "pcm_f32le")
+                | ("pcm_f64be", "pcm_f64le")
         )
 }
 

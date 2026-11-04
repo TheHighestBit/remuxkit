@@ -36,6 +36,36 @@ pub(super) const HEVC_TRAIL: &[u8] = &[
     0x02, 0x01, 0xD0, 0x09, 0x7E, 0x11, 0x18, 0xEC, 0xB7, 0x1F, 0x93, 0xE3,
 ];
 
+/// An Ogg page without its serial number, sequence number and checksum
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OggPage {
+    pub(super) flags: u8,
+    pub(super) granule: u64,
+    pub(super) lacing: Vec<u8>,
+    pub(super) packets: Vec<u8>,
+}
+
+/// The pages of the Ogg stream `bytes`
+pub(super) fn ogg_pages(mut bytes: &[u8]) -> Vec<OggPage> {
+    let mut pages = Vec::new();
+    while !bytes.is_empty() {
+        assert_eq!(&bytes[..4], b"OggS");
+        let segments = usize::from(bytes[26]);
+        let lacing = bytes[27..27 + segments].to_vec();
+        let body = lacing.iter().map(|&size| usize::from(size)).sum::<usize>();
+        let at = 27 + segments;
+        pages.push(OggPage {
+            flags: bytes[5],
+            granule: u64::from_le_bytes(bytes[6..14].try_into().unwrap()),
+            lacing,
+            packets: bytes[at..at + body].to_vec(),
+        });
+        bytes = &bytes[at + body..];
+    }
+
+    pages
+}
+
 pub(super) fn zlib(data: &[u8]) -> Vec<u8> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
     encoder.write_all(data).unwrap();
@@ -188,7 +218,7 @@ pub(super) fn tracks_of(
     SourceExtraction {
         source: input.to_owned(),
         tracks: tracks.collect(),
-        attachments: Vec::new(),
+        ..SourceExtraction::default()
     }
 }
 

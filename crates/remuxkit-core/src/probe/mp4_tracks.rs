@@ -33,7 +33,10 @@ pub(super) struct Mp4TrackRead {
     /// entry the reader refuses
     codec_id: Option<&'static str>,
     /// The blocks the track's edit keeps. A `tx3g` sample of 2 bytes or
-    /// fewer makes none. `None` for a track the reader refuses
+    /// fewer makes none. The probe does not read the samples' bytes. So a
+    /// `tx3g` text of blanks and line breaks alone counts, though the
+    /// reader and mkvmerge make no block of it. `None` for a track the
+    /// reader refuses
     frames: Option<u64>,
     /// From `udta/name`
     title: Option<String>,

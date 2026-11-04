@@ -325,6 +325,14 @@ impl ContainerInfo {
         Some(format!("{}: {reason}", Mp4Refusal::FileUnread))
     }
 
+    /// Whether the extraction reads the file's attachments. A Matroska
+    /// file's are its attached files. An MP4 file's are its covers.
+    /// mp4ameta reads the covers, so they stay when remuxkit's MP4 reader
+    /// refuses the file
+    pub fn extraction_reads_attachments(&self) -> bool {
+        self.is_matroska() || self.is_mp4()
+    }
+
     /// Whether the file is a bare HEVC stream
     pub fn is_hevc_stream(&self) -> bool {
         self.format.as_deref() == Some("hevc")

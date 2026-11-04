@@ -193,7 +193,7 @@ fn pgs_case() -> Case {
 
 /// An SPU of `pixels` bytes of picture. Its first control sequence starts
 /// the display. Its second stops it `stop` dates later
-fn spu(stop: u16, pixels: usize) -> Vec<u8> {
+pub(super) fn spu(stop: u16, pixels: usize) -> Vec<u8> {
     let picture = (0..pixels).map(|i| ((i * 7 + 1) % 256).max(1) as u8);
     let control = 4 + pixels;
     let second_at = (control + 9) as u16;

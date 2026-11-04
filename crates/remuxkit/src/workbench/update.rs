@@ -338,9 +338,8 @@ pub fn update(
             }
         }
         Message::ExtractAttachment(id) => {
-            // TODO: step 6 (extraction) extracts an MP4 file's covers
             if !drop_extraction(spec, ExtractRef::Attachment(id))
-                && sources[0].container.is_matroska()
+                && sources[0].container.extraction_reads_attachments()
                 && let Some(a) = sources[0].attachments.iter().find(|a| a.id == id)
             {
                 let path = attachment_path(spec, &extract_folder(spec), a);
@@ -374,8 +373,7 @@ pub fn update(
             }
         }
         Message::ExtractAllAttachments => {
-            // TODO: step 6 (extraction) extracts an MP4 file's covers
-            if sources[0].container.is_matroska() {
+            if sources[0].container.extraction_reads_attachments() {
                 for a in &sources[0].attachments {
                     let set = spec
                         .extracts
@@ -1113,16 +1111,21 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::changes::changes;
-    use remuxkit_core::probe::{Attachment, DvProfile};
+    use remuxkit_core::probe::{Attachment, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer, Preset,
         SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
     };
-    use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
+    use remuxkit_core::testing::{
+        self, dolby_vision_7, info, jpeg_file, mp4_extraction_facts, png_file, subtitle,
+    };
 
     use super::*;
     use crate::workbench::processing::{AudioEdit, Shared, SyncField, VideoEdit};
     use crate::workbench::{file_tags, languages};
+
+    /// The format ffprobe names an MP4 file by
+    const MP4: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
     /// A file open in the workbench, driven as the app drives it
     struct Bench {
@@ -1914,16 +1917,28 @@ mod tests {
         let mut b = file_with_attachments();
         b.send(Message::ExtractAttachment(1));
         assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
+
+        // an MP4 file's covers are its attachments
+        b.context.sources[0].container.format = Some(MP4.to_owned());
+        b.send(Message::ExtractAttachment(1));
+        b.send(Message::TableKey(crate::workbench::TableKey::Extract));
+        assert_eq!(
+            b.edits.spec.extracts,
+            [],
+            "the key on the extracted row clears it"
+        );
+        b.send(Message::ExtractAllAttachments);
+        assert_eq!(b.edits.spec.extracts.len(), 3);
     }
 
     #[test]
-    fn only_matroska_tracks_with_a_known_codec_extract() {
+    fn tracks_of_matroska_and_those_the_mp4_reader_serves_extract() {
         let mut b = file();
         b.send(Message::Extract(input(2)));
         assert!(b.edits.spec.extracts.is_empty(), "no codec id");
 
         let mut b = extractable_file();
-        b.context.sources[0].container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        b.context.sources[0].container.format = Some(MP4.to_owned());
         b.send(Message::Extract(input(2)));
         assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
         assert!(!extractable(
@@ -1931,6 +1946,24 @@ mod tests {
             &b.context.sources,
             &b.edits.spec.tracks[1]
         ));
+
+        // an MP4 track extracts when remuxkit's MP4 reader serves it
+        let answer = |b: &mut Bench, extraction| {
+            let Track::Audio(audio) = &mut b.context.sources[0].tracks[1] else {
+                unreachable!("the file holds audio alone");
+            };
+            audio.common.mp4 = Some(mp4_extraction_facts(extraction));
+        };
+        answer(&mut b, Mp4Answer::Refused(Mp4Refusal::NoTrack));
+        b.send(Message::Extract(input(2)));
+        assert!(b.edits.spec.extracts.is_empty(), "refused by the reader");
+        answer(&mut b, Mp4Answer::Served);
+        b.send(Message::Extract(input(2)));
+        assert_eq!(
+            extracted(&b.edits.spec),
+            [(input(2), Path::new("in.en.2.ac3"))]
+        );
+        b.edits.spec.extracts.clear();
 
         // ffmpeg writes an encoded track, out of any container
         b.edits.spec.transforms.push(TrackTransform {

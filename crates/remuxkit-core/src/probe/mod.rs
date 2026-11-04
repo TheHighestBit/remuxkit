@@ -25,6 +25,7 @@ pub use ffprobe_object::{FfprobeMembers, FfprobeObject, FfprobeValue};
 pub(crate) use level::CodedLevel;
 pub use level::{Tier, VideoLevel};
 pub use mp4_answers::{Mp4Answer, Mp4Facts, Mp4Feature, Mp4Refusal, UnreadByMkvmerge};
+pub(crate) use mp4_covers::mp4_cover_images;
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};

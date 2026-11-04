@@ -23,6 +23,8 @@ pub(crate) mod graph;
 mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
+#[cfg(test)]
+mod mp4_extract_tests;
 mod mp4_video_inputs;
 #[cfg(test)]
 mod mp4_video_inputs_tests;

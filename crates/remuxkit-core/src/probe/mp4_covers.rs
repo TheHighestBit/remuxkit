@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use mp4ameta::{ReadConfig, Tag};
+use mp4ameta::{ImgBuf, ReadConfig, Tag};
 
 use super::Attachment;
 use crate::backends::mkvmerge;
@@ -9,16 +9,8 @@ use crate::backends::mkvmerge;
 /// Each takes the name mkvmerge gives it. The ids count from 1. `None` when
 /// the file is not MP4 or cannot be read
 pub(crate) fn covers(input: &Path) -> Option<Vec<Attachment>> {
-    let images_alone = ReadConfig {
-        read_meta_items: true,
-        read_image_data: true,
-        ..ReadConfig::NONE
-    };
-    let tag = Tag::read_with_path(input, &images_alone).ok()?;
-
-    // an image without bytes is left out, and does not count
-    let images = tag.artworks().filter(|image| !image.data.is_empty());
-    let covers = images.zip(1..).map(|(image, id)| {
+    let images = mp4_cover_images(input)?;
+    let covers = images.into_iter().zip(1..).map(|(image, id)| {
         let (name, media_type) = mkvmerge::mp4_cover_name(image.fmt);
         Attachment {
             id,
@@ -31,6 +23,22 @@ pub(crate) fn covers(input: &Path) -> Option<Vec<Attachment>> {
     });
 
     Some(covers.collect())
+}
+
+/// The `covr` images of the MP4 file `input` that hold bytes, in the order
+/// of the file. An image without bytes is left out. The place of an image
+/// among them, from 1, is the id of its attachment. `None` when the file is
+/// not MP4 or cannot be read
+pub(crate) fn mp4_cover_images(input: &Path) -> Option<Vec<ImgBuf>> {
+    let images_alone = ReadConfig {
+        read_meta_items: true,
+        read_image_data: true,
+        ..ReadConfig::NONE
+    };
+    let mut tag = Tag::read_with_path(input, &images_alone).ok()?;
+    let images = tag.take_artworks().filter(|image| !image.data.is_empty());
+
+    Some(images.collect())
 }
 
 #[cfg(test)]

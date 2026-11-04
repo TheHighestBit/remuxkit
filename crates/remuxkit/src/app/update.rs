@@ -844,7 +844,8 @@ impl App {
     }
 
     /// Decode the covers the file's rows show, those not claimed before.
-    /// An input's is extracted first, an attached image is read as picked
+    /// An input's is read from the file first, an attached image is read
+    /// as picked
     fn load_covers(&mut self, id: FileId) -> Task<Message> {
         let Some(file) = self.files.get(id) else {
             return Task::none();
@@ -855,18 +856,19 @@ impl App {
         let (sources, edits) = (&session.context().sources, session.edits());
 
         let mut tasks = Vec::new();
+        let input = &edits.spec.input;
         for a in &sources[0].attachments {
-            let Some(key) = covers::key_for(&sources[0], a) else {
+            let Some(key) = covers::key_for(&sources[0], input, a) else {
                 continue;
             };
             if !self.covers.claim(key.clone()) {
                 continue;
             }
 
-            tasks.push(Task::perform(
-                covers::load_attached(file.path.clone(), a.id),
-                move |cover| Message::CoverLoaded(key.clone(), cover),
-            ));
+            let loading = covers::load_attached(&sources[0], input.clone(), a.id);
+            tasks.push(Task::perform(loading, move |cover| {
+                Message::CoverLoaded(key.clone(), cover)
+            }));
         }
 
         for (path, name) in edits.spec.attached_files() {

@@ -10,9 +10,12 @@ use super::payload::{PayloadChange, swap_bytes, timed_text_frame};
 const READ_BUFFER: usize = 1 << 20;
 
 /// A gap between two blocks that is shorter is read through. A longer one
-/// is a seek
-// TODO: step 6 (extraction) sets it by measurement
-const MOST_GAP_READ_THROUGH: u64 = 1 << 20;
+/// is a seek. A seek past the buffer fills the buffer anew. So a gap
+/// shorter than the buffer costs no more bytes read through than skipped.
+/// On files whose tracks interleave a sample at a time, every threshold
+/// from 0 to 4 MiB reads a sparse track in about the time of the whole
+/// file
+const MOST_GAP_READ_THROUGH: u64 = READ_BUFFER as u64;
 
 /// The largest block the reader reads. mkvmerge takes a sample of 100 MiB
 /// or more as empty (`r_qtmp4.cpp:1459-1462`). ffmpeg refuses one past
@@ -29,8 +32,6 @@ pub(crate) struct TrackBlocks<'a> {
     bytes: u64,
 }
 
-// TODO: step 6 (extraction) and step 8 (the pass) read MP4 tracks through it
-#[allow(dead_code)]
 impl<'a> TrackBlocks<'a> {
     /// The blocks `clock` keeps of track `track_id`, `moved` added to
     /// their times. `payload` turns each into a frame
@@ -91,8 +92,6 @@ pub(crate) struct FileOrderReader<'a, R> {
     bytes: u64,
 }
 
-// TODO: step 6 (extraction) and step 8 (the pass) read MP4 tracks through it
-#[allow(dead_code)]
 impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
     /// The reader of `tracks` of the file `input` reads, `file_length`
     /// bytes long. `input` may be anywhere in the file

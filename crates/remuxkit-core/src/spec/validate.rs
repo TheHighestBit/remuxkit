@@ -22,8 +22,8 @@ use crate::languages::{LanguageTag, TagError};
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
-    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo,
-    TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
+    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, Mp4Refusal,
+    RpuInfo, TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
 };
 
 /// The largest file an attachment takes. ffmpeg reads a larger binary
@@ -141,8 +141,19 @@ pub enum SpecError {
     #[error("{subject} is extracted more than once")]
     DuplicateExtraction { subject: ExtractRef },
 
+    /// A track or an attachment of a file the extraction does not read. A
+    /// refused track of an MP4 file takes `ExtractMp4Refused`. The RPUs and
+    /// the HDR10+ of an MP4 track take this one
     #[error("{subject} cannot be extracted: its source is not a Matroska file")]
     ExtractNotMatroska { subject: ExtractRef },
+
+    /// A track of an MP4 file that remuxkit's MP4 reader does not serve
+    /// for its extraction
+    #[error("track {track} cannot be extracted: {refusal}")]
+    ExtractMp4Refused {
+        track: TrackRef,
+        refusal: Mp4Refusal,
+    },
 
     #[error("track {track} cannot be extracted: remuxkit has no output format for {codec_id}")]
     ExtractUnsupported { track: TrackRef, codec_id: String },
@@ -858,8 +869,7 @@ impl RemuxSpec {
                 ExtractRef::Attachment(id) => {
                     if !probes[0].attachments.iter().any(|a| a.id == id) {
                         errors.push(SpecError::UnknownAttachment { id });
-                    } else if !probes[0].container.is_matroska() {
-                        // TODO: step 6 (extraction) extracts an MP4 file's covers
+                    } else if !probes[0].container.extraction_reads_attachments() {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
@@ -2502,7 +2512,10 @@ mod tests {
         assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
         assert_eq!(spec.extracts[0].source(), 0);
 
+        // an MP4's covers are its attachments
         probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+        probe.container.format = Some("mpegts".to_owned());
         assert_eq!(
             spec.validate(&plan_context(&probe)),
             Err(vec![SpecError::ExtractNotMatroska {
@@ -3533,7 +3546,7 @@ mod tests {
             Err(vec![SpecError::ExtractNotMatroska {
                 subject: ExtractRef::Track(audio)
             }]),
-            "the extraction reads Matroska alone"
+            "the probe holds nothing remuxkit's MP4 reader read of the track"
         );
 
         // ffmpeg writes the encoded track

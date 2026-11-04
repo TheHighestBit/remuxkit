@@ -16,8 +16,8 @@ use hevc_parser::hevc::{NAL_CRA_NUT, NAL_SEI_PREFIX, NAL_VPS, NALUnit};
 use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
-    Hdr10Info, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack,
-    Track, TrackCommon, VideoTrack,
+    Hdr10Info, HdrFormat, Level6, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, RpuInfo,
+    SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon, VideoTrack,
 };
 use crate::spec::{
     HdrMetadataFiles, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
@@ -347,6 +347,16 @@ pub fn ffmpeg_to_file(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
     );
 
     out
+}
+
+/// ffmpeg's inputs of a tone of `seconds` at `rate`, in `layout`
+pub fn tone_inputs(seconds: u32, rate: u32, layout: &str) -> Vec<String> {
+    let source = format!("sine=frequency=440:sample_rate={rate}:duration={seconds}");
+    let to_layout = format!("aformat=channel_layouts={layout}");
+
+    ["-f", "lavfi", "-i", &source, "-af", &to_layout]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 /// Runs the mkvmerge at `mkvmerge` with `args` and asserts that it
@@ -768,6 +778,25 @@ pub fn info(tracks: Vec<Track>) -> MediaInfo {
         container: ContainerInfo::default(),
         tracks,
         attachments: Vec::new(),
+    }
+}
+
+/// What remuxkit's MP4 reader says of a track it times from 0, whose
+/// extraction it answers with `extraction`. The track is not HEVC or AV1
+/// video, so the other features are refused
+pub fn mp4_extraction_facts(extraction: Mp4Answer) -> Mp4Facts {
+    let refused = Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1);
+
+    Mp4Facts {
+        start_nanos: Some(0),
+        first_block_nanos: Some(0),
+        timed: true,
+        extraction,
+        pass: refused,
+        carry: refused,
+        bake: refused,
+        table_mismatch: None,
+        unread_by_mkvmerge: None,
     }
 }
 

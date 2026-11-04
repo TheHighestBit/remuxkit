@@ -21,6 +21,7 @@ pub(crate) enum PayloadChange {
 /// The text of a `tx3g` sample as an `S_TEXT/UTF8` frame, written to
 /// `out`. Returns false for a sample of no text, which makes no frame, as
 /// mkvmerge drops it (`timed_text_to_text_utf8_converter.cpp:28-37`).
+/// Returns false too for a text that `written_characters` leaves empty.
 ///
 /// The sample is a 16-bit length, the text, then modifier boxes. A text
 /// behind a UTF-16 byte-order mark becomes UTF-8. Characters a `styl`
@@ -48,10 +49,20 @@ pub(crate) fn timed_text_frame(sample: &[u8], out: &mut Vec<u8>) -> bool {
             }
         },
     };
+    let characters: Vec<char> = text.chars().collect();
+    let written = written_characters(&characters);
+    if written.iter().all(Option::is_none) {
+        return false;
+    }
+
     let italics = italic_spans(modifiers);
     let mut italic = false;
     let mut span = 0;
-    for (at, character) in text.chars().enumerate() {
+    for (at, &character) in written.iter().enumerate() {
+        let Some(character) = character else {
+            continue;
+        };
+
         while italics.get(span).is_some_and(|range| range.end <= at) {
             span += 1;
         }
@@ -71,6 +82,55 @@ pub(crate) fn timed_text_frame(sample: &[u8], out: &mut Vec<u8>) -> bool {
     }
 
     true
+}
+
+/// What the frame writes of each of `characters`, as mkvmerge's text
+/// packetizer writes it (`p_textsubs.cpp:89-105`). `None` for a character
+/// it drops. A lone CR becomes a LF, and the CR of a CR LF is dropped.
+/// The spaces and tabs at the edges of each line are dropped. So are the
+/// line breaks the text ends with
+fn written_characters(characters: &[char]) -> Vec<Option<char>> {
+    let mut written: Vec<Option<char>> = (characters.iter().enumerate())
+        .map(|(at, &character)| match character {
+            '\r' if characters.get(at + 1) == Some(&'\n') => None,
+            '\r' => Some('\n'),
+            other => Some(other),
+        })
+        .collect();
+
+    // a line's start, then its end
+    let mut at_edge = true;
+    for character in written.iter_mut() {
+        drop_line_edge_blank(character, &mut at_edge);
+    }
+
+    at_edge = true;
+    for character in written.iter_mut().rev() {
+        drop_line_edge_blank(character, &mut at_edge);
+    }
+
+    // the blanks of the text's last lines are gone, so a run of line
+    // breaks ends it
+    for character in written.iter_mut().rev() {
+        match character {
+            Some('\n') | None => *character = None,
+            Some(_) => break,
+        }
+    }
+
+    written
+}
+
+/// Drops `character` when it is a space or a tab at a line's edge.
+/// `at_edge` says whether only blanks lie between the character and the
+/// edge. It is set for the next character of the walk
+fn drop_line_edge_blank(character: &mut Option<char>, at_edge: &mut bool) {
+    match character {
+        Some('\n') => *at_edge = true,
+        Some(' ' | '\t') if *at_edge => *character = None,
+        Some(' ' | '\t') | None => {}
+        Some(_) => *at_edge = false,
+    }
 }
 
 /// The text of UTF-16 code units in `bytes`, each read by `unit`. A unit
@@ -215,6 +275,44 @@ mod tests {
         let mut short = styl(&[(0, 1, ITALIC)]);
         short[9] = 5;
         assert_eq!(frame(&sample(b"ab", &short)).as_deref(), Some("<i>a</i>b"));
+    }
+
+    #[test]
+    fn the_blanks_at_the_edges_of_a_line_are_dropped() {
+        let italics = styl(&[(0, 4, ITALIC), (11, 13, ITALIC)]);
+        let framed = frame(&sample(b"One \t\n two\n- \nlast ", &italics));
+        assert_eq!(framed.as_deref(), Some("<i>One</i>\ntwo\n<i>-</i>\nlast"));
+        // a blank inside a line stays
+        let italics = styl(&[(0, 2, ITALIC)]);
+        let framed = frame(&sample(b"- [GASPS]", &italics));
+        assert_eq!(framed.as_deref(), Some("<i>- </i>[GASPS]"));
+    }
+
+    #[test]
+    fn line_breaks_become_lf_and_the_text_ends_on_its_last_line() {
+        // a lone CR breaks the line, and a CR LF is one break
+        assert_eq!(frame(&sample(b"a \rb", &[])).as_deref(), Some("a\nb"));
+        assert_eq!(frame(&sample(b"a\r\n b", &[])).as_deref(), Some("a\nb"));
+        assert_eq!(
+            frame(&sample(b"\r\r\nx", &[])).as_deref(),
+            Some("\n\nx"),
+            "the breaks a text starts with stay"
+        );
+
+        // the italics keep their characters
+        let italics = styl(&[(0, 6, ITALIC)]);
+        assert_eq!(
+            frame(&sample(b"Hello\n", &italics)).as_deref(),
+            Some("<i>Hello</i>")
+        );
+        assert_eq!(frame(&sample(b"end\r\n", &[])).as_deref(), Some("end"));
+        assert_eq!(frame(&sample(b"x \n\n y", &[])).as_deref(), Some("x\n\ny"));
+        assert_eq!(frame(&sample(b"x\n \t\n  ", &[])).as_deref(), Some("x"));
+
+        // a text left empty makes no frame
+        for empty in [&b" \n "[..], b"\n\n", b"   ", b"\r"] {
+            assert_eq!(frame(&sample(empty, &[])), None, "{empty:?}");
+        }
     }
 
     #[test]

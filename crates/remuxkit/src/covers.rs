@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::{BufRead, Cursor, Seek};
+use std::io::{self, BufRead, Cursor, Seek};
 use std::path::{Path, PathBuf};
 
 use iced::widget::image::Handle;
@@ -25,6 +25,9 @@ const MOST_ATTACHMENT_BYTES: u64 = 64 << 20;
 pub enum CoverKey {
     /// An input attachment, by its Matroska UID
     Uid(u64),
+    /// An MP4 input's cover, by the file and its place there from 1. It has
+    /// no UID
+    Mp4Cover { source: PathBuf, place: u64 },
     /// An attached file
     File(PathBuf),
 }
@@ -67,9 +70,16 @@ impl Covers {
 }
 
 /// The key of an input attachment that shows as a cover: an image with a
-/// UID in a Matroska file
-pub fn key_for(info: &MediaInfo, a: &Attachment) -> Option<CoverKey> {
-    // TODO: step 6 (extraction) keys an MP4 cover by its file and its place
+/// UID in a Matroska file, or an MP4 file's cover. `source` is the input,
+/// whose probe is `info`
+pub fn key_for(info: &MediaInfo, source: &Path, a: &Attachment) -> Option<CoverKey> {
+    if info.container.is_mp4() && a.is_image() {
+        return Some(CoverKey::Mp4Cover {
+            source: source.to_owned(),
+            place: a.id,
+        });
+    }
+
     (info.container.is_matroska() && a.is_image())
         .then_some(a.uid?)
         .map(CoverKey::Uid)
@@ -88,15 +98,27 @@ pub async fn load(path: PathBuf) -> Option<Cover> {
         .ok()?
 }
 
-/// Read the attachment `id` of the Matroska file `source` and decode it off
-/// the UI thread; `None` when it is not a picture the app can read
-pub async fn load_attached(source: PathBuf, id: u64) -> Option<Cover> {
-    let decoded = tokio::task::spawn_blocking(move || {
-        let bytes = remuxkit_core::cover::attached_file(&source, id, MOST_ATTACHMENT_BYTES);
-        picture(image::ImageReader::new(Cursor::new(bytes.ok()?)))
-    });
+/// Read the attachment `id` of the input `source`, whose probe is `info`,
+/// and decode it off the UI thread; `None` when it is not a picture the
+/// app can read. An MP4 file's attachments are its `covr` images
+pub fn load_attached(
+    info: &MediaInfo,
+    source: PathBuf,
+    id: u64,
+) -> impl Future<Output = Option<Cover>> + use<> {
+    let read: fn(&Path, u64, u64) -> io::Result<Vec<u8>> = match info.container.is_mp4() {
+        true => remuxkit_core::cover::mp4_cover,
+        false => remuxkit_core::cover::attached_file,
+    };
 
-    decoded.await.ok()?
+    async move {
+        let decoded = tokio::task::spawn_blocking(move || {
+            let bytes = read(&source, id, MOST_ATTACHMENT_BYTES);
+            picture(image::ImageReader::new(Cursor::new(bytes.ok()?)))
+        });
+
+        decoded.await.ok()?
+    }
 }
 
 fn decode(path: &Path) -> Option<Cover> {
@@ -165,21 +187,35 @@ mod tests {
     }
 
     #[test]
-    fn only_images_with_a_uid_in_a_matroska_file_get_a_key() {
+    fn images_with_a_uid_in_a_matroska_file_and_mp4_covers_get_a_key() {
         let mkv = container("matroska,webm");
+        let input = Path::new("in.mkv");
         assert_eq!(
-            key_for(&mkv, &attachment("image/png", 861, Some(7))),
+            key_for(&mkv, input, &attachment("image/png", 861, Some(7))),
             Some(CoverKey::Uid(7))
         );
-        assert_eq!(key_for(&mkv, &attachment("font/ttf", 15, Some(8))), None);
-        assert_eq!(key_for(&mkv, &attachment("image/jpeg", 861, None)), None);
+        let font = attachment("font/ttf", 15, Some(8));
+        assert_eq!(key_for(&mkv, input, &font), None);
+        let no_uid = attachment("image/jpeg", 861, None);
+        assert_eq!(key_for(&mkv, input, &no_uid), None);
 
+        // an MP4 cover has no UID. Its file and its place key it
         let mp4 = container("mov,mp4,m4a,3gp,3g2,mj2");
+        let input = Path::new("in.mp4");
+        let cover = Attachment {
+            id: 2,
+            ..attachment("image/jpeg", 861, None)
+        };
         assert_eq!(
-            key_for(&mp4, &attachment("image/png", 861, Some(7))),
-            None,
-            "the extraction reads Matroska alone"
+            key_for(&mp4, input, &cover),
+            Some(CoverKey::Mp4Cover {
+                source: input.to_owned(),
+                place: 2
+            })
         );
+
+        let ts = container("mpegts");
+        assert_eq!(key_for(&ts, input, &cover), None);
 
         let path = Path::new("art.png");
         assert_eq!(

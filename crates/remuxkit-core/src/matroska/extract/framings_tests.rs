@@ -225,7 +225,7 @@ fn rbsp(write: impl FnOnce(&mut BitstreamIoWriter) -> std::io::Result<()>) -> Ve
 }
 
 /// A Baseline SPS of 64 by 64 pixels, its frame_num in four bits
-fn avc_sps() -> Vec<u8> {
+pub(super) fn avc_sps() -> Vec<u8> {
     let rest = rbsp(|w| {
         w.write::<8, u8>(66)?;
         w.write::<8, u8>(0xC0)?;
@@ -249,7 +249,7 @@ fn avc_sps() -> Vec<u8> {
     [vec![0x67], rest].concat()
 }
 
-fn avc_pps() -> Vec<u8> {
+pub(super) fn avc_pps() -> Vec<u8> {
     let rest = rbsp(|w| {
         // its id and its SPS's
         w.write_ue(0)?;
@@ -273,7 +273,7 @@ fn avc_pps() -> Vec<u8> {
 }
 
 /// An IDR slice whose idr_pic_id is `idr`
-fn idr_slice(idr: u64) -> Vec<u8> {
+pub(super) fn idr_slice(idr: u64) -> Vec<u8> {
     let rest = rbsp(|w| {
         // first_mb_in_slice, slice type I, the PPS
         for value in [0, 7, 0] {
@@ -287,7 +287,7 @@ fn idr_slice(idr: u64) -> Vec<u8> {
     [vec![0x65], rest].concat()
 }
 
-fn p_slice(frame_num: u8) -> Vec<u8> {
+pub(super) fn p_slice(frame_num: u8) -> Vec<u8> {
     let rest = rbsp(|w| {
         // first_mb_in_slice, slice type P, the PPS
         for value in [0, 5, 0] {

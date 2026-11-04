@@ -1,0 +1,346 @@
+use std::path::{Path, PathBuf};
+
+use super::Step;
+use super::extract::nodes;
+use super::tests::run_clean;
+use crate::matroska::extract::{SourceContainer, SourceExtraction};
+use crate::mp4::{EntryRefusal, FourCc, Refusal};
+use crate::probe::{
+    self, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, Track, TrackKind, UnreadByMkvmerge,
+};
+use crate::spec::{
+    AudioCodec, AudioEncode, AudioIntents, Destination, ExtractRef, Extraction, Intents, RemuxSpec,
+    SpecError, TrackRef, TrackTransform,
+};
+use crate::testing::{
+    attachment, audio, dev_tools, ffmpeg_to_file, info, mp4_extraction_facts, plan_context, probed,
+    subtitle, video,
+};
+use crate::warnings::{Warning, warnings};
+
+const VIDEO: TrackRef = TrackRef::input(0);
+const AUDIO: TrackRef = TrackRef::input(1);
+const TEXT: TrackRef = TrackRef::input(2);
+
+/// The move of a primed AAC's file: the AAC's 1024 samples of priming at
+/// 48 kHz, which its edit list starts before 0
+const PRIMING_NANOS: i64 = 21_333_333;
+
+/// ffmpeg's MP4 of a second of HEVC, of AAC at 48 kHz as ffmpeg writes it
+/// by default, and of two cues of timed text, written into `dir`. The
+/// video's edit list starts at its first frame. The audio's leaves out the
+/// AAC's priming
+fn primed_with_text(dir: &Path) -> PathBuf {
+    let cues = dir.join("cues.srt");
+    let text = concat!(
+        "1\n00:00:00,200 --> 00:00:00,600\nOne\n\n",
+        "2\n00:00:00,700 --> 00:00:00,900\nTwo\n",
+    );
+    std::fs::write(&cues, text).unwrap();
+    let cues = cues.to_string_lossy().into_owned();
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=128x72:rate=24000/1001",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=48000:duration=1",
+        "-i",
+        &cues,
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:s",
+        "-frames:v",
+        "24",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-x265-params",
+        "log-level=error",
+        "-c:a",
+        "aac",
+        "-c:s",
+        "mov_text",
+    ];
+
+    ffmpeg_to_file(dir, "primed.mp4", &args)
+}
+
+/// The extraction step of the tracks `spec` extracts from its input
+fn extraction_step(spec: &RemuxSpec, probe: &MediaInfo) -> SourceExtraction {
+    let found = nodes(spec, std::slice::from_ref(probe), 0, &[]);
+    let [node] = &found[..] else {
+        panic!("one step, got {}", found.len());
+    };
+    let Step::Extract(extraction) = &node.step else {
+        panic!("the extraction in process");
+    };
+
+    (**extraction).clone()
+}
+
+#[test]
+fn an_extracted_mp4_track_lines_up_with_the_tracks_the_output_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = primed_with_text(dir.path());
+    let probe = probed(&input);
+    let srt = dir.path().join("primed.srt");
+    let extracting = |destination| {
+        let mut spec = RemuxSpec::keeping_all_to(&probe, &input, destination);
+        spec.extracts = vec![Extraction::track(TEXT, &srt)];
+        spec
+    };
+    let moved = |nanos| SourceContainer::Mp4 { moved_nanos: nanos };
+
+    // the output's copies move by the primed AAC's start
+    let beside = extracting(Destination::new_file(dir.path().join("out.mkv")));
+    let extraction = extraction_step(&beside, &probe);
+    assert_eq!(extraction.container, moved(PRIMING_NANOS));
+    assert_eq!(
+        extraction.tracks[0].number, 3,
+        "the track_ID, ffmpeg's third"
+    );
+
+    // without the AAC, the output moves by none
+    let mut without_audio = beside.clone();
+    without_audio.select_tracks(&[VIDEO, TEXT]).unwrap();
+    let extraction = extraction_step(&without_audio, &probe);
+    assert_eq!(extraction.container, moved(0));
+
+    // an extraction alone takes the move of every track
+    let alone = extracting(Destination::Untouched);
+    assert_eq!(
+        extraction_step(&alone, &probe).container,
+        moved(PRIMING_NANOS)
+    );
+    assert_eq!(alone.validate(&plan_context(&probe)), Ok(()));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(run_clean(&dev_tools(), &alone));
+    let written = std::fs::read_to_string(&srt).unwrap();
+    let times: Vec<&str> = written.lines().filter(|l| l.contains("-->")).collect();
+    assert_eq!(
+        times,
+        [
+            "00:00:00,221 --> 00:00:00,621",
+            "00:00:00,721 --> 00:00:00,921"
+        ]
+    );
+}
+
+/// Gives `track` the key `track_id` and the CodecID `codec_id`, with what
+/// the reader says of it, `facts`
+fn read_as(track: &mut Track, track_id: u64, codec_id: &str, facts: Mp4Facts) {
+    let common = track.common_mut().unwrap();
+    common.number = Some(track_id);
+    common.codec_id = Some(codec_id.to_owned());
+    common.mp4 = Some(facts);
+}
+
+/// The probe of an MP4 of HEVC, AC-3 and timed text. The reader serves
+/// the extraction of the video and the audio, and gives the text `facts`
+fn mp4_with_subtitles(facts: Mp4Facts) -> MediaInfo {
+    let mut probe = info(vec![video(0), audio(1), subtitle(2)]);
+    probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    let served = mp4_extraction_facts(Mp4Answer::Served);
+    read_as(&mut probe.tracks[0], 1, "V_MPEGH/ISO/HEVC", served);
+    read_as(&mut probe.tracks[1], 2, "A_AC3", served);
+    read_as(&mut probe.tracks[2], 3, "S_TEXT/UTF8", facts);
+
+    probe
+}
+
+/// The errors of a spec of `probe` that extracts `track` alone
+fn extraction_errors(probe: &MediaInfo, track: TrackRef) -> Result<(), Vec<SpecError>> {
+    let mut spec = RemuxSpec::keeping_all_to(probe, "in.mp4", Destination::Untouched);
+    spec.extracts = vec![Extraction::track(track, format!("out.{}", track.id))];
+
+    spec.validate(&plan_context(probe))
+}
+
+/// The refusals the warnings of `spec` name for the extraction of tracks
+/// of `probe`
+fn refused_extractions(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<(TrackRef, Mp4Refusal)> {
+    let found = warnings(spec, &plan_context(probe));
+
+    (found.into_iter())
+        .filter_map(|warning| match warning {
+            Warning::Mp4ExtractionRefused { track, refusal, .. } => Some((track, refusal)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_mp4_track_the_reader_refuses_is_refused_by_its_reason() {
+    let encrypted = Mp4Refusal::Track(Refusal::Encrypted);
+    let probe = mp4_with_subtitles(Mp4Facts::refused(encrypted));
+
+    assert_eq!(extraction_errors(&probe, VIDEO), Ok(()));
+    assert_eq!(extraction_errors(&probe, AUDIO), Ok(()));
+    assert_eq!(
+        extraction_errors(&probe, TEXT),
+        Err(vec![SpecError::ExtractMp4Refused {
+            track: TEXT,
+            refusal: encrypted
+        }])
+    );
+    // the track's row says why it has no extraction
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    assert_eq!(refused_extractions(&spec, &probe), [(TEXT, encrypted)]);
+
+    // ffmpeg reads an encoded track, which then extracts
+    let mut ulaw = probe.clone();
+    let unread = Mp4Refusal::Entry(EntryRefusal::UnknownEntry(FourCc(*b"ulaw")));
+    ulaw.tracks[1].common_mut().unwrap().mp4 = Some(Mp4Facts::refused(unread));
+    let both = [(AUDIO, unread), (TEXT, encrypted)];
+    assert_eq!(refused_extractions(&spec, &ulaw), both);
+    spec.transforms.push(TrackTransform {
+        track: AUDIO,
+        intents: Intents::Audio(AudioIntents {
+            encode: Some(AudioEncode {
+                codec: AudioCodec::Flac,
+                bitrate_kbps: None,
+                downmix: None,
+            }),
+            sync: None,
+        }),
+    });
+    assert_eq!(refused_extractions(&spec, &ulaw), [(TEXT, encrypted)]);
+
+    // a file the reader does not read has its reason shown once, for the
+    // file, and none for each track
+    let mut unread = info(vec![video(0), audio(1)]);
+    unread.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    unread.container.mp4_reader_failure = Some("the file is fragmented".to_owned());
+    assert_eq!(
+        extraction_errors(&unread, AUDIO),
+        Err(vec![SpecError::ExtractMp4Refused {
+            track: AUDIO,
+            refusal: Mp4Refusal::FileUnread
+        }])
+    );
+    let spec = RemuxSpec::keeping_all(&unread, "in.mp4", "out.mkv");
+    assert_eq!(refused_extractions(&spec, &unread), []);
+
+    // a file of another container keeps its refusal
+    let mut ts = info(vec![video(0)]);
+    ts.container.format = Some("mpegts".to_owned());
+    let subject = ExtractRef::Track(VIDEO);
+    assert_eq!(
+        extraction_errors(&ts, VIDEO),
+        Err(vec![SpecError::ExtractNotMatroska { subject }])
+    );
+}
+
+#[test]
+fn a_kept_track_mkvmerge_leaves_out_is_named_by_that_warning_alone() {
+    let quicktime_text = Mp4Facts {
+        unread_by_mkvmerge: Some(UnreadByMkvmerge::QuickTimeText),
+        ..Mp4Facts::refused(Mp4Refusal::Entry(EntryRefusal::QuickTimeText))
+    };
+    let probe = mp4_with_subtitles(quicktime_text);
+    let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    let found = warnings(&spec, &plan_context(&probe));
+    let about_text: Vec<&Warning> = (found.iter())
+        .filter(|warning| warning.track() == Some(TEXT))
+        .collect();
+    let left_out = Warning::Mp4TrackLeftOut {
+        track: TEXT,
+        kind: TrackKind::Subtitle,
+        unread: UnreadByMkvmerge::QuickTimeText,
+    };
+    assert_eq!(about_text, [&left_out]);
+
+    // left out of the output, its extraction's refusal shows
+    let mut dropped = spec.clone();
+    dropped.select_tracks(&[VIDEO, AUDIO]).unwrap();
+    let refusal = Mp4Refusal::Entry(EntryRefusal::QuickTimeText);
+    assert_eq!(refused_extractions(&dropped, &probe), [(TEXT, refusal)]);
+}
+
+#[test]
+fn an_mp4_cover_is_extracted_by_its_place() {
+    let mut probe = mp4_with_subtitles(Mp4Facts::refused(Mp4Refusal::NoTrack));
+    let mut cover = attachment(2);
+    cover.filename = Some("cover.jpg".to_owned());
+    probe.attachments = vec![attachment(1), cover];
+    let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mp4", Destination::Untouched);
+    spec.extracts = vec![Extraction::attachment(2, "cover.jpg")];
+
+    assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+    let extraction = extraction_step(&spec, &probe);
+    let places: Vec<u64> = extraction.attachments.iter().map(|a| a.place).collect();
+    assert_eq!(places, [2]);
+    assert!(matches!(extraction.container, SourceContainer::Mp4 { .. }));
+}
+
+/// The tracks the warnings of `spec` name as extracted with times moved by
+/// ffprobe's starts
+fn moved_by_ffprobe(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<TrackRef> {
+    let found = warnings(spec, &plan_context(probe));
+
+    (found.into_iter())
+        .filter_map(|warning| match warning {
+            Warning::Mp4ExtractionMovedByFfprobe { track, .. } => Some(track),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_extraction_beside_a_track_the_reader_does_not_time_says_so() {
+    let mut probe = mp4_with_subtitles(mp4_extraction_facts(Mp4Answer::Served));
+    let untimed = Mp4Facts::refused(Mp4Refusal::Track(Refusal::SampleDescriptions(2)));
+    probe.tracks[1].common_mut().unwrap().mp4 = Some(untimed);
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    spec.extracts = vec![
+        Extraction::track(VIDEO, "out.hevc"),
+        Extraction::track(TEXT, "out.srt"),
+    ];
+
+    // the bare stream holds no times
+    assert_eq!(moved_by_ffprobe(&spec, &probe), [TEXT]);
+
+    // without the untimed track, the move is the reader's
+    let mut without_audio = spec.clone();
+    without_audio.select_tracks(&[VIDEO, TEXT]).unwrap();
+    assert_eq!(moved_by_ffprobe(&without_audio, &probe), []);
+
+    // a file the reader times whole
+    let timed = mp4_with_subtitles(mp4_extraction_facts(Mp4Answer::Served));
+    assert_eq!(moved_by_ffprobe(&spec, &timed), []);
+}
+
+/// ffmpeg names an MPEG audio track of an MP4 MP3, whatever its layer.
+/// The reader takes the layer from the frames. An MPEG-1 layer 2 track
+/// extracts to an MP2 file, and verify expects the codec its CodecID names
+#[tokio::test]
+async fn an_mp2_track_of_an_mp4_is_extracted_and_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "mp2"];
+    let input = ffmpeg_to_file(dir.path(), "in.mp4", &args);
+    let tools = dev_tools();
+    let probe = probe::probe_with(&tools, &input).await.unwrap();
+    let (_, common) = probe.track(0).unwrap();
+    assert_eq!(
+        (common.codec.as_str(), common.codec_id.as_deref()),
+        ("mp3", Some("A_MPEG/L2"))
+    );
+
+    let mut spec = RemuxSpec::keeping_all_to(&probe, &input, Destination::Untouched);
+    spec.extracts = vec![Extraction::track(
+        TrackRef::input(0),
+        dir.path().join("in.mp2"),
+    )];
+    run_clean(&tools, &spec).await;
+}

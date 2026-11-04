@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use super::ogg::VorbisHeaders;
-use super::test_streams::{goldens, tracks_of};
+use super::test_streams::{goldens, ogg_pages, tracks_of};
 use super::{SourceTrack, extract};
 use crate::testing::{self, run_tool};
 
@@ -46,27 +46,16 @@ fn extracted_clip(clip: &str, name: &str) -> Vec<u8> {
 }
 
 /// The pages of an Ogg file: each one's flags and granule position
-fn ogg_pages(file: &[u8]) -> Vec<(u8, u64)> {
-    let mut pages = Vec::new();
-    let mut at = 0;
-    while at + 27 <= file.len() {
-        assert_eq!(&file[at..at + 4], b"OggS");
-        let granule = u64::from_le_bytes(file[at + 6..at + 14].try_into().unwrap());
-        let segments = usize::from(file[at + 26]);
-        let body: usize = (file[at + 27..at + 27 + segments].iter())
-            .map(|&lacing| usize::from(lacing))
-            .sum();
-        pages.push((file[at + 5], granule));
-        at += 27 + segments + body;
-    }
-
-    pages
+fn flags_and_granules(file: &[u8]) -> Vec<(u8, u64)> {
+    (ogg_pages(file).iter())
+        .map(|page| (page.flags, page.granule))
+        .collect()
 }
 
 #[test]
 fn opus_decodes_to_its_samples_with_the_padding_cut() {
     let file = extracted_clip("opus.mkv", "out.opus");
-    let pages = ogg_pages(&file);
+    let pages = flags_and_granules(&file);
     // the head on a page that starts the stream, the tags on their own
     assert_eq!(pages[..2], [(0x02, 0), (0x00, 0)]);
     let (flags, last) = *pages.last().unwrap();
@@ -82,7 +71,7 @@ fn opus_decodes_to_its_samples_with_the_padding_cut() {
 #[test]
 fn vorbis_decodes_to_its_samples_with_the_padding_cut() {
     let file = extracted_clip("vorbis.mkv", "out.ogg");
-    let pages = ogg_pages(&file);
+    let pages = flags_and_granules(&file);
     assert_eq!(pages[0], (0x02, 0));
     let granules: Vec<u64> = pages.iter().map(|&(_, granule)| granule).collect();
     assert!(granules.is_sorted(), "{granules:?}");

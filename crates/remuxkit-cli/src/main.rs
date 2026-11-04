@@ -87,7 +87,7 @@ enum Cli {
         color: ColorMode,
     },
 
-    /// Write tracks of a Matroska file to files of their own
+    /// Write tracks of a Matroska or MP4 file to files of their own
     ///
     /// Tracks are addressed by the `#N` ids shown by `probe`.
     /// One named without a path is written beside the
@@ -97,8 +97,8 @@ enum Cli {
     /// extension, `in.en.2.aac`. Ids are given apart, not as a list.
     #[command(after_help = EXTRACT_EXAMPLES)]
     Extract {
-        /// The Matroska file to read; a bare HEVC stream or an IVF file
-        /// gives its RPUs and HDR10+ metadata, or its stream converted
+        /// The Matroska or MP4 file to read; a bare HEVC stream or an IVF
+        /// file gives its RPUs and HDR10+ metadata, or its stream converted
         path: PathBuf,
 
         #[command(flatten)]

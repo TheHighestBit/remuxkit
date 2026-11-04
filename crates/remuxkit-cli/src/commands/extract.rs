@@ -46,12 +46,12 @@ fn build_spec(
     let stream_for_the_pass = container.is_bare_or_obu_stream()
         && (!metadata.is_empty() || !opts.dolby_vision.tracks().is_empty());
     // ffmpeg reads containers other than Matroska. `extractable` still
-    // refuses such a file for a track without an encode
+    // refuses such a file for a track without an encode. remuxkit's MP4
+    // reader says which tracks of an MP4 it reads
     let any_encode = !opts.encode.encode.is_empty();
-    // TODO: step 6 (extraction) takes MP4 tracks and covers, step 8 (the pass) their metadata
     anyhow::ensure!(
-        container.is_matroska() || stream_for_the_pass || any_encode,
-        "`{}` is not a Matroska file",
+        container.is_matroska() || container.is_mp4() || stream_for_the_pass || any_encode,
+        "`{}` is neither a Matroska nor an MP4 file",
         input.display()
     );
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, Destination::Untouched);
@@ -175,10 +175,9 @@ fn attachment<'p>(
                 spec.input.display()
             )
         })?;
-    // TODO: step 6 (extraction) takes an MP4 file's covers
     anyhow::ensure!(
-        probes[0].container.is_matroska(),
-        "attachment {id}: `{}` is not a Matroska file",
+        probes[0].container.extraction_reads_attachments(),
+        "attachment {id}: `{}` is neither a Matroska nor an MP4 file",
         spec.input.display()
     );
 
@@ -222,7 +221,8 @@ fn extractable<'p>(
 
     // a bare stream's converted track is written by its last pass, and an
     // encoded track by ffmpeg, which reads more than Matroska. Validation
-    // refuses the conversion of an AV1 stream of OBUs
+    // refuses the conversion of an AV1 stream of OBUs. The refusal of a
+    // track of an MP4 names the reason of remuxkit's MP4 reader
     let converted_stream =
         probe.container.is_bare_or_obu_stream() && spec.transform(track).is_some();
     let encoded = spec.transform(track).and_then(Intents::encode).is_some();
@@ -230,10 +230,9 @@ fn extractable<'p>(
         !track.is_derived() || encoded,
         "track {track} has no --encode"
     );
-    // TODO: step 6 (extraction) asks an MP4 track's `Mp4Feature::Extraction` answer
     anyhow::ensure!(
-        probe.container.is_matroska() || converted_stream || encoded,
-        "track {track}: `{}` is not a Matroska file",
+        probe.container.is_matroska() || probe.container.is_mp4() || converted_stream || encoded,
+        "track {track}: `{}` is neither a Matroska nor an MP4 file",
         source.display()
     );
 
@@ -244,7 +243,7 @@ fn extractable<'p>(
         .cloned()
         .unwrap_or(identity);
     if let Some(refusal) = extraction_refusal(spec, probe, track, common) {
-        anyhow::bail!("{refusal}");
+        return Err(refusal.into());
     }
 
     Ok((common, selection))
@@ -259,14 +258,14 @@ mod tests {
     use crate::theme::Theme;
     use crate::{Kind, parse_dolby_vision};
     use remuxkit_core::plan::plan;
-    use remuxkit_core::probe::{DvProfile, Track};
+    use remuxkit_core::probe::{DvProfile, Mp4Answer, Mp4Refusal, Track};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, Downmix, Encode, Preset, SpecError, VideoCodec, VideoEncode,
         VideoEncoder,
     };
     use remuxkit_core::testing::{
         attachment, audio, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0,
-        info, plan_context, subtitle, video,
+        info, mp4_extraction_facts, plan_context, subtitle, video,
     };
 
     fn extract_opts() -> ExtractOpts {
@@ -479,10 +478,11 @@ mod tests {
             "got: {err}"
         );
 
-        synthetic.container.format = Some("mov,mp4".to_owned());
-        let err = build_spec(from_ref(&synthetic), "in.mp4".into(), &opts).unwrap_err();
+        synthetic.container.format = Some("mpegts".to_owned());
+        let err = build_spec(from_ref(&synthetic), "in.ts".into(), &opts).unwrap_err();
         assert!(
-            err.to_string().contains("not a Matroska file"),
+            err.to_string()
+                .contains("neither a Matroska nor an MP4 file"),
             "got: {err}"
         );
 
@@ -516,7 +516,8 @@ mod tests {
         let mut opts = extract_opts();
         let err = build_spec(from_ref(&bare), "in.hevc".into(), &opts).unwrap_err();
         assert!(
-            err.to_string().contains("not a Matroska file"),
+            err.to_string()
+                .contains("neither a Matroska nor an MP4 file"),
             "got: {err}"
         );
 
@@ -750,10 +751,74 @@ mod tests {
         let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.flac")]);
 
-        // a track without an encode is still read from Matroska
+        // a track without an encode is read by remuxkit's MP4 reader, and
+        // this probe has nothing of it
         opts.items = vec![(track(2), None)];
         let err = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap_err();
-        assert_eq!(err.to_string(), "track 2: `in.mp4` is not a Matroska file");
+        assert_eq!(
+            err.downcast_ref::<SpecError>(),
+            Some(&SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Track(TrackRef::input(2))
+            })
+        );
+    }
+
+    #[test]
+    fn an_mp4_file_gives_the_tracks_its_reader_serves_and_its_covers() {
+        let mut mp4 = info(vec![video(0), audio(1), subtitle(2)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let refused = Mp4Answer::Refused(Mp4Refusal::NoTrack);
+        for (track, (codec_id, extraction)) in mp4.tracks.iter_mut().zip([
+            ("V_MPEGH/ISO/HEVC", Mp4Answer::Served),
+            ("A_EAC3", Mp4Answer::Served),
+            ("S_TEXT/UTF8", refused),
+        ]) {
+            let common = match track {
+                Track::Video(video) => &mut video.common,
+                Track::Audio(audio) => &mut audio.common,
+                Track::Subtitle(subtitle) => &mut subtitle.common,
+                Track::Other { .. } => unreachable!("the tracks are selectable"),
+            };
+            common.number = Some(u64::from(common.index) + 1);
+            common.codec_id = Some(codec_id.to_owned());
+            common.mp4 = Some(mp4_extraction_facts(extraction));
+        }
+        let mut cover = attachment(1);
+        cover.filename = Some("cover.jpg".to_owned());
+        mp4.attachments = vec![cover];
+        let mut opts = extract_opts();
+        opts.items = vec![(track(0), None), (track(1), None)];
+        opts.attachments = vec![(att(1), None)];
+
+        let spec = build_spec(from_ref(&mp4), "movies/in.mp4".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec),
+            [
+                Path::new("movies/in.hevc"),
+                Path::new("movies/in.eac3"),
+                Path::new("movies/cover.jpg")
+            ]
+        );
+        assert_eq!(spec.validate(&plan_context(&mp4)), Ok(()));
+
+        // the refusal names the reader's reason
+        opts.items = vec![(track(2), None)];
+        let err = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<SpecError>(),
+            Some(&SpecError::ExtractMp4Refused {
+                track: TrackRef::input(2),
+                refusal: Mp4Refusal::NoTrack
+            })
+        );
+        // and a kind passes over the track
+        opts.items.clear();
+        opts.kind = vec![Kind::Subtitle];
+        let err = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap_err();
+        assert!(
+            err.to_string().contains("no extractable subtitle track"),
+            "got: {err}"
+        );
     }
 
     #[test]

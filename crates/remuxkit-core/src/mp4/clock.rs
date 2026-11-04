@@ -355,8 +355,7 @@ pub(crate) struct Move {
 impl Move {
     /// The move of `clocks`. A clock that keeps no block takes no part. 0
     /// without one that keeps a block
-    // TODO: step 6 (extraction) takes the move of a job's tracks
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn of<'c, 'a: 'c>(clocks: impl IntoIterator<Item = &'c TrackClock<'a>>) -> Move {
         Move::of_starts(clocks.into_iter().filter_map(TrackClock::start))
     }

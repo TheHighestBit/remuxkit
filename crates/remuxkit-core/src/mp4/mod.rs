@@ -38,12 +38,13 @@ use std::io;
 pub(crate) use self::{
     clock::{CarryEditRefusal, Move, Packing, TrackClock},
     entry::{EntryError, EntryRefusal, MatroskaEntry, MediaFacts, projection_pose},
+    file_order::{FileOrderReader, TrackBlocks},
     movie::{Movie, Refusal, Track},
     payload::PayloadChange,
     sample_tables::SampleCountMismatch,
 };
 
-// TODO: steps 5 to 11 use the rest of the reader through these
+// TODO: steps 7 to 11 use the rest of the reader through these
 #[allow(unused_imports)]
 pub(crate) use self::{
     boxes::{ChildBox, FourCc},
@@ -51,7 +52,7 @@ pub(crate) use self::{
     edits::{EditList, EditRefusal, MediaEdit},
     enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
     entry::{AudioFacts, Colour, DolbyVisionRecord, VideoFacts},
-    file_order::{FileOrderReader, Mp4Frame, TrackBlocks},
+    file_order::Mp4Frame,
     movie::{MediaHeader, TrackHeader, TrackReference},
     sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields},
     sample_tables::{ChunkSamples, Chunks, Sample, SampleTables, Samples},

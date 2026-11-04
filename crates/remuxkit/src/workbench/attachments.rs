@@ -30,7 +30,8 @@ pub(super) struct AttachmentCounts {
     pub(super) kept: usize,
     /// The files attached to the output. Each is always in the output
     pub(super) added: usize,
-    /// The attachments can be extracted, as the input is Matroska
+    /// The attachments can be extracted: the input's of Matroska, and an
+    /// MP4 input's covers
     pub(super) extractable: bool,
     /// An input attachment is not extracted
     pub(super) clear: bool,
@@ -49,9 +50,7 @@ pub(super) fn attachment_counts(info: &MediaInfo, spec: &RemuxSpec) -> Attachmen
         input: info.attachments.len(),
         kept: info.attachments.iter().filter(|a| is_kept(a)).count(),
         added: spec.attached_files().count(),
-        // the extraction reads only Matroska
-        // TODO: step 6 (extraction) extracts an MP4 file's covers
-        extractable: info.container.is_matroska(),
+        extractable: info.container.extraction_reads_attachments(),
         clear: info.attachments.iter().any(|a| !extracted(a)),
         set: info.attachments.iter().any(extracted),
     }
@@ -119,8 +118,8 @@ pub(super) fn attachments_section<'a>(
         .attachments
         .iter()
         .map(|a| {
-            let cover =
-                covers::key_for(info, a).map(|key| cover_slot(covers.get(&key), is_kept(a)));
+            let cover = covers::key_for(info, &spec.input, a)
+                .map(|key| cover_slot(covers.get(&key), is_kept(a)));
             let row = CursorRow::Attachment(a.id);
             let cursor = (row.id(), ringed(&row));
             let place = Place {

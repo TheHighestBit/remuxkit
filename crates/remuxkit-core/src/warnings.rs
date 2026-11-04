@@ -3,19 +3,20 @@ use std::fmt;
 use crate::backends::ffmpeg::whole_mastering_display;
 use crate::cover::is_cover_name;
 use crate::mp4::SampleCountMismatch;
+use crate::ops::extract::{extraction_refusal, moved_by_ffprobe_starts};
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{
-    ContainerInfo, DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind, UnreadByMkvmerge,
-    VideoTrack,
+    ContainerInfo, DvProfile, HdrFormat, MediaInfo, Mp4Refusal, SpatialAudio, TrackKind,
+    UnreadByMkvmerge, VideoTrack,
 };
 use crate::spec::{
-    AudioCodec, AudioIntents, DvTarget, ExtractRef, Hdr10Plus, Intents, RemuxSpec, RpuSource,
-    TrackRef, TrackSelection, VideoCodec, VideoIntents, attachment_name, bakes_fel,
-    carries_hdr10plus, carries_rpu, container_refuses_encode, encode_carries_dynamic_metadata,
-    fel_expands_brightness, has_bakeable_layers, has_dolby_vision, has_hdr10plus, ipt_picture,
-    unread_hdr10plus_version,
+    AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, RemuxSpec,
+    RpuSource, SpecError, TrackRef, TrackSelection, VideoCodec, VideoIntents, attachment_name,
+    bakes_fel, carries_hdr10plus, carries_rpu, container_refuses_encode,
+    encode_carries_dynamic_metadata, fel_expands_brightness, has_bakeable_layers, has_dolby_vision,
+    has_hdr10plus, ipt_picture, unread_hdr10plus_version,
 };
 
 /// How far a borrowed track's length may stray from the input's before it
@@ -110,6 +111,18 @@ pub enum Warning {
         kind: TrackKind,
         counts: SampleCountMismatch,
     },
+    /// A track of an MP4 file that remuxkit's MP4 reader does not serve for
+    /// its extraction. `refusal` says why
+    Mp4ExtractionRefused {
+        track: TrackRef,
+        kind: TrackKind,
+        refusal: Mp4Refusal,
+    },
+    /// An extracted track of an MP4 file, into a file that holds times. The
+    /// times move by ffprobe's starts of the file's tracks, since
+    /// remuxkit's MP4 reader does not time one of them. mkvmerge moves the
+    /// output's tracks by its own starts, which can differ
+    Mp4ExtractionMovedByFfprobe { track: TrackRef, kind: TrackKind },
 }
 
 /// What leaves a track's FEL out of its output
@@ -179,7 +192,9 @@ impl Warning {
             | Warning::BrighterFelDropped { track, .. }
             | Warning::IptPictureLosesDolbyVision { track, .. }
             | Warning::Mp4TrackLeftOut { track, .. }
-            | Warning::Mp4TablesDisagree { track, .. } => Some(*track),
+            | Warning::Mp4TablesDisagree { track, .. }
+            | Warning::Mp4ExtractionRefused { track, .. }
+            | Warning::Mp4ExtractionMovedByFfprobe { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
             }
@@ -200,6 +215,8 @@ impl Warning {
             | Warning::IptPictureLosesDolbyVision { .. }
             | Warning::Mp4TrackLeftOut { .. }
             | Warning::Mp4TablesDisagree { .. }
+            | Warning::Mp4ExtractionRefused { .. }
+            | Warning::Mp4ExtractionMovedByFfprobe { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
@@ -308,6 +325,12 @@ impl Warning {
             Warning::Mp4TablesDisagree { counts, .. } => {
                 format!("has sample tables that disagree: {counts}")
             }
+            Warning::Mp4ExtractionRefused { refusal, .. } => {
+                format!("cannot be extracted: {refusal}")
+            }
+            Warning::Mp4ExtractionMovedByFfprobe { .. } => {
+                "is extracted with times moved by ffprobe's starts, which can differ from mkvmerge's: remuxkit's MP4 reader does not time every track of the file".to_owned()
+            }
         }
     }
 }
@@ -317,7 +340,9 @@ impl fmt::Display for Warning {
         match self {
             Warning::DurationGap { track, kind, .. }
             | Warning::Mp4TrackLeftOut { track, kind, .. }
-            | Warning::Mp4TablesDisagree { track, kind, .. } => {
+            | Warning::Mp4TablesDisagree { track, kind, .. }
+            | Warning::Mp4ExtractionRefused { track, kind, .. }
+            | Warning::Mp4ExtractionMovedByFfprobe { track, kind } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
             Warning::NoDefaultAudio => write!(f, "{}: {}", TrackKind::Audio, self.detail()),
@@ -349,6 +374,8 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     out.extend(av1_hdr10plus_without_mastering_display(spec, probes));
     out.extend(brighter_fel_drops(spec, probes));
     out.extend(ipt_pictures_losing_dolby_vision(spec, probes));
+    out.extend(mp4_extractions_refused(spec, probes));
+    out.extend(mp4_extractions_moved_by_ffprobe(spec, probes));
     // the attachment set only matters where a container is written
     if spec.destination.writes_container() {
         out.extend(no_default_audio(spec, probes));
@@ -392,6 +419,59 @@ fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> 
     }
 
     out
+}
+
+/// The tracks of MP4 files whose extraction remuxkit's MP4 reader refuses.
+/// ffmpeg reads an encoded track for its extraction, so the reader's
+/// answer does not count for it. A file the reader does not read has its
+/// reason shown once, and none of its tracks is named. A kept track that
+/// mkvmerge leaves out is named by that warning, which says what the track
+/// holds
+fn mp4_extractions_refused(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for (source, probe) in probes.iter().enumerate() {
+        for (kind, common) in probe.selectable() {
+            let track = TrackRef::new(source, u64::from(common.index));
+            let refused = extraction_refusal(spec, probe, track, common);
+            let Some(SpecError::ExtractMp4Refused { refusal, .. }) = refused else {
+                continue;
+            };
+            let left_out = spec.destination.writes_container()
+                && spec.track(track).is_some()
+                && common
+                    .mp4
+                    .is_some_and(|facts| facts.unread_by_mkvmerge.is_some());
+            if refusal == Mp4Refusal::FileUnread || left_out {
+                continue;
+            }
+
+            out.push(Warning::Mp4ExtractionRefused {
+                track,
+                kind,
+                refusal,
+            });
+        }
+    }
+
+    out
+}
+
+/// The extracted tracks of MP4 files whose files hold times moved by
+/// ffprobe's starts
+fn mp4_extractions_moved_by_ffprobe(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let tracks = spec.extracts.iter().filter_map(|e| match e {
+        Extraction::Track { track, .. } => Some(*track),
+        _ => None,
+    });
+
+    tracks
+        .filter_map(|track| {
+            let probe = probes.get(track.source)?;
+            let (kind, common) = probe.track(track.id)?;
+            moved_by_ffprobe_starts(spec, probe, track, common)
+                .then_some(Warning::Mp4ExtractionMovedByFfprobe { track, kind })
+        })
+        .collect()
 }
 
 /// The input's default audio track is not kept, and no other kept audio

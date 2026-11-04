@@ -29,20 +29,32 @@ pub(crate) fn mkvmerge_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: u
         return 0;
     }
 
-    let kept = kept_tracks(spec, probe, source);
-    let moved = if kept.is_empty() {
-        mp4_reader_move(
-            probe.selectable().map(|(_, common)| common),
-            &probe.container,
-        )
-    } else {
-        mp4_reader_move(kept.iter().copied(), &probe.container)
-    };
-    if let Some(moved) = moved {
+    if let Some(moved) = reader_move(spec, probe, source) {
         return moved.nanos;
     }
 
-    ffprobe_move_of(&kept, &probe.container)
+    ffprobe_move_of(&kept_tracks(spec, probe, source), &probe.container)
+}
+
+/// Whether `mkvmerge_move_nanos` of MP4 file `source` comes from ffprobe's
+/// starts. It does when remuxkit's reader does not time a track the move
+/// counts. `probe` is the probe of the file. `false` for a file of another
+/// container
+pub(crate) fn moves_by_ffprobe_starts(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> bool {
+    probe.container.is_mp4() && reader_move(spec, probe, source).is_none()
+}
+
+/// The move by remuxkit's reader of the tracks `spec` keeps from MP4 file
+/// `source`, or of all its tracks when it keeps none. `probe` is the probe
+/// of the file. `None` as `mp4_reader_move` gives it
+fn reader_move(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> Option<Move> {
+    let kept = kept_tracks(spec, probe, source);
+    if kept.is_empty() {
+        let all = probe.selectable().map(|(_, common)| common);
+        return mp4_reader_move(all, &probe.container);
+    }
+
+    mp4_reader_move(kept.iter().copied(), &probe.container)
 }
 
 /// How far mkvmerge moves the times of the tracks `spec` keeps from file

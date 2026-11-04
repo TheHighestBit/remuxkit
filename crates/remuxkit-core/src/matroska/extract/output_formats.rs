@@ -36,6 +36,15 @@ pub fn extension(codec_id: &str) -> Option<&'static str> {
     Some(ext)
 }
 
+/// Whether the file a track of `codec_id` is extracted to holds the times
+/// of its frames. A bare stream and an audio file hold none
+pub fn holds_times(codec_id: &str) -> bool {
+    matches!(
+        extension(codec_id),
+        Some("ivf" | "srt" | "ass" | "ssa" | "vtt" | "sup" | "idx")
+    )
+}
+
 /// What writes the file of an extracted track
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {

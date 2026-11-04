@@ -134,8 +134,6 @@ impl Movie {
     }
 
     /// The track keyed `track_id`
-    // TODO: step 6 (extraction) finds the tracks a job extracts through it
-    #[allow(dead_code)]
     pub(crate) fn track(&self, track_id: u32) -> Option<&Track> {
         (self.tracks.iter()).find(|track| track.header.track_id == track_id)
     }

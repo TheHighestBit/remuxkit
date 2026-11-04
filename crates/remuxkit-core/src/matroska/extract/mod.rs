@@ -11,6 +11,11 @@ mod framings_tests;
 mod golomb;
 mod hevc;
 mod ivf;
+#[cfg(test)]
+mod mp4_against_mkvextract_tests;
+mod mp4_source;
+#[cfg(test)]
+mod mp4_source_tests;
 mod mpeg_video;
 mod ogg;
 #[cfg(test)]
@@ -47,7 +52,10 @@ use crate::local::Sink;
 use crate::spec::same_path;
 
 pub(crate) use self::encoding::{ContentEncoding, Decoder, unread_encoding};
-pub use self::output_formats::{Route, extension, files_written, refused_format, route};
+pub(crate) use self::mp4_source::read_mp4_cover;
+pub use self::output_formats::{
+    Route, extension, files_written, holds_times, refused_format, route,
+};
 pub(crate) use self::source_track::SourceTrack;
 
 /// The read buffer under the clusters
@@ -109,12 +117,28 @@ pub(crate) struct AttachmentExtraction {
     pub(crate) path: PathBuf,
 }
 
-/// What one read of a Matroska file writes
+/// What one read of a Matroska or an MP4 file writes
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SourceExtraction {
     pub(crate) source: PathBuf,
+    /// How the tracks of `source` are read and timed
+    pub(crate) container: SourceContainer,
     pub(crate) tracks: Vec<TrackExtraction>,
     pub(crate) attachments: Vec<AttachmentExtraction>,
+}
+
+/// The container of the file an extraction reads
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SourceContainer {
+    #[default]
+    Matroska,
+    /// An MP4 file, read by remuxkit's MP4 reader. Its attachments are its
+    /// `covr` images
+    Mp4 {
+        /// Nanoseconds added to each track's times after its edit list. It
+        /// is the move mkvmerge makes of the job's tracks of the file
+        moved_nanos: i64,
+    },
 }
 
 /// One frame of a track, its ContentEncodings undone
@@ -162,9 +186,24 @@ struct Writing {
 
 /// Writes the tracks and the attachments of `extraction` in one read of its
 /// source. Every track is checked before any file is created. `cancel` is
-/// read once a cluster. Returns the files' warnings, and those of a source
-/// that is damaged or cut short
+/// read once a cluster of a Matroska file, and once a frame of an MP4
+/// file. Returns the files' warnings, and those of a source that is
+/// damaged or cut short
 pub(crate) fn extract(
+    extraction: &SourceExtraction,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, ExtractError> {
+    match extraction.container {
+        SourceContainer::Matroska => extract_matroska(extraction, progress, cancel),
+        SourceContainer::Mp4 { moved_nanos } => {
+            mp4_source::extract_mp4(extraction, moved_nanos, progress, cancel)
+        }
+    }
+}
+
+/// `extract` of a Matroska file
+fn extract_matroska(
     extraction: &SourceExtraction,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
@@ -192,19 +231,7 @@ pub(crate) fn extract(
             .ok_or_else(|| refused("is not in the file".to_owned()))?;
         let track = SourceTrack::from_entry(&entry)?;
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        let framing = Framing::of(&track, &decoder, &request.path).map_err(refused)?;
-        let files = framing.files(&request.path);
-        take_paths(&mut taken, &format!("track {}", request.label), &files)?;
-        checked.push(Checked {
-            track: TrackFrames {
-                number: request.number,
-                label: request.label.clone(),
-                default_duration: track.default_duration,
-                decoder,
-            },
-            framing,
-            frames_path: files[0].clone(),
-        });
+        checked.push(check_track(request, &track, decoder, &mut taken)?);
     }
 
     let mut attached = Vec::with_capacity(extraction.attachments.len());
@@ -214,8 +241,7 @@ pub(crate) fn extract(
     };
     for request in &extraction.attachments {
         let data = attachments::find(&file_data, request.place)?;
-        let name = format!("attachment {}", request.place);
-        take_paths(&mut taken, &name, std::slice::from_ref(&request.path))?;
+        take_attachment_path(&mut taken, request)?;
         attached.push((data, &request.path));
     }
 
@@ -256,6 +282,70 @@ fn take_paths(
     Ok(())
 }
 
+/// Notes the path of `request` as its attachment's. Fails when another
+/// took it
+fn take_attachment_path(
+    taken: &mut Vec<(String, PathBuf)>,
+    request: &AttachmentExtraction,
+) -> Result<(), ExtractError> {
+    let name = format!("attachment {}", request.place);
+
+    take_paths(taken, &name, std::slice::from_ref(&request.path))
+}
+
+/// `request`, a track whose entry gives `track` and whose frames `decoder`
+/// reads, checked for its file. The paths it takes go into `taken`. Fails
+/// for a codec with no file format
+fn check_track(
+    request: &TrackExtraction,
+    track: &SourceTrack,
+    decoder: Decoder,
+    taken: &mut Vec<(String, PathBuf)>,
+) -> Result<Checked, ExtractError> {
+    let refused = |reason| ExtractError::Track {
+        track: request.label.clone(),
+        reason,
+    };
+    let framing = Framing::of(track, &decoder, &request.path).map_err(refused)?;
+    let files = framing.files(&request.path);
+    take_paths(taken, &format!("track {}", request.label), &files)?;
+
+    Ok(Checked {
+        track: TrackFrames {
+            number: request.number,
+            label: request.label.clone(),
+            default_duration: track.default_duration,
+            decoder,
+        },
+        framing,
+        frames_path: files[0].clone(),
+    })
+}
+
+/// The writers of the `checked` tracks, each with its file made
+fn open_writers(checked: Vec<Checked>) -> Result<Vec<Writing>, ExtractError> {
+    let mut writing = Vec::with_capacity(checked.len());
+    for track in checked {
+        let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&track.frames_path)?);
+        writing.push(Writing {
+            writer: Writer::new(track.framing, track.track.number, &track.track.label, out)?,
+            track: track.track,
+        });
+    }
+
+    Ok(writing)
+}
+
+/// Ends the file of each of `writing`. Returns the files' warnings
+fn finish_writers(writing: Vec<Writing>) -> Result<Vec<String>, ExtractError> {
+    let mut warnings = Vec::new();
+    for track in writing {
+        warnings.extend(track.writer.finish(&track.track.label)?);
+    }
+
+    Ok(warnings)
+}
+
 /// Writes the frames of the `checked` tracks from the clusters of the file
 /// on `input`, `len` bytes long. Returns the files' warnings, and those of
 /// the read
@@ -276,15 +366,7 @@ fn write_tracks(
         None => DEFAULT_TIMESTAMP_SCALE,
     };
 
-    let mut writing = Vec::with_capacity(checked.len());
-    for track in checked {
-        let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&track.frames_path)?);
-        writing.push(Writing {
-            writer: Writer::new(track.framing, track.track.number, &track.track.label, out)?,
-            track: track.track,
-        });
-    }
-
+    let mut writing = open_writers(checked)?;
     let mut warnings = Vec::new();
     if let Some(first) = layout.first_cluster {
         let segment = layout.segment.data_at();
@@ -313,9 +395,7 @@ fn write_tracks(
         warnings.extend(clusters.take_warnings());
     }
 
-    for track in writing {
-        warnings.extend(track.writer.finish(&track.track.label)?);
-    }
+    warnings.extend(finish_writers(writing)?);
 
     Ok(warnings)
 }
@@ -540,11 +620,11 @@ mod tests {
         std::fs::write(&input, matroska(segment)).unwrap();
         let extraction = |place| SourceExtraction {
             source: input.clone(),
-            tracks: Vec::new(),
             attachments: vec![AttachmentExtraction {
                 place,
                 path: dir.path().join(format!("{place}.out")),
             }],
+            ..SourceExtraction::default()
         };
 
         extract(&extraction(2), &mut |_| {}, &AtomicBool::new(false)).unwrap();
