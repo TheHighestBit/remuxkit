@@ -74,11 +74,15 @@ fn read_track<R: Read + Seek>(
         Err(EntryError::Refused(refusal)) => Err(refusal),
         Err(EntryError::Read(error)) => return Err(error),
     };
-    // mkvmerge may mux a track that has no entry. Its samples are its
-    // blocks, since only PCM is packed by chunks
+    // mkvmerge may mux a track that has no entry. It reads a chunk at a
+    // time when `stsz` gives every sample one size (`r_qtmp4.cpp:2809-2813`)
+    let refused_entry_packing = match track.tables.constant_size() {
+        Some(size) => Packing::Chunks { sample_bytes: size },
+        None => Packing::Samples,
+    };
     let packing = entry
         .as_ref()
-        .map_or(Packing::Samples, |entry| entry.packing);
+        .map_or(refused_entry_packing, |entry| entry.packing);
     let clock = TrackClock::of(track, movie.timescale, packing);
     let entry = entry.as_ref();
     let codec = entry.ok().and_then(video_codec);

@@ -262,6 +262,54 @@ fn a_track_the_table_has_no_row_of_keeps_its_number_and_its_clock() {
     assert_eq!(facts(unread).start_nanos, Some(0));
 }
 
+/// mkvmerge reads a chunk at a time of a track whose `stsz` gives every
+/// sample one size. It passes an entry it has no packetizer of through
+#[test]
+fn a_track_the_table_has_no_row_of_counts_its_chunks_when_its_samples_are_of_one_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = sound_entry(b"ulaw", 0, 1, 8, 8000, &[]);
+    let samples = (0..12).map(|n| Mp4Sample::new(&[n], 1)).collect();
+    let mut ulaw = Mp4Track::new(1, b"soun", entry, 8000, samples);
+    ulaw.constant_size = true;
+    // chunks of 5, 5 and 2 samples
+    ulaw.chunk_sizes = vec![5];
+    let info = probed_mp4(dir.path(), vec![ulaw]);
+
+    let ulaw = common(numbered(&info, 1));
+    assert_eq!((ulaw.codec_id.as_deref(), ulaw.frames), (None, Some(3)));
+}
+
+/// ffmpeg writes µ-law into a MOV as samples of one byte, in chunks
+/// between the video's. Runs with MKVToolNix in tools/. mkvmerge writes a
+/// block for each chunk
+#[test]
+fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
+    let Some(mkvmerge) = dev_tool("mkvmerge") else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let picture = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=3"];
+    let sound = ["-f", "lavfi", "-i", "sine=sample_rate=8000:duration=3"];
+    let codecs = ["-c:v", "mpeg4", "-c:a", "pcm_mulaw"];
+    let args = [&picture[..], &sound, &codecs].concat();
+    let path = ffmpeg_to_file(dir.path(), "ulaw.mov", &args);
+    let info = probed(&path);
+    let ulaw = common(&info.tracks[1]);
+    assert_eq!(ulaw.codec_id, None);
+    let frames = ulaw.frames.expect("the reader's count");
+    assert!(frames < 24_000, "{frames} of 24,000 samples");
+
+    let output = dir.path().join("out.mkv");
+    let (input_text, output_text) = (path.to_string_lossy(), output.to_string_lossy());
+    run_mkvmerge(&mkvmerge, &["-q", "-o", &output_text, &input_text]);
+    let remuxed = probed(&output);
+    assert_eq!(common(&remuxed.tracks[1]).frames, Some(frames));
+    let spec = RemuxSpec::keeping_all(&info, &path, &output);
+    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed);
+    assert!(found.is_empty(), "{found:?}");
+}
+
 #[test]
 fn a_refused_edit_list_leaves_a_track_without_a_clock() {
     let info = probed_built_file();

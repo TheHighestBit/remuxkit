@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 
 use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
 use super::graph::{Graph, Node};
-use super::mkvmerge_move::{ffmpeg_first_frame_shift_nanos, mkvmerge_move_nanos};
+use super::mkvmerge_move::{
+    ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, mkvmerge_move_nanos,
+    reader_starts_kept_tracks,
+};
+use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
 use super::video_encode_check::FRAME_RATE_SLACK;
 use super::{Step, encode, patch_gpu_stream};
@@ -1303,7 +1307,9 @@ pub(crate) struct Lowered {
 /// tracks of a source are taken from that source's scratch file, in the
 /// order `scratches` lists them. Every scratch file becomes an extra. A
 /// moved track's `Keep` edits become its source track's values, since the
-/// scratch file has nothing to keep.
+/// scratch file has nothing to keep. A video copied from an MP4 file beside
+/// another track of the file can be read from the file again, as an extra
+/// of its own (`read_mp4_videos_alone`)
 pub(crate) fn lower(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
@@ -1433,22 +1439,47 @@ pub(crate) fn lower(
         scratch_matroska.push(source);
     }
 
+    let video_inputs = read_mp4_videos_alone(spec, &mut lowered, &mut probes);
+
     // mkvmerge shifts an MP4's times so that the earliest track it reads
     // from the file starts at 0. An encoded or converted track is read
     // from its scratch file instead. When that track was the MP4's
     // earliest, mkvmerge shifts the MP4's other tracks further than a
-    // plain remux would. A sync on those tracks fixes that.
-    // The scratch files already hold the times of a plain remux. mkvmerge
-    // takes a sync in whole milliseconds, the nearest to the gap
+    // plain remux would. A sync on those tracks fixes that. A video read
+    // in an input of its own is shifted by its own start. A sync on each
+    // input of the MP4 fixes that too. The scratch files already hold the
+    // times of a plain remux. mkvmerge takes a sync in whole milliseconds,
+    // the nearest to the gap
     let mut moved_ms = Vec::new();
-    let sources = spec.extras.len() + 1;
-    for (source, probe) in probes.iter().enumerate().take(sources) {
-        let read = || lowered.tracks.iter().filter(move |t| t.source == source);
+    // each input as its file id in `lowered`, with the file id in `spec`
+    // of the file it reads
+    let spec_files = (0..=spec.extras.len()).map(|source| (source, source));
+    let videos_alone = (video_inputs.iter()).map(|input| (input.file, input.source));
+    for (file, source) in spec_files.chain(videos_alone) {
+        let read = || lowered.tracks.iter().filter(move |t| t.source == file);
         if read().next().is_none() {
             continue;
         }
-        let plain = mkvmerge_move_nanos(spec, probe, source);
-        let actual = mkvmerge_move_nanos(&lowered, probe, source);
+
+        // the sync is the difference of two moves of one clock. They take
+        // the reader's when it starts every track of both. Otherwise they
+        // take ffprobe's starts
+        let (source_probe, input_probe) = (&probes[source], &probes[file]);
+        let by_reader = reader_starts_kept_tracks(spec, source_probe, source)
+            && reader_starts_kept_tracks(&lowered, input_probe, file);
+        let move_nanos = match by_reader {
+            true => mkvmerge_move_nanos,
+            false => ffprobe_move_nanos,
+        };
+        let plain = move_nanos(spec, source_probe, source);
+        let actual = move_nanos(&lowered, input_probe, file);
+        // the reader starts every track of a file read in two inputs. No
+        // input's earliest track is then before the file's
+        let read_twice = video_inputs.iter().any(|input| input.source == source);
+        debug_assert!(
+            !read_twice || plain >= actual,
+            "a negative sync on input {file} of file {source}"
+        );
         let ms = mkvmerge::nearest_signed_millis(plain.saturating_sub(actual));
         if ms != 0 {
             moved_ms.extend(read().map(|t| (t.track_ref(), ms)));

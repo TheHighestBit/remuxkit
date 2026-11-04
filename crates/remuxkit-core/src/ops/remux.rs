@@ -158,21 +158,25 @@ pub(crate) fn verify(
 
         // a copy holds every frame of its source. A Matroska source counts
         // them in its statistics, which a stale length tag does not
-        // mislead. mkvmerge drops a cut-off last frame and repacks PCM, so
-        // a frame or a short run of them may go. Otherwise, and for MP4,
-        // the stored length is checked. mkvmerge leaves out the frames after
-        // the last keyframe of some MP4 files
+        // mislead. remuxkit's reader counts the blocks of an MP4 track
+        // whose sample entry it reads. mkvmerge writes each of them. A
+        // video that mkvmerge reads beside other tracks of its MP4 can lose
+        // its last GOP. mkvmerge drops a cut-off last frame and repacks
+        // PCM, so a frame or a short run of them may go. Without a count,
+        // the stored length is checked
         let copied = written_anew && intents.is_none();
         let source = probe.and_then(|p| p.track(selected.id)).map(|(_, c)| c);
         let container = probe.map(|p| &p.container);
         let media = matches!(kind, TrackKind::Video | TrackKind::Audio);
         let matroska = container.is_some_and(ContainerInfo::is_matroska);
+        let mp4 = container.is_some_and(ContainerInfo::is_mp4);
+        let mp4_entry = mp4 && source.is_some_and(|c| c.codec_id.is_some());
         let pcm = source
             .and_then(|c| c.codec_id.as_deref())
             .is_some_and(|id| id.starts_with("A_PCM/"));
         let counted = (source.and_then(|c| c.frames)).zip(common.frames);
         match counted {
-            Some((frames, actual)) if copied && media && matroska && !pcm => {
+            Some((frames, actual)) if copied && media && (matroska || mp4_entry) && !pcm => {
                 let missing = frames.saturating_sub(actual);
                 let missing_secs = source
                     .and_then(|c| c.duration_secs)
@@ -182,7 +186,7 @@ pub(crate) fn verify(
                     out.push(diverged("frames", frames.to_string(), actual.to_string()));
                 }
             }
-            _ if copied && media && (matroska || container.is_some_and(ContainerInfo::is_mp4)) => {
+            _ if copied && media && (matroska || mp4) => {
                 if let Some((shortest, _)) = source.and_then(encode::length_bounds)
                     && let Some(actual) = common.duration_secs
                     && shortest - actual > COPY_SHORTFALL_SECS
@@ -555,6 +559,112 @@ mod tests {
         source.container.format = Some("aac".to_owned());
         let spec = RemuxSpec::keeping_all(&source, "in.aac", "out.mkv");
         assert!(check(&source, &spec, timed(59.0, 0.4, None)).is_empty());
+    }
+
+    /// A track of `index` that lasts `duration` seconds from 0, of `frames`
+    fn lasting(index: u32, duration: f64, frames: Option<u64>) -> TrackCommon {
+        TrackCommon {
+            duration_secs: Some(duration),
+            start_secs: Some(0.0),
+            frames,
+            ..common(index)
+        }
+    }
+
+    /// `lasting`, with the CodecID remuxkit's MP4 reader gives the track's
+    /// sample entry
+    fn read_entry(index: u32, codec_id: &str, duration: f64, frames: u64) -> TrackCommon {
+        TrackCommon {
+            codec_id: Some(codec_id.to_owned()),
+            ..lasting(index, duration, Some(frames))
+        }
+    }
+
+    /// A video track of `video_common` and an audio track of
+    /// `audio_common`
+    fn video_and_audio(video_common: TrackCommon, audio_common: TrackCommon) -> Vec<Track> {
+        let mut video_track = video(0);
+        *video_track.common_mut().unwrap() = video_common;
+
+        vec![video_track, audio(audio_common)]
+    }
+
+    /// What verify finds in a copy of the tracks `source` of an MP4 file,
+    /// when the copy holds `output`
+    fn mp4_copy_divergences(source: Vec<Track>, output: Vec<Track>) -> Vec<String> {
+        let mut source = info(source);
+        source.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let spec = RemuxSpec::keeping_all(&source, "in.mp4", "out.mkv");
+
+        lines(&verify(&spec, &plan_context(&source), &info(output)))
+    }
+
+    /// remuxkit's reader counts the blocks of an MP4 track whose sample
+    /// entry it reads. mkvmerge writes them all
+    #[test]
+    fn an_mp4_copy_holds_every_frame_its_reader_counts() {
+        let source = || {
+            video_and_audio(
+                read_entry(0, "V_MPEGH/ISO/HEVC", 3.0, 72),
+                read_entry(1, "A_AAC", 3.0, 142),
+            )
+        };
+        let copy = |video_frames, audio_frames| {
+            video_and_audio(
+                lasting(0, 3.0, Some(video_frames)),
+                lasting(1, 3.0, Some(audio_frames)),
+            )
+        };
+
+        assert_eq!(
+            mp4_copy_divergences(source(), copy(72, 142)),
+            Vec::<String>::new()
+        );
+        // mkvmerge's MP4 reader loses the frames after the last keyframe of a
+        // video read beside a track that ends first
+        assert_eq!(
+            mp4_copy_divergences(source(), copy(45, 142)),
+            ["track 0 frames: expected 72, got 45"]
+        );
+        assert_eq!(
+            mp4_copy_divergences(source(), copy(72, 94)),
+            ["track 1 frames: expected 142, got 94"]
+        );
+    }
+
+    /// The reader counts no block of a track it does not time
+    #[test]
+    fn an_mp4_track_without_the_readers_count_is_checked_by_its_length() {
+        let source = video_and_audio(lasting(0, 3.0, None), lasting(1, 3.0, None));
+        let output = video_and_audio(lasting(0, 1.9, Some(45)), lasting(1, 3.0, Some(142)));
+
+        assert_eq!(
+            mp4_copy_divergences(source, output),
+            ["track 0 duration: expected 3.000 s, got 1.900 s"]
+        );
+    }
+
+    /// The reader refuses the audio's sample entry. mkvmerge may write such
+    /// a track in other blocks than those the reader counts
+    #[test]
+    fn an_mp4_track_whose_entry_the_reader_refuses_is_checked_by_its_length() {
+        let hevc = || read_entry(0, "V_MPEGH/ISO/HEVC", 3.0, 72);
+        let source = || video_and_audio(hevc(), lasting(1, 3.0, Some(24_064)));
+        let copy = |audio_duration| {
+            video_and_audio(
+                lasting(0, 3.0, Some(72)),
+                lasting(1, audio_duration, Some(70)),
+            )
+        };
+
+        assert_eq!(
+            mp4_copy_divergences(source(), copy(3.0)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mp4_copy_divergences(source(), copy(2.0)),
+            ["track 1 duration: expected 3.000 s, got 2.000 s"]
+        );
     }
 
     #[test]

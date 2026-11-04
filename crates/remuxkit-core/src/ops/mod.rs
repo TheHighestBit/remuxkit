@@ -23,6 +23,9 @@ pub(crate) mod graph;
 mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
+mod mp4_video_inputs;
+#[cfg(test)]
+mod mp4_video_inputs_tests;
 mod patch_gpu_stream;
 pub(crate) mod positions;
 pub(crate) mod remux;
@@ -243,8 +246,9 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             let lowered = transform::lower(spec, probes, &converted, &scratches);
             let kept = &lowered.spec.tracks;
             // mkvmerge opens the input and every extra with a kept track,
-            // the converted streams and the encoded tracks among them. It
-            // also opens the timestamps file of each carried stream
+            // the converted streams and the encoded tracks among them. An
+            // MP4 whose video is read alone is opened twice. mkvmerge also
+            // opens the timestamps file of each carried stream
             let sources = lowered
                 .spec
                 .sources()
