@@ -1,17 +1,32 @@
 mod audio_facts;
 mod av1;
+mod coded_headers;
+pub(crate) mod colour_names;
 mod convert;
+pub mod details;
+#[cfg(test)]
+mod details_tests;
 pub mod display;
+mod ffprobe_object;
+mod level;
 mod matroska_identity;
 mod mp4_covers;
 mod types;
 
+pub use coded_headers::CodedHeaders;
+pub(crate) use coded_headers::some_values;
+pub(crate) use ffprobe_object::member;
+pub use ffprobe_object::{FfprobeMembers, FfprobeObject, FfprobeValue};
+pub(crate) use level::CodedLevel;
+pub use level::{Tier, VideoLevel};
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
 
 use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 
 use crate::backends::{ffmpeg, ffprobe, mkvmerge};
 use crate::dovi::{self, StreamFormat};
@@ -168,6 +183,10 @@ pub async fn detect_crop(
 /// - An AV1 track gets what it carries in its own stream, and whether it
 ///   is scalable. One read of its first unit gives all three. In a
 ///   Matroska file, the read needs the track's number from its entry.
+/// - An HEVC track gets the level, the tier and the colour of its first SPS,
+///   and the static values of its first access unit's SEI. An AV1 track
+///   gets those of its sequence header and of its first unit's metadata
+///   OBUs.
 /// - A bare HEVC stream gets its frame duration from its first SPS.
 async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackStart)> {
     let Some(format) = StreamFormat::of(&info.container) else {
@@ -191,18 +210,23 @@ async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackS
                 }
                 (VideoCodec::Av1, StreamFormat::Matroska, None) => TrackStart::default(),
                 (VideoCodec::Av1, StreamFormat::Ivf, _) => av1::read_ivf_track_start(&input),
-                (VideoCodec::Hevc, StreamFormat::Raw, _) => {
-                    let start = dovi::bare_hevc_start(&input);
+                // a bare stream of this format is HEVC
+                (VideoCodec::Av1, StreamFormat::Raw, _) => TrackStart::default(),
+                (VideoCodec::Hevc, format, number) => {
+                    let start = dovi::hevc_track_start(&input, format, number);
+                    // without its number, a Matroska track's read is of the
+                    // file's first HEVC track, which need not be this one.
+                    // Its RPU says what it always said: a file of one HEVC
+                    // track is the usual case
+                    let own = format != StreamFormat::Matroska || number.is_some();
                     TrackStart {
                         rpu: start.rpu,
                         frame_duration: start.frame_duration,
+                        level: start.level.filter(|_| own),
+                        coded: start.coded.filter(|_| own),
                         ..TrackStart::default()
                     }
                 }
-                _ => TrackStart {
-                    rpu: dovi::first_rpu(&input, format, codec, number),
-                    ..TrackStart::default()
-                },
             };
             (nth, read)
         });
@@ -231,11 +255,17 @@ fn attach_track_starts(tracks: &mut [Track], starts: Vec<(usize, TrackStart)>) {
         if let Some(nanoseconds) = start.frame_duration {
             convert::attach_frame_duration(tracks, nth, nanoseconds);
         }
+        if let Some(level) = start.level {
+            convert::attach_coded_level(tracks, nth, level);
+        }
+        if let Some(coded) = start.coded {
+            convert::attach_coded_headers(tracks, nth, coded);
+        }
     }
 }
 
-/// What the probe reads of the start of a video track: its first RPU, and
-/// what an AV1 track's first unit and av1C say
+/// What the probe reads of the start of a video track: its first RPU, its
+/// level, and what an AV1 track's first unit and av1C say
 #[derive(Debug, Default, PartialEq)]
 struct TrackStart {
     rpu: Option<RpuInfo>,
@@ -245,6 +275,11 @@ struct TrackStart {
     scalable: bool,
     /// Nanoseconds a frame of a bare HEVC stream lasts, by its first SPS
     frame_duration: Option<u64>,
+    /// The level and the tier that the stream's own headers code
+    level: Option<CodedLevel>,
+    /// What the stream's own headers code of its colour and its static
+    /// HDR10 values
+    coded: Option<CodedHeaders>,
 }
 
 /// What the probe reads of a container itself, beside ffprobe
@@ -383,18 +418,49 @@ fn writing_app(container_read: Option<&ContainerRead>) -> Option<&str> {
     }
 }
 
+/// The first frame of ffprobe's `json`. Its `object` is the frame as
+/// ffprobe printed it
 fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
     #[derive(serde::Deserialize)]
     struct Doc {
         #[serde(default)]
-        frames: Vec<RawFrame>,
+        frames: Vec<FfprobeValue>,
     }
 
-    serde_json::from_slice::<Doc>(json)
+    let first = serde_json::from_slice::<Doc>(json)
         .ok()?
         .frames
         .into_iter()
-        .next()
+        .next()?;
+    let frame = RawFrame::deserialize(&first.to_json()).ok()?;
+
+    Some(RawFrame {
+        object: object_of(first),
+        ..frame
+    })
+}
+
+/// Each stream of ffprobe's `json` as ffprobe printed it, in the order of
+/// the streams. Empty for a document that cannot be read
+fn stream_objects(json: &[u8]) -> Vec<Option<FfprobeObject>> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        streams: Vec<FfprobeValue>,
+    }
+
+    match serde_json::from_slice::<Doc>(json) {
+        Ok(doc) => doc.streams.into_iter().map(object_of).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `value` when it is an object
+fn object_of(value: FfprobeValue) -> Option<FfprobeObject> {
+    match value {
+        FfprobeValue::Object(members) => Some(std::sync::Arc::new(members)),
+        FfprobeValue::Scalar(_) | FfprobeValue::Array(_) => None,
+    }
 }
 
 /// The streams and the format of ffprobe's `json`. `writing_app` is the
@@ -410,6 +476,11 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
         .filter(|s| convert::statistics_stale(s, duration, writing_app))
         .for_each(convert::drop_statistics);
     let mkvmerge_reads = mkvmerge::reads(raw.format.format_name.as_deref(), &raw.streams);
+    let mut objects = stream_objects(json).into_iter();
+    let streams = raw
+        .streams
+        .into_iter()
+        .map(|s| (s, objects.next().flatten()));
 
     Ok(MediaInfo {
         container: ContainerInfo {
@@ -418,11 +489,15 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
         },
         // ffprobe presents attachments as streams, so we throw those away.
         // The container's own read picks attachments up later.
-        tracks: raw
-            .streams
-            .into_iter()
-            .filter(|s| s.codec_type != "attachment" && s.disposition.attached_pic == 0)
-            .map(Track::from)
+        tracks: streams
+            .filter(|(s, _)| s.codec_type != "attachment" && s.disposition.attached_pic == 0)
+            .map(|(s, object)| {
+                let mut track = Track::from(s);
+                if let Some(common) = track.common_mut() {
+                    common.ffprobe = object;
+                }
+                track
+            })
             .collect(),
         attachments: Vec::new(),
     })

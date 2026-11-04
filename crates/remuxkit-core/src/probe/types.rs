@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use super::{CodedHeaders, FfprobeObject, VideoLevel};
+
 /// Represents one stream element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawStream {
@@ -230,6 +232,11 @@ pub struct RawFrame {
 
     #[serde(default)]
     pub side_data_list: Vec<RawFrameSideData>,
+
+    /// The whole frame as ffprobe printed it, set beside the fields read
+    /// from it
+    #[serde(skip)]
+    pub object: Option<FfprobeObject>,
 }
 
 /// Side data attached to a decoded frame.
@@ -425,6 +432,10 @@ pub struct TrackCommon {
     /// MaxBlockAdditionID other than 0
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub block_additions: bool,
+    /// What ffprobe printed of the stream, whole and in its order. ffprobe
+    /// itself prints it, so `--json` leaves it out
+    #[serde(skip)]
+    pub ffprobe: Option<FfprobeObject>,
 }
 
 /// A ContentEncoding of a Matroska entry
@@ -505,6 +516,9 @@ pub struct VideoTrack {
     /// The codec profile the stream declares by ffprobe's name, such as
     /// `Main 10`
     pub profile: Option<String>,
+    /// ffprobe gives the level. The stream's own headers give the tier,
+    /// and their level takes the place of ffprobe's
+    pub level: Option<VideoLevel>,
     pub frame_rate: Option<Rational>, // r_frame_rate
     pub color: ColorInfo,
     pub chroma_location: Option<String>, // "left", "topleft"
@@ -515,6 +529,10 @@ pub struct VideoTrack {
     /// What the track's first RPU says. `None` when there is none, or
     /// the stream could not be read
     pub rpu: Option<RpuInfo>,
+    /// What the stream's own headers code of its colour and its static
+    /// HDR10 values. `None` when the probe did not read the stream: the
+    /// stream of an MP4 or a TS file, and one that cannot be read
+    pub coded: Option<CodedHeaders>,
     /// What the track's entry declares, see `TrackHeader`. `None` when the
     /// file has no entry for the track
     pub header: Option<TrackHeader>,
@@ -690,9 +708,11 @@ impl std::fmt::Display for HeaderValue {
     }
 }
 
-/// Ground truth decoded from the first video frame, as opposed to the
-/// declared stream/container metadata. The frames of a Matroska AV1 track
-/// carry the container's mastering display and siting, see `Av1InBand`
+/// What ffmpeg decodes of the first video frame. ffmpeg fills what the
+/// stream leaves out from the container: the colour, the mastering display,
+/// the light level and the siting. So the frame cannot show what only the
+/// container declares. `VideoTrack::coded` holds what the stream's own
+/// headers code, and `Av1InBand` what an AV1 track carries
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct BitstreamInfo {
     pub hdr10plus: bool,          // SMPTE 2094-40 dynamic metadata SEI present
@@ -707,6 +727,10 @@ pub struct BitstreamInfo {
     /// the container's
     pub chroma_location: Option<String>,
     pub interlaced: bool,
+    /// What ffprobe printed of the frame, whole and in its order. ffprobe
+    /// itself prints it, so `--json` leaves it out
+    #[serde(skip)]
+    pub ffprobe_frame: Option<FfprobeObject>,
 }
 
 /// A disagreement between declared (container/stream) metadata and what the

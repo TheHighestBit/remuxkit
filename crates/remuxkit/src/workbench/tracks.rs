@@ -11,11 +11,11 @@ use remuxkit_core::warnings::Warning;
 use super::attachments::attachments_section;
 use super::processing::{Scope, class_wide};
 use super::rows::{
-    CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT, OptionalColumns,
+    CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, INFO, LANG, NAME_X, OP, OUT, OptionalColumns,
     ROW_PAD, SIZE, SIZE_INSET, STRIP_PADDING, TrackRow, Widest, audio_row, derived_row, op_cell,
     subtitle_row, track_row, video_row,
 };
-use super::update::{extractable, track};
+use super::update::{extractable, probed_track};
 use super::{Message, State, TRACKS, keys};
 use crate::covers::Covers;
 use crate::files::{self, Edits};
@@ -73,6 +73,7 @@ pub(super) fn tracks<'a>(
             },
         };
         row.id = r;
+        row.details = derived.is_none();
         row.cursor = state.cursor_shown
             && r.is_some_and(|r| state.cursor == Some(keys::CursorRow::Track(r)));
         row.derived_from = derived.map(TrackRef::base);
@@ -120,7 +121,7 @@ pub(super) fn tracks<'a>(
     };
     // the selectable tracks as the user has ordered them, then the input's rest
     for r in &edits.order {
-        if let Some(t) = track(sources, *r) {
+        if let Some(t) = probed_track(sources, *r) {
             place(Some(*r), t);
         }
     }
@@ -213,6 +214,7 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
     };
     let mut line = row![
         space().width(HANDLE),
+        space().width(INFO),
         label("OUT").width(OUT).center(),
         label("NAME").width(Fill),
     ]

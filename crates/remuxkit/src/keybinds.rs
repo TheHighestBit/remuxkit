@@ -71,6 +71,7 @@ const TABLE: Group = (
         (&["A"], "add tracks or files"),
         (&["delete"], "remove an added track or file"),
         (&["enter"], "processing"),
+        (&["I"], "details"),
         (&["F2"], "rename"),
     ],
 );

@@ -9,6 +9,7 @@ mod jobs;
 mod keybinds;
 mod licences;
 mod theme;
+mod track_details;
 mod widgets;
 mod workbench;
 

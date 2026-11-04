@@ -48,6 +48,10 @@ enum Cli {
         /// Print the probe result as JSON
         #[arg(long)]
         json: bool,
+
+        /// After the table, print everything the probe knows of each track
+        #[arg(long, conflicts_with = "json")]
+        details: bool,
     },
 
     /// Produce a new MKV from an existing one, or from bare streams
@@ -1332,10 +1336,11 @@ async fn run() -> anyhow::Result<()> {
             tools,
             color,
             json,
+            details,
         } => {
             apply_color(color);
             let tools = tools.verified().await?;
-            commands::probe::run(&tools, &path, json).await?;
+            commands::probe::run(&tools, &path, json, details).await?;
         }
         Cli::Remux {
             path,

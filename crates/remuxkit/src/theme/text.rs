@@ -1,6 +1,7 @@
 use iced::Color;
 use iced::widget::text::{Catalog, Style, StyleFn};
 use remuxkit_core::probe::TrackKind;
+use remuxkit_core::probe::details::FieldValue;
 
 use super::Theme;
 
@@ -92,6 +93,35 @@ pub fn danger(theme: &Theme) -> Style {
 pub fn color(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
     move |theme| Style {
         color: Some(pick(theme)),
+    }
+}
+
+/// A field's name on a track's details page. A group's name heads the
+/// fields under it, so it is `text_soft`
+pub fn detail_name(value: &FieldValue) -> fn(&Theme) -> Style {
+    match value {
+        FieldValue::Group => soft,
+        FieldValue::Text(_) | FieldValue::Unknown => dim,
+    }
+}
+
+/// A field's value on a track's details page. An unknown value is
+/// `text_dim`
+pub fn detail_value(value: &FieldValue) -> fn(&Theme) -> Style {
+    match value {
+        FieldValue::Text(_) => soft,
+        FieldValue::Unknown | FieldValue::Group => dim,
+    }
+}
+
+/// A source's value in a compared row of a track's details page. A value
+/// is in the warning colour while its row's sources disagree. A source
+/// that gives no value is `text_dim`
+pub fn compared_value(known: bool, differs: bool) -> fn(&Theme) -> Style {
+    match (known, differs) {
+        (false, _) => dim,
+        (true, true) => warning,
+        (true, false) => soft,
     }
 }
 

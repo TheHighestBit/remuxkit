@@ -26,6 +26,7 @@ use crate::files::{
 use crate::focus::{Area, Focus, RAIL};
 use crate::jobs;
 use crate::licences;
+use crate::track_details;
 use crate::workbench;
 
 impl App {
@@ -40,11 +41,15 @@ impl App {
             Message::EnterProcessing(stops) => self.on_enter_processing(stops),
             Message::OpenLicences => self.open_page(Page::Licences(licences::State::default())),
             Message::OpenKeybinds => self.open_page(Page::Keybinds),
-            Message::Licences(licences::Message::Close) | Message::CloseKeybinds => {
-                self.close_page()
-            }
+            Message::Licences(licences::Message::Close)
+            | Message::CloseKeybinds
+            | Message::TrackDetails(track_details::Message::Close) => self.close_page(),
             Message::Licences(message) => match &mut self.page {
                 Some(Page::Licences(licences)) => licences.update(message).map(Message::Licences),
+                _ => Task::none(),
+            },
+            Message::TrackDetails(message) => match &mut self.page {
+                Some(Page::TrackDetails(page)) => page.update(message).map(Message::TrackDetails),
                 _ => Task::none(),
             },
             Message::EnterPage(stops) => self.on_enter_page(stops),
@@ -106,7 +111,12 @@ impl App {
                     return Task::none();
                 }
 
+                let mut closed = Task::none();
                 if self.active == Some(id) {
+                    // the details are of the file's tracks
+                    if matches!(self.page, Some(Page::TrackDetails(_))) {
+                        closed = self.close_page();
+                    }
                     // the next file takes over, or the previous one at the end
                     let ids: Vec<FileId> = self.files.iter().map(|f| f.id).collect();
                     let at = ids.iter().position(|i| *i == id);
@@ -130,7 +140,7 @@ impl App {
                     };
                 }
 
-                Task::none()
+                closed
             }
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
                 self.panes.resize(split, ratio);
@@ -149,6 +159,12 @@ impl App {
                 move |parent| pick_extra(parent, kind),
                 move |id, paths| Message::ExtraPicked(id, kind, paths),
             ),
+            Message::Workbench(workbench::Message::Details(track)) => {
+                // the cursor goes to the row, as a press on its other
+                // controls takes it there
+                let pointed = self.move_table_cursor(workbench::Message::Details(track));
+                Task::batch([pointed, self.open_details(track)])
+            }
             Message::Workbench(workbench::Message::AddAttachment) => {
                 self.pick_for_active(pick_attachments, Message::AttachmentsPicked)
             }
@@ -461,15 +477,7 @@ impl App {
             }
             // a move of the cursor edits nothing, so it needs no new plan
             Message::Workbench(message) if workbench::only_moves_cursor(&message) => {
-                let session = self.active.and_then(|id| self.files.get(id));
-                match session.map(|file| &file.probe) {
-                    Some(Probe::Ready(session)) => {
-                        let (edits, context) = (session.edits(), session.context());
-                        workbench::move_cursor(&mut self.workbench, edits, context, message)
-                            .map(Message::Workbench)
-                    }
-                    _ => Task::none(),
-                }
+                self.move_table_cursor(message)
             }
             Message::Workbench(message) => {
                 // a crop typed by hand and a switched encode are newer than
@@ -799,6 +807,20 @@ impl App {
             }
             None => Task::done(done(T::default())),
         })
+    }
+
+    /// Moves the table's cursor in the open file as `message` asks. The
+    /// message edits nothing, so the file needs no new plan
+    fn move_table_cursor(&mut self, message: workbench::Message) -> Task<Message> {
+        let session = self.active.and_then(|id| self.files.get(id));
+        match session.map(|file| &file.probe) {
+            Some(Probe::Ready(session)) => {
+                let (edits, context) = (session.edits(), session.context());
+                workbench::move_cursor(&mut self.workbench, edits, context, message)
+                    .map(Message::Workbench)
+            }
+            _ => Task::none(),
+        }
     }
 
     /// A section's `+` dialog, only while the active file takes edits;

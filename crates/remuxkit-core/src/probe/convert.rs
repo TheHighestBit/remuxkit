@@ -1,5 +1,10 @@
+use serde::Deserialize;
+
 use super::audio_facts::{AudioFactsCodec, read_audio_facts};
+use super::colour_names::{matrix_name, matroska_range_name, primaries_name, transfer_name};
+use super::level::{CodedLevel, VideoLevel};
 use super::types::*;
+use super::{CodedHeaders, FfprobeMembers, member};
 use crate::backends::ffprobe;
 use crate::spec::VideoCodec;
 
@@ -46,6 +51,7 @@ impl From<RawFrame> for BitstreamInfo {
                 range: f.color_range,
             },
             chroma_location: f.chroma_location,
+            ffprobe_frame: f.object,
         }
     }
 }
@@ -166,6 +172,27 @@ pub(crate) fn attach_av1_in_band(tracks: &mut [Track], nth: usize, in_band: Av1I
     }
 }
 
+/// Gives the `nth` video track the level and the tier that its stream's
+/// own headers code. A code with no level by the track's codec keeps
+/// ffprobe's level
+pub(crate) fn attach_coded_level(tracks: &mut [Track], nth: usize, coded: CodedLevel) {
+    let Some(video) = video_mut(tracks, nth) else {
+        return;
+    };
+
+    let level = VideoLevel::of_code(&video.common.codec, coded.code.into(), Some(coded.tier));
+    if level.is_some() {
+        video.level = level;
+    }
+}
+
+/// Gives the `nth` video track what its stream's own headers code
+pub(crate) fn attach_coded_headers(tracks: &mut [Track], nth: usize, coded: CodedHeaders) {
+    if let Some(video) = video_mut(tracks, nth) {
+        video.coded = Some(coded);
+    }
+}
+
 /// Marks the `nth` video track as a scalable AV1 stream
 pub(crate) fn mark_av1_scalable(tracks: &mut [Track], nth: usize) {
     if let Some(video) = video_mut(tracks, nth) {
@@ -210,22 +237,111 @@ fn audio_mut(tracks: &mut [Track], nth: usize) -> Option<&mut AudioTrack> {
 }
 
 impl VideoTrack {
-    /// Disagreements between declared metadata and the decoded bitstream
+    /// Disagreements between what the container declares and what the
+    /// stream carries.
+    ///
+    /// The Dolby Vision checks take the first frame's RPUs. The static
+    /// HDR10 and the colour checks take the stream's coded headers, which
+    /// the probe reads in HEVC and AV1 streams of Matroska files and bare
+    /// streams. ffmpeg fills a decoded frame's colour and static values
+    /// from the container, so the frame alone cannot show what only the
+    /// container declares. Without the coded headers, those checks take
+    /// the first frame and ffprobe's stream
     pub fn mismatches(&self, container: &ContainerInfo) -> Vec<Mismatch> {
-        let Some(bs) = &self.bitstream else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-
-        match (self.dovi.is_some(), bs.dv_rpu) {
-            (true, false) => out.push(Mismatch::DvDeclaredButNoRpu),
-            // a bare stream has no container to declare one in
-            (false, true) if !container.is_bare_stream() => {
-                out.push(Mismatch::RpuWithoutConfigRecord);
+        if let Some(bs) = &self.bitstream {
+            match (self.dovi.is_some(), bs.dv_rpu) {
+                (true, false) => out.push(Mismatch::DvDeclaredButNoRpu),
+                // a bare stream has no container to declare one in
+                (false, true) if !container.is_bare_stream() => {
+                    out.push(Mismatch::RpuWithoutConfigRecord);
+                }
+                _ => {}
             }
-            _ => {}
         }
 
+        match (&self.coded, &self.bitstream) {
+            (Some(coded), _) => self.coded_mismatches(coded, &mut out),
+            (None, Some(bs)) => self.decoded_mismatches(bs, &mut out),
+            (None, None) => {}
+        }
+
+        out
+    }
+
+    /// Adds to `out` where the container's declarations differ from
+    /// `coded`, what the stream's headers code. A value either side leaves
+    /// unspecified differs from none
+    fn coded_mismatches(&self, coded: &CodedHeaders, out: &mut Vec<Mismatch>) {
+        let header = self.header.clone().unwrap_or_default();
+        let entry_light = [header.max_content_light, header.max_frame_light];
+        let entry_mastering = [header.min_luminance, header.max_luminance];
+        let declares_static = self.hdr10.is_some()
+            || entry_light.iter().any(Option::is_some)
+            || entry_mastering.iter().any(Option::is_some);
+        if declares_static && coded.hdr10.is_none() {
+            out.push(Mismatch::Hdr10MetadataOnlyInContainer);
+        }
+
+        // the entry's code first, else what ffprobe's stream names
+        let declared = |code: Option<u64>,
+                        name_of: fn(u64) -> Option<&'static str>,
+                        named: &Option<String>| {
+            match code {
+                Some(code) => name_of(code).map(str::to_owned),
+                None => named.clone(),
+            }
+        };
+        let coded_names = coded.colour_names();
+        for (field, declared, bitstream) in [
+            (
+                "primaries",
+                declared(
+                    header.color_primaries,
+                    primaries_name,
+                    &self.color.primaries,
+                ),
+                coded_names.primaries,
+            ),
+            (
+                "transfer",
+                declared(
+                    header.color_transfer_characteristics,
+                    transfer_name,
+                    &self.color.transfer,
+                ),
+                coded_names.transfer,
+            ),
+            (
+                "matrix",
+                declared(
+                    header.color_matrix_coefficients,
+                    matrix_name,
+                    &self.color.matrix,
+                ),
+                coded_names.matrix,
+            ),
+            (
+                "range",
+                declared(header.color_range, matroska_range_name, &self.color.range),
+                coded_names.range,
+            ),
+        ] {
+            if let (Some(d), Some(b)) = (specified(declared), specified(bitstream))
+                && d != b
+            {
+                out.push(Mismatch::ColorDisagrees {
+                    field,
+                    declared: d,
+                    bitstream: b,
+                });
+            }
+        }
+    }
+
+    /// Adds to `out` where ffprobe's stream differs from `bs`, the first
+    /// frame, for a stream whose coded headers were not read
+    fn decoded_mismatches(&self, bs: &BitstreamInfo, out: &mut Vec<Mismatch>) {
         if self.hdr10.is_some() && bs.hdr10.is_none() {
             out.push(Mismatch::Hdr10MetadataOnlyInContainer);
         }
@@ -246,9 +362,12 @@ impl VideoTrack {
                 });
             }
         }
-
-        out
     }
+}
+
+/// A colour's name, unless it says that the colour is unspecified
+fn specified(name: Option<String>) -> Option<String> {
+    name.filter(|name| !matches!(name.as_str(), "unknown" | "unspecified" | "reserved"))
 }
 
 impl From<RawStream> for Track {
@@ -267,6 +386,9 @@ impl From<RawStream> for Track {
                         .and_then(|b| u8::try_from(b).ok())
                         .or_else(|| raw.pix_fmt.as_deref().and_then(pix_fmt_bit_depth)),
                     profile: raw.profile.clone(),
+                    level: (raw.codec_name.as_deref())
+                        .zip(raw.level)
+                        .and_then(|(codec, code)| VideoLevel::of_code(codec, code.into(), None)),
                     frame_rate: raw.r_frame_rate.filter(|r| r.den != 0 && r.num != 0),
                     color: ColorInfo {
                         primaries: raw.color_primaries.clone(),
@@ -280,6 +402,7 @@ impl From<RawStream> for Track {
                     hdr10: hdr10_info(&raw),
                     bitstream: None,     // attached later via frame analysis
                     rpu: None,           // attached later from the first RPU
+                    coded: None,         // read later from the stream
                     header: None,        // from the Matroska entry, attached later
                     av1_in_band: None,   // attached later from the stream
                     av1_scalable: false, // read later from the stream
@@ -328,6 +451,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         content_encoding_algorithms: None, // from the Matroska entry, attached later
         content_encodings: Vec::new(),     // from the Matroska entry, attached later
         block_additions: false,            // from the Matroska entry, attached later
+        ffprobe: None,                     // the whole stream object, attached by `parse`
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,
@@ -398,11 +522,12 @@ pub(crate) fn statistics_stale(
 /// stays: ffmpeg copies the others from its source and writes its own
 /// `DURATION`
 pub(crate) fn drop_statistics(raw: &mut RawStream) {
-    raw.tags.retain(|key, _| {
-        !["BPS", "NUMBER_OF_BYTES", "NUMBER_OF_FRAMES"]
-            .iter()
-            .any(|name| is_tag(key, name))
-    });
+    raw.tags.retain(|key, _| !is_dropped_statistics_tag(key));
+}
+
+/// Whether `key` is a statistics tag that `drop_statistics` takes out
+pub(crate) fn is_dropped_statistics_tag(key: &str) -> bool {
+    (["BPS", "NUMBER_OF_BYTES", "NUMBER_OF_FRAMES"].iter()).any(|name| is_tag(key, name))
 }
 
 fn other(raw: RawStream) -> Track {
@@ -480,10 +605,26 @@ fn dovi_info(raw: &RawStream) -> Option<DoviInfo> {
 }
 
 fn hdr10_info(raw: &RawStream) -> Option<Hdr10Info> {
+    hdr10_of_side_data(&raw.side_data_list)
+}
+
+/// The static HDR10 values that `stream` declares in its side data.
+/// `stream` is a stream as ffprobe printed it. `None` when it declares
+/// none, and when its side data cannot be read
+pub(crate) fn declared_hdr10(stream: &FfprobeMembers) -> Option<Hdr10Info> {
+    let side_data = member(stream, "side_data_list")?.to_json();
+    let side_data = Vec::<SideData>::deserialize(&side_data).ok()?;
+
+    hdr10_of_side_data(&side_data)
+}
+
+/// The static HDR10 values of a stream's `side_data`. `None` when it has
+/// neither a content light level nor a mastering display
+fn hdr10_of_side_data(side_data: &[SideData]) -> Option<Hdr10Info> {
     let mut info = Hdr10Info::default();
     let mut present = false;
 
-    for sd in &raw.side_data_list {
+    for sd in side_data {
         match sd {
             SideData::ContentLight(c) => {
                 present = true;
@@ -997,6 +1138,65 @@ mod tests {
             ..Default::default()
         });
         assert!(v.mismatches(&mkv).is_empty());
+    }
+
+    #[test]
+    fn the_coded_headers_show_what_only_the_container_declares() {
+        let mkv = ContainerInfo::default();
+        // ffmpeg fills the frame from the container, so the frame and the
+        // stream agree. The stream's own headers code neither value
+        let mut v = video(raw_video());
+        let hdr10 = Hdr10Info {
+            max_luminance: Some(1000.0),
+            ..Default::default()
+        };
+        v.hdr10 = Some(hdr10);
+        v.color.primaries = Some("bt2020".into());
+        v.bitstream = Some(BitstreamInfo {
+            hdr10: Some(hdr10),
+            color: v.color.clone(),
+            ..Default::default()
+        });
+        assert!(v.mismatches(&mkv).is_empty(), "the frame cannot tell");
+
+        v.coded = Some(CodedHeaders::default());
+        assert_eq!(
+            v.mismatches(&mkv),
+            vec![Mismatch::Hdr10MetadataOnlyInContainer],
+            "unspecified primaries disagree with none"
+        );
+
+        // the entry's code goes before ffprobe's name, and the stream's SPS
+        // codes the other primaries
+        v.header = Some(TrackHeader {
+            color_primaries: Some(1),
+            ..Default::default()
+        });
+        v.coded = Some(CodedHeaders {
+            primaries: Some(9),
+            hdr10: Some(hdr10),
+            ..Default::default()
+        });
+        assert_eq!(
+            v.mismatches(&mkv),
+            vec![Mismatch::ColorDisagrees {
+                field: "primaries",
+                declared: "bt709".into(),
+                bitstream: "bt2020".into(),
+            }]
+        );
+
+        // a light level in the entry alone counts as the container's
+        v.hdr10 = None;
+        v.header = Some(TrackHeader {
+            max_content_light: Some(1000),
+            ..Default::default()
+        });
+        v.coded = Some(CodedHeaders::default());
+        assert_eq!(
+            v.mismatches(&mkv),
+            vec![Mismatch::Hdr10MetadataOnlyInContainer]
+        );
     }
 
     #[test]

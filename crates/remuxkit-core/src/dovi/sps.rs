@@ -8,6 +8,7 @@ use hevc_parser::utils::{
 
 use super::{Failure, Nal, NalBuf};
 use crate::gpu_stream::{SpsColour, UNSPECIFIED_COLOUR};
+use crate::probe::{CodedLevel, Tier};
 
 /// The most short-term reference picture sets an SPS holds
 const MOST_SHORT_TERM_SETS: u64 = 64;
@@ -465,6 +466,89 @@ pub(crate) fn frame_duration_nanos(sps: Nal) -> Option<u64> {
     Some(1_000_000_000 * units_in_tick / time_scale)
 }
 
+/// What the VUI of an SPS signals of its samples (H.265 E.2.1)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VuiSignal {
+    /// `video_full_range_flag`. `None` without a video signal type
+    pub(crate) full_range: Option<bool>,
+    /// The colour primaries, the transfer and the matrix. `None` without a
+    /// colour description
+    pub(crate) colour: Option<[u8; 3]>,
+    /// `chroma_sample_loc_type_top_field`. `None` without chroma location
+    /// info
+    pub(crate) siting: Option<u64>,
+}
+
+/// What the VUI of `sps`, an SPS NAL with prevention bytes, signals. Each
+/// value is `None` without a VUI. `None` for an SPS that cannot be read up
+/// to the end of its chroma location info
+pub(crate) fn vui_signal(sps: Nal) -> Option<VuiSignal> {
+    fn read(t: &mut Transcriber) -> io::Result<VuiSignal> {
+        if !t.bit()? {
+            return Ok(VuiSignal::default());
+        }
+
+        // aspect_ratio_idc 255 is followed by the sample aspect's two sides
+        if t.bit()? && t.bits(8)? == 255 {
+            t.bits(32)?;
+        }
+        // overscan_appropriate_flag follows overscan_info_present_flag
+        if t.bit()? {
+            t.bit()?;
+        }
+        let mut signal = VuiSignal::default();
+        if t.bit()? {
+            // video_format
+            t.bits(3)?;
+            signal.full_range = Some(t.bit()?);
+            if t.bit()? {
+                let mut code = || t.bits(8).map(|code| code as u8);
+                signal.colour = Some([code()?, code()?, code()?]);
+            }
+        }
+        if t.bit()? {
+            signal.siting = Some(t.code()?);
+            // chroma_sample_loc_type_bottom_field
+            t.code()?;
+        }
+
+        Ok(signal)
+    }
+
+    let rbsp = clear_start_code_emulation_prevention_3_byte(sps);
+    let mut t = Transcriber::at_vui(&rbsp).ok()?;
+
+    read(&mut t).ok()
+}
+
+/// The byte of an SPS's RBSP that holds `general_tier_flag`. The NAL
+/// header comes first, then a byte of the VPS id, the sub-layer count and
+/// the nesting flag (H.265 7.3.2.2)
+const TIER_BYTE: usize = 3;
+
+/// The bit of [`TIER_BYTE`] that is `general_tier_flag`, after the two bits
+/// of `general_profile_space`
+const TIER_BIT: u8 = 0x20;
+
+/// The byte of an SPS's RBSP that holds `general_level_idc`. The general
+/// profile's 88 bits come before it (H.265 7.3.3)
+const LEVEL_BYTE: usize = 14;
+
+/// The tier and the `general_level_idc` of `sps`, an SPS NAL with
+/// prevention bytes. `None` for an SPS too short to hold them
+pub(crate) fn coded_level(sps: Nal) -> Option<CodedLevel> {
+    let rbsp = clear_start_code_emulation_prevention_3_byte(sps);
+    let tier = match rbsp.get(TIER_BYTE)? & TIER_BIT {
+        0 => Tier::Main,
+        _ => Tier::High,
+    };
+
+    Some(CodedLevel {
+        code: *rbsp.get(LEVEL_BYTE)?,
+        tier,
+    })
+}
+
 /// The `vui_num_units_in_tick` and the `vui_time_scale` of the VUI (H.265
 /// E.2.1) that `t` reads next. `t` is at the VUI's presence flag. `None`
 /// without a VUI, and without timing
@@ -546,28 +630,9 @@ pub(crate) mod tests {
     /// `sps`, then the top field's siting. Each is `None` when the VUI
     /// leaves it out
     pub(crate) fn vui_colour(sps: Nal) -> (Option<[u8; 3]>, Option<u64>) {
-        let rbsp = clear_start_code_emulation_prevention_3_byte(sps);
-        let mut t = Transcriber::at_vui(&rbsp).unwrap();
-        if !t.bit().unwrap() {
-            return (None, None);
-        }
+        let signal = vui_signal(sps).unwrap();
 
-        if t.bit().unwrap() && t.bits(8).unwrap() == 255 {
-            t.bits(32).unwrap();
-        }
-        if t.bit().unwrap() {
-            t.bit().unwrap();
-        }
-        let mut colour = None;
-        if t.bit().unwrap() {
-            t.bits(4).unwrap();
-            if t.bit().unwrap() {
-                colour = Some([0; 3].map(|_| t.bits(8).unwrap() as u8));
-            }
-        }
-        let siting = t.bit().unwrap().then(|| t.code().unwrap());
-
-        (colour, siting)
+        (signal.colour, signal.siting)
     }
 
     #[test]
@@ -639,6 +704,22 @@ pub(crate) mod tests {
         // a VUI that the siting alone was written into has no timing
         let sited = with_colour(&amfs_sps_without_a_vui(), CENTER_UNSPECIFIED).unwrap();
         assert_eq!(frame_duration_nanos(&sited), None);
+    }
+
+    #[test]
+    fn the_tier_and_level_are_read_past_the_prevention_bytes() {
+        // three prevention bytes stand in the general profile
+        let main = CodedLevel {
+            code: 156,
+            tier: Tier::Main,
+        };
+        assert_eq!(coded_level(AMF_SPS), Some(main));
+
+        let mut high = AMF_SPS.to_vec();
+        high[3] |= TIER_BIT;
+        let high_tier = coded_level(&high).map(|level| level.tier);
+        assert_eq!(high_tier, Some(Tier::High));
+        assert_eq!(coded_level(&AMF_SPS[..16]), None, "cut before the level");
     }
 
     #[test]

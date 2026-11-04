@@ -78,6 +78,9 @@ pub enum TableKey {
     Add,
     /// What the row's `×` does
     Remove,
+    /// Show what the probe knows of the row's track. The app opens the
+    /// page, as `details_for_cursor` says
+    Details,
 }
 
 /// The table's key for a press. A key held with Ctrl or the logo key is
@@ -106,6 +109,7 @@ pub fn table_key(key: &Key, modifiers: Modifiers) -> Option<TableKey> {
         "e" => Some(TableKey::Extract),
         "l" => Some(TableKey::Language),
         "a" => Some(TableKey::Add),
+        "i" => Some(TableKey::Details),
         _ => None,
     };
 
@@ -150,6 +154,7 @@ pub fn pressed_row(message: &Message) -> Option<CursorRow> {
         | Message::Extract(track)
         | Message::EditName(track)
         | Message::Language(track, _)
+        | Message::Details(track)
         | Message::Processing(Some(Scope::Track(track))) => Some(CursorRow::Track(*track)),
         Message::KeepAll(kind)
         | Message::ExcludeAll(kind)
@@ -258,6 +263,10 @@ pub fn move_cursor(
     match message {
         Message::PlaceCursor => place_cursor(state, edits, info),
         Message::TableKey(key) => step_cursor(state, edits, info, key),
+        Message::Details(track) => {
+            point_cursor(state, edits, info, CursorRow::Track(track));
+            Task::none()
+        }
         _ => Task::none(),
     }
 }
@@ -365,7 +374,8 @@ fn track_message(
         | TableKey::Last
         | TableKey::PageUp
         | TableKey::PageDown
-        | TableKey::Add => None,
+        | TableKey::Add
+        | TableKey::Details => None,
     }
 }
 
@@ -415,6 +425,15 @@ pub fn add_for_cursor(state: &State, edits: &Edits) -> Option<Message> {
         CursorRow::Attachments | CursorRow::Attachment(_) | CursorRow::Attached(_) => {
             Some(Message::AddAttachment)
         }
+    }
+}
+
+/// The track whose details I shows: the cursor's track. A derived track
+/// has no probe of its own, and a group row no track
+pub fn details_for_cursor(state: &State) -> Option<TrackRef> {
+    match state.cursor.as_ref()? {
+        CursorRow::Track(track) if !track.is_derived() => Some(*track),
+        _ => None,
     }
 }
 

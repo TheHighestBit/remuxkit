@@ -48,6 +48,11 @@ expression: json_report(&info)
         "pix_fmt": "yuv420p10le",
         "bit_depth": 10,
         "profile": "Main 10",
+        "level": {
+          "name": "5.1",
+          "code": 153,
+          "tier": null
+        },
         "frame_rate": {
           "num": 24000,
           "den": 1001
@@ -155,6 +160,7 @@ expression: json_report(&info)
           "el_units": false,
           "rpus_in_access_unit": 1
         },
+        "coded": null,
         "header": {
           "default_duration": 41708333,
           "color_primaries": 9,

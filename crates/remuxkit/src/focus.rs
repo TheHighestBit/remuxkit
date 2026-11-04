@@ -16,6 +16,8 @@ pub const QUEUE: Id = Id::new("focus.queue");
 pub const LICENCES_TEXT: Id = Id::new("focus.licences_text");
 /// The stop of the keybinds' page. Its keys scroll it
 pub const KEYBINDS_TEXT: Id = Id::new("focus.keybinds_text");
+/// The stop of a track's details page. Its keys scroll it
+pub const DETAILS_TEXT: Id = Id::new("focus.details_text");
 
 /// The part of the window a stop is in
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

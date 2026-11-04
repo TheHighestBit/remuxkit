@@ -290,6 +290,11 @@ impl Source {
         &self.record.parameter_sets
     }
 
+    /// The SEI prefix NALs of the track's configuration record
+    pub(super) fn prefix_seis(&self) -> &[NalBuf] {
+        &self.record.prefix_seis
+    }
+
     /// The next block of the track. `None` at the end
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Failure> {
         let length_size = self.record.length_size;

@@ -28,6 +28,8 @@ use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
 /// The drag grip's gutter
 pub(super) const HANDLE: f32 = 18.0;
+/// The ⓘ that opens a track's details, before its id
+pub(super) const INFO: f32 = 16.0;
 /// Wide enough for a derived track of an extra, `#A0.1`
 pub(super) const OUT: f32 = 46.0;
 /// The least FORMAT gets while the table shows it
@@ -59,7 +61,7 @@ pub(super) const ROW_PAD: Padding = Padding {
 /// without the row's buttons
 pub(super) const GROUP_HEIGHT: f32 = 36.0;
 /// Where NAME, the only flexible column, starts
-pub(super) const NAME_X: f32 = ROW_PAD.left + HANDLE + GAP + OUT + GAP;
+pub(super) const NAME_X: f32 = ROW_PAD.left + HANDLE + GAP + INFO + GAP + OUT + GAP;
 /// Around a strip's line under a row. The line starts where the names do,
 /// past the strip's rule
 pub(super) const STRIP_PADDING: Padding = Padding {
@@ -76,8 +78,17 @@ const LANG_PAD_Y: f32 = 2.0;
 const NAME_MIN: f32 = 200.0;
 /// A full row's columns other than NAME, FORMAT and CLOSE, with the gaps
 /// between all of them and the row's padding
-const ROW_FIXED: f32 =
-    HANDLE + OUT + SIZE + LANG + FLAGS + EXTRACT + OP + 8.0 * GAP + ROW_PAD.left + ROW_PAD.right;
+const ROW_FIXED: f32 = HANDLE
+    + INFO
+    + OUT
+    + SIZE
+    + LANG
+    + FLAGS
+    + EXTRACT
+    + OP
+    + 9.0 * GAP
+    + ROW_PAD.left
+    + ROW_PAD.right;
 /// Below this workbench width, FORMAT and SIZE are dropped whole. It is
 /// every other column of a full row, with its gaps, and NAME's least
 const COMPACT_BELOW: f32 = ROW_FIXED + CLOSE + GAP + FORMAT_LEAST + NAME_MIN;
@@ -170,6 +181,9 @@ pub(super) struct TrackRow<'a> {
     pub(super) warnings: Vec<String>,
     /// The table's keys act on this row
     pub(super) cursor: bool,
+    /// The row's ⓘ opens what the probe knows of its track. A derived
+    /// track has no probe of its own
+    pub(super) details: bool,
 }
 
 impl TrackRow<'_> {
@@ -372,6 +386,7 @@ pub(super) fn track_row<'a>(
         flags,
         warnings,
         cursor,
+        details,
     } = r;
     let borrowed = id.is_some_and(|r| r.source != 0);
     // a borrowed row and a derived row leave through their ×
@@ -445,9 +460,24 @@ pub(super) fn track_row<'a>(
         }
     };
 
-    let mut line = row![space().width(HANDLE), out, name]
-        .spacing(GAP)
-        .align_y(Center);
+    let info: Element<'_, Message> = match id.filter(|_| details) {
+        Some(id) => hinted(
+            widgets::glyph_button(theme::icon::INFO)
+                .padding(0)
+                .on_press(Message::Details(id)),
+            "details",
+        ),
+        None => space().into(),
+    };
+
+    let mut line = row![
+        space().width(HANDLE),
+        container(info).center_x(INFO),
+        out,
+        name
+    ]
+    .spacing(GAP)
+    .align_y(Center);
     if !compact {
         line = line
             .push(format_cell(format, fact_ink, columns.format))

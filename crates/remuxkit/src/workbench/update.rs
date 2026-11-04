@@ -262,7 +262,7 @@ pub fn update(
         }
         Message::AddDerived(track) => {
             let base = track.base();
-            let Some(source @ Track::Audio(audio)) = self::track(sources, base) else {
+            let Some(source @ Track::Audio(audio)) = probed_track(sources, base) else {
                 return Task::none();
             };
             // the lowest number no row of the track has
@@ -458,6 +458,8 @@ pub fn update(
         Message::LanguageTyped(typed) => state.rank_picker(&typed),
         Message::Hover(track, entered) => state.hover(track, entered),
         Message::PointerLeftMap => state.clear_hover(),
+        // the app opens the page
+        Message::Details(_) => {}
     }
 
     keep_unextracted_derived(spec, parked, order, sources);
@@ -1091,7 +1093,9 @@ fn keep_attachment(spec: &mut RemuxSpec, id: u64) {
     spec.attachments.insert(at, keep);
 }
 
-pub(super) fn track(sources: &[MediaInfo], r: TrackRef) -> Option<&Track> {
+/// The probed track of `r` among `sources`. A derived track's ref finds
+/// the track it is derived from
+pub fn probed_track(sources: &[MediaInfo], r: TrackRef) -> Option<&Track> {
     sources
         .get(r.source)?
         .tracks
@@ -1101,7 +1105,7 @@ pub(super) fn track(sources: &[MediaInfo], r: TrackRef) -> Option<&Track> {
 
 /// The probed track behind `r`
 fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
-    track(sources, r).and_then(Track::common)
+    probed_track(sources, r).and_then(Track::common)
 }
 
 #[cfg(test)]

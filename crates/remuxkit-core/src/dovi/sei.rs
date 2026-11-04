@@ -4,6 +4,7 @@ use hevc_parser::utils::{
 };
 
 use super::{Nal, NalBuf, Payload, PayloadBuf};
+use crate::probe::{Hdr10Info, MasteringPrimaries};
 use crate::static_hdr10::{
     CHROMATICITY_STEPS_PER_UNIT, LUMINANCE_STEPS_PER_NIT, MasteringDisplay, StaticHdr10, in_steps,
 };
@@ -119,6 +120,83 @@ pub(crate) fn static_hdr10_nals(hdr10: StaticHdr10) -> Vec<NalBuf> {
         .collect()
 }
 
+/// The static HDR10 values of the mastering display and the light level
+/// messages of `nal`, an SEI prefix NAL with its header and prevention
+/// bytes. A value the messages leave out is `None`. `None` without either
+/// message, and for a NAL whose messages cannot be read
+pub(crate) fn static_hdr10_of(nal: Nal) -> Option<Hdr10Info> {
+    let payload = clear_start_code_emulation_prevention_3_byte(nal);
+    if payload.len() < 4 {
+        return None;
+    }
+    let messages = SeiMessage::parse_sei_rbsp(&payload).ok()?;
+
+    let mut values = Hdr10Info::default();
+    let mut found = false;
+    for message in &messages {
+        let start = message.payload_offset;
+        let Some(body) = payload.get(start..start + message.payload_size) else {
+            continue;
+        };
+        match message.payload_type {
+            MASTERING_DISPLAY_COLOUR_VOLUME => {
+                let Some(display) = mastering_display_of(body) else {
+                    continue;
+                };
+                values.mastering_primaries = Some(display.primaries);
+                values.max_luminance = Some(display.max_luminance);
+                values.min_luminance = Some(display.min_luminance);
+                found = true;
+            }
+            CONTENT_LIGHT_LEVEL => {
+                let Some([max_cll, max_fall]) = big_endian::<2, 2>(body) else {
+                    continue;
+                };
+                (values.max_cll, values.max_fall) = (Some(max_cll), Some(max_fall));
+                found = true;
+            }
+            _ => {}
+        }
+    }
+
+    found.then_some(values)
+}
+
+/// The mastering display of the SEI message payload `payload`, laid out
+/// as `mastering_display_payload` writes it. ffmpeg reads the primaries as
+/// green, blue and red too. `None` for a payload shorter than a display
+fn mastering_display_of(payload: &[u8]) -> Option<MasteringDisplay> {
+    let coordinates = big_endian::<2, 8>(payload)?;
+    let [peak, floor] = big_endian::<4, 2>(payload.get(16..)?)?;
+    let point = |at: usize| {
+        let steps = |coordinate: u32| f64::from(coordinate) / CHROMATICITY_STEPS_PER_UNIT;
+        (steps(coordinates[at]), steps(coordinates[at + 1]))
+    };
+
+    Some(MasteringDisplay {
+        primaries: MasteringPrimaries {
+            green: point(0),
+            blue: point(2),
+            red: point(4),
+            white_point: point(6),
+        },
+        max_luminance: f64::from(peak) / LUMINANCE_STEPS_PER_NIT,
+        min_luminance: f64::from(floor) / LUMINANCE_STEPS_PER_NIT,
+    })
+}
+
+/// The first `N` big-endian numbers of `BYTES` bytes each in `data`.
+/// `None` when `data` is shorter
+fn big_endian<const BYTES: usize, const N: usize>(data: &[u8]) -> Option<[u32; N]> {
+    let data = data.get(..BYTES * N)?;
+    let number = |at: usize| {
+        let bytes = &data[at * BYTES..][..BYTES];
+        (bytes.iter()).fold(0, |number, &byte| (number << 8) | u32::from(byte))
+    };
+
+    Some(std::array::from_fn(number))
+}
+
 /// `display` as the payload of its SEI message. The green, blue and red
 /// primaries and the white point come first, each x then y. A coordinate
 /// is 16 bits, in steps of 0.00002. The peak and the floor follow, each 32
@@ -218,7 +296,7 @@ mod tests {
     use hevc_parser::hevc::NAL_SEI_PREFIX;
 
     use super::*;
-    use crate::static_hdr10::tests::P3_1000_HDR10;
+    use crate::static_hdr10::tests::{P3_1000_HDR10, P3_1000_PROBED};
     use crate::testing::{self, hevc_source, nals};
 
     /// An SEI prefix NAL of `messages`, each `(payload type, payload)`
@@ -238,6 +316,22 @@ mod tests {
     fn escaped(mut nal: NalBuf) -> NalBuf {
         add_start_code_emulation_prevention_3_byte(&mut nal);
         nal
+    }
+
+    #[test]
+    fn the_static_values_read_back_from_the_sei_they_are_written_to() {
+        let read: Vec<Hdr10Info> = (static_hdr10_nals(P3_1000_HDR10).iter())
+            .filter_map(|nal| static_hdr10_of(nal))
+            .collect();
+        let [light_level, display] = read[..] else {
+            panic!("a NAL each: {read:?}")
+        };
+        assert_eq!(display.filled_from(light_level), P3_1000_PROBED);
+
+        let user_data = (5, &b"0123456789abcdef-user-data"[..]);
+        assert_eq!(static_hdr10_of(&sei(&[user_data])), None);
+        let cut_light_level = (CONTENT_LIGHT_LEVEL, &[0x03, 0xE8][..]);
+        assert_eq!(static_hdr10_of(&sei(&[cut_light_level])), None);
     }
 
     #[test]

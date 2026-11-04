@@ -21,6 +21,7 @@ use crate::jobs;
 use crate::keybinds;
 use crate::licences;
 use crate::theme::{self, Element, Theme};
+use crate::track_details;
 use crate::widgets::stop::{DrawnStop, StopWalk};
 use crate::workbench;
 
@@ -93,11 +94,13 @@ pub struct App {
     focus: Focus,
 }
 
-/// A page the rail's footer opens in the workbench's place
+/// A page in the workbench's place. The rail's footer opens the licences
+/// and the keybinds. A track's ⓘ opens its details
 #[derive(Debug)]
 enum Page {
     Licences(licences::State),
     Keybinds,
+    TrackDetails(track_details::Page),
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +186,7 @@ pub enum Message {
     OpenKeybinds,
     /// The keybinds' ×
     CloseKeybinds,
+    TrackDetails(track_details::Message),
     /// A page opened from the keys, with the window's stops as drawn
     EnterPage(StopWalk),
 }
@@ -364,6 +368,9 @@ impl App {
                 licences::view(licences, &self.focus).map(Message::Licences)
             }
             Some(Page::Keybinds) => keybinds::view(&self.focus, Message::CloseKeybinds),
+            Some(Page::TrackDetails(page)) => {
+                track_details::view(page, &self.focus).map(Message::TrackDetails)
+            }
             None => workbench::view(
                 self.active_file(),
                 &self.workbench,

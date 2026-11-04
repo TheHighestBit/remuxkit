@@ -48,6 +48,11 @@ expression: json_report(&info)
         "pix_fmt": "yuv420p",
         "bit_depth": 8,
         "profile": "High",
+        "level": {
+          "name": "4.1",
+          "code": 41,
+          "tier": null
+        },
         "frame_rate": {
           "num": 24000,
           "den": 1001
@@ -77,6 +82,7 @@ expression: json_report(&info)
           "interlaced": false
         },
         "rpu": null,
+        "coded": null,
         "header": {
           "default_duration": 41708333,
           "color_primaries": null,

@@ -11,7 +11,7 @@ use remuxkit_core::spec::{
 
 use super::labels::{audio_format, codec_label};
 use super::tracks::output_bytes;
-use super::update::track;
+use super::update::probed_track;
 use super::{CursorRow, Message, State};
 use crate::files::{Edits, file_name_from_path};
 use crate::theme::button::Block as Look;
@@ -211,7 +211,7 @@ fn track_block(
     locked: bool,
 ) -> Option<Block> {
     let spec = &edits.spec;
-    let found = track(sources, r)?;
+    let found = probed_track(sources, r)?;
     let measure = measures.get(r.source).and_then(|m| m.get(&r.id)).copied();
     let encodes = r.is_derived() || spec.transform(r).and_then(Intents::video_encode).is_some();
     let size = match output_bytes(found, Some(r), spec, &sources[r.source]) {

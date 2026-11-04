@@ -9,7 +9,7 @@ use remuxkit_core::warnings::Warning;
 
 use super::keys::CursorRow;
 use super::rows::{
-    CLOSE, FLAGS, GAP, HANDLE, LANG, OUT, OptionalColumns, SIZE, extract_cell, extract_pill,
+    CLOSE, FLAGS, GAP, HANDLE, INFO, LANG, OUT, OptionalColumns, SIZE, extract_cell, extract_pill,
     extract_strip, format_cell, name_text, op_cell, row_strip, size_cell, table_row,
 };
 use super::tracks::{
@@ -269,9 +269,14 @@ fn cells<'a>(
     facts: Option<(Element<'a, Message>, Element<'a, Message>)>,
     pill: Element<'a, Message>,
 ) -> Row<'a, Message, Theme> {
-    let mut line = row![space().width(HANDLE), out.width(OUT).center(), name]
-        .spacing(GAP)
-        .align_y(Center);
+    let mut line = row![
+        space().width(HANDLE),
+        space().width(INFO),
+        out.width(OUT).center(),
+        name
+    ]
+    .spacing(GAP)
+    .align_y(Center);
     if let Some((format, size)) = facts {
         line = line.push(format).push(size);
     }

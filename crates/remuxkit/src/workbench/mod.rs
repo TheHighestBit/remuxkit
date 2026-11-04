@@ -29,7 +29,8 @@ mod update;
 
 use header::header;
 pub use keys::{
-    CursorRow, TableKey, add_for_cursor, move_cursor, only_moves_cursor, pressed_row, table_key,
+    CursorRow, TableKey, add_for_cursor, details_for_cursor, move_cursor, only_moves_cursor,
+    pressed_row, table_key,
 };
 use output_map::output_map;
 pub use processing::Scope;
@@ -43,8 +44,8 @@ pub use processing::{
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{
-    add, attach, borrow, has_edit_behind, match_dolby_vision_to_webm, offers, reset, reset_all,
-    update,
+    add, attach, borrow, has_edit_behind, match_dolby_vision_to_webm, offers, probed_track, reset,
+    reset_all, update,
 };
 
 /// Widget state kept between views
@@ -151,7 +152,12 @@ impl State {
     /// The table's keys act: the file takes edits and no name is being
     /// typed
     pub fn takes_keys(&self) -> bool {
-        self.editing && self.naming.is_none() && !self.language_typing
+        self.editing && !self.typing()
+    }
+
+    /// A name or a language box takes the typing
+    pub fn typing(&self) -> bool {
+        self.naming.is_some() || self.language_typing
     }
 
     /// Sets whether the row under the cursor shows its ring
@@ -259,6 +265,8 @@ pub enum Message {
     Add(TrackKind),
     /// Take a borrowed track's row away, with its edits
     Remove(TrackRef),
+    /// Show what the probe knows of the track. The app opens the page
+    Details(TrackRef),
     /// Take a failed pick's strip away
     Dismiss(TrackKind, PathBuf),
     /// A row dragged to a new position among the rows of its class

@@ -2,11 +2,15 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use super::{Av1InBand, Hdr10Info, MasteringPrimaries, Rational, TrackStart};
+use super::colour_names::sample_position_name;
+use super::{
+    Av1InBand, CodedHeaders, CodedLevel, Hdr10Info, MasteringPrimaries, Rational, TrackStart,
+    some_values,
+};
 use crate::dovi::{
     Av1TrackStart, Av1c, IvfReader, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, ObuMetadata,
     TemporalUnit, TypedMetadata, av1_unit_rpu, is_scalable_unit, obus, read_av1_track_start,
-    whole_ivf_frame_times,
+    sequence_facts, whole_ivf_frame_times,
 };
 use crate::static_hdr10::{
     AV1_CHROMATICITY_STEPS_PER_UNIT, AV1_FLOOR_STEPS_PER_NIT, AV1_PEAK_STEPS_PER_NIT,
@@ -17,21 +21,38 @@ use crate::static_hdr10::{
 const MDCV_COORDINATES_LEN: usize = 16;
 
 /// The start of AV1 track `number` of the Matroska file `input`: its first
-/// RPU, what the track carries in its own stream, and whether its first
-/// block belongs to a scalable stream. One read of the track's start gives
-/// all three. They are `None` and false when the file cannot be read, when
-/// the track is not AV1, and when `read_av1_track_start` gives no first
-/// block. The RPU is `None` without one in that block. What the stream
-/// carries is `None` without an av1C, and for bytes that are no av1C of
-/// version 1. It is `None` too for config OBUs that cannot be read, and
-/// for a block that cannot be split into OBUs
+/// RPU, what the track carries in its own stream, whether its first block
+/// belongs to a scalable stream, its level and its coded headers. One read
+/// of the track's start gives them all. They are `None` and false when the
+/// file cannot be read, and when the track is not AV1.
+///
+/// Without a first block, as `read_av1_track_start` gives it, the av1C
+/// alone gives the level and the coded headers. The RPU is `None` without
+/// one in the first block. What the stream carries is `None` without an
+/// av1C, and for bytes that are no av1C of version 1. It is `None` too for
+/// config OBUs that cannot be read, and for a block that cannot be split
+/// into OBUs
 pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart {
     let Ok(Av1TrackStart {
         codec_private,
-        first_unit: Some(first_unit),
+        first_unit,
     }) = read_av1_track_start(input, number)
     else {
         return TrackStart::default();
+    };
+    let av1c = codec_private
+        .as_deref()
+        .and_then(|av1c| Av1c::read(av1c).ok());
+    let config_obus = av1c.map(|av1c| av1c.config_obus);
+    let (level, coded) = coded_start(config_obus, first_unit.as_deref());
+    // the av1C repeats the first operating point's level
+    let level = level.or(av1c.map(|av1c| av1c.level));
+    let Some(first_unit) = first_unit else {
+        return TrackStart {
+            level,
+            coded,
+            ..TrackStart::default()
+        };
     };
 
     TrackStart {
@@ -39,13 +60,41 @@ pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart
         in_band: codec_private.and_then(|av1c| in_band_of(&av1c, &first_unit)),
         scalable: is_scalable_unit(&first_unit),
         frame_duration: None,
+        level,
+        coded,
     }
 }
 
+/// The level and the coded headers of an AV1 stream's start. The sequence
+/// header among `config_obus`, an av1C's, comes first, else the one in
+/// `first_unit`. The static values are those of the first unit's metadata
+/// OBUs. Both are `None` without a sequence header that can be read
+fn coded_start(
+    config_obus: Option<&[u8]>,
+    first_unit: Option<TemporalUnit>,
+) -> (Option<CodedLevel>, Option<CodedHeaders>) {
+    let config = (config_obus.and_then(|config| obus(config).ok())).unwrap_or_default();
+    let unit = (first_unit.and_then(|unit| obus(unit).ok())).unwrap_or_default();
+    let Some(facts) = sequence_facts(&config).or_else(|| sequence_facts(&unit)) else {
+        return (None, None);
+    };
+    let [primaries, transfer, matrix] = facts.colour.map_or([None; 3], |colour| colour.map(Some));
+    let coded = CodedHeaders {
+        primaries,
+        transfer,
+        matrix,
+        full_range: Some(facts.full_range),
+        chroma_location: facts.sample_position.and_then(sample_position_name),
+        hdr10: first_unit.and_then(metadata_hdr10).and_then(some_values),
+    };
+
+    (Some(facts.level), Some(coded))
+}
+
 /// The start of the AV1 IVF file `input`: the first RPU of its first frame,
-/// and whether that frame belongs to a scalable stream. `None` and false
-/// when the file cannot be read. The RPU is `None` without one in that
-/// frame
+/// whether that frame belongs to a scalable stream, and the level and the
+/// coded headers of its sequence header. `None` and false when the file
+/// cannot be read. The RPU is `None` without one in that frame
 pub(crate) fn read_ivf_track_start(input: &Path) -> TrackStart {
     let first_frame = File::open(input)
         .ok()
@@ -55,11 +104,15 @@ pub(crate) fn read_ivf_track_start(input: &Path) -> TrackStart {
         return TrackStart::default();
     };
 
+    let (level, coded) = coded_start(None, Some(&frame.unit));
+
     TrackStart {
         rpu: av1_unit_rpu(&frame.unit),
         in_band: None,
         scalable: is_scalable_unit(&frame.unit),
         frame_duration: None,
+        level,
+        coded,
     }
 }
 

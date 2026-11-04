@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use remuxkit_core::probe::details::{LineKind, TrackDetails};
 use remuxkit_core::probe::display::{
     format_atmos_mix, format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -11,19 +12,62 @@ use remuxkit_core::span::{Line, Role, Span};
 use remuxkit_core::spec::TrackFlag;
 use remuxkit_core::tools::Tools;
 
-use crate::theme::{Theme, WARN};
+use crate::theme::{BOLD, Theme, WARN};
 
-/// Probe `path` and print its track table (or the `--json` document)
-pub(crate) async fn run(tools: &Tools, path: &Path, json: bool) -> anyhow::Result<()> {
+/// Probe `path` and print its track table, or the `--json` document. With
+/// `details`, everything the probe knows of each track follows the table
+pub(crate) async fn run(
+    tools: &Tools,
+    path: &Path,
+    json: bool,
+    details: bool,
+) -> anyhow::Result<()> {
     let info = probe::probe_with(tools, path).await?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&json_report(&info))?);
     } else {
-        anstream::print!("{}", render(&info, &Theme::detect()));
+        let th = Theme::detect();
+        anstream::print!("{}", render(&info, &th));
+        if details {
+            anstream::print!("{}", render_details(&info, &th));
+        }
     }
 
     Ok(())
+}
+
+/// Everything the probe knows of each track, under the track's id and
+/// kind
+fn render_details(info: &MediaInfo, th: &Theme) -> String {
+    let mut out = String::new();
+    for track in &info.tracks {
+        let (index, kind, class) = match track {
+            Track::Video(v) => (v.common.index, "video", Some(TrackKind::Video)),
+            Track::Audio(a) => (a.common.index, "audio", Some(TrackKind::Audio)),
+            Track::Subtitle(s) => (s.common.index, "subtitle", Some(TrackKind::Subtitle)),
+            Track::Other { index, codec_type } => (*index, codec_type.as_str(), None),
+        };
+        let head = Line::new()
+            .quiet(format!("#{index}"))
+            .joiner(" ")
+            .span(Role::Kind(class), kind)
+            .finish();
+        out.push_str(&format!("\n{}\n\n", th.render(&head)));
+
+        for (kind, line) in TrackDetails::of(track, &info.container).text_lines() {
+            let line = match kind {
+                _ if line.is_empty() => line,
+                LineKind::Heading => format!("  {}", th.paint(BOLD, line)),
+                LineKind::Differs | LineKind::Note => format!("  {}", th.paint(WARN, line)),
+                LineKind::Field => format!("  {line}"),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    out
 }
 
 /// The `--json` document
@@ -317,6 +361,7 @@ mod tests {
             pix_fmt: Some("yuv420p10le".to_owned()),
             bit_depth: Some(10),
             profile: None,
+            level: None,
             frame_rate: Some("24000/1001".parse().unwrap()),
             color: ColorInfo::default(),
             chroma_location: None,
@@ -331,6 +376,7 @@ mod tests {
             dovi: None,
             bitstream: None,
             rpu: None,
+            coded: None,
             header: None,
             av1_in_band: None,
             av1_scalable: false,
@@ -394,6 +440,7 @@ mod tests {
             pix_fmt: None,
             bit_depth: None,
             profile: None,
+            level: None,
             frame_rate: None,
             color: ColorInfo::default(),
             chroma_location: None,
@@ -405,6 +452,7 @@ mod tests {
                 ..Default::default()
             }),
             rpu: None,
+            coded: None,
             header: None,
             av1_in_band: None,
             av1_scalable: false,
@@ -541,6 +589,7 @@ mod tests {
             pix_fmt: None,
             bit_depth: None,
             profile: None,
+            level: None,
             frame_rate: None,
             color: ColorInfo::default(),
             chroma_location: None,
@@ -552,6 +601,7 @@ mod tests {
                 ..Default::default()
             }),
             rpu: None,
+            coded: None,
             header: None,
             av1_in_band: None,
             av1_scalable: false,

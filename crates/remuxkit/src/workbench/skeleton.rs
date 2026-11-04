@@ -7,8 +7,8 @@ use remuxkit_core::probe::TrackKind;
 
 use super::Message;
 use super::rows::{
-    EXTRACT, FLAGS, FORMAT_LEAST, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT,
-    OptionalColumns, ROW_PAD, SIZE, SIZE_INSET,
+    EXTRACT, FLAGS, FORMAT_LEAST, GAP, GROUP_HEIGHT, LANG, NAME_X, OP, OUT, OptionalColumns,
+    ROW_PAD, SIZE, SIZE_INSET,
 };
 use super::tracks::column_labels;
 use crate::theme::{self, Element, Theme};
@@ -160,7 +160,7 @@ impl Columns {
         let name_end = format.map_or(lang, |(format, _)| format) - GAP;
 
         Columns {
-            out: ROW_PAD.left + HANDLE + GAP,
+            out: NAME_X - GAP - OUT,
             name: (name_end - NAME_X).max(0.0),
             format,
             lang,

@@ -7,15 +7,20 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation;
 
+use remuxkit_core::probe::Track;
+use remuxkit_core::probe::details::TrackDetails;
+use remuxkit_core::spec::TrackRef;
+
 use super::{App, Message, Page, rail_row_id};
-use crate::files::{FileId, Probe};
+use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{
-    Area, Focus, FocusMove, KEYBINDS_TEXT, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE, focus_move,
-    next_stop, stand_in, text_key,
+    Area, DETAILS_TEXT, Focus, FocusMove, KEYBINDS_TEXT, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE,
+    focus_move, next_stop, stand_in, text_key,
 };
 use crate::jobs;
 use crate::keybinds;
 use crate::licences;
+use crate::track_details;
 use crate::widgets::reveal;
 use crate::widgets::stop::{DrawnStop, StopKind, StopWalk, pressed, stops};
 use crate::workbench::{self, TableKey, table_key};
@@ -281,8 +286,9 @@ impl App {
             return self.on_file_list_key(list, key);
         }
 
-        let licences = self.focus.holds(&LICENCES_TEXT);
-        if licences || self.focus.holds(&KEYBINDS_TEXT) {
+        let page_text = ([LICENCES_TEXT, KEYBINDS_TEXT, DETAILS_TEXT].into_iter())
+            .find(|text| self.focus.holds(text));
+        if let Some(page_text) = page_text {
             let Some(key) = text_key(&key, modifiers) else {
                 return Task::none();
             };
@@ -291,9 +297,12 @@ impl App {
             }
 
             self.focus.seen = Seen::Shown;
-            return match licences {
-                true => self.handle(Message::Licences(licences::Message::TextKey(key))),
-                false => keybinds::scroll(key),
+            return match page_text {
+                text if text == LICENCES_TEXT => {
+                    self.handle(Message::Licences(licences::Message::TextKey(key)))
+                }
+                text if text == KEYBINDS_TEXT => keybinds::scroll(key),
+                _ => track_details::scroll(key),
             };
         }
 
@@ -310,6 +319,12 @@ impl App {
             }
 
             self.focus.seen = Seen::Shown;
+            if key == TableKey::Details
+                && let Some(track) = workbench::details_for_cursor(&self.workbench)
+            {
+                return self.open_details(track);
+            }
+
             // the app opens the dialog that adds files
             if key == TableKey::Add {
                 let session = self.active_file().and_then(|file| match &file.probe {
@@ -460,11 +475,13 @@ impl App {
     }
 
     /// Opens `page`, which closes PROCESSING. A page that is open already
-    /// stays as it was scrolled. Opened from the keys, the page takes the
-    /// focus to its text
+    /// stays as it was scrolled. A track's details take the place of the
+    /// details open, which may be another track's. Opened from the keys,
+    /// the page takes the focus to its text
     pub(super) fn open_page(&mut self, page: Page) -> Task<Message> {
         let kind = mem::discriminant(&page);
-        if self.page.as_ref().map(mem::discriminant) != Some(kind) {
+        let replaces = matches!(page, Page::TrackDetails(_));
+        if replaces || self.page.as_ref().map(mem::discriminant) != Some(kind) {
             self.page = Some(page);
         }
 
@@ -479,9 +496,33 @@ impl App {
         }
     }
 
+    /// Opens the page of what the probe knows of `track`, a track of the
+    /// open file
+    pub(super) fn open_details(&mut self, track: TrackRef) -> Task<Message> {
+        let Some(FileEntry {
+            probe: Probe::Ready(session),
+            ..
+        }) = self.active_file()
+        else {
+            return Task::none();
+        };
+        let sources = &session.context().sources;
+        let found = workbench::probed_track(sources, track);
+        let path = session.edits().spec.source_path(track.source);
+        let (Some(found), Some(kind), Some(path)) = (found, found.and_then(Track::kind), path)
+        else {
+            return Task::none();
+        };
+
+        let details = TrackDetails::of(found, &sources[track.source].container);
+        let page = track_details::Page::new(track, kind, path, details);
+        self.open_page(Page::TrackDetails(page))
+    }
+
     /// A page opened from the keys. The focus goes to its text
     pub(super) fn on_enter_page(&mut self, walk: StopWalk) -> Task<Message> {
-        let text = (walk.stops.iter()).find(|s| s.id == LICENCES_TEXT || s.id == KEYBINDS_TEXT);
+        let texts = [LICENCES_TEXT, KEYBINDS_TEXT, DETAILS_TEXT];
+        let text = (walk.stops.iter()).find(|s| texts.contains(&s.id));
         match text {
             Some(text) => self.move_to(text.clone()),
             None => Task::none(),
@@ -757,6 +798,34 @@ mod tests {
         };
         press(&mut app, Named::Space);
         assert_eq!(at(&app), (APPLY, Seen::Shown));
+    }
+
+    #[test]
+    fn i_opens_the_details_of_the_cursors_track() {
+        let mut app = with_file();
+        app.focus = Focus::table(Seen::Shown);
+        let details = |app: &mut App| {
+            let i = Key::Character("i".into());
+            let _ = app.on_key_among_stops(i, Modifiers::empty(), walk());
+            match &app.page {
+                Some(Page::TrackDetails(page)) => Some(format!("{page:?}")),
+                _ => None,
+            }
+        };
+        assert_eq!(details(&mut app), None, "the key only places the cursor");
+
+        // the video and audio group rows, then the first audio track
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(details(&mut app), None, "a group row has no details");
+        press(&mut app, Named::ArrowDown);
+        let page = details(&mut app).expect("the track's details");
+        assert!(page.contains("#1 audio"), "{page}");
+
+        press(&mut app, Named::Escape);
+        assert!(app.page.is_none());
+        let file = app.active.unwrap();
+        app.workbench.set_file(Some(file), false, Vec::new());
+        assert!(details(&mut app).is_none(), "a job holds the file");
     }
 
     #[test]

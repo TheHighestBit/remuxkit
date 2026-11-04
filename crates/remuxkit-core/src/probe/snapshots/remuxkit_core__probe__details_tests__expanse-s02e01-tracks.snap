@@ -1,0 +1,504 @@
+---
+source: crates/remuxkit-core/src/probe/details_tests.rs
+expression: "all.join(\"\\n----\\n\\n\")"
+---
+TRACK
+  index                        0
+  codec                        hevc
+  codec id                     V_MPEGH/ISO/HEVC
+  title                        —
+  language                     —
+  language (BCP 47)            —
+  flags                        default
+  start                        0.000 s
+  duration                     0:45:28 (2728.308 s)
+  bit rate                     14.5 Mb/s (14485610 b/s)
+  size                         4.6 GiB (4940152763 bytes)
+  frames                       65414
+  statistics tags              used
+  Matroska number              1
+  Matroska UID                 4756928401566052417
+  content encodings            none
+  content encoding algorithms  —
+  block additions              no
+
+PICTURE
+  stored size          3840×2160
+  container crop       —
+  shown size           3840×2160
+  pixel aspect         1:1
+  turned by container  no
+  pixel format         yuv420p10le
+  bit depth            10
+  profile              Main 10
+  level                5.0 (150)
+  tier                 —
+  frame rate           23.976 fps (24000/1001)
+  frame duration       41708333 ns
+  interlaced           no
+
+COLOUR           track entry     ffprobe stream  coded  first frame
+  primaries      bt2020 (9)      bt2020          —      bt2020
+  transfer       smpte2084 (16)  smpte2084       —      smpte2084
+  matrix         bt2020nc (9)    bt2020nc        —      bt2020nc
+  range          tv (1)          tv              —      tv
+  chroma siting  topleft (1,1)   topleft         —      topleft
+
+HDR
+  format                     HDR10+
+  HDR10+ in the first frame  yes, version 0
+
+STATIC HDR10              track entry  ffprobe stream  coded  first frame
+  MaxCLL (nits)           —            —               —      1000
+  MaxFALL (nits)          —            —               —      437
+  mastering floor (nits)  —            —               —      0.0001
+  mastering peak (nits)   —            —               —      1000
+  red                     —            —               —      0.68, 0.32
+  green                   —            —               —      0.265, 0.69
+  blue                    —            —               —      0.15, 0.06
+  white point             —            —               —      0.3127, 0.329
+
+DOLBY VISION
+  configuration record     none
+  RPUs in the first frame  no
+  first RPU                not read
+
+FFPROBE STREAM
+  index                               0
+  codec_name                          hevc
+  codec_long_name                     H.265 / HEVC (High Efficiency Video Coding)
+  profile                             Main 10
+  codec_type                          video
+  codec_tag_string                    [0][0][0][0]
+  codec_tag                           0x0000
+  width                               3840
+  height                              2160
+  coded_width                         3840
+  coded_height                        2160
+  has_b_frames                        2
+  sample_aspect_ratio                 1:1
+  display_aspect_ratio                16:9
+  pix_fmt                             yuv420p10le
+  level                               150
+  color_range                         tv
+  color_space                         bt2020nc
+  color_transfer                      smpte2084
+  color_primaries                     bt2020
+  chroma_location                     topleft
+  view_ids_available                  ""
+  view_pos_available                  ""
+  r_frame_rate                        24000/1001
+  avg_frame_rate                      24000/1001
+  time_base                           1/1000
+  start_pts                           0
+  start_time                          0.000000
+  extradata_size                      128
+  disposition
+    default                           1
+    dub                               0
+    original                          0
+    comment                           0
+    lyrics                            0
+    karaoke                           0
+    forced                            0
+    hearing_impaired                  0
+    visual_impaired                   0
+    clean_effects                     0
+    attached_pic                      0
+    timed_thumbnails                  0
+    non_diegetic                      0
+    captions                          0
+    descriptions                      0
+    metadata                          0
+    dependent                         0
+    still_image                       0
+    multilayer                        0
+  tags
+    BPS-eng                           14485610
+    DURATION-eng                      00:45:28.309000000
+    NUMBER_OF_FRAMES-eng              65414
+    NUMBER_OF_BYTES-eng               4940152763
+    _STATISTICS_WRITING_APP-eng       mkvmerge v43.0.0 ('The Quartermaster') 64-bit
+    _STATISTICS_WRITING_DATE_UTC-eng  2020-05-01 18:33:40
+    _STATISTICS_TAGS-eng              BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES
+    DURATION                          00:45:28.308000000
+
+FFPROBE FIRST FRAME
+  media_type                                     video
+  stream_index                                   0
+  key_frame                                      1
+  pts                                            0
+  pts_time                                       0.000000
+  best_effort_timestamp                          0
+  best_effort_timestamp_time                     0.000000
+  duration                                       41
+  duration_time                                  0.041000
+  pkt_pos                                        4436
+  pkt_size                                       2222
+  width                                          3840
+  height                                         2160
+  crop_top                                       0
+  crop_bottom                                    0
+  crop_left                                      0
+  crop_right                                     0
+  pix_fmt                                        yuv420p10le
+  sample_aspect_ratio                            1:1
+  pict_type                                      I
+  interlaced_frame                               0
+  top_field_first                                0
+  lossless                                       0
+  repeat_pict                                    0
+  color_range                                    tv
+  color_space                                    bt2020nc
+  color_primaries                                bt2020
+  color_transfer                                 smpte2084
+  chroma_location                                topleft
+  side_data_list
+    Mastering display metadata
+      red_x                                      34000/50000
+      red_y                                      16000/50000
+      green_x                                    13250/50000
+      green_y                                    34500/50000
+      blue_x                                     7500/50000
+      blue_y                                     3000/50000
+      white_point_x                              15635/50000
+      white_point_y                              16450/50000
+      min_luminance                              1/10000
+      max_luminance                              10000000/10000
+    Content light level metadata
+      max_content                                1000
+      max_average                                437
+    HDR Dynamic Metadata SMPTE2094-40 (HDR10+)
+      application version                        0
+      num_windows                                1
+      targeted_system_display_maximum_luminance  350/1
+      maxscl                                     7727/100000
+      maxscl                                     7740/100000
+      maxscl                                     7881/100000
+      average_maxrgb                             44/100000
+      num_distribution_maxrgb_percentiles        10
+      distribution_maxrgb_percentage             1
+      distribution_maxrgb_percentile             1/100000
+      distribution_maxrgb_percentage             5
+      distribution_maxrgb_percentile             1/100000
+      distribution_maxrgb_percentage             10
+      distribution_maxrgb_percentile             1/100000
+      distribution_maxrgb_percentage             25
+      distribution_maxrgb_percentile             1/100000
+      distribution_maxrgb_percentage             50
+      distribution_maxrgb_percentile             2/100000
+      distribution_maxrgb_percentage             75
+      distribution_maxrgb_percentile             12/100000
+      distribution_maxrgb_percentage             90
+      distribution_maxrgb_percentile             65/100000
+      distribution_maxrgb_percentage             95
+      distribution_maxrgb_percentile             196/100000
+      distribution_maxrgb_percentage             98
+      distribution_maxrgb_percentile             556/100000
+      distribution_maxrgb_percentage             99
+      distribution_maxrgb_percentile             7487/100000
+      fraction_bright_pixels                     1/1000
+      knee_point_x                               532/4095
+      knee_point_y                               1138/4095
+      num_bezier_curve_anchors                   3
+      bezier_curve_anchors                       651/1023
+      bezier_curve_anchors                       751/1023
+      bezier_curve_anchors                       679/1023
+
+----
+
+TRACK
+  index                        1
+  codec                        dts
+  codec id                     A_DTS
+  title                        DTS-HD MA 5.1
+  language                     eng
+  language (BCP 47)            —
+  flags                        default
+  start                        0.000 s
+  duration                     0:45:28 (2728.373 s)
+  bit rate                     1.8 Mb/s (1822916 b/s)
+  size                         592.9 MiB (621699704 bytes)
+  frames                       255785
+  statistics tags              used
+  Matroska number              2
+  Matroska UID                 14121636218149602421
+  content encodings            none
+  content encoding algorithms  —
+  block additions              no
+
+AUDIO
+  channels           6
+  channel layout     5.1(side)
+  sample rate        48000 Hz
+  bit depth          16
+  profile            DTS-HD MA
+  lossless           yes
+  spatial audio      none
+  extended surround  none
+  dialnorm           —
+
+FFPROBE STREAM
+  index                               1
+  codec_name                          dts
+  codec_long_name                     DCA (DTS Coherent Acoustics)
+  profile                             DTS-HD MA
+  codec_type                          audio
+  codec_tag_string                    [0][0][0][0]
+  codec_tag                           0x0000
+  sample_fmt                          s16p
+  sample_rate                         48000
+  channels                            6
+  channel_layout                      5.1(side)
+  bits_per_sample                     0
+  initial_padding                     0
+  r_frame_rate                        0/0
+  avg_frame_rate                      0/0
+  time_base                           1/1000
+  start_pts                           0
+  start_time                          0.000000
+  bits_per_raw_sample                 16
+  disposition
+    default                           1
+    dub                               0
+    original                          0
+    comment                           0
+    lyrics                            0
+    karaoke                           0
+    forced                            0
+    hearing_impaired                  0
+    visual_impaired                   0
+    clean_effects                     0
+    attached_pic                      0
+    timed_thumbnails                  0
+    non_diegetic                      0
+    captions                          0
+    descriptions                      0
+    metadata                          0
+    dependent                         0
+    still_image                       0
+    multilayer                        0
+  tags
+    language                          eng
+    title                             DTS-HD MA 5.1
+    BPS-eng                           1822916
+    DURATION-eng                      00:45:28.374000000
+    NUMBER_OF_FRAMES-eng              255785
+    NUMBER_OF_BYTES-eng               621699704
+    _STATISTICS_WRITING_APP-eng       mkvmerge v43.0.0 ('The Quartermaster') 64-bit
+    _STATISTICS_WRITING_DATE_UTC-eng  2020-05-01 18:33:40
+    _STATISTICS_TAGS-eng              BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES
+    DURATION                          00:45:28.373000000
+
+----
+
+TRACK
+  index                        2
+  codec                        subrip
+  codec id                     S_TEXT/UTF8
+  title                        English
+  language                     eng
+  language (BCP 47)            —
+  flags                        default
+  start                        0.000 s
+  duration                     0:45:28 (2728.373 s)
+  bit rate                     74 b/s (74 b/s)
+  size                         23.9 KiB (24426 bytes)
+  frames                       754
+  statistics tags              used
+  Matroska number              3
+  Matroska UID                 3262827012667546164
+  content encodings            none
+  content encoding algorithms  —
+  block additions              no
+
+SUBTITLE
+  kind  text
+
+FFPROBE STREAM
+  index                               2
+  codec_name                          subrip
+  codec_long_name                     SubRip subtitle
+  codec_type                          subtitle
+  codec_tag_string                    [0][0][0][0]
+  codec_tag                           0x0000
+  r_frame_rate                        0/0
+  avg_frame_rate                      0/0
+  time_base                           1/1000
+  start_pts                           0
+  start_time                          0.000000
+  duration_ts                         2728373
+  duration                            2728.373000
+  disposition
+    default                           1
+    dub                               0
+    original                          0
+    comment                           0
+    lyrics                            0
+    karaoke                           0
+    forced                            0
+    hearing_impaired                  0
+    visual_impaired                   0
+    clean_effects                     0
+    attached_pic                      0
+    timed_thumbnails                  0
+    non_diegetic                      0
+    captions                          0
+    descriptions                      0
+    metadata                          0
+    dependent                         0
+    still_image                       0
+    multilayer                        0
+  tags
+    language                          eng
+    title                             English
+    BPS-eng                           74
+    DURATION-eng                      00:43:53.548000000
+    NUMBER_OF_FRAMES-eng              754
+    NUMBER_OF_BYTES-eng               24426
+    _STATISTICS_WRITING_APP-eng       mkvmerge v43.0.0 ('The Quartermaster') 64-bit
+    _STATISTICS_WRITING_DATE_UTC-eng  2020-05-01 18:33:40
+    _STATISTICS_TAGS-eng              BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES
+    DURATION                          00:43:57.593000000
+
+----
+
+TRACK
+  index                        3
+  codec                        subrip
+  codec id                     S_TEXT/UTF8
+  title                        English (SDH)
+  language                     eng
+  language (BCP 47)            —
+  flags                        none
+  start                        0.000 s
+  duration                     0:45:28 (2728.373 s)
+  bit rate                     77 b/s (77 b/s)
+  size                         25.3 KiB (25893 bytes)
+  frames                       806
+  statistics tags              used
+  Matroska number              4
+  Matroska UID                 1840202568576881673
+  content encodings            none
+  content encoding algorithms  —
+  block additions              no
+
+SUBTITLE
+  kind  text
+
+FFPROBE STREAM
+  index                               3
+  codec_name                          subrip
+  codec_long_name                     SubRip subtitle
+  codec_type                          subtitle
+  codec_tag_string                    [0][0][0][0]
+  codec_tag                           0x0000
+  r_frame_rate                        0/0
+  avg_frame_rate                      0/0
+  time_base                           1/1000
+  start_pts                           0
+  start_time                          0.000000
+  duration_ts                         2728373
+  duration                            2728.373000
+  disposition
+    default                           0
+    dub                               0
+    original                          0
+    comment                           0
+    lyrics                            0
+    karaoke                           0
+    forced                            0
+    hearing_impaired                  0
+    visual_impaired                   0
+    clean_effects                     0
+    attached_pic                      0
+    timed_thumbnails                  0
+    non_diegetic                      0
+    captions                          0
+    descriptions                      0
+    metadata                          0
+    dependent                         0
+    still_image                       0
+    multilayer                        0
+  tags
+    language                          eng
+    title                             English (SDH)
+    BPS-eng                           77
+    DURATION-eng                      00:44:26.581000000
+    NUMBER_OF_FRAMES-eng              806
+    NUMBER_OF_BYTES-eng               25893
+    _STATISTICS_WRITING_APP-eng       mkvmerge v43.0.0 ('The Quartermaster') 64-bit
+    _STATISTICS_WRITING_DATE_UTC-eng  2020-05-01 18:33:40
+    _STATISTICS_TAGS-eng              BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES
+    DURATION                          00:44:30.626000000
+
+----
+
+TRACK
+  index                        4
+  codec                        subrip
+  codec id                     S_TEXT/UTF8
+  title                        French
+  language                     fre
+  language (BCP 47)            —
+  flags                        none
+  start                        0.000 s
+  duration                     0:45:28 (2728.373 s)
+  bit rate                     73 b/s (73 b/s)
+  size                         23.7 KiB (24294 bytes)
+  frames                       641
+  statistics tags              used
+  Matroska number              5
+  Matroska UID                 789833509232261751
+  content encodings            none
+  content encoding algorithms  —
+  block additions              no
+
+SUBTITLE
+  kind  text
+
+FFPROBE STREAM
+  index                               4
+  codec_name                          subrip
+  codec_long_name                     SubRip subtitle
+  codec_type                          subtitle
+  codec_tag_string                    [0][0][0][0]
+  codec_tag                           0x0000
+  r_frame_rate                        0/0
+  avg_frame_rate                      0/0
+  time_base                           1/1000
+  start_pts                           0
+  start_time                          0.000000
+  duration_ts                         2728373
+  duration                            2728.373000
+  disposition
+    default                           0
+    dub                               0
+    original                          0
+    comment                           0
+    lyrics                            0
+    karaoke                           0
+    forced                            0
+    hearing_impaired                  0
+    visual_impaired                   0
+    clean_effects                     0
+    attached_pic                      0
+    timed_thumbnails                  0
+    non_diegetic                      0
+    captions                          0
+    descriptions                      0
+    metadata                          0
+    dependent                         0
+    still_image                       0
+    multilayer                        0
+  tags
+    language                          fre
+    title                             French
+    BPS-eng                           73
+    DURATION-eng                      00:43:59.429000000
+    NUMBER_OF_FRAMES-eng              641
+    NUMBER_OF_BYTES-eng               24294
+    _STATISTICS_WRITING_APP-eng       mkvmerge v43.0.0 ('The Quartermaster') 64-bit
+    _STATISTICS_WRITING_DATE_UTC-eng  2020-05-01 18:33:40
+    _STATISTICS_TAGS-eng              BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES
+    DURATION                          00:44:00.471000000

@@ -8,6 +8,7 @@ use super::t35::DOLBY_VISION_RPU;
 use super::{
     ConfigObus, Obu, ObuBuf, ObuMetadata, ObuMetadataBuf, T35, TemporalUnit, TemporalUnitBuf,
 };
+use crate::probe::{CodedLevel, Tier};
 use crate::static_hdr10::{
     AV1_CHROMATICITY_STEPS_PER_UNIT, AV1_FLOOR_STEPS_PER_NIT, AV1_PEAK_STEPS_PER_NIT,
     ContentLightLevel, MasteringDisplay, StaticHdr10, in_steps,
@@ -51,12 +52,21 @@ pub(crate) const TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
 /// bytes come before its config OBUs (AV1 ISOBMFF 2.3.3)
 const AV1C_MARKER_AND_VERSION: u8 = 0x81;
 
+/// The bits of an av1C's second byte that hold its `seq_level_idx_0`. The
+/// three bits of `seq_profile` come before them
+const AV1C_LEVEL: u8 = 0b1_1111;
+
+/// The bit of an av1C's third byte that is its `seq_tier_0`
+const AV1C_TIER: u8 = 0x80;
+
 /// The bits of an av1C's third byte that hold its `chroma_sample_position`
 const AV1C_CHROMA_SAMPLE_POSITION: u8 = 0b11;
 
 /// The fields of an av1C (AV1 ISOBMFF 2.3.3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Av1c<'a> {
+    /// The level and the tier of the stream's first operating point
+    pub(crate) level: CodedLevel,
     /// 0 for unknown, 1 for left and 2 for top-left (AV1 6.4.2)
     pub(crate) chroma_sample_position: u8,
     pub(crate) config_obus: ConfigObus<'a>,
@@ -66,11 +76,26 @@ impl<'a> Av1c<'a> {
     /// The fields of the av1C `av1c`. Fails on bytes that are no av1C of
     /// version 1
     pub(crate) fn read(av1c: &'a [u8]) -> Result<Av1c<'a>, String> {
-        let [AV1C_MARKER_AND_VERSION, _, fields, _, config_obus @ ..] = av1c else {
+        let [
+            AV1C_MARKER_AND_VERSION,
+            profile_and_level,
+            fields,
+            _,
+            config_obus @ ..,
+        ] = av1c
+        else {
             return Err("the codec private data is no av1C".to_owned());
+        };
+        let tier = match fields & AV1C_TIER {
+            0 => Tier::Main,
+            _ => Tier::High,
         };
 
         Ok(Av1c {
+            level: CodedLevel {
+                code: profile_and_level & AV1C_LEVEL,
+                tier,
+            },
             chroma_sample_position: fields & AV1C_CHROMA_SAMPLE_POSITION,
             config_obus,
         })

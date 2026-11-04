@@ -460,6 +460,7 @@ pub fn common(index: u32) -> TrackCommon {
         content_encoding_algorithms: None,
         content_encodings: Vec::new(),
         block_additions: false,
+        ffprobe: None,
     }
 }
 
@@ -474,6 +475,7 @@ pub fn video(index: u32) -> Track {
         pix_fmt: None,
         bit_depth: None,
         profile: None,
+        level: None,
         frame_rate: None,
         color: ColorInfo::default(),
         chroma_location: None,
@@ -482,6 +484,7 @@ pub fn video(index: u32) -> Track {
         dovi: None,
         bitstream: None,
         rpu: None,
+        coded: None,
         header: None,
         av1_in_band: None,
         av1_scalable: false,

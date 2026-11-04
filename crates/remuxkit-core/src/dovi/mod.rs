@@ -26,6 +26,7 @@ mod rewrite;
 mod rewrite_av1_tests;
 mod rpu;
 mod sei;
+mod sequence_facts;
 mod sps;
 mod t35;
 mod writer;
@@ -65,7 +66,7 @@ pub(crate) use obu::{
 pub(crate) use obu_static_hdr10_tests::assert_static_hdr10_in_key_units;
 #[cfg(test)]
 pub(crate) use obu_tests::{av1c, delimiter, hidden, scalable_shown, show_existing, shown, unit};
-pub(crate) use probe::{av1_unit_rpu, bare_hevc_start, first_rpu};
+pub(crate) use probe::{av1_unit_rpu, hevc_track_start};
 pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
 };
@@ -73,6 +74,7 @@ pub(crate) use record::{frame_nanos, frame_rate_fraction};
 pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;
+pub(crate) use sequence_facts::sequence_facts;
 #[cfg(test)]
 pub(crate) use t35::{Av1RpuSize, from_hdr10plus_sei, from_rpu_nal, to_rpu_nal};
 pub(crate) use writer::START_CODE;
