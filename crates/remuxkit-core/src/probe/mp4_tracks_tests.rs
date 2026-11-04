@@ -8,7 +8,7 @@ use std::path::Path;
 use super::mp4_tracks::{read_tracks_from, stream_track_id, track_name};
 use super::{
     DvProfile, Enhancement, FfprobeValue, HdrFormat, MediaInfo, Mp4Answer, Mp4Facts, Mp4Feature,
-    Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackKind,
+    Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackKind, UnreadByMkvmerge,
 };
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{
@@ -553,15 +553,17 @@ fn a_kept_quicktime_text_track_is_warned_of() {
     assert!(matches!(text, Track::Subtitle(_)), "{text:?}");
     let quicktime_text = Mp4Refusal::Entry(EntryRefusal::QuickTimeText);
     assert_eq!(facts(text).extraction, refused(quicktime_text));
-    assert!(facts(text).quicktime_text);
+    let unread = Some(UnreadByMkvmerge::QuickTimeText);
+    assert_eq!(facts(text).unread_by_mkvmerge, unread);
 
     let spec = RemuxSpec::keeping_all(&info, &path, dir.path().join("out.mkv"));
     let left_out: Vec<Warning> = (warnings(&spec, &plan_context(&info)).into_iter())
-        .filter(|w| matches!(w, Warning::QuickTimeTextLeftOut { .. }))
+        .filter(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }))
         .collect();
-    let text_track = Warning::QuickTimeTextLeftOut {
+    let text_track = Warning::Mp4TrackLeftOut {
         track: TrackRef::input(1),
         kind: TrackKind::Subtitle,
+        unread: UnreadByMkvmerge::QuickTimeText,
     };
     assert_eq!(left_out, [text_track]);
 
@@ -588,13 +590,47 @@ fn a_quicktime_text_track_whose_edits_are_refused_is_warned_of() {
     let text_facts = facts(numbered(&info, 2));
     let several = Refusal::Edits(EditRefusal::SeveralMediaEdits(2));
     assert_eq!(text_facts.extraction, refused(Mp4Refusal::Track(several)));
-    assert!(text_facts.quicktime_text);
+    let unread = Some(UnreadByMkvmerge::QuickTimeText);
+    assert_eq!(text_facts.unread_by_mkvmerge, unread);
 
     let spec = RemuxSpec::keeping_all(&info, "in.mp4", "out.mkv");
     let left_out = (warnings(&spec, &plan_context(&info)).into_iter())
-        .filter(|w| matches!(w, Warning::QuickTimeTextLeftOut { .. }))
+        .filter(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }))
         .count();
     assert_eq!(left_out, 1);
+}
+
+/// mkvmerge reads no track of a `clcp` handler, which holds CEA-608, and
+/// no timed text under a `subt` handler. ffprobe shows each as subtitles,
+/// and the reader serves the timed text
+#[test]
+fn a_kept_track_mkvmerge_does_not_read_is_warned_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let cue = timed_text_sample("One", &[]);
+    let cues = || vec![Mp4Sample::new(&cue, 30), Mp4Sample::new(&cue, 30)];
+    let captions = Mp4Track::new(2, b"clcp", sample_entry(b"c608", &[], &[]), 1000, cues());
+    let text = Mp4Track::new(3, b"subt", timed_text_entry(), 1000, cues());
+    let info = probed_mp4(dir.path(), vec![hevc_track(&[IDR]), captions, text]);
+    assert_eq!(facts(numbered(&info, 3)).extraction, Mp4Answer::Served);
+
+    let spec = RemuxSpec::keeping_all(&info, "in.mp4", "out.mkv");
+    let left_out: Vec<Warning> = (warnings(&spec, &plan_context(&info)).into_iter())
+        .filter(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }))
+        .collect();
+    let left_out_of = |track, handler: &[u8; 4]| Warning::Mp4TrackLeftOut {
+        track: TrackRef::input(track),
+        kind: TrackKind::Subtitle,
+        unread: UnreadByMkvmerge::Handler(handler.into()),
+    };
+    assert_eq!(left_out, [left_out_of(1, b"clcp"), left_out_of(2, b"subt")]);
+
+    let Some(mkvmerge) = dev_tool("mkvmerge") else {
+        return;
+    };
+    let (input, output) = (dir.path().join("in.mp4"), dir.path().join("out.mkv"));
+    let (input_text, output_text) = (input.to_string_lossy(), output.to_string_lossy());
+    run_mkvmerge(&mkvmerge, &["-q", "-o", &output_text, &input_text]);
+    assert_eq!(crate::matroska::identify(&output).unwrap().tracks.len(), 1);
 }
 
 /// Cut and flipped copies of the built file. They reach the parsers of the

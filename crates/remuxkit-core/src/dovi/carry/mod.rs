@@ -31,7 +31,7 @@ use super::{
     Unit, clock_text, plural, require_rpus, sei, sps, summary_warnings, t35,
 };
 use crate::backends::ffmpeg::leading_frames_warning;
-use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
+use crate::backends::mkvmerge::{nearest_millis, nearest_signed_millis, write_timestamps};
 use crate::gpu_stream::{GpuStreamPatch, SpsColour};
 use crate::matroska::BlockAdditionMapping;
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, VideoCodec};
@@ -62,9 +62,11 @@ pub(crate) struct Carry {
     /// The scratch Matroska file that holds the encode, and the encoded
     /// track's number there. `None` in the copy, which hands the frames over
     pub(crate) encoded: Option<(PathBuf, u64)>,
-    /// When the source file starts, in nanoseconds, for a carry that reads
-    /// a scratch file. 0 in the copy, whose feed keeps the source's times
-    pub(crate) file_start: u64,
+    /// Where the encode put the source file's start, in nanoseconds, for a
+    /// carry that reads a scratch file: the file's start, moved as
+    /// mkvmerge moves the file's tracks. It may be below 0. 0 in the copy,
+    /// whose feed keeps the source's times
+    pub(crate) file_start: i64,
     /// The stream written. `None` in the copy
     pub(crate) output: Option<PathBuf>,
     /// How the carried frames are stored. In the copy they go into its
@@ -332,8 +334,9 @@ pub(crate) struct Carrying {
     kept: HashMap<u64, FrameMetadata>,
     /// The time of each source frame in nanoseconds, by decode number
     source_times: Vec<u64>,
-    /// When the source file starts, in nanoseconds. See `encoded_millis`
-    file_start: u64,
+    /// Where the encode put the source file's start, in nanoseconds. See
+    /// `encoded_millis`
+    file_start: i64,
     /// The decode numbers of the source frames no encoded frame has taken
     /// yet, by the time ffmpeg writes their encodes at, in milliseconds.
     /// Frames of one time are in stream order
@@ -795,20 +798,26 @@ fn failed(message: &str) -> Failure {
 
 /// The time ffmpeg writes the encode of a source frame at, in
 /// milliseconds. `time` is the source frame's, in nanoseconds, and
-/// `file_start` is when its file starts.
+/// `file_start` is where the encode put its file's start.
 ///
 /// ffmpeg counts a file's times from the file's start and rounds them to
-/// milliseconds. It then moves them back by the start, which it rounds on
+/// milliseconds. It then moves them by `file_start`, which it rounds on
 /// its own. A file that starts off a whole millisecond can come out one
 /// millisecond beside the source's rounded time. The copy's feed keeps
 /// the source's times, and its `file_start` is 0.
 ///
 /// A frame before the file's start is a leading frame of an open GOP.
 /// ffmpeg returns no encode of it, and it keeps its own rounded time
-fn encoded_millis(time: u64, file_start: u64) -> u64 {
-    match time.checked_sub(file_start) {
-        Some(since_start) => nearest_millis(since_start) + nearest_millis(file_start),
-        None => nearest_millis(time),
+// TODO: step 10 (the carry) times an MP4's source frames by the reader before the move, plus `file_start`, less ffprobe's file start in the track's ticks
+fn encoded_millis(time: u64, file_start: i64) -> u64 {
+    let since_start = i128::from(time) - i128::from(file_start);
+    match u64::try_from(since_start) {
+        // a start below 0 rounds to no more milliseconds than the time
+        // since it, so the sum is not below 0
+        Ok(since_start) => {
+            nearest_millis(since_start).saturating_add_signed(nearest_signed_millis(file_start))
+        }
+        Err(_) => nearest_millis(time),
     }
 }
 

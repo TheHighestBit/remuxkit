@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
 use super::source_of_encode::source_of_encode;
-use super::{STAGING_SUFFIX, Step, encode, transform, video_encode_check};
+use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::ffmpeg::{self, CopiedStream};
 use crate::dovi::{self, IvfHeader};
@@ -866,7 +866,7 @@ fn track_check(
                         }
                         Some(Made::Encoded(encode, source)) => file
                             .audio(id)
-                            .map(|audio| encode::check(&encode, source, audio, None)),
+                            .map(|audio| audio_encode_check::check(&encode, source, audio, None)),
                         None => None,
                     };
                     let first = short.and_then(|short| short.into_iter().next());

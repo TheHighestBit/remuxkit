@@ -7,7 +7,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub(crate) use inputs::{font_media_type, listed_attachments, mp4_cover_name, reads};
-pub(crate) use timestamps::{nearest_millis, write_timestamps};
+pub(crate) use timestamps::{
+    nearest_millis, nearest_signed, nearest_signed_millis, write_timestamps,
+};
 
 use super::mkvtoolnix;
 use super::{Job, command};
@@ -15,7 +17,7 @@ use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::ops::STAGING_SUFFIX;
 use crate::probe::{ContainerInfo, HeaderElement, HeaderValue, MediaInfo, TrackHeader, TrackKind};
-use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, TrackSelection};
+use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection};
 use crate::tools::Tools;
 
 /// Spawn mkvmerge with `args` as a streaming job. Must be called from
@@ -29,13 +31,13 @@ pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
 /// input's attachment set is consulted. `scratch_matroska` names the
 /// scratch Matroska files of the job: ffmpeg's encodes, and the copies of a
 /// carry or a pass. `moved_ms` holds the milliseconds added to every time of
-/// a source's tracks, by the source's id. `timestamps` holds the file a
-/// stream's frame times are read from, by the stream's source id
+/// a track, by the track's ref. `timestamps` holds the file a stream's frame
+/// times are read from, by the stream's source id
 pub fn args(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     scratch_matroska: &[usize],
-    moved_ms: &[(usize, i64)],
+    moved_ms: &[(TrackRef, i64)],
     timestamps: &[(usize, PathBuf)],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
@@ -80,7 +82,6 @@ pub fn args(
             continue;
         }
 
-        let moved = moved_ms.iter().find(|(source, _)| *source == source_id);
         file_args(
             &mut args,
             spec,
@@ -88,7 +89,7 @@ pub fn args(
             &tracks,
             &probes[0],
             probes.get(source_id),
-            moved.map_or(0, |(_, ms)| *ms),
+            moved_ms,
             scratch_matroska.contains(&source_id),
         );
         // ffmpeg tags each track it writes with its encoder's name. A pass's
@@ -160,7 +161,8 @@ fn timestamps_of_track_0(file: &Path) -> [OsString; 2] {
 }
 
 /// One file's block ahead of its path: its selected tracks by class.
-/// `moved_ms` is added to every time of its tracks. `scratch_matroska`
+/// `moved_ms` holds what is added to every time of a track, by the track's
+/// ref. `scratch_matroska`
 /// says whether the file is a scratch Matroska file: an encode ffmpeg
 /// wrote, or the copy of a carry or a pass
 #[expect(
@@ -174,7 +176,7 @@ fn file_args(
     tracks: &[&TrackSelection],
     input: &MediaInfo,
     own: Option<&MediaInfo>,
-    moved_ms: i64,
+    moved_ms: &[(TrackRef, i64)],
     scratch_matroska: bool,
 ) {
     for (kind, keep_flag, none_flag) in [
@@ -211,7 +213,10 @@ fn file_args(
 
     for track in tracks {
         track_edit_args(args, track);
-        sync_args(args, spec, track, moved_ms);
+        let moved = moved_ms
+            .iter()
+            .find(|(moved, _)| *moved == track.track_ref());
+        sync_args(args, spec, track, moved.map_or(0, |(_, ms)| *ms));
     }
 
     // a bare stream declares nothing about itself, so what its probe

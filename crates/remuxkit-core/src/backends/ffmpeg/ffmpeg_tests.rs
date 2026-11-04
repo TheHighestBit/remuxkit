@@ -193,7 +193,7 @@ fn keeps_the_channels_of_every_layout_a_codec_takes() {
         let outputs = [
             EncodeOutput::Scratch {
                 path: &scratch,
-                start_secs: None,
+                offset_micros: 0,
                 tracks: vec![track],
             },
             EncodeOutput::Extraction {
@@ -282,7 +282,7 @@ fn writes_at_each_end_of_the_rates() {
         let scratch = dir.path().join(name);
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![track],
         }];
         run_encode(&ffmpeg, &source_of(channels, sample_rate), &outputs)?;
@@ -419,7 +419,7 @@ fn keeps_a_click_in_time_whatever_the_start() {
             let track = encoded(1, encoding(codec, inner_rate(codec, 2)), &probed);
             let outputs = [EncodeOutput::Scratch {
                 path: &scratch,
-                start_secs: Some(start_secs),
+                offset_micros: if video_late { 500_000 } else { 0 },
                 tracks: vec![track],
             }];
             run_encode(&ffmpeg, &source_file, &outputs)
@@ -475,7 +475,7 @@ fn logs_a_change_of_layout_and_the_errors_it_conceals() {
         let scratch = at("scratch.mka");
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![encoded(0, encoding(AudioCodec::Flac, None), &probed)],
         }];
         let run = ffmpeg
@@ -695,13 +695,14 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
     let video = info.video(0).expect("the source has its video track");
     let times = frame_times(&ffprobe, &source);
     assert_eq!((times.len(), times[0]), (48, 83));
+    assert_eq!(info.container.start_secs, Some(0.083));
 
     for codec in VideoCodec::ALL {
         let track = fast_encode(codec, video);
         let scratch = dir.path().join(format!("{codec}.mkv"));
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: info.container.start_secs,
+            offset_micros: 83_000,
             tracks: vec![track],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
@@ -782,7 +783,7 @@ fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
         }
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![track],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap();
@@ -824,7 +825,7 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
         let scratch = dir.path().join(format!("{codec}.mkv"));
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![fast_encode(codec, video)],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
@@ -939,7 +940,7 @@ fn an_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
         let scratch = dir.path().join(format!("{codec}.mkv"));
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![fast_encode(codec, video)],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
@@ -981,7 +982,7 @@ fn encodes_a_video_and_an_audio_track_into_one_output() {
     for codec in VideoCodec::ALL {
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![fast_encode(codec, video), flac],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
@@ -1020,7 +1021,7 @@ fn writes_the_colour_only_the_container_declares_into_the_stream() {
         let scratch = dir.path().join(format!("{codec}.mkv"));
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![fast_encode(codec, video)],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));

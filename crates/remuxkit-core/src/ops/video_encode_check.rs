@@ -45,11 +45,11 @@ const AV1_PEAK_STEP: f64 = 1.0 / AV1_PEAK_STEPS_PER_NIT;
 /// siting and the static values in its own stream checked too, and is
 /// reported when its stream cannot be read. A track in a container also
 /// has its frame rate, its frame count, its length and its start checked.
-/// `moved_secs` is given for such a track. It is how far mkvmerge moves
-/// the times of the source file, in seconds. A bare stream has no times
-/// and no frame count. A static HDR value that `source` has and `written`
-/// lacks is reported lost when the probe could have read it. Any other
-/// value the probe does not know on either side is not checked
+/// `moved_secs` is given for such a track. It is how far the output moves
+/// the track's times from its source's, in seconds. A bare stream has no
+/// times and no frame count. A static HDR value that `source` has and
+/// `written` lacks is reported lost when the probe could have read it. Any
+/// other value the probe does not know on either side is not checked
 pub(super) fn check(
     encode: &VideoEncode,
     source: &VideoTrack,

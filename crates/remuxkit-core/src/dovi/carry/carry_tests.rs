@@ -727,7 +727,7 @@ fn a_file_that_starts_off_a_millisecond_is_matched_as_ffmpeg_rounds_it() {
     let (start, frame) = (125_130_000, 208_540_000);
     assert_eq!(encoded_millis(frame, start), 208);
     assert_eq!(encoded_millis(frame, 0), 209);
-    assert_eq!(encoded_millis(start, start), 125);
+    assert_eq!(encoded_millis(125_130_000, start), 125);
 
     // a file that starts on a whole millisecond is rounded once
     assert_eq!(encoded_millis(208_540_000, 125_000_000), 209);
@@ -736,6 +736,21 @@ fn a_file_that_starts_off_a_millisecond_is_matched_as_ffmpeg_rounds_it() {
     // first frame ffmpeg returns
     assert_eq!(encoded_millis(83_420_000, start), 83);
     assert_eq!(encoded_millis(41_710_000, start), 42);
+
+    // a start below 0, as an MP4's move or an Opus track's codec delay
+    // can put it. ffmpeg rounds a half of the start away from 0. A frame
+    // at 21 ms lies 21.5 ms after a start of -0.5 ms. The 21.5 ms round to
+    // 22, and the start's -0.5 ms to -1, so the frame is written at 21 ms
+    assert_eq!(encoded_millis(21_000_000, -500_000), 21);
+    assert_eq!(encoded_millis(41_708_333, -21_333_000), 42);
+    // a frame on a whole millisecond is written at its own time, as when
+    // the start was taken as 0
+    for frame in [0, 21_000_000, 42_000_000, 1_001_000_000] {
+        let own = encoded_millis(frame, 0);
+        for start in [-500_000, -6_400_000, -6_500_000, -6_600_000] {
+            assert_eq!(encoded_millis(frame, start), own, "{frame} from {start}");
+        }
+    }
 }
 
 #[test]
@@ -891,7 +906,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
     let (source, scratch) = (at("source.mkv"), at("encoded.mkv"));
     let outputs = [EncodeOutput::Scratch {
         path: &scratch,
-        start_secs: None,
+        offset_micros: 0,
         tracks: vec![EncodedTrack::Video {
             stream: 0,
             encode: ultrafast_hevc(),

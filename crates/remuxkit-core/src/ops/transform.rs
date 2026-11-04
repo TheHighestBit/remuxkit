@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
 use super::graph::{Graph, Node};
+use super::mkvmerge_move::{ffmpeg_first_frame_shift_nanos, mkvmerge_move_nanos};
 use super::source_of_encode::{level6_static_values, source_of_encode};
 use super::video_encode_check::FRAME_RATE_SLACK;
 use super::{Step, encode, patch_gpu_stream};
@@ -218,8 +219,8 @@ pub(crate) struct ScratchEncode<'a> {
     pub(crate) path: &'a Path,
     /// The encode's Matroska number in the file
     pub(crate) number: u64,
-    /// When the source file starts, in nanoseconds
-    pub(crate) file_start: u64,
+    /// Where the encode put the source file's start, in nanoseconds
+    pub(crate) file_start: i64,
 }
 
 impl Pass {
@@ -1287,9 +1288,9 @@ pub(crate) struct Lowered {
     /// encodes, and the copies of a carry or a pass. mkvmerge drops the track
     /// tags of these files
     pub(crate) scratch_matroska: Vec<usize>,
-    /// The milliseconds mkvmerge adds to the times of every track it reads
-    /// from a file, by the file's id
-    pub(crate) moved_ms: Vec<(usize, i64)>,
+    /// The milliseconds mkvmerge adds to the times of a track it reads, by
+    /// the track's ref in `spec`
+    pub(crate) moved_ms: Vec<(TrackRef, i64)>,
     /// The file mkvmerge reads the times of a stream's frames from, by the
     /// stream's file id: a carried stream, or the copy of an IVF file's
     /// track
@@ -1437,18 +1438,41 @@ pub(crate) fn lower(
     // from its scratch file instead. When that track was the MP4's
     // earliest, mkvmerge shifts the MP4's other tracks further than a
     // plain remux would. A sync on those tracks fixes that.
-    // The scratch files already hold the times of a plain remux
+    // The scratch files already hold the times of a plain remux. mkvmerge
+    // takes a sync in whole milliseconds, the nearest to the gap
     let mut moved_ms = Vec::new();
     let sources = spec.extras.len() + 1;
     for (source, probe) in probes.iter().enumerate().take(sources) {
-        if !lowered.tracks.iter().any(|t| t.source == source) {
+        let read = || lowered.tracks.iter().filter(move |t| t.source == source);
+        if read().next().is_none() {
             continue;
         }
-        let plain = encode::mkvmerge_shift_secs(spec, probe, source);
-        let actual = encode::mkvmerge_shift_secs(&lowered, probe, source);
-        let ms = ((plain - actual) * 1000.0).round() as i64;
+        let plain = mkvmerge_move_nanos(spec, probe, source);
+        let actual = mkvmerge_move_nanos(&lowered, probe, source);
+        let ms = mkvmerge::nearest_signed_millis(plain.saturating_sub(actual));
         if ms != 0 {
-            moved_ms.push((source, ms));
+            moved_ms.extend(read().map(|t| (t.track_ref(), ms)));
+        }
+    }
+
+    // ffmpeg's encode of an MP4 video track can start the frames earlier
+    // than mkvmerge's copy. A sync on the encoded track puts them back
+    for (track, encode) in scratches.iter().flat_map(|scratch| &scratch.tracks) {
+        // a selection keeps its place in `lowered`
+        let kept = (spec.tracks.iter())
+            .position(|t| t.track_ref() == *track)
+            .and_then(|at| lowered.tracks.get(at));
+        let probed = probes
+            .get(track.source)
+            .and_then(|p| Some((p, p.video(track.id)?)));
+        let (Some(kept), Some((probe, video)), Encode::Video(_)) = (kept, probed, encode) else {
+            continue;
+        };
+
+        let shift = ffmpeg_first_frame_shift_nanos(&video.common, &probe.container);
+        let ms = mkvmerge::nearest_signed_millis(shift);
+        if ms != 0 {
+            moved_ms.push((kept.track_ref(), ms));
         }
     }
 
@@ -2046,7 +2070,7 @@ mod tests {
         }];
         let scratch = encode::Scratch {
             path: "out.mkv.remuxkit-tmp.0.mka".into(),
-            file_start_secs: 0.0,
+            offset_micros: 0,
             tracks: vec![(derived, Encode::Audio(ac3))],
         };
 
@@ -2110,7 +2134,7 @@ mod tests {
         spec.transforms = vec![encoding(1, ac3, Some(sync)), encoding(2, flac, None)];
         let scratch = encode::Scratch {
             path: "out.mkv.remuxkit-tmp.0.mka".into(),
-            file_start_secs: 0.0,
+            offset_micros: 0,
             tracks: vec![
                 (TrackRef::input(2), Encode::Audio(flac)),
                 (TrackRef::input(1), Encode::Audio(ac3)),

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use matroska_demuxer::{Frame, MatroskaFile};
 
-use super::clock::{CarryEditRefusal, Move, TrackClock};
+use super::clock::{CarryEditRefusal, Move, TrackClock, rescaled_to_nearest, truncated_nanos};
 use super::entry::{MatroskaEntry, MediaFacts};
 use super::movie::Movie;
 use crate::testing::{self, ffmpeg_to_file, mp4_box, mp4_full_box, run_tool};
@@ -15,6 +15,9 @@ const MILLISECOND: i64 = 1_000_000;
 /// The nanoseconds of a microsecond. ffmpeg takes `-output_ts_offset` in
 /// whole microseconds
 const MICROSECOND: i64 = 1_000;
+
+/// The microseconds of a second, ffmpeg's unit of a file's start
+const MICROS_PER_SECOND: u32 = 1_000_000;
 
 /// A file of a video track of one shape of edit list, the carry's answer
 /// for that track, and whether ffmpeg's encode keeps the reader's times
@@ -148,6 +151,27 @@ pub(super) fn edit_shapes(dir: &Path) -> Vec<EditShape> {
     let delay = [(500, -1), (duration, media_time)];
     let delayed = dir.join("delayed.mp4");
     fs::write(&delayed, with_edits(&bytes, &delay)).unwrap();
+    // AAC at 44.1 kHz primes 1024 samples, which are no whole number of
+    // microseconds. The encode's offset rounds up
+    let video_only_text = video_only.to_string_lossy().into_owned();
+    let audio_44100 = "sine=frequency=440:sample_rate=44100:duration=3";
+    let primed_44100 = [
+        "-i",
+        &video_only_text,
+        "-f",
+        "lavfi",
+        "-i",
+        audio_44100,
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+    ];
+    let primed_44100 = ffmpeg_to_file(dir, "primed-44100.mp4", &primed_44100);
     // the video's trak comes first
     let delayed_beside_audio = dir.join("delayed-beside-audio.mp4");
     let primed_bytes = fs::read(&primed).unwrap();
@@ -166,6 +190,11 @@ pub(super) fn edit_shapes(dir: &Path) -> Vec<EditShape> {
         shape(
             "one edit from the first frame, beside primed AAC",
             primed,
+            None,
+        ),
+        shape(
+            "one edit from the first frame, beside primed AAC at 44.1 kHz",
+            primed_44100,
             None,
         ),
         shape("a lossless cut", cut, Some(CarryEditRefusal::MovedStart)),
@@ -191,10 +220,21 @@ pub(super) fn edit_shapes(dir: &Path) -> Vec<EditShape> {
     ]
 }
 
-/// The times of the frames of the video track of `file`, in display order
-/// and in nanoseconds, after its edit and the move of every track of the
-/// file. Also that move, and the carry's answer for the track
-fn reader_times(file: &Path) -> (Vec<i64>, Move, Option<CarryEditRefusal>) {
+/// The video track of a file on the reader's clock
+struct ReaderVideo {
+    /// The times of its frames, in display order and in nanoseconds,
+    /// after its edit and before the move
+    times: Vec<i64>,
+    /// The move of every track of the file
+    moved: Move,
+    /// The `mdhd` timescale
+    timescale: u32,
+    /// The carry's answer for the track
+    refusal: Option<CarryEditRefusal>,
+}
+
+/// The video track of `file` on the reader's clock
+fn reader_video(file: &Path) -> ReaderVideo {
     let bytes = fs::read(file).unwrap();
     let movie = Movie::read(&mut Cursor::new(&bytes)).unwrap();
     let entries: Vec<MatroskaEntry> = (movie.tracks.iter())
@@ -208,25 +248,21 @@ fn reader_times(file: &Path) -> (Vec<i64>, Move, Option<CarryEditRefusal>) {
         .position(|entry| matches!(entry.media, MediaFacts::Video(_)))
         .unwrap();
     let mut times: Vec<i64> = clocks[video]
-        .blocks(moved)
+        .blocks(Move::default())
         .map(|block| block.time)
         .collect();
     times.sort_unstable();
 
-    (times, moved, clocks[video].carry_edit_refusal())
+    ReaderVideo {
+        times,
+        moved,
+        timescale: movie.tracks[video].media.timescale,
+        refusal: clocks[video].carry_edit_refusal(),
+    }
 }
 
-/// The offset of the encode of `file`, in nanoseconds: the file's start
-/// as ffprobe gives it, with `moved` added. ffmpeg starts the file's times
-/// at 0. The offset puts them back at the file's start, then moves them as
-/// the reader moves the file's tracks. The carry pairs frames from it.
-///
-/// The offset is rounded to whole microseconds. ffmpeg reads
-/// `-output_ts_offset` as a duration of whole microseconds and drops the
-/// digits past them (`parseutils.c:685-696`). An offset of 334 ns would
-/// put a frame 500.5 ms from the start at 500.4997 ms on the reader's
-/// side, where ffmpeg writes it at 501 ms
-fn encode_offset(file: &Path, moved: Move) -> i64 {
+/// The start of `file` as ffprobe gives it, in whole microseconds
+fn ffprobe_start_micros(file: &Path) -> i64 {
     let text = file.to_string_lossy().into_owned();
     let start_of = [
         "-v",
@@ -238,9 +274,33 @@ fn encode_offset(file: &Path, moved: Move) -> i64 {
     ];
     let (start, _) = run_tool(&testing::ffprobe(), &[&start_of[..], &[&text]].concat());
     let start: f64 = start.trim().parse().unwrap();
-    let offset = (start * 1e9).round() as i64 + moved.nanos;
+
+    (start * f64::from(MICROS_PER_SECOND)).round() as i64
+}
+
+/// The offset of an encode of a file that starts at `start_micros`, in
+/// nanoseconds: that start, with `moved` added. ffmpeg starts the file's
+/// times at 0. The offset puts them back at the file's start, then moves
+/// them as the reader moves the file's tracks.
+///
+/// The offset is rounded to whole microseconds. ffmpeg reads
+/// `-output_ts_offset` as a duration of whole microseconds and drops the
+/// digits past them (`parseutils.c:685-696`)
+fn encode_offset(start_micros: i64, moved: Move) -> i64 {
+    let offset = start_micros * MICROSECOND + moved.nanos;
 
     nearest(offset, MICROSECOND) * MICROSECOND
+}
+
+/// The file's start that ffmpeg takes off a frame of a track of
+/// `timescale`, in nanoseconds: `start_micros` rounded to a tick of the
+/// track, as `av_rescale_q` rounds it. Truncated to the nanosecond, as the
+/// reader truncates a frame's time
+fn start_in_ticks(start_micros: i64, timescale: u32) -> i64 {
+    let micros = u64::try_from(start_micros).expect("a file that starts at 0 or later");
+    let ticks = rescaled_to_nearest(micros, timescale, MICROS_PER_SECOND);
+
+    truncated_nanos(ticks, timescale)
 }
 
 /// `nanos` in whole units of `unit` nanoseconds, to the nearest
@@ -249,11 +309,18 @@ fn nearest(nanos: i64, unit: i64) -> i64 {
 }
 
 /// The millisecond the encode writes a frame at whose time on the
-/// reader's clock is `time`, both in nanoseconds. ffmpeg rounds a frame's
-/// time from the file's start and the encode's `offset` each on its own,
-/// as the carry pairs them (`dovi/carry/mod.rs`, `encoded_millis`)
-fn expected_millis(time: i64, offset: i64) -> i64 {
-    nearest(time - offset, MILLISECOND) + nearest(offset, MILLISECOND)
+/// reader's clock is `time`, before the move. ffmpeg rounds the frame's
+/// time from `start`, the file's start in the track's ticks, and the
+/// encode's `offset`, each on its own. All three are in nanoseconds. The
+/// carry pairs them so (`dovi/carry/mod.rs`, `encoded_millis`), when the
+/// source frame's time is `time` with `offset` added and `start` taken off.
+///
+/// A frame's time moved by the reader's move, less the offset, is not the
+/// frame's time from the start. The offset rounds the moved start to the
+/// microsecond. When it rounds up, a frame half a millisecond from the
+/// start rounds down where ffmpeg rounds it up
+fn expected_millis(time: i64, start: i64, offset: i64) -> i64 {
+    nearest(time - start, MILLISECOND) + nearest(offset, MILLISECOND)
 }
 
 /// The times of the frames of the encode of the video track of `file` as
@@ -299,12 +366,14 @@ fn encode_times(file: &Path, offset: i64, dir: &Path) -> Vec<i64> {
 fn ffmpegs_encode_keeps_the_readers_times_where_the_carry_takes_the_shape() {
     let dir = tempfile::tempdir().unwrap();
     for shape in edit_shapes(dir.path()) {
-        let (times, moved, refusal) = reader_times(&shape.file);
-        assert_eq!(refusal, shape.refusal, "{}", shape.name);
-        let offset = encode_offset(&shape.file, moved);
+        let video = reader_video(&shape.file);
+        assert_eq!(video.refusal, shape.refusal, "{}", shape.name);
+        let start_micros = ffprobe_start_micros(&shape.file);
+        let offset = encode_offset(start_micros, video.moved);
+        let start = start_in_ticks(start_micros, video.timescale);
         let encoded = encode_times(&shape.file, offset, dir.path());
-        let expected: Vec<i64> = (times.iter())
-            .map(|&time| expected_millis(time, offset))
+        let expected: Vec<i64> = (video.times.iter())
+            .map(|&time| expected_millis(time, start, offset))
             .collect();
         let name = shape.name;
         assert_eq!(

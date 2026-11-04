@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use super::mkvmerge_move::{copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs};
 use super::source_of_encode::source_of_encode;
-use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
+use super::{STAGING_SUFFIX, audio_encode_check, encode, transform, video_encode_check};
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
@@ -64,29 +65,34 @@ pub(crate) fn verify(
     // it keeps its own, and the transform goes only to an extraction
     let written_anew = matches!(spec.destination, Destination::NewFile { .. });
 
-    // where the first video track starts, in its source file and in the
-    // output. An encoded track's start is measured from there on both
-    // sides, since its distance from the picture is what a viewer hears
-    // as sync. A job that keeps no video measures from 0
+    // where the first video track starts: where its source file puts it in
+    // the output, and where the output has it. An encoded track's start is
+    // measured from there on both sides, since its distance from the
+    // picture is what a viewer hears as sync. A job that keeps no video
+    // measures from 0
     let is_video = |kind: TrackKind| kind == TrackKind::Video;
     let video_starts = match spec.tracks.iter().find(|t| is_video(t.kind)) {
         None => Some((0.0, 0.0)),
         Some(selection) => {
-            let probe = probes.get(selection.source);
-            let source = probe.and_then(|p| {
-                let start = p.track(selection.id)?.1.start_secs?;
-                Some(start + encode::mkvmerge_shift_secs(spec, p, selection.source))
+            let transform = spec.transform(selection.track_ref());
+            let encoded = transform.and_then(Intents::video_encode).is_some();
+            let source = probes.get(selection.source).and_then(|p| {
+                let common = p.track(selection.id)?.1;
+                if !encoded {
+                    return copy_start_secs(spec, p, selection.source, common);
+                }
+
+                let moved_secs = encoded_video_moved_secs(spec, p, selection.source, common);
+                Some(common.start_secs? + moved_secs)
             });
             // an encode may leave out a cut's first frames, and the rest
             // keep their times. The others are measured from where the
             // picture was, and the encode's own start is checked apart
-            let transform = spec.transform(selection.track_ref());
-            let written = match transform.and_then(Intents::video_encode) {
-                Some(_) => source,
-                None => {
-                    let written = actual.iter().find(|(kind, _)| is_video(*kind));
-                    written.and_then(|(_, common)| common.start_secs)
-                }
+            let written = if encoded {
+                source
+            } else {
+                let written = actual.iter().find(|(kind, _)| is_video(*kind));
+                written.and_then(|(_, common)| common.start_secs)
             };
             source.zip(written)
         }
@@ -278,7 +284,8 @@ pub(crate) fn verify(
                 }
             }
 
-            let moved_secs = encode::mkvmerge_shift_secs(spec, source_probe, selected.source);
+            let moved_secs =
+                encoded_video_moved_secs(spec, source_probe, selected.source, &source.common);
             let mut short = video_encode
                 .map(|encode| {
                     video_encode_check::check(&encode, &encoded_from, video, Some(moved_secs))
@@ -318,14 +325,12 @@ pub(crate) fn verify(
         {
             let sync = intents.and_then(Intents::sync);
             let sync_secs = sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0);
-            let moved_secs = probe.map_or(0.0, |p| {
-                encode::mkvmerge_shift_secs(spec, p, selected.source)
-            });
-            let placement = encode::Placement {
+            let moved_secs = probe.map_or(0.0, |p| mkvmerge_move_secs(spec, p, selected.source));
+            let placement = audio_encode_check::Placement {
                 shift_secs: sync_secs + moved_secs,
                 video_starts,
             };
-            let short = encode::check(&encode, source, audio, Some(&placement));
+            let short = audio_encode_check::check(&encode, source, audio, Some(&placement));
             out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),
                 ..d

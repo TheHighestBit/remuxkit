@@ -390,7 +390,7 @@ mod tests {
     use crate::matroska::{
         CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, check, id,
     };
-    use crate::ops::encode;
+    use crate::ops::audio_encode_check;
     use crate::probe::{self, AudioTrack, Track};
     use crate::spec::{
         AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
@@ -1029,7 +1029,7 @@ mod tests {
         else {
             unreachable!()
         };
-        let diverged = encode::check(&flac_encode, source, written, None);
+        let diverged = audio_encode_check::check(&flac_encode, source, written, None);
         assert!(diverged.is_empty(), "{diverged:?}");
     }
 }

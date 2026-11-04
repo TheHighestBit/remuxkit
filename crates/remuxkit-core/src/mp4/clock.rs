@@ -352,13 +352,19 @@ pub(crate) struct Move {
     pub(crate) nanos: i64,
 }
 
-// TODO: step 4 (the move) and step 6 (extraction) take the move of a job's tracks
-#[allow(dead_code)]
 impl Move {
     /// The move of `clocks`. A clock that keeps no block takes no part. 0
     /// without one that keeps a block
+    // TODO: step 6 (extraction) takes the move of a job's tracks
+    #[allow(dead_code)]
     pub(crate) fn of<'c, 'a: 'c>(clocks: impl IntoIterator<Item = &'c TrackClock<'a>>) -> Move {
-        let earliest = clocks.into_iter().filter_map(TrackClock::start).min();
+        Move::of_starts(clocks.into_iter().filter_map(TrackClock::start))
+    }
+
+    /// The move of tracks whose kept blocks start at `starts`, each the
+    /// track's start after its edit in nanoseconds. 0 without a start
+    pub(crate) fn of_starts(starts: impl IntoIterator<Item = i64>) -> Move {
+        let earliest = starts.into_iter().min();
 
         Move {
             nanos: earliest.map_or(0, |earliest| earliest.saturating_neg()),

@@ -7,7 +7,8 @@ use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{
-    ContainerInfo, DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind, VideoTrack,
+    ContainerInfo, DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind, UnreadByMkvmerge,
+    VideoTrack,
 };
 use crate::spec::{
     AudioCodec, AudioIntents, DvTarget, ExtractRef, Hdr10Plus, Intents, RemuxSpec, RpuSource,
@@ -94,10 +95,13 @@ pub enum Warning {
     /// IPT, which shows in wrong colours without it. `picture` is the
     /// track's profile
     IptPictureLosesDolbyVision { track: TrackRef, picture: DvProfile },
-    /// A kept QuickTime text track of an MP4 file. mkvmerge reads no
-    /// QuickTime text as subtitles, and leaves the track out of the output
-    /// (`codec.cpp:184`)
-    QuickTimeTextLeftOut { track: TrackRef, kind: TrackKind },
+    /// A kept track of an MP4 file that mkvmerge does not read, and leaves
+    /// out of the output. `unread` is what the track holds
+    Mp4TrackLeftOut {
+        track: TrackRef,
+        kind: TrackKind,
+        unread: UnreadByMkvmerge,
+    },
     /// A kept track of an MP4 file whose sample tables disagree on its
     /// sample count. mkvmerge drops the samples past the durations
     /// (`r_qtmp4.cpp:2642-2646`)
@@ -174,7 +178,7 @@ impl Warning {
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
             | Warning::BrighterFelDropped { track, .. }
             | Warning::IptPictureLosesDolbyVision { track, .. }
-            | Warning::QuickTimeTextLeftOut { track, .. }
+            | Warning::Mp4TrackLeftOut { track, .. }
             | Warning::Mp4TablesDisagree { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
@@ -194,7 +198,7 @@ impl Warning {
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. }
             | Warning::BrighterFelDropped { .. }
             | Warning::IptPictureLosesDolbyVision { .. }
-            | Warning::QuickTimeTextLeftOut { .. }
+            | Warning::Mp4TrackLeftOut { .. }
             | Warning::Mp4TablesDisagree { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
@@ -298,8 +302,8 @@ impl Warning {
                 "loses its Dolby Vision: its {} picture is IPT, which shows in wrong colours without it",
                 crate::changes::profile(*picture)
             ),
-            Warning::QuickTimeTextLeftOut { .. } => {
-                "is QuickTime text, which mkvmerge leaves out of the output".to_owned()
+            Warning::Mp4TrackLeftOut { unread, .. } => {
+                format!("is {unread}, which mkvmerge leaves out of the output")
             }
             Warning::Mp4TablesDisagree { counts, .. } => {
                 format!("has sample tables that disagree: {counts}")
@@ -312,7 +316,7 @@ impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Warning::DurationGap { track, kind, .. }
-            | Warning::QuickTimeTextLeftOut { track, kind }
+            | Warning::Mp4TrackLeftOut { track, kind, .. }
             | Warning::Mp4TablesDisagree { track, kind, .. } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
@@ -356,9 +360,9 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     out
 }
 
-/// The kept tracks of MP4 files that the output holds less of: a QuickTime
-/// text track, which mkvmerge leaves out, and a track whose sample tables
-/// disagree
+/// The kept tracks of MP4 files that the output holds less of: a track
+/// mkvmerge does not read, which it leaves out, and a track whose sample
+/// tables disagree
 fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for track in spec.tracks.iter().map(TrackSelection::track_ref) {
@@ -371,8 +375,12 @@ fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> 
             continue;
         };
 
-        if facts.quicktime_text {
-            out.push(Warning::QuickTimeTextLeftOut { track, kind });
+        if let Some(unread) = facts.unread_by_mkvmerge {
+            out.push(Warning::Mp4TrackLeftOut {
+                track,
+                kind,
+                unread,
+            });
         }
         if let Some(counts) = facts.table_mismatch {
             out.push(Warning::Mp4TablesDisagree {

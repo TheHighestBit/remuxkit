@@ -281,12 +281,14 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
     let not_video = Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1);
     common.mp4 = Some(Mp4Facts {
         start_nanos: Some(-21_333_333),
+        first_block_nanos: Some(-21_333_333),
+        timed: true,
         extraction: Mp4Answer::Served,
         pass: not_video,
         carry: not_video,
         bake: not_video,
         table_mismatch: None,
-        quicktime_text: false,
+        unread_by_mkvmerge: None,
     });
 
     let details = TrackDetails::of(&track, &ContainerInfo::default());
@@ -300,6 +302,7 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
     let no = text(&format!("no: {}", Mp4Refusal::NotHevcOrAv1));
     let expected = [
         field(0, "start after the edit", text("-21333333 ns")),
+        field(0, "first block after the edit", text("-21333333 ns")),
         field(0, "sample tables", text("agree")),
         field(0, "extraction", text("yes")),
         field(0, "pass and measure", no.clone()),

@@ -51,7 +51,8 @@ pub(crate) enum EncodeInput<'a> {
 pub(crate) enum EncodeOutput<'a> {
     Scratch {
         path: &'a Path,
-        start_secs: Option<f64>,
+        /// The `-output_ts_offset` of the file, in whole microseconds
+        offset_micros: i64,
         tracks: Vec<EncodedTrack<'a>>,
     },
     /// The encoded tracks the copy keeps, as one stream on stdout. It is
@@ -179,12 +180,15 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
         args.extend(["-map_metadata", "-1", "-map_chapters", "-1"].map(OsString::from));
         match output {
             EncodeOutput::Scratch {
-                path, start_secs, ..
+                path,
+                offset_micros,
+                ..
             } => {
-                // ffmpeg moves a file's times to start at 0. The offset
-                // moves them back, so the muxer finds the source's times
-                if let Some(start) = start_secs.filter(|start| *start != 0.0) {
-                    args.extend(["-output_ts_offset".into(), start.to_string().into()]);
+                // ffmpeg starts a file's times at 0. The offset moves them
+                // to where the job puts the source's times
+                if *offset_micros != 0 {
+                    let offset = seconds_text(*offset_micros);
+                    args.extend(["-output_ts_offset".into(), offset.into()]);
                 }
                 args.extend(["-f".into(), "matroska".into(), file(path)]);
             }
@@ -212,6 +216,21 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
     }
 
     args
+}
+
+/// `micros` microseconds in seconds, as ffmpeg reads a duration: `0.021333`,
+/// `-0.5`, and `2` for whole seconds. Each microsecond is written out.
+/// ffmpeg drops any digit past them (`parseutils.c:685-696`)
+fn seconds_text(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let magnitude = micros.unsigned_abs();
+    let (whole, fraction) = (magnitude / 1_000_000, magnitude % 1_000_000);
+    if fraction == 0 {
+        return format!("{sign}{whole}");
+    }
+
+    let fraction = format!("{fraction:06}");
+    format!("{sign}{whole}.{}", fraction.trim_end_matches('0'))
 }
 
 /// Whether a run writes `tracks` to its stdout as NUT, for a second ffmpeg
@@ -708,7 +727,7 @@ pub(crate) mod tests {
         };
         let outputs = [EncodeOutput::Scratch {
             path: Path::new("scratch.mkv"),
-            start_secs: Some(0.083),
+            offset_micros: 83_000,
             tracks: vec![hevc],
         }];
         let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
@@ -768,7 +787,7 @@ pub(crate) mod tests {
         };
         let outputs = [EncodeOutput::Scratch {
             path: Path::new("scratch.mkv"),
-            start_secs: None,
+            offset_micros: 0,
             tracks: vec![encoded(0), encoded(2)],
         }];
         let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
@@ -932,7 +951,7 @@ pub(crate) mod tests {
         let outputs = [
             EncodeOutput::Scratch {
                 path: Path::new("scratch.mkv"),
-                start_secs: None,
+                offset_micros: 0,
                 tracks: vec![flac, av1, ac3],
             },
             EncodeOutput::Extraction {
@@ -1128,7 +1147,7 @@ pub(crate) mod tests {
         let outputs = [
             EncodeOutput::Scratch {
                 path: Path::new("scratch.mka"),
-                start_secs: Some(0.5),
+                offset_micros: 500_000,
                 tracks: vec![opus, ac3],
             },
             EncodeOutput::Extraction {
@@ -1157,16 +1176,24 @@ pub(crate) mod tests {
             ]
         );
 
-        // a file that starts at 0, or at no known time, takes no offset
-        for start_secs in [Some(0.0), None] {
+        // an offset is written in whole microseconds, and an offset of 0
+        // not at all
+        let offset_of = |offset_micros| {
             let outputs = [EncodeOutput::Scratch {
                 path: Path::new("scratch.mka"),
-                start_secs,
+                offset_micros,
                 tracks: vec![flac],
             }];
             let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
-            assert!(!strs(&args).contains(&"-output_ts_offset"));
-        }
+            let args = strs(&args);
+            let at = args.iter().position(|arg| *arg == "-output_ts_offset");
+            at.map(|at| args[at + 1].to_owned())
+        };
+        assert_eq!(offset_of(0), None);
+        assert_eq!(offset_of(21_333).as_deref(), Some("0.021333"));
+        assert_eq!(offset_of(-83_417).as_deref(), Some("-0.083417"));
+        assert_eq!(offset_of(-500_000).as_deref(), Some("-0.5"));
+        assert_eq!(offset_of(2_000_000).as_deref(), Some("2"));
     }
 
     #[test]

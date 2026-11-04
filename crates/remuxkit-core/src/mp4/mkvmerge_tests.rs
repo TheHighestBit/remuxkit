@@ -687,7 +687,7 @@ fn the_move_over_video_and_audio_is_mkvmerges() {
     }
 
     assert_eq!(
-        beside_audio, 2,
-        "two shapes put the video beside primed AAC"
+        beside_audio, 3,
+        "three shapes put the video beside primed AAC"
     );
 }

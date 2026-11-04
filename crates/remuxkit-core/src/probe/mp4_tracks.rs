@@ -4,7 +4,7 @@ use std::panic;
 use std::path::Path;
 
 use super::av1::av1_track_start;
-use super::mp4_answers::{Mp4Facts, Mp4Refusal};
+use super::mp4_answers::{Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
 use super::{
     FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackStart, member,
 };
@@ -205,14 +205,52 @@ fn mp4_facts(
     };
     let bake = pass.and(layers);
 
+    let first_block = clock
+        .ok()
+        .and_then(|clock| clock.blocks(Move::default()).next());
+
     Mp4Facts {
         start_nanos: clock.ok().and_then(TrackClock::start),
+        first_block_nanos: first_block.map(|block| block.time),
+        timed: clock.is_ok(),
         extraction: extraction.into(),
         pass: pass.into(),
         carry: carry.into(),
         bake: bake.into(),
         table_mismatch: track.tables.mismatch(),
-        quicktime_text: matches!(entry, Err(EntryRefusal::QuickTimeText)),
+        unread_by_mkvmerge: unread_by_mkvmerge(track, entry),
+    }
+}
+
+/// What `track`, whose entry is `entry`, holds that mkvmerge does not
+/// read. `None` when mkvmerge reads it. mkvmerge passes the sound and the
+/// video of any entry through (`r_qtmp4.cpp:2123`, `2159`). A subtitle
+/// track it reads is one the reader has an entry of
+fn unread_by_mkvmerge(
+    track: &mp4::Track,
+    entry: Result<&MatroskaEntry, &EntryRefusal>,
+) -> Option<UnreadByMkvmerge> {
+    let handler = &track.handler.0;
+    if matches!(handler, b"soun" | b"vide") {
+        return None;
+    }
+
+    let named = match entry {
+        Err(EntryRefusal::QuickTimeText) => Some(UnreadByMkvmerge::QuickTimeText),
+        Err(EntryRefusal::WebVtt) => Some(UnreadByMkvmerge::WebVtt),
+        Err(EntryRefusal::Ttml) => Some(UnreadByMkvmerge::Ttml),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+
+    match (handler, entry) {
+        (b"text" | b"subp" | b"sbtl", Ok(_)) => None,
+        (b"text" | b"subp" | b"sbtl", Err(_)) => {
+            Some(UnreadByMkvmerge::SubtitleEntry(track.entry.fourcc))
+        }
+        _ => Some(UnreadByMkvmerge::Handler(track.handler)),
     }
 }
 

@@ -404,14 +404,17 @@ fn common_section(common: &TrackCommon) -> Section {
 /// What remuxkit's own reader of an MP4 file says of a track: where its
 /// edit starts it, and whether it serves each feature, or why not
 fn mp4_section(facts: &Mp4Facts) -> Section {
+    // an untimed track has no start, and its extraction says why
     let Mp4Facts {
         start_nanos,
+        first_block_nanos,
+        timed: _,
         extraction,
         pass,
         carry,
         bake,
         table_mismatch,
-        quicktime_text,
+        unread_by_mkvmerge,
     } = facts;
     let answer_text = |served: &Mp4Answer| match served {
         Mp4Answer::Served => "yes".to_owned(),
@@ -423,13 +426,17 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
         "start after the edit",
         start_nanos.map(|nanos| format!("{nanos} ns")),
     );
+    fields.maybe(
+        "first block after the edit",
+        first_block_nanos.map(|nanos| format!("{nanos} ns")),
+    );
     let tables = table_mismatch.map(|counts| counts.to_string());
     fields.text(
         "sample tables",
         tables.unwrap_or_else(|| "agree".to_owned()),
     );
-    if *quicktime_text {
-        fields.text("QuickTime text", "mkvmerge leaves it out");
+    if let Some(unread) = unread_by_mkvmerge {
+        fields.text("left out by mkvmerge", unread.to_string());
     }
     fields.text("extraction", answer_text(extraction));
     fields.text("pass and measure", answer_text(pass));

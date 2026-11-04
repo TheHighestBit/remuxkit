@@ -1,3 +1,4 @@
+pub(crate) mod audio_encode_check;
 #[cfg(test)]
 mod av1_carry_tests;
 #[cfg(test)]
@@ -19,6 +20,9 @@ mod gpu_av1_bake_tests;
 #[cfg(test)]
 mod gpu_encode_tests;
 pub(crate) mod graph;
+mod mkvmerge_move;
+#[cfg(test)]
+mod mkvmerge_move_tests;
 mod patch_gpu_stream;
 pub(crate) mod positions;
 pub(crate) mod remux;
@@ -220,7 +224,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             Some(transform::ScratchEncode {
                 path: &scratch.path,
                 number: scratch.number_of(c.track)?,
-                file_start: (scratch.file_start_secs.max(0.0) * 1e9).round() as u64,
+                file_start: mkvmerge_move::nanos_of_micros(scratch.offset_micros),
             })
         });
         if let Some(written) = c.add(&mut graph, source, format, number, kept, encoded)

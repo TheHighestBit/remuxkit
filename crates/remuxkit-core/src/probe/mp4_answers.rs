@@ -1,13 +1,25 @@
+use std::fmt;
+
 use super::{ContainerInfo, TrackCommon};
-use crate::mp4::{CarryEditRefusal, EntryRefusal, Refusal, SampleCountMismatch};
+use crate::mp4::{CarryEditRefusal, EntryRefusal, FourCc, Refusal, SampleCountMismatch};
 
 /// What remuxkit's own reader of an MP4 file says of one of its tracks
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Mp4Facts {
     /// The earliest time of the blocks the track's edit list keeps, in
     /// nanoseconds. It is before the move that brings a job's earliest
-    /// track to 0. `None` when the reader keeps no block of the track
+    /// track to 0. `None` when the reader keeps no block of the track, or
+    /// does not time it
     pub start_nanos: Option<i64>,
+    /// The time of the first block, in decode order, that the track's edit
+    /// list keeps, in nanoseconds. It is before the move. A cut's open GOP
+    /// keeps leading frames after it that show before it. `None` when
+    /// `start_nanos` is `None`
+    pub first_block_nanos: Option<i64>,
+    /// Whether the reader times the track's blocks by the clock of its edit
+    /// list. A track whose sample entry the reader refuses is timed. A
+    /// track the reader refuses itself is not
+    pub timed: bool,
     /// The answer of the extraction of the track into a file of its own
     pub extraction: Mp4Answer,
     /// The answer of the Dolby Vision and HDR10+ pass. The HDR10+ measure
@@ -21,10 +33,46 @@ pub struct Mp4Facts {
     /// reader takes the least of them
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table_mismatch: Option<SampleCountMismatch>,
-    /// Whether the track's sample entry is QuickTime text. mkvmerge reads
-    /// no such track, and leaves it out of its output (`codec.cpp:184`)
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub quicktime_text: bool,
+    /// What the track holds that mkvmerge does not read. mkvmerge leaves
+    /// such a track out of its output. `None` for a track mkvmerge reads
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_by_mkvmerge: Option<UnreadByMkvmerge>,
+}
+
+/// What an MP4 track holds that mkvmerge does not read. mkvmerge reads
+/// tracks of sound and of video. Under a `text`, `subp` or `sbtl` handler
+/// it reads `tx3g` and VobSub subtitles alone (`r_qtmp4.cpp:637-645`,
+/// `3862-3870`). It reads no track of another handler
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadByMkvmerge {
+    QuickTimeText,
+    WebVtt,
+    Ttml,
+    /// Subtitles of a sample entry of this type
+    SubtitleEntry(FourCc),
+    /// A track of a handler of this type
+    Handler(FourCc),
+}
+
+impl fmt::Display for UnreadByMkvmerge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnreadByMkvmerge::QuickTimeText => write!(f, "QuickTime text"),
+            UnreadByMkvmerge::WebVtt => write!(f, "WebVTT"),
+            UnreadByMkvmerge::Ttml => write!(f, "TTML"),
+            UnreadByMkvmerge::SubtitleEntry(entry) => {
+                write!(f, "subtitles of a {entry} sample entry")
+            }
+            UnreadByMkvmerge::Handler(handler) => write!(f, "a track of a {handler} handler"),
+        }
+    }
+}
+
+/// What the track holds is written as its text
+impl serde::Serialize for UnreadByMkvmerge {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// A feature that reads an MP4 track itself
@@ -112,12 +160,14 @@ impl Mp4Facts {
 
         Mp4Facts {
             start_nanos: None,
+            first_block_nanos: None,
+            timed: false,
             extraction: refused,
             pass: refused,
             carry: refused,
             bake: refused,
             table_mismatch: None,
-            quicktime_text: false,
+            unread_by_mkvmerge: None,
         }
     }
 
