@@ -1,0 +1,343 @@
+use std::collections::HashSet;
+use std::io::{Read, Seek};
+
+use super::boxes::{BoxPath, Container, Fields, FourCc, checked_children};
+use super::edits::{EditList, EditRefusal, parse_elst};
+use super::sample_entry::{SampleDescriptions, SampleEntry, parse_stsd};
+use super::sample_tables::{SampleTables, parse_stbl};
+use super::top_level::{TopLevel, read_top_level};
+use super::{FileRefusal, Mp4Error};
+
+/// The `moov` of an MP4 file: its tracks and how they are timed
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Movie {
+    /// From `mvhd`: the ticks a second of track and edit durations
+    pub(crate) timescale: u32,
+    /// In the `mvhd` timescale
+    pub(crate) duration: u64,
+    /// In `moov` order. A chapter track is left out
+    pub(crate) tracks: Vec<Track>,
+    // TODO: step 2 refuses a sample that runs past it, before reading its bytes
+    /// In bytes
+    pub(crate) file_length: u64,
+}
+
+/// From a `trak`
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Track {
+    pub(crate) header: TrackHeader,
+    pub(crate) media: MediaHeader,
+    /// From `hdlr`: `vide`, `soun`, `sbtl`, `text`, `subt`, `subp` and others
+    pub(crate) handler: FourCc,
+    /// The body of `udta/name`, the track's name as bare text
+    pub(crate) name: Option<Vec<u8>>,
+    /// The body of `tref`, whose boxes fit in it. It stays one buffer, so a
+    /// forged `tref` of many small boxes costs no more than its bytes
+    references: Vec<u8>,
+    pub(crate) edits: EditList,
+    /// The first entry of `stsd`. The others are not parsed, since a track
+    /// of several is refused
+    pub(crate) entry: SampleEntry,
+    pub(crate) tables: SampleTables,
+    /// Why the reader serves none of the track's samples
+    pub(crate) refusal: Option<Refusal>,
+}
+
+/// From `tkhd`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrackHeader {
+    /// The track's key. Never 0, and no two tracks share one
+    pub(crate) track_id: u32,
+    /// 0x1 enabled, 0x2 in the movie, 0x4 in the preview
+    pub(crate) flags: u32,
+    /// In the `mvhd` timescale
+    pub(crate) duration: u64,
+    /// a, b, u, c, d, v, x, y, w: u, v and w in 2.30 fixed point, the rest
+    /// in 16.16
+    pub(crate) matrix: [i32; 9],
+    /// In 16.16 fixed point
+    pub(crate) width: u32,
+    /// In 16.16 fixed point
+    pub(crate) height: u32,
+}
+
+/// From `mdhd`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MediaHeader {
+    /// Ticks a second of the track's sample times. Never 0
+    pub(crate) timescale: u32,
+    /// In the `mdhd` timescale
+    pub(crate) duration: u64,
+    /// ISO 639-2/T in three 5-bit letters, each less 0x60. Values below
+    /// 0x400 are Macintosh language codes
+    pub(crate) language: u16,
+}
+
+/// One kind of reference from `tref`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrackReference<'a> {
+    /// `chap`, `vdep`, `hint` and others
+    pub(crate) kind: FourCc,
+    /// The box's body: 32-bit track ids
+    ids: &'a [u8],
+}
+
+impl<'a> TrackReference<'a> {
+    /// The track ids the reference names. A trailing part of an id is left
+    /// out
+    pub(crate) fn track_ids(self) -> impl Iterator<Item = u32> + 'a {
+        (self.ids.as_chunks::<4>().0.iter())
+            .copied()
+            .map(u32::from_be_bytes)
+    }
+}
+
+impl Track {
+    /// The references of the track's `tref`, in file order
+    pub(crate) fn references(&self) -> impl Iterator<Item = TrackReference<'_>> {
+        references_in(&self.references)
+    }
+}
+
+/// The references in the body of a `tref` whose boxes fit in it
+fn references_in(tref: &[u8]) -> impl Iterator<Item = TrackReference<'_>> {
+    checked_children(tref).map(|reference| TrackReference {
+        kind: reference.kind,
+        ids: reference.body,
+    })
+}
+
+/// Why the reader serves none of a track's samples
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum Refusal {
+    #[error("the track is encrypted")]
+    Encrypted,
+    #[error("the track has {0} sample descriptions")]
+    SampleDescriptions(u32),
+    /// A dual-track Dolby Vision profile 7 file's enhancement layer, which
+    /// names its base layer in `tref vdep`
+    #[error("the track is an enhancement layer of track {base}")]
+    EnhancementLayer { base: u32 },
+    /// The edit refusal's message goes on from "the track's edit list"
+    #[error("the track's edit list {0}")]
+    Edits(EditRefusal),
+}
+
+// TODO: step 3 (the probe) and step 6 (extraction) read MP4 files through it
+#[allow(dead_code)]
+impl Movie {
+    /// Reads the `moov` of the MP4 file on `input`
+    pub(crate) fn read<R: Read + Seek>(input: &mut R) -> Result<Movie, Mp4Error> {
+        let top_level = read_top_level(input)?;
+
+        parse_moov(&top_level)
+    }
+
+    /// The track keyed `track_id`
+    pub(crate) fn track(&self, track_id: u32) -> Option<&Track> {
+        (self.tracks.iter()).find(|track| track.header.track_id == track_id)
+    }
+}
+
+fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
+    let path = BoxPath::top(b"moov");
+    let moov = Container::read(&top_level.movie, &path)?;
+    if moov.first(b"mvex").is_some() {
+        return Err(FileRefusal::Fragmented.into());
+    }
+
+    if moov.first(b"cmov").is_some() {
+        return Err(FileRefusal::CompressedMovie.into());
+    }
+
+    let mvhd_path = path.child(b"mvhd");
+    let mut mvhd = Fields::new(moov.required(b"mvhd")?, &mvhd_path);
+    let (version, _) = mvhd.version_and_flags()?;
+    mvhd.skip_creation_and_modification_times(version)?;
+    let timescale = mvhd.u32()?;
+    let duration = mvhd.u32_or_u64(version)?;
+    if timescale == 0 {
+        return Err(mvhd_path.malformed("its timescale is 0"));
+    }
+
+    let mut tracks = Vec::new();
+    for (n, body) in moov.all(b"trak").enumerate() {
+        let path = path.nth_child(b"trak", n + 1);
+        tracks.push(parse_trak(body, &path, top_level.quicktime)?);
+    }
+
+    let mut keys = HashSet::new();
+    for track in &tracks {
+        let track_id = track.header.track_id;
+        if !keys.insert(track_id) {
+            return Err(path.malformed(format!("two tracks have track_ID {track_id}")));
+        }
+    }
+
+    // mkvmerge and ffmpeg leave a chapter track out of the tracks they
+    // read (`r_qtmp4.cpp:325`; `mov.c:9920-9965`). Only the ids of tracks
+    // are kept, so a forged `chap` of many ids costs nothing
+    let chapters: HashSet<u32> = (tracks.iter())
+        .flat_map(Track::references)
+        .filter(|reference| &reference.kind.0 == b"chap")
+        .flat_map(TrackReference::track_ids)
+        .filter(|track_id| keys.contains(track_id))
+        .collect();
+    tracks.retain(|track| !chapters.contains(&track.header.track_id));
+
+    Ok(Movie {
+        timescale,
+        duration,
+        tracks,
+        file_length: top_level.file_length,
+    })
+}
+
+fn parse_trak(body: &[u8], path: &BoxPath, quicktime: bool) -> Result<Track, Mp4Error> {
+    let trak = Container::read(body, path)?;
+    let header = parse_tkhd(trak.required(b"tkhd")?, &path.child(b"tkhd"))?;
+    let edits = match trak.first(b"edts") {
+        Some(body) => parse_edts(body, &path.child(b"edts"))?,
+        None => EditList::Absent,
+    };
+    let references = match trak.first(b"tref") {
+        Some(body) => parse_tref(body, &path.child(b"tref"))?,
+        None => Vec::new(),
+    };
+    let name = match trak.first(b"udta") {
+        Some(body) => parse_udta_name(body, &path.child(b"udta"))?,
+        None => None,
+    };
+
+    let mdia_path = path.child(b"mdia");
+    let mdia = Container::read(trak.required(b"mdia")?, &mdia_path)?;
+    let media = parse_mdhd(mdia.required(b"mdhd")?, &mdia_path.child(b"mdhd"))?;
+    let handler = parse_hdlr(mdia.required(b"hdlr")?, &mdia_path.child(b"hdlr"))?;
+
+    let minf_path = mdia_path.child(b"minf");
+    let minf = Container::read(mdia.required(b"minf")?, &minf_path)?;
+    let stbl_path = minf_path.child(b"stbl");
+    let stbl = Container::read(minf.required(b"stbl")?, &stbl_path)?;
+    let stsd_path = stbl_path.child(b"stsd");
+    let descriptions = parse_stsd(stbl.required(b"stsd")?, &stsd_path, handler, quicktime)?;
+    let tables = parse_stbl(&stbl)?;
+
+    let refusal = track_refusal(&descriptions, &references, edits);
+
+    Ok(Track {
+        header,
+        media,
+        handler,
+        name,
+        references,
+        edits,
+        entry: descriptions.first,
+        tables,
+        refusal,
+    })
+}
+
+/// Why the reader serves none of a track's samples, when it does not.
+/// `references` is the body of the track's `tref`
+fn track_refusal(
+    descriptions: &SampleDescriptions,
+    references: &[u8],
+    edits: EditList,
+) -> Option<Refusal> {
+    let base_layer = references_in(references)
+        .find(|reference| &reference.kind.0 == b"vdep")
+        .and_then(|reference| reference.track_ids().next());
+
+    if descriptions.encrypted {
+        Some(Refusal::Encrypted)
+    } else if descriptions.count != 1 {
+        Some(Refusal::SampleDescriptions(descriptions.count))
+    } else if let Some(base) = base_layer {
+        Some(Refusal::EnhancementLayer { base })
+    } else if let EditList::Unsupported(refusal) = edits {
+        Some(Refusal::Edits(refusal))
+    } else {
+        None
+    }
+}
+
+fn parse_tkhd(body: &[u8], path: &BoxPath) -> Result<TrackHeader, Mp4Error> {
+    let mut fields = Fields::new(body, path);
+    let (version, flags) = fields.version_and_flags()?;
+    fields.skip_creation_and_modification_times(version)?;
+    let track_id = fields.u32()?;
+    fields.skip(4)?;
+    let duration = fields.u32_or_u64(version)?;
+    // reserved, the layer, the alternate group, the volume and reserved
+    fields.skip(8 + 2 + 2 + 2 + 2)?;
+    let mut matrix = [0; 9];
+    for value in &mut matrix {
+        *value = fields.i32()?;
+    }
+
+    let width = fields.u32()?;
+    let height = fields.u32()?;
+    if track_id == 0 {
+        return Err(path.malformed("its track_ID is 0"));
+    }
+
+    Ok(TrackHeader {
+        track_id,
+        flags,
+        duration,
+        matrix,
+        width,
+        height,
+    })
+}
+
+fn parse_mdhd(body: &[u8], path: &BoxPath) -> Result<MediaHeader, Mp4Error> {
+    let mut fields = Fields::new(body, path);
+    let (version, _) = fields.version_and_flags()?;
+    fields.skip_creation_and_modification_times(version)?;
+    let timescale = fields.u32()?;
+    let duration = fields.u32_or_u64(version)?;
+    let language = fields.u16()?;
+    if timescale == 0 {
+        return Err(path.malformed("its timescale is 0"));
+    }
+
+    Ok(MediaHeader {
+        timescale,
+        duration,
+        language,
+    })
+}
+
+/// The handler type in the body of an `hdlr`
+fn parse_hdlr(body: &[u8], path: &BoxPath) -> Result<FourCc, Mp4Error> {
+    let mut fields = Fields::new(body, path);
+    fields.version_and_flags()?;
+    // QuickTime's component type
+    fields.skip(4)?;
+
+    fields.fourcc()
+}
+
+/// The edit list in the body of an `edts`. An `edts` without an `elst`
+/// has none
+fn parse_edts(body: &[u8], path: &BoxPath) -> Result<EditList, Mp4Error> {
+    match Container::read(body, path)?.first(b"elst") {
+        Some(body) => parse_elst(body, &path.child(b"elst")),
+        None => Ok(EditList::Absent),
+    }
+}
+
+/// The body of the `name` in the body of a `udta`
+fn parse_udta_name(body: &[u8], path: &BoxPath) -> Result<Option<Vec<u8>>, Mp4Error> {
+    let udta = Container::read(body, path)?;
+
+    Ok(udta.first(b"name").map(<[u8]>::to_vec))
+}
+
+/// The body of a `tref`, once its boxes are found to fit in it
+fn parse_tref(body: &[u8], path: &BoxPath) -> Result<Vec<u8>, Mp4Error> {
+    Container::read(body, path)?;
+
+    Ok(body.to_vec())
+}

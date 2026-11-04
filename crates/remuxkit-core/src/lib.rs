@@ -17,6 +17,7 @@ pub mod languages;
 pub(crate) mod local;
 pub(crate) mod matroska;
 pub mod measure_child;
+pub(crate) mod mp4;
 pub mod ops;
 pub mod plan;
 pub mod probe;

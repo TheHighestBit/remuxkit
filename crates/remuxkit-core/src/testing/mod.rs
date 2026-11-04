@@ -2,6 +2,7 @@
 pub(crate) mod av1;
 mod av1_test_pattern;
 mod matroska_elements;
+mod mp4_boxes;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,10 @@ pub use matroska_elements::{
     Element, block, block_group, cluster, cue_point, ebml_header, hevc_frame, hvcc, matroska,
     matroska_hevc, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, seek_head,
     simple_block, simple_tag, tag, track_entry,
+};
+pub use mp4_boxes::{
+    IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4RandomAccess, Mp4Sample, Mp4Track, UNDETERMINED_LANGUAGE,
+    ftyp, mp4_box, mp4_full_box, mp4_large_box, sample_entry, sound_entry, visual_entry,
 };
 
 /// The bundle's helper as ffmpeg
