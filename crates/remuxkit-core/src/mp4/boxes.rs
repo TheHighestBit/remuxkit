@@ -307,6 +307,16 @@ impl<'a, 'p> Fields<'a, 'p> {
         self.array().map(FourCc)
     }
 
+    /// The nine numbers of an `mvhd` or `tkhd` matrix
+    pub(super) fn matrix(&mut self) -> Result<[i32; 9], Mp4Error> {
+        let mut matrix = [0; 9];
+        for value in &mut matrix {
+            *value = self.i32()?;
+        }
+
+        Ok(matrix)
+    }
+
     /// A full box's version and its 24 bits of flags
     pub(super) fn version_and_flags(&mut self) -> Result<(u8, u32), Mp4Error> {
         let word = self.u32()?;

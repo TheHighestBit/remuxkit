@@ -4,7 +4,6 @@ use super::boxes::{BoxPath, Fields, u32_at};
 /// A rate of 1 in an edit's 16.16 fixed-point media rate
 const NORMAL_RATE: i32 = 0x1_0000;
 
-// TODO: step 2 applies the edit to the track's times
 /// A track's edit list, in one of the shapes the clock takes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditList {

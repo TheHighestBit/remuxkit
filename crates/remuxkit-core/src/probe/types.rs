@@ -998,7 +998,7 @@ impl DvProfile {
 }
 
 /// DV info about this video track
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DoviInfo {
     pub profile: u8,
     pub level: u8,

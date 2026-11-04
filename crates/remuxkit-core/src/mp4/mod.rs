@@ -1,14 +1,33 @@
 mod boxes;
+mod clock;
+mod codec_private;
 mod edits;
+mod enhancement_layer;
+mod entry;
+mod file_order;
 mod movie;
+mod payload;
 mod sample_entry;
 mod sample_tables;
 mod top_level;
+mod track_entry;
 
+#[cfg(test)]
+mod clock_tests;
 #[cfg(test)]
 mod damaged_files_tests;
 #[cfg(test)]
+mod enhancement_layer_tests;
+#[cfg(test)]
+mod entry_tests;
+#[cfg(test)]
+mod ffmpeg_encode_times_tests;
+#[cfg(test)]
 mod ffprobe_packets_tests;
+#[cfg(test)]
+mod file_order_tests;
+#[cfg(test)]
+mod mkvmerge_tests;
 #[cfg(test)]
 mod movie_tests;
 #[cfg(test)]
@@ -16,14 +35,22 @@ mod sample_tables_tests;
 
 use std::io;
 
-// TODO: step 2 (MP4 entries and times) and step 3 (the probe) use the reader through these
+// TODO: step 3 (the probe) and the steps after it use the reader through these
 #[allow(unused_imports)]
 pub(crate) use self::{
     boxes::{ChildBox, FourCc},
+    clock::{CarryEditRefusal, Move, Packing, TimedBlock, TimedBlocks, TrackClock},
     edits::{EditList, EditRefusal, MediaEdit},
+    enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
+    entry::{
+        AudioFacts, Colour, DolbyVisionRecord, EntryError, EntryRefusal, MatroskaEntry, MediaFacts,
+        ProjectionPose, VideoFacts,
+    },
+    file_order::{FileOrderReader, Mp4Frame, TrackBlocks},
     movie::{MediaHeader, Movie, Refusal, Track, TrackHeader, TrackReference},
+    payload::PayloadChange,
     sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields},
-    sample_tables::{Sample, SampleCountMismatch, SampleTables, Samples},
+    sample_tables::{ChunkSamples, Chunks, Sample, SampleCountMismatch, SampleTables, Samples},
 };
 
 /// Why an MP4 file cannot be read
@@ -40,6 +67,10 @@ pub(crate) enum Mp4Error {
     MovieTooLarge(u64),
     #[error(transparent)]
     Refused(#[from] FileRefusal),
+    #[error("a sample of track {track_id} at byte {offset} runs past the end of the file")]
+    SampleOutsideFile { track_id: u32, offset: u64 },
+    #[error("a sample of track {track_id} takes {size} bytes, more than the reader reads")]
+    SampleTooLarge { track_id: u32, size: u64 },
 }
 
 /// A kind of file the reader does not read, though the file is sound

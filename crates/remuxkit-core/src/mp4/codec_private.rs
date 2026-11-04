@@ -1,0 +1,298 @@
+use bitstream_io::{BigEndian, BitRead, BitReader};
+
+/// The tag of MPEG-4's ES_Descriptor, its DecoderConfigDescriptor and its
+/// DecoderSpecificInfo (ISO/IEC 14496-1)
+const ES_DESCRIPTOR: u8 = 3;
+const DECODER_CONFIG_DESCRIPTOR: u8 = 4;
+const DECODER_SPECIFIC_INFO: u8 = 5;
+
+/// The bytes of ALAC's ALACSpecificConfig
+pub(super) const ALAC_CONFIG_BYTES: usize = 24;
+
+/// MPEG-4 audio's rates by sampling frequency index (ISO/IEC 14496-3).
+/// Index 15 is followed by the rate in 24 bits
+const MPEG4_AUDIO_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
+/// Where the STREAMINFO's rate starts in FLAC's CodecPrivate, after the
+/// marker, a block header and the block and frame sizes. The rate takes
+/// 20 bits. The channels less 1 take the next 3, and the bits a sample
+/// less 1 the 5 after them
+const FLAC_RATE_AT: usize = 18;
+
+/// What an `esds` says of its stream
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ElementaryStream<'a> {
+    /// The DecoderConfigDescriptor's objectTypeIndication
+    pub(super) object_type: u8,
+    /// The DecoderSpecificInfo's bytes
+    pub(super) specific_info: Option<&'a [u8]>,
+}
+
+/// The stream the body of an `esds` describes: its ES_Descriptor, which
+/// holds a DecoderConfigDescriptor. `None` when the body breaks the
+/// descriptors' layout
+pub(super) fn parse_esds(body: &[u8]) -> Option<ElementaryStream<'_>> {
+    // the full box's version and flags
+    let (tag, es) = descriptor(body.get(4..)?)?;
+    if tag != ES_DESCRIPTOR {
+        return None;
+    }
+
+    let flags = *es.get(2)?;
+    // the ES_ID and the flags, then what the flags say follows
+    let mut skipped = 3;
+    if flags & 0x80 != 0 {
+        skipped += 2;
+    }
+
+    if flags & 0x40 != 0 {
+        skipped += 1 + usize::from(*es.get(skipped)?);
+    }
+
+    if flags & 0x20 != 0 {
+        skipped += 2;
+    }
+
+    let (tag, config) = descriptor(es.get(skipped..)?)?;
+    if tag != DECODER_CONFIG_DESCRIPTOR {
+        return None;
+    }
+
+    let object_type = *config.first()?;
+    // the stream type, the buffer size and two bit rates
+    let specific_info = (config.get(13..))
+        .and_then(descriptor)
+        .filter(|(tag, _)| *tag == DECODER_SPECIFIC_INFO)
+        .map(|(_, info)| info);
+
+    Some(ElementaryStream {
+        object_type,
+        specific_info,
+    })
+}
+
+/// The tag and the body of the descriptor at the start of `bytes`. Its
+/// size takes up to four bytes of 7 bits each. `None` when it runs past
+/// `bytes`
+fn descriptor(bytes: &[u8]) -> Option<(u8, &[u8])> {
+    let (&tag, rest) = bytes.split_first()?;
+    let mut size = 0usize;
+    let mut at = 0;
+    loop {
+        let byte = *rest.get(at)?;
+        size = size << 7 | usize::from(byte & 0x7F);
+        at += 1;
+        if byte & 0x80 == 0 {
+            break;
+        }
+
+        if at == 4 {
+            return None;
+        }
+    }
+
+    Some((tag, rest.get(at..at.checked_add(size)?)?))
+}
+
+/// The OpusHead of the body of a `dOps`: its fields in Ogg's little-endian
+/// order, version 1 as RFC 7845 asks. `None` when the body is cut short
+pub(super) fn opus_head(dops: &[u8]) -> Option<Vec<u8>> {
+    let fields: [u8; 11] = dops.get(..11)?.try_into().ok()?;
+    // the version, the channels, the pre-skip, the input rate, the output
+    // gain and the mapping family
+    let [_, channels, p0, p1, r0, r1, r2, r3, g0, g1, family] = fields;
+    let mut head = b"OpusHead".to_vec();
+    head.extend([1, channels]);
+    head.extend([p1, p0]);
+    head.extend([r3, r2, r1, r0]);
+    head.extend([g1, g0]);
+    head.push(family);
+    if family != 0 {
+        // the stream count, the coupled count and a channel each
+        let mapping = dops.get(11..13 + usize::from(channels))?;
+        head.extend_from_slice(mapping);
+    }
+
+    Some(head)
+}
+
+/// The CodecPrivate of FLAC from the body of a `dfLa`: `fLaC`, then the
+/// metadata blocks after the full box's version and flags
+pub(super) fn flac_private(dfla: &[u8]) -> Option<Vec<u8>> {
+    let blocks = dfla.get(4..).filter(|blocks| !blocks.is_empty())?;
+
+    Some([&b"fLaC"[..], blocks].concat())
+}
+
+/// The ALACSpecificConfig in the body of an `alac` child box, after the
+/// full box's version and flags
+pub(super) fn alac_config(alac: &[u8]) -> Option<Vec<u8>> {
+    Some(alac.get(4..4 + ALAC_CONFIG_BYTES)?.to_vec())
+}
+
+/// The rate an AudioSpecificConfig states first, as mkvmerge reads it.
+/// With SBR, it is the core's rate. `None` for a config cut short, or a
+/// rate of 0 or of a reserved index
+pub(super) fn aac_rate(config: &[u8]) -> Option<u32> {
+    let mut r = BitReader::endian(config, BigEndian);
+    // the audio object type, which 31 extends by 6 bits
+    if r.read::<5, u8>().ok()? == 31 {
+        r.skip(6).ok()?;
+    }
+
+    let rate = match r.read::<4, u8>().ok()? {
+        15 => r.read::<24, u32>().ok()?,
+        index => *MPEG4_AUDIO_RATES.get(usize::from(index))?,
+    };
+
+    (rate != 0).then_some(rate)
+}
+
+/// The rate and the bits a sample of FLAC's STREAMINFO, from the
+/// CodecPrivate `flac_private` makes. `None` when its first block is no
+/// STREAMINFO, or states a rate of 0
+pub(super) fn flac_rate_and_bits(private: &[u8]) -> Option<(u32, u32)> {
+    // the block header after the marker: the last flag, 7 bits of type and
+    // 24 of length. A STREAMINFO is type 0, of 34 bytes
+    let header = u32::from_be_bytes(*private.get(4..)?.first_chunk()?);
+    let is_stream_info = header >> 24 & 0x7F == 0 && header & 0xFF_FFFF >= 34;
+    let fields = u32::from_be_bytes(*private.get(FLAC_RATE_AT..)?.first_chunk()?);
+    let rate = fields >> 12;
+
+    (is_stream_info && rate != 0).then_some((rate, (fields >> 4 & 0x1F) + 1))
+}
+
+/// The rate and the bits a sample of an ALACSpecificConfig. `None` for a
+/// config cut short, or a rate of 0
+pub(super) fn alac_rate_and_bits(config: &[u8]) -> Option<(u32, u32)> {
+    // the frame length, the version, then the bits a sample
+    let bits = *config.get(5)?;
+    let rate = u32::from_be_bytes(*config.get(20..)?.first_chunk()?);
+
+    (rate != 0).then_some((rate, bits.into()))
+}
+
+/// The rate of TrueHD from the body of a `dmlp`. The top 4 bits of its
+/// format_info code it as a TrueHD major sync does: 44.1 or 48 kHz by
+/// the high bit, doubled as many times as the low three bits count.
+/// `None` for a body cut short, or the code of no rate
+pub(super) fn truehd_rate(dmlp: &[u8]) -> Option<u32> {
+    let code = dmlp.first()? >> 4;
+    let base: u32 = if code & 8 != 0 { 44_100 } else { 48_000 };
+
+    (code != 0xF).then_some(base << (code & 7))
+}
+
+/// The rate of the body of an ISO sound entry's `srat`, after the full
+/// box's version and flags. `None` for a body cut short, or a rate of 0
+pub(super) fn srat_rate(srat: &[u8]) -> Option<u32> {
+    let rate = u32::from_be_bytes(*srat.get(4..)?.first_chunk()?);
+
+    (rate != 0).then_some(rate)
+}
+
+/// The start of a VobSub idx file from the DecoderSpecificInfo of an
+/// `mp4s` track of `width` by `height` pixels. A DSI of 64 bytes is the
+/// palette, 16 entries of `0, Y, Cr, Cb`, turned into RGB as mkvmerge
+/// turns it (`r_qtmp4.cpp:2043-2049`). Any other DSI is an idx file's
+/// text
+pub(super) fn vobsub_index(specific_info: &[u8], width: u32, height: u32) -> Vec<u8> {
+    if specific_info.len() != 64 {
+        return specific_info.to_vec();
+    }
+
+    let colours: Vec<String> = (specific_info.as_chunks::<4>().0.iter())
+        .map(|&[_, y, cr, cb]| {
+            let y = i32::from(y) - 0x10;
+            let cr = i32::from(cr) - 0x80;
+            let cb = i32::from(cb) - 0x80;
+            let r = (298 * y + 409 * cr + 128) >> 8;
+            let g = (298 * y - 100 * cb - 208 * cr + 128) >> 8;
+            let b = (298 * y + 516 * cb + 128) >> 8;
+            let channel = |value: i32| value.clamp(0, 255);
+            format!("{:02x}{:02x}{:02x}", channel(r), channel(g), channel(b))
+        })
+        .collect();
+
+    format!("size: {width}x{height}\npalette: {}\n", colours.join(", ")).into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_esds_gives_its_object_type_and_its_specific_info() {
+        // an ES_Descriptor with a URL, around a DecoderConfigDescriptor
+        // whose DecoderSpecificInfo takes a size of two bytes
+        let config = [
+            &[0x40, 0x15, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1][..],
+            &[5, 0x80, 2, 0x12, 0x10],
+        ]
+        .concat();
+        let mut es = vec![0, 1, 0x40, 3, b'a', b'b', b'c'];
+        es.extend([4, config.len() as u8]);
+        es.extend(&config);
+        let body = [&[0, 0, 0, 0, 3, es.len() as u8][..], &es].concat();
+        let stream = parse_esds(&body).unwrap();
+        assert_eq!(stream.object_type, 0x40);
+        assert_eq!(stream.specific_info, Some(&[0x12, 0x10][..]));
+
+        // a DecoderConfigDescriptor without a specific info
+        let bare = [&[0, 1, 0, 4, 13][..], &config[..13]].concat();
+        let body = [&[0, 0, 0, 0, 3, bare.len() as u8][..], &bare].concat();
+        let stream = parse_esds(&body).unwrap();
+        assert_eq!((stream.object_type, stream.specific_info), (0x40, None));
+        assert_eq!(
+            parse_esds(&[&[0, 0, 0, 0, 4, 13][..], &config[..13]].concat()),
+            None
+        );
+
+        let whole = [&[0, 0, 0, 0, 3, es.len() as u8][..], &es].concat();
+        assert_eq!(parse_esds(&whole[..whole.len() - 1]), None, "cut short");
+        assert_eq!(
+            parse_esds(&[0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 0x80, 1]),
+            None
+        );
+    }
+
+    #[test]
+    fn an_opus_head_turns_the_fields_little_endian_at_version_1() {
+        let dops = [0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0xFF, 0xFE, 0];
+        let head = opus_head(&dops).unwrap();
+        let expected = [
+            &b"OpusHead"[..],
+            &[1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0xFE, 0xFF, 0],
+        ]
+        .concat();
+        assert_eq!(head, expected);
+
+        // family 1 adds the stream counts and the mapping of six channels
+        let mut six = dops;
+        six[1] = 6;
+        six[10] = 1;
+        let mapped = [&six[..], &[4, 2, 0, 4, 1, 2, 3, 5]].concat();
+        assert_eq!(opus_head(&mapped).unwrap()[19..], [4, 2, 0, 4, 1, 2, 3, 5]);
+        assert_eq!(opus_head(&mapped[..17]), None);
+    }
+
+    #[test]
+    fn a_vobsub_palette_becomes_an_index_header() {
+        let mut palette = vec![0; 64];
+        // white, then black
+        palette[..4].copy_from_slice(&[0, 235, 128, 128]);
+        palette[4..8].copy_from_slice(&[0, 16, 128, 128]);
+        let index = String::from_utf8(vobsub_index(&palette, 720, 480)).unwrap();
+        assert!(
+            index.starts_with("size: 720x480\npalette: ffffff, 000000, "),
+            "{index}"
+        );
+        assert_eq!(index.matches(", ").count(), 15);
+
+        let text = b"size: 720x576\npalette: 000000\n";
+        assert_eq!(vobsub_index(text, 1, 1), text);
+    }
+}

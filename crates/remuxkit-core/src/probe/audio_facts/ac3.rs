@@ -84,6 +84,57 @@ pub(super) fn read_ac3_facts(frames: &[u8]) -> AudioFacts {
     facts
 }
 
+/// The channels an access unit carries: those of its first syncframe, and
+/// those each E-AC-3 dependent substream after it adds. `None` when `unit`
+/// does not start with a syncframe whose header reads
+pub(super) fn read_ac3_channels(unit: &[u8]) -> Option<u32> {
+    let (first, mut rest) = split_syncframe(unit)?;
+    let mut channels = read_syncframe_header(first).ok()?.channels;
+    while let Some((frame, after)) = split_syncframe(rest) {
+        rest = after;
+        match read_syncframe_header(frame) {
+            Ok(header) if header.dependent => channels |= header.channels,
+            _ => break,
+        }
+    }
+
+    let pairs = channels & CHANMAP_PAIRS;
+
+    Some(channels.count_ones() + pairs.count_ones())
+}
+
+/// The `chanmap` bits of the left, centre and right channels, the left and
+/// right surrounds, the centre surround and the LFE (ETSI TS 102 366
+/// Annex E). The first channel is the high bit
+const CHANMAP_L: u16 = 1 << 15;
+const CHANMAP_C: u16 = 1 << 14;
+const CHANMAP_R: u16 = 1 << 13;
+const CHANMAP_LS: u16 = 1 << 12;
+const CHANMAP_RS: u16 = 1 << 11;
+const CHANMAP_CS: u16 = 1 << 8;
+const CHANMAP_LFE: u16 = 1;
+
+/// The `chanmap` bits that each stand for a pair of channels
+const CHANMAP_PAIRS: u16 = 1 << 10 | 1 << 9 | 1 << 6 | 1 << 5 | 1 << 4 | 1 << 2;
+
+/// The channels of each `acmod`, as `chanmap` bits. `acmod` 0 is two mono
+/// programmes
+const ACMOD_CHANNELS: [u16; 8] = [
+    CHANMAP_L | CHANMAP_R,
+    CHANMAP_C,
+    CHANMAP_L | CHANMAP_R,
+    CHANMAP_L | CHANMAP_C | CHANMAP_R,
+    CHANMAP_L | CHANMAP_R | CHANMAP_CS,
+    CHANMAP_L | CHANMAP_C | CHANMAP_R | CHANMAP_CS,
+    CHANMAP_L | CHANMAP_R | CHANMAP_LS | CHANMAP_RS,
+    CHANMAP_L | CHANMAP_C | CHANMAP_R | CHANMAP_LS | CHANMAP_RS,
+];
+
+/// The channels of `acmod` and of the LFE when `lfeon`, as `chanmap` bits
+fn coded_channels(acmod: u8, lfeon: bool) -> u16 {
+    ACMOD_CHANNELS[usize::from(acmod)] | if lfeon { CHANMAP_LFE } else { 0 }
+}
+
 /// A frame cut short takes all the bytes left. A frame whose stated size
 /// is below a header's ends the walk
 fn split_syncframe(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -129,6 +180,11 @@ struct SyncframeHeader {
     /// An AC-3 frame starts an access unit. So does E-AC-3's independent
     /// substream 0
     starts_unit: bool,
+    /// The frame is an E-AC-3 dependent substream
+    dependent: bool,
+    /// The frame's channels, as `chanmap` bits. A dependent substream's
+    /// `chanmap` gives them when it has one
+    channels: u16,
     dialnorm: u8,
     surround_ex: bool,
 }
@@ -153,7 +209,7 @@ fn read_ac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
     r.skip(3)?; // bsmod
     let acmod = r.read::<3, u8>()?;
     skip_ac3_mix_levels(r, acmod)?;
-    r.skip(1)?; // lfeon
+    let lfeon = r.read_bit()?;
     let dialnorm = r.read::<5, u8>()?;
     skip_ac3_programme_info(r)?;
     if acmod == 0 {
@@ -177,6 +233,8 @@ fn read_ac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
 
     Ok(SyncframeHeader {
         starts_unit: true,
+        dependent: false,
+        channels: coded_channels(acmod, lfeon),
         dialnorm,
         surround_ex: is_surround_ex(acmod, dsurexmod),
     })
@@ -238,8 +296,10 @@ fn read_eac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
         }
     }
 
-    if strmtyp == EAC3_DEPENDENT && r.read_bit()? {
-        r.skip(16)?; // chanmap
+    let dependent = strmtyp == EAC3_DEPENDENT;
+    let mut channels = coded_channels(acmod, lfeon);
+    if dependent && r.read_bit()? {
+        channels = r.read::<16, u16>()?; // chanmap
     }
 
     if r.read_bit()? {
@@ -260,7 +320,9 @@ fn read_eac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
     }
 
     Ok(SyncframeHeader {
-        starts_unit: strmtyp != EAC3_DEPENDENT && substreamid == 0,
+        starts_unit: !dependent && substreamid == 0,
+        dependent,
+        channels,
         dialnorm,
         surround_ex: is_surround_ex(acmod, dsurexmod),
     })
@@ -520,6 +582,8 @@ fn read_oamd(r: &mut Bits) -> io::Result<ObjectLayout> {
 
 #[cfg(test)]
 mod tests {
+    use bitstream_io::{BigEndian, BitWrite, BitWriter};
+
     use super::*;
     use crate::probe::SpatialAudio;
     use crate::probe::audio_facts::tests::{EAC3_5_1, EAC3_JOC, atmos_with};
@@ -592,6 +656,60 @@ mod tests {
             let read = read_audio_facts(codec_of, &frames);
             assert_eq!(read, expected, "{codec} {layout} {options:?}");
         }
+    }
+
+    /// An access unit's channels come from its first syncframe. The E-AC-3
+    /// dependent substream after it adds its own
+    #[test]
+    fn reads_the_channels_of_an_access_unit() {
+        for (codec, layout, channels) in [
+            ("ac3", "mono", 1),
+            ("ac3", "stereo", 2),
+            ("ac3", "5.1(side)", 6),
+            ("ac3", "4.0", 4),
+            ("eac3", "5.1(side)", 6),
+            ("eac3", "2.1", 3),
+        ] {
+            let frames = encoded(codec, layout, 48_000, &[]);
+            assert_eq!(
+                read_ac3_channels(&frames),
+                Some(channels),
+                "{codec} {layout}"
+            );
+        }
+
+        // 7.1: a 5.1 independent substream, and a dependent one whose
+        // chanmap holds the back pair
+        let (independent, _) = split_syncframe(EAC3_5_1).unwrap();
+        let back_pair = 1 << 9;
+        let unit = [independent, &dependent_syncframe(back_pair)].concat();
+        assert_eq!(read_ac3_channels(independent), Some(6));
+        assert_eq!(read_ac3_channels(&unit), Some(8));
+        assert_eq!(read_ac3_channels(&[0; 8]), None);
+    }
+
+    /// An E-AC-3 dependent syncframe of 16 bytes whose chanmap is `chanmap`,
+    /// with no audio
+    fn dependent_syncframe(chanmap: u16) -> Vec<u8> {
+        let mut writer = BitWriter::endian(Vec::new(), BigEndian);
+        writer.write::<16, u16>(0x0B77).unwrap();
+        writer.write::<2, u8>(EAC3_DEPENDENT).unwrap();
+        writer.write::<3, u8>(0).unwrap(); // substreamid
+        writer.write::<11, u16>(7).unwrap(); // frmsiz: 8 words
+        writer.write::<2, u8>(0).unwrap(); // 48 kHz
+        writer.write::<2, u8>(3).unwrap(); // six blocks
+        writer.write::<3, u8>(2).unwrap(); // acmod 2/0
+        writer.write_bit(false).unwrap(); // lfeon
+        writer.write::<5, u8>(16).unwrap(); // bsid
+        writer.write::<5, u8>(31).unwrap(); // dialnorm
+        writer.write_bit(false).unwrap(); // compre
+        writer.write_bit(true).unwrap(); // chanmape
+        writer.write::<16, u16>(chanmap).unwrap();
+        writer.byte_align().unwrap();
+        let mut frame = writer.into_writer();
+        frame.resize(16, 0);
+
+        frame
     }
 
     /// Every AC-3 syncframe is found at each sample rate. At 44.1 kHz an

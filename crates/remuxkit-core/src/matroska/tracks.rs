@@ -222,7 +222,7 @@ pub(crate) struct BlockAdditionMapping {
 }
 
 impl BlockAdditionMapping {
-    fn write(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
         let mut data = Vec::new();
         if let Some(name) = &self.name {
             write_element(&mut data, id::BLOCK_ADD_ID_NAME, name.as_bytes());

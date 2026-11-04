@@ -15,9 +15,11 @@ pub(crate) struct Movie {
     pub(crate) timescale: u32,
     /// In the `mvhd` timescale
     pub(crate) duration: u64,
+    /// From `mvhd`, in the layout of `TrackHeader::matrix`. A track's
+    /// picture is turned by its own matrix, then by this one
+    pub(crate) matrix: [i32; 9],
     /// In `moov` order. A chapter track is left out
     pub(crate) tracks: Vec<Track>,
-    // TODO: step 2 refuses a sample that runs past it, before reading its bytes
     /// In bytes
     pub(crate) file_length: u64,
 }
@@ -156,6 +158,9 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     mvhd.skip_creation_and_modification_times(version)?;
     let timescale = mvhd.u32()?;
     let duration = mvhd.u32_or_u64(version)?;
+    // the rate, the volume and reserved
+    mvhd.skip(4 + 2 + 10)?;
+    let matrix = mvhd.matrix()?;
     if timescale == 0 {
         return Err(mvhd_path.malformed("its timescale is 0"));
     }
@@ -163,7 +168,7 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     let mut tracks = Vec::new();
     for (n, body) in moov.all(b"trak").enumerate() {
         let path = path.nth_child(b"trak", n + 1);
-        tracks.push(parse_trak(body, &path, top_level.quicktime)?);
+        tracks.push(parse_trak(body, &path, top_level)?);
     }
 
     let mut keys = HashSet::new();
@@ -188,12 +193,13 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     Ok(Movie {
         timescale,
         duration,
+        matrix,
         tracks,
         file_length: top_level.file_length,
     })
 }
 
-fn parse_trak(body: &[u8], path: &BoxPath, quicktime: bool) -> Result<Track, Mp4Error> {
+fn parse_trak(body: &[u8], path: &BoxPath, top_level: &TopLevel) -> Result<Track, Mp4Error> {
     let trak = Container::read(body, path)?;
     let header = parse_tkhd(trak.required(b"tkhd")?, &path.child(b"tkhd"))?;
     let edits = match trak.first(b"edts") {
@@ -219,8 +225,9 @@ fn parse_trak(body: &[u8], path: &BoxPath, quicktime: bool) -> Result<Track, Mp4
     let stbl_path = minf_path.child(b"stbl");
     let stbl = Container::read(minf.required(b"stbl")?, &stbl_path)?;
     let stsd_path = stbl_path.child(b"stsd");
+    let quicktime = top_level.quicktime;
     let descriptions = parse_stsd(stbl.required(b"stsd")?, &stsd_path, handler, quicktime)?;
-    let tables = parse_stbl(&stbl)?;
+    let tables = parse_stbl(&stbl, top_level.file_length)?;
 
     let refusal = track_refusal(&descriptions, &references, edits);
 
@@ -270,11 +277,7 @@ fn parse_tkhd(body: &[u8], path: &BoxPath) -> Result<TrackHeader, Mp4Error> {
     let duration = fields.u32_or_u64(version)?;
     // reserved, the layer, the alternate group, the volume and reserved
     fields.skip(8 + 2 + 2 + 2 + 2)?;
-    let mut matrix = [0; 9];
-    for value in &mut matrix {
-        *value = fields.i32()?;
-    }
-
+    let matrix = fields.matrix()?;
     let width = fields.u32()?;
     let height = fields.u32()?;
     if track_id == 0 {

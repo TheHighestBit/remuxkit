@@ -13,6 +13,7 @@ mod matroska_identity;
 mod mp4_covers;
 mod types;
 
+pub(crate) use audio_facts::ac3_channels;
 pub use coded_headers::CodedHeaders;
 pub(crate) use coded_headers::some_values;
 pub(crate) use ffprobe_object::member;

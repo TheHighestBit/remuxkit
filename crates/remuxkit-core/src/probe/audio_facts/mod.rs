@@ -59,6 +59,13 @@ pub(crate) fn read_audio_facts(codec: AudioFactsCodec, frames: &[u8]) -> AudioFa
     }
 }
 
+/// The channels of an AC-3 or E-AC-3 access unit, with no container. An
+/// E-AC-3 unit's dependent substreams add theirs. `None` when the unit does
+/// not start with a syncframe whose header reads
+pub(crate) fn ac3_channels(unit: &[u8]) -> Option<u32> {
+    ac3::read_ac3_channels(unit)
+}
+
 type Bits<'a> = BitReader<Cursor<&'a [u8]>, BigEndian>;
 
 fn bit_reader(bytes: &[u8]) -> Bits<'_> {

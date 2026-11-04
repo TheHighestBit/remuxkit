@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 #[cfg(test)]
 pub(crate) use carry::carry_tests::write_real_source;
 pub(crate) use carry::{Carry, GpuStreamPass, SplicedCarry, SplicedGpuStreamPatch};
-pub(crate) use display_order::is_irap;
+pub(crate) use display_order::{is_irap, nal_type};
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::{Generate, ShotPeakSource};
@@ -95,6 +95,10 @@ const CHUNK: usize = 100_000;
 /// The NAL header of an RPU: type 62, layer 0, temporal id 0. An RPU file
 /// leaves it out
 pub(crate) const RPU_NAL_HEADER: [u8; 2] = [0x7C, 0x01];
+
+/// The header of a type 63 unit that wraps a unit of the enhancement
+/// layer: type 63, layer 0, temporal id 0
+pub(crate) const EL_WRAPPER: [u8; 2] = [0x7E, 0x01];
 
 /// The bytes of one NAL unit, without a start code or length
 pub type Nal<'a> = &'a [u8];

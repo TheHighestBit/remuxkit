@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::Mp4Error;
@@ -162,8 +164,6 @@ pub(crate) struct Sample {
     pub(crate) chunk: u32,
 }
 
-// TODO: step 2 times the samples, and step 3 counts them
-#[allow(dead_code)]
 impl SampleTables {
     /// The samples the track has: the least of the counts its tables give
     pub(crate) fn count(&self) -> u32 {
@@ -174,13 +174,53 @@ impl SampleTables {
     /// least of them, so no sample lacks a size, a duration or a chunk.
     /// mkvmerge drops the samples past the durations (`r_qtmp4.cpp:2642-2646`),
     /// and ffmpeg those past the chunks (`mov.c`, `mov_build_index`)
+    // TODO: step 3 (the probe) warns of it
+    #[allow(dead_code)]
     pub(crate) fn mismatch(&self) -> Option<SampleCountMismatch> {
         self.mismatch
+    }
+
+    /// The size `stsz` gives every sample, when it gives them one
+    pub(crate) fn constant_size(&self) -> Option<u32> {
+        match self.sizes {
+            SampleSizes::Constant { size, .. } => Some(size),
+            _ => None,
+        }
+    }
+
+    /// The `stts` delta that the most samples take. Of two that as many
+    /// take, the shorter, as mkvmerge picks it (`r_qtmp4.cpp:2422-2430`).
+    /// `None` when every delta is 0
+    pub(crate) fn most_common_duration(&self) -> Option<u32> {
+        let mut samples_by_delta: BTreeMap<u32, u64> = BTreeMap::new();
+        for run in self.times.iter().filter(|run| run.delta > 0) {
+            *samples_by_delta.entry(run.delta).or_default() += u64::from(run.count);
+        }
+
+        (samples_by_delta.into_iter())
+            .max_by_key(|&(delta, samples)| (samples, Reverse(delta)))
+            .map(|(delta, _)| delta)
     }
 
     /// The samples in decode order
     pub(crate) fn samples(&self) -> Samples<'_> {
         self.samples_from(0)
+    }
+
+    /// The chunks that hold the track's samples, in order. A chunk of no
+    /// samples is passed over
+    pub(crate) fn chunks(&self) -> Chunks<'_> {
+        Chunks {
+            tables: self,
+            chunk: 0,
+            chunk_run: 0,
+            next: 0,
+            time: RunPlace::of(&self.times, 0),
+            decode_time: 0,
+            composition: RunPlace::of(&self.composition_offsets, 0),
+            sync_at: 0,
+            group: RunPlace::of(&self.random_access, 0),
+        }
     }
 
     /// The samples in decode order from sample `number`, from 0. Finding
@@ -287,15 +327,41 @@ impl RunPlace {
     /// The run of the next sample, with the place moved past that sample.
     /// `None` past the runs
     fn next_sample_run<'r, R: SampleRun>(&mut self, runs: &'r [R]) -> Option<&'r R> {
+        let run = self.peek(runs)?;
+        self.left -= 1;
+
+        Some(run)
+    }
+
+    /// The run of the next sample. `None` past the runs
+    fn peek<'r, R: SampleRun>(&mut self, runs: &'r [R]) -> Option<&'r R> {
         loop {
             let run = runs.get(self.run)?;
             if self.left > 0 {
-                self.left -= 1;
                 return Some(run);
             }
 
             self.run += 1;
             self.left = runs.get(self.run).map_or(0, SampleRun::count);
+        }
+    }
+
+    /// Moves the place past the next `samples` samples. `each` is given each
+    /// run they lie in, with how many of them lie there
+    fn advance<R: SampleRun>(
+        &mut self,
+        runs: &[R],
+        mut samples: u32,
+        mut each: impl FnMut(&R, u32),
+    ) {
+        while samples > 0 {
+            let Some(run) = self.peek(runs) else {
+                return;
+            };
+            let taken = self.left.min(samples);
+            each(run, taken);
+            self.left -= taken;
+            samples -= taken;
         }
     }
 }
@@ -412,8 +478,113 @@ impl Iterator for Samples<'_> {
     }
 }
 
-/// The sample tables in `stbl`
-pub(super) fn parse_stbl(stbl: &Container) -> Result<SampleTables, Mp4Error> {
+/// The samples of one chunk
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChunkSamples {
+    /// Where its first sample starts in the file
+    pub(crate) offset: u64,
+    /// The number of its first sample, from 0
+    pub(crate) first_sample: u32,
+    pub(crate) samples: u32,
+    /// The bytes `stsz` or `stz2` gives its samples
+    pub(crate) size: u64,
+    /// The decode time of its first sample, in the `mdhd` timescale
+    pub(crate) decode_time: u64,
+    /// The sum of its samples' durations, in the `mdhd` timescale
+    pub(crate) duration: u64,
+    /// The composition offset of its first sample
+    pub(crate) composition_offset: i32,
+    /// Whether its first sample is a sync sample
+    pub(crate) sync: bool,
+}
+
+/// A track's chunks in order. Each step moves the tables' places by a
+/// chunk's samples, so a chunk costs the runs it spans, not its samples
+#[derive(Debug, Clone)]
+pub(crate) struct Chunks<'a> {
+    tables: &'a SampleTables,
+    /// The next chunk's index, from 0, and its run in `stsc`
+    chunk: usize,
+    chunk_run: usize,
+    /// The number of the next chunk's first sample, from 0
+    next: u32,
+    time: RunPlace,
+    decode_time: u64,
+    composition: RunPlace,
+    /// Where in `stss` the next chunk's first sample is looked for
+    sync_at: usize,
+    group: RunPlace,
+}
+
+impl Iterator for Chunks<'_> {
+    type Item = ChunkSamples;
+
+    fn next(&mut self) -> Option<ChunkSamples> {
+        let tables = self.tables;
+        while self.next < tables.count {
+            let chunk = self.chunk;
+            let offset = *tables.chunks.get(chunk)?;
+            let next_run = tables.chunk_runs.get(self.chunk_run + 1);
+            if next_run.is_some_and(|run| run.first_chunk as usize - 1 <= chunk) {
+                self.chunk_run += 1;
+            }
+
+            self.chunk += 1;
+            let per_chunk = tables.chunk_runs.get(self.chunk_run)?.samples_per_chunk;
+            let samples = per_chunk.min(tables.count - self.next);
+            if samples == 0 {
+                continue;
+            }
+
+            let first = self.next;
+            let composition_offset = (self.composition)
+                .peek(&tables.composition_offsets)
+                .map_or(0, |run| run.offset);
+            let random_access = (self.group)
+                .peek(&tables.random_access)
+                .is_some_and(|run| run.random_access);
+            let listed = tables.sync.as_ref().is_none_or(|sync| {
+                let from_one = first + 1;
+                while sync.get(self.sync_at).is_some_and(|&sync| sync < from_one) {
+                    self.sync_at += 1;
+                }
+
+                sync.get(self.sync_at) == Some(&from_one)
+            });
+
+            let mut duration = 0u64;
+            (self.time).advance(&tables.times, samples, |run, taken| {
+                duration += u64::from(run.delta) * u64::from(taken);
+            });
+            self.composition
+                .advance(&tables.composition_offsets, samples, |_, _| {});
+            self.group
+                .advance(&tables.random_access, samples, |_, _| {});
+            let decode_time = self.decode_time;
+            self.decode_time += duration;
+            self.next += samples;
+
+            return Some(ChunkSamples {
+                offset,
+                first_sample: first,
+                samples,
+                size: tables.sizes.total(first, first + samples),
+                decode_time,
+                duration,
+                composition_offset,
+                sync: listed || random_access,
+            });
+        }
+
+        None
+    }
+}
+
+/// The sample tables in `stbl`, in a file of `file_length` bytes. A size
+/// that `stsz` gives every sample counts no more samples than the file
+/// holds of that size. Its count is not bounded by its box, so a forged
+/// one would cost a walk of 2^32 samples
+pub(super) fn parse_stbl(stbl: &Container, file_length: u64) -> Result<SampleTables, Mp4Error> {
     let path = stbl.path;
     let times = parse_stts(stbl.required(b"stts")?, &path.child(b"stts"))?;
     let composition_offsets = match stbl.first(b"ctts") {
@@ -448,7 +619,12 @@ pub(super) fn parse_stbl(stbl: &Container) -> Result<SampleTables, Mp4Error> {
         count: 0,
         mismatch: None,
     };
-    let sized = tables.sizes.count();
+    let sized = match tables.sizes {
+        SampleSizes::Constant { size, count } => {
+            (u64::from(count)).min(file_length / u64::from(size)) as u32
+        }
+        _ => tables.sizes.count(),
+    };
     let timed: u64 = tables.times.iter().map(|run| u64::from(run.count)).sum();
     let chunked = (tables.chunk_spans().zip(&tables.chunk_runs))
         .map(|(chunks, run)| {

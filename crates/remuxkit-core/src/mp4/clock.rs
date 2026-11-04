@@ -1,0 +1,412 @@
+use std::iter::{Skip, Take};
+use std::ops::Range;
+
+use super::edits::{EditList, MediaEdit};
+use super::movie::{Refusal, Track};
+use super::sample_tables::{Chunks, Sample, SampleTables, Samples};
+
+pub(super) const NANOS_PER_SECOND: u32 = 1_000_000_000;
+
+/// How a track's samples become blocks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Packing {
+    /// A block a sample
+    Samples,
+    /// A block a chunk, each sample of `sample_bytes` bytes. mkvmerge packs
+    /// PCM this way when `stsz` gives every sample one size
+    /// (`r_qtmp4.cpp:2823-2854`)
+    Chunks { sample_bytes: u32 },
+}
+
+/// `ticks` of `timescale` in whole nanoseconds, rounded toward 0 as
+/// mkvmerge turns every time of an MP4 (`r_qtmp4.cpp:2441-2453`). It
+/// saturates
+pub(crate) fn truncated_nanos(ticks: i128, timescale: u32) -> i64 {
+    let nanos = ticks.saturating_mul(NANOS_PER_SECOND.into()) / i128::from(timescale.max(1));
+
+    nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
+/// One block of a track before its edit, in the `mdhd` timescale
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TickedBlock {
+    offset: u64,
+    size: u64,
+    decode_time: u64,
+    composition_offset: i32,
+    duration: u64,
+    sync: bool,
+}
+
+impl TickedBlock {
+    /// The presentation time in nanoseconds. The decode time and the
+    /// composition offset are each turned to nanoseconds, then summed, as
+    /// mkvmerge times a sample (`r_qtmp4.cpp:2487-2491`)
+    fn presented(&self, timescale: u32) -> i64 {
+        let decoded = truncated_nanos(self.decode_time.into(), timescale);
+        let offset = truncated_nanos(self.composition_offset.into(), timescale);
+
+        decoded.saturating_add(offset)
+    }
+
+    /// The duration in whole nanoseconds, rounded toward 0
+    fn lasting(&self, timescale: u32) -> u64 {
+        truncated_nanos(self.duration.into(), timescale).max(0) as u64
+    }
+}
+
+/// A track's blocks in decode order, before its edit
+#[derive(Debug, Clone)]
+enum TickedBlocks<'a> {
+    Samples(Samples<'a>),
+    Chunks {
+        chunks: Skip<Chunks<'a>>,
+        sample_bytes: u32,
+    },
+}
+
+impl<'a> TickedBlocks<'a> {
+    /// The blocks of `tables` packed by `packing`, from block `number`, from
+    /// 0. A chunk is reached by passing over those ahead of it
+    fn from(tables: &'a SampleTables, packing: Packing, number: u32) -> TickedBlocks<'a> {
+        match packing {
+            Packing::Samples => TickedBlocks::Samples(tables.samples_from(number)),
+            Packing::Chunks { sample_bytes } => TickedBlocks::Chunks {
+                chunks: tables.chunks().skip(number as usize),
+                sample_bytes,
+            },
+        }
+    }
+}
+
+impl Iterator for TickedBlocks<'_> {
+    type Item = TickedBlock;
+
+    fn next(&mut self) -> Option<TickedBlock> {
+        match self {
+            TickedBlocks::Samples(samples) => samples.next().map(|sample| TickedBlock {
+                offset: sample.offset,
+                size: sample.size.into(),
+                decode_time: sample.decode_time,
+                composition_offset: sample.composition_offset,
+                duration: sample.duration.into(),
+                sync: sample.sync,
+            }),
+            TickedBlocks::Chunks {
+                chunks,
+                sample_bytes,
+            } => chunks.next().map(|chunk| TickedBlock {
+                offset: chunk.offset,
+                size: u64::from(chunk.samples) * u64::from(*sample_bytes),
+                decode_time: chunk.decode_time,
+                composition_offset: chunk.composition_offset,
+                duration: chunk.duration,
+                sync: chunk.sync,
+            }),
+        }
+    }
+}
+
+/// The one clock of an MP4 track. Its blocks are timed by mkvmerge's rule
+/// for the track's edit (`r_qtmp4.cpp:2685-2788`):
+///
+/// - without an edit list the times stay;
+/// - one media edit moves every time back by its media time. Nothing is
+///   trimmed, and its duration is not read;
+/// - after an empty edit, the media edit keeps the blocks from the sync
+///   sample before its media time up to its end. The empty edit's duration
+///   delays them. A block ahead of the media time lands before the empty
+///   edit ends, which can be before 0.
+///
+/// An edit that keeps no block leaves every block at its own time, as
+/// mkvmerge does. The duration mkvmerge gives the last block, and a block
+/// whose duration is 0, is an average of the others. Here each block lasts
+/// its own `stts` deltas
+#[derive(Debug, Clone)]
+pub(crate) struct TrackClock<'a> {
+    tables: &'a SampleTables,
+    edits: EditList,
+    /// The `mdhd` timescale and the `mvhd` one
+    timescale: u32,
+    movie_timescale: u32,
+    packing: Packing,
+    /// The blocks the edit keeps, by their number from 0 in decode order
+    kept: Range<u32>,
+    /// What the edit adds to each kept block's presentation time, in
+    /// nanoseconds
+    shift: i64,
+    /// The earliest presentation time of the kept blocks after the edit, in
+    /// nanoseconds. `None` without kept blocks
+    start: Option<i64>,
+    /// The bytes of the kept blocks
+    bytes: u64,
+}
+
+// TODO: steps 3 (the probe), 4 (the move) and 6 (extraction) time MP4 tracks through it
+#[allow(dead_code)]
+impl<'a> TrackClock<'a> {
+    /// The clock of `track` in a movie of `movie_timescale`, its samples
+    /// packed by `packing`. Fails with the track's refusal
+    pub(crate) fn of(
+        track: &'a Track,
+        movie_timescale: u32,
+        packing: Packing,
+    ) -> Result<TrackClock<'a>, Refusal> {
+        if let Some(refusal) = track.refusal {
+            return Err(refusal);
+        }
+
+        let tables = &track.tables;
+        let timescale = track.media.timescale;
+        let block_count = match packing {
+            Packing::Samples => tables.count(),
+            Packing::Chunks { .. } => tables.chunks().count() as u32,
+        };
+        let whole = || (0..block_count, 0);
+        let (kept, shift) = match track.edits {
+            EditList::Absent => whole(),
+            EditList::Media(edit) => {
+                let edited = kept_by_edit(tables, packing, timescale, 0, None);
+                let shift = -truncated_nanos(edit.media_time.into(), timescale);
+                (edited, shift)
+            }
+            EditList::Delayed { empty, media } => {
+                let MediaEdit {
+                    segment_duration,
+                    media_time,
+                } = media;
+                let starts = truncated_nanos(media_time.into(), timescale);
+                let lasts = truncated_nanos(segment_duration.into(), movie_timescale);
+                let ends = (lasts != 0).then(|| starts.saturating_add(lasts));
+                let edited = kept_by_edit(tables, packing, timescale, starts, ends);
+                let delay = truncated_nanos(empty.into(), movie_timescale);
+                (edited, delay.saturating_sub(starts))
+            }
+            EditList::Unsupported(refusal) => return Err(Refusal::Edits(refusal)),
+        };
+        let (kept, shift) = if kept.is_empty() {
+            whole()
+        } else {
+            (kept, shift)
+        };
+
+        let mut clock = TrackClock {
+            tables,
+            edits: track.edits,
+            timescale,
+            movie_timescale,
+            packing,
+            kept,
+            shift,
+            start: None,
+            bytes: 0,
+        };
+        for block in clock.ticked_blocks() {
+            let time = block.presented(timescale).saturating_add(shift);
+            clock.start = Some(clock.start.map_or(time, |start| start.min(time)));
+            clock.bytes = clock.bytes.saturating_add(block.size);
+        }
+
+        Ok(clock)
+    }
+
+    /// The earliest time of the track's kept blocks after its edit, in
+    /// nanoseconds. `None` when it keeps no block
+    pub(crate) fn start(&self) -> Option<i64> {
+        self.start
+    }
+
+    /// How many blocks the edit keeps
+    pub(crate) fn block_count(&self) -> u32 {
+        self.kept.end - self.kept.start
+    }
+
+    /// The bytes of the blocks the edit keeps
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The blocks the edit keeps, in decode order, with `moved` added to
+    /// each time
+    pub(crate) fn blocks(&self, moved: Move) -> TimedBlocks<'a> {
+        TimedBlocks {
+            blocks: self.ticked_blocks(),
+            timescale: self.timescale,
+            shift: self.shift.saturating_add(moved.nanos),
+        }
+    }
+
+    fn ticked_blocks(&self) -> Take<TickedBlocks<'a>> {
+        let from = TickedBlocks::from(self.tables, self.packing, self.kept.start);
+
+        from.take(self.block_count() as usize)
+    }
+
+    /// Why ffmpeg's encode of the track would not keep the times this
+    /// clock gives it. `None` when it keeps them. The carry pairs encoded
+    /// frames with source frames by these times.
+    ///
+    /// A track without an edit list keeps them. So does a track of one
+    /// media edit whose media time is the earliest presentation time of
+    /// the media and whose end lies past every frame's start. ffmpeg then
+    /// keeps every frame and starts the first at the edit's start. ffmpeg
+    /// drops a frame outside the edit (`mov.c:4429-4466`). ffmpeg rounds
+    /// the edit's duration to the nearest tick of the media (`mov.c:3948`)
+    pub(crate) fn carry_edit_refusal(&self) -> Option<CarryEditRefusal> {
+        let edit = match self.edits {
+            EditList::Media(edit) => edit,
+            EditList::Delayed { .. } => return Some(CarryEditRefusal::EmptyEdit),
+            EditList::Absent | EditList::Unsupported(_) => return None,
+        };
+
+        let presented =
+            |sample: Sample| i128::from(sample.decode_time) + i128::from(sample.composition_offset);
+        let (mut earliest, mut latest) = (i128::MAX, i128::MIN);
+        for sample in self.tables.samples() {
+            earliest = earliest.min(presented(sample));
+            latest = latest.max(presented(sample));
+        }
+
+        let media_time = i128::from(edit.media_time);
+        if earliest != i128::MAX && earliest != media_time {
+            return Some(CarryEditRefusal::MovedStart);
+        }
+
+        let lasts =
+            rescaled_to_nearest(edit.segment_duration, self.timescale, self.movie_timescale);
+        if latest >= media_time.saturating_add(lasts) {
+            return Some(CarryEditRefusal::TrimmedEnd);
+        }
+
+        None
+    }
+}
+
+/// `ticks` of `from` in ticks of `to`, rounded to the nearest, as ffmpeg's
+/// `av_rescale` rounds
+pub(super) fn rescaled_to_nearest(ticks: u64, to: u32, from: u32) -> i128 {
+    let from = i128::from(from.max(1));
+
+    (i128::from(ticks) * i128::from(to) + from / 2) / from
+}
+
+/// The blocks a media edit of `tables` keeps, by mkvmerge's rule: from the
+/// sync block at or before the first block that ends past `starts`, up to
+/// the first block from there presented at `ends` or later. The times are
+/// the blocks' own, in nanoseconds. Without `ends` the edit runs to the
+/// last block. Empty when no block ends past `starts`
+fn kept_by_edit(
+    tables: &SampleTables,
+    packing: Packing,
+    timescale: u32,
+    starts: i64,
+    ends: Option<i64>,
+) -> Range<u32> {
+    let mut last_sync = None;
+    let mut first = None;
+    for (number, block) in (0..).zip(TickedBlocks::from(tables, packing, 0)) {
+        if block.sync {
+            last_sync = Some(number);
+        }
+
+        // a block of a duration ends a nanosecond before the next starts
+        let lasting = block.lasting(timescale) as i64;
+        let ends_at = block.presented(timescale).saturating_add(lasting);
+        let last_nanosecond = ends_at - i64::from(lasting > 0);
+        if last_nanosecond >= starts {
+            first = Some(last_sync.unwrap_or(0));
+            break;
+        }
+    }
+
+    let Some(first) = first else {
+        return 0..0;
+    };
+    let mut end = first;
+    for block in TickedBlocks::from(tables, packing, first) {
+        if ends.is_some_and(|ends| block.presented(timescale) >= ends) {
+            break;
+        }
+
+        end += 1;
+    }
+
+    first..end
+}
+
+/// Why ffmpeg's encode of a video track would not keep the times the
+/// reader gives it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum CarryEditRefusal {
+    #[error("the track's edit list starts it after an empty edit")]
+    EmptyEdit,
+    #[error("the track's edit list does not start the media at its first frame")]
+    MovedStart,
+    #[error("the track's edit list ends before the media's last frame")]
+    TrimmedEnd,
+}
+
+/// The move that brings the earliest kept time of a set of tracks to 0, as
+/// mkvmerge moves the tracks it reads of one file (`r_qtmp4.cpp:363-406`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Move {
+    /// Added to every time, in nanoseconds
+    pub(crate) nanos: i64,
+}
+
+// TODO: step 4 (the move) and step 6 (extraction) take the move of a job's tracks
+#[allow(dead_code)]
+impl Move {
+    /// The move of `clocks`. A clock that keeps no block takes no part. 0
+    /// without one that keeps a block
+    pub(crate) fn of<'c, 'a: 'c>(clocks: impl IntoIterator<Item = &'c TrackClock<'a>>) -> Move {
+        let earliest = clocks.into_iter().filter_map(TrackClock::start).min();
+
+        Move {
+            nanos: earliest.map_or(0, |earliest| earliest.saturating_neg()),
+        }
+    }
+}
+
+/// One block of a track on its clock
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimedBlock {
+    /// Where its bytes start in the file
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    /// The presentation time after the edit and the move, in nanoseconds.
+    /// 0 or later on a track among those the move was taken of
+    pub(crate) time: i64,
+    /// In nanoseconds
+    pub(crate) duration: u64,
+    pub(crate) keyframe: bool,
+}
+
+/// The blocks a track's edit keeps, in decode order, on its clock
+#[derive(Debug, Clone)]
+pub(crate) struct TimedBlocks<'a> {
+    blocks: Take<TickedBlocks<'a>>,
+    timescale: u32,
+    /// The edit's shift and the move, in nanoseconds
+    shift: i64,
+}
+
+impl Iterator for TimedBlocks<'_> {
+    type Item = TimedBlock;
+
+    fn next(&mut self) -> Option<TimedBlock> {
+        let block = self.blocks.next()?;
+
+        Some(TimedBlock {
+            offset: block.offset,
+            size: block.size,
+            time: block.presented(self.timescale).saturating_add(self.shift),
+            duration: block.lasting(self.timescale),
+            keyframe: block.sync,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.blocks.size_hint()
+    }
+}

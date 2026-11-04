@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{self, Cursor};
 
 use super::Mp4Error;
 use super::movie::{Movie, Track};
@@ -9,6 +9,42 @@ use crate::testing::{
 
 fn read(file: &[u8]) -> Result<Movie, Mp4Error> {
     Movie::read(&mut Cursor::new(file))
+}
+
+/// A file of `u64::MAX` bytes that reads `head`, then zeros
+struct LongFile {
+    head: Vec<u8>,
+    at: u64,
+}
+
+impl io::Read for LongFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = (buf.len() as u64).min(u64::MAX - self.at) as usize;
+        for (i, byte) in buf[..n].iter_mut().enumerate() {
+            let at = self.at.saturating_add(i as u64);
+            *byte = usize::try_from(at)
+                .ok()
+                .and_then(|at| self.head.get(at))
+                .copied()
+                .unwrap_or(0);
+        }
+
+        self.at += n as u64;
+
+        Ok(n)
+    }
+}
+
+impl io::Seek for LongFile {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.at = match to {
+            io::SeekFrom::Start(at) => at,
+            io::SeekFrom::End(back) => u64::MAX.saturating_add_signed(back),
+            io::SeekFrom::Current(by) => self.at.saturating_add_signed(by),
+        };
+
+        Ok(self.at)
+    }
 }
 
 /// A video track of `samples`, whose bytes are each of `sizes`, filled
@@ -301,6 +337,86 @@ fn a_sample_found_by_its_number_is_the_one_the_walk_reaches() {
 }
 
 #[test]
+fn one_size_for_every_sample_counts_no_more_samples_than_the_file_holds() {
+    let mut track = video(1, &[100; 4]);
+    track.constant_size = true;
+    // a million samples of 100 bytes, timed and chunked
+    let million: u32 = 1_000_000;
+    let stsz = [100u32.to_be_bytes(), million.to_be_bytes()].concat();
+    track.table_boxes = vec![
+        mp4_full_box(b"stsz", 0, 0, &stsz),
+        mp4_full_box(b"stts", 0, 0, &table(&[&[million, 1001]])),
+        mp4_full_box(b"stsc", 0, 0, &table(&[&[1, million, 1]])),
+    ];
+    let file = Mp4File::new(vec![track]).bytes();
+
+    let tracks = read(&file).unwrap().tracks;
+    let held = (file.len() / 100) as u32;
+    assert_eq!(tracks[0].tables.count(), held);
+    let mismatch = tracks[0].tables.mismatch().unwrap();
+    assert_eq!(mismatch.sized, held);
+}
+
+#[test]
+fn a_chunk_holds_the_samples_the_walk_finds_in_it() {
+    let mut track = video(1, &[3, 8, 1, 4, 4, 9, 2, 6, 5, 7, 3, 3, 8]);
+    track.chunk_sizes = vec![1, 3, 3, 2, 4];
+    let durations = [
+        1001, 1001, 500, 500, 500, 2002, 1001, 1001, 1001, 7, 7, 1001, 1001,
+    ];
+    for (n, sample) in track.samples.iter_mut().enumerate() {
+        sample.duration = durations[n];
+        sample.composition_offset = [0, 2002, -1001][n % 3];
+        sample.sync = n % 4 == 1;
+    }
+
+    track.random_access = Some(Mp4RandomAccess::new(1, vec![(4, 0), (1, 1)]));
+    let read = tracks(&Mp4File::new(vec![track]));
+    let tables = &read[0].tables;
+    let all: Vec<Sample> = tables.samples().collect();
+
+    let chunks: Vec<_> = tables.chunks().collect();
+    let mut first_sample = 0;
+    for chunk in &chunks {
+        let held = &all[chunk.first_sample as usize..][..chunk.samples as usize];
+        assert_eq!(chunk.first_sample, first_sample);
+        assert_eq!(chunk.offset, held[0].offset);
+        assert_eq!(chunk.decode_time, held[0].decode_time);
+        assert_eq!(chunk.composition_offset, held[0].composition_offset);
+        assert_eq!(chunk.sync, held[0].sync);
+        let size: u64 = held.iter().map(|sample| u64::from(sample.size)).sum();
+        let duration: u64 = held.iter().map(|sample| u64::from(sample.duration)).sum();
+        assert_eq!((chunk.size, chunk.duration), (size, duration));
+        assert!(held.iter().all(|sample| sample.chunk == held[0].chunk));
+        first_sample += chunk.samples;
+    }
+
+    assert_eq!(first_sample, 13);
+    let counts: Vec<u32> = chunks.iter().map(|chunk| chunk.samples).collect();
+    assert_eq!(counts, [1, 3, 3, 2, 4]);
+}
+
+#[test]
+fn the_most_common_duration_is_the_shortest_of_those_most_samples_take() {
+    let mut track = video(1, &[1; 9]);
+    let durations = [1001, 1001, 500, 1001, 500, 500, 2002, 0, 0];
+    for (sample, duration) in track.samples.iter_mut().zip(durations) {
+        sample.duration = duration;
+    }
+
+    let read = tracks(&Mp4File::new(vec![track]));
+    assert_eq!(read[0].tables.most_common_duration(), Some(500));
+
+    let mut still = video(1, &[1; 3]);
+    still
+        .samples
+        .iter_mut()
+        .for_each(|sample| sample.duration = 0);
+    let read = tracks(&Mp4File::new(vec![still]));
+    assert_eq!(read[0].tables.most_common_duration(), None);
+}
+
+#[test]
 fn chunk_offsets_take_64_bits() {
     let mut track = video(1, &[10, 20]);
     track.chunk_sizes = vec![2];
@@ -378,7 +494,10 @@ fn a_track_whose_tables_claim_u32_max_samples_is_walked_to_its_end() {
         mp4_full_box(b"co64", 0, 0, &co64),
     ];
 
-    let tracks = tracks(&Mp4File::new(vec![track]));
+    // a file long enough to hold every sample
+    let head = Mp4File::new(vec![track]).bytes();
+    let mut long = LongFile { head, at: 0 };
+    let tracks = Movie::read(&mut long).unwrap().tracks;
     let tables = &tracks[0].tables;
     assert_eq!((tables.count(), tables.mismatch()), (most, None));
     let places = |from: u32| -> Vec<(u64, u64, i32, bool)> {

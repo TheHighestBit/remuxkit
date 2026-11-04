@@ -10,7 +10,7 @@ use hevc_parser::utils::clear_start_code_emulation_prevention_3_byte;
 
 use super::DecodedFrame;
 use super::golomb::read_ue;
-use crate::dovi::{Nal, NalBuf, Record, START_CODE, length_prefixed_units};
+use crate::dovi::{Nal, NalBuf, Record, START_CODE, length_prefixed_units, nal_type};
 
 /// The start code in front of a unit but the first and the parameter sets
 const SHORT_START_CODE: [u8; 3] = [0, 0, 1];
@@ -36,11 +36,6 @@ pub(super) fn hevc_record(hvcc: &[u8]) -> Result<Record, String> {
         parameter_sets: Vec::new(),
         prefix_seis: Vec::new(),
     }))
-}
-
-/// `None` for a unit without a header
-fn nal_kind(nal: Nal) -> Option<u8> {
-    nal.first().map(|header| header >> 1 & 0x3F)
 }
 
 /// What a slice header needs of a PPS
@@ -151,7 +146,7 @@ impl<W: Write> HevcWriter<W> {
 
     /// One unit of the stream
     fn unit(&mut self, nal: Nal) -> io::Result<()> {
-        let Some(kind) = nal_kind(nal) else {
+        let Some(kind) = nal_type(nal) else {
             return Ok(());
         };
         match kind {
@@ -237,7 +232,7 @@ impl<W: Write> HevcWriter<W> {
         let mut r = BsIoSliceReader::from_slice(&rbsp);
         let mut read = || -> io::Result<bool> {
             r.skip_n(16)?;
-            match nal_kind(nal) {
+            match nal_type(nal) {
                 Some(NAL_VPS) => {
                     let id = r.read::<4, u64>()?;
                     self.vps.insert(id, nal, ());
@@ -291,7 +286,7 @@ impl<W: Write> HevcWriter<W> {
         }
 
         let carries_sets =
-            (leading.iter()).any(|nal| matches!(nal_kind(nal), Some(NAL_VPS | NAL_SPS | NAL_PPS)));
+            (leading.iter()).any(|nal| matches!(nal_type(nal), Some(NAL_VPS | NAL_SPS | NAL_PPS)));
         if key && !carries_sets {
             let sets: Vec<NalBuf> = (self.vps.nals())
                 .chain(self.sps.nals())
@@ -313,7 +308,7 @@ impl<W: Write> HevcWriter<W> {
     }
 
     fn write(&mut self, nal: Nal) -> io::Result<()> {
-        let parameter_set = matches!(nal_kind(nal), Some(NAL_VPS | NAL_SPS | NAL_PPS));
+        let parameter_set = matches!(nal_type(nal), Some(NAL_VPS | NAL_SPS | NAL_PPS));
         if !self.started || parameter_set {
             self.out.write_all(&START_CODE)?;
         } else {

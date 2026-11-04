@@ -3,6 +3,7 @@ pub(crate) mod av1;
 mod av1_test_pattern;
 mod matroska_elements;
 mod mp4_boxes;
+mod mp4_entries;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,10 @@ pub use matroska_elements::{
 pub use mp4_boxes::{
     IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4RandomAccess, Mp4Sample, Mp4Track, UNDETERMINED_LANGUAGE,
     ftyp, mp4_box, mp4_full_box, mp4_large_box, sample_entry, sound_entry, visual_entry,
+};
+pub use mp4_entries::{
+    alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
+    timed_text_sample, wave,
 };
 
 /// The bundle's helper as ffmpeg
@@ -329,6 +334,19 @@ pub fn assert_decodes(ffmpeg: &ToolProgram, file: &Path) {
 /// wrote to stdout and to stderr
 pub fn run_tool(tool: &ToolProgram, args: &[&str]) -> (String, String) {
     checked_output(tool.blocking_command(), args)
+}
+
+/// Runs the linked ffmpeg with `args`, then the path of `name` in `dir`,
+/// and asserts that it succeeds. Returns that path
+pub fn ffmpeg_to_file(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
+    let out = dir.join(name);
+    let out_text = out.to_string_lossy().into_owned();
+    run_tool(
+        &ffmpeg(),
+        &[&["-v", "error", "-y"][..], args, &[&out_text]].concat(),
+    );
+
+    out
 }
 
 /// Runs the mkvmerge at `mkvmerge` with `args` and asserts that it

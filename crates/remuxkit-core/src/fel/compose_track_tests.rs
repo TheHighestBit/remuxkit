@@ -6,7 +6,7 @@ use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_VPS};
 
 use super::mapping::tests::{fraction, identity, mapping, polynomial};
 use super::*;
-use crate::dovi::Source;
+use crate::dovi::{EL_WRAPPER, Source};
 use crate::spec::VideoCodec;
 use crate::testing::{
     self, Nal, NalBuf, Unit, lossless_hevc_with_options, matroska_hevc_timed, rpu_nal,
@@ -22,9 +22,6 @@ pub(crate) const FRAMES: usize = 12;
 /// so both layers hold their frames in one order
 const X265_OPTIONS: &str = "bframes=2:b-adapt=0:keyint=6:min-keyint=6:scenecut=0:open-gop=0:\
                             repeat-headers=1";
-
-/// The header of an EL unit wrapped in a type 63 unit
-const EL_WRAPPER: [u8; 2] = [0x7E, 0x01];
 
 /// The nanoseconds of a millisecond. `matroska_hevc_timed` writes times
 /// in milliseconds

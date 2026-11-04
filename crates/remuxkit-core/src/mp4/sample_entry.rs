@@ -17,8 +17,6 @@ pub(crate) struct SampleEntry {
     boxes: Vec<u8>,
 }
 
-// TODO: step 2 reads the configuration boxes of an entry
-#[allow(dead_code)]
 impl SampleEntry {
     /// The entry's boxes, in file order. An entry whose layout the reader
     /// does not know has none: its bytes are all in `EntryFields::Other`

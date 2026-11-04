@@ -1,7 +1,7 @@
 use hevc_parser::HevcParser;
 use hevc_parser::hevc::{NAL_BLA_W_LP, NAL_CRA_NUT};
 
-use super::{Failure, Unit};
+use super::{Failure, Nal, Unit};
 
 /// A unit's number in decode order and in display order, both counted
 /// from 0
@@ -63,6 +63,11 @@ pub(crate) fn display_numbers(order: &[usize]) -> Vec<u64> {
     }
 
     display
+}
+
+/// The type in the header of the HEVC unit `nal`. `None` for an empty unit
+pub(crate) fn nal_type(nal: Nal) -> Option<u8> {
+    nal.first().map(|header| header >> 1 & 0x3F)
 }
 
 /// Whether an access unit is an IRAP picture: it has a base-layer slice of

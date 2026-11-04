@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use hevc_parser::hevc::{NAL_RASL_N, NAL_RASL_R, NAL_UNSPEC62, NAL_UNSPEC63, NALUnit};
 
-use crate::dovi::{Failure, Nal, START_CODE, Source, StreamBuf};
+use crate::dovi::{Failure, Nal, START_CODE, Source, StreamBuf, nal_type};
 use crate::raw_frames::{DecodedTrack, FirstLeading};
 
 /// How many bytes the header of a type 63 unit takes. The EL's own unit
@@ -164,11 +164,6 @@ fn with_earlier_mapping(
     taken.header.el_spatial_resampling_filter_flag = header.el_spatial_resampling_filter_flag;
 
     Ok(taken)
-}
-
-/// The type of the unit `nal`. `None` for an empty unit
-fn nal_type(nal: Nal) -> Option<u8> {
-    nal.first().map(|header| header >> 1)
 }
 
 /// The RPU of the type 62 unit `nal`, in the frame of the track `name` at
