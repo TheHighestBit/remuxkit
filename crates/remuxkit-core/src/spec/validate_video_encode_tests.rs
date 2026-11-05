@@ -3,7 +3,7 @@ use std::slice::from_ref;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
-    Mp4Answer, Mp4Facts, RpuInfo, Track, TrackKind, VideoTrack,
+    RpuInfo, Track, TrackKind, VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
@@ -12,7 +12,7 @@ use crate::spec::{
     VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::{
-    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_extraction_facts,
+    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_pass_facts,
     plan_context, wide_pq_dolby_vision,
 };
 use crate::warnings::{Warning, warnings};
@@ -1103,10 +1103,7 @@ fn an_mp4_track_takes_an_encode_and_no_dolby_vision_intent() {
     let Track::Video(video) = &mut mp4.tracks[0] else {
         unreachable!("track 0 is the video");
     };
-    video.common.mp4 = Some(Mp4Facts {
-        pass: Mp4Answer::Served,
-        ..mp4_extraction_facts(Mp4Answer::Served)
-    });
+    video.common.mp4 = Some(mp4_pass_facts());
     assert_eq!(refused(&mp4, encoded(x265(18))), []);
 
     let converted = encoded_to(x265(18), DvTarget::Profile81);

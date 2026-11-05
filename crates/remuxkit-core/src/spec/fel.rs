@@ -93,17 +93,19 @@ pub(crate) fn bakes_fel(
 
 /// Whether a bake of `video` by `encode` should measure HDR10+ from the
 /// composed picture. The frontends set `Hdr10Plus::Measured` from it when
-/// no HDR10+ is chosen. It does when the encode bakes the FEL and the
-/// track's frames carry HDR10+. That HDR10+ describes the base layer
-/// alone. The FEL can make the picture brighter than the base layer. A
-/// picture that cannot be measured for HDR10+ keeps the track's own.
-/// `container` is the file the track is in
+/// no HDR10+ is chosen. It does when the encode bakes the FEL, the track
+/// holds both layers a bake composes, and its frames carry HDR10+. That
+/// HDR10+ describes the base layer alone. The FEL can make the picture
+/// brighter than the base layer. A bake of a track without both layers is
+/// refused, so it measures nothing. A picture that cannot be measured for
+/// HDR10+ keeps the track's own. `container` is the file the track is in
 pub fn bake_measures_hdr10plus(
     encode: VideoEncode,
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> bool {
     bakes_fel(encode, video, container)
+        && has_bakeable_layers(video, container)
         && has_hdr10plus(video)
         && validate::measure_blocker(video).is_none()
 }
@@ -124,6 +126,14 @@ mod tests {
         edit(&mut video);
 
         (*video, probe.container)
+    }
+
+    /// `container` as the information of an MP4 file
+    fn as_mp4(container: ContainerInfo) -> ContainerInfo {
+        ContainerInfo {
+            format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
+            ..container
+        }
     }
 
     /// HDR10 metadata with the given mastering peak and light levels
@@ -152,11 +162,7 @@ mod tests {
         let (unread, _) = fel_in_matroska(|video| video.rpu = None);
         assert!(!has_bakeable_layers(&unread, &matroska));
 
-        let mp4 = ContainerInfo {
-            format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
-            ..matroska
-        };
-        assert!(!has_bakeable_layers(&video, &mp4));
+        assert!(!has_bakeable_layers(&video, &as_mp4(matroska)));
     }
 
     #[test]
@@ -279,6 +285,20 @@ mod tests {
             video.pix_fmt = Some("yuv420p".to_owned());
         });
         assert!(!bake_measures_hdr10plus(x265, &eight_bit, &matroska));
+
+        // the encode's own bake of a track without both layers is refused,
+        // and measures nothing
+        let composed = VideoEncode {
+            fel: Some(FelUse::Composed),
+            ..x265
+        };
+        assert!(bake_measures_hdr10plus(composed, &fel, &matroska));
+        let (rpu_alone, _) = fel_in_matroska(|video| {
+            measurable_with_hdr10plus(video);
+            video.rpu.as_mut().unwrap().el_units = false;
+        });
+        assert!(!bake_measures_hdr10plus(composed, &rpu_alone, &matroska));
+        assert!(!bake_measures_hdr10plus(composed, &fel, &as_mp4(matroska)));
     }
 
     #[test]

@@ -1474,13 +1474,13 @@ mod tests {
     use remuxkit_core::changes::{Change, TransformChange, changes};
     use remuxkit_core::probe::{
         BitstreamInfo, ColorInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, HdrMetadataFile,
-        Mp4Answer, Mp4Facts, RpuInfo, Track,
+        RpuInfo, Track,
     };
     use remuxkit_core::span::Role;
     use remuxkit_core::spec::{Extraction, TrackTransform, VideoEncoder};
     use remuxkit_core::testing::{
         as_av1_track, brighter_fel, dolby_vision_7, green_mile_in_av1, green_mile_in_ivf, hdr10,
-        info, matroska_info, mp4_extraction_facts, wide_pq_dolby_vision,
+        info, matroska_info, mp4_pass_facts, wide_pq_dolby_vision,
     };
 
     /// A Matroska file holding the profile 7 FEL track
@@ -1766,6 +1766,15 @@ mod tests {
         };
         as_av1_track(video);
         assert_eq!(switched(&av1), switched(&measurable_probe(false)), "AV1");
+
+        // so is a track of an MP4 file that remuxkit's MP4 reader serves
+        let mut mp4 = measurable_probe(false);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let Track::Video(video) = &mut mp4.tracks[0] else {
+            unreachable!()
+        };
+        video.common.mp4 = Some(mp4_pass_facts());
+        assert_eq!(switched(&mp4), switched(&measurable_probe(false)), "MP4");
     }
 
     #[test]
@@ -1989,10 +1998,7 @@ mod tests {
         let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!()
         };
-        video.common.mp4 = Some(Mp4Facts {
-            pass: Mp4Answer::Served,
-            ..mp4_extraction_facts(Mp4Answer::Served)
-        });
+        video.common.mp4 = Some(mp4_pass_facts());
         probe
     }
 

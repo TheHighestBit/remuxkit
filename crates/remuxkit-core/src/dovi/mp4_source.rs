@@ -30,7 +30,9 @@ pub(crate) struct Mp4Movie {
 pub(crate) enum BlocksBeforeZero {
     /// The track is moved further, so that its earliest frame is at 0. The
     /// pass reads so. Its RPU file and its HDR10+ JSON hold no times. A
-    /// kept track the reader times is at 0 or later after the job's move
+    /// kept track the reader times is at 0 or later after the job's move.
+    /// The feed of a decode reads so too. No file a decode writes holds the
+    /// time of a fed block
     MoveTrack,
     /// The read fails at such a block
     // TODO: step 10 (the carry) reads its source so, at a move the pairing takes into account
@@ -71,7 +73,7 @@ impl Mp4Movie {
     /// HEVC video track. Its blocks are timed by its edit list and moved by
     /// `moved_nanos`, then as `before_zero` says (`picked`). Fails unless
     /// the track is there, is HEVC and the reader times it
-    // TODO: steps 9 to 11 (the measure, the carry, the bake) read an MP4 track through it
+    // TODO: steps 10 and 11 (the carry, the bake) read an MP4 track through it
     #[allow(dead_code)]
     pub(crate) fn hevc_source(
         &self,
@@ -87,7 +89,7 @@ impl Mp4Movie {
     /// AV1 video track. Its blocks are timed by its edit list and moved by
     /// `moved_nanos`, then as `before_zero` says (`picked`). Fails unless
     /// the track is there, is AV1 and the reader times it
-    // TODO: steps 9 and 10 (the measure, the carry) read an MP4 track through it
+    // TODO: step 10 (the carry) reads an MP4 track through it
     #[allow(dead_code)]
     pub(crate) fn av1_source(
         &self,
@@ -97,6 +99,34 @@ impl Mp4Movie {
     ) -> Result<Av1Source<'_>, Failure> {
         let picked = self.picked(track, &[VideoCodec::Av1], moved_nanos, before_zero)?;
         self.av1_source_of(picked)
+    }
+
+    /// The HEVC track `track`, by its `tkhd` track_ID, or the file's first
+    /// HEVC video track, as the feed of a decode reads it. Its blocks are
+    /// timed by its edit list. A track whose earliest block lies before 0
+    /// is moved to put that block at 0. The data of the TrackEntry that
+    /// remuxkit's reader makes of the track comes with it, numbered by its
+    /// track_ID. Fails unless the track is there, is HEVC and the reader
+    /// times it
+    pub(crate) fn hevc_feed(&self, track: Option<u64>) -> Result<(Source<'_>, Vec<u8>), Failure> {
+        let picked = self.picked(track, &[VideoCodec::Hevc], 0, BlocksBeforeZero::MoveTrack)?;
+        let entry = picked.entry.track_entry_data(picked.track_id.into());
+
+        Ok((self.hevc_source_of(picked)?, entry))
+    }
+
+    /// The AV1 track `track`, by its `tkhd` track_ID, or the file's first
+    /// AV1 video track, as the feed of a decode reads it. Its blocks are
+    /// timed by its edit list. A track whose earliest block lies before 0
+    /// is moved to put that block at 0. The data of the TrackEntry that
+    /// remuxkit's reader makes of the track comes with it, numbered by its
+    /// track_ID. Fails unless the track is there, is AV1 and the reader
+    /// times it
+    pub(crate) fn av1_feed(&self, track: Option<u64>) -> Result<(Av1Source<'_>, Vec<u8>), Failure> {
+        let picked = self.picked(track, &[VideoCodec::Av1], 0, BlocksBeforeZero::MoveTrack)?;
+        let entry = picked.entry.track_entry_data(picked.track_id.into());
+
+        Ok((self.av1_source_of(picked)?, entry))
     }
 
     /// The video track `track`, by its `tkhd` track_ID, or the file's first

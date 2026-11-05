@@ -265,7 +265,8 @@ mod tests {
     };
     use remuxkit_core::testing::{
         attachment, audio, dolby_vision_7, fixture, green_mile_in_av1, green_mile_in_ivf,
-        green_mile_in_p10_0, info, mp4_extraction_facts, plan_context, subtitle, video,
+        green_mile_in_p10_0, hdr10, info, mp4_extraction_facts, mp4_pass_facts, plan_context,
+        subtitle, video,
     };
 
     fn extract_opts() -> ExtractOpts {
@@ -828,10 +829,7 @@ mod tests {
     fn an_mp4_video_gives_its_rpus_and_its_conversion() {
         let mut mp4 = info(vec![dolby_vision_7(0)]);
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
-        let served = Mp4Facts {
-            pass: Mp4Answer::Served,
-            ..mp4_extraction_facts(Mp4Answer::Served)
-        };
+        let served = mp4_pass_facts();
         if let Track::Video(video) = &mut mp4.tracks[0] {
             video.common.number = Some(1);
             video.common.mp4 = Some(served);
@@ -859,6 +857,47 @@ mod tests {
         }
         let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
         let subject = ExtractRef::Rpu(video);
+        assert_eq!(
+            spec.validate(&plan_context(&mp4)),
+            Err(vec![
+                SpecError::ExtractMetadataMp4Refused { subject, refusal },
+                SpecError::TransformMp4Refused {
+                    track: video,
+                    refusal
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn an_mp4_video_gives_its_measured_hdr10plus() {
+        let mut mp4 = info(vec![hdr10(0)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let served = mp4_pass_facts();
+        if let Track::Video(video) = &mut mp4.tracks[0] {
+            video.common.number = Some(1);
+            video.common.mp4 = Some(served);
+            video.pix_fmt = Some("yuv420p10le".to_owned());
+            video.color.matrix = Some("bt2020nc".to_owned());
+        }
+        let mut opts = extract_opts();
+        let video = TrackRef::input(0);
+        opts.extract_hdr10plus = vec![(ExtractRef::Hdr10Plus(video), None)];
+        opts.dolby_vision.measure_hdr10plus = vec![video];
+
+        let spec = build_spec(from_ref(&mp4), "movies/in.mp4".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("movies/in.hdr10plus.json")]);
+        assert_eq!(spec.validate(&plan_context(&mp4)), Ok(()));
+
+        let refusal = Mp4Refusal::NoTrack;
+        if let Track::Video(video) = &mut mp4.tracks[0] {
+            video.common.mp4 = Some(Mp4Facts {
+                pass: Mp4Answer::Refused(refusal),
+                ..served
+            });
+        }
+        let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
+        let subject = ExtractRef::Hdr10Plus(video);
         assert_eq!(
             spec.validate(&plan_context(&mp4)),
             Err(vec![

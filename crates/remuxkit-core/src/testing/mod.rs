@@ -804,6 +804,16 @@ pub fn mp4_extraction_facts(extraction: Mp4Answer) -> Mp4Facts {
     }
 }
 
+/// What remuxkit's MP4 reader says of an HEVC or AV1 video track it times
+/// from 0, and serves for its extraction and for the pass. The carry and
+/// the bake keep `mp4_extraction_facts`'s refusal
+pub fn mp4_pass_facts() -> Mp4Facts {
+    Mp4Facts {
+        pass: Mp4Answer::Served,
+        ..mp4_extraction_facts(Mp4Answer::Served)
+    }
+}
+
 /// `info` of a Matroska file whose tracks have their numbers and UIDs, as
 /// mkvmerge reports them. The track at index `n` is number `n + 1` with
 /// UID `n + 101`

@@ -52,8 +52,9 @@ pub(crate) struct DecodedTrack<'a> {
     pub(crate) format: StreamFormat,
     /// A bare stream is HEVC. An IVF file is AV1
     pub(crate) codec: VideoCodec,
-    /// The Matroska track number. `None` is the first video track of
-    /// `codec` in a Matroska file. A bare stream and an IVF file ignore it
+    /// The Matroska track number, or the MP4 track's `tkhd` track_ID.
+    /// `None` is the first video track of `codec` in a Matroska or an MP4
+    /// file. A bare stream and an IVF file ignore it
     pub(crate) track: Option<u64>,
     /// How a message names the track: `video #0`
     pub(crate) name: &'a str,

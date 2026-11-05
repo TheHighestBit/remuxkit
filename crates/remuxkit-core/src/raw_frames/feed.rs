@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use super::picture_count::{NalScanner, PictureCount};
 use super::{CHUNK, DecodedTrack};
 use crate::dovi::{
-    Av1Source, Failure, IvfReader, Progress, Source, StreamBuf, StreamFormat, is_irap,
+    Av1Source, Failure, IvfReader, Mp4Movie, Progress, Source, StreamBuf, StreamFormat, is_irap,
 };
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
 use crate::spec::VideoCodec;
@@ -40,7 +40,9 @@ impl From<matroska::Error> for FeedFailure {
 }
 
 /// Feeds `track` to `stdin`, and counts its pictures. A Matroska track goes
-/// as a Matroska stream of its own. A bare stream goes as it is, and an IVF
+/// as a Matroska stream of its own. So does an MP4 track, under the entry
+/// remuxkit's MP4 reader makes of it. Each frame of an MP4 track is a
+/// sample as the file stores it. A bare stream goes as it is, and an IVF
 /// file frame by frame. `stdin` is dropped at the end, which closes a
 /// child's stdin
 pub(crate) fn feed(
@@ -52,40 +54,49 @@ pub(crate) fn feed(
     let mut count = PictureCount::default();
     match (track.format, track.codec) {
         (StreamFormat::Matroska, VideoCodec::Hevc) => {
-            feed_hevc_matroska(track, stdin, &mut count, &mut report)?
+            let source = Source::open(track.input, track.track)?;
+            let entry = read_track_entry(track.input, source.track_number())?;
+            feed_hevc_blocks(source, &entry, track.name, stdin, &mut count, &mut report)?
         }
         (StreamFormat::Matroska, VideoCodec::Av1) => {
-            feed_av1_matroska(track, stdin, &mut count, &mut report)?
+            let source = Av1Source::open(track.input, track.track)?;
+            let entry = read_track_entry(track.input, source.track_number())?;
+            feed_av1_blocks(source, &entry, stdin, &mut count, &mut report)?
+        }
+        (StreamFormat::Mp4, VideoCodec::Hevc) => {
+            let movie = Mp4Movie::open(track.input)?;
+            let (source, entry) = movie.hevc_feed(track.track)?;
+            feed_hevc_blocks(source, &entry, track.name, stdin, &mut count, &mut report)?
+        }
+        (StreamFormat::Mp4, VideoCodec::Av1) => {
+            let movie = Mp4Movie::open(track.input)?;
+            let (source, entry) = movie.av1_feed(track.track)?;
+            feed_av1_blocks(source, &entry, stdin, &mut count, &mut report)?
         }
         (StreamFormat::Raw, _) => feed_stream(track, stdin, &mut count, &mut report)?,
         (StreamFormat::Ivf, _) => feed_ivf(track, stdin, &mut count, &mut report)?,
-        // TODO: step 9 (the measure) feeds an MP4 track from remuxkit's MP4 reader
-        (StreamFormat::Mp4, _) => {
-            let failure = Failure::Stream("the feed reads no MP4 file".to_owned());
-            return Err(FeedFailure::Source(failure));
-        }
     }
 
     Ok(count)
 }
 
-/// Feeds the HEVC Matroska `track` one frame a cluster, after the track's
-/// own entry
-fn feed_hevc_matroska(
-    track: &DecodedTrack,
+/// Feeds the blocks of the HEVC `source` one frame a cluster, after the
+/// TrackEntry data `entry`. `name` is how a message names the track
+fn feed_hevc_blocks(
+    mut source: Source<'_>,
+    entry: &[u8],
+    name: &str,
     mut stdin: impl Write,
     count: &mut PictureCount,
     report: &mut dyn FnMut(f32),
 ) -> Result<(), FeedFailure> {
-    let mut source = Source::open(track.input, track.track)?;
-    let entry = read_track_entry(track.input, source.track_number())?;
     let mut bytes = Vec::new();
-    write_feed_start(&mut bytes, source.timestamp_scale(), &entry)?;
+    write_feed_start(&mut bytes, source.timestamp_scale(), entry)?;
     let mut progress = Progress::new(source.len(), report);
 
     while let Some(block) = source.next()? {
         for nal in &block.nals {
-            count.nal(nal, track.name)?;
+            count.nal(nal, name)?;
         }
 
         let keyframe = is_irap(&block.nals);
@@ -98,19 +109,18 @@ fn feed_hevc_matroska(
     Ok(())
 }
 
-/// Feeds the AV1 Matroska `track` one frame a cluster, after the track's
-/// own entry. Each block is one temporal unit. A block keeps its keyframe
-/// flag, which the decoders of AV1 do not read
-fn feed_av1_matroska(
-    track: &DecodedTrack,
+/// Feeds the blocks of the AV1 `source` one frame a cluster, after the
+/// TrackEntry data `entry`. Each block is one temporal unit. A block keeps
+/// its keyframe flag, which the decoders of AV1 do not read
+fn feed_av1_blocks(
+    mut source: Av1Source<'_>,
+    entry: &[u8],
     mut stdin: impl Write,
     count: &mut PictureCount,
     report: &mut dyn FnMut(f32),
 ) -> Result<(), FeedFailure> {
-    let mut source = Av1Source::open(track.input, track.track)?;
-    let entry = read_track_entry(track.input, source.track_number())?;
     let mut bytes = Vec::new();
-    write_feed_start(&mut bytes, source.timestamp_scale(), &entry)?;
+    write_feed_start(&mut bytes, source.timestamp_scale(), entry)?;
     let mut progress = Progress::new(source.len(), report);
 
     while let Some(block) = source.next()? {
@@ -221,14 +231,104 @@ fn count_pictures(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::dovi::{TemporalUnitBuf, av1c, delimiter, hidden, show_existing, shown, unit};
+    use crate::dovi::{
+        Nal, NalBuf, TemporalUnitBuf, av1c, delimiter, hidden, show_existing, shown, unit,
+    };
+    use crate::matroska::ebml::{Header, children, find_child, uint_child};
+    use crate::matroska::{FrameBuf, id};
     use crate::testing::av1::{IVF_HEADER, matroska_av1, write_ivf};
+    use crate::testing::{
+        Mp4Edit, Mp4File, Mp4Sample, Mp4Track, esds, hevc_frame, hvcc, mp4_box, sound_entry,
+        visual_entry,
+    };
 
     /// Where the file header of IVF counts its frames
     const IVF_FRAME_COUNT: std::ops::Range<usize> = 24..28;
+
+    /// The `mdhd` timescale of the built MP4 video tracks
+    const TIMESCALE: u32 = 24_000;
+
+    /// A frame of 23.976 fps in `TIMESCALE` ticks
+    const FRAME_TICKS: u32 = 1001;
+
+    /// The duration of each AV1 unit of `av1_mp4`, in `TIMESCALE` ticks
+    const AV1_UNIT_TICKS: u32 = 1000;
+
+    /// `ticks` of `TIMESCALE` in whole nanoseconds, rounded toward 0
+    fn nanos(ticks: u64) -> u64 {
+        ticks * 1_000_000_000 / u64::from(TIMESCALE)
+    }
+
+    /// What a feed holds, read back as Matroska
+    struct FedMatroska {
+        timestamp_scale: u64,
+        /// The data of the one TrackEntry
+        entry: Vec<u8>,
+        blocks: Vec<FedBlock>,
+    }
+
+    /// A block of a feed, read back
+    #[derive(Debug, PartialEq)]
+    struct FedBlock {
+        time: u64,
+        keyframe: bool,
+        frame: FrameBuf,
+    }
+
+    impl FedMatroska {
+        /// What `fed` holds. A feed is the EBML header, a Segment of unknown
+        /// size, Info, Tracks, then clusters of one SimpleBlock each
+        fn read(fed: &[u8]) -> FedMatroska {
+            let ebml = Header::parse(fed).unwrap();
+            let segment_at = ebml.len() + ebml.size.unwrap() as usize;
+            let segment = Header::parse(&fed[segment_at..]).unwrap();
+            assert_eq!((segment.id, segment.size), (id::SEGMENT, None));
+            let top = children(&fed[segment_at + segment.len()..]).unwrap();
+
+            let info = children(find_child(&top, id::INFO).unwrap().data).unwrap();
+            let timestamp_scale = uint_child(&info, id::TIMESTAMP_SCALE).unwrap().unwrap();
+            let tracks = children(find_child(&top, id::TRACKS).unwrap().data).unwrap();
+            let [entry] = &tracks[..] else {
+                panic!("one TrackEntry, got {}", tracks.len());
+            };
+            let clusters = top.iter().filter(|child| child.header.id == id::CLUSTER);
+            let blocks = clusters.map(|cluster| {
+                let fields = children(cluster.data).unwrap();
+                let time = uint_child(&fields, id::TIMESTAMP).unwrap().unwrap();
+                let block = find_child(&fields, id::SIMPLE_BLOCK).unwrap().data;
+                // track 1 in one byte, the relative time 0 in two, the flags
+                let [0x81, 0, 0, flags, ref frame @ ..] = *block else {
+                    panic!("a SimpleBlock of track 1 at its cluster's time");
+                };
+
+                FedBlock {
+                    time,
+                    keyframe: flags & 0x80 != 0,
+                    frame: frame.to_vec(),
+                }
+            });
+
+            FedMatroska {
+                timestamp_scale,
+                entry: entry.data.to_vec(),
+                blocks: blocks.collect(),
+            }
+        }
+
+        /// The data of the field `field_id` of the TrackEntry
+        fn entry_field(&self, field_id: u32) -> Vec<u8> {
+            let fields = children(&self.entry).unwrap();
+            let field = find_child(&fields, field_id);
+
+            field
+                .unwrap_or_else(|| panic!("no field {field_id:X}"))
+                .data
+                .to_vec()
+        }
+    }
 
     /// A key unit, a unit that hides two frames before it shows a third,
     /// and two units that each show a frame hidden before
@@ -262,17 +362,36 @@ mod tests {
         (count, bytes)
     }
 
+    /// An MP4 file of `av1_units`, a unit each `AV1_UNIT_TICKS`, written
+    /// into `dir`. The first unit alone is a sync sample
+    fn av1_mp4(dir: &Path) -> PathBuf {
+        let samples = (av1_units().iter().enumerate())
+            .map(|(n, unit)| Mp4Sample {
+                sync: n == 0,
+                ..Mp4Sample::new(unit, AV1_UNIT_TICKS)
+            })
+            .collect();
+        let entry = visual_entry(b"av01", 64, 32, &[mp4_box(b"av1C", &av1c(0, &[]))]);
+        let track = Mp4Track::new(1, b"vide", entry, TIMESCALE, samples);
+        let path = dir.join("in.mp4");
+        fs::write(&path, Mp4File::new(vec![track]).bytes()).unwrap();
+
+        path
+    }
+
     #[test]
-    fn an_av1_track_counts_one_picture_a_temporal_unit_in_matroska_and_in_ivf() {
+    fn an_av1_track_counts_one_picture_a_temporal_unit_in_matroska_ivf_and_mp4() {
         let dir = tempfile::tempdir().unwrap();
         let matroska = dir.path().join("in.mkv");
         fs::write(&matroska, matroska_av1(&av1c(0, &[]), &av1_units())).unwrap();
         let ivf = dir.path().join("in.ivf");
         write_ivf(&ivf, IVF_HEADER, &av1_units());
+        let mp4 = av1_mp4(dir.path());
 
         for (input, format) in [
             (&matroska, StreamFormat::Matroska),
             (&ivf, StreamFormat::Ivf),
+            (&mp4, StreamFormat::Mp4),
         ] {
             let (count, _) = fed(&av1_track(input, format));
             assert_eq!((count.pictures, count.leading), (4, 0), "{format:?}");
@@ -283,5 +402,152 @@ mod tests {
         let mut file = fs::read(&ivf).unwrap();
         file[IVF_FRAME_COUNT].fill(0);
         assert!(bytes == file, "the fed IVF differs from the file");
+
+        // an MP4 track goes as Matroska, each sample a block that keeps its
+        // time and its sync flag
+        let (_, bytes) = fed(&av1_track(&mp4, StreamFormat::Mp4));
+        let read_back = FedMatroska::read(&bytes);
+        assert_eq!(read_back.entry_field(id::CODEC_ID), b"V_AV1");
+        assert_eq!(read_back.entry_field(id::CODEC_PRIVATE), av1c(0, &[]));
+        let expected: Vec<FedBlock> = (av1_units().into_iter().enumerate())
+            .map(|(n, unit)| FedBlock {
+                time: nanos(n as u64 * u64::from(AV1_UNIT_TICKS)),
+                keyframe: n == 0,
+                frame: unit,
+            })
+            .collect();
+        assert_eq!(read_back.blocks, expected);
+    }
+
+    /// A unit of header `kind`, then a byte. A slice's byte starts its
+    /// picture
+    fn unit_of(kind: u8) -> NalBuf {
+        vec![kind << 1, 0x01, 0xAA]
+    }
+
+    /// The samples of an HEVC video in decode order, each with its
+    /// composition offset in ticks: an IDR, a P picture two frames on, the
+    /// B picture between them, then a CRA. The IDR is shown a frame after
+    /// its decode time
+    fn hevc_samples() -> Vec<Mp4Sample> {
+        let ticks = |frames: i32| frames * FRAME_TICKS as i32;
+        let pictures = [(19, ticks(1)), (1, ticks(2)), (0, ticks(0)), (21, ticks(1))];
+
+        (pictures.into_iter())
+            .map(|(slice, offset)| {
+                let units = [unit_of(35), unit_of(slice)];
+                let units: Vec<Nal> = units.iter().map(Vec::as_slice).collect();
+                Mp4Sample {
+                    composition_offset: offset,
+                    sync: is_irap(&units),
+                    ..Mp4Sample::new(&hevc_frame(&units), FRAME_TICKS)
+                }
+            })
+            .collect()
+    }
+
+    /// The `hvcC` of `hevc_mp4`'s video
+    fn hevc_record() -> Vec<u8> {
+        hvcc(&[
+            &[0x40, 0x01, 0x0C],
+            &[0x42, 0x01, 0x01],
+            &[0x44, 0x01, 0xC0],
+        ])
+    }
+
+    /// An MP4 file of an AAC track numbered 1 and of an HEVC track numbered
+    /// 2 of `samples`, written into `dir`. `edits` is the video's edit list
+    fn hevc_mp4(dir: &Path, samples: Vec<Mp4Sample>, edits: Option<Vec<Mp4Edit>>) -> PathBuf {
+        let entry = visual_entry(b"hvc1", 64, 32, &[mp4_box(b"hvcC", &hevc_record())]);
+        let mut video = Mp4Track::new(2, b"vide", entry, TIMESCALE, samples);
+        video.edits = edits;
+        video.ctts_version = 1;
+        let aac = sound_entry(
+            b"mp4a",
+            0,
+            2,
+            16,
+            48_000,
+            &[esds(0x40, Some(&[0x11, 0x90]))],
+        );
+        let audio = Mp4Track::new(1, b"soun", aac, 48_000, vec![Mp4Sample::new(&[1; 3], 1024)]);
+        let path = dir.join("in.mp4");
+        fs::write(&path, Mp4File::new(vec![audio, video]).bytes()).unwrap();
+
+        path
+    }
+
+    /// The HEVC MP4 track `track` of `input`
+    fn hevc_track(input: &Path, track: Option<u64>) -> DecodedTrack<'_> {
+        DecodedTrack {
+            input,
+            format: StreamFormat::Mp4,
+            codec: VideoCodec::Hevc,
+            track,
+            name: "video #1",
+            uncropped: false,
+            size: None,
+        }
+    }
+
+    /// The blocks of a feed of `hevc_samples` whose first shown frame is at
+    /// 0: the samples in decode order, each at the time it is shown, an
+    /// IRAP a keyframe. Each time is truncated to the nanosecond
+    fn hevc_blocks_from_0() -> Vec<FedBlock> {
+        let shown_at = [0, 2, 1, 3].map(|frames: u64| nanos(frames * u64::from(FRAME_TICKS)));
+
+        (shown_at.into_iter().zip(hevc_samples()))
+            .map(|(time, sample)| FedBlock {
+                time,
+                keyframe: sample.sync,
+                frame: sample.bytes,
+            })
+            .collect()
+    }
+
+    /// The feed of an MP4 track is a Matroska stream of the entry remuxkit's
+    /// reader makes of the track, at a timestamp scale of 1. Its blocks are
+    /// the samples in decode order, at their times after the edit in
+    /// nanoseconds, an IRAP a keyframe. The feed counts the track's pictures
+    #[test]
+    fn an_mp4_track_goes_as_a_matroska_stream_under_the_readers_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        // one media edit starts the video at its first shown frame
+        let edit = Mp4Edit::new(167, FRAME_TICKS.into());
+        let input = hevc_mp4(dir.path(), hevc_samples(), Some(vec![edit]));
+        for track in [Some(2), None] {
+            let (count, bytes) = fed(&hevc_track(&input, track));
+            assert_eq!((count.pictures, count.leading), (4, 0), "{track:?}");
+
+            let read_back = FedMatroska::read(&bytes);
+            assert_eq!(read_back.timestamp_scale, 1);
+            let entry = children(&read_back.entry).unwrap();
+            assert_eq!(uint_child(&entry, id::TRACK_NUMBER).unwrap(), Some(1));
+            assert_eq!(uint_child(&entry, id::TRACK_UID).unwrap(), Some(2));
+            assert_eq!(read_back.entry_field(id::CODEC_ID), b"V_MPEGH/ISO/HEVC");
+            assert_eq!(read_back.entry_field(id::CODEC_PRIVATE), hevc_record());
+            assert_eq!(read_back.blocks, hevc_blocks_from_0(), "{track:?}");
+        }
+    }
+
+    /// An MP4 track whose earliest frame lies before 0 is moved to put that
+    /// frame at 0, and fed
+    #[test]
+    fn an_mp4_track_that_starts_before_0_is_fed_from_0() {
+        let dir = tempfile::tempdir().unwrap();
+        // no edit list, and each picture shown two frames earlier than in
+        // `hevc_samples`: the IDR a frame before 0
+        let earlier = 2 * FRAME_TICKS as i32;
+        let samples = (hevc_samples().into_iter())
+            .map(|sample| Mp4Sample {
+                composition_offset: sample.composition_offset - earlier,
+                ..sample
+            })
+            .collect();
+        let input = hevc_mp4(dir.path(), samples, None);
+
+        let (count, bytes) = fed(&hevc_track(&input, None));
+        assert_eq!((count.pictures, count.leading), (4, 0));
+        assert_eq!(FedMatroska::read(&bytes).blocks, hevc_blocks_from_0());
     }
 }

@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
@@ -23,7 +23,7 @@ use crate::raw_frames::{FeedFailure, PictureCount, feed};
 use crate::spec::VideoCodec;
 use crate::testing::av1::{DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, copy_rewriting_av1_frames};
 use crate::testing::{
-    self, dev_tool, gpu_av1_decoders, gpu_lock, hardware_hevc_source, hevc_source,
+    self, dev_tool, ffmpeg_to_file, gpu_av1_decoders, gpu_lock, hardware_hevc_source, hevc_source,
     lossless_hevc_twin, open_gop_cut_at_cra, run_mkvmerge, shared_vulkan_decoder,
 };
 use crate::tools::DecodeOn;
@@ -246,6 +246,59 @@ fn a_child_measures_an_av1_track_as_its_lossless_hevc_twin() {
     );
 }
 
+/// The video of the Matroska file `matroska`, copied by ffmpeg into the MP4
+/// file `name` beside it. `options` come after the copy's own
+fn copied_into_mp4(matroska: &Path, options: &[&str], name: &str) -> PathBuf {
+    let from = matroska.to_string_lossy();
+    let copy = [&["-i", &from, "-map", "0:v:0", "-c", "copy"][..], options].concat();
+
+    ffmpeg_to_file(matroska.parent().unwrap(), name, &copy)
+}
+
+/// ffmpeg copies a 10-bit HEVC track and the synthetic AV1 source from
+/// Matroska into MP4. The HEVC copy is an `hvc1` track whose parameter
+/// sets are in its `hvcC` alone. The child measures each MP4 track to the
+/// files of its Matroska twin, on the CPU and on the GPU that measures. The
+/// command line measures the MP4 track as the child does
+#[test]
+fn a_child_measures_an_mp4_track_as_its_matroska_twin() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let hevc = dir.path().join("hevc.mkv");
+    hevc_source(&ffmpeg, &[], &["-f", "matroska"], &hevc);
+    let av1 = DynamicHdrAv1Source::write(&ffmpeg, dir.path());
+    // VPS, SPS and PPS out of every sample
+    let sets_out_of_band = [
+        "-bsf:v",
+        "filter_units=remove_types=32|33|34",
+        "-tag:v",
+        "hvc1",
+    ];
+
+    for (matroska, codec, stem, options) in [
+        (&hevc, VideoCodec::Hevc, "hevc", &sets_out_of_band[..]),
+        (&av1.matroska, VideoCodec::Av1, "av1", &[][..]),
+    ] {
+        let mp4 = copied_into_mp4(matroska, options, &format!("{stem}.mp4"));
+        assert_measures_as_the_command_line(&mp4, StreamFormat::Mp4, codec, &DecodeOn::Cpu);
+
+        for (decode_on, measured_on) in [(DecodeOn::Cpu, "cpu"), (DecodeOn::Default, "gpu")] {
+            let route = ChildRoute::first_attempt(None, &decode_on);
+            let stem = format!("{stem}-{measured_on}");
+            let of_matroska = measurement(matroska, StreamFormat::Matroska, codec, &stem);
+            let of_mp4 = measurement(&mp4, StreamFormat::Mp4, codec, &format!("{stem}-mp4"));
+            for each in [&of_matroska, &of_mp4] {
+                measure_through_child(each, &route, &mut |_| {}).unwrap();
+            }
+
+            assert!(
+                written_files(&of_mp4) == written_files(&of_matroska),
+                "{stem}: the MP4 track measures otherwise than its Matroska twin"
+            );
+        }
+    }
+}
+
 /// The synthetic AV1 source with its last unit's shown frame taken out
 /// decodes a frame short. The measurement fails
 #[test]
@@ -373,6 +426,16 @@ fn a_hardware_decode_in_the_child_measures_as_a_software_one() {
     assert!(
         fs::read(&on_hardware.files.json).unwrap() == fs::read(&software.files.json).unwrap(),
         "{} measures otherwise",
+        hardware.name
+    );
+
+    // the track copied into MP4 goes to the decoder as the reader feeds it
+    let mp4 = copied_into_mp4(&input, &[], "in.mp4");
+    let of_mp4 = measurement(&mp4, StreamFormat::Mp4, VideoCodec::Hevc, "hardware-mp4");
+    measure_through_child(&of_mp4, &on_cpu, &mut |_| {}).unwrap();
+    assert!(
+        fs::read(&of_mp4.files.json).unwrap() == fs::read(&software.files.json).unwrap(),
+        "{} measures an MP4 track otherwise",
         hardware.name
     );
 }

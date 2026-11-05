@@ -146,6 +146,7 @@ fn bake_track(
 ) -> Result<DecodedWork, DecodeFailure> {
     let track = DecodedTrack {
         input: &bake.input,
+        // TODO: step 11 (the bake) takes the source's format, so an MP4 base layer takes the feed's MP4 arm
         format: StreamFormat::Matroska,
         codec: DECODED_CODEC,
         track: bake.track,

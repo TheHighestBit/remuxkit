@@ -1606,10 +1606,6 @@ pub enum MeasureBlocker {
     #[error("is turned by its container: the picture measured would not be the one shown")]
     Turned,
 
-    /// A track of an MP4 file. The measure reads none
-    #[error("is a track of an MP4 file, which the measure does not read")]
-    Mp4File,
-
     /// The profile of a P5 or P10.0 track
     #[error(
         "is Dolby Vision {}: its picture is IPT, not HDR10",
@@ -1659,11 +1655,6 @@ pub(super) fn measure_blocker(video: &VideoTrack) -> Option<MeasureBlocker> {
 
     if video.turned_by_container {
         return Some(MeasureBlocker::Turned);
-    }
-
-    // TODO: step 9 (the measure) reads an MP4 track through remuxkit's MP4 reader
-    if video.common.mp4.is_some() {
-        return Some(MeasureBlocker::Mp4File);
     }
 
     None

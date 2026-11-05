@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::tests::render;
 use super::{Step, compile, graph, remux};
 use crate::dovi::{Conversion, StreamFormat};
@@ -7,7 +9,7 @@ use crate::probe::{
     ProjectionPose, Track, TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, MeasureBlocker,
+    ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents,
     Offer, RemuxSpec, SpecError, TrackRef, TrackTransform, VideoIntents, offers,
 };
 use crate::testing::{
@@ -365,7 +367,8 @@ fn a_converted_av1_mp4_video_is_read_from_a_matroska_file_of_its_own() {
 }
 
 /// The validation and the offers ask the pass's answer of an MP4 track. The
-/// HDR10+ measure and the carry across an encode read no MP4 track
+/// HDR10+ measure reads the track as the pass does. The carry across an
+/// encode reads no MP4 track
 #[test]
 fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     let probe = p7_beside_audio(0, 0);
@@ -419,28 +422,19 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     };
     assert!(errors.contains(&file_unread), "{errors:?}");
 
-    // the measure
-    let mut pq = mp4_of(
-        vec![wide_pq_dolby_vision(
-            0,
-            DvProfile::P8 { compat_id: 1 },
-            8,
-            None,
-        )],
-        &[0],
-    );
-    let picture = video_mut(&mut pq);
-    picture.pix_fmt = Some("yuv420p10le".to_owned());
-    let measured = VideoIntents {
-        hdr10plus: Some(Hdr10Plus::Measured),
-        ..VideoIntents::default()
-    };
-    let spec = converting(&pq, measured);
-    let blocked = SpecError::MeasureBlocked {
+    // the measure, served and refused with the pass
+    let mut pq = measurable_mp4();
+    let spec = converting(&pq, measured());
+    assert_eq!(validated(&spec, &pq), Ok(()));
+    assert_eq!(offered(&pq), Some(true), "offered and measured");
+    let facts = video_mut(&mut pq).common.mp4.as_mut().unwrap();
+    facts.pass = Mp4Answer::Refused(Mp4Refusal::NoTrack);
+    let refused = SpecError::TransformMp4Refused {
         track: VIDEO,
-        blocker: MeasureBlocker::Mp4File,
+        refusal: Mp4Refusal::NoTrack,
     };
-    assert_eq!(validated(&spec, &pq), Err(vec![blocked]));
+    assert_eq!(validated(&spec, &pq), Err(vec![refused]));
+    assert_eq!(offered(&pq), None);
 
     // the carry across an encode
     let encoded = VideoIntents {
@@ -451,6 +445,79 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     let errors = validated(&spec, &probe).unwrap_err();
     let not_carried = SpecError::TransformAcrossMp4Encode { track: VIDEO };
     assert!(errors.contains(&not_carried), "{errors:?}");
+}
+
+/// An MP4 file of a profile 8.1 video whose picture can be measured for
+/// HDR10+
+fn measurable_mp4() -> MediaInfo {
+    let p81 = DvProfile::P8 { compat_id: 1 };
+    let mut probe = mp4_of(vec![wide_pq_dolby_vision(0, p81, 8, None)], &[0]);
+    video_mut(&mut probe).pix_fmt = Some("yuv420p10le".to_owned());
+
+    probe
+}
+
+/// The video's HDR10+, measured
+fn measured() -> VideoIntents {
+    VideoIntents {
+        hdr10plus: Some(Hdr10Plus::Measured),
+        ..VideoIntents::default()
+    }
+}
+
+/// The measuring step reads the MP4 track by its track_ID, as the pass
+/// does. The pass after it reads the measured JSON. A job that only
+/// extracts the measured JSON is the measuring step alone
+#[test]
+fn an_mp4_video_is_measured_out_of_its_file_by_its_track_id() {
+    let probe = measurable_mp4();
+    let spec = converting(&probe, measured());
+    let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+    let order = graph.order().unwrap();
+    let &[measure, convert, _] = order.as_slice() else {
+        panic!("three steps, got {}", order.len());
+    };
+    let Step::MeasureHdr10Plus(measurement) = &graph[measure].step else {
+        panic!("the measurement first");
+    };
+    assert_eq!(
+        (measurement.input.as_path(), measurement.format),
+        (Path::new("in.mp4"), StreamFormat::Mp4)
+    );
+    assert_eq!(measurement.track, Some(1));
+    let Step::Convert(conversion) = &graph[convert].step else {
+        panic!("the pass after it");
+    };
+    assert_eq!(
+        (conversion.format, conversion.track),
+        (StreamFormat::Mp4, Some(1))
+    );
+    assert_eq!(
+        conversion.hdr10plus_in.as_ref(),
+        Some(&measurement.files.json)
+    );
+
+    let mut extracting = RemuxSpec::keeping_all_to(&probe, "in.mp4", Destination::Untouched);
+    extracting.transforms = converting(&probe, measured()).transforms;
+    extracting.extracts = vec![Extraction::hdr10plus(VIDEO, "in.json")];
+    assert_eq!(extracting.validate(&plan_context(&probe)), Ok(()));
+    let graph = compile(
+        &extracting,
+        &plan_context(&probe),
+        graph::anchor(&extracting),
+    );
+    let order = graph.order().unwrap();
+    let &[measure] = order.as_slice() else {
+        panic!("the measurement alone, got {} steps", order.len());
+    };
+    let Step::MeasureHdr10Plus(measurement) = &graph[measure].step else {
+        panic!("the measurement");
+    };
+    assert_eq!(
+        (measurement.format, measurement.track),
+        (StreamFormat::Mp4, Some(1))
+    );
+    assert_eq!(measurement.files.json, Path::new("in.json"));
 }
 
 /// mkvmerge writes a copied Dolby Vision AVC or AV1 video of an MP4 as
