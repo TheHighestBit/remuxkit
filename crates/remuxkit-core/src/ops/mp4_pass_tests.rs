@@ -4,6 +4,7 @@ use super::tests::render;
 use super::{Step, compile, graph, remux};
 use crate::dovi::{Conversion, StreamFormat};
 use crate::job::Divergence;
+use crate::mp4::CarryEditRefusal;
 use crate::probe::{
     DvProfile, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer, Mp4Facts, Mp4Refusal,
     ProjectionPose, Track, TrackHeader, TrackKind, VideoTrack,
@@ -21,11 +22,11 @@ use crate::warnings::{Warning, warnings};
 const MP4_FORMAT: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
 /// The video of `mp4_of`
-const VIDEO: TrackRef = TrackRef::input(0);
+pub(super) const VIDEO: TrackRef = TrackRef::input(0);
 
 /// What remuxkit's MP4 reader says of a track it serves for every feature
 /// but the bake, which it starts at `start` nanoseconds after its edit
-fn served(start: i64) -> Mp4Facts {
+pub(super) fn served(start: i64) -> Mp4Facts {
     Mp4Facts {
         start_nanos: Some(start),
         first_block_nanos: Some(start),
@@ -39,7 +40,7 @@ fn served(start: i64) -> Mp4Facts {
 /// and started by the reader at the nanoseconds of its place in `starts`.
 /// The reader serves the video at place 0 for the pass, the rest for their
 /// extraction
-fn mp4_of(tracks: Vec<Track>, starts: &[i64]) -> MediaInfo {
+pub(super) fn mp4_of(tracks: Vec<Track>, starts: &[i64]) -> MediaInfo {
     let mut probe = info(tracks);
     probe.container.format = Some(MP4_FORMAT.to_owned());
     for (place, (track, &start)) in probe.tracks.iter_mut().zip(starts).enumerate() {
@@ -68,7 +69,7 @@ fn p7_beside_audio(video_start: i64, audio_start: i64) -> MediaInfo {
 }
 
 /// The video of `probe`
-fn video_mut(probe: &mut MediaInfo) -> &mut VideoTrack {
+pub(super) fn video_mut(probe: &mut MediaInfo) -> &mut VideoTrack {
     match &mut probe.tracks[0] {
         Track::Video(video) => video,
         _ => unreachable!("the video is at place 0"),
@@ -77,7 +78,7 @@ fn video_mut(probe: &mut MediaInfo) -> &mut VideoTrack {
 
 /// The job that keeps every track of `probe`, from `in.mp4` into `out.mkv`,
 /// with `set` asked of the video
-fn converting(probe: &MediaInfo, set: VideoIntents) -> RemuxSpec {
+pub(super) fn converting(probe: &MediaInfo, set: VideoIntents) -> RemuxSpec {
     let mut spec = RemuxSpec::keeping_all(probe, "in.mp4", "out.mkv");
     spec.transforms = vec![TrackTransform {
         track: VIDEO,
@@ -111,7 +112,7 @@ fn conversions(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Conversion> {
 }
 
 /// mkvmerge's arguments of the job of `spec` on `probe`
-fn remux_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
+pub(super) fn remux_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
     let graph = compile(spec, &plan_context(probe), graph::anchor(spec));
     let order = graph.order().unwrap();
     let args = order.iter().find_map(|&node| match &graph[node].step {
@@ -125,7 +126,7 @@ fn remux_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
 }
 
 /// The value of `option` in `args`, each time it is given
-fn values<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
+pub(super) fn values<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
     (args.windows(2))
         .filter(|pair| pair[0] == option)
         .map(|pair| pair[1].as_str())
@@ -367,8 +368,8 @@ fn a_converted_av1_mp4_video_is_read_from_a_matroska_file_of_its_own() {
 }
 
 /// The validation and the offers ask the pass's answer of an MP4 track. The
-/// HDR10+ measure reads the track as the pass does. The carry across an
-/// encode reads no MP4 track
+/// HDR10+ measure reads the track as the pass does. A change across an
+/// encode asks the carry's answer
 #[test]
 fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     let probe = p7_beside_audio(0, 0);
@@ -436,20 +437,27 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     assert_eq!(validated(&spec, &pq), Err(vec![refused]));
     assert_eq!(offered(&pq), None);
 
-    // the carry across an encode
+    // the carry across an encode, refused by the reader
     let encoded = VideoIntents {
         encode: Some(x265_encode()),
         ..to_target(DvTarget::Removed)
     };
-    let spec = converting(&probe, encoded);
-    let errors = validated(&spec, &probe).unwrap_err();
-    let not_carried = SpecError::TransformAcrossMp4Encode { track: VIDEO };
+    let mut refused = probe.clone();
+    let facts = video_mut(&mut refused).common.mp4.as_mut().unwrap();
+    let cut = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
+    facts.carry = Mp4Answer::Refused(cut);
+    let spec = converting(&refused, encoded);
+    let errors = validated(&spec, &refused).unwrap_err();
+    let not_carried = SpecError::TransformMp4CarryRefused {
+        track: VIDEO,
+        refusal: cut,
+    };
     assert!(errors.contains(&not_carried), "{errors:?}");
 }
 
 /// An MP4 file of a profile 8.1 video whose picture can be measured for
 /// HDR10+
-fn measurable_mp4() -> MediaInfo {
+pub(super) fn measurable_mp4() -> MediaInfo {
     let p81 = DvProfile::P8 { compat_id: 1 };
     let mut probe = mp4_of(vec![wide_pq_dolby_vision(0, p81, 8, None)], &[0]);
     video_mut(&mut probe).pix_fmt = Some("yuv420p10le".to_owned());
@@ -458,7 +466,7 @@ fn measurable_mp4() -> MediaInfo {
 }
 
 /// The video's HDR10+, measured
-fn measured() -> VideoIntents {
+pub(super) fn measured() -> VideoIntents {
     VideoIntents {
         hdr10plus: Some(Hdr10Plus::Measured),
         ..VideoIntents::default()

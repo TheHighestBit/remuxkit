@@ -34,9 +34,8 @@ pub(crate) enum BlocksBeforeZero {
     /// The feed of a decode reads so too. No file a decode writes holds the
     /// time of a fed block
     MoveTrack,
-    /// The read fails at such a block
-    // TODO: step 10 (the carry) reads its source so, at a move the pairing takes into account
-    #[allow(dead_code)]
+    /// The read fails at such a block. The carry reads so. It pairs the
+    /// source's frames with the encode's by the move it gives
     Fail,
 }
 
@@ -73,8 +72,6 @@ impl Mp4Movie {
     /// HEVC video track. Its blocks are timed by its edit list and moved by
     /// `moved_nanos`, then as `before_zero` says (`picked`). Fails unless
     /// the track is there, is HEVC and the reader times it
-    // TODO: steps 10 and 11 (the carry, the bake) read an MP4 track through it
-    #[allow(dead_code)]
     pub(crate) fn hevc_source(
         &self,
         track: Option<u64>,
@@ -89,8 +86,6 @@ impl Mp4Movie {
     /// AV1 video track. Its blocks are timed by its edit list and moved by
     /// `moved_nanos`, then as `before_zero` says (`picked`). Fails unless
     /// the track is there, is AV1 and the reader times it
-    // TODO: step 10 (the carry) reads an MP4 track through it
-    #[allow(dead_code)]
     pub(crate) fn av1_source(
         &self,
         track: Option<u64>,
@@ -129,6 +124,21 @@ impl Mp4Movie {
         Ok((self.av1_source_of(picked)?, entry))
     }
 
+    /// The `mdhd` timescale of track `track`, by its `tkhd` track_ID. Fails
+    /// unless the file has the track
+    pub(crate) fn timescale_of(&self, track: u64) -> Result<u32, Failure> {
+        Ok(self.track_of(track)?.media.timescale)
+    }
+
+    /// Track `track`, by its `tkhd` track_ID. Fails unless the file has it
+    fn track_of(&self, track: u64) -> Result<&Track, Failure> {
+        let found = u32::try_from(track)
+            .ok()
+            .and_then(|id| self.movie.track(id));
+
+        found.ok_or_else(|| Failure::Stream(format!("the file has no track {track}")))
+    }
+
     /// The video track `track`, by its `tkhd` track_ID, or the file's first
     /// video track of one of `codecs`. Fails unless the track is there, is
     /// of one of `codecs` and the reader times it.
@@ -164,11 +174,7 @@ impl Mp4Movie {
 
         let (track, entry, codec) = match track {
             Some(number) => {
-                let found = u32::try_from(number)
-                    .ok()
-                    .and_then(|id| self.movie.track(id));
-                let track = found
-                    .ok_or_else(|| Failure::Stream(format!("the file has no track {number}")))?;
+                let track = self.track_of(number)?;
                 let entry = entry_of(track)?;
                 let codec = video_codec(&entry).filter(|codec| codecs.contains(codec));
                 let codec = codec

@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::transform::{
-    KeptRpus, carries_rpu_or_hdr10plus, encode_allows_metadata_changes, file_targets,
-    foreign_rpus_over_ipt_picture, gains_record, has_hdr10plus, ipt_picture, is_bt2020_matrix,
-    is_hlg, is_interlaced, is_pq, is_wide_gamut, kept_rpus, output_codec, starting_rpu, targets,
-    unread_hdr10plus_version, webm_rules_out, webm_rules_out_copy,
+    KeptRpus, carries_rpu_or_hdr10plus, file_targets, foreign_rpus_over_ipt_picture, gains_record,
+    has_hdr10plus, ipt_picture, is_bt2020_matrix, is_hlg, is_interlaced, is_pq, is_wide_gamut,
+    kept_rpus, mp4_carry_refusal, output_codec, starting_rpu, targets, unread_hdr10plus_version,
+    webm_rules_out, webm_rules_out_copy,
 };
 use super::validate_video_encode::{mixed_gpu_encoders, video_encode_blockers};
 use super::{
@@ -211,12 +211,15 @@ pub enum SpecError {
     )]
     TransformContainerUnread { track: TrackRef },
 
-    /// A track of an MP4 file that the job encodes
-    // TODO: step 10 (the carry) keeps it for an MP4 track the carry does not serve, or removes it
+    /// A track of an MP4 file that the job encodes, and that remuxkit's MP4
+    /// reader does not serve for the carry
     #[error(
-        "track {track}: the Dolby Vision and HDR10+ of an MP4 track are not changed across its encode"
+        "track {track}: its Dolby Vision and HDR10+ cannot be changed across its encode: {refusal}"
     )]
-    TransformAcrossMp4Encode { track: TrackRef },
+    TransformMp4CarryRefused {
+        track: TrackRef,
+        refusal: Mp4Refusal,
+    },
 
     /// A track of an MP4 file that remuxkit's MP4 reader does not serve for
     /// the pass
@@ -1125,8 +1128,8 @@ impl RemuxSpec {
                         errors.push(unread.transform_error(track));
                         continue;
                     }
-                    if !encode_allows_metadata_changes(Some(set), container) {
-                        errors.push(SpecError::TransformAcrossMp4Encode { track });
+                    if let Some(refusal) = mp4_carry_refusal(video, Some(set), container) {
+                        errors.push(SpecError::TransformMp4CarryRefused { track, refusal });
                         continue;
                     }
                     // mkvmerge leaves the record out of a WebM file. A

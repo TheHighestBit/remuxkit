@@ -193,6 +193,10 @@ pub enum Mp4Refusal {
     /// gives it
     #[error(transparent)]
     CarryEdit(CarryEditRefusal),
+    /// The track's `stts` gives fewer samples a duration than it holds.
+    /// ffmpeg's encode keeps the samples the reader leaves out
+    #[error("the track's sample tables time fewer samples than they hold: {0}")]
+    FewerDurations(SampleCountMismatch),
     /// The bake reads a profile 7 track whose first access unit holds NAL
     /// units of the enhancement layer
     #[error("the track's first access unit holds no enhancement layer of profile 7")]

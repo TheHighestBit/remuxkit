@@ -4,7 +4,9 @@ use super::super::Failure;
 use super::super::matroska::{Record, hvcc_with_sps_colour, units};
 use super::super::obu::SequenceHeader;
 use super::super::writer::FrameWriter;
-use super::{Carry, Carrying, FrameMetadata, UnitPatch, failed, nearest_millis, write_unit};
+use super::{
+    Carry, Carrying, FrameMetadata, SourceTimeCount, UnitPatch, failed, nearest_millis, write_unit,
+};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::matroska::{Frame, FrameBuf};
 use crate::spec::VideoCodec;
@@ -120,7 +122,7 @@ impl<B> SplicedCarry<B> {
     /// read here, before the copy creates its output
     pub(crate) fn begin(carry: &Carry) -> Result<SplicedCarry<B>, Failure> {
         Ok(SplicedCarry {
-            carrying: Carrying::begin(carry)?,
+            carrying: Carrying::begin(carry, SourceTimeCount::Matroska)?,
             source_codec: carry.source_codec,
             source: None,
             codec: carry.codec,

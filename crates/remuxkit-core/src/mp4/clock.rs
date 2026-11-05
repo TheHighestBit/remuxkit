@@ -7,6 +7,8 @@ use super::sample_tables::{Chunks, Sample, SampleTables, Samples};
 
 pub(super) const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
+pub(super) const MICROS_PER_SECOND: u32 = 1_000_000;
+
 /// How a track's samples become blocks
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Packing {
@@ -25,6 +27,34 @@ pub(crate) fn truncated_nanos(ticks: i128, timescale: u32) -> i64 {
     let nanos = ticks.saturating_mul(NANOS_PER_SECOND.into()) / i128::from(timescale.max(1));
 
     nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
+/// The tick of `timescale` nearest to `micros`, a time in whole
+/// microseconds, in nanoseconds. A half tick rounds away from 0, as
+/// ffmpeg's `av_rescale_q` rounds. The tick's nanoseconds are rounded
+/// toward 0, as `truncated_nanos` turns a tick
+pub(crate) fn nanos_of_nearest_tick(micros: i64, timescale: u32) -> i64 {
+    let ticks = rescaled_to_nearest(micros.unsigned_abs(), timescale, MICROS_PER_SECOND);
+    let ticks = if micros < 0 { -ticks } else { ticks };
+
+    truncated_nanos(ticks, timescale)
+}
+
+/// `nanos`, a time on the reader's clock of a track of `timescale`, in
+/// milliseconds as ffmpeg rounds the whole ticks of the time. ffmpeg counts
+/// a track's times in ticks, and rounds a tick to the nearest millisecond,
+/// a half up (`av_rescale_q`).
+///
+/// The reader truncates a sample's decode time, its composition offset and
+/// its edit's media time to the nanosecond each. So its time can lie a
+/// nanosecond or two off the tick, and a time half a millisecond in would
+/// round down. The time is taken to its nearest tick first
+pub(crate) fn millis_of_nearest_tick(nanos: u64, timescale: u32) -> u64 {
+    let timescale = timescale.max(1);
+    let ticks = rescaled_to_nearest(nanos, timescale, NANOS_PER_SECOND);
+    let ticks = u64::try_from(ticks).unwrap_or(u64::MAX);
+
+    u64::try_from(rescaled_to_nearest(ticks, 1000, timescale)).unwrap_or(u64::MAX)
 }
 
 /// One block of a track before its edit, in the `mdhd` timescale

@@ -3,6 +3,7 @@ pub(crate) mod av1;
 mod av1_test_pattern;
 mod matroska_elements;
 mod mp4_boxes;
+mod mp4_edit_shapes;
 mod mp4_entries;
 
 use std::collections::BTreeMap;
@@ -37,8 +38,9 @@ pub use matroska_elements::{
 pub use mp4_boxes::{
     IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4RandomAccess, Mp4Sample, Mp4Track, UNDETERMINED_LANGUAGE,
     ftyp, lpcm_entry, mp4_box, mp4_full_box, mp4_large_box, pcm_sound_entry, sample_entry,
-    sound_entry, visual_entry,
+    sound_entry, visual_entry, with_first_track_edits, with_first_track_shown_a_frame_early,
 };
+pub use mp4_edit_shapes::{Mp4EditShapes, beside_primed_aac};
 pub use mp4_entries::{
     alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
     timed_text_sample, wave,
@@ -811,6 +813,16 @@ pub fn mp4_pass_facts() -> Mp4Facts {
     Mp4Facts {
         pass: Mp4Answer::Served,
         ..mp4_extraction_facts(Mp4Answer::Served)
+    }
+}
+
+/// What remuxkit's MP4 reader says of an HEVC or AV1 video track it times
+/// from 0, and serves for its extraction, the pass and the carry. The bake
+/// keeps `mp4_extraction_facts`'s refusal
+pub fn mp4_carry_facts() -> Mp4Facts {
+    Mp4Facts {
+        carry: Mp4Answer::Served,
+        ..mp4_pass_facts()
     }
 }
 

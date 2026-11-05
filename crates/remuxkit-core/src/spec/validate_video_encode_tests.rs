@@ -3,7 +3,7 @@ use std::slice::from_ref;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
-    RpuInfo, Track, TrackKind, VideoTrack,
+    Mp4Refusal, RpuInfo, Track, TrackKind, VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
@@ -12,8 +12,8 @@ use crate::spec::{
     VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::{
-    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_pass_facts,
-    plan_context, wide_pq_dolby_vision,
+    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_carry_facts,
+    mp4_pass_facts, plan_context, wide_pq_dolby_vision,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -657,8 +657,9 @@ fn an_hevc_encode_of_a_profile_7_track_needs_a_target_without_the_layer() {
     let through_mkvmerge = refused_through_mkvmerge(&p7, encoded(svt_av1(25)));
     assert_eq!(through_mkvmerge, from_ref(&into_av1));
 
-    // nothing is carried out of an MP4 file, and no RPU into a WebM file,
-    // so no RPU is left to name the layer
+    // nothing is carried out of an MP4 track the reader does not serve for
+    // the carry, and no RPU into a WebM file, so no RPU is left to name the
+    // layer
     assert_eq!(refused(&in_mp4(profile_7()), encoded(x265(18))), []);
     assert_eq!(refused_into_webm(&p7, encoded(svt_av1(25))), []);
 }
@@ -1095,10 +1096,13 @@ fn an_encode_carries_the_dolby_vision_and_hdr10plus_of_an_av1_source() {
     );
 }
 
-/// An MP4 track the reader serves for the pass takes an encode, and no
-/// Dolby Vision intent beside it
+/// An MP4 track the reader serves for the pass and not for the carry takes
+/// an encode, and no Dolby Vision intent beside it. The refusal names the
+/// reader's reason. A track the reader serves for the carry takes the
+/// intent, and its encode then keeps its RPUs as an encode out of Matroska
+/// does
 #[test]
-fn an_mp4_track_takes_an_encode_and_no_dolby_vision_intent() {
+fn an_mp4_track_takes_a_dolby_vision_intent_beside_its_encode_where_the_carry_reads_it() {
     let mut mp4 = in_mp4(profile_7());
     let Track::Video(video) = &mut mp4.tracks[0] else {
         unreachable!("track 0 is the video");
@@ -1107,8 +1111,24 @@ fn an_mp4_track_takes_an_encode_and_no_dolby_vision_intent() {
     assert_eq!(refused(&mp4, encoded(x265(18))), []);
 
     let converted = encoded_to(x265(18), DvTarget::Profile81);
-    let error = SpecError::TransformAcrossMp4Encode { track: VIDEO };
-    assert_eq!(refused(&mp4, converted), from_ref(&error));
+    let error = SpecError::TransformMp4CarryRefused {
+        track: VIDEO,
+        refusal: Mp4Refusal::NotHevcOrAv1,
+    };
+    assert_eq!(refused(&mp4, converted.clone()), from_ref(&error));
+
+    let Track::Video(video) = &mut mp4.tracks[0] else {
+        unreachable!("track 0 is the video");
+    };
+    video.common.mp4 = Some(mp4_carry_facts());
+    assert_eq!(refused(&mp4, converted), []);
+    // the encode keeps the RPUs of profile 7, whose layer it drops
+    let dropped = SpecError::EncodeDropsEnhancementLayer {
+        track: VIDEO,
+        codec: VideoCodec::Hevc,
+    };
+    assert_eq!(refused(&mp4, encoded(x265(18))), from_ref(&dropped));
+    assert_eq!(refused(&profile_7(), encoded(x265(18))), from_ref(&dropped));
 }
 
 #[test]

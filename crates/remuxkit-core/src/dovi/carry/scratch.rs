@@ -5,15 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::super::ivf::{EmptySteps, IvfHeader, IvfWriter, ivf_frame_rate, ivf_side};
 use super::super::matroska::with_parameter_sets;
+use super::super::mp4_source::{BlocksBeforeZero, Mp4Movie};
 use super::super::obu::SequenceHeader;
 use super::super::source::{Av1Source, Source};
 use super::super::writer::AnnexBWriter;
 use super::super::{CHUNK, Failure, Progress, StreamFormat};
-use super::{Carry, Carrying, clock_text, failed, require_mkvmerge_readable};
+use super::{
+    Carry, Carrying, Mp4SourceClock, SourceTimeCount, clock_text, failed, require_mkvmerge_readable,
+};
 use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
 use crate::matroska::{
     BlockAdditionMapping, CodecPrivateEdit, Copier, CopyEdits, KeptTrack, MappingEdits, OutputTrack,
 };
+use crate::mp4::nanos_of_nearest_tick;
 use crate::spec::VideoCodec;
 
 /// The track of an encode in the scratch Matroska file ffmpeg wrote
@@ -26,13 +30,13 @@ struct ScratchTrack<'a> {
 
 /// The carry `carry` asks for, outside the copy. It reads the source
 /// track for its metadata, then the encoded track. Either track is HEVC or
-/// AV1. It writes the encoded frames with their metadata. An HEVC encode
-/// is written as a bare stream. An AV1 encode is written as a Matroska
-/// copy of the scratch file for mkvmerge, or as IVF. The track's own
-/// extraction is written as IVF beside the copy. A stream for mkvmerge
-/// also gets the file of its frames' times. Blocks until the files are
-/// written. `cancel` is read once per frame, and once per cluster in a
-/// Matroska copy
+/// AV1. The source track is in a Matroska file or an MP4 file. It writes
+/// the encoded frames with their metadata. An HEVC encode is written as a
+/// bare stream. An AV1 encode is written as a Matroska copy of the scratch
+/// file for mkvmerge, or as IVF. The track's own extraction is written as
+/// IVF beside the copy. A stream for mkvmerge also gets the file of its
+/// frames' times. Blocks until the files are written. `cancel` is read once
+/// per frame, and once per cluster in a Matroska copy
 pub(crate) fn carry(
     carry: &Carry,
     progress: &mut dyn FnMut(f32),
@@ -48,18 +52,29 @@ pub(crate) fn carry(
         false => Ok(()),
     };
 
-    let mut carrying = Carrying::begin(carry)?;
-    let source_len = fs::metadata(&carry.source)?.len();
+    // the reads of an MP4 track borrow its movie
+    let movie = (carry.mp4)
+        .map(|clock| Mp4Movie::open(&carry.source).map(|movie| (movie, clock)))
+        .transpose()?;
+    let mp4 = movie.as_ref().map(|(movie, clock)| (movie, *clock));
+    let source = PickedSource::open(carry, mp4)?;
+    let count = match mp4 {
+        Some((movie, clock)) => mp4_source_time_count(movie, carry.track, clock)?,
+        None => SourceTimeCount::Matroska,
+    };
+    let mut carrying = Carrying::begin(carry, count)?;
+
+    let source_len = source.len();
     let encoded_len = fs::metadata(encoded)?.len();
     let mut progress = Progress::new(source_len + encoded_len, progress);
 
     let mut source_bytes_read = |bytes| progress.at(bytes);
-    match carry.source_codec {
-        VideoCodec::Hevc => {
-            read_hevc_source(&mut carrying, carry, &cancelled, &mut source_bytes_read)?;
+    match source {
+        PickedSource::Hevc(source) => {
+            read_hevc_source(&mut carrying, source, &cancelled, &mut source_bytes_read)?;
         }
-        VideoCodec::Av1 => {
-            read_av1_source(&mut carrying, carry, &cancelled, &mut source_bytes_read)?;
+        PickedSource::Av1(source) => {
+            read_av1_source(&mut carrying, source, &cancelled, &mut source_bytes_read)?;
         }
     }
 
@@ -133,16 +148,71 @@ pub(crate) fn carry(
     Ok([carried.warnings, written_warnings].concat())
 }
 
-/// Gives `carrying` the frames of the HEVC source track of `carry`, block
-/// by block. `cancelled` is asked once per frame. `source_bytes_read` is
-/// told how many bytes of the source file are read
+/// How ffmpeg's encode counts the times of track `track` of `movie`, which
+/// the carry reads at `clock`. ffmpeg takes the file's start off a frame at
+/// the nearest tick of the track (`ffmpeg_demux.c`, `ts_fixup`)
+fn mp4_source_time_count(
+    movie: &Mp4Movie,
+    track: u64,
+    clock: Mp4SourceClock,
+) -> Result<SourceTimeCount, Failure> {
+    let timescale = movie.timescale_of(track)?;
+    let start = nanos_of_nearest_tick(clock.ffprobe_start_micros, timescale);
+
+    Ok(SourceTimeCount::Mp4 {
+        counted_from: clock.moved_nanos.saturating_add(start),
+        timescale,
+    })
+}
+
+/// The source track of a carry, picked in its file
+enum PickedSource<'m> {
+    Hevc(Source<'m>),
+    Av1(Av1Source<'m>),
+}
+
+impl<'m> PickedSource<'m> {
+    /// The source track of `carry`, of the source's codec. A track of an MP4
+    /// file is read out of the movie of `mp4`, at the times of its clock. A
+    /// block that clock leaves before 0 fails the read
+    fn open(
+        carry: &Carry,
+        mp4: Option<(&'m Mp4Movie, Mp4SourceClock)>,
+    ) -> Result<PickedSource<'m>, Failure> {
+        let track = Some(carry.track);
+        let fail = BlocksBeforeZero::Fail;
+
+        Ok(match (carry.source_codec, mp4) {
+            (VideoCodec::Hevc, None) => PickedSource::Hevc(Source::open(&carry.source, track)?),
+            (VideoCodec::Av1, None) => PickedSource::Av1(Av1Source::open(&carry.source, track)?),
+            (VideoCodec::Hevc, Some((movie, clock))) => {
+                PickedSource::Hevc(movie.hevc_source(track, clock.moved_nanos, fail)?)
+            }
+            (VideoCodec::Av1, Some((movie, clock))) => {
+                PickedSource::Av1(movie.av1_source(track, clock.moved_nanos, fail)?)
+            }
+        })
+    }
+
+    /// The bytes the reads of the track go through: a Matroska file's
+    /// length, or the bytes of an MP4 track's blocks
+    fn len(&self) -> u64 {
+        match self {
+            PickedSource::Hevc(source) => source.len(),
+            PickedSource::Av1(source) => source.len(),
+        }
+    }
+}
+
+/// Gives `carrying` the frames of `source`, the HEVC source track of a
+/// carry, block by block. `cancelled` is asked once per frame.
+/// `source_bytes_read` is told how many bytes of the track's reads are done
 fn read_hevc_source(
     carrying: &mut Carrying,
-    carry: &Carry,
+    mut source: Source<'_>,
     cancelled: &dyn Fn() -> Result<(), Failure>,
     source_bytes_read: &mut dyn FnMut(u64),
 ) -> Result<(), Failure> {
-    let mut source = Source::open(&carry.source, Some(carry.track))?;
     let tick = source.timestamp_scale();
     while let Some(block) = source.next()? {
         cancelled()?;
@@ -153,18 +223,17 @@ fn read_hevc_source(
     Ok(())
 }
 
-/// Gives `carrying` the temporal units of the AV1 source track of `carry`,
-/// block by block, each block one temporal unit. The sequence header in
-/// force starts as the one among the track's config OBUs. `cancelled` is
-/// asked once per frame. `source_bytes_read` is told how many bytes of the
-/// source file are read
+/// Gives `carrying` the temporal units of `source`, the AV1 source track of
+/// a carry, block by block, each block one temporal unit. The sequence
+/// header in force starts as the one among the track's config OBUs.
+/// `cancelled` is asked once per frame. `source_bytes_read` is told how many
+/// bytes of the track's reads are done
 fn read_av1_source(
     carrying: &mut Carrying,
-    carry: &Carry,
+    mut source: Av1Source<'_>,
     cancelled: &dyn Fn() -> Result<(), Failure>,
     source_bytes_read: &mut dyn FnMut(u64),
 ) -> Result<(), Failure> {
-    let mut source = Av1Source::open(&carry.source, Some(carry.track))?;
     let mut sequence = SequenceHeader::in_source_av1c(source.av1c()).map_err(Failure::Stream)?;
     let tick = source.timestamp_scale();
     while let Some(block) = source.next()? {

@@ -708,3 +708,105 @@ impl Mp4File {
         mp4_box(b"moov", &boxes.concat())
     }
 }
+
+/// The boxes of `body` from its start: each one's type and its whole bytes
+fn boxes_of(body: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut found = Vec::new();
+    let mut rest = body;
+    while rest.len() >= 8 {
+        let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        let kind = rest[4..8].try_into().unwrap();
+        found.push((kind, &rest[..size]));
+        rest = &rest[size..];
+    }
+
+    found
+}
+
+/// `whole`, a box, with its first child of `kind` replaced by what `replace`
+/// makes of it
+fn with_child(whole: &[u8], kind: &[u8; 4], replace: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let mut replace = Some(replace);
+    let mut children = Vec::new();
+    for (child_kind, child) in boxes_of(&whole[8..]) {
+        match replace.take_if(|_| &child_kind == kind) {
+            Some(replace) => children.extend(replace(child)),
+            None => children.extend_from_slice(child),
+        }
+    }
+
+    mp4_box(whole[4..8].try_into().unwrap(), &children)
+}
+
+/// Where the `moov` of `file` starts. It must be the file's last box
+fn moov_at_the_end(file: &[u8]) -> usize {
+    let top = boxes_of(file);
+    let (kind, moov) = top.last().expect("a box");
+    assert_eq!(kind, b"moov", "the moov comes last");
+
+    file.len() - moov.len()
+}
+
+/// The MP4 `file`, its `moov` last, with each composition offset of its
+/// first track lowered by the first one and by the first sample's duration.
+/// Its `ctts` becomes version 1, whose offsets are signed. The track's first
+/// shown frame then starts a frame before 0, without an edit list to move
+/// it. The track must have a `ctts` of version 0
+pub fn with_first_track_shown_a_frame_early(file: &[u8]) -> Vec<u8> {
+    let moov_at = moov_at_the_end(file);
+    let moov = with_child(&file[moov_at..], b"trak", |trak| {
+        with_child(trak, b"mdia", |mdia| {
+            with_child(mdia, b"minf", |minf| {
+                with_child(minf, b"stbl", composition_offsets_a_frame_early)
+            })
+        })
+    });
+
+    [&file[..moov_at], &moov].concat()
+}
+
+/// `stbl`, a sample table box, with each composition offset lowered by the
+/// first one and by the first sample's duration, in a `ctts` of version 1
+fn composition_offsets_a_frame_early(stbl: &[u8]) -> Vec<u8> {
+    let children = boxes_of(&stbl[8..]);
+    let child = |kind: &[u8; 4]| {
+        let found = children.iter().find(|(child_kind, _)| child_kind == kind);
+        found.map(|(_, child)| *child).expect("the child box")
+    };
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let (stts, ctts) = (child(b"stts"), child(b"ctts"));
+    assert_eq!(ctts[8], 0, "a ctts of version 0");
+    // past the header, the version and flags, the entry count and the first
+    // entry's sample count
+    let lowered = i64::from(word(ctts, 20)) + i64::from(word(stts, 20));
+    let mut entries = ctts[12..16].to_vec();
+    let (each_entry, _) = ctts[16..].as_chunks::<8>();
+    for entry in each_entry {
+        let earlier = i32::try_from(i64::from(word(entry, 4)) - lowered).unwrap();
+        entries.extend_from_slice(&entry[..4]);
+        entries.extend(earlier.to_be_bytes());
+    }
+
+    let ctts = mp4_full_box(b"ctts", 1, 0, &entries);
+    with_child(stbl, b"ctts", |_| ctts)
+}
+
+/// The MP4 `file`, its `moov` last, with the edit list of its first track
+/// made `edits`: each a segment duration and a media time. The first track
+/// must have an edit list already
+pub fn with_first_track_edits(file: &[u8], edits: &[(u32, i32)]) -> Vec<u8> {
+    let moov_at = moov_at_the_end(file);
+    let mut elst = (edits.len() as u32).to_be_bytes().to_vec();
+    for &(duration, media_time) in edits {
+        elst.extend(duration.to_be_bytes());
+        elst.extend(media_time.to_be_bytes());
+        elst.extend(0x1_0000u32.to_be_bytes());
+    }
+
+    let edts = mp4_box(b"edts", &mp4_full_box(b"elst", 0, 0, &elst));
+    let moov = with_child(&file[moov_at..], b"trak", |trak| {
+        with_child(trak, b"edts", |_| edts)
+    });
+
+    [&file[..moov_at], &moov].concat()
+}

@@ -17,6 +17,7 @@ use crate::dovi::{
 };
 use crate::fel::compose_track_tests::{DualLayerSource, FRAMES};
 use crate::mp4::{CarryEditRefusal, EditRefusal, EntryRefusal, FourCc, Refusal};
+use crate::ops::encode::frames_ffmpeg_reads;
 use crate::spec::{
     DolbyVision, DvTarget, Intents, RemuxSpec, SpecError, TrackRef, TrackTransform, VideoIntents,
     derived_baseline,
@@ -523,6 +524,28 @@ fn a_kept_track_whose_tables_disagree_is_warned_of() {
     assert_eq!(found, [disagree]);
 }
 
+/// ffmpeg's encode keeps the samples past a track's durations, each with
+/// the last duration. The reader leaves them out. So the carry would find
+/// encoded frames without a source frame, and the encode's frames are not
+/// counted
+#[test]
+fn a_video_whose_durations_run_short_is_refused_for_the_carry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut video = hevc_track(&[IDR]);
+    // two samples of 40 ticks
+    let stts = [&[0, 0, 0, 1][..], &[0, 0, 0, 2], &[0, 0, 0, 40]].concat();
+    video.table_boxes = vec![mp4_full_box(b"stts", 0, 0, &stts)];
+    let info = probed_mp4(dir.path(), vec![video]);
+
+    let video = numbered(&info, 1);
+    let counts = facts(video).table_mismatch.expect("the tables disagree");
+    assert!(counts.durations_run_short());
+    assert_eq!(facts(video).pass, Mp4Answer::Served);
+    let fewer = refused(Mp4Refusal::FewerDurations(counts));
+    assert_eq!(facts(video).carry, fewer);
+    assert_eq!(frames_ffmpeg_reads(common(video), &info.container), None);
+}
+
 /// The pass reads no unit of a scalable AV1 stream, and validate says so
 /// before it names the container
 #[test]
@@ -644,10 +667,11 @@ fn a_profile_7_mp4_has_its_first_rpu_and_its_layers_bake() {
 }
 
 /// ffmpeg writes no Dolby Vision record into an MP4 without `-strict
-/// unofficial`. The first frame's RPU names the profile all the same, and
-/// the encode, which drops the RPUs, says what it loses
+/// unofficial`. The first frame's RPU names the profile all the same. The
+/// encode carries the RPUs, so a profile 7 track needs a target without its
+/// enhancement layer, as out of Matroska. Converted to 8.1, nothing is lost
 #[test]
-fn an_encode_of_an_mp4_of_rpus_without_a_record_loses_its_dolby_vision() {
+fn an_encode_of_an_mp4_of_rpus_without_a_record_carries_its_dolby_vision() {
     let dir = tempfile::tempdir().unwrap();
     let source = DualLayerSource::write(&testing::ffmpeg(), dir.path());
     let source = source.path.to_string_lossy().into_owned();
@@ -658,8 +682,21 @@ fn an_encode_of_an_mp4_of_rpus_without_a_record_loses_its_dolby_vision() {
     assert_eq!(video.dovi, None);
     assert_eq!(video.hdr, HdrFormat::DolbyVision(DvProfile::P7));
 
-    let spec = encoding_the_video(&info);
+    let mut spec = encoding_the_video(&info);
     let context = plan_context(&info);
+    let dropped = SpecError::EncodeDropsEnhancementLayer {
+        track: TrackRef::input(0),
+        codec: crate::spec::VideoCodec::Hevc,
+    };
+    assert_eq!(spec.validate(&context), Err(vec![dropped]));
+    if let Intents::Video(set) = &mut spec.transforms[0].intents {
+        set.dolby_vision = Some(DolbyVision {
+            target: DvTarget::Profile81,
+            ..DolbyVision::default()
+        });
+    }
+
+    assert_eq!(spec.validate(&context), Ok(()));
     let dolby_vision = (changes(&spec, &context).into_iter()).find_map(|change| match change {
         Change::Transform {
             change:
@@ -673,23 +710,29 @@ fn an_encode_of_an_mp4_of_rpus_without_a_record_loses_its_dolby_vision() {
         } => Some((from, from_layer, to, to_layer)),
         _ => None,
     });
-    let dropped = (Some(DvProfile::P7), Some(Enhancement::Fel), None, None);
-    assert_eq!(dolby_vision, Some(dropped));
+    let converted = (
+        Some(DvProfile::P7),
+        Some(Enhancement::Fel),
+        Some(DvProfile::P8 { compat_id: 1 }),
+        None,
+    );
+    assert_eq!(dolby_vision, Some(converted));
     let lost = |w: &Warning| matches!(w, Warning::DynamicMetadataLost { track, .. } if *track == TrackRef::input(0));
-    assert!(warnings(&spec, &context).iter().any(lost));
+    assert!(!warnings(&spec, &context).iter().any(lost));
 }
 
 /// An RPU of profile 5 makes an IPT picture, which shows in wrong colours
-/// once an encode drops the RPUs
+/// once an encode drops the RPUs. The carry keeps them across the encode.
+/// Where the reader does not serve the carry, the encode drops them
 #[test]
-fn an_encode_of_a_profile_5_mp4_without_a_record_is_warned_of() {
+fn an_encode_of_a_profile_5_mp4_without_a_record_is_warned_of_where_the_carry_is_refused() {
     let config = GenerateConfig::default();
     let rpu = (DoviRpu::profile5_config(&config).unwrap())
         .write_hevc_unspec62_nalu()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
 
-    let info = probed_mp4(dir.path(), vec![hevc_track(&[IDR, &rpu])]);
+    let mut info = probed_mp4(dir.path(), vec![hevc_track(&[IDR, &rpu])]);
     let video = info.video(0).expect("a video track");
     assert_eq!(video.hdr, HdrFormat::DolbyVision(DvProfile::P5));
 
@@ -698,6 +741,11 @@ fn an_encode_of_a_profile_5_mp4_without_a_record_is_warned_of() {
         picture: DvProfile::P5,
     };
     let spec = encoding_the_video(&info);
+    assert!(!warnings(&spec, &plan_context(&info)).contains(&lost));
+
+    let refusal = Mp4Refusal::CarryEdit(CarryEditRefusal::EmptyEdit);
+    let facts = info.tracks[0].common_mut().unwrap().mp4.as_mut().unwrap();
+    facts.carry = Mp4Answer::Refused(refusal);
     assert!(warnings(&spec, &plan_context(&info)).contains(&lost));
 }
 

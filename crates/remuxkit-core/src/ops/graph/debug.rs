@@ -304,6 +304,12 @@ fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
         VideoCodec::Av1 => ", AV1",
     };
     field(f, "source", [format!("track {}{codec}", carry.track)])?;
+    if let Some(clock) = &carry.mp4 {
+        field(f, "mp4 move", [format!("{} ns", clock.moved_nanos)])?;
+        let start = clock.ffprobe_start_micros;
+        field(f, "ffprobe start", [format!("{start} µs")])?;
+    }
+
     if let Some((_, number)) = &carry.encoded {
         field(f, "encode", [format!("track {number}")])?;
     }

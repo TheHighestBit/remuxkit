@@ -6,8 +6,8 @@ use super::{
     default_fel_use, encodes_video_of, validate,
 };
 use crate::probe::{
-    ColorInfo, ContainerInfo, DvProfile, Enhancement, HdrMetadataFile, MediaInfo, RpuInfo,
-    SpatialAudio, TrackHeader, TrackKind, VideoTrack,
+    ColorInfo, ContainerInfo, DvProfile, Enhancement, HdrMetadataFile, MediaInfo, Mp4Feature,
+    Mp4Refusal, RpuInfo, SpatialAudio, TrackHeader, TrackKind, VideoTrack,
 };
 pub use crate::probe::{Level6, Rational};
 
@@ -1188,32 +1188,58 @@ pub(crate) fn is_interlaced(video: &VideoTrack) -> bool {
 
 /// Whether the pass can carry RPUs and HDR10+ metadata across the encode
 /// that `intents` asks of `video`. `container` is the file the track is
-/// in. The carry reads HEVC and AV1 frames only out of a Matroska file.
-/// True when `intents` asks for no encode
+/// in. The carry reads HEVC and AV1 frames out of a Matroska file. It reads
+/// them out of an MP4 track that remuxkit's MP4 reader serves for the
+/// carry. True when `intents` asks for no encode
 pub(crate) fn encode_carries_dynamic_metadata(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
 ) -> bool {
-    match intents.and_then(|set| set.encode) {
-        // TODO: step 10 (the carry) asks an MP4 track's `Mp4Feature::Carry` answer
-        Some(_) => container.is_matroska() && VideoCodec::of(video).is_some(),
-        None => true,
+    if intents.is_none_or(|set| set.encode.is_none()) {
+        return true;
+    }
+
+    let read = match container.is_mp4() {
+        true => mp4_carry_refusal(video, intents, container).is_none(),
+        false => container.is_matroska(),
+    };
+
+    read && VideoCodec::of(video).is_some()
+}
+
+/// Why remuxkit's MP4 reader does not serve `video`, a track of an MP4 file
+/// in `container`, for the carry across the encode that `intents` asks.
+/// `None` when it serves it. `None` too for a track of another file, and
+/// when `intents` asks for no encode
+pub(crate) fn mp4_carry_refusal(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> Option<Mp4Refusal> {
+    let encoded = intents.is_some_and(|set| set.encode.is_some());
+    if !encoded || !container.is_mp4() {
+        return None;
+    }
+
+    match video.common.mp4_answer(container, Mp4Feature::Carry) {
+        Some(answer) => answer.refusal(),
+        // a derived track, which no file holds yet
+        None => Some(Mp4Refusal::NoTrack),
     }
 }
 
-/// Whether the encode that `intents` asks lets the Dolby Vision and HDR10+
-/// of a track of a file in `container` change. The pass reads an MP4 track
-/// only for a job that does not encode it. True when `intents` asks for no
-/// encode
+/// Whether the encode that `intents` asks of `video` lets its Dolby Vision
+/// and HDR10+ change. `container` is the file the track is in. The pass
+/// reads an MP4 track across its encode only when remuxkit's MP4 reader
+/// serves it for the carry (`mp4_carry_refusal`). True when `intents` asks
+/// for no encode
 pub fn encode_allows_metadata_changes(
+    video: &VideoTrack,
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
 ) -> bool {
-    let encoded = intents.is_some_and(|set| set.encode.is_some());
-
-    // TODO: step 10 (the carry) lets an MP4 track the carry serves change across its encode
-    !(encoded && container.is_mp4())
+    mp4_carry_refusal(video, intents, container).is_none()
 }
 
 /// Whether the encode that `intents` asks of `video` rules `target` out

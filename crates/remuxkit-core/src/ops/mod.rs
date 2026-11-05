@@ -27,6 +27,10 @@ mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
 #[cfg(test)]
+mod mp4_carry_encode_tests;
+#[cfg(test)]
+mod mp4_carry_tests;
+#[cfg(test)]
 mod mp4_extract_tests;
 #[cfg(test)]
 mod mp4_pass_against_mkvmerge_tests;
@@ -186,9 +190,10 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
     // each source file with an encoded track gets one ffmpeg step. The
     // step reads the file once, however many of its tracks are encoded.
-    // Its scratch file holds the encoded tracks the output keeps. When
-    // the copy runs, every encoded track is an input track. The copy runs
-    // those encodes itself and gets no ffmpeg step
+    // Its scratch file holds the encoded tracks the output keeps. A video
+    // that a pass reads and the output does not keep has a scratch file of
+    // its own. When the copy runs, every encoded track is an input track.
+    // The copy runs those encodes itself and gets no ffmpeg step
     let sources_with_ffmpeg = if copying {
         0..0
     } else {
@@ -201,9 +206,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     let read_by_a_pass = tracks_of(transform::Chain::reads_its_encode);
     let carried = tracks_of(transform::Chain::carries);
     let scratches: Vec<encode::Scratch> = sources_with_ffmpeg
-        .filter_map(|source| {
-            encode::add(&mut graph, spec, probes, source, &read_by_a_pass, &carried)
-        })
+        .flat_map(|source| encode::add(&mut graph, spec, probes, source, &read_by_a_pass, &carried))
         .collect();
 
     // the chains' steps, each reading the track out of its source file.

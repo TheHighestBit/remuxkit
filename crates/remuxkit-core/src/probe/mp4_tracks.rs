@@ -210,7 +210,13 @@ fn mp4_facts(
         Some(refusal) => Err(Mp4Refusal::CarryEdit(refusal)),
         None => Ok(()),
     };
-    let carry = pass.and(carry_edit);
+    // ffmpeg's encode has frames past the durations that the reader leaves
+    // out
+    let timed_samples = match track.tables.mismatch() {
+        Some(counts) if counts.durations_run_short() => Err(Mp4Refusal::FewerDurations(counts)),
+        _ => Ok(()),
+    };
+    let carry = pass.and(carry_edit).and(timed_samples);
     // the bake composes the layers of profile 7, which is HEVC's
     let layered = rpu.is_some_and(|rpu| rpu.profile == 7 && rpu.el_units);
     let layers = if codec == Some(VideoCodec::Hevc) && layered {

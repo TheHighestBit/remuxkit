@@ -8,8 +8,8 @@ use super::mkvmerge_mislabels::{
     read_relabelled_from_scratch,
 };
 use super::mkvmerge_move::{
-    ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, mkvmerge_move_nanos,
-    reader_starts_kept_tracks,
+    ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, file_start_micros, mkvmerge_move_nanos,
+    move_from_0_nanos, reader_starts_kept_tracks,
 };
 use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
@@ -18,8 +18,8 @@ use super::{Step, encode, patch_gpu_stream};
 use crate::backends::{ffmpeg, mkvmerge};
 use crate::changes;
 use crate::dovi::{
-    self, Carry, Conversion, Generate, GpuStreamPass, MuxedIvf, PictureChange, ShotPeakSource,
-    StreamFormat,
+    self, Carry, Conversion, Generate, GpuStreamPass, Mp4SourceClock, MuxedIvf, PictureChange,
+    ShotPeakSource, StreamFormat,
 };
 use crate::gpu_stream::{GpuStreamPatch, gpu_stream_patch};
 use crate::hdr10plus_measure::{ChromaSiting, MeasuredFiles, MeasuredPicture, Measurement};
@@ -115,14 +115,19 @@ pub(crate) struct Hdr10PlusMeasure {
 }
 
 impl Hdr10PlusMeasure {
-    /// What measuring the picture of `video` needs. `encode` is the track's
-    /// encode. Its crop and scale make the picture the output shows
-    fn of(video: &VideoTrack, encode: Option<VideoEncode>) -> Hdr10PlusMeasure {
+    /// What measuring the picture of `video`, a track of a file in
+    /// `container`, needs. `encode` is the track's encode. Its crop and
+    /// scale make the picture the output shows
+    fn of(
+        video: &VideoTrack,
+        container: &ContainerInfo,
+        encode: Option<VideoEncode>,
+    ) -> Hdr10PlusMeasure {
         let size = (video.width as usize, video.height as usize);
 
         Hdr10PlusMeasure {
             codec: ffmpeg::decoder_pick_codec(video),
-            filters: ffmpeg::measure_filters(encode, video),
+            filters: ffmpeg::measure_filters(encode, video, container),
             size: video.cropping.is_none().then_some(size),
             picture: measured_picture(video),
         }
@@ -204,6 +209,9 @@ pub(crate) enum Pass {
         mappings: Vec<BlockAdditionMapping>,
         /// What is written into a GPU encode's frames beside the metadata
         gpu_stream_patch: Option<GpuStreamPatch>,
+        /// How the carry reads and pairs the frames of a track of an MP4
+        /// file. `None` for a track of a Matroska file
+        mp4: Option<Mp4SourceClock>,
     },
     /// The pass that writes its patch into the frames of a GPU encode that
     /// carries nothing dynamic. It reads the encode alone
@@ -242,7 +250,8 @@ impl Pass {
     /// HDR10+ intents of `set`. `gpu_stream_patch` is written into a GPU
     /// encode's frames beside the carried metadata. `files` holds what the
     /// intents' metadata files hold. `into_webm` says whether the output is
-    /// a WebM file that keeps the track
+    /// a WebM file that keeps the track. `mp4` is the clock of a track of an
+    /// MP4 file
     fn carry(
         set: &VideoIntents,
         encode: VideoEncode,
@@ -250,6 +259,7 @@ impl Pass {
         gpu_stream_patch: Option<GpuStreamPatch>,
         files: &HdrMetadataFiles,
         into_webm: bool,
+        mp4: Option<Mp4SourceClock>,
     ) -> Pass {
         // an L5 offset counts from the edge of the coded picture. The
         // container's crop moves it, and so does the encode's
@@ -300,6 +310,7 @@ impl Pass {
             // validate refuses an RPU file whose profile is unknown
             mappings: mappings.unwrap_or_default(),
             gpu_stream_patch,
+            mp4,
         }
     }
 
@@ -436,6 +447,7 @@ impl Pass {
             frame_rate,
             mappings,
             gpu_stream_patch,
+            mp4,
         } = self
         else {
             return None;
@@ -445,6 +457,7 @@ impl Pass {
         Some(Carry {
             source,
             track,
+            mp4: *mp4,
             source_codec: *source_codec,
             name,
             frame_duration: *frame_duration,
@@ -654,7 +667,7 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
         Baked::new(video, encode, written_level6, measured)
     });
     let hdr10plus_measure =
-        (measures && bake.is_none()).then(|| Hdr10PlusMeasure::of(video, encode));
+        (measures && bake.is_none()).then(|| Hdr10PlusMeasure::of(video, container, encode));
     // nothing but the measured HDR10+ is extracted: the measuring step
     // writes it, and no pass reads the stream
     let measured_only = measures_hdr10plus
@@ -694,7 +707,8 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
     let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => {
             let files = &context.files;
-            let carry = Pass::carry(set, encode, video, gpu_stream_patch, files, into_webm);
+            let mp4 = mp4_source_clock(video, container, moved_nanos);
+            let carry = Pass::carry(set, encode, video, gpu_stream_patch, files, into_webm, mp4);
             vec![carry]
         }
         // a bake with nothing to carry writes the track's stream itself. A
@@ -766,6 +780,30 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
         injects,
         kept_ivf,
         moved_nanos,
+    })
+}
+
+/// The clock the carry reads `video` at, a track of a file in `container`,
+/// whose blocks the job moves by `moved_nanos`. `None` for a file that is
+/// no MP4.
+///
+/// The carry writes the frames at the job's move, where mkvmerge would put
+/// its copy of the track. A track the output keeps is at 0 or later there.
+/// A track the output does not keep can start before 0. The move is then
+/// made longer to start it at 0 (`move_from_0_nanos`), as its encode's
+/// offset is (`unkept_encode_offset_micros`)
+fn mp4_source_clock(
+    video: &VideoTrack,
+    container: &ContainerInfo,
+    moved_nanos: i64,
+) -> Option<Mp4SourceClock> {
+    if !container.is_mp4() {
+        return None;
+    }
+
+    Some(Mp4SourceClock {
+        moved_nanos: move_from_0_nanos(moved_nanos, &video.common, container),
+        ffprobe_start_micros: file_start_micros(container),
     })
 }
 
@@ -1357,7 +1395,7 @@ pub(crate) struct Lowered {
 /// Rewrites `spec` for mkvmerge. Each converted track is taken from its
 /// own scratch file, where it is track 0. A Matroska one counts among the
 /// scratch Matroska files, whose track tags mkvmerge drops. The encoded
-/// tracks of a source are taken from that source's scratch file, in the
+/// tracks of a source are taken from that source's scratch files, in the
 /// order `scratches` lists them. Every scratch file becomes an extra. A
 /// moved track's `Keep` edits become its source track's values, since the
 /// scratch file has nothing to keep. Each of `relabelled` is taken from the

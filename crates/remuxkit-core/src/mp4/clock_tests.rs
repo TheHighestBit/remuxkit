@@ -1,6 +1,9 @@
 use std::io::Cursor;
 
-use super::clock::{CarryEditRefusal, Move, Packing, TimedBlock, TrackClock, truncated_nanos};
+use super::clock::{
+    CarryEditRefusal, Move, Packing, TimedBlock, TrackClock, millis_of_nearest_tick,
+    nanos_of_nearest_tick, truncated_nanos,
+};
 use super::edits::EditRefusal;
 use super::movie::{Movie, Refusal};
 use crate::testing::{
@@ -252,4 +255,27 @@ fn the_carry_takes_no_edit_and_one_from_the_first_frame_past_the_last() {
     );
     let delayed = Some(vec![Mp4Edit::new(100, -1), Mp4Edit::new(417, first)]);
     assert_eq!(refusal(delayed), Some(CarryEditRefusal::EmptyEdit));
+}
+
+/// ffmpeg takes a file's start in microseconds off a track at the nearest
+/// tick, a half away from 0. It rounds a time in ticks to the nearest
+/// millisecond, a half up. A time on the reader's clock a nanosecond or two
+/// off its tick takes that tick
+#[test]
+fn ffmpeg_counts_a_time_in_whole_ticks() {
+    // 83,417 µs is 2,002.008 ticks of 24000
+    assert_eq!(nanos_of_nearest_tick(83_417, 24_000), 2 * TICK_1001);
+    assert_eq!(nanos_of_nearest_tick(-83_417, 24_000), -2 * TICK_1001);
+    // a microsecond at 500,000 ticks a second is half a tick
+    assert_eq!(nanos_of_nearest_tick(1, 500_000), 2_000);
+    assert_eq!(nanos_of_nearest_tick(-1, 500_000), -2_000);
+
+    // 12,012 ticks of 24000 are 500.5 ms
+    for nanos in [500_499_998, 500_499_999, 500_500_000, 500_500_001] {
+        assert_eq!(millis_of_nearest_tick(nanos, 24_000), 501, "{nanos}");
+    }
+    // 12,011 ticks are 500.458 ms
+    assert_eq!(millis_of_nearest_tick(500_458_333, 24_000), 500);
+    // a time on a millisecond's clock keeps it
+    assert_eq!(millis_of_nearest_tick(41_000_000, 1_000), 41);
 }

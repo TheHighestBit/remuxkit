@@ -127,6 +127,16 @@ pub struct SampleCountMismatch {
     pub(crate) chunked: u64,
 }
 
+impl SampleCountMismatch {
+    /// Whether `stts` gives a duration to fewer samples than `stsz` gives a
+    /// size and the chunks hold. The reader leaves the samples past the
+    /// durations out. ffmpeg keeps them, each with the last duration
+    /// (`mov.c`, `mov_build_index`)
+    pub(crate) fn durations_run_short(&self) -> bool {
+        self.timed < u64::from(self.sized).min(self.chunked)
+    }
+}
+
 /// The three counts: "3 sizes, 2 durations, 3 in chunks"
 impl fmt::Display for SampleCountMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

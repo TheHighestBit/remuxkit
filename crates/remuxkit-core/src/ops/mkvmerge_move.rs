@@ -158,10 +158,61 @@ fn mp4_facts(common: &TrackCommon, container: &ContainerInfo) -> Option<Mp4Facts
 /// past them (`parseutils.c:685-696`). So the offset is rounded to them
 /// here. The carry pairs frames by the same value
 pub(crate) fn encode_offset_micros(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
-    let start = nanos_of_secs(probe.container.start_secs.unwrap_or(0.0));
+    let start = ffprobe_start_nanos(&probe.container);
     let moved = start.saturating_add(mkvmerge_move_nanos(spec, probe, source));
 
     nearest_signed(moved, NANOS_PER_MICROSECOND)
+}
+
+/// The `-output_ts_offset` of the encode of `common`, a video track of file
+/// `source` that `spec` does not keep, into a scratch file of its own, in
+/// whole microseconds. `probe` is the probe of the file. It is
+/// `encode_offset_micros` at the move of `move_from_0_nanos`. The encode
+/// then starts at 0 or later.
+///
+/// ffmpeg's Matroska muxer moves every track of a file whose first frame
+/// lies before 0 (`mux.c`, `handle_avoid_negative_ts`). So such an encode
+/// shares no file with the encodes the output keeps
+pub(crate) fn unkept_encode_offset_micros(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    source: usize,
+    common: &TrackCommon,
+) -> i64 {
+    let moved = mkvmerge_move_nanos(spec, probe, source);
+    let moved = move_from_0_nanos(moved, common, &probe.container);
+    let start = ffprobe_start_nanos(&probe.container);
+
+    nearest_signed(start.saturating_add(moved), NANOS_PER_MICROSECOND)
+}
+
+/// `moved_nanos`, the move of the tracks of a file in `container`, made
+/// longer where it leaves `common`, a track of the file, before 0. That is
+/// the move that starts the track at 0. A track the output keeps is at 0 or
+/// later under the move. A track it does not keep can start before 0.
+/// `moved_nanos` as it is for a file that is no MP4, and for a track the
+/// reader does not start
+pub(crate) fn move_from_0_nanos(
+    moved_nanos: i64,
+    common: &TrackCommon,
+    container: &ContainerInfo,
+) -> i64 {
+    let start = mp4_facts(common, container).and_then(|facts| facts.start_nanos);
+
+    start.map_or(moved_nanos, |start| moved_nanos.max(start.saturating_neg()))
+}
+
+/// The start of a file in `container` as ffprobe gives it, in whole
+/// microseconds. ffmpeg's encode of the file takes it off each time it
+/// reads
+pub(crate) fn file_start_micros(container: &ContainerInfo) -> i64 {
+    nearest_signed(ffprobe_start_nanos(container), NANOS_PER_MICROSECOND)
+}
+
+/// The start of a file in `container` as ffprobe gives it, in nanoseconds.
+/// 0 when ffprobe gives none
+fn ffprobe_start_nanos(container: &ContainerInfo) -> i64 {
+    nanos_of_secs(container.start_secs.unwrap_or(0.0))
 }
 
 /// How much earlier ffmpeg's encode times the frames of `common`, a video

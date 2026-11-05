@@ -36,7 +36,9 @@ mod sample_tables_tests;
 use std::io;
 
 pub(crate) use self::{
-    clock::{CarryEditRefusal, Move, Packing, TrackClock},
+    clock::{
+        CarryEditRefusal, Move, Packing, TrackClock, millis_of_nearest_tick, nanos_of_nearest_tick,
+    },
     enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
     entry::{
         Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, colr_colour, display_size,
@@ -48,7 +50,7 @@ pub(crate) use self::{
     sample_tables::SampleCountMismatch,
 };
 
-// TODO: steps 10 and 11 use the rest of the reader through these
+// TODO: step 11 (the bake) uses the rest of the reader through these
 #[allow(unused_imports)]
 pub(crate) use self::{
     boxes::{ChildBox, FourCc},

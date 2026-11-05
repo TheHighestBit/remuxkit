@@ -17,7 +17,7 @@ use crate::spec::{
     RpuSource, SpecError, TrackRef, TrackSelection, VideoCodec, VideoIntents, attachment_name,
     bakes_fel, carries_hdr10plus, carries_rpu, container_refuses_encode,
     encode_carries_dynamic_metadata, fel_expands_brightness, has_bakeable_layers, has_dolby_vision,
-    has_hdr10plus, ipt_picture, unread_hdr10plus_version,
+    has_hdr10plus, ipt_picture, mp4_carry_refusal, unread_hdr10plus_version,
 };
 
 /// How far a borrowed track's length may stray from the input's before it
@@ -152,9 +152,11 @@ pub enum FelDroppedBy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataLossCause {
     /// The pass reads the metadata only out of an HEVC or AV1 track of a
-    /// Matroska file
-    // TODO: step 10 (the carry) names the refusal of an MP4 track's `Mp4Feature::Carry` answer
+    /// Matroska or an MP4 file
     UnreadSource,
+    /// remuxkit's MP4 reader does not serve the track for the carry. The
+    /// refusal says why
+    Mp4CarryRefused(Mp4Refusal),
     /// The output is a WebM file. mkvmerge writes no Dolby Vision record
     /// into one. An encode leaves the track's own RPUs out of it too
     Webm,
@@ -300,9 +302,12 @@ impl Warning {
                     MetadataLossCause::UnreadSource => (
                         "",
                         format!(
-                            "an encode carries {them} only from an HEVC or AV1 track of a Matroska file"
+                            "an encode carries {them} only from an HEVC or AV1 track of a Matroska or an MP4 file"
                         ),
                     ),
+                    MetadataLossCause::Mp4CarryRefused(refusal) => {
+                        (" across the encode", refusal.to_string())
+                    }
                     MetadataLossCause::Webm => ("", webm.to_owned()),
                     MetadataLossCause::WebmAndItsExtraction => (
                         ", in its extraction too",
@@ -632,8 +637,10 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 
 /// The Dolby Vision and the HDR10+ each video track the output keeps or
 /// encodes leaves behind. The pass carries them across an encode only from
-/// an HEVC or AV1 track of a Matroska file. The track's HDR format and its
-/// first frame say what it has. mkvmerge writes no Dolby Vision record
+/// an HEVC or AV1 track of a Matroska file, or of an MP4 file that
+/// remuxkit's MP4 reader serves for the carry. The warning of an MP4 track
+/// names the reader's refusal. The track's HDR format and its first frame
+/// say what it has. mkvmerge writes no Dolby Vision record
 /// into a WebM file, so an encode leaves the track's own RPUs out of one,
 /// and out of the encode's extraction beside it. Validation refuses a copy
 /// with Dolby Vision into one. An encode carries the track's own HDR10+
@@ -673,8 +680,12 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
             out.push(Warning::DynamicMetadataLost { track, lost, cause });
         };
         if !encode_carries_dynamic_metadata(video, set, &probe.container) {
+            let cause = match mp4_carry_refusal(video, set, &probe.container) {
+                Some(refusal) => MetadataLossCause::Mp4CarryRefused(refusal),
+                None => MetadataLossCause::UnreadSource,
+            };
             if has.dolby_vision || has.hdr10plus {
-                warn(has, MetadataLossCause::UnreadSource);
+                warn(has, cause);
             }
             continue;
         }
@@ -1075,12 +1086,15 @@ mod tests {
 
     #[test]
     fn a_video_encode_is_warned_of_the_dynamic_metadata_it_leaves_behind() {
-        use crate::probe::BitstreamInfo;
+        use crate::mp4::CarryEditRefusal;
+        use crate::probe::{BitstreamInfo, Mp4Answer, Mp4Facts};
         use crate::spec::{
             DolbyVision, Extraction, Hdr10Plus, Preset, TrackTransform, VideoEncode, VideoEncoder,
             VideoIntents, X265Preset,
         };
-        use crate::testing::{as_av1_track, brighter_fel, dolby_vision_7, hdr10, matroska_info};
+        use crate::testing::{
+            as_av1_track, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_carry_facts,
+        };
         let encoded_to = |codec| {
             let preset = match codec {
                 VideoCodec::Hevc => Preset::X265(X265Preset::Slow),
@@ -1202,20 +1216,54 @@ mod tests {
         assert!(losses_of(&version_0, dropped, "out.mkv").is_empty());
         let plus = matroska_info(vec![with_hdr10plus_at(1, hdr10(0))]);
 
-        // nothing reads them out of an MP4 file
+        // the pass reads them out of an MP4 track that remuxkit's MP4 reader
+        // serves for the carry. The warning names the reader's refusal
         let mut mp4 = plus;
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
-        assert_eq!(
-            losses_of_encode(&mp4, VideoCodec::Hevc),
-            loss(false, false, true, MetadataLossCause::UnreadSource)
+        let with_carry = |carry| {
+            let mut mp4 = mp4.clone();
+            mp4.tracks[0].common_mut().unwrap().mp4 = Some(Mp4Facts {
+                carry,
+                ..mp4_carry_facts()
+            });
+            mp4
+        };
+        let served = with_carry(Mp4Answer::Served);
+        assert_eq!(losses_of_encode(&served, VideoCodec::Hevc), []);
+        let refusal = Mp4Refusal::CarryEdit(CarryEditRefusal::EmptyEdit);
+        let refused = with_carry(Mp4Answer::Refused(refusal));
+        let refused_loss = loss(
+            false,
+            false,
+            true,
+            MetadataLossCause::Mp4CarryRefused(refusal),
         );
-        let mut spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
+        assert_eq!(losses_of_encode(&refused, VideoCodec::Hevc), refused_loss);
+        // a track the reader has no facts of is not served
+        let unread = loss(
+            false,
+            false,
+            true,
+            MetadataLossCause::Mp4CarryRefused(Mp4Refusal::NoTrack),
+        );
+        assert_eq!(losses_of_encode(&mp4, VideoCodec::Hevc), unread);
+
+        let mut spec = RemuxSpec::keeping_all(&refused, "in.mp4", "out.mkv");
         spec.transforms = vec![encoded_to(VideoCodec::Hevc)];
-        let found = warnings(&spec, &plan_context(&mp4));
+        let found = warnings(&spec, &plan_context(&refused));
         assert_eq!(
             found[0].track(),
             Some(TrackRef::input(0)),
             "its row shows it"
+        );
+
+        // nor out of a track of another codec
+        let mut h264 = matroska_info(vec![with_hdr10plus_at(1, hdr10(0))]);
+        let common = h264.tracks[0].common_mut().unwrap();
+        (common.codec, common.codec_id) = ("h264".to_owned(), Some("V_MPEG4/ISO/AVC".to_owned()));
+        assert_eq!(
+            losses_of_encode(&h264, VideoCodec::Hevc),
+            loss(false, false, true, MetadataLossCause::UnreadSource)
         );
     }
 

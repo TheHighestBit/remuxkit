@@ -176,8 +176,8 @@ pub(super) fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
     spec
 }
 
-/// The film's audio encoded to FLAC
-fn flac_audio() -> TrackTransform {
+/// The film's audio, track 1, encoded to FLAC
+pub(super) fn flac_audio() -> TrackTransform {
     TrackTransform {
         track: AUDIO,
         intents: Intents::Audio(AudioIntents {

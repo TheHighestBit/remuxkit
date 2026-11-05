@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 

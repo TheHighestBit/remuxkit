@@ -2,16 +2,14 @@
 mod av1_patch_tests;
 #[cfg(test)]
 pub(super) mod carry_tests;
+mod gpu_stream_pass;
 mod scratch;
 mod spliced;
 #[cfg(test)]
 mod spliced_tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::BufWriter;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_SPS, NAL_UNSPEC62, NALUnit};
 
@@ -19,24 +17,23 @@ use super::convert::{Pass, Summary, frame_failure};
 use super::display_order::{Placed, Timestamps, display_numbers, is_irap};
 use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
-use super::ivf::{IvfUnitWriter, ivf_file, ivf_picture};
-use super::matroska::with_parameter_sets;
 use super::obu::{self, DynamicMetadata, MetadataEdit, SequenceHeader, UnitEdits};
 use super::rpu::PictureChange;
 use super::sei::Sei;
-use super::source::{Av1Source, Source};
 use super::t35::Av1RpuSize;
-use super::writer::{AnnexBWriter, UnitTime, UnitWriter};
+use super::writer::UnitWriter;
 use super::{
-    CHUNK, Failure, Nal, NalBuf, ObuBuf, Progress, StreamFormat, TemporalUnit, TemporalUnitBuf,
-    Unit, clock_text, plural, require_rpus, sei, sps, summary_warnings, t35,
+    Failure, Nal, NalBuf, ObuBuf, StreamFormat, TemporalUnit, TemporalUnitBuf, Unit, clock_text,
+    plural, require_rpus, sei, sps, summary_warnings, t35,
 };
 use crate::backends::ffmpeg::leading_frames_warning;
-use crate::backends::mkvmerge::{nearest_millis, nearest_signed_millis, write_timestamps};
+use crate::backends::mkvmerge::{nearest_millis, nearest_signed_millis};
 use crate::gpu_stream::{GpuStreamPatch, SpsColour};
 use crate::matroska::BlockAdditionMapping;
+use crate::mp4::millis_of_nearest_tick;
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, VideoCodec};
 
+pub(crate) use gpu_stream_pass::{GpuStreamPass, patch_gpu_stream};
 pub(crate) use scratch::carry;
 pub(crate) use spliced::{SplicedCarry, SplicedGpuStreamPatch};
 
@@ -45,10 +42,14 @@ pub(crate) use spliced::{SplicedCarry, SplicedGpuStreamPatch};
 /// them out of the source frames and writes them into the encoded frames
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Carry {
-    /// The Matroska file the source frames are in
+    /// The Matroska or MP4 file the source frames are in
     pub(crate) source: PathBuf,
-    /// The source track's number there
+    /// The source track's number there: a Matroska TrackNumber, or an MP4
+    /// track_ID
     pub(crate) track: u64,
+    /// How the frames of a track of an MP4 file are read and paired. `None`
+    /// for a track of a Matroska file
+    pub(crate) mp4: Option<Mp4SourceClock>,
     /// The codec of the source frames
     pub(crate) source_codec: VideoCodec,
     /// How a message names the track: `video #0`
@@ -110,34 +111,30 @@ pub(crate) struct Carry {
     pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
 }
 
-/// The pass that writes a patch into a GPU encode that carries nothing
-/// dynamic. It reads the encode alone, outside the copy
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct GpuStreamPass {
-    /// The scratch Matroska file that holds the encode, and the encoded
-    /// track's number there
-    pub(crate) encoded: (PathBuf, u64),
-    /// How a message names the track: `video #0`
-    pub(crate) name: String,
-    /// The bare stream written. HEVC is written in Annex B, and AV1 in IVF
-    pub(crate) output: PathBuf,
-    /// Whether `output` is the track's own extraction, a file the job
-    /// leaves. Scratch for the remux is not. An IVF extraction warns of the
-    /// steps its frames leave empty
-    pub(crate) output_is_extraction: bool,
-    /// The codec of the encoded frames
-    pub(crate) codec: VideoCodec,
-    /// The file of the written frames' times, for mkvmerge. `None` when
-    /// mkvmerge does not read the bare stream
-    pub(crate) timestamps: Option<PathBuf>,
-    /// The nanoseconds one frame of the track lasts. `None` when the track
-    /// declares no frame rate
-    pub(crate) frame_duration: Option<u64>,
-    /// The track's frame rate, as a numerator and a denominator. An IVF
-    /// output counts its frames' times in it when the frames lie on its
-    /// steps. `None` when the track declares none
-    pub(crate) frame_rate: Option<(u32, u32)>,
-    pub(crate) patch: GpuStreamPatch,
+/// The clock of the source frames a carry reads out of an MP4 track,
+/// against the clock of ffmpeg's encode of the file
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mp4SourceClock {
+    /// The nanoseconds added to the times of the track's blocks after its
+    /// edit list. It is the job's move of the file's tracks, so the frames
+    /// are written where mkvmerge puts its own copy of the track. It is
+    /// longer when that move leaves a block before 0
+    pub(crate) moved_nanos: i64,
+    /// The file's start as ffprobe gives it, in whole microseconds. ffmpeg's
+    /// encode takes it off each frame's time, at a tick of the track
+    pub(crate) ffprobe_start_micros: i64,
+}
+
+/// How ffmpeg's encode counts the time of a source frame, before it adds
+/// the encode's offset (`encoded_millis`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceTimeCount {
+    /// A Matroska file's times, in nanoseconds from where the encode put
+    /// the file's start
+    Matroska,
+    /// An MP4 track's times, in whole ticks of its `mdhd` `timescale`, from
+    /// `counted_from` nanoseconds on the clock the carry reads the track at
+    Mp4 { counted_from: i64, timescale: u32 },
 }
 
 /// What `write_unit` writes into each unit of a GPU encode
@@ -338,10 +335,19 @@ pub(crate) struct Carrying {
     /// Where the encode put the source file's start, in nanoseconds. See
     /// `encoded_millis`
     file_start: i64,
+    /// How ffmpeg's encode counts the time of a source frame. See
+    /// `encoded_millis`
+    count: SourceTimeCount,
     /// The decode numbers of the source frames no encoded frame has taken
-    /// yet, by the time ffmpeg writes their encodes at, in milliseconds.
-    /// Frames of one time are in stream order
-    unreturned: HashMap<u64, VecDeque<u64>>,
+    /// yet, by the time ffmpeg gives their encodes, in milliseconds. It is
+    /// the time before ffmpeg's muxer moves the encode (`muxer_moved`), and
+    /// may be below 0. Frames of one time are in stream order
+    unreturned: HashMap<i64, VecDeque<u64>>,
+    /// The milliseconds ffmpeg's muxer adds to the times of an encode whose
+    /// first frame lies before 0, to put it at 0. Matroska holds no time
+    /// below 0 (`matroskaenc.c:3468-3470`). The muxer moves every track of
+    /// the file. Set once the source has ended
+    muxer_moved: i64,
     /// The time of the first encoded frame, in milliseconds
     first_returned: Option<u64>,
     /// The time of each written frame's source frame in nanoseconds, in
@@ -370,10 +376,10 @@ pub(crate) struct Carrying {
 }
 
 impl Carrying {
-    /// Starts `carry`. The metadata files it writes into the frames are
-    /// read here, before any output is created, since a file may not
-    /// match
-    pub(crate) fn begin(carry: &Carry) -> Result<Carrying, Failure> {
+    /// Starts `carry`, whose encode counts the times of the source frames
+    /// as `count` says. The metadata files it writes into the frames are
+    /// read here, before any output is created, since a file may not match
+    pub(crate) fn begin(carry: &Carry, count: SourceTimeCount) -> Result<Carrying, Failure> {
         let injection = Injection::read(carry.rpu_in.as_deref(), carry.hdr10plus_in.as_deref())?;
         let (dolby_vision, hdr10plus) = (carry.dolby_vision.as_ref(), carry.hdr10plus.as_ref());
         let pass = Pass::new(KeptMetadata::default(), dolby_vision, hdr10plus)
@@ -388,7 +394,9 @@ impl Carrying {
             kept: HashMap::new(),
             source_times: Vec::new(),
             file_start: carry.file_start,
+            count,
             unreturned: HashMap::new(),
+            muxer_moved: 0,
             first_returned: None,
             written_times: Vec::new(),
             repeated_rpus: Vec::new(),
@@ -452,13 +460,18 @@ impl Carrying {
     /// pass has read. It waits for the encoded frame of its time
     fn note_source_frame(&mut self, time: u64, decoded: u64) {
         self.source_times.push(time);
-        let encoded_at = encoded_millis(time, self.file_start);
+        let encoded_at = encoded_millis(time, self.count, self.file_start);
         let at_its_time = self.unreturned.entry(encoded_at).or_default();
         at_its_time.push_back(decoded);
     }
 
     /// The source track has no more frames. The pass writes the frames it
-    /// still held
+    /// still held.
+    ///
+    /// ffmpeg's muxer puts the encode's first frame at 0 when it lies before
+    /// 0. The offset of an encode that the output does not keep starts it at
+    /// 0, and its rounding can leave the first frame a millisecond before.
+    /// The encode's first frame is the earliest source frame's
     pub(crate) fn end_source(&mut self) -> Result<(), Failure> {
         let ended = SourcePass::Ended(Summary::default());
         self.source = match std::mem::replace(&mut self.source, ended) {
@@ -469,6 +482,8 @@ impl Carrying {
 
                 let (summary, written) = pass.finish()?;
                 self.kept.extend(written.units);
+                let earliest = self.unreturned.keys().min().copied().unwrap_or(0);
+                self.muxer_moved = earliest.saturating_neg().max(0);
                 SourcePass::Ended(summary)
             }
             ended @ SourcePass::Ended(_) => ended,
@@ -482,9 +497,18 @@ impl Carrying {
     /// time. Also true when the source has no frame at that time.
     /// `take_source_metadata` then fails for it
     pub(crate) fn can_take_encoded_frame_at(&self, time: u64) -> bool {
-        let source_decoded = self.unreturned.get(&time).and_then(VecDeque::front);
+        let at_its_time = self.unreturned.get(&self.before_muxer_moved(time));
+        let source_decoded = at_its_time.and_then(VecDeque::front);
 
         source_decoded.is_none_or(|decoded| self.kept.contains_key(decoded))
+    }
+
+    /// `time`, an encoded frame's in milliseconds, before ffmpeg's muxer
+    /// moved it
+    fn before_muxer_moved(&self, time: u64) -> i64 {
+        i64::try_from(time)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(self.muxer_moved)
     }
 
     /// Writes an encoded HEVC frame into `out` with the metadata of its
@@ -529,7 +553,7 @@ impl Carrying {
     /// next encoded frame written. Fails when the source has no frame at
     /// that time
     fn take_source_metadata(&mut self, time: u64) -> Result<TakenMetadata, Failure> {
-        let at_its_time = self.unreturned.get_mut(&time);
+        let at_its_time = self.unreturned.get_mut(&self.before_muxer_moved(time));
         let Some(source_decoded) = at_its_time.and_then(VecDeque::pop_front) else {
             return Err(Failure::Stream(format!(
                 "the encode returned a frame at {} that the source does not have",
@@ -591,10 +615,13 @@ impl Carrying {
     /// frame that never came back fails the carry
     pub(crate) fn finish(mut self) -> Result<Carried, Failure> {
         self.end_source()?;
+        let first_returned = self
+            .first_returned
+            .map(|time| self.before_muxer_moved(time));
         let SourcePass::Ended(summary) = self.source else {
             unreachable!("the source has ended");
         };
-        let Some(first_returned) = self.first_returned else {
+        let Some(first_returned) = first_returned else {
             return Err(Failure::Stream(format!(
                 "the encode returned no frame of {}",
                 self.name
@@ -797,138 +824,42 @@ fn failed(message: &str) -> Failure {
     Failure::Stream(message.to_owned())
 }
 
-/// The time ffmpeg writes the encode of a source frame at, in
-/// milliseconds. `time` is the source frame's, in nanoseconds, and
-/// `file_start` is where the encode put its file's start.
+/// The time ffmpeg gives the encode of a source frame, in milliseconds,
+/// before its muxer moves the encode to 0 (`Carrying::muxer_moved`). It may
+/// be below 0. `time` is the source frame's, in nanoseconds. `count` says
+/// how ffmpeg counts that time. `file_start` is where the encode put its
+/// file's start.
 ///
 /// ffmpeg counts a file's times from the file's start and rounds them to
 /// milliseconds. It then moves them by `file_start`, which it rounds on
 /// its own. A file that starts off a whole millisecond can come out one
-/// millisecond beside the source's rounded time. The copy's feed keeps
-/// the source's times, and its `file_start` is 0.
+/// millisecond beside the source's rounded time.
 ///
-/// A frame before the file's start is a leading frame of an open GOP.
+/// A Matroska file's times are counted from `file_start`. The copy's feed
+/// keeps the source's times, and its `file_start` is 0. An MP4 track's
+/// frames come at the reader's times, moved. ffmpeg counts them from the
+/// move and the file's start at a tick of the track. The offset of the
+/// encode rounds the moved start to the microsecond, so it is not that
+/// start. ffmpeg counts them in whole ticks of the track
+/// (`millis_of_nearest_tick`).
+///
+/// A frame before the counted start is a leading frame of an open GOP.
 /// ffmpeg returns no encode of it, and it keeps its own rounded time
-// TODO: step 10 (the carry) times an MP4's source frames by the reader before the move, plus `file_start`, less ffprobe's file start in the track's ticks
-fn encoded_millis(time: u64, file_start: i64) -> u64 {
-    let since_start = i128::from(time) - i128::from(file_start);
-    match u64::try_from(since_start) {
-        // a start below 0 rounds to no more milliseconds than the time
-        // since it, so the sum is not below 0
-        Ok(since_start) => {
-            nearest_millis(since_start).saturating_add_signed(nearest_signed_millis(file_start))
+fn encoded_millis(time: u64, count: SourceTimeCount, file_start: i64) -> i64 {
+    let counted_from = match count {
+        SourceTimeCount::Matroska => file_start,
+        SourceTimeCount::Mp4 { counted_from, .. } => counted_from,
+    };
+    let since_start = i128::from(time) - i128::from(counted_from);
+    let millis = match (u64::try_from(since_start), count) {
+        (Ok(since_start), SourceTimeCount::Mp4 { timescale, .. }) => {
+            millis_of_nearest_tick(since_start, timescale)
         }
-        Err(_) => nearest_millis(time),
-    }
-}
+        (Ok(since_start), SourceTimeCount::Matroska) => nearest_millis(since_start),
+        (Err(_), _) => return i64::try_from(nearest_millis(time)).unwrap_or(i64::MAX),
+    };
 
-/// Writes the encode of `pass` with its patch as a bare stream, and the
-/// file of its frames' times. HEVC is written in Annex B, and AV1 in IVF.
-/// Blocks until both are written. Returns the pass's warnings. `cancel` is
-/// read once per frame
-pub(crate) fn patch_gpu_stream(
-    pass: &GpuStreamPass,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<Vec<String>, Failure> {
-    match pass.codec {
-        VideoCodec::Hevc => {
-            patch_hevc_stream(pass, progress, cancel)?;
-            Ok(Vec::new())
-        }
-        VideoCodec::Av1 => patch_av1_stream(pass, progress, cancel),
-    }
-}
-
-/// `patch_gpu_stream` of an HEVC encode
-fn patch_hevc_stream(
-    pass: &GpuStreamPass,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<(), Failure> {
-    let (encoded, encoded_track) = &pass.encoded;
-    let mut encoded = Source::open(encoded, Some(*encoded_track))?;
-    let mut progress = Progress::new(encoded.len(), progress);
-    let patch = UnitPatch::of(pass.patch);
-    let no_metadata = FrameMetadata::default();
-
-    let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(&pass.output)?));
-    let tick = encoded.timestamp_scale();
-    let parameter_sets = encoded.parameter_sets().to_vec();
-    let mut times = Vec::new();
-    let mut decoded = 0;
-    while let Some(block) = encoded.next()? {
-        if cancel.load(Relaxed) {
-            return Err(Failure::Cancelled);
-        }
-
-        let nals = with_parameter_sets(block.nals, decoded == 0, &parameter_sets);
-        write_unit(&mut out, decoded, &nals, &no_metadata, Some(&patch))?;
-
-        times.push(block.timestamp * tick);
-        decoded += 1;
-        progress.at(encoded.bytes_read());
-    }
-
-    out.finish()?;
-    require_mkvmerge_readable(decoded, pass.timestamps.is_some())?;
-
-    if let Some(path) = &pass.timestamps {
-        times.sort_unstable();
-        write_timestamps(path, &times, pass.frame_duration)?;
-    }
-
-    progress.at(encoded.len());
-
-    Ok(())
-}
-
-/// `patch_gpu_stream` of an AV1 encode. Each unit takes the static HDR10
-/// values of the pass's patch. The IVF header takes the picture's size
-/// from the scratch file. Its rate is one whose steps the frames lie on. A
-/// frame's time counts those steps from 0, as in the bake's own IVF file.
-/// Returns the warning of an extraction whose frames leave steps empty
-fn patch_av1_stream(
-    pass: &GpuStreamPass,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<Vec<String>, Failure> {
-    let (encoded, encoded_track) = &pass.encoded;
-    let encoded_len = fs::metadata(encoded)?.len();
-    let mut source = Av1Source::open(encoded, Some(*encoded_track))?;
-    let mut progress = Progress::new(encoded_len, progress);
-    let written = (pass.patch.static_hdr10).map(obu::static_hdr10_obus);
-    let picture = ivf_picture(source.picture_size())?;
-    let mut ivf = IvfUnitWriter::fitting_rate(ivf_file(&pass.output)?, picture, pass.frame_rate)?;
-    let tick = source.timestamp_scale();
-    let mut times = Vec::new();
-    while let Some(block) = source.next()? {
-        if cancel.load(Relaxed) {
-            return Err(Failure::Cancelled);
-        }
-
-        let time = block.timestamp * tick;
-        let unit = match &written {
-            Some(obus) => obu::with_static_hdr10_obus(block.unit, obus)
-                .map_err(|reason| encoded_frame_failure(nearest_millis(time), &reason))?,
-            // the encoder's own values stay
-            None => block.unit.to_vec(),
-        };
-        ivf.time_next_unit(UnitTime::MatroskaNanos(time));
-        ivf.temporal_unit(times.len() as u64, &unit)?;
-        times.push(time);
-        progress.at(source.bytes_read());
-    }
-
-    let (_, empty) = ivf.finish()?;
-    if let Some(path) = &pass.timestamps {
-        times.sort_unstable();
-        write_timestamps(path, &times, pass.frame_duration)?;
-    }
-
-    progress.at(encoded_len);
-    let extracted = empty.filter(|_| pass.output_is_extraction);
-    let warning = extracted.map(|empty| empty.warning(&pass.output));
-
-    Ok(warning.into_iter().collect())
+    i64::try_from(millis)
+        .unwrap_or(i64::MAX)
+        .saturating_add(nearest_signed_millis(file_start))
 }

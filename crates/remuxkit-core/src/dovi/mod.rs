@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[cfg(test)]
 pub(crate) use carry::carry_tests::write_real_source;
-pub(crate) use carry::{Carry, GpuStreamPass, SplicedCarry, SplicedGpuStreamPatch};
+pub(crate) use carry::{Carry, GpuStreamPass, Mp4SourceClock, SplicedCarry, SplicedGpuStreamPatch};
 pub(crate) use conversion::{Conversion, MuxedIvf, StreamFormat};
 pub(crate) use display_order::{is_irap, nal_type};
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};

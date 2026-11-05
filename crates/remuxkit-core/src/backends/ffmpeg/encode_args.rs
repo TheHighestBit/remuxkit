@@ -8,7 +8,8 @@ use super::video_encoder_args::{
     gpu_frame_filters, stream_metadata_args, writes_header_late,
 };
 use crate::probe::{
-    AudioTrack, ExtendedSurround, Hdr10Info, TrackCommon, VideoTrack, known_colour,
+    AudioTrack, ContainerCrop, ContainerInfo, ExtendedSurround, Hdr10Info, TrackCommon, VideoTrack,
+    known_colour,
 };
 use crate::spec::{
     AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
@@ -594,9 +595,41 @@ pub(crate) fn decodes_full_range(source: &VideoTrack) -> bool {
 
 /// The filters on the picture that a measurement of `source` reads. They
 /// are the filters of the track's `encode`, without a GPU encode's format
-/// and upload. The measured picture is then the output's. A track without an encode gets no filters
-pub(crate) fn measure_filters(encode: Option<VideoEncode>, source: &VideoTrack) -> Vec<String> {
-    encode.map_or_else(Vec::new, |encode| video_filters(encode, source))
+/// and upload. The measured picture is then the output's. A track without
+/// an encode gets no filters. `container` is the file the track is in.
+///
+/// The feed of a Matroska track holds its crop, which ffmpeg's decode
+/// takes off. The feed of an MP4 track holds none, as mkvmerge's copy of
+/// the track holds none. ffmpeg's encode of an MP4 takes its container's
+/// crop off the picture it reads. So the measurement of the encode takes it
+/// off first, with the filter ffmpeg's command line puts there
+/// (`ffmpeg_filter.c:1903-1912`)
+pub(crate) fn measure_filters(
+    encode: Option<VideoEncode>,
+    source: &VideoTrack,
+    container: &ContainerInfo,
+) -> Vec<String> {
+    let Some(encode) = encode else {
+        return Vec::new();
+    };
+    let mp4_crop = source.cropping.filter(|_| container.is_mp4());
+    let mut filters: Vec<String> = mp4_crop.map(container_crop_filter).into_iter().collect();
+    filters.extend(video_filters(encode, source));
+
+    filters
+}
+
+/// The filter by which ffmpeg's command line takes a container's crop
+/// `crop` off a decoded picture
+fn container_crop_filter(crop: ContainerCrop) -> String {
+    let ContainerCrop {
+        left,
+        right,
+        top,
+        bottom,
+    } = crop;
+
+    format!("crop=w=iw-{left}-{right}:h=ih-{top}-{bottom}:x={left}:y={top}")
 }
 
 /// The setparams filter that gives the frames of `source` the colour only
@@ -816,15 +849,50 @@ pub(crate) mod tests {
 
         // a measurement reads the scaled picture, without the format and the
         // upload
+        let matroska = ContainerInfo {
+            format: Some("matroska,webm".to_owned()),
+            ..ContainerInfo::default()
+        };
         assert_eq!(
-            measure_filters(Some(vulkan), &source),
+            measure_filters(Some(vulkan), &source, &matroska),
             ["zscale=1920:1080:filter=spline36:chromalin=topleft:chromal=topleft"]
         );
         let unscaled = VideoEncode {
             scale: None,
             ..vulkan
         };
-        assert!(measure_filters(Some(unscaled), &source).is_empty());
+        assert!(measure_filters(Some(unscaled), &source, &matroska).is_empty());
+    }
+
+    /// ffmpeg's decode of a Matroska feed takes the track's crop off. An MP4
+    /// track's feed holds no crop, and ffmpeg's encode of the MP4 takes it off.
+    /// The measurement of the encode takes it off first, as ffmpeg's command
+    /// line does
+    #[test]
+    fn the_measurement_of_an_mp4_encode_takes_the_containers_crop_off_first() {
+        let mut source = topleft_picture();
+        source.cropping = Some(ContainerCrop {
+            left: 2,
+            right: 4,
+            top: 140,
+            bottom: 140,
+        });
+        let in_format = |format: &str| ContainerInfo {
+            format: Some(format.to_owned()),
+            ..ContainerInfo::default()
+        };
+        let (mp4, matroska) = (
+            in_format("mov,mp4,m4a,3gp,3g2,mj2"),
+            in_format("matroska,webm"),
+        );
+        let encode = x265(18, X265Preset::Slow);
+
+        let crop = "crop=w=iw-2-4:h=ih-140-140:x=2:y=140";
+        assert_eq!(measure_filters(Some(encode), &source, &mp4), [crop]);
+        assert!(measure_filters(Some(encode), &source, &matroska).is_empty());
+        // a measurement of the track itself reads the picture mkvmerge's copy
+        // of the MP4 shows, which holds no crop
+        assert!(measure_filters(None, &source, &mp4).is_empty());
     }
 
     #[test]

@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 
 use super::Step;
 use super::graph::{Graph, Node};
-use super::mkvmerge_move::encode_offset_micros;
+use super::mkvmerge_move::{encode_offset_micros, unkept_encode_offset_micros};
 use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::matroska::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile};
-use crate::probe::{ContainerInfo, MediaInfo, TrackCommon};
+use crate::probe::{ContainerInfo, MediaInfo, Mp4Answer, Mp4Feature, TrackCommon};
 use crate::spec::{
     Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection, bakes_fel,
 };
@@ -105,14 +105,16 @@ impl<'a> Encodes<'a> {
 
 /// Adds the encode run of mkvmerge file `source` to `graph`. One ffmpeg
 /// reads the file once and makes every encode of its tracks. The encodes
-/// the container keeps, and the encodes a pass reads, go into one scratch
-/// file. The kept ones come first, in the spec's track order. That file
-/// is returned. A source without an encode gets no step.
+/// the container keeps go into one scratch file, in the spec's track order.
+/// The encode of a video that a pass reads and the container does not keep
+/// goes into a scratch file of its own, at an offset that starts it at 0 or
+/// later (`unkept_encode_offset_micros`). Each scratch file is returned,
+/// the kept encodes' first. A source without an encode gets no step.
 ///
 /// An audio extraction is encoded on its own, to its own path. A video
 /// track is encoded once. `read_by_a_pass` holds the video tracks whose
 /// encodes a pass reads: a carry, or the pass of a GPU encode's patch. Such
-/// a pass reads its track out of the scratch file, and writes the track's
+/// a pass reads its track out of its scratch file, and writes the track's
 /// extraction. The carry of a kept AV1 track writes a Matroska copy that
 /// the extraction reads. The extraction writes a kept video track that no
 /// pass reads out of the scratch file. ffmpeg writes the extraction of any
@@ -125,17 +127,18 @@ pub(crate) fn add(
     source: usize,
     read_by_a_pass: &[TrackRef],
     carried: &[TrackRef],
-) -> Option<Scratch> {
-    let probe = probes.get(source)?;
-    let input = spec.source_path(source)?;
+) -> Vec<Scratch> {
+    let (Some(probe), Some(input)) = (probes.get(source), spec.source_path(source)) else {
+        return Vec::new();
+    };
     let Encodes { kept, extracted } = Encodes::of(spec, probe, source);
     if kept.is_empty() && extracted.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let is_video = |made: &EncodedTrack| matches!(made, EncodedTrack::Video { .. });
     let is_kept = |track: TrackRef| kept.iter().any(|(held, _)| *held == track);
-    let mut in_scratch = kept.clone();
+    let mut read_alone = Vec::new();
     let mut written_by_ffmpeg = Vec::new();
     let mut taken_from_scratch = Vec::new();
     for &(path, track, made) in &extracted {
@@ -147,7 +150,7 @@ pub(crate) fn add(
         match (is_kept(track), read_by_a_pass.contains(&track)) {
             (false, false) => written_by_ffmpeg.push((path, track, made)),
             (true, false) => taken_from_scratch.push((path, track)),
-            (false, true) => in_scratch.push((track, made)),
+            (false, true) => read_alone.push((track, made)),
             // the pass reads the kept encode, and writes the extraction.
             // The carry of a kept AV1 track leaves the extraction to the
             // extraction step
@@ -155,19 +158,36 @@ pub(crate) fn add(
         }
     }
 
-    let holds_video = in_scratch.iter().any(|(_, made)| is_video(made));
-    let extension = if holds_video { "mkv" } else { "mka" };
-    let scratch = (!in_scratch.is_empty()).then(|| graph.scratch_path(extension));
-    let offset_micros = encode_offset_micros(spec, probe, source);
+    // each scratch file: its path, its offset, and its encodes
+    let mut scratch_runs = Vec::new();
+    if !kept.is_empty() {
+        let holds_video = kept.iter().any(|(_, made)| is_video(made));
+        let extension = if holds_video { "mkv" } else { "mka" };
+        let offset_micros = encode_offset_micros(spec, probe, source);
+        scratch_runs.push((graph.scratch_path(extension), offset_micros, kept.clone()));
+    }
+
+    // the scratch files share the index of the encode's step. The track
+    // tells a later one apart from the first
+    for (track, made) in read_alone {
+        let common = made.source_common();
+        let offset_micros = unkept_encode_offset_micros(spec, probe, source, common);
+        let path = match scratch_runs.is_empty() {
+            true => graph.scratch_path("mkv"),
+            false => graph.scratch_path(&format!("{track}.mkv")),
+        };
+        scratch_runs.push((path, offset_micros, vec![(track, made)]));
+    }
+
     let mut outputs = Vec::new();
     let mut tracks = Vec::new();
-    if let Some(path) = &scratch {
+    for (path, offset_micros, encodes) in &scratch_runs {
         outputs.push(EncodeOutput::Scratch {
             path,
-            offset_micros,
-            tracks: in_scratch.iter().map(|(_, made)| *made).collect(),
+            offset_micros: *offset_micros,
+            tracks: encodes.iter().map(|(_, made)| *made).collect(),
         });
-        tracks.push(in_scratch.iter().map(|(track, _)| *track).collect());
+        tracks.push(encodes.iter().map(|(track, _)| *track).collect());
     }
 
     for (path, track, made) in &written_by_ffmpeg {
@@ -175,7 +195,8 @@ pub(crate) fn add(
         tracks.push(vec![*track]);
     }
 
-    let scratch_encodes = in_scratch.iter().map(|(track, made)| (*track, made));
+    let scratch_encodes = (scratch_runs.iter())
+        .flat_map(|(_, _, encodes)| encodes.iter().map(|(track, made)| (*track, made)));
     let extraction_encodes = (written_by_ffmpeg.iter()).map(|(_, track, made)| (*track, made));
     let made: Vec<(TrackRef, &EncodedTrack)> = scratch_encodes.chain(extraction_encodes).collect();
     let length = |made: &EncodedTrack| {
@@ -196,6 +217,7 @@ pub(crate) fn add(
         });
     let video_encoders = made.iter().filter_map(|(_, made)| made.video_encoder());
     let videos = (made.iter()).filter_map(|(track, made)| Some((*track, made.decoded_stream()?)));
+    let scratch_paths = scratch_runs.iter().map(|(path, ..)| path.clone());
     let files = (written_by_ffmpeg.iter()).map(|(path, ..)| path.to_path_buf());
     graph.add(Node {
         step: Step::Encode {
@@ -209,18 +231,23 @@ pub(crate) fn add(
             videos: videos.collect(),
         },
         reads: vec![input.to_owned()],
-        writes: scratch.iter().cloned().chain(files).collect(),
+        writes: scratch_paths.chain(files).collect(),
         rewrites: None,
     });
 
-    let scratch = Scratch {
-        path: scratch?,
-        offset_micros,
-        tracks: (in_scratch.iter())
-            .map(|(track, made)| (*track, made.encode()))
-            .collect(),
-    };
-    if !taken_from_scratch.is_empty() {
+    let scratches: Vec<Scratch> = (scratch_runs.iter())
+        .map(|(path, offset_micros, encodes)| Scratch {
+            path: path.clone(),
+            offset_micros: *offset_micros,
+            tracks: (encodes.iter())
+                .map(|(track, made)| (*track, made.encode()))
+                .collect(),
+        })
+        .collect();
+    // the extraction writes kept tracks, which the first scratch file holds
+    if let Some(scratch) = scratches.first()
+        && !taken_from_scratch.is_empty()
+    {
         let tracks: Vec<TrackExtraction> = (taken_from_scratch.iter())
             .filter_map(|(path, track)| {
                 Some(TrackExtraction {
@@ -246,16 +273,21 @@ pub(crate) fn add(
         });
     }
 
-    Some(scratch)
+    scratches
 }
 
 /// The frames of `source`, a track of a file in `container`, that ffmpeg's
 /// encode reads. ffmpeg leaves out an MP4 track's frames outside its edit
 /// list (`mov_fix_index`). The probe counts the blocks mkvmerge keeps of
-/// it, so they are `None` for an MP4 track
-// TODO: step 10 (the carry) counts them on the edits it takes, where ffmpeg keeps every frame
+/// it. ffmpeg keeps every one of them where remuxkit's MP4 reader serves
+/// the track for the carry. They are `None` for any other MP4 track
 pub(crate) fn frames_ffmpeg_reads(source: &TrackCommon, container: &ContainerInfo) -> Option<u64> {
-    source.frames.filter(|_| !container.is_mp4())
+    let every_frame = match source.mp4_answer(container, Mp4Feature::Carry) {
+        Some(answer) => answer == Mp4Answer::Served,
+        None => !container.is_mp4(),
+    };
+
+    source.frames.filter(|_| every_frame)
 }
 
 /// The shortest and the longest a source track can be, going by its

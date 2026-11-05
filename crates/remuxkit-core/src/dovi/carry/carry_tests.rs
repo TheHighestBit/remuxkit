@@ -1,10 +1,12 @@
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use tempfile::TempDir;
 
 use super::super::obu_tests::{av1c, hidden, sequence_header, shown, unit};
 use super::super::rpu::{Edits, rpu_info};
+use super::super::source::Source;
 use super::super::{Conversion, StreamFormat, convert};
 use super::*;
 use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
@@ -12,6 +14,7 @@ use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
 use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_COLOUR};
 use crate::matroska::MappingEdits;
+use crate::mp4::nanos_of_nearest_tick;
 use crate::probe::Track;
 use crate::spec::{
     ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
@@ -80,6 +83,7 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
     Carry {
         source: at("source.mkv"),
         track: 1,
+        mp4: None,
         source_codec: VideoCodec::Hevc,
         name: "video #0".to_owned(),
         frame_duration: None,
@@ -722,35 +726,84 @@ fn a_carry_that_was_asked_for_rpus_fails_on_a_source_without_them() {
 
 #[test]
 fn a_file_that_starts_off_a_millisecond_is_matched_as_ffmpeg_rounds_it() {
+    // ffmpeg counts a Matroska file's times from the start it puts the file
+    // at
+    let from_start = |time, start| encoded_millis(time, SourceTimeCount::Matroska, start);
     // the file starts at 125.13 ms. ffmpeg writes its frame of 208.54 ms
     // at 83 + 125 ms, and the frame's own time rounds to 209
     let (start, frame) = (125_130_000, 208_540_000);
-    assert_eq!(encoded_millis(frame, start), 208);
-    assert_eq!(encoded_millis(frame, 0), 209);
-    assert_eq!(encoded_millis(125_130_000, start), 125);
+    assert_eq!(from_start(frame, start), 208);
+    assert_eq!(from_start(frame, 0), 209);
+    assert_eq!(from_start(125_130_000, start), 125);
 
     // a file that starts on a whole millisecond is rounded once
-    assert_eq!(encoded_millis(208_540_000, 125_000_000), 209);
+    assert_eq!(from_start(208_540_000, 125_000_000), 209);
 
     // a leading frame lies before the start, and shares no time with the
     // first frame ffmpeg returns
-    assert_eq!(encoded_millis(83_420_000, start), 83);
-    assert_eq!(encoded_millis(41_710_000, start), 42);
+    assert_eq!(from_start(83_420_000, start), 83);
+    assert_eq!(from_start(41_710_000, start), 42);
 
-    // a start below 0, as an MP4's move or an Opus track's codec delay
-    // can put it. ffmpeg rounds a half of the start away from 0. A frame
-    // at 21 ms lies 21.5 ms after a start of -0.5 ms. The 21.5 ms round to
-    // 22, and the start's -0.5 ms to -1, so the frame is written at 21 ms
-    assert_eq!(encoded_millis(21_000_000, -500_000), 21);
-    assert_eq!(encoded_millis(41_708_333, -21_333_000), 42);
+    // a start below 0, as an Opus track's codec delay can put it. ffmpeg
+    // rounds a half of the start away from 0. A frame at 21 ms lies 21.5 ms
+    // after a start of -0.5 ms. The 21.5 ms round to 22, and the start's
+    // -0.5 ms to -1, so the frame is written at 21 ms
+    assert_eq!(from_start(21_000_000, -500_000), 21);
+    assert_eq!(from_start(41_708_333, -21_333_000), 42);
     // a frame on a whole millisecond is written at its own time, as when
     // the start was taken as 0
     for frame in [0, 21_000_000, 42_000_000, 1_001_000_000] {
-        let own = encoded_millis(frame, 0);
+        let own = from_start(frame, 0);
         for start in [-500_000, -6_400_000, -6_500_000, -6_600_000] {
-            assert_eq!(encoded_millis(frame, start), own, "{frame} from {start}");
+            assert_eq!(from_start(frame, start), own, "{frame} from {start}");
         }
     }
+}
+
+#[test]
+fn an_mp4_tracks_frames_are_counted_from_its_move_and_the_files_start_in_ticks() {
+    // ffmpeg counts the times of an MP4 track of 24000 ticks a second
+    let in_ticks = |time, counted_from, offset| {
+        let count = SourceTimeCount::Mp4 {
+            counted_from,
+            timescale: 24_000,
+        };
+        encoded_millis(time, count, offset)
+    };
+    // frame 12 of 24000/1001 lies 500.5 ms after the first, which ffmpeg
+    // rounds up. Beside AAC primed at 44.1 kHz the move is 23,219,954 ns, and
+    // the encode's offset that move rounded to 23,220 µs. The file starts at
+    // 0, so ffmpeg counts the frame from the move
+    let (moved, offset) = (23_219_954, 23_220_000);
+    let frame = 500_500_000 + moved as u64;
+    assert_eq!(in_ticks(frame, moved, offset), 501 + 23);
+    // counted from the offset in nanoseconds, the frame would fall a half
+    // millisecond short
+    let matroska = SourceTimeCount::Matroska;
+    assert_eq!(encoded_millis(frame, matroska, offset), 500 + 23);
+
+    // B-frames without an edit list start the video at 2,002 ticks of 24000,
+    // and ffprobe starts the file at 83,417 µs. The video alone moves back by
+    // its start, and the offset rounds to 0. ffmpeg takes the file's start
+    // off at its tick, so frame 12 lies 500.5 ms after it
+    let start = nanos_of_nearest_tick(83_417, 24_000);
+    assert_eq!(start, 83_416_666);
+    let moved = -83_416_666;
+    let frame = (14_014 * 1_000_000_000 / 24_000 + moved) as u64;
+    assert_eq!(in_ticks(frame, moved + start, 0), 501);
+
+    // a sample decoded at 11,011 ticks, shown 2,002 later, in an edit from
+    // 1,001: the reader truncates each part, and times it 1 ns before the
+    // 500.5 ms ffmpeg counts in ticks
+    let nanos = |ticks: u64| ticks * 1_000_000_000 / 24_000;
+    let frame = nanos(11_011) + nanos(2_002) - nanos(1_001);
+    assert_eq!(frame, 500_499_999);
+    assert_eq!(in_ticks(frame, 0, 0), 501);
+    assert_eq!(
+        encoded_millis(frame, matroska, 0),
+        500,
+        "counted in nanoseconds"
+    );
 }
 
 #[test]

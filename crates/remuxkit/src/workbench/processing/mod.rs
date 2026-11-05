@@ -391,7 +391,7 @@ pub(super) fn edited(
     match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
     // the pane leaves out the sections beside an encode that keeps the
     // metadata from changing, and their sets go with them
-    if !encode_allows_metadata_changes(Some(&video), &probe.container) {
+    if !encode_allows_metadata_changes(probed, Some(&video), &probe.container) {
         (video.dolby_vision, video.hdr10plus) = (None, None);
     }
 
@@ -1313,7 +1313,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         offer @ Offer::DolbyVision { .. } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
-            if !encode_allows_metadata_changes(video, &probe.container) {
+            if !encode_allows_metadata_changes(probed, video, &probe.container) {
                 return None;
             }
 
@@ -1345,7 +1345,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
-            if !encode_allows_metadata_changes(video, &probe.container) {
+            if !encode_allows_metadata_changes(probed, video, &probe.container) {
                 return None;
             }
 
@@ -1474,13 +1474,13 @@ mod tests {
     use remuxkit_core::changes::{Change, TransformChange, changes};
     use remuxkit_core::probe::{
         BitstreamInfo, ColorInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, HdrMetadataFile,
-        RpuInfo, Track,
+        Mp4Facts, RpuInfo, Track,
     };
     use remuxkit_core::span::Role;
     use remuxkit_core::spec::{Extraction, TrackTransform, VideoEncoder};
     use remuxkit_core::testing::{
         as_av1_track, brighter_fel, dolby_vision_7, green_mile_in_av1, green_mile_in_ivf, hdr10,
-        info, matroska_info, mp4_pass_facts, wide_pq_dolby_vision,
+        info, matroska_info, mp4_carry_facts, mp4_pass_facts, wide_pq_dolby_vision,
     };
 
     /// A Matroska file holding the profile 7 FEL track
@@ -1990,37 +1990,61 @@ mod tests {
         );
     }
 
-    /// An MP4 file holding the profile 7 FEL track, which remuxkit's MP4
-    /// reader serves for the pass
-    fn mp4_probe() -> MediaInfo {
+    /// An MP4 file holding the profile 7 FEL track, of which remuxkit's MP4
+    /// reader says `facts`
+    fn mp4_probe(facts: Mp4Facts) -> MediaInfo {
         let mut probe = info(vec![dolby_vision_7(0)]);
         probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!()
         };
-        video.common.mp4 = Some(mp4_pass_facts());
+        video.common.mp4 = Some(facts);
         probe
     }
 
-    /// An encode of an MP4 track keeps its Dolby Vision and HDR10+ from
-    /// changing. The encode drops the sets, as the pane leaves the sections
-    /// out beside it
+    /// An encode of an MP4 track that the reader does not serve for the
+    /// carry keeps its Dolby Vision and HDR10+ from changing. The encode
+    /// drops the sets, as the pane leaves the sections out beside it. A
+    /// track the reader serves for the carry keeps them across its encode
     #[test]
     fn an_encode_of_an_mp4_track_drops_its_dolby_vision_and_hdr10plus_sets() {
-        let (probe, none) = (mp4_probe(), HdrMetadataFiles::new());
+        let none = HdrMetadataFiles::new();
+        let probe = mp4_probe(mp4_pass_facts());
+        let probed = probe.video(0).unwrap();
         let set = VideoIntents {
             hdr10plus: Some(Hdr10Plus::Drop),
             ..apply_to(&probe, &none, None, VideoEdit::DolbyVision(true))
         };
         assert!(set.dolby_vision.is_some());
-        assert!(encode_allows_metadata_changes(Some(&set), &probe.container));
+        assert!(encode_allows_metadata_changes(
+            probed,
+            Some(&set),
+            &probe.container
+        ));
 
-        let encoded = apply_to(&probe, &none, Some(set), VideoEdit::Encode(true));
+        let encoded = apply_to(&probe, &none, Some(set.clone()), VideoEdit::Encode(true));
         assert!(encoded.encode.is_some());
         assert_eq!(encoded.dolby_vision, None);
         assert_eq!(encoded.hdr10plus, None);
         let encoded = Some(&encoded);
-        assert!(!encode_allows_metadata_changes(encoded, &probe.container));
+        assert!(!encode_allows_metadata_changes(
+            probed,
+            encoded,
+            &probe.container
+        ));
+
+        // the encode drops the layer, so the target becomes one without it
+        let carried = mp4_probe(mp4_carry_facts());
+        let encoded = apply_to(&carried, &none, Some(set), VideoEdit::Encode(true));
+        let target = encoded.dolby_vision.as_ref().map(|dv| dv.target);
+        assert_eq!(target, Some(DvTarget::Profile81));
+        assert_eq!(encoded.hdr10plus, Some(Hdr10Plus::Drop));
+        let probed = carried.video(0).unwrap();
+        assert!(encode_allows_metadata_changes(
+            probed,
+            Some(&encoded),
+            &carried.container
+        ));
     }
 
     #[test]
