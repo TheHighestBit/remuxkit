@@ -6,13 +6,15 @@ use std::path::Path;
 use super::av1::av1_track_start;
 use super::mp4_answers::{MkvmergeMislabel, Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
 use super::{
-    FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackStart, member,
+    FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackHeader,
+    TrackStart, member,
 };
 use crate::dovi::hevc_start_of_record;
 use crate::matroska::{Frame, FrameBuf};
 use crate::mp4::{
-    self, EntryError, EntryRefusal, FourCc, MatroskaEntry, MediaFacts, Move, Movie, Mp4Error,
-    Packing, PayloadChange, Refusal, TrackClock, projection_pose,
+    self, Colour, EntryError, EntryRefusal, FourCc, MatroskaEntry, MediaFacts, Move, Movie,
+    Mp4Error, Packing, PayloadChange, Refusal, TrackClock, colr_colour, display_size,
+    projection_pose, specified_colour,
 };
 use crate::spec::VideoCodec;
 
@@ -42,6 +44,10 @@ pub(super) struct Mp4TrackRead {
     title: Option<String>,
     /// From `tkhd`'s matrix times the movie's
     pose: Option<ProjectionPose>,
+    /// From the `colr` of the track's sample entry
+    colour: Option<Colour>,
+    /// From `tkhd`'s width and height (`mp4::display_size`)
+    display_size: Option<(u32, u32)>,
     /// What the reader serves of the track
     facts: Mp4Facts,
     /// What the start of an HEVC or AV1 track's stream says
@@ -116,6 +122,8 @@ fn read_track<R: Read + Seek>(
         frames,
         title: track.name.as_deref().and_then(track_name),
         pose: projection_pose(&track.header.matrix, &movie.matrix),
+        colour: colr_colour(&track.entry),
+        display_size: display_size(track),
         facts: mp4_facts(track, entry, clock.as_ref(), codec, rpu),
         start,
     })
@@ -408,9 +416,27 @@ fn attach_track(track: &mut Track, read: &mut Vec<Mp4TrackRead>) -> Option<Track
     common.mp4 = Some(tied.facts);
     if let Track::Video(video) = track {
         video.pose = tied.pose;
+        video.display_size = tied.display_size;
+        video.header = Some(colr_header(tied.colour));
     }
 
     tied.start
+}
+
+/// The header of an MP4 video whose `colr` holds `colour`. It holds the
+/// colour mkvmerge writes of the track: the primaries, the transfer
+/// characteristics and the matrix coefficients, each but a value that
+/// leaves it unspecified. mkvmerge writes no range of an MP4 track
+/// (`r_qtmp4.cpp:2981-2991`)
+fn colr_header(colour: Option<Colour>) -> TrackHeader {
+    let specified = |field: fn(Colour) -> u16| colour.map(field).and_then(specified_colour);
+
+    TrackHeader {
+        color_primaries: specified(|colour| colour.primaries),
+        color_transfer_characteristics: specified(|colour| colour.transfer),
+        color_matrix_coefficients: specified(|colour| colour.matrix),
+        ..TrackHeader::default()
+    }
 }
 
 /// The track_ID of a stream ffprobe printed as `stream`. ffprobe prints

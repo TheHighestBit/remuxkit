@@ -25,9 +25,9 @@ pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
     Encode, Hdr10Plus, Intents, KeptRpus, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
     SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
-    carries_rpu, class_offers, default_layout, encode_rules_out, kbps_label, kept_rpus, offers,
-    output_codec, quality_label, starting_rpu, target_for_named_profile, targets, webm_rules_out,
-    written_stream_targets,
+    carries_rpu, class_offers, default_layout, encode_allows_metadata_changes, encode_rules_out,
+    kbps_label, kept_rpus, offers, output_codec, quality_label, starting_rpu,
+    target_for_named_profile, targets, webm_rules_out, written_stream_targets,
 };
 pub(crate) use transform::{
     carries_rpu_or_hdr10plus, drops_own_rpus_for_webm, encode_carries_dynamic_metadata,

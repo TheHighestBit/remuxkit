@@ -9,8 +9,9 @@ use hevc_parser::hevc::{
 use hevc_parser::io::IoProcessor;
 
 use super::bare_hevc::{self, Counted};
-use super::matroska::{Record, Source, units};
+use super::matroska::{Record, units};
 use super::obu::{self, DynamicMetadata};
+use super::source::Source;
 use super::{CHUNK, Nal, NalBuf, StreamFormat, T35, TemporalUnit, Unit, rpu_info, sei, sps, t35};
 use crate::matroska::Frame;
 use crate::probe::colour_names::sample_location_name;
@@ -42,7 +43,9 @@ pub(crate) struct HevcStart {
 /// number of a Matroska file's track, and `None` picks its first HEVC
 /// track. A value is `None` when the stream does not give it, or the file
 /// cannot be read. Every value is `None` for an IVF file, which holds AV1
-/// alone. The probe reads the first unit of an AV1 track itself
+/// alone. The probe reads the first unit of an AV1 track itself. Every
+/// value is `None` for an MP4 file too: the probe reads an MP4 track's
+/// start with the file's movie (`probe::mp4_tracks`)
 pub(crate) fn hevc_track_start(
     input: &Path,
     format: StreamFormat,
@@ -51,7 +54,7 @@ pub(crate) fn hevc_track_start(
     match format {
         StreamFormat::Raw => bare_hevc_start(input),
         StreamFormat::Matroska => matroska_hevc_start(input, track),
-        StreamFormat::Ivf => HevcStart::default(),
+        StreamFormat::Ivf | StreamFormat::Mp4 => HevcStart::default(),
     }
 }
 

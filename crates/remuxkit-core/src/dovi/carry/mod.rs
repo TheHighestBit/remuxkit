@@ -20,10 +20,11 @@ use super::display_order::{Placed, Timestamps, display_numbers, is_irap};
 use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
 use super::ivf::{IvfUnitWriter, ivf_file, ivf_picture};
-use super::matroska::{Av1Source, Source, with_parameter_sets};
+use super::matroska::with_parameter_sets;
 use super::obu::{self, DynamicMetadata, MetadataEdit, SequenceHeader, UnitEdits};
 use super::rpu::PictureChange;
 use super::sei::Sei;
+use super::source::{Av1Source, Source};
 use super::t35::Av1RpuSize;
 use super::writer::{AnnexBWriter, UnitTime, UnitWriter};
 use super::{

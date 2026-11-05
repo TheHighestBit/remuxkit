@@ -94,9 +94,11 @@ fn check_tracks<'a>(
 
         let clock = TrackClock::of(track, movie.timescale, entry.packing)
             .map_err(|refusal| refused(format!("cannot be read: {refusal}")))?;
-        let source_track = SourceTrack::from_entry(&entry.track_entry_data(request.number))?;
+        let data = entry.track_entry_data(request.number);
+        let source_track = SourceTrack::from_entry(&data)?;
         checked.push(check_track(
             request,
+            &data,
             &source_track,
             Decoder::default(),
             taken,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use super::test_streams::ogg_pages;
-use super::{SourceContainer, SourceExtraction, TrackExtraction, extract};
+use super::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile, extract};
 use crate::dovi::write_real_source;
 use crate::fel::compose_track_tests::DualLayerSource;
 use crate::mp4::{MatroskaEntry, MediaFacts, Move, Movie, TrackClock};
@@ -71,6 +71,7 @@ fn extracted_by_remuxkit(input: &Path, place: usize, path: &Path) {
             number: entry.track_id.into(),
             label: place.to_string(),
             path: path.to_owned(),
+            file: TrackFile::OfCodec,
         }],
         attachments: Vec::new(),
     };

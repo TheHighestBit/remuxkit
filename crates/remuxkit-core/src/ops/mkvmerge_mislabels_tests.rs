@@ -422,14 +422,15 @@ fn a_track_of_an_mp4_without_a_name_borrows_none() {
 }
 
 /// mkvmerge writes the copy of a track the reader does not extract as
-/// `A_QUICKTIME`. Dolby Vision AVC is written as `V_QUICKTIME`. The plan
-/// says so, but not of a track the output encodes or relabels
+/// `A_QUICKTIME`, or as `V_QUICKTIME` for Dolby Vision AVC. The plan says
+/// so, but not of a track the output encodes or relabels
 #[test]
 fn a_track_mkvmerge_writes_mislabelled_is_warned_of() {
     let mut probe = late_audio("A_TRUEHD", QUICKTIME);
     facts_mut(&mut probe, 1).extraction = Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1);
     probe.tracks[0].common_mut().unwrap().codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
     facts_mut(&mut probe, 0).mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeVideo);
+    facts_mut(&mut probe, 0).extraction = Mp4Answer::Refused(Mp4Refusal::NoTrack);
     let mislabelled = |spec: &RemuxSpec, probe: &MediaInfo| -> Vec<Warning> {
         let found = warnings(spec, &plan_context(probe));
         let mislabels = found.into_iter().filter(|warning| {
@@ -577,14 +578,16 @@ fn verify_fails_a_track_passed_through_as_quicktime_unexpectedly() {
     assert_eq!(remux::verify(&spec, &context, &passed_through), Vec::new());
 }
 
-/// Verify accepts the passthrough the plan warned of: a Dolby Vision AV1
-/// copy as `V_QUICKTIME`, and an audio entry mkvmerge has no packetizer of
-/// as `A_QUICKTIME`. A passthrough of the other kind is unexpected
+/// Verify accepts the passthrough the plan warned of: a copy as
+/// `V_QUICKTIME` of a Dolby Vision AV1 track the reader does not extract,
+/// and an audio entry mkvmerge has no packetizer of as `A_QUICKTIME`. A
+/// passthrough of the other kind is unexpected
 #[test]
 fn verify_accepts_a_passthrough_the_plan_warned_of() {
     let mut probe = late_audio("A_AC3", None);
     probe.tracks[0].common_mut().unwrap().codec_id = Some("V_AV1".to_owned());
     facts_mut(&mut probe, 0).mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeVideo);
+    facts_mut(&mut probe, 0).extraction = Mp4Answer::Refused(Mp4Refusal::NoTrack);
     let audio = probe.tracks[1].common_mut().unwrap();
     audio.codec_id = None;
     audio.mp4.as_mut().unwrap().mkvmerge_mislabel = QUICKTIME;

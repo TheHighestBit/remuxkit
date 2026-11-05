@@ -200,8 +200,9 @@ pub(crate) fn decode_args(
     hardware: Option<&HardwareDecoder>,
     p010_size: Option<(usize, usize)>,
 ) -> Vec<OsString> {
+    // the feed sends an MP4 track as a Matroska stream of its own
     let demuxer = match format {
-        StreamFormat::Matroska => "matroska",
+        StreamFormat::Matroska | StreamFormat::Mp4 => "matroska",
         StreamFormat::Raw => "hevc",
         StreamFormat::Ivf => "ivf",
     };

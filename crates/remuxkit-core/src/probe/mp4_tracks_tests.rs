@@ -8,7 +8,7 @@ use std::path::Path;
 use super::mp4_tracks::{read_tracks_from, stream_track_id, track_name};
 use super::{
     DvProfile, Enhancement, FfprobeValue, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer,
-    Mp4Facts, Mp4Feature, Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackKind,
+    Mp4Facts, Mp4Feature, Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackHeader, TrackKind,
     UnreadByMkvmerge,
 };
 use crate::changes::{Change, TransformChange, changes};
@@ -444,6 +444,37 @@ fn the_dolby_vision_video_mkvmerge_would_pass_through_is_named() {
         assert!(common(track).codec_id.is_some(), "{fourcc} has an entry");
         assert_eq!(facts(track).mkvmerge_mislabel, *mislabel, "{fourcc}");
     }
+}
+
+/// An MP4 video has the colour of its `colr` as mkvmerge writes it: no
+/// value that leaves a field unspecified, and no range. It has the display
+/// size of its `tkhd` where that differs from its picture's
+#[test]
+fn an_mp4_video_has_the_colour_and_the_display_size_mkvmerge_gives_it() {
+    // BT.2020 primaries, PQ, an unspecified matrix, full range
+    let colr = [&b"nclx"[..], &[0, 9, 0, 16, 0, 2, 0x80]].concat();
+    let video = |track_id, (width, height)| {
+        let mut video = hevc_track(&[IDR]);
+        let boxes = [mp4_box(b"hvcC", &hvcc(&[AMF_SPS])), mp4_box(b"colr", &colr)];
+        video.entries = vec![visual_entry(b"hvc1", 64, 48, &boxes)];
+        (video.track_id, video.width, video.height) = (track_id, width, height);
+
+        video
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let info = probed_mp4(dir.path(), vec![video(1, (96, 48)), video(2, (64, 48))]);
+
+    let shown = |number| match numbered(&info, number) {
+        Track::Video(video) => (video.header.clone(), video.display_size),
+        _ => panic!("track {number} is video"),
+    };
+    let header = TrackHeader {
+        color_primaries: Some(9),
+        color_transfer_characteristics: Some(16),
+        ..TrackHeader::default()
+    };
+    assert_eq!(shown(1), (Some(header.clone()), Some((96, 48))));
+    assert_eq!(shown(2), (Some(header), None));
 }
 
 /// A track whose `tkhd` lacks the enabled mark is not enabled

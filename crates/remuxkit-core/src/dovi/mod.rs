@@ -14,6 +14,9 @@ mod generate;
 mod inject;
 mod ivf;
 mod matroska;
+mod mp4_source;
+#[cfg(test)]
+mod mp4_source_tests;
 mod obu;
 #[cfg(test)]
 mod obu_static_hdr10_tests;
@@ -27,6 +30,7 @@ mod rewrite_av1_tests;
 mod rpu;
 mod sei;
 mod sequence_facts;
+mod source;
 mod sps;
 mod t35;
 mod writer;
@@ -50,9 +54,7 @@ pub(crate) use ivf::{
     most_empty_steps_at_a_frame_rate, retime_ivf_frames, whole_ivf_frame_times,
 };
 use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
-pub(crate) use matroska::{
-    Av1Source, Av1TrackStart, Record, Source, length_prefixed_units, read_av1_track_start,
-};
+pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};
 pub(crate) use obu::{
     Av1c, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, TEMPORAL_DELIMITER, TypedMetadata,
     av1c_without_dynamic_metadata, is_scalable_unit, obus, starts_with_temporal_delimiter,
@@ -77,6 +79,7 @@ pub(crate) use rpu::rpu_info;
 #[cfg(test)]
 pub(crate) use sei::static_hdr10_nals;
 pub(crate) use sequence_facts::sequence_facts;
+pub(crate) use source::{Av1Source, Source};
 #[cfg(test)]
 pub(crate) use sps::tests::AMF_SPS;
 #[cfg(test)]
@@ -168,6 +171,9 @@ pub(crate) enum StreamFormat {
     Matroska,
     /// A bare AV1 stream in IVF
     Ivf,
+    /// An MP4 or a QuickTime file, read by remuxkit's MP4 reader. A pass
+    /// reads it and writes no file of it
+    Mp4,
 }
 
 impl StreamFormat {
@@ -177,6 +183,7 @@ impl StreamFormat {
             StreamFormat::Raw => "hevc",
             StreamFormat::Matroska => "mkv",
             StreamFormat::Ivf => "ivf",
+            StreamFormat::Mp4 => "mp4",
         }
     }
 
@@ -186,11 +193,12 @@ impl StreamFormat {
             StreamFormat::Raw => "hevc",
             StreamFormat::Matroska => "matroska,webm",
             StreamFormat::Ivf => "ivf",
+            StreamFormat::Mp4 => "mov,mp4,m4a,3gp,3g2,mj2",
         }
     }
 
     /// The format of `container`. `None` for a file that is neither a bare
-    /// stream nor Matroska
+    /// stream, Matroska nor MP4
     pub(crate) fn of(container: &ContainerInfo) -> Option<StreamFormat> {
         if container.is_hevc_stream() {
             Some(StreamFormat::Raw)
@@ -198,6 +206,8 @@ impl StreamFormat {
             Some(StreamFormat::Matroska)
         } else if container.is_ivf() {
             Some(StreamFormat::Ivf)
+        } else if container.is_mp4() {
+            Some(StreamFormat::Mp4)
         } else {
             None
         }
@@ -209,8 +219,13 @@ impl StreamFormat {
 pub(crate) struct Conversion {
     pub(crate) input: PathBuf,
     pub(crate) format: StreamFormat,
-    /// The Matroska track number, `None` for a bare stream
+    /// The Matroska track number or the MP4 track_ID. `None` for a bare
+    /// stream
     pub(crate) track: Option<u64>,
+    /// The nanoseconds added to the times of an MP4 track's blocks after
+    /// its edit list: the job's move of the file's tracks. 0 for a file of
+    /// another format
+    pub(crate) moved_nanos: i64,
     /// How a message names the track: `video #0`
     pub(crate) name: String,
     /// `None` when the pass writes only the metadata files
@@ -231,6 +246,10 @@ pub(crate) struct Conversion {
     pub(crate) picture: Option<(u32, u32)>,
     /// The IVF file that mkvmerge muxed the Matroska input from
     pub(crate) muxed_ivf: Option<MuxedIvf>,
+    /// The file of the frames' times that the pass writes beside the bare
+    /// stream of an MP4 track, for mkvmerge. Without the file, mkvmerge
+    /// counts a bare stream's frames at one rate
+    pub(crate) timestamps: Option<PathBuf>,
     /// The track's own extraction, which the pass writes as IVF out of its
     /// Matroska copy. It is the IVF the pass writes of the track extracted
     /// alone
@@ -443,6 +462,9 @@ pub(crate) fn convert(
         (Some(path), StreamFormat::Matroska) => {
             copy_for_the_remux(conversion, injection, path, progress, cancel)?
         }
+        (Some(_), StreamFormat::Mp4) => {
+            return Err(Failure::Stream("a pass writes no MP4 file".to_owned()));
+        }
     };
     require_rpus(conversion.requires_rpus(), &summary)?;
 
@@ -450,12 +472,13 @@ pub(crate) fn convert(
 }
 
 /// Writes the Matroska copy `path` of the AV1 track that `conversion`
-/// converts, for the remux. A track that mkvmerge muxed from an IVF file
-/// also gets the timestamps file of that file's frames. Fails when the copy
-/// holds another number of frames than that file. The track's own
-/// extraction is written out of the copy once the copy is written. Returns
-/// what the pass counted, the copy's warnings, and the warning of an
-/// extraction whose frames leave steps empty
+/// converts, for the remux. An MP4 file's track is written as a Matroska
+/// file of its own. A track that mkvmerge muxed from an IVF file also gets
+/// the timestamps file of that file's frames. Fails when the copy holds
+/// another number of frames than that file. The track's own extraction is
+/// written out of the copy once the copy is written. Returns what the pass
+/// counted, the copy's warnings, and the warning of an extraction whose
+/// frames leave steps empty
 fn copy_for_the_remux(
     conversion: &Conversion,
     injection: Option<inject::Injection>,
@@ -469,8 +492,13 @@ fn copy_for_the_remux(
         None => 1.0,
     };
     let mut copying = |share: f32| progress(share * copy_share);
-    let (summary, mut warnings, blocks) =
-        rewrite::copy_converted_av1_track(conversion, injection, path, &mut copying, cancel)?;
+    let copy = match conversion.format {
+        StreamFormat::Mp4 => mp4_source::write_converted_av1_matroska,
+        StreamFormat::Matroska | StreamFormat::Raw | StreamFormat::Ivf => {
+            rewrite::copy_converted_av1_track
+        }
+    };
+    let (summary, mut warnings, blocks) = copy(conversion, injection, path, &mut copying, cancel)?;
 
     if let Some(muxed) = &conversion.muxed_ivf {
         let times = write_ivf_timestamps(&muxed.ivf, &muxed.timestamps, conversion.frame_rate)?;
@@ -492,14 +520,14 @@ fn copy_for_the_remux(
 
 /// The writer of the IVF file `path` that `conversion` writes. Its frames
 /// keep the times and the file header of an IVF input, or of the IVF file
-/// that mkvmerge muxed the input from. The frames of another Matroska track
-/// take their blocks' times. The header takes the picture size the probe
-/// reads, and a rate those times lie on
+/// that mkvmerge muxed the input from. The frames of another Matroska track,
+/// and of an MP4 track, take their blocks' times. The header takes the
+/// picture size the probe reads, and a rate those times lie on
 fn ivf_output(conversion: &Conversion, path: &Path) -> Result<IvfUnitWriter<File>, Failure> {
     let input = &conversion.input;
     let ivf_input = match conversion.format {
         StreamFormat::Ivf => Some(input),
-        StreamFormat::Matroska | StreamFormat::Raw => {
+        StreamFormat::Matroska | StreamFormat::Raw | StreamFormat::Mp4 => {
             conversion.muxed_ivf.as_ref().map(|muxed| &muxed.ivf)
         }
     };
@@ -509,7 +537,7 @@ fn ivf_output(conversion: &Conversion, path: &Path) -> Result<IvfUnitWriter<File
     }
 
     match conversion.format {
-        StreamFormat::Matroska => {
+        StreamFormat::Matroska | StreamFormat::Mp4 => {
             let picture = (conversion.picture).map(|(width, height)| (width.into(), height.into()));
             let out = ivf_file(path)?;
             IvfUnitWriter::fitting_rate(out, ivf_picture(picture)?, conversion.frame_rate)
@@ -577,7 +605,8 @@ fn write_copy_as_ivf(
     Ok(empty)
 }
 
-/// Runs `pass` over the track `conversion` reads, as its format stores it
+/// Runs `pass` over the track `conversion` reads, as its format stores it.
+/// The pass over an MP4 track writes the conversion's times file
 fn pass_over_track<W: UnitWriter>(
     conversion: &Conversion,
     pass: convert::Pass<W>,
@@ -591,6 +620,11 @@ fn pass_over_track<W: UnitWriter>(
             matroska::matroska(input, conversion.track, pass, progress, cancel)
         }
         StreamFormat::Ivf => ivf::ivf(input, pass, progress, cancel),
+        StreamFormat::Mp4 => {
+            let (track, moved) = (conversion.track, conversion.moved_nanos);
+            let timestamps = conversion.timestamps.as_deref();
+            mp4_source::mp4(input, track, moved, timestamps, pass, progress, cancel)
+        }
     }
 }
 
@@ -759,6 +793,7 @@ mod tests {
             input: input.clone(),
             format: StreamFormat::Raw,
             track: None,
+            moved_nanos: 0,
             name: "video #0".to_owned(),
             output: Some(dir.path().join("out.hevc")),
             output_format: StreamFormat::Raw,
@@ -766,6 +801,7 @@ mod tests {
             frame_rate: None,
             picture: None,
             muxed_ivf: None,
+            timestamps: None,
             extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
@@ -795,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_stream_and_a_matroska_file_have_their_formats() {
+    fn a_bare_stream_a_matroska_and_an_mp4_file_have_their_formats() {
         let format = |name: &str| {
             StreamFormat::of(&ContainerInfo {
                 format: Some(name.to_owned()),
@@ -805,7 +841,8 @@ mod tests {
         assert_eq!(format("hevc"), Some(StreamFormat::Raw));
         assert_eq!(format("matroska,webm"), Some(StreamFormat::Matroska));
         assert_eq!(format("ivf"), Some(StreamFormat::Ivf));
-        assert_eq!(format("mov,mp4,m4a,3gp,3g2,mj2"), None);
+        assert_eq!(format("mov,mp4,m4a,3gp,3g2,mj2"), Some(StreamFormat::Mp4));
+        assert_eq!(format("mpegts"), None);
     }
 
     #[test]
@@ -826,6 +863,7 @@ mod tests {
             input: input.clone(),
             format: StreamFormat::Matroska,
             track: Some(1),
+            moved_nanos: 0,
             name: "video #0".to_owned(),
             output: Some(dir.path().join("out.hevc")),
             output_format: StreamFormat::Raw,
@@ -833,6 +871,7 @@ mod tests {
             frame_rate: None,
             picture: None,
             muxed_ivf: None,
+            timestamps: None,
             extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
@@ -899,6 +938,7 @@ mod tests {
             input: clip.into(),
             format: StreamFormat::Matroska,
             track: None,
+            moved_nanos: 0,
             name: "video #0".to_owned(),
             output: Some(dir.path().join("ours.hevc")),
             output_format: StreamFormat::Raw,
@@ -906,6 +946,7 @@ mod tests {
             frame_rate: None,
             picture: None,
             muxed_ivf: None,
+            timestamps: None,
             extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,

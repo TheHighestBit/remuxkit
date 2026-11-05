@@ -17,6 +17,7 @@ use super::wav::{WavFormat, WavWriter};
 use super::webvtt::WebVttWriter;
 use super::{DecodedFrame, Decoder, ExtractError, SourceTrack};
 use crate::dovi::Record;
+use crate::matroska::OneTrackMatroska;
 
 /// How a track's frames go into its file
 pub(super) enum Framing {
@@ -47,6 +48,11 @@ pub(super) enum Framing {
     },
     Pgs,
     VobSub(VobSubIndex),
+    /// A Matroska file of the track alone, under the data of the track's
+    /// entry
+    Matroska {
+        entry: Vec<u8>,
+    },
 }
 
 impl Framing {
@@ -137,6 +143,7 @@ pub(super) enum Writer<W: Write> {
     WebVtt(WebVttWriter<W>),
     Pgs(PgsWriter<W>),
     VobSub(VobSubWriter<W>),
+    Matroska(OneTrackMatroska<W>),
 }
 
 impl<W: Write + Seek> Writer<W> {
@@ -164,6 +171,7 @@ impl<W: Write + Seek> Writer<W> {
             Framing::WebVtt { header } => Writer::WebVtt(WebVttWriter::new(out, &header)?),
             Framing::Pgs => Writer::Pgs(PgsWriter { out }),
             Framing::VobSub(index) => Writer::VobSub(VobSubWriter::new(out, index)),
+            Framing::Matroska { entry } => Writer::Matroska(OneTrackMatroska::new(out, &entry)?),
         })
     }
 
@@ -183,6 +191,12 @@ impl<W: Write + Seek> Writer<W> {
             Writer::WebVtt(writer) => writer.frame(frame)?,
             Writer::Pgs(writer) => writer.frame(frame)?,
             Writer::VobSub(writer) => writer.frame(frame)?,
+            Writer::Matroska(writer) => {
+                let time = u64::try_from(frame.timestamp).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "a frame lies before 0")
+                })?;
+                writer.frame(time, frame.data, frame.keyframe)?;
+            }
         }
 
         Ok(())
@@ -225,6 +239,7 @@ impl<W: Write + Seek> Writer<W> {
             Writer::WebVtt(writer) => writer.out,
             Writer::Pgs(writer) => writer.out,
             Writer::VobSub(writer) => writer.finish()?,
+            Writer::Matroska(writer) => writer.finish()?,
         };
         out.flush()?;
 

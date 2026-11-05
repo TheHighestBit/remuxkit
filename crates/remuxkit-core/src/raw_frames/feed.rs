@@ -59,6 +59,11 @@ pub(crate) fn feed(
         }
         (StreamFormat::Raw, _) => feed_stream(track, stdin, &mut count, &mut report)?,
         (StreamFormat::Ivf, _) => feed_ivf(track, stdin, &mut count, &mut report)?,
+        // TODO: step 9 (the measure) feeds an MP4 track from remuxkit's MP4 reader
+        (StreamFormat::Mp4, _) => {
+            let failure = Failure::Stream("the feed reads no MP4 file".to_owned());
+            return Err(FeedFailure::Source(failure));
+        }
     }
 
     Ok(count)

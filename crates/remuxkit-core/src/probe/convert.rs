@@ -383,6 +383,7 @@ impl From<RawStream> for Track {
                     sample_aspect: sample_aspect(&raw),
                     turned_by_container: turned_by_container(&raw),
                     pose: None, // from remuxkit's own read of an MP4 file, attached later
+                    display_size: None, // from that read too
                     pix_fmt: raw.pix_fmt.clone(),
                     bit_depth: raw
                         .bits_per_raw_sample

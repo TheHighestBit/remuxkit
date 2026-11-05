@@ -4,8 +4,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::super::ivf::{EmptySteps, IvfHeader, IvfWriter, ivf_frame_rate, ivf_side};
-use super::super::matroska::{Av1Source, Source, with_parameter_sets};
+use super::super::matroska::with_parameter_sets;
 use super::super::obu::SequenceHeader;
+use super::super::source::{Av1Source, Source};
 use super::super::writer::AnnexBWriter;
 use super::super::{CHUNK, Failure, Progress, StreamFormat};
 use super::{Carry, Carrying, clock_text, failed, require_mkvmerge_readable};

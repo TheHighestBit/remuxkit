@@ -31,6 +31,10 @@ mod object_type {
     pub(super) const VOBSUB: u8 = 0xE0;
 }
 
+/// A `colr` value that leaves a colour field unspecified. mkvmerge leaves
+/// such a field out (`r_qtmp4.cpp:2981-2991`)
+const UNSPECIFIED_COLOUR: u16 = 2;
+
 /// The Matroska TrackType of each kind of track
 const VIDEO_TRACK_TYPE: u64 = 1;
 const AUDIO_TRACK_TYPE: u64 = 2;
@@ -77,6 +81,8 @@ pub(crate) struct VideoFacts {
     /// From `colr`
     pub(crate) colour: Option<Colour>,
     pub(crate) pose: Option<ProjectionPose>,
+    /// From `tkhd` (`display_size`)
+    pub(crate) display_size: Option<(u32, u32)>,
     /// The duration of the most common `stts` delta, in nanoseconds. The
     /// IVF writer and the feed take it as the frame rate
     pub(crate) frame_duration: Option<u64>,
@@ -211,8 +217,9 @@ impl MatroskaEntry {
                 let facts = VideoFacts {
                     width: visual.width,
                     height: visual.height,
-                    colour: entry.child(b"colr").and_then(parse_colr),
+                    colour: colr_colour(entry),
                     pose: projection_pose(&track.header.matrix, &movie.matrix),
+                    display_size: display_size(track),
                     frame_duration: frame_duration.map(|nanos| nanos as u64),
                 };
                 (codec, MediaFacts::Video(facts))
@@ -727,6 +734,34 @@ fn first_sample<R: Read + Seek>(
     input.read_exact(&mut bytes)?;
 
     Ok(Some(bytes))
+}
+
+/// The colour of the `colr` of the sample entry `entry`. `None` without a
+/// `colr` of type `nclx` or `nclc`
+pub(crate) fn colr_colour(entry: &SampleEntry) -> Option<Colour> {
+    entry.child(b"colr").and_then(parse_colr)
+}
+
+/// `value`, a field of a `colr`, as Matroska stores it. `None` for a value
+/// that leaves the field unspecified
+pub(crate) fn specified_colour(value: u16) -> Option<u64> {
+    (value != UNSPECIFIED_COLOUR).then_some(value.into())
+}
+
+/// The size mkvmerge shows the picture of `track` at: the `tkhd` width and
+/// height, rounded to whole pixels. `None` when either is 0, when both
+/// equal the sample entry's, and for a track of no visual entry
+/// (`r_qtmp4.cpp:2966-2979`)
+pub(crate) fn display_size(track: &Track) -> Option<(u32, u32)> {
+    let EntryFields::Visual(visual) = &track.entry.fields else {
+        return None;
+    };
+    // 16.16 fixed point, at most 65,536 once rounded
+    let rounded = |fixed: u32| ((u64::from(fixed) + 0x8000) >> 16) as u32;
+    let (width, height) = (rounded(track.header.width), rounded(track.header.height));
+    let differs = width != u32::from(visual.width) || height != u32::from(visual.height);
+
+    (width != 0 && height != 0 && differs).then_some((width, height))
 }
 
 /// The values of the body of a `colr`. `None` for an ICC profile, or a body

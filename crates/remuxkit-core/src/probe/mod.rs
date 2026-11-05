@@ -127,7 +127,8 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         .collect();
     enrich(&mut info, &frames, &audio_frames, &[]);
     attach_track_starts(&mut info.tracks, track_starts);
-    // TODO: step 8 (the pass) reads an MP4 track's start once, here or in `read_track_starts`
+    // the container read holds an MP4 track's start, which
+    // `read_track_starts` does not read
     attach_track_starts(&mut info.tracks, mp4_starts);
     if info.container.is_ivf() {
         set_ivf_length_from_frame_times(input, &mut info).await;
@@ -207,10 +208,13 @@ pub async fn detect_crop(
 ///   gets those of its sequence header and of its first unit's metadata
 ///   OBUs.
 /// - A bare HEVC stream gets its frame duration from its first SPS.
+///
+/// An MP4 file's tracks get none here. The probe reads their starts with
+/// the file's movie, in the container read
 async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackStart)> {
-    // TODO: step 8 (the pass) gives MP4 a `StreamFormat`, and the container read holds an MP4 track's start
-    let Some(format) = StreamFormat::of(&info.container) else {
-        return Vec::new();
+    let format = match StreamFormat::of(&info.container) {
+        Some(StreamFormat::Mp4) | None => return Vec::new(),
+        Some(format) => format,
     };
     let videos = info.tracks.iter().filter_map(|t| match t {
         Track::Video(v) => Some(v),
@@ -230,8 +234,11 @@ async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackS
                 }
                 (VideoCodec::Av1, StreamFormat::Matroska, None) => TrackStart::default(),
                 (VideoCodec::Av1, StreamFormat::Ivf, _) => av1::read_ivf_track_start(&input),
-                // a bare stream of this format is HEVC
-                (VideoCodec::Av1, StreamFormat::Raw, _) => TrackStart::default(),
+                // a bare stream of this format is HEVC. An MP4 file is read
+                // with its movie
+                (VideoCodec::Av1, StreamFormat::Raw | StreamFormat::Mp4, _) => {
+                    TrackStart::default()
+                }
                 (VideoCodec::Hevc, format, number) => {
                     let start = TrackStart::from(dovi::hevc_track_start(&input, format, number));
                     // without its number, a Matroska track's read is of the

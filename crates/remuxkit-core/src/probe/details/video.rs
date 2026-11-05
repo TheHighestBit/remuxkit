@@ -17,6 +17,7 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
         sample_aspect,
         turned_by_container,
         pose,
+        display_size,
         pix_fmt,
         bit_depth,
         profile,
@@ -77,6 +78,9 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
     picture.maybe("container crop", cropping.map(crop_text));
     let (shown_width, shown_height) = video.shown_size();
     picture.text("shown size", format!("{shown_width}×{shown_height}"));
+    if let Some((width, height)) = display_size {
+        picture.text("display size", format!("{width}×{height}"));
+    }
     picture.maybe(
         "pixel aspect",
         sample_aspect.map(|r| format!("{}:{}", r.num, r.den)),

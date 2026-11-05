@@ -37,21 +37,24 @@ use std::io;
 
 pub(crate) use self::{
     clock::{CarryEditRefusal, Move, Packing, TrackClock},
-    entry::{EntryError, EntryRefusal, MatroskaEntry, MediaFacts, projection_pose},
+    enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
+    entry::{
+        Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, colr_colour, display_size,
+        projection_pose, specified_colour,
+    },
     file_order::{FileOrderReader, TrackBlocks},
     movie::{Movie, Refusal, Track},
     payload::PayloadChange,
     sample_tables::SampleCountMismatch,
 };
 
-// TODO: steps 8 to 11 use the rest of the reader through these
+// TODO: steps 9 to 11 use the rest of the reader through these
 #[allow(unused_imports)]
 pub(crate) use self::{
     boxes::{ChildBox, FourCc},
     clock::{TimedBlock, TimedBlocks},
     edits::{EditList, EditRefusal, MediaEdit},
-    enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
-    entry::{AudioFacts, Colour, DolbyVisionRecord, VideoFacts},
+    entry::{AudioFacts, DolbyVisionRecord, VideoFacts},
     file_order::Mp4Frame,
     movie::{MediaHeader, TrackHeader, TrackReference},
     sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields},

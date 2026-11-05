@@ -32,7 +32,9 @@ pub(crate) use copy::{Block, Copier, CopyEdits};
 pub(crate) use edit::{
     AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place,
 };
-pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_start};
+pub(crate) use feed::{
+    FeedPart, OneTrackMatroska, read_track_entry, write_feed_frame, write_feed_start,
+};
 pub(crate) use identify::identify;
 pub(crate) use identity::{AttachedFile, ContentEncoding, Identity, TrackEntry};
 #[cfg(test)]
@@ -59,4 +61,14 @@ pub(crate) enum Error {
     /// back break the copy's rules
     #[error("{0}")]
     Format(String),
+}
+
+/// An I/O error keeps its kind. A format error is invalid data
+impl From<Error> for io::Error {
+    fn from(error: Error) -> io::Error {
+        match error {
+            Error::Io(error) => error,
+            Error::Format(reason) => io::Error::new(io::ErrorKind::InvalidData, reason),
+        }
+    }
 }

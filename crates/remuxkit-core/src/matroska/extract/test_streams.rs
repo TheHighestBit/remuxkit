@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use super::{ExtractError, SourceExtraction, TrackExtraction, extract};
+use super::{ExtractError, SourceExtraction, TrackExtraction, TrackFile, extract};
 use crate::matroska::ebml::{vint_length, write_vint};
 use crate::matroska::id;
 use crate::testing::{Element, block, matroska};
@@ -213,6 +213,7 @@ pub(super) fn tracks_of(
         number,
         label: number.to_string(),
         path,
+        file: TrackFile::OfCodec,
     });
 
     SourceExtraction {

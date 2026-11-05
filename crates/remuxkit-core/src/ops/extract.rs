@@ -12,8 +12,8 @@ use crate::dovi::{self, IvfHeader};
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::matroska::extract::{
-    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, codec_in_wav,
-    holds_times, route, unread_encoding,
+    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, TrackFile,
+    codec_in_wav, holds_times, route, unread_encoding,
 };
 use crate::plan::PlanContext;
 use crate::probe::{
@@ -128,6 +128,7 @@ pub(crate) fn nodes(
                             number,
                             label: track.to_string(),
                             path: path.clone(),
+                            file: TrackFile::OfCodec,
                         });
                         in_process_writes.extend(e.files(spec, probes));
                     }
@@ -152,6 +153,7 @@ pub(crate) fn nodes(
             number: relabelled.number,
             label: relabelled.track.to_string(),
             path: relabelled.path.clone(),
+            file: relabelled.file,
         });
         in_process_writes.push(relabelled.path.clone());
     }

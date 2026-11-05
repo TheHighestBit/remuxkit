@@ -258,14 +258,14 @@ mod tests {
     use crate::theme::Theme;
     use crate::{Kind, parse_dolby_vision};
     use remuxkit_core::plan::plan;
-    use remuxkit_core::probe::{DvProfile, Mp4Answer, Mp4Refusal, Track};
+    use remuxkit_core::probe::{DvProfile, Mp4Answer, Mp4Facts, Mp4Refusal, Track};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, Downmix, Encode, Preset, SpecError, VideoCodec, VideoEncode,
         VideoEncoder,
     };
     use remuxkit_core::testing::{
-        attachment, audio, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0,
-        info, mp4_extraction_facts, plan_context, subtitle, video,
+        attachment, audio, dolby_vision_7, fixture, green_mile_in_av1, green_mile_in_ivf,
+        green_mile_in_p10_0, info, mp4_extraction_facts, plan_context, subtitle, video,
     };
 
     fn extract_opts() -> ExtractOpts {
@@ -818,6 +818,56 @@ mod tests {
         assert!(
             err.to_string().contains("no extractable subtitle track"),
             "got: {err}"
+        );
+    }
+
+    /// remuxkit's MP4 reader serves an MP4 video for the pass. Its converted
+    /// RPUs are extracted, and so is its converted stream. A refusal names
+    /// the reader's reason
+    #[test]
+    fn an_mp4_video_gives_its_rpus_and_its_conversion() {
+        let mut mp4 = info(vec![dolby_vision_7(0)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let served = Mp4Facts {
+            pass: Mp4Answer::Served,
+            ..mp4_extraction_facts(Mp4Answer::Served)
+        };
+        if let Track::Video(video) = &mut mp4.tracks[0] {
+            video.common.number = Some(1);
+            video.common.mp4 = Some(served);
+        }
+        let mut opts = extract_opts();
+        let video = TrackRef::input(0);
+        opts.extract_rpus = vec![(ExtractRef::Rpu(video), None)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
+
+        let spec = build_spec(from_ref(&mp4), "movies/in.mp4".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("movies/in.rpu.bin")]);
+        assert_eq!(spec.validate(&plan_context(&mp4)), Ok(()));
+        let mut stream = extract_opts();
+        stream.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
+        let spec = build_spec(from_ref(&mp4), "movies/in.mp4".into(), &stream).unwrap();
+        assert_eq!(paths(&spec), [Path::new("movies/in.hevc")]);
+        assert_eq!(spec.validate(&plan_context(&mp4)), Ok(()));
+
+        let refusal = Mp4Refusal::NoTrack;
+        if let Track::Video(video) = &mut mp4.tracks[0] {
+            video.common.mp4 = Some(Mp4Facts {
+                pass: Mp4Answer::Refused(refusal),
+                ..served
+            });
+        }
+        let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
+        let subject = ExtractRef::Rpu(video);
+        assert_eq!(
+            spec.validate(&plan_context(&mp4)),
+            Err(vec![
+                SpecError::ExtractMetadataMp4Refused { subject, refusal },
+                SpecError::TransformMp4Refused {
+                    track: video,
+                    refusal
+                },
+            ])
         );
     }
 

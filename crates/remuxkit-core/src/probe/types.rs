@@ -543,6 +543,11 @@ pub struct VideoTrack {
     /// container than MP4
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<ProjectionPose>,
+    /// The width and height mkvmerge shows the picture at, from an MP4
+    /// track's `tkhd`. `None` when they are the picture's own, and for a
+    /// track of another container than MP4
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_size: Option<(u32, u32)>,
     pub pix_fmt: Option<String>,
     pub bit_depth: Option<u8>, // from bits_per_raw_sample
     /// The codec profile the stream declares by ffprobe's name, such as
@@ -614,7 +619,9 @@ pub struct ProjectionPose {
 }
 
 /// What a video track's entry declares of its frames and its colour. On
-/// a bare HEVC stream, the frame duration its SPS gives
+/// a bare HEVC stream, the frame duration its SPS gives. On an MP4 track,
+/// the colour of its `colr` that mkvmerge writes: the primaries, the
+/// transfer characteristics and the matrix coefficients
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct TrackHeader {
     /// Nanoseconds a frame lasts

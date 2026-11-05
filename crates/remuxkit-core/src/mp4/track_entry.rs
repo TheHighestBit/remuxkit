@@ -1,11 +1,7 @@
-use super::entry::{AudioFacts, Colour, MatroskaEntry, MediaFacts, VideoFacts};
-use crate::matroska::BlockAdditionMapping;
+use super::entry::{AudioFacts, Colour, MatroskaEntry, MediaFacts, VideoFacts, specified_colour};
 use crate::matroska::ebml::{write_element, write_uint};
 use crate::matroska::id;
-
-/// A `colr` value that leaves a colour field unspecified. mkvmerge leaves
-/// such a field out (`r_qtmp4.cpp:2981-2991`)
-const UNSPECIFIED_COLOUR: u16 = 2;
+use crate::matroska::{BlockAdditionMapping, MappingEdits};
 
 /// Matroska's Range of limited and of full range video
 const BROADCAST_RANGE: u64 = 1;
@@ -15,8 +11,6 @@ const FULL_RANGE: u64 = 2;
 /// TrackEntry without Language is English
 const UNDETERMINED: &str = "und";
 
-// TODO: step 8 (the pass) and step 9 (the measure) feed MP4 tracks through it
-#[allow(dead_code)]
 impl MatroskaEntry {
     /// The data of a TrackEntry of the entry as track `number`, as the
     /// measure's feed copies a Matroska file's entry. It holds what
@@ -24,8 +18,16 @@ impl MatroskaEntry {
     /// lacing off, the language in both forms, the codec, a video track's
     /// frame duration, the Video or Audio master, and the mappings of the
     /// Dolby Vision record and of `hvcE`. The UID is the track_ID, which
-    /// is never 0
+    /// is never 0. A video's Colour also holds the Range an `nclx` states,
+    /// which mkvmerge leaves out
     pub(crate) fn track_entry_data(&self, number: u64) -> Vec<u8> {
+        self.track_entry_data_with(number, &MappingEdits::default())
+    }
+
+    /// `track_entry_data` with `mappings` made. The mappings of each type
+    /// it removes are left out. Its added mappings follow the entry's own,
+    /// after its MaxBlockAdditionID
+    pub(crate) fn track_entry_data_with(&self, number: u64, mappings: &MappingEdits) -> Vec<u8> {
         let mut data = Vec::new();
         write_uint(&mut data, id::TRACK_NUMBER, number);
         write_uint(&mut data, id::TRACK_UID, self.track_id.into());
@@ -61,7 +63,16 @@ impl MatroskaEntry {
                 id_type: u32::from_be_bytes(*b"hvcE").into(),
                 extra_data: hvce.clone(),
             });
-        for mapping in dolby_vision.iter().chain(&enhancement_layer) {
+        let kept = (dolby_vision.iter().chain(&enhancement_layer))
+            .filter(|mapping| !mappings.remove.contains(&mapping.id_type));
+        for mapping in kept {
+            mapping.write(&mut data);
+        }
+
+        if let Some(max) = mappings.max_block_addition_id {
+            write_uint(&mut data, id::MAX_BLOCK_ADDITION_ID, max);
+        }
+        for mapping in &mappings.add {
             mapping.write(&mut data);
         }
 
@@ -69,12 +80,17 @@ impl MatroskaEntry {
     }
 }
 
-/// The data of a Video master: the pixel size, and a Colour master of the
-/// `colr` values
+/// The data of a Video master: the pixel size, the display size of `tkhd`,
+/// and a Colour master of the `colr` values
 fn video_master(video: &VideoFacts) -> Vec<u8> {
     let mut master = Vec::new();
     write_uint(&mut master, id::PIXEL_WIDTH, video.width.into());
     write_uint(&mut master, id::PIXEL_HEIGHT, video.height.into());
+    if let Some((width, height)) = video.display_size {
+        write_uint(&mut master, id::DISPLAY_WIDTH, width.into());
+        write_uint(&mut master, id::DISPLAY_HEIGHT, height.into());
+    }
+
     if let Some(colour) = video.colour {
         write_element(&mut master, id::COLOUR, &colour_master(colour));
     }
@@ -87,8 +103,8 @@ fn video_master(video: &VideoFacts) -> Vec<u8> {
 fn colour_master(colour: Colour) -> Vec<u8> {
     let mut fields = Vec::new();
     let mut value = |field_id, value: u16| {
-        if value != UNSPECIFIED_COLOUR {
-            write_uint(&mut fields, field_id, value.into());
+        if let Some(value) = specified_colour(value) {
+            write_uint(&mut fields, field_id, value);
         }
     };
     value(id::MATRIX_COEFFICIENTS, colour.matrix);

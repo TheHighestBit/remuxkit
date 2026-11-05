@@ -183,6 +183,9 @@ fn conversion_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result 
         "stream",
         [format!("{:?}{}", c.format, track.unwrap_or_default())],
     )?;
+    if c.format == StreamFormat::Mp4 {
+        field(f, "mp4 move", [format!("{} ns", c.moved_nanos)])?;
+    }
     if let Some(dolby_vision) = &c.dolby_vision {
         field(f, "dolby vision", dolby_vision_lines(dolby_vision))?;
     }
@@ -205,8 +208,12 @@ fn written_stream_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Res
     }
 
     match c.output_format {
-        StreamFormat::Raw => Ok(()),
+        StreamFormat::Raw => match &c.timestamps {
+            Some(times) => field(f, "times", [format!("to {}", times.display())]),
+            None => Ok(()),
+        },
         StreamFormat::Ivf => field(f, "written", ["IVF"]),
+        StreamFormat::Mp4 => field(f, "written", ["MP4"]),
         StreamFormat::Matroska => {
             field(f, "written", ["Matroska, the track alone"])?;
             entry_edit_fields(f, &c.mappings, c.av1c_edit())?;

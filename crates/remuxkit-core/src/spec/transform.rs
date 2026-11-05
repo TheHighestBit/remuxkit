@@ -1113,10 +1113,10 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
             fel_default: default_fel_use(video, container),
         });
     }
-    // the pass reads HEVC and AV1, out of Matroska and a bare stream alone.
-    // It reads no unit of a scalable AV1 stream
-    // TODO: steps 8 (the pass) and 9 (the measure) ask the `Mp4Feature::Pass` answer
-    let read = container.is_matroska() || container.is_bare_stream();
+    // the pass reads HEVC and AV1, out of Matroska, a bare stream, and an
+    // MP4 track remuxkit's MP4 reader serves. It reads no unit of a
+    // scalable AV1 stream
+    let read = validate::pass_unread(&video.common, container).is_none();
     if !read || VideoCodec::of(video).is_none() || video.av1_scalable {
         return out;
     }
@@ -1200,6 +1200,20 @@ pub(crate) fn encode_carries_dynamic_metadata(
         Some(_) => container.is_matroska() && VideoCodec::of(video).is_some(),
         None => true,
     }
+}
+
+/// Whether the encode that `intents` asks lets the Dolby Vision and HDR10+
+/// of a track of a file in `container` change. The pass reads an MP4 track
+/// only for a job that does not encode it. True when `intents` asks for no
+/// encode
+pub fn encode_allows_metadata_changes(
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> bool {
+    let encoded = intents.is_some_and(|set| set.encode.is_some());
+
+    // TODO: step 10 (the carry) lets an MP4 track the carry serves change across its encode
+    !(encoded && container.is_mp4())
 }
 
 /// Whether the encode that `intents` asks of `video` rules `target` out

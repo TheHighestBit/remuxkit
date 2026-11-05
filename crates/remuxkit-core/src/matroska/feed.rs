@@ -1,10 +1,11 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Write};
 use std::path::Path;
 
 use super::copy::{read_data, skip, write_block};
 use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
+use super::info::APP;
 use super::track_start::{open_segment, track_entry};
 use super::{Error, Frame, FrameBuf};
 
@@ -42,6 +43,16 @@ pub(crate) fn write_feed_start(
     timestamp_scale: u64,
     entry: &[u8],
 ) -> Result<(), Error> {
+    let mut info = Vec::new();
+    write_uint(&mut info, id::TIMESTAMP_SCALE, timestamp_scale);
+
+    write_start(out, &info, entry)
+}
+
+/// Writes the EBML header, a Segment of unknown size, Info of the data
+/// `info`, and Tracks of one entry. `entry` is the entry's data, which
+/// keeps all but its TrackNumber. That becomes `FED_TRACK_NUMBER`
+fn write_start(out: &mut Vec<u8>, info: &[u8], entry: &[u8]) -> Result<(), Error> {
     let mut ebml = Vec::new();
     write_uint(&mut ebml, id::EBML_VERSION, 1);
     write_uint(&mut ebml, id::EBML_READ_VERSION, 1);
@@ -58,10 +69,7 @@ pub(crate) fn write_feed_start(
         size_length: 8,
     };
     segment.write(out);
-
-    let mut info = Vec::new();
-    write_uint(&mut info, id::TIMESTAMP_SCALE, timestamp_scale);
-    write_element(out, id::INFO, &info);
+    write_element(out, id::INFO, info);
 
     let mut tracks = Vec::new();
     let header = Header::new(id::TRACK_ENTRY, 0);
@@ -113,6 +121,51 @@ pub(crate) fn write_feed_frame(out: &mut Vec<u8>, timestamp: u64, frame: Frame, 
     out.extend_from_slice(&0_i16.to_be_bytes());
     out.push(if keyframe { KEYFRAME } else { 0 });
     out.extend_from_slice(frame);
+}
+
+/// A Matroska file of one track, written as a feed is. Its timestamp scale
+/// is 1, so each frame keeps its time to the nanosecond. matroska-demuxer
+/// reads no Info without a MuxingApp and a WritingApp, so its Info names
+/// remuxkit as both. mkvmerge reads it as any Matroska file
+pub(crate) struct OneTrackMatroska<W: Write> {
+    out: W,
+    /// The bytes of the cluster written last
+    cluster: Vec<u8>,
+}
+
+impl<W: Write> OneTrackMatroska<W> {
+    /// The file of the track whose entry's data is `entry`, written to
+    /// `out`. Its start is written at once
+    pub(crate) fn new(mut out: W, entry: &[u8]) -> Result<OneTrackMatroska<W>, Error> {
+        let mut info = Vec::new();
+        write_uint(&mut info, id::TIMESTAMP_SCALE, 1);
+        write_element(&mut info, id::MUXING_APP, APP.as_bytes());
+        write_element(&mut info, id::WRITING_APP, APP.as_bytes());
+        let mut start = Vec::new();
+        write_start(&mut start, &info, entry)?;
+        out.write_all(&start)?;
+
+        Ok(OneTrackMatroska {
+            out,
+            cluster: Vec::new(),
+        })
+    }
+
+    /// Writes `frame`, shown at `time` nanoseconds, in a cluster of its own.
+    /// `keyframe` sets the block's keyframe flag
+    pub(crate) fn frame(&mut self, time: u64, frame: Frame, keyframe: bool) -> io::Result<()> {
+        self.cluster.clear();
+        write_feed_frame(&mut self.cluster, time, frame, keyframe);
+
+        self.out.write_all(&self.cluster)
+    }
+
+    /// The file, flushed
+    pub(crate) fn finish(mut self) -> io::Result<W> {
+        self.out.flush()?;
+
+        Ok(self.out)
+    }
 }
 
 /// The data of the entry of track `number` in the Matroska file `path`.

@@ -3,7 +3,7 @@ use std::slice::from_ref;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
-    RpuInfo, Track, TrackKind, VideoTrack,
+    Mp4Answer, Mp4Facts, RpuInfo, Track, TrackKind, VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
@@ -12,8 +12,8 @@ use crate::spec::{
     VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::{
-    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, plan_context,
-    wide_pq_dolby_vision,
+    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_extraction_facts,
+    plan_context, wide_pq_dolby_vision,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -1095,13 +1095,22 @@ fn an_encode_carries_the_dolby_vision_and_hdr10plus_of_an_av1_source() {
     );
 }
 
+/// An MP4 track the reader serves for the pass takes an encode, and no
+/// Dolby Vision intent beside it
 #[test]
 fn an_mp4_track_takes_an_encode_and_no_dolby_vision_intent() {
-    let mp4 = in_mp4(profile_7());
+    let mut mp4 = in_mp4(profile_7());
+    let Track::Video(video) = &mut mp4.tracks[0] else {
+        unreachable!("track 0 is the video");
+    };
+    video.common.mp4 = Some(Mp4Facts {
+        pass: Mp4Answer::Served,
+        ..mp4_extraction_facts(Mp4Answer::Served)
+    });
     assert_eq!(refused(&mp4, encoded(x265(18))), []);
 
     let converted = encoded_to(x265(18), DvTarget::Profile81);
-    let error = SpecError::TransformNotMatroska { track: VIDEO };
+    let error = SpecError::TransformAcrossMp4Encode { track: VIDEO };
     assert_eq!(refused(&mp4, converted), from_ref(&error));
 }
 

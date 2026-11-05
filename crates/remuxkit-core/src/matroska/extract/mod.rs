@@ -108,6 +108,19 @@ pub(crate) struct TrackExtraction {
     /// The track as messages name it, such as `2` or `A0`
     pub(crate) label: String,
     pub(crate) path: PathBuf,
+    /// The kind of file `path` is
+    pub(crate) file: TrackFile,
+}
+
+/// The kind of file a track is extracted to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackFile {
+    /// The file format of the track's codec
+    OfCodec,
+    /// A Matroska file of the track alone, under the track's entry. Its
+    /// frames are as the source stores them, each at its time. mkvmerge
+    /// reads it in place of a track it would misread
+    Matroska,
 }
 
 /// An attachment to extract, and the file it goes to
@@ -232,7 +245,7 @@ fn extract_matroska(
             .ok_or_else(|| refused("is not in the file".to_owned()))?;
         let track = SourceTrack::from_entry(&entry)?;
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        checked.push(check_track(request, &track, decoder, &mut taken)?);
+        checked.push(check_track(request, &entry, &track, decoder, &mut taken)?);
     }
 
     let mut attached = Vec::with_capacity(extraction.attachments.len());
@@ -294,11 +307,12 @@ fn take_attachment_path(
     take_paths(taken, &name, std::slice::from_ref(&request.path))
 }
 
-/// `request`, a track whose entry gives `track` and whose frames `decoder`
-/// reads, checked for its file. The paths it takes go into `taken`. Fails
-/// for a codec with no file format
+/// `request`, a track whose entry's data is `entry`, checked for its file.
+/// The entry gives `track`, whose frames `decoder` reads. The paths it
+/// takes go into `taken`. Fails for a codec with no file format
 fn check_track(
     request: &TrackExtraction,
+    entry: &[u8],
     track: &SourceTrack,
     decoder: Decoder,
     taken: &mut Vec<(String, PathBuf)>,
@@ -307,7 +321,18 @@ fn check_track(
         track: request.label.clone(),
         reason,
     };
-    let framing = Framing::of(track, &decoder, &request.path).map_err(refused)?;
+    let framing = match request.file {
+        TrackFile::OfCodec => Framing::of(track, &decoder, &request.path).map_err(refused)?,
+        // the entry would declare encodings its decoded frames lack
+        TrackFile::Matroska if !track.encodings.is_empty() => {
+            return Err(refused(
+                "is encoded, and goes into no Matroska file of its own".to_owned(),
+            ));
+        }
+        TrackFile::Matroska => Framing::Matroska {
+            entry: entry.to_vec(),
+        },
+    };
     let files = framing.files(&request.path);
     take_paths(taken, &format!("track {}", request.label), &files)?;
 

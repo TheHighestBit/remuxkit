@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
 use super::inject::Injection;
-use super::matroska::{Av1Source, Record, units};
+use super::matroska::{Record, units};
 use super::obu::SequenceHeader;
+use super::source::Av1Source;
 use super::writer::FrameWriter;
 use super::{Conversion, Failure, Progress, require_rpus};
 use crate::matroska::{Block, Copier, CopyEdits, Frame, KeptTrack, OutputTrack};
@@ -373,6 +374,7 @@ pub(super) mod tests {
             input: input.to_owned(),
             format: StreamFormat::Matroska,
             track: Some(track),
+            moved_nanos: 0,
             name: "video #0".to_owned(),
             output: output.map(Path::to_owned),
             output_format: StreamFormat::Raw,
@@ -380,6 +382,7 @@ pub(super) mod tests {
             frame_rate: None,
             picture: None,
             muxed_ivf: None,
+            timestamps: None,
             extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,

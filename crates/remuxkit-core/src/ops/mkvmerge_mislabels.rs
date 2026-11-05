@@ -2,11 +2,15 @@ use std::path::PathBuf;
 
 use super::graph::Graph;
 use super::mkvmerge_move::{copy_start_nanos, moves_by_ffprobe_starts};
-use super::transform::{point_selection_at_scratch, scratch_probe};
+use super::remux::header_check;
+use super::transform::{converts_mp4_video, point_selection_at_scratch, scratch_probe};
 use crate::backends::mkvmerge::nearest_signed_millis;
+use crate::changes;
 use crate::job::Divergence;
-use crate::matroska::extract::{codec_in_wav, extension};
-use crate::probe::{AudioTrack, MediaInfo, MkvmergeMislabel, Mp4Answer, Track, TrackCommon};
+use crate::matroska::extract::{TrackFile, codec_in_wav};
+use crate::probe::{
+    AudioTrack, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer, Track, TrackCommon, VideoTrack,
+};
 use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection};
 
 /// How far the track of a scratch file may start from where verify expects
@@ -27,8 +31,24 @@ pub(crate) struct RelabelledTrack {
     pub(crate) track: TrackRef,
     /// The track's `tkhd` track_ID
     pub(crate) number: u64,
-    /// A `.thd` file of TrueHD, or a `.wav` file of PCM
+    /// A `.thd` file of TrueHD, a `.wav` file of PCM, or a `.mkv` file of
+    /// the video alone
     pub(crate) path: PathBuf,
+    /// The kind of file `path` is
+    pub(crate) file: TrackFile,
+}
+
+/// What mkvmerge reads of the scratch file of a relabelled track
+#[derive(Debug, Clone, Copy)]
+struct ScratchRead {
+    /// The CodecID mkvmerge writes of the file
+    codec_id: &'static str,
+    /// The file's format, as ffprobe names it
+    format: &'static str,
+    /// The kind of file the extraction writes
+    file: TrackFile,
+    /// The extension of the file's name
+    extension: &'static str,
 }
 
 /// Where verify expects the track of a scratch file to start
@@ -60,18 +80,19 @@ pub(super) fn relabelled_tracks(
             continue;
         };
         let number = probe.track(track.id).and_then(|(_, common)| common.number);
-        let codec_id = relabelled_codec_id(spec, probe, track);
-        let (Some(number), Some(ext)) = (number, codec_id.and_then(extension)) else {
+        let read = relabelled_codec_id(spec, probe, track).and_then(read_from_scratch);
+        let (Some(number), Some(read)) = (number, read) else {
             continue;
         };
 
         // the scratch files are named before any step is added, so they
         // share an index. The track tells them apart
-        let path = graph.scratch_path(&format!("{track}.{ext}"));
+        let path = graph.scratch_path(&format!("{track}.{}", read.extension));
         relabelled.push(RelabelledTrack {
             track,
             number,
             path,
+            file: read.file,
         });
     }
 
@@ -81,13 +102,19 @@ pub(super) fn relabelled_tracks(
 /// The CodecID mkvmerge writes of the scratch file of `track`, a track of
 /// file `probe` that `spec` keeps and mkvmerge would write mislabelled:
 /// `A_TRUEHD` of a `.thd` file, `A_PCM/INT/LIT` or `A_PCM/FLOAT/IEEE` of a
-/// `.wav` file.
+/// `.wav` file, `V_MPEG4/ISO/AVC` or `V_AV1` of a Matroska file of the
+/// video alone. The Matroska file holds each block at its time after
+/// mkvmerge's move of the MP4's tracks.
 ///
-/// `None` when the output takes the track from its own file or from its
-/// encode. `None` when remuxkit's reader does not extract the track, which
-/// mkvmerge then copies mislabelled. `None` for a track of no samples.
-/// mkvmerge leaves such a track out of its output, and reads no scratch
-/// file of no samples
+/// It is `None` for each of these tracks:
+/// - one the output takes from its own file, from its encode, or from the
+///   stream a pass writes of it;
+/// - one remuxkit's reader does not extract. mkvmerge then copies it
+///   mislabelled;
+/// - one of no samples. mkvmerge leaves it out of its output, and reads no
+///   scratch file of no samples;
+/// - a video of a file whose move cannot be known, since remuxkit's reader
+///   does not time every track the move counts
 pub(crate) fn relabelled_codec_id(
     spec: &RemuxSpec,
     probe: &MediaInfo,
@@ -97,27 +124,34 @@ pub(crate) fn relabelled_codec_id(
     if !spec.new_file_keeps(track) || track.is_derived() || encoded || !probe.container.is_mp4() {
         return None;
     }
+    if converts_mp4_video(spec, probe, track) {
+        return None;
+    }
 
-    // TODO: step 8 reads a copied video mkvmerge would write as `V_QUICKTIME` from a scratch Matroska
-    let common = &probe.audio(track.id)?.common;
+    let (_, common) = probe.track(track.id)?;
     let facts = common.mp4?;
     let empty = facts.first_block_nanos.is_none() || common.frames == Some(0);
     if facts.mkvmerge_mislabel.is_none() || facts.extraction != Mp4Answer::Served || empty {
         return None;
     }
 
+    let timed_by_ffprobe = moves_by_ffprobe_starts(spec, probe, track.source);
+    if facts.mkvmerge_mislabel == Some(MkvmergeMislabel::QuickTimeVideo) && timed_by_ffprobe {
+        return None;
+    }
+
     let read = read_from_scratch(common.codec_id.as_deref()?);
     debug_assert!(read.is_some(), "no scratch file of {:?}", common.codec_id);
 
-    read.map(|(codec_id, _)| codec_id)
+    read.map(|read| read.codec_id)
 }
 
 /// How mkvmerge writes `track`, a track of file `probe` that `spec` keeps,
 /// when the output takes the track from mkvmerge's own read of its MP4
 /// file and mkvmerge writes it mislabelled. The plan warns of such a track.
-/// `None` for a track the output encodes or relabels. `None` for a derived
-/// track, which is an encode's. `None` for a track of no samples, which
-/// mkvmerge leaves out
+/// `None` for a track the output encodes, converts or relabels. `None` for
+/// a derived track, which is an encode's. `None` for a track of no samples,
+/// which mkvmerge leaves out
 pub(crate) fn left_mislabelled(
     spec: &RemuxSpec,
     probe: &MediaInfo,
@@ -127,41 +161,61 @@ pub(crate) fn left_mislabelled(
     if !spec.new_file_keeps(track) || track.is_derived() || encoded {
         return None;
     }
+    if converts_mp4_video(spec, probe, track) {
+        return None;
+    }
 
     let (_, common) = probe.track(track.id)?;
     if common.frames == Some(0) || relabelled_codec_id(spec, probe, track).is_some() {
         return None;
     }
 
-    // TODO: step 8 reads a copied video mkvmerge would write as `V_QUICKTIME` from a scratch Matroska
     common.mp4?.mkvmerge_mislabel
 }
 
-/// What mkvmerge reads of the scratch file of a track of `codec_id`: the
-/// CodecID it writes, and the file's format as ffprobe names it. mkvmerge
-/// reads a WAV file's samples as little-endian (`wav_pcm_demuxer.cpp:40`).
-/// `None` for a codec the reader writes no scratch file of
-fn read_from_scratch(codec_id: &str) -> Option<(&'static str, &'static str)> {
+/// What mkvmerge reads of the scratch file of a track of `codec_id`.
+/// mkvmerge reads a WAV file's samples as little-endian
+/// (`wav_pcm_demuxer.cpp:40`). A video goes into a Matroska file of its
+/// own, under the entry remuxkit's reader makes of it. `None` for a codec
+/// the reader writes no scratch file of
+fn read_from_scratch(codec_id: &str) -> Option<ScratchRead> {
+    let of_codec = |codec_id, format, extension| ScratchRead {
+        codec_id,
+        format,
+        file: TrackFile::OfCodec,
+        extension,
+    };
+    let matroska = |codec_id| ScratchRead {
+        codec_id,
+        format: "matroska,webm",
+        file: TrackFile::Matroska,
+        extension: "mkv",
+    };
+
     match codec_id {
-        "A_TRUEHD" => Some(("A_TRUEHD", "truehd")),
-        "A_PCM/FLOAT/IEEE" => Some(("A_PCM/FLOAT/IEEE", "wav")),
-        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => Some(("A_PCM/INT/LIT", "wav")),
+        "A_TRUEHD" => Some(of_codec("A_TRUEHD", "truehd", "thd")),
+        "A_PCM/FLOAT/IEEE" => Some(of_codec("A_PCM/FLOAT/IEEE", "wav", "wav")),
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => Some(of_codec("A_PCM/INT/LIT", "wav", "wav")),
+        "V_MPEG4/ISO/AVC" => Some(matroska("V_MPEG4/ISO/AVC")),
+        "V_AV1" => Some(matroska("V_AV1")),
         _ => None,
     }
 }
 
 /// Whether the scratch file of `track`, a track of file `probe` that `spec`
-/// relabels, takes its place in the output from ffprobe's starts. That move
-/// stands in when remuxkit's reader does not time a track the move counts.
-/// mkvmerge places its copy of the MP4's track by its own starts, which can
-/// differ
+/// relabels or converts, takes its place in the output from ffprobe's
+/// starts. That move stands in when remuxkit's reader does not time a track
+/// the move counts. mkvmerge places its copy of the MP4's track by its own
+/// starts, which can differ
 pub(crate) fn placed_by_ffprobe_starts(
     spec: &RemuxSpec,
     probe: &MediaInfo,
     track: TrackRef,
 ) -> bool {
-    relabelled_codec_id(spec, probe, track).is_some()
-        && moves_by_ffprobe_starts(spec, probe, track.source)
+    let scratch =
+        relabelled_codec_id(spec, probe, track).is_some() || converts_mp4_video(spec, probe, track);
+
+    scratch && moves_by_ffprobe_starts(spec, probe, track.source)
 }
 
 /// Points the selection in `lowered` of each of `relabelled`, tracks of
@@ -179,11 +233,14 @@ pub(crate) fn placed_by_ffprobe_starts(
 /// mkvmerge starts the samples of a `.thd` or a `.wav` file at 0. The sync
 /// puts the first sample where mkvmerge would put the first block of its
 /// copy of the MP4's track (`copy_start_nanos`). mkvmerge takes a sync in
-/// whole milliseconds, the nearest to the time
+/// whole milliseconds, the nearest to the time. A Matroska file of a video
+/// holds its blocks' times, and takes no sync. Its file id goes into
+/// `scratch_matroska`
 pub(super) fn read_relabelled_from_scratch(
     spec: &RemuxSpec,
     lowered: &mut RemuxSpec,
     probes: &mut Vec<MediaInfo>,
+    scratch_matroska: &mut Vec<usize>,
     relabelled: &[RelabelledTrack],
 ) -> Vec<(TrackRef, i64)> {
     let mut moved_ms = Vec::new();
@@ -192,21 +249,21 @@ pub(super) fn read_relabelled_from_scratch(
         let Some(probe) = probes.get(track.source) else {
             continue;
         };
-        let (Some(codec_id), Some(audio)) = (
-            relabelled_codec_id(spec, probe, track),
-            probe.audio(track.id),
-        ) else {
-            continue;
+        let read = relabelled_codec_id(spec, probe, track).and_then(read_from_scratch);
+        let mut made = match (probe.audio(track.id), probe.video(track.id)) {
+            (Some(audio), _) => Track::Audio(audio.clone()),
+            (_, Some(video)) => Track::Video(Box::new(video.clone())),
+            (None, None) => continue,
         };
-        let Some((_, format)) = read_from_scratch(codec_id) else {
+        let (Some(read), Some(common)) = (read, made.common()) else {
             continue;
         };
 
-        let start = copy_start_nanos(spec, probe, track.source, &audio.common);
-        let (mut audio, container) = (audio.clone(), probe.container.clone());
+        let start = copy_start_nanos(spec, probe, track.source, common);
+        let container = probe.container.clone();
         let to = TrackRef::new(lowered.extras.len() + 1, 0);
         let flags = (lowered.track(track)).map(|kept| TrackFlag::ALL.map(|flag| kept.flag(flag)));
-        if !point_selection_at_scratch(lowered, track, to, &audio.common, &container) {
+        if !point_selection_at_scratch(lowered, track, to, common, &container) {
             continue;
         }
 
@@ -220,17 +277,36 @@ pub(super) fn read_relabelled_from_scratch(
 
         lowered.extras.push(relabelled.path.clone());
         let ms = nearest_signed_millis(start.unwrap_or(0));
-        if ms != 0 {
-            moved_ms.push((to, ms));
+        match read.file {
+            TrackFile::OfCodec if ms != 0 => moved_ms.push((to, ms)),
+            TrackFile::OfCodec => {}
+            TrackFile::Matroska => scratch_matroska.push(to.source),
         }
 
-        audio.common.index = 0;
-        audio.common.codec_id = Some(codec_id.to_owned());
-        audio.common.mp4 = None;
-        probes.push(scratch_probe(format, vec![Track::Audio(audio)]));
+        as_scratch_track(&mut made, read);
+        probes.push(scratch_probe(read.format, vec![made]));
     }
 
     moved_ms
+}
+
+/// Changes `made`, the probe of a track of an MP4 file, to describe the
+/// track of its scratch file, which mkvmerge reads as `read`. It is the
+/// file's track 0, under the CodecID mkvmerge writes of it. A video's
+/// DefaultDuration is cleared. The blocks keep their times, which a
+/// DefaultDuration on the command line would count anew from 0
+fn as_scratch_track(made: &mut Track, read: ScratchRead) {
+    if let Track::Video(video) = made
+        && let Some(header) = &mut video.header
+    {
+        header.default_duration = None;
+    }
+
+    if let Some(common) = made.common_mut() {
+        common.index = 0;
+        common.codec_id = Some(read.codec_id.to_owned());
+        common.mp4 = None;
+    }
 }
 
 /// Clears the name of each track of `lowered` that mkvmerge would name
@@ -364,6 +440,49 @@ pub(super) fn relabelled_check(
             ));
         }
     }
+
+    out
+}
+
+/// What is wrong with `written`, the output's video track at `position`
+/// that mkvmerge read as `codec_id` out of the Matroska file of `source`.
+/// The CodecID and the Dolby Vision the output's record or RPUs name are
+/// checked. So is each element of the source's header, its colour. The
+/// frames are counted with the copy checks in `verify`
+pub(super) fn relabelled_video_check(
+    codec_id: &str,
+    position: usize,
+    source: &VideoTrack,
+    written: &VideoTrack,
+) -> Vec<Divergence> {
+    let diverged = |field: &str, expected: String, actual: String| Divergence {
+        track: Some(position),
+        field: field.to_owned(),
+        expected,
+        actual,
+    };
+    let written_id = written.common.codec_id.as_deref().unwrap_or("(none)");
+    if written_id != codec_id {
+        return vec![diverged(
+            "codec",
+            codec_id.to_owned(),
+            written_id.to_owned(),
+        )];
+    }
+
+    let named = |hdr: HdrFormat| match hdr {
+        HdrFormat::DolbyVision(profile) => changes::profile(profile),
+        other => other.to_string(),
+    };
+    let mut out = Vec::new();
+    let dolby_vision = matches!(source.hdr, HdrFormat::DolbyVision(_));
+    if dolby_vision && written.hdr != source.hdr {
+        let (expected, actual) = (named(source.hdr), named(written.hdr));
+        out.push(diverged("Dolby Vision", expected, actual));
+    }
+
+    let (expected, found) = (source.header.as_ref(), written.header.as_ref());
+    out.extend(header_check(position, expected, found, &[]));
 
     out
 }

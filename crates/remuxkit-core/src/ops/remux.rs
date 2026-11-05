@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use super::mkvmerge_mislabels::{
     ScratchPlacement, passed_through_check, relabelled_check, relabelled_codec_id,
+    relabelled_video_check,
 };
 use super::mkvmerge_move::{copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs};
 use super::source_of_encode::source_of_encode;
@@ -166,8 +167,13 @@ pub(crate) fn verify(
         // video that mkvmerge reads beside other tracks of its MP4 can lose
         // its last GOP. mkvmerge drops a cut-off last frame and repacks
         // PCM, so a frame or a short run of them may go. Without a count,
-        // the stored length is checked
+        // the stored length is checked. A pass writes each block of an MP4
+        // video it converts, and those frames are counted as a copy's
         let copied = written_anew && intents.is_none();
+        let converted_mp4 = converted.is_some()
+            && probe.is_some_and(|probe| {
+                transform::converts_mp4_video(spec, probe, selected.track_ref())
+            });
         let source = probe.and_then(|p| p.track(selected.id)).map(|(_, c)| c);
         let container = probe.map(|p| &p.container);
         let media = matches!(kind, TrackKind::Video | TrackKind::Audio);
@@ -179,7 +185,9 @@ pub(crate) fn verify(
             .is_some_and(|id| id.starts_with("A_PCM/"));
         let counted = (source.and_then(|c| c.frames)).zip(common.frames);
         match counted {
-            Some((frames, actual)) if copied && media && (matroska || mp4_entry) && !pcm => {
+            Some((frames, actual))
+                if (copied || converted_mp4) && media && (matroska || mp4_entry) && !pcm =>
+            {
                 let missing = frames.saturating_sub(actual);
                 let missing_secs = source
                     .and_then(|c| c.duration_secs)
@@ -275,21 +283,16 @@ pub(crate) fn verify(
             // DefaultDuration. `video_encode_check::check` checks its
             // frame rate instead
             let video_encode = intents.video_encode();
-            let elements = |header: Option<&TrackHeader>| {
-                header.map(TrackHeader::elements).unwrap_or_default()
+            let unchecked: &[HeaderElement] = match video_encode {
+                Some(_) => &[HeaderElement::DefaultDuration],
+                None => &[],
             };
-            let found = elements(video.header.as_ref());
-            for (element, expected) in elements(encoded_from.header.as_ref()) {
-                if video_encode.is_some() && element == HeaderElement::DefaultDuration {
-                    continue;
-                }
-
-                let actual = found.iter().find(|(e, _)| *e == element).map(|(_, v)| v);
-                if actual != Some(&expected) {
-                    let actual = actual.map_or_else(|| "(none)".to_owned(), ToString::to_string);
-                    out.push(diverged(element.name(), expected.to_string(), actual));
-                }
-            }
+            out.extend(header_check(
+                position,
+                encoded_from.header.as_ref(),
+                video.header.as_ref(),
+                unchecked,
+            ));
 
             let moved_secs =
                 encoded_video_moved_secs(spec, source_probe, selected.source, &source.common);
@@ -331,11 +334,25 @@ pub(crate) fn verify(
         // out of the scratch file the reader wrote of it. Any other track
         // mkvmerge passes through as QuickTime is no copy of its source,
         // unless the plan warned of it
-        if let Some(source_probe) = probe
-            && let Some(codec_id) = relabelled_codec_id(spec, source_probe, selected.track_ref())
-            && let Some(source) = source_probe.audio(selected.id)
-            && let Some(audio) = output.audio(u64::from(common.index))
-        {
+        let relabelled = probe.and_then(|source_probe| {
+            let codec_id = relabelled_codec_id(spec, source_probe, selected.track_ref())?;
+            Some((source_probe, codec_id))
+        });
+        let written_at = u64::from(common.index);
+        let relabelled_video = relabelled.and_then(|(source_probe, codec_id)| {
+            Some((
+                codec_id,
+                source_probe.video(selected.id)?,
+                output.video(written_at)?,
+            ))
+        });
+        let relabelled_audio = relabelled.and_then(|(source_probe, codec_id)| {
+            let tracks = (source_probe.audio(selected.id)?, output.audio(written_at)?);
+            Some((source_probe, codec_id, tracks))
+        });
+        if let Some((codec_id, source, video)) = relabelled_video {
+            out.extend(relabelled_video_check(codec_id, position, source, video));
+        } else if let Some((source_probe, codec_id, (source, audio))) = relabelled_audio {
             let sync = intents.and_then(Intents::sync);
             let sync_secs = sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0);
             let start = copy_start_secs(spec, source_probe, selected.source, &source.common);
@@ -387,6 +404,33 @@ pub(crate) fn verify(
 /// Every kept and added attachment present, every dropped one gone, and
 /// nothing else there. Compared using filename and size, not the mkvmerge-assigned id,
 /// since we don't know it in advance for new attachments.
+/// What `written`, the header of the output's track at `position`, lacks
+/// of `expected`: each element of `expected` whose value it does not hold.
+/// The elements of `unchecked` are not checked
+pub(super) fn header_check(
+    position: usize,
+    expected: Option<&TrackHeader>,
+    written: Option<&TrackHeader>,
+    unchecked: &[HeaderElement],
+) -> Vec<Divergence> {
+    let elements = |header: Option<&TrackHeader>| header.map(TrackHeader::elements);
+    let found = elements(written).unwrap_or_default();
+    let checked = (elements(expected).unwrap_or_default().into_iter())
+        .filter(|(element, _)| !unchecked.contains(element));
+
+    checked
+        .filter_map(|(element, expected)| {
+            let actual = found.iter().find(|(e, _)| *e == element).map(|(_, v)| v);
+            (actual != Some(&expected)).then(|| Divergence {
+                track: Some(position),
+                field: element.name().to_owned(),
+                expected: expected.to_string(),
+                actual: actual.map_or_else(|| "(none)".to_owned(), ToString::to_string),
+            })
+        })
+        .collect()
+}
+
 fn attachments(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<Divergence> {
     let mut out = Vec::new();
     let mut present: Vec<Identity> = output.attachments.iter().map(identity).collect();

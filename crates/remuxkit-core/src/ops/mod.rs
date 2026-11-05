@@ -28,6 +28,10 @@ mod mkvmerge_move;
 mod mkvmerge_move_tests;
 #[cfg(test)]
 mod mp4_extract_tests;
+#[cfg(test)]
+mod mp4_pass_against_mkvmerge_tests;
+#[cfg(test)]
+mod mp4_pass_tests;
 mod mp4_video_inputs;
 #[cfg(test)]
 mod mp4_video_inputs_tests;
@@ -214,7 +218,6 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         let Some(source) = spec.source_path(c.track.source) else {
             continue;
         };
-        // TODO: step 8 (the pass) reads an MP4 track as `StreamFormat::Mp4`
         let format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Raw);
         let number = probe.video(c.track.id).and_then(|v| v.common.number);
 
@@ -1205,6 +1208,7 @@ mod tests {
             ("hdr10+ in", c.hdr10plus_in.as_ref()),
             ("times of", muxed_ivf.map(|muxed| &muxed.ivf)),
             ("times", muxed_ivf.map(|muxed| &muxed.timestamps)),
+            ("times", c.timestamps.as_ref()),
             ("extraction", c.extraction.as_ref()),
             ("rpu out", c.rpu_out.as_ref()),
             ("hdr10+ out", c.hdr10plus_out.as_ref()),

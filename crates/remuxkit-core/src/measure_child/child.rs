@@ -95,8 +95,9 @@ fn decode_and_measure(
         )));
     }
 
+    // the feed sends an MP4 track as a Matroska stream of its own
     let container = match spec.container {
-        StreamFormat::Matroska => Container::Matroska,
+        StreamFormat::Matroska | StreamFormat::Mp4 => Container::Matroska,
         StreamFormat::Raw => Container::Hevc,
         StreamFormat::Ivf => Container::Ivf,
     };

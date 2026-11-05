@@ -689,7 +689,9 @@ fn a_tracks_entry_is_written_as_a_matroska_track_entry() {
         dolby_vision_box(b"dvcC", 7, 6, true, 6),
         mp4_box(b"hvcE", &hvce),
     ];
-    let entry = entry_of(video(visual_entry(b"hev1", 3840, 2160, &boxes))).unwrap();
+    let mut wide = video(visual_entry(b"hev1", 3840, 2160, &boxes));
+    (wide.width, wide.height) = (4320, 2160);
+    let entry = entry_of(wide).unwrap();
     let data = entry.track_entry_data(4);
 
     let track = SourceTrack::from_entry(&data).unwrap();
@@ -717,6 +719,13 @@ fn a_tracks_entry_is_written_as_a_matroska_track_entry() {
         [(id_type(b"dvcC"), dvcc), (id_type(b"hvcE"), hvce)]
     );
     let video = ebml::find_child(&fields, id::VIDEO).unwrap();
+    let video_fields = ebml::children(video.data).unwrap();
+    let shown = |field_id| ebml::uint_child(&video_fields, field_id).unwrap();
+    assert_eq!(
+        (shown(id::DISPLAY_WIDTH), shown(id::DISPLAY_HEIGHT)),
+        (Some(4320), Some(2160)),
+        "the display size of tkhd"
+    );
     let colour = ebml::first_child(video.data, id::COLOUR).unwrap().unwrap();
     let colour = ebml::children(colour.data).unwrap();
     let value = |field_id| ebml::uint_child(&colour, field_id).unwrap();

@@ -5,7 +5,7 @@ use super::graph::{Graph, Node};
 use super::mkvmerge_move::encode_offset_micros;
 use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
-use crate::matroska::extract::{SourceContainer, SourceExtraction, TrackExtraction};
+use crate::matroska::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile};
 use crate::probe::{ContainerInfo, MediaInfo, TrackCommon};
 use crate::spec::{
     Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection, bakes_fel,
@@ -227,6 +227,7 @@ pub(crate) fn add(
                     number: scratch.number_of(*track)?,
                     label: track.to_string(),
                     path: path.to_path_buf(),
+                    file: TrackFile::OfCodec,
                 })
             })
             .collect();

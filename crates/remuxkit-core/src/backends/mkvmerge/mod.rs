@@ -16,7 +16,9 @@ use super::{Job, command};
 use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::ops::STAGING_SUFFIX;
-use crate::probe::{ContainerInfo, HeaderElement, HeaderValue, MediaInfo, TrackHeader, TrackKind};
+use crate::probe::{
+    ContainerInfo, HeaderElement, HeaderValue, MediaInfo, ProjectionPose, TrackHeader, TrackKind,
+};
 use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection};
 use crate::tools::Tools;
 
@@ -233,13 +235,36 @@ fn file_args(
     // knows of the header goes on the command line. ffmpeg's entry for
     // an encode holds only what the stream declares, so the source
     // track's header values go on the command line too. A pass's copy
-    // holds them too, and they go on the command line equal to its entry's
+    // holds them too, and they go on the command line equal to its entry's.
+    // An MP4 track's pose comes from its `tkhd`, which no scratch file holds.
+    // So does its display size, which a bare stream does not hold
     if let Some(probe) = own.filter(|p| p.container.is_bare_stream() || scratch_matroska) {
         for track in tracks.iter().filter(|t| t.kind == TrackKind::Video) {
-            if let Some(header) = probe.video(track.id).and_then(|v| v.header.as_ref()) {
+            let video = probe.video(track.id);
+            if let Some(header) = video.and_then(|v| v.header.as_ref()) {
                 header_args(args, track.id, header);
             }
+
+            if let Some(pose) = video.and_then(|v| v.pose) {
+                pose_args(args, track.id, pose);
+            }
+
+            if let Some((width, height)) = video.and_then(|v| v.display_size) {
+                let size = format!("{}:{width}x{height}", track.id);
+                args.extend(["--display-dimensions".into(), size.into()]);
+            }
         }
+    }
+}
+
+/// A track's projection pose, as mkvmerge writes an MP4 track's: the yaw
+/// and the roll both, once either turns the picture (`r_qtmp4.cpp:1732-1738`)
+fn pose_args(args: &mut Vec<OsString>, id: u64, pose: ProjectionPose) {
+    for (option, degrees) in [("yaw", pose.yaw), ("roll", pose.roll)] {
+        args.extend([
+            format!("--projection-pose-{option}").into(),
+            format!("{id}:{degrees}").into(),
+        ]);
     }
 }
 

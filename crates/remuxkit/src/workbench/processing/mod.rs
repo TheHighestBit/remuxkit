@@ -15,8 +15,8 @@ use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
     Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
     TrackSelection, VideoCodec, VideoEncode, VideoIntents, WrittenInto, bake_measures_hdr10plus,
-    carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, kept_rpus, offers,
-    output_codec, starting_rpu, webm_rules_out, written_stream_targets,
+    carries_hdr10plus, carries_rpu, class_offers, encode_allows_metadata_changes, encode_rules_out,
+    kept_rpus, offers, output_codec, starting_rpu, webm_rules_out, written_stream_targets,
 };
 
 use super::Message;
@@ -389,6 +389,11 @@ pub(super) fn edited(
         into_webm,
     );
     match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
+    // the pane leaves out the sections beside an encode that keeps the
+    // metadata from changing, and their sets go with them
+    if !encode_allows_metadata_changes(Some(&video), &probe.container) {
+        (video.dolby_vision, video.hdr10plus) = (None, None);
+    }
 
     Intents::Video(video)
 }
@@ -1278,7 +1283,10 @@ struct SectionInputs<'a, 's> {
 }
 
 /// Each transform draws its own widget, with whatever it needs inside.
-/// Only a class-wide one is offered to a class; the rest need their track
+/// Only a class-wide one is offered to a class; the rest need their track.
+/// The Dolby Vision and HDR10+ sections are left out beside an encode that
+/// keeps the track's metadata from changing
+/// (`encode_allows_metadata_changes`)
 fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a, Message>> {
     let SectionInputs {
         pane,
@@ -1305,6 +1313,10 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         offer @ Offer::DolbyVision { .. } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
+            if !encode_allows_metadata_changes(video, &probe.container) {
+                return None;
+            }
+
             let into_webm = kept_in_webm.contains(&track);
             let takes_rpus = output_takes_written_rpus(probed, video, into_webm);
             let rpu_sources = rpu_sources(&offer, hdr10plus_present(track, probe), takes_rpus);
@@ -1333,6 +1345,10 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
+            if !encode_allows_metadata_changes(video, &probe.container) {
+                return None;
+            }
+
             let facts = hdr10plus::Facts {
                 present,
                 measurable,
@@ -1458,13 +1474,13 @@ mod tests {
     use remuxkit_core::changes::{Change, TransformChange, changes};
     use remuxkit_core::probe::{
         BitstreamInfo, ColorInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, HdrMetadataFile,
-        RpuInfo, Track,
+        Mp4Answer, Mp4Facts, RpuInfo, Track,
     };
     use remuxkit_core::span::Role;
     use remuxkit_core::spec::{Extraction, TrackTransform, VideoEncoder};
     use remuxkit_core::testing::{
         as_av1_track, brighter_fel, dolby_vision_7, green_mile_in_av1, green_mile_in_ivf, hdr10,
-        info, matroska_info, wide_pq_dolby_vision,
+        info, matroska_info, mp4_extraction_facts, wide_pq_dolby_vision,
     };
 
     /// A Matroska file holding the profile 7 FEL track
@@ -1963,6 +1979,42 @@ mod tests {
             Intents::Video(off).is_empty(),
             "an empty set takes the entry out"
         );
+    }
+
+    /// An MP4 file holding the profile 7 FEL track, which remuxkit's MP4
+    /// reader serves for the pass
+    fn mp4_probe() -> MediaInfo {
+        let mut probe = info(vec![dolby_vision_7(0)]);
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        video.common.mp4 = Some(Mp4Facts {
+            pass: Mp4Answer::Served,
+            ..mp4_extraction_facts(Mp4Answer::Served)
+        });
+        probe
+    }
+
+    /// An encode of an MP4 track keeps its Dolby Vision and HDR10+ from
+    /// changing. The encode drops the sets, as the pane leaves the sections
+    /// out beside it
+    #[test]
+    fn an_encode_of_an_mp4_track_drops_its_dolby_vision_and_hdr10plus_sets() {
+        let (probe, none) = (mp4_probe(), HdrMetadataFiles::new());
+        let set = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Drop),
+            ..apply_to(&probe, &none, None, VideoEdit::DolbyVision(true))
+        };
+        assert!(set.dolby_vision.is_some());
+        assert!(encode_allows_metadata_changes(Some(&set), &probe.container));
+
+        let encoded = apply_to(&probe, &none, Some(set), VideoEdit::Encode(true));
+        assert!(encoded.encode.is_some());
+        assert_eq!(encoded.dolby_vision, None);
+        assert_eq!(encoded.hdr10plus, None);
+        let encoded = Some(&encoded);
+        assert!(!encode_allows_metadata_changes(encoded, &probe.container));
     }
 
     #[test]

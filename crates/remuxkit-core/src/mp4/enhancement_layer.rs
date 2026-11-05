@@ -9,8 +9,6 @@ pub(crate) struct EnhancementLayerSets {
     wrapped: Vec<NalBuf>,
 }
 
-// TODO: step 8 (the pass) puts these into the MP4 arm of `Source`
-#[allow(dead_code)]
 impl EnhancementLayerSets {
     /// The sets of the body of an `hvcE`, an HEVC configuration record.
     /// `None` when it holds no VPS, SPS or PPS, as the P7 clip's holds
@@ -25,6 +23,7 @@ impl EnhancementLayerSets {
     }
 
     /// The sets, each wrapped in its type 63 unit
+    #[cfg(test)]
     pub(crate) fn wrapped(&self) -> &[NalBuf] {
         &self.wrapped
     }
@@ -43,8 +42,6 @@ impl EnhancementLayerSets {
 /// 63 unit. Sets in front of the base layer's units would close the
 /// previous EL access unit once the EL is unwrapped in order
 /// (`fel/layers.rs`)
-// TODO: step 8 (the pass) calls it in the MP4 arm of `Source`
-#[allow(dead_code)]
 pub(crate) fn with_enhancement_layer_sets<'a>(
     nals: Vec<Nal<'a>>,
     first: bool,

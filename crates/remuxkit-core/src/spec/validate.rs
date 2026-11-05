@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::transform::{
-    KeptRpus, carries_rpu_or_hdr10plus, file_targets, foreign_rpus_over_ipt_picture, gains_record,
-    has_hdr10plus, ipt_picture, is_bt2020_matrix, is_hlg, is_interlaced, is_pq, is_wide_gamut,
-    kept_rpus, output_codec, starting_rpu, targets, unread_hdr10plus_version, webm_rules_out,
-    webm_rules_out_copy,
+    KeptRpus, carries_rpu_or_hdr10plus, encode_allows_metadata_changes, file_targets,
+    foreign_rpus_over_ipt_picture, gains_record, has_hdr10plus, ipt_picture, is_bt2020_matrix,
+    is_hlg, is_interlaced, is_pq, is_wide_gamut, kept_rpus, output_codec, starting_rpu, targets,
+    unread_hdr10plus_version, webm_rules_out, webm_rules_out_copy,
 };
 use super::validate_video_encode::{mixed_gpu_encoders, video_encode_blockers};
 use super::{
@@ -22,8 +22,8 @@ use crate::languages::{LanguageTag, TagError};
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
-    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, Mp4Refusal,
-    RpuInfo, TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
+    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, Mp4Answer,
+    Mp4Feature, Mp4Refusal, RpuInfo, TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
 };
 
 /// The largest file an attachment takes. ffmpeg reads a larger binary
@@ -142,8 +142,8 @@ pub enum SpecError {
     DuplicateExtraction { subject: ExtractRef },
 
     /// A track or an attachment of a file the extraction does not read. A
-    /// refused track of an MP4 file takes `ExtractMp4Refused`. The RPUs and
-    /// the HDR10+ of an MP4 track take this one
+    /// refused track of an MP4 file takes `ExtractMp4Refused`, and its RPUs
+    /// and HDR10+ take `ExtractMetadataMp4Refused`
     #[error("{subject} cannot be extracted: its source is not a Matroska file")]
     ExtractNotMatroska { subject: ExtractRef },
 
@@ -152,6 +152,14 @@ pub enum SpecError {
     #[error("track {track} cannot be extracted: {refusal}")]
     ExtractMp4Refused {
         track: TrackRef,
+        refusal: Mp4Refusal,
+    },
+
+    /// The RPUs or the HDR10+ of a track of an MP4 file that remuxkit's MP4
+    /// reader does not serve for the pass
+    #[error("{subject} cannot be extracted: {refusal}")]
+    ExtractMetadataMp4Refused {
+        subject: ExtractRef,
         refusal: Mp4Refusal,
     },
 
@@ -197,10 +205,26 @@ pub enum SpecError {
     )]
     TransformUnused { track: TrackRef },
 
+    /// A track of a file the pass does not read
     #[error(
-        "track {track}: Dolby Vision and HDR10+ are changed only in a Matroska file, a bare HEVC stream or an IVF file"
+        "track {track}: Dolby Vision and HDR10+ are changed only in a Matroska file, a bare HEVC stream, an IVF file or an MP4 file"
     )]
-    TransformNotMatroska { track: TrackRef },
+    TransformContainerUnread { track: TrackRef },
+
+    /// A track of an MP4 file that the job encodes
+    // TODO: step 10 (the carry) keeps it for an MP4 track the carry does not serve, or removes it
+    #[error(
+        "track {track}: the Dolby Vision and HDR10+ of an MP4 track are not changed across its encode"
+    )]
+    TransformAcrossMp4Encode { track: TrackRef },
+
+    /// A track of an MP4 file that remuxkit's MP4 reader does not serve for
+    /// the pass
+    #[error("track {track}: its Dolby Vision and HDR10+ cannot be changed: {refusal}")]
+    TransformMp4Refused {
+        track: TrackRef,
+        refusal: Mp4Refusal,
+    },
 
     /// An AV1 stream of OBUs has no frame times. mkvmerge counts its frames
     /// at 25 fps
@@ -900,14 +924,16 @@ impl RemuxSpec {
                                 errors.push(scalable);
                             }
                         }
-                        // the pass reads the metadata out of the stream, and
-                        // only Matroska and a bare stream hand it over
-                        // TODO: step 8 (the pass) asks an MP4 track's `Mp4Feature::Pass` answer
-                        Some(_)
-                            if !probes[track.source].container.is_matroska()
-                                && !probes[track.source].container.is_bare_stream() =>
+                        // the pass reads the metadata out of the stream.
+                        // Matroska and a bare stream hand it over, and so
+                        // does remuxkit's MP4 reader for a track it serves
+                        Some((_, common))
+                            if pass_unread(common, &probes[track.source].container).is_some() =>
                         {
-                            errors.push(SpecError::ExtractNotMatroska { subject });
+                            let container = &probes[track.source].container;
+                            if let Some(unread) = pass_unread(common, container) {
+                                errors.push(unread.extraction_error(subject));
+                            }
                         }
                         Some(_) => {
                             let intents = self.transform(track).and_then(Intents::video);
@@ -1092,11 +1118,15 @@ impl RemuxSpec {
 
                         continue;
                     }
-                    // the conversion reads and writes the stream itself, in
-                    // Matroska or a bare stream alone
-                    // TODO: steps 8 (the pass) and 9 (the measure) ask an MP4 track's answer
-                    if !container.is_matroska() && !container.is_bare_stream() {
-                        errors.push(SpecError::TransformNotMatroska { track });
+                    // the conversion reads the stream itself, out of Matroska,
+                    // a bare stream, or an MP4 track remuxkit's MP4 reader
+                    // serves
+                    if let Some(unread) = pass_unread(&video.common, container) {
+                        errors.push(unread.transform_error(track));
+                        continue;
+                    }
+                    if !encode_allows_metadata_changes(Some(set), container) {
+                        errors.push(SpecError::TransformAcrossMp4Encode { track });
                         continue;
                     }
                     // mkvmerge leaves the record out of a WebM file. A
@@ -1111,15 +1141,14 @@ impl RemuxSpec {
                     }
 
                     // the pass writes IVF for the own extraction of an AV1
-                    // track of a Matroska file, out of its copy when the job
-                    // keeps the track. Its header names a frame rate, as the
-                    // carry's does
+                    // track of a Matroska or an MP4 file, out of its copy
+                    // when the job keeps the track. Its header names a frame
+                    // rate, as the carry's does
                     let own_file = ExtractRef::Track(track);
                     let extracted = self.extracts.iter().any(|e| e.subject() == own_file);
-                    // TODO: step 8 (the pass) writes the IVF of an MP4 track the pass reads
                     let ivf_by_the_pass = extracted
                         && !encoded
-                        && container.is_matroska()
+                        && (container.is_matroska() || container.is_mp4())
                         && VideoCodec::of(video) == Some(VideoCodec::Av1);
                     if ivf_by_the_pass && dovi::frame_rate_fraction(video).is_none() {
                         errors.push(SpecError::ExtractedAv1FrameRate { track });
@@ -1577,6 +1606,10 @@ pub enum MeasureBlocker {
     #[error("is turned by its container: the picture measured would not be the one shown")]
     Turned,
 
+    /// A track of an MP4 file. The measure reads none
+    #[error("is a track of an MP4 file, which the measure does not read")]
+    Mp4File,
+
     /// The profile of a P5 or P10.0 track
     #[error(
         "is Dolby Vision {}: its picture is IPT, not HDR10",
@@ -1624,7 +1657,56 @@ pub(super) fn measure_blocker(video: &VideoTrack) -> Option<MeasureBlocker> {
         return Some(MeasureBlocker::Interlaced);
     }
 
-    video.turned_by_container.then_some(MeasureBlocker::Turned)
+    if video.turned_by_container {
+        return Some(MeasureBlocker::Turned);
+    }
+
+    // TODO: step 9 (the measure) reads an MP4 track through remuxkit's MP4 reader
+    if video.common.mp4.is_some() {
+        return Some(MeasureBlocker::Mp4File);
+    }
+
+    None
+}
+
+/// Why the pass does not read a track's frames
+pub(super) enum PassUnread {
+    /// The track's file is neither Matroska, a bare stream nor MP4
+    Container,
+    /// remuxkit's MP4 reader does not serve the track for the pass
+    Mp4(Mp4Refusal),
+}
+
+impl PassUnread {
+    /// The refusal of the extraction `subject`, the RPUs or the HDR10+ of
+    /// the track
+    fn extraction_error(self, subject: ExtractRef) -> SpecError {
+        match self {
+            PassUnread::Container => SpecError::ExtractNotMatroska { subject },
+            PassUnread::Mp4(refusal) => SpecError::ExtractMetadataMp4Refused { subject, refusal },
+        }
+    }
+
+    /// The refusal of a change of the Dolby Vision or the HDR10+ of `track`
+    fn transform_error(self, track: TrackRef) -> SpecError {
+        match self {
+            PassUnread::Container => SpecError::TransformContainerUnread { track },
+            PassUnread::Mp4(refusal) => SpecError::TransformMp4Refused { track, refusal },
+        }
+    }
+}
+
+/// Why the pass does not read the frames of `common`, a track of a file in
+/// `container`. `None` when it reads them. The pass reads a Matroska file
+/// and a bare stream. It reads an MP4 track that remuxkit's MP4 reader
+/// serves for it
+pub(super) fn pass_unread(common: &TrackCommon, container: &ContainerInfo) -> Option<PassUnread> {
+    match common.mp4_answer(container, Mp4Feature::Pass) {
+        Some(Mp4Answer::Served) => None,
+        Some(Mp4Answer::Refused(refusal)) => Some(PassUnread::Mp4(refusal)),
+        None if container.is_matroska() || container.is_bare_stream() => None,
+        None => Some(PassUnread::Container),
+    }
 }
 
 /// The chroma layout of the pixel format `pix_fmt`, such as `4:2:2`, or
@@ -3000,7 +3082,7 @@ mod tests {
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         assert_eq!(
             with_transform(&mp4),
-            Err(vec![SpecError::TransformNotMatroska { track: video }])
+            Err(vec![SpecError::TransformContainerUnread { track: video }])
         );
         // the pane's offers ask the same gate; an audio track has only its
         // encode and its sync

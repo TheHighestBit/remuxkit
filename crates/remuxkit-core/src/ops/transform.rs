@@ -73,6 +73,12 @@ pub(crate) struct Chain {
     /// written anew keeps without an encode. Its pass writes it for the
     /// remux, changed or not (`keeps_av1_of_ivf`)
     pub(crate) kept_ivf: bool,
+    /// The nanoseconds the job's move adds to the times of an MP4 track's
+    /// blocks: mkvmerge's move of the file's kept tracks
+    /// (`mkvmerge_move_nanos`). A pass that reads the MP4 writes its
+    /// stream at those times, where mkvmerge would put its copy of the
+    /// track. 0 for a track of another file
+    pub(crate) moved_nanos: i64,
 }
 
 /// RPUs generated from HDR10+ metadata
@@ -516,6 +522,7 @@ impl Pass {
             input,
             format,
             track,
+            moved_nanos: 0,
             name,
             output,
             output_format: StreamFormat::Matroska,
@@ -523,6 +530,7 @@ impl Pass {
             frame_rate,
             picture,
             muxed_ivf: None,
+            timestamps: None,
             extraction: None,
             dolby_vision: dolby_vision.clone(),
             hdr10plus: hdr10plus.clone(),
@@ -625,6 +633,10 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
     let track_out = extracted(ExtractRef::Track(track));
 
     let container = &probe.container;
+    let moved_nanos = match container.is_mp4() {
+        true => mkvmerge_move_nanos(spec, probe, track.source),
+        false => 0,
+    };
     let encode = set.and_then(|set| set.encode);
     let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
     let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
@@ -664,6 +676,7 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
             hdr10plus_out,
             injects,
             kept_ivf: false,
+            moved_nanos,
         });
     }
 
@@ -752,7 +765,21 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
         hdr10plus_out,
         injects,
         kept_ivf,
+        moved_nanos,
     })
+}
+
+/// Whether the output of `spec` takes `track`, a video track of the MP4
+/// file `probe` describes, from the stream a pass writes of it. mkvmerge
+/// reads that stream at the times the pass gives it, where it would put its
+/// own copy of the track
+pub(crate) fn converts_mp4_video(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+    let converted = spec
+        .transform(track)
+        .and_then(Intents::video)
+        .is_some_and(|set| set.encode.is_none() && set.asks_metadata_pass());
+
+    converted && probe.container.is_mp4() && spec.new_file_keeps(track)
 }
 
 /// Whether the passes that `set` asks of `video` only add metadata it
@@ -784,9 +811,9 @@ pub(crate) struct Converted {
     /// converted AV1 track, or of a kept IVF file's track
     pub(crate) format: StreamFormat,
     /// The file of the times of the stream's frames, when the stream is an
-    /// encode's or the copy of an IVF file's track. mkvmerge counts the
-    /// times of a bare stream from 0 without one. It numbers the AV1 frames
-    /// of IVF at one rate
+    /// encode's, the copy of an IVF file's track, or the bare stream of an
+    /// MP4 track. mkvmerge counts the times of a bare stream from 0 without
+    /// one. It numbers the AV1 frames of IVF at one rate
     pub(crate) timestamps: Option<PathBuf>,
 }
 
@@ -913,11 +940,25 @@ impl Chain {
                         ivf: ivf.to_owned(),
                         timestamps: graph.scratch_path("txt"),
                     });
-                    timestamps = muxed_ivf.as_ref().map(|muxed| muxed.timestamps.clone());
+                    // a bare stream holds no times. mkvmerge reads those
+                    // of an MP4 track from a file the pass writes
+                    let mp4_timestamps = (format == StreamFormat::Mp4
+                        && written_format == StreamFormat::Raw
+                        && kept
+                        && output.is_some())
+                    .then(|| graph.scratch_path("txt"));
+                    timestamps = (muxed_ivf.as_ref().map(|muxed| muxed.timestamps.clone()))
+                        .or_else(|| mp4_timestamps.clone());
+                    let moved_nanos = match format {
+                        StreamFormat::Mp4 => self.moved_nanos,
+                        StreamFormat::Raw | StreamFormat::Matroska | StreamFormat::Ivf => 0,
+                    };
                     let (name, written) = (self.name(), output.clone());
                     converting(Conversion {
+                        moved_nanos,
                         output_format: written_format,
                         muxed_ivf,
+                        timestamps: mp4_timestamps,
                         extraction: extraction.take(),
                         rpu_out,
                         hdr10plus_out,
@@ -1175,6 +1216,9 @@ impl Generated {
                     input: source.to_owned(),
                     format,
                     track,
+                    // the RPU file holds no times. An MP4 track's earliest
+                    // frame is moved to 0
+                    moved_nanos: 0,
                     name,
                     output: None,
                     output_format: StreamFormat::Raw,
@@ -1182,6 +1226,7 @@ impl Generated {
                     frame_rate: None,
                     picture: None,
                     muxed_ivf: None,
+                    timestamps: None,
                     extraction: None,
                     dolby_vision: None,
                     hdr10plus: None,
@@ -1223,6 +1268,7 @@ fn converting(conversion: Conversion) -> Node {
         conversion.output.as_ref(),
         conversion.extraction.as_ref(),
         muxed_ivf.map(|muxed| &muxed.timestamps),
+        conversion.timestamps.as_ref(),
         conversion.rpu_out.as_ref(),
         conversion.hdr10plus_out.as_ref(),
         generated,
@@ -1301,8 +1347,8 @@ pub(crate) struct Lowered {
     /// the track's ref in `spec`
     pub(crate) moved_ms: Vec<(TrackRef, i64)>,
     /// The file mkvmerge reads the times of a stream's frames from, by the
-    /// stream's file id: a carried stream, or the copy of an IVF file's
-    /// track
+    /// stream's file id: a carried stream, the copy of an IVF file's track,
+    /// or the bare stream of a converted MP4 track
     pub(crate) timestamps: Vec<(usize, PathBuf)>,
     /// The tracks mkvmerge writes disabled, by the track's ref in `spec`
     pub(crate) disabled: Vec<TrackRef>,
@@ -1439,7 +1485,13 @@ pub(crate) fn lower(
         scratch_matroska.push(source);
     }
 
-    let mut moved_ms = read_relabelled_from_scratch(spec, &mut lowered, &mut probes, relabelled);
+    let mut moved_ms = read_relabelled_from_scratch(
+        spec,
+        &mut lowered,
+        &mut probes,
+        &mut scratch_matroska,
+        relabelled,
+    );
     let video_inputs = read_mp4_videos_alone(spec, &mut lowered, &mut probes);
     clear_names_mkvmerge_would_borrow(&mut lowered, &probes);
     let disabled = disabled_in_scratch(spec, &lowered, &probes);
@@ -1535,11 +1587,15 @@ pub(super) fn scratch_probe(format: &str, tracks: Vec<Track>) -> MediaInfo {
 /// Changes the probe of `video` to describe the track `encode` makes.
 /// The encoded track has the encoded size and no container crop. Its
 /// DefaultDuration is cleared. mkvmerge would count the track's times
-/// from 0 with it
+/// from 0 with it. It has no pose of its own: the encode refuses a picture
+/// its container turns. It has no display size from its container either.
+/// ffmpeg's encode states the shape of its pixels itself
 fn describe_as_encoded(video: &mut VideoTrack, encode: VideoEncode) {
     let (shown_width, shown_height) = video.shown_size();
     (video.width, video.height) = encode.picture_size(shown_width, shown_height);
     video.cropping = None;
+    video.pose = None;
+    video.display_size = None;
     if let Some(header) = &mut video.header {
         header.default_duration = None;
     }

@@ -129,7 +129,8 @@ mod tests {
     use super::super::CHUNK;
     use super::super::bare_hevc;
     use super::super::convert::Pass;
-    use super::super::matroska::{self, Source};
+    use super::super::matroska;
+    use super::super::source::Source;
     use super::super::writer::AnnexBWriter;
     use super::*;
     use crate::testing::{Nal, Unit, matroska_hevc_timed};
