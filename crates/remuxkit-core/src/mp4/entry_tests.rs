@@ -11,8 +11,8 @@ use crate::matroska::{ebml, id, write_feed_frame, write_feed_start};
 use crate::probe::{DoviInfo, ProjectionPose};
 use crate::testing::{
     self, Mp4File, Mp4Sample, Mp4Track, alac_box, colr, dfla, dolby_vision_box, dops, enda, esds,
-    ffmpeg_to_file, hevc_source, hvcc, mp4_box, mp4_full_box, pcmc, run_tool, sample_entry,
-    sound_entry, timed_text_entry, visual_entry, wave,
+    ffmpeg_to_file, hevc_source, hvcc, lpcm_entry, mp4_box, mp4_full_box, pcm_sound_entry, pcmc,
+    run_tool, sample_entry, sound_entry, timed_text_entry, visual_entry, wave,
 };
 
 /// The BlockAddIDType of a mapping of the box `kind`
@@ -450,21 +450,6 @@ fn pcm_entry(entry: Vec<u8>) -> Result<MatroskaEntry, EntryError> {
     entry_of(track)
 }
 
-/// A stereo sound entry of `bits` at 48 kHz
-fn pcm_sound(fourcc: &[u8; 4], bits: u16, boxes: &[Vec<u8>]) -> Vec<u8> {
-    sound_entry(fourcc, 0, 2, bits, 48000, boxes)
-}
-
-/// An `lpcm` entry of QuickTime version 2 whose format flags are `flags`:
-/// 1 float, 2 big-endian, 4 signed
-fn lpcm(flags: u32, bits: u16) -> Vec<u8> {
-    let mut entry = sound_entry(b"lpcm", 2, 2, bits, 48000, &[]);
-    // the box's header, the reserved bytes and the data reference index,
-    // then 44 bytes of fields ahead of the format flags
-    entry[60..64].copy_from_slice(&flags.to_be_bytes());
-    entry
-}
-
 #[test]
 fn each_pcm_entry_takes_its_byte_order_and_bits() {
     const LITTLE: &str = "A_PCM/INT/LIT";
@@ -473,43 +458,63 @@ fn each_pcm_entry_takes_its_byte_order_and_bits() {
     let same = PayloadChange::Same;
     let swapped = |width| PayloadChange::ByteSwapped { width };
     let cases = [
-        (pcm_sound(b"twos", 16, &[]), BIG, 16, same),
-        (pcm_sound(b"sowt", 24, &[]), LITTLE, 24, same),
-        (pcm_sound(b"raw ", 8, &[]), LITTLE, 8, same),
-        (pcm_sound(b"in24", 24, &[]), BIG, 24, same),
+        (pcm_sound_entry(b"twos", 16, &[]), BIG, 16, same),
+        (pcm_sound_entry(b"sowt", 24, &[]), LITTLE, 24, same),
+        (pcm_sound_entry(b"raw ", 8, &[]), LITTLE, 8, same),
+        (pcm_sound_entry(b"in24", 24, &[]), BIG, 24, same),
         (
-            pcm_sound(b"in24", 24, &[wave(&[enda(true)])]),
+            pcm_sound_entry(b"in24", 24, &[wave(&[enda(true)])]),
             LITTLE,
             24,
             same,
         ),
-        (pcm_sound(b"in32", 32, &[enda(true)]), LITTLE, 32, same),
         (
-            pcm_sound(b"in32", 32, &[wave(&[enda(false)])]),
+            pcm_sound_entry(b"in32", 32, &[enda(true)]),
+            LITTLE,
+            32,
+            same,
+        ),
+        (
+            pcm_sound_entry(b"in32", 32, &[wave(&[enda(false)])]),
             BIG,
             32,
             same,
         ),
-        (pcm_sound(b"fl32", 32, &[]), FLOAT, 32, swapped(4)),
+        (pcm_sound_entry(b"fl32", 32, &[]), FLOAT, 32, swapped(4)),
         (
-            pcm_sound(b"fl32", 32, &[wave(&[enda(true)])]),
+            pcm_sound_entry(b"fl32", 32, &[wave(&[enda(true)])]),
             FLOAT,
             32,
             same,
         ),
-        (pcm_sound(b"fl64", 64, &[]), FLOAT, 64, swapped(8)),
-        (pcm_sound(b"ipcm", 16, &[pcmc(false, 24)]), BIG, 24, same),
-        (pcm_sound(b"ipcm", 16, &[pcmc(true, 16)]), LITTLE, 16, same),
-        (pcm_sound(b"fpcm", 16, &[pcmc(true, 32)]), FLOAT, 32, same),
+        (pcm_sound_entry(b"fl64", 64, &[]), FLOAT, 64, swapped(8)),
         (
-            pcm_sound(b"fpcm", 16, &[pcmc(false, 64)]),
+            pcm_sound_entry(b"ipcm", 16, &[pcmc(false, 24)]),
+            BIG,
+            24,
+            same,
+        ),
+        (
+            pcm_sound_entry(b"ipcm", 16, &[pcmc(true, 16)]),
+            LITTLE,
+            16,
+            same,
+        ),
+        (
+            pcm_sound_entry(b"fpcm", 16, &[pcmc(true, 32)]),
+            FLOAT,
+            32,
+            same,
+        ),
+        (
+            pcm_sound_entry(b"fpcm", 16, &[pcmc(false, 64)]),
             FLOAT,
             64,
             swapped(8),
         ),
-        (lpcm(1 | 2, 32), FLOAT, 32, swapped(4)),
-        (lpcm(4, 24), LITTLE, 24, same),
-        (lpcm(2 | 4, 16), BIG, 16, same),
+        (lpcm_entry(1 | 2, 32), FLOAT, 32, swapped(4)),
+        (lpcm_entry(4, 24), LITTLE, 24, same),
+        (lpcm_entry(2 | 4, 16), BIG, 16, same),
     ];
     for (n, (entry, codec_id, bits, payload)) in cases.into_iter().enumerate() {
         let entry = pcm_entry(entry).unwrap();
@@ -529,19 +534,22 @@ fn pcm_of_a_sign_or_width_matroska_has_no_id_for_is_refused() {
     };
 
     assert_eq!(
-        refused(pcm_sound(b"twos", 8, &[])),
+        refused(pcm_sound_entry(b"twos", 8, &[])),
         EntryRefusal::UnmappedPcm { bits: 8 }
     );
-    assert_eq!(refused(lpcm(0, 16)), EntryRefusal::UnmappedPcm { bits: 16 });
     assert_eq!(
-        refused(lpcm(1, 16)),
+        refused(lpcm_entry(0, 16)),
+        EntryRefusal::UnmappedPcm { bits: 16 }
+    );
+    assert_eq!(
+        refused(lpcm_entry(1, 16)),
         EntryRefusal::UnmappedFloat { bits: 16 }
     );
     let missing = EntryRefusal::MissingBox {
         entry: FourCc(*b"ipcm"),
         config: FourCc(*b"pcmC"),
     };
-    assert_eq!(refused(pcm_sound(b"ipcm", 16, &[])), missing);
+    assert_eq!(refused(pcm_sound_entry(b"ipcm", 16, &[])), missing);
 }
 
 /// A constant size packs each chunk into a block. QuickTime's size of 1
@@ -549,7 +557,9 @@ fn pcm_of_a_sign_or_width_matroska_has_no_id_for_is_refused() {
 /// sample, as mkvmerge reads them
 #[test]
 fn pcm_packing_follows_the_form_of_stsz() {
-    let packing = pcm_entry(pcm_sound(b"twos", 16, &[])).unwrap().packing;
+    let packing = pcm_entry(pcm_sound_entry(b"twos", 16, &[]))
+        .unwrap()
+        .packing;
     assert_eq!(packing, Packing::Chunks { sample_bytes: 6 });
 
     let mut quicktime = audio(sound_entry(b"sowt", 1, 3, 16, 48000, &[]), &[]);
@@ -560,7 +570,7 @@ fn pcm_packing_follows_the_form_of_stsz() {
         Packing::Chunks { sample_bytes: 6 }
     );
 
-    let mut listed = audio(pcm_sound(b"twos", 16, &[]), &[]);
+    let mut listed = audio(pcm_sound_entry(b"twos", 16, &[]), &[]);
     listed.samples = (0..4).map(|_| Mp4Sample::new(&[1; 4], 1)).collect();
     assert_eq!(entry_of(listed).unwrap().packing, Packing::Samples);
 }

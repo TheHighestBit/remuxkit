@@ -74,7 +74,7 @@ fn primed_with_text(dir: &Path) -> PathBuf {
 
 /// The extraction step of the tracks `spec` extracts from its input
 fn extraction_step(spec: &RemuxSpec, probe: &MediaInfo) -> SourceExtraction {
-    let found = nodes(spec, std::slice::from_ref(probe), 0, &[]);
+    let found = nodes(spec, std::slice::from_ref(probe), 0, &[], &[]);
     let [node] = &found[..] else {
         panic!("one step, got {}", found.len());
     };

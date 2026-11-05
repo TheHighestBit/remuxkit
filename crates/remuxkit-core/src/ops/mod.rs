@@ -20,6 +20,9 @@ mod gpu_av1_bake_tests;
 #[cfg(test)]
 mod gpu_encode_tests;
 pub(crate) mod graph;
+pub(crate) mod mkvmerge_mislabels;
+#[cfg(test)]
+mod mkvmerge_mislabels_tests;
 mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
@@ -167,8 +170,12 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         .chain(encoded.map(|t| t.track))
         .chain(spec.derived_tracks())
         .collect();
+    // mkvmerge writes some audio of an MP4 under a wrong CodecID or byte
+    // order. The extraction of the file writes each such track to a
+    // scratch file, which mkvmerge reads right
+    let relabelled = mkvmerge_mislabels::relabelled_tracks(spec, probes, &mut graph);
     for source in 0..=spec.extras.len() {
-        for node in extract::nodes(spec, probes, source, &skipped) {
+        for node in extract::nodes(spec, probes, source, &skipped, &relabelled) {
             graph.add(node);
         }
     }
@@ -245,12 +252,13 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             rewrite::add(&mut graph, spec, context, rewritten, path);
         }
         Destination::NewFile { path } => {
-            let lowered = transform::lower(spec, probes, &converted, &scratches);
+            let lowered = transform::lower(spec, probes, &converted, &scratches, &relabelled);
             let kept = &lowered.spec.tracks;
             // mkvmerge opens the input and every extra with a kept track,
-            // the converted streams and the encoded tracks among them. An
-            // MP4 whose video is read alone is opened twice. mkvmerge also
-            // opens the timestamps file of each carried stream
+            // the converted streams, the encoded tracks and the relabelled
+            // ones among them. An MP4 whose video is read alone is opened
+            // twice. mkvmerge also opens the timestamps file of each carried
+            // stream
             let sources = lowered
                 .spec
                 .sources()
@@ -267,6 +275,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
                         &lowered.scratch_matroska,
                         &lowered.moved_ms,
                         &lowered.timestamps,
+                        &lowered.disabled,
                     ),
                 },
                 reads: sources.chain(timestamps).chain(attached).collect(),

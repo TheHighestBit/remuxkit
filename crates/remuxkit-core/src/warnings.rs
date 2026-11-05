@@ -4,12 +4,13 @@ use crate::backends::ffmpeg::whole_mastering_display;
 use crate::cover::is_cover_name;
 use crate::mp4::SampleCountMismatch;
 use crate::ops::extract::{extraction_refusal, moved_by_ffprobe_starts};
+use crate::ops::mkvmerge_mislabels::{left_mislabelled, placed_by_ffprobe_starts};
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{
-    ContainerInfo, DvProfile, HdrFormat, MediaInfo, Mp4Refusal, SpatialAudio, TrackKind,
-    UnreadByMkvmerge, VideoTrack,
+    ContainerInfo, DvProfile, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Refusal, SpatialAudio,
+    TrackKind, UnreadByMkvmerge, VideoTrack,
 };
 use crate::spec::{
     AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, RemuxSpec,
@@ -123,6 +124,19 @@ pub enum Warning {
     /// remuxkit's MP4 reader does not time one of them. mkvmerge moves the
     /// output's tracks by its own starts, which can differ
     Mp4ExtractionMovedByFfprobe { track: TrackRef, kind: TrackKind },
+    /// A kept track of an MP4 file that mkvmerge writes under a CodecID or
+    /// a byte order its samples do not have. remuxkit's MP4 reader does not
+    /// write the track for mkvmerge. `mislabel` is how mkvmerge writes it
+    Mp4TrackMislabelled {
+        track: TrackRef,
+        kind: TrackKind,
+        mislabel: MkvmergeMislabel,
+    },
+    /// A kept track of an MP4 file that mkvmerge reads from a scratch file
+    /// remuxkit's MP4 reader writes. The track is placed by ffprobe's starts
+    /// of the file's tracks, since the reader does not time one of them.
+    /// mkvmerge would place its own copy by its own starts, which can differ
+    Mp4TrackPlacedByFfprobe { track: TrackRef, kind: TrackKind },
 }
 
 /// What leaves a track's FEL out of its output
@@ -194,7 +208,9 @@ impl Warning {
             | Warning::Mp4TrackLeftOut { track, .. }
             | Warning::Mp4TablesDisagree { track, .. }
             | Warning::Mp4ExtractionRefused { track, .. }
-            | Warning::Mp4ExtractionMovedByFfprobe { track, .. } => Some(*track),
+            | Warning::Mp4ExtractionMovedByFfprobe { track, .. }
+            | Warning::Mp4TrackMislabelled { track, .. }
+            | Warning::Mp4TrackPlacedByFfprobe { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
             }
@@ -217,6 +233,8 @@ impl Warning {
             | Warning::Mp4TablesDisagree { .. }
             | Warning::Mp4ExtractionRefused { .. }
             | Warning::Mp4ExtractionMovedByFfprobe { .. }
+            | Warning::Mp4TrackMislabelled { .. }
+            | Warning::Mp4TrackPlacedByFfprobe { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
@@ -331,6 +349,12 @@ impl Warning {
             Warning::Mp4ExtractionMovedByFfprobe { .. } => {
                 "is extracted with times moved by ffprobe's starts, which can differ from mkvmerge's: remuxkit's MP4 reader does not time every track of the file".to_owned()
             }
+            Warning::Mp4TrackMislabelled { mislabel, .. } => format!(
+                "is written by mkvmerge as {mislabel}, which players do not decode right. An encode reads it through ffmpeg instead"
+            ),
+            Warning::Mp4TrackPlacedByFfprobe { .. } => {
+                "is placed by ffprobe's starts, which can differ from mkvmerge's: remuxkit's MP4 reader does not time every track of the file".to_owned()
+            }
         }
     }
 }
@@ -342,7 +366,9 @@ impl fmt::Display for Warning {
             | Warning::Mp4TrackLeftOut { track, kind, .. }
             | Warning::Mp4TablesDisagree { track, kind, .. }
             | Warning::Mp4ExtractionRefused { track, kind, .. }
-            | Warning::Mp4ExtractionMovedByFfprobe { track, kind } => {
+            | Warning::Mp4ExtractionMovedByFfprobe { track, kind }
+            | Warning::Mp4TrackMislabelled { track, kind, .. }
+            | Warning::Mp4TrackPlacedByFfprobe { track, kind } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
             Warning::NoDefaultAudio => write!(f, "{}: {}", TrackKind::Audio, self.detail()),
@@ -382,6 +408,8 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
         out.extend(cover_naming(spec, probes));
         out.extend(name_clashes(spec, probes));
         out.extend(mp4_tracks_made_less(spec, probes));
+        out.extend(mp4_tracks_left_mislabelled(spec, probes));
+        out.extend(mp4_scratch_tracks_placed_by_ffprobe(spec, probes));
     }
 
     out
@@ -419,6 +447,37 @@ fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> 
     }
 
     out
+}
+
+/// The kept tracks of MP4 files that mkvmerge writes mislabelled, from its
+/// own read of the file
+fn mp4_tracks_left_mislabelled(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    (spec.tracks.iter().map(TrackSelection::track_ref))
+        .filter_map(|track| {
+            let probe = probes.get(track.source)?;
+            let (kind, _) = probe.track(track.id)?;
+            let mislabel = left_mislabelled(spec, probe, track)?;
+
+            Some(Warning::Mp4TrackMislabelled {
+                track,
+                kind,
+                mislabel,
+            })
+        })
+        .collect()
+}
+
+/// The kept tracks of MP4 files that mkvmerge reads from scratch files,
+/// placed by ffprobe's starts
+fn mp4_scratch_tracks_placed_by_ffprobe(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    (spec.tracks.iter().map(TrackSelection::track_ref))
+        .filter_map(|track| {
+            let probe = probes.get(track.source)?;
+            let (kind, _) = probe.track(track.id)?;
+            placed_by_ffprobe_starts(spec, probe, track)
+                .then_some(Warning::Mp4TrackPlacedByFfprobe { track, kind })
+        })
+        .collect()
 }
 
 /// The tracks of MP4 files whose extraction remuxkit's MP4 reader refuses.

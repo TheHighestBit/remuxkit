@@ -44,7 +44,7 @@ pub(crate) use self::{
     sample_tables::SampleCountMismatch,
 };
 
-// TODO: steps 7 to 11 use the rest of the reader through these
+// TODO: steps 8 to 11 use the rest of the reader through these
 #[allow(unused_imports)]
 pub(crate) use self::{
     boxes::{ChildBox, FourCc},

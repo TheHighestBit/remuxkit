@@ -7,8 +7,9 @@ use std::path::Path;
 
 use super::mp4_tracks::{read_tracks_from, stream_track_id, track_name};
 use super::{
-    DvProfile, Enhancement, FfprobeValue, HdrFormat, MediaInfo, Mp4Answer, Mp4Facts, Mp4Feature,
-    Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackKind, UnreadByMkvmerge,
+    DvProfile, Enhancement, FfprobeValue, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer,
+    Mp4Facts, Mp4Feature, Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackKind,
+    UnreadByMkvmerge,
 };
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{
@@ -23,9 +24,10 @@ use crate::spec::{
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::av1::{DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, rpu_obu};
 use crate::testing::{
-    self, Mp4Edit, Mp4File, Mp4Sample, Mp4Track, dev_tool, esds, ffmpeg_to_file, hevc_frame, hvcc,
-    mp4_box, mp4_full_box, plan_context, probed, rpu_nal, run_mkvmerge, sample_entry, sound_entry,
-    timed_text_entry, timed_text_sample, visual_entry, x265_encode,
+    self, Mp4Edit, Mp4File, Mp4Sample, Mp4Track, dev_tool, enda, esds, ffmpeg_to_file, hevc_frame,
+    hvcc, lpcm_entry, mp4_box, mp4_full_box, pcm_sound_entry, pcmc, plan_context, probed, rpu_nal,
+    run_mkvmerge, sample_entry, sound_entry, timed_text_entry, timed_text_sample, visual_entry,
+    wave, x265_encode,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -275,13 +277,39 @@ fn a_track_the_table_has_no_row_of_counts_its_chunks_when_its_samples_are_of_one
     ulaw.chunk_sizes = vec![5];
     let info = probed_mp4(dir.path(), vec![ulaw]);
 
-    let ulaw = common(numbered(&info, 1));
-    assert_eq!((ulaw.codec_id.as_deref(), ulaw.frames), (None, Some(3)));
+    let ulaw = numbered(&info, 1);
+    let read = (common(ulaw).codec_id.as_deref(), common(ulaw).frames);
+    assert_eq!(read, (None, Some(3)));
+    let passed_through = Some(MkvmergeMislabel::QuickTimeAudio);
+    assert_eq!(facts(ulaw).mkvmerge_mislabel, passed_through);
+}
+
+/// mkvmerge's PCM packetizer reads 8-bit `twos`. Its FLAC packetizer reads
+/// `fLaC` without a `dfLa`. The reader has no entry of either
+#[test]
+fn an_entry_the_reader_refuses_and_mkvmerge_packetizes_is_not_mislabelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = [
+        sound_entry(b"twos", 0, 2, 8, 48000, &[]),
+        sound_entry(b"fLaC", 0, 2, 16, 48000, &[]),
+    ];
+    let tracks = (entries.into_iter().zip(1..)).map(|(entry, track_id)| {
+        let samples = (0..2).map(|_| Mp4Sample::new(&[0; 8], 1024)).collect();
+        Mp4Track::new(track_id, b"soun", entry, 48000, samples)
+    });
+    let info = probed_mp4(dir.path(), tracks.collect());
+
+    for number in [1, 2] {
+        let track = numbered(&info, number);
+        assert_eq!(common(track).codec_id, None, "track {number}");
+        assert_eq!(facts(track).mkvmerge_mislabel, None, "track {number}");
+    }
 }
 
 /// ffmpeg writes µ-law into a MOV as samples of one byte, in chunks
 /// between the video's. Runs with MKVToolNix in tools/. mkvmerge writes a
-/// block for each chunk
+/// block for each chunk. It passes the track through as `A_QUICKTIME`,
+/// which the plan warns of and verify accepts
 #[test]
 fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
     let Some(mkvmerge) = dev_tool("mkvmerge") else {
@@ -308,6 +336,11 @@ fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
     let spec = RemuxSpec::keeping_all(&info, &path, &output);
     let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed);
     assert!(found.is_empty(), "{found:?}");
+    let codec_id = common(&remuxed.tracks[1]).codec_id.as_deref();
+    assert_eq!(codec_id, Some("A_QUICKTIME"));
+    let warned = warnings(&spec, &plan_context(&info));
+    let mislabelled = |w: &Warning| matches!(w, Warning::Mp4TrackMislabelled { .. });
+    assert!(warned.iter().any(mislabelled), "{warned:?}");
 }
 
 #[test]
@@ -325,6 +358,110 @@ fn a_refused_edit_list_leaves_a_track_without_a_clock() {
             refused(Mp4Refusal::Track(several))
         );
     }
+}
+
+/// mkvmerge passes TrueHD, and each PCM entry its PCM packetizer does not
+/// take, through as `A_QUICKTIME`. It writes big-endian `in24`, and the
+/// big-endian floats of `lpcm`, as little-endian PCM without swapping
+/// them. It writes the rest right
+#[test]
+fn the_tracks_mkvmerge_would_write_mislabelled_are_named() {
+    let quicktime = Some(MkvmergeMislabel::QuickTimeAudio);
+    let unswapped = Some(MkvmergeMislabel::UnswappedBigEndian);
+    let cases = [
+        (sound_entry(b"mlpa", 0, 2, 16, 48000, &[]), quicktime),
+        (pcm_sound_entry(b"ipcm", 16, &[pcmc(true, 16)]), quicktime),
+        (pcm_sound_entry(b"ipcm", 16, &[pcmc(false, 24)]), quicktime),
+        (pcm_sound_entry(b"fpcm", 16, &[pcmc(true, 32)]), quicktime),
+        (pcm_sound_entry(b"fpcm", 16, &[pcmc(false, 64)]), quicktime),
+        (pcm_sound_entry(b"fl32", 32, &[]), quicktime),
+        (
+            pcm_sound_entry(b"fl32", 32, &[wave(&[enda(true)])]),
+            quicktime,
+        ),
+        (pcm_sound_entry(b"fl64", 64, &[]), quicktime),
+        (pcm_sound_entry(b"in32", 32, &[]), quicktime),
+        (pcm_sound_entry(b"in32", 32, &[enda(true)]), quicktime),
+        (pcm_sound_entry(b"in24", 24, &[]), unswapped),
+        (lpcm_entry(1 | 2, 32), unswapped),
+        (pcm_sound_entry(b"in24", 24, &[wave(&[enda(true)])]), None),
+        (pcm_sound_entry(b"twos", 16, &[]), None),
+        (pcm_sound_entry(b"sowt", 24, &[]), None),
+        (pcm_sound_entry(b"raw ", 8, &[]), None),
+        (lpcm_entry(1, 64), None),
+        (lpcm_entry(2 | 4, 16), None),
+        (lpcm_entry(4, 24), None),
+        (aac(), None),
+    ];
+    let tracks = (cases.iter().zip(1..)).map(|((entry, _), track_id)| {
+        let samples = (0..4).map(|_| Mp4Sample::new(&[0; 48], 1)).collect();
+        Mp4Track::new(track_id, b"soun", entry.clone(), 48000, samples)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let info = probed_mp4(dir.path(), tracks.collect());
+
+    for ((_, mislabel), number) in cases.iter().zip(1..) {
+        let track = numbered(&info, number);
+        assert!(
+            common(track).codec_id.is_some(),
+            "track {number} has an entry"
+        );
+        assert_eq!(facts(track).mkvmerge_mislabel, *mislabel, "track {number}");
+    }
+}
+
+/// mkvmerge passes Dolby Vision AVC and AV1 through as `V_QUICKTIME`. It
+/// reads Dolby Vision HEVC as HEVC
+#[test]
+fn the_dolby_vision_video_mkvmerge_would_pass_through_is_named() {
+    let quicktime = Some(MkvmergeMislabel::QuickTimeVideo);
+    let avcc = mp4_box(b"avcC", &[1, 0x64, 0, 0x1F, 0xFF, 0xE0, 0]);
+    let av1c = mp4_box(b"av1C", &av1c(2, &[SEQUENCE_HEADER.to_vec()]));
+    let hvcc = mp4_box(b"hvcC", &hvcc(&[AMF_SPS]));
+    let cases = [
+        (b"dva1", &avcc, quicktime),
+        (b"dvav", &avcc, quicktime),
+        (b"dav1", &av1c, quicktime),
+        (b"avc1", &avcc, None),
+        (b"av01", &av1c, None),
+        (b"dvh1", &hvcc, None),
+        (b"dvhe", &hvcc, None),
+    ];
+    let tracks = (cases.iter().zip(1..)).map(|((fourcc, config, _), track_id)| {
+        let entry = visual_entry(fourcc, 64, 48, &[config.to_vec()]);
+        let samples = vec![Mp4Sample::new(&[0; 16], 40)];
+        let mut video = Mp4Track::new(track_id, b"vide", entry, 1000, samples);
+        (video.width, video.height) = (64, 48);
+
+        video
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let info = probed_mp4(dir.path(), tracks.collect());
+
+    for ((fourcc, _, mislabel), number) in cases.iter().zip(1..) {
+        let track = numbered(&info, number);
+        let fourcc = String::from_utf8_lossy(&fourcc[..]);
+        assert!(common(track).codec_id.is_some(), "{fourcc} has an entry");
+        assert_eq!(facts(track).mkvmerge_mislabel, *mislabel, "{fourcc}");
+    }
+}
+
+/// A track whose `tkhd` lacks the enabled mark is not enabled
+#[test]
+fn the_enabled_mark_of_tkhd_is_read() {
+    let sound = |track_id, flags| {
+        let samples = (0..2).map(|_| Mp4Sample::new(&[0; 8], 1024)).collect();
+        let mut track = Mp4Track::new(track_id, b"soun", aac(), 48000, samples);
+        track.flags = flags;
+
+        track
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // enabled and in the movie, then in the movie alone
+    let info = probed_mp4(dir.path(), vec![sound(1, 0x3), sound(2, 0x2)]);
+
+    assert!(facts(numbered(&info, 1)).enabled);
+    assert!(!facts(numbered(&info, 2)).enabled);
 }
 
 /// The reader takes the samples the three tables agree on

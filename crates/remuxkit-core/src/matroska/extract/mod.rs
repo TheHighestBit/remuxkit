@@ -57,6 +57,7 @@ pub use self::output_formats::{
     Route, extension, files_written, holds_times, refused_format, route,
 };
 pub(crate) use self::source_track::SourceTrack;
+pub(crate) use self::wav::codec_in_wav;
 
 /// The read buffer under the clusters
 const READ_BUFFER: usize = 1 << 20;

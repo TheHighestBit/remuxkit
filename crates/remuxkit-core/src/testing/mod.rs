@@ -36,7 +36,8 @@ pub use matroska_elements::{
 };
 pub use mp4_boxes::{
     IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4RandomAccess, Mp4Sample, Mp4Track, UNDETERMINED_LANGUAGE,
-    ftyp, mp4_box, mp4_full_box, mp4_large_box, sample_entry, sound_entry, visual_entry,
+    ftyp, lpcm_entry, mp4_box, mp4_full_box, mp4_large_box, pcm_sound_entry, sample_entry,
+    sound_entry, visual_entry,
 };
 pub use mp4_entries::{
     alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
@@ -797,6 +798,8 @@ pub fn mp4_extraction_facts(extraction: Mp4Answer) -> Mp4Facts {
         bake: refused,
         table_mismatch: None,
         unread_by_mkvmerge: None,
+        mkvmerge_mislabel: None,
+        enabled: true,
     }
 }
 

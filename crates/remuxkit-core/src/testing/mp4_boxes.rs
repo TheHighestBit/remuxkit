@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 /// The `tkhd` and `mvhd` matrix that leaves the picture as it is
 pub const IDENTITY_MATRIX: [i32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
 
@@ -117,6 +119,25 @@ pub fn sound_entry(
     }
 
     sample_entry(fourcc, &fields, boxes)
+}
+
+/// Where a version 2 sound entry holds its format flags: after the box's
+/// header, the reserved bytes, the data reference index and 44 bytes of
+/// fields
+const FORMAT_FLAGS_OF_VERSION_2: Range<usize> = 60..64;
+
+/// A stereo sound entry of `fourcc`, of `bits` at 48 kHz, then `boxes`
+pub fn pcm_sound_entry(fourcc: &[u8; 4], bits: u16, boxes: &[Vec<u8>]) -> Vec<u8> {
+    sound_entry(fourcc, 0, 2, bits, 48000, boxes)
+}
+
+/// A stereo `lpcm` entry of QuickTime version 2, of `bits` at 48 kHz, whose
+/// format flags are `flags`: 1 float, 2 big-endian, 4 signed
+pub fn lpcm_entry(flags: u32, bits: u16) -> Vec<u8> {
+    let mut entry = sound_entry(b"lpcm", 2, 2, bits, 48000, &[]);
+    entry[FORMAT_FLAGS_OF_VERSION_2].copy_from_slice(&flags.to_be_bytes());
+
+    entry
 }
 
 /// The body of a table: its 32-bit count, then its entries

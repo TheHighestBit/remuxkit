@@ -101,6 +101,13 @@ impl Track {
     }
 }
 
+impl TrackHeader {
+    /// Whether the flags mark the track enabled
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.flags & 0x1 != 0
+    }
+}
+
 /// The references in the body of a `tref` whose boxes fit in it
 fn references_in(tref: &[u8]) -> impl Iterator<Item = TrackReference<'_>> {
     checked_children(tref).map(|reference| TrackReference {

@@ -273,7 +273,7 @@ fn every_kind_of_tracks_details() {
 /// An MP4 track names its track ID, and the reader's answers
 #[test]
 fn an_mp4_tracks_details_show_what_the_reader_says() {
-    use super::{Mp4Answer, Mp4Facts, Mp4Refusal};
+    use super::{MkvmergeMislabel, Mp4Answer, Mp4Facts, Mp4Refusal};
 
     let mut track = testing::audio(1);
     let common = track.common_mut().unwrap();
@@ -289,6 +289,8 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
         bake: not_video,
         table_mismatch: None,
         unread_by_mkvmerge: None,
+        mkvmerge_mislabel: Some(MkvmergeMislabel::QuickTimeAudio),
+        enabled: false,
     });
 
     let details = TrackDetails::of(&track, &ContainerInfo::default());
@@ -304,6 +306,8 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
         field(0, "start after the edit", text("-21333333 ns")),
         field(0, "first block after the edit", text("-21333333 ns")),
         field(0, "sample tables", text("agree")),
+        field(0, "mkvmerge writes it as", text("A_QUICKTIME")),
+        field(0, "enabled", text("no")),
         field(0, "extraction", text("yes")),
         field(0, "pass and measure", no.clone()),
         field(0, "carry", no.clone()),

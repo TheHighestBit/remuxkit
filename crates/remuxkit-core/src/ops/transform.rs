@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
 use super::graph::{Graph, Node};
+use super::mkvmerge_mislabels::{
+    RelabelledTrack, clear_names_mkvmerge_would_borrow, disabled_in_scratch,
+    read_relabelled_from_scratch,
+};
 use super::mkvmerge_move::{
     ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, mkvmerge_move_nanos,
     reader_starts_kept_tracks,
@@ -1282,7 +1286,8 @@ fn carrying(carry: Carry) -> Node {
 
 /// The spec rewritten for mkvmerge. A track that an earlier step
 /// converted or encoded is taken from the scratch file that step wrote,
-/// not from its source file. Each scratch file is one of the extras
+/// not from its source file. So is a track that mkvmerge would write
+/// mislabelled from its MP4 file. Each scratch file is one of the extras
 pub(crate) struct Lowered {
     pub(crate) spec: RemuxSpec,
     /// The probe of each file `spec` reads: the input's, then each
@@ -1299,6 +1304,8 @@ pub(crate) struct Lowered {
     /// stream's file id: a carried stream, or the copy of an IVF file's
     /// track
     pub(crate) timestamps: Vec<(usize, PathBuf)>,
+    /// The tracks mkvmerge writes disabled, by the track's ref in `spec`
+    pub(crate) disabled: Vec<TrackRef>,
 }
 
 /// Rewrites `spec` for mkvmerge. Each converted track is taken from its
@@ -1307,14 +1314,20 @@ pub(crate) struct Lowered {
 /// tracks of a source are taken from that source's scratch file, in the
 /// order `scratches` lists them. Every scratch file becomes an extra. A
 /// moved track's `Keep` edits become its source track's values, since the
-/// scratch file has nothing to keep. A video copied from an MP4 file beside
+/// scratch file has nothing to keep. Each of `relabelled` is taken from the
+/// scratch file the extraction of its MP4 file wrote
+/// (`read_relabelled_from_scratch`). A video copied from an MP4 file beside
 /// another track of the file can be read from the file again, as an extra
-/// of its own (`read_mp4_videos_alone`)
+/// of its own (`read_mp4_videos_alone`). A track read from an MP4 file
+/// keeps its own name (`clear_names_mkvmerge_would_borrow`). A track read
+/// from a scratch file keeps the enabled flag of its MP4 track
+/// (`disabled_in_scratch`)
 pub(crate) fn lower(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     converted: &[Converted],
     scratches: &[encode::Scratch],
+    relabelled: &[RelabelledTrack],
 ) -> Lowered {
     let mut lowered = spec.clone();
     let mut probes = probes.to_vec();
@@ -1377,14 +1390,8 @@ pub(crate) fn lower(
         }
 
         video.common.index = 0;
-        probes.push(MediaInfo {
-            container: ContainerInfo {
-                format: Some(converted.format.probe_format().to_owned()),
-                ..ContainerInfo::default()
-            },
-            tracks: vec![Track::Video(Box::new(video))],
-            attachments: Vec::new(),
-        });
+        let format = converted.format.probe_format();
+        probes.push(scratch_probe(format, vec![Track::Video(Box::new(video))]));
     }
 
     for scratch in scratches {
@@ -1428,33 +1435,28 @@ pub(crate) fn lower(
             tracks.push(made);
         }
 
-        probes.push(MediaInfo {
-            container: ContainerInfo {
-                format: Some("matroska,webm".to_owned()),
-                ..ContainerInfo::default()
-            },
-            tracks,
-            attachments: Vec::new(),
-        });
+        probes.push(scratch_probe("matroska,webm", tracks));
         scratch_matroska.push(source);
     }
 
+    let mut moved_ms = read_relabelled_from_scratch(spec, &mut lowered, &mut probes, relabelled);
     let video_inputs = read_mp4_videos_alone(spec, &mut lowered, &mut probes);
+    clear_names_mkvmerge_would_borrow(&mut lowered, &probes);
+    let disabled = disabled_in_scratch(spec, &lowered, &probes);
 
-    // mkvmerge shifts an MP4's times so that the earliest track it reads
-    // from the file starts at 0. An encoded or converted track is read
-    // from its scratch file instead. When that track was the MP4's
-    // earliest, mkvmerge shifts the MP4's other tracks further than a
-    // plain remux would. A sync on those tracks fixes that. A video read
-    // in an input of its own is shifted by its own start. A sync on each
-    // input of the MP4 fixes that too. The scratch files already hold the
-    // times of a plain remux. mkvmerge takes a sync in whole milliseconds,
-    // the nearest to the gap
-    let mut moved_ms = Vec::new();
     // each input as its file id in `lowered`, with the file id in `spec`
     // of the file it reads
     let spec_files = (0..=spec.extras.len()).map(|source| (source, source));
     let videos_alone = (video_inputs.iter()).map(|input| (input.file, input.source));
+    // mkvmerge shifts an MP4's times so that the earliest track it reads
+    // from the file starts at 0. An encoded, converted or relabelled track
+    // is read from its scratch file instead. When that track was the MP4's
+    // earliest, mkvmerge shifts the MP4's other tracks further than a
+    // plain remux would. A sync on those tracks fixes that. A video read
+    // in an input of its own is shifted by its own start. A sync on each
+    // input of the MP4 fixes that too. The scratch files of encodes and
+    // conversions already hold the times of a plain remux. mkvmerge takes
+    // a sync in whole milliseconds, the nearest to the gap
     for (file, source) in spec_files.chain(videos_alone) {
         let read = || lowered.tracks.iter().filter(move |t| t.source == file);
         if read().next().is_none() {
@@ -1513,6 +1515,20 @@ pub(crate) fn lower(
         scratch_matroska,
         moved_ms,
         timestamps,
+        disabled,
+    }
+}
+
+/// The probe of a scratch file of `format`, as ffprobe names it, that holds
+/// `tracks`
+pub(super) fn scratch_probe(format: &str, tracks: Vec<Track>) -> MediaInfo {
+    MediaInfo {
+        container: ContainerInfo {
+            format: Some(format.to_owned()),
+            ..ContainerInfo::default()
+        },
+        tracks,
+        attachments: Vec::new(),
     }
 }
 
@@ -1556,7 +1572,7 @@ fn give_header_light_level(video: &mut VideoTrack, hdr10: Hdr10Info) {
 /// track is in.
 ///
 /// Returns `false` when the spec keeps no such track
-fn point_selection_at_scratch(
+pub(super) fn point_selection_at_scratch(
     lowered: &mut RemuxSpec,
     track: TrackRef,
     scratch_track: TrackRef,
@@ -1992,7 +2008,7 @@ mod tests {
             probes,
             scratch_matroska,
             ..
-        } = lower(&spec, from_ref(&probe), &converted, &[]);
+        } = lower(&spec, from_ref(&probe), &converted, &[], &[]);
         assert!(scratch_matroska.is_empty());
         assert_eq!(
             lowered.extras,
@@ -2006,7 +2022,7 @@ mod tests {
         assert!(probes[1].container.is_hevc_stream());
         insta::assert_snapshot!(
             "lowered-with-header",
-            render(mkvmerge::args(&lowered, &probes, &[], &[], &[]))
+            render(mkvmerge::args(&lowered, &probes, &[], &[], &[], &[]))
         );
 
         // a source without a header has nothing to declare
@@ -2014,12 +2030,13 @@ mod tests {
             unreachable!()
         };
         v.header = None;
-        let lowered = lower(&spec, from_ref(&probe), &converted, &[]);
+        let lowered = lower(&spec, from_ref(&probe), &converted, &[], &[]);
         insta::assert_snapshot!(
             "lowered-without-header",
             render(mkvmerge::args(
                 &lowered.spec,
                 &lowered.probes,
+                &[],
                 &[],
                 &[],
                 &[]
@@ -2041,7 +2058,7 @@ mod tests {
             timestamps: None,
         }];
 
-        let lowered = lower(&spec, from_ref(&probe), &converted, &[]).spec;
+        let lowered = lower(&spec, from_ref(&probe), &converted, &[], &[]).spec;
         let moved = &lowered.tracks[0];
         assert_eq!(moved.forced, Some(true));
         assert_eq!(moved.language.as_deref(), Some("de"));
@@ -2064,7 +2081,7 @@ mod tests {
         }];
         for format in ["hevc", "ivf"] {
             probe.container.format = Some(format.to_owned());
-            let lowered = lower(&spec, from_ref(&probe), &converted, &[]).spec;
+            let lowered = lower(&spec, from_ref(&probe), &converted, &[], &[]).spec;
             let moved = &lowered.tracks[0];
             let flags = TrackFlag::ALL.map(|flag| moved.flag(flag));
             assert_eq!(flags, [None; 7], "{format}");
@@ -2105,7 +2122,7 @@ mod tests {
             tracks: vec![(derived, Encode::Audio(ac3))],
         };
 
-        let lowered = lower(&spec, from_ref(&probe), &[], from_ref(&scratch)).spec;
+        let lowered = lower(&spec, from_ref(&probe), &[], from_ref(&scratch), &[]).spec;
         let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
         assert_eq!(
             places,
@@ -2177,7 +2194,7 @@ mod tests {
             probes,
             scratch_matroska,
             ..
-        } = lower(&spec, from_ref(&probe), &[], from_ref(&scratch));
+        } = lower(&spec, from_ref(&probe), &[], from_ref(&scratch), &[]);
         assert_eq!(lowered.extras, from_ref(&scratch.path));
         assert_eq!(scratch_matroska, [1]);
         let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();

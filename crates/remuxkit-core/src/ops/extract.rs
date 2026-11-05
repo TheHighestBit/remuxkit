@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
+use super::mkvmerge_mislabels::RelabelledTrack;
 use super::mkvmerge_move::{mkvmerge_move_nanos, moves_by_ffprobe_starts};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
@@ -11,8 +12,8 @@ use crate::dovi::{self, IvfHeader};
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::matroska::extract::{
-    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, holds_times,
-    route, unread_encoding,
+    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, codec_in_wav,
+    holds_times, route, unread_encoding,
 };
 use crate::plan::PlanContext;
 use crate::probe::{
@@ -62,13 +63,17 @@ pub(crate) fn files(spec: &RemuxSpec, e: &Extraction, probes: &[MediaInfo]) -> V
 
 /// The steps that write the extractions of tracks and attachments from file
 /// `source`, each with the files it writes. The extraction in process reads
-/// the file once. ffmpeg copies the codecs it does not write. The tracks in
-/// `skipped` are left out. A conversion or an encode writes their files
+/// the file once. The extraction in process also writes the scratch file of
+/// each of `relabelled` that is a track of the file. ffmpeg copies the
+/// codecs it does not write.
+/// The tracks in `skipped` are left out. A conversion or an encode writes
+/// their files
 pub(crate) fn nodes(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     source: usize,
     skipped: &[TrackRef],
+    relabelled: &[RelabelledTrack],
 ) -> Vec<Node> {
     let Some(input) = spec.source_path(source) else {
         return Vec::new();
@@ -140,6 +145,15 @@ pub(crate) fn nodes(
             | Extraction::Rpu { .. }
             | Extraction::Hdr10Plus { .. } => {}
         }
+    }
+
+    for relabelled in relabelled.iter().filter(|r| r.track.source == source) {
+        in_process.tracks.push(TrackExtraction {
+            number: relabelled.number,
+            label: relabelled.track.to_string(),
+            path: relabelled.path.clone(),
+        });
+        in_process_writes.push(relabelled.path.clone());
     }
 
     let reads = vec![input.to_owned()];
@@ -992,19 +1006,12 @@ fn metadata_check(
 fn same_codec(source: &str, extracted: &str) -> bool {
     // ffprobe names no codec for some tracks inside Matroska, WebVTT
     // among them, so only the extraction's presence counts
+    // S_TEXT/ASCII is `text` in Matroska and SubRip on its own, as an MP4's
+    // timed text is
     source == extracted
         || source == "unknown"
-        || matches!(
-            (source, extracted),
-            // S_TEXT/ASCII is `text` in Matroska and SubRip on its own, as
-            // an MP4's timed text is. Big-endian PCM is byte-swapped into WAV
-            ("text" | "mov_text", "subrip")
-                | ("pcm_s16be", "pcm_s16le")
-                | ("pcm_s24be", "pcm_s24le")
-                | ("pcm_s32be", "pcm_s32le")
-                | ("pcm_f32be", "pcm_f32le")
-                | ("pcm_f64be", "pcm_f64le")
-        )
+        || matches!((source, extracted), ("text" | "mov_text", "subrip"))
+        || codec_in_wav(source) == extracted
 }
 
 /// An extracted attachment against its source. The extraction copies the
@@ -1065,7 +1072,7 @@ mod tests {
         ];
 
         let probes = [probe];
-        let nodes = nodes(&spec, &probes, 0, &[]);
+        let nodes = nodes(&spec, &probes, 0, &[], &[]);
         let [in_process, copied] = &nodes[..] else {
             panic!("two steps, got {}", nodes.len());
         };

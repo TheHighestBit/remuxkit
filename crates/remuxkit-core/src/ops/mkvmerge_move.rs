@@ -209,14 +209,23 @@ pub(crate) fn copy_start_secs(
     source: usize,
     common: &TrackCommon,
 ) -> Option<f64> {
+    copy_start_nanos(spec, probe, source, common).map(secs_of_nanos)
+}
+
+/// `copy_start_secs` in nanoseconds
+pub(crate) fn copy_start_nanos(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    source: usize,
+    common: &TrackCommon,
+) -> Option<i64> {
     let first_block = mp4_facts(common, &probe.container).and_then(|f| f.first_block_nanos);
     let start = match first_block {
         Some(start) => start,
         None => nanos_of_secs(common.start_secs?),
     };
-    let moved = start.saturating_add(mkvmerge_move_nanos(spec, probe, source));
 
-    Some(secs_of_nanos(moved))
+    Some(start.saturating_add(mkvmerge_move_nanos(spec, probe, source)))
 }
 
 /// How far the output of `spec` moves the encode of `common`, a video

@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use super::mkvmerge_mislabels::{
+    ScratchPlacement, passed_through_check, relabelled_check, relabelled_codec_id,
+};
 use super::mkvmerge_move::{copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, audio_encode_check, encode, transform, video_encode_check};
@@ -322,6 +325,38 @@ pub(crate) fn verify(
                 track: Some(position),
                 ..d
             }));
+        }
+
+        // mkvmerge reads a track it would write mislabelled from its MP4
+        // out of the scratch file the reader wrote of it. Any other track
+        // mkvmerge passes through as QuickTime is no copy of its source,
+        // unless the plan warned of it
+        if let Some(source_probe) = probe
+            && let Some(codec_id) = relabelled_codec_id(spec, source_probe, selected.track_ref())
+            && let Some(source) = source_probe.audio(selected.id)
+            && let Some(audio) = output.audio(u64::from(common.index))
+        {
+            let sync = intents.and_then(Intents::sync);
+            let sync_secs = sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0);
+            let start = copy_start_secs(spec, source_probe, selected.source, &source.common);
+            let placement = start
+                .zip(video_starts)
+                .map(|(start, video_starts)| ScratchPlacement {
+                    start_secs: start + sync_secs,
+                    video_starts,
+                });
+            out.extend(relabelled_check(
+                codec_id,
+                position,
+                source,
+                audio,
+                placement.as_ref(),
+            ));
+        } else if let Some(source_probe) = probe
+            && let Some(passed_through) =
+                passed_through_check(spec, source_probe, selected.track_ref(), position, common)
+        {
+            out.push(passed_through);
         }
 
         if let Some((encode, source)) = encoded

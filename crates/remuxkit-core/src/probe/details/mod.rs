@@ -415,6 +415,8 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
         bake,
         table_mismatch,
         unread_by_mkvmerge,
+        mkvmerge_mislabel,
+        enabled,
     } = facts;
     let answer_text = |served: &Mp4Answer| match served {
         Mp4Answer::Served => "yes".to_owned(),
@@ -437,6 +439,12 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
     );
     if let Some(unread) = unread_by_mkvmerge {
         fields.text("left out by mkvmerge", unread.to_string());
+    }
+    if let Some(mislabel) = mkvmerge_mislabel {
+        fields.text("mkvmerge writes it as", mislabel.to_string());
+    }
+    if !enabled {
+        fields.text("enabled", "no");
     }
     fields.text("extraction", answer_text(extraction));
     fields.text("pass and measure", answer_text(pass));

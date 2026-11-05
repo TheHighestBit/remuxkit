@@ -72,13 +72,14 @@ fn lowered_args(
     converted: &[Converted],
     scratches: &[encode::Scratch],
 ) -> Vec<String> {
-    let lowered = lower(spec, from_ref(probe), converted, scratches);
+    let lowered = lower(spec, from_ref(probe), converted, scratches, &[]);
     let args = mkvmerge::args(
         &lowered.spec,
         &lowered.probes,
         &lowered.scratch_matroska,
         &lowered.moved_ms,
         &lowered.timestamps,
+        &lowered.disabled,
     );
 
     (args.iter())

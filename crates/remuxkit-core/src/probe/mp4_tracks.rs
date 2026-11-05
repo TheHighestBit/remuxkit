@@ -4,15 +4,15 @@ use std::panic;
 use std::path::Path;
 
 use super::av1::av1_track_start;
-use super::mp4_answers::{Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
+use super::mp4_answers::{MkvmergeMislabel, Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
 use super::{
     FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackStart, member,
 };
 use crate::dovi::hevc_start_of_record;
 use crate::matroska::{Frame, FrameBuf};
 use crate::mp4::{
-    self, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, Move, Movie, Mp4Error, Packing,
-    PayloadChange, Refusal, TrackClock, projection_pose,
+    self, EntryError, EntryRefusal, FourCc, MatroskaEntry, MediaFacts, Move, Movie, Mp4Error,
+    Packing, PayloadChange, Refusal, TrackClock, projection_pose,
 };
 use crate::spec::VideoCodec;
 
@@ -215,6 +215,9 @@ fn mp4_facts(
     let first_block = clock
         .ok()
         .and_then(|clock| clock.blocks(Move::default()).next());
+    // mkvmerge writes nothing of a track it does not read
+    let unread = unread_by_mkvmerge(track, entry);
+    let mislabel = (unread.is_none()).then(|| mkvmerge_mislabel(track, entry));
 
     Mp4Facts {
         start_nanos: clock.ok().and_then(TrackClock::start),
@@ -225,7 +228,9 @@ fn mp4_facts(
         carry: carry.into(),
         bake: bake.into(),
         table_mismatch: track.tables.mismatch(),
-        unread_by_mkvmerge: unread_by_mkvmerge(track, entry),
+        unread_by_mkvmerge: unread,
+        mkvmerge_mislabel: mislabel.flatten(),
+        enabled: track.header.is_enabled(),
     }
 }
 
@@ -259,6 +264,83 @@ fn unread_by_mkvmerge(
         }
         _ => Some(UnreadByMkvmerge::Handler(track.handler)),
     }
+}
+
+/// How mkvmerge would write `track`, whose entry is `entry`, under a CodecID
+/// or a byte order its samples do not have. `None` when mkvmerge writes it
+/// right.
+///
+/// mkvmerge looks a sample entry's type up in its table of codecs
+/// (`codec.cpp:136-141`, `168`, `173`). mkvmerge's table has no Dolby
+/// Vision AVC or AV1 type (`dva1`, `dvav`, `dav1`). mkvmerge passes the
+/// frames of a video of no codec through as `V_QUICKTIME`
+/// (`r_qtmp4.cpp:1953-1958`, `2122-2123`).
+///
+/// mkvmerge has a packetizer of its own for few audio codecs. TrueHD is not
+/// among them. mkvmerge passes the samples of any other audio through as
+/// `A_QUICKTIME` (`r_qtmp4.cpp:2018-2029`, `2128-2159`). mkvmerge's PCM
+/// packetizer takes `twos`, `sowt`, `raw `, `lpcm` and `in24`. The PCM
+/// packetizer swaps the samples of `twos`. The PCM packetizer swaps the
+/// integers of an `lpcm` entry that says they are big-endian
+/// (`r_qtmp4.cpp:3891-3896`, `p_pcm.cpp:49-54`). The PCM packetizer writes
+/// every other sample as it is, as little-endian
+fn mkvmerge_mislabel(
+    track: &mp4::Track,
+    entry: Result<&MatroskaEntry, &EntryRefusal>,
+) -> Option<MkvmergeMislabel> {
+    let entry_type = &track.entry.fourcc.0;
+    if &track.handler.0 == b"vide" {
+        let passed_through = matches!(entry_type, b"dva1" | b"dvav" | b"dav1");
+        return passed_through.then_some(MkvmergeMislabel::QuickTimeVideo);
+    }
+
+    let entry = match entry {
+        Ok(entry) => entry,
+        Err(_) if &track.handler.0 == b"soun" => {
+            let passed_through = !mkvmerge_packetizes_audio(track.entry.fourcc);
+            return passed_through.then_some(MkvmergeMislabel::QuickTimeAudio);
+        }
+        Err(_) => return None,
+    };
+    if entry.codec_id == "A_TRUEHD" {
+        return Some(MkvmergeMislabel::QuickTimeAudio);
+    }
+    if !entry.codec_id.starts_with("A_PCM/") {
+        return None;
+    }
+
+    if !matches!(entry_type, b"twos" | b"sowt" | b"raw " | b"lpcm" | b"in24") {
+        return Some(MkvmergeMislabel::QuickTimeAudio);
+    }
+
+    // the reader swaps big-endian floats, and keeps big-endian integers
+    let big_endian = entry.codec_id == "A_PCM/INT/BIG"
+        || matches!(entry.payload, PayloadChange::ByteSwapped { .. });
+    let swapped_by_mkvmerge =
+        entry.codec_id == "A_PCM/INT/BIG" && matches!(entry_type, b"twos" | b"lpcm");
+
+    (big_endian && !swapped_by_mkvmerge).then_some(MkvmergeMislabel::UnswappedBigEndian)
+}
+
+/// Whether mkvmerge has a packetizer of its own for the audio of a sample
+/// entry of `entry_type`. mkvmerge matches the type in any case against
+/// its table of codecs (`codec.cpp:61`, `156-175`). mkvmerge packetizes
+/// AAC, MP2, MP3, PCM, AC-3, ALAC, DTS, FLAC, Opus and Vorbis
+/// (`r_qtmp4.cpp:2128-2159`). An `mp4a` entry goes by its object type
+/// first, then as AAC
+fn mkvmerge_packetizes_audio(entry_type: FourCc) -> bool {
+    let [a, b, c, d] = entry_type.0.map(|byte| byte.to_ascii_lowercase());
+    let whole = [
+        b"mp4a", b"raac", b"racp", b"lame", b"mpga", b"twos", b"sowt", b"lpcm", b"in24", b"ac-3",
+        b"sac3", b"eac3", b"ec-3", b"dnet", b"alac", b"flac", b"opus", b"vor1", b"vorb",
+    ];
+    let any_last = [b"aac", b"mp2", b"mp3", b"raw", b"ac3"];
+
+    whole.contains(&&[a, b, c, d])
+        || any_last.contains(&&[a, b, c])
+        || matches!([a, b, c, d], [b'.', b'm', b'p', b'1' | b'2' | b'3'])
+        || ([a, b, c] == *b"dts" && (d.is_ascii_whitespace() || b"bcehl".contains(&d)))
+        || ([a, b, c] == *b"a52" && (d.is_ascii_whitespace() || d == b'b'))
 }
 
 /// The text of a `udta/name` body as mkvmerge takes it, with blanks, tabs,

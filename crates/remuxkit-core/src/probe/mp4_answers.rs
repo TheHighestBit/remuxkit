@@ -37,6 +37,59 @@ pub struct Mp4Facts {
     /// such a track out of its output. `None` for a track mkvmerge reads
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_by_mkvmerge: Option<UnreadByMkvmerge>,
+    /// How mkvmerge would write the track under a wrong CodecID or byte
+    /// order. A remux takes such an audio track from a scratch file the
+    /// reader writes. `None` for a track mkvmerge writes right
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mkvmerge_mislabel: Option<MkvmergeMislabel>,
+    /// Whether the track's `tkhd` marks it enabled. mkvmerge writes the
+    /// mark as the track's enabled flag (`r_qtmp4.cpp:1674`, `2173`)
+    pub enabled: bool,
+}
+
+/// How mkvmerge writes an MP4 track under a CodecID or a byte order its
+/// samples do not have
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MkvmergeMislabel {
+    /// mkvmerge passes the samples through as `A_QUICKTIME`, a CodecID
+    /// players do not decode
+    QuickTimeAudio,
+    /// mkvmerge passes the frames through as `V_QUICKTIME`, a CodecID
+    /// players do not decode
+    QuickTimeVideo,
+    /// mkvmerge writes big-endian samples as little-endian PCM, without
+    /// swapping them
+    UnswappedBigEndian,
+}
+
+impl MkvmergeMislabel {
+    /// The CodecID of mkvmerge's passthrough of the track. `None` for
+    /// samples mkvmerge writes as PCM
+    pub fn passthrough_codec_id(self) -> Option<&'static str> {
+        match self {
+            MkvmergeMislabel::QuickTimeAudio => Some("A_QUICKTIME"),
+            MkvmergeMislabel::QuickTimeVideo => Some("V_QUICKTIME"),
+            MkvmergeMislabel::UnswappedBigEndian => None,
+        }
+    }
+}
+
+impl fmt::Display for MkvmergeMislabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.passthrough_codec_id() {
+            Some(codec_id) => write!(f, "{codec_id}"),
+            None => {
+                write!(f, "little-endian PCM of big-endian samples")
+            }
+        }
+    }
+}
+
+/// A mislabel is written as its text
+impl serde::Serialize for MkvmergeMislabel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// What an MP4 track holds that mkvmerge does not read. mkvmerge reads
@@ -168,6 +221,8 @@ impl Mp4Facts {
             bake: refused,
             table_mismatch: None,
             unread_by_mkvmerge: None,
+            mkvmerge_mislabel: None,
+            enabled: true,
         }
     }
 
