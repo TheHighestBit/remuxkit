@@ -202,6 +202,44 @@ pub(crate) fn move_from_0_nanos(
     start.map_or(moved_nanos, |start| moved_nanos.max(start.saturating_neg()))
 }
 
+/// The nanoseconds the bake of `common`, a video track of file `source`
+/// that `spec` bakes, adds to the times remuxkit's MP4 reader gives it.
+/// `probe` is the probe of the file. It is mkvmerge's move of the file's
+/// kept tracks, made longer where that leaves the track before 0
+/// (`move_from_0_nanos`). The carry of the bake's RPUs reads the track at
+/// that move too. 0 for a track of a file that is no MP4
+pub(crate) fn bake_move_nanos(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    source: usize,
+    common: &TrackCommon,
+) -> i64 {
+    if !probe.container.is_mp4() {
+        return 0;
+    }
+
+    let moved = mkvmerge_move_nanos(spec, probe, source);
+
+    move_from_0_nanos(moved, common, &probe.container)
+}
+
+/// Where remuxkit's MP4 reader starts `common`, a track of a file in
+/// `container`, and how long its kept blocks last, in seconds. Both are
+/// after the track's edit and before the move. `None` for a file of
+/// another container, and for a track the reader gives no start or no end
+pub(crate) fn reader_start_and_length_secs(
+    common: &TrackCommon,
+    container: &ContainerInfo,
+) -> Option<(f64, f64)> {
+    let facts = mp4_facts(common, container)?;
+    let (start, end) = facts.start_nanos.zip(facts.end_nanos)?;
+
+    Some((
+        secs_of_nanos(start),
+        secs_of_nanos(end.saturating_sub(start)),
+    ))
+}
+
 /// The start of a file in `container` as ffprobe gives it, in whole
 /// microseconds. ffmpeg's encode of the file takes it off each time it
 /// reads
@@ -293,6 +331,20 @@ pub(crate) fn encoded_video_moved_secs(
     let shift = ffmpeg_first_frame_shift_nanos(common, &probe.container);
 
     secs_of_nanos(mkvmerge_move_nanos(spec, probe, source).saturating_add(shift))
+}
+
+/// How far the output of `spec` moves the bake of `common`, a video track
+/// of file `source`, from the times remuxkit's MP4 reader gives the track,
+/// in seconds. `probe` is the probe of the file. It is `bake_move_nanos`.
+/// ffmpeg reads none of a baked track, so no shift of ffmpeg's frames is
+/// taken back (`encoded_video_moved_secs`)
+pub(crate) fn baked_video_moved_secs(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    source: usize,
+    common: &TrackCommon,
+) -> f64 {
+    secs_of_nanos(bake_move_nanos(spec, probe, source, common))
 }
 
 /// `micros` microseconds in nanoseconds

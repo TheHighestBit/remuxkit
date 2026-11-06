@@ -18,11 +18,11 @@ use crate::testing::{
 };
 use crate::warnings::{DynamicMetadata, MetadataLossCause, Warning, warnings};
 
-const AUDIO: TrackRef = TrackRef::input(1);
+pub(super) const AUDIO: TrackRef = TrackRef::input(1);
 
 /// The move of a file whose AAC is primed at 48 kHz: its 1024 samples of
 /// priming, which its edit list starts before 0
-const PRIMING_NANOS: i64 = 21_333_333;
+pub(super) const PRIMING_NANOS: i64 = 21_333_333;
 
 /// An MP4 file of a profile 8.1 video with HDR10+ in its frames, served for
 /// every feature but the bake, beside an AAC track. The reader starts them
@@ -59,7 +59,7 @@ fn encoded() -> VideoIntents {
 
 /// What `pick` makes of each step of the job of `spec` on `probe`, in the
 /// order the steps run
-fn picked_steps<T>(
+pub(super) fn picked_steps<T>(
     spec: &RemuxSpec,
     probe: &MediaInfo,
     pick: impl Fn(&Step) -> Option<T>,
@@ -74,7 +74,7 @@ fn picked_steps<T>(
 }
 
 /// The carries of the job of `spec` on `probe`
-fn carries(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Carry> {
+pub(super) fn carries(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Carry> {
     picked_steps(spec, probe, |step| match step {
         Step::Carry(carry) => Some((**carry).clone()),
         _ => None,
@@ -83,7 +83,7 @@ fn carries(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Carry> {
 
 /// The warnings of `spec` on `probe` that a track loses its dynamic
 /// metadata
-fn losses(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Warning> {
+pub(super) fn losses(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Warning> {
     let found = warnings(spec, &plan_context(probe)).into_iter();
 
     (found.filter(|w| matches!(w, Warning::DynamicMetadataLost { .. }))).collect()

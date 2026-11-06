@@ -186,6 +186,7 @@ pub(super) fn edited(
     let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(..));
     let picks_encoder = matches!(edit, VideoEdit::EncodeOn(..));
     let encode_before = video.encode;
+    let allowed_before = encode_allows_metadata_changes(probed, Some(&video), &probe.container);
     // the output's codec, whose targets leave out MEL in AV1. The Dolby
     // Vision edits leave the encode as it is
     let codec_before = output_codec(probed, encode_before);
@@ -380,18 +381,23 @@ pub(super) fn edited(
     // HEVC. The Dolby Vision set then follows it as it follows a new encode
     let codec_of = |encode: Option<VideoEncode>| encode.map(|encode| encode.codec);
     let restarts_codec = picks_encoder && codec_of(encode_before) != codec_of(video.encode);
+    // a bake that starts on an MP4 track the carry refuses lets the
+    // metadata change again. The Dolby Vision set then follows the encode
+    // as it follows a new one
+    let allowed = encode_allows_metadata_changes(probed, Some(&video), &probe.container);
+    let reopens_metadata = !allowed_before && allowed;
     match_dolby_vision_to_encode(
         &mut video,
         probed,
         &probe.container,
         files,
-        starts_encode || restarts_codec,
+        starts_encode || restarts_codec || reopens_metadata,
         into_webm,
     );
     match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
     // the pane leaves out the sections beside an encode that keeps the
     // metadata from changing, and their sets go with them
-    if !encode_allows_metadata_changes(probed, Some(&video), &probe.container) {
+    if !allowed {
         (video.dolby_vision, video.hdr10plus) = (None, None);
     }
 
@@ -1480,7 +1486,8 @@ mod tests {
     use remuxkit_core::spec::{Extraction, TrackTransform, VideoEncoder};
     use remuxkit_core::testing::{
         as_av1_track, brighter_fel, dolby_vision_7, green_mile_in_av1, green_mile_in_ivf, hdr10,
-        info, matroska_info, mp4_carry_facts, mp4_pass_facts, wide_pq_dolby_vision,
+        info, matroska_info, mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_pass_facts,
+        wide_pq_dolby_vision,
     };
 
     /// A Matroska file holding the profile 7 FEL track
@@ -1993,7 +2000,13 @@ mod tests {
     /// An MP4 file holding the profile 7 FEL track, of which remuxkit's MP4
     /// reader says `facts`
     fn mp4_probe(facts: Mp4Facts) -> MediaInfo {
-        let mut probe = info(vec![dolby_vision_7(0)]);
+        mp4_probe_of(dolby_vision_7(0), facts)
+    }
+
+    /// An MP4 file holding `video`, of which remuxkit's MP4 reader says
+    /// `facts`
+    fn mp4_probe_of(video: Track, facts: Mp4Facts) -> MediaInfo {
+        let mut probe = info(vec![video]);
         probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!()
@@ -2045,6 +2058,44 @@ mod tests {
             Some(&encoded),
             &carried.container
         ));
+    }
+
+    /// On an MP4 track that remuxkit's MP4 reader serves for the bake and
+    /// not for the carry, the bake lets the Dolby Vision change, and the
+    /// encode of the base layer does not. A bake turned off and on again
+    /// takes the target a bake starts at
+    #[test]
+    fn a_bake_turned_on_again_on_an_mp4_track_the_carry_refuses_gets_its_target_back() {
+        // a FEL that brightens the picture, which an encode bakes by
+        // default
+        let probe = mp4_probe_of(brighter_fel(0), mp4_bake_facts_behind_an_empty_edit());
+        let none = HdrMetadataFiles::new();
+        let apply = |current, edit| apply_to(&probe, &none, current, edit);
+        let target = |video: &VideoIntents| video.dolby_vision.as_ref().map(|dv| dv.target);
+
+        let baked = apply(None, VideoEdit::Encode(true));
+        assert_eq!(
+            (fel_use(&baked), target(&baked)),
+            (None, Some(DvTarget::Profile81))
+        );
+        let base_layer = apply(Some(baked), VideoEdit::BakeFel(false));
+        assert_eq!(target(&base_layer), None);
+        let baked_again = apply(Some(base_layer), VideoEdit::BakeFel(true));
+        assert_eq!(
+            (fel_use(&baked_again), target(&baked_again)),
+            (Some(FelUse::Composed), Some(DvTarget::Profile81))
+        );
+
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: track(),
+            intents: Intents::Video(baked_again),
+        });
+        let context = PlanContext {
+            sources: vec![probe.clone()],
+            files: none,
+        };
+        assert_eq!(spec.validate(&context), Ok(()));
     }
 
     #[test]

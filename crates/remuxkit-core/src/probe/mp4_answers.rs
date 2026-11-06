@@ -16,6 +16,11 @@ pub struct Mp4Facts {
     /// keeps leading frames after it that show before it. `None` when
     /// `start_nanos` is `None`
     pub first_block_nanos: Option<i64>,
+    /// The latest end of the blocks the track's edit list keeps, in
+    /// nanoseconds: a block's time plus its duration. It is before the move.
+    /// One media edit keeps the blocks past its end, as mkvmerge does. `None`
+    /// when `start_nanos` is `None`
+    pub end_nanos: Option<i64>,
     /// Whether the reader times the track's blocks by the clock of its edit
     /// list. A track whose sample entry the reader refuses is timed. A
     /// track the reader refuses itself is not
@@ -218,6 +223,7 @@ impl Mp4Facts {
         Mp4Facts {
             start_nanos: None,
             first_block_nanos: None,
+            end_nanos: None,
             timed: false,
             extraction: refused,
             pass: refused,

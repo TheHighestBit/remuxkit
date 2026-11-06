@@ -4,14 +4,18 @@ use super::mkvmerge_mislabels::{
     ScratchPlacement, passed_through_check, relabelled_check, relabelled_codec_id,
     relabelled_video_check,
 };
-use super::mkvmerge_move::{copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs};
+use super::mkvmerge_move::{
+    baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs,
+};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, audio_encode_check, encode, transform, video_encode_check};
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{Attachment, ContainerInfo, HeaderElement, MediaInfo, TrackHeader, TrackKind};
-use crate::spec::{Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
+use crate::spec::{
+    Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, bakes_fel, kept_values,
+};
 
 /// How much shorter than its source a copied track may run. An audio
 /// track's priming and an MP4 edit list move its end by a few frames
@@ -294,8 +298,15 @@ pub(crate) fn verify(
                 unchecked,
             ));
 
-            let moved_secs =
-                encoded_video_moved_secs(spec, source_probe, selected.source, &source.common);
+            // a bake reads the track at remuxkit's MP4 reader's times.
+            // ffmpeg's encode reads it at its own
+            let common = &source.common;
+            let baked = video_encode
+                .is_some_and(|encode| bakes_fel(encode, source, &source_probe.container));
+            let moved_secs = match baked {
+                true => baked_video_moved_secs(spec, source_probe, selected.source, common),
+                false => encoded_video_moved_secs(spec, source_probe, selected.source, common),
+            };
             let mut short = video_encode
                 .map(|encode| {
                     video_encode_check::check(&encode, &encoded_from, video, Some(moved_secs))

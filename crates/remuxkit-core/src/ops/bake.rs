@@ -7,7 +7,7 @@ use crate::backends::mkvmerge;
 use crate::dovi::{self, StreamFormat};
 use crate::fel::bake::{Bake, BakeMeasurement, BakedIvf};
 use crate::hdr10plus_measure::{MeasuredFiles, MeasuredPicture};
-use crate::probe::{Hdr10Info, Level6, VideoTrack};
+use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode, VideoIntents};
 use crate::static_hdr10::StaticHdr10;
 
@@ -19,6 +19,11 @@ pub(crate) const MUXED_TRACK_NUMBER: u64 = 1;
 pub(crate) struct Baked {
     /// The track as the probe describes it
     video: Box<VideoTrack>,
+    /// How the track's file stores it
+    source_format: StreamFormat,
+    /// The nanoseconds added to the times of an MP4 track's blocks after its
+    /// edit list (`Bake::moved_nanos`)
+    moved_nanos: i64,
     encode: VideoEncode,
     /// The L6 the spec writes into the track's RPUs. `None` keeps their own
     written_level6: Option<Level6>,
@@ -39,17 +44,24 @@ pub(crate) struct BakeOutput {
 }
 
 impl Baked {
-    /// The bake of `video` that `encode` asks for. `written_level6` is the
-    /// L6 the spec writes into the track's RPUs. With `measured`, the bake
-    /// measures the HDR10+ of the picture it encodes
+    /// The bake of `video`, a track of a file in `container`, that `encode`
+    /// asks for. The bake adds `moved_nanos` to the times of an MP4 track's
+    /// blocks (`bake_move_nanos`). `written_level6` is the L6 the spec
+    /// writes into the track's RPUs. With `measured`, the bake measures the
+    /// HDR10+ of the picture it encodes
     pub(crate) fn new(
         video: &VideoTrack,
+        container: &ContainerInfo,
+        moved_nanos: i64,
         encode: VideoEncode,
         written_level6: Option<Level6>,
         measured: Option<MeasuredPicture>,
     ) -> Baked {
         Baked {
             video: Box::new(video.clone()),
+            // validate refuses a bake of any other file
+            source_format: StreamFormat::of(container).unwrap_or(StreamFormat::Raw),
+            moved_nanos,
             encode,
             written_level6,
             measured,
@@ -101,7 +113,9 @@ impl Baked {
         });
         let bake = Bake {
             input: source.to_owned(),
+            format: self.source_format,
             track: number,
+            moved_nanos: self.moved_nanos,
             name,
             size: (self.video.width as usize, self.video.height as usize),
             encode_args: bake_args(self.encode, &self.video, hdr10, measures, &stream),

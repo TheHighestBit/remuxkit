@@ -53,7 +53,7 @@ fn copied_into_mp4(dir: &Path, name: &str, source: &Path) -> PathBuf {
 fn edit_shapes(dir: &Path, source: &Path) -> Vec<EditShape> {
     // ffmpeg's default: the video's edit starts at its first shown frame
     let video = copied_into_mp4(dir, "video.mp4", source);
-    let shapes = Mp4EditShapes::write(dir, &video, &COPIED, 2);
+    let shapes = Mp4EditShapes::write(dir, &video, &COPIED, 2, "0.5");
     let early = dir.join("early.mp4");
     let no_edits = fs::read(&shapes.no_edits).unwrap();
     fs::write(&early, with_first_track_shown_a_frame_early(&no_edits)).unwrap();

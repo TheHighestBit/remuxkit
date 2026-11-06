@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::bake::{baked_hdr10, written_level6};
 use super::encode::frames_ffmpeg_reads;
+use super::mkvmerge_move::reader_start_and_length_secs;
 use crate::backends::ffmpeg::{known_siting, whole_mastering_display};
 use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
 use crate::spec::{Intents, RpuSource, bakes_fel, carries_rpu};
@@ -10,8 +11,12 @@ use crate::spec::{Intents, RpuSource, bakes_fel, carries_rpu};
 /// bake describes it when `intents` bake the FEL. It is `source` with the
 /// static values of `level6_static_values` when the encode takes them from
 /// L6. It is `source` itself otherwise. Its frames are those ffmpeg reads
-/// (`frames_ffmpeg_reads`). `container` is the file `source` is in.
-/// `into_webm` says whether the output is a WebM file that keeps the track
+/// (`frames_ffmpeg_reads`). A bake reads every frame the probe counts: a
+/// Matroska file's, or the blocks remuxkit's MP4 reader gives. A bake of an
+/// MP4 track starts and lasts as the reader times those blocks. ffprobe's
+/// start and length follow the track's edit list instead. `container` is
+/// the file `source` is in. `into_webm` says whether the output is a WebM
+/// file that keeps the track
 pub(crate) fn source_of_encode<'a>(
     intents: &Intents,
     source: &'a VideoTrack,
@@ -19,9 +24,19 @@ pub(crate) fn source_of_encode<'a>(
     into_webm: bool,
 ) -> Cow<'a, VideoTrack> {
     let mut encoded_from = described_source(intents, source, container, into_webm);
-    let frames = frames_ffmpeg_reads(&source.common, container);
+    let baked = (intents.video_encode()).is_some_and(|encode| bakes_fel(encode, source, container));
+    let frames = match baked {
+        true => source.common.frames,
+        false => frames_ffmpeg_reads(&source.common, container),
+    };
     if encoded_from.common.frames != frames {
         encoded_from.to_mut().common.frames = frames;
+    }
+
+    let read = reader_start_and_length_secs(&source.common, container);
+    if baked && let Some((start, length)) = read {
+        let common = &mut encoded_from.to_mut().common;
+        (common.start_secs, common.duration_secs) = (Some(start), Some(length));
     }
 
     encoded_from

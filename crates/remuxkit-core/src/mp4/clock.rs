@@ -168,6 +168,10 @@ pub(crate) struct TrackClock<'a> {
     /// The earliest presentation time of the kept blocks after the edit, in
     /// nanoseconds. `None` without kept blocks
     start: Option<i64>,
+    /// The latest end of the kept blocks after the edit, in nanoseconds: a
+    /// block's presentation time plus its duration. `None` without kept
+    /// blocks
+    end: Option<i64>,
     /// The bytes of the kept blocks
     bytes: u64,
 }
@@ -227,11 +231,14 @@ impl<'a> TrackClock<'a> {
             kept,
             shift,
             start: None,
+            end: None,
             bytes: 0,
         };
         for block in clock.ticked_blocks() {
             let time = block.presented(timescale).saturating_add(shift);
+            let ends_at = time.saturating_add_unsigned(block.lasting(timescale));
             clock.start = Some(clock.start.map_or(time, |start| start.min(time)));
+            clock.end = Some(clock.end.map_or(ends_at, |end| end.max(ends_at)));
             clock.bytes = clock.bytes.saturating_add(block.size);
         }
 
@@ -242,6 +249,13 @@ impl<'a> TrackClock<'a> {
     /// nanoseconds. `None` when it keeps no block
     pub(crate) fn start(&self) -> Option<i64> {
         self.start
+    }
+
+    /// The latest end of the track's kept blocks after its edit, in
+    /// nanoseconds: a block's time plus its duration. `None` when it keeps
+    /// no block
+    pub(crate) fn end(&self) -> Option<i64> {
+        self.end
     }
 
     /// How many blocks the edit keeps

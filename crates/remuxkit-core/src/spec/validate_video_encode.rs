@@ -4,7 +4,7 @@ use super::{
     DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec,
     VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, encode_carries_own_rpus,
     encode_rules_out, encodes_video_of, has_bakeable_layers, implied_dolby_vision, is_pq,
-    is_wide_gamut,
+    is_wide_gamut, mp4_bake_refusal,
 };
 use crate::backends::ffmpeg::decodes_full_range;
 use crate::probe::{ContainerInfo, VideoTrack};
@@ -210,6 +210,9 @@ fn bake_blockers(
     container: &ContainerInfo,
 ) -> Vec<SpecError> {
     // the missing layers stop the bake, so its RPUs are not checked
+    if let Some(refusal) = mp4_bake_refusal(video, container) {
+        return vec![SpecError::BakeMp4Refused { track, refusal }];
+    }
     if !has_bakeable_layers(video, container) {
         return vec![SpecError::BakeWithoutLayers { track }];
     }

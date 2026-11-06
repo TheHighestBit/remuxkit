@@ -14,6 +14,7 @@ use fearless_simd::Level;
 use hdr10plus::metadata_json::MetadataJsonRoot;
 use hevc_parser::hevc::{NAL_CRA_NUT, NAL_SEI_PREFIX, NAL_VPS, NALUnit};
 
+use crate::mp4::CarryEditRefusal;
 use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
@@ -786,14 +787,15 @@ pub fn info(tracks: Vec<Track>) -> MediaInfo {
 }
 
 /// What remuxkit's MP4 reader says of a track it times from 0, whose
-/// extraction it answers with `extraction`. The track is not HEVC or AV1
-/// video, so the other features are refused
+/// extraction it answers with `extraction`. It gives the track no end. The
+/// track is not HEVC or AV1 video, so the other features are refused
 pub fn mp4_extraction_facts(extraction: Mp4Answer) -> Mp4Facts {
     let refused = Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1);
 
     Mp4Facts {
         start_nanos: Some(0),
         first_block_nanos: Some(0),
+        end_nanos: None,
         timed: true,
         extraction,
         pass: refused,
@@ -823,6 +825,27 @@ pub fn mp4_carry_facts() -> Mp4Facts {
     Mp4Facts {
         carry: Mp4Answer::Served,
         ..mp4_pass_facts()
+    }
+}
+
+/// What remuxkit's MP4 reader says of a profile 7 HEVC video track with
+/// both layers, which it times from 0 and serves for every feature
+pub fn mp4_bake_facts() -> Mp4Facts {
+    Mp4Facts {
+        bake: Mp4Answer::Served,
+        ..mp4_carry_facts()
+    }
+}
+
+/// What remuxkit's MP4 reader says of `mp4_bake_facts`'s track behind an
+/// empty edit. ffmpeg's encode would not keep the reader's times, so the
+/// reader refuses the track the carry. It serves the bake
+pub fn mp4_bake_facts_behind_an_empty_edit() -> Mp4Facts {
+    let empty_edit = Mp4Refusal::CarryEdit(CarryEditRefusal::EmptyEdit);
+
+    Mp4Facts {
+        carry: Mp4Answer::Refused(empty_edit),
+        ..mp4_bake_facts()
     }
 }
 

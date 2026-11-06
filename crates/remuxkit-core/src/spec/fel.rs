@@ -1,4 +1,4 @@
-use crate::probe::{ContainerInfo, Enhancement, VideoTrack};
+use crate::probe::{ContainerInfo, Enhancement, Mp4Answer, Mp4Feature, Mp4Refusal, VideoTrack};
 
 use super::transform::{has_hdr10plus, is_hevc};
 use super::{VideoEncode, validate};
@@ -16,15 +16,33 @@ pub enum FelUse {
 
 /// Whether `video` holds both layers a bake composes. It does when its
 /// first RPU is profile 7 and the access unit of that RPU holds NAL units
-/// of the enhancement layer. The layers are read only out of an HEVC
-/// track of a Matroska file. `container` is the file the track is in
+/// of the enhancement layer. The layers are read out of an HEVC track of a
+/// Matroska file, and out of an MP4 track that remuxkit's MP4 reader serves
+/// for the bake. `container` is the file the track is in
 pub(crate) fn has_bakeable_layers(video: &VideoTrack, container: &ContainerInfo) -> bool {
     let layered = video
         .rpu
         .is_some_and(|rpu| rpu.profile == 7 && rpu.el_units);
+    let read = match video.common.mp4_answer(container, Mp4Feature::Bake) {
+        Some(answer) => answer == Mp4Answer::Served,
+        None => container.is_matroska(),
+    };
 
-    // TODO: step 11 (the bake) asks an MP4 track's `Mp4Feature::Bake` answer
-    layered && container.is_matroska() && is_hevc(video)
+    layered && read && is_hevc(video)
+}
+
+/// Why remuxkit's MP4 reader does not serve `video`, a track of an MP4 file
+/// in `container`, for the bake. `None` when it serves it, and for a track
+/// of another file. `None` too for a track the reader has no facts of: a
+/// derived track, which no file holds yet
+pub(crate) fn mp4_bake_refusal(
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> Option<Mp4Refusal> {
+    video
+        .common
+        .mp4_answer(container, Mp4Feature::Bake)
+        .and_then(Mp4Answer::refusal)
 }
 
 /// Whether the FEL of `video` makes the picture brighter than its base
@@ -91,6 +109,17 @@ pub(crate) fn bakes_fel(
     }
 }
 
+/// Whether `encode` of `video` bakes its layers into one, and the bake
+/// reads both of them. `container` is the file the track is in. An encode
+/// that asks a bake of a track without both layers is refused
+pub(crate) fn bakes_both_layers(
+    encode: VideoEncode,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> bool {
+    bakes_fel(encode, video, container) && has_bakeable_layers(video, container)
+}
+
 /// Whether a bake of `video` by `encode` should measure HDR10+ from the
 /// composed picture. The frontends set `Hdr10Plus::Measured` from it when
 /// no HDR10+ is chosen. It does when the encode bakes the FEL, the track
@@ -104,8 +133,7 @@ pub fn bake_measures_hdr10plus(
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> bool {
-    bakes_fel(encode, video, container)
-        && has_bakeable_layers(video, container)
+    bakes_both_layers(encode, video, container)
         && has_hdr10plus(video)
         && validate::measure_blocker(video).is_none()
 }
@@ -113,9 +141,9 @@ pub fn bake_measures_hdr10plus(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, Hdr10Info, Track};
+    use crate::probe::{BitstreamInfo, Hdr10Info, Mp4Facts, Track};
     use crate::spec::{VideoCodec, VideoEncoder};
-    use crate::testing::{brighter_fel, matroska_info, x265_encode};
+    use crate::testing::{brighter_fel, matroska_info, mp4_bake_facts, x265_encode};
 
     /// `testing::brighter_fel` in a Matroska file. `edit` changes the track
     fn fel_in_matroska(edit: impl FnOnce(&mut VideoTrack)) -> (VideoTrack, ContainerInfo) {
@@ -136,6 +164,13 @@ mod tests {
         }
     }
 
+    /// `video` with what remuxkit's MP4 reader says of it, `facts`
+    fn read_by_the_mp4_reader(video: &VideoTrack, facts: Mp4Facts) -> VideoTrack {
+        let mut read = video.clone();
+        read.common.mp4 = Some(facts);
+        read
+    }
+
     /// HDR10 metadata with the given mastering peak and light levels
     fn static_hdr10(peak: f64, max_cll: u32, max_fall: u32) -> Option<Hdr10Info> {
         Some(Hdr10Info {
@@ -148,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_profile_7_hevc_track_in_a_matroska_file_with_both_layers_can_be_baked() {
+    fn only_a_profile_7_hevc_track_with_both_layers_in_a_file_the_bake_reads_can_be_baked() {
         let (video, matroska) = fel_in_matroska(|_| {});
         assert!(has_bakeable_layers(&video, &matroska));
 
@@ -162,7 +197,25 @@ mod tests {
         let (unread, _) = fel_in_matroska(|video| video.rpu = None);
         assert!(!has_bakeable_layers(&unread, &matroska));
 
-        assert!(!has_bakeable_layers(&video, &as_mp4(matroska)));
+        // an MP4 track that remuxkit's MP4 reader serves for the bake
+        let mp4 = as_mp4(matroska);
+        let served = read_by_the_mp4_reader(&video, mp4_bake_facts());
+        assert!(has_bakeable_layers(&served, &mp4));
+        assert_eq!(mp4_bake_refusal(&served, &mp4), None);
+        // the probe's first RPU still counts
+        let served_rpu_alone = read_by_the_mp4_reader(&rpu_alone, mp4_bake_facts());
+        assert!(!has_bakeable_layers(&served_rpu_alone, &mp4));
+        // one the reader refuses, and one it has no facts of
+        let refusal = Mp4Refusal::NoEnhancementLayer;
+        let refused = Mp4Facts {
+            bake: Mp4Answer::Refused(refusal),
+            ..mp4_bake_facts()
+        };
+        let refused = read_by_the_mp4_reader(&video, refused);
+        assert!(!has_bakeable_layers(&refused, &mp4));
+        assert_eq!(mp4_bake_refusal(&refused, &mp4), Some(refusal));
+        assert!(!has_bakeable_layers(&video, &mp4));
+        assert_eq!(mp4_bake_refusal(&video, &mp4), None);
     }
 
     #[test]
@@ -298,7 +351,13 @@ mod tests {
             video.rpu.as_mut().unwrap().el_units = false;
         });
         assert!(!bake_measures_hdr10plus(composed, &rpu_alone, &matroska));
-        assert!(!bake_measures_hdr10plus(composed, &fel, &as_mp4(matroska)));
+        let mp4 = as_mp4(matroska);
+        assert!(!bake_measures_hdr10plus(composed, &fel, &mp4));
+
+        // an MP4 track that remuxkit's MP4 reader serves for the bake, by
+        // default too
+        let served = read_by_the_mp4_reader(&fel, mp4_bake_facts());
+        assert!(bake_measures_hdr10plus(x265, &served, &mp4));
     }
 
     #[test]

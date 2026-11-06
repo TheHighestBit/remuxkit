@@ -49,7 +49,7 @@ pub(super) fn edit_shapes(dir: &Path) -> Vec<EditShape> {
     ];
     // ffmpeg's default: the video's edit starts at its first frame
     let video = ffmpeg_to_file(dir, "video.mp4", &encoded);
-    let shapes = Mp4EditShapes::write(dir, &video, &[], 3);
+    let shapes = Mp4EditShapes::write(dir, &video, &[], 3, "0.5");
 
     let shape = |name, file, refusal: Option<CarryEditRefusal>| EditShape {
         name,

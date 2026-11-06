@@ -27,6 +27,8 @@ mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
 #[cfg(test)]
+mod mp4_bake_tests;
+#[cfg(test)]
 mod mp4_carry_encode_tests;
 #[cfg(test)]
 mod mp4_carry_tests;

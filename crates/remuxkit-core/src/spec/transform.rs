@@ -2,8 +2,8 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use super::{
-    FelUse, HdrMetadataFiles, TrackRef, VideoCodec, VideoEncode, WrittenInto, bakes_fel,
-    default_fel_use, encodes_video_of, validate,
+    FelUse, HdrMetadataFiles, TrackRef, VideoCodec, VideoEncode, WrittenInto, bakes_both_layers,
+    bakes_fel, default_fel_use, encodes_video_of, validate,
 };
 use crate::probe::{
     ColorInfo, ContainerInfo, DvProfile, Enhancement, HdrMetadataFile, MediaInfo, Mp4Feature,
@@ -1189,8 +1189,9 @@ pub(crate) fn is_interlaced(video: &VideoTrack) -> bool {
 /// Whether the pass can carry RPUs and HDR10+ metadata across the encode
 /// that `intents` asks of `video`. `container` is the file the track is
 /// in. The carry reads HEVC and AV1 frames out of a Matroska file. It reads
-/// them out of an MP4 track that remuxkit's MP4 reader serves for the
-/// carry. True when `intents` asks for no encode
+/// them out of an MP4 track that remuxkit's MP4 reader serves for the carry,
+/// or for the bake when the encode bakes (`mp4_carry_refusal`). True when
+/// `intents` asks for no encode
 pub(crate) fn encode_carries_dynamic_metadata(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
@@ -1211,14 +1212,19 @@ pub(crate) fn encode_carries_dynamic_metadata(
 /// Why remuxkit's MP4 reader does not serve `video`, a track of an MP4 file
 /// in `container`, for the carry across the encode that `intents` asks.
 /// `None` when it serves it. `None` too for a track of another file, and
-/// when `intents` asks for no encode
+/// when `intents` asks for no encode.
+///
+/// The carry of a bake pairs the source's frames with the bake's. The bake
+/// read them through the reader too, and ffmpeg read none of the MP4. So
+/// the carry's own answer does not count for an encode that bakes a track
+/// the reader serves for the bake (`bakes_both_layers`)
 pub(crate) fn mp4_carry_refusal(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
 ) -> Option<Mp4Refusal> {
-    let encoded = intents.is_some_and(|set| set.encode.is_some());
-    if !encoded || !container.is_mp4() {
+    let encode = intents.and_then(|set| set.encode)?;
+    if !container.is_mp4() || bakes_both_layers(encode, video, container) {
         return None;
     }
 
@@ -1232,8 +1238,8 @@ pub(crate) fn mp4_carry_refusal(
 /// Whether the encode that `intents` asks of `video` lets its Dolby Vision
 /// and HDR10+ change. `container` is the file the track is in. The pass
 /// reads an MP4 track across its encode only when remuxkit's MP4 reader
-/// serves it for the carry (`mp4_carry_refusal`). True when `intents` asks
-/// for no encode
+/// serves it for the carry, or for the bake of an encode that bakes
+/// (`mp4_carry_refusal`). True when `intents` asks for no encode
 pub fn encode_allows_metadata_changes(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,

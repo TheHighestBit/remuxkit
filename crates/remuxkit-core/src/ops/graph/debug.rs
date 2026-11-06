@@ -249,6 +249,10 @@ fn bake_fields(f: &mut fmt::Formatter<'_>, node: &Node, bake: &Bake) -> fmt::Res
     let source =
         (bake.track).map_or_else(|| "first HEVC track".to_owned(), |n| format!("track {n}"));
     field(f, "source", [source])?;
+    if bake.format == StreamFormat::Mp4 {
+        field(f, "mp4 move", [format!("{} ns", bake.moved_nanos)])?;
+    }
+
     field(f, "encode", node.encode_lines(&bake.encode_args))?;
     if let Some(duration) = bake.frame_duration {
         field(f, "frame", [format!("{duration} ns")])?;
@@ -306,8 +310,12 @@ fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
     field(f, "source", [format!("track {}{codec}", carry.track)])?;
     if let Some(clock) = &carry.mp4 {
         field(f, "mp4 move", [format!("{} ns", clock.moved_nanos)])?;
-        let start = clock.ffprobe_start_micros;
-        field(f, "ffprobe start", [format!("{start} µs")])?;
+        // ffmpeg reads none of a bake's source, so its carry pairs no frame
+        // by ffprobe's start of the file
+        if !carry.baked {
+            let start = clock.ffprobe_start_micros;
+            field(f, "ffprobe start", [format!("{start} µs")])?;
+        }
     }
 
     if let Some((_, number)) = &carry.encoded {

@@ -134,12 +134,18 @@ struct BandOutput<'a> {
 /// the BL's whole coded picture, so `track` is decoded uncropped. The BL
 /// decodes `width` by `height`. The RPUs come from the track. `frame`
 /// receives each composed frame in display order with its time: 12-bit
-/// 4:2:0, `width` by `height`. `progress` receives the share of the source
-/// the BL's decode read. Once `cancel` is set, the decodes stop. Only a
-/// Matroska track is composed
+/// 4:2:0, `width` by `height`. An MP4 track's frames take the times of its
+/// blocks moved by `moved_nanos` (`read_el_and_rpus`). `progress` receives
+/// the share of the source the BL's decode read. Once `cancel` is set, the
+/// decodes stop. Only a track of a Matroska or an MP4 file is composed
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller, the bake, hands over all a compose needs"
+)]
 pub(crate) fn compose_track(
     ffmpeg: &ToolProgram,
     track: &DecodedTrack,
+    moved_nanos: i64,
     (width, height): (usize, usize),
     hardware: Option<HardwareDecoding<'_>>,
     cancel: &AtomicBool,
@@ -147,10 +153,9 @@ pub(crate) fn compose_track(
     frame: &mut ReceiveComposedFrame,
 ) -> Result<ComposedTrack, DecodeFailure> {
     // TODO: a bare profile 7 stream
-    // TODO: step 11 (the bake) composes an MP4 track
-    if track.format != StreamFormat::Matroska {
+    if !matches!(track.format, StreamFormat::Matroska | StreamFormat::Mp4) {
         let bare = format!(
-            "{} is a bare stream. Only a Matroska track is composed",
+            "{} is a bare stream. Only a track of a Matroska or an MP4 file is composed",
             track.name
         );
         return Err(Failure::Stream(bare).into());
@@ -186,7 +191,8 @@ pub(crate) fn compose_track(
             };
             raw_frames::decode_sent_stream(ffmpeg, el_name, el_units, hardware, cancel, &mut hand)
         });
-        let el_reader = scope.spawn(move || read_el_and_rpus(track, &el_units_sender, rpus));
+        let el_reader =
+            scope.spawn(move || read_el_and_rpus(track, moved_nanos, &el_units_sender, rpus));
         let composed = compose_frames(
             &composer,
             &bl_frames,

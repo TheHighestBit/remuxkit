@@ -57,7 +57,7 @@ pub(crate) use ivf::{
 };
 use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
 pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};
-pub(crate) use mp4_source::Mp4Movie;
+pub(crate) use mp4_source::{BlocksBeforeZero, Mp4Movie};
 pub(crate) use obu::{
     Av1c, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, TEMPORAL_DELIMITER, TypedMetadata,
     av1c_without_dynamic_metadata, is_scalable_unit, obus, starts_with_temporal_delimiter,

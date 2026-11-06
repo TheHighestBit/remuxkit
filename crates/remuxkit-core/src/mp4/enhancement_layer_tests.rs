@@ -1,34 +1,19 @@
 use std::io::Cursor;
 
-use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_UNSPEC63, NAL_VPS};
+use hevc_parser::hevc::{NAL_AUD, NAL_UNSPEC63, NAL_VPS};
 
 use super::clock::{Move, TrackClock};
 use super::enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets};
 use super::entry::MatroskaEntry;
 use super::file_order::{FileOrderReader, TrackBlocks};
 use super::movie::Movie;
-use crate::dovi::{EL_WRAPPER, Nal, NalBuf, Source, length_prefixed_units, nal_type};
-use crate::fel::compose_track_tests::DualLayerSource;
-use crate::matroska::extract::SourceTrack;
-use crate::matroska::read_track_entry;
-use crate::testing::{
-    self, Mp4File, Mp4Sample, Mp4Track, dolby_vision_box, hevc_frame, hvcc, mp4_box, visual_entry,
-};
+use crate::dovi::{EL_WRAPPER, Nal, NalBuf, length_prefixed_units, nal_type};
+use crate::fel::compose_track_tests::{DualLayerSource, ElParameterSets, wraps_el_parameter_set};
+use crate::testing::{self, hvcc};
 
 const EL_VPS: Nal = &[0x40, 0x01, 0x0C, 0xE1];
 const EL_SPS: Nal = &[0x42, 0x01, 0x01, 0xE2];
 const EL_PPS: Nal = &[0x44, 0x01, 0xC1, 0xE3];
-
-/// Whether `nal` wraps a VPS, an SPS or a PPS of the enhancement layer
-fn wraps_parameter_set(nal: Nal) -> bool {
-    match nal {
-        [_, _, wrapped @ ..] => {
-            nal_type(nal) == Some(NAL_UNSPEC63)
-                && matches!(nal_type(wrapped), Some(NAL_VPS | NAL_SPS | NAL_PPS))
-        }
-        _ => false,
-    }
-}
 
 fn sets() -> EnhancementLayerSets {
     EnhancementLayerSets::of_hvce(&hvcc(&[EL_VPS, EL_SPS, EL_PPS]))
@@ -116,65 +101,16 @@ fn an_hvce_without_sets_gives_none() {
 fn a_filled_hvce_puts_the_els_sets_back_where_the_source_had_them() {
     let dir = tempfile::tempdir().unwrap();
     let source = DualLayerSource::write(&testing::ffmpeg(), dir.path());
-    let entry = SourceTrack::from_entry(&read_track_entry(&source.path, 1).unwrap()).unwrap();
-    let mut blocks: Vec<(u64, Vec<NalBuf>)> = Vec::new();
-    let mut matroska = Source::open(&source.path, None).unwrap();
-    while let Some(block) = matroska.next().unwrap() {
-        blocks.push((
-            block.timestamp,
-            block.nals.iter().map(|nal| nal.to_vec()).collect(),
-        ));
-    }
-
-    // the EL's first VPS, SPS and PPS, unwrapped, make the hvcE
-    let el_sets: Vec<NalBuf> = (blocks[0].1.iter())
-        .filter(|nal| wraps_parameter_set(nal))
-        .map(|nal| nal[2..].to_vec())
-        .collect();
-    assert_eq!(el_sets.len(), 3, "x265 writes one set of each");
-    let el_set_slices: Vec<Nal> = el_sets.iter().map(Vec::as_slice).collect();
-    let hvce = hvcc(&el_set_slices);
+    let blocks = source.blocks();
+    let el_sets = (blocks[0].1.iter()).filter(|nal| wraps_el_parameter_set(nal));
+    assert_eq!(el_sets.count(), 3, "x265 writes one set of each");
     let stripped_blocks = blocks
         .iter()
-        .filter(|(_, nals)| nals.iter().any(|nal| wraps_parameter_set(nal)));
+        .filter(|(_, nals)| nals.iter().any(|nal| wraps_el_parameter_set(nal)));
     assert!(stripped_blocks.count() > 1, "the sets come at every IRAP");
 
-    // the samples in decode order, timed by their own times in ms. Each
-    // decodes at the next of the times in order
-    let mut decode_times: Vec<u64> = blocks.iter().map(|(time, _)| *time).collect();
-    decode_times.sort_unstable();
-    let samples: Vec<Mp4Sample> = (blocks.iter().enumerate())
-        .map(|(n, (time, nals))| {
-            let kept: Vec<Nal> = (nals.iter())
-                .filter(|nal| !wraps_parameter_set(nal))
-                .map(Vec::as_slice)
-                .collect();
-            let next = decode_times
-                .get(n + 1)
-                .copied()
-                .unwrap_or(decode_times[n] + 41);
-            Mp4Sample {
-                composition_offset: (*time as i64 - decode_times[n] as i64) as i32,
-                sync: crate::dovi::is_irap(&kept),
-                ..Mp4Sample::new(&hevc_frame(&kept), (next - decode_times[n]) as u32)
-            }
-        })
-        .collect();
-    let boxes = [
-        mp4_box(b"hvcC", entry.codec_private.as_deref().unwrap()),
-        dolby_vision_box(b"dvcC", 7, 6, true, 6),
-        mp4_box(b"hvcE", &hvce),
-    ];
-    let mut track = Mp4Track::new(
-        1,
-        b"vide",
-        visual_entry(b"hev1", 128, 64, &boxes),
-        1000,
-        samples,
-    );
-    track.ctts_version = 1;
-    let file = Mp4File::new(vec![track]).bytes();
-
+    let mp4 = source.write_mp4(dir.path(), "in-hvce.mp4", ElParameterSets::InHvce);
+    let file = std::fs::read(mp4).unwrap();
     let movie = Movie::read(&mut Cursor::new(&file)).unwrap();
     let read = MatroskaEntry::read(&movie, &movie.tracks[0], &mut Cursor::new(&file)).unwrap();
     let sets = EnhancementLayerSets::of_hvce(read.enhancement_layer.as_deref().unwrap())

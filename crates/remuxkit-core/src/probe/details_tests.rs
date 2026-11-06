@@ -282,6 +282,7 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
     common.mp4 = Some(Mp4Facts {
         start_nanos: Some(-21_333_333),
         first_block_nanos: Some(-21_333_333),
+        end_nanos: Some(4_000_000_000),
         timed: true,
         extraction: Mp4Answer::Served,
         pass: not_video,
@@ -305,6 +306,7 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
     let expected = [
         field(0, "start after the edit", text("-21333333 ns")),
         field(0, "first block after the edit", text("-21333333 ns")),
+        field(0, "end after the edit", text("4000000000 ns")),
         field(0, "sample tables", text("agree")),
         field(0, "mkvmerge writes it as", text("A_QUICKTIME")),
         field(0, "enabled", text("no")),

@@ -35,7 +35,8 @@ pub(crate) enum BlocksBeforeZero {
     /// time of a fed block
     MoveTrack,
     /// The read fails at such a block. The carry reads so. It pairs the
-    /// source's frames with the encode's by the move it gives
+    /// source's frames with the encode's by the move it gives. The bake
+    /// reads the enhancement layer and the RPUs so, at the carry's move
     Fail,
 }
 

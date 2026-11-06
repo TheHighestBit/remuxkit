@@ -6,7 +6,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use hevc_parser::hevc::{NAL_RASL_N, NAL_RASL_R, NAL_UNSPEC62, NAL_UNSPEC63, NALUnit};
 
-use crate::dovi::{Failure, Nal, START_CODE, Source, StreamBuf, nal_type};
+use crate::dovi::{
+    BlocksBeforeZero, Failure, Mp4Movie, Nal, START_CODE, Source, StreamBuf, StreamFormat, nal_type,
+};
 use crate::raw_frames::{DecodedTrack, FirstLeading};
 
 /// How many bytes the header of a type 63 unit takes. The EL's own unit
@@ -48,22 +50,35 @@ impl RpusByTime {
     }
 }
 
-/// Reads the EL and the RPUs of the profile 7 Matroska track `track`.
-/// Each frame's EL units go on `el` as the next bytes of a bare HEVC
-/// stream. Each frame's RPU goes into `rpus` under the frame's time, as
-/// `with_earlier_mapping` gives it. A decoder leaves out the RASL pictures
-/// of a CRA or BLA picture that starts the track. Their RPUs are left out
-/// too. A frame without an RPU gets a copy of the RPU of the frame
-/// before it in decode order. The carry of the bake's RPUs warns of them.
-/// It fails for a first frame without an RPU, for a frame without an EL,
-/// for an RPU that cannot be read or that takes a mapping no RPU set, and
-/// once the receiver of `el` is dropped
+/// Reads the EL and the RPUs of the profile 7 track `track`, of a Matroska
+/// or an MP4 file. Each frame's EL units go on `el` as the next bytes of a
+/// bare HEVC stream. Each frame's RPU goes into `rpus` under the frame's
+/// time, as `with_earlier_mapping` gives it. A decoder leaves out the RASL
+/// pictures of a CRA or BLA picture that starts the track. Their RPUs are
+/// left out too. A frame without an RPU gets a copy of the RPU of the
+/// frame before it in decode order. The carry of the bake's RPUs warns of
+/// them. It fails for a first frame without an RPU, for a frame without an
+/// EL, for an RPU that cannot be read or that takes a mapping no RPU set,
+/// and once the receiver of `el` is dropped.
+///
+/// An MP4 track's blocks are timed by its edit list, then moved by
+/// `moved_nanos`. The read fails at a block that move leaves before 0. The
+/// track's `hvcE` gives the EL the parameter sets it lacks
 pub(crate) fn read_el_and_rpus(
     track: &DecodedTrack,
+    moved_nanos: i64,
     el: &SyncSender<StreamBuf>,
     rpus: &RpusByTime,
 ) -> Result<(), Failure> {
-    let mut source = Source::open(track.input, track.track)?;
+    // the reads of an MP4 track borrow its movie
+    let movie = match track.format {
+        StreamFormat::Mp4 => Some(Mp4Movie::open(track.input)?),
+        StreamFormat::Matroska | StreamFormat::Raw | StreamFormat::Ivf => None,
+    };
+    let mut source = match &movie {
+        Some(movie) => movie.hevc_source(track.track, moved_nanos, BlocksBeforeZero::Fail)?,
+        None => Source::open(track.input, track.track)?,
+    };
     let tick = source.timestamp_scale();
     let mut first_leading = FirstLeading::default();
     let mut mapped_by = Default::default();
@@ -264,7 +279,7 @@ mod tests {
 
         let (sender, units) = mpsc::sync_channel(blocks.len());
         let rpus = RpusByTime::default();
-        read_el_and_rpus(&track, &sender, &rpus).unwrap();
+        read_el_and_rpus(&track, 0, &sender, &rpus).unwrap();
         assert_eq!(units.try_iter().count(), 3);
         assert_eq!(rpus.untaken(), 3, "the last frame has the copy");
     }
@@ -292,7 +307,7 @@ mod tests {
 
         let (sender, units) = mpsc::sync_channel(blocks.len());
         let rpus = RpusByTime::default();
-        let failure = read_el_and_rpus(&track, &sender, &rpus).unwrap_err();
+        let failure = read_el_and_rpus(&track, 0, &sender, &rpus).unwrap_err();
         let Failure::Stream(message) = failure else {
             panic!("a stream failure");
         };

@@ -408,6 +408,7 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
     let Mp4Facts {
         start_nanos,
         first_block_nanos,
+        end_nanos,
         timed: _,
         extraction,
         pass,
@@ -431,6 +432,10 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
     fields.maybe(
         "first block after the edit",
         first_block_nanos.map(|nanos| format!("{nanos} ns")),
+    );
+    fields.maybe(
+        "end after the edit",
+        end_nanos.map(|nanos| format!("{nanos} ns")),
     );
     let tables = table_mismatch.map(|counts| counts.to_string());
     fields.text(

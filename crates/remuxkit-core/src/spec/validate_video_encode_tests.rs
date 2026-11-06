@@ -3,7 +3,7 @@ use std::slice::from_ref;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
-    Mp4Refusal, RpuInfo, Track, TrackKind, VideoTrack,
+    Mp4Answer, Mp4Facts, Mp4Refusal, RpuInfo, Track, TrackKind, VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
@@ -12,8 +12,9 @@ use crate::spec::{
     VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::{
-    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_carry_facts,
-    mp4_pass_facts, plan_context, wide_pq_dolby_vision,
+    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_bake_facts,
+    mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_pass_facts, plan_context,
+    wide_pq_dolby_vision,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -873,11 +874,58 @@ fn a_bake_needs_both_layers_in_the_frames() {
         let from_mp4 = refused(&in_mp4(baked_by_default()), encoded(composed));
         assert_eq!(from_mp4, from_ref(&error), "{codec}");
     }
+}
 
-    assert_eq!(
-        error.to_string(),
-        "track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska file"
-    );
+/// `baked_by_default` in an MP4 file, with what remuxkit's MP4 reader says
+/// of its video: `facts`
+fn baked_by_default_in_mp4(facts: Mp4Facts) -> MediaInfo {
+    let mut mp4 = in_mp4(baked_by_default());
+    let Track::Video(video) = &mut mp4.tracks[0] else {
+        unreachable!("track 0 is the video");
+    };
+    video.common.mp4 = Some(facts);
+
+    mp4
+}
+
+/// The encode of an MP4 track the reader serves for the bake bakes by
+/// default, and takes the targets a bake out of Matroska takes. The carry's
+/// refusal of the track's edit list does not count: the bake reads the
+/// track through the reader. A bake the reader refuses names the reader's
+/// reason
+#[test]
+fn an_mp4_track_the_reader_serves_for_the_bake_is_baked_as_a_matroska_track_is() {
+    let target_error = SpecError::BakeDolbyVisionTarget {
+        track: VIDEO,
+        codec: VideoCodec::Hevc,
+    };
+    for facts in [mp4_bake_facts(), mp4_bake_facts_behind_an_empty_edit()] {
+        let fel = baked_by_default_in_mp4(facts);
+        // the bake keeps no RPUs at profile 7, as out of Matroska
+        assert_eq!(refused(&fel, encoded(x265(18))), from_ref(&target_error));
+        for target in [DvTarget::Profile81, DvTarget::Removed] {
+            assert_eq!(refused(&fel, encoded_to(x265(18), target)), [], "{target}");
+        }
+    }
+
+    // the layers the reader does not serve for the bake: its reason, for a
+    // bake asked of the encode. By default the encode drops the layer
+    let refusal = Mp4Refusal::NoEnhancementLayer;
+    let unserved = baked_by_default_in_mp4(Mp4Facts {
+        bake: Mp4Answer::Refused(refusal),
+        ..mp4_bake_facts()
+    });
+    let composed = encoded(choosing(x265(18), FelUse::Composed));
+    let error = SpecError::BakeMp4Refused {
+        track: VIDEO,
+        refusal,
+    };
+    assert_eq!(refused(&unserved, composed), from_ref(&error));
+    let dropped = SpecError::EncodeDropsEnhancementLayer {
+        track: VIDEO,
+        codec: VideoCodec::Hevc,
+    };
+    assert_eq!(refused(&unserved, encoded(x265(18))), from_ref(&dropped));
 }
 
 #[test]

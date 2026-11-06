@@ -48,7 +48,9 @@ pub(crate) struct Carry {
     /// track_ID
     pub(crate) track: u64,
     /// How the frames of a track of an MP4 file are read and paired. `None`
-    /// for a track of a Matroska file
+    /// for a track of a Matroska file. A bake's carry takes the clock's move
+    /// alone: the bake read the track at that move, and its frames keep the
+    /// times it gave them
     pub(crate) mp4: Option<Mp4SourceClock>,
     /// The codec of the source frames
     pub(crate) source_codec: VideoCodec,
@@ -130,7 +132,8 @@ pub(crate) struct Mp4SourceClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceTimeCount {
     /// A Matroska file's times, in nanoseconds from where the encode put
-    /// the file's start
+    /// the file's start. A bake gives its frames the times of the source's
+    /// frames, so its carry counts them so too, from 0
     Matroska,
     /// An MP4 track's times, in whole ticks of its `mdhd` `timescale`, from
     /// `counted_from` nanoseconds on the clock the carry reads the track at

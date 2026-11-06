@@ -35,7 +35,13 @@ mod sample_tables_tests;
 
 use std::io;
 
+// `testing` names `EditList`. Only the tests name `EditRefusal`
+#[cfg(feature = "test-util")]
+pub(crate) use self::edits::EditList;
+#[cfg(test)]
+pub(crate) use self::edits::EditRefusal;
 pub(crate) use self::{
+    boxes::FourCc,
     clock::{
         CarryEditRefusal, Move, Packing, TrackClock, millis_of_nearest_tick, nanos_of_nearest_tick,
     },
@@ -48,19 +54,6 @@ pub(crate) use self::{
     movie::{Movie, Refusal, Track},
     payload::PayloadChange,
     sample_tables::SampleCountMismatch,
-};
-
-// TODO: step 11 (the bake) uses the rest of the reader through these
-#[allow(unused_imports)]
-pub(crate) use self::{
-    boxes::{ChildBox, FourCc},
-    clock::{TimedBlock, TimedBlocks},
-    edits::{EditList, EditRefusal, MediaEdit},
-    entry::{AudioFacts, DolbyVisionRecord, VideoFacts},
-    file_order::Mp4Frame,
-    movie::{MediaHeader, TrackHeader, TrackReference},
-    sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields},
-    sample_tables::{ChunkSamples, Chunks, Sample, SampleTables, Samples},
 };
 
 /// Why an MP4 file cannot be read

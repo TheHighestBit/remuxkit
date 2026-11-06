@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::rpu_data_nlq::RpuDataNlq;
-use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_VPS};
+use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_UNSPEC63, NAL_VPS};
 
 use super::mapping::tests::{fraction, identity, mapping, polynomial};
 use super::*;
-use crate::dovi::{EL_WRAPPER, Source};
+use crate::dovi::{EL_WRAPPER, Source, is_irap, nal_type};
+use crate::matroska::extract::SourceTrack;
+use crate::matroska::read_track_entry;
 use crate::spec::VideoCodec;
 use crate::testing::{
-    self, Nal, NalBuf, Unit, lossless_hevc_with_options, matroska_hevc_timed, rpu_nal,
+    self, Mp4File, Mp4Sample, Mp4Track, Nal, NalBuf, Unit, dolby_vision_box, hevc_frame, hvcc,
+    lossless_hevc_with_options, matroska_hevc_timed, mp4_box, rpu_nal, visual_entry,
 };
 
 /// The BL's width and height
@@ -26,6 +29,21 @@ const X265_OPTIONS: &str = "bframes=2:b-adapt=0:keyint=6:min-keyint=6:scenecut=0
 /// The nanoseconds of a millisecond. `matroska_hevc_timed` writes times
 /// in milliseconds
 pub(super) const NANOS_PER_MILLI: u64 = 1_000_000;
+
+/// How long the last sample of an MP4 copy of a `DualLayerSource` lasts, in
+/// milliseconds: a frame at 24 a second, rounded down
+const LAST_SAMPLE_MILLIS: u64 = 41;
+
+/// Where an MP4 copy of a `DualLayerSource` keeps the EL's VPS, SPS and PPS
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ElParameterSets {
+    /// In each IRAP's EL, as the Matroska source has them
+    InSamples,
+    /// In the sample entry's `hvcE`, out of the samples
+    InHvce,
+    /// Nowhere: out of the samples, and no `hvcE`
+    Missing,
+}
 
 /// A profile 7 Matroska source of `FRAMES` frames, and what it was made of
 pub(crate) struct DualLayerSource {
@@ -126,6 +144,62 @@ impl DualLayerSource {
         }
     }
 
+    /// Each block of the source: its time in milliseconds and its units
+    pub(crate) fn blocks(&self) -> Vec<(u64, Vec<NalBuf>)> {
+        blocks(&self.path)
+    }
+
+    /// Writes the source again as the MP4 file `name` in `dir`, and returns
+    /// its path. Each block is a sample of its units, timed in a timescale
+    /// of 1000 as the block is. The earliest time is the first sample's
+    /// decode time, and each later sample decodes at the next time in
+    /// order. The sample entry holds the source's `hvcC` and a `dvcC` of
+    /// profile 7. The EL's VPS, SPS and PPS go where `el_sets` says. An
+    /// `hvcE` holds those of the first block
+    pub(crate) fn write_mp4(&self, dir: &Path, name: &str, el_sets: ElParameterSets) -> PathBuf {
+        let entry = SourceTrack::from_entry(&read_track_entry(&self.path, 1).unwrap()).unwrap();
+        let blocks = self.blocks();
+        let mut decode_times: Vec<u64> = blocks.iter().map(|(time, _)| *time).collect();
+        decode_times.sort_unstable();
+        let in_samples = el_sets == ElParameterSets::InSamples;
+        let samples: Vec<Mp4Sample> = (blocks.iter().enumerate())
+            .map(|(n, (time, nals))| {
+                let kept: Vec<Nal> = (nals.iter())
+                    .filter(|nal| in_samples || !wraps_el_parameter_set(nal))
+                    .map(Vec::as_slice)
+                    .collect();
+                let decoded_at = decode_times[n];
+                let next = decode_times.get(n + 1).copied();
+                let next = next.unwrap_or(decoded_at + LAST_SAMPLE_MILLIS);
+                Mp4Sample {
+                    composition_offset: (*time as i64 - decoded_at as i64) as i32,
+                    sync: is_irap(&kept),
+                    ..Mp4Sample::new(&hevc_frame(&kept), (next - decoded_at) as u32)
+                }
+            })
+            .collect();
+
+        let mut boxes = vec![
+            mp4_box(b"hvcC", entry.codec_private.as_deref().unwrap()),
+            dolby_vision_box(b"dvcC", 7, 6, true, 6),
+        ];
+        if el_sets == ElParameterSets::InHvce {
+            let first_sets: Vec<Nal> = (blocks[0].1.iter())
+                .filter(|nal| wraps_el_parameter_set(nal))
+                .map(|nal| &nal[EL_WRAPPER.len()..])
+                .collect();
+            boxes.push(mp4_box(b"hvcE", &hvcc(&first_sets)));
+        }
+        let (width, height) = self.bl_size;
+        let sample_entry = visual_entry(b"hev1", width as u16, height as u16, &boxes);
+        let mut track = Mp4Track::new(1, b"vide", sample_entry, 1000, samples);
+        track.ctts_version = 1;
+        let path = dir.join(name);
+        std::fs::write(&path, Mp4File::new(vec![track]).bytes()).unwrap();
+
+        path
+    }
+
     /// The source's frames composed one by one, in display order
     pub(super) fn composed_frames(&self) -> Vec<Vec<u8>> {
         let composer = Composer::new(self.bl_size.0, self.bl_size.1).unwrap();
@@ -163,6 +237,17 @@ fn patterned_frame(
     samples
         .flat_map(|(index, x, y)| sample(index, x, y).to_le_bytes())
         .collect()
+}
+
+/// Whether `nal` wraps a VPS, an SPS or a PPS of the enhancement layer
+pub(crate) fn wraps_el_parameter_set(nal: Nal) -> bool {
+    match nal {
+        [_, _, wrapped @ ..] => {
+            nal_type(nal) == Some(NAL_UNSPEC63)
+                && matches!(nal_type(wrapped), Some(NAL_VPS | NAL_SPS | NAL_PPS))
+        }
+        _ => false,
+    }
 }
 
 /// Writes a Matroska file of `blocks` to `path`. Each block is its time in
@@ -237,6 +322,7 @@ fn a_dual_layer_track_composes_in_display_order() {
     let counted = compose_track(
         &ffmpeg,
         &track,
+        0,
         BL_SIZE,
         None,
         &not_cancelled,
@@ -259,4 +345,111 @@ fn a_dual_layer_track_composes_in_display_order() {
         assert_eq!(time, expected_time, "the time of frame {index}");
         assert!(frame == &expected, "frame {index}");
     }
+}
+
+/// The track of `mp4`, an MP4 copy of a `DualLayerSource`, as a decode
+/// reads it
+fn mp4_track(mp4: &Path) -> DecodedTrack<'_> {
+    DecodedTrack {
+        input: mp4,
+        format: StreamFormat::Mp4,
+        codec: VideoCodec::Hevc,
+        track: None,
+        name: "video #0",
+        uncropped: true,
+        size: None,
+    }
+}
+
+/// Each frame `compose_track` composes of `track`, a `DualLayerSource` of
+/// `BL_SIZE`, with its time
+fn composed_frames_of(
+    ffmpeg: &ToolProgram,
+    track: &DecodedTrack,
+) -> Result<Vec<(u64, Vec<u8>)>, DecodeFailure> {
+    let mut composed = Vec::new();
+    let mut keep = |time, frame: &[u8]| {
+        composed.push((time, frame.to_vec()));
+        Ok(())
+    };
+    let not_cancelled = AtomicBool::new(false);
+    compose_track(
+        ffmpeg,
+        track,
+        0,
+        BL_SIZE,
+        None,
+        &not_cancelled,
+        &|_| {},
+        &mut keep,
+    )?;
+
+    Ok(composed)
+}
+
+/// The EL's frames of `track` as ffmpeg decodes the units the EL reader
+/// unwraps, in display order
+fn decoded_el_frames(ffmpeg: &ToolProgram, track: &DecodedTrack) -> Vec<Vec<u8>> {
+    let (sender, units) = mpsc::sync_channel(FRAMES);
+    read_el_and_rpus(track, 0, &sender, &RpusByTime::default()).unwrap();
+    drop(sender);
+
+    let mut frames = Vec::new();
+    let mut keep = |_: (usize, usize), frame: &[u8]| {
+        frames.push(frame.to_vec());
+        Ok(())
+    };
+    let not_cancelled = AtomicBool::new(false);
+    raw_frames::decode_sent_stream(ffmpeg, "the EL", units, None, &not_cancelled, &mut keep)
+        .unwrap();
+
+    frames
+}
+
+/// The EL of an MP4 copy whose samples lack the EL's parameter sets takes
+/// them from its `hvcE`. It decodes as the copy that keeps them in its
+/// samples, into the EL's own frames
+#[test]
+fn the_el_of_an_mp4_takes_the_parameter_sets_its_hvce_holds() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = DualLayerSource::write(&ffmpeg, dir.path());
+    let in_samples = source.write_mp4(dir.path(), "in-samples.mp4", ElParameterSets::InSamples);
+    let in_hvce = source.write_mp4(dir.path(), "in-hvce.mp4", ElParameterSets::InHvce);
+
+    let from_samples = decoded_el_frames(&ffmpeg, &mp4_track(&in_samples));
+    assert!(
+        from_samples == source.el_frames,
+        "the EL decodes into its own frames"
+    );
+    let from_hvce = decoded_el_frames(&ffmpeg, &mp4_track(&in_hvce));
+    assert!(from_hvce == from_samples, "the hvcE's sets decode the EL");
+}
+
+/// An MP4 copy of the layers, the EL's parameter sets in its samples or in
+/// its `hvcE`, composes into the Matroska source's frames at the source's
+/// times. Without the sets, the EL does not decode and nothing is composed
+#[test]
+fn an_mp4_copy_of_the_layers_composes_as_the_matroska_source() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = DualLayerSource::write(&ffmpeg, dir.path());
+    let from_matroska = composed_frames_of(&ffmpeg, &source.track()).unwrap();
+    assert_eq!(from_matroska.len(), FRAMES);
+
+    for (name, el_sets) in [
+        ("in-samples.mp4", ElParameterSets::InSamples),
+        ("in-hvce.mp4", ElParameterSets::InHvce),
+    ] {
+        let mp4 = source.write_mp4(dir.path(), name, el_sets);
+        let from_mp4 = composed_frames_of(&ffmpeg, &mp4_track(&mp4)).unwrap();
+        let times = |frames: &[(u64, Vec<u8>)]| -> Vec<u64> {
+            frames.iter().map(|(time, _)| *time).collect()
+        };
+        assert_eq!(times(&from_mp4), times(&from_matroska), "{el_sets:?}");
+        assert!(from_mp4 == from_matroska, "{el_sets:?}");
+    }
+
+    let mp4 = source.write_mp4(dir.path(), "missing.mp4", ElParameterSets::Missing);
+    assert!(composed_frames_of(&ffmpeg, &mp4_track(&mp4)).is_err());
 }

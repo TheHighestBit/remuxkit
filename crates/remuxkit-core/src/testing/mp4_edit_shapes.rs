@@ -19,8 +19,8 @@ pub struct Mp4EditShapes {
     /// priming are no whole number of microseconds, so an encode's offset
     /// rounds up
     pub primed_44100: PathBuf,
-    /// A lossless cut of `from_first_frame` half a second in. Its edit starts
-    /// the media past its first frame
+    /// A lossless cut of `from_first_frame` past its first frame. Its edit
+    /// starts the media past that frame
     pub cut: PathBuf,
     /// `from_first_frame` with its edit ended at two thirds of the media
     pub end_trimmed: PathBuf,
@@ -36,14 +36,20 @@ impl Mp4EditShapes {
     /// The shapes of `video`, ffmpeg's MP4 of one video track in one edit
     /// from its first shown frame, written into `dir`. `copied` are the
     /// options of each copy ffmpeg makes of the video. A tone of AAC lasts
-    /// `tone_secs`
-    pub fn write(dir: &Path, video: &Path, copied: &[&str], tone_secs: u32) -> Mp4EditShapes {
+    /// `tone_secs`. The cut starts `cut_secs` seconds in
+    pub fn write(
+        dir: &Path,
+        video: &Path,
+        copied: &[&str],
+        tone_secs: u32,
+        cut_secs: &str,
+    ) -> Mp4EditShapes {
         let text = video.to_string_lossy().into_owned();
         let copy = |name: &str, args: &[&str]| {
             ffmpeg_to_file(dir, name, &[args, &["-c", "copy"], copied].concat())
         };
         let no_edits = copy("no-edits.mp4", &["-i", &text, "-use_editlist", "0"]);
-        let cut = copy("cut.mp4", &["-ss", "0.5", "-i", &text]);
+        let cut = copy("cut.mp4", &["-ss", cut_secs, "-i", &text]);
         let primed_at =
             |rate, name: &str| beside_primed_aac(dir, name, video, rate, tone_secs, copied);
         let (primed, primed_44100) = (

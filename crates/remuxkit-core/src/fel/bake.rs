@@ -33,11 +33,19 @@ use crate::tools::{DecodeOn, ToolProgram};
 /// track and encodes them as one layer
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Bake {
-    /// The Matroska file the track is in
+    /// The Matroska or MP4 file the track is in
     pub(crate) input: PathBuf,
-    /// The track's number there. `None` is the file's first HEVC video
-    /// track
+    /// How the file stores the track: Matroska or MP4
+    pub(crate) format: StreamFormat,
+    /// The track's number there: a Matroska TrackNumber, or an MP4 track_ID.
+    /// `None` is the file's first HEVC video track
     pub(crate) track: Option<u64>,
+    /// The nanoseconds added to the times of an MP4 track's blocks after its
+    /// edit list. It is the job's move of the file's tracks, so the baked
+    /// frames lie where mkvmerge puts its own copy of the track. It is
+    /// longer when that move leaves a block before 0. The carry of the
+    /// bake's RPUs reads the track at this move too. 0 for a Matroska track
+    pub(crate) moved_nanos: i64,
     /// How a message names the track: `video #0`
     pub(crate) name: String,
     /// The width and height of the track's whole coded picture
@@ -146,8 +154,7 @@ fn bake_track(
 ) -> Result<DecodedWork, DecodeFailure> {
     let track = DecodedTrack {
         input: &bake.input,
-        // TODO: step 11 (the bake) takes the source's format, so an MP4 base layer takes the feed's MP4 arm
-        format: StreamFormat::Matroska,
+        format: bake.format,
         codec: DECODED_CODEC,
         track: bake.track,
         name: &bake.name,
@@ -226,6 +233,7 @@ fn bake_track(
         let composed = compose_track(
             ffmpeg,
             &track,
+            bake.moved_nanos,
             bake.size,
             hardware,
             cancel,
@@ -383,7 +391,9 @@ mod tests {
 
     use super::*;
     use crate::backends::ffmpeg::bake::bake_args;
-    use crate::fel::compose_track_tests::{BL_SIZE, DualLayerSource, FRAMES, NANOS_PER_MILLI};
+    use crate::fel::compose_track_tests::{
+        BL_SIZE, DualLayerSource, ElParameterSets, FRAMES, NANOS_PER_MILLI,
+    };
     use crate::hdr10plus_measure::ChromaSiting;
     use crate::probe::{ColorInfo, Rational, Track, VideoTrack};
     use crate::raw_frames::frame_len;
@@ -472,7 +482,9 @@ mod tests {
 
         Bake {
             input: source.path.clone(),
+            format: StreamFormat::Matroska,
             track: None,
+            moved_nanos: 0,
             name: "video #0".to_owned(),
             size: BL_SIZE,
             encode_args,
@@ -593,6 +605,64 @@ mod tests {
         assert_eq!(timestamps.lines().collect::<Vec<_>>(), expected);
     }
 
+    /// The bake of an MP4 copy of the layers encodes and measures the frames
+    /// the bake of the Matroska source does, the EL's parameter sets in its
+    /// samples or in its `hvcE`. Its frames take the times of the MP4's
+    /// blocks, moved as the job moves them
+    #[test]
+    fn the_bake_of_an_mp4_copy_of_the_layers_is_the_bake_of_the_matroska_source() {
+        let ffmpeg = testing::ffmpeg();
+        let dir = tempfile::tempdir().unwrap();
+        let source = DualLayerSource::write(&ffmpeg, dir.path());
+        let (not_cancelled, x265) = (AtomicBool::new(false), cpu_x265());
+        // the frames decoded out of the bake's stream, its measurement and its
+        // times file
+        let baked_into = |name: &str, input: PathBuf, format: StreamFormat, moved_nanos: i64| {
+            let out = dir.path().join(name);
+            fs::create_dir(&out).unwrap();
+            let bake = Bake {
+                input,
+                format,
+                moved_nanos,
+                ..lossless_bake(&source, &out, true)
+            };
+            let baked = bake_track(&bake, &ffmpeg, &x265, None, None, &|_| {}, &not_cancelled);
+            assert_eq!(baked.unwrap().warnings, Vec::<String>::new(), "{name}");
+
+            let path = |name: &str| out.join(name).to_string_lossy().into_owned();
+            let (encoded, decoded) = (path("baked.hevc"), path("decoded.yuv"));
+            let mut decode = vec!["-v", "error", "-i", &encoded];
+            decode.extend(RAW_10_BIT_OUTPUT);
+            decode.push(&decoded);
+            run_tool(&ffmpeg, &decode);
+            let measured = &bake.hdr10plus_measurement.as_ref().unwrap().files;
+            (
+                fs::read(&decoded).unwrap(),
+                fs::read(&measured.json).unwrap(),
+                fs::read_to_string(&bake.timestamps).unwrap(),
+            )
+        };
+        let (frames, measured, _) =
+            baked_into("matroska", source.path.clone(), StreamFormat::Matroska, 0);
+        assert_eq!(frames.len(), FRAMES * frame_len(BL_SIZE.0, BL_SIZE.1));
+
+        const MOVED_MILLIS: u64 = 40;
+        let moved_nanos = (MOVED_MILLIS * NANOS_PER_MILLI) as i64;
+        let moved = |time: &u64| (time / NANOS_PER_MILLI + MOVED_MILLIS).to_string();
+        let moved_times: Vec<String> = ["# timestamp format v2".to_owned()]
+            .into_iter()
+            .chain(source.times.iter().map(moved))
+            .collect();
+        for el_sets in [ElParameterSets::InSamples, ElParameterSets::InHvce] {
+            let name = format!("{el_sets:?}");
+            let mp4 = source.write_mp4(dir.path(), &format!("{name}.mp4"), el_sets);
+            let baked = baked_into(&name, mp4, StreamFormat::Mp4, moved_nanos);
+            assert!(baked.0 == frames, "{name}: the frames differ");
+            assert!(baked.1 == measured, "{name}: the measurements differ");
+            assert_eq!(baked.2.lines().collect::<Vec<_>>(), moved_times, "{name}");
+        }
+    }
+
     #[test]
     fn a_measured_bake_whose_compose_fails_fails_as_the_compose() {
         let ffmpeg = testing::ffmpeg();
@@ -617,6 +687,7 @@ mod tests {
         let composed = compose_track(
             &ffmpeg,
             &track,
+            0,
             BL_SIZE,
             None,
             &not_cancelled,

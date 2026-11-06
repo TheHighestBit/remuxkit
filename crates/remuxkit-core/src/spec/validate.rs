@@ -498,11 +498,22 @@ pub enum SpecError {
     EncodeDropsEnhancementLayer { track: TrackRef, codec: VideoCodec },
 
     /// The bake reads both layers out of the frames of a profile 7 HEVC
-    /// track in a Matroska file
+    /// track in a Matroska or an MP4 file. A track of an MP4 file that
+    /// remuxkit's MP4 reader does not serve for the bake takes
+    /// `BakeMp4Refused`. An MP4 track the reader has no facts of takes this
+    /// error: a derived track
     #[error(
-        "track {track} bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska file"
+        "track {track} bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska or an MP4 file"
     )]
     BakeWithoutLayers { track: TrackRef },
+
+    /// A track of an MP4 file that the job bakes, and that remuxkit's MP4
+    /// reader does not serve for the bake
+    #[error("track {track} bakes its FEL, whose layers cannot be read: {refusal}")]
+    BakeMp4Refused {
+        track: TrackRef,
+        refusal: Mp4Refusal,
+    },
 
     /// The bake composes each frame by its own RPU
     #[error(

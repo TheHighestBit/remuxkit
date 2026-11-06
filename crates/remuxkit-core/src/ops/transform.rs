@@ -8,8 +8,8 @@ use super::mkvmerge_mislabels::{
     read_relabelled_from_scratch,
 };
 use super::mkvmerge_move::{
-    ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, file_start_micros, mkvmerge_move_nanos,
-    move_from_0_nanos, reader_starts_kept_tracks,
+    bake_move_nanos, ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, file_start_micros,
+    mkvmerge_move_nanos, move_from_0_nanos, reader_starts_kept_tracks,
 };
 use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
@@ -664,7 +664,15 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
     let bake = (encode.filter(|&encode| bakes_fel(encode, video, container))).map(|encode| {
         let written_level6 = set.and_then(written_level6);
         let measured = measures.then(|| measured_picture(video));
-        Baked::new(video, encode, written_level6, measured)
+        let moved_nanos = bake_move_nanos(spec, probe, track.source, &video.common);
+        Baked::new(
+            video,
+            container,
+            moved_nanos,
+            encode,
+            written_level6,
+            measured,
+        )
     });
     let hdr10plus_measure =
         (measures && bake.is_none()).then(|| Hdr10PlusMeasure::of(video, container, encode));

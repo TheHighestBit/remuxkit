@@ -97,6 +97,9 @@ fn without_an_edit_list_the_times_stay() {
 
     assert_eq!(times(&clock, Move::default()), presented());
     assert_eq!(clock.start(), Some(TICK_1001));
+    // the frame shown last lasts a frame
+    let last_shown = presented().into_iter().max().unwrap();
+    assert_eq!(clock.end(), Some(last_shown + TICK_1001));
     assert_eq!((clock.block_count(), clock.bytes()), (10, 30));
     let keyframes: Vec<bool> = clock.blocks(Move::default()).map(|b| b.keyframe).collect();
     assert_eq!(
@@ -118,6 +121,9 @@ fn one_media_edit_moves_every_time_back_and_trims_nothing() {
     assert_eq!(clock.block_count(), 10);
     // the first frame lands 41 ms before 0
     assert_eq!(clock.start(), Some(TICK_1001 - shift));
+    // the frames past the edit's end are kept
+    let last_shown = presented().into_iter().max().unwrap();
+    assert_eq!(clock.end(), Some(last_shown + TICK_1001 - shift));
 }
 
 #[test]

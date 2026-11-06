@@ -236,6 +236,7 @@ fn mp4_facts(
     Mp4Facts {
         start_nanos: clock.ok().and_then(TrackClock::start),
         first_block_nanos: first_block.map(|block| block.time),
+        end_nanos: clock.ok().and_then(TrackClock::end),
         timed: clock.is_ok(),
         extraction: extraction.into(),
         pass: pass.into(),

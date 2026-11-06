@@ -59,8 +59,10 @@ pub(crate) fn carry(
     let mp4 = movie.as_ref().map(|(movie, clock)| (movie, *clock));
     let source = PickedSource::open(carry, mp4)?;
     let count = match mp4 {
-        Some((movie, clock)) => mp4_source_time_count(movie, carry.track, clock)?,
-        None => SourceTimeCount::Matroska,
+        Some((movie, clock)) if !carry.baked => mp4_source_time_count(movie, carry.track, clock)?,
+        // a Matroska file's frames. A bake's frames keep the times the reader
+        // gave the source's frames
+        _ => SourceTimeCount::Matroska,
     };
     let mut carrying = Carrying::begin(carry, count)?;
 
