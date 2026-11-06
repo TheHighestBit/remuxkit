@@ -175,7 +175,29 @@ impl<W: Write + Seek> Writer<W> {
         })
     }
 
+    /// Whether the writer writes a file of subtitle cues
+    fn holds_cues(&self) -> bool {
+        matches!(
+            self,
+            Writer::Srt(_)
+                | Writer::Ssa(_)
+                | Writer::WebVtt(_)
+                | Writer::Pgs(_)
+                | Writer::VobSub(_)
+        )
+    }
+
+    /// Writes `frame`. A subtitle file holds no time before 0. It keeps the
+    /// part of each cue from 0 on (`DecodedFrame::kept_from_0`)
     pub(super) fn frame(&mut self, frame: DecodedFrame) -> Result<(), ExtractError> {
+        let frame = match self.holds_cues() {
+            true => match frame.kept_from_0() {
+                Some(kept) => kept,
+                None => return Ok(()),
+            },
+            false => frame,
+        };
+
         match self {
             Writer::Raw(writer) => writer.frame(frame)?,
             Writer::Adts(writer) => writer.frame(frame)?,

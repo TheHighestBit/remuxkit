@@ -11,8 +11,8 @@ use super::{
 };
 use crate::dovi::Progress;
 use crate::mp4::{
-    EntryError, FileOrderReader, MatroskaEntry, Move, Movie, Mp4Error, PayloadChange, TrackBlocks,
-    TrackClock,
+    EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie, Mp4Error, PayloadChange,
+    TrackBlocks, TrackClock, lengthened_to_start_at_0,
 };
 use crate::probe::mp4_cover_images;
 
@@ -21,6 +21,7 @@ struct ReadTrack<'a> {
     track_id: u32,
     clock: TrackClock<'a>,
     payload: PayloadChange,
+    subtitles: bool,
 }
 
 impl From<Mp4Error> for ExtractError {
@@ -35,8 +36,13 @@ impl From<Mp4Error> for ExtractError {
 /// `extract` of the MP4 file of `extraction`. Each track is timed by its
 /// edit list, then moved by `moved_nanos`. The tracks are read in one pass,
 /// in the order their bytes lie in the file. The progress is the share of
-/// those bytes read. The attachments are the file's `covr` images, by
-/// their place from 1
+/// those bytes read. The attachments are the file's `covr` images, by their
+/// place from 1.
+///
+/// Subtitles keep the move, and their writers leave out what it puts
+/// before 0. Any other track that the move starts before 0 is moved
+/// further, to start at 0. Its first frames can be those the rest decode
+/// from. Of the files of such tracks, IVF alone holds times
 pub(super) fn extract_mp4(
     extraction: &SourceExtraction,
     moved_nanos: i64,
@@ -56,9 +62,14 @@ pub(super) fn extract_mp4(
     let (checked, read) = check_tracks(extraction, &movie, &mut input, &mut taken)?;
     write_covers(extraction, &mut taken)?;
 
-    let moved = Move { nanos: moved_nanos };
     let tracks = (read.iter())
-        .map(|track| TrackBlocks::new(track.track_id, &track.clock, moved, track.payload))
+        .map(|track| {
+            let start = track.clock.start().filter(|_| !track.subtitles);
+            let moved = Move {
+                nanos: lengthened_to_start_at_0(moved_nanos, start),
+            };
+            TrackBlocks::new(track.track_id, &track.clock, moved, track.payload)
+        })
         .collect();
     let reader = FileOrderReader::new(input.into_inner(), movie.file_length, tracks)?;
 
@@ -108,6 +119,7 @@ fn check_tracks<'a>(
                 track_id: entry.track_id,
                 clock,
                 payload: entry.payload,
+                subtitles: matches!(entry.media, MediaFacts::Subtitles),
             });
         }
     }

@@ -824,3 +824,14 @@ pub fn with_track_edits(file: &[u8], place: usize, edits: &[(u32, i32)]) -> Vec<
 
     [&file[..moov_at], &moov].concat()
 }
+
+/// The MP4 `file`, its `moov` last, without the edit list of its track at
+/// `place`, from 0
+pub fn without_track_edits(file: &[u8], place: usize) -> Vec<u8> {
+    let moov_at = moov_at_the_end(file);
+    let moov = with_nth_child(&file[moov_at..], b"trak", place, |trak| {
+        with_child(trak, b"edts", |_| Vec::new())
+    });
+
+    [&file[..moov_at], &moov].concat()
+}

@@ -16,6 +16,10 @@ pub(crate) enum PayloadChange {
     TimedText,
     /// Each value of `width` bytes is turned to little-endian
     ByteSwapped { width: usize },
+    /// Each byte, a signed 8-bit sample, has its top bit flipped. It is
+    /// then the unsigned sample of the same value that Matroska's 8-bit PCM
+    /// holds
+    SignFlipped,
 }
 
 /// The text of a `tx3g` sample as an `S_TEXT/UTF8` frame, written to
@@ -200,6 +204,14 @@ fn italic_records(modifiers: &[u8]) -> Vec<Range<usize>> {
 pub(crate) fn swap_bytes(sample: &mut [u8], width: usize) {
     for value in sample.chunks_exact_mut(width) {
         value.reverse();
+    }
+}
+
+/// Turns each signed 8-bit sample of `sample` into the unsigned sample of
+/// the same value: -128 becomes 0, and 0 becomes 128
+pub(crate) fn flip_signs(sample: &mut [u8]) {
+    for value in sample {
+        *value ^= 0x80;
     }
 }
 

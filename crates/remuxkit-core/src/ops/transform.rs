@@ -4,12 +4,11 @@ use std::path::{Path, PathBuf};
 use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
 use super::graph::{Graph, Node};
 use super::mkvmerge_mislabels::{
-    RelabelledTrack, clear_names_mkvmerge_would_borrow, disabled_in_scratch,
+    RelabelledTrack, clear_names_mkvmerge_would_borrow, disabled_in_scratch, left_out_by_mkvmerge,
     read_relabelled_from_scratch,
 };
 use super::mkvmerge_move::{
-    bake_move_nanos, ffmpeg_first_frame_shift_nanos, ffprobe_move_nanos, file_start_micros,
-    mkvmerge_move_nanos, move_from_0_nanos, reader_starts_kept_tracks,
+    bake_move_nanos, file_start_micros, mkvmerge_move_nanos, move_from_0_nanos,
 };
 use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
@@ -605,6 +604,13 @@ pub(crate) fn chains(spec: &RemuxSpec, context: &PlanContext) -> Vec<Chain> {
         .collect()
 }
 
+/// Whether a pass of the job of `spec` reads the encode of `track` out of
+/// its scratch file (`Chain::reads_its_encode`). `context` holds the probe
+/// of each source, and what the metadata files hold
+pub(crate) fn pass_reads_encode(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> bool {
+    chain(spec, context, track).is_some_and(|chain| chain.reads_its_encode())
+}
+
 /// Whether `track`, a track of the file `probe` describes, is an AV1 track
 /// of an IVF file that a container written anew keeps without an encode.
 /// mkvmerge's own mux of such a file copies the first unit's RPU and HDR10+
@@ -826,6 +832,20 @@ pub(crate) fn converts_mp4_video(spec: &RemuxSpec, probe: &MediaInfo, track: Tra
         .is_some_and(|set| set.encode.is_none() && set.asks_metadata_pass());
 
     converted && probe.container.is_mp4() && spec.new_file_keeps(track)
+}
+
+/// Whether the output of `spec` takes `track`, a video track of the MP4
+/// file `probe` describes, from the stream its bake writes. The bake reads
+/// the track at the times remuxkit's MP4 reader gives it, moved, where
+/// mkvmerge would put its own copy of the track (`bake_move_nanos`)
+pub(crate) fn bakes_mp4_video(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+    let encode = spec.transform(track).and_then(Intents::video_encode);
+    let video = probe.video(track.id);
+    let baked = encode
+        .zip(video)
+        .is_some_and(|(encode, video)| bakes_fel(encode, video, &probe.container));
+
+    baked && probe.container.is_mp4() && spec.new_file_keeps(track)
 }
 
 /// Whether the passes that `set` asks of `video` only add metadata it
@@ -1561,20 +1581,12 @@ pub(crate) fn lower(
             continue;
         }
 
-        // the sync is the difference of two moves of one clock. They take
-        // the reader's when it starts every track of both. Otherwise they
-        // take ffprobe's starts
+        // the input's tracks are some of the tracks the job's move counts
+        // of the file. Each move counts the start the reader gives a track
+        // it times, also a move from ffprobe's starts (`mkvmerge_move_nanos`)
         let (source_probe, input_probe) = (&probes[source], &probes[file]);
-        let by_reader = reader_starts_kept_tracks(spec, source_probe, source)
-            && reader_starts_kept_tracks(&lowered, input_probe, file);
-        let move_nanos = match by_reader {
-            true => mkvmerge_move_nanos,
-            false => ffprobe_move_nanos,
-        };
-        let plain = move_nanos(spec, source_probe, source);
-        let actual = move_nanos(&lowered, input_probe, file);
-        // the reader starts every track of a file read in two inputs. No
-        // input's earliest track is then before the file's
+        let plain = mkvmerge_move_nanos(spec, source_probe, source);
+        let actual = mkvmerge_move_nanos(&lowered, input_probe, file);
         let read_twice = video_inputs.iter().any(|input| input.source == source);
         debug_assert!(
             !read_twice || plain >= actual,
@@ -1586,26 +1598,13 @@ pub(crate) fn lower(
         }
     }
 
-    // ffmpeg's encode of an MP4 video track can start the frames earlier
-    // than mkvmerge's copy. A sync on the encoded track puts them back
-    for (track, encode) in scratches.iter().flat_map(|scratch| &scratch.tracks) {
-        // a selection keeps its place in `lowered`
-        let kept = (spec.tracks.iter())
-            .position(|t| t.track_ref() == *track)
-            .and_then(|at| lowered.tracks.get(at));
-        let probed = probes
-            .get(track.source)
-            .and_then(|p| Some((p, p.video(track.id)?)));
-        let (Some(kept), Some((probe, video)), Encode::Video(_)) = (kept, probed, encode) else {
-            continue;
-        };
-
-        let shift = ffmpeg_first_frame_shift_nanos(&video.common, &probe.container);
-        let ms = mkvmerge::nearest_signed_millis(shift);
-        if ms != 0 {
-            moved_ms.push((kept.track_ref(), ms));
-        }
-    }
+    // mkvmerge is not asked for a track it leaves out. Up to here a
+    // selection keeps its place in `lowered`
+    let mut asked = (spec.tracks.iter()).map(|kept| {
+        let probe = probes.get(kept.source);
+        !probe.is_some_and(|probe| left_out_by_mkvmerge(spec, probe, kept.track_ref()))
+    });
+    lowered.tracks.retain(|_| asked.next().unwrap_or(true));
 
     Lowered {
         spec: lowered,

@@ -416,6 +416,12 @@ fn unknown_object_type(entry: &SampleEntry, stream: ElementaryStream) -> EntryRe
     }
 }
 
+/// The object type of the `esds` among the boxes of the sample entry
+/// `entry`. `None` without one, and for one cut short
+pub(crate) fn esds_object_type(entry: &SampleEntry) -> Option<u8> {
+    parse_esds(entry.child(b"esds")?).map(|stream| stream.object_type)
+}
+
 /// The stream an entry's `esds` describes
 fn elementary_stream(entry: &SampleEntry) -> Result<ElementaryStream<'_>, EntryRefusal> {
     let esds = configuration_box(entry, b"esds").ok_or_else(|| missing_box(entry, b"esds"))?;
@@ -564,7 +570,9 @@ struct PcmLayout {
 
 impl PcmLayout {
     /// The layout of samples of `format` under a sound entry of `sound`.
-    /// Matroska has no big-endian float, so such samples are swapped
+    /// Matroska has no big-endian float, so such samples are swapped.
+    /// Matroska's 8-bit PCM is unsigned, so signed 8-bit samples have their
+    /// sign bit flipped
     fn of(format: PcmFormat, sound: &SoundFields) -> Result<PcmLayout, EntryRefusal> {
         use ByteOrder::*;
         use PcmSamples::*;
@@ -579,8 +587,9 @@ impl PcmLayout {
                 return Err(EntryRefusal::UnmappedFloat { bits });
             }
             (Float, _) => "A_PCM/FLOAT/IEEE",
+            (Signed, _) if bits == 8 => "A_PCM/INT/LIT",
             // Matroska's 8-bit PCM is unsigned and its wider PCM signed
-            (Signed, _) if bits <= 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
+            (Signed, _) if bits < 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
             (Unsigned, _) if bits > 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
             (_, Little) => "A_PCM/INT/LIT",
             (_, Big) => "A_PCM/INT/BIG",
@@ -589,6 +598,7 @@ impl PcmLayout {
             (Float, Big) => PayloadChange::ByteSwapped {
                 width: bits as usize / 8,
             },
+            (Signed, _) if bits == 8 => PayloadChange::SignFlipped,
             _ => PayloadChange::Same,
         };
         let frame_bytes = match sound.extension {

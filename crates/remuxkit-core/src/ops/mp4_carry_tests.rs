@@ -1,6 +1,7 @@
 use super::mp4_pass_tests::{
     VIDEO, converting, measurable_mp4, measured, mp4_of, remux_args, values, video_mut,
 };
+use super::tests::render;
 use super::video_encode_tests::flac_audio;
 use super::{Step, compile, graph};
 use crate::changes::{Change, TransformChange, changes};
@@ -11,7 +12,7 @@ use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, MediaInfo, Mp4Answer, Mp4Refusal, TrackKind,
 };
 use crate::spec::{
-    DolbyVision, DvTarget, Extraction, RemuxSpec, SpecError, TrackRef, VideoIntents,
+    DolbyVision, DvTarget, Extraction, Hdr10Plus, RemuxSpec, SpecError, TrackRef, VideoIntents,
 };
 use crate::testing::{
     audio, hdr10, plan_context, svt_av1_encode, wide_pq_dolby_vision, x265_encode,
@@ -228,6 +229,34 @@ fn an_mp4_video_the_move_leaves_before_0_is_carried_from_0() {
     assert_eq!(&scratches[1], encoded);
 }
 
+/// The AV1 encode of a video that the carry reads, extracted alone, starts
+/// at 0 in its IVF file. The video starts ahead of the kept audio, so the
+/// file starts it later than beside the output. ffprobe starts the video
+/// where the reader does, and so does ffmpeg's encode
+#[test]
+fn an_extracted_encode_the_carry_reads_is_warned_of_its_delay() {
+    let mut early = p81_beside_audio(-383_333_333, -85_333_333);
+    video_mut(&mut early).common.start_secs = Some(-0.383333);
+    let av1 = VideoIntents {
+        encode: Some(svt_av1_encode()),
+        ..VideoIntents::default()
+    };
+    let mut spec = converting(&early, av1);
+    spec.select_tracks(&[AUDIO]).unwrap();
+    spec.extracts = vec![Extraction::track(VIDEO, "out.ivf")];
+    assert_eq!(carries(&spec, &early).len(), 1);
+
+    let delayed: Vec<Warning> = (warnings(&spec, &plan_context(&early)).into_iter())
+        .filter(|w| matches!(w, Warning::Mp4ExtractionDelayed { .. }))
+        .collect();
+    let video_delayed = Warning::Mp4ExtractionDelayed {
+        track: VIDEO,
+        kind: TrackKind::Video,
+        millis: 298,
+    };
+    assert_eq!(delayed, [video_delayed]);
+}
+
 /// The encode of a Dolby Vision MP4 whose edit list ffmpeg would not keep
 /// times as the reader does is today's encode. Its metadata is left behind,
 /// and the warning names the reader's refusal. A Dolby Vision intent beside
@@ -260,23 +289,61 @@ fn an_mp4_video_encode_the_reader_does_not_serve_for_the_carry_drops_its_metadat
             "{refusal}"
         );
 
-        let converted = VideoIntents {
-            dolby_vision: Some(DolbyVision {
-                target: DvTarget::Removed,
+        // the removal of what the encode leaves out runs as the job without
+        // it. The loss it asks for is not warned of
+        let plain = render(&compile(&spec, &plan_context(&probe), graph::anchor(&spec)));
+        let removing = |dolby_vision: Option<DvTarget>, hdr10plus| {
+            let target = |target| DolbyVision {
+                target,
                 ..DolbyVision::default()
-            }),
-            ..encoded()
+            };
+            let set = VideoIntents {
+                dolby_vision: dolby_vision.map(target),
+                hdr10plus,
+                ..encoded()
+            };
+            converting(&probe, set)
         };
-        let spec = converting(&probe, converted);
+        let both = removing(Some(DvTarget::Removed), Some(Hdr10Plus::Drop));
+        let context = plan_context(&probe);
+        assert_eq!(both.validate(&context), Ok(()), "{refusal}");
+        let planned = render(&compile(&both, &context, graph::anchor(&both)));
+        assert_eq!(planned, plain, "{refusal}");
+        assert_eq!(losses(&both, &probe), [], "{refusal}");
+        assert_eq!(
+            dolby_vision_changes(&both, &probe),
+            ["video #0 Dolby Vision: P8.1 → none"],
+            "{refusal}"
+        );
+        let rpus_alone = removing(Some(DvTarget::Removed), None);
+        assert_eq!(rpus_alone.validate(&context), Ok(()), "{refusal}");
+        let hdr10plus_lost = Warning::DynamicMetadataLost {
+            track: VIDEO,
+            lost: DynamicMetadata {
+                dolby_vision: false,
+                enhancement_layer: false,
+                hdr10plus: true,
+            },
+            cause: MetadataLossCause::Mp4CarryRefused(refusal),
+        };
+        assert_eq!(losses(&rpus_alone, &probe), [hdr10plus_lost], "{refusal}");
+        let hdr10plus_alone = removing(None, Some(Hdr10Plus::Drop));
+        assert_eq!(hdr10plus_alone.validate(&context), Ok(()), "{refusal}");
+
+        // any other change of the metadata is refused
         let refused = SpecError::TransformMp4CarryRefused {
             track: VIDEO,
             refusal,
         };
+        let converted = removing(Some(DvTarget::Profile81), None);
         assert_eq!(
-            spec.validate(&plan_context(&probe)),
-            Err(vec![refused]),
+            converted.validate(&context),
+            Err(vec![refused.clone()]),
             "{refusal}"
         );
+        let file = removing(None, Some(Hdr10Plus::File("in.json".into())));
+        let checked = file.validate(&context).unwrap_err();
+        assert!(checked.contains(&refused), "{refusal}: {checked:?}");
     }
 }
 

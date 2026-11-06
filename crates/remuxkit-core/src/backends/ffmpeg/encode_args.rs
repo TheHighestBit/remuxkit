@@ -88,6 +88,11 @@ pub(crate) enum EncodedTrack<'a> {
         /// option. A pass writes them into a GPU encoder's stream. `None`
         /// leaves the encoder the decoder's
         written_hdr10: Option<StaticHdr10>,
+        /// How much later a scratch file holds each frame than ffmpeg reads
+        /// it, in nanoseconds. ffmpeg starts the first shown frame of some
+        /// MP4 tracks earlier than mkvmerge does
+        /// (`ffmpeg_first_frame_shift_nanos`)
+        first_frame_shift_nanos: i64,
     },
 }
 
@@ -164,6 +169,10 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             EncodeOutput::Scratch { tracks, .. } | EncodeOutput::Stdout { tracks } => &tracks[..],
             EncodeOutput::Extraction { track, .. } => std::slice::from_ref(track),
         };
+        // a scratch file holds each frame where mkvmerge times it. ffmpeg's
+        // Matroska muxer would otherwise move every track of a file whose
+        // first frame lies before 0
+        let into_scratch = matches!(output, EncodeOutput::Scratch { .. });
         // ffmpeg numbers a per-stream option within the output's streams
         // of one type
         let (mut audio_encodes, mut video_encodes) = (0, 0);
@@ -172,7 +181,8 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
                 EncodedTrack::Audio { .. } => &mut audio_encodes,
                 EncodedTrack::Video { .. } => &mut video_encodes,
             };
-            args.extend(track_args(track, *n).into_iter().map(OsString::from));
+            let made = track_args(track, *n, into_scratch);
+            args.extend(made.into_iter().map(OsString::from));
             *n += 1;
         }
 
@@ -223,14 +233,22 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
 /// `-0.5`, and `2` for whole seconds. Each microsecond is written out.
 /// ffmpeg drops any digit past them (`parseutils.c:685-696`)
 pub(crate) fn seconds_text(micros: i64) -> String {
-    let sign = if micros < 0 { "-" } else { "" };
-    let magnitude = micros.unsigned_abs();
-    let (whole, fraction) = (magnitude / 1_000_000, magnitude % 1_000_000);
+    decimal_seconds_text(micros, 6)
+}
+
+/// `count` units in seconds, a unit being the second's `digits`th decimal
+/// place. 21333 at 6 digits is `0.021333`. The fraction's trailing zeros
+/// are left out
+fn decimal_seconds_text(count: i64, digits: usize) -> String {
+    let sign = if count < 0 { "-" } else { "" };
+    let magnitude = count.unsigned_abs();
+    let per_second = 10u64.pow(digits as u32);
+    let (whole, fraction) = (magnitude / per_second, magnitude % per_second);
     if fraction == 0 {
         return format!("{sign}{whole}");
     }
 
-    let fraction = format!("{fraction:06}");
+    let fraction = format!("{fraction:0digits$}");
     format!("{sign}{whole}.{}", fraction.trim_end_matches('0'))
 }
 
@@ -282,8 +300,9 @@ pub(crate) fn rewrap_args() -> Vec<OsString> {
 }
 
 /// The arguments of one encode of an output. It is the output's `n`th
-/// encode of its type, audio or video
-fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
+/// encode of its type, audio or video. A video encode `into_scratch` moves
+/// its frames by the track's first frame shift
+fn track_args(track: &EncodedTrack, n: usize, into_scratch: bool) -> Vec<String> {
     match *track {
         EncodedTrack::Audio {
             stream,
@@ -295,7 +314,15 @@ fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
             encode,
             source,
             written_hdr10,
-        } => video_args(stream, encode, source, written_hdr10, n),
+            first_frame_shift_nanos,
+        } => {
+            let shift_nanos = if into_scratch {
+                first_frame_shift_nanos
+            } else {
+                0
+            };
+            video_args(stream, encode, source, written_hdr10, shift_nanos, n)
+        }
     }
 }
 
@@ -385,12 +412,14 @@ fn flac_block_size(channels: u32, bits: u32) -> u32 {
 /// The arguments of the `n`th video encode of an output. It encodes
 /// stream `stream` of the input, which the probe has as `source`. The
 /// stream gets `written_hdr10` in place of the values the decoder hands
-/// the encoder
+/// the encoder. Each frame comes out `shift_nanos` later than ffmpeg reads
+/// it
 fn video_args(
     stream: u64,
     encode: VideoEncode,
     source: &VideoTrack,
     written_hdr10: Option<StaticHdr10>,
+    shift_nanos: i64,
     n: usize,
 ) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
@@ -403,9 +432,10 @@ fn video_args(
     args.extend([format!("-enc_time_base:v:{n}"), "demux".to_owned()]);
     args.extend(encoder_rpus_off(encode.encoder, n));
 
-    // measure_filters reuses video_filters, so the side data, the format
-    // and the upload stay out of it
-    let mut filters = video_filters(encode, source);
+    // measure_filters reuses video_filters, so the shift, the side data,
+    // the format and the upload stay out of it
+    let mut filters: Vec<String> = first_frame_shift_filter(shift_nanos).into_iter().collect();
+    filters.extend(video_filters(encode, source));
     filters.extend(static_side_data_filter(encode, source, written_hdr10));
     filters.extend(gpu_frame_filters(encode.encoder, ten_bit));
     if !filters.is_empty() {
@@ -420,6 +450,19 @@ fn video_args(
     );
 
     args
+}
+
+/// The filter that moves each frame `nanos` nanoseconds later. The move is
+/// rounded to the nearest tick of the frames' time base. `setpts` would
+/// drop the fraction of a tick instead. `None` for no move
+fn first_frame_shift_filter(nanos: i64) -> Option<String> {
+    if nanos == 0 {
+        return None;
+    }
+
+    let seconds = decimal_seconds_text(nanos, 9);
+
+    Some(format!("setpts=PTS+round({seconds}/TB)"))
 }
 
 /// The filters on the picture of an encode of `source`, in the order they
@@ -757,6 +800,7 @@ pub(crate) mod tests {
             encode: x265(18, X265Preset::Slow),
             source: &source,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         };
         let outputs = [EncodeOutput::Scratch {
             path: Path::new("scratch.mkv"),
@@ -817,6 +861,7 @@ pub(crate) mod tests {
             encode: vulkan,
             source: &source,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         };
         let outputs = [EncodeOutput::Scratch {
             path: Path::new("scratch.mkv"),
@@ -965,7 +1010,7 @@ pub(crate) mod tests {
         for (half, encode) in cases {
             assert_eq!(whole_mastering_display(half), None, "{half:?}");
             let half = source(half);
-            let args = video_args(0, encode, &half, None, 0);
+            let args = video_args(0, encode, &half, None, 0, 0);
             let filters = args.iter().position(|arg| arg == "-filter:v:0");
             assert_eq!(
                 filters.map(|at| &args[at + 1][..]),
@@ -1012,6 +1057,7 @@ pub(crate) mod tests {
             encode: svt_av1,
             source: &picture,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         };
         let flac = encoded(1, encoding(AudioCodec::Flac, None), &truehd);
         let ac3 = encoded(1, encoding(AudioCodec::Ac3, Some(640)), &truehd);
@@ -1058,6 +1104,7 @@ pub(crate) mod tests {
                 encode,
                 source: &picture,
                 written_hdr10: None,
+                first_frame_shift_nanos: 0,
             })
         };
         let hevc = x265(18, X265Preset::Slow);
@@ -1297,6 +1344,7 @@ pub(crate) mod tests {
             encode,
             source: &picture,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         };
         let outputs = [EncodeOutput::Stdout {
             tracks: vec![encoded(qsv_av1)],
@@ -1332,7 +1380,8 @@ pub(crate) mod tests {
         let rules = |encode: AudioEncode, source: &AudioTrack| {
             let track = encoded(1, encode, source);
             let skipped = if encode.bitrate_kbps.is_some() { 6 } else { 4 };
-            track_args(&track, 0).split_off(skipped)
+            let into_scratch = true;
+            track_args(&track, 0, into_scratch).split_off(skipped)
         };
         let downmixed = |codec, kbps, downmix| AudioEncode {
             downmix: Some(downmix),

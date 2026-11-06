@@ -41,13 +41,14 @@ pub(crate) use self::edits::EditRefusal;
 pub(crate) use self::{
     boxes::FourCc,
     clock::{
-        CarryEditRefusal, Move, Packing, TrackClock, millis_of_nearest_tick, nanos_of_nearest_tick,
+        CarryEditRefusal, Move, Packing, TrackClock, lengthened_to_start_at_0,
+        millis_of_nearest_tick, nanos_of_nearest_tick,
     },
     edits::EditList,
     enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
     entry::{
         Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, colr_colour, display_size,
-        projection_pose, specified_colour,
+        esds_object_type, projection_pose, specified_colour,
     },
     file_order::{FileOrderReader, TrackBlocks},
     movie::{Movie, Refusal, Track},

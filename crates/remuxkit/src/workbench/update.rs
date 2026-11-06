@@ -13,7 +13,8 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackTransform, VideoIntents, kept_values, same_path, webm_rules_out,
+    TrackSelection, TrackTransform, VideoIntents, encode_allows_metadata_changes, kept_values,
+    same_path, webm_rules_out,
 };
 
 use super::keys;
@@ -249,6 +250,14 @@ pub fn update(
             follow_codec(spec, parked, sources, track, |spec| {
                 set_intents(spec, track, intents);
             });
+            // the pane leaves out the sections beside an encode that keeps
+            // the metadata from changing, and their extraction pills go with
+            // them. The output then carries no RPUs or HDR10+ to extract
+            let set = spec.transform(track).and_then(Intents::video);
+            if !metadata_changes_allowed(probe, track, set) {
+                drop_extraction(spec, ExtractRef::Rpu(track));
+                drop_extraction(spec, ExtractRef::Hdr10Plus(track));
+            }
         }
         Message::AudioEdit(track, edit) => {
             let source = sources.get(track.source).and_then(|p| p.audio(track.id));
@@ -662,7 +671,7 @@ pub fn match_dolby_vision_to_webm(edits: &mut Edits, context: &PlanContext) -> b
         let before = video.clone();
         match into_webm {
             true => leave_dolby_vision_out_of_webm(edits, track, probe, &mut video),
-            false => bring_parked_dolby_vision_back(edits, track, &mut video),
+            false => bring_parked_dolby_vision_back(edits, track, probe, &mut video),
         }
 
         let had_set = video.dolby_vision.is_some();
@@ -717,16 +726,38 @@ fn leave_dolby_vision_out_of_webm(
     }
 }
 
-/// Gives `video`, the intents of `track`, back the Dolby Vision set parked
-/// in `edits` when the track went into WebM. A set made since then stays,
-/// and the parked one is dropped
-fn bring_parked_dolby_vision_back(edits: &mut Edits, track: TrackRef, video: &mut VideoIntents) {
+/// Gives `video`, the intents of `track` of `probe`, back the Dolby Vision
+/// set parked in `edits` when the track went into WebM. A set made since
+/// then stays, and the parked one is dropped. The parked set is dropped
+/// beside an encode that keeps the metadata from changing too.
+/// `processing::edited` drops the pane's sets there
+fn bring_parked_dolby_vision_back(
+    edits: &mut Edits,
+    track: TrackRef,
+    probe: &MediaInfo,
+    video: &mut VideoIntents,
+) {
     let parked = (edits.dv_parked_for_webm.iter()).position(|(t, _)| *t == track);
     let Some((_, set)) = parked.map(|at| edits.dv_parked_for_webm.remove(at)) else {
         return;
     };
 
-    video.dolby_vision.get_or_insert(set);
+    if metadata_changes_allowed(probe, track, Some(video)) {
+        video.dolby_vision.get_or_insert(set);
+    }
+}
+
+/// Whether `set`, the video intents of `track` of `probe`, lets the
+/// track's metadata change (`encode_allows_metadata_changes`). `false` for
+/// a track the probe has no video of, for which the pane shows no section
+fn metadata_changes_allowed(
+    probe: &MediaInfo,
+    track: TrackRef,
+    set: Option<&VideoIntents>,
+) -> bool {
+    let probed = probe.video(track.id);
+
+    probed.is_some_and(|probed| encode_allows_metadata_changes(probed, set, &probe.container))
 }
 
 /// Back to the identity remux; only the destination survives, with
@@ -1111,7 +1142,7 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::changes::changes;
-    use remuxkit_core::probe::{Attachment, DvProfile, Mp4Answer, Mp4Refusal};
+    use remuxkit_core::probe::{Attachment, BitstreamInfo, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer, Preset,
         SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
@@ -3163,6 +3194,73 @@ mod tests {
         assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
         pick(&mut b, "out.mkv");
         assert_eq!(dolby_vision_set(&b).map(|dv| dv.target), removed);
+    }
+
+    /// `track`, a video, in an MP4 file whose reader serves the track for
+    /// the pass and not for the carry
+    fn carry_refused_in_mp4(mut track: Track) -> Bench {
+        let Track::Video(video) = &mut track else {
+            unreachable!("a video track")
+        };
+        video.common.mp4 = Some(testing::mp4_pass_facts());
+        let mut b = Bench::new(vec![info(vec![track])]);
+        b.context.sources[0].container.format = Some(MP4.to_owned());
+        b
+    }
+
+    /// The RPU and HDR10+ extractions go with the pane's sections, whose
+    /// pills set them, when an encode the carry refuses keeps the metadata
+    /// from changing. The output carries none of either
+    #[test]
+    fn an_encode_the_carry_refuses_takes_the_metadata_extractions_with_it() {
+        let p81 = DvProfile::P8 { compat_id: 1 };
+        let mut video = testing::wide_pq_dolby_vision(0, p81, 8, None);
+        if let Track::Video(video) = &mut video {
+            video.bitstream = Some(BitstreamInfo {
+                dv_rpu: true,
+                hdr10plus: true,
+                hdr10plus_version: Some(1),
+                ..BitstreamInfo::default()
+            });
+        }
+        let mut b = carry_refused_in_mp4(video);
+        b.send(Message::ExtractRpu(input(0)));
+        b.send(Message::ExtractHdr10Plus(input(0)));
+        assert_eq!(b.edits.spec.extracts.len(), 2);
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+
+        b.send(Message::VideoEdit(input(0), VideoEdit::Encode(true)));
+        b.refresh();
+        assert_eq!(b.edits.spec.extracts, []);
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+    }
+
+    /// A Dolby Vision set parked by a WebM output stays out once the output
+    /// is Matroska again, beside an encode the carry refuses. The pane shows
+    /// no Dolby Vision section beside that encode
+    #[test]
+    fn a_parked_dolby_vision_set_stays_out_beside_an_encode_the_carry_refuses() {
+        let av1 = testing::green_mile_in_av1().tracks[0].clone();
+        let mut b = carry_refused_in_mp4(av1);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        let pick = |b: &mut Bench, path: &str| {
+            b.edits.spec.destination = Destination::new_file(path);
+            b.refresh();
+        };
+        b.send(video_edit(VideoEdit::DolbyVision(true)));
+        b.send(video_edit(VideoEdit::Level6(true)));
+        b.refresh();
+        let own = dolby_vision_set(&b).expect("the switch is on");
+        pick(&mut b, "out.webm");
+        assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own)]);
+
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        b.refresh();
+        pick(&mut b, "out.mkv");
+        assert_eq!(dolby_vision_set(&b), None);
+        assert!(b.edits.dv_parked_for_webm.is_empty());
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
     }
 
     #[test]

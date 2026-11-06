@@ -1,7 +1,8 @@
+use super::mkvmerge_mislabels::{encoded_or_converted, taken_from_scratch};
 use crate::backends::mkvmerge::nearest_signed;
-use crate::mp4::Move;
+use crate::mp4::{Move, lengthened_to_start_at_0};
 use crate::probe::{ContainerInfo, MediaInfo, Mp4Facts, TrackCommon};
-use crate::spec::RemuxSpec;
+use crate::spec::{RemuxSpec, TrackRef};
 
 /// The nanoseconds of a microsecond
 const NANOS_PER_MICROSECOND: i64 = 1_000;
@@ -17,9 +18,12 @@ const NANOS_PER_SECOND: f64 = 1e9;
 /// keeps no track of the file takes the move of all the file's tracks.
 ///
 /// An MP4's tracks start where remuxkit's reader times them, after their
-/// edit lists (`r_qtmp4.cpp:363-406`). A kept track that mkvmerge does not
-/// read takes no part. When the reader does not time a kept track, the
-/// move comes from ffprobe's starts, as an MPEG-TS's does.
+/// edit lists (`r_qtmp4.cpp:363-406`). The move counts the tracks of
+/// `counted_tracks`. When the reader does not time one of them, the move
+/// comes from ffprobe's starts, as an MPEG-TS's does. The move is then made
+/// longer where it would leave a counted track the reader times before 0.
+/// mkvmerge's move leaves no track it reads before 0. ffprobe's start of a
+/// cut track hides the frames ahead of its edit.
 ///
 /// mkvmerge also moves an MP4's first audio track earlier by the encoder
 /// delay of the file's `iTunSMPB` (`r_qtmp4.cpp:409-415`). That delay
@@ -29,60 +33,54 @@ pub(crate) fn mkvmerge_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: u
         return 0;
     }
 
-    if let Some(moved) = reader_move(spec, probe, source) {
+    let counted = counted_tracks(spec, probe, source);
+    if let Some(moved) = mp4_reader_move(&counted, &probe.container) {
         return moved.nanos;
     }
 
-    ffprobe_move_of(&kept_tracks(spec, probe, source), &probe.container)
+    let by_ffprobe = ffprobe_move_of(&counted, &probe.container);
+    let timed_starts = (counted.iter())
+        .filter_map(|common| mp4_facts(common, &probe.container))
+        .filter(|facts| facts.timed)
+        .filter_map(|facts| facts.start_nanos);
+
+    lengthened_to_start_at_0(by_ffprobe, timed_starts.min())
 }
 
 /// Whether `mkvmerge_move_nanos` of MP4 file `source` comes from ffprobe's
 /// starts. It does when remuxkit's reader does not time a track the move
 /// counts. `probe` is the probe of the file. `false` for a file of another
-/// container
+/// container.
+///
+/// The reader times every track the output relabels. So an untimed track
+/// counts when mkvmerge reads it, or when the output encodes or converts
+/// it (`encoded_or_converted`). `relabelled_codec_id` asks this of its
+/// file, so this asks of no relabel
 pub(crate) fn moves_by_ffprobe_starts(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> bool {
-    probe.container.is_mp4() && reader_move(spec, probe, source).is_none()
+    let untimed = |&(track, common): &(TrackRef, &TrackCommon)| match common.mp4 {
+        Some(facts) => {
+            let counted =
+                facts.unread_by_mkvmerge.is_none() || encoded_or_converted(spec, probe, track);
+            !facts.timed && counted
+        }
+        None => true,
+    };
+
+    probe.container.is_mp4() && move_tracks(spec, probe, source).iter().any(untimed)
 }
 
-/// The move by remuxkit's reader of the tracks `spec` keeps from MP4 file
-/// `source`, or of all its tracks when it keeps none. `probe` is the probe
-/// of the file. `None` as `mp4_reader_move` gives it
-fn reader_move(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> Option<Move> {
-    let kept = kept_tracks(spec, probe, source);
-    if kept.is_empty() {
-        let all = probe.selectable().map(|(_, common)| common);
-        return mp4_reader_move(all, &probe.container);
-    }
-
-    mp4_reader_move(kept.iter().copied(), &probe.container)
-}
-
-/// How far mkvmerge moves the times of the tracks `spec` keeps from file
-/// `source`, by ffprobe's starts of them, in nanoseconds. `probe` is the
-/// probe of the file. It is `mkvmerge_move_nanos` without remuxkit's MP4
-/// reader. A kept track that mkvmerge does not read takes no part
-pub(crate) fn ffprobe_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
-    if probe.container.is_matroska() {
-        return 0;
-    }
-
-    ffprobe_move_of(&kept_tracks(spec, probe, source), &probe.container)
-}
-
-/// The move of `kept`, tracks of a file in `container`, by ffprobe's
+/// The move of `tracks`, tracks of a file in `container`, by ffprobe's
 /// starts of them, in nanoseconds. The file's own start stands in when no
 /// track has one
-fn ffprobe_move_of(kept: &[&TrackCommon], container: &ContainerInfo) -> i64 {
-    let starts = (kept.iter())
-        .filter(|common| (common.mp4).is_none_or(|facts| facts.unread_by_mkvmerge.is_none()))
-        .filter_map(|common| common.start_secs);
+fn ffprobe_move_of(tracks: &[&TrackCommon], container: &ContainerInfo) -> i64 {
+    let starts = tracks.iter().filter_map(|common| common.start_secs);
     let earliest = starts.reduce(f64::min).or(container.start_secs);
 
     -nanos_of_secs(earliest.unwrap_or(0.0))
 }
 
 /// Whether remuxkit's reader gives a start to every track of MP4 file
-/// `source` that `spec` keeps and mkvmerge reads. `probe` is the probe of
+/// `source` that `spec` keeps and the move counts. `probe` is the probe of
 /// the file. The move of those tracks is then the reader's. So is the move
 /// of any of them. `false` for a file of another container, and when
 /// `spec` keeps no track of the file
@@ -91,22 +89,60 @@ pub(crate) fn reader_starts_kept_tracks(
     probe: &MediaInfo,
     source: usize,
 ) -> bool {
-    let kept = kept_tracks(spec, probe, source);
-    let started = |common: &&TrackCommon| match common.mp4 {
-        Some(facts) => facts.unread_by_mkvmerge.is_some() || facts.start_nanos.is_some(),
-        None => false,
-    };
+    let keeps = spec.tracks.iter().any(|t| t.source == source);
+    let started = |common: &&TrackCommon| (common.mp4).is_some_and(|f| f.start_nanos.is_some());
 
-    probe.container.is_mp4() && !kept.is_empty() && kept.iter().all(started)
+    probe.container.is_mp4() && keeps && counted_tracks(spec, probe, source).iter().all(started)
 }
 
-/// The tracks of file `source` that `spec` keeps, as `probe`, the probe of
-/// the file, gives them
-fn kept_tracks<'a>(spec: &RemuxSpec, probe: &'a MediaInfo, source: usize) -> Vec<&'a TrackCommon> {
-    (spec.tracks.iter())
+/// The tracks of file `source` that the move of `spec` takes up, as
+/// `probe`, the probe of the file, gives them: the tracks `spec` keeps, or
+/// all the file's tracks when it keeps none
+fn move_tracks<'a>(
+    spec: &RemuxSpec,
+    probe: &'a MediaInfo,
+    source: usize,
+) -> Vec<(TrackRef, &'a TrackCommon)> {
+    let kept: Vec<(TrackRef, &TrackCommon)> = (spec.tracks.iter())
         .filter(|t| t.source == source)
-        .filter_map(|t| Some(probe.track(t.id)?.1))
+        .filter_map(|t| Some((t.track_ref(), probe.track(t.id)?.1)))
+        .collect();
+    if !kept.is_empty() {
+        return kept;
+    }
+
+    let all = probe.selectable().map(|(_, common)| {
+        let track = TrackRef::new(source, u64::from(common.index));
+        (track, common)
+    });
+
+    all.collect()
+}
+
+/// The tracks of `move_tracks` whose starts the move of `spec` counts
+/// (`counts_in_move`)
+fn counted_tracks<'a>(
+    spec: &RemuxSpec,
+    probe: &'a MediaInfo,
+    source: usize,
+) -> Vec<&'a TrackCommon> {
+    let counted = |&(track, common): &(TrackRef, &TrackCommon)| {
+        (common.mp4).is_none_or(|facts| counts_in_move(spec, probe, track, facts))
+    };
+
+    (move_tracks(spec, probe, source).into_iter())
+        .filter(counted)
+        .map(|(_, common)| common)
         .collect()
+}
+
+/// Whether the move of `spec` counts `track`, a track of MP4 file `probe`
+/// of which remuxkit's reader says `facts`. mkvmerge's move passes over a
+/// track it does not read. The move counts such a track when the output
+/// takes it from a scratch file in place of mkvmerge's read
+/// (`taken_from_scratch`)
+fn counts_in_move(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef, facts: Mp4Facts) -> bool {
+    facts.unread_by_mkvmerge.is_none() || taken_from_scratch(spec, probe, track)
 }
 
 /// The move of `tracks`, tracks of an MP4 file in `container`, by the
@@ -114,13 +150,9 @@ fn kept_tracks<'a>(spec: &RemuxSpec, probe: &'a MediaInfo, source: usize) -> Vec
 /// container, and for a file the reader did not read. `None` too when the
 /// reader does not time one of `tracks`.
 ///
-/// A track that mkvmerge does not read takes no part. Nor does a track of
-/// no blocks. mkvmerge's move passes over a track whose index is empty
-/// (`r_qtmp4.cpp:2551-2559`)
-fn mp4_reader_move<'a>(
-    tracks: impl IntoIterator<Item = &'a TrackCommon>,
-    container: &ContainerInfo,
-) -> Option<Move> {
+/// A track of no blocks takes no part. mkvmerge's move passes over a track
+/// whose index is empty (`r_qtmp4.cpp:2551-2559`)
+fn mp4_reader_move(tracks: &[&TrackCommon], container: &ContainerInfo) -> Option<Move> {
     if !container.is_mp4() {
         return None;
     }
@@ -128,10 +160,6 @@ fn mp4_reader_move<'a>(
     let mut starts = Vec::new();
     for common in tracks {
         let facts = common.mp4?;
-        if facts.unread_by_mkvmerge.is_some() {
-            continue;
-        }
-
         if !facts.timed {
             return None;
         }
@@ -140,6 +168,14 @@ fn mp4_reader_move<'a>(
     }
 
     Some(Move::of_starts(starts))
+}
+
+/// Where remuxkit's reader starts `common`, a track of a file in
+/// `container`, after its edit and before the move, in nanoseconds. `None`
+/// for a file of another container, and for a track the reader does not
+/// start
+fn reader_start_nanos(common: &TrackCommon, container: &ContainerInfo) -> Option<i64> {
+    mp4_facts(common, container).and_then(|facts| facts.start_nanos)
 }
 
 /// What remuxkit's reader says of `common`, a track of a file in
@@ -167,8 +203,8 @@ pub(crate) fn encode_offset_micros(spec: &RemuxSpec, probe: &MediaInfo, source: 
 /// The `-output_ts_offset` of the encode of `common`, a video track of file
 /// `source` that `spec` does not keep, into a scratch file of its own, in
 /// whole microseconds. `probe` is the probe of the file. It is
-/// `encode_offset_micros` at the move of `move_from_0_nanos`. The encode
-/// then starts at 0 or later.
+/// `encode_offset_micros` at the move made longer to start the encode's
+/// first frame at 0 (`ffmpeg_first_frame_nanos`).
 ///
 /// ffmpeg's Matroska muxer moves every track of a file whose first frame
 /// lies before 0 (`mux.c`, `handle_avoid_negative_ts`). So such an encode
@@ -180,26 +216,25 @@ pub(crate) fn unkept_encode_offset_micros(
     common: &TrackCommon,
 ) -> i64 {
     let moved = mkvmerge_move_nanos(spec, probe, source);
-    let moved = move_from_0_nanos(moved, common, &probe.container);
+    let first_frame = ffmpeg_first_frame_nanos(common, &probe.container);
+    let moved = lengthened_to_start_at_0(moved, first_frame);
     let start = ffprobe_start_nanos(&probe.container);
 
     nearest_signed(start.saturating_add(moved), NANOS_PER_MICROSECOND)
 }
 
 /// `moved_nanos`, the move of the tracks of a file in `container`, made
-/// longer where it leaves `common`, a track of the file, before 0. That is
-/// the move that starts the track at 0. A track the output keeps is at 0 or
-/// later under the move. A track it does not keep can start before 0.
-/// `moved_nanos` as it is for a file that is no MP4, and for a track the
-/// reader does not start
+/// longer where it leaves `common`, a track of the file, before 0
+/// (`lengthened_to_start_at_0`). The track starts where remuxkit's reader
+/// starts it. A track the output keeps is at 0 or later under the move. A
+/// track it does not keep can start before 0. `moved_nanos` as it is for a
+/// file that is no MP4, and for a track the reader does not start
 pub(crate) fn move_from_0_nanos(
     moved_nanos: i64,
     common: &TrackCommon,
     container: &ContainerInfo,
 ) -> i64 {
-    let start = mp4_facts(common, container).and_then(|facts| facts.start_nanos);
-
-    start.map_or(moved_nanos, |start| moved_nanos.max(start.saturating_neg()))
+    lengthened_to_start_at_0(moved_nanos, reader_start_nanos(common, container))
 }
 
 /// The nanoseconds the bake of `common`, a video track of file `source`
@@ -262,18 +297,45 @@ fn ffprobe_start_nanos(container: &ContainerInfo) -> i64 {
 /// that frame (`mov.c:4543-4551`). mkvmerge starts it at the reader's
 /// start, later. A track whose reader's start is before ffprobe's has
 /// frames ahead of its edit. The encode leaves them out, and its first
-/// frame keeps the reader's time. 0 for a file of another container, and
-/// for a track the reader does not time
+/// frame keeps the reader's time. ffprobe gives a start to the microsecond,
+/// so a shift under one is its rounding, and no shift. 0 for a file of
+/// another container, and for a track the reader does not time
 pub(crate) fn ffmpeg_first_frame_shift_nanos(
     common: &TrackCommon,
     container: &ContainerInfo,
 ) -> i64 {
-    let reader = mp4_facts(common, container).and_then(|facts| facts.start_nanos);
+    let reader = reader_start_nanos(common, container);
     let ffmpeg = common.start_secs.map(nanos_of_secs);
-
-    match reader.zip(ffmpeg) {
-        Some((reader, ffmpeg)) => reader.saturating_sub(ffmpeg).max(0),
+    let shift = match reader.zip(ffmpeg) {
+        Some((reader, ffmpeg)) => reader.saturating_sub(ffmpeg),
         None => 0,
+    };
+
+    if shift < NANOS_PER_MICROSECOND {
+        0
+    } else {
+        shift
+    }
+}
+
+/// Where ffmpeg's encode of `common`, a video track of an MP4 file in
+/// `container`, puts its first frame before the move, in nanoseconds. That
+/// is ffprobe's start of the track, moved by the encode's filter
+/// (`ffmpeg_first_frame_shift_nanos`). ffmpeg leaves out the frames a cut
+/// keeps ahead of its edit. The reader's start stands in when ffprobe gives
+/// none. `None` for a file of another container
+pub(crate) fn ffmpeg_first_frame_nanos(
+    common: &TrackCommon,
+    container: &ContainerInfo,
+) -> Option<i64> {
+    if !container.is_mp4() {
+        return None;
+    }
+
+    let shift = ffmpeg_first_frame_shift_nanos(common, container);
+    match common.start_secs {
+        Some(secs) => Some(nanos_of_secs(secs).saturating_add(shift)),
+        None => reader_start_nanos(common, container),
     }
 }
 
@@ -320,8 +382,8 @@ pub(crate) fn copy_start_nanos(
 /// How far the output of `spec` moves the encode of `common`, a video
 /// track of file `source`, from the times ffprobe gives the track, in
 /// seconds. `probe` is the probe of the file. That is mkvmerge's move of
-/// the file's tracks, and the sync that takes back ffmpeg's shift of the
-/// track's frames (`ffmpeg_first_frame_shift_nanos`)
+/// the file's tracks, and the filter of the encode that takes back
+/// ffmpeg's shift of the track's frames (`ffmpeg_first_frame_shift_nanos`)
 pub(crate) fn encoded_video_moved_secs(
     spec: &RemuxSpec,
     probe: &MediaInfo,

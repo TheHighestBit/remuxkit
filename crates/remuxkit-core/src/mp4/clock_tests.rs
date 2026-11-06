@@ -155,6 +155,40 @@ fn an_empty_edit_delays_the_frames_from_the_sync_sample_before_the_media_time() 
     );
 }
 
+/// mkvmerge's copy holds no block of a sample of no bytes. Every other
+/// block keeps its time and its key. The empty sample's time counts in the
+/// start, as in mkvmerge's move, and its number in `stss`
+#[test]
+fn a_sample_of_no_bytes_makes_no_block() {
+    let mut track = video(None);
+    // the frame shown first, and the last before the second sync sample
+    track.samples[0].bytes.clear();
+    track.samples[6].bytes.clear();
+    let read = movie(&Mp4File::new(vec![track]));
+    let whole = clock(&read, 0);
+
+    let blocks: Vec<TimedBlock> = whole.blocks(Move::default()).collect();
+    let kept = |n: &usize| *n != 0 && *n != 6;
+    let expected: Vec<i64> = (0..10).filter(kept).map(|n| presented()[n]).collect();
+    assert_eq!(blocks.iter().map(|b| b.time).collect::<Vec<_>>(), expected);
+    let keyframes: Vec<bool> = blocks.iter().map(|block| block.keyframe).collect();
+    let sync: Vec<bool> = (0..10).filter(kept).map(|n| n == 7).collect();
+    assert_eq!(keyframes, sync);
+    assert_eq!((whole.block_count(), whole.bytes()), (8, 24));
+    assert_eq!(whole.start(), Some(TICK_1001));
+
+    // the edit keeps from the second sync sample, past the empty sample
+    let edits = vec![Mp4Edit::new(500, -1), Mp4Edit::new(0, 9 * 1001)];
+    let mut track = video(Some(edits));
+    track.samples[8].bytes.clear();
+    let read = movie(&Mp4File::new(vec![track]));
+    let delayed = clock(&read, 0);
+    assert_eq!(delayed.block_count(), 2);
+    let shift = 500_000_000 - truncated_nanos(9 * 1001, 24000);
+    let expected = [presented()[7] + shift, presented()[9] + shift];
+    assert_eq!(times(&delayed, Move::default()), expected);
+}
+
 #[test]
 fn the_first_kept_block_past_the_first_sample_has_its_middle_in_the_media() {
     let past_a_sync_sample = vec![Mp4Edit::new(500, -1), Mp4Edit::new(0, 9 * 1001)];

@@ -586,6 +586,21 @@ impl VideoIntents {
     pub(crate) fn asks_metadata_pass(&self) -> bool {
         self.dolby_vision.is_some() || self.hdr10plus.is_some()
     }
+
+    /// Whether the set asks an encode, and of the track's metadata only the
+    /// removal of its own RPUs or its HDR10+. An encode the pass cannot
+    /// read across removes both by itself
+    pub(crate) fn only_removes_across_encode(&self) -> bool {
+        let removes_rpus = |dv: &DolbyVision| {
+            dv.target == DvTarget::Removed && dv.source == RpuSource::Track && !dv.has_edit()
+        };
+        let removes_hdr10plus = |hdr10plus: &Hdr10Plus| *hdr10plus == Hdr10Plus::Drop;
+
+        self.encode.is_some()
+            && self.asks_metadata_pass()
+            && self.dolby_vision.as_ref().is_none_or(removes_rpus)
+            && self.hdr10plus.as_ref().is_none_or(removes_hdr10plus)
+    }
 }
 
 /// One pass over the RPUs. The source says where they come from and the

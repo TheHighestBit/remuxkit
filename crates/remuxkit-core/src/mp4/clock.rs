@@ -151,7 +151,12 @@ impl Iterator for TickedBlocks<'_> {
 /// An edit that keeps no block leaves every block at its own time, as
 /// mkvmerge does. The duration mkvmerge gives the last block, and a block
 /// whose duration is 0, is an average of the others. Here each block lasts
-/// its own `stts` deltas
+/// its own `stts` deltas.
+///
+/// A sample of no bytes makes no block. Its time still counts in the edit,
+/// in the track's start and end, and in the move. Its number counts in
+/// `stss`. mkvmerge keeps such a sample in its index
+/// (`r_qtmp4.cpp:2551-2559`, `2857-2867`)
 #[derive(Debug, Clone)]
 pub(crate) struct TrackClock<'a> {
     tables: &'a SampleTables,
@@ -160,8 +165,11 @@ pub(crate) struct TrackClock<'a> {
     timescale: u32,
     movie_timescale: u32,
     packing: Packing,
-    /// The blocks the edit keeps, by their number from 0 in decode order
+    /// The samples or chunks the edit keeps, by their number from 0 in
+    /// decode order. Those of no bytes among them make no block
     kept: Range<u32>,
+    /// The blocks the edit keeps
+    block_count: u32,
     /// What the edit adds to each kept block's presentation time, in
     /// nanoseconds
     shift: i64,
@@ -229,6 +237,7 @@ impl<'a> TrackClock<'a> {
             movie_timescale,
             packing,
             kept,
+            block_count: 0,
             shift,
             start: None,
             end: None,
@@ -240,6 +249,7 @@ impl<'a> TrackClock<'a> {
             clock.start = Some(clock.start.map_or(time, |start| start.min(time)));
             clock.end = Some(clock.end.map_or(ends_at, |end| end.max(ends_at)));
             clock.bytes = clock.bytes.saturating_add(block.size);
+            clock.block_count += u32::from(block.size > 0);
         }
 
         Ok(clock)
@@ -260,7 +270,7 @@ impl<'a> TrackClock<'a> {
 
     /// How many blocks the edit keeps
     pub(crate) fn block_count(&self) -> u32 {
-        self.kept.end - self.kept.start
+        self.block_count
     }
 
     /// The bytes of the blocks the edit keeps
@@ -281,7 +291,7 @@ impl<'a> TrackClock<'a> {
     fn ticked_blocks(&self) -> Take<TickedBlocks<'a>> {
         let from = TickedBlocks::from(self.tables, self.packing, self.kept.start);
 
-        from.take(self.block_count() as usize)
+        from.take(self.kept.len())
     }
 
     /// The middle of the first kept block's display before the edit, in
@@ -429,6 +439,13 @@ impl Move {
     }
 }
 
+/// `moved_nanos`, the move of the tracks of a file, made longer where it
+/// leaves a track that starts at `start_nanos` before 0. The longer move
+/// starts the track at 0. `moved_nanos` as it is without a start
+pub(crate) fn lengthened_to_start_at_0(moved_nanos: i64, start_nanos: Option<i64>) -> i64 {
+    start_nanos.map_or(moved_nanos, |start| moved_nanos.max(start.saturating_neg()))
+}
+
 /// One block of a track on its clock
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimedBlock {
@@ -456,7 +473,7 @@ impl Iterator for TimedBlocks<'_> {
     type Item = TimedBlock;
 
     fn next(&mut self) -> Option<TimedBlock> {
-        let block = self.blocks.next()?;
+        let block = self.blocks.find(|block| block.size > 0)?;
 
         Some(TimedBlock {
             offset: block.offset,
@@ -468,6 +485,6 @@ impl Iterator for TimedBlocks<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.blocks.size_hint()
+        (0, self.blocks.size_hint().1)
     }
 }

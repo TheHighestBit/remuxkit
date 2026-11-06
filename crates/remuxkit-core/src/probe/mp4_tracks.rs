@@ -4,6 +4,9 @@ use std::panic;
 use std::path::Path;
 
 use super::av1::av1_track_start;
+use super::mkvmerge_codecs::{
+    mkvmerge_packetizes_audio, mkvmerge_packetizes_video, mkvmerge_pcm_type, mkvmerge_reads_as_pcm,
+};
 use super::mp4_answers::{MkvmergeMislabel, Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
 use super::{
     FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackHeader,
@@ -12,8 +15,8 @@ use super::{
 use crate::dovi::hevc_start_of_record;
 use crate::matroska::{Frame, FrameBuf};
 use crate::mp4::{
-    self, Colour, EditList, EntryError, EntryRefusal, FourCc, MatroskaEntry, MediaFacts, Move,
-    Movie, Mp4Error, Packing, PayloadChange, Refusal, TrackClock, colr_colour, display_size,
+    self, Colour, EditList, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, Move, Movie,
+    Mp4Error, Packing, PayloadChange, Refusal, TrackClock, colr_colour, display_size,
     projection_pose, specified_colour,
 };
 use crate::spec::VideoCodec;
@@ -95,11 +98,14 @@ fn read_track<R: Read + Seek>(
         Err(EntryError::Refused(refusal)) => Err(refusal),
         Err(EntryError::Read(error)) => return Err(error),
     };
-    // mkvmerge may mux a track that has no entry. It reads a chunk at a
-    // time when `stsz` gives every sample one size (`r_qtmp4.cpp:2809-2813`)
+    // mkvmerge may mux a track that has no entry. It turns the one size
+    // `stsz` gives every sample into a size a sample, but for a size of 1
+    // and for sound of its PCM types (`r_qtmp4.cpp:2600-2611`). It reads a
+    // chunk at a time of those (`r_qtmp4.cpp:2809-2813`)
+    let read_by_chunks = |size| size == 1 || mkvmerge_reads_as_pcm(track);
     let refused_entry_packing = match track.tables.constant_size() {
-        Some(size) => Packing::Chunks { sample_bytes: size },
-        None => Packing::Samples,
+        Some(size) if read_by_chunks(size) => Packing::Chunks { sample_bytes: size },
+        _ => Packing::Samples,
     };
     let packing = entry
         .as_ref()
@@ -264,9 +270,12 @@ fn mp4_facts(
     let first_block = clock
         .ok()
         .and_then(|clock| clock.blocks(Move::default()).next());
-    // mkvmerge writes nothing of a track it does not read
+    // mkvmerge writes nothing of a track it does not read. Of a track
+    // whose sizes are in `stz2` it reads nothing but the sizes. The
+    // mislabel of such a track's entry sends it through a scratch file
     let unread = unread_by_mkvmerge(track, entry);
-    let mislabel = (unread.is_none()).then(|| mkvmerge_mislabel(track, entry));
+    let entry_read = matches!(unread, None | Some(UnreadByMkvmerge::CompactSampleSizes));
+    let mislabel = entry_read.then(|| mkvmerge_mislabel(track, entry));
 
     Mp4Facts {
         start_nanos: clock.ok().and_then(TrackClock::start),
@@ -287,11 +296,20 @@ fn mp4_facts(
 /// What `track`, whose entry is `entry`, holds that mkvmerge does not
 /// read. `None` when mkvmerge reads it. mkvmerge passes the sound and the
 /// video of any entry through (`r_qtmp4.cpp:2123`, `2159`). A subtitle
-/// track it reads is one the reader has an entry of
+/// track it reads is one the reader has an entry of.
+///
+/// mkvmerge reads no `stz2` (`r_qtmp4.cpp:1280-1305`). It takes a track
+/// without `stsz` for one whose samples are all of a size of 0. It then
+/// indexes no sample of it, or stops the mux on a track of several
+/// durations (`r_qtmp4.cpp:2612-2623`)
 fn unread_by_mkvmerge(
     track: &mp4::Track,
     entry: Result<&MatroskaEntry, &EntryRefusal>,
 ) -> Option<UnreadByMkvmerge> {
+    if track.tables.has_compact_sizes() {
+        return Some(UnreadByMkvmerge::CompactSampleSizes);
+    }
+
     let handler = &track.handler.0;
     if matches!(handler, b"soun" | b"vide") {
         return None;
@@ -320,11 +338,9 @@ fn unread_by_mkvmerge(
 /// or a byte order its samples do not have. `None` when mkvmerge writes it
 /// right.
 ///
-/// mkvmerge looks a sample entry's type up in its table of codecs
-/// (`codec.cpp:136-141`, `168`, `173`). mkvmerge's table has no Dolby
-/// Vision AVC or AV1 type (`dva1`, `dvav`, `dav1`). mkvmerge passes the
-/// frames of a video of no codec through as `V_QUICKTIME`
-/// (`r_qtmp4.cpp:1953-1958`, `2122-2123`).
+/// mkvmerge passes the frames of a video it has no packetizer of through as
+/// `V_QUICKTIME` (`mkvmerge_packetizes_video`). Dolby Vision AVC and AV1
+/// (`dva1`, `dvav`, `dav1`) are among them.
 ///
 /// mkvmerge has a packetizer of its own for few audio codecs. TrueHD is not
 /// among them. mkvmerge passes the samples of any other audio through as
@@ -338,9 +354,8 @@ fn mkvmerge_mislabel(
     track: &mp4::Track,
     entry: Result<&MatroskaEntry, &EntryRefusal>,
 ) -> Option<MkvmergeMislabel> {
-    let entry_type = &track.entry.fourcc.0;
     if &track.handler.0 == b"vide" {
-        let passed_through = matches!(entry_type, b"dva1" | b"dvav" | b"dav1");
+        let passed_through = !mkvmerge_packetizes_video(track);
         return passed_through.then_some(MkvmergeMislabel::QuickTimeVideo);
     }
 
@@ -359,38 +374,22 @@ fn mkvmerge_mislabel(
         return None;
     }
 
-    if !matches!(entry_type, b"twos" | b"sowt" | b"raw " | b"lpcm" | b"in24") {
+    if !mkvmerge_pcm_type(track.entry.fourcc) {
         return Some(MkvmergeMislabel::QuickTimeAudio);
+    }
+    // the reader flips the sign bit of signed 8-bit samples
+    if matches!(entry.payload, PayloadChange::SignFlipped) {
+        return Some(MkvmergeMislabel::SignedAsUnsigned);
     }
 
     // the reader swaps big-endian floats, and keeps big-endian integers
+    let entry_type = &track.entry.fourcc.0;
     let big_endian = entry.codec_id == "A_PCM/INT/BIG"
         || matches!(entry.payload, PayloadChange::ByteSwapped { .. });
     let swapped_by_mkvmerge =
         entry.codec_id == "A_PCM/INT/BIG" && matches!(entry_type, b"twos" | b"lpcm");
 
     (big_endian && !swapped_by_mkvmerge).then_some(MkvmergeMislabel::UnswappedBigEndian)
-}
-
-/// Whether mkvmerge has a packetizer of its own for the audio of a sample
-/// entry of `entry_type`. mkvmerge matches the type in any case against
-/// its table of codecs (`codec.cpp:61`, `156-175`). mkvmerge packetizes
-/// AAC, MP2, MP3, PCM, AC-3, ALAC, DTS, FLAC, Opus and Vorbis
-/// (`r_qtmp4.cpp:2128-2159`). An `mp4a` entry goes by its object type
-/// first, then as AAC
-fn mkvmerge_packetizes_audio(entry_type: FourCc) -> bool {
-    let [a, b, c, d] = entry_type.0.map(|byte| byte.to_ascii_lowercase());
-    let whole = [
-        b"mp4a", b"raac", b"racp", b"lame", b"mpga", b"twos", b"sowt", b"lpcm", b"in24", b"ac-3",
-        b"sac3", b"eac3", b"ec-3", b"dnet", b"alac", b"flac", b"opus", b"vor1", b"vorb",
-    ];
-    let any_last = [b"aac", b"mp2", b"mp3", b"raw", b"ac3"];
-
-    whole.contains(&&[a, b, c, d])
-        || any_last.contains(&&[a, b, c])
-        || matches!([a, b, c, d], [b'.', b'm', b'p', b'1' | b'2' | b'3'])
-        || ([a, b, c] == *b"dts" && (d.is_ascii_whitespace() || b"bcehl".contains(&d)))
-        || ([a, b, c] == *b"a52" && (d.is_ascii_whitespace() || d == b'b'))
 }
 
 /// The text of a `udta/name` body as mkvmerge takes it, with blanks, tabs,

@@ -10,10 +10,13 @@ pub mod display;
 mod ffprobe_object;
 mod level;
 mod matroska_identity;
+mod mkvmerge_codecs;
 mod mp4_answers;
 mod mp4_covers;
 #[cfg(test)]
 mod mp4_first_frame_tests;
+#[cfg(test)]
+mod mp4_mkvmerge_reading_tests;
 mod mp4_tracks;
 #[cfg(test)]
 mod mp4_tracks_tests;

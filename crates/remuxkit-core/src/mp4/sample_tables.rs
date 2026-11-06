@@ -202,6 +202,11 @@ impl SampleTables {
         self.mismatch
     }
 
+    /// Whether the sizes come from `stz2`
+    pub(crate) fn has_compact_sizes(&self) -> bool {
+        matches!(self.sizes, SampleSizes::Packed { .. })
+    }
+
     /// The size `stsz` gives every sample, when it gives them one
     pub(crate) fn constant_size(&self) -> Option<u32> {
         match self.sizes {

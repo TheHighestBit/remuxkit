@@ -4,6 +4,7 @@ use std::slice::from_ref;
 
 use mp4ameta::{Img, ImgFmt, Tag};
 
+use super::mkvmerge_move::mkvmerge_move_nanos;
 use super::tests::{run_clean, whole_job_tools};
 use super::transform::{Converted, lower};
 use super::{encode, remux};
@@ -368,11 +369,13 @@ fn a_cut_mp4_video_beside_an_audio_the_reader_does_not_time_is_read_in_one_input
 }
 
 /// The reader does not time the AAC, which is encoded into a scratch file.
-/// ffprobe starts the cut video at 0.5 s and the AAC at 0. The copied
-/// video's sync comes from ffprobe's starts of both moves, as on a file
-/// the reader does not read
+/// ffprobe starts the cut video at 0.5 s and the AAC at 0. The job's move
+/// comes from ffprobe's starts, made longer to start the video's first
+/// frame at 0. The reader starts that frame a second before 0, which
+/// ffprobe's start hides. mkvmerge moves the copied video by as much, so
+/// it takes no sync. The encode of the AAC takes the job's move
 #[test]
-fn a_cut_mp4_video_beside_an_encoded_audio_the_reader_does_not_time_is_moved_by_ffprobes_starts() {
+fn a_cut_mp4_video_beside_an_encoded_audio_the_reader_does_not_time_takes_no_sync() {
     let mut probe = mp4_with_facts(
         vec![video(0), audio(1)],
         &[timed(-1_000_000_000), untimed()],
@@ -401,7 +404,8 @@ fn a_cut_mp4_video_beside_an_encoded_audio_the_reader_does_not_time_is_moved_by_
     };
 
     let args = lowered_args(&spec, &probe, &[], from_ref(&scratch));
-    assert_eq!(values(&args, "--sync"), ["0:500"]);
+    assert_eq!(values(&args, "--sync"), Vec::<&str>::new());
+    assert_eq!(mkvmerge_move_nanos(&spec, &probe, 0), 1_000_000_000);
 }
 
 #[test]

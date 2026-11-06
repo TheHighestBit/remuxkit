@@ -14,7 +14,7 @@ use crate::backends::mkvmerge::write_timestamps;
 use crate::matroska::{CodecPrivateEdit, OneTrackMatroska};
 use crate::mp4::{
     EnhancementLayerSets, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
-    Mp4Error, Track, TrackBlocks, TrackClock,
+    Mp4Error, Track, TrackBlocks, TrackClock, lengthened_to_start_at_0,
 };
 use crate::spec::VideoCodec;
 
@@ -208,9 +208,9 @@ impl Mp4Movie {
             TrackClock::of(track, self.movie.timescale, entry.packing).map_err(|refusal| {
                 Failure::Stream(format!("track {track_id} cannot be read: {refusal}"))
             })?;
-        let nanos = match (before_zero, clock.start()) {
-            (BlocksBeforeZero::MoveTrack, Some(start)) => moved_nanos.max(start.saturating_neg()),
-            (BlocksBeforeZero::MoveTrack, None) | (BlocksBeforeZero::Fail, _) => moved_nanos,
+        let nanos = match before_zero {
+            BlocksBeforeZero::MoveTrack => lengthened_to_start_at_0(moved_nanos, clock.start()),
+            BlocksBeforeZero::Fail => moved_nanos,
         };
 
         Ok(PickedTrack {

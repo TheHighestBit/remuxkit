@@ -967,6 +967,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
             encode: ultrafast_hevc(),
             source: &probed,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         }],
     }];
     run_encode(&ffmpeg, &source, &outputs).unwrap();

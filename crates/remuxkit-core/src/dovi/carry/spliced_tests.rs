@@ -581,6 +581,7 @@ fn a_real_encode_is_carried_inside_the_copy() {
             encode: ultrafast_hevc(),
             source: &probed,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         }],
     };
     let job = carried_copy(&dir, encode_args(&EncodeInput::Feed, &[stdout]));

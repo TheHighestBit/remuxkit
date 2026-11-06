@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Read, Seek};
 
 use super::Mp4Error;
 use super::clock::{Move, TimedBlock, TimedBlocks, TrackClock};
-use super::payload::{PayloadChange, swap_bytes, timed_text_frame};
+use super::payload::{PayloadChange, flip_signs, swap_bytes, timed_text_frame};
 
 /// The read buffer under the reads
 const READ_BUFFER: usize = 1 << 20;
@@ -165,6 +165,10 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
                 PayloadChange::Same => break (track_id, block, false),
                 PayloadChange::ByteSwapped { width } => {
                     swap_bytes(&mut self.block, width);
+                    break (track_id, block, false);
+                }
+                PayloadChange::SignFlipped => {
+                    flip_signs(&mut self.block);
                     break (track_id, block, false);
                 }
                 PayloadChange::TimedText => {

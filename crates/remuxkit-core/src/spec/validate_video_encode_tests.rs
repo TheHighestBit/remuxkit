@@ -1,5 +1,6 @@
 use std::slice::from_ref;
 
+use crate::mp4::CarryEditRefusal;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
@@ -9,7 +10,7 @@ use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
     HdrMetadataFiles, Intents, KeptRpus, NvencPreset, PeakSource, PictureCrop, Preset, RemuxSpec,
     RpuSource, ScaleToFit, SpecError, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
-    VideoEncoder, VideoIntents, X265Preset,
+    VideoEncoder, VideoIntents, X265Preset, encode_allows_metadata_changes,
 };
 use crate::testing::{
     as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_bake_facts,
@@ -1177,6 +1178,72 @@ fn an_mp4_track_takes_a_dolby_vision_intent_beside_its_encode_where_the_carry_re
     };
     assert_eq!(refused(&mp4, encoded(x265(18))), from_ref(&dropped));
     assert_eq!(refused(&profile_7(), encoded(x265(18))), from_ref(&dropped));
+}
+
+/// Beside an encode of an MP4 track the carry refuses, the removal of the
+/// track's Dolby Vision or HDR10+ is checked as across an encode of the
+/// track in Matroska. A track without them takes a removal of its RPUs,
+/// and refuses one of its HDR10+. The pane leaves out the sections beside
+/// such an encode (`encode_allows_metadata_changes`), and validate refuses
+/// any other set there
+#[test]
+fn a_removal_beside_an_encode_the_carry_refuses_is_checked_as_out_of_matroska() {
+    let removed_rpus = encoded_to(x265(18), DvTarget::Removed);
+    let dropped_hdr10plus = VideoIntents {
+        hdr10plus: Some(Hdr10Plus::Drop),
+        ..encoded(x265(18))
+    };
+    let both = VideoIntents {
+        hdr10plus: Some(Hdr10Plus::Drop),
+        ..removed_rpus.clone()
+    };
+    let no_hdr10plus = SpecError::NoHdr10Plus { track: VIDEO };
+    // the reader refuses the first track the pass too
+    let moved_start = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
+    let refused_by_reader = [
+        (
+            Mp4Refusal::NotHevcOrAv1,
+            Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1),
+            SpecError::TransformMp4Refused {
+                track: VIDEO,
+                refusal: Mp4Refusal::NotHevcOrAv1,
+            },
+        ),
+        (
+            moved_start,
+            Mp4Answer::Served,
+            SpecError::TransformMp4CarryRefused {
+                track: VIDEO,
+                refusal: moved_start,
+            },
+        ),
+    ];
+    for (refusal, pass, error) in refused_by_reader {
+        let mut mp4 = in_mp4(pq());
+        let Track::Video(video) = &mut mp4.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        video.common.mp4 = Some(Mp4Facts {
+            carry: Mp4Answer::Refused(refusal),
+            pass,
+            ..mp4_pass_facts()
+        });
+        let sets = [&removed_rpus, &dropped_hdr10plus, &both];
+        let checked = sets.map(|set| (refused(&mp4, set.clone()), refused(&pq(), set.clone())));
+        let expected = [
+            (Vec::new(), Vec::new()),
+            (vec![no_hdr10plus.clone()], vec![no_hdr10plus.clone()]),
+            (vec![no_hdr10plus.clone()], vec![no_hdr10plus.clone()]),
+        ];
+        assert_eq!(checked, expected, "{refusal}");
+
+        let probed = mp4.video(0).unwrap();
+        let allows =
+            |set: &VideoIntents| encode_allows_metadata_changes(probed, Some(set), &mp4.container);
+        assert!(!allows(&removed_rpus), "{refusal}");
+        let converted = encoded_to(x265(18), DvTarget::Profile81);
+        assert_eq!(refused(&mp4, converted), [error], "{refusal}");
+    }
 }
 
 #[test]

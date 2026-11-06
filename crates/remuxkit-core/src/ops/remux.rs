@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use super::mkvmerge_mislabels::{
-    ScratchPlacement, passed_through_check, relabelled_check, relabelled_codec_id,
-    relabelled_video_check,
+    ScratchPlacement, left_out_by_mkvmerge, passed_through_check, relabelled_check,
+    relabelled_codec_id, relabelled_video_check,
 };
 use super::mkvmerge_move::{
     baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs,
@@ -14,7 +14,8 @@ use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{Attachment, ContainerInfo, HeaderElement, MediaInfo, TrackHeader, TrackKind};
 use crate::spec::{
-    Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, bakes_fel, kept_values,
+    Destination, Edit, Intents, RemuxSpec, TrackFlag, TrackSelection, attachment_name, bakes_fel,
+    kept_values,
 };
 
 /// How much shorter than its source a copied track may run. An audio
@@ -31,7 +32,8 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 /// Check a probe of the produced output against the spec that produced
 /// it: track count, order, kinds, every explicitly requested edit, and the
 /// attachment set item by item. `context` is what the job read before it
-/// ran
+/// ran. A kept track that mkvmerge leaves out is not looked for
+/// (`left_out_by_mkvmerge`)
 pub(crate) fn verify(
     spec: &RemuxSpec,
     context: &PlanContext,
@@ -68,6 +70,11 @@ pub(crate) fn verify(
     }
 
     let actual: Vec<_> = output.selectable().collect();
+    let left_out = |kept: &TrackSelection| {
+        let probe = probes.get(kept.source);
+        probe.is_some_and(|probe| left_out_by_mkvmerge(spec, probe, kept.track_ref()))
+    };
+    let expected: Vec<&TrackSelection> = spec.tracks.iter().filter(|t| !left_out(t)).collect();
 
     // only a container written anew carries a transformed track. In place
     // it keeps its own, and the transform goes only to an extraction
@@ -79,7 +86,7 @@ pub(crate) fn verify(
     // picture is what a viewer hears as sync. A job that keeps no video
     // measures from 0
     let is_video = |kind: TrackKind| kind == TrackKind::Video;
-    let video_starts = match spec.tracks.iter().find(|t| is_video(t.kind)) {
+    let video_starts = match expected.iter().find(|t| is_video(t.kind)) {
         None => Some((0.0, 0.0)),
         Some(selection) => {
             let transform = spec.transform(selection.track_ref());
@@ -106,16 +113,16 @@ pub(crate) fn verify(
         }
     };
 
-    if actual.len() != spec.tracks.len() {
+    if actual.len() != expected.len() {
         out.push(Divergence {
             track: None,
             field: "track count".to_owned(),
-            expected: spec.tracks.len().to_string(),
+            expected: expected.len().to_string(),
             actual: actual.len().to_string(),
         });
     }
 
-    for (position, (selected, (kind, common))) in spec.tracks.iter().zip(&actual).enumerate() {
+    for (position, (&selected, (kind, common))) in expected.iter().zip(&actual).enumerate() {
         let diverged = |field: &str, expected: String, actual: String| Divergence {
             track: Some(position),
             field: field.to_owned(),

@@ -5,6 +5,7 @@ use super::{Step, compile, graph, remux};
 use crate::job::Divergence;
 use crate::probe::{
     self, MediaInfo, MkvmergeMislabel, Mp4Answer, Mp4Facts, Mp4Refusal, Track, TrackKind,
+    UnreadByMkvmerge,
 };
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Edit, Extraction, Intents, RemuxSpec, SpecError,
@@ -22,6 +23,8 @@ const MP4_FORMAT: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 const QUICKTIME: Option<MkvmergeMislabel> = Some(MkvmergeMislabel::QuickTimeAudio);
 
 const UNSWAPPED: Option<MkvmergeMislabel> = Some(MkvmergeMislabel::UnswappedBigEndian);
+
+const SIGNED: Option<MkvmergeMislabel> = Some(MkvmergeMislabel::SignedAsUnsigned);
 
 /// The audio of `mp4_of`
 const AUDIO: TrackRef = TrackRef::input(1);
@@ -190,11 +193,12 @@ fn the_plan_of_a_relabelled_track_shows_its_extraction_and_no_change() {
 }
 
 /// TrueHD goes to a `.thd` file, PCM to a `.wav` file, whatever the byte
-/// order of its samples
+/// order or the sign of its samples
 #[test]
 fn each_track_mkvmerge_would_mislabel_goes_through_a_scratch_file() {
     let cases = [
         ("A_PCM/INT/LIT", QUICKTIME),
+        ("A_PCM/INT/LIT", SIGNED),
         ("A_PCM/INT/BIG", QUICKTIME),
         ("A_PCM/INT/BIG", UNSWAPPED),
         ("A_PCM/FLOAT/IEEE", QUICKTIME),
@@ -213,6 +217,61 @@ fn each_track_mkvmerge_would_mislabel_goes_through_a_scratch_file() {
         assert_eq!(values(&args, "--sync"), ["0:500"], "{codec_id}");
         assert_eq!(args.iter().filter(|arg| *arg == SCRATCH_WAV).count(), 1);
     }
+}
+
+/// mkvmerge reads no track whose sample sizes are in `stz2`. A TrueHD
+/// track of such sizes goes through its scratch file as a TrueHD track of
+/// `stsz` sizes does, behind the video or ahead of it. It is not left out,
+/// and the plan warns of nothing
+#[test]
+fn a_relabelled_track_of_compact_sample_sizes_keeps_its_scratch_file() {
+    for starts in [[0, 500_000_000], [500_000_000, 0]] {
+        let of_stsz = mp4_of(vec![video(0), audio(1)], &starts, "A_TRUEHD", QUICKTIME);
+        let mut compact = of_stsz.clone();
+        let unread = Some(UnreadByMkvmerge::CompactSampleSizes);
+        facts_mut(&mut compact, 1).unread_by_mkvmerge = unread;
+        let (spec, compact_spec) = (keeping_all(&of_stsz), keeping_all(&compact));
+
+        assert_eq!(steps(&compact_spec, &compact), steps(&spec, &of_stsz));
+        let args = remux_args(&compact_spec, &compact);
+        assert_eq!(args, remux_args(&spec, &of_stsz), "{starts:?}");
+        assert_eq!(warnings(&compact_spec, &plan_context(&compact)), []);
+    }
+}
+
+/// mkvmerge reads no QuickTime text, and no track whose sample sizes are
+/// in `stz2`. The plan warns of such a kept track and does not ask mkvmerge
+/// for it. Verify does not look for it. An encode of the track is ffmpeg's,
+/// and is kept
+#[test]
+fn a_kept_track_mkvmerge_does_not_read_is_left_out_of_its_arguments_and_of_verify() {
+    let mut probe = mp4_of(
+        vec![video(0), audio(1), subtitle(2)],
+        &[0, 0, 0],
+        "A_AAC",
+        None,
+    );
+    let compact = Some(UnreadByMkvmerge::CompactSampleSizes);
+    facts_mut(&mut probe, 1).unread_by_mkvmerge = compact;
+    facts_mut(&mut probe, 2).unread_by_mkvmerge = Some(UnreadByMkvmerge::QuickTimeText);
+    let spec = keeping_all(&probe);
+
+    let args = remux_args(&spec, &probe);
+    assert_eq!(values(&args, "--video-tracks"), ["0"]);
+    assert_eq!(values(&args, "--audio-tracks"), Vec::<&str>::new());
+    assert_eq!(values(&args, "--subtitle-tracks"), Vec::<&str>::new());
+    let left_out = |w: &&Warning| matches!(w, Warning::Mp4TrackLeftOut { .. });
+    let warned = warnings(&spec, &plan_context(&probe));
+    assert_eq!(warned.iter().filter(left_out).count(), 2, "{warned:?}");
+    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output);
+    assert_eq!(found(&matroska_info(vec![video(0)])), Vec::new());
+
+    // the encode reads the audio through ffmpeg
+    let encoded = encoding_the_audio(&probe);
+    let args = remux_args(&encoded, &probe);
+    assert_eq!(values(&args, "--audio-tracks"), ["0"]);
+    let warned = warnings(&encoded, &plan_context(&probe));
+    assert_eq!(warned.iter().filter(left_out).count(), 1, "{warned:?}");
 }
 
 /// `sowt`, `twos` and `lpcm` as mkvmerge reads them, and AC-3

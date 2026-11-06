@@ -43,8 +43,9 @@ pub struct Mp4Facts {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_by_mkvmerge: Option<UnreadByMkvmerge>,
     /// How mkvmerge would write the track under a wrong CodecID or byte
-    /// order. A remux takes such an audio track from a scratch file the
-    /// reader writes. `None` for a track mkvmerge writes right
+    /// order. A remux takes such a track from a scratch file the reader
+    /// writes. A track whose sizes are in `stz2` has the mislabel of its
+    /// sample entry. `None` for a track mkvmerge writes right
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mkvmerge_mislabel: Option<MkvmergeMislabel>,
     /// Whether the track's `tkhd` marks it enabled. mkvmerge writes the
@@ -65,6 +66,9 @@ pub enum MkvmergeMislabel {
     /// mkvmerge writes big-endian samples as little-endian PCM, without
     /// swapping them
     UnswappedBigEndian,
+    /// mkvmerge writes signed 8-bit samples as they are, as 8-bit PCM.
+    /// Matroska's 8-bit PCM is unsigned
+    SignedAsUnsigned,
 }
 
 impl MkvmergeMislabel {
@@ -74,18 +78,19 @@ impl MkvmergeMislabel {
         match self {
             MkvmergeMislabel::QuickTimeAudio => Some("A_QUICKTIME"),
             MkvmergeMislabel::QuickTimeVideo => Some("V_QUICKTIME"),
-            MkvmergeMislabel::UnswappedBigEndian => None,
+            MkvmergeMislabel::UnswappedBigEndian | MkvmergeMislabel::SignedAsUnsigned => None,
         }
     }
 }
 
 impl fmt::Display for MkvmergeMislabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.passthrough_codec_id() {
-            Some(codec_id) => write!(f, "{codec_id}"),
-            None => {
-                write!(f, "little-endian PCM of big-endian samples")
+        match (self.passthrough_codec_id(), self) {
+            (Some(codec_id), _) => write!(f, "{codec_id}"),
+            (None, MkvmergeMislabel::SignedAsUnsigned) => {
+                write!(f, "unsigned PCM of signed 8-bit samples")
             }
+            (None, _) => write!(f, "little-endian PCM of big-endian samples"),
         }
     }
 }
@@ -110,6 +115,10 @@ pub enum UnreadByMkvmerge {
     SubtitleEntry(FourCc),
     /// A track of a handler of this type
     Handler(FourCc),
+    /// A track whose sample sizes are in `stz2`. mkvmerge reads the sizes
+    /// of `stsz` alone, and no sample of such a track
+    /// (`r_qtmp4.cpp:1280-1305`)
+    CompactSampleSizes,
 }
 
 impl fmt::Display for UnreadByMkvmerge {
@@ -122,6 +131,9 @@ impl fmt::Display for UnreadByMkvmerge {
                 write!(f, "subtitles of a {entry} sample entry")
             }
             UnreadByMkvmerge::Handler(handler) => write!(f, "a track of a {handler} handler"),
+            UnreadByMkvmerge::CompactSampleSizes => {
+                write!(f, "a track of compact sample sizes (stz2)")
+            }
         }
     }
 }

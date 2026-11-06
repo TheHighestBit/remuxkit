@@ -10,11 +10,11 @@ use crate::probe::{
 };
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, ExtractRef, Extraction, Intents, RemuxSpec,
-    SpecError, TrackRef, TrackTransform,
+    SpecError, TrackRef, TrackTransform, VideoIntents,
 };
 use crate::testing::{
     attachment, audio, dev_tools, ffmpeg_to_file, info, mp4_extraction_facts, plan_context, probed,
-    subtitle, video,
+    subtitle, svt_av1_encode, video,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -282,6 +282,64 @@ fn an_mp4_cover_is_extracted_by_its_place() {
     let places: Vec<u64> = extraction.attachments.iter().map(|a| a.place).collect();
     assert_eq!(places, [2]);
     assert!(matches!(extraction.container, SourceContainer::Mp4 { .. }));
+}
+
+/// A video that starts ahead of every track the output keeps of its MP4
+/// starts at 0 in its IVF file, later than beside the output. The plan
+/// says by how much. Subtitles lose their cues before 0 instead, and a
+/// bare stream holds no times. ffmpeg writes the file of an encode that no
+/// pass reads at its own times, from the start of the video's edit
+#[test]
+fn an_extracted_video_that_starts_ahead_of_the_output_is_warned_of_its_delay() {
+    let mut probe = mp4_with_subtitles(mp4_extraction_facts(Mp4Answer::Served));
+    let starts = [-383_333_333, -85_333_333, -800_000_000];
+    for (track, start) in probe.tracks.iter_mut().zip(starts) {
+        let facts = track.common_mut().unwrap().mp4.as_mut().unwrap();
+        (facts.start_nanos, facts.first_block_nanos) = (Some(start), Some(start));
+    }
+    let as_codec = |probe: &mut MediaInfo, codec_id: &str| {
+        probe.tracks[0].common_mut().unwrap().codec_id = Some(codec_id.to_owned());
+    };
+    as_codec(&mut probe, "V_AV1");
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    spec.select_tracks(&[AUDIO]).unwrap();
+    spec.extracts = vec![
+        Extraction::track(VIDEO, "out.ivf"),
+        Extraction::track(TEXT, "out.srt"),
+    ];
+    let delayed = |spec: &RemuxSpec, probe: &MediaInfo| -> Vec<Warning> {
+        let found = warnings(spec, &plan_context(probe)).into_iter();
+        found
+            .filter(|w| matches!(w, Warning::Mp4ExtractionDelayed { .. }))
+            .collect()
+    };
+
+    let video_delayed = Warning::Mp4ExtractionDelayed {
+        track: VIDEO,
+        kind: TrackKind::Video,
+        millis: 298,
+    };
+    assert_eq!(delayed(&spec, &probe), [video_delayed]);
+
+    // the output keeps the video
+    let mut kept = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    kept.select_tracks(&[VIDEO, AUDIO]).unwrap();
+    kept.extracts = spec.extracts.clone();
+    assert_eq!(delayed(&kept, &probe), []);
+
+    let mut encoded = spec.clone();
+    encoded.transforms = vec![TrackTransform {
+        track: VIDEO,
+        intents: Intents::Video(VideoIntents {
+            encode: Some(svt_av1_encode()),
+            ..VideoIntents::default()
+        }),
+    }];
+    assert_eq!(delayed(&encoded, &probe), []);
+
+    as_codec(&mut probe, "V_MPEGH/ISO/HEVC");
+    spec.extracts[0] = Extraction::track(VIDEO, "out.hevc");
+    assert_eq!(delayed(&spec, &probe), []);
 }
 
 /// The tracks the warnings of `spec` name as extracted with times moved by

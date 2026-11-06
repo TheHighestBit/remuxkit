@@ -175,6 +175,28 @@ struct DecodedFrame<'a> {
     discard_padding: i64,
 }
 
+impl DecodedFrame<'_> {
+    /// The part of the frame from 0 on. `None` for a frame that ends at or
+    /// before 0. A frame that starts before 0 starts at 0, shortened by the
+    /// part before 0. A frame of no duration ends where it starts. So an SRT
+    /// cue of no duration before 0 is left out, though the next cue's start
+    /// would end it
+    fn kept_from_0(self) -> Option<Self> {
+        if self.timestamp >= 0 {
+            return Some(self);
+        }
+
+        let end = i128::from(self.timestamp) + i128::from(self.duration);
+        let duration = u64::try_from(end).ok().filter(|&end| end > 0)?;
+
+        Some(DecodedFrame {
+            timestamp: 0,
+            duration,
+            ..self
+        })
+    }
+}
+
 /// How a track's frames are read from its blocks
 struct TrackFrames {
     number: u64,

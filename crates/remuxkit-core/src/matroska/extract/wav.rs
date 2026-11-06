@@ -12,9 +12,12 @@ const INTEGER: u16 = 1;
 const FLOAT: u16 = 3;
 
 /// ffprobe's name of the codec of PCM of `codec` in a WAV file. A WAV file
-/// holds big-endian samples swapped into little-endian ones
+/// holds big-endian samples swapped into little-endian ones. Its 8-bit
+/// samples are unsigned, and a signed one becomes the unsigned one of the
+/// same value
 pub(crate) fn codec_in_wav(codec: &str) -> &str {
     match codec {
+        "pcm_s8" => "pcm_u8",
         "pcm_s16be" => "pcm_s16le",
         "pcm_s24be" => "pcm_s24le",
         "pcm_s32be" => "pcm_s32le",

@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
 use super::mkvmerge_mislabels::RelabelledTrack;
-use super::mkvmerge_move::{mkvmerge_move_nanos, moves_by_ffprobe_starts};
+use super::mkvmerge_move::{
+    ffmpeg_first_frame_nanos, mkvmerge_move_nanos, moves_by_ffprobe_starts,
+};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
@@ -15,6 +17,7 @@ use crate::matroska::extract::{
     AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, TrackFile,
     codec_in_wav, holds_times, route, unread_encoding,
 };
+use crate::mp4::lengthened_to_start_at_0;
 use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ContainerInfo, HdrMetadataFile, MediaInfo, Mp4Answer, Mp4Feature,
@@ -22,7 +25,7 @@ use crate::probe::{
 };
 use crate::spec::{
     AudioEncode, Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
-    SpecError, TrackFlag, TrackRef, TrackSelection, VideoCodec, VideoIntents, same_path,
+    SpecError, TrackFlag, TrackRef, TrackSelection, VideoCodec, VideoIntents, bakes_fel, same_path,
 };
 use crate::tools::Tools;
 
@@ -266,6 +269,50 @@ pub(crate) fn moved_by_ffprobe_starts(
         && holds_times
         && extraction_refusal(spec, probe, track, common).is_none()
         && moves_by_ffprobe_starts(spec, probe, track.source)
+}
+
+/// How much later than the output's tracks the extracted file of `track`,
+/// a track of an MP4 file, starts the track, in nanoseconds. `spec` is the
+/// job, and `context` holds the probe of each source. `None` when the file
+/// starts the track where the output's tracks start it.
+///
+/// The job's move starts a track before 0 when the track starts ahead of
+/// every track the move counts. A file that holds times then starts the
+/// track's first frame at 0, so that it keeps the frames the rest decode
+/// from. remuxkit's MP4 reader and the bake read the track from the start
+/// the reader gives it. ffmpeg's encode that a pass reads starts at its own
+/// first frame (`ffmpeg_first_frame_nanos`). ffmpeg writes the file of any
+/// other encode at its own times. The file of a kept encode holds the
+/// output's times. Subtitles keep the move and lose the cues before 0
+pub(crate) fn mp4_extraction_delay_nanos(
+    spec: &RemuxSpec,
+    context: &PlanContext,
+    track: TrackRef,
+) -> Option<i64> {
+    let probe = context.sources.get(track.source)?;
+    let (kind, common) = probe.track(track.id)?;
+    let holds_times = output_codec_id(spec, track, common).is_some_and(holds_times);
+    let extracted = extraction_refusal(spec, probe, track, common).is_none();
+    if !probe.container.is_mp4() || kind == TrackKind::Subtitle || !holds_times || !extracted {
+        return None;
+    }
+
+    let container = &probe.container;
+    let reader_start = common.mp4.and_then(|facts| facts.start_nanos);
+    let baked = |encode| (probe.video(track.id)).is_some_and(|v| bakes_fel(encode, v, container));
+    let first_frame = match spec.transform(track).and_then(Intents::video_encode) {
+        None => reader_start,
+        Some(_) if spec.new_file_keeps(track) => return None,
+        Some(encode) if baked(encode) => reader_start,
+        Some(_) if transform::pass_reads_encode(spec, context, track) => {
+            ffmpeg_first_frame_nanos(common, container)
+        }
+        Some(_) => return None,
+    };
+    let moved = mkvmerge_move_nanos(spec, probe, track.source);
+    let delay = lengthened_to_start_at_0(moved, first_frame).saturating_sub(moved);
+
+    (delay > 0).then_some(delay)
 }
 
 /// The frame rate of `video`: the probed one, else the one its entry's
@@ -666,6 +713,20 @@ pub(crate) async fn verify(
             files,
         ));
 
+        // the times of a file that holds them start at 0. A VobSub track's
+        // path names its index file
+        let format = probe
+            .and_then(|p| p.track(track.id))
+            .and_then(|(_, common)| output_codec_id(spec, track, common))
+            .and_then(extension);
+        if let Some(format) = format {
+            let (path, name) = (path.clone(), name.to_string());
+            // the read blocks, so it runs off the async threads
+            let checked =
+                tokio::task::spawn_blocking(move || time_before_0_check(&name, format, &path));
+            divergences.extend(checked.await.ok().flatten());
+        }
+
         if encoded_ivf_by_a_pass {
             let (written, name) = (path.clone(), name.to_string());
             let unreadable = unreadable_ivf(&name);
@@ -692,6 +753,75 @@ pub(crate) async fn verify(
     }
 
     (extracted, divergences)
+}
+
+/// The disagreement of the extracted file `name`, written to `path` in
+/// the format of `extension`, that holds a time before 0: an SRT cue, an
+/// IVF frame, or an entry of a VobSub index. A file that cannot be read
+/// holds none
+fn time_before_0_check(name: &str, extension: &str, path: &Path) -> Option<Divergence> {
+    let early_line = |early: fn(&str) -> bool| {
+        let text = std::fs::read(path).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        let line = text.lines().find(|line| early(line))?;
+
+        Some(line.trim().to_owned())
+    };
+    let actual = match extension {
+        "ivf" => {
+            let (_, times) = dovi::whole_ivf_frame_times(path).ok()?;
+            // the frame number is a signed field
+            let first = times
+                .into_iter()
+                .map(|time| time as i64)
+                .find(|&time| time < 0)?;
+            format!("frame number {first}")
+        }
+        "srt" => early_line(srt_time_before_0)?,
+        "idx" => early_line(index_time_before_0)?,
+        _ => return None,
+    };
+
+    Some(Divergence {
+        track: None,
+        field: format!("extracted {name} time"),
+        expected: "0 or later".to_owned(),
+        actual,
+    })
+}
+
+/// Whether `line` of an SRT file is a timing line of a time before 0. A
+/// timing line holds two SRT times about an arrow. A cue's position can
+/// follow the second time. A line of a cue's text is no timing line
+fn srt_time_before_0(line: &str) -> bool {
+    let Some((start, rest)) = line.split_once("-->") else {
+        return false;
+    };
+    let start = start.trim();
+    let end = rest.split_whitespace().next().unwrap_or_default();
+
+    is_srt_time(start) && is_srt_time(end) && (start.contains('-') || end.contains('-'))
+}
+
+/// Whether `text` is an SRT time, `HH:MM:SS,mmm`. Each of its four numbers
+/// can carry a minus sign. A time before 0 is written so
+fn is_srt_time(text: &str) -> bool {
+    let numbers: Vec<&str> = text.split([':', ',']).collect();
+    let number = |n: &&str| {
+        let digits = n.strip_prefix('-').unwrap_or(n);
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    };
+
+    numbers.len() == 4 && numbers.iter().all(number)
+}
+
+/// Whether `line` of a VobSub index is an entry of a time before 0
+fn index_time_before_0(line: &str) -> bool {
+    let time = line
+        .strip_prefix("timestamp:")
+        .and_then(|rest| rest.split(',').next());
+
+    time.is_some_and(|time| time.contains('-'))
 }
 
 /// A disagreement of the extracted IVF file `name` over `what`
@@ -1040,6 +1170,7 @@ mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
     use crate::spec::{DolbyVision, DvTarget, PeakSource, RpuSource, TrackTransform, VideoIntents};
+    use crate::testing::av1::write_ivf_at;
     use crate::testing::{attachment, common, dolby_vision_7, info, subtitle, video, x265_encode};
 
     /// A spec with no transform
@@ -2001,5 +2132,51 @@ mod tests {
             check(101),
             ["extracted in.json entries: expected 100, got 101"]
         );
+    }
+
+    /// Verify reports a time before 0 in an SRT, an IVF or a VobSub index
+    /// file. A minus sign in a cue's text is no time, nor is an arrow in it
+    #[test]
+    fn an_extracted_file_of_a_time_before_0_diverges() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let found =
+            |format, path: &Path| time_before_0_check("out", format, path).map(|d| d.actual);
+
+        let early = b"1\r\n00:00:00,-332 --> 00:00:00,068\r\nCue\r\n\r\n";
+        let line = "00:00:00,-332 --> 00:00:00,068".to_owned();
+        assert_eq!(found("srt", &written("early.srt", early)), Some(line));
+        let dashed = b"1\n00:00:00,000 --> 00:00:00,068\n- Cue -\n\n";
+        assert_eq!(found("srt", &written("dashed.srt", dashed)), None);
+        let arrow = b"1\n00:00:00,000 --> 00:00:00,068\n- Exit --> left\n\n";
+        assert_eq!(found("srt", &written("arrow.srt", arrow)), None);
+        let placed = b"1\n00:00:-1,-500 --> 00:00:00,068 X1:10 X2:90\nCue\n\n";
+        let line = "00:00:-1,-500 --> 00:00:00,068 X1:10 X2:90".to_owned();
+        assert_eq!(found("srt", &written("placed.srt", placed)), Some(line));
+
+        let index = b"id: en, index: 0\ntimestamp: 00:00:00:-83, filepos: 000000000\n";
+        let line = "timestamp: 00:00:00:-83, filepos: 000000000".to_owned();
+        assert_eq!(found("idx", &written("early.idx", index)), Some(line));
+
+        // two frames, numbered -7 and -6, then 0 and 1
+        let ivf = |name: &str, numbers: [i64; 2]| {
+            let path = dir.path().join(name);
+            let header = IvfHeader {
+                width: 64,
+                height: 48,
+                rate: 25,
+                scale: 1,
+            };
+            let numbers = numbers.map(i64::cast_unsigned);
+            write_ivf_at(&path, header, &[vec![0; 4], vec![0; 4]], &numbers);
+            path
+        };
+        let line = "frame number -7".to_owned();
+        assert_eq!(found("ivf", &ivf("early.ivf", [-7, -6])), Some(line));
+        assert_eq!(found("ivf", &ivf("plain.ivf", [0, 1])), None);
     }
 }

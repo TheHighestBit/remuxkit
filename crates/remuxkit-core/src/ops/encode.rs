@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use super::Step;
 use super::graph::{Graph, Node};
-use super::mkvmerge_move::{encode_offset_micros, unkept_encode_offset_micros};
+use super::mkvmerge_move::{
+    encode_offset_micros, ffmpeg_first_frame_shift_nanos, unkept_encode_offset_micros,
+};
 use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::matroska::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile};
@@ -76,6 +78,10 @@ impl<'a> Encodes<'a> {
                         encode,
                         source,
                         written_hdr10: from_level6.map(StaticHdr10::from),
+                        first_frame_shift_nanos: ffmpeg_first_frame_shift_nanos(
+                            &source.common,
+                            &probe.container,
+                        ),
                     }
                 }
             };

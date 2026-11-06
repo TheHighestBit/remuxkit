@@ -457,8 +457,13 @@ fn each_pcm_entry_takes_its_byte_order_and_bits() {
     const FLOAT: &str = "A_PCM/FLOAT/IEEE";
     let same = PayloadChange::Same;
     let swapped = |width| PayloadChange::ByteSwapped { width };
+    // Matroska's 8-bit PCM is unsigned
+    let flipped = PayloadChange::SignFlipped;
     let cases = [
         (pcm_sound_entry(b"twos", 16, &[]), BIG, 16, same),
+        (pcm_sound_entry(b"twos", 8, &[]), LITTLE, 8, flipped),
+        (pcm_sound_entry(b"sowt", 8, &[]), LITTLE, 8, flipped),
+        (lpcm_entry(2 | 4, 8), LITTLE, 8, flipped),
         (pcm_sound_entry(b"sowt", 24, &[]), LITTLE, 24, same),
         (pcm_sound_entry(b"raw ", 8, &[]), LITTLE, 8, same),
         (pcm_sound_entry(b"in24", 24, &[]), BIG, 24, same),
@@ -534,8 +539,8 @@ fn pcm_of_a_sign_or_width_matroska_has_no_id_for_is_refused() {
     };
 
     assert_eq!(
-        refused(pcm_sound_entry(b"twos", 8, &[])),
-        EntryRefusal::UnmappedPcm { bits: 8 }
+        refused(pcm_sound_entry(b"twos", 4, &[])),
+        EntryRefusal::UnmappedPcm { bits: 4 }
     );
     assert_eq!(
         refused(lpcm_entry(0, 16)),

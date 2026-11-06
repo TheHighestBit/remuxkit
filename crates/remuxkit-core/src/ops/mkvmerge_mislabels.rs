@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use super::graph::Graph;
 use super::mkvmerge_move::{copy_start_nanos, moves_by_ffprobe_starts};
 use super::remux::header_check;
-use super::transform::{converts_mp4_video, point_selection_at_scratch, scratch_probe};
+use super::transform::{
+    bakes_mp4_video, converts_mp4_video, point_selection_at_scratch, scratch_probe,
+};
 use crate::backends::mkvmerge::nearest_signed_millis;
 use crate::changes;
 use crate::job::Divergence;
@@ -120,11 +122,8 @@ pub(crate) fn relabelled_codec_id(
     probe: &MediaInfo,
     track: TrackRef,
 ) -> Option<&'static str> {
-    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
-    if !spec.new_file_keeps(track) || track.is_derived() || encoded || !probe.container.is_mp4() {
-        return None;
-    }
-    if converts_mp4_video(spec, probe, track) {
+    let kept = spec.new_file_keeps(track) && probe.container.is_mp4();
+    if !kept || encoded_or_converted(spec, probe, track) {
         return None;
     }
 
@@ -151,17 +150,13 @@ pub(crate) fn relabelled_codec_id(
 /// file and mkvmerge writes it mislabelled. The plan warns of such a track.
 /// `None` for a track the output encodes, converts or relabels. `None` for
 /// a derived track, which is an encode's. `None` for a track of no samples,
-/// which mkvmerge leaves out
+/// and for a track mkvmerge does not read. mkvmerge leaves either out
 pub(crate) fn left_mislabelled(
     spec: &RemuxSpec,
     probe: &MediaInfo,
     track: TrackRef,
 ) -> Option<MkvmergeMislabel> {
-    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
-    if !spec.new_file_keeps(track) || track.is_derived() || encoded {
-        return None;
-    }
-    if converts_mp4_video(spec, probe, track) {
+    if !spec.new_file_keeps(track) || encoded_or_converted(spec, probe, track) {
         return None;
     }
 
@@ -170,7 +165,46 @@ pub(crate) fn left_mislabelled(
         return None;
     }
 
-    common.mp4?.mkvmerge_mislabel
+    let facts = common.mp4?;
+
+    (facts.unread_by_mkvmerge.is_none())
+        .then_some(facts.mkvmerge_mislabel)
+        .flatten()
+}
+
+/// Whether mkvmerge leaves `track`, a track of file `probe` that `spec`
+/// keeps, out of the output. mkvmerge writes nothing of a track of an MP4
+/// that holds what it does not read (`Mp4Facts::unread_by_mkvmerge`). The
+/// output takes such a track from mkvmerge's read of its MP4 unless it
+/// takes it from a scratch file (`taken_from_scratch`). The plan warns of
+/// such a track. mkvmerge is not asked for it, and verify does not count it
+pub(crate) fn left_out_by_mkvmerge(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+    let facts = probe.track(track.id).and_then(|(_, common)| common.mp4);
+    let unread = facts.is_some_and(|facts| facts.unread_by_mkvmerge.is_some());
+
+    unread
+        && probe.container.is_mp4()
+        && spec.new_file_keeps(track)
+        && !taken_from_scratch(spec, probe, track)
+}
+
+/// Whether the output of `spec` takes `track`, a track of file `probe`,
+/// from a scratch file in place of mkvmerge's read of the file: from its
+/// encode, its bake or a pass (`encoded_or_converted`), or from its
+/// relabelled copy (`relabelled_codec_id`). `false` for a track the output
+/// does not keep
+pub(crate) fn taken_from_scratch(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+    encoded_or_converted(spec, probe, track) || relabelled_codec_id(spec, probe, track).is_some()
+}
+
+/// Whether the output of `spec` keeps `track`, a track of file `probe`,
+/// and takes it from its encode or its bake, or from the stream a pass
+/// writes of it. A derived track is an encode's
+pub(crate) fn encoded_or_converted(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+    let made = track.is_derived() || encoded || converts_mp4_video(spec, probe, track);
+
+    spec.new_file_keeps(track) && made
 }
 
 /// What mkvmerge reads of the scratch file of a track of `codec_id`.
@@ -203,17 +237,18 @@ fn read_from_scratch(codec_id: &str) -> Option<ScratchRead> {
 }
 
 /// Whether the scratch file of `track`, a track of file `probe` that `spec`
-/// relabels or converts, takes its place in the output from ffprobe's
-/// starts. That move stands in when remuxkit's reader does not time a track
-/// the move counts. mkvmerge places its copy of the MP4's track by its own
-/// starts, which can differ
+/// relabels, converts or bakes, takes its place in the output from
+/// ffprobe's starts. That move stands in when remuxkit's reader does not
+/// time a track the move counts. mkvmerge places its copy of the MP4's
+/// track by its own starts, which can differ
 pub(crate) fn placed_by_ffprobe_starts(
     spec: &RemuxSpec,
     probe: &MediaInfo,
     track: TrackRef,
 ) -> bool {
-    let scratch =
-        relabelled_codec_id(spec, probe, track).is_some() || converts_mp4_video(spec, probe, track);
+    let scratch = relabelled_codec_id(spec, probe, track).is_some()
+        || converts_mp4_video(spec, probe, track)
+        || bakes_mp4_video(spec, probe, track);
 
     scratch && moves_by_ffprobe_starts(spec, probe, track.source)
 }

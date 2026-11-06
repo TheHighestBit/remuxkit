@@ -664,6 +664,7 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
         encode,
         source,
         written_hdr10: None,
+        first_frame_shift_nanos: 0,
     }
 }
 

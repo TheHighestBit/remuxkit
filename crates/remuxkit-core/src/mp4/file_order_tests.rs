@@ -141,6 +141,22 @@ fn the_frames_of_several_tracks_come_in_file_order_as_frames() {
     assert_eq!(bytes as usize, 6 * 3 + text_bytes + 5 * 4);
 }
 
+/// Signed 8-bit samples become the unsigned ones of the same values, as
+/// Matroska's 8-bit PCM holds them
+#[test]
+fn signed_8_bit_samples_come_as_unsigned_ones() {
+    let signed = sound_entry(b"twos", 0, 1, 8, 1000, &[]);
+    let samples = [-128i8, -1, 0, 127].map(|value| Mp4Sample::new(&[value as u8], 1));
+    let mut pcm = Mp4Track::new(1, b"soun", signed, 1000, samples.to_vec());
+    pcm.constant_size = true;
+    pcm.chunk_sizes = vec![4];
+    let file = Mp4File::new(vec![pcm]).bytes();
+
+    let (frames, _, _) = read_all(&file, file.len() as u64).unwrap();
+    let data: Vec<&[u8]> = frames.iter().map(|frame| &frame.data[..]).collect();
+    assert_eq!(data, [&[0, 127, 128, 255][..]]);
+}
+
 /// A file that counts the seeks that reach it, past those that only ask
 /// where it is
 struct Seeks {

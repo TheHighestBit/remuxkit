@@ -845,6 +845,7 @@ mod tests {
             encode,
             source: &source,
             written_hdr10: None,
+            first_frame_shift_nanos: 0,
         };
         let stdout = EncodeOutput::Stdout {
             tracks: vec![refused],

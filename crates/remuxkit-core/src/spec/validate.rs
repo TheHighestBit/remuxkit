@@ -1132,14 +1132,23 @@ impl RemuxSpec {
 
                         continue;
                     }
+                    // an encode of an MP4 track the carry refuses leaves the
+                    // track's own RPUs and HDR10+ out by itself. Their removal
+                    // then reads nothing of the track, as across an encode of
+                    // a Matroska track
+                    let carry_refusal = mp4_carry_refusal(video, Some(set), container);
+                    let removed_by_mp4_encode =
+                        carry_refusal.is_some() && set.only_removes_across_encode();
                     // the conversion reads the stream itself, out of Matroska,
                     // a bare stream, or an MP4 track remuxkit's MP4 reader
                     // serves
-                    if let Some(unread) = pass_unread(&video.common, container) {
+                    if let Some(unread) = pass_unread(&video.common, container)
+                        && !removed_by_mp4_encode
+                    {
                         errors.push(unread.transform_error(track));
                         continue;
                     }
-                    if let Some(refusal) = mp4_carry_refusal(video, Some(set), container) {
+                    if let Some(refusal) = carry_refusal.filter(|_| !removed_by_mp4_encode) {
                         errors.push(SpecError::TransformMp4CarryRefused { track, refusal });
                         continue;
                     }

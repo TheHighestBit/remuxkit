@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use super::mp4_pass_tests::VIDEO;
@@ -7,7 +8,7 @@ use super::video_encode_tests::{
     assert_carried_synthetic_metadata, assert_record_10_1, flac_audio,
 };
 use crate::dovi::write_real_source;
-use crate::mp4::CarryEditRefusal;
+use crate::mp4::{CarryEditRefusal, EditList, Movie};
 use crate::probe::{self, HdrFormat, MediaInfo, Mp4Answer, Mp4Refusal};
 use crate::spec::{
     Destination, Extraction, Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoEncode,
@@ -16,7 +17,8 @@ use crate::spec::{
 use crate::testing::av1::DynamicHdrAv1Source;
 use crate::testing::{
     self, Mp4EditShapes, PQ_COLOUR, beside_primed_aac, ffmpeg_to_file, plan_context, run_mkvmerge,
-    svt_av1_encode, with_first_track_shown_a_frame_early, x265_encode,
+    svt_av1_encode, with_first_track_shown_a_frame_early, with_track_edits, without_track_edits,
+    x265_encode,
 };
 use crate::tools::Tools;
 use crate::warnings::{MetadataLossCause, Warning, warnings};
@@ -132,13 +134,25 @@ fn fast_x265() -> VideoEncode {
 /// The RPU file and the HDR10+ JSON that a job extracts of the video of
 /// `file`, written into `dir` under `name`
 async fn extracted_metadata(tools: &Tools, file: &Path, dir: &Path, name: &str) -> [Vec<u8>; 2] {
+    extracted_metadata_of(tools, file, VIDEO, dir, name).await
+}
+
+/// The RPU file and the HDR10+ JSON that a job extracts of video `track` of
+/// `file`, written into `dir` under `name`
+async fn extracted_metadata_of(
+    tools: &Tools,
+    file: &Path,
+    track: TrackRef,
+    dir: &Path,
+    name: &str,
+) -> [Vec<u8>; 2] {
     let probe = probe::probe_with(tools, file).await.unwrap();
     let rpus = dir.join(format!("{name}.rpu.bin"));
     let json = dir.join(format!("{name}.json"));
     let mut spec = RemuxSpec::keeping_all_to(&probe, file, Destination::Untouched);
     spec.extracts = vec![
-        Extraction::rpu(VIDEO, &rpus),
-        Extraction::hdr10plus(VIDEO, &json),
+        Extraction::rpu(track, &rpus),
+        Extraction::hdr10plus(track, &json),
     ];
     run_clean(tools, &spec).await;
 
@@ -335,4 +349,70 @@ async fn the_encode_of_an_mp4_video_before_0_is_carried_into_its_extraction() {
     let written = probe::probe_with(&tools, &output).await.unwrap();
     let flac_start = written.audio(0).and_then(|audio| audio.common.start_secs);
     assert_eq!(flac_start, Some(0.0), "the FLAC starts where the AAC does");
+}
+
+/// Runs with mkvmerge in tools/. An MP4 holds the video of the synthetic
+/// Dolby Vision source twice. The first copy's edit list starts its media
+/// at 0, before its first shown frame. ffmpeg reads that frame at 0, and
+/// mkvmerge two frames in, so the reader refuses it the carry. The second
+/// copy has no edit list, and starts two frames in for both.
+///
+/// The job's move starts both videos at 0, and their encodes share a
+/// scratch file. Each encode starts at 0 there. ffmpeg's Matroska muxer
+/// would otherwise move the file, and the carry of the second video would
+/// find no source frame at its encoded frames' times. Every frame of the
+/// second takes its source frame's RPU and HDR10+
+#[tokio::test]
+async fn a_carry_pairs_its_frames_beside_a_video_edited_from_its_media_start() {
+    let Some(tools) = whole_job_tools() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write_real_source(&tools.ffmpeg, &tools.mkvmerge, dir.path(), &[]);
+    let read = |name: &str| fs::read(dir.path().join(name)).unwrap();
+    let sources = [read("source.rpu.bin"), read("source.json")];
+    let video = copied_into_mp4(dir.path(), "video.mp4", &dir.path().join("source.mkv"));
+    let video = video.to_string_lossy().into_owned();
+    let twice = [
+        "-i", &video, "-i", &video, "-map", "0:v", "-map", "1:v", "-c", "copy",
+    ];
+    let twice = ffmpeg_to_file(dir.path(), "twice.mp4", &[&twice[..], &COPIED].concat());
+    let bytes = fs::read(&twice).unwrap();
+    let movie = Movie::read(&mut Cursor::new(&bytes)).unwrap();
+    let EditList::Media(edit) = movie.tracks[0].edits else {
+        panic!("one media edit: {:?}", movie.tracks[0].edits)
+    };
+    let duration = u32::try_from(edit.segment_duration).unwrap();
+    let from_media_start = with_track_edits(&bytes, 0, &[(duration, 0)]);
+    let file = dir.path().join("from-media-start.mp4");
+    fs::write(&file, without_track_edits(&from_media_start, 1)).unwrap();
+
+    let probe = probe::probe_with(&tools, &file).await.unwrap();
+    let facts = |id| probe.video(id).and_then(|video| video.common.mp4).unwrap();
+    let moved_start = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
+    assert_eq!(facts(0).carry, Mp4Answer::Refused(moved_start));
+    assert_eq!(facts(1).carry, Mp4Answer::Served);
+    let reader_start = facts(0).start_nanos.unwrap();
+    assert!(reader_start > 0, "{reader_start}");
+    assert_eq!(facts(1).start_nanos, Some(reader_start));
+    assert_eq!(probe.video(0).unwrap().common.start_secs, Some(0.0));
+
+    let output = dir.path().join("encoded.mkv");
+    let mut spec = encoding(&probe, &file, &output, fast_x265());
+    spec.transforms.push(TrackTransform {
+        track: TrackRef::input(1),
+        intents: Intents::Video(VideoIntents {
+            encode: Some(fast_x265()),
+            ..VideoIntents::default()
+        }),
+    });
+    run_clean(&tools, &spec).await;
+    let written = probe::probe_with(&tools, &output).await.unwrap();
+    let starts: Vec<Option<f64>> = (written.selectable())
+        .map(|(_, common)| common.start_secs)
+        .collect();
+    assert_eq!(starts, [Some(0.0), Some(0.0)]);
+    let second = TrackRef::input(1);
+    let carried = extracted_metadata_of(&tools, &output, second, dir.path(), "carried").await;
+    assert!(carried == sources, "the source's metadata");
 }

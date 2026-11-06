@@ -230,6 +230,46 @@ fn an_extracted_track_is_timed_by_its_edit_list_and_the_move() {
     }
 }
 
+/// No extracted file holds a time before 0. A cue that the move ends at
+/// or before 0 is left out, and one it starts before 0 starts at 0. A
+/// video that the move starts before 0 starts at 0 in its IVF file, whose
+/// first frame the rest decode from
+#[test]
+fn an_extracted_track_the_move_starts_before_0_holds_no_time_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mp4");
+    // three frames 40 ms apart from 1 s, the first a keyframe
+    let frames = [(1, 60), (2, 20), (3, 20)].map(|(seed, bytes)| streams::frame(seed, bytes));
+    let samples = (frames.iter().enumerate())
+        .map(|(n, frame)| Mp4Sample {
+            sync: n == 0,
+            ..Mp4Sample::new(frame, 40)
+        })
+        .collect();
+    let mut vp9 = Mp4Track::new(
+        2,
+        b"vide",
+        visual_entry(b"vp09", 64, 48, &[]),
+        1000,
+        samples,
+    );
+    vp9.edits = Some(vec![Mp4Edit::new(1000, -1), Mp4Edit::new(120, 0)]);
+    (vp9.width, vp9.height) = (64, 48);
+    let file = Mp4File::new(vec![timed_text_track(1), vp9]);
+    std::fs::write(&input, file.bytes()).unwrap();
+    let (srt, ivf) = (dir.path().join("out.srt"), dir.path().join("out.ivf"));
+
+    // the cues lie at 500 to 900 ms and 1000 to 1500 ms, the frames at
+    // 1000, 1040 and 1080 ms. The move puts them 1200 ms earlier
+    let tracks = [(1, srt.clone()), (2, ivf.clone())];
+    extracted(&extraction(&input, -1_200_000_000, &tracks, &[])).unwrap();
+    assert_eq!(cues(&srt), ["00:00:00,000 --> 00:00:00,300\nTwo"]);
+    let (_, times) = crate::dovi::whole_ivf_frame_times(&ivf).unwrap();
+    assert_eq!(times.len(), 3);
+    assert_eq!(times[0], 0);
+    assert!(times.is_sorted_by(|a, b| a < b), "{times:?}");
+}
+
 #[test]
 fn a_track_the_reader_refuses_is_named_with_its_reason() {
     let dir = tempfile::tempdir().unwrap();

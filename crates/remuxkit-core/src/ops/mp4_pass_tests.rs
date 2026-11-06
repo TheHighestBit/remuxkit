@@ -440,7 +440,7 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     // the carry across an encode, refused by the reader
     let encoded = VideoIntents {
         encode: Some(x265_encode()),
-        ..to_target(DvTarget::Removed)
+        ..to_target(DvTarget::Profile81)
     };
     let mut refused = probe.clone();
     let facts = video_mut(&mut refused).common.mp4.as_mut().unwrap();
