@@ -284,6 +284,20 @@ impl<'a> TrackClock<'a> {
         from.take(self.block_count() as usize)
     }
 
+    /// The middle of the first kept block's display before the edit, in
+    /// nanoseconds: its presentation time in the media plus half its
+    /// duration. `None` when the edit keeps the track from its first block
+    pub(crate) fn first_block_middle_in_media(&self) -> Option<i64> {
+        if self.kept.start == 0 {
+            return None;
+        }
+
+        let block = self.ticked_blocks().next()?;
+        let presented = block.presented(self.timescale);
+
+        Some(presented.saturating_add_unsigned(block.lasting(self.timescale) / 2))
+    }
+
     /// Why ffmpeg's encode of the track would not keep the times this
     /// clock gives it. `None` when it keeps them. The carry pairs encoded
     /// frames with source frames by these times.

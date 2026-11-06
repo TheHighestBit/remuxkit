@@ -220,6 +220,9 @@ pub struct RawDisplayMatrix {
 /// One frame element from `-show_frames` output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawFrame {
+    /// Where the packet the frame was decoded from starts in the file
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub pkt_pos: Option<u64>, // "20000"
     pub pict_type: Option<String>,    // "I"
     pub interlaced_frame: Option<u8>, // 0
     pub top_field_first: Option<u8>,  // 0

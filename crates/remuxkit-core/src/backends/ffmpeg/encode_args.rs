@@ -222,7 +222,7 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
 /// `micros` microseconds in seconds, as ffmpeg reads a duration: `0.021333`,
 /// `-0.5`, and `2` for whole seconds. Each microsecond is written out.
 /// ffmpeg drops any digit past them (`parseutils.c:685-696`)
-fn seconds_text(micros: i64) -> String {
+pub(crate) fn seconds_text(micros: i64) -> String {
     let sign = if micros < 0 { "-" } else { "" };
     let magnitude = micros.unsigned_abs();
     let (whole, fraction) = (magnitude / 1_000_000, magnitude % 1_000_000);

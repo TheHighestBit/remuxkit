@@ -35,9 +35,7 @@ mod sample_tables_tests;
 
 use std::io;
 
-// `testing` names `EditList`. Only the tests name `EditRefusal`
-#[cfg(feature = "test-util")]
-pub(crate) use self::edits::EditList;
+// Only the tests name `EditRefusal`
 #[cfg(test)]
 pub(crate) use self::edits::EditRefusal;
 pub(crate) use self::{
@@ -45,6 +43,7 @@ pub(crate) use self::{
     clock::{
         CarryEditRefusal, Move, Packing, TrackClock, millis_of_nearest_tick, nanos_of_nearest_tick,
     },
+    edits::EditList,
     enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
     entry::{
         Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, colr_colour, display_size,

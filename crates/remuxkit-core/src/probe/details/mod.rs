@@ -427,15 +427,15 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
     let mut fields = Fields::default();
     fields.maybe(
         "start after the edit",
-        start_nanos.map(|nanos| format!("{nanos} ns")),
+        start_nanos.map(seconds_to_the_nanosecond),
     );
     fields.maybe(
         "first block after the edit",
-        first_block_nanos.map(|nanos| format!("{nanos} ns")),
+        first_block_nanos.map(seconds_to_the_nanosecond),
     );
     fields.maybe(
         "end after the edit",
-        end_nanos.map(|nanos| format!("{nanos} ns")),
+        end_nanos.map(seconds_to_the_nanosecond),
     );
     let tables = table_mismatch.map(|counts| counts.to_string());
     fields.text(
@@ -457,6 +457,15 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
     fields.text("bake", answer_text(bake));
 
     fields.section("MP4 READER")
+}
+
+/// `nanos` in seconds, to the nanosecond: `-0.021333333 s`
+fn seconds_to_the_nanosecond(nanos: i64) -> String {
+    let sign = if nanos < 0 { "-" } else { "" };
+    let magnitude = nanos.unsigned_abs();
+    let (whole, fraction) = (magnitude / 1_000_000_000, magnitude % 1_000_000_000);
+
+    format!("{sign}{whole}.{fraction:09} s")
 }
 
 /// What became of the statistics tags of the track: the bit rate, the byte

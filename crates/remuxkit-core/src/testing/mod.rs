@@ -39,7 +39,7 @@ pub use matroska_elements::{
 pub use mp4_boxes::{
     IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4RandomAccess, Mp4Sample, Mp4Track, UNDETERMINED_LANGUAGE,
     ftyp, lpcm_entry, mp4_box, mp4_full_box, mp4_large_box, pcm_sound_entry, sample_entry,
-    sound_entry, visual_entry, with_first_track_edits, with_first_track_shown_a_frame_early,
+    sound_entry, visual_entry, with_first_track_shown_a_frame_early, with_track_edits,
 };
 pub use mp4_edit_shapes::{Mp4EditShapes, beside_primed_aac};
 pub use mp4_entries::{

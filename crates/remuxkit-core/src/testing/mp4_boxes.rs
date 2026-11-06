@@ -726,10 +726,24 @@ fn boxes_of(body: &[u8]) -> Vec<([u8; 4], &[u8])> {
 /// `whole`, a box, with its first child of `kind` replaced by what `replace`
 /// makes of it
 fn with_child(whole: &[u8], kind: &[u8; 4], replace: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    with_nth_child(whole, kind, 0, replace)
+}
+
+/// `whole`, a box, with its child of `kind` at `place` among those of
+/// `kind`, from 0, replaced by what `replace` makes of it
+fn with_nth_child(
+    whole: &[u8],
+    kind: &[u8; 4],
+    place: usize,
+    replace: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> Vec<u8> {
     let mut replace = Some(replace);
     let mut children = Vec::new();
+    let mut of_kind = 0;
     for (child_kind, child) in boxes_of(&whole[8..]) {
-        match replace.take_if(|_| &child_kind == kind) {
+        let replaced = &child_kind == kind && of_kind == place;
+        of_kind += usize::from(&child_kind == kind);
+        match replace.take_if(|_| replaced) {
             Some(replace) => children.extend(replace(child)),
             None => children.extend_from_slice(child),
         }
@@ -791,10 +805,10 @@ fn composition_offsets_a_frame_early(stbl: &[u8]) -> Vec<u8> {
     with_child(stbl, b"ctts", |_| ctts)
 }
 
-/// The MP4 `file`, its `moov` last, with the edit list of its first track
-/// made `edits`: each a segment duration and a media time. The first track
-/// must have an edit list already
-pub fn with_first_track_edits(file: &[u8], edits: &[(u32, i32)]) -> Vec<u8> {
+/// The MP4 `file`, its `moov` last, with the edit list of its track at
+/// `place`, from 0, made `edits`: each a segment duration and a media time.
+/// The track must have an edit list already
+pub fn with_track_edits(file: &[u8], place: usize, edits: &[(u32, i32)]) -> Vec<u8> {
     let moov_at = moov_at_the_end(file);
     let mut elst = (edits.len() as u32).to_be_bytes().to_vec();
     for &(duration, media_time) in edits {
@@ -804,7 +818,7 @@ pub fn with_first_track_edits(file: &[u8], edits: &[(u32, i32)]) -> Vec<u8> {
     }
 
     let edts = mp4_box(b"edts", &mp4_full_box(b"elst", 0, 0, &elst));
-    let moov = with_child(&file[moov_at..], b"trak", |trak| {
+    let moov = with_nth_child(&file[moov_at..], b"trak", place, |trak| {
         with_child(trak, b"edts", |_| edts)
     });
 

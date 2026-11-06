@@ -12,8 +12,8 @@ use super::{
 use crate::dovi::hevc_start_of_record;
 use crate::matroska::{Frame, FrameBuf};
 use crate::mp4::{
-    self, Colour, EntryError, EntryRefusal, FourCc, MatroskaEntry, MediaFacts, Move, Movie,
-    Mp4Error, Packing, PayloadChange, Refusal, TrackClock, colr_colour, display_size,
+    self, Colour, EditList, EntryError, EntryRefusal, FourCc, MatroskaEntry, MediaFacts, Move,
+    Movie, Mp4Error, Packing, PayloadChange, Refusal, TrackClock, colr_colour, display_size,
     projection_pose, specified_colour,
 };
 use crate::spec::VideoCodec;
@@ -50,8 +50,20 @@ pub(super) struct Mp4TrackRead {
     display_size: Option<(u32, u32)>,
     /// What the reader serves of the track
     facts: Mp4Facts,
-    /// What the start of an HEVC or AV1 track's stream says
-    start: Option<TrackStart>,
+    /// Where the track's first kept block lies, and what the start of an
+    /// HEVC or AV1 track's stream says
+    start: TrackStart,
+}
+
+/// Where the first block an MP4 track's edit keeps lies. The probe reads
+/// the track's first frame from it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FirstKeptBlock {
+    /// Where the block's bytes start in the file
+    pub(super) offset: u64,
+    /// The middle of the block's display in the track's media, in
+    /// nanoseconds. `None` for the track's first block
+    pub(super) middle_in_media_nanos: Option<i64>,
 }
 
 /// Each track of the MP4 file `input` as remuxkit's reader reads it. Fails
@@ -101,9 +113,13 @@ fn read_track<R: Read + Seek>(
             // a panic of the stream's parsers costs the track its start
             // alone. Each Matroska track's start is read in a task of its own
             let read = panic::catch_unwind(|| stream_start(codec, entry, first_frame.as_deref()));
-            Some(read.unwrap_or_default())
+            read.unwrap_or_default()
         }
-        _ => None,
+        _ => TrackStart::default(),
+    };
+    let start = TrackStart {
+        first_block: first_kept_block(track, clock.as_ref().ok()),
+        ..start
     };
     let frames = clock
         .as_ref()
@@ -114,7 +130,7 @@ fn read_track<R: Read + Seek>(
                 .count() as u64,
             _ => clock.block_count().into(),
         });
-    let rpu = start.as_ref().and_then(|start| start.rpu);
+    let rpu = start.rpu;
 
     Ok(Mp4TrackRead {
         track_id: track.header.track_id,
@@ -167,6 +183,25 @@ fn first_frame<R: Read + Seek>(
     input.read_exact(&mut frame)?;
 
     Ok(Some(frame))
+}
+
+/// Where the first block that the edit of `track` keeps lies. `clock` is
+/// the track's clock. `None` for a track the reader does not time, and for
+/// one of no samples. `None` too for a track without an edit list. ffmpeg
+/// reads the first sample of such a track first, which is the reader's
+/// first block
+fn first_kept_block(track: &mp4::Track, clock: Option<&TrackClock>) -> Option<FirstKeptBlock> {
+    if track.edits == EditList::Absent {
+        return None;
+    }
+
+    let clock = clock?;
+    let first = clock.blocks(Move::default()).next()?;
+
+    Some(FirstKeptBlock {
+        offset: first.offset,
+        middle_in_media_nanos: clock.first_block_middle_in_media(),
+    })
 }
 
 /// What the start of the stream of a track of `codec` says. `entry` is the
@@ -372,9 +407,9 @@ pub(super) fn track_name(body: &[u8]) -> Option<String> {
 /// Gives each track of `info`, the probe of an MP4 file, what remuxkit's
 /// reader read of it: `read`, or the reason the reader read none of the
 /// file. A track ties to the reader's by ffprobe's stream id, which is the
-/// `tkhd` track_ID (`libavformat/mov.c:5617`). Returns what the start of
-/// each HEVC and AV1 track's stream says, by the track's place among the
-/// video tracks
+/// `tkhd` track_ID (`libavformat/mov.c:5617`). Returns what the reader read
+/// of the start of each video track, by the track's place among the video
+/// tracks
 pub(super) fn attach_mp4_tracks(
     info: &mut MediaInfo,
     read: Result<Vec<Mp4TrackRead>, String>,
@@ -404,8 +439,8 @@ pub(super) fn attach_mp4_tracks(
 }
 
 /// Gives `track` what the reader read of its own track among `read`, and
-/// takes that out of `read`. Returns what the start of the track's stream
-/// says. A track the reader has none of is refused for every feature
+/// takes that out of `read`. Returns what the reader read of the track's
+/// start. A track the reader has none of is refused for every feature
 fn attach_track(track: &mut Track, read: &mut Vec<Mp4TrackRead>) -> Option<TrackStart> {
     let common = track.common_mut()?;
     let place = stream_track_id(common.ffprobe.as_deref())
@@ -427,7 +462,7 @@ fn attach_track(track: &mut Track, read: &mut Vec<Mp4TrackRead>) -> Option<Track
         video.header = Some(colr_header(tied.colour));
     }
 
-    tied.start
+    Some(tied.start)
 }
 
 /// The header of an MP4 video whose `colr` holds `colour`. It holds the

@@ -26,7 +26,7 @@ pub(crate) use encode_args::rewrap_args;
 pub(crate) use encode_args::{
     EncodeInput, EncodeOutput, EncodedTrack, av1_siting_name, decodes_full_range, encode_args,
     encode_siting, frames_lose_static_side_data, h265_siting, is_known_siting, known_siting,
-    measure_filters, stdout_rewrap_args, whole_mastering_display,
+    measure_filters, seconds_text, stdout_rewrap_args, whole_mastering_display,
 };
 pub(crate) use extract_args::{CopiedStream, extraction_args};
 pub(crate) use first_frames::first_audio_frames;

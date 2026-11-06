@@ -64,6 +64,7 @@ pub(super) fn av1_track_start(
     };
 
     TrackStart {
+        first_block: None,
         rpu: av1_unit_rpu(first_unit),
         in_band: codec_private.and_then(|av1c| in_band_of(av1c, first_unit)),
         scalable: is_scalable_unit(first_unit),
@@ -115,6 +116,7 @@ pub(crate) fn read_ivf_track_start(input: &Path) -> TrackStart {
     let (level, coded) = coded_start(None, Some(&frame.unit));
 
     TrackStart {
+        first_block: None,
         rpu: av1_unit_rpu(&frame.unit),
         in_band: None,
         scalable: is_scalable_unit(&frame.unit),

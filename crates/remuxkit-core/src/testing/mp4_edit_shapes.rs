@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use super::{ffmpeg_to_file, with_first_track_edits};
+use super::{ffmpeg_to_file, with_track_edits};
 use crate::mp4::{EditList, Movie};
 
 /// MP4 files of the shapes of a video track's edit list on which ffmpeg's
@@ -68,7 +68,7 @@ impl Mp4EditShapes {
         // the video's trak comes first
         let written = |name: &str, file: &Path, edits: &[(u32, i32)]| {
             let path = dir.join(name);
-            let rewritten = with_first_track_edits(&fs::read(file).unwrap(), edits);
+            let rewritten = with_track_edits(&fs::read(file).unwrap(), 0, edits);
             fs::write(&path, rewritten).unwrap();
             path
         };

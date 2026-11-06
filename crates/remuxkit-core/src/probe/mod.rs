@@ -12,6 +12,8 @@ mod level;
 mod matroska_identity;
 mod mp4_answers;
 mod mp4_covers;
+#[cfg(test)]
+mod mp4_first_frame_tests;
 mod mp4_tracks;
 #[cfg(test)]
 mod mp4_tracks_tests;
@@ -32,7 +34,7 @@ pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
-use mp4_tracks::{Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
+use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
 
 use std::path::{Path, PathBuf};
 
@@ -73,7 +75,9 @@ const UNFINISHED_READ: &str = "the read did not finish";
 ///   view, with the reader's reason on the container.
 /// - Then, beside each other: the first frames of each AC-3, E-AC-3,
 ///   TrueHD and DTS track, the first frame of each further video track,
-///   and the start of each video track (`read_track_starts`).
+///   and the start of each video track (`read_track_starts`). An MP4 video
+///   track whose first frame is not of the reader's first block is read
+///   once more there, without its edit list (`first_kept_frame`).
 /// - An IVF file's frame times give its length and its bit rate.
 ///
 /// Must be called from within a tokio runtime.
@@ -96,9 +100,9 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         _ => {}
     }
 
-    let (metadata, frame, container_read) = tokio::join!(
+    let (metadata, first_read, container_read) = tokio::join!(
         ffprobe::run(tools, METADATA_ARGS, input),
-        frame_probe(tools, input, 0),
+        frame_probe(tools, input, 0, None),
         tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_mp4(input.to_owned())),
     );
 
@@ -109,22 +113,27 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     let mp4_starts = attach_container_read(&mut info, container_read);
     let audio_tracks = audio_fact_tracks(&info.tracks);
     let video_count = video_tracks(&info.tracks);
-    let further_video_frames = async {
-        let mut frames = Vec::new();
+    let first_block = |nth: usize| {
+        (mp4_starts.iter())
+            .find(|(place, _)| *place == nth)
+            .and_then(|(_, start)| start.first_block)
+    };
+    let video_frames = async {
+        let first = first_kept_frame(tools, input, 0, first_read, first_block(0)).await;
+        let mut frames = vec![first];
         for nth in 1..video_count {
-            frames.push(frame_probe(tools, input, nth).await);
+            let first_read = frame_probe(tools, input, nth, None).await;
+            frames.push(first_kept_frame(tools, input, nth, first_read, first_block(nth)).await);
         }
         frames
     };
-    let (audio_frames, further_frames, track_starts) = tokio::join!(
+    let (audio_frames, video_frames, track_starts) = tokio::join!(
         ffmpeg::first_audio_frames(tools, input, &audio_tracks),
-        further_video_frames,
+        video_frames,
         read_track_starts(input, &info)
     );
 
-    let frames: Vec<Option<&[u8]>> = (std::iter::once(&frame).chain(&further_frames))
-        .map(Option::as_deref)
-        .collect();
+    let frames: Vec<Option<&[u8]>> = video_frames.iter().map(Option::as_deref).collect();
     enrich(&mut info, &frames, &audio_frames, &[]);
     attach_track_starts(&mut info.tracks, track_starts);
     // the container read holds an MP4 track's start, which
@@ -289,10 +298,14 @@ fn attach_track_starts(tracks: &mut [Track], starts: Vec<(usize, TrackStart)>) {
     }
 }
 
-/// What the probe reads of the start of a video track: its first RPU, its
-/// level, and what an AV1 track's first unit and av1C say
+/// What the probe reads of the start of a video track: where an MP4
+/// track's first kept block lies, its first RPU, its level, and what an AV1
+/// track's first unit and av1C say
 #[derive(Debug, Default, PartialEq)]
 struct TrackStart {
+    /// Where the first block an MP4 track's edit keeps lies. `None` for a
+    /// track of another container, and for one without an edit list
+    first_block: Option<FirstKeptBlock>,
     rpu: Option<RpuInfo>,
     /// What an AV1 track of a Matroska or an MP4 file carries in its own
     /// stream
@@ -376,10 +389,31 @@ fn audio_fact_tracks(tracks: &[Track]) -> Vec<Option<(u32, &'static str)>> {
     .collect()
 }
 
-/// The first frame of the `nth` video track, for bitstream analysis
-async fn frame_probe(tools: &Tools, input: &Path, nth: usize) -> Option<Vec<u8>> {
+/// The ffprobe options that read every sample of an MP4 track. ffmpeg
+/// otherwise reads a track by its edit list
+const MP4_EDIT_LISTS_IGNORED: &[&str] = &["-ignore_editlist", "1"];
+
+/// The first frame of the `nth` video track, for bitstream analysis.
+/// `unedited` is a block of an MP4 track. With it, ffprobe reads the track
+/// without its edit list. The read starts at the key sample at or before
+/// the block
+async fn frame_probe(
+    tools: &Tools,
+    input: &Path,
+    nth: usize,
+    unedited: Option<FirstKeptBlock>,
+) -> Option<Vec<u8>> {
     // uppercase: first video stream that is not an attached picture
     let selector = format!("V:{nth}");
+    let interval = match unedited.and_then(|block| block.middle_in_media_nanos) {
+        Some(nanos) => format!("{}%+#1", ffmpeg::seconds_text(nanos / 1000)),
+        None => "%+#1".to_owned(),
+    };
+    let edit_lists = if unedited.is_some() {
+        MP4_EDIT_LISTS_IGNORED
+    } else {
+        &[]
+    };
     let args = [
         "-v",
         "error",
@@ -388,15 +422,59 @@ async fn frame_probe(tools: &Tools, input: &Path, nth: usize) -> Option<Vec<u8>>
         "-select_streams",
         &selector,
         "-read_intervals",
-        "%+#1",
+        &interval,
         "-show_frames",
         "-show_error",
     ];
+    let args = [edit_lists, &args].concat();
 
     tokio::time::timeout(SOFT_TIMEOUT, ffprobe::run(tools, &args, input))
         .await
         .ok()?
         .ok()
+}
+
+/// The frame of the first block remuxkit's MP4 reader keeps of the `nth`
+/// video track. `first_read` is the first frame `frame_probe` read of the
+/// track. `first_block` is where the reader's first block lies.
+///
+/// ffmpeg can start an MP4 track at another sample than the reader does.
+/// ffmpeg starts an edit at the key sample at or before its media time.
+/// ffmpeg drops the frames the edit leaves out. A cut then gives no frame.
+/// A media edit at a later key sample gives that key sample's frame. The
+/// reader keeps the track's first sample in both.
+///
+/// A second read without the edit list reads the block itself. Its frame
+/// is kept when its packet is the block. `first_read` stays when its own
+/// packet is the block, when the second read gives another frame, and
+/// without `first_block`
+async fn first_kept_frame(
+    tools: &Tools,
+    input: &Path,
+    nth: usize,
+    first_read: Option<Vec<u8>>,
+    first_block: Option<FirstKeptBlock>,
+) -> Option<Vec<u8>> {
+    // a read that failed would fail again
+    let (Some(document), Some(block)) = (first_read.as_deref(), first_block) else {
+        return first_read;
+    };
+    if packet_offset(document) == Some(block.offset) {
+        return first_read;
+    }
+
+    let unedited = frame_probe(tools, input, nth, Some(block)).await;
+    if unedited.as_deref().and_then(packet_offset) == Some(block.offset) {
+        return unedited;
+    }
+
+    first_read
+}
+
+/// Where the packet of the first frame of ffprobe's `json` starts in the
+/// file. `None` without a frame
+fn packet_offset(json: &[u8]) -> Option<u64> {
+    parse_first_frame(json)?.pkt_pos
 }
 
 /// How many video tracks the frame probes address
@@ -428,9 +506,9 @@ pub fn assemble(
 }
 
 /// A Matroska file's entries and attachments, or an MP4 file's covers and
-/// tracks. `None` is a read that stopped short. Returns what the start of
-/// each HEVC and AV1 track of an MP4 file's stream says, by the track's
-/// place among the video tracks
+/// tracks. `None` is a read that stopped short. Returns what the reader read
+/// of the start of each video track of an MP4 file, by the track's place
+/// among the video tracks
 fn attach_container_read(
     info: &mut MediaInfo,
     container_read: Option<ContainerRead>,

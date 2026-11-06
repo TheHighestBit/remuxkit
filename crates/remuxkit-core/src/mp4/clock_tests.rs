@@ -156,6 +156,22 @@ fn an_empty_edit_delays_the_frames_from_the_sync_sample_before_the_media_time() 
 }
 
 #[test]
+fn the_first_kept_block_past_the_first_sample_has_its_middle_in_the_media() {
+    let past_a_sync_sample = vec![Mp4Edit::new(500, -1), Mp4Edit::new(0, 9 * 1001)];
+    let read = movie(&Mp4File::new(vec![video(Some(past_a_sync_sample))]));
+    let middle = clock(&read, 0).first_block_middle_in_media();
+    assert_eq!(middle, Some(presented()[7] + TICK_1001 / 2));
+
+    // the first sample is kept
+    let before_a_sync_sample = vec![Mp4Edit::new(500, -1), Mp4Edit::new(0, 5 * 1001)];
+    let one_media_edit = vec![Mp4Edit::new(80, 9 * 1001)];
+    for edits in [None, Some(before_a_sync_sample), Some(one_media_edit)] {
+        let read = movie(&Mp4File::new(vec![video(edits)]));
+        assert_eq!(clock(&read, 0).first_block_middle_in_media(), None);
+    }
+}
+
+#[test]
 fn an_edit_that_keeps_no_frame_leaves_every_time_as_it_is() {
     let past_the_media = vec![Mp4Edit::new(500, -1), Mp4Edit::new(100, 100_000)];
     let read = movie(&Mp4File::new(vec![video(Some(past_the_media))]));
