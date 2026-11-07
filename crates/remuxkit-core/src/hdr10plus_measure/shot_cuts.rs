@@ -21,8 +21,9 @@ const KEPT_CHANGES: usize = 2 * NEIGHBOURS + 1;
 const MIN_CHANGE_RATIO: f64 = 2.5;
 
 /// How large a frame's step must be to open a scene, in percent of the
-/// 1024 codes of a 10-bit sample
-const MIN_STEP: f64 = 0.3;
+/// 1024 codes of a 10-bit sample. A small light flickering in a dark shot
+/// steps by 0.5 to 2 %
+const MIN_STEP: f64 = 2.0;
 
 /// Added to the neighbours' mean change before a frame's change is divided
 /// by it. A still shot's mean change is 0
@@ -339,6 +340,18 @@ mod tests {
         frames[10] = vec![900; 4];
 
         assert_eq!(cuts(&frames), [0, 10]);
+    }
+
+    #[test]
+    fn a_light_flickering_in_a_dark_shot_opens_no_scene() {
+        // a lamp lights one block for one frame in four, a step of about 1 %
+        let mut flickering = shot([100, 110, 120, 130], 16, 0);
+        for frame in [4, 8, 12] {
+            flickering[frame][0] += 40;
+        }
+        let frames = [flickering, shot([60, 200, 80, 180], 10, 0)];
+
+        assert_eq!(cuts(&frames.concat()), [0, 16]);
     }
 
     #[test]
