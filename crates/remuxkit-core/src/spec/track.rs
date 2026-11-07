@@ -187,17 +187,18 @@ impl TrackFlag {
     }
 }
 
-/// Short kebab-case names, as the CLI prints and accepts them
+/// The names the CLI's probe table, the CHANGES lines and the details view
+/// print
 impl std::fmt::Display for TrackFlag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             TrackFlag::Default => "default",
             TrackFlag::Forced => "forced",
-            TrackFlag::HearingImpaired => "sdh",
-            TrackFlag::VisualImpaired => "visual-impaired",
+            TrackFlag::HearingImpaired => "SDH",
+            TrackFlag::VisualImpaired => "visual impaired",
             TrackFlag::Commentary => "commentary",
             TrackFlag::Original => "original",
-            TrackFlag::TextDescriptions => "text-descriptions",
+            TrackFlag::TextDescriptions => "text descriptions",
         })
     }
 }

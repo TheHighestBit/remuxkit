@@ -185,8 +185,8 @@ impl std::fmt::Display for VideoCodec {
 /// SVT-AV1's fastest preset. Its slowest is 0
 const SVT_AV1_FASTEST_PRESET: u8 = 13;
 
-/// The preset SVT-AV1 encodes with when it is given none
-const SVT_AV1_DEFAULT_PRESET: u8 = 8;
+/// The preset an encode by SVT-AV1 starts at. SVT-AV1's own default is 8
+const SVT_AV1_START_PRESET: u8 = 4;
 
 /// SVT-AV1's levels of parallelism. SVT-AV1 reads 0 as its own pick, which
 /// an encode gives as `None`
@@ -415,13 +415,14 @@ impl VideoEncoder {
         (self, codec) == (VideoEncoder::Cpu, VideoCodec::Av1)
     }
 
-    /// The preset an encode takes when the CLI is given none. It is
-    /// x265's and SVT-AV1's own default. It is `p7` for NVENC. NVENC's
-    /// start was measured at `p7`. `None` for an encoder without presets
+    /// The preset an encode starts at in the GUI. An encode takes it when
+    /// the CLI is given none. x265 starts at `slow`, slower than its own
+    /// default. NVENC starts at `p7`, where its quality start was
+    /// measured. `None` for an encoder without presets
     pub fn default_preset(self, codec: VideoCodec) -> Option<Preset> {
         match (self, codec) {
-            (VideoEncoder::Cpu, VideoCodec::Hevc) => Some(Preset::X265(X265Preset::Medium)),
-            (VideoEncoder::Cpu, VideoCodec::Av1) => Some(Preset::SvtAv1(SVT_AV1_DEFAULT_PRESET)),
+            (VideoEncoder::Cpu, VideoCodec::Hevc) => Some(Preset::X265(X265Preset::Slow)),
+            (VideoEncoder::Cpu, VideoCodec::Av1) => Some(Preset::SvtAv1(SVT_AV1_START_PRESET)),
             (VideoEncoder::Nvenc, _) => Some(Preset::Nvenc(NvencPreset::P7)),
             _ => None,
         }
@@ -909,8 +910,8 @@ mod tests {
         assert_eq!(
             defaults,
             [
-                Some(Preset::X265(X265Preset::Medium)),
-                Some(Preset::SvtAv1(8)),
+                Some(Preset::X265(X265Preset::Slow)),
+                Some(Preset::SvtAv1(4)),
                 Some(Preset::Nvenc(NvencPreset::P7)),
                 Some(Preset::Nvenc(NvencPreset::P7)),
                 None

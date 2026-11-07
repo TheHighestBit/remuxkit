@@ -2014,8 +2014,8 @@ mod tests {
             (encode.encoder, encode.preset)
         };
 
-        let medium = Some(Preset::X265(X265Preset::Medium));
-        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Cpu, medium));
+        let slow = Some(Preset::X265(X265Preset::Slow));
+        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Cpu, slow));
         opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
         assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Nvenc, p7));
@@ -2023,13 +2023,13 @@ mod tests {
         opts.encode.encoder = vec![(video, VideoEncoder::Amf)];
         assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Amf, None));
         // a preset given stays, for validate to judge
-        let slow = Some(Preset::X265(X265Preset::Slow));
+        let slower = Some(Preset::X265(X265Preset::Slower));
         let given = VideoEncode {
-            preset: slow,
+            preset: slower,
             ..hevc_at_22()
         };
         opts.encode.encode = vec![(video, Encode::Video(given))];
-        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Amf, slow));
+        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Amf, slower));
     }
 
     #[test]

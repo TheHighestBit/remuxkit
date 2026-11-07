@@ -61,10 +61,10 @@ const TABLE: Group = (
         (&["page ↑", "page ↓"], "ten rows"),
         (&["alt ↑", "alt ↓"], "move the track"),
         (&["space"], "keep or exclude, all on a group row"),
-        (&["D", "F", "S"], "default, forced, hearing impaired"),
+        (&["D", "F", "S"], "default, forced, SDH"),
         (
             &["V", "C", "O", "T"],
-            "visually impaired, commentary, original, text descriptions",
+            "visual impaired, commentary, original, text descriptions",
         ),
         (&["E"], "extract, all on a group row"),
         (&["L"], "language"),

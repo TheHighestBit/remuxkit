@@ -835,7 +835,7 @@ fn flag_label(flag: TrackFlag) -> &'static str {
     match flag {
         TrackFlag::Default => "default",
         TrackFlag::Forced => "forced",
-        TrackFlag::HearingImpaired => "hearing impaired",
+        TrackFlag::HearingImpaired => "SDH",
         TrackFlag::VisualImpaired => "visual impaired",
         TrackFlag::Commentary => "commentary",
         TrackFlag::Original => "original",

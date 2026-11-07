@@ -220,7 +220,7 @@ struct RemuxOpts {
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     forced: Vec<TrackRef>,
 
-    /// Comma-separated ids to set the SDH (hearing-impaired) flag on
+    /// Comma-separated ids to set the SDH (hearing impaired) flag on
     #[arg(
         long,
         visible_alias = "hearing-impaired",
@@ -229,7 +229,7 @@ struct RemuxOpts {
     )]
     sdh: Vec<TrackRef>,
 
-    /// Comma-separated ids to set the visual-impaired flag on
+    /// Comma-separated ids to set the visual impaired flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     visual_impaired: Vec<TrackRef>,
 
@@ -237,11 +237,11 @@ struct RemuxOpts {
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     commentary: Vec<TrackRef>,
 
-    /// Comma-separated ids to set the original-language flag on
+    /// Comma-separated ids to set the original flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     original: Vec<TrackRef>,
 
-    /// Comma-separated ids to set the text-descriptions flag on
+    /// Comma-separated ids to set the text descriptions flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     text_descriptions: Vec<TrackRef>,
 
@@ -511,8 +511,8 @@ struct DolbyVisionOpts {
     #[arg(long = "dv-peak", value_parser = parse_peak, value_name = "ID:SOURCE")]
     dv_peak: Vec<(TrackRef, PeakSource)>,
 
-    /// Zero the active area offsets of a Dolby Vision track, so the
-    /// picture fills the frame (repeatable)
+    /// Zero the active area offsets of a Dolby Vision track, for a picture
+    /// cropped to fill the frame (repeatable)
     #[arg(long = "dv-crop", value_name = "ID")]
     dv_crop: Vec<TrackRef>,
 
@@ -624,7 +624,7 @@ struct EncodeOpts {
     /// a higher number keeps more of the picture. The preset is one of
     /// x265's names, an SVT-AV1 number from 0 to 13, or NVENC's `p1` to
     /// `p7`: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
-    /// preset, x265 encodes at `medium`, SVT-AV1 at 8 and NVENC at `p7`.
+    /// preset, x265 encodes at `slow`, SVT-AV1 at 4 and NVENC at `p7`.
     /// The other GPU encoders take no preset.
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,

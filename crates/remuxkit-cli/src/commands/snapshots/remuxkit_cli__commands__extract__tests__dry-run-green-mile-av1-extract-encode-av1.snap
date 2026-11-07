@@ -3,7 +3,7 @@ source: crates/remuxkit-cli/src/commands/extract.rs
 expression: rendered
 ---
 Changes:
-  video #0 encode: av1 → av1 · crf 28 · preset 8
+  video #0 encode: av1 → av1 · crf 28 · preset 4
   extract video #0 RPU · in.rpu.bin
   extract video #0 · in.ivf
 

@@ -19,18 +19,11 @@ use crate::workbench::labels::codec_label;
 /// An encode to `codec` by `encoder`, at the quality and the preset the
 /// section starts them at. It has no crop and no scale
 fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
-    // x265 and SVT-AV1 start slower than their own defaults
-    let preset = match (encoder, codec) {
-        (VideoEncoder::Cpu, VideoCodec::Hevc) => Some(Preset::X265(X265Preset::Slow)),
-        (VideoEncoder::Cpu, VideoCodec::Av1) => Some(Preset::SvtAv1(4)),
-        _ => encoder.default_preset(codec),
-    };
-
     VideoEncode {
         codec,
         encoder,
         quality: encoder.quality_scale(codec).start,
-        preset,
+        preset: encoder.default_preset(codec),
         crop: None,
         scale: None,
         fel: None,
@@ -456,11 +449,11 @@ pub(super) fn view<'a>(
         .flat_map(|device| &device.refused_codecs)
         .map(|refusal| super::refusal_line(refusal.codec.to_string(), refusal.reason.clone()));
     let encoder_scale = encode.encoder.quality_scale(encode.codec);
-    // the row and CHANGES name the quality with the encoder's word
-    let word = encoder_scale.word;
-    // a codec the device does not encode keeps the encoder's own scale
+    // a codec the device does not encode keeps the encoder's own scale.
+    // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
     let device_scale = device.and_then(|device| device.quality_scale(encode.codec));
     let scale = device_scale.cloned().unwrap_or(encoder_scale);
+    let word = scale.word;
     let quality = quality_field(focus, encode, &scale, move |quality| {
         edit(VideoEdit::Quality(quality))
     });

@@ -691,7 +691,7 @@ mod tests {
 
         assert_eq!(
             render_track(&t, &Theme::plain()),
-            "#3  subtitle    subrip  text  eng  [forced, sdh]"
+            "#3  subtitle    subrip  text  eng  [forced, SDH]"
         );
     }
 }

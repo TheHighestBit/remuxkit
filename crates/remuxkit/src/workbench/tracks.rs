@@ -237,7 +237,8 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
 
     let flags = widgets::hinted(
         label("FLAGS").width(FLAGS),
-        "what players pick a track by · D default · F forced · S hearing impaired · ⋯ the rest",
+        "what players pick a track by · D default · F forced · S SDH (hearing impaired) · \
+         ⋯ the rest",
     );
     let extract = widgets::hinted(
         label("EXTRACT").width(EXTRACT).center(),
