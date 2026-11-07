@@ -9,8 +9,8 @@ use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
     AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, NvencPreset,
-    PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM, ScaleToFit, TrackRef,
-    TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM, ScaleToFit, TrackFlag,
+    TrackRef, TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 use remuxkit_ffmpeg::LICENCE_LINES;
@@ -216,9 +216,17 @@ struct RemuxOpts {
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     default: Vec<TrackRef>,
 
+    /// Comma-separated ids to clear the default flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    no_default: Vec<TrackRef>,
+
     /// Comma-separated ids to set the forced-display flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     forced: Vec<TrackRef>,
+
+    /// Comma-separated ids to clear the forced-display flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    no_forced: Vec<TrackRef>,
 
     /// Comma-separated ids to set the SDH (hearing impaired) flag on
     #[arg(
@@ -229,21 +237,46 @@ struct RemuxOpts {
     )]
     sdh: Vec<TrackRef>,
 
+    /// Comma-separated ids to clear the SDH (hearing impaired) flag on
+    #[arg(
+        long,
+        visible_alias = "no-hearing-impaired",
+        value_delimiter = ',',
+        value_name = "IDS"
+    )]
+    no_sdh: Vec<TrackRef>,
+
     /// Comma-separated ids to set the visual impaired flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     visual_impaired: Vec<TrackRef>,
+
+    /// Comma-separated ids to clear the visual impaired flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    no_visual_impaired: Vec<TrackRef>,
 
     /// Comma-separated ids to set the commentary flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     commentary: Vec<TrackRef>,
 
+    /// Comma-separated ids to clear the commentary flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    no_commentary: Vec<TrackRef>,
+
     /// Comma-separated ids to set the original flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     original: Vec<TrackRef>,
 
+    /// Comma-separated ids to clear the original flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    no_original: Vec<TrackRef>,
+
     /// Comma-separated ids to set the text descriptions flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     text_descriptions: Vec<TrackRef>,
+
+    /// Comma-separated ids to clear the text descriptions flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    no_text_descriptions: Vec<TrackRef>,
 
     /// Set a track's language, e.g. `--language 1:en`, or `A0:en` for an
     /// added file's track (repeatable)
@@ -346,21 +379,43 @@ struct RemuxOpts {
 }
 
 impl RemuxOpts {
+    /// Each track flag, with the ids its setting CLI option names and the
+    /// ids its clearing CLI option names
+    fn flag_lists(&self) -> [(TrackFlag, &[TrackRef], &[TrackRef]); 7] {
+        [
+            (TrackFlag::Default, &self.default, &self.no_default),
+            (TrackFlag::Forced, &self.forced, &self.no_forced),
+            (TrackFlag::HearingImpaired, &self.sdh, &self.no_sdh),
+            (
+                TrackFlag::VisualImpaired,
+                &self.visual_impaired,
+                &self.no_visual_impaired,
+            ),
+            (TrackFlag::Commentary, &self.commentary, &self.no_commentary),
+            (TrackFlag::Original, &self.original, &self.no_original),
+            (
+                TrackFlag::TextDescriptions,
+                &self.text_descriptions,
+                &self.no_text_descriptions,
+            ),
+        ]
+    }
+
     /// Every track that a CLI option other than `--encode` names, with
     /// the CLI option
     fn named_tracks(&self) -> Vec<(&'static str, TrackRef)> {
-        let lists = [
-            ("--keep", self.keep.as_deref().unwrap_or_default()),
-            ("--default", &self.default),
-            ("--forced", &self.forced),
-            ("--sdh", &self.sdh),
-            ("--visual-impaired", &self.visual_impaired),
-            ("--commentary", &self.commentary),
-            ("--original", &self.original),
-            ("--text-descriptions", &self.text_descriptions),
-        ];
-        let listed = lists
+        let keep = ("--keep", self.keep.as_deref().unwrap_or_default());
+        let flags = self
+            .flag_lists()
             .into_iter()
+            .flat_map(|(flag, set, cleared)| {
+                [
+                    (flag_option(flag, true), set),
+                    (flag_option(flag, false), cleared),
+                ]
+            });
+        let listed = std::iter::once(keep)
+            .chain(flags)
             .flat_map(|(cli_option, tracks)| tracks.iter().map(move |t| (cli_option, *t)));
         let languages = self.languages.iter().map(|(t, _)| ("--language", *t));
         let names = self.names.iter().map(|(t, _)| ("--name", *t));
@@ -398,6 +453,26 @@ impl RemuxOpts {
             .chain(syncs)
             .chain(extracted)
             .collect()
+    }
+}
+
+/// The CLI option that sets `flag`, or the one that clears it
+fn flag_option(flag: TrackFlag, set: bool) -> &'static str {
+    match (flag, set) {
+        (TrackFlag::Default, true) => "--default",
+        (TrackFlag::Default, false) => "--no-default",
+        (TrackFlag::Forced, true) => "--forced",
+        (TrackFlag::Forced, false) => "--no-forced",
+        (TrackFlag::HearingImpaired, true) => "--sdh",
+        (TrackFlag::HearingImpaired, false) => "--no-sdh",
+        (TrackFlag::VisualImpaired, true) => "--visual-impaired",
+        (TrackFlag::VisualImpaired, false) => "--no-visual-impaired",
+        (TrackFlag::Commentary, true) => "--commentary",
+        (TrackFlag::Commentary, false) => "--no-commentary",
+        (TrackFlag::Original, true) => "--original",
+        (TrackFlag::Original, false) => "--no-original",
+        (TrackFlag::TextDescriptions, true) => "--text-descriptions",
+        (TrackFlag::TextDescriptions, false) => "--no-text-descriptions",
     }
 }
 

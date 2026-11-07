@@ -17,7 +17,7 @@ use remuxkit_core::spec::{
 use remuxkit_core::tools::Tools;
 
 use crate::theme::{DIM, Theme, WARN};
-use crate::{RemuxOpts, Reported, progress};
+use crate::{RemuxOpts, Reported, flag_option, progress};
 
 /// Probe, detect the crops `--crop ID:detect` asks for, build the spec
 /// from the CLI options, and run the remux with a `\r`-updating status
@@ -265,24 +265,22 @@ fn build_spec(
             .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
     }
 
-    for (ids, flag, cli_option) in [
-        (&opts.forced, TrackFlag::Forced, "--forced"),
-        (&opts.sdh, TrackFlag::HearingImpaired, "--sdh"),
-        (
-            &opts.visual_impaired,
-            TrackFlag::VisualImpaired,
-            "--visual-impaired",
-        ),
-        (&opts.commentary, TrackFlag::Commentary, "--commentary"),
-        (&opts.original, TrackFlag::Original, "--original"),
-        (
-            &opts.text_descriptions,
-            TrackFlag::TextDescriptions,
-            "--text-descriptions",
-        ),
-    ] {
-        for track in ids {
-            *kept(&mut spec, probes, *track, cli_option)?.flag_mut(flag) = Some(true);
+    for (flag, set, cleared) in opts.flag_lists() {
+        if let Some(track) = cleared.iter().find(|track| set.contains(track)) {
+            let (setting, clearing) = (flag_option(flag, true), flag_option(flag, false));
+            anyhow::bail!("{clearing}: track {track} is also in {setting}");
+        }
+
+        for (tracks, value) in [(set, true), (cleared, false)] {
+            // --default went through make_default above
+            if (flag, value) == (TrackFlag::Default, true) {
+                continue;
+            }
+
+            for track in tracks {
+                let cli_option = flag_option(flag, value);
+                *kept(&mut spec, probes, *track, cli_option)?.flag_mut(flag) = Some(value);
+            }
         }
     }
 
@@ -722,12 +720,19 @@ mod tests {
             add: Vec::new(),
             keep: None,
             default: Vec::new(),
+            no_default: Vec::new(),
             forced: Vec::new(),
+            no_forced: Vec::new(),
             sdh: Vec::new(),
+            no_sdh: Vec::new(),
             visual_impaired: Vec::new(),
+            no_visual_impaired: Vec::new(),
             commentary: Vec::new(),
+            no_commentary: Vec::new(),
             original: Vec::new(),
+            no_original: Vec::new(),
             text_descriptions: Vec::new(),
+            no_text_descriptions: Vec::new(),
             languages: Vec::new(),
             names: Vec::new(),
             title: None,
@@ -797,6 +802,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept.kept_attachments().collect::<Vec<u64>>(), [1, 2]);
+    }
+
+    #[test]
+    fn the_no_cli_options_clear_the_flags_of_the_tracks_they_name() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.no_default = vec![TrackRef::input(1)];
+        opts.no_commentary = vec![TrackRef::input(3)];
+        opts.no_sdh = vec![TrackRef::input(4)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+
+        let track = |id| spec.track(TrackRef::input(id)).unwrap();
+        assert_eq!(track(1).default, Some(false));
+        assert_eq!(track(3).commentary, Some(false));
+        assert_eq!(track(4).hearing_impaired, Some(false));
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     }
 
     fn test_dir(name: &str) -> PathBuf {
