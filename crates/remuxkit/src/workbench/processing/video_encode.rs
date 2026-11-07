@@ -339,8 +339,7 @@ const SIZE_FIELD_WIDTH: f32 = 50.0;
 /// The quality field, on `scale`. A typed value outside the scale leaves
 /// the field as it was. An empty field is the scale's lowest value, and
 /// that value shows as an empty field over its dim number. A cleared field
-/// then stays empty, and the next digit typed is the value's first. When a
-/// higher value keeps more, the field's tooltip says so
+/// then stays empty, and the next digit typed is the value's first
 fn quality_field<'a>(
     focus: &Focus,
     encode: VideoEncode,
@@ -368,11 +367,33 @@ fn quality_field<'a>(
         .size(theme::text::MONO)
         .padding([4, 6])
         .style(theme::text_input::field);
-    let field = focus.field(FocusArea::Right, QUALITY, field);
 
+    focus.field(FocusArea::Right, QUALITY, field)
+}
+
+/// The hint on the quality setting's name. It says which way `scale`
+/// keeps more of the picture
+fn quality_hint(scale: &QualityScale) -> &'static str {
     match scale.higher_keeps_more {
-        true => widgets::hinted(field, "a higher number keeps more of the picture"),
-        false => field,
+        true => {
+            "the encoder's quality setting · a higher number keeps more of the picture and \
+             makes a larger file"
+        }
+        false => {
+            "the encoder's quality setting · a lower number keeps more of the picture and makes \
+             a larger file"
+        }
+    }
+}
+
+/// The hint of the video codec picker's choice `codec`
+fn codec_hint(codec: &VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::Hevc => "plays on more devices",
+        VideoCodec::Av1 => {
+            "makes a smaller file for the same picture · needs a newer player · fewer players \
+             play Dolby Vision in AV1"
+        }
     }
 }
 
@@ -429,7 +450,8 @@ pub(super) fn view<'a>(
     let codec = super::picker(focus, CODEC, codecs, Some(encode.codec), move |codec| {
         let start = entry.as_ref().and_then(|entry| entry.quality_start(codec));
         edit(VideoEdit::Codec(codec, start))
-    });
+    })
+    .hint(codec_hint);
     let refused = (device.iter())
         .flat_map(|device| &device.refused_codecs)
         .map(|refusal| super::refusal_line(refusal.codec.to_string(), refusal.reason.clone()));
@@ -446,25 +468,28 @@ pub(super) fn view<'a>(
         let picker = super::picker(focus, PRESET, presets, encode.preset, move |preset| {
             edit(VideoEdit::Preset(preset))
         });
-        super::labelled("Preset", picker)
+        let hint = "a slower preset keeps more of the picture for each byte, and takes longer · \
+                    the list runs from the fastest to the slowest";
+
+        super::labelled("Preset", Some(hint), picker)
     });
     let parallelism = (encode.encoder.takes_parallelism(encode.codec)).then(|| {
         let chosen = Some(ParallelismChoice(encode.parallelism));
         let on_pick = move |ParallelismChoice(level)| edit(VideoEdit::Parallelism(level));
         let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick);
-        let tip = "a lower level takes less memory and encodes slower · the picture is the \
-                   same at every level · auto is SVT-AV1's own pick";
+        let hint = "a lower level takes less memory and encodes slower · the picture is the \
+                    same at every level · auto is SVT-AV1's own pick";
 
-        super::labelled("Parallelism", widgets::hinted(picker, tip))
+        super::labelled("Parallelism", Some(hint), picker)
     });
 
     let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
     let side = move |side| move |pixels| edit(VideoEdit::CropSide(side, pixels));
     let crop_sides = row![
-        number(focus, LEFT, "L", left, side(Side::Left)),
-        number(focus, RIGHT, "R", right, side(Side::Right)),
-        number(focus, TOP, "T", top, side(Side::Top)),
-        number(focus, BOTTOM, "B", bottom, side(Side::Bottom)),
+        number(focus, LEFT, "L", "left", left, side(Side::Left)),
+        number(focus, RIGHT, "R", "right", right, side(Side::Right)),
+        number(focus, TOP, "T", "top", top, side(Side::Top)),
+        number(focus, BOTTOM, "B", "bottom", bottom, side(Side::Bottom)),
     ]
     .spacing(8);
 
@@ -501,22 +526,28 @@ pub(super) fn view<'a>(
         let switch = super::switch(focus, BAKE_FEL, baked, move |bake| {
             edit(VideoEdit::BakeFel(bake))
         });
-        let tip = "encode with the FEL composed in · composing every frame takes a while";
-        let switch = widgets::hinted(switch, tip);
+        let hint = "FEL: the full enhancement layer of a profile 7 track · on, the encode starts \
+                    from the picture both layers compose · off, from the base layer alone · a \
+                    MEL adds nothing · composing every frame takes a while";
 
-        super::labelled("Bake FEL", switch)
+        super::labelled("Bake FEL", Some(hint), switch)
     });
 
-    let body = column![header, super::labelled("Codec", codec)]
-        .extend(super::refusals(refused).map(|strip| super::labelled("", strip)))
-        .push(super::labelled(word, quality))
+    let crop_hint = Some(
+        "cuts rows and columns off the picture, such as black bars · L, R, T and B are the \
+         pixels cut off each side, each an even number",
+    );
+    let size_hint = Some("scales the picture down until it fits in the box · it keeps its shape");
+    let body = column![header, super::labelled("Codec", None, codec)]
+        .extend(super::refusals(refused).map(super::indented))
+        .push(super::labelled(word, Some(quality_hint(&scale)), quality))
         .extend(preset)
         .extend(parallelism)
-        .push(super::labelled("Crop", detection_line))
+        .push(super::labelled("Crop", crop_hint, detection_line))
         .push(crop_sides)
         .extend(failure)
-        .push(super::labelled("Size", size))
-        .push(super::labelled("", fit_line))
+        .push(super::labelled("Size", size_hint, size))
+        .push(super::indented(fit_line))
         .extend(bake_fel)
         .spacing(8);
 

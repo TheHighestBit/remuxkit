@@ -6,7 +6,6 @@ use remuxkit_core::tools::{
 
 use crate::focus::Focus;
 use crate::theme::Element;
-use crate::widgets;
 use crate::workbench::Message;
 
 const DECODE_ON: Id = Id::new("processing.decode_on");
@@ -49,10 +48,6 @@ pub(super) fn decode_on_picker<'a>(
     let list = super::picker(focus, DECODE_ON, choices, shown, |choice| {
         Message::PickDecodeOn(choice.decode_on)
     });
-    let list = widgets::hinted(
-        list,
-        "decodes measured, encoded and baked tracks · picks what measures HDR10+ · CPU is slower",
-    );
 
     let elsewhere = (facts.devices.iter())
         .flat_map(|devices| codecs_decoded_elsewhere(devices, facts.picked))
@@ -67,7 +62,11 @@ pub(super) fn decode_on_picker<'a>(
 
     let control = column![list].extend(super::refusals(refused)).spacing(6);
 
-    super::labelled_above("Decode on", control)
+    super::labelled_above(
+        "Decode on",
+        "decodes measured, encoded and baked tracks · picks what measures HDR10+ · CPU is slower",
+        control,
+    )
 }
 
 /// What the default entry decodes on: the GPU that decodes by default.

@@ -16,7 +16,8 @@ use remuxkit_core::spec::{
     Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
     TrackSelection, VideoCodec, VideoEncode, VideoIntents, WrittenInto, bake_measures_hdr10plus,
     carries_hdr10plus, carries_rpu, class_offers, encode_allows_metadata_changes, encode_rules_out,
-    kept_rpus, offers, output_codec, starting_rpu, webm_rules_out, written_stream_targets,
+    ipt_picture, kept_rpus, offers, output_codec, starting_rpu, webm_rules_out,
+    written_stream_targets,
 };
 
 use super::Message;
@@ -538,7 +539,12 @@ fn dolby_vision_facts(
     let offered = offered_targets(probed, video, &set.source, container, files, into_webm);
     let kept_as = kept_rpus(&set, probed, files, codec);
     let name = |target: DvTarget| target.output_name(start_profile, codec, probed);
-    let choice = |target| dolby_vision::TargetChoice::new(target, &offered, kept_as, name);
+    let into_av1 = codec == Some(VideoCodec::Av1);
+    let ipt = ipt_picture(probed).is_some();
+    let choice = |target| {
+        let hint = dolby_vision::target_hint(target, into_av1, ipt);
+        dolby_vision::TargetChoice::new(target, &offered, kept_as, name, hint)
+    };
     // a track without intents may still gain a record
     let unset = VideoIntents::default();
     let intents = video.unwrap_or(&unset);
@@ -891,7 +897,7 @@ fn header_line<'a>(
 
 /// The header's extract pill for the track's `subject`, in the video
 /// class's colour. It is offered while the output carries the metadata,
-/// and stays while set so it can be cleared
+/// and stays while set so it can be cleared. Hovering it shows `hint`
 fn metadata_pill<'a>(
     focus: &Focus,
     id: Id,
@@ -899,12 +905,13 @@ fn metadata_pill<'a>(
     subject: ExtractRef,
     carried: bool,
     message: Message,
+    hint: &'static str,
 ) -> Option<Element<'a, Message>> {
     let set = spec.extracts.iter().any(|e| e.subject() == subject);
 
     (carried || set).then(|| {
         let pill = extract_pill(Some(TrackKind::Video), set, message);
-        focus.control(FocusArea::Right, id, pill)
+        focus.control(FocusArea::Right, id, widgets::hinted(pill, hint))
     })
 }
 
@@ -944,12 +951,25 @@ fn section<'a>(body: impl Into<Element<'a, Message>>, on: bool) -> Element<'a, M
         .into()
 }
 
-/// A control with the name of what it sets on its left
+/// A control with the name of what it sets on its left. Hovering the name
+/// shows `hint`, when there is one
 fn labelled<'a>(
     name: &'static str,
+    hint: Option<&'static str>,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    row![control_name(name).width(LABEL_WIDTH), control.into()]
+    let name = control_name(name).width(LABEL_WIDTH);
+    let name = match hint {
+        Some(hint) => widgets::hinted(name, hint),
+        None => name.into(),
+    };
+
+    row![name, control.into()].spacing(8).align_y(Center).into()
+}
+
+/// A line under a labelled control, in line with the controls
+fn indented<'a>(line: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    row![space().width(LABEL_WIDTH), line.into()]
         .spacing(8)
         .align_y(Center)
         .into()
@@ -1012,12 +1032,13 @@ fn refusals<'a>(
 }
 
 /// A control with the name of what it sets above it. The control gets the
-/// frame's whole width
+/// frame's whole width. Hovering the name shows `hint`
 fn labelled_above<'a>(
     name: &'static str,
+    hint: &'static str,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    column![control_name(name), control.into()]
+    column![widgets::hinted(control_name(name), hint), control.into()]
         .spacing(4)
         .into()
 }
@@ -1049,6 +1070,7 @@ fn picker<'a, 'f, T>(
         on_pick: Rc::new(on_pick),
         placeholder: None,
         opens_dialog: |_| false,
+        hint: None,
         steps: true,
     }
 }
@@ -1065,6 +1087,9 @@ struct Picker<'a, 'f, T> {
     placeholder: Option<&'a str>,
     /// The options that open a file dialog. The arrows step over them
     opens_dialog: fn(&T) -> bool,
+    /// What an option does. The open list shows it beside the option.
+    /// `None` for a picker without hints
+    hint: Option<fn(&T) -> &'static str>,
     /// Whether ←/→ step through the options
     steps: bool,
 }
@@ -1080,6 +1105,13 @@ impl<'a, T> Picker<'a, '_, T> {
     fn opens_dialog(self, opens_dialog: fn(&T) -> bool) -> Self {
         Picker {
             opens_dialog,
+            ..self
+        }
+    }
+
+    fn hint(self, hint: fn(&T) -> &'static str) -> Self {
+        Picker {
+            hint: Some(hint),
             ..self
         }
     }
@@ -1107,6 +1139,7 @@ where
             on_pick,
             placeholder,
             opens_dialog,
+            hint,
             steps,
         } = picker;
         let focus = focus.clone();
@@ -1127,6 +1160,7 @@ where
                 chosen: (chosen.as_ref())
                     .and_then(|chosen| options.iter().position(|o| o == chosen)),
                 opens_dialog: options.iter().map(opens_dialog).collect(),
+                hints: hint.map_or_else(Vec::new, |hint| options.iter().map(hint).collect()),
                 steps,
                 on_pick: {
                     let (options, on_pick) = (options.clone(), on_pick.clone());
@@ -1216,11 +1250,12 @@ fn number_input<'a>(value: u16, on: impl Fn(u16) -> Message + 'a) -> TextInput<'
 }
 
 /// A labelled field for one of a section's offsets or luminances. The keys
-/// reach it as stop `id`
+/// reach it as stop `id`. Hovering the label shows `hint`
 fn number<'a>(
     focus: &Focus,
     id: Id,
     label: &'static str,
+    hint: &'static str,
     value: u16,
     on: impl Fn(u16) -> Message + 'a,
 ) -> Element<'a, Message> {
@@ -1230,6 +1265,7 @@ fn number<'a>(
         .style(theme::text::dim)
         .width(28)
         .align_x(Right);
+    let label = widgets::hinted(label, hint);
     row![
         label,
         focus.field(FocusArea::Right, id, number_input(value, on))
@@ -1342,6 +1378,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 ExtractRef::Rpu(track),
                 carries_rpu(probed, video, &probe.container, into_webm),
                 Message::ExtractRpu(track),
+                "also write the RPUs the output carries to an RPU file",
             );
             dolby_vision::view(track, facts, intents, files, pill, focus)
         }
@@ -1367,6 +1404,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 ExtractRef::Hdr10Plus(track),
                 facts.carried,
                 Message::ExtractHdr10Plus(track),
+                "also write the HDR10+ the output carries to an HDR10+ JSON",
             );
             hdr10plus::view(track, facts, intents, files, pill, focus)
         }

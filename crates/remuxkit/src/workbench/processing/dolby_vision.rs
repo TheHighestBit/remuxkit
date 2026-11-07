@@ -71,6 +71,33 @@ impl RpuSourceChoice {
             RpuSourceChoice::GeneratedFile => Some(HdrFilePurpose::Generate),
         }
     }
+
+    fn hint(&self) -> &'static str {
+        match self {
+            RpuSourceChoice::Track => "keeps the track's own RPUs",
+            RpuSourceChoice::File => {
+                "takes RPUs from an RPU file, one per frame · the track's own RPUs and \
+                 enhancement layer go"
+            }
+            RpuSourceChoice::Generated => "generates RPUs from the track's own HDR10+",
+            RpuSourceChoice::GeneratedFile => "generates RPUs from an HDR10+ JSON",
+            RpuSourceChoice::GeneratedMeasured => {
+                "generates RPUs from HDR10+ measured from the decoded picture · decoding takes a \
+                 while"
+            }
+        }
+    }
+}
+
+/// The hint of the Peak source picker's choice `peak`
+fn peak_hint(peak: &PeakSource) -> &'static str {
+    match peak {
+        PeakSource::Histogram => "the brightest value of the HDR10+ brightness distribution",
+        PeakSource::Histogram99 => "the distribution's last value, usually its 99.98th percentile",
+        PeakSource::MaxScl => "the brightest of MaxSCL, the scene's red, green and blue peaks",
+        PeakSource::MaxSclLuminance => "MaxSCL's red, green and blue peaks as one luminance",
+        PeakSource::BrightestBlock => "the brightest small block of the measured picture",
+    }
 }
 
 /// A choice with `…` opens a file dialog
@@ -91,6 +118,8 @@ impl std::fmt::Display for RpuSourceChoice {
 pub(super) struct TargetChoice {
     target: DvTarget,
     name: String,
+    /// What the target does to the track (`target_hint`)
+    hint: &'static str,
 }
 
 impl TargetChoice {
@@ -106,6 +135,7 @@ impl TargetChoice {
         offered: &[DvTarget],
         kept_as: Option<KeptRpus>,
         name: impl Fn(DvTarget) -> String,
+        hint: &'static str,
     ) -> TargetChoice {
         let taken = |kept: &String| {
             (offered.iter()).any(|&other| other != DvTarget::Keep && name(other) == *kept)
@@ -118,7 +148,41 @@ impl TargetChoice {
             _ => name(target),
         };
 
-        TargetChoice { target, name }
+        TargetChoice { target, name, hint }
+    }
+
+    fn hint(&self) -> &'static str {
+        self.hint
+    }
+}
+
+/// What `target` does to a track. `into_av1` says whether the output's
+/// codec is AV1, where the profiles are named P10. `ipt` says whether the
+/// track's picture is IPT, as a P5 track's is
+pub(super) fn target_hint(target: DvTarget, into_av1: bool, ipt: bool) -> &'static str {
+    match (target, into_av1, ipt) {
+        (DvTarget::Keep, ..) => "keeps the RPUs as they are, apart from the edits below",
+        (DvTarget::Profile81, false, _) => {
+            "plays on most players and falls back to HDR10 · any enhancement layer goes, unless \
+             the encode bakes it in"
+        }
+        (DvTarget::Profile81, true, _) => {
+            "falls back to HDR10 · fewer players play Dolby Vision in AV1 · any enhancement \
+             layer goes, unless the encode bakes it in"
+        }
+        (DvTarget::Profile81Mapped, ..) => {
+            "keeps the RPUs' luma and chroma mapping, which changes the picture"
+        }
+        (DvTarget::Mel, ..) => {
+            "keeps the enhancement layer, emptied · the picture loses what the FEL adds"
+        }
+        (DvTarget::Profile84, ..) => "falls back to HLG, for an HLG picture",
+        (DvTarget::Removed, _, false) => {
+            "removes Dolby Vision · the picture plays as plain HDR10 or HLG"
+        }
+        (DvTarget::Removed, _, true) => {
+            "removes Dolby Vision · this picture then shows in wrong colours"
+        }
     }
 }
 
@@ -138,6 +202,13 @@ enum CmChoice {
 
 impl CmChoice {
     const ALL: [CmChoice; 2] = [CmChoice::V40, CmChoice::V29];
+
+    fn hint(&self) -> &'static str {
+        match self {
+            CmChoice::V40 => "keeps the v4.0 metadata",
+            CmChoice::V29 => "removes the metadata that v4.0 added",
+        }
+    }
 }
 
 impl std::fmt::Display for CmChoice {
@@ -186,6 +257,17 @@ impl Area {
             None => Area::Keep,
             Some(ActiveArea::Crop) => Area::Crop,
             Some(ActiveArea::Offsets { .. }) => Area::Offsets,
+        }
+    }
+
+    fn hint(&self) -> &'static str {
+        match self {
+            Area::Keep => {
+                "keeps the offsets the RPUs carry · an encode's crop and size move them with the \
+                 picture"
+            }
+            Area::Crop => "sets the offsets to zero, for a picture cropped to fill the frame",
+            Area::Offsets => "sets each side in pixels of the output picture",
         }
     }
 }
@@ -264,11 +346,13 @@ pub(super) fn view<'a>(
         },
     )
     .placeholder("none")
-    .opens_dialog(|source| source.file_purpose().is_some());
-    body = body.push(super::labelled("RPU source", source));
+    .opens_dialog(|source| source.file_purpose().is_some())
+    .hint(RpuSourceChoice::hint);
+    let hint = Some("an RPU is the Dolby Vision metadata of one frame");
+    body = body.push(super::labelled("RPU source", hint, source));
     if let Some(path) = dv.source.file() {
         let (name, failure) = super::picked_file(path, files);
-        body = body.push(super::labelled("", name)).extend(failure);
+        body = body.push(super::indented(name)).extend(failure);
     }
 
     if let RpuSource::Hdr10Plus { peak, .. } | RpuSource::MeasuredHdr10Plus { peak } = dv.source {
@@ -278,8 +362,9 @@ pub(super) fn view<'a>(
             .filter(|peak| measured || !peak.needs_measurement())
             .collect::<Vec<_>>();
         let on_peak = move |peak| edit(VideoEdit::Peak(peak));
-        let peak = super::picker(focus, PEAK, peaks, Some(peak), on_peak);
-        body = body.push(super::labelled("Peak source", peak));
+        let peak = super::picker(focus, PEAK, peaks, Some(peak), on_peak).hint(peak_hint);
+        let hint = Some("what gives each generated shot its peak brightness");
+        body = body.push(super::labelled("Peak source", hint, peak));
     }
 
     let target = super::picker(
@@ -288,8 +373,9 @@ pub(super) fn view<'a>(
         facts.targets,
         Some(facts.target),
         move |choice| edit(VideoEdit::Target(choice.target)),
-    );
-    body = body.push(super::labelled("Profile", target));
+    )
+    .hint(TargetChoice::hint);
+    body = body.push(super::labelled("Profile", None, target));
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {
         return super::section(body, on);
@@ -305,8 +391,10 @@ pub(super) fn view<'a>(
             CmChoice::ALL.to_vec(),
             Some(chosen),
             move |cm| edit(VideoEdit::CmVersion(cm == CmChoice::V29)),
-        );
-        body = body.push(super::labelled("CM version", cm));
+        )
+        .hint(CmChoice::hint);
+        let hint = Some("content mapping: how a display fits the picture to its own brightness");
+        body = body.push(super::labelled("CM version", hint, cm));
     }
 
     let current = facts.active_area;
@@ -316,7 +404,9 @@ pub(super) fn view<'a>(
         Area::ALL.to_vec(),
         Some(Area::of(dv.active_area)),
         move |area| edit(VideoEdit::Area(area)),
-    );
+    )
+    .hint(Area::hint);
+    let area_hint = Some("L5: where the picture sits in the frame, inside any black bars");
     body = match dv.active_area {
         Some(ActiveArea::Offsets {
             left,
@@ -325,18 +415,20 @@ pub(super) fn view<'a>(
             bottom,
         }) => {
             let offset = move |side| move |n| edit(VideoEdit::Offset(side, n));
-            body.push(super::labelled("Active area", choice)).push(
-                row![
-                    number(focus, LEFT, "L", left, offset(Side::Left)),
-                    number(focus, RIGHT, "R", right, offset(Side::Right)),
-                    number(focus, TOP, "T", top, offset(Side::Top)),
-                    number(focus, BOTTOM, "B", bottom, offset(Side::Bottom)),
-                ]
-                .spacing(8),
-            )
+            body.push(super::labelled("Active area", area_hint, choice))
+                .push(
+                    row![
+                        number(focus, LEFT, "L", "left", left, offset(Side::Left)),
+                        number(focus, RIGHT, "R", "right", right, offset(Side::Right)),
+                        number(focus, TOP, "T", "top", top, offset(Side::Top)),
+                        number(focus, BOTTOM, "B", "bottom", bottom, offset(Side::Bottom)),
+                    ]
+                    .spacing(8),
+                )
         }
         _ => body.push(super::labelled(
             "Active area",
+            area_hint,
             row![
                 choice,
                 fact(current.map_or_else(|| "none".to_owned(), area))
@@ -357,15 +449,20 @@ pub(super) fn view<'a>(
         Some(chosen),
         move |l6| edit(VideoEdit::Level6(l6 == Level6Choice::Edit)),
     );
+    let l6_hint = Some(
+        "L6: the HDR10 brightness values the RPUs carry · the mastering display's peak and \
+         floor, MaxCLL and MaxFALL",
+    );
     body = match dv.level6 {
         Some(l6) => {
             let value = move |field| move |n| edit(VideoEdit::Luminance(field, n));
-            body.push(super::labelled("L6", choice)).push(
+            body.push(super::labelled("L6", l6_hint, choice)).push(
                 row![
                     number(
                         focus,
                         MAX,
                         "MAX",
+                        "mastering peak, in nits",
                         l6.max_display_mastering_luminance,
                         value(Luminance::Max)
                     ),
@@ -373,6 +470,7 @@ pub(super) fn view<'a>(
                         focus,
                         MIN,
                         "MIN",
+                        "mastering floor, in 0.0001 nits",
                         l6.min_display_mastering_luminance,
                         value(Luminance::Min)
                     ),
@@ -380,6 +478,7 @@ pub(super) fn view<'a>(
                         focus,
                         CLL,
                         "CLL",
+                        "MaxCLL: the brightest pixel, in nits",
                         l6.max_content_light_level,
                         value(Luminance::Cll)
                     ),
@@ -387,6 +486,7 @@ pub(super) fn view<'a>(
                         focus,
                         FALL,
                         "FALL",
+                        "MaxFALL: the brightest frame's average, in nits",
                         l6.max_frame_average_light_level,
                         value(Luminance::Fall)
                     ),
@@ -399,8 +499,8 @@ pub(super) fn view<'a>(
                 .level6
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), level6);
-            body.push(super::labelled("L6", choice))
-                .push(super::labelled("", fact(kept)))
+            body.push(super::labelled("L6", l6_hint, choice))
+                .push(super::indented(fact(kept)))
         }
     };
 

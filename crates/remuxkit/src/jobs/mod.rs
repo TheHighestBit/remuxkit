@@ -718,9 +718,12 @@ fn output_section<'a>(
 
     // Show the appropriate buttons depending on what the spec does
     if controls && (!spec.in_place() || !spec.extracts.is_empty()) {
-        let overwrite = widgets::small_button("overwrite")
-            .on_press(Message::Overwrite(!spec.overwrite))
-            .style(theme::button::pill(spec.overwrite));
+        let overwrite = hinted(
+            widgets::small_button("overwrite")
+                .on_press(Message::Overwrite(!spec.overwrite))
+                .style(theme::button::pill(spec.overwrite)),
+            "replace files already at the paths the job writes",
+        );
         header = header.push(focus.control(Area::Right, OVERWRITE, overwrite));
     }
     if controls && writes_container && !spec.in_place() {

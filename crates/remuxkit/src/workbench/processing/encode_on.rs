@@ -6,7 +6,6 @@ use remuxkit_core::tools::{Devices, EncodeDevice};
 
 use crate::focus::Focus;
 use crate::theme::Element;
-use crate::widgets;
 use crate::workbench::Message;
 
 const ENCODE_ON: Id = Id::new("processing.encode_on");
@@ -98,10 +97,6 @@ pub(super) fn encode_on_picker<'a>(
     })
     .placeholder(encoder.label())
     .without_steps();
-    let list = widgets::hinted(
-        list,
-        "a GPU encodes many times faster · it needs more bytes for the same picture",
-    );
 
     let refused = (facts.devices.iter())
         .flat_map(|devices| &devices.refused)
@@ -113,7 +108,11 @@ pub(super) fn encode_on_picker<'a>(
 
     let control = column![list].extend(super::refusals(refused)).spacing(6);
 
-    super::labelled_above("Encode on", control)
+    super::labelled_above(
+        "Encode on",
+        "a GPU encodes many times faster · it needs more bytes for the same picture",
+        control,
+    )
 }
 
 /// The entries of the `Encode on` picker. `CPU` comes first, then each GPU

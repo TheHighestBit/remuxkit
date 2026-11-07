@@ -104,6 +104,7 @@ pub fn picker_stop<'a, Message: 'a>(
         labels,
         chosen,
         opens_dialog,
+        hints,
         steps,
         on_pick,
     } = choices;
@@ -121,6 +122,7 @@ pub fn picker_stop<'a, Message: 'a>(
             options,
             chosen,
             opens_dialog,
+            hints,
             steps,
             on_pick,
             menu_class: <Theme as menu::Catalog>::default(),
@@ -475,7 +477,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
     }
 
     /// A pick list's own list while the keys opened it, else the content's
-    /// overlay. A pick list's list opens below it wherever it fits there
+    /// overlay. A pick list's list opens below it wherever it fits there.
+    /// The hints of its choices show beside it
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,
@@ -488,23 +491,33 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
             state, children, ..
         } = tree;
         let state = state.downcast_mut::<State>();
-        let list = match &self.picker {
+        let (list, picker, marked) = match &self.picker {
             Some(picker) if state.open && self.flags.takes_keys => {
-                Self::keys_list(picker, state, layout, viewport, translation)
+                let marked = state.marked;
+                let list = Self::keys_list(picker, state, layout, viewport, translation);
+                (list, picker, marked)
             }
             picker => {
                 let content = self.content.as_widget_mut();
                 let overlay =
                     content.overlay(&mut children[0], layout, renderer, viewport, translation);
-                if picker.is_none() {
+                let Some(picker) = picker else {
                     return overlay;
-                }
+                };
 
-                overlay?
+                (overlay?, picker, None)
             }
         };
+        let choices = picker.options.len();
 
-        Some(OpensBelow::wrap(list, layout, translation))
+        Some(OpensBelow::wrap(
+            list,
+            layout,
+            translation,
+            choices,
+            &picker.hints,
+            marked,
+        ))
     }
 }
 

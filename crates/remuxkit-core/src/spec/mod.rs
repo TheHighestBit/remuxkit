@@ -29,14 +29,14 @@ pub use transform::{
     Encode, Hdr10Plus, Intents, KeptRpus, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
     SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
     carries_rpu, class_offers, default_layout, encode_allows_metadata_changes, encode_rules_out,
-    kbps_label, kept_rpus, offers, output_codec, quality_label, starting_rpu,
+    ipt_picture, kbps_label, kept_rpus, offers, output_codec, quality_label, starting_rpu,
     target_for_named_profile, targets, webm_rules_out, written_stream_targets,
 };
 pub(crate) use transform::{
     carries_rpu_or_hdr10plus, drops_own_rpus_for_webm, encode_carries_dynamic_metadata,
     encode_carries_own_hdr10plus, encode_carries_own_rpus, gains_record, has_dolby_vision,
-    has_hdr10plus, implied_dolby_vision, ipt_picture, is_hlg, is_pq, is_wide_gamut,
-    mp4_carry_refusal, rpu_of_source, rpus_without_record, transfer_is, unread_hdr10plus_version,
+    has_hdr10plus, implied_dolby_vision, is_hlg, is_pq, is_wide_gamut, mp4_carry_refusal,
+    rpu_of_source, rpus_without_record, transfer_is, unread_hdr10plus_version,
 };
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
 pub(crate) use video_encode::{CodecEncoder, container_refuses_encode, encodes_video_of};

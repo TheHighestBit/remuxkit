@@ -3,22 +3,26 @@ use std::time::Instant;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::Tree;
-use iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
+use iced::advanced::{Clipboard, Renderer as _, Shell, mouse, overlay, renderer};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::overlay::menu::{self, Menu};
-use iced::{Event, Length, Rectangle, Renderer, Size, Vector};
+use iced::{Event, Length, Point, Rectangle, Renderer, Size, Vector};
 
 use super::{State, Stop};
 use crate::theme::{self, Theme};
 
-/// The choices of a pick list, for its keys
+/// The choices of a pick list. The keys step through them, and its open
+/// list shows their hints
 pub struct Choices<'a, Message> {
     /// Each choice as the list shows it
     pub labels: Vec<String>,
     pub chosen: Option<usize>,
     /// The choices that open a file dialog. ←/→ pass over them
     pub opens_dialog: Vec<bool>,
+    /// What each choice does, one hint per choice, in the list's order.
+    /// Empty for a list without hints
+    pub hints: Vec<&'static str>,
     /// Whether ←/→ and Ctrl+wheel step through the choices. A step picks
     /// each choice it reaches. A list whose pick changes more than its own
     /// value does not step
@@ -40,12 +44,16 @@ impl fmt::Display for Choice {
     }
 }
 
-/// A pick list's choices, and the look of the list its keys open
+/// A pick list's choices, their hints, and the look of the list its keys
+/// open
 pub(super) struct Picker<'a, Message> {
     pub(super) options: Vec<Choice>,
     pub(super) chosen: Option<usize>,
     /// The choices that open a file dialog
     pub(super) opens_dialog: Vec<bool>,
+    /// What each choice does, in the list's order. Empty for a list
+    /// without hints
+    pub(super) hints: Vec<&'static str>,
     /// Whether ←/→ and Ctrl+wheel step through the choices
     pub(super) steps: bool,
     pub(super) on_pick: Box<dyn Fn(usize) -> Message + 'a>,
@@ -244,43 +252,129 @@ impl<Message> Stop<'_, Message> {
 }
 
 /// A pick list's open list. It opens below the pick list wherever it fits
-/// there. iced's own list opens above whenever more of the window is above
+/// there. iced's own list opens above whenever more of the window is above.
+///
+/// A choice's hint shows beside the list. In the list the keys opened, it
+/// is the hint of the choice the keys mark. iced moves that mark to the
+/// row under the pointer. In the list the pointer opened, it is the hint of
+/// the row under the pointer
 pub(super) struct OpensBelow<'b, Message> {
     list: overlay::Element<'b, Message, Theme, Renderer>,
     /// The top of the pick list in the window
     top: f32,
     /// The bottom of the pick list in the window
     bottom: f32,
+    /// How many choices the list has
+    choices: usize,
+    /// What each choice does, in the list's order. Empty for a list without
+    /// hints
+    hints: &'b [&'static str],
+    /// The choice the keys mark. `None` in the list the pointer opened
+    marked: Option<usize>,
+}
+
+/// A choice's hint, and where its box goes beside the choice's row
+struct PlacedHint {
+    hint: &'static str,
+    bounds: Rectangle,
 }
 
 impl<'b, Message: 'b> OpensBelow<'b, Message> {
-    /// `list`, opened on the pick list laid out at `layout`
+    /// `list`, opened on the pick list laid out at `layout`. It holds
+    /// `choices` choices, and the keys mark `marked`
     pub(super) fn wrap(
         list: overlay::Element<'b, Message, Theme, Renderer>,
         layout: Layout<'_>,
         translation: Vector,
+        choices: usize,
+        hints: &'b [&'static str],
+        marked: Option<usize>,
     ) -> overlay::Element<'b, Message, Theme, Renderer> {
         let top = layout.position().y + translation.y;
         let bottom = top + layout.bounds().height;
 
-        overlay::Element::new(Box::new(OpensBelow { list, top, bottom }))
+        overlay::Element::new(Box::new(OpensBelow {
+            list,
+            top,
+            bottom,
+            choices,
+            hints,
+            marked,
+        }))
+    }
+
+    /// The hint to show, and the top of its choice's row in the window.
+    /// `list` is the layout of the open list
+    fn shown_hint(&self, list: Layout<'_>, cursor: mouse::Cursor) -> Option<(&'static str, f32)> {
+        let rows = list.children().next()?.bounds();
+        // a list taller than its room scrolls, and its rows are then not
+        // where they are laid out. The 0.5 takes up rounding
+        if self.hints.is_empty() || rows.height > list.bounds().height + 0.5 {
+            return None;
+        }
+
+        // iced gives every row of the list the same height
+        let row_height = rows.height / self.choices as f32;
+        let row = match self.marked {
+            Some(marked) => marked,
+            None => (cursor.position_in(rows)?.y / row_height) as usize,
+        };
+        let hint = self.hints.get(row)?;
+
+        Some((hint, rows.y + row as f32 * row_height))
+    }
+
+    /// The shown hint in its box. The box goes on the list's left where it
+    /// fits, else on its right. `layout` is the window's, with the list's
+    /// layout as its child
+    fn placed_hint(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+    ) -> Option<PlacedHint> {
+        let window = layout.bounds();
+        let list = layout.children().next()?;
+        let (hint, row_top) = self.shown_hint(list, cursor)?;
+
+        let size = crate::widgets::hint_box_size(renderer, hint);
+        let list_bounds = list.bounds();
+        let left = list_bounds.x - HINT_GAP - size.width;
+        let x = match left >= window.x {
+            true => left,
+            false => (list_bounds.x + list_bounds.width + HINT_GAP).min(window.width - size.width),
+        };
+        let y = row_top.min(window.height - size.height).max(window.y);
+
+        Some(PlacedHint {
+            hint,
+            bounds: Rectangle::new(Point::new(x, y), size),
+        })
     }
 }
 
-impl<Message> overlay::Overlay<Message, Theme, Renderer> for OpensBelow<'_, Message> {
+/// Between the list and a choice's hint
+const HINT_GAP: f32 = 4.0;
+
+impl<'b, Message: 'b> overlay::Overlay<Message, Theme, Renderer> for OpensBelow<'b, Message> {
+    /// The window, with the list's layout as its one child. An overlay at
+    /// the root is drawn in a layer clipped to its layout, and the hint
+    /// shows outside the list
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
         // iced puts the list below where more of the window is below than
         // above. A window this tall has more below
         let taller = bounds.height.max(self.top + self.bottom + 1.0);
         let list = self.list.as_overlay_mut();
         let below = list.layout(renderer, Size::new(bounds.width, taller));
-        if below.bounds().height <= bounds.height - self.bottom {
-            return below;
-        }
+        let list = match below.bounds().height <= bounds.height - self.bottom {
+            true => below,
+            false => list.layout(renderer, bounds),
+        };
 
-        list.layout(renderer, bounds)
+        layout::Node::with_children(bounds, vec![list])
     }
 
+    /// The list, then the shown hint beside it
     fn draw(
         &self,
         renderer: &mut Renderer,
@@ -289,7 +383,21 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for OpensBelow<'_, Mess
         layout: Layout<'_>,
         cursor: mouse::Cursor,
     ) {
-        (self.list.as_overlay()).draw(renderer, theme, style, layout, cursor);
+        let Some(list) = layout.children().next() else {
+            return;
+        };
+
+        (self.list.as_overlay()).draw(renderer, theme, style, list, cursor);
+        let Some(hint) = self.placed_hint(layout, cursor, renderer) else {
+            return;
+        };
+
+        // a layer of its own keeps the list's text from being drawn over the
+        // box
+        let room = crate::widgets::shadow_room();
+        renderer.with_layer(hint.bounds.expand(room), |renderer| {
+            crate::widgets::draw_hint_box(renderer, theme, style, hint.hint, hint.bounds);
+        });
     }
 
     fn update(
@@ -301,16 +409,30 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for OpensBelow<'_, Mess
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
-        (self.list.as_overlay_mut()).update(event, layout, cursor, renderer, clipboard, shell);
+        if let Some(list) = layout.children().next() {
+            (self.list.as_overlay_mut()).update(event, list, cursor, renderer, clipboard, shell);
+        }
     }
 
+    /// The hint's box takes the pointer, so nothing under it lights up or
+    /// takes a press. A press there closes the list
     fn mouse_interaction(
         &self,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        (self.list.as_overlay()).mouse_interaction(layout, cursor, renderer)
+        let Some(list) = layout.children().next() else {
+            return mouse::Interaction::None;
+        };
+
+        let over_hint = (self.placed_hint(layout, cursor, renderer))
+            .is_some_and(|hint| cursor.is_over(hint.bounds));
+        if over_hint {
+            return mouse::Interaction::Idle;
+        }
+
+        (self.list.as_overlay()).mouse_interaction(list, cursor, renderer)
     }
 }
 

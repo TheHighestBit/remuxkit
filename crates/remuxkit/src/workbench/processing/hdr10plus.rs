@@ -22,6 +22,16 @@ impl Hdr10PlusChoice {
         Hdr10PlusChoice::File,
         Hdr10PlusChoice::Measure,
     ];
+
+    fn hint(&self) -> &'static str {
+        match self {
+            Hdr10PlusChoice::Drop => "removes the track's HDR10+",
+            Hdr10PlusChoice::File => "takes the HDR10+ from an HDR10+ JSON",
+            Hdr10PlusChoice::Measure => {
+                "measures the HDR10+ from the decoded picture · decoding takes a while"
+            }
+        }
+    }
 }
 
 /// `file…` opens a file dialog
@@ -120,14 +130,15 @@ pub(super) fn view<'a>(
             },
         )
         .placeholder("none")
-        .opens_dialog(|choice| *choice == Hdr10PlusChoice::File);
+        .opens_dialog(|choice| *choice == Hdr10PlusChoice::File)
+        .hint(Hdr10PlusChoice::hint);
         line = line.push(choice);
     }
 
-    let mut body = column![header, super::labelled("Metadata", line)].spacing(8);
+    let mut body = column![header, super::labelled("Metadata", None, line)].spacing(8);
     if let Some(path) = set.file() {
         let (name, failure) = super::picked_file(path, files);
-        body = body.push(super::labelled("", name)).extend(failure);
+        body = body.push(super::indented(name)).extend(failure);
     }
 
     super::section(body, on)

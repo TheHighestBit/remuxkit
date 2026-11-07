@@ -1585,7 +1585,7 @@ pub(crate) fn gains_record(video: &VideoTrack, written_into: WrittenInto) -> boo
 /// The profile of `video` when its picture is IPT: P5, or P10.0 in AV1. Only
 /// RPUs of profile 5 describe such a picture. The track's record says so, or
 /// else its first RPU. `None` for any other picture
-pub(crate) fn ipt_picture(video: &VideoTrack) -> Option<DvProfile> {
+pub fn ipt_picture(video: &VideoTrack) -> Option<DvProfile> {
     let recorded = video.hdr.dolby_vision_profile();
     if let Some(profile) = recorded.filter(|p| p.said_by_rpus() == DvProfile::P5) {
         return Some(profile);

@@ -218,7 +218,8 @@ pub(super) fn view<'a>(
     ]
     .spacing(6)
     .align_y(Center);
-    let shift = super::labelled("Shift", shift);
+    let hint = Some("moves the timing later, in milliseconds · a negative number moves it earlier");
+    let shift = super::labelled("Shift", hint, shift);
     // audio plays its samples at their own rate, so a shift is all it takes
     if !TrackSync::can_stretch(kind) {
         return super::section(column![header, shift].spacing(8), true);
@@ -239,11 +240,17 @@ pub(super) fn view<'a>(
     )
     .placeholder("subtitle → video");
 
+    let stretch_hint = Some(
+        "multiplies every timestamp, for a subtitle that drifts further off as it plays · \
+         25/23.976 fits a 25 fps subtitle to a 23.976 fps video",
+    );
+    let frame_rate_hint =
+        Some("types in the stretch for a subtitle timed for one frame rate on a video of another");
     let body = column![
         header,
         shift,
-        super::labelled("Stretch", stretch),
-        super::labelled("Frame rate", presets),
+        super::labelled("Stretch", stretch_hint, stretch),
+        super::labelled("Frame rate", frame_rate_hint, presets),
     ]
     .spacing(8);
     super::section(body, true)

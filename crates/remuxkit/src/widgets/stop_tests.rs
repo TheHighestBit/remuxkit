@@ -182,6 +182,7 @@ fn a_picker_steps_opens_marks_and_picks() {
         labels: vec!["a".into(), "file…".into(), "c".into()],
         chosen: Some(0),
         opens_dialog: vec![false, true, false],
+        hints: Vec::new(),
         steps: true,
         on_pick: Box::new(|index| index),
     };
@@ -228,6 +229,7 @@ fn a_picker_without_steps_picks_from_its_open_list_alone() {
         labels: vec!["a".into(), "b".into()],
         chosen: Some(0),
         opens_dialog: vec![false, false],
+        hints: Vec::new(),
         steps: false,
         on_pick: Box::new(|index| index),
     };
@@ -263,6 +265,7 @@ fn ctrl_wheel_steps_only_a_picker_that_steps() {
             labels: vec!["a".into(), "b".into()],
             chosen: Some(0),
             opens_dialog: vec![false, false],
+            hints: Vec::new(),
             steps,
             on_pick: Box::new(|index| index),
         };

@@ -12,9 +12,12 @@ mod stop_tests;
 use std::time::Duration;
 
 use iced::advanced::text::{Paragraph as _, Renderer as TextRenderer, Text};
+use iced::advanced::{Renderer as _, renderer};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
 use iced::widget::{Button, button, container, row, space, stack, text, tooltip};
-use iced::{Center, Color, Fill, Font, Padding, Renderer, Shrink, Size, alignment};
+use iced::{
+    Center, Color, Fill, Font, Padding, Rectangle, Renderer, Shrink, Size, Vector, alignment,
+};
 
 pub use cover::cover;
 pub use inert::inert;
@@ -91,7 +94,7 @@ pub fn tipped<'a, Message: 'a>(
     tip: Option<String>,
 ) -> Element<'a, Message> {
     match tip {
-        Some(tip) => floating(body, mono(tip).wrapping(Wrapping::WordOrGlyph).into()),
+        Some(tip) => floating(body, tip_box(mono(tip).wrapping(Wrapping::WordOrGlyph))),
         None => body,
     }
 }
@@ -101,27 +104,107 @@ pub fn hinted<'a, Message: 'a>(
     body: impl Into<Element<'a, Message>>,
     hint: impl Into<String>,
 ) -> Element<'a, Message> {
-    let hint = text(hint.into())
+    floating(body.into(), hint_box(hint))
+}
+
+/// A hint's words in a tooltip's box. The words wrap at [`HINT_WIDTH`]
+fn hint_box<'a, Message: 'a>(hint: impl Into<String>) -> Element<'a, Message> {
+    let words = text(hint.into())
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph);
 
-    floating(body.into(), hint.into())
+    tip_box(container(words).max_width(HINT_WIDTH))
 }
 
-/// `tip` in its box under `body` while the pointer rests on it. The box is
-/// drawn over a list open under `body`
+/// The widest a hint's words run before they wrap
+const HINT_WIDTH: f32 = 320.0;
+
+/// Between a tooltip's box and what it holds
+const TIP_PADDING: f32 = 8.0;
+
+/// `content` in a tooltip's box
+fn tip_box<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(TIP_PADDING)
+        .style(theme::container::tooltip)
+        .into()
+}
+
+/// `content`, a hint's words, set as [`hint_box`] sets them in `font`
+fn hint_words<T>(content: T, font: Font) -> Text<T> {
+    Text {
+        content,
+        bounds: Size::new(HINT_WIDTH, f32::INFINITY),
+        size: theme::text::SMALL.into(),
+        line_height: LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: Shaping::default(),
+        wrapping: Wrapping::WordOrGlyph,
+    }
+}
+
+/// The size of the box [`draw_hint_box`] draws `hint` in
+fn hint_box_size(renderer: &Renderer, hint: &str) -> Size {
+    let words = hint_words(hint, renderer.default_font());
+    let words = <Renderer as TextRenderer>::Paragraph::with_text(words).min_bounds();
+
+    words.expand(Size::new(2.0 * TIP_PADDING, 2.0 * TIP_PADDING))
+}
+
+/// Draws `hint` in a box at `bounds`, as [`hint_box`] shows it. An overlay
+/// draws its hints this way. The renderer keeps only a weak hold on a
+/// laid-out paragraph. A paragraph that an overlay lays out is dropped
+/// with the overlay, before the frame is rendered, so its words never
+/// show. The renderer keeps its own copy of words given to `fill_text`
+fn draw_hint_box(
+    renderer: &mut Renderer,
+    theme: &Theme,
+    style: &renderer::Style,
+    hint: &str,
+    bounds: Rectangle,
+) {
+    let look = theme::container::tooltip(theme);
+    let quad = renderer::Quad {
+        bounds,
+        border: look.border,
+        shadow: look.shadow,
+        ..renderer::Quad::default()
+    };
+    let background = look.background.unwrap_or(Color::TRANSPARENT.into());
+    renderer.fill_quad(quad, background);
+
+    // the renderer multiplies the words' bounds by a matrix. An endless
+    // height makes the width NaN, and every glyph then wraps
+    let words = Text {
+        bounds: Size::new(HINT_WIDTH, bounds.height),
+        ..hint_words(hint.to_owned(), renderer.default_font())
+    };
+    let at = bounds.position() + Vector::new(TIP_PADDING, TIP_PADDING);
+    let color = look.text_color.unwrap_or(style.text_color);
+    renderer.fill_text(words, at, color, bounds);
+}
+
+/// How far a tooltip's shadow reaches past its box
+fn shadow_room() -> f32 {
+    let shadow = theme::float_shadow();
+
+    shadow.blur_radius + shadow.offset.y
+}
+
+/// `tip`, already in a tooltip's box, under `body` while the pointer rests
+/// on it. The box is drawn over a list open under `body`
 fn floating<'a, Message: 'a>(
     body: Element<'a, Message>,
     tip: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let tip = container(tip).padding(8).style(theme::container::tooltip);
     // a stack draws each child after its first in a layer of its own. In a
     // shared layer, the list's text is drawn over the tooltip's box. The
     // layer must clip to the stack, since the tooltip draws it in an endless
     // viewport, and a layer that large loses its text. The stack leaves room
     // for the box's shadow
-    let shadow = theme::float_shadow();
-    let room = shadow.blur_radius + shadow.offset.y;
+    let room = shadow_room();
     let tip = stack![container(tip).padding(room)]
         .push_under(space())
         .clip(true);
