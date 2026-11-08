@@ -77,12 +77,7 @@ pub(super) fn check(
         ));
     }
 
-    // a crop changes the picture's shape, and a scale keeps it
-    let cropped_size = match encode.crop {
-        Some(crop) => crop.cropped_size(shown_width, shown_height),
-        None => (shown_width, shown_height),
-    };
-    let expected = display_aspect(source.sample_aspect, cropped_size);
+    let expected = display_aspect_of_encode(source, encode);
     let actual = display_aspect(written.sample_aspect, written_size);
     if let (Some(expected), Some(actual)) = (expected, actual)
         && (actual / expected - 1.0).abs() > DISPLAY_ASPECT_SLACK
@@ -268,6 +263,19 @@ fn push_if_different<T: PartialEq + ToString>(
     {
         out.push(diverged(field, expected.to_string(), actual.to_string()));
     }
+}
+
+/// The shown width over the shown height of the picture `encode` makes of
+/// `source`. A crop changes the picture's shape, and a scale keeps it.
+/// `None` when the shape of the source's pixels is unknown
+pub(super) fn display_aspect_of_encode(source: &VideoTrack, encode: &VideoEncode) -> Option<f64> {
+    let (width, height) = source.shown_size();
+    let cropped_size = match encode.crop {
+        Some(crop) => crop.cropped_size(width, height),
+        None => (width, height),
+    };
+
+    display_aspect(source.sample_aspect, cropped_size)
 }
 
 /// The shown width over the shown height of a `width` by `height`

@@ -1257,11 +1257,10 @@ pub(super) mod tests {
             Some(NVIDIA_VENDOR_ID),
             Some(AMD_VENDOR_ID),
         );
-        // Quick Sync's AV1 is offered on Windows alone. NVENC's waits for
-        // an RTX 40 or 50. AMF and Vulkan have no AV1 encoder
+        // Quick Sync's AV1 is offered on Windows alone. AMF and Vulkan have
+        // no AV1 encoder
         let hevc_alone = [
             (Platform::Linux, intel, VideoEncoder::Qsv),
-            (Platform::Windows, nvidia, VideoEncoder::Nvenc),
             (Platform::Windows, amd, VideoEncoder::Amf),
             (Platform::Windows, amd, VideoEncoder::Vulkan),
             // a GPU of an unknown vendor

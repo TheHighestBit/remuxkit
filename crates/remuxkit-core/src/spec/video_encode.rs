@@ -297,14 +297,16 @@ impl VideoEncoder {
 
     /// Whether remuxkit offers encodes of `codec` by the encoder on
     /// `platform`. Every encoder of HEVC is offered. A GPU's AV1 is offered
-    /// on a platform where it was tried on a GPU. Whether the encoder runs
-    /// on the platform at all shows when a job starts
+    /// on a platform where it was tried on a GPU. NVENC's AV1 was tried on
+    /// Windows alone. On Linux it takes the route of NVENC's HEVC there.
+    /// Whether the encoder runs on the platform at all shows when a job
+    /// starts
     pub(crate) fn offered_on(self, codec: VideoCodec, platform: Platform) -> bool {
         match (self, codec, platform) {
             (_, VideoCodec::Hevc, _) | (VideoEncoder::Cpu, VideoCodec::Av1, _) => true,
             (VideoEncoder::Qsv, VideoCodec::Av1, Platform::Windows) => true,
-            // TODO: NVENC's AV1 on Windows, once tried on an RTX 40 or 50.
-            // Every GPU's AV1 on Linux, once tried there
+            (VideoEncoder::Nvenc, VideoCodec::Av1, Platform::Windows | Platform::Linux) => true,
+            // TODO: Every other GPU's AV1 on Linux, once tried there
             (_, VideoCodec::Av1, _) => false,
         }
     }
@@ -364,9 +366,11 @@ impl VideoEncoder {
             // a GPU encoder's start keeps as much of the picture as x265
             // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
             (VideoEncoder::Nvenc, VideoCodec::Hevc) => lower_keeps_more("CQ", 1..=51, 22),
-            // AV1's CQ runs to 63
-            // TODO: NVENC's AV1 start, measured on an RTX 40 or 50
-            (VideoEncoder::Nvenc, VideoCodec::Av1) => lower_keeps_more("CQ", 1..=63, 27),
+            // AV1's CQ runs to 63. By XPSNR, NVENC's AV1 on an RTX 5060
+            // matched x265 `slow` at CRF 18 on three clips, 4K PQ, 3840x1920
+            // PQ and 1080p SDR, at a CQ of 32.4, 25.7 and 22.8. The start is
+            // their mean, rounded toward more quality
+            (VideoEncoder::Nvenc, VideoCodec::Av1) => lower_keeps_more("CQ", 1..=63, 26),
             (VideoEncoder::Amf, _) => lower_keeps_more("QP", 0..=51, 17),
             (VideoEncoder::Vulkan, _) => lower_keeps_more("QP", 0..=51, 16),
             // on an Intel GPU, VA-API reads this number as an ICQ.
@@ -830,7 +834,7 @@ mod tests {
         };
         let [cpu, nvenc, amf, vulkan, vaapi, qsv, videotoolbox] = VideoEncoder::ALL.map(av1);
         assert_eq!(cpu, (Some("libsvtav1"), "CRF", 1..=63, 25));
-        assert_eq!(nvenc, (Some("av1_nvenc"), "CQ", 1..=63, 27));
+        assert_eq!(nvenc, (Some("av1_nvenc"), "CQ", 1..=63, 26));
         assert_eq!(vaapi, (Some("av1_vaapi"), "ICQ", 1..=51, 17));
         assert_eq!(qsv, (Some("av1_qsv"), "ICQ", 1..=51, 17));
         for (ffmpeg_encoder, ..) in [amf, vulkan, videotoolbox] {
@@ -850,13 +854,16 @@ mod tests {
         let both = [true, true];
 
         let [cpu, nvenc, amf, vulkan, vaapi, qsv, videotoolbox] = offered_on(Platform::Windows);
-        assert_eq!([cpu, qsv], [both; 2]);
-        assert_eq!([nvenc, amf, vulkan, vaapi, videotoolbox], [hevc_alone; 5]);
-        for platform in [Platform::Linux, Platform::MacOs] {
-            let [cpu, rest @ ..] = offered_on(platform);
-            assert_eq!(cpu, both);
-            assert_eq!(rest, [hevc_alone; 6], "{platform:?}");
-        }
+        assert_eq!([cpu, nvenc, qsv], [both; 3]);
+        assert_eq!([amf, vulkan, vaapi, videotoolbox], [hevc_alone; 4]);
+
+        let [cpu, nvenc, amf, vulkan, vaapi, qsv, videotoolbox] = offered_on(Platform::Linux);
+        assert_eq!([cpu, nvenc], [both; 2]);
+        assert_eq!([amf, vulkan, vaapi, qsv, videotoolbox], [hevc_alone; 5]);
+
+        let [cpu, rest @ ..] = offered_on(Platform::MacOs);
+        assert_eq!(cpu, both);
+        assert_eq!(rest, [hevc_alone; 6]);
 
         // an offered encode has an encoder
         for platform in Platform::ALL {

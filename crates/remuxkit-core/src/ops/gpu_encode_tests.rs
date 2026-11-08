@@ -535,10 +535,11 @@ fn gpu_a_profile_7_source_is_baked_into_av1_on_each_gpu_encoder() {
 /// to AV1 on each, through the copy and through mkvmerge's route, once
 /// with its static values in its frames and once in its Matroska header
 /// alone. A synced audio track takes the job to mkvmerge's route. The job
-/// names the GPU encoder, runs no pass on the stream, and the output
-/// passes its verify, which reads the siting and the static values in the
-/// AV1 stream. The stream holds the source's display, its light level and
-/// its top-left siting. It holds no dynamic metadata the encoder made up
+/// names the GPU encoder. Only NVENC's stream takes a pass, which writes
+/// its static values. The output passes its verify, which reads the siting
+/// and the static values in the AV1 stream. The stream holds the source's
+/// display, its light level and its top-left siting. It holds no dynamic
+/// metadata the encoder made up
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
@@ -575,12 +576,14 @@ fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
 
                 let (events, report) = run_job(&runtime, &tools, &spec, &case);
                 assert_ran_clean_on(encoder, &events, &report, &case);
-                // the encode, and mkvmerge on its route. No pass writes into
-                // the stream
+                // the encode, and mkvmerge on its route. There NVENC's pass
+                // is a step of its own. The copy runs it inside its one step
                 let steps = (events.iter())
                     .filter(|event| matches!(event, JobEvent::Step(_)))
                     .count();
-                assert_eq!(steps, if synced { 2 } else { 1 }, "{case}: {events:?}");
+                let pass = usize::from(synced && encoder == VideoEncoder::Nvenc);
+                let expected = if synced { 2 + pass } else { 1 };
+                assert_eq!(steps, expected, "{case}: {events:?}");
 
                 let encoded = runtime
                     .block_on(probe::probe_with(&tools, &output))

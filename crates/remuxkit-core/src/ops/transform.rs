@@ -12,7 +12,7 @@ use super::mkvmerge_move::{
 };
 use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
-use super::video_encode_check::FRAME_RATE_SLACK;
+use super::video_encode_check::{FRAME_RATE_SLACK, display_aspect_of_encode};
 use super::{Step, encode, patch_gpu_stream};
 use crate::backends::{ffmpeg, mkvmerge};
 use crate::changes;
@@ -1474,7 +1474,12 @@ pub(crate) fn lower(
                 video = encoded_from;
             }
 
+            // AV1 holds no shape of a pixel, so an IVF file loses it
+            let display_size = (converted.format == StreamFormat::Ivf)
+                .then(|| display_size_of_encode(&video, encode))
+                .flatten();
             describe_as_encoded(&mut video, encode);
+            video.display_size = display_size;
             // ffmpeg's track entry holds the light level of the frames its
             // encoder reads. The frames of a GPU's AV1 lose theirs. A pass
             // writes the light level of `from_level6` into its stream
@@ -1644,6 +1649,19 @@ fn describe_as_encoded(video: &mut VideoTrack, encode: VideoEncode) {
     if let Some(header) = &mut video.header {
         header.default_duration = None;
     }
+}
+
+/// The display size of the track `encode` makes of `video`. Its height is
+/// the encoded picture's. Its width shows the cropped picture in the shape
+/// of its pixels, in whole pixels. `None` for square pixels, or pixels of
+/// an unknown shape
+fn display_size_of_encode(video: &VideoTrack, encode: VideoEncode) -> Option<(u32, u32)> {
+    video.sample_aspect.filter(|pixel| pixel.num != pixel.den)?;
+    let aspect = display_aspect_of_encode(video, &encode)?;
+    let (shown_width, shown_height) = video.shown_size();
+    let (_, height) = encode.picture_size(shown_width, shown_height);
+
+    Some(((aspect * f64::from(height)).round() as u32, height))
 }
 
 /// Gives the header of `video` the light level of `hdr10`, where it holds

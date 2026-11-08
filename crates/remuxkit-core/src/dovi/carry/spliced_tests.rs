@@ -62,7 +62,7 @@ fn started(carry: &Carry) -> SplicedCarry<&'static str> {
 
 #[test]
 fn a_returned_frame_takes_the_static_values_alone_as_it_comes() {
-    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH);
+    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Hevc);
     assert!(spliced.rewrite(&hevc_frame(&[AUD, IDR])).is_err());
 
     spliced
@@ -81,8 +81,36 @@ fn a_returned_frame_takes_the_static_values_alone_as_it_comes() {
 }
 
 #[test]
+fn a_returned_av1_frame_takes_the_static_values_alone_after_its_sequence_header() {
+    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Av1);
+    let patched = spliced
+        .encoded_codec_private(&av1c(0, &[sequence_header()]))
+        .unwrap();
+    assert_eq!(patched, None, "the av1C stays as ffmpeg wrote it");
+
+    // the encoder's own values go from every unit
+    let own = static_hdr10_obus(ENCODERS_LIGHT_LEVEL);
+    let written = static_hdr10_obus(P3_1000_HDR10);
+    let key = unit(&[&[sequence_header()], &own[..], &[shown()]].concat());
+    assert_eq!(
+        spliced.rewrite(&key).unwrap(),
+        unit(&[&[sequence_header()], &written[..], &[shown()]].concat())
+    );
+    let inter = unit(&[&own[..], &[shown()]].concat());
+    assert_eq!(spliced.rewrite(&inter).unwrap(), unit(&[shown()]));
+
+    // a patch without static values leaves the encoder's own
+    let no_values = crate::gpu_stream::GpuStreamPatch {
+        static_hdr10: None,
+        sps_colour: None,
+    };
+    let mut spliced = SplicedGpuStreamPatch::new(no_values, VideoCodec::Av1);
+    assert_eq!(spliced.rewrite(&key).unwrap(), key);
+}
+
+#[test]
 fn the_codec_private_of_an_amf_encode_takes_the_sources_siting() {
-    let mut spliced = SplicedGpuStreamPatch::new(TOPLEFT_PATCH);
+    let mut spliced = SplicedGpuStreamPatch::new(TOPLEFT_PATCH, VideoCodec::Hevc);
     let hvcc = hvcc(&[VPS, AMF_SPS, PPS]);
     let patched = spliced.encoded_codec_private(&hvcc).unwrap();
     let patched = patched.expect("the record takes the colour");
@@ -101,7 +129,7 @@ fn the_codec_private_of_an_amf_encode_takes_the_sources_siting() {
     assert_eq!(carried.encoded_codec_private(&hvcc).unwrap(), Some(patched));
 
     // the static values alone leave the record as it is
-    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH);
+    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Hevc);
     assert_eq!(spliced.encoded_codec_private(&hvcc).unwrap(), None);
 }
 

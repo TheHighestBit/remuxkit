@@ -212,8 +212,10 @@ impl PipedEncode {
             rewrite: carry
                 .map(|carry| FrameRewrite::Carry(Box::new(carry)))
                 .or_else(|| {
-                    let patch = encoding.gpu_stream_patch.map(SplicedGpuStreamPatch::new);
-                    patch.map(FrameRewrite::GpuStreamPatch)
+                    let patch = (encoding.gpu_stream_patch).zip(encoding.encoder);
+                    let spliced = patch
+                        .map(|(patch, encoder)| SplicedGpuStreamPatch::new(patch, encoder.codec));
+                    spliced.map(FrameRewrite::GpuStreamPatch)
                 }),
             fed_block_count: 0,
             returned_block_count: 0,

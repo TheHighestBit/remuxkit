@@ -8,9 +8,13 @@ use super::obu::{
     SequenceHeader, TEMPORAL_DELIMITER, starts_with_temporal_delimiter, with_size_fields,
 };
 use super::writer::{UnitTime, UnitWriter};
-use super::{CHUNK, Failure, Nal, Progress, TemporalUnit, TemporalUnitBuf, clock_text, plural};
+use super::{
+    CHUNK, Failure, Nal, Progress, TemporalUnit, TemporalUnitBuf, clock_text, frame_rate_fraction,
+    plural,
+};
 use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
 use crate::ops::STAGING_SUFFIX;
+use crate::probe::VideoTrack;
 
 const SIGNATURE: &[u8; 4] = b"DKIF";
 
@@ -152,6 +156,34 @@ fn frame_steps(rate: u32, scale: u32, earliest: u64, time: u64) -> Option<u64> {
     }
 
     u64::try_from(nearest_step(earliest) + steps_since_earliest).ok()
+}
+
+/// The frame rate of `video` as a numerator and a denominator, when its
+/// frames can be counted in it before they are read. The rate is a common
+/// one. Another may be a DefaultDuration rounded to the millisecond, and the
+/// frames would drift off its steps. The frames fill its steps over the
+/// track's length, as `most_empty_steps_at_a_frame_rate` asks. A variable
+/// frame rate's frames do not. A track without a frame count or a length
+/// declares a DefaultDuration of one frame of the rate instead. `None`
+/// otherwise
+pub(crate) fn constant_frame_rate(video: &VideoTrack) -> Option<(u32, u32)> {
+    let (rate, scale) =
+        frame_rate_fraction(video).filter(|rate| COMMON_FRAME_RATES.contains(rate))?;
+    let constant = match (video.common.frames, video.common.duration_secs) {
+        (Some(frames), Some(length)) => {
+            let steps = (length * f64::from(rate) / f64::from(scale)).round() as u64;
+
+            steps.abs_diff(frames) <= most_empty_steps_at_a_frame_rate(frames as usize)
+        }
+        _ => {
+            let declared = video.header.as_ref()?.default_duration?;
+            let frame_nanos = u64::from(scale) * 1_000_000_000 / u64::from(rate);
+
+            u128::from(frame_nanos.abs_diff(declared)) <= STEP_SLACK_NANOS
+        }
+    };
+
+    constant.then_some((rate, scale))
 }
 
 /// The rate and the scale of an IVF header for frames at `times`

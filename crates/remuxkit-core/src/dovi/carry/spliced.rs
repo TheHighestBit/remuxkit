@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
-use super::super::Failure;
 use super::super::matroska::{Record, hvcc_with_sps_colour, units};
-use super::super::obu::SequenceHeader;
+use super::super::obu::{self, SequenceHeader};
 use super::super::writer::FrameWriter;
+use super::super::{Failure, ObuBuf};
 use super::{
     Carry, Carrying, FrameMetadata, SourceTimeCount, UnitPatch, failed, nearest_millis, write_unit,
 };
@@ -260,59 +260,97 @@ impl<B> SplicedCarry<B> {
 /// The track's encode carries nothing dynamic. Each frame the encode
 /// returns is rewritten as it comes
 pub(crate) struct SplicedGpuStreamPatch {
-    patch: UnitPatch,
-    /// Bytes in front of every NAL unit of an encoded frame, and the
-    /// writer of the rewritten frames. `None` until the encoded track's
-    /// CodecPrivate is given
-    encoded: Option<(usize, FrameWriter)>,
-    /// The next returned frame's number in decode order. Frame 0 takes the
-    /// static values whatever its type
-    rewritten: u64,
+    frames: PatchedFrames,
+}
+
+/// How a patch goes into the frames of an encoded track, by the track's
+/// codec
+enum PatchedFrames {
+    Hevc {
+        patch: UnitPatch,
+        /// Bytes in front of every NAL unit of an encoded frame, and the
+        /// writer of the rewritten frames. `None` until the encoded track's
+        /// CodecPrivate is given
+        encoded: Option<(usize, FrameWriter)>,
+        /// The next returned frame's number in decode order. Frame 0 takes
+        /// the static values whatever its type
+        rewritten: u64,
+    },
+    Av1 {
+        /// The metadata OBUs of the patch's static HDR10 values. `None`
+        /// leaves the encoder's own
+        static_hdr10: Option<Vec<ObuBuf>>,
+    },
 }
 
 impl SplicedGpuStreamPatch {
-    pub(crate) fn new(patch: GpuStreamPatch) -> SplicedGpuStreamPatch {
-        SplicedGpuStreamPatch {
-            patch: UnitPatch::of(patch),
-            encoded: None,
-            rewritten: 0,
-        }
+    /// The writing of `patch` into an encoded track of `codec`
+    pub(crate) fn new(patch: GpuStreamPatch, codec: VideoCodec) -> SplicedGpuStreamPatch {
+        let frames = match codec {
+            VideoCodec::Hevc => PatchedFrames::Hevc {
+                patch: UnitPatch::of(patch),
+                encoded: None,
+                rewritten: 0,
+            },
+            VideoCodec::Av1 => PatchedFrames::Av1 {
+                static_hdr10: patch.static_hdr10.map(obu::static_hdr10_obus),
+            },
+        };
+
+        SplicedGpuStreamPatch { frames }
     }
 
-    /// Takes `hvcc`, the CodecPrivate of the encoded track. It says how an
-    /// encoded frame is split into NAL units. Returns `hvcc` with the SPS
-    /// colour written into it. `None` when the patch has no SPS colour
+    /// Takes `codec_private`, the CodecPrivate of the encoded track. An
+    /// hvcC says how an encoded frame is split into NAL units. Returns it
+    /// with the SPS colour written into it, and `None` when the patch has
+    /// no SPS colour. An av1C is kept as it is, and `None` is returned
     pub(crate) fn encoded_codec_private(
         &mut self,
-        hvcc: &[u8],
+        codec_private: &[u8],
     ) -> Result<Option<Vec<u8>>, Failure> {
-        self.encoded = Some(encoded_frames(hvcc)?);
+        match &mut self.frames {
+            PatchedFrames::Hevc { patch, encoded, .. } => {
+                *encoded = Some(encoded_frames(codec_private)?);
 
-        patched_codec_private(hvcc, Some(&self.patch))
+                patched_codec_private(codec_private, Some(&*patch))
+            }
+            PatchedFrames::Av1 { .. } => Ok(None),
+        }
     }
 
     /// `frame`, the next frame the encode returned, with the patch written
     /// into it
     pub(crate) fn rewrite(&mut self, frame: Frame) -> Result<FrameBuf, Failure> {
-        let Some((length_size, frames)) = &mut self.encoded else {
-            return Err(failed(NO_ENCODED_CODEC_PRIVATE));
-        };
+        match &mut self.frames {
+            PatchedFrames::Hevc {
+                patch,
+                encoded,
+                rewritten,
+            } => {
+                let Some((length_size, frames)) = encoded else {
+                    return Err(failed(NO_ENCODED_CODEC_PRIVATE));
+                };
 
-        let nals = units(frame, *length_size);
-        let patch = Some(&self.patch);
-        write_unit(
-            frames,
-            self.rewritten,
-            &nals,
-            &FrameMetadata::default(),
-            patch,
-        )?;
-        self.rewritten += 1;
-        let Some((_, rewritten)) = frames.take().next() else {
-            return Err(failed("the pass wrote no frame for an encoded frame"));
-        };
+                let nals = units(frame, *length_size);
+                write_unit(
+                    frames,
+                    *rewritten,
+                    &nals,
+                    &FrameMetadata::default(),
+                    Some(&*patch),
+                )?;
+                *rewritten += 1;
+                let Some((_, written)) = frames.take().next() else {
+                    return Err(failed("the pass wrote no frame for an encoded frame"));
+                };
 
-        Ok(rewritten)
+                Ok(written)
+            }
+            PatchedFrames::Av1 {
+                static_hdr10: Some(written),
+            } => obu::with_static_hdr10_obus(frame, written).map_err(Failure::Stream),
+            PatchedFrames::Av1 { static_hdr10: None } => Ok(frame.to_vec()),
+        }
     }
 }
 

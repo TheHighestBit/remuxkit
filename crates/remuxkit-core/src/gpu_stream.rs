@@ -1,6 +1,6 @@
 use crate::backends::ffmpeg::{goes_through_hevc_metadata, h265_siting, whole_mastering_display};
 use crate::probe::{Hdr10Info, VideoTrack};
-use crate::spec::{VideoCodec, VideoEncode};
+use crate::spec::{VideoCodec, VideoEncode, VideoEncoder};
 use crate::static_hdr10::StaticHdr10;
 
 /// H.273's code 2. It marks colour primaries, a transfer or matrix
@@ -63,12 +63,13 @@ pub(crate) struct GpuStreamPatch {
 /// `written_values` are static HDR10 values that the frames the encoder
 /// reads do not carry: a bake's, or those an encode takes from L6. Only a
 /// GPU encode takes anything. x265 and SVT-AV1 write it all themselves. A
-/// GPU's HEVC takes `written_values`, else the source's own values. A GPU's
-/// AV1 takes `written_values` alone. Its encoder writes the frames' own
-/// values from their side data, and `av1_metadata` writes its siting and
-/// colour. The display written into AV1 is one that ffmpeg would hand an
-/// encoder whole, as verify expects. `None` when the encode needs nothing
-/// written
+/// GPU's HEVC takes `written_values`, else the source's own values. So does
+/// NVENC's AV1. Handed the frames' own values, it wrote none into its stream
+/// on an RTX 5060 (driver 617.14). Any other GPU's AV1 takes `written_values`
+/// alone. Its encoder writes the frames' own values from their side data.
+/// `av1_metadata` writes the siting and colour of a GPU's AV1. The display
+/// written into AV1 is one that ffmpeg would hand an encoder whole, as verify
+/// expects. `None` when the encode needs nothing written
 pub(crate) fn gpu_stream_patch(
     video: &VideoTrack,
     encode: VideoEncode,
@@ -82,10 +83,17 @@ pub(crate) fn gpu_stream_patch(
         VideoCodec::Hevc => {
             (written_values.or_else(|| video.static_values())).map(StaticHdr10::from)
         }
-        VideoCodec::Av1 => written_values.map(|values| StaticHdr10 {
-            mastering_display: whole_mastering_display(values),
-            ..StaticHdr10::from(values)
-        }),
+        VideoCodec::Av1 => {
+            let own_values =
+                || (video.static_values()).filter(|_| encode.encoder == VideoEncoder::Nvenc);
+
+            written_values
+                .or_else(own_values)
+                .map(|values| StaticHdr10 {
+                    mastering_display: whole_mastering_display(values),
+                    ..StaticHdr10::from(values)
+                })
+        }
     };
     let static_hdr10 = static_hdr10.filter(|values| *values != StaticHdr10::default());
     // hevc_metadata writes the SPS colour of every GPU encode of HEVC but
@@ -177,11 +185,6 @@ pub(crate) mod tests {
 
         // x265 writes its own
         assert_eq!(patch_of(&video, x265_encode()), None);
-        let av1 = VideoEncode {
-            codec: VideoCodec::Av1,
-            ..nvenc
-        };
-        assert_eq!(patch_of(&video, av1), None);
 
         // a source without static values has none to write
         assert_eq!(patch_of(&sited_picture(None), nvenc), None);
@@ -194,6 +197,39 @@ pub(crate) mod tests {
             ..P3_1000_PROBED
         };
         let patch = gpu_stream_patch(&video, nvenc, Some(written)).unwrap();
+        assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(written)));
+    }
+
+    #[test]
+    fn an_nvenc_encode_of_av1_takes_the_sources_static_values() {
+        let nvenc_av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            ..nvenc_encode()
+        };
+        let video = sited_picture(Some(P3_1000_PROBED));
+        assert_eq!(patch_of(&video, nvenc_av1), Some(P3_1000_PATCH));
+
+        // a display ffmpeg would not hand an encoder whole is left out
+        let floorless = Hdr10Info {
+            min_luminance: None,
+            ..P3_1000_PROBED
+        };
+        let patch = patch_of(&sited_picture(Some(floorless)), nvenc_av1).unwrap();
+        let light_alone = StaticHdr10 {
+            mastering_display: None,
+            ..P3_1000_HDR10
+        };
+        assert_eq!(patch.static_hdr10, Some(light_alone));
+
+        // a source without static values has none to write
+        assert_eq!(patch_of(&sited_picture(None), nvenc_av1), None);
+
+        // a bake's values, or L6's, take the place of the source's
+        let written = Hdr10Info {
+            max_cll: Some(800),
+            ..P3_1000_PROBED
+        };
+        let patch = gpu_stream_patch(&video, nvenc_av1, Some(written)).unwrap();
         assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(written)));
     }
 

@@ -702,6 +702,58 @@ fn the_copy_writes_the_static_values_of_a_gpu_encode_that_carries_nothing_dynami
 }
 
 #[test]
+fn the_static_values_of_nvencs_av1_are_written_on_both_routes() {
+    let probe = static_film();
+    let nvenc_av1 = VideoEncode {
+        codec: VideoCodec::Av1,
+        quality: 26,
+        ..nvenc_encode()
+    };
+
+    let graph = compiled(&encoding(&probe, nvenc_av1), &probe);
+    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+    assert_eq!(
+        the_copy(&graph).encodes[0].gpu_stream_patch,
+        Some(P3_1000_PATCH)
+    );
+
+    let graph = compiled(&through_mkvmerge(encoding(&probe, nvenc_av1)), &probe);
+    let expected = [
+        "encode (ffmpeg)",
+        "write hdr10 (remuxkit)",
+        "remux (mkvmerge)",
+    ];
+    assert_eq!(steps(&graph), expected);
+}
+
+#[test]
+fn an_ivf_stream_takes_the_shape_of_its_pixels_on_mkvmerges_command_line() {
+    let mut probe = static_film();
+    edit_video(&mut probe, |video| {
+        video.sample_aspect = Some(Rational { num: 4, den: 3 });
+    });
+    let (width, height) = probe.video(0).unwrap().shown_size();
+    let display_size = |encode| {
+        let spec = through_mkvmerge(encoding(&probe, encode));
+        let args = last_remux_args(&compiled(&spec, &probe));
+        let at = args.iter().position(|arg| arg == "--display-dimensions");
+
+        at.map(|at| args[at + 1].clone())
+    };
+
+    let nvenc_av1 = VideoEncode {
+        codec: VideoCodec::Av1,
+        quality: 26,
+        ..nvenc_encode()
+    };
+    let shown = format!("0:{}x{height}", width * 4 / 3);
+    assert_eq!(display_size(nvenc_av1), Some(shown));
+
+    // an HEVC stream states the shape itself
+    assert_eq!(display_size(nvenc_encode()), None);
+}
+
+#[test]
 fn a_gpu_encode_with_its_dynamic_metadata_dropped_writes_its_static_values_alone() {
     let mut probe = film();
     edit_video(&mut probe, with_static_values);

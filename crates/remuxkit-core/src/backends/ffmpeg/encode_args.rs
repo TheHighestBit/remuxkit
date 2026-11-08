@@ -7,6 +7,7 @@ use super::video_encoder_args::{
     cpu_encoder_params, encode_level, encoder_args, encoder_rpus_off, encodes_10_bits,
     gpu_frame_filters, stream_metadata_args, writes_header_late,
 };
+use crate::dovi::constant_frame_rate;
 use crate::probe::{
     AudioTrack, ContainerCrop, ContainerInfo, ExtendedSurround, Hdr10Info, TrackCommon, VideoTrack,
     known_colour,
@@ -169,10 +170,6 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             EncodeOutput::Scratch { tracks, .. } | EncodeOutput::Stdout { tracks } => &tracks[..],
             EncodeOutput::Extraction { track, .. } => std::slice::from_ref(track),
         };
-        // a scratch file holds each frame where mkvmerge times it. ffmpeg's
-        // Matroska muxer would otherwise move every track of a file whose
-        // first frame lies before 0
-        let into_scratch = matches!(output, EncodeOutput::Scratch { .. });
         // ffmpeg numbers a per-stream option within the output's streams
         // of one type
         let (mut audio_encodes, mut video_encodes) = (0, 0);
@@ -181,7 +178,7 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
                 EncodedTrack::Audio { .. } => &mut audio_encodes,
                 EncodedTrack::Video { .. } => &mut video_encodes,
             };
-            let made = track_args(track, *n, into_scratch);
+            let made = track_args(track, *n, output);
             args.extend(made.into_iter().map(OsString::from));
             *n += 1;
         }
@@ -299,10 +296,13 @@ pub(crate) fn rewrap_args() -> Vec<OsString> {
         .collect()
 }
 
-/// The arguments of one encode of an output. It is the output's `n`th
-/// encode of its type, audio or video. A video encode `into_scratch` moves
-/// its frames by the track's first frame shift
-fn track_args(track: &EncodedTrack, n: usize, into_scratch: bool) -> Vec<String> {
+/// The arguments of one encode of `output`. It is the output's `n`th
+/// encode of its type, audio or video. A video encode into a scratch file
+/// moves its frames by the track's first frame shift. A scratch file holds
+/// each frame where mkvmerge times it. ffmpeg's Matroska muxer would
+/// otherwise move every track of a file whose first frame lies before 0
+fn track_args(track: &EncodedTrack, n: usize, output: &EncodeOutput) -> Vec<String> {
+    let into_scratch = matches!(output, EncodeOutput::Scratch { .. });
     match *track {
         EncodedTrack::Audio {
             stream,
@@ -321,8 +321,34 @@ fn track_args(track: &EncodedTrack, n: usize, into_scratch: bool) -> Vec<String>
             } else {
                 0
             };
-            video_args(stream, encode, source, written_hdr10, shift_nanos, n)
+            let time_base = encode_time_base(encode, source, output);
+            video_args(
+                stream,
+                encode,
+                source,
+                written_hdr10,
+                shift_nanos,
+                &time_base,
+                n,
+            )
         }
+    }
+}
+
+/// The `-enc_time_base` of the encode of `source` into `output`. `demux`
+/// keeps each frame's time as ffmpeg reads it. An AV1 file that ffmpeg
+/// writes itself takes a constant frame rate of its track instead. ffmpeg's
+/// IVF muxer writes a frame count into the file's header. Its demuxer reads
+/// that count as a length in the file's time base as well
+fn encode_time_base(encode: VideoEncode, source: &VideoTrack, output: &EncodeOutput) -> String {
+    let own_file = matches!(output, EncodeOutput::Extraction { .. });
+    let rate = (own_file && encode.codec == VideoCodec::Av1)
+        .then(|| constant_frame_rate(source))
+        .flatten();
+
+    match rate {
+        Some((rate, scale)) => format!("{scale}/{rate}"),
+        None => "demux".to_owned(),
     }
 }
 
@@ -413,13 +439,14 @@ fn flac_block_size(channels: u32, bits: u32) -> u32 {
 /// stream `stream` of the input, which the probe has as `source`. The
 /// stream gets `written_hdr10` in place of the values the decoder hands
 /// the encoder. Each frame comes out `shift_nanos` later than ffmpeg reads
-/// it
+/// it. `time_base` is the encode's `-enc_time_base`
 fn video_args(
     stream: u64,
     encode: VideoEncode,
     source: &VideoTrack,
     written_hdr10: Option<StaticHdr10>,
     shift_nanos: i64,
+    time_base: &str,
     n: usize,
 ) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
@@ -429,7 +456,7 @@ fn video_args(
     // each frame keeps its time. Without the two, ffmpeg counts the frames
     // by the frame rate and rounds their times again
     args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);
-    args.extend([format!("-enc_time_base:v:{n}"), "demux".to_owned()]);
+    args.extend([format!("-enc_time_base:v:{n}"), time_base.to_owned()]);
     args.extend(encoder_rpus_off(encode.encoder, n));
 
     // measure_filters reuses video_filters, so the shift, the side data,
@@ -1010,7 +1037,7 @@ pub(crate) mod tests {
         for (half, encode) in cases {
             assert_eq!(whole_mastering_display(half), None, "{half:?}");
             let half = source(half);
-            let args = video_args(0, encode, &half, None, 0, 0);
+            let args = video_args(0, encode, &half, None, 0, "demux", 0);
             let filters = args.iter().position(|arg| arg == "-filter:v:0");
             assert_eq!(
                 filters.map(|at| &args[at + 1][..]),
@@ -1093,6 +1120,77 @@ pub(crate) mod tests {
                 "-map_metadata", "-1", "-map_chapters", "-1", "-f", "ivf", "file:out.ivf",
             ]
         );
+    }
+
+    #[test]
+    fn an_av1_file_of_a_constant_frame_rate_counts_its_times_in_that_rate() {
+        let time_base = |picture: &VideoTrack, encode: VideoEncode, extracted: bool| {
+            let track = EncodedTrack::Video {
+                stream: 0,
+                encode,
+                source: picture,
+                written_hdr10: None,
+                first_frame_shift_nanos: 0,
+            };
+            let output = match extracted {
+                true => EncodeOutput::Extraction {
+                    path: Path::new("out.ivf"),
+                    track,
+                },
+                false => EncodeOutput::Scratch {
+                    path: Path::new("scratch.mkv"),
+                    offset_micros: 0,
+                    tracks: vec![track],
+                },
+            };
+            let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &[output]);
+            let args = strs(&args);
+            let at = (args.iter())
+                .position(|arg| *arg == "-enc_time_base:v:0")
+                .expect("every video encode has a time base");
+
+            args[at + 1].to_owned()
+        };
+        let av1 = crate::testing::svt_av1_encode();
+        let mut film = uhd_picture();
+        film.frame_rate = Some(crate::probe::Rational {
+            num: 24000,
+            den: 1001,
+        });
+        film.common.frames = Some(1000);
+        film.common.duration_secs = Some(41.708);
+        assert_eq!(time_base(&film, av1, true), "1001/24000");
+
+        // a Matroska scratch file and an HEVC stream hold no such count
+        assert_eq!(time_base(&film, av1, false), "demux");
+        let hevc = crate::testing::x265_encode();
+        assert_eq!(time_base(&film, hevc, true), "demux");
+
+        // without a frame count, a DefaultDuration of one frame says so
+        let mut uncounted = film.clone();
+        uncounted.common.frames = None;
+        uncounted.header = None;
+        assert_eq!(time_base(&uncounted, av1, true), "demux");
+        uncounted.header = Some(crate::probe::TrackHeader {
+            default_duration: Some(41_708_333),
+            ..Default::default()
+        });
+        assert_eq!(time_base(&uncounted, av1, true), "1001/24000");
+
+        // a variable frame rate's frames leave its steps half empty
+        let variable = VideoTrack {
+            frame_rate: Some(crate::probe::Rational { num: 50, den: 1 }),
+            ..film.clone()
+        };
+        assert_eq!(time_base(&variable, av1, true), "demux");
+
+        // a DefaultDuration of 42 ms is 23.976 fps rounded, and its frames
+        // drift off the steps of its own rate
+        let rounded = VideoTrack {
+            frame_rate: Some(crate::probe::Rational { num: 500, den: 21 }),
+            ..film
+        };
+        assert_eq!(time_base(&rounded, av1, true), "demux");
     }
 
     #[test]
@@ -1380,8 +1478,12 @@ pub(crate) mod tests {
         let rules = |encode: AudioEncode, source: &AudioTrack| {
             let track = encoded(1, encode, source);
             let skipped = if encode.bitrate_kbps.is_some() { 6 } else { 4 };
-            let into_scratch = true;
-            track_args(&track, 0, into_scratch).split_off(skipped)
+            let output = EncodeOutput::Scratch {
+                path: Path::new("scratch.mka"),
+                offset_micros: 0,
+                tracks: vec![track],
+            };
+            track_args(&track, 0, &output).split_off(skipped)
         };
         let downmixed = |codec, kbps, downmix| AudioEncode {
             downmix: Some(downmix),
