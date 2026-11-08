@@ -639,6 +639,15 @@ fn hdr10plus_measurable(track: TrackRef, probe: &MediaInfo) -> bool {
         .any(|offer| matches!(offer, Offer::Hdr10Plus { measurable, .. } if *measurable))
 }
 
+/// What an encode of `track` starts from when it does not say. `None` for
+/// a track without both layers, and for a track offered no encode
+fn fel_default_of(track: TrackRef, probe: &MediaInfo) -> Option<FelUse> {
+    offers(track, probe).iter().find_map(|offer| match offer {
+        Offer::VideoEncode { fel_default, .. } => *fel_default,
+        _ => None,
+    })
+}
+
 /// The offsets an edit starts from: the set's own, else those of the RPU
 /// the pass starts from, else zeros
 fn area_of(dv: &DolbyVision, video: &VideoTrack, files: &HdrMetadataFiles) -> [u16; 4] {
@@ -861,6 +870,11 @@ fn switch<'a>(
         .style(theme::toggler::switch);
 
     focus.control(FocusArea::Right, id, switch)
+}
+
+/// A switch that is off and cannot be turned on. The keys pass over it
+fn dead_switch<'a>() -> Element<'a, Message> {
+    toggler(false).size(14).style(theme::toggler::switch).into()
 }
 
 /// The first line of a transform that cannot be off. It shows the
@@ -1328,7 +1342,8 @@ struct SectionInputs<'a, 's> {
 /// Only a class-wide one is offered to a class; the rest need their track.
 /// The Dolby Vision and HDR10+ sections are left out beside an encode that
 /// keeps the track's metadata from changing
-/// (`encode_allows_metadata_changes`)
+/// (`encode_allows_metadata_changes`). A track with both layers keeps the
+/// Bake FEL row of its Dolby Vision section
 fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a, Message>> {
     let SectionInputs {
         pane,
@@ -1355,10 +1370,6 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         offer @ Offer::DolbyVision { .. } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
-            if !encode_allows_metadata_changes(probed, video, &probe.container) {
-                return None;
-            }
-
             let into_webm = kept_in_webm.contains(&track);
             let takes_rpus = output_takes_written_rpus(probed, video, into_webm);
             let rpu_sources = rpu_sources(&offer, hdr10plus_present(track, probe), takes_rpus);
@@ -1371,6 +1382,15 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 into_webm,
                 rpu_sources,
             );
+            let fel_default = fel_default_of(track, probe);
+            if !encode_allows_metadata_changes(probed, video, &probe.container) {
+                let encode = video.and_then(|v| v.encode);
+                let bake_only =
+                    |default| dolby_vision::bake_only_view(track, &facts, encode, default, focus);
+
+                return fel_default.map(bake_only);
+            }
+
             let pill = metadata_pill(
                 focus,
                 dolby_vision::EXTRACT,
@@ -1380,7 +1400,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 Message::ExtractRpu(track),
                 "also write the RPUs the output carries to an RPU file",
             );
-            dolby_vision::view(track, facts, intents, files, pill, focus)
+            dolby_vision::view(track, facts, intents, files, pill, fel_default, focus)
         }
         Offer::Hdr10Plus {
             present,
@@ -1413,21 +1433,13 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             let source = sources.get(track.source)?.audio(track.id)?;
             encode::view(track, source, intents, focus)
         }
-        Offer::VideoEncode { fel_default, .. } => {
+        Offer::VideoEncode { .. } => {
             let track = track?;
             let (_, probed) = probed(track)?;
             let detection = crop_detections.get(&track);
             let encode = intents.and_then(Intents::video_encode);
             let device = encode.and_then(|encode| picked_device(encode_on, encode.encoder));
-            video_encode::view(
-                track,
-                probed,
-                intents,
-                device,
-                detection,
-                fel_default,
-                focus,
-            )
+            video_encode::view(track, probed, intents, device, detection, focus)
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())

@@ -4,8 +4,8 @@ use remuxkit_core::changes::{TransformChange, area, level6, profile_and_layer};
 use remuxkit_core::probe::{DvProfile, Enhancement};
 use remuxkit_core::span::Role;
 use remuxkit_core::spec::{
-    ActiveArea, DvTarget, HdrMetadataFiles, Intents, KeptRpus, Level6, PeakSource, RpuSource,
-    TrackRef,
+    ActiveArea, DvTarget, FelUse, HdrMetadataFiles, Intents, KeptRpus, Level6, PeakSource,
+    RpuSource, TrackRef, VideoEncode,
 };
 
 use super::{HdrFilePurpose, Luminance, Side, VideoEdit, fact, number};
@@ -288,6 +288,7 @@ const SWITCH: Id = Id::new("processing.dolby_vision");
 const SOURCE: Id = Id::new("processing.dolby_vision.source");
 const PEAK: Id = Id::new("processing.dolby_vision.peak");
 const TARGET: Id = Id::new("processing.dolby_vision.target");
+const BAKE_FEL: Id = Id::new("processing.dolby_vision.bake_fel");
 const CM_VERSION: Id = Id::new("processing.dolby_vision.cm_version");
 const ACTIVE_AREA: Id = Id::new("processing.dolby_vision.active_area");
 const LEFT: Id = Id::new("processing.dolby_vision.left");
@@ -300,14 +301,60 @@ const MIN: Id = Id::new("processing.dolby_vision.min");
 const CLL: Id = Id::new("processing.dolby_vision.cll");
 const FALL: Id = Id::new("processing.dolby_vision.fall");
 
+/// The Bake FEL row. A bake is part of an encode. `encode` is the track's
+/// encode. Without one, the switch is dead and the row says what it needs.
+/// `default` is the FEL use of an encode whose `fel` is `None`
+fn bake_fel_row<'a>(
+    track: TrackRef,
+    encode: Option<VideoEncode>,
+    default: FelUse,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let control = match encode {
+        Some(encode) => {
+            let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
+
+            super::switch(focus, BAKE_FEL, baked, move |bake| {
+                Message::VideoEdit(track, VideoEdit::BakeFel(bake))
+            })
+        }
+        None => row![super::dead_switch(), fact("needs encode".to_owned())]
+            .spacing(8)
+            .align_y(Center)
+            .into(),
+    };
+    let hint = "Encodes the FEL information into the base layer";
+
+    super::labelled("Bake FEL", Some(hint), control)
+}
+
+/// The Dolby Vision section beside an encode that keeps the track's
+/// metadata from changing. It holds the Bake FEL row alone. A bake lets the
+/// metadata change again
+pub(super) fn bake_only_view<'a>(
+    track: TrackRef,
+    facts: &Facts,
+    encode: Option<VideoEncode>,
+    default: FelUse,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let header = super::switchless_header("Dolby Vision", summary(facts));
+    let body = column![header, bake_fel_row(track, encode, default, focus)].spacing(8);
+
+    super::section(body, true)
+}
+
 /// The Dolby Vision section: the switch, the name, the profile the track
-/// has or becomes, and the RPU extraction
+/// has or becomes, and the RPU extraction. `fel_default` is the FEL use of
+/// an encode whose `fel` is `None`. A track without both layers has no
+/// `fel_default`, and no Bake FEL row
 pub(super) fn view<'a>(
     track: TrackRef,
     facts: Facts,
     intents: Option<&Intents>,
     files: &HdrMetadataFiles,
     extract: Option<Element<'a, Message>>,
+    fel_default: Option<FelUse>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let video = intents.and_then(Intents::video);
@@ -376,6 +423,8 @@ pub(super) fn view<'a>(
     )
     .hint(TargetChoice::hint);
     body = body.push(super::labelled("Profile", None, target));
+    let encode = video.and_then(|v| v.encode);
+    body = body.extend(fel_default.map(|default| bake_fel_row(track, encode, default, focus)));
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {
         return super::section(body, on);

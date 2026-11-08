@@ -7,7 +7,7 @@ Changes:
   extract video #0 · in.en.hevc
 
 Warnings:
-  ! video #0 loses the brightness its FEL adds: converting it to P8.1 drops the FEL
+  ! video #0 loses its FEL, which carries extra brightness information
 
 Steps:
   1. convert (dolby_vision)

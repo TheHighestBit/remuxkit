@@ -21,8 +21,8 @@ use crate::spec::{
     AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, RemuxSpec,
     RpuSource, SpecError, TrackRef, TrackSelection, VideoCodec, VideoIntents, attachment_name,
     bakes_fel, carries_hdr10plus, carries_rpu, container_refuses_encode,
-    encode_carries_dynamic_metadata, fel_expands_brightness, has_bakeable_layers, has_dolby_vision,
-    has_hdr10plus, ipt_picture, mp4_carry_refusal, unread_hdr10plus_version,
+    encode_carries_dynamic_metadata, fel_expands_brightness, has_dolby_vision, has_hdr10plus,
+    ipt_picture, mp4_carry_refusal, unread_hdr10plus_version,
 };
 
 /// How far a borrowed track's length may stray from the input's before it
@@ -88,16 +88,9 @@ pub enum Warning {
     /// AV1, or a JSON written into an AV1 track. HDR10+ AV1 2.1 asks for
     /// one, in a paragraph that AOM's open issues question
     Av1Hdr10PlusWithoutMasteringDisplay { track: TrackRef },
-    /// A profile 7 track written without its FEL and with no encode to bake
-    /// it in. The FEL makes the picture brighter than the base layer
-    BrighterFelDropped {
-        track: TrackRef,
-        by: FelDroppedBy,
-        /// Whether an encode of the track could bake the FEL in. A
-        /// bake composes the layers by the track's own RPUs. It converts
-        /// them to 8.1. False for other RPUs and for another target
-        bakeable: bool,
-    },
+    /// A profile 7 track written without its FEL. The FEL makes the picture
+    /// brighter than the base layer
+    BrighterFelDropped { track: TrackRef },
     /// A P5 or P10.0 track written without its Dolby Vision. Its picture is
     /// IPT, which shows in wrong colours without it. `picture` is the
     /// track's profile
@@ -152,15 +145,6 @@ pub enum Warning {
     /// the reader does not time one of them. mkvmerge would place its own
     /// copy by its own starts, which can differ
     Mp4TrackPlacedByFfprobe { track: TrackRef, kind: TrackKind },
-}
-
-/// What leaves a track's FEL out of its output
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FelDroppedBy {
-    /// A conversion of the track's RPUs to this target
-    Conversion(DvTarget),
-    /// RPUs from a file, or generated ones, in place of the track's own
-    ReplacedRpus,
 }
 
 /// Why an encode leaves a track's dynamic HDR metadata behind
@@ -220,7 +204,7 @@ impl Warning {
             | Warning::DialnormLost { track, .. }
             | Warning::DynamicMetadataLost { track, .. }
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
-            | Warning::BrighterFelDropped { track, .. }
+            | Warning::BrighterFelDropped { track }
             | Warning::IptPictureLosesDolbyVision { track, .. }
             | Warning::Mp4TrackLeftOut { track, .. }
             | Warning::Mp4TablesDisagree { track, .. }
@@ -342,18 +326,8 @@ impl Warning {
                 "writes HDR10+ into AV1 without a mastering display, which HDR10+ in AV1 asks for"
                     .to_owned()
             }
-            Warning::BrighterFelDropped { by, bakeable, .. } => {
-                let cause = match by {
-                    FelDroppedBy::Conversion(target) => format!("converting it to {target}"),
-                    FelDroppedBy::ReplacedRpus => "replacing its RPUs".to_owned(),
-                };
-                let bake = if *bakeable {
-                    ". An encode bakes it in"
-                } else {
-                    ""
-                };
-
-                format!("loses the brightness its FEL adds: {cause} drops the FEL{bake}")
+            Warning::BrighterFelDropped { .. } => {
+                "loses its FEL, which carries extra brightness information".to_owned()
             }
             Warning::IptPictureLosesDolbyVision { picture, .. } => format!(
                 "loses its Dolby Vision: its {} picture is IPT, which shows in wrong colours without it",
@@ -409,7 +383,7 @@ impl fmt::Display for Warning {
             }
             Warning::DynamicMetadataLost { track, .. }
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
-            | Warning::BrighterFelDropped { track, .. }
+            | Warning::BrighterFelDropped { track }
             | Warning::IptPictureLosesDolbyVision { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Video, self.detail())
             }
@@ -829,16 +803,16 @@ fn av1_hdr10plus_without_mastering_display(spec: &RemuxSpec, probes: &[MediaInfo
 
 /// The FELs the spec leaves out of the output where each makes its
 /// track's picture brighter. A conversion to 8.1 or to a MEL leaves the
-/// FEL out. RPUs that are not the track's own leave it out too. A track
-/// with an encode gets no warning here. An encode of a track with both
-/// layers bakes its FEL unless the user picks the base layer
+/// FEL out. RPUs that are not the track's own leave it out too. So does an
+/// encode that does not bake it. An encode of frames that hold no
+/// enhancement layer has no FEL to leave out
 fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for t in &spec.transforms {
         let Some(set) = t.intents.video() else {
             continue;
         };
-        let (None, Some(dolby_vision)) = (set.encode, &set.dolby_vision) else {
+        let Some(dolby_vision) = &set.dolby_vision else {
             continue;
         };
         let Some(probe) = probes.get(t.track.source) else {
@@ -847,25 +821,21 @@ fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         let Some(video) = probe.video(t.track.id) else {
             continue;
         };
-        if !fel_expands_brightness(video) {
+        let loses_no_fel = |encode| {
+            bakes_fel(encode, video, &probe.container) || video.rpu.is_none_or(|rpu| !rpu.el_units)
+        };
+        if set.encode.is_some_and(loses_no_fel) || !fel_expands_brightness(video) {
             continue;
         }
 
-        let by = match dolby_vision.target {
-            target @ (DvTarget::Profile81 | DvTarget::Profile81Mapped | DvTarget::Mel) => {
-                FelDroppedBy::Conversion(target)
-            }
-            DvTarget::Keep if dolby_vision.source != RpuSource::Track => FelDroppedBy::ReplacedRpus,
-            DvTarget::Keep | DvTarget::Profile84 | DvTarget::Removed => continue,
+        let dropped = match dolby_vision.target {
+            DvTarget::Profile81 | DvTarget::Profile81Mapped | DvTarget::Mel => true,
+            DvTarget::Keep => dolby_vision.source != RpuSource::Track,
+            DvTarget::Profile84 | DvTarget::Removed => false,
         };
-        let bakeable = dolby_vision.target == DvTarget::Profile81
-            && dolby_vision.source == RpuSource::Track
-            && has_bakeable_layers(video, &probe.container);
-        out.push(Warning::BrighterFelDropped {
-            track: t.track,
-            by,
-            bakeable,
-        });
+        if dropped {
+            out.push(Warning::BrighterFelDropped { track: t.track });
+        }
     }
 
     out
@@ -1572,55 +1542,27 @@ mod tests {
         let to = |target| dv_pass(target, RpuSource::Track);
         let fel = matroska_info(vec![brighter_fel(0)]);
 
-        let dropped = "video #0 loses the brightness its FEL adds";
-        assert_eq!(
-            lines(&fel, to(DvTarget::Profile81)),
-            [format!(
-                "{dropped}: converting it to P8.1 drops the FEL. An encode bakes it in"
-            )]
-        );
-        // a bake writes 8.1 alone, from the track's own RPUs
-        assert_eq!(
-            lines(&fel, to(DvTarget::Profile81Mapped)),
-            [format!(
-                "{dropped}: converting it to P8.1 mapped drops the FEL"
-            )]
-        );
-        assert_eq!(
-            lines(&fel, to(DvTarget::Mel)),
-            [format!("{dropped}: converting it to P7 MEL drops the FEL")]
-        );
+        let dropped = ["video #0 loses its FEL, which carries extra brightness information"];
+        assert_eq!(lines(&fel, to(DvTarget::Profile81)), dropped);
+        assert_eq!(lines(&fel, to(DvTarget::Profile81Mapped)), dropped);
+        assert_eq!(lines(&fel, to(DvTarget::Mel)), dropped);
         let file = RpuSource::File("scenes.bin".into());
-        assert_eq!(
-            lines(&fel, dv_pass(DvTarget::Profile81, file)),
-            [format!("{dropped}: converting it to P8.1 drops the FEL")]
-        );
+        assert_eq!(lines(&fel, dv_pass(DvTarget::Profile81, file)), dropped);
 
-        // RPUs that are not the track's own leave its FEL out too. The line
-        // offers no bake
+        // RPUs that are not the track's own leave its FEL out too
         let from_file = dv_pass(DvTarget::Keep, RpuSource::File("scenes.bin".into()));
-        let replaced = format!("{dropped}: replacing its RPUs drops the FEL");
-        assert_eq!(lines(&fel, from_file), [replaced.as_str()]);
+        assert_eq!(lines(&fel, from_file), dropped);
         let generated = RpuSource::Hdr10Plus {
             peak: PeakSource::default(),
             file: None,
         };
-        assert_eq!(lines(&fel, dv_pass(DvTarget::Keep, generated)), [replaced]);
-
-        // only an HEVC track of a Matroska file is baked
-        let mut bare = fel.clone();
-        bare.container.format = Some("hevc".to_owned());
-        assert_eq!(
-            lines(&bare, to(DvTarget::Profile81)),
-            [format!("{dropped}: converting it to P8.1 drops the FEL")]
-        );
+        assert_eq!(lines(&fel, dv_pass(DvTarget::Keep, generated)), dropped);
 
         // the FEL stays, or the user dropped Dolby Vision
         assert!(lines(&fel, to(DvTarget::Keep)).is_empty());
         assert!(lines(&fel, to(DvTarget::Removed)).is_empty());
 
-        // an encode bakes the FEL, or encodes the base layer by the user's
-        // choice
+        // an encode bakes the FEL, or leaves it out with the base layer
         let encoded = |fel_use| VideoIntents {
             encode: Some(VideoEncode {
                 fel: fel_use,
@@ -1629,7 +1571,7 @@ mod tests {
             ..to(DvTarget::Profile81)
         };
         assert!(lines(&fel, encoded(None)).is_empty());
-        assert!(lines(&fel, encoded(Some(FelUse::BaseLayer))).is_empty());
+        assert_eq!(lines(&fel, encoded(Some(FelUse::BaseLayer))), dropped);
         // a GPU's AV1 bakes it as the CPU does
         let on_qsv_av1 = VideoIntents {
             encode: Some(qsv_av1_encode()),

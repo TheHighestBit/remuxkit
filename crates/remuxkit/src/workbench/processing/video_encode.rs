@@ -3,8 +3,8 @@ use iced::widget::{Id, column, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
-    FelUse, Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,
-    ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM, ScaleToFit,
+    TrackRef, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::EncodeDevice;
 
@@ -271,7 +271,6 @@ const BOTTOM: Id = Id::new("processing.video_encode.bottom");
 const SIZE: Id = Id::new("processing.video_encode.size");
 const WIDTH: Id = Id::new("processing.video_encode.width");
 const HEIGHT: Id = Id::new("processing.video_encode.height");
-const BAKE_FEL: Id = Id::new("processing.video_encode.bake_fel");
 
 /// The button that detects the track's black bars, and the state of its
 /// detection beside it. A spinner shows while the detection runs. `none`
@@ -391,21 +390,18 @@ fn codec_hint(codec: &VideoCodec) -> &'static str {
 }
 
 /// The encode section of a video track: its switch, then the codec, the
-/// quality, the preset, SVT-AV1's parallelism, the crop, the size and the
-/// Bake FEL switch. `device` is the GPU and the encoder a job encodes on. The quality field
+/// quality, the preset, SVT-AV1's parallelism, the crop and the size.
+/// `device` is the GPU and the encoder a job encodes on. The quality field
 /// is on the device's scale. The codec picker lists the device's codecs,
 /// and each codec the device refuses shows in a warning strip below the
 /// picker. Without a `device`, the scale and the codecs come from the encoder. `detection` is the
-/// track's crop detection that is running, or that ended without a crop.
-/// `fel_default` is the FEL use of an encode whose `fel` is `None`. A
-/// track without both layers has no `fel_default`, and no Bake FEL switch
+/// track's crop detection that is running, or that ended without a crop
 pub(super) fn view<'a>(
     track: TrackRef,
     source: &VideoTrack,
     intents: Option<&Intents>,
     device: Option<&EncodeDevice>,
     detection: Option<&CropDetection>,
-    fel_default: Option<FelUse>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
@@ -514,18 +510,6 @@ pub(super) fn view<'a>(
     .spacing(6)
     .align_y(Center);
 
-    let bake_fel = fel_default.map(|default| {
-        let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
-        let switch = super::switch(focus, BAKE_FEL, baked, move |bake| {
-            edit(VideoEdit::BakeFel(bake))
-        });
-        let hint = "FEL: the full enhancement layer of a profile 7 track · on, the encode starts \
-                    from the picture both layers compose · off, from the base layer alone · a \
-                    MEL adds nothing · composing every frame takes a while";
-
-        super::labelled("Bake FEL", Some(hint), switch)
-    });
-
     let crop_hint = Some(
         "cuts rows and columns off the picture, such as black bars · L, R, T and B are the \
          pixels cut off each side, each an even number",
@@ -541,7 +525,6 @@ pub(super) fn view<'a>(
         .extend(failure)
         .push(super::labelled("Size", size_hint, size))
         .push(super::indented(fit_line))
-        .extend(bake_fel)
         .spacing(8);
 
     super::section(body, true)
@@ -550,6 +533,7 @@ pub(super) fn view<'a>(
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Track;
+    use remuxkit_core::spec::FelUse;
     use remuxkit_core::testing::hdr10;
     use remuxkit_core::tools::DeviceCodec;
 
