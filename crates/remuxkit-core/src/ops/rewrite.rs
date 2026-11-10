@@ -260,9 +260,11 @@ pub(super) fn entry_edits(changes: &[Change]) -> HashMap<TrackRef, EntryEdits> {
                 }
             }
             Change::Language { track, to, .. } => {
-                let tag =
-                    LanguageTag::parse(to).expect("validate refuses a tag that does not parse");
-                entries.entry(*track).or_default().language = Some(tag);
+                // the plan compiles a spec before validate refuses a tag
+                // that does not parse
+                if let Ok(tag) = LanguageTag::parse(to) {
+                    entries.entry(*track).or_default().language = Some(tag);
+                }
             }
             Change::Name { track, to, .. } => {
                 let name = to.clone().map_or(Edit::Clear, Edit::Set);

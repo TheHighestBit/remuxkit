@@ -1,7 +1,7 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Center, Fill};
-use remuxkit_core::job::JobOutcome;
+use remuxkit_core::job::{JobOutcome, Verification};
 use remuxkit_core::plan::StepKind;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
@@ -181,7 +181,9 @@ impl App {
     }
 }
 
-/// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
+/// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`.
+/// A job that ran to its end is `diverged` when its output diverges from
+/// its spec, and `unverified` when the output could not be verified
 pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) {
     match job {
         JobState::Queued(_) => ("queued".to_owned(), theme::text::dim),
@@ -209,16 +211,18 @@ pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) 
             })
         }
         JobState::Done { report, .. } => {
-            let mut line = match report.outcome {
-                JobOutcome::Success => "done".to_owned(),
-                JobOutcome::SuccessWithWarnings => "done · with warnings".to_owned(),
+            let mut line = match (&report.verification, report.outcome) {
+                (Verification::Diverged(_), _) => "diverged".to_owned(),
+                (Verification::Failed(_), _) => "unverified".to_owned(),
+                (Verification::Clean, JobOutcome::Success) => "done".to_owned(),
+                (Verification::Clean, JobOutcome::SuccessWithWarnings) => {
+                    "done · with warnings".to_owned()
+                }
             };
             if let Some(size) = report.output.as_ref().and_then(|o| o.container.size_bytes) {
                 line.push_str(&format!(" · {}", format_size(size)));
             }
-            (line, |t: &Theme| text::Style {
-                color: Some(t.success),
-            })
+            (line, theme::text::finished(&report.verification))
         }
         JobState::Failed { .. } => ("failed".to_owned(), theme::text::danger),
     }

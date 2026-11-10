@@ -518,6 +518,7 @@ pub fn video(index: u32) -> Track {
         profile: None,
         level: None,
         frame_rate: None,
+        average_frame_rate: None,
         color: ColorInfo::default(),
         chroma_location: None,
         hdr: HdrFormat::Sdr,

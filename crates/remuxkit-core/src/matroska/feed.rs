@@ -2,11 +2,12 @@ use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 
-use super::copy::{read_data, skip, write_block};
+use super::copy::write_block;
 use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
 use super::info::APP;
-use super::track_start::{open_segment, track_entry};
+use super::layout::{Layout, read_placed};
+use super::track_start::{MOST_TRACKS_BYTES, track_entry};
 use super::{Error, Frame, FrameBuf};
 
 /// The number a fed track has in its feed
@@ -169,33 +170,29 @@ impl<W: Write> OneTrackMatroska<W> {
 }
 
 /// The data of the entry of track `number` in the Matroska file `path`.
-/// The entry is read from the file's first Tracks, which comes before its
-/// first Cluster
+/// The entry is read from the file's first Tracks. A Tracks past the first
+/// Cluster, where an edit can move it, is read through the SeekHeads. Fails
+/// when the file has no Tracks, or one larger than `MOST_TRACKS_BYTES`
 pub(crate) fn read_track_entry(path: &Path, number: u64) -> Result<Vec<u8>, Error> {
     let mut input = BufReader::new(File::open(path)?);
-    open_segment(&mut input)?;
-    while let Some(header) = Header::read(&mut input)? {
-        match header.id {
-            id::TRACKS => {
-                let tracks = read_data(&mut input, header)?;
-                return track_entry(&tracks, number)?
-                    .ok_or_else(|| Error::Format(format!("the file has no track {number}")));
-            }
-            id::CLUSTER => break,
-            _ => skip(&mut input, header)?,
-        }
-    }
+    let layout = Layout::read(&mut input)?;
+    let tracks = match layout.first(id::TRACKS) {
+        Some(element) => read_placed(&mut input, element, MOST_TRACKS_BYTES)?,
+        None => None,
+    };
+    let tracks = tracks.ok_or_else(|| Error::Format("the file has no Tracks".to_owned()))?;
 
-    Err(Error::Format(
-        "the file has no Tracks before its first Cluster".to_owned(),
-    ))
+    track_entry(&tracks, number)?
+        .ok_or_else(|| Error::Format(format!("the file has no track {number}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::matroska::ebml::{children, uint_child};
-    use crate::testing::{Element, block, cluster, matroska_hevc, track_entry};
+    use crate::testing::{
+        Element, block, cluster, matroska, matroska_hevc, seek_head, simple_block, track_entry,
+    };
 
     #[test]
     fn a_feed_starts_a_segment_of_unknown_size_for_one_track() {
@@ -248,5 +245,23 @@ mod tests {
 
         let missing = read_track_entry(&path, 2).unwrap_err().to_string();
         assert!(missing.contains("no track 2"), "{missing}");
+    }
+
+    #[test]
+    fn a_tracks_moved_past_the_clusters_is_read_through_the_seek_head() {
+        let entry = track_entry(1, 101, Vec::new());
+        let tracks = Element::Master(id::TRACKS, vec![entry.clone()]);
+        let clusters = cluster(0, vec![simple_block(1, 0, &[1])]);
+        // `seek_head` writes each position in eight bytes, so its length
+        // does not hang on them
+        let seek_head_len = seek_head(&[(id::TRACKS, 0)]).bytes().len();
+        let tracks_at = (seek_head_len + clusters.bytes().len()) as u64;
+        let segment = vec![seek_head(&[(id::TRACKS, tracks_at)]), clusters, tracks];
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.mkv");
+        std::fs::write(&path, matroska(segment)).unwrap();
+
+        assert_eq!(read_track_entry(&path, 1).unwrap(), entry.data());
     }
 }

@@ -14,6 +14,7 @@ pub mod toggler;
 
 use iced::theme::{self, Palette};
 use iced::{Color, Padding, Shadow, Vector, color};
+use remuxkit_core::job::Verification;
 use remuxkit_core::probe::TrackKind;
 
 use crate::files::JobState;
@@ -167,8 +168,18 @@ impl Theme {
         match job {
             JobState::Queued(_) => self.text_dim,
             JobState::Running { .. } => self.running,
-            JobState::Done { .. } => self.success,
+            JobState::Done { report, .. } => self.finished_color(&report.verification),
             JobState::Failed { .. } => self.danger,
+        }
+    }
+
+    /// The colour a job that ran to its end is signalled in. An output that
+    /// diverges from its spec is a warning. So is one that could not be
+    /// verified
+    pub fn finished_color(&self, verification: &Verification) -> Color {
+        match verification {
+            Verification::Clean => self.success,
+            Verification::Diverged(_) | Verification::Failed(_) => self.warning,
         }
     }
 }

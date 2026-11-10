@@ -15,7 +15,7 @@ use crate::backends::ffmpeg::{
     step_encoder,
 };
 use crate::backends::mkvmerge;
-use crate::dovi::{Failure, StreamFormat, retime_ivf_frames};
+use crate::dovi::{Failure, StreamFormat, ivf_frame_rate, retime_ivf_frames};
 use crate::hdr10plus_measure::{
     FrameMeasurement, GpuMeasuring, MeasuredFiles, MeasuredPicture, write_measured_scenes,
 };
@@ -82,6 +82,17 @@ pub(crate) struct BakedIvf {
     pub(crate) is_extraction: bool,
 }
 
+impl BakedIvf {
+    /// Whether the bake gives the file's frames the times `times`, in
+    /// nanoseconds. An extraction takes them, and the bake fails when they
+    /// fit no frame rate. A scratch file whose times fit no frame rate keeps
+    /// the times ffmpeg counted. mkvmerge reads the times of a scratch
+    /// file's frames from the bake's timestamps file, not from the IVF file
+    fn takes_the_times(&self, times: &[u64]) -> bool {
+        self.is_extraction || ivf_frame_rate(self.declared_rate, times).is_ok()
+    }
+}
+
 /// The HDR10+ a bake measures on the picture it encodes
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BakeMeasurement {
@@ -143,6 +154,7 @@ pub(crate) fn run(
 /// measures the dithered frames the encode writes on stdout. The
 /// measurement and the file of the frames' times are written once the
 /// encode has ended. An IVF file's frames take their times then too
+/// (`BakedIvf::takes_the_times`)
 fn bake_track(
     bake: &Bake,
     ffmpeg: &ToolProgram,
@@ -279,7 +291,9 @@ fn bake_track(
 
     mkvmerge::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
     let mut empty_steps_warning = None;
-    if let Some(ivf) = &bake.ivf {
+    if let Some(ivf) = &bake.ivf
+        && ivf.takes_the_times(&times)
+    {
         let mut file = OpenOptions::new().read(true).write(true).open(&ivf.path)?;
         let empty = retime_ivf_frames(&mut file, ivf.declared_rate, &times)?;
         let extracted = empty.filter(|_| ivf.is_extraction);
@@ -506,6 +520,28 @@ mod tests {
             name: "CPU (x265)".to_owned(),
             vulkan_quality_level: None,
         }
+    }
+
+    #[test]
+    fn a_scratch_ivf_whose_times_fit_no_frame_rate_keeps_the_times_ffmpeg_counted() {
+        let ivf = |is_extraction| BakedIvf {
+            path: "baked.ivf".into(),
+            declared_rate: Some((24000, 1001)),
+            is_extraction,
+        };
+        let film: Vec<u64> = (0..20).map(|frame| frame * 41_708_333).collect();
+        // two parts joined. The second part starts 10 ms off the steps of
+        // the first
+        let joined: Vec<u64> = (film.iter().enumerate())
+            .map(|(frame, &time)| if frame < 10 { time } else { time + 10_000_000 })
+            .collect();
+
+        assert!(ivf(false).takes_the_times(&film));
+        assert!(!ivf(false).takes_the_times(&joined));
+        // an extraction takes them, and its retiming fails
+        assert!(ivf(true).takes_the_times(&joined));
+        let mut no_file = std::io::Cursor::new(Vec::new());
+        assert!(retime_ivf_frames(&mut no_file, Some((24000, 1001)), &joined).is_err());
     }
 
     #[test]

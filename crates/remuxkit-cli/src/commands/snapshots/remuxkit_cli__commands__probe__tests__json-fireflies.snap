@@ -57,6 +57,10 @@ expression: json_report(&info)
           "num": 24000,
           "den": 1001
         },
+        "average_frame_rate": {
+          "num": 24000,
+          "den": 1001
+        },
         "color": {
           "primaries": null,
           "transfer": null,

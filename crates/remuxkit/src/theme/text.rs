@@ -1,5 +1,6 @@
 use iced::Color;
 use iced::widget::text::{Catalog, Style, StyleFn};
+use remuxkit_core::job::Verification;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::details::FieldValue;
 
@@ -80,6 +81,20 @@ pub fn faint(theme: &Theme) -> Style {
 pub fn warning(theme: &Theme) -> Style {
     Style {
         color: Some(theme.warning),
+    }
+}
+
+fn success(theme: &Theme) -> Style {
+    Style {
+        color: Some(theme.success),
+    }
+}
+
+/// The status of a job that ran to its end, in `Theme::finished_color`
+pub fn finished(verification: &Verification) -> fn(&Theme) -> Style {
+    match verification {
+        Verification::Clean => success,
+        Verification::Diverged(_) | Verification::Failed(_) => warning,
     }
 }
 

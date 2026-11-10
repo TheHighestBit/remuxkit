@@ -394,6 +394,7 @@ impl From<RawStream> for Track {
                         .zip(raw.level)
                         .and_then(|(codec, code)| VideoLevel::of_code(codec, code.into(), None)),
                     frame_rate: raw.r_frame_rate.filter(|r| r.den != 0 && r.num != 0),
+                    average_frame_rate: (raw.avg_frame_rate).filter(|r| r.den != 0 && r.num != 0),
                     color: ColorInfo {
                         primaries: raw.color_primaries.clone(),
                         transfer: raw.color_transfer.clone(),

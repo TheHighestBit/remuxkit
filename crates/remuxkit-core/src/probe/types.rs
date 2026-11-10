@@ -560,6 +560,9 @@ pub struct VideoTrack {
     /// and their level takes the place of ffprobe's
     pub level: Option<VideoLevel>,
     pub frame_rate: Option<Rational>, // r_frame_rate
+    /// The mean frame rate of the frames ffprobe read first. It is far
+    /// from `frame_rate` on a track of a variable frame rate
+    pub average_frame_rate: Option<Rational>, // avg_frame_rate
     pub color: ColorInfo,
     pub chroma_location: Option<String>, // "left", "topleft"
     pub hdr: HdrFormat,

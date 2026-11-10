@@ -288,7 +288,14 @@ fn finished<'a>(
     );
     let in_place = run.spec.in_place();
     let (word, color) = match result {
-        Ok(_) => ("Success", palette.success),
+        Ok(report) => {
+            let word = match report.verification {
+                Verification::Clean => "Success",
+                Verification::Diverged(_) => "Diverged",
+                Verification::Failed(_) => "Unverified",
+            };
+            (word, palette.finished_color(&report.verification))
+        }
         Err(_) => ("Failed", palette.danger_text),
     };
 

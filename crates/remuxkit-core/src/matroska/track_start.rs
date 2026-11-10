@@ -74,18 +74,6 @@ pub(crate) fn read_track_start(
     Ok(TrackStart { entry, first_frame })
 }
 
-/// Reads past the EBML header of the Matroska file on `input`, and its
-/// Segment's header. Returns where the Segment's data starts
-pub(super) fn open_segment(input: &mut BufReader<File>) -> Result<u64, Error> {
-    let not_matroska = || Error::Format("the input is not a Matroska file".to_owned());
-    let ebml = Header::read(input)?.filter(|header| header.id == id::EBML);
-    skip(input, ebml.ok_or_else(not_matroska)?)?;
-    let segment = Header::read(input)?.filter(|header| header.id == id::SEGMENT);
-    segment.ok_or_else(not_matroska)?;
-
-    Ok(input.stream_position()?)
-}
-
 /// The data of the entry of track `number` among the children of
 /// `tracks`, a Tracks' data. `None` when it has none
 pub(super) fn track_entry(tracks: &[u8], number: u64) -> Result<Option<Vec<u8>>, Error> {

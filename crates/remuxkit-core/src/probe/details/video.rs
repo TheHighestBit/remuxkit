@@ -23,6 +23,7 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
         profile,
         level,
         frame_rate,
+        average_frame_rate,
         color,
         chroma_location,
         hdr,
@@ -97,6 +98,12 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
         "frame rate",
         frame_rate.map(|r| format!("{} fps ({r})", format_fps(r))),
     );
+    // a track of a constant frame rate has one rate
+    let average = average_frame_rate.filter(|average| Some(average) != frame_rate.as_ref());
+    if let Some(average) = average {
+        let fps = format_fps(average);
+        picture.text("average frame rate", format!("{fps} fps ({average})"));
+    }
     picture.maybe(
         "frame duration",
         header.default_duration.map(|ns| format!("{ns} ns")),

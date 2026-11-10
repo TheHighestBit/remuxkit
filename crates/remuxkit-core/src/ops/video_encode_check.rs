@@ -19,6 +19,10 @@ const DISPLAY_ASPECT_SLACK: f64 = 0.01;
 /// frames a second
 pub(super) const FRAME_RATE_SLACK: f64 = 0.005;
 
+/// How far a track's average frame rate may be from its frame rate, as a
+/// share of it, while ffmpeg still encodes the track at its frame rate
+const AVERAGE_FRAME_RATE_SLACK: f64 = 0.1;
+
 /// How far a mastering display's luminance may be from its source's, as
 /// a share of it. AV1 stores the two luminances in other units than HEVC
 const LUMINANCE_SLACK: f64 = 0.01;
@@ -185,7 +189,8 @@ pub(super) fn check(
         return out;
     };
 
-    if let (Some(expected), Some(actual)) = (source.frame_rate, written.frame_rate)
+    if is_encoded_at_its_frame_rate(source)
+        && let (Some(expected), Some(actual)) = (source.frame_rate, written.frame_rate)
         && let (Some(expected_fps), Some(actual_fps)) = (expected.to_f64(), actual.to_f64())
         && (actual_fps - expected_fps).abs() > FRAME_RATE_SLACK
     {
@@ -225,6 +230,22 @@ pub(super) fn check(
     }
 
     out
+}
+
+/// Whether ffmpeg encodes `source` at the frame rate the probe reads for
+/// it. ffmpeg does while the track's average frame rate is within
+/// `AVERAGE_FRAME_RATE_SLACK` of that rate (`av_guess_frame_rate`). A track
+/// of a variable frame rate is past it. ffprobe reads 1000 frames a second
+/// for such a track in Matroska when it declares no frame duration. ffmpeg
+/// then encodes at the average of the frames it reads first, or at the
+/// rate the stream codes. The probe knows neither rate, so such a track
+/// has no frame rate to check. A track without an average rate is encoded
+/// at its frame rate
+fn is_encoded_at_its_frame_rate(source: &VideoTrack) -> bool {
+    let rates = (source.frame_rate.and_then(Rational::to_f64))
+        .zip(source.average_frame_rate.and_then(Rational::to_f64));
+
+    rates.is_none_or(|(own, average)| (average / own - 1.0).abs() <= AVERAGE_FRAME_RATE_SLACK)
 }
 
 /// How long the frames last that `written` has fewer than `source`, in
@@ -1211,6 +1232,31 @@ mod tests {
             ..encoded_frame()
         });
         assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_source_of_a_variable_frame_rate_has_no_frame_rate_to_keep() {
+        let rate = |num, den| Some(Rational { num, den });
+        let encoded_at = |source: &VideoTrack, written_rate| {
+            let mut written = source.clone();
+            written.frame_rate = written_rate;
+            lines(x265_encode(), source, &written, Some(0.0))
+        };
+
+        // a recording in Matroska that declares no frame duration. ffmpeg
+        // encodes it at the average rate of the frames it reads first
+        let mut recording = source();
+        recording.frame_rate = rate(1000, 1);
+        recording.average_frame_rate = rate(2997, 100);
+        assert_eq!(encoded_at(&recording, rate(30, 1)), Vec::<String>::new());
+
+        // an average rate within a tenth of the frame rate keeps the check
+        let mut film = source();
+        film.average_frame_rate = rate(2397, 100);
+        assert_eq!(
+            encoded_at(&film, rate(25, 1)),
+            ["frame rate: expected 24000/1001, got 25/1"]
+        );
     }
 
     #[test]
