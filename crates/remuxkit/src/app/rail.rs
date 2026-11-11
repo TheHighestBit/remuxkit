@@ -146,7 +146,7 @@ impl App {
     /// `licences` open their pages
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = |s: &str| {
-            mono(s.to_owned())
+            widgets::selectable_mono(s.to_owned())
                 .size(theme::text::SMALL)
                 .wrapping(Wrapping::WordOrGlyph)
                 .style(theme::text::dim)

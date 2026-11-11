@@ -13,7 +13,7 @@ use remuxkit_core::spec::TrackRef;
 
 use crate::focus::{Area, DETAILS_TEXT, Focus, TextKey};
 use crate::theme::{self, Element};
-use crate::widgets::{self, mono};
+use crate::widgets::{self, selectable, selectable_mono};
 use crate::workbench::{SIDE, TITLE_PADDING};
 
 /// The stop of the page's ×
@@ -143,7 +143,7 @@ pub fn view<'a>(page: &'a Page, focus: &Focus) -> Element<'a, Message> {
     let close = widgets::close().on_press(Message::Close).padding([1, 3]);
     let heading = column![
         widgets::pane_title(page.title.clone()),
-        text(page.file.as_str())
+        selectable(page.file.as_str())
             .size(theme::text::SMALL)
             .wrapping(Wrapping::WordOrGlyph)
             .style(theme::text::dim),
@@ -251,7 +251,7 @@ fn section<'a>(
         }
         SectionBody::Notes(notes) => {
             let lines = notes.iter().map(|note| {
-                text(note.as_str())
+                selectable(note.as_str())
                     .size(theme::text::SMALL)
                     .wrapping(Wrapping::WordOrGlyph)
                     .style(theme::text::warning)
@@ -286,7 +286,7 @@ fn field_line<'a>(field: &'a Field, width: f32) -> Element<'a, Message> {
 
     row![
         name.width(width),
-        mono(value.to_owned())
+        selectable_mono(value)
             .wrapping(Wrapping::WordOrGlyph)
             .style(theme::text::detail_value(&field.value))
             .width(Fill),
@@ -307,7 +307,7 @@ fn compared_line<'a>(
         .style(theme::text::dim)
         .width(width);
     let values = row_.values.iter().zip(columns).map(|(value, width)| {
-        mono(value.clone().unwrap_or_else(|| "—".to_owned()))
+        selectable_mono(value.as_deref().unwrap_or("—"))
             .wrapping(Wrapping::WordOrGlyph)
             .style(theme::text::compared_value(value.is_some(), row_.differs))
             .width(*width)

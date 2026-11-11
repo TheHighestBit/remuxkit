@@ -12,7 +12,7 @@ use super::{Message, TITLE_PADDING};
 use crate::files::FileEntry;
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element};
-use crate::widgets::{self, Chip, fact, mono};
+use crate::widgets::{self, Chip, fact, selectable_mono};
 
 /// The title box; the file name is the usual title and fits this
 const TITLE_WIDTH: f32 = 480.0;
@@ -91,7 +91,7 @@ pub(super) fn header<'a>(
 
     line = line.push(
         container(
-            mono(file.path.display().to_string())
+            selectable_mono(file.path.display().to_string())
                 .wrapping(Wrapping::WordOrGlyph)
                 .style(theme::text::dim),
         )

@@ -19,7 +19,7 @@ use remuxkit_core::tools::{DecodeOn, Tools};
 use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, describe};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
-use crate::widgets::{self, hairline, hinted, mono, strip};
+use crate::widgets::{self, hairline, hinted, mono, selectable, selectable_mono, strip};
 use crate::workbench::{encode_on_label, has_edit_behind};
 
 mod queue;
@@ -754,12 +754,12 @@ fn output_section<'a>(
             .unwrap_or_default();
         target = target
             .push(
-                text(name)
+                selectable(name)
                     .font(theme::font::UI_MEDIUM)
                     .wrapping(Wrapping::WordOrGlyph),
             )
             .push(
-                mono(directory)
+                selectable_mono(directory)
                     .style(theme::text::dim)
                     .wrapping(Wrapping::WordOrGlyph),
             );

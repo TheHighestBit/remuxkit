@@ -163,6 +163,12 @@ impl Theme {
         }
     }
 
+    /// The ground under selected text, in a field and in text the pointer
+    /// selects
+    pub fn selection(&self) -> Color {
+        self.accent.scale_alpha(0.3)
+    }
+
     /// The colour a job state is signalled in wherever it appears
     pub fn job_color(&self, job: &JobState) -> Color {
         match job {

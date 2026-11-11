@@ -30,7 +30,7 @@ pub fn field(theme: &Theme, status: Status) -> Style {
         icon: theme.text_dim,
         placeholder: theme.text_dim,
         value: theme.text,
-        selection: theme.accent.scale_alpha(0.3),
+        selection: theme.selection(),
     }
 }
 

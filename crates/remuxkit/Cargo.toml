@@ -9,6 +9,8 @@ default-run = "remuxkit"
 
 [dependencies]
 iced = { version = "0.14", features = ["advanced", "canvas", "image-without-codecs", "tokio"] }
+# text the pointer selects, which Ctrl+C copies
+iced_selection = "0.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }
 remuxkit-ffmpeg = { version = "0.0.0", path = "../remuxkit-ffmpeg" }

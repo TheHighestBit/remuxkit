@@ -554,7 +554,7 @@ fn header_action<'a>(label: &'static str, message: Option<Message>) -> Element<'
 
 /// A strip under the section's row for a pick that is not a source
 fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
-    let line = text(format!(
+    let line = widgets::selectable(format!(
         "{} · {}",
         files::short_name(&pick.path, 40),
         failure.reason(pick.kind, &pick.path)

@@ -3,6 +3,7 @@ mod inert;
 mod lead;
 mod press;
 mod reveal;
+mod selectable;
 pub mod sortable;
 mod spinner;
 pub mod stop;
@@ -24,6 +25,7 @@ pub use inert::inert;
 pub use lead::{lead, lead_width};
 pub use press::press_when;
 pub use reveal::reveal;
+pub use selectable::{Selectable, selectable};
 pub use spinner::{Clock, spinner};
 
 use crate::theme::{self, Element, Theme};
@@ -224,6 +226,14 @@ pub fn mono<'a>(s: String) -> text::Text<'a, Theme> {
         .wrapping(Wrapping::None)
 }
 
+/// A mono value at the row size that the pointer selects
+pub fn selectable_mono<'a>(s: impl text::IntoFragment<'a>) -> Selectable<'a> {
+    selectable(s)
+        .size(theme::text::MONO)
+        .font(theme::font::MONO)
+        .wrapping(Wrapping::None)
+}
+
 /// How wide [`mono`] draws `s`. Every mono glyph is as wide as the next
 pub fn mono_width(s: &str) -> f32 {
     s.chars().count() as f32 * theme::font::MONO_ADVANCE * theme::text::MONO
@@ -318,9 +328,9 @@ pub fn strip<'a, Message: 'a>(line: String, color: fn(&Theme) -> Color) -> Eleme
     )
 }
 
-/// A strip's line of text, before its colour
-pub fn strip_text<'a>(line: String) -> text::Text<'a, Theme> {
-    mono(line)
+/// A strip's line of text, before its colour. The pointer selects it
+pub fn strip_text<'a>(line: String) -> Selectable<'a> {
+    selectable_mono(line)
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)
 }

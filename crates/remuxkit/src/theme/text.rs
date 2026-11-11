@@ -33,6 +33,22 @@ impl Catalog for Theme {
     }
 }
 
+/// Text the pointer selects takes the looks of plain text
+impl iced_selection::text::Catalog for Theme {
+    type Class<'a> = StyleFn<'a, Theme>;
+
+    fn default<'a>() -> Self::Class<'a> {
+        <Theme as Catalog>::default()
+    }
+
+    fn style(&self, class: &Self::Class<'_>) -> iced_selection::text::Style {
+        iced_selection::text::Style {
+            color: class(self).color,
+            selection: self.selection(),
+        }
+    }
+}
+
 /// Mono values in a table row
 pub fn soft(theme: &Theme) -> Style {
     Style {

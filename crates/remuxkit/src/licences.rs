@@ -9,7 +9,7 @@ use remuxkit_ffmpeg::{LICENCE_LINES, NoticePart, notice_parts, quoted_file};
 
 use crate::focus::{Area, Focus, LICENCES_TEXT, TextKey};
 use crate::theme::{self, Element};
-use crate::widgets::{self, mono};
+use crate::widgets::{self, mono, selectable, selectable_mono};
 use crate::workbench::{SIDE, TITLE_PADDING};
 
 /// The stop of the view's ×
@@ -164,7 +164,7 @@ pub fn view<'a>(state: &State, focus: &Focus) -> Element<'a, Message> {
         focus.control(Area::Workbench, CLOSE, close),
     ]
     .align_y(Center);
-    let lines = text(LICENCE_LINES)
+    let lines = selectable(LICENCE_LINES)
         .size(theme::text::SMALL)
         .style(theme::text::soft);
     let top = column![title, container(lines).padding([0.0, TITLE_PADDING[1]])].spacing(9);
@@ -227,7 +227,7 @@ fn sidebar<'a>(state: &State, focus: &Focus) -> Element<'a, Message> {
 fn part_text<'a>(state: &State, focus: &Focus) -> Element<'a, Message> {
     let lines = &PARTS[state.part].lines;
     let (first, last) = drawn_lines(state.top, state.view_height(), lines.len());
-    let drawn = mono(lines[first..last].join("\n"))
+    let drawn = selectable_mono(lines[first..last].join("\n"))
         .line_height(LineHeight::Absolute(LINE_HEIGHT.into()))
         .style(theme::text::soft);
     let width = TEXT_COLUMNS as f32 * theme::font::MONO_ADVANCE * theme::text::MONO;
