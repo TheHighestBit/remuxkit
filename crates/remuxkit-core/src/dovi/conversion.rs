@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
+use muxkit::{CodecPrivateEdit, MappingEdits};
+
 use super::writer::UnitWriter;
 use super::{Generate, convert, decoder_model_warning, extract, inject, summary_warnings};
-use crate::matroska::{CodecPrivateEdit, MappingEdits};
 use crate::probe::ContainerInfo;
 use crate::spec::{DolbyVision, Hdr10Plus};
 

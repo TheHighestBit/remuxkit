@@ -15,4 +15,4 @@ COPYING text eol=lf
 # the probe's fixtures are bytes the tests read as they are
 *.bin binary
 # the extraction goldens are compared byte for byte
-crates/remuxkit-core/src/matroska/extract/goldens/** binary
+crates/remuxkit-core/src/extract/goldens/** binary

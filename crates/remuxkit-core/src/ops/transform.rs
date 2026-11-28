@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use muxkit::{BlockAdditionMapping, MappingEdits};
+
 use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
 use super::graph::{Graph, Node};
 use super::mkvmerge_mislabels::{
@@ -23,7 +25,6 @@ use crate::dovi::{
 use crate::gpu_stream::{GpuStreamPatch, gpu_stream_patch};
 use crate::hdr10plus_measure::{ChromaSiting, MeasuredFiles, MeasuredPicture, Measurement};
 use crate::job::Divergence;
-use crate::matroska::{BlockAdditionMapping, MappingEdits};
 use crate::plan::PlanContext;
 use crate::probe::{
     ContainerInfo, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, Level6, MediaInfo,

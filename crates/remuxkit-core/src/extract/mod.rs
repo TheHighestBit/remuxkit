@@ -1,0 +1,699 @@
+mod aac;
+mod attachments;
+mod avc;
+mod caf;
+mod divisor;
+mod framing;
+#[cfg(test)]
+mod framings_tests;
+mod golomb;
+mod hevc;
+mod ivf;
+#[cfg(test)]
+mod mp4_against_mkvextract_tests;
+mod mp4_source;
+#[cfg(test)]
+mod mp4_source_tests;
+mod mpeg_video;
+mod ogg;
+#[cfg(test)]
+mod ogg_and_caf_tests;
+mod output_formats;
+mod pgs;
+mod raw;
+mod srt;
+mod ssa;
+#[cfg(test)]
+mod subtitle_framings_tests;
+#[cfg(test)]
+mod test_streams;
+mod text;
+mod vobsub;
+mod wav;
+mod webvtt;
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use muxkit::encoding::Decoder;
+use muxkit::{
+    ClusterReader, DEFAULT_TIMESTAMP_SCALE, Error, Layout, MOST_INFO_BYTES, MOST_TRACKS_BYTES,
+    ReadBlock, SourceTrack, id, read_placed, timestamp_scale, track_entry,
+};
+
+use self::framing::{Framing, Writer};
+use crate::dovi::{Progress, job_outcome};
+use crate::job::{JobError, JobOutcome};
+use crate::local::Sink;
+use crate::spec::same_path;
+
+pub(crate) use self::mp4_source::read_mp4_cover;
+pub use self::output_formats::{
+    Route, extension, files_written, holds_times, refused_format, route,
+};
+pub(crate) use self::wav::codec_in_wav;
+
+/// The read buffer under the clusters. It holds the headers and the small
+/// blocks. A seek over a larger block of a track nobody reads leaves the
+/// buffer, so that block's bytes are never read. A buffer of 1 MiB read
+/// every byte of the file
+const READ_BUFFER: usize = 64 << 10;
+
+/// The write buffer of each file written
+const WRITE_BUFFER: usize = 1 << 20;
+
+/// Why an extraction stopped
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ExtractError {
+    #[error("the extraction was cancelled")]
+    Cancelled,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// The source is not Matroska as the reader reads it
+    #[error("{0}")]
+    Source(String),
+    /// A track cannot be extracted, or holds a frame its file cannot
+    /// take. `track` names it as messages do
+    #[error("track {track} {reason}")]
+    Track { track: String, reason: String },
+    /// The attachment at `place`, from 1, cannot be extracted
+    #[error("attachment {place} {reason}")]
+    Attachment { place: u64, reason: String },
+    /// `first` and `second` name a track or an attachment
+    #[error("{first} and {second} would both be written to {}", path.display())]
+    SamePath {
+        first: String,
+        second: String,
+        path: PathBuf,
+    },
+}
+
+impl From<Error> for ExtractError {
+    fn from(error: Error) -> ExtractError {
+        match error {
+            Error::Io(error) => ExtractError::Io(error),
+            Error::Format(reason) => ExtractError::Source(reason),
+        }
+    }
+}
+
+/// A track to extract, and the file it goes to
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrackExtraction {
+    /// The TrackNumber of the track's entry
+    pub(crate) number: u64,
+    /// The track as messages name it, such as `2` or `A0`
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+    /// The kind of file `path` is
+    pub(crate) file: TrackFile,
+}
+
+/// The kind of file a track is extracted to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackFile {
+    /// The file format of the track's codec
+    OfCodec,
+    /// A Matroska file of the track alone, under the track's entry. Its
+    /// frames are as the source stores them, each at its time. mkvmerge
+    /// reads it in place of a track it would misread
+    Matroska,
+}
+
+/// An attachment to extract, and the file it goes to
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachmentExtraction {
+    /// The AttachedFile's place in the file, from 1
+    pub(crate) place: u64,
+    pub(crate) path: PathBuf,
+}
+
+/// What one read of a Matroska or an MP4 file writes
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SourceExtraction {
+    pub(crate) source: PathBuf,
+    /// How the tracks of `source` are read and timed
+    pub(crate) container: SourceContainer,
+    pub(crate) tracks: Vec<TrackExtraction>,
+    pub(crate) attachments: Vec<AttachmentExtraction>,
+}
+
+/// The container of the file an extraction reads
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SourceContainer {
+    #[default]
+    Matroska,
+    /// An MP4 file, read by remuxkit's MP4 reader. Its attachments are its
+    /// `covr` images
+    Mp4 {
+        /// Nanoseconds added to each track's times after its edit list. It
+        /// is the move mkvmerge makes of the job's tracks of the file
+        moved_nanos: i64,
+    },
+}
+
+/// One frame of a track, its ContentEncodings undone
+#[derive(Debug, Clone, Copy, Default)]
+struct DecodedFrame<'a> {
+    data: &'a [u8],
+    /// Nanoseconds. The frames of a laced block share its duration evenly
+    timestamp: i64,
+    keyframe: bool,
+    /// Nanoseconds. A frame of a laced block has its share. 0 without a
+    /// BlockDuration or a DefaultDuration
+    duration: u64,
+    /// The CodecState of the frame's BlockGroup, decoded. Only the group's
+    /// first frame has it
+    codec_state: Option<&'a [u8]>,
+    /// The first BlockAdditional of the frame's BlockGroup
+    additions: Option<&'a [u8]>,
+    /// Nanoseconds of padding at the frame's end, from its BlockGroup's
+    /// DiscardPadding. Only a block's last frame has it
+    discard_padding: i64,
+}
+
+impl DecodedFrame<'_> {
+    /// The part of the frame from 0 on. `None` for a frame that ends at or
+    /// before 0. A frame that starts before 0 starts at 0, shortened by the
+    /// part before 0. A frame of no duration ends where it starts. So an SRT
+    /// cue of no duration before 0 is left out, though the next cue's start
+    /// would end it
+    fn kept_from_0(self) -> Option<Self> {
+        if self.timestamp >= 0 {
+            return Some(self);
+        }
+
+        let end = i128::from(self.timestamp) + i128::from(self.duration);
+        let duration = u64::try_from(end).ok().filter(|&end| end > 0)?;
+
+        Some(DecodedFrame {
+            timestamp: 0,
+            duration,
+            ..self
+        })
+    }
+}
+
+/// How a track's frames are read from its blocks
+struct TrackFrames {
+    number: u64,
+    /// The track as messages name it
+    label: String,
+    default_duration: Option<u64>,
+    decoder: Decoder,
+}
+
+/// A track checked for its extraction
+struct Checked {
+    track: TrackFrames,
+    framing: Framing,
+    /// The file the frames go into
+    frames_path: PathBuf,
+}
+
+/// One track being written
+struct Writing {
+    track: TrackFrames,
+    writer: Writer<BufWriter<File>>,
+}
+
+/// Writes the tracks and the attachments of `extraction` in one read of its
+/// source. Every track is checked before any file is created. `cancel` is
+/// read once a cluster of a Matroska file, and once a frame of an MP4
+/// file. Returns the files' warnings, and those of a source that is
+/// damaged or cut short
+pub(crate) fn extract(
+    extraction: &SourceExtraction,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, ExtractError> {
+    match extraction.container {
+        SourceContainer::Matroska => extract_matroska(extraction, progress, cancel),
+        SourceContainer::Mp4 { moved_nanos } => {
+            mp4_source::extract_mp4(extraction, moved_nanos, progress, cancel)
+        }
+    }
+}
+
+/// `extract` of a Matroska file
+fn extract_matroska(
+    extraction: &SourceExtraction,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, ExtractError> {
+    let file = File::open(&extraction.source)?;
+    let len = file.metadata()?.len();
+    let mut input = BufReader::with_capacity(READ_BUFFER, file);
+    let layout = Layout::read(&mut input)?;
+
+    let mut checked = Vec::with_capacity(extraction.tracks.len());
+    let mut taken: Vec<(String, PathBuf)> = Vec::new();
+    let entries = match (layout.first(id::TRACKS)).filter(|_| !extraction.tracks.is_empty()) {
+        Some(tracks) => read_placed(&mut input, tracks, MOST_TRACKS_BYTES)?,
+        None => None,
+    };
+    for request in &extraction.tracks {
+        let refused = |reason| ExtractError::Track {
+            track: request.label.clone(),
+            reason,
+        };
+        let entry = (entries.as_deref())
+            .map(|entries| track_entry(entries, request.number))
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| refused("is not in the file".to_owned()))?;
+        let track = SourceTrack::from_entry(&entry)?;
+        let decoder = Decoder::new(&track.encodings).map_err(refused)?;
+        checked.push(check_track(request, &entry, &track, decoder, &mut taken)?);
+    }
+
+    let mut attached = Vec::with_capacity(extraction.attachments.len());
+    let file_data = match extraction.attachments.is_empty() {
+        true => Vec::new(),
+        false => attachments::file_data(&mut input, &layout)?,
+    };
+    for request in &extraction.attachments {
+        let data = attachments::find(&file_data, request.place)?;
+        take_attachment_path(&mut taken, request)?;
+        attached.push((data, &request.path));
+    }
+
+    let mut progress = Progress::new(len, progress);
+    for (data, path) in attached {
+        let mut out = BufWriter::with_capacity(WRITE_BUFFER, File::create(path)?);
+        attachments::copy_file_data(&mut input, data, &mut out)?;
+        out.flush()?;
+    }
+
+    let mut warnings = Vec::new();
+    if !checked.is_empty() {
+        warnings = write_tracks(input, len, &layout, checked, &mut progress, cancel)?;
+    }
+    progress.at(len);
+
+    Ok(warnings)
+}
+
+/// Notes `files` as `name`'s. Fails when another took one of them
+fn take_paths(
+    taken: &mut Vec<(String, PathBuf)>,
+    name: &str,
+    files: &[PathBuf],
+) -> Result<(), ExtractError> {
+    for file in files {
+        if let Some((other, _)) = taken.iter().find(|(_, path)| same_path(path, file)) {
+            return Err(ExtractError::SamePath {
+                first: other.clone(),
+                second: name.to_owned(),
+                path: file.clone(),
+            });
+        }
+    }
+
+    taken.extend(files.iter().map(|file| (name.to_owned(), file.clone())));
+
+    Ok(())
+}
+
+/// Notes the path of `request` as its attachment's. Fails when another
+/// took it
+fn take_attachment_path(
+    taken: &mut Vec<(String, PathBuf)>,
+    request: &AttachmentExtraction,
+) -> Result<(), ExtractError> {
+    let name = format!("attachment {}", request.place);
+
+    take_paths(taken, &name, std::slice::from_ref(&request.path))
+}
+
+/// `request`, a track whose entry's data is `entry`, checked for its file.
+/// The entry gives `track`, whose frames `decoder` reads. The paths it
+/// takes go into `taken`. Fails for a codec with no file format
+fn check_track(
+    request: &TrackExtraction,
+    entry: &[u8],
+    track: &SourceTrack,
+    decoder: Decoder,
+    taken: &mut Vec<(String, PathBuf)>,
+) -> Result<Checked, ExtractError> {
+    let refused = |reason| ExtractError::Track {
+        track: request.label.clone(),
+        reason,
+    };
+    let framing = match request.file {
+        TrackFile::OfCodec => Framing::of(track, &decoder, &request.path).map_err(refused)?,
+        // the entry would declare encodings its decoded frames lack
+        TrackFile::Matroska if !track.encodings.is_empty() => {
+            return Err(refused(
+                "is encoded, and goes into no Matroska file of its own".to_owned(),
+            ));
+        }
+        TrackFile::Matroska => Framing::Matroska {
+            entry: entry.to_vec(),
+        },
+    };
+    let files = framing.files(&request.path);
+    take_paths(taken, &format!("track {}", request.label), &files)?;
+
+    Ok(Checked {
+        track: TrackFrames {
+            number: request.number,
+            label: request.label.clone(),
+            default_duration: track.default_duration,
+            decoder,
+        },
+        framing,
+        frames_path: files[0].clone(),
+    })
+}
+
+/// The writers of the `checked` tracks, each with its file made
+fn open_writers(checked: Vec<Checked>) -> Result<Vec<Writing>, ExtractError> {
+    let mut writing = Vec::with_capacity(checked.len());
+    for track in checked {
+        let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&track.frames_path)?);
+        writing.push(Writing {
+            writer: Writer::new(track.framing, track.track.number, &track.track.label, out)?,
+            track: track.track,
+        });
+    }
+
+    Ok(writing)
+}
+
+/// Ends the file of each of `writing`. Returns the files' warnings
+fn finish_writers(writing: Vec<Writing>) -> Result<Vec<String>, ExtractError> {
+    let mut warnings = Vec::new();
+    for track in writing {
+        warnings.extend(track.writer.finish(&track.track.label)?);
+    }
+
+    Ok(warnings)
+}
+
+/// Writes the frames of the `checked` tracks from the clusters of the file
+/// on `input`, `len` bytes long. Returns the files' warnings, and those of
+/// the read
+fn write_tracks(
+    mut input: BufReader<File>,
+    len: u64,
+    layout: &Layout,
+    checked: Vec<Checked>,
+    progress: &mut Progress,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, ExtractError> {
+    let info = match layout.first(id::INFO) {
+        Some(info) => read_placed(&mut input, info, MOST_INFO_BYTES)?,
+        None => None,
+    };
+    let scale = match &info {
+        Some(info) => timestamp_scale(info)?,
+        None => DEFAULT_TIMESTAMP_SCALE,
+    };
+
+    let mut writing = open_writers(checked)?;
+    let mut warnings = Vec::new();
+    if let Some(first) = layout.first_cluster {
+        let segment = layout.segment.data_at();
+        let end = (layout.segment.header.size).map(|size| segment.saturating_add(size));
+        let mut clusters = ClusterReader::new(input, len, first, end)?;
+        let numbers: Vec<u64> = writing.iter().map(|w| w.track.number).collect();
+        let wanted = |number| numbers.contains(&number);
+        while let Some(cluster) = clusters.next_cluster(&wanted)? {
+            if cancel.load(Relaxed) {
+                return Err(ExtractError::Cancelled);
+            }
+
+            let time = |timecode: i16| {
+                let ticks = i128::from(cluster.timestamp) + i128::from(timecode);
+                clamped(ticks.saturating_mul(scale.into()))
+            };
+            for block in &cluster.blocks {
+                for track in writing.iter_mut().filter(|w| w.track.number == block.track) {
+                    track.write_block(block, time(block.timecode), scale)?;
+                }
+            }
+
+            progress.at(clusters.position()?);
+        }
+
+        warnings.extend(clusters.take_warnings());
+    }
+
+    warnings.extend(finish_writers(writing)?);
+
+    Ok(warnings)
+}
+
+/// The data of the attachment at `place`, from 1, of the Matroska file
+/// `source`. Fails for one of more than `most` bytes
+pub(crate) fn read_attachment(
+    source: &Path,
+    place: u64,
+    most: u64,
+) -> Result<Vec<u8>, ExtractError> {
+    let mut input = BufReader::new(File::open(source)?);
+    let layout = Layout::read(&mut input)?;
+    let data = attachments::find(&attachments::file_data(&mut input, &layout)?, place)?;
+    if data.header.size.is_none_or(|size| size > most) {
+        return Err(ExtractError::Attachment {
+            place,
+            reason: "is too large to read".to_owned(),
+        });
+    }
+
+    let mut bytes = Vec::new();
+    attachments::copy_file_data(&mut input, data, &mut bytes)?;
+
+    Ok(bytes)
+}
+
+/// `extract` as a step of a job
+pub(crate) fn run(extraction: &SourceExtraction, sink: &Sink) -> Result<JobOutcome, JobError> {
+    match extract(extraction, &mut |p| sink.progress(p), sink.cancel()) {
+        Ok(warnings) => Ok(job_outcome(warnings, sink)),
+        Err(ExtractError::Cancelled) => Err(JobError::Cancelled),
+        Err(ExtractError::Io(error)) => Err(JobError::ExtractIo(error)),
+        Err(error) => {
+            let message = error.to_string();
+            sink.error(message.clone());
+            Err(JobError::Extract {
+                errors: vec![message],
+            })
+        }
+    }
+}
+
+impl Writing {
+    /// Hands the frames of `block`, at `timestamp` in nanoseconds, to the
+    /// writer. The frames of a laced block share its duration evenly. The
+    /// duration is the BlockDuration, in ticks of `scale` nanoseconds, or
+    /// else the DefaultDuration of each frame
+    fn write_block(
+        &mut self,
+        block: &ReadBlock,
+        timestamp: i64,
+        scale: u64,
+    ) -> Result<(), ExtractError> {
+        let in_track = |reason| ExtractError::Track {
+            track: self.track.label.clone(),
+            reason,
+        };
+        let count = block.frames().len() as i128;
+        let group_duration = block.group.as_ref().and_then(|group| group.duration);
+        let duration = match group_duration {
+            Some(ticks) => i128::from(ticks).saturating_mul(scale.into()),
+            None => i128::from(self.track.default_duration.unwrap_or(0)) * count,
+        };
+        let codec_state = (block.group.as_ref())
+            .and_then(|group| group.codec_state.as_deref())
+            .map(|state| self.track.decoder.codec_private(state))
+            .transpose()
+            .map_err(in_track)?;
+        let additions = block
+            .group
+            .as_ref()
+            .and_then(|group| group.addition.as_deref());
+        let discard_padding = (block.group.as_ref())
+            .and_then(|group| group.discard_padding)
+            .unwrap_or(0);
+
+        let last = block.frames().len().saturating_sub(1);
+        for (index, data) in block.frames().enumerate() {
+            let data = self.track.decoder.frame(data).map_err(in_track)?;
+            let offset = (index as i128).saturating_mul(duration) / count;
+            self.writer.frame(DecodedFrame {
+                data: &data,
+                timestamp: clamped(i128::from(timestamp).saturating_add(offset)),
+                keyframe: block.keyframe,
+                duration: u64::try_from(duration / count).unwrap_or(u64::MAX),
+                codec_state: codec_state.as_deref().filter(|_| index == 0),
+                additions,
+                discard_padding: if index == last { discard_padding } else { 0 },
+            })?;
+        }
+
+        Ok(())
+    }
+}
+
+fn clamped(value: i128) -> i64 {
+    value.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::test_streams::{Case, entry, file, tracks_of};
+    use super::*;
+    use crate::testing::{Element, cluster, matroska, simple_block};
+
+    fn track(number: u64, codec_id: &str) -> SourceTrack {
+        SourceTrack {
+            number,
+            codec_id: codec_id.to_owned(),
+            ..SourceTrack::default()
+        }
+    }
+
+    /// `extract` of each of `requested` from a file of `entries` and one
+    /// block of track 1. Returns the result and the files written
+    fn extracted(
+        entries: Vec<Element>,
+        requested: &[u64],
+        cancel: bool,
+    ) -> (Result<Vec<String>, ExtractError>, Vec<Vec<u8>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.mkv");
+        let case = Case {
+            name: "in",
+            entries,
+            clusters: vec![cluster(0, vec![simple_block(1, 0, &[1])])],
+            outputs: Vec::new(),
+        };
+        std::fs::write(&input, file(&case)).unwrap();
+        let paths = (requested.iter().enumerate())
+            .map(|(n, &number)| (number, dir.path().join(format!("{n}.out"))));
+        let extraction = tracks_of(&input, paths);
+        let result = extract(&extraction, &mut |_| {}, &AtomicBool::new(cancel));
+        let written = (extraction.tracks.iter())
+            .filter_map(|e| std::fs::read(&e.path).ok())
+            .collect();
+
+        (result, written)
+    }
+
+    #[test]
+    fn the_raw_codecs_take_their_exact_ids() {
+        for codec_id in [
+            "A_AC3",
+            "A_EAC3",
+            "A_DTS",
+            "A_MPEG/L1",
+            "A_MPEG/L2",
+            "A_MPEG/L3",
+            "A_MLP",
+            "A_TRUEHD",
+        ] {
+            let framing = Framing::of(&track(1, codec_id), &Decoder::default(), Path::new("out"));
+            assert!(matches!(framing, Ok(Framing::Raw { .. })), "{codec_id}");
+        }
+
+        for codec_id in ["A_AC3/BSID9", "A_DTS/EXPRESS", "A_MPEG/L2.5", "V_THEORA"] {
+            let refused = Framing::of(&track(1, codec_id), &Decoder::default(), Path::new("out"));
+            assert!(refused.is_err(), "{codec_id}");
+        }
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_extracted_fails_before_any_file_is_made() {
+        let encrypted = Element::Master(
+            id::CONTENT_ENCODINGS,
+            vec![Element::Master(
+                id::CONTENT_ENCODING,
+                vec![Element::uint(id::CONTENT_ENCODING_TYPE, 1)],
+            )],
+        );
+        for refused in [
+            entry(2, 2, "A_DTS/EXPRESS", Vec::new()),
+            entry(2, 2, "A_AC3", vec![encrypted]),
+            entry(2, 2, "A_FLAC", Vec::new()),
+            entry(2, 2, "A_PCM/INT/LIT", Vec::new()),
+        ] {
+            let entries = vec![entry(1, 2, "A_AC3", Vec::new()), refused];
+            let (result, written) = extracted(entries, &[1, 2], false);
+            let refused_track = |track: &str| track == "2";
+            assert!(
+                matches!(&result, Err(ExtractError::Track { track, .. }) if refused_track(track)),
+                "{result:?}"
+            );
+            assert!(written.is_empty());
+        }
+
+        let entries = vec![entry(1, 2, "A_AC3", Vec::new())];
+        let (result, written) = extracted(entries.clone(), &[1, 3], false);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "track 3 is not in the file"
+        );
+        assert!(written.is_empty());
+
+        let (result, written) = extracted(entries, &[1, 1], false);
+        assert!(result.is_ok(), "two files of one track");
+        assert_eq!(written.len(), 2);
+    }
+
+    #[test]
+    fn an_attachment_is_written_from_its_file_data() {
+        let attached = |name: &str, data: &[u8]| {
+            Element::Master(
+                id::ATTACHED_FILE,
+                vec![
+                    Element::Data(id::FILE_NAME, name.as_bytes().to_vec()),
+                    Element::Data(id::FILE_DATA, data.to_vec()),
+                ],
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.mkv");
+        let segment = vec![
+            Element::Master(id::ATTACHMENTS, vec![attached("a.txt", b"first")]),
+            cluster(0, Vec::new()),
+            Element::Master(id::ATTACHMENTS, vec![attached("b.png", b"second")]),
+        ];
+        std::fs::write(&input, matroska(segment)).unwrap();
+        let extraction = |place| SourceExtraction {
+            source: input.clone(),
+            attachments: vec![AttachmentExtraction {
+                place,
+                path: dir.path().join(format!("{place}.out")),
+            }],
+            ..SourceExtraction::default()
+        };
+
+        extract(&extraction(2), &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("2.out")).unwrap(), b"second");
+        let missing = extract(&extraction(3), &mut |_| {}, &AtomicBool::new(false));
+        assert_eq!(
+            missing.unwrap_err().to_string(),
+            "attachment 3 is not in the file"
+        );
+
+        assert_eq!(read_attachment(&input, 1, 5).unwrap(), b"first");
+        assert!(read_attachment(&input, 2, 5).is_err(), "more than the most");
+    }
+
+    #[test]
+    fn a_cancelled_extraction_stops_at_a_cluster() {
+        let entries = vec![entry(1, 2, "A_AC3", Vec::new())];
+        let (result, _) = extracted(entries.clone(), &[1], true);
+        assert!(matches!(result, Err(ExtractError::Cancelled)));
+
+        let (result, written) = extracted(entries, &[1], false);
+        assert!(result.unwrap().is_empty());
+        assert_eq!(written, [[1]]);
+    }
+}

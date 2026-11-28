@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 
+use muxkit::FrameBuf;
+
 use super::t35::Av1RpuSize;
 use super::{Failure, Nal, TemporalUnit};
-use crate::matroska::FrameBuf;
 
 /// The four-byte start code every NAL unit of a bare stream goes out with
 pub(crate) const START_CODE: [u8; 4] = [0, 0, 0, 1];

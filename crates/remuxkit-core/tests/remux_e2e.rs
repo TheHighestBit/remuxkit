@@ -191,7 +191,7 @@ async fn ffmpeg_copies_the_codecs_the_extraction_does_not_write() {
     };
     let dir = test_dir("extract-through-ffmpeg");
     let clip = |name: &str| {
-        let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/matroska/extract/goldens");
+        let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/extract/goldens");
         goldens.join(name).to_str().unwrap().to_owned()
     };
     // WavPack, then Opus

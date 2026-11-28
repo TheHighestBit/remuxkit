@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use muxkit::MappingEdits;
+
 use super::child::run_child_work;
 use super::parent::{
     ChildExit, ChildMeasured, ChildNamed, ChildRoute, ChildStopped, child_spec, finish_child,
@@ -18,7 +20,6 @@ use crate::hdr10plus_measure::command_line_measure_tests::measure_on_command_lin
 use crate::hdr10plus_measure::{
     ChromaSiting, MeasuredFiles, MeasuredPicture, Measurement, measuring_gpu,
 };
-use crate::matroska::MappingEdits;
 use crate::raw_frames::{FeedFailure, PictureCount, feed};
 use crate::spec::VideoCodec;
 use crate::testing::av1::{DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, copy_rewriting_av1_frames};

@@ -39,13 +39,13 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::matroska::extract::{Route, route};
+    use crate::extract::{Route, route};
     use crate::testing::{self, run_tool};
 
     /// The clip `name` of the extraction goldens
     fn clip(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/matroska/extract/goldens")
+            .join("src/extract/goldens")
             .join(name)
     }
 

@@ -8,8 +8,8 @@ use super::transform::{
 };
 use crate::backends::mkvmerge::nearest_signed_millis;
 use crate::changes;
+use crate::extract::{TrackFile, codec_in_wav};
 use crate::job::Divergence;
-use crate::matroska::extract::{TrackFile, codec_in_wav};
 use crate::probe::{
     AudioTrack, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer, Track, TrackCommon, VideoTrack,
 };

@@ -1,7 +1,7 @@
 #[cfg(test)]
 pub(crate) mod av1;
 mod av1_test_pattern;
-mod matroska_elements;
+mod matroska_hevc;
 mod mp4_boxes;
 mod mp4_edit_shapes;
 mod mp4_entries;
@@ -31,10 +31,8 @@ pub use av1_test_pattern::{
     AV1_PATTERN_FRAMES, AV1_PATTERN_RATE, AV1_PATTERN_SIZE, SVT_STATIC_HDR10_PARAMS,
     encode_av1_test_pattern, lossless_hevc_twin,
 };
-pub use matroska_elements::{
-    Element, block, block_group, cluster, cue_point, ebml_header, hevc_frame, hvcc, matroska,
-    matroska_hevc, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, seek_head,
-    simple_block, simple_tag, tag, track_entry,
+pub use matroska_hevc::{
+    hevc_frame, hvcc, matroska_hevc, matroska_hevc_timed, matroska_hevc_with_timestamp_scale,
 };
 pub use mp4_boxes::{
     IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4RandomAccess, Mp4Sample, Mp4Track, UNDETERMINED_LANGUAGE,
@@ -46,6 +44,9 @@ pub use mp4_edit_shapes::{Mp4EditShapes, beside_primed_aac};
 pub use mp4_entries::{
     alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
     timed_text_sample, wave,
+};
+pub use muxkit::testing::{
+    Element, block, block_group, cluster, matroska, seek_head, simple_block, track_entry, zlib,
 };
 
 /// The bundle's helper as ffmpeg
@@ -971,7 +972,7 @@ pub(crate) fn reading_pass(
         name: "video #0".to_owned(),
         output: None,
         output_format: crate::dovi::StreamFormat::Raw,
-        mappings: crate::matroska::MappingEdits::default(),
+        mappings: muxkit::MappingEdits::default(),
         frame_rate: None,
         picture: None,
         muxed_ivf: None,

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use muxkit::copy::CopyEdits;
+use muxkit::{FrameBuf, OutputTrack, SplicedTrack, check};
 use tempfile::TempDir;
 
 use super::super::ObuBuf;
@@ -24,7 +26,6 @@ use crate::backends::ffmpeg::{
 use crate::copy::{self, Encoding, Rewrite};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{P3_1000_PATCH, TOPLEFT_PATCH};
-use crate::matroska::{CopyEdits, FrameBuf, OutputTrack, SplicedTrack, check};
 use crate::probe::{Track, TrackKind};
 use crate::spec::TrackRef;
 use crate::static_hdr10::tests::P3_1000_HDR10;

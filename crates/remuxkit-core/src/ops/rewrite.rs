@@ -1,6 +1,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use muxkit::copy::CopyEdits;
+use muxkit::{
+    AddedAttachment, AttachmentEdits, CodecPrivateEdit, EntryEdits, KeptTrack, MappingEdits,
+    OutputTrack, SplicedTrack,
+};
+
 use super::Step;
 use super::encode::Encodes;
 use super::graph::{Graph, Node};
@@ -13,10 +19,6 @@ use crate::changes::{Change, changes};
 use crate::copy::{Encoding, Rewrite};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::languages::LanguageTag;
-use crate::matroska::{
-    AddedAttachment, AttachmentEdits, CodecPrivateEdit, CopyEdits, EntryEdits, KeptTrack,
-    MappingEdits, OutputTrack, SplicedTrack,
-};
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{

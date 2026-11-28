@@ -41,12 +41,12 @@ use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_track
 
 use std::path::{Path, PathBuf};
 
+use muxkit::Identity;
 use serde::Deserialize;
 
 use crate::backends::{ffmpeg, ffprobe, mkvmerge};
 use crate::dovi::{self, HevcStart, StreamFormat};
 use crate::error::{Error, ProbeError};
-use crate::matroska::{self, Identity};
 use crate::spec::{PictureCrop, VideoCodec};
 use crate::tools::Tools;
 
@@ -361,7 +361,7 @@ enum ContainerRead {
 /// and tracks, read on the blocking pool. A file that is neither gives an
 /// `Mp4` read whose tracks fail. `None` when the read stops short
 async fn read_entries_or_mp4(input: PathBuf) -> Option<ContainerRead> {
-    let read = tokio::task::spawn_blocking(move || match matroska::identify(&input) {
+    let read = tokio::task::spawn_blocking(move || match muxkit::identify(&input) {
         Ok(identity) => ContainerRead::Matroska(identity),
         Err(_) => ContainerRead::Mp4 {
             covers: mp4_covers::covers(&input),

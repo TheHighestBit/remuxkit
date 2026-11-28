@@ -1,6 +1,6 @@
 use mp4ameta::ImgFmt;
+use muxkit::AttachedFile;
 
-use crate::matroska::AttachedFile;
 use crate::probe::RawStream;
 
 /// The formats mkvmerge reads, by the name ffprobe gives the format. A

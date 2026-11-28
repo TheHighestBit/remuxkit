@@ -1,7 +1,8 @@
+use muxkit::ebml::{write_element, write_uint};
+use muxkit::id;
+use muxkit::{BlockAdditionMapping, MappingEdits};
+
 use super::entry::{AudioFacts, Colour, MatroskaEntry, MediaFacts, VideoFacts, specified_colour};
-use crate::matroska::ebml::{write_element, write_uint};
-use crate::matroska::id;
-use crate::matroska::{BlockAdditionMapping, MappingEdits};
 
 /// Matroska's Range of limited and of full range video
 const BROADCAST_RANGE: u64 = 1;

@@ -281,10 +281,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use hdr10plus::metadata_json::MetadataJsonRoot;
+    use muxkit::MappingEdits;
 
     use super::super::{CHUNK, Conversion, StreamFormat, convert, rpu_info};
     use super::*;
-    use crate::matroska::MappingEdits;
     use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{
         Nal, Unit, annex_b, hdr10plus_frame, hdr10plus_json, hdr10plus_json_averages,

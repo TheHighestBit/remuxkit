@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use muxkit::{Frame, FrameBuf};
+
 use super::super::matroska::{Record, hvcc_with_sps_colour, units};
 use super::super::obu::{self, SequenceHeader};
 use super::super::writer::FrameWriter;
@@ -8,7 +10,6 @@ use super::{
     Carry, Carrying, FrameMetadata, SourceTimeCount, UnitPatch, failed, nearest_millis, write_unit,
 };
 use crate::gpu_stream::GpuStreamPatch;
-use crate::matroska::{Frame, FrameBuf};
 use crate::spec::VideoCodec;
 
 /// A frame an encode returned, with the metadata of its source frame

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_UNSPEC63, NAL_VPS};
 use matroska_demuxer::{Frame, MatroskaFile};
+use muxkit::identify;
 
 use super::clock::{Move, TrackClock};
 use super::entry::{MatroskaEntry, MediaFacts};
@@ -12,7 +13,6 @@ use super::file_order::{FileOrderReader, TrackBlocks};
 use super::movie::Movie;
 use crate::dovi::{NalBuf, Record, length_prefixed_units, write_real_source};
 use crate::fel::compose_track_tests::DualLayerSource;
-use crate::matroska::identify;
 use crate::testing::{
     self, Mp4File, Mp4Sample, Mp4Track, dev_tool, ffmpeg_to_file, hevc_frame, run_mkvmerge,
     timed_text_entry, timed_text_sample, tone_inputs,

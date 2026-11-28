@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use muxkit::copy::CopyEdits;
+use muxkit::{CodecPrivateEdit, KeptTrack, MappingEdits, OutputTrack, check};
+
 use super::convert::Summary;
 use super::convert_av1_tests::matroska_hevc_twin;
 use super::obu_tests::{
@@ -11,7 +14,6 @@ use super::{
     rpu_info,
 };
 use crate::copy::{self, Rewrite};
-use crate::matroska::{CodecPrivateEdit, CopyEdits, KeptTrack, MappingEdits, OutputTrack, check};
 use crate::spec::{ActiveArea, DolbyVision, DvTarget};
 use crate::testing::av1::{
     DynamicMetadataObu, av1_units, hdr10plus_obu, matroska_av1, matroska_av1_codec_private,

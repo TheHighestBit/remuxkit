@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_SPS, NAL_UNSPEC62, NALUnit};
+use muxkit::BlockAdditionMapping;
 
 use super::convert::{Pass, Summary, frame_failure};
 use super::display_order::{Placed, Timestamps, display_numbers, is_irap};
@@ -29,7 +30,6 @@ use super::{
 use crate::backends::ffmpeg::leading_frames_warning;
 use crate::backends::mkvmerge::{nearest_millis, nearest_signed_millis};
 use crate::gpu_stream::{GpuStreamPatch, SpsColour};
-use crate::matroska::BlockAdditionMapping;
 use crate::mp4::millis_of_nearest_tick;
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, VideoCodec};
 

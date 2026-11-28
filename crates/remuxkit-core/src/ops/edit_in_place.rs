@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 
+use muxkit::{
+    AddedAttachment, AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place,
+};
+
 use super::Step;
 use super::graph::Node;
 use super::rewrite::{entry_edits, title_edit};
@@ -7,10 +11,6 @@ use crate::changes::changes;
 use crate::cover::attachment_media_type;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
-use crate::matroska::{
-    self, AddedAttachment, AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit,
-    edit_in_place,
-};
 use crate::plan::PlanContext;
 use crate::spec::{RemuxSpec, attachment_name};
 
@@ -91,7 +91,7 @@ fn in_place_edits(spec: &RemuxSpec, context: &PlanContext) -> InPlaceEdits {
 /// Makes the edits of `edit` to its file. `attachment_media_type` names the
 /// media type of each file it attaches. `progress` hears the share of the
 /// bytes written
-fn make(edit: &InPlaceEdit, progress: &mut dyn FnMut(f32)) -> Result<(), matroska::Error> {
+fn make(edit: &InPlaceEdit, progress: &mut dyn FnMut(f32)) -> Result<(), muxkit::Error> {
     edit_in_place(&edit.path, &edit.edits, attachment_media_type, progress)
 }
 
@@ -99,8 +99,8 @@ fn make(edit: &InPlaceEdit, progress: &mut dyn FnMut(f32)) -> Result<(), matrosk
 pub(super) fn run(edit: &InPlaceEdit, sink: &Sink) -> Result<JobOutcome, JobError> {
     match make(edit, &mut |share| sink.progress(share)) {
         Ok(()) => Ok(JobOutcome::Success),
-        Err(matroska::Error::Io(error)) => Err(JobError::EditInPlaceIo(error)),
-        Err(matroska::Error::Format(reason)) => {
+        Err(muxkit::Error::Io(error)) => Err(JobError::EditInPlaceIo(error)),
+        Err(muxkit::Error::Format(reason)) => {
             sink.error(reason.clone());
             Err(JobError::EditInPlace {
                 errors: vec![reason],
@@ -111,8 +111,9 @@ pub(super) fn run(edit: &InPlaceEdit, sink: &Sink) -> Result<JobOutcome, JobErro
 
 #[cfg(test)]
 mod tests {
+    use muxkit::{id, identify};
+
     use super::*;
-    use crate::matroska::{id, identify};
     use crate::testing::{
         Element, cluster, matroska, png_header, seek_head, simple_block, track_entry,
     };

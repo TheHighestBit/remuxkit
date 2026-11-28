@@ -3,12 +3,13 @@ use std::io::{self, BufReader, Read, Write};
 use std::process::ChildStdin;
 use std::sync::mpsc::Receiver;
 
+use muxkit::{read_track_entry, write_feed_frame, write_feed_start};
+
 use super::picture_count::{NalScanner, PictureCount};
 use super::{CHUNK, DecodedTrack};
 use crate::dovi::{
     Av1Source, Failure, IvfReader, Mp4Movie, Progress, Source, StreamBuf, StreamFormat, is_irap,
 };
-use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
 use crate::spec::VideoCodec;
 
 /// Why the feed stopped short
@@ -33,8 +34,8 @@ impl From<io::Error> for FeedFailure {
     }
 }
 
-impl From<matroska::Error> for FeedFailure {
-    fn from(error: matroska::Error) -> FeedFailure {
+impl From<muxkit::Error> for FeedFailure {
+    fn from(error: muxkit::Error) -> FeedFailure {
         FeedFailure::Source(error.into())
     }
 }
@@ -233,12 +234,13 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use muxkit::ebml::{Header, children, find_child, uint_child};
+    use muxkit::{FrameBuf, id};
+
     use super::*;
     use crate::dovi::{
         Nal, NalBuf, TemporalUnitBuf, av1c, delimiter, hidden, show_existing, shown, unit,
     };
-    use crate::matroska::ebml::{Header, children, find_child, uint_child};
-    use crate::matroska::{FrameBuf, id};
     use crate::testing::av1::{IVF_HEADER, matroska_av1, write_ivf};
     use crate::testing::{
         Mp4Edit, Mp4File, Mp4Sample, Mp4Track, esds, hevc_frame, hvcc, mp4_box, sound_entry,

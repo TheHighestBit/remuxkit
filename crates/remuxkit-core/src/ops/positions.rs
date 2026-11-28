@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use muxkit::{check_edited_positions, check_positions, id::Id};
 use tokio::sync::Notify;
 
 use super::Step;
 use crate::job::Divergence;
-use crate::matroska::{self, check_edited_positions, check_positions, id::Id};
 
 /// How much of a container its position check reads
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +70,7 @@ pub(crate) async fn verify<'a>(
 
     let actual = match checked {
         Ok(Ok(_)) => return Vec::new(),
-        Ok(Err(matroska::Error::Io(error))) if error.kind() == io::ErrorKind::Interrupted => {
+        Ok(Err(muxkit::Error::Io(error))) if error.kind() == io::ErrorKind::Interrupted => {
             "unchecked, the job was cancelled".to_owned()
         }
         Ok(Err(error)) => error.to_string(),
@@ -87,8 +87,9 @@ pub(crate) async fn verify<'a>(
 
 #[cfg(test)]
 mod tests {
+    use muxkit::{InPlaceEdits, id};
+
     use super::*;
-    use crate::matroska::{InPlaceEdits, id};
     use crate::ops::edit_in_place::InPlaceEdit;
     use crate::testing::{Element, matroska, seek_head};
 

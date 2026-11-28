@@ -188,9 +188,9 @@ impl TrackFlag {
 }
 
 /// The flag of a track's entry that the selection's flag sets
-impl From<TrackFlag> for crate::matroska::TrackFlag {
-    fn from(flag: TrackFlag) -> crate::matroska::TrackFlag {
-        use crate::matroska::TrackFlag as Entry;
+impl From<TrackFlag> for muxkit::TrackFlag {
+    fn from(flag: TrackFlag) -> muxkit::TrackFlag {
+        use muxkit::TrackFlag as Entry;
 
         match flag {
             TrackFlag::Default => Entry::Default,
@@ -205,9 +205,9 @@ impl From<TrackFlag> for crate::matroska::TrackFlag {
 }
 
 /// The selection's flag that sets the flag of a track's entry
-impl From<crate::matroska::TrackFlag> for TrackFlag {
-    fn from(flag: crate::matroska::TrackFlag) -> TrackFlag {
-        use crate::matroska::TrackFlag as Entry;
+impl From<muxkit::TrackFlag> for TrackFlag {
+    fn from(flag: muxkit::TrackFlag) -> TrackFlag {
+        use muxkit::TrackFlag as Entry;
 
         match flag {
             Entry::Default => TrackFlag::Default,
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn each_flag_sets_the_entry_flag_of_its_name_and_the_other_way() {
-        use crate::matroska::TrackFlag as Entry;
+        use muxkit::TrackFlag as Entry;
 
         let entry_flags = [
             Entry::Default,

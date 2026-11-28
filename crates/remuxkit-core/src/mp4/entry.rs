@@ -1,5 +1,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
+use muxkit::BlockAdditionMapping;
+
 use super::Mp4Error;
 use super::boxes::{ChildBox, FourCc, checked_children};
 use super::clock::{NANOS_PER_SECOND, Packing, rescaled_to_nearest};
@@ -10,7 +12,6 @@ use super::codec_private::{
 use super::movie::{Movie, Track};
 use super::payload::PayloadChange;
 use super::sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields};
-use crate::matroska::BlockAdditionMapping;
 use crate::probe::{DoviInfo, ProjectionPose, ac3_channels};
 
 /// The most of a track's first sample read for the facts its frame header

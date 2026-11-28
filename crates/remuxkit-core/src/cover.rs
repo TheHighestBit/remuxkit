@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use imagesize::{ImageError, ImageType};
 
-use crate::matroska::extract::{self, ExtractError};
+use crate::extract::{self, ExtractError};
 
 /// The stems players look for, as JPEG or PNG: `cover` for a portrait or
 /// square image, `cover_land` for a landscape one

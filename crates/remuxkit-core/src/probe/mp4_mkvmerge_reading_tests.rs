@@ -342,7 +342,7 @@ fn a_kept_quicktime_text_track_is_warned_of() {
     let output = dir.path().join("out.mkv");
     let (output_text, input) = (output.to_string_lossy(), path.to_string_lossy());
     run_mkvmerge(&mkvmerge, &["-q", "-o", &output_text, &input]);
-    assert_eq!(crate::matroska::identify(&output).unwrap().tracks.len(), 1);
+    assert_eq!(muxkit::identify(&output).unwrap().tracks.len(), 1);
     // verify does not look for the track mkvmerge leaves out
     let remuxed = probed(&output);
     let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed);
@@ -444,5 +444,5 @@ fn a_kept_track_mkvmerge_does_not_read_is_warned_of() {
     let (input, output) = (dir.path().join("in.mp4"), dir.path().join("out.mkv"));
     let (input_text, output_text) = (input.to_string_lossy(), output.to_string_lossy());
     run_mkvmerge(&mkvmerge, &["-q", "-o", &output_text, &input_text]);
-    assert_eq!(crate::matroska::identify(&output).unwrap().tracks.len(), 1);
+    assert_eq!(muxkit::identify(&output).unwrap().tracks.len(), 1);
 }

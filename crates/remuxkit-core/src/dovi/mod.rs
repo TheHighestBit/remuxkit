@@ -179,11 +179,11 @@ impl From<io::Error> for Failure {
     }
 }
 
-impl From<crate::matroska::Error> for Failure {
-    fn from(error: crate::matroska::Error) -> Failure {
+impl From<muxkit::Error> for Failure {
+    fn from(error: muxkit::Error) -> Failure {
         match error {
-            crate::matroska::Error::Io(error) => Failure::Io(error),
-            crate::matroska::Error::Format(reason) => Failure::Stream(reason),
+            muxkit::Error::Io(error) => Failure::Io(error),
+            muxkit::Error::Format(reason) => Failure::Stream(reason),
         }
     }
 }
@@ -582,8 +582,9 @@ fn repeated_warning(frames: &[u64], what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use muxkit::MappingEdits;
+
     use super::*;
-    use crate::matroska::MappingEdits;
     use crate::probe::ContainerInfo;
     use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{Unit, annex_b, matroska_hevc, nals, rpu_nal};

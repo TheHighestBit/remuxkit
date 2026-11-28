@@ -359,9 +359,10 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
 
+    use muxkit::MappingEdits;
+
     use super::super::{Conversion, StreamFormat, convert, rpu_info};
     use super::*;
-    use crate::matroska::MappingEdits;
     use crate::testing::{
         Nal, Unit, hdr10plus_frame, hdr10plus_nal, hdr10plus_sei, matroska_hevc_timed, nals,
     };

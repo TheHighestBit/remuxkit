@@ -7,7 +7,7 @@ use super::mkvmerge_move::{
 };
 use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
-use crate::matroska::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile};
+use crate::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile};
 use crate::probe::{ContainerInfo, MediaInfo, Mp4Answer, Mp4Feature, TrackCommon};
 use crate::spec::{
     Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection, bakes_fel,

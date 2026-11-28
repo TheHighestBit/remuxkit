@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use crate::matroska::{BlockAdditionMapping, MappingEdits};
+use muxkit::{BlockAdditionMapping, MappingEdits};
+
 use crate::probe::{DvProfile, VideoTrack};
 use crate::spec::{
     DolbyVision, DvTarget, Hdr10Plus, HdrMetadataFiles, VideoCodec, is_hlg, is_pq, is_wide_gamut,

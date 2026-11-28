@@ -1,0 +1,459 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
+
+use super::Error;
+use super::ebml::{
+    Child, Header, children, read_uint, rebuild, write_element, write_master, write_uint,
+};
+use super::id::{self, Id};
+
+/// The names of the statistics counted from a track's blocks, in the
+/// order a Tag holds them
+const COUNTED_STATISTICS: [&str; 4] = ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES"];
+
+/// The names of the tags that say what counted a track's statistics, and
+/// when
+const STATISTICS_WRITER: [&str; 2] = ["_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC"];
+
+/// What a rewritten or a spliced track's blocks add up to
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Statistics {
+    frames: u64,
+    bytes: u64,
+    /// The earliest block time
+    start: Option<Duration>,
+    /// The latest block time plus its duration
+    end: Duration,
+    /// The time of the block added last
+    last: Option<Duration>,
+}
+
+impl Statistics {
+    /// A block at `time` in the Segment, lasting `duration`. A block of no
+    /// duration lasts as long as the time since the block before it
+    pub(super) fn add(&mut self, time: Duration, duration: Duration, bytes: u64) {
+        self.frames += 1;
+        self.bytes += bytes;
+        self.start = Some(self.start.map_or(time, |start| start.min(time)));
+        let since = self
+            .last
+            .map_or(Duration::ZERO, |last| time.saturating_sub(last));
+        let duration = if duration.is_zero() { since } else { duration };
+        self.end = self.end.max(time + duration);
+        self.last = Some(time);
+    }
+
+    fn duration(&self) -> Duration {
+        self.start.map_or(Duration::ZERO, |start| self.end - start)
+    }
+
+    /// Over the duration in whole milliseconds. 0 for a millisecond or less
+    fn bits_per_second(&self) -> u64 {
+        let duration = self.duration();
+        if duration <= Duration::from_millis(1) {
+            return 0;
+        }
+
+        self.bytes * 8000 / duration.as_millis() as u64
+    }
+
+    /// The value of the SimpleTag `name`, the statistics written at `date`
+    /// by `app`. `None` when it names no statistic
+    fn value(&self, name: &str, date: SystemTime, app: &str) -> Option<String> {
+        let value = match name {
+            "BPS" => self.bits_per_second().to_string(),
+            // 01:02:03.040000000
+            "DURATION" => {
+                let duration = self.duration();
+                let seconds = duration.as_secs();
+                let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+                let (seconds, nanoseconds) = (seconds % 60, duration.subsec_nanos());
+                format!("{hours:02}:{minutes:02}:{seconds:02}.{nanoseconds:09}")
+            }
+            "NUMBER_OF_FRAMES" => self.frames.to_string(),
+            "NUMBER_OF_BYTES" => self.bytes.to_string(),
+            "_STATISTICS_WRITING_APP" => app.to_owned(),
+            // 2001-02-03 04:05:06, in UTC
+            "_STATISTICS_WRITING_DATE_UTC" => {
+                let date = humantime::format_rfc3339_seconds(date).to_string();
+                date.trim_end_matches('Z').replacen('T', " ", 1)
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+}
+
+/// What the copy changes in the Tags
+#[derive(Debug)]
+pub(super) struct TagEdits<'a> {
+    /// The UIDs of the output's tracks. A TagTrackUID naming another is
+    /// dropped
+    pub(super) output_uids: &'a HashSet<u64>,
+    /// Every TagEditionUID and TagChapterUID is dropped
+    pub(super) drop_chapters: bool,
+    /// The UIDs of the attachments the output keeps. A TagAttachmentUID
+    /// naming another is dropped. `None` keeps every one
+    pub(super) attachment_uids: Option<&'a HashSet<u64>>,
+    /// Of the rewritten and the spliced tracks, by UID
+    pub(super) statistics: HashMap<u64, Statistics>,
+    /// The UIDs of the spliced tracks. Each the source has no Tag for gets
+    /// one with its statistics
+    pub(super) spliced: Vec<u64>,
+    /// When the statistics are written
+    pub(super) date: SystemTime,
+    /// The app the statistics name as their writer
+    pub(super) app: &'a str,
+}
+
+impl<'a> TagEdits<'a> {
+    /// The edits that drop targets and write no statistics
+    pub(super) fn without_statistics(
+        output_uids: &'a HashSet<u64>,
+        drop_chapters: bool,
+        attachment_uids: Option<&'a HashSet<u64>>,
+    ) -> TagEdits<'a> {
+        TagEdits {
+            output_uids,
+            drop_chapters,
+            attachment_uids,
+            statistics: HashMap::new(),
+            spliced: Vec::new(),
+            // without statistics nothing is dated, and nothing names an app
+            date: SystemTime::UNIX_EPOCH,
+            app: "",
+        }
+    }
+}
+
+impl TagEdits<'_> {
+    /// Whether the target `id` with `uid` goes
+    fn drops(&self, id: Id, uid: u64) -> bool {
+        match id {
+            id::TAG_TRACK_UID => uid != 0 && !self.output_uids.contains(&uid),
+            id::TAG_EDITION_UID | id::TAG_CHAPTER_UID => self.drop_chapters,
+            id::TAG_ATTACHMENT_UID => {
+                uid != 0
+                    && self
+                        .attachment_uids
+                        .is_some_and(|kept| !kept.contains(&uid))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The source's Tags, written after the Cues as one element
+#[derive(Debug, Default)]
+pub(super) struct Tags {
+    /// The first Tags element's header
+    header: Option<Header>,
+    /// Whether the first Tags element has a CRC-32
+    crc: bool,
+    tags: Vec<Vec<u8>>,
+}
+
+impl Tags {
+    /// Adds the Tag elements of a Tags element of the source
+    pub(super) fn read(&mut self, header: Header, data: &[u8]) -> Result<(), Error> {
+        let elements = children(data)?;
+        if self.header.is_none() {
+            self.header = Some(header);
+            self.crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
+        }
+
+        let tags = elements.iter().filter(|c| c.header.id == id::TAG);
+        self.tags.extend(tags.map(|tag| tag.bytes.to_vec()));
+        Ok(())
+    }
+
+    /// The Tags with `edits` made. `false` when no Tag remains, and nothing
+    /// is written
+    pub(super) fn write(&self, out: &mut Vec<u8>, edits: &TagEdits) -> Result<bool, Error> {
+        let mut data = Vec::new();
+        let mut counted = Vec::new();
+        for tag in &self.tags {
+            counted.extend(write_tag(&mut data, tag, edits)?);
+        }
+        for uid in edits.spliced.iter().filter(|uid| !counted.contains(uid)) {
+            let statistics = edits.statistics.get(uid).copied().unwrap_or_default();
+            write_statistics_tag(&mut data, *uid, &statistics, edits.date, edits.app);
+        }
+
+        if data.is_empty() {
+            return Ok(false);
+        }
+
+        // a source without Tags gets the element for its spliced tracks
+        let header = self.header.unwrap_or(Header::new(id::TAGS, 0));
+        write_master(out, header, self.crc, &data);
+        Ok(true)
+    }
+}
+
+/// A new Tag for track `uid` that holds its `statistics`, written at
+/// `date`
+fn write_statistics_tag(
+    out: &mut Vec<u8>,
+    uid: u64,
+    statistics: &Statistics,
+    date: SystemTime,
+    app: &str,
+) {
+    let simple_tag = |tag: &mut Vec<u8>, name: &str, value: &str| {
+        let mut fields = Vec::new();
+        write_element(&mut fields, id::TAG_NAME, name.as_bytes());
+        write_element(&mut fields, id::TAG_STRING, value.as_bytes());
+        write_element(tag, id::SIMPLE_TAG, &fields);
+    };
+
+    let mut targets = Vec::new();
+    write_uint(&mut targets, id::TAG_TRACK_UID, uid);
+    let mut tag = Vec::new();
+    write_element(&mut tag, id::TARGETS, &targets);
+    for name in COUNTED_STATISTICS.into_iter().chain(STATISTICS_WRITER) {
+        let value = statistics.value(name, date, app).unwrap_or_default();
+        simple_tag(&mut tag, name, &value);
+    }
+
+    // the names of the tags to replace when a muxer counts the track anew
+    simple_tag(&mut tag, "_STATISTICS_TAGS", &COUNTED_STATISTICS.join(" "));
+    write_element(out, id::TAG, &tag);
+}
+
+/// `tag` without its dropped targets. A Tag that loses all its targets of
+/// one kind is left out, since without them it would apply to every
+/// track, edition, chapter or attachment. Returns the UID of the track
+/// whose statistics the Tag holds
+fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<Option<u64>, Error> {
+    let header = Header::parse(tag)?;
+    let data = &tag[header.len()..];
+    let fields = children(data)?;
+    let mut targets = Vec::new();
+    for field in fields.iter().filter(|f| f.header.id == id::TARGETS) {
+        for target in children(field.data)? {
+            if is_target_uid(target.header.id) {
+                targets.push((target.header.id, read_uint(target.data)?));
+            }
+        }
+    }
+
+    let emptied = targets.iter().any(|(kind, _)| {
+        (targets.iter())
+            .filter(|(id, _)| id == kind)
+            .all(|(id, uid)| edits.drops(*id, *uid))
+    });
+    if emptied {
+        return Ok(None);
+    }
+
+    let kept: Vec<_> = (targets.iter())
+        .filter(|(id, uid)| !edits.drops(*id, *uid))
+        .collect();
+    let counted = match kept[..] {
+        [(id::TAG_TRACK_UID, uid)] => edits.statistics.get(uid).map(|s| (*uid, s)),
+        _ => None,
+    };
+    let statistics = counted.map(|(_, statistics)| statistics);
+
+    rebuild(out, header, data, |out, field| {
+        match (field.header.id, statistics) {
+            (id::TARGETS, _) => rebuild(out, field.header, field.data, |out, target| {
+                let id = target.header.id;
+                if !is_target_uid(id) || !edits.drops(id, read_uint(target.data)?) {
+                    out.extend_from_slice(target.bytes);
+                }
+                Ok(())
+            })?,
+            (id::SIMPLE_TAG, Some(statistics)) => {
+                write_statistic(out, &field, statistics, edits.date, edits.app)?;
+            }
+            _ => out.extend_from_slice(field.bytes),
+        }
+        Ok(())
+    })?;
+
+    Ok(counted.map(|(uid, _)| uid))
+}
+
+/// `simple_tag` with its value from `statistics` when it names one
+fn write_statistic(
+    out: &mut Vec<u8>,
+    simple_tag: &Child,
+    statistics: &Statistics,
+    date: SystemTime,
+    app: &str,
+) -> Result<(), Error> {
+    let fields = children(simple_tag.data)?;
+    let name = fields.iter().find(|f| f.header.id == id::TAG_NAME);
+    let name = name.map(|name| String::from_utf8_lossy(name.data));
+    let value = name.and_then(|name| statistics.value(name.trim_end_matches('\0'), date, app));
+    let Some(value) = value else {
+        out.extend_from_slice(simple_tag.bytes);
+        return Ok(());
+    };
+
+    rebuild(out, simple_tag.header, simple_tag.data, |out, field| {
+        match field.header.id {
+            id::TAG_STRING => write_element(out, id::TAG_STRING, value.as_bytes()),
+            _ => out.extend_from_slice(field.bytes),
+        }
+        Ok(())
+    })
+}
+
+/// Whether `id` is a UID a Targets names
+fn is_target_uid(id: Id) -> bool {
+    matches!(
+        id,
+        id::TAG_TRACK_UID | id::TAG_EDITION_UID | id::TAG_CHAPTER_UID | id::TAG_ATTACHMENT_UID
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use super::*;
+    use crate::TEST_APP;
+    use crate::testing::{Element, tag};
+
+    const TITLE: [(&str, &str); 1] = [("TITLE", "t")];
+
+    fn track(uid: u64) -> Element {
+        Element::uint(id::TAG_TRACK_UID, uid)
+    }
+
+    fn edits(kept: &HashSet<u64>, drop_chapters: bool) -> TagEdits<'_> {
+        TagEdits {
+            output_uids: kept,
+            drop_chapters,
+            attachment_uids: None,
+            statistics: HashMap::new(),
+            spliced: Vec::new(),
+            date: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+            app: TEST_APP,
+        }
+    }
+
+    /// `tags` read as one Tags element and written with `edits`, without
+    /// the header
+    fn written(tags: &[Element], edits: &TagEdits) -> Option<Vec<u8>> {
+        let input = Element::Master(id::TAGS, tags.to_vec()).bytes();
+        let header = Header::parse(&input).unwrap();
+        let mut source = Tags::default();
+        source.read(header, &input[header.len()..]).unwrap();
+        let mut out = Vec::new();
+        if !source.write(&mut out, edits).unwrap() {
+            return None;
+        }
+        Some(out[Header::parse(&out).unwrap().len()..].to_vec())
+    }
+
+    fn bytes(tags: &[Element]) -> Vec<u8> {
+        tags.iter().flat_map(Element::bytes).collect()
+    }
+
+    /// The statistics SimpleTags with `values`, then a title
+    fn statistics_tags(values: [&str; 7]) -> Vec<(&str, &str)> {
+        let names = [
+            "BPS",
+            "DURATION",
+            "DURATION",
+            "NUMBER_OF_FRAMES",
+            "NUMBER_OF_BYTES",
+            "_STATISTICS_WRITING_APP",
+            "_STATISTICS_WRITING_DATE_UTC",
+        ];
+        let mut simple: Vec<_> = names.into_iter().zip(values).collect();
+        simple.push(("TITLE", "t"));
+        simple
+    }
+
+    #[test]
+    fn the_tags_of_dropped_tracks_and_chapters_are_left_out() {
+        let chapter = Element::uint(id::TAG_CHAPTER_UID, 7);
+        let whole_file = tag(Vec::new(), &TITLE);
+        let one = tag(vec![track(1)], &TITLE);
+        // TagTrackUID 0 is every track
+        let every = tag(vec![track(0)], &TITLE);
+        let input = [
+            whole_file.clone(),
+            one.clone(),
+            tag(vec![track(2)], &TITLE),
+            tag(vec![track(1), track(2)], &TITLE),
+            tag(vec![chapter.clone()], &TITLE),
+            tag(vec![chapter, track(1)], &TITLE),
+            every.clone(),
+        ];
+        let kept = HashSet::from([1]);
+
+        // a Tag on track 1 in a chapter goes with the chapter
+        let expected = [whole_file, one.clone(), one, every];
+        assert_eq!(written(&input, &edits(&kept, true)), Some(bytes(&expected)));
+        assert_eq!(written(&input[2..3], &edits(&kept, true)), None);
+
+        // a Tag on track 2 in a chapter goes with the track
+        let chapter = Element::uint(id::TAG_CHAPTER_UID, 7);
+        let in_chapter = [tag(vec![chapter, track(2)], &TITLE)];
+        assert_eq!(written(&in_chapter, &edits(&kept, false)), None);
+    }
+
+    #[test]
+    fn a_rewritten_track_gets_its_own_statistics() {
+        // in decode order, so the last block does not end last
+        let mut statistics = Statistics::default();
+        let frame = Duration::from_millis(40);
+        statistics.add(Duration::from_secs(1), frame, 1000);
+        statistics.add(Duration::from_secs(3662), frame, 3000);
+        statistics.add(Duration::from_secs(2000), frame, 2000);
+        let old = statistics_tags(["1", "2", "3", "4", "5", "mkvmerge", "2020-01-01 00:00:00"]);
+        // a Tag of two tracks has no one track's statistics
+        let input = [
+            tag(vec![track(1)], &old),
+            tag(vec![track(2)], &old),
+            tag(vec![track(1), track(2)], &old),
+        ];
+        let kept = HashSet::from([1, 2]);
+        let edits = TagEdits {
+            statistics: HashMap::from([(1, statistics)]),
+            ..edits(&kept, false)
+        };
+
+        // 6000 bytes over 3661.04 s
+        let new = statistics_tags([
+            "13",
+            "01:01:01.040000000",
+            "01:01:01.040000000",
+            "3",
+            "6000",
+            TEST_APP,
+            "2033-05-18 03:33:20",
+        ]);
+        let expected = [
+            tag(vec![track(1)], &new),
+            input[1].clone(),
+            input[2].clone(),
+        ];
+        assert_eq!(written(&input, &edits), Some(bytes(&expected)));
+    }
+
+    #[test]
+    fn a_dropped_attachment_takes_its_tags_along() {
+        let attachment = |uid| Element::uint(id::TAG_ATTACHMENT_UID, uid);
+        let input = [
+            tag(vec![attachment(5)], &TITLE),
+            tag(vec![attachment(6)], &TITLE),
+            tag(vec![attachment(5), attachment(6)], &TITLE),
+        ];
+        let tracks = HashSet::new();
+        let kept = HashSet::from([6]);
+        let edits = TagEdits {
+            attachment_uids: Some(&kept),
+            ..edits(&tracks, false)
+        };
+
+        let expected = [input[1].clone(), tag(vec![attachment(6)], &TITLE)];
+        assert_eq!(written(&input, &edits), Some(bytes(&expected)));
+    }
+}

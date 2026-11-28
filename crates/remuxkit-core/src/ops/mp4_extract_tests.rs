@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use super::Step;
 use super::extract::nodes;
 use super::tests::run_clean;
-use crate::matroska::extract::{SourceContainer, SourceExtraction};
+use crate::extract::{SourceContainer, SourceExtraction};
 use crate::mp4::{EntryRefusal, FourCc, Refusal};
 use crate::probe::{
     self, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, Track, TrackKind, UnreadByMkvmerge,

@@ -1,6 +1,7 @@
+use muxkit::{ContentEncoding, Identity, TrackEntry};
+
 use super::types::*;
 use crate::backends::{ffprobe, mkvmerge};
-use crate::matroska::{ContentEncoding, Identity, TrackEntry};
 
 /// Gives each track what its Matroska entry in `identity` says. Gives the
 /// file the attachments mkvmerge lists. A track whose entry's CodecID
@@ -121,8 +122,9 @@ fn track_header(entry: &TrackEntry) -> TrackHeader {
 
 #[cfg(test)]
 mod tests {
+    use muxkit::{AttachedFile, Colour, ContentCompression, MasteringMetadata, Video, id};
+
     use super::*;
-    use crate::matroska::{AttachedFile, Colour, ContentCompression, MasteringMetadata, Video, id};
     use crate::testing::{
         self, Element, cluster, matroska, probed, run_tool, simple_block, track_entry,
     };

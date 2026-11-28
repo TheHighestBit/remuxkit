@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use muxkit::encoding::unread_encoding;
+
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
 use super::mkvmerge_mislabels::RelabelledTrack;
@@ -11,12 +13,12 @@ use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_ch
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::ffmpeg::{self, CopiedStream};
 use crate::dovi::{self, IvfHeader};
+use crate::extract::{
+    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, TrackFile,
+    codec_in_wav, holds_times, route,
+};
 use crate::job::{Divergence, Extracted};
 use crate::languages;
-use crate::matroska::extract::{
-    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, TrackFile,
-    codec_in_wav, holds_times, route, unread_encoding,
-};
 use crate::mp4::lengthened_to_start_at_0;
 use crate::plan::PlanContext;
 use crate::probe::{
@@ -29,7 +31,7 @@ use crate::spec::{
 };
 use crate::tools::Tools;
 
-pub use crate::matroska::extract::{extension, files_written, refused_format};
+pub use crate::extract::{extension, files_written, refused_format};
 
 /// How a job names what extracts in process
 pub(super) const ENGINE: &str = "remuxkit";

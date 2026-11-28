@@ -1,9 +1,10 @@
 use std::path::Path;
 
+use muxkit::Frame;
+
 use super::matroska::{LazyDemuxer, Record, no_codec_private, units};
 use super::mp4_source::Mp4Blocks;
 use super::{Failure, Nal, NalBuf, TemporalUnit};
-use crate::matroska::Frame;
 use crate::mp4::{EnhancementLayerSets, with_enhancement_layer_sets};
 use crate::spec::VideoCodec;
 
@@ -88,7 +89,7 @@ pub(crate) struct Block<'a> {
     pub(crate) timestamp: u64,
     pub(crate) nals: Vec<Nal<'a>>,
     /// The block's frame as the file stores it
-    pub(crate) frame: crate::matroska::Frame<'a>,
+    pub(crate) frame: muxkit::Frame<'a>,
 }
 
 impl Source<'static> {

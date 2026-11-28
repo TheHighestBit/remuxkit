@@ -28,6 +28,10 @@ ignore-dev-dependencies = true
 # LICENSE-MIT at the repository's root, so an edit to that file means new
 # checksums here
 
+[muxkit.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "5f2755e303f6cb3dae31d5096c67c37686c853afe4ef4736465708d7feedefa0" }]
+
 [remuxkit.clarify]
 license = "MIT OR Apache-2.0"
 files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "5f2755e303f6cb3dae31d5096c67c37686c853afe4ef4736465708d7feedefa0" }]

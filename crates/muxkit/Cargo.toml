@@ -1,0 +1,31 @@
+[package]
+name = "muxkit"
+version = "0.0.0"
+edition = "2024"
+readme = "README.md"
+description = "Reads, writes and edits Matroska files"
+license = "MIT OR Apache-2.0"
+# Not published until every route of remuxkit has used its API
+publish = false
+
+[dependencies]
+crc32fast = "1.5.1"
+# A track's frames may be zlib-compressed
+flate2 = "1.1.10"
+getrandom = { version = "0.4", features = ["std"] }
+humantime = "2"
+memchr = "2.8"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0.20"
+
+[features]
+# What the tests of this crate and of its callers share: the builders of
+# Matroska files, and the checker of a file's positions without a way to
+# stop it
+test-util = []
+
+[dev-dependencies]
+# The tests in `tests/` build their files with the builders
+muxkit = { path = ".", features = ["test-util"] }
+serde_json = "1.0.151"
+tempfile = "3"

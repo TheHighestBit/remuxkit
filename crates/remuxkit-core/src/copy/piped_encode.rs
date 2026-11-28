@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use muxkit::copy::Copier;
+use muxkit::{Encoded, EncodedBlock, EncodedStream, FeedPart};
+
 use super::{Encoding, Failure};
 use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
@@ -14,14 +17,13 @@ use crate::backends::ffmpeg::{
     read_decode_log_blocking, read_log_blocking,
 };
 use crate::dovi::{self, SplicedCarry, SplicedGpuStreamPatch};
-use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
 use crate::probe::TrackKind;
 use crate::spec::CodecEncoder;
 use crate::tools::ToolProgram;
 
 /// What the reader thread sends. It is the next entry or block of the
 /// encoded stream, or the error that stopped the reading
-type Returned = Result<Encoded, matroska::Error>;
+type Returned = Result<Encoded, muxkit::Error>;
 
 /// The running ffmpeg of one `Encoding`, with its stdin, stdout and stderr
 /// on pipes. Where the encoding has a `rewrap`, a second ffmpeg reads the
@@ -359,7 +361,7 @@ impl PipedEncode {
         match returned {
             Ok(Encoded::Entry { number, mut data }) => {
                 if let Some(rewrite) = &mut self.rewrite {
-                    let Some(codec_private) = matroska::codec_private(&data)? else {
+                    let Some(codec_private) = muxkit::codec_private(&data)? else {
                         let name = &self.name;
                         let missing = format!("the encode of {name} has no codec private data");
                         return Err(dovi::Failure::Stream(missing).into());
@@ -372,7 +374,7 @@ impl PipedEncode {
                     };
                     // the SPS of the CodecPrivate takes the patch's colour too
                     if let Some(hvcc) = patched {
-                        data = matroska::with_codec_private(&data, &hvcc)?;
+                        data = muxkit::with_codec_private(&data, &hvcc)?;
                     }
                 }
 
@@ -463,7 +465,7 @@ impl PipedEncode {
     /// because of `error`. Waits for ffmpeg to exit, and for the rewrap's.
     /// When one failed, the failure is `exit_failure`'s. Otherwise it is
     /// `error`
-    fn stream_failed(&mut self, error: matroska::Error) -> Failure {
+    fn stream_failed(&mut self, error: muxkit::Error) -> Failure {
         self.close_stdin();
         let (encode, rewrap) = self.wait();
 
@@ -564,7 +566,7 @@ fn read_stream(mut stdout: ChildStdout, found: &Sender<Returned>) {
 }
 
 /// Sends each entry and block of the encoded stream on `stdout` to `found`
-fn send_stream(stdout: &mut ChildStdout, found: &Sender<Returned>) -> Result<(), matroska::Error> {
+fn send_stream(stdout: &mut ChildStdout, found: &Sender<Returned>) -> Result<(), muxkit::Error> {
     let mut stdout = BufReader::new(stdout);
     // an ffmpeg that only writes extractions writes nothing to its stdout
     if stdout.fill_buf()?.is_empty() {

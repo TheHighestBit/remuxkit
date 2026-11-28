@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use muxkit::MappingEdits;
+
 use super::Step;
 use super::av1_conversion_tests::{
     OFFSETS, av1_source, converting_spec, decoded_rpus_alone, run_into, video_of, written_metadata,
@@ -20,7 +22,6 @@ use crate::dovi::{
 };
 use crate::error::Error;
 use crate::job::{self, JobError};
-use crate::matroska::MappingEdits;
 use crate::probe::{self, DvProfile, HdrFormat, Level6, MediaInfo};
 use crate::spec::{
     CmVersion, Destination, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, PeakSource,

@@ -68,7 +68,6 @@ use crate::fel;
 use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
-use crate::matroska;
 use crate::measure_child;
 use crate::plan::{PlanContext, StepInfo, StepKind};
 use crate::raw_frames;
@@ -95,7 +94,7 @@ fn pass_title(injects: bool) -> (&'static str, &'static str) {
 /// One tool run of a job; the frontends only ever see its [`StepInfo`]
 pub(crate) enum Step {
     /// Extracts tracks and attachments from one source file
-    Extract(Box<matroska::extract::SourceExtraction>),
+    Extract(Box<crate::extract::SourceExtraction>),
     /// Copies the tracks of one source file whose codecs the extraction
     /// does not write, each into a file of its own
     ExtractThroughFfmpeg {
@@ -556,7 +555,7 @@ impl Step {
             Step::Extract(extraction) => {
                 let extraction = extraction.clone();
                 Ok(local::spawn(move |sink| {
-                    matroska::extract::run(&extraction, sink)
+                    crate::extract::run(&extraction, sink)
                 }))
             }
             Step::ExtractThroughFfmpeg {
@@ -693,13 +692,14 @@ pub(crate) struct StepContext<'a> {
 mod tests {
     use std::path::PathBuf;
 
+    use muxkit::OutputTrack;
+
     use std::slice::from_ref;
 
     use super::graph::{copy_edit_lines, gpu_stream_patch_lines, mapping_lines};
     use super::*;
     use crate::dovi::{rpu_info, write_real_source};
     use crate::job::Verification;
-    use crate::matroska::OutputTrack;
     use crate::probe::{MediaInfo, RpuInfo};
     use crate::spec::{
         AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit,
@@ -1169,7 +1169,7 @@ mod tests {
 
     /// The source, then `tracks` and each `<number>:<path>`, then
     /// `attachments` and each `<place>:<path>`
-    fn extraction_line(extraction: &matroska::extract::SourceExtraction) -> String {
+    fn extraction_line(extraction: &crate::extract::SourceExtraction) -> String {
         let mut line = extraction.source.display().to_string();
         let tracks = (extraction.tracks.iter()).map(|t| (t.number, &t.path));
         let attachments = (extraction.attachments.iter()).map(|a| (a.place, &a.path));

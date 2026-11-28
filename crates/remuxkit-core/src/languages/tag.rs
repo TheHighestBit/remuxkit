@@ -303,9 +303,9 @@ impl LanguageTag {
 
 /// The tag as a track's entry stores it: its ISO 639-2 code in the legacy
 /// Language element, and the tag itself in LanguageBCP47
-impl From<&LanguageTag> for crate::matroska::Language {
-    fn from(tag: &LanguageTag) -> crate::matroska::Language {
-        crate::matroska::Language {
+impl From<&LanguageTag> for muxkit::Language {
+    fn from(tag: &LanguageTag) -> muxkit::Language {
+        muxkit::Language {
             iso_639_2: tag.legacy_code().to_owned(),
             bcp47: tag.to_string(),
         }
@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_tag_gives_a_track_entry_its_two_codes() {
-        use crate::matroska::Language;
+        use muxkit::Language;
 
         let entry = |tag: &str| Language::from(&LanguageTag::parse(tag).unwrap());
         let codes = |iso_639_2: &str, bcp47: &str| Language {

@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 use std::{fs, io, thread};
 
+use muxkit::copy::{Copier, CopyEdits};
+
 use piped_encode::{Killer, PipedEncode};
 
 use crate::backends::ffmpeg::{
@@ -18,7 +20,6 @@ use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
-use crate::matroska::{self, Copier, CopyEdits};
 use crate::probe::TrackKind;
 use crate::spec::{CodecEncoder, TrackRef, VideoCodec};
 use crate::tools::{ToolProgram, Tools};
@@ -116,8 +117,8 @@ impl From<dovi::Failure> for Failure {
     }
 }
 
-impl From<matroska::Error> for Failure {
-    fn from(error: matroska::Error) -> Failure {
+impl From<muxkit::Error> for Failure {
+    fn from(error: muxkit::Error) -> Failure {
         Failure::Pass(error.into())
     }
 }
@@ -382,13 +383,13 @@ mod tests {
     use std::time::Instant;
 
     use matroska_demuxer::MatroskaFile;
+    use muxkit::{
+        CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, check, id,
+    };
 
     use super::*;
     use crate::backends::ffmpeg::{
         EncodeInput, EncodeOutput, EncodedTrack, encode_args, rewrap_args,
-    };
-    use crate::matroska::{
-        CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, check, id,
     };
     use crate::ops::audio_encode_check;
     use crate::probe::{self, AudioTrack, Track};
@@ -502,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_copy_names_remuxkit_as_the_app_and_each_attached_file_by_its_kind() {
-        use crate::matroska::{AddedAttachment, AttachmentEdits, identify};
+        use muxkit::{AddedAttachment, AttachmentEdits, identify};
 
         let info = vec![
             Element::uint(id::TIMESTAMP_SCALE, 1_000_000),

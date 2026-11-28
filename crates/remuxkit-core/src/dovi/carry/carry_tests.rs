@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use muxkit::MappingEdits;
 use tempfile::TempDir;
 
 use super::super::obu_tests::{av1c, hidden, sequence_header, shown, unit};
@@ -13,7 +14,6 @@ use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
 use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_COLOUR};
-use crate::matroska::MappingEdits;
 use crate::mp4::nanos_of_nearest_tick;
 use crate::probe::Track;
 use crate::spec::{

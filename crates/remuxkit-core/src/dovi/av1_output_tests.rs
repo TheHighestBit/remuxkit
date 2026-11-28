@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use matroska_demuxer::MatroskaFile;
+use muxkit::{BlockAdditionMapping, MappingEdits, check};
 
 use super::carry::carry_tests::times_in;
 use super::convert::Summary;
@@ -15,7 +16,6 @@ use super::{
     Conversion, Failure, MuxedIvf, StreamFormat, TemporalUnit, convert, convert_with_warnings,
     decoder_model_warning,
 };
-use crate::matroska::{BlockAdditionMapping, MappingEdits, check};
 use crate::spec::Hdr10Plus;
 use crate::testing::av1::{
     IVF_HEADER, av1_units, matroska_av1_codec_private, matroska_av1_timed, write_ivf_at,

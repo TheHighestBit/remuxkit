@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_UNSPEC63, NAL_VPS};
+use muxkit::{BlockAdditionMapping, FrameBuf, MappingEdits};
 
 use super::mp4_source::{BlocksBeforeZero, Mp4Movie};
 use super::obu_tests::{av1c, sequence_header};
@@ -11,7 +12,6 @@ use super::rewrite_av1_tests::{assert_each_frame_converted, av1_film, to_81_with
 use super::{
     Conversion, EL_WRAPPER, Failure, Nal, NalBuf, StreamFormat, convert, nal_type, rpu_info,
 };
-use crate::matroska::{BlockAdditionMapping, FrameBuf, MappingEdits};
 use crate::spec::{DolbyVision, DvTarget};
 use crate::testing::av1::av1_units;
 use crate::testing::{

@@ -9,7 +9,7 @@ pub(crate) const APP: &str = concat!("remuxkit ", env!("CARGO_PKG_VERSION"));
 /// What remuxkit decides for a Matroska file it copies: its own name, the
 /// media type of each attached file, and an AV1 track's av1C without the
 /// RPU and the HDR10+ metadata that mkvmerge copied into it
-pub(crate) const CALLER: matroska::Caller<'static> = matroska::Caller {
+pub(crate) const CALLER: muxkit::copy::Caller<'static> = muxkit::copy::Caller {
     app: APP,
     media_type: cover::attachment_media_type,
     codec_private: dovi::copied_av1c,
@@ -22,13 +22,13 @@ pub mod cover;
 pub(crate) mod dovi;
 pub mod error;
 pub mod estimate;
+pub(crate) mod extract;
 pub(crate) mod fel;
 pub(crate) mod gpu_stream;
 pub(crate) mod hdr10plus_measure;
 pub mod job;
 pub mod languages;
 pub(crate) mod local;
-pub(crate) mod matroska;
 pub mod measure_child;
 pub(crate) mod mp4;
 pub mod ops;

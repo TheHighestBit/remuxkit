@@ -2,6 +2,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use muxkit::copy::{Block, Copier, CopyEdits};
+use muxkit::{Frame, KeptTrack, OutputTrack};
+
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
 use super::inject::Injection;
@@ -10,7 +13,6 @@ use super::obu::SequenceHeader;
 use super::source::Av1Source;
 use super::writer::FrameWriter;
 use super::{Conversion, Failure, Progress, require_rpus};
-use crate::matroska::{Block, Copier, CopyEdits, Frame, KeptTrack, OutputTrack};
 use crate::spec::VideoCodec;
 
 /// The conversions of a Matroska copy, one per converted track. The copy
@@ -291,16 +293,15 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use matroska_demuxer::MatroskaFile;
+    use muxkit::copy::CopyEdits;
+    use muxkit::ebml::{Child, Header, children, uint_child};
+    use muxkit::{CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
 
     use super::super::record::mapping_edits;
     use super::super::{Nal, StreamFormat, Unit, convert};
     use super::*;
     use crate::backends::mkvmerge::header_elements;
     use crate::copy::{self, Rewrite};
-    use crate::matroska::ebml::{Child, Header, children, uint_child};
-    use crate::matroska::{
-        CodecPrivateEdit, CopyEdits, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id,
-    };
     use crate::probe::{self, Track};
     use crate::spec::{DolbyVision, DvTarget, HdrMetadataFiles, VideoCodec};
     use crate::testing::{
