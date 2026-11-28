@@ -1,4 +1,4 @@
-use muxkit::{ContentEncoding, Identity, TrackEntry};
+use muxkit::identity::{ContentEncoding, Identity, TrackEntry};
 
 use super::types::*;
 use crate::backends::{ffprobe, mkvmerge};
@@ -122,7 +122,8 @@ fn track_header(entry: &TrackEntry) -> TrackHeader {
 
 #[cfg(test)]
 mod tests {
-    use muxkit::{AttachedFile, Colour, ContentCompression, MasteringMetadata, Video, id};
+    use muxkit::id;
+    use muxkit::identity::{AttachedFile, Colour, ContentCompression, MasteringMetadata, Video};
 
     use super::*;
     use crate::testing::{

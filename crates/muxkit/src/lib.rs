@@ -6,7 +6,6 @@ mod attachments;
 mod block;
 mod chain;
 mod check;
-mod cluster_reader;
 /// The copy of one Matroska file with some of its tracks' frames replaced.
 /// remuxkit uses it until the muxer takes its place
 #[doc(hidden)]
@@ -14,17 +13,20 @@ pub mod copy;
 pub mod ebml;
 mod edit;
 pub mod encoding;
+mod entry;
 mod feed;
 mod flac;
 pub mod id;
 mod identify;
 #[cfg(test)]
 mod identify_tests;
-mod identity;
+pub mod identity;
 mod index;
 mod info;
 mod layout;
+mod packet;
 mod read;
+mod reader;
 mod source_track;
 mod splice;
 mod tags;
@@ -40,21 +42,18 @@ pub use attachments::{AddedAttachment, MediaTypeOf};
 #[cfg(any(test, feature = "test-util"))]
 pub use check::check;
 pub use check::{Checked, check_edited_positions, check_positions};
-pub use cluster_reader::{ClusterReader, GroupFields, ReadBlock, ReadCluster};
 pub use edit::{AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place};
+pub use entry::TrackEntry;
 pub use feed::{OneTrackMatroska, read_track_entry, write_feed_frame, write_feed_start};
-pub use identify::{identify, read_children};
-pub use identity::{
-    AdditionMapping, AttachedFile, Colour, ContentCompression, ContentEncoding, Identity,
-    MasteringMetadata, TrackEntry, TrackFlags, Video,
+pub use identify::identify;
+pub use identity::Identity;
+pub use packet::{Additions, Frames, Packet, PacketBuf};
+pub use reader::{
+    AttachedFile, Chapters, DocType, MatroskaFile, MatroskaStream, SegmentInfo, Tags, Warning,
 };
-pub use layout::{Layout, ListedBySeekHead, Placed, read_placed};
-pub use read::{DEFAULT_TIMESTAMP_SCALE, timestamp_scale, unknown_size};
 pub use source_track::SourceTrack;
 pub use splice::{Encoded, EncodedBlock, EncodedStream};
-pub use track_start::{
-    MOST_INFO_BYTES, MOST_TRACKS_BYTES, TrackStart, read_track_start, track_entry,
-};
+pub use track_start::{TrackStart, read_track_start};
 pub use tracks::{BlockAdditionMapping, EntryEdits, codec_id, codec_private, with_codec_private};
 
 // What the copy alone is asked with and answers with, hidden as it is
@@ -156,6 +155,11 @@ pub enum Error {
     /// gave breaks the rules of the call
     #[error("{0}")]
     Format(String),
+    /// A reader cannot give a block of the track of TrackNumber `number`.
+    /// `reason` says what the track is or has, as `has data that does not
+    /// inflate`
+    #[error("track {number} {reason}")]
+    Track { number: u64, reason: String },
 }
 
 /// An I/O error keeps its kind. A format error is invalid data
@@ -164,6 +168,9 @@ impl From<Error> for io::Error {
         match error {
             Error::Io(error) => error,
             Error::Format(reason) => io::Error::new(io::ErrorKind::InvalidData, reason),
+            error @ Error::Track { .. } => {
+                io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+            }
         }
     }
 }

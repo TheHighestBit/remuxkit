@@ -35,29 +35,25 @@ const SEARCHED: [Id; 6] = [
 
 /// An element's header and where it starts in the file
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Placed {
-    pub at: u64,
-    pub header: Header,
+pub(crate) struct Placed {
+    pub(crate) at: u64,
+    pub(crate) header: Header,
 }
 
 impl Placed {
     /// Where the element's data starts in the file
-    pub fn data_at(&self) -> u64 {
+    pub(crate) fn data_at(&self) -> u64 {
         self.at + self.header.len() as u64
     }
 
     /// Where the element ends in the file. `None` for an unknown size
-    pub fn end(&self) -> Option<u64> {
+    pub(crate) fn end(&self) -> Option<u64> {
         self.data_at().checked_add(self.header.size?)
     }
 
     /// The bytes the element takes, its header included. Its header alone
     /// for an unknown size
-    #[expect(
-        clippy::len_without_is_empty,
-        reason = "an element takes its header's bytes or more"
-    )]
-    pub fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.header.len() as u64 + self.header.size.unwrap_or(0)
     }
 }
@@ -84,34 +80,34 @@ struct TailElement {
 
 /// A SeekHead and what it lists
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListedBySeekHead {
-    pub seek_head: Placed,
+pub(crate) struct ListedBySeekHead {
+    pub(crate) seek_head: Placed,
     /// Each listed element's ID and its position. A position counts from
     /// the start of the Segment's data
-    pub entries: Vec<(Id, u64)>,
+    pub(crate) entries: Vec<(Id, u64)>,
 }
 
 /// Where the top-level elements of a Matroska file lie
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Layout {
-    pub ebml: Placed,
+pub(crate) struct Layout {
+    pub(crate) ebml: Placed,
     /// The Segment's size is `None` when unknown
-    pub segment: Placed,
+    pub(crate) segment: Placed,
     /// The Segment's children that the read found, in file order. No
     /// Cluster is among them
-    pub elements: Vec<Placed>,
+    pub(crate) elements: Vec<Placed>,
     /// The same children in the order the read found them. A SeekHead's
     /// elements follow it, ahead of the elements after it in the file
     found: Vec<Placed>,
     /// Every SeekHead read, in the order they were followed. A malformed
     /// one is left out
-    pub seek_heads: Vec<ListedBySeekHead>,
+    pub(crate) seek_heads: Vec<ListedBySeekHead>,
     /// Where the elements that only the search of the file's end found
     /// start. They are for reading alone. No edit writes them, moves them or
     /// starts from them
     searched: Vec<u64>,
     /// Where the first Cluster starts in the file
-    pub first_cluster: Option<u64>,
+    pub(crate) first_cluster: Option<u64>,
     /// The file's length in bytes
     len: u64,
 }
@@ -119,13 +115,13 @@ pub struct Layout {
 impl Layout {
     /// Where the top-level elements of the Matroska file on `input` lie.
     /// Fails when the file is not Matroska or cannot be read
-    pub fn read<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
+    pub(crate) fn read<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
         Layout::read_from(input, true)
     }
 
     /// `read` without the search of the file's end. It finds the elements
     /// ahead of the first Cluster and those the SeekHeads list
-    pub fn read_listed<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
+    pub(crate) fn read_listed<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
         Layout::read_from(input, false)
     }
 
@@ -168,20 +164,20 @@ impl Layout {
     }
 
     /// In file order
-    pub fn first(&self, id: Id) -> Option<Placed> {
+    pub(crate) fn first(&self, id: Id) -> Option<Placed> {
         self.elements.iter().copied().find(|e| e.header.id == id)
     }
 
     /// In file order
-    pub fn all(&self, id: Id) -> impl Iterator<Item = Placed> {
+    pub(crate) fn all(&self, id: Id) -> impl Iterator<Item = Placed> {
         (self.elements.iter().copied()).filter(move |e| e.header.id == id)
     }
 
-    pub fn is_searched(&self, element: Placed) -> bool {
+    pub(crate) fn is_searched(&self, element: Placed) -> bool {
         self.searched.contains(&element.at)
     }
 
-    pub fn is_listed(&self, element: Placed) -> bool {
+    pub(crate) fn is_listed(&self, element: Placed) -> bool {
         let segment_data = self.segment.data_at();
         let mut entries = self.seek_heads.iter().flat_map(|read| &read.entries);
         entries.any(|&(id, position)| {
@@ -190,12 +186,12 @@ impl Layout {
     }
 
     /// Every element `id`, in the order the read found them
-    pub fn all_as_found(&self, id: Id) -> impl Iterator<Item = Placed> {
+    pub(crate) fn all_as_found(&self, id: Id) -> impl Iterator<Item = Placed> {
         (self.found.iter().copied()).filter(move |e| e.header.id == id)
     }
 
     /// Where the Segment's data ends, the file's end at the latest
-    pub fn segment_end(&self) -> u64 {
+    pub(crate) fn segment_end(&self) -> u64 {
         segment_end(self.segment, self.len).min(self.len)
     }
 
@@ -588,7 +584,7 @@ fn segment<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Option<Placed>, E
 
 /// The data of `element`, when it is at most `most` bytes. `None` when it
 /// is larger
-pub fn read_placed<R: Read + Seek>(
+pub(super) fn read_placed<R: Read + Seek>(
     input: &mut BufReader<R>,
     element: Placed,
     most: u64,

@@ -1,5 +1,4 @@
 mod aac;
-mod attachments;
 mod avc;
 mod caf;
 mod divisor;
@@ -21,6 +20,8 @@ mod ogg_and_caf_tests;
 mod output_formats;
 mod pgs;
 mod raw;
+#[cfg(test)]
+mod source_read_tests;
 mod srt;
 mod ssa;
 #[cfg(test)]
@@ -32,16 +33,15 @@ mod vobsub;
 mod wav;
 mod webvtt;
 
+use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 use muxkit::encoding::Decoder;
-use muxkit::{
-    ClusterReader, DEFAULT_TIMESTAMP_SCALE, Error, Layout, MOST_INFO_BYTES, MOST_TRACKS_BYTES,
-    ReadBlock, SourceTrack, id, read_placed, timestamp_scale, track_entry,
-};
+use muxkit::{AttachedFile, Error, MatroskaFile, Packet, SourceTrack, Warning, id};
 
 use self::framing::{Framing, Writer};
 use crate::dovi::{Progress, job_outcome};
@@ -54,12 +54,6 @@ pub use self::output_formats::{
     Route, extension, files_written, holds_times, refused_format, route,
 };
 pub(crate) use self::wav::codec_in_wav;
-
-/// The read buffer under the clusters. It holds the headers and the small
-/// blocks. A seek over a larger block of a track nobody reads leaves the
-/// buffer, so that block's bytes are never read. A buffer of 1 MiB read
-/// every byte of the file
-const READ_BUFFER: usize = 64 << 10;
 
 /// The write buffer of each file written
 const WRITE_BUFFER: usize = 1 << 20;
@@ -93,9 +87,88 @@ pub(crate) enum ExtractError {
 impl From<Error> for ExtractError {
     fn from(error: Error) -> ExtractError {
         match error {
+            Error::Io(error) if heard_a_cancel(&error) => ExtractError::Cancelled,
             Error::Io(error) => ExtractError::Io(error),
             Error::Format(reason) => ExtractError::Source(reason),
+            // `of_read` names a track that is written by its label
+            Error::Track { number, reason } => {
+                ExtractError::Source(format!("the track of TrackNumber {number} {reason}"))
+            }
         }
+    }
+}
+
+/// What a read of the source fails with once the extraction is cancelled
+#[derive(Debug, thiserror::Error)]
+#[error("the extraction was cancelled")]
+struct CancelHeard;
+
+/// Whether `error` is a read's that heard a cancel
+fn heard_a_cancel(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<CancelHeard>())
+}
+
+/// What the read of a source hears and tells
+struct Watch<'a> {
+    cancel: &'a AtomicBool,
+    progress: RefCell<Progress<'a>>,
+    /// Whether the read's place tells the progress. It does while the
+    /// clusters are read, from the first to the last, and not while the
+    /// read jumps about the file for what lies beside them
+    telling: Cell<bool>,
+    /// The furthest byte told of. A read that goes back, as one past
+    /// damage does, tells nothing
+    furthest: Cell<u64>,
+}
+
+impl Watch<'_> {
+    /// Fails once the extraction is cancelled
+    fn hear(&self) -> io::Result<()> {
+        match self.cancel.load(Relaxed) {
+            true => Err(io::Error::other(CancelHeard)),
+            false => Ok(()),
+        }
+    }
+
+    /// Tells that the read stands at byte `at`
+    fn tell(&self, at: u64) {
+        if self.telling.get() && at > self.furthest.get() {
+            self.furthest.set(at);
+            self.progress.borrow_mut().at(at);
+        }
+    }
+}
+
+/// The file an extraction reads. Each read of its bytes hears the cancel
+/// and tells its place, so both hold for a track of few blocks too: the
+/// reader gives nothing while it passes over the blocks of the other
+/// tracks
+struct Watched<'w, 'a> {
+    file: File,
+    at: u64,
+    watch: &'w Watch<'a>,
+}
+
+impl Read for Watched<'_, '_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.watch.hear()?;
+        let read = self.file.read(bytes)?;
+        self.at += read as u64;
+        self.watch.tell(self.at);
+
+        Ok(read)
+    }
+}
+
+impl Seek for Watched<'_, '_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.watch.hear()?;
+        self.at = self.file.seek(to)?;
+        self.watch.tell(self.at);
+
+        Ok(self.at)
     }
 }
 
@@ -164,10 +237,11 @@ struct DecodedFrame<'a> {
     /// Nanoseconds. A frame of a laced block has its share. 0 without a
     /// BlockDuration or a DefaultDuration
     duration: u64,
-    /// The CodecState of the frame's BlockGroup, decoded. Only the group's
-    /// first frame has it
+    /// The CodecState of the frame's BlockGroup, as the reader gives it.
+    /// Only the group's first frame has it
     codec_state: Option<&'a [u8]>,
-    /// The first BlockAdditional of the frame's BlockGroup
+    /// The first BlockAdditional of the frame's BlockGroup, as the reader
+    /// gives it
     additions: Option<&'a [u8]>,
     /// Nanoseconds of padding at the frame's end, from its BlockGroup's
     /// DiscardPadding. Only a block's last frame has it
@@ -196,13 +270,11 @@ impl DecodedFrame<'_> {
     }
 }
 
-/// How a track's frames are read from its blocks
+/// A track whose frames are written
 struct TrackFrames {
     number: u64,
     /// The track as messages name it
     label: String,
-    default_duration: Option<u64>,
-    decoder: Decoder,
 }
 
 /// A track checked for its extraction
@@ -221,8 +293,8 @@ struct Writing {
 
 /// Writes the tracks and the attachments of `extraction` in one read of its
 /// source. Every track is checked before any file is created. `cancel` is
-/// read once a cluster of a Matroska file, and once a frame of an MP4
-/// file. Returns the files' warnings, and those of a source that is
+/// heard at each read of a Matroska file's bytes, and once a frame of an
+/// MP4 file. Returns the files' warnings, and those of a source that is
 /// damaged or cut short
 pub(crate) fn extract(
     extraction: &SourceExtraction,
@@ -245,55 +317,107 @@ fn extract_matroska(
 ) -> Result<Vec<String>, ExtractError> {
     let file = File::open(&extraction.source)?;
     let len = file.metadata()?.len();
-    let mut input = BufReader::with_capacity(READ_BUFFER, file);
-    let layout = Layout::read(&mut input)?;
+    let watch = Watch {
+        cancel,
+        progress: RefCell::new(Progress::new(len, progress)),
+        telling: Cell::new(false),
+        furthest: Cell::new(0),
+    };
+    let watched = Watched {
+        file,
+        at: 0,
+        watch: &watch,
+    };
+    let mut reader = MatroskaFile::open(watched)?;
+    // what the reader left out beside the clusters, such as Chapters that
+    // do not read, is no part of what an extraction writes. What it left
+    // out of Info or Tracks is
+    let left_out = reader.take_warnings();
+    let of_tracks = |warning: &&Warning| match warning {
+        Warning::LeftOut { id, .. } => [id::TRACKS, id::TRACK_ENTRY].contains(id),
+        _ => false,
+    };
+    let tracks_left_out = left_out.iter().find(of_tracks).map(ToString::to_string);
+    // a track that goes into a Matroska file of its own goes as the source
+    // stores it, under the entry the source has
+    let as_stored = |request: &&TrackExtraction| request.file == TrackFile::Matroska;
+    let as_stored: Vec<u64> = (extraction.tracks.iter())
+        .filter(as_stored)
+        .map(|request| request.number)
+        .collect();
+    reader.keep_encodings(&as_stored);
 
     let mut checked = Vec::with_capacity(extraction.tracks.len());
     let mut taken: Vec<(String, PathBuf)> = Vec::new();
-    let entries = match (layout.first(id::TRACKS)).filter(|_| !extraction.tracks.is_empty()) {
-        Some(tracks) => read_placed(&mut input, tracks, MOST_TRACKS_BYTES)?,
-        None => None,
-    };
     for request in &extraction.tracks {
         let refused = |reason| ExtractError::Track {
             track: request.label.clone(),
             reason,
         };
-        let entry = (entries.as_deref())
-            .map(|entries| track_entry(entries, request.number))
-            .transpose()?
-            .flatten()
-            .ok_or_else(|| refused("is not in the file".to_owned()))?;
-        let track = SourceTrack::from_entry(&entry)?;
+        let mut entries = reader.tracks().iter();
+        let entry = entries
+            .find(|entry| entry.number() == Some(request.number))
+            .ok_or_else(|| {
+                refused(match &tracks_left_out {
+                    Some(left_out) => format!("is not among the tracks that read: {left_out}"),
+                    None => "is not in the file".to_owned(),
+                })
+            })?;
+        let track = SourceTrack::from_entry(entry.data())?;
+        // the reader undoes the encodings it can, and its entry then names
+        // none. One that is left names what the reader cannot undo
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        checked.push(check_track(request, &entry, &track, decoder, &mut taken)?);
+        checked.push(check_track(
+            request,
+            entry.data(),
+            &track,
+            decoder,
+            &mut taken,
+        )?);
     }
 
     let mut attached = Vec::with_capacity(extraction.attachments.len());
-    let file_data = match extraction.attachments.is_empty() {
-        true => Vec::new(),
-        false => attachments::file_data(&mut input, &layout)?,
-    };
     for request in &extraction.attachments {
-        let data = attachments::find(&file_data, request.place)?;
+        let file = attachment_at(reader.attachments(), request.place)?;
         take_attachment_path(&mut taken, request)?;
-        attached.push((data, &request.path));
+        attached.push((file, &request.path));
     }
 
-    let mut progress = Progress::new(len, progress);
-    for (data, path) in attached {
+    for (file, path) in attached {
         let mut out = BufWriter::with_capacity(WRITE_BUFFER, File::create(path)?);
-        attachments::copy_file_data(&mut input, data, &mut out)?;
+        reader.copy_attachment(&file, &mut out)?;
         out.flush()?;
     }
 
     let mut warnings = Vec::new();
     if !checked.is_empty() {
-        warnings = write_tracks(input, len, &layout, checked, &mut progress, cancel)?;
+        // every time counts by Info's TimestampScale, which an Info that
+        // does not read whole may have lost
+        let of_times = |warning: &&Warning| match warning {
+            Warning::LeftOut { id, .. } => *id == id::INFO,
+            _ => false,
+        };
+        warnings.extend(left_out.iter().filter(of_times).map(ToString::to_string));
+        watch.telling.set(true);
+        warnings.extend(write_tracks(&mut reader, checked)?);
     }
-    progress.at(len);
+    watch.progress.borrow_mut().at(len);
 
     Ok(warnings)
+}
+
+/// The attachment at `place`, from 1, among `files`. Fails when the file
+/// has none there, or one without data
+fn attachment_at(files: &[AttachedFile], place: u64) -> Result<AttachedFile, ExtractError> {
+    let found = files.iter().find(|file| file.place == place);
+
+    found
+        .filter(|file| file.data.is_some())
+        .cloned()
+        .ok_or_else(|| ExtractError::Attachment {
+            place,
+            reason: "is not in the file".to_owned(),
+        })
 }
 
 /// Notes `files` as `name`'s. Fails when another took one of them
@@ -329,8 +453,9 @@ fn take_attachment_path(
 }
 
 /// `request`, a track whose entry's data is `entry`, checked for its file.
-/// The entry gives `track`, whose frames `decoder` reads. The paths it
-/// takes go into `taken`. Fails for a codec with no file format
+/// The entry gives `track`. `decoder` is of the encodings the reader left
+/// on it, which its file's format has to undo itself. The paths it takes
+/// go into `taken`. Fails for a codec with no file format
 fn check_track(
     request: &TrackExtraction,
     entry: &[u8],
@@ -344,7 +469,9 @@ fn check_track(
     };
     let framing = match request.file {
         TrackFile::OfCodec => Framing::of(track, &decoder, &request.path).map_err(refused)?,
-        // the entry would declare encodings its decoded frames lack
+        // the rule of when the frames came decoded under an entry that
+        // declared encodings. The reader gives such a track as it is
+        // stored, under its entry, so the rule is the job's alone now
         TrackFile::Matroska if !track.encodings.is_empty() => {
             return Err(refused(
                 "is encoded, and goes into no Matroska file of its own".to_owned(),
@@ -361,8 +488,6 @@ fn check_track(
         track: TrackFrames {
             number: request.number,
             label: request.label.clone(),
-            default_duration: track.default_duration,
-            decoder,
         },
         framing,
         frames_path: files[0].clone(),
@@ -393,55 +518,50 @@ fn finish_writers(writing: Vec<Writing>) -> Result<Vec<String>, ExtractError> {
     Ok(warnings)
 }
 
-/// Writes the frames of the `checked` tracks from the clusters of the file
-/// on `input`, `len` bytes long. Returns the files' warnings, and those of
-/// the read
+/// `error` of a read of the tracks of `writing`, with the track it names
+/// named as messages name it
+fn of_read(error: Error, writing: &[Writing]) -> ExtractError {
+    let label_of = |number| {
+        let track = writing.iter().find(|w| w.track.number == number);
+        track.map(|w| w.track.label.clone())
+    };
+
+    match error {
+        Error::Track { number, reason } => match label_of(number) {
+            Some(track) => ExtractError::Track { track, reason },
+            None => Error::Track { number, reason }.into(),
+        },
+        error => error.into(),
+    }
+}
+
+/// Writes the frames of the `checked` tracks from the clusters `reader`
+/// reads. Returns the files' warnings, and those of the read. The source
+/// hears the cancel and tells the progress, at each read of its bytes
 fn write_tracks(
-    mut input: BufReader<File>,
-    len: u64,
-    layout: &Layout,
+    reader: &mut MatroskaFile<Watched>,
     checked: Vec<Checked>,
-    progress: &mut Progress,
-    cancel: &AtomicBool,
 ) -> Result<Vec<String>, ExtractError> {
-    let info = match layout.first(id::INFO) {
-        Some(info) => read_placed(&mut input, info, MOST_INFO_BYTES)?,
-        None => None,
-    };
-    let scale = match &info {
-        Some(info) => timestamp_scale(info)?,
-        None => DEFAULT_TIMESTAMP_SCALE,
-    };
-
     let mut writing = open_writers(checked)?;
-    let mut warnings = Vec::new();
-    if let Some(first) = layout.first_cluster {
-        let segment = layout.segment.data_at();
-        let end = (layout.segment.header.size).map(|size| segment.saturating_add(size));
-        let mut clusters = ClusterReader::new(input, len, first, end)?;
-        let numbers: Vec<u64> = writing.iter().map(|w| w.track.number).collect();
-        let wanted = |number| numbers.contains(&number);
-        while let Some(cluster) = clusters.next_cluster(&wanted)? {
-            if cancel.load(Relaxed) {
-                return Err(ExtractError::Cancelled);
-            }
-
-            let time = |timecode: i16| {
-                let ticks = i128::from(cluster.timestamp) + i128::from(timecode);
-                clamped(ticks.saturating_mul(scale.into()))
-            };
-            for block in &cluster.blocks {
-                for track in writing.iter_mut().filter(|w| w.track.number == block.track) {
-                    track.write_block(block, time(block.timecode), scale)?;
-                }
-            }
-
-            progress.at(clusters.position()?);
+    let numbers: Vec<u64> = writing.iter().map(|w| w.track.number).collect();
+    reader.read_tracks(&numbers);
+    // a file that is written keeps the source's times. The move is taken
+    // off each packet again, so the reader makes the one that needs no look
+    // at the clusters for a block before 0
+    let moved_by = reader.move_by_the_most();
+    loop {
+        let read = reader.next_packet();
+        let Some((number, packet)) = read.map_err(|error| of_read(error, &writing))? else {
+            break;
+        };
+        for track in writing.iter_mut().filter(|w| w.track.number == number) {
+            track.write_packet(&packet, moved_by)?;
         }
-
-        warnings.extend(clusters.take_warnings());
     }
 
+    let mut warnings: Vec<String> = (reader.take_warnings().iter())
+        .map(ToString::to_string)
+        .collect();
     warnings.extend(finish_writers(writing)?);
 
     Ok(warnings)
@@ -454,10 +574,10 @@ pub(crate) fn read_attachment(
     place: u64,
     most: u64,
 ) -> Result<Vec<u8>, ExtractError> {
-    let mut input = BufReader::new(File::open(source)?);
-    let layout = Layout::read(&mut input)?;
-    let data = attachments::find(&attachments::file_data(&mut input, &layout)?, place)?;
-    if data.header.size.is_none_or(|size| size > most) {
+    let mut reader = MatroskaFile::open(File::open(source)?)?;
+    let file = attachment_at(reader.attachments(), place)?;
+    let length = (file.data.as_ref()).map_or(0, |data| data.end.saturating_sub(data.start));
+    if length > most {
         return Err(ExtractError::Attachment {
             place,
             reason: "is too large to read".to_owned(),
@@ -465,7 +585,7 @@ pub(crate) fn read_attachment(
     }
 
     let mut bytes = Vec::new();
-    attachments::copy_file_data(&mut input, data, &mut bytes)?;
+    reader.copy_attachment(&file, &mut bytes)?;
 
     Ok(bytes)
 }
@@ -487,49 +607,32 @@ pub(crate) fn run(extraction: &SourceExtraction, sink: &Sink) -> Result<JobOutco
 }
 
 impl Writing {
-    /// Hands the frames of `block`, at `timestamp` in nanoseconds, to the
-    /// writer. The frames of a laced block share its duration evenly. The
-    /// duration is the BlockDuration, in ticks of `scale` nanoseconds, or
-    /// else the DefaultDuration of each frame
-    fn write_block(
-        &mut self,
-        block: &ReadBlock,
-        timestamp: i64,
-        scale: u64,
-    ) -> Result<(), ExtractError> {
-        let in_track = |reason| ExtractError::Track {
-            track: self.track.label.clone(),
-            reason,
-        };
-        let count = block.frames().len() as i128;
-        let group_duration = block.group.as_ref().and_then(|group| group.duration);
-        let duration = match group_duration {
-            Some(ticks) => i128::from(ticks).saturating_mul(scale.into()),
-            None => i128::from(self.track.default_duration.unwrap_or(0)) * count,
-        };
-        let codec_state = (block.group.as_ref())
-            .and_then(|group| group.codec_state.as_deref())
-            .map(|state| self.track.decoder.codec_private(state))
-            .transpose()
-            .map_err(in_track)?;
-        let additions = block
-            .group
-            .as_ref()
-            .and_then(|group| group.addition.as_deref());
-        let discard_padding = (block.group.as_ref())
-            .and_then(|group| group.discard_padding)
-            .unwrap_or(0);
+    /// Hands the frames of `packet` to the writer, at the source's times:
+    /// the reader moved each time later by `moved_by`. The frames of a
+    /// laced block share its duration evenly
+    fn write_packet(&mut self, packet: &Packet, moved_by: Duration) -> Result<(), ExtractError> {
+        let frames = packet.frames.count();
+        let count = frames as i128;
+        let nanos = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
+        let duration = packet.duration.map_or(0, nanos);
+        let timestamp = nanos(packet.time) - nanos(moved_by);
+        // the first BlockAdditional, whatever its BlockAddID
+        let additions = packet
+            .additions
+            .iter()
+            .next()
+            .map(|(_, additional)| additional);
+        let discard_padding = packet.discard_padding.unwrap_or(0);
 
-        let last = block.frames().len().saturating_sub(1);
-        for (index, data) in block.frames().enumerate() {
-            let data = self.track.decoder.frame(data).map_err(in_track)?;
+        let last = frames.saturating_sub(1);
+        for (index, data) in packet.frames.iter().enumerate() {
             let offset = (index as i128).saturating_mul(duration) / count;
             self.writer.frame(DecodedFrame {
-                data: &data,
-                timestamp: clamped(i128::from(timestamp).saturating_add(offset)),
-                keyframe: block.keyframe,
+                data,
+                timestamp: clamped(timestamp.saturating_add(offset)),
+                keyframe: packet.keyframe,
                 duration: u64::try_from(duration / count).unwrap_or(u64::MAX),
-                codec_state: codec_state.as_deref().filter(|_| index == 0),
+                codec_state: packet.codec_state.filter(|_| index == 0),
                 additions,
                 discard_padding: if index == last { discard_padding } else { 0 },
             })?;
@@ -546,6 +649,8 @@ fn clamped(value: i128) -> i64 {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use muxkit::id;
 
     use super::test_streams::{Case, entry, file, tracks_of};
     use super::*;
@@ -687,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_extraction_stops_at_a_cluster() {
+    fn a_cancelled_extraction_stops() {
         let entries = vec![entry(1, 2, "A_AC3", Vec::new())];
         let (result, _) = extracted(entries.clone(), &[1], true);
         assert!(matches!(result, Err(ExtractError::Cancelled)));

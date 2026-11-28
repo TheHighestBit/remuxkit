@@ -19,10 +19,10 @@ const MOST_CLUSTER_BYTES: u64 = 1 << 29;
 
 /// The largest Tracks a read takes. A FLAC track's CodecPrivate may hold
 /// cover art
-pub const MOST_TRACKS_BYTES: u64 = 16 << 20;
+pub(super) const MOST_TRACKS_BYTES: u64 = 16 << 20;
 
 /// The largest Info a read takes
-pub const MOST_INFO_BYTES: u64 = 1 << 20;
+pub(super) const MOST_INFO_BYTES: u64 = 1 << 20;
 
 /// The largest frame a read gives
 const MOST_FRAME_BYTES: u64 = 1 << 26;
@@ -77,7 +77,7 @@ pub fn read_track_start(
 
 /// The data of the entry of track `number` among the children of
 /// `tracks`, a Tracks' data. `None` when it has none
-pub fn track_entry(tracks: &[u8], number: u64) -> Result<Option<Vec<u8>>, Error> {
+pub(super) fn track_entry(tracks: &[u8], number: u64) -> Result<Option<Vec<u8>>, Error> {
     let mut at = 0;
     while at < tracks.len() {
         let entry = child(tracks, at)?;

@@ -7,8 +7,12 @@ use crate::{Error, id};
 pub struct SourceTrack {
     pub number: u64,
     pub codec_id: String,
-    /// As stored, before the ContentEncodings are undone
+    /// As the entry holds it: under `encodings` in the entry of a file's
+    /// own Tracks, and decoded in the entry a reader gives of a track whose
+    /// encodings it undoes
     pub codec_private: Option<Vec<u8>>,
+    /// The ContentEncodings the entry declares. A reader's entry of a
+    /// track it decodes declares none
     pub encodings: Vec<ContentEncoding>,
     /// Nanoseconds
     pub default_duration: Option<u64>,

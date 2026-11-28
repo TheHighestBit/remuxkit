@@ -1,0 +1,235 @@
+use std::ops::Range;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::ebml::{children, read_float, read_int, read_uint, readable_children};
+use crate::read::DEFAULT_TIMESTAMP_SCALE;
+use crate::{Error, id};
+
+/// The children of `data` that read, as the bytes they take, and why the
+/// rest does not read. An element whose children all read has no such
+/// reason
+pub(super) fn readable(data: &[u8]) -> (&[u8], Option<String>) {
+    let reason = children(data).err().map(|error| error.to_string());
+    let read = readable_children(data);
+    let end = read.last().map_or(0, |last| last.at + last.bytes.len());
+
+    (&data[..end], reason)
+}
+
+/// The seconds from 1970-01-01 to 2001-01-01, where DateUTC counts from
+const MATROSKA_EPOCH_SECS: u64 = 978_307_200;
+
+/// The DocType of a file's EBML header
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocType {
+    Matroska,
+    WebM,
+}
+
+impl DocType {
+    /// The DocType of the EBML header whose data is `data`. A header that
+    /// names none, or another, is taken for Matroska
+    pub(super) fn of_header(data: &[u8]) -> DocType {
+        let fields = children(data).unwrap_or_default();
+        let named = fields.iter().find(|field| field.header.id == id::DOC_TYPE);
+
+        match named.map(|field| text(field.data)).as_deref() {
+            Some("webm") => DocType::WebM,
+            _ => DocType::Matroska,
+        }
+    }
+}
+
+/// What Info says of a file
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SegmentInfo {
+    pub title: Option<String>,
+    /// The nanoseconds one tick lasts
+    pub timestamp_scale: u64,
+    pub duration: Option<Duration>,
+    pub muxing_app: Option<String>,
+    pub writing_app: Option<String>,
+    pub date: Option<SystemTime>,
+    pub segment_uuid: Option<[u8; 16]>,
+}
+
+impl Default for SegmentInfo {
+    /// What a file without an Info says
+    fn default() -> SegmentInfo {
+        SegmentInfo {
+            title: None,
+            timestamp_scale: DEFAULT_TIMESTAMP_SCALE,
+            duration: None,
+            muxing_app: None,
+            writing_app: None,
+            date: None,
+            segment_uuid: None,
+        }
+    }
+}
+
+impl SegmentInfo {
+    /// What the Info whose data is `data` says. A field that does not read
+    /// is one the Info does not give, as is each field behind a child that
+    /// does not read.
+    ///
+    /// Fails for a TimestampScale that is 0, which RFC 9559, 5.1.2.9, rules
+    /// out, or that does not read. Every time counts by it, so such a file
+    /// is broken, and no default stands in for a scale that is there
+    pub(super) fn from_data(data: &[u8]) -> Result<SegmentInfo, Error> {
+        let mut info = SegmentInfo::default();
+        let mut duration_ticks = None;
+        for field in readable_children(data) {
+            match field.header.id {
+                id::TITLE => info.title = Some(text(field.data)),
+                id::TIMESTAMP_SCALE => info.timestamp_scale = scale(field.data)?,
+                id::DURATION => duration_ticks = read_float(field.data).ok(),
+                id::MUXING_APP => info.muxing_app = Some(text(field.data)),
+                id::WRITING_APP => info.writing_app = Some(text(field.data)),
+                id::DATE_UTC => info.date = read_int(field.data).ok().and_then(date),
+                id::SEGMENT_UUID => info.segment_uuid = <[u8; 16]>::try_from(field.data).ok(),
+                _ => {}
+            }
+        }
+
+        // Duration counts in ticks, as a float
+        let nanos = duration_ticks.map(|ticks| ticks * info.timestamp_scale as f64);
+        info.duration = nanos
+            .filter(|nanos| nanos.is_finite() && *nanos >= 0.0)
+            .map(|nanos| Duration::from_nanos(nanos.round() as u64));
+
+        Ok(info)
+    }
+}
+
+/// The TimestampScale whose data is `data`. Fails for one that does not
+/// read, and for 0
+fn scale(data: &[u8]) -> Result<u64, Error> {
+    let untimed = |why: String| Error::Format(format!("{why}, so no block has a time"));
+    let scale = read_uint(data)
+        .map_err(|error| untimed(format!("the TimestampScale does not read ({error})")))?;
+
+    match scale {
+        0 => Err(untimed("the TimestampScale is 0".to_owned())),
+        scale => Ok(scale),
+    }
+}
+
+/// The time a DateUTC of `nanos` names: nanoseconds from 2001-01-01.
+/// `None` for one the system's clock cannot hold
+fn date(nanos: i64) -> Option<SystemTime> {
+    let epoch = UNIX_EPOCH + Duration::from_secs(MATROSKA_EPOCH_SECS);
+    let since = Duration::from_nanos(nanos.unsigned_abs());
+
+    match nanos < 0 {
+        true => epoch.checked_sub(since),
+        false => epoch.checked_add(since),
+    }
+}
+
+/// A string element's value. A string may end in NULs
+fn text(data: &[u8]) -> String {
+    let text = String::from_utf8_lossy(data);
+
+    text.trim_end_matches('\0').to_owned()
+}
+
+/// A Chapters element. It holds a source's as bytes, so nothing in it is
+/// lost
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapters {
+    data: Vec<u8>,
+}
+
+impl Chapters {
+    /// The Chapters whose data is `data`, as a source holds it. Fails when
+    /// the data does not read as children
+    pub fn from_source(data: &[u8]) -> Result<Chapters, Error> {
+        children(data)?;
+
+        Ok(Chapters {
+            data: data.to_vec(),
+        })
+    }
+
+    /// The element's data: its EditionEntry children, one after another
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// The Tag elements of a source, as bytes, so nothing in them is lost
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tags {
+    data: Vec<u8>,
+}
+
+impl Tags {
+    /// The Tags whose data is `data`, as a source holds it. Fails when the
+    /// data does not read as children
+    pub fn from_source(data: &[u8]) -> Result<Tags, Error> {
+        let mut tags = Tags::default();
+        tags.add(data)?;
+
+        Ok(tags)
+    }
+
+    /// Adds the Tag elements of another Tags element of the source, whose
+    /// data is `data`. A file may hold several
+    pub(super) fn add(&mut self, data: &[u8]) -> Result<(), Error> {
+        for child in children(data)? {
+            if child.header.id == id::TAG {
+                self.data.extend_from_slice(child.bytes);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Whether the Tags hold no Tag
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// The Tag elements, one after another
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// An attachment of a source
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AttachedFile {
+    /// Its place among the source's attachments, from 1
+    pub place: u64,
+    pub uid: Option<u64>,
+    pub name: Option<String>,
+    pub media_type: Option<String>,
+    pub description: Option<String>,
+    /// Where its data lies in the source. `None` without data
+    pub data: Option<Range<u64>>,
+}
+
+impl AttachedFile {
+    /// The file at `place` whose fields but its data are `fields`, and
+    /// whose data lies at `data` in the source
+    pub(super) fn from_fields(place: u64, fields: &[u8], data: Option<Range<u64>>) -> AttachedFile {
+        let fields = children(fields).unwrap_or_default();
+        let text_of = |id| {
+            let field = fields.iter().find(|field| field.header.id == id);
+            field.map(|field| text(field.data))
+        };
+        let uid = fields.iter().find(|field| field.header.id == id::FILE_UID);
+
+        AttachedFile {
+            place,
+            uid: uid.and_then(|field| read_uint(field.data).ok()),
+            name: text_of(id::FILE_NAME),
+            media_type: text_of(id::FILE_MEDIA_TYPE),
+            description: text_of(id::FILE_DESCRIPTION),
+            data,
+        }
+    }
+}

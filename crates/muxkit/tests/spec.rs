@@ -5,6 +5,12 @@
 
 #[path = "spec/oracle.rs"]
 mod oracle;
+#[path = "spec/reader.rs"]
+mod reader;
+#[path = "spec/reader_cases.rs"]
+mod reader_cases;
+#[path = "spec/reader_rules.rs"]
+mod reader_rules;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -968,28 +974,6 @@ fn a_copy_leaves_room_for_an_edit_of_its_title_and_a_name() {
         after.first("Cluster").unwrap().at,
         before.first("Cluster").unwrap().at
     );
-}
-
-/// RFC 9559 5.1.3: a Cluster may be of unknown size (unknownsizeallowed),
-/// and RFC 8794 6.2 says where it ends. A muxer that writes to a pipe may
-/// leave its clusters unsized
-#[test]
-#[ignore = "EncodedStream refuses a Cluster of unknown size, which RFC 9559 5.1.3 allows"]
-fn an_encoded_stream_with_clusters_of_unknown_size_is_read() {
-    let stream = encoded_stream(
-        entry(1, 8, 2, "A_AAC", Vec::new()),
-        vec![
-            vec![frame(1, 0, true, b"aac 0")],
-            vec![frame(1, 3, true, b"aac 1003")],
-        ],
-        false,
-    );
-    let mut stream = EncodedStream::open(&stream[..]).unwrap();
-    let mut blocks = 0;
-    while let Some(found) = stream.next().unwrap() {
-        blocks += usize::from(matches!(found, Encoded::Block(_)));
-    }
-    assert_eq!(blocks, 2);
 }
 
 /// The file in a document of Matroska version 2, which holds no element of

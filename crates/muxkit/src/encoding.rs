@@ -128,6 +128,16 @@ impl Decoder {
         Ok(Decoder { steps })
     }
 
+    /// Whether a frame comes out other than it is stored
+    pub(crate) fn changes_frames(&self) -> bool {
+        self.steps.iter().any(|step| step.scope & SCOPE_FRAMES != 0)
+    }
+
+    /// Whether a CodecPrivate comes out other than it is stored
+    pub(crate) fn changes_codec_private(&self) -> bool {
+        (self.steps.iter()).any(|step| step.scope & SCOPE_CODEC_PRIVATE != 0)
+    }
+
     /// A frame as the codec wrote it
     pub fn frame<'a>(&self, data: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
         self.decode(data, SCOPE_FRAMES)
@@ -138,34 +148,74 @@ impl Decoder {
         self.decode(data, SCOPE_CODEC_PRIVATE)
     }
 
+    /// Appends a frame as the codec wrote it to `out`, which a caller uses
+    /// again for the next frame. A frame that fails may leave a part of
+    /// itself in `out`
+    pub(super) fn frame_onto(&self, data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        self.decode_onto(data, SCOPE_FRAMES, out)
+    }
+
+    /// `codec_private`, appended to `out` as `frame_onto` appends a frame
+    pub(super) fn codec_private_onto(&self, data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        self.decode_onto(data, SCOPE_CODEC_PRIVATE, out)
+    }
+
     fn decode<'a>(&self, data: &'a [u8], scope: u64) -> Result<Cow<'a, [u8]>, String> {
         let mut decoded = Cow::Borrowed(data);
         for step in self.steps.iter().filter(|step| step.scope & scope != 0) {
-            decoded = Cow::Owned(match &step.undo {
-                Undo::Inflate => inflate(&decoded)?,
-                Undo::PutBack(stripped) => [stripped.as_slice(), &decoded].concat(),
-            });
+            let mut undone = Vec::new();
+            step.undo.onto(&decoded, &mut undone)?;
+            decoded = Cow::Owned(undone);
         }
 
         Ok(decoded)
     }
+
+    /// One encoding, which nearly every encoded track has, is undone
+    /// straight into `out`. More go through a buffer each
+    fn decode_onto(&self, data: &[u8], scope: u64, out: &mut Vec<u8>) -> Result<(), String> {
+        let mut steps = self.steps.iter().filter(|step| step.scope & scope != 0);
+        match (steps.next(), steps.next()) {
+            (None, _) => out.extend_from_slice(data),
+            (Some(only), None) => only.undo.onto(data, out)?,
+            _ => out.extend_from_slice(&self.decode(data, scope)?),
+        }
+
+        Ok(())
+    }
 }
 
-/// `data` inflated from its zlib stream. Bytes after the stream's end are
-/// left out
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut inflated = Vec::with_capacity(data.len() * 2);
+impl Undo {
+    /// Appends `data`, with this encoding undone, to `out`
+    fn onto(&self, data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        match self {
+            Undo::Inflate => inflate_onto(data, out),
+            Undo::PutBack(stripped) => {
+                out.reserve(stripped.len() + data.len());
+                out.extend_from_slice(stripped);
+                out.extend_from_slice(data);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Appends `data`, inflated from its zlib stream, to `out`. Bytes after the
+/// stream's end are left out
+fn inflate_onto(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    let start = out.len();
+    out.reserve(data.len() * 2);
     ZlibDecoder::new(data)
         .take(MOST_INFLATED_BYTES + 1)
-        .read_to_end(&mut inflated)
+        .read_to_end(out)
         .map_err(|e| format!("has data that does not inflate: {e}"))?;
-    if inflated.len() as u64 > MOST_INFLATED_BYTES {
+    if (out.len() - start) as u64 > MOST_INFLATED_BYTES {
         return Err(format!(
             "has data that inflates past {MOST_INFLATED_BYTES} bytes"
         ));
     }
 
-    Ok(inflated)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -242,6 +292,38 @@ mod tests {
         let compressed = zlib(b"frame");
         let decoder = Decoder::new(&[inner, outer]).unwrap();
         assert_eq!(decoder.frame(&compressed[1..]).unwrap(), &b"frame"[..]);
+    }
+
+    #[test]
+    fn a_frame_is_appended_as_it_is_given() {
+        let mut outer = compression(3, &[0x78]);
+        outer.order = 1;
+        let compressed = zlib(b"frame");
+        let decoders = [
+            (Decoder::default(), &b"frame"[..]),
+            (
+                Decoder::new(&[compression(0, &[])]).unwrap(),
+                &compressed[..],
+            ),
+            (Decoder::new(&[compression(3, b"fr")]).unwrap(), &b"ame"[..]),
+            (
+                Decoder::new(&[compression(0, &[]), outer]).unwrap(),
+                &compressed[1..],
+            ),
+        ];
+        for (decoder, stored) in decoders {
+            let mut out = b"held".to_vec();
+            decoder.frame_onto(stored, &mut out).unwrap();
+            assert_eq!(out, b"heldframe");
+            assert_eq!(decoder.frame(stored).unwrap(), &b"frame"[..]);
+
+            let mut out = b"held".to_vec();
+            decoder.codec_private_onto(b"stored", &mut out).unwrap();
+            assert_eq!(out, b"heldstored", "the scope leaves the CodecPrivate out");
+        }
+
+        let inflates = Decoder::new(&[compression(0, &[])]).unwrap();
+        assert!(inflates.frame_onto(b"no zlib", &mut Vec::new()).is_err());
     }
 
     #[test]

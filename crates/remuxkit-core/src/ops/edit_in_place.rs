@@ -100,7 +100,8 @@ pub(super) fn run(edit: &InPlaceEdit, sink: &Sink) -> Result<JobOutcome, JobErro
     match make(edit, &mut |share| sink.progress(share)) {
         Ok(()) => Ok(JobOutcome::Success),
         Err(muxkit::Error::Io(error)) => Err(JobError::EditInPlaceIo(error)),
-        Err(muxkit::Error::Format(reason)) => {
+        Err(error @ (muxkit::Error::Format(_) | muxkit::Error::Track { .. })) => {
+            let reason = error.to_string();
             sink.error(reason.clone());
             Err(JobError::EditInPlace {
                 errors: vec![reason],

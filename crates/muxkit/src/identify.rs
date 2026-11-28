@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::Error;
 use super::ebml::{
-    Child, Header, find_child, float_child, read_child_header, readable_children, uint_child,
+    Child, find_child, float_child, read_child_header, readable_children, uint_child,
 };
 use super::id::{self, Id};
 use super::identity::{
@@ -52,7 +52,7 @@ pub(super) fn identify_from<R: Read + Seek>(input: &mut BufReader<R>) -> Result<
 /// The Tracks elements that hold the file's entries. Every one ahead of
 /// the first Cluster does. A file with none there has its first one after
 /// the Cluster
-fn tracks_elements(layout: &Layout) -> Vec<Placed> {
+pub(super) fn tracks_elements(layout: &Layout) -> Vec<Placed> {
     let ahead_of_clusters = |tracks: &Placed| layout.first_cluster.is_none_or(|at| tracks.at < at);
     let ahead: Vec<Placed> = layout.all(id::TRACKS).filter(ahead_of_clusters).collect();
 
@@ -68,7 +68,8 @@ fn tracks_elements(layout: &Layout) -> Vec<Placed> {
 pub(super) struct Fields {
     /// As the master's data holds them
     pub(super) kept: Vec<u8>,
-    stepped_over: Vec<Header>,
+    /// Each field the read stepped over, with where it starts in the file
+    pub(super) stepped_over: Vec<Placed>,
 }
 
 /// The fields of `master`. A field `step_over` names is stepped over. So is
@@ -84,14 +85,17 @@ pub(super) fn read_fields<R: Read + Seek>(
         return Ok(fields);
     };
 
-    seek_to(input, master.data_at())?;
+    let mut at = master.data_at();
+    seek_to(input, at)?;
     while left > 0 {
         let Some(header) = passed_over(read_child_header(input, &mut left).map(Some))? else {
             break;
         };
+        let field = Placed { at, header };
+        at += field.len();
         let size = header.size.unwrap_or(0);
         if step_over.contains(&header.id) || size > MOST_FIELD_BYTES {
-            fields.stepped_over.push(header);
+            fields.stepped_over.push(field);
             skip(input, header)?;
             continue;
         }
@@ -108,7 +112,7 @@ pub(super) fn read_fields<R: Read + Seek>(
 
 /// The children of `master` and where each starts in the file, read up to
 /// the first that cannot be read. Their data is not read
-pub fn read_children<R: Read + Seek>(
+pub(super) fn read_children<R: Read + Seek>(
     input: &mut BufReader<R>,
     master: Placed,
 ) -> Result<Vec<Placed>, Error> {
@@ -185,7 +189,8 @@ fn read_attached_files<R: Read + Seek>(
     for (_, read) in read {
         *place += 1;
         let fields = readable_children(&read.kept);
-        let data = read.stepped_over.iter().find(|h| h.id == id::FILE_DATA);
+        let data = (read.stepped_over.iter().map(|field| field.header))
+            .find(|header| header.id == id::FILE_DATA);
         files.push(AttachedFile {
             place: *place,
             uid: uint_child(&fields, id::FILE_UID).ok().flatten(),

@@ -184,6 +184,7 @@ impl From<muxkit::Error> for Failure {
         match error {
             muxkit::Error::Io(error) => Failure::Io(error),
             muxkit::Error::Format(reason) => Failure::Stream(reason),
+            error @ muxkit::Error::Track { .. } => Failure::Stream(error.to_string()),
         }
     }
 }

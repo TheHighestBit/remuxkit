@@ -9,10 +9,10 @@ pub(super) const MAX_READ: u64 = 1 << 28;
 
 /// Matroska's TimestampScale where Info gives none: a tick lasts a
 /// millisecond
-pub const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
+pub(super) const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 /// Info's TimestampScale, nanoseconds per tick
-pub fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
+pub(super) fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
     match first_child(info, id::TIMESTAMP_SCALE)? {
         Some(scale) => read_uint(scale.data),
         None => Ok(DEFAULT_TIMESTAMP_SCALE),
@@ -39,6 +39,9 @@ pub(super) fn skip(input: &mut BufReader<impl Read + Seek>, header: Header) -> R
     Ok(())
 }
 
+/// The most a read reserves ahead of the bytes it has
+const MOST_RESERVED: u64 = 1 << 20;
+
 /// The data of `header`'s element, read whole
 pub(super) fn read_data(input: &mut impl Read, header: Header) -> Result<Vec<u8>, Error> {
     read_data_into(input, header, Vec::new())
@@ -56,7 +59,9 @@ pub(super) fn read_data_into(
     }
 
     data.clear();
-    data.reserve_exact(size as usize);
+    // a size may claim more than the input holds, so the buffer grows past
+    // this as the bytes come
+    data.reserve_exact(size.min(MOST_RESERVED) as usize);
     input.take(size).read_to_end(&mut data)?;
     if (data.len() as u64) < size {
         return Err(cut_short(header.id));
@@ -134,7 +139,7 @@ pub(super) fn end_of_unknown_size<R: Read + Seek>(
 
 /// The failure of a read that needs the size of element `id`, which is
 /// unknown
-pub fn unknown_size(id: Id) -> Error {
+pub(super) fn unknown_size(id: Id) -> Error {
     Error::Format(format!("element {id:#x} has an unknown size"))
 }
 

@@ -123,6 +123,17 @@ impl Node {
             .fold(0, |value, byte| value << 8 | u64::from(*byte))
     }
 
+    /// The value of a signed integer element (RFC 8794 7.1)
+    pub fn int(&self, file: &[u8]) -> i64 {
+        let bytes = self.bytes(file);
+        let negative = bytes.first().is_some_and(|first| first & 0x80 != 0);
+        let start: i64 = if negative { -1 } else { 0 };
+
+        bytes
+            .iter()
+            .fold(start, |value, byte| value << 8 | i64::from(*byte))
+    }
+
     pub fn text(&self, file: &[u8]) -> String {
         let bytes = self.bytes(file);
         let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
@@ -153,13 +164,34 @@ pub struct Block {
     pub track: u64,
     /// Its cluster's Timestamp plus its own, in Segment Ticks
     pub time: i64,
+    /// A SimpleBlock's flag. A block in a BlockGroup is a Random Access
+    /// Point when the group has no ReferenceBlock: "When a frame in a
+    /// BlockGroup is not a RAP, the BlockGroup MUST contain at least a
+    /// ReferenceBlock" (RFC 9559 10.4)
     pub keyframe: bool,
+    /// A SimpleBlock's flag (RFC 9559 10.2)
+    pub discardable: bool,
+    pub invisible: bool,
     /// 0 for no lacing
     pub lacing: u8,
     /// What follows the block's header
     pub payload: Vec<u8>,
+    /// The frames of the payload (RFC 9559 10.3). Empty for a lace that
+    /// does not read
+    pub frames: Vec<Vec<u8>>,
     /// BlockDuration, for a block in a BlockGroup that has one
     pub duration: Option<u64>,
+    /// Each BlockMore of the group: its BlockAddID, which is 1 where it
+    /// states none (RFC 9559 5.1.3.5.2.3), and its BlockAdditional
+    pub additions: Vec<(u64, Vec<u8>)>,
+    /// Each ReferenceBlock of the group, in Segment Ticks from the block
+    pub references: Vec<i64>,
+    /// DiscardPadding, in nanoseconds
+    pub discard_padding: Option<i64>,
+    pub codec_state: Option<Vec<u8>>,
+    /// The group's other children but CRC-32 and Void, each as its whole
+    /// element
+    pub others: Vec<Vec<u8>>,
     /// Where its SimpleBlock or BlockGroup starts in its cluster's data
     pub relative: usize,
     /// Where its cluster starts in the Segment's data
@@ -542,14 +574,15 @@ impl<'a> Document<'a> {
         for cluster in self.segment.all("Cluster") {
             let timestamp = cluster.uint_of("Timestamp", file).unwrap_or(0) as i64;
             for child in &cluster.children {
-                let (block, duration) = match child.name() {
+                let (block, group) = match child.name() {
                     "SimpleBlock" => (child, None),
                     "BlockGroup" => match child.child("Block") {
-                        Some(block) => (block, child.uint_of("BlockDuration", file)),
+                        Some(block) => (block, Some(child)),
                         None => continue,
                     },
                     _ => continue,
                 };
+                let simple = group.is_none();
                 let data = block.bytes(file);
                 // RFC 9559 10.1: the track number is a VINT, then a signed
                 // 16-bit timestamp, then the flags
@@ -560,13 +593,53 @@ impl<'a> Document<'a> {
                 }
                 let relative = i16::from_be_bytes([data[width], data[width + 1]]);
                 let flags = data[width + 2];
+                let lacing = (flags >> 1) & 3;
+                let payload = &data[width + 3..];
+                let of_group = |name: &'static str| {
+                    let children = group.into_iter().flat_map(|group| group.children.iter());
+                    children.filter(move |child| child.name() == name)
+                };
+                let named = [
+                    "Block",
+                    "BlockAdditions",
+                    "BlockDuration",
+                    "ReferenceBlock",
+                    "CodecState",
+                    "DiscardPadding",
+                ];
+                let others = group.into_iter().flat_map(|group| group.children.iter());
+                let others = others
+                    .filter(|child| !named.contains(&child.name()))
+                    .filter(|child| !matches!(child.id, VOID | CRC_32));
                 blocks.push(Block {
                     track,
                     time: timestamp + i64::from(relative),
-                    keyframe: child.name() == "SimpleBlock" && flags & 0x80 != 0,
-                    lacing: (flags >> 1) & 3,
-                    payload: data[width + 3..].to_vec(),
-                    duration,
+                    keyframe: match simple {
+                        true => flags & 0x80 != 0,
+                        false => of_group("ReferenceBlock").next().is_none(),
+                    },
+                    discardable: simple && flags & 0x01 != 0,
+                    invisible: flags & 0x08 != 0,
+                    lacing,
+                    payload: payload.to_vec(),
+                    frames: frames(payload, lacing).unwrap_or_default(),
+                    duration: group.and_then(|group| group.uint_of("BlockDuration", file)),
+                    additions: (of_group("BlockAdditions"))
+                        .flat_map(|additions| additions.all("BlockMore"))
+                        .filter_map(|more| {
+                            let additional = more.child("BlockAdditional")?.bytes(file);
+                            let id = more.uint_of("BlockAddID", file).unwrap_or(1);
+                            Some((id, additional.to_vec()))
+                        })
+                        .collect(),
+                    references: of_group("ReferenceBlock").map(|r| r.int(file)).collect(),
+                    discard_padding: of_group("DiscardPadding").map(|d| d.int(file)).next(),
+                    codec_state: (of_group("CodecState"))
+                        .map(|state| state.bytes(file).to_vec())
+                        .next(),
+                    others: others
+                        .map(|child| file[child.at..child.data.end].to_vec())
+                        .collect(),
                     relative: child.at - cluster.data.start,
                     cluster: self.segment_position(cluster),
                 });
@@ -818,6 +891,82 @@ impl<'a> Document<'a> {
         self.violations.extend(found);
         self.advice.extend(advice);
     }
+}
+
+/// The frames of a block's `payload`, laced as the LACING bits of its
+/// flags say: 0 for none, 1 for Xiph, 2 for a fixed size, 3 for EBML (RFC
+/// 9559 10.2 and 10.3). `None` for a lace that does not read
+fn frames(payload: &[u8], lacing: u8) -> Option<Vec<Vec<u8>>> {
+    if lacing == 0 {
+        return Some(vec![payload.to_vec()]);
+    }
+
+    // the lacing head: the number of frames minus 1
+    let count = usize::from(*payload.first()?) + 1;
+    let mut at = 1;
+    let mut sizes: Vec<usize> = Vec::new();
+    match lacing {
+        // Xiph (10.3.2): each size but the last as octets that add up, and
+        // an octet under 255 ends a size
+        1 => {
+            for _ in 1..count {
+                let mut size = 0;
+                loop {
+                    let octet = *payload.get(at)?;
+                    at += 1;
+                    size += usize::from(octet);
+                    if octet < 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+        // fixed-size (10.3.4): the frames share what follows the head
+        2 => {
+            let all = payload.len() - 1;
+            if !all.is_multiple_of(count) {
+                return None;
+            }
+            sizes.resize(count - 1, all / count);
+        }
+        // EBML (10.3.3): the first size as a VINT, each next one as the
+        // signed difference from the size before it. The signed number is
+        // the VINT's minus 2^((7*n)-1)-1, n being the VINT's octets
+        _ => {
+            let mut size: i64 = 0;
+            for n in 1..count {
+                let first = *payload.get(at)?;
+                // a VINT is of one to eight octets (RFC 8794 4), so its
+                // first is not 0
+                if first == 0 {
+                    return None;
+                }
+                let octets = first.leading_zeros() as usize + 1;
+                let vint = payload.get(at..at + octets)?;
+                at += octets;
+                let mut value = i64::from(first) & (0xFF >> octets);
+                for octet in &vint[1..] {
+                    value = value << 8 | i64::from(*octet);
+                }
+                match n {
+                    1 => size = value,
+                    _ => size += value - ((1 << (7 * octets - 1)) - 1),
+                }
+                sizes.push(usize::try_from(size).ok()?);
+            }
+        }
+    }
+
+    let mut frames = Vec::new();
+    for size in sizes {
+        frames.push(payload.get(at..at + size)?.to_vec());
+        at += size;
+    }
+    // the last frame is what the others leave
+    frames.push(payload.get(at..)?.to_vec());
+
+    Some(frames)
 }
 
 /// `data` without the null octets that end it (RFC 8794 13)

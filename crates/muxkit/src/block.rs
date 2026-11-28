@@ -126,6 +126,16 @@ impl BlockHead {
     pub(super) fn keyframe(&self) -> bool {
         self.flags & 0x80 != 0
     }
+
+    /// The discardable flag of a SimpleBlock. A Block has none
+    pub(super) fn discardable(&self) -> bool {
+        self.flags & 0x01 != 0
+    }
+
+    /// Whether the block's frames are decoded and not shown
+    pub(super) fn invisible(&self) -> bool {
+        self.flags & 0x08 != 0
+    }
 }
 
 pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
