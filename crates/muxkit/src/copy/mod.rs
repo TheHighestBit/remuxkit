@@ -1438,7 +1438,7 @@ impl Copier {
                 let entry = self.tracks.fed_entry(*track).ok_or_else(|| {
                     Error::Format("the source has no Tracks before its first cluster".to_owned())
                 })?;
-                write_feed_start(&mut bytes, self.timestamp_scale, entry)?;
+                write_feed_start(&mut bytes, self.timestamp_scale, entry, &self.info.app)?;
                 encode.feed_started = true;
             }
 

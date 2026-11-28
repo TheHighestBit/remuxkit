@@ -3,7 +3,8 @@ use std::time::{Duration, SystemTime};
 
 use super::Error;
 use super::ebml::{
-    Child, Header, children, read_uint, rebuild, write_element, write_master, write_uint,
+    Child, Header, children, crc_32_holds, read_uint, rebuild, write_element, write_master,
+    write_uint,
 };
 use super::id::{self, Id};
 
@@ -167,6 +168,52 @@ impl Tags {
         Ok(())
     }
 
+    /// Whether `edits` change a Tag or take one away
+    pub(super) fn change(&self, edits: &TagEdits) -> Result<bool, Error> {
+        let mut written = Vec::new();
+        for tag in &self.tags {
+            written.clear();
+            write_tag(&mut written, tag, edits)?;
+            if written != *tag {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Fails when a Tag that `edits` change, or its Targets, starts with a
+    /// CRC-32 that its data does not match. RFC 8794, 14.2, asks for that
+    /// before a change in place. A Tag that stays as it is, or goes whole,
+    /// is not held to its own
+    pub(super) fn changed_tags_match_their_crcs(&self, edits: &TagEdits) -> Result<(), Error> {
+        let mut written = Vec::new();
+        for tag in &self.tags {
+            written.clear();
+            write_tag(&mut written, tag, edits)?;
+            if written.is_empty() || written == *tag {
+                continue;
+            }
+
+            let header = Header::parse(tag)?;
+            let data = &tag[header.len()..];
+            let fields = children(data)?;
+            let targets = fields.iter().filter(|f| f.header.id == id::TARGETS);
+            let masters = [(header.id, data)]
+                .into_iter()
+                .chain(targets.map(|f| (f.header.id, f.data)));
+            for (id, data) in masters {
+                if !crc_32_holds(data)? {
+                    return Err(Error::Format(format!(
+                        "the CRC-32 of an element {id:#x} of the Tags does not match its data"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// The Tags with `edits` made. `false` when no Tag remains, and nothing
     /// is written
     pub(super) fn write(&self, out: &mut Vec<u8>, edits: &TagEdits) -> Result<bool, Error> {
@@ -255,6 +302,12 @@ fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<Option<u
         _ => None,
     };
     let statistics = counted.map(|(_, statistics)| statistics);
+    if statistics.is_none() && kept.len() == targets.len() {
+        // nothing of the Tag changes, so it goes out byte for byte, with the
+        // CRC-32 it has
+        out.extend_from_slice(tag);
+        return Ok(None);
+    }
 
     rebuild(out, header, data, |out, field| {
         match (field.header.id, statistics) {

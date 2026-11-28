@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 #[path = "schema.rs"]
 mod schema;
@@ -34,6 +35,42 @@ fn rows() -> impl Iterator<Item = &'static Row> {
     HEADER.iter().chain(SCHEMA)
 }
 
+/// The schema's rows by what a read asks of them, made once
+struct Index {
+    by_path: HashMap<&'static str, &'static Row>,
+    /// Each master's children, by the master's path
+    children: HashMap<&'static str, Vec<&'static Row>>,
+    /// The IDs the schema gives any element
+    ids: HashSet<u32>,
+}
+
+fn index() -> &'static Index {
+    static INDEX: OnceLock<Index> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index = Index {
+            by_path: HashMap::new(),
+            children: HashMap::new(),
+            ids: HashSet::new(),
+        };
+        for row in rows() {
+            index.by_path.insert(row.path, row);
+            index.ids.insert(row.id);
+            let parents = index.children.entry(parent_of(row.path)).or_default();
+            parents.push(row);
+            // an element that may hold itself is a child of its own path too
+            if row.recursive {
+                index.children.entry(row.path).or_default().push(row);
+            }
+        }
+        index
+    })
+}
+
+/// The schema's children of the element at `parent`
+fn children_of(parent: &str) -> &'static [&'static Row] {
+    index().children.get(parent).map_or(&[], Vec::as_slice)
+}
+
 fn parent_of(path: &str) -> &str {
     &path[..path.rfind('/').unwrap_or(0)]
 }
@@ -44,9 +81,7 @@ fn name_of(path: &str) -> &str {
 
 /// The schema's element `id` as a child of the element at `parent`
 fn row_in(parent: &str, id: u32) -> Option<&'static Row> {
-    rows().find(|row| {
-        row.id == id && (parent_of(row.path) == parent || (row.recursive && row.path == parent))
-    })
+    children_of(parent).iter().copied().find(|row| row.id == id)
 }
 
 /// One element of the file
@@ -292,7 +327,7 @@ impl<'a> Document<'a> {
             };
             let global = matches!(head.id, VOID | CRC_32);
             let row = row_in(parent, head.id);
-            let elsewhere = rows().any(|row| row.id == head.id);
+            let elsewhere = index().ids.contains(&head.id);
             if unknown && !global && row.is_none() && elsewhere {
                 return (nodes, at);
             }
@@ -366,7 +401,7 @@ impl<'a> Document<'a> {
         let mut found = Vec::new();
         let mut highest: (u64, &str, &str) = (1, "", "");
         for node in self.ebml.walk().into_iter().chain(self.segment.walk()) {
-            let Some(row) = rows().find(|row| row.path == node.path) else {
+            let Some(row) = index().by_path.get(node.path).copied() else {
                 continue;
             };
             if row.minver > highest.0 && node.path.starts_with("/Segment") {
@@ -410,7 +445,8 @@ impl<'a> Document<'a> {
             }
 
             // minOccurs and maxOccurs of each child the schema gives the master
-            for child in rows().filter(|child| parent_of(child.path) == node.path) {
+            let own = |child: &&&Row| parent_of(child.path) == node.path;
+            for child in children_of(node.path).iter().filter(own) {
                 let those: Vec<&Node> = node.children.iter().filter(|c| c.id == child.id).collect();
                 if those.is_empty() && child.min > 0 && !child.has_default {
                     found.push(format!(
@@ -463,8 +499,13 @@ impl<'a> Document<'a> {
         }
         self.violations.extend(found);
 
-        let version = self.ebml.uint_of("DocTypeVersion", file).unwrap_or(1);
-        let read_version = self.ebml.uint_of("DocTypeReadVersion", file).unwrap_or(1);
+        // an element without data has its default value, which is 1 for
+        // both (RFC 8794 6, 11.2.7, 11.2.8)
+        let declared = |name: &str| {
+            let stated = self.ebml.child(name).filter(|node| !node.data.is_empty());
+            stated.map_or(1, |node| node.uint(file))
+        };
+        let (version, read_version) = (declared("DocTypeVersion"), declared("DocTypeReadVersion"));
         if highest.0 > version {
             self.violations.push(format!(
                 "DocTypeVersion is {version}, below the version {} of {} (RFC 9559 {}, and its \

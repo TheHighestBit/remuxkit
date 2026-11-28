@@ -400,6 +400,21 @@ pub fn rebuild_to_end<'a>(
     Ok(header.resized(body.len() as u64))
 }
 
+/// Whether `data`, the data of a master, matches the CRC-32 it starts with.
+/// A master that starts with none matches
+pub(crate) fn crc_32_holds(data: &[u8]) -> Result<bool, Error> {
+    if data.is_empty() {
+        return Ok(true);
+    }
+
+    let first = Header::parse(data)?;
+    let value_at = first.len();
+    let value = (data.get(value_at..value_at + 4))
+        .filter(|_| first.id == id::CRC_32 && first.size == Some(4));
+
+    Ok(value.is_none_or(|value| crc32fast::hash(&data[value_at + 4..]).to_le_bytes() == value))
+}
+
 /// A CRC-32 element over `data`
 fn write_crc(out: &mut Vec<u8>, data: &[u8]) {
     write_element(out, id::CRC_32, &crc32fast::hash(data).to_le_bytes());

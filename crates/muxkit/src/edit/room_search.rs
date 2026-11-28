@@ -7,7 +7,7 @@ use super::super::layout::{Layout, MOST_SEEK_HEAD_BYTES, Placed, read_placed};
 use super::elements::Changes;
 use super::front_return::return_to_front;
 use super::moved_elements::FRONT_KINDS;
-use super::placement::{PassOne, pass_one};
+use super::placement::{CuesOnce, PassOne, pass_one};
 use super::plan_overlay::PlanOverlay;
 use super::seek_head_plan::points_to_seek_head;
 use super::voids::front_chain;
@@ -68,7 +68,8 @@ pub(super) fn plan<R: Read + Seek>(
     layout: &Layout,
     changes: Changes,
 ) -> Result<Plan, Error> {
-    let first = two_pass_plan(input, layout, &changes, &[])?;
+    let mut cues = CuesOnce::default();
+    let first = two_pass_plan(input, layout, &changes, &[], &mut cues)?;
     let mut best = Trial {
         score: score(input, layout, &first)?,
         plan: first,
@@ -81,7 +82,7 @@ pub(super) fn plan<R: Read + Seek>(
         for candidate in candidates.into_iter().take(MOST_TRIED_A_ROUND) {
             let mut tried = room_makers.clone();
             tried.push(candidate);
-            let plan = match two_pass_plan(input, layout, &changes, &tried) {
+            let plan = match two_pass_plan(input, layout, &changes, &tried, &mut cues) {
                 Ok(plan) => plan,
                 Err(Error::Format(_)) => continue,
                 Err(error) => return Err(error),
@@ -115,18 +116,20 @@ pub(super) fn plan<R: Read + Seek>(
 
 /// The plan of `changes` with `room_makers` moved out of the way. A second
 /// pass brings back the front elements the first put past the end, and
-/// gathers the SeekHeads again behind a first one that points to others
+/// gathers the SeekHeads again behind a first one that points to others.
+/// `cues` holds what the Cues tell, read once for every plan tried
 fn two_pass_plan<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     changes: &Changes,
     room_makers: &[Placed],
+    cues: &mut CuesOnce,
 ) -> Result<Plan, Error> {
     let PassOne {
         mut plan,
         bound_for_front,
         first_seek_head_points,
-    } = pass_one(input, layout, changes, room_makers)?;
+    } = pass_one(input, layout, changes, room_makers, cues)?;
     if bound_for_front.is_empty() && !first_seek_head_points {
         return Ok(plan);
     }

@@ -105,8 +105,10 @@ pub struct DeletedAttachment {
 
 /// Edits the Matroska file `path` in place. A stop at any point leaves the
 /// old or the new values readable. Nothing is written when the edit is
-/// refused. `media_type` names the media type of each file the edit
-/// attaches. `progress` hears the share of the bytes written
+/// refused. An element that starts with a CRC-32 is changed only when its
+/// data matches it, and then gets the CRC-32 of its new data. `media_type`
+/// names the media type of each file the edit attaches. `progress` hears
+/// the share of the bytes written
 pub fn edit_in_place(
     path: &Path,
     edits: &InPlaceEdits,
@@ -124,8 +126,21 @@ fn plan(path: &Path, edits: &InPlaceEdits, media_type: MediaTypeOf) -> Result<wr
     let mut input = BufReader::new(File::open(path)?);
     let layout = Layout::read(&mut input)?;
     let changes = elements::changes(&mut input, &layout, edits, media_type)?;
+    let plan = room_search::plan(&mut input, &layout, changes)?;
 
-    room_search::plan(&mut input, &layout, changes)
+    // every element is a descendant of a Segment that has a CRC-32. The
+    // whole file would be read to verify it, and again for the new one. A
+    // plan may write though the edits name no element: it drops a SeekHead's
+    // stale entry, and brings Info back ahead of the clusters
+    if !plan.steps.is_empty() && layout.all(id::CRC_32).next().is_some() {
+        return Err(refused(
+            "the Segment has a CRC-32 of the whole file, which an edit in place does not \
+             compute"
+                .to_owned(),
+        ));
+    }
+
+    Ok(plan)
 }
 
 /// The failure of an edit the file does not allow

@@ -61,6 +61,30 @@ enum ValueChange {
     Moves,
 }
 
+/// What the listed Cues tell of the clusters, read from the file when a
+/// pass first needs it and kept for the passes after it. A plan tries
+/// several passes on one file, and the Cues of a film take megabytes
+#[derive(Debug, Default)]
+pub(super) struct CuesOnce {
+    /// `None` until the Cues are read
+    read: Option<Option<CuedClusters>>,
+}
+
+impl CuesOnce {
+    /// `cued_clusters_of` the file `layout` describes
+    fn get<R: Read + Seek>(
+        &mut self,
+        input: &mut BufReader<R>,
+        layout: &Layout,
+    ) -> Result<Option<&CuedClusters>, Error> {
+        if self.read.is_none() {
+            self.read = Some(cued_clusters_of(input, layout)?);
+        }
+
+        Ok(self.read.as_ref().and_then(Option::as_ref))
+    }
+}
+
 /// The first pass of a plan, with what a second pass may finish
 pub(super) struct PassOne {
     pub(super) plan: Plan,
@@ -74,12 +98,14 @@ pub(super) struct PassOne {
 /// The first pass of the plan of `changes`, with `room_makers` moved out of
 /// the way. The elements go into rooms, else past the end of the Segment.
 /// A failure before the Segment's size lists them cuts the file back to its
-/// length before the edit
+/// length before the edit. `cues` reads the Cues for the first pass that
+/// needs them
 pub(super) fn pass_one<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     changes: &Changes,
     room_makers: &[Placed],
+    cues: &mut CuesOnce,
 ) -> Result<PassOne, Error> {
     let len = input.seek(SeekFrom::End(0))?;
     let mut replaced = sort_replacements(input, &changes.replacements, layout.first_cluster)?;
@@ -89,17 +115,10 @@ pub(super) fn pass_one<R: Read + Seek>(
     }
 
     let past_segment = may_write_past_segment(input, layout, len);
-    let cued = cued_clusters_of(input, layout)?;
+    let cued = cues.get(input, layout)?;
     let width = position_width(layout, &replaced.moved, len);
     let may_append = past_segment.is_ok();
-    let mut listed = settle_moved(
-        input,
-        layout,
-        &mut replaced,
-        cued.as_ref(),
-        may_append,
-        width,
-    )?;
+    let mut listed = settle_moved(input, layout, &mut replaced, cued, may_append, width)?;
     let first_fate = listed.seek_heads.first().map(|plan| &plan.fate);
     let pointer_made = matches!(first_fate, Some(SeekHeadFate::Pointer));
     let first_points =
@@ -183,7 +202,7 @@ fn append_past_segment<R: Read + Seek>(
     layout: &Layout,
     listed: &mut Listed,
     to_append: &AppendingNeeds,
-    cued: Option<CuedClusters>,
+    cued: Option<&CuedClusters>,
     past_segment: Result<(), Error>,
 ) -> Result<Option<AppendingWrites>, Error> {
     if listed.placing.appended.is_empty() && !to_append.pointer_made {
@@ -205,7 +224,7 @@ fn append_past_segment<R: Read + Seek>(
     );
     let len = input.seek(SeekFrom::End(0))?;
 
-    appending_writes(input, layout, len, placing.end, cued.as_ref()).map(Some)
+    appending_writes(input, layout, len, placing.end, cued).map(Some)
 }
 
 /// The steps of a first pass from where its elements go. With `appending`,

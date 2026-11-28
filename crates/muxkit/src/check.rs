@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -9,7 +9,7 @@ use super::Error;
 use super::attachments::stream;
 use super::block::{MAX_BLOCK_HEAD, block_head};
 use super::chain::{CuedClusters, element_end, segment_end, walk_chain};
-use super::ebml::{Header, children, read_child_header, read_uint, uint_child};
+use super::ebml::{Header, children, crc_32_holds, read_child_header, read_uint, uint_child};
 use super::id::{self, Id};
 use super::index::seek_entries;
 use super::layout::{MOST_SEEK_HEAD_BYTES, Placed};
@@ -420,7 +420,20 @@ fn fail_if_stopped(stop: &AtomicBool) -> Result<(), Error> {
 
 /// Fails when `element` starts with a CRC-32 that the rest of its data
 /// does not match. The data streams from `input`
-fn crc_holds(input: &mut BufReader<File>, element: Placed) -> Result<(), Error> {
+pub(super) fn crc_holds<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    element: Placed,
+) -> Result<(), Error> {
+    crc_holds_to(input, element, &mut io::sink())
+}
+
+/// `crc_holds`, with the data past the CRC-32 written to `to` as it
+/// streams. Nothing is written for an element that starts with none
+pub(super) fn crc_holds_to<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    element: Placed,
+    to: &mut impl Write,
+) -> Result<(), Error> {
     let Some(mut left) = element.header.size.filter(|size| *size > 0) else {
         return Ok(());
     };
@@ -434,26 +447,17 @@ fn crc_holds(input: &mut BufReader<File>, element: Placed) -> Result<(), Error> 
     let mut value = [0; 4];
     input.read_exact(&mut value)?;
     let mut hasher = crc32fast::Hasher::new();
-    stream(input, &mut io::sink(), left, &mut hasher)?;
+    stream(input, to, left, &mut hasher)?;
 
     crc_matches(hasher.finalize(), value, element)
 }
 
 /// `crc_holds` of `element`. `data` is its data
-fn crc_holds_in(data: &[u8], element: Placed) -> Result<(), Error> {
-    if data.is_empty() {
-        return Ok(());
+pub(super) fn crc_holds_in(data: &[u8], element: Placed) -> Result<(), Error> {
+    match crc_32_holds(data)? {
+        true => Ok(()),
+        false => Err(crc_mismatch(element)),
     }
-
-    let first = Header::parse(data)?;
-    let value_at = first.len();
-    let value =
-        (data.get(value_at..value_at + 4)).and_then(|value| <[u8; 4]>::try_from(value).ok());
-    let Some(value) = value.filter(|_| first.id == id::CRC_32 && first.size == Some(4)) else {
-        return Ok(());
-    };
-
-    crc_matches(crc32fast::hash(&data[value_at + 4..]), value, element)
 }
 
 /// Fails when `computed` is not the CRC-32 `value` holds, little-endian
@@ -462,10 +466,15 @@ fn crc_matches(computed: u32, value: [u8; 4], element: Placed) -> Result<(), Err
         return Ok(());
     }
 
-    Err(Error::Format(format!(
+    Err(crc_mismatch(element))
+}
+
+/// The failure of `element`, whose data does not match its CRC-32
+fn crc_mismatch(element: Placed) -> Error {
+    Error::Format(format!(
         "the CRC-32 of element {:#x} at byte {} does not match its data",
         element.header.id, element.at
-    )))
+    ))
 }
 
 /// The failure of a SeekHead entry that names `target` at `position`,

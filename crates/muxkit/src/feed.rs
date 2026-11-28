@@ -32,7 +32,7 @@ pub struct FeedPart {
 /// Writes the start of a feed. A feed is a Matroska stream of one source
 /// track, written to ffmpeg's stdin. The start is the EBML header, a
 /// Segment of unknown size, Info and Tracks. Info has the source's
-/// `timestamp_scale`.
+/// `timestamp_scale`, and `app` as its MuxingApp and its WritingApp.
 ///
 /// `entry` is the data of the track's entry in the source. The feed keeps
 /// it whole, ContentEncodings included, so ffmpeg reads the track's blocks
@@ -42,11 +42,20 @@ pub fn write_feed_start(
     out: &mut Vec<u8>,
     timestamp_scale: u64,
     entry: &[u8],
+    app: &str,
 ) -> Result<(), Error> {
+    write_start(out, &info_data(timestamp_scale, app), entry)
+}
+
+/// The data of an Info of `timestamp_scale`, with `app` as its MuxingApp
+/// and its WritingApp. An Info has to hold both (RFC 9559, 5.1.2.13 and
+/// 5.1.2.14)
+fn info_data(timestamp_scale: u64, app: &str) -> Vec<u8> {
     let mut info = Vec::new();
     write_uint(&mut info, id::TIMESTAMP_SCALE, timestamp_scale);
-
-    write_start(out, &info, entry)
+    write_element(&mut info, id::MUXING_APP, app.as_bytes());
+    write_element(&mut info, id::WRITING_APP, app.as_bytes());
+    info
 }
 
 /// Writes the EBML header, a Segment of unknown size, Info of the data
@@ -132,9 +141,9 @@ fn write_feed_frame_head(out: &mut Vec<u8>, timestamp: u64, frame_len: usize, ke
 }
 
 /// A Matroska file of one track, written as a feed is. Its timestamp scale
-/// is 1, so each frame keeps its time to the nanosecond. matroska-demuxer
-/// reads no Info without a MuxingApp and a WritingApp, so its Info names
-/// the caller's app as both. mkvmerge reads it as any Matroska file
+/// is 1, so each frame keeps its time to the nanosecond. Its Info names
+/// the caller's app as its MuxingApp and its WritingApp. mkvmerge reads it
+/// as any Matroska file
 pub struct OneTrackMatroska<W: Write> {
     out: W,
     /// The bytes ahead of the frame written last
@@ -146,12 +155,8 @@ impl<W: Write> OneTrackMatroska<W> {
     /// `out`, with `app` as its MuxingApp and WritingApp. Its start is
     /// written at once
     pub fn new(mut out: W, entry: &[u8], app: &str) -> Result<OneTrackMatroska<W>, Error> {
-        let mut info = Vec::new();
-        write_uint(&mut info, id::TIMESTAMP_SCALE, 1);
-        write_element(&mut info, id::MUXING_APP, app.as_bytes());
-        write_element(&mut info, id::WRITING_APP, app.as_bytes());
         let mut start = Vec::new();
-        write_start(&mut start, &info, entry)?;
+        write_start(&mut start, &info_data(1, app), entry)?;
         out.write_all(&start)?;
 
         Ok(OneTrackMatroska {
@@ -207,19 +212,24 @@ mod tests {
         let encodings = Element::Data(id::CONTENT_ENCODINGS, vec![1, 2, 3]);
         let entry = track_entry(7, 107, vec![encodings.clone()]).data();
         let mut start = Vec::new();
-        write_feed_start(&mut start, 20_832, &entry).unwrap();
+        write_feed_start(&mut start, 20_832, &entry, crate::TEST_APP).unwrap();
 
         let ebml = Header::parse(&start).unwrap();
         let segment_at = ebml.len() + ebml.size.unwrap() as usize;
         let segment = Header::parse(&start[segment_at..]).unwrap();
         assert_eq!((segment.id, segment.size), (id::SEGMENT, None));
 
-        // Info with the scale, then Tracks with the entry as track 1
-        let scale = Element::uint(id::TIMESTAMP_SCALE, 20_832);
-        let info = Element::Master(id::INFO, vec![scale]);
-        let tracks = Element::Master(id::TRACKS, vec![track_entry(1, 107, vec![encodings])]);
-        let expected = [info.bytes(), tracks.bytes()].concat();
-        assert_eq!(start[segment_at + segment.len()..], expected);
+        // Info with the scale, then Tracks with the entry kept whole as
+        // track 1
+        let elements = children(&start[segment_at + segment.len()..]).unwrap();
+        let [info, tracks] = &elements[..] else {
+            panic!("{} elements follow the Segment's header", elements.len());
+        };
+        assert_eq!(info.header.id, id::INFO);
+        let scale = uint_child(&children(info.data).unwrap(), id::TIMESTAMP_SCALE);
+        assert_eq!(scale.unwrap(), Some(20_832));
+        let expected = Element::Master(id::TRACKS, vec![track_entry(1, 107, vec![encodings])]);
+        assert_eq!(tracks.bytes, expected.bytes());
     }
 
     #[test]

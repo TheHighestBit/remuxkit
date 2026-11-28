@@ -771,7 +771,7 @@ fn a_feed_of_an_mp4_track_decodes_in_ffmpeg() {
     let mut reader = FileOrderReader::new(Cursor::new(&file), movie.file_length, blocks).unwrap();
 
     let mut bytes = Vec::new();
-    write_feed_start(&mut bytes, 1, &entry.track_entry_data(1)).unwrap();
+    write_feed_start(&mut bytes, 1, &entry.track_entry_data(1), crate::APP).unwrap();
     while let Some(frame) = reader.next().unwrap() {
         let time = u64::try_from(frame.time).unwrap();
         write_feed_frame(&mut bytes, time, frame.data, frame.keyframe);

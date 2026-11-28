@@ -2,6 +2,7 @@ use std::io::{BufReader, Read, Seek};
 
 use super::super::Error;
 use super::super::chain::cluster_at;
+use super::super::check::crc_holds_in;
 use super::super::ebml::{Header, Rebuilt, children, read_uint, rebuild_to_end, void_header};
 use super::super::id::{self, Id};
 use super::super::index::{PositionWidth, write_seek};
@@ -321,7 +322,8 @@ pub(super) fn claim_rooms_for_seek_heads(seek_heads: &[SeekHeadPlan], rooms: &mu
 }
 
 /// The rewrites of the SeekHeads. The span of each voided SeekHead joins
-/// `old_spans`
+/// `old_spans`. A rewritten SeekHead that starts with a CRC-32 has to match
+/// it, as RFC 8794, 14.2, asks of a master that changes
 pub(super) fn seek_head_writes(
     seek_heads: &[SeekHeadPlan],
     rooms: &[Room],
@@ -354,6 +356,7 @@ pub(super) fn seek_head_writes(
             }
         };
 
+        crc_holds_in(&plan.data, plan.read.seek_head)?;
         let room = plan.room.map(|room| &rooms[room]);
         writes.push(seek_head_write(plan, element, room)?);
     }

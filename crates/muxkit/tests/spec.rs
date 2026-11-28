@@ -16,8 +16,8 @@ use muxkit::testing::{
 };
 use muxkit::{
     AddedAttachment, AttachmentChanges, DeletedAttachment, Edit, Encoded, EncodedStream,
-    EntryEdits, InPlaceEdits, KeptTrack, Language, OutputTrack, SplicedTrack, TrackEdit, TrackFlag,
-    edit_in_place,
+    EntryEdits, InPlaceEdits, KeptTrack, Language, OneTrackMatroska, OutputTrack, SplicedTrack,
+    TrackEdit, TrackFlag, edit_in_place, write_feed_frame, write_feed_start,
 };
 use oracle::{Block, Document};
 
@@ -153,6 +153,25 @@ fn file_with_info(
     middle: Vec<Element>,
     segment: fn(Vec<Element>) -> Vec<u8>,
 ) -> Vec<u8> {
+    file_of(info, tracks(), middle, 0, segment, plain)
+}
+
+/// A SeekHead as it is
+fn plain(seek_head: Element) -> Element {
+    seek_head
+}
+
+/// `file_with_info`, with `tracks` as its Tracks. `segment` puts `lead`
+/// bytes into the Segment's data ahead of the SeekHead, and `seek_head_of`
+/// makes the file's SeekHead of the one that lists its elements
+fn file_of(
+    info: Element,
+    tracks: Element,
+    middle: Vec<Element>,
+    lead: u64,
+    segment: fn(Vec<Element>) -> Vec<u8>,
+    seek_head_of: fn(Element) -> Element,
+) -> Vec<u8> {
     let listed = |element: &Element| ![CLUSTER, VOID, 0x114D9B74].contains(&element.id());
     let layout = |seeks: &[(u32, u64)], cluster_at: &[u64]| {
         let cues = Element::Master(
@@ -162,8 +181,9 @@ fn file_with_info(
                 cue_point(1000, 1, cluster_at[1], None),
             ],
         );
-        let mut elements = vec![seek_head(seeks), Element::Data(VOID, vec![0; 60])];
-        elements.extend([info.clone(), tracks()]);
+        let listing = seek_head_of(seek_head(seeks));
+        let mut elements = vec![listing, Element::Data(VOID, vec![0; 60])];
+        elements.extend([info.clone(), tracks.clone()]);
         elements.extend(middle.clone());
         elements.extend(clusters());
         elements.push(cues);
@@ -174,7 +194,7 @@ fn file_with_info(
     // the first
     let count = layout(&[], &[0, 0]).iter().filter(|e| listed(e)).count();
     let first = layout(&vec![(INFO, 0); count], &[0, 0]);
-    let mut at = 0;
+    let mut at = lead;
     let (mut seeks, mut cluster_at) = (Vec::new(), Vec::new());
     for element in &first {
         if listed(element) {
@@ -301,10 +321,22 @@ fn a_copy_with_replaced_frames_is_a_valid_file_of_the_same_blocks() {
     assert_eq!(times, [0, 1000]);
 }
 
+/// RFC 9559 5.1.2.13 and 5.1.2.14 make MuxingApp and WritingApp mandatory,
+/// which `valid` holds a file to. WritingApp is the app that asked for the
+/// file, so it is the caller's. What MuxingApp says is the crate's choice
+fn assert_names_its_apps(document: &Document, caller: &str) {
+    let info = document.first("Info").unwrap();
+    let muxing_app = info.text_of("MuxingApp", document.file);
+    assert!(muxing_app.is_some_and(|app| !app.is_empty()));
+    assert_eq!(
+        info.text_of("WritingApp", document.file).as_deref(),
+        Some(caller)
+    );
+}
+
 /// The feed of a track is a valid Matroska stream of that one track, with
-/// the source's frames at the source's times
+/// the source's frames at the source's times, and it names its apps
 #[test]
-#[ignore = "the feed's Info has no MuxingApp and no WritingApp, which RFC 9559 5.1.2.13 and 5.1.2.14 make mandatory"]
 fn the_feed_of_a_track_is_a_valid_stream_of_its_blocks() {
     let input = source();
     let dir = tempfile::tempdir().unwrap();
@@ -327,6 +359,7 @@ fn the_feed_of_a_track_is_a_valid_stream_of_its_blocks() {
         document.segment.unknown_size,
         "a stream's Segment is not sized (RFC 8794 6.2)"
     );
+    assert_names_its_apps(&document, CALLER.app);
     let entries: Vec<_> = document
         .first("Tracks")
         .unwrap()
@@ -344,6 +377,67 @@ fn the_feed_of_a_track_is_a_valid_stream_of_its_blocks() {
         decoded(&Document::read(&input).blocks(), 2)
     );
     assert_eq!(decoded(&blocks, number).len(), blocks.len());
+}
+
+/// A feed written frame by frame, by a caller that holds the frames, is a
+/// valid stream of them in the source's ticks, and it names its apps
+#[test]
+fn a_feed_of_frames_is_a_valid_stream_that_names_its_app() {
+    let entry = entry(7, 107, 1, "V_MPEGH/ISO/HEVC", Vec::new()).data();
+    let mut feed = Vec::new();
+    write_feed_start(&mut feed, 500_000, &entry, "an app 1.0").unwrap();
+    write_feed_frame(&mut feed, 0, b"frame 0", true);
+    write_feed_frame(&mut feed, 80, b"frame 80", false);
+
+    let document = valid(&feed);
+    assert!(document.segment.unknown_size);
+    let info = document.first("Info").unwrap();
+    assert_eq!(info.uint_of("TimestampScale", &feed), Some(500_000));
+    assert_names_its_apps(&document, "an app 1.0");
+    let entries: Vec<_> = document
+        .first("Tracks")
+        .unwrap()
+        .all("TrackEntry")
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let number = entries[0].uint_of("TrackNumber", &feed).unwrap();
+    assert_eq!(entries[0].uint_of("TrackUID", &feed), Some(107));
+    assert_eq!(
+        decoded(&document.blocks(), number),
+        [
+            (0, true, b"frame 0".to_vec()),
+            (80, false, b"frame 80".to_vec())
+        ]
+    );
+}
+
+/// A file of one track is a valid file of the frames it was given. Its
+/// ticks are nanoseconds, so each frame keeps its time
+#[test]
+fn a_file_of_one_track_is_a_valid_file_of_its_frames() {
+    let entry = entry(3, 103, 1, "V_AV1", Vec::new()).data();
+    let mut file = OneTrackMatroska::new(Vec::new(), &entry, "an app 1.0").unwrap();
+    file.frame(0, b"frame 0", true).unwrap();
+    file.frame(41_708_333, b"frame 1", false).unwrap();
+    let bytes = file.finish().unwrap();
+
+    let document = valid(&bytes);
+    let info = document.first("Info").unwrap();
+    assert_eq!(info.uint_of("TimestampScale", &bytes), Some(1));
+    assert_names_its_apps(&document, "an app 1.0");
+    let entries: Vec<_> = document
+        .first("Tracks")
+        .unwrap()
+        .all("TrackEntry")
+        .collect();
+    let number = entries[0].uint_of("TrackNumber", &bytes).unwrap();
+    assert_eq!(
+        decoded(&document.blocks(), number),
+        [
+            (0, true, b"frame 0".to_vec()),
+            (41_708_333, false, b"frame 1".to_vec())
+        ]
+    );
 }
 
 /// An encoded stream as an encoder writes one to a pipe: a Segment and
@@ -991,46 +1085,922 @@ fn a_copy_of_a_version_2_file_declares_the_version_of_what_it_writes() {
     valid(&output);
 }
 
+/// A file whose Info, Tracks, Attachments, Chapters and Tags each start
+/// with a CRC-32 of their data
+fn file_of_checked_masters(lead: u64, segment: fn(Vec<Element>) -> Vec<u8>) -> Vec<u8> {
+    let middle = vec![checked(attachments()), checked(chapters()), checked(tags())];
+    let info = checked(info(Some("A title")));
+
+    file_of(info, checked(tracks()), middle, lead, segment, plain)
+}
+
+/// `file` with one bit flipped in the first byte of `needle`
+fn damaged(file: &[u8], needle: &[u8]) -> Vec<u8> {
+    damaged_at(file, needle, 0)
+}
+
+/// `file` with one bit flipped `offset` bytes into the first `needle`
+fn damaged_at(file: &[u8], needle: &[u8], offset: usize) -> Vec<u8> {
+    let at = file.windows(needle.len()).position(|w| w == needle);
+    let mut file = file.to_vec();
+    file[at.expect("the file holds the needle") + offset] ^= 1;
+    file
+}
+
+/// Why `edits` to `file` are refused. `None` when they go through. A
+/// refused edit has to leave the file as it was
+fn refusal(file: &[u8], edits: &InPlaceEdits) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.mkv");
+    fs::write(&path, file).unwrap();
+    let result = edit_in_place(&path, edits, media_type, &mut |_| {});
+    assert!(
+        result.is_ok() || fs::read(&path).unwrap() == file,
+        "a refused edit changed the file"
+    );
+
+    result.err().map(|error| error.to_string())
+}
+
+/// Whether `edits` to `file` are refused, and the refusal names a CRC-32
+fn refused(file: &[u8], edits: &InPlaceEdits) -> bool {
+    let reason = refusal(file, edits);
+    assert!(
+        reason
+            .as_ref()
+            .is_none_or(|reason| reason.contains("CRC-32")),
+        "refused for another reason: {reason:?}"
+    );
+
+    reason.is_some()
+}
+
+fn title_edit() -> InPlaceEdits {
+    InPlaceEdits {
+        title: Edit::Set("B title".to_owned()),
+        ..InPlaceEdits::default()
+    }
+}
+
 /// RFC 8794 14.2: "If the Element to be changed is a Descendant Element of
 /// any Master Element that contains a CRC-32 Element, then the CRC-32
-/// Element MUST be verified before permitting the change"
+/// Element MUST be verified before permitting the change". Each edit here
+/// changes one master whose data its CRC-32 no longer matches
 #[test]
-#[ignore = "the editor changes a master without a check of its CRC-32, which RFC 8794 14.2 asks for first"]
 fn an_edit_of_a_master_whose_crc_32_is_wrong_is_refused() {
-    let checked = Element::Checked(
-        INFO,
+    let good = file_of_checked_masters(0, matroska);
+    valid(&good);
+    let dir = tempfile::tempdir().unwrap();
+    let cover = dir.path().join("cover.png");
+    fs::write(&cover, b"\x89PNG and the rest").unwrap();
+
+    let name = name_edit(2, "Mono");
+    let attachments = |deleted: Vec<DeletedAttachment>, added: Vec<AddedAttachment>| InPlaceEdits {
+        attachments: Some(AttachmentChanges { deleted, added }),
+        ..InPlaceEdits::default()
+    };
+    let first = DeletedAttachment {
+        place: 1,
+        uid: None,
+    };
+    let added = AddedAttachment {
+        path: cover,
+        name: "cover.png".to_owned(),
+    };
+    let no_chapters = InPlaceEdits {
+        drop_chapters: true,
+        ..InPlaceEdits::default()
+    };
+    // some bytes of each master's data, and an edit that changes the master
+    let cases: [(&str, &[u8], InPlaceEdits); 5] = [
+        ("Info", b"A title", title_edit()),
+        ("Tracks", b"Stereo", name),
+        (
+            "Attachments, a file deleted",
+            b"a font",
+            attachments(vec![first], Vec::new()),
+        ),
+        (
+            "Attachments, a file added",
+            b"another",
+            attachments(Vec::new(), vec![added]),
+        ),
+        ("Tags", b"of the chapter", no_chapters),
+    ];
+    for (master, needle, edits) in cases {
+        // the edit goes through while the CRC-32 holds
+        assert!(!refused(&good, &edits), "{master}");
+
+        let input = damaged(&good, needle);
+        let violations = Document::read(&input).violations;
+        assert!(violations.iter().any(|v| v.contains("CRC-32")), "{master}");
+        assert!(
+            refused(&input, &edits),
+            "{master}: the edit went through over a CRC-32 that does not hold"
+        );
+    }
+}
+
+/// `master` with a CRC-32 of its data as its first element
+fn checked(master: Element) -> Element {
+    match master {
+        Element::Master(id, children) => Element::Checked(id, children),
+        other => other,
+    }
+}
+
+fn name_edit(number: u64, name: &str) -> InPlaceEdits {
+    InPlaceEdits {
+        tracks: vec![track_edit(
+            number,
+            EntryEdits {
+                name: Edit::Set(name.to_owned()),
+                ..EntryEdits::default()
+            },
+        )],
+        ..InPlaceEdits::default()
+    }
+}
+
+/// The rule names "any Master Element", so it holds for an entry that
+/// starts with a CRC-32 of its own, inside a Tracks that has none
+#[test]
+fn an_edit_of_an_entry_whose_own_crc_32_is_wrong_is_refused() {
+    let entries = vec![
+        entry(1, 101, 1, "V_MPEG4/ISO/AVC", Vec::new()),
+        checked(entry(2, 102, 2, "A_AC3", vec![text(NAME, "Stereo")])),
+    ];
+    let tracks = Element::Master(TRACKS, entries);
+    let good = file_of(
+        info(Some("A title")),
+        tracks,
+        Vec::new(),
+        0,
+        matroska,
+        plain,
+    );
+    valid(&good);
+
+    // the entry's CRC-32 holds its new data
+    let output = edited(&good, &name_edit(2, "Mono"));
+    let document = valid(&output);
+    let read: Vec<_> = document
+        .first("Tracks")
+        .unwrap()
+        .all("TrackEntry")
+        .collect();
+    assert_eq!(read[1].text_of("Name", &output).as_deref(), Some("Mono"));
+    assert_eq!(read[1].children[0].id, 0xBF, "the entry keeps its CRC-32");
+
+    let input = damaged(&good, b"Stereo");
+    assert!(refused(&input, &name_edit(2, "Mono")));
+    // an edit of the other entry leaves this one as it is, and goes through
+    assert!(!refused(&input, &name_edit(1, "Picture")));
+}
+
+/// And for a Tag that starts with a CRC-32 of its own. A deleted attachment
+/// takes its target out of the Tag, which changes the Tag
+#[test]
+fn an_edit_of_a_tag_that_has_a_crc_32_of_its_own_keeps_it_true() {
+    const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+    let targets = vec![
+        Element::uint(TAG_ATTACHMENT_UID, 61),
+        Element::uint(TAG_ATTACHMENT_UID, 62),
+    ];
+    let of_both = checked(tag(targets, &[("COMMENT", "of both fonts")]));
+    let middle = vec![attachments(), Element::Master(TAGS, vec![of_both])];
+    let good = file_with(Some("A title"), middle, matroska);
+    valid(&good);
+
+    let first_deleted = InPlaceEdits {
+        attachments: Some(AttachmentChanges {
+            deleted: vec![DeletedAttachment {
+                place: 1,
+                uid: None,
+            }],
+            added: Vec::new(),
+        }),
+        ..InPlaceEdits::default()
+    };
+    let output = edited(&good, &first_deleted);
+    let document = valid(&output);
+    let tags = document.first("Tags").unwrap();
+    let targeted: Vec<u64> = tags
+        .walk()
+        .into_iter()
+        .filter(|node| node.name() == "TagAttachmentUID")
+        .map(|node| node.uint(&output))
+        .collect();
+    assert_eq!(targeted, [62]);
+
+    let input = damaged(&good, b"of both fonts");
+    assert!(refused(&input, &first_deleted));
+}
+
+/// A SeekHead may start with a CRC-32 too, as ffmpeg's does. An edit that
+/// moves Info past the clusters changes the SeekHead that lists it
+#[test]
+fn an_edit_that_changes_a_seek_head_with_a_crc_32_verifies_it_and_keeps_it_true() {
+    let good = file_of(
+        info(Some("A title")),
+        tracks(),
+        Vec::new(),
+        0,
+        matroska,
+        checked,
+    );
+    let before = valid(&good);
+    assert_eq!(before.first("SeekHead").unwrap().children[0].id, 0xBF);
+    // no room ahead of the clusters holds this title
+    let long = InPlaceEdits {
+        title: Edit::Set("t".repeat(6000)),
+        ..InPlaceEdits::default()
+    };
+
+    let output = edited(&good, &long);
+    let after = valid(&output);
+    let info = after.first("Info").unwrap();
+    assert_eq!(info.text_of("Title", &output), Some("t".repeat(6000)));
+    let entries = |document: &Document, file: &[u8]| -> Vec<u8> {
+        let seek_head = document.first("SeekHead").unwrap();
+        file[seek_head.children[0].data.end..seek_head.data.end].to_vec()
+    };
+    assert_ne!(
+        entries(&after, &output),
+        entries(&before, &good),
+        "the test needs an edit that changes the SeekHead"
+    );
+
+    // one bit of the SeekHead's CRC-32 flips. Its entries are as they were
+    let seek_head_at = before.first("SeekHead").unwrap().data.start;
+    let mut input = good.clone();
+    input[seek_head_at + 2] ^= 1;
+    let violations = Document::read(&input).violations;
+    assert!(violations.iter().any(|v| v.contains("CRC-32")));
+    assert!(refused(&input, &long));
+}
+
+fn first_attachment_deleted() -> InPlaceEdits {
+    InPlaceEdits {
+        attachments: Some(AttachmentChanges {
+            deleted: vec![DeletedAttachment {
+                place: 1,
+                uid: None,
+            }],
+            added: Vec::new(),
+        }),
+        ..InPlaceEdits::default()
+    }
+}
+
+fn chapters_dropped() -> InPlaceEdits {
+    InPlaceEdits {
+        drop_chapters: true,
+        ..InPlaceEdits::default()
+    }
+}
+
+/// And for a Targets that starts with a CRC-32 of its own, in a Tag and a
+/// Tags that have none
+#[test]
+fn an_edit_of_targets_whose_own_crc_32_is_wrong_is_refused() {
+    const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+    const TARGETS: u32 = 0x63C0;
+    const TAG: u32 = 0x7373;
+    let targets = Element::Checked(
+        TARGETS,
         vec![
-            Element::uint(TIMESTAMP_SCALE, 1_000_000),
-            text(TITLE, "A title"),
-            text(MUXING_APP, "a library 1.0"),
-            text(WRITING_APP, "an app 1.0"),
+            Element::uint(TAG_ATTACHMENT_UID, 61),
+            Element::uint(TAG_ATTACHMENT_UID, 62),
         ],
     );
-    let mut input = file_with_info(checked, vec![attachments()], matroska);
-    valid(&input);
-    // one bit of the title flips, and the CRC-32 no longer holds
-    let title_at = input.windows(7).position(|w| w == b"A title").unwrap();
-    input[title_at] ^= 1;
-    assert!(
-        Document::read(&input)
-            .violations
-            .iter()
-            .any(|v| v.contains("CRC-32"))
+    let comment = muxkit::testing::simple_tag("COMMENT", "of both fonts");
+    let of_both = Element::Master(TAG, vec![targets, comment]);
+    let middle = vec![attachments(), Element::Master(TAGS, vec![of_both])];
+    let good = file_with(Some("A title"), middle, matroska);
+    valid(&good);
+    valid(&edited(&good, &first_attachment_deleted()));
+
+    // the second target's UID becomes 63, and the CRC-32 of the Targets no
+    // longer holds. The first target still goes with its attachment
+    let input = damaged_at(&good, &[0x63, 0xC6, 0x81, 62], 3);
+    let violations = Document::read(&input).violations;
+    assert!(violations.iter().any(|v| v.contains("CRC-32")));
+    assert!(refused(&input, &first_attachment_deleted()));
+}
+
+fn one_file(name: &str, uid: u64, data: &[u8]) -> Element {
+    Element::Master(
+        ATTACHED_FILE,
+        vec![
+            text(FILE_NAME, name),
+            text(FILE_MEDIA_TYPE, "font/ttf"),
+            Element::Data(FILE_DATA, data.to_vec()),
+            Element::uint(FILE_UID, uid),
+        ],
+    )
+}
+
+/// An edit makes one element of several Attachments, of several Tracks and
+/// of several Tags, so each of them changes and is held to its CRC-32. The
+/// damage is in the second each time, and what the edit names in the first
+#[test]
+fn each_element_an_edit_merges_is_held_to_its_crc_32() {
+    let merged = |good: &[u8], edits: &InPlaceEdits, name: &str, damage: &[u8]| {
+        let output = edited(good, edits);
+        let document = Document::read(&output);
+        assert_eq!(document.segment.all(name).count(), 1, "{name}");
+        let violations = document.violations;
+        assert!(!violations.iter().any(|v| v.contains("CRC-32")), "{name}");
+        assert!(refused(&damaged(good, damage), edits), "{name}");
+    };
+
+    let two_attachments = vec![
+        Element::Checked(ATTACHMENTS, vec![one_file("a.ttf", 61, b"a font")]),
+        Element::Checked(ATTACHMENTS, vec![one_file("b.ttf", 62, b"another")]),
+    ];
+    let good = file_with(Some("A title"), two_attachments, matroska);
+    merged(
+        &good,
+        &first_attachment_deleted(),
+        "Attachments",
+        b"another",
     );
+
+    let video = entry(1, 101, 1, "V_MPEG4/ISO/AVC", Vec::new());
+    let audio = entry(2, 102, 2, "A_AC3", vec![text(NAME, "Stereo")]);
+    let first = Element::Checked(TRACKS, vec![video]);
+    let second = Element::Checked(TRACKS, vec![audio]);
+    let title = info(Some("A title"));
+    let good = file_of(title, first, vec![second], 0, matroska, plain);
+    merged(&good, &name_edit(1, "Picture"), "Tracks", b"A_AC3");
+
+    let of_chapter = vec![Element::uint(TAG_CHAPTER_UID, 71)];
+    let of_audio = vec![Element::uint(TAG_TRACK_UID, 102)];
+    let two_tags = vec![
+        chapters(),
+        Element::Checked(TAGS, vec![tag(of_chapter, &[("ARTIST", "of the chapter")])]),
+        Element::Checked(TAGS, vec![tag(of_audio, &[("COMMENT", "of the audio")])]),
+    ];
+    let good = file_with(Some("A title"), two_tags, matroska);
+    merged(&good, &chapters_dropped(), "Tags", b"of the audio");
+}
+
+/// The rule asks nothing of a master the edit leaves as it is. Here a
+/// SeekHead whose CRC-32 is wrong stays byte for byte, while a title of the
+/// same length is written over the old one
+#[test]
+fn an_edit_leaves_a_damaged_seek_head_it_does_not_change() {
+    let title = info(Some("A title"));
+    let good = file_of(title, tracks(), Vec::new(), 0, matroska, checked);
+    let seek_head = valid(&good).first("SeekHead").unwrap().data.clone();
+    let mut input = good.clone();
+    input[seek_head.start + 2] ^= 1;
+    let before = Document::read(&input).violations;
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let output = edited(&input, &title_edit());
+    let document = Document::read(&output);
+    let info = document.first("Info").unwrap();
+    assert_eq!(info.text_of("Title", &output).as_deref(), Some("B title"));
+    assert_eq!(output[seek_head.clone()], input[seek_head]);
+    assert_eq!(document.violations, before);
+}
+
+/// Nor of Tags that no edit changes. The chapters go from a file whose
+/// damaged Tags name none of them, a title is set beside them, and an
+/// attachment that no Tag names is deleted
+#[test]
+fn an_edit_leaves_damaged_tags_it_does_not_change() {
+    let of_audio = || {
+        let targets = vec![Element::uint(TAG_TRACK_UID, 102)];
+        tag(targets, &[("COMMENT", "of the audio")])
+    };
+    let middle = vec![
+        attachments(),
+        chapters(),
+        Element::Checked(TAGS, vec![of_audio()]),
+    ];
+    let good = file_with(Some("A title"), middle, matroska);
+    valid(&good);
+    let input = damaged(&good, b"of the audio");
+    let unplaced = |rule: &String| rule.split(" at ").next().unwrap().to_owned();
+    let before: Vec<String> = Document::read(&input)
+        .violations
+        .iter()
+        .map(unplaced)
+        .collect();
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let title_and_no_chapters = InPlaceEdits {
+        title: Edit::Set("B title".to_owned()),
+        drop_chapters: true,
+        ..InPlaceEdits::default()
+    };
+    for edits in [
+        chapters_dropped(),
+        title_and_no_chapters,
+        first_attachment_deleted(),
+    ] {
+        let output = edited(&input, &edits);
+        let document = Document::read(&output);
+        assert_eq!(document.first("Chapters").is_none(), edits.drop_chapters);
+        let after: Vec<String> = document.violations.iter().map(unplaced).collect();
+        assert_eq!(after, before);
+    }
+}
+
+/// Nor of a Tag that stays as it is while an edit changes another Tag of
+/// the same Tags. The damaged Tag keeps its bytes, and so its CRC-32, which
+/// must not come out true over damaged data
+#[test]
+fn a_damaged_tag_that_stays_does_not_stop_an_edit_of_another_tag() {
+    const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+    let of_audio = checked(tag(
+        vec![Element::uint(TAG_TRACK_UID, 102)],
+        &[("COMMENT", "of the audio")],
+    ));
+    let both = vec![
+        Element::uint(TAG_ATTACHMENT_UID, 61),
+        Element::uint(TAG_ATTACHMENT_UID, 62),
+    ];
+    let of_both = tag(both, &[("COMMENT", "of both fonts")]);
+    let middle = vec![
+        attachments(),
+        Element::Master(TAGS, vec![of_audio, of_both]),
+    ];
+    let good = file_with(Some("A title"), middle, matroska);
+    valid(&good);
+    let input = damaged(&good, b"of the audio");
+    let before = Document::read(&input).violations;
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let output = edited(&input, &first_attachment_deleted());
+    let unplaced = |rule: &String| rule.split(" at ").next().unwrap().to_owned();
+    let after: Vec<String> = Document::read(&output)
+        .violations
+        .iter()
+        .map(unplaced)
+        .collect();
+    assert_eq!(after, before.iter().map(unplaced).collect::<Vec<_>>());
+}
+
+/// The rule asks nothing of a master the edit leaves as it is. A title is
+/// set in a file whose Tags are damaged, and the file gains no broken rule
+#[test]
+fn an_edit_leaves_a_damaged_master_it_does_not_change() {
+    let input = damaged(&file_of_checked_masters(0, matroska), b"of the chapter");
+    let before = Document::read(&input).violations;
+    assert_eq!(before.len(), 1, "{before:?}");
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("in.mkv");
     fs::write(&path, &input).unwrap();
-    let edits = InPlaceEdits {
-        title: Edit::Set("B title".to_owned()),
+    edit_in_place(&path, &title_edit(), media_type, &mut |_| {}).unwrap();
+    let output = fs::read(&path).unwrap();
+
+    let document = Document::read(&output);
+    let info = document.first("Info").unwrap();
+    assert_eq!(info.text_of("Title", &output).as_deref(), Some("B title"));
+    // the Tags may have moved, so the rule is compared without its place
+    let unplaced = |rule: &String| rule.split(" at ").next().unwrap().to_owned();
+    let after: Vec<String> = document.violations.iter().map(unplaced).collect();
+    assert_eq!(after, before.iter().map(unplaced).collect::<Vec<_>>());
+}
+
+/// A file of Matroska version 2 whose EBML header starts with a CRC-32
+/// (RFC 8794 11.3.1)
+fn checked_header_of_version_2(elements: Vec<Element>) -> Vec<u8> {
+    let Element::Master(id, fields) = ebml_header("matroska", 2, 8) else {
+        unreachable!("the header is a master");
+    };
+    [
+        Element::Checked(id, fields),
+        Element::Wide(SEGMENT, elements),
+    ]
+    .iter()
+    .flat_map(Element::bytes)
+    .collect()
+}
+
+/// An edit that needs a later version of the document changes the EBML
+/// header's DocTypeVersion
+fn commentary_edit() -> InPlaceEdits {
+    InPlaceEdits {
+        tracks: vec![track_edit(
+            2,
+            EntryEdits {
+                flags: [(TrackFlag::Commentary, true)].into(),
+                ..EntryEdits::default()
+            },
+        )],
+        ..InPlaceEdits::default()
+    }
+}
+
+/// RFC 8794 14.2: "the CRC-32 Element value MUST be subsequently updated to
+/// reflect the changed data". That holds for an EBML header too
+#[test]
+fn an_edit_that_raises_the_doc_type_version_keeps_the_headers_crc_32_true() {
+    let input = file_with(Some("A title"), Vec::new(), checked_header_of_version_2);
+    let before = valid(&input);
+    assert_eq!(before.ebml.uint_of("DocTypeVersion", &input), Some(2));
+    assert_eq!(before.ebml.children[0].id, 0xBF);
+
+    let output = edited(&input, &commentary_edit());
+    let after = valid(&output);
+    assert_eq!(after.ebml.uint_of("DocTypeVersion", &output), Some(4));
+    assert_eq!(
+        after.ebml.children[0].id, 0xBF,
+        "the header keeps its CRC-32"
+    );
+}
+
+/// An EBML header of Matroska version 2 that starts with a CRC-32, its
+/// fields changed by `shape`
+fn checked_header_of(shape: fn(&mut Vec<Element>), elements: Vec<Element>) -> Vec<u8> {
+    let Element::Master(id, mut fields) = ebml_header("matroska", 2, 8) else {
+        unreachable!("the header is a master");
+    };
+    shape(&mut fields);
+    [
+        Element::Checked(id, fields),
+        Element::Wide(SEGMENT, elements),
+    ]
+    .iter()
+    .flat_map(Element::bytes)
+    .collect()
+}
+
+const DOC_TYPE_VERSION: u32 = 0x4287;
+
+/// The header's shape does not matter to the rule: a Void behind the
+/// version, and a version of eight bytes that comes first
+#[test]
+fn a_header_of_another_shape_keeps_its_crc_32_true_too() {
+    let shapes: [fn(Vec<Element>) -> Vec<u8>; 2] = [
+        |elements| {
+            checked_header_of(
+                |fields| fields.push(Element::Data(VOID, vec![0; 700])),
+                elements,
+            )
+        },
+        |elements| {
+            let wide = |fields: &mut Vec<Element>| {
+                fields.retain(|field| field.id() != DOC_TYPE_VERSION);
+                fields.insert(
+                    0,
+                    Element::Data(DOC_TYPE_VERSION, 2u64.to_be_bytes().to_vec()),
+                );
+            };
+            checked_header_of(wide, elements)
+        },
+    ];
+    for shape in shapes {
+        let input = file_with(Some("A title"), Vec::new(), shape);
+        assert_eq!(
+            valid(&input).ebml.uint_of("DocTypeVersion", &input),
+            Some(2)
+        );
+        let output = edited(&input, &commentary_edit());
+        assert_eq!(
+            valid(&output).ebml.uint_of("DocTypeVersion", &output),
+            Some(4)
+        );
+    }
+}
+
+/// The CRC-32 and the version go out in one write, so that a stop leaves
+/// both old or both new. That is this crate's choice of how to keep the
+/// rule, and it has a cost: an edit whose write would lie in two blocks of
+/// 512 bytes is refused. A Void of 500 bytes lies between the two here
+#[test]
+fn a_header_write_that_would_lie_in_two_blocks_is_refused() {
+    let apart = |elements| {
+        checked_header_of(
+            |fields| fields.insert(0, Element::Data(VOID, vec![0; 500])),
+            elements,
+        )
+    };
+    let input = file_with(Some("A title"), Vec::new(), apart);
+    valid(&input);
+    assert!(refused(&input, &commentary_edit()));
+    assert!(!refused(&input, &title_edit()));
+}
+
+/// RFC 8794 6: an element without data has its default value, which is 1
+/// for DocTypeVersion (11.2.7). It has no bytes to raise the version in, so
+/// an edit that needs a later version is refused, and writes no element the
+/// document's version does not allow
+#[test]
+fn an_edit_that_needs_a_later_version_than_an_empty_doc_type_version_is_refused() {
+    let empty = |elements| {
+        let shape = |fields: &mut Vec<Element>| {
+            for field in fields.iter_mut() {
+                match field.id() {
+                    DOC_TYPE_VERSION => *field = Element::Data(DOC_TYPE_VERSION, Vec::new()),
+                    // DocTypeReadVersion, which is no more than the version
+                    0x4285 => *field = Element::uint(0x4285, 1),
+                    _ => {}
+                }
+            }
+        };
+        checked_header_of(shape, elements)
+    };
+    let input = file_with(Some("A title"), Vec::new(), empty);
+    assert!(refusal(&input, &commentary_edit()).is_some());
+    assert!(!refused(&input, &title_edit()));
+}
+
+/// And the header's CRC-32 is verified before its DocTypeVersion changes
+#[test]
+fn an_edit_of_a_header_whose_crc_32_is_wrong_is_refused() {
+    let good = file_with(Some("A title"), Vec::new(), checked_header_of_version_2);
+    // DocTypeReadVersion 2 becomes 3, and the CRC-32 no longer holds
+    let input = damaged_at(&good, &[0x42, 0x85, 0x81, 0x02], 3);
+    let violations = Document::read(&input).violations;
+    assert!(violations.iter().any(|v| v.contains("CRC-32")));
+
+    assert!(refused(&input, &commentary_edit()));
+    // an edit that leaves the header as it is goes through
+    assert!(!refused(&input, &title_edit()));
+}
+
+/// A Segment whose first element is a CRC-32 of the rest of it. RFC 9559
+/// 6.2 says a Segment SHOULD NOT have one, and does not forbid it
+fn checked_segment(elements: Vec<Element>) -> Vec<u8> {
+    [
+        ebml_header("matroska", 4, 8),
+        Element::Checked(SEGMENT, elements),
+    ]
+    .iter()
+    .flat_map(Element::bytes)
+    .collect()
+}
+
+/// Every element of such a Segment is a descendant of a master with a
+/// CRC-32. An edit in place would have to read the whole file to verify
+/// that CRC-32 and again to update it (RFC 8794 14.2), so it is refused
+#[test]
+fn an_edit_of_a_segment_that_has_a_crc_32_is_refused() {
+    // the CRC-32 takes six bytes ahead of the SeekHead
+    let input = file_of(
+        info(Some("A title")),
+        tracks(),
+        Vec::new(),
+        6,
+        checked_segment,
+        plain,
+    );
+    let document = valid(&input);
+    assert_eq!(document.segment.children[0].id, 0xBF);
+    assert!(refused(&input, &title_edit()));
+
+    // the same file without the Segment's CRC-32 is edited
+    let plain_segment = file_with(Some("A title"), Vec::new(), matroska);
+    assert!(!refused(&plain_segment, &title_edit()));
+}
+
+/// The elements of a Segment, given its SeekHead's entries and the places
+/// of its two clusters
+type Layout<'a> = &'a dyn Fn(&[(u32, u64)], &[u64]) -> Vec<Element>;
+
+/// The elements `layout` gives, in a Segment that starts with a CRC-32
+fn checked_segment_of(layout: Layout) -> Vec<u8> {
+    let listed = |element: &Element| ![CLUSTER, VOID, 0x114D9B74].contains(&element.id());
+    let count = layout(&[], &[0, 0]).iter().filter(|e| listed(e)).count();
+    let first = layout(&vec![(INFO, 0); count], &[0, 0]);
+    // the CRC-32 takes six bytes ahead of the SeekHead
+    let mut at = 6;
+    let (mut seeks, mut cluster_at) = (Vec::new(), Vec::new());
+    for element in &first {
+        if listed(element) {
+            seeks.push((element.id(), at));
+        }
+        if element.id() == CLUSTER {
+            cluster_at.push(at);
+        }
+        at += element.bytes().len() as u64;
+    }
+
+    checked_segment(layout(&seeks, &cluster_at))
+}
+
+fn cues_of(cluster_at: &[u64]) -> Element {
+    Element::Master(
+        CUES,
+        vec![
+            cue_point(0, 1, cluster_at[0], None),
+            cue_point(1000, 1, cluster_at[1], None),
+        ],
+    )
+}
+
+/// `edits` made to `file`, refused or not, and the bytes it then holds
+fn after_edit(file: &[u8], edits: &InPlaceEdits) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.mkv");
+    fs::write(&path, file).unwrap();
+    let _ = edit_in_place(&path, edits, media_type, &mut |_| {});
+    fs::read(&path).unwrap()
+}
+
+/// An edit may write though it names no element of the file. Here Info
+/// lies past the clusters, and an edit brings it back ahead of them.
+/// Whatever the edit does, the Segment's CRC-32 has to stay true (RFC 8794
+/// 14.2)
+#[test]
+fn an_edit_that_names_no_element_keeps_a_segments_crc_32_true() {
+    let info_last = |seeks: &[(u32, u64)], cluster_at: &[u64]| {
+        let mut elements = vec![
+            seek_head(seeks),
+            Element::Data(VOID, vec![0; 100]),
+            tracks(),
+        ];
+        elements.extend(clusters());
+        elements.push(cues_of(cluster_at));
+        elements.push(info(Some("A title")));
+        elements
+    };
+    let input = checked_segment_of(&info_last);
+    assert_eq!(valid(&input).segment.children[0].id, 0xBF);
+
+    let no_chapters = InPlaceEdits {
+        drop_chapters: true,
         ..InPlaceEdits::default()
     };
-    let result = edit_in_place(&path, &edits, media_type, &mut |_| {});
+    for edits in [no_chapters, InPlaceEdits::default()] {
+        valid(&after_edit(&input, &edits));
+    }
+}
+
+/// The same for an edit that would drop a SeekHead's entry of an element
+/// that is not there. The file breaks that one rule before, and gains none
+#[test]
+fn a_stale_seek_entry_in_a_segment_with_a_crc_32_leaves_the_crc_32_true() {
+    let with_a_stale_entry = |seeks: &[(u32, u64)], cluster_at: &[u64]| {
+        let mut entries = seeks.to_vec();
+        // no Tags lies there
+        entries.push((TAGS, 7));
+        let mut elements = vec![
+            seek_head(&entries),
+            Element::Data(VOID, vec![0; 60]),
+            info(Some("A title")),
+            tracks(),
+        ];
+        elements.extend(clusters());
+        elements.push(cues_of(cluster_at));
+        elements
+    };
+    let input = checked_segment_of(&with_a_stale_entry);
+    let before = Document::read(&input).violations;
+    assert!(!before.iter().any(|v| v.contains("CRC-32")), "{before:?}");
+
+    let no_chapters = InPlaceEdits {
+        drop_chapters: true,
+        ..InPlaceEdits::default()
+    };
+    let after = Document::read(&after_edit(&input, &no_chapters)).violations;
+    assert!(!after.iter().any(|v| v.contains("CRC-32")), "{after:?}");
+}
+
+/// Each rule `file` breaks, without the place of the element that breaks
+/// it, in order
+fn unplaced_rules(file: &[u8]) -> Vec<String> {
+    let unplaced = |rule: &String| {
+        let mut words = rule.split(' ');
+        let mut kept = Vec::new();
+        while let Some(word) = words.next() {
+            kept.push(word);
+            if word == "at" {
+                words.next();
+            }
+        }
+        kept.join(" ")
+    };
+    let mut rules: Vec<String> = (Document::read(file).violations.iter())
+        .map(unplaced)
+        .collect();
+    rules.sort();
+    rules
+}
+
+/// Many edits of a file whose masters and SeekHead each start with a
+/// CRC-32, as it is and with one master damaged at a time, in a Segment of
+/// known and of unknown size.
+///
+/// An edit of the good file goes through. An edit that goes through adds no
+/// broken rule. It takes none away either, since a CRC-32 that came out
+/// true over damaged data would. The one rule that may go is that of a
+/// damaged Chapters the edit drops whole. And the output of an edit of the
+/// good file takes a next edit, which leaves it as sound
+#[test]
+fn no_edit_adds_a_broken_rule_or_makes_a_wrong_crc_32_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = dir.path().join("cover.png");
+    fs::write(&cover, b"\x89PNG and the rest").unwrap();
+    let attachments_changed = |deleted: &[u64], added: bool| InPlaceEdits {
+        attachments: Some(AttachmentChanges {
+            deleted: (deleted.iter())
+                .map(|&place| DeletedAttachment { place, uid: None })
+                .collect(),
+            added: Vec::from_iter(added.then(|| AddedAttachment {
+                path: cover.clone(),
+                name: "cover.png".to_owned(),
+            })),
+        }),
+        ..InPlaceEdits::default()
+    };
+
+    let mut edits: Vec<(String, InPlaceEdits)> = Vec::new();
+    // the title has 7 bytes, and the room ahead of the clusters holds some
+    // 60. Each edit syncs the file, so the lengths are few
+    for length in [0, 1, 6, 7, 8, 30, 55, 58, 61, 64, 70, 140, 1500, 6000] {
+        let title = InPlaceEdits {
+            title: Edit::Set("t".repeat(length)),
+            ..InPlaceEdits::default()
+        };
+        edits.push((format!("a title of {length} bytes"), title));
+    }
+    for length in [0, 1, 6, 7, 60, 300, 3000] {
+        let name = name_edit(2, &"n".repeat(length));
+        edits.push((format!("a name of {length} bytes"), name));
+    }
+    edits.extend([
+        (
+            "one file deleted".to_owned(),
+            attachments_changed(&[1], false),
+        ),
+        (
+            "both files deleted".to_owned(),
+            attachments_changed(&[1, 2], false),
+        ),
+        ("a file added".to_owned(), attachments_changed(&[], true)),
+        ("no chapters".to_owned(), chapters_dropped()),
+        ("a flag of version 4".to_owned(), commentary_edit()),
+    ]);
+    for title in ["A new title", &"t".repeat(50), &"t".repeat(6000)] {
+        let every = every_edit(dir.path(), title);
+        edits.push((format!("every edit, a title of {}", title.len()), every));
+    }
+
+    let damage: [(&str, &[u8]); 6] = [
+        ("nothing", b""),
+        ("Info", b"an app 1.0"),
+        ("Tracks", b"A_AC3"),
+        ("Attachments", b"another"),
+        ("Chapters", &[0x73, 0xC4, 0x81, 71]),
+        ("Tags", b"of the audio"),
+    ];
+    let segments: [fn(Vec<Element>) -> Vec<u8>; 2] = [matroska, unsized_segment];
+    for segment in segments {
+        let middle = vec![checked(attachments()), checked(chapters()), checked(tags())];
+        let title = checked(info(Some("A title")));
+        let good = file_of(title, checked(tracks()), middle, 0, segment, checked);
+        valid(&good);
+        for (master, needle) in damage {
+            let input = match needle.is_empty() {
+                true => good.clone(),
+                false => damaged(&good, needle),
+            };
+            let before = unplaced_rules(&input);
+            for (name, edit) in &edits {
+                let label = format!("{master} damaged, {name}");
+                let Some(output) = edited_unless_refused(&input, edit) else {
+                    assert_ne!(master, "nothing", "{label}: a good file was refused");
+                    continue;
+                };
+
+                let after = unplaced_rules(&output);
+                let chapters_gone = master == "Chapters" && edit.drop_chapters;
+                match chapters_gone {
+                    true => assert_eq!(after, Vec::<String>::new(), "{label}"),
+                    false => assert_eq!(after, before, "{label}"),
+                }
+                if master == "nothing" {
+                    let twice = edited_unless_refused(&output, &title_edit());
+                    let rules = twice.as_deref().map(unplaced_rules);
+                    assert_eq!(rules, Some(after), "{label}, then a title");
+                }
+            }
+        }
+    }
+}
+
+/// `file` after `edits`. `None` when they are refused, which has to leave
+/// the file as it was
+fn edited_unless_refused(file: &[u8], edits: &InPlaceEdits) -> Option<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.mkv");
+    fs::write(&path, file).unwrap();
+    let result = edit_in_place(&path, edits, media_type, &mut |_| {});
+    let output = fs::read(&path).unwrap();
     assert!(
-        result.is_err(),
-        "the edit went through over a CRC-32 that does not hold"
+        result.is_ok() || output == file,
+        "a refused edit changed the file"
     );
-    assert_eq!(fs::read(&path).unwrap(), input);
+
+    result.is_ok().then_some(output)
 }
 
 /// The oracle is only worth what it catches: each file here breaks one

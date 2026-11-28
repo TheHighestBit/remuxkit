@@ -1,18 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use super::super::attachments::{AddedFile, MediaTypeOf, stream};
+use super::super::check::{crc_holds_in, crc_holds_to};
 use super::super::ebml::{
-    Child, Header, Rebuilt, children, find_child, read_uint, readable_children, rebuild_to_end,
-    uint_child, write_element, write_master,
+    Child, Header, Rebuilt, children, find_child, read_child_header, read_uint, readable_children,
+    rebuild_to_end, uint_child, write_element, write_master,
 };
 use super::super::id::{self, Id};
-use super::super::identify::{read_children, read_fields};
-use super::super::layout::{Layout, Placed, read_placed};
+use super::super::identify::read_fields_of_each;
+use super::super::layout::{Layout, Placed, passed_over, read_placed};
 use super::super::tags::{TagEdits, Tags};
 use super::super::{Edit, Error, TrackFlag};
-use super::writes::{Piece, Write};
+use super::writes::{Piece, Write, in_one_block};
 use super::{AttachmentChanges, InPlaceEdits, TrackEdit, refused};
 
 /// The largest Info an edit reads
@@ -113,7 +114,9 @@ pub(super) struct Changes {
     pub(super) in_place: Vec<Write>,
 }
 
-/// The elements `edits` change in the file `input` reads
+/// The elements `edits` change in the file `input` reads. A master that
+/// starts with a CRC-32 is changed only when its data matches it, as RFC
+/// 8794, 14.2, asks. One that does not match fails the edit
 pub(super) fn changes<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
@@ -224,6 +227,7 @@ fn info_with_title<R: Read + Seek>(
     };
 
     let data = read_whole(input, info, MOST_INFO_BYTES)?;
+    crc_holds_in(&data, info)?;
     let mut written = false;
     let mut write_title = |out: &mut Vec<u8>| {
         if let (Edit::Set(title), false) = (title, written) {
@@ -280,12 +284,14 @@ fn tracks_with<R: Read + Seek>(
     let mut found = vec![false; tracks.len()];
     let mut data = Vec::new();
     let mut crc = false;
-    for (n, (_, element_data)) in kept.iter().enumerate() {
+    for (n, (element, element_data)) in kept.iter().enumerate() {
+        crc_holds_in(element_data, *element)?;
         let fields = children(element_data)?;
         crc |= n == 0 && fields.first().is_some_and(|c| c.header.id == id::CRC_32);
         for field in fields.iter().filter(|f| f.header.id != id::CRC_32) {
+            let at = element.data_at() + field.at as u64;
             match field.header.id {
-                id::TRACK_ENTRY => edited_entry(&mut data, field, tracks, &mut found)?,
+                id::TRACK_ENTRY => edited_entry(&mut data, field, at, tracks, &mut found)?,
                 _ => data.extend_from_slice(field.bytes),
             }
         }
@@ -330,10 +336,12 @@ fn entry_keys(data: &[u8]) -> Result<HashSet<u64>, Error> {
 /// Writes `entry`, edited when `tracks` names it. Each edit applies to the
 /// first entry of its number alone. `found` marks the edits applied. A
 /// field an edit sets takes the place of the entry's own. A field the entry
-/// lacks goes at its end
+/// lacks goes at its end. `at` is where the entry starts in the file. An
+/// edited entry that starts with a CRC-32 has to match it
 fn edited_entry(
     out: &mut Vec<u8>,
     entry: &Child,
+    at: u64,
     tracks: &[TrackEdit],
     found: &mut [bool],
 ) -> Result<(), Error> {
@@ -353,6 +361,8 @@ fn edited_entry(
     }
 
     found[n] = true;
+    let header = entry.header;
+    crc_holds_in(entry.data, Placed { at, header })?;
     let mut set = track.entry.fields();
     let mut body = Vec::new();
     let header = rebuild_to_end(&mut body, entry.header, entry.data, |out, rebuilt| {
@@ -380,7 +390,11 @@ fn edited_entry(
 
 /// The DocTypeVersion raised to 4 in its own bytes. An edit that writes
 /// LanguageBCP47 or one of the five newer flags needs it. `None` when it is
-/// 4 or more already, or no edit needs it
+/// 4 or more already, or no edit needs it.
+///
+/// A header that starts with a CRC-32 has to match it, and gets the CRC-32
+/// of its new data in the same write. Fails when that write would lie in
+/// two blocks of the drive, where a stop could leave one without the other
 fn doc_type_version<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
@@ -401,31 +415,139 @@ fn doc_type_version<R: Read + Seek>(
             "the EBML header has no DocTypeVersion to raise".to_owned(),
         ));
     };
-    if read_uint(version.data)? >= NEWER_DOC_TYPE_VERSION || version.data.is_empty() {
+    // without data it has its default value, 1 (RFC 8794, 6 and 11.2.7), and
+    // no bytes to hold a higher one
+    if version.data.is_empty() {
+        return Err(refused(
+            "the EBML header's DocTypeVersion has no data, so it cannot be raised in its own \
+             bytes"
+                .to_owned(),
+        ));
+    }
+    if read_uint(version.data)? >= NEWER_DOC_TYPE_VERSION {
         return Ok(None);
     }
 
     let length = version.data.len();
     let value = NEWER_DOC_TYPE_VERSION.to_be_bytes()[8 - length.min(8)..].to_vec();
-    let at = ebml.data_at() + (version.at + version.header.len()) as u64;
+    let value_at = version.at + version.header.len();
+    let crc = fields.first().filter(|first| first.header.id == id::CRC_32);
+    let Some(crc) = crc.filter(|crc| crc.data.len() == 4) else {
+        return Ok(Some(Write {
+            at: ebml.data_at() + value_at as u64,
+            pieces: vec![Piece::Bytes(value)],
+        }));
+    };
+
+    crc_holds_in(&data, ebml)?;
+    let mut new = data.clone();
+    new[value_at..value_at + length].copy_from_slice(&value);
+    let crc_at = crc.header.len();
+    let computed = crc32fast::hash(&new[crc_at + 4..]).to_le_bytes();
+    new[crc_at..crc_at + 4].copy_from_slice(&computed);
+
+    // the CRC-32 and the version go out as one write of the bytes from the
+    // first to the last
+    let end = value_at + length;
+    let at = ebml.data_at() + crc_at as u64;
+    if !in_one_block(at, (end - crc_at) as u64) {
+        return Err(refused(
+            "the EBML header's CRC-32 and its DocTypeVersion lie in two blocks of the drive, \
+             so a stop between them would leave a header that does not match its CRC-32"
+                .to_owned(),
+        ));
+    }
 
     Ok(Some(Write {
         at,
-        pieces: vec![Piece::Bytes(value)],
+        pieces: vec![Piece::Bytes(new[crc_at..end].to_vec())],
     }))
 }
 
-/// The CRC-32 element at the start of a master. `pieces` hold its data
-fn crc_of<R: Read + Seek>(input: &mut BufReader<R>, pieces: &[Piece]) -> Result<Vec<u8>, Error> {
+/// The CRC-32 of spans of a file, each hashed on its own from the bytes
+/// written here. The bytes are the file's, one after another
+struct SpanCrcs {
+    /// Where the next byte written lies in the file
+    at: u64,
+    /// Where each span starts and ends, in file order, with the CRC-32 of
+    /// its bytes so far. No two overlap
+    spans: Vec<(u64, u64, crc32fast::Hasher)>,
+    /// How many spans are hashed whole
+    whole: usize,
+}
+
+impl io::Write for SpanCrcs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let end = self.at + bytes.len() as u64;
+        while let Some((span_start, span_end, hasher)) = self.spans.get_mut(self.whole) {
+            let (from, to) = ((*span_start).max(self.at), (*span_end).min(end));
+            if from < to {
+                hasher.update(&bytes[(from - self.at) as usize..(to - self.at) as usize]);
+            }
+
+            if *span_end > end {
+                break;
+            }
+
+            self.whole += 1;
+        }
+
+        self.at = end;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Fails when the Attachments `element` does not match the CRC-32 it
+/// starts with. The data that CRC-32 hashes starts at `hashed_from`.
+/// `known` gains the CRC-32 of each of `files` by where the file starts,
+/// hashed in the same pass. So the new CRC-32 takes no second read of a
+/// file that stays
+fn verified_file_crcs<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    element: Placed,
+    hashed_from: u64,
+    files: &[FoundFile],
+    known: &mut HashMap<u64, crc32fast::Hasher>,
+) -> Result<(), Error> {
+    let span = |file: &FoundFile| {
+        let (at, hasher) = (file.element.at, crc32fast::Hasher::new());
+        (at, at + file.element.len(), hasher)
+    };
+    let mut crcs = SpanCrcs {
+        at: hashed_from,
+        spans: files.iter().map(span).collect(),
+        whole: 0,
+    };
+    crc_holds_to(input, element, &mut crcs)?;
+    let whole = crcs.spans.into_iter().take(crcs.whole);
+    known.extend(whole.map(|(at, _, hasher)| (at, hasher)));
+
+    Ok(())
+}
+
+/// The CRC-32 element at the start of a master. `pieces` hold its data.
+/// `known` holds the CRC-32 of a kept piece by where it starts in the file
+fn crc_of<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    pieces: &[Piece],
+    known: &HashMap<u64, crc32fast::Hasher>,
+) -> Result<Vec<u8>, Error> {
     let mut hasher = crc32fast::Hasher::new();
     let mut sink = std::io::sink();
     for piece in pieces {
         match piece {
             Piece::Bytes(bytes) => hasher.update(bytes),
-            Piece::Kept { from, length } => {
-                input.seek(SeekFrom::Start(*from))?;
-                stream(input, &mut sink, *length, &mut hasher)?;
-            }
+            Piece::Kept { from, length } => match known.get(from) {
+                Some(crc) => hasher.combine(crc),
+                None => {
+                    input.seek(SeekFrom::Start(*from))?;
+                    stream(input, &mut sink, *length, &mut hasher)?;
+                }
+            },
             Piece::Attached { path, length } => {
                 stream(&mut File::open(path)?, &mut sink, *length, &mut hasher)?;
             }
@@ -435,6 +557,23 @@ fn crc_of<R: Read + Seek>(input: &mut BufReader<R>, pieces: &[Piece]) -> Result<
     let mut element = Vec::new();
     write_element(&mut element, id::CRC_32, &hasher.finalize().to_le_bytes());
     Ok(element)
+}
+
+/// Where the data starts that the CRC-32 at the start of `master` hashes.
+/// `None` for a master that starts with none
+fn hashed_from<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    master: Placed,
+) -> Result<Option<u64>, Error> {
+    let Some(mut left) = master.header.size.filter(|size| *size > 0) else {
+        return Ok(None);
+    };
+
+    input.seek(SeekFrom::Start(master.data_at()))?;
+    let first = passed_over(read_child_header(input, &mut left).map(Some))?;
+    let crc = first.filter(|first| first.id == id::CRC_32);
+
+    Ok(crc.map(|crc| master.data_at() + crc.len() as u64 + crc.size.unwrap_or(0)))
 }
 
 /// An AttachedFile of the file, read without its data
@@ -457,16 +596,11 @@ fn attachments_with<R: Read + Seek>(
     let mut instances = Vec::new();
     let mut place = 0;
     for element in layout.all_as_found(id::ATTACHMENTS) {
-        let children = read_children(input, element)?;
-        let crc = children.first().is_some_and(|c| c.header.id == id::CRC_32);
+        let crc = hashed_from(input, element)?;
         let mut files = Vec::new();
-        for child in children {
-            if child.header.id != id::ATTACHED_FILE {
-                continue;
-            }
-
+        let read = read_fields_of_each(input, element, id::ATTACHED_FILE, &[id::FILE_DATA])?;
+        for (child, fields) in read {
             place += 1;
-            let fields = read_fields(input, child, &[id::FILE_DATA])?;
             let uid = uint_child(&readable_children(&fields.kept), id::FILE_UID)?;
             files.push(FoundFile {
                 place,
@@ -505,7 +639,14 @@ fn attachments_with<R: Read + Seek>(
 
     instances.retain(|(element, ..)| !layout.is_searched(*element));
     let Instances { kept, leftovers } = without_leftovers(layout, "Attachments", instances)?;
-    let crc = kept.first().is_some_and(|(_, (crc, _))| *crc);
+    let mut known = HashMap::new();
+    for (element, (crc, files)) in &kept {
+        if let Some(hashed_from) = crc {
+            verified_file_crcs(input, *element, *hashed_from, files, &mut known)?;
+        }
+    }
+
+    let crc = kept.first().is_some_and(|(_, (crc, _))| crc.is_some());
     let is_deleted = |file: &FoundFile| {
         let place = changes.deleted.iter().any(|d| d.place == file.place);
         place || file.uid.is_some_and(|uid| deleted_uids.contains(&uid))
@@ -545,7 +686,7 @@ fn attachments_with<R: Read + Seek>(
     }
 
     if crc {
-        let element = crc_of(input, &data)?;
+        let element = crc_of(input, &data, &known)?;
         data.insert(0, Piece::Bytes(element));
     }
 
@@ -595,25 +736,29 @@ fn tags_without<R: Read + Seek>(
     }
 
     let mut tags = Tags::default();
-    let mut old_bytes = Vec::new();
     let (mut track_uids, mut attachment_uids) = (HashSet::new(), HashSet::new());
+    let mut crcs = Vec::new();
     for element in &old {
         let data = read_whole(input, *element, MOST_MASTER_BYTES)?;
+        crcs.push(crc_holds_in(&data, *element));
         tags.read(element.header, &data)?;
         target_uids(&data, id::TAG_TRACK_UID, &mut track_uids);
         target_uids(&data, id::TAG_ATTACHMENT_UID, &mut attachment_uids);
-        element.header.write(&mut old_bytes);
-        old_bytes.extend(data);
     }
 
     let kept_attachments = &attachment_uids - deleted;
     let edits = TagEdits::without_statistics(&track_uids, drop_chapters, Some(&kept_attachments));
-    let mut bytes = Vec::new();
-    let remains = tags.write(&mut bytes, &edits)?;
-    if remains && old.len() == 1 && bytes == old_bytes {
+    if old.len() == 1 && !tags.change(&edits)? {
         return Ok(None);
     }
 
+    let mut bytes = Vec::new();
+    let remains = tags.write(&mut bytes, &edits)?;
+
+    // the Tags change, so each has to match its CRC-32. So has a Tag that
+    // changes inside them
+    crcs.into_iter().collect::<Result<(), Error>>()?;
+    tags.changed_tags_match_their_crcs(&edits)?;
     let new = remains.then(|| NewElement::from_bytes(bytes)).transpose()?;
     Ok(Some(Replacement {
         id: id::TAGS,
@@ -632,6 +777,50 @@ fn target_uids(data: &[u8], target: Id, uids: &mut HashSet<u64>) {
             let named = readable_children(targets.data);
             let values = named.iter().filter(|n| n.header.id == target);
             uids.extend(values.filter_map(|value| read_uint(value.data).ok()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::SpanCrcs;
+
+    #[test]
+    fn spans_are_hashed_on_their_own_whatever_the_parts_written() {
+        let bytes: Vec<u8> = (0..5000u32).map(|n| (n * 7 + n / 251) as u8).collect();
+        // the bytes start at 100 in their file. Two spans touch, a gap
+        // follows, and the last span ends past the bytes
+        let spans = [
+            (100, 101),
+            (101, 1300),
+            (2000, 4096),
+            (4096, 5100),
+            (5100, 5200),
+        ];
+        for part in [1, 7, 1024, 4096, 5000] {
+            let mut crcs = SpanCrcs {
+                at: 100,
+                spans: (spans.iter())
+                    .map(|&(start, end)| (start, end, crc32fast::Hasher::new()))
+                    .collect(),
+                whole: 0,
+            };
+            for part in bytes.chunks(part) {
+                crcs.write_all(part).unwrap();
+            }
+
+            assert_eq!(crcs.whole, 4, "the bytes end at 5100, in parts of {part}");
+            for (start, end, hasher) in crcs.spans.into_iter().take(4) {
+                let span = &bytes[(start - 100) as usize..(end - 100) as usize];
+                let crc = crc32fast::hash(span);
+                assert_eq!(
+                    hasher.finalize(),
+                    crc,
+                    "{start} to {end} in parts of {part}"
+                );
+            }
         }
     }
 }

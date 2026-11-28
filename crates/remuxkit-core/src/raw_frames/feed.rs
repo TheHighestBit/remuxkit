@@ -92,7 +92,7 @@ fn feed_hevc_blocks(
     report: &mut dyn FnMut(f32),
 ) -> Result<(), FeedFailure> {
     let mut bytes = Vec::new();
-    write_feed_start(&mut bytes, source.timestamp_scale(), entry)?;
+    write_feed_start(&mut bytes, source.timestamp_scale(), entry, crate::APP)?;
     let mut progress = Progress::new(source.len(), report);
 
     while let Some(block) = source.next()? {
@@ -121,7 +121,7 @@ fn feed_av1_blocks(
     report: &mut dyn FnMut(f32),
 ) -> Result<(), FeedFailure> {
     let mut bytes = Vec::new();
-    write_feed_start(&mut bytes, source.timestamp_scale(), entry)?;
+    write_feed_start(&mut bytes, source.timestamp_scale(), entry, crate::APP)?;
     let mut progress = Progress::new(source.len(), report);
 
     while let Some(block) = source.next()? {
