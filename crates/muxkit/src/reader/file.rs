@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::clusters::{Clusters, Found, Input, MOST_HEADER_BYTES, Stop, Take};
 use super::head::{AttachedFile, Chapters, DocType, SegmentInfo, Tags, readable};
-use super::{Reading, Warning};
+use super::{Reading, Warning, block_tick};
 use crate::ebml::{Header, readable_children};
 use crate::id::{self, Id};
 use crate::identify::{read_fields_of_each, tracks_elements};
@@ -18,10 +18,6 @@ const READ_BUFFER: usize = 64 << 10;
 
 /// The largest EBML header, Chapters or Tags a read holds
 const MOST_HEAD_BYTES: u64 = 64 << 20;
-
-/// A cluster whose Timestamp is this many ticks or more holds no block
-/// before 0: a block lies at most 32,768 ticks before its cluster
-const NO_BLOCK_BEFORE_0_FROM: u64 = 1 << 15;
 
 /// The bytes read at a time while looking for a cluster past damage
 const RESYNC_CHUNK: usize = 1 << 16;
@@ -329,12 +325,13 @@ impl<R: Read + Seek> MatroskaFile<R> {
         Ok(moved_by)
     }
 
-    /// Moves every time later by 32,768 ticks, the furthest a block can lie
-    /// before 0, and looks at no cluster for it. `moved_by` then gives that
-    /// move. For a caller that takes the move off again, as extraction
-    /// does. It holds for the blocks read from then on
+    /// Moves every time later by the furthest a block can lie before 0,
+    /// and looks at no cluster for it: 32,768 ticks, times the largest
+    /// TrackTimestampScale where a track has one. `moved_by` then gives
+    /// that move. For a caller that takes the move off again, as
+    /// extraction does. It holds for the blocks read from then on
     pub fn move_by_the_most(&mut self) -> Duration {
-        let moved = NO_BLOCK_BEFORE_0_FROM;
+        let moved = self.reading.most_before_its_cluster();
         let moved_by = Duration::from_nanos(moved.saturating_mul(self.info.timestamp_scale));
         self.reading.moved = moved;
         self.moved_by = Some(moved_by);
@@ -411,11 +408,16 @@ impl<R: Read + Seek> MatroskaFile<R> {
         let mut earliest = 0;
         // a block that names no entry is no block of a track, and moves
         // nothing
-        let known = self.reading.numbers();
-        let mut look = |found: Found| match found.cluster < NO_BLOCK_BEFORE_0_FROM {
+        let known = self.reading.own_scales();
+        // a cluster whose Timestamp is this many ticks or more holds no
+        // block before 0
+        let none_from = self.reading.most_before_its_cluster();
+        let mut look = |found: Found| match found.cluster < none_from {
             true => {
-                if known.contains(&found.track) {
-                    earliest = earliest.min(found.ticks);
+                let track = known.iter().find(|(number, _)| *number == found.track);
+                if let Some((_, own_scale)) = track {
+                    let time = block_tick(found.cluster, found.ticks, *own_scale);
+                    earliest = earliest.min(time);
                 }
                 Take::PassOver
             }

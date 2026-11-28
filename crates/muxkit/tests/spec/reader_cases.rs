@@ -543,3 +543,68 @@ fn a_scale_that_does_not_read_is_none() {
 
     assert!(MatroskaStream::open(&file[..]).is_err());
 }
+
+/// RFC 9559 11.2: a block lies at "( Cluster\\Timestamp + ( block
+/// timestamp * TrackTimestampScale ) ) * TimestampScale". A BlockDuration
+/// and a ReferenceBlock count in the track's ticks too (5.1.3.5.3,
+/// 5.1.3.5.5), and a DefaultDuration in nanoseconds (5.1.4.1.13). The
+/// reader gives each time with the scale applied, and an entry without the
+/// element, so that a writer of its packets needs no scale. The element is
+/// one of version 3 at the most (5.1.4.1.15), and mkvmerge does not read it
+#[test]
+fn a_tracks_own_timestamp_scale_counts_in_its_blocks_times() {
+    let own_scale = Element::Data(0x23314F, 10.0f64.to_be_bytes().to_vec());
+    let default = Element::uint(DEFAULT_DURATION, 100_000_000);
+    let entries = Element::Master(
+        TRACKS,
+        vec![entry(1, vec![own_scale, default]), entry(2, Vec::new())],
+    );
+    let lasting = group(
+        1,
+        20,
+        0,
+        b"c",
+        vec![
+            Element::uint(BLOCK_DURATION, 8),
+            Element::Data(0xFB, (-2i8).to_be_bytes().to_vec()),
+        ],
+    );
+    let clusters = vec![
+        cluster(0, vec![frame(1, 10, b"b"), lasting, frame(2, 10, b"other")]),
+        cluster(1000, vec![frame(1, 10, b"d")]),
+    ];
+    let file = file(entries, clusters);
+    let millis = Duration::from_millis;
+
+    let mut reader = MatroskaFile::open(Cursor::new(&file[..])).unwrap();
+    assert_eq!(reader.tracks()[0].child(0x23314F), None);
+    assert_eq!(reader.moved_by().unwrap(), Duration::ZERO);
+    let (packets, warnings) = packets(&file);
+    assert_eq!(warnings, []);
+    let read: Vec<_> = (packets.iter())
+        .map(|(track, packet)| {
+            let packet = packet.as_packet();
+            (
+                *track,
+                packet.time,
+                packet.duration,
+                packet.references.to_vec(),
+            )
+        })
+        .collect();
+    let expected = [
+        (1, millis(100), Some(millis(100)), vec![]),
+        (1, millis(200), Some(millis(80)), vec![-20_000_000]),
+        (2, millis(10), None, vec![]),
+        (1, millis(1100), Some(millis(100)), vec![]),
+    ];
+    assert_eq!(read, expected);
+
+    let mut stream = MatroskaStream::open(&file[..]).unwrap();
+    assert_eq!(stream.tracks()[0].child(0x23314F), None);
+    let mut times = Vec::new();
+    while let Some((_, packet)) = stream.next_packet().unwrap() {
+        times.push(packet.time);
+    }
+    assert_eq!(times, [100, 200, 10, 1100].map(millis));
+}

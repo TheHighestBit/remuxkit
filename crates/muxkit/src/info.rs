@@ -147,6 +147,12 @@ impl BlockSpan {
         self.end = self.end.max(end);
     }
 
+    /// From the earliest block's time to the latest block's end. `None`
+    /// before a block is added
+    pub(super) fn lasts(&self) -> Option<Duration> {
+        Some(self.end.saturating_sub(self.start?))
+    }
+
     /// From the earliest block's time to the latest block's end, in ticks
     /// of `timestamp_scale` nanoseconds, rounded. `None` before a block is
     /// added

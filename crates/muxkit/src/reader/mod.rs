@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use self::clusters::{Block, Found, Held, Take};
-use crate::ebml::read_uint;
+use crate::ebml::{read_float, read_uint};
 use crate::encoding::{ContentEncoding, Decoder};
 use crate::id::{self, Id};
 use crate::{Additions, Error, Frames, Packet, TrackEntry};
@@ -108,21 +108,64 @@ struct Track {
     read: bool,
     /// DefaultDuration, in nanoseconds
     default_duration: Option<u64>,
+    /// TrackTimestampScale, where the entry has one that is not 1: what a
+    /// block's own time, its BlockDuration and its ReferenceBlocks are
+    /// multiplied by (RFC 9559, 11.2). The entries the reader gives do not
+    /// have the element, as its packets' times need no scale
+    own_scale: Option<f64>,
+}
+
+/// `ticks` of a track with `own_scale`, in nanoseconds, where a tick of
+/// the Segment lasts `scale`. A track's scale may put a time between two
+/// of the Segment's ticks, so it is rounded to the nanosecond, as RFC
+/// 9559, 11.3, asks of a reader
+fn scaled_nanos(ticks: i64, own_scale: Option<f64>, scale: u64) -> i128 {
+    match own_scale {
+        Some(own) => (ticks as f64 * own * scale as f64).round() as i128,
+        None => i128::from(ticks) * i128::from(scale),
+    }
+}
+
+/// When a block lies, in the Segment's ticks: its cluster's Timestamp,
+/// and its own time by its track's scale, down to the tick below it.
+/// `ticks` is the two as the file adds them. For the look for a block
+/// before 0, which then moves the file by enough
+pub(super) fn block_tick(cluster: u64, ticks: i64, own_scale: Option<f64>) -> i64 {
+    let cluster = i64::try_from(cluster).unwrap_or(i64::MAX);
+    let own = ticks.saturating_sub(cluster);
+    let own = match own_scale {
+        Some(scale) => (own as f64 * scale).floor() as i64,
+        None => own,
+    };
+
+    cluster.saturating_add(own)
 }
 
 impl Track {
     /// The track of `entry`. `None` for an entry without a TrackNumber,
     /// which no block can name
-    fn of(entry: TrackEntry) -> Option<Track> {
+    fn of(mut entry: TrackEntry) -> Option<Track> {
         let default_duration = entry.child(id::DEFAULT_DURATION);
+        let default_duration = default_duration.and_then(|data| read_uint(data).ok());
+        // a scale that is not more than 0 is none (RFC 9559, 5.1.4.1.15),
+        // and counts as the 1 it is by default. The entry loses the
+        // element either way: the packets' times need no scale
+        let stated = entry.child(id::TRACK_TIMESTAMP_SCALE);
+        let own_scale = stated.and_then(|data| read_float(data).ok());
+        let own_scale =
+            own_scale.filter(|scale| scale.is_finite() && *scale > 0.0 && *scale != 1.0);
+        if stated.is_some() {
+            entry.set_child(id::TRACK_TIMESTAMP_SCALE, None);
+        }
         let mut track = Track {
+            own_scale,
             number: entry.number()?,
             plain: None,
             decoder: Decoder::default(),
             refused: None,
             kept: false,
             read: true,
-            default_duration: default_duration.and_then(|data| read_uint(data).ok()),
+            default_duration,
             stored: entry,
         };
 
@@ -264,9 +307,21 @@ impl Reading {
         self.list_entries();
     }
 
-    /// The TrackNumber of each track that has an entry
-    fn numbers(&self) -> Vec<u64> {
-        self.tracks.iter().map(|track| track.number).collect()
+    /// Each track that has an entry, with its TrackTimestampScale where
+    /// that is not 1
+    fn own_scales(&self) -> Vec<(u64, Option<f64>)> {
+        let of = |track: &Track| (track.number, track.own_scale);
+
+        self.tracks.iter().map(of).collect()
+    }
+
+    /// The most ticks a block lies before its cluster: 32,768 of its
+    /// track's, by the largest scale a track has
+    fn most_before_its_cluster(&self) -> u64 {
+        let scales = self.tracks.iter().filter_map(|track| track.own_scale);
+        let largest = scales.fold(1.0, f64::max);
+
+        (32_768.0 * largest).ceil() as u64
     }
 
     /// What the walk does with the block it `found`. A block of a track
@@ -291,15 +346,29 @@ impl Reading {
         }
 
         let scale = self.scale;
-        let nanos = |ticks: u64| Duration::from_nanos(ticks.saturating_mul(scale));
+        let own_scale = track.own_scale;
+        let lasting = |nanos: i128| Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        // the cluster's Timestamp counts in the Segment's ticks, and the
+        // block's own time in the track's (RFC 9559, 11.2)
+        let cluster = i64::try_from(block.cluster).unwrap_or(i64::MAX);
+        let own = block.ticks.saturating_sub(cluster);
+        let start = (i128::from(block.cluster) + i128::from(self.moved)) * i128::from(scale);
+        let time = start + scaled_nanos(own, own_scale, scale);
         // a block the look for one before 0 did not reach is read at 0.
         // Clusters do not have to come in the order of their times
-        let ticks = i128::from(block.ticks) + i128::from(self.moved);
-        let ticks = u64::try_from(ticks).unwrap_or_else(|_| {
-            let by = nanos(u64::try_from(-ticks).unwrap_or(u64::MAX));
-            self.warnings
-                .push(Warning::BeforeStart { track: number, by });
-            0
+        let time = match time < 0 {
+            true => {
+                let by = lasting(-time);
+                self.warnings
+                    .push(Warning::BeforeStart { track: number, by });
+                Duration::ZERO
+            }
+            false => lasting(time),
+        };
+        // a BlockDuration counts in the track's ticks
+        let duration = block.duration.map(|ticks| {
+            let ticks = i64::try_from(ticks).unwrap_or(i64::MAX);
+            lasting(scaled_nanos(ticks, own_scale, scale))
         });
         let default = track.default_duration.map(|nanos| {
             let frames = u64::try_from(held.frames.len()).unwrap_or(u64::MAX);
@@ -317,11 +386,11 @@ impl Reading {
         decoded.listed.clear();
         decoded.codec_state.clear();
         decoded.references.clear();
-        let scale = i64::try_from(scale).unwrap_or(i64::MAX);
-        let references = held.references.iter();
-        decoded
-            .references
-            .extend(references.map(|ticks| ticks.saturating_mul(scale)));
+        let references = held.references.iter().map(|ticks| {
+            let nanos = scaled_nanos(*ticks, own_scale, scale);
+            i64::try_from(nanos).unwrap_or(if nanos < 0 { i64::MIN } else { i64::MAX })
+        });
+        decoded.references.extend(references);
 
         let decoder = &track.decoder;
         let decoded_frames = track.decodes() && decoder.changes_frames();
@@ -354,8 +423,8 @@ impl Reading {
 
         self.current = Some(Current {
             track: number,
-            time: nanos(ticks),
-            duration: block.duration.map(nanos).or(default),
+            time,
+            duration: duration.or(default),
             keep_duration: block.duration.is_some(),
             // a group's block is a keyframe when no ReferenceBlock names
             // another, and one of 0 names one all the same

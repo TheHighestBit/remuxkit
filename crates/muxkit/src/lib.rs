@@ -24,6 +24,7 @@ pub mod identity;
 mod index;
 mod info;
 mod layout;
+mod muxer;
 mod packet;
 mod read;
 mod reader;
@@ -47,6 +48,10 @@ pub use entry::TrackEntry;
 pub use feed::{OneTrackMatroska, read_track_entry, write_feed_frame, write_feed_start};
 pub use identify::identify;
 pub use identity::Identity;
+pub use muxer::{
+    Attachment, AttachmentData, Finished, Head, Muxer, MuxerOptions, TimestampScale, TrackNumber,
+    TrackStatistics,
+};
 pub use packet::{Additions, Frames, Packet, PacketBuf};
 pub use reader::{
     AttachedFile, Chapters, DocType, MatroskaFile, MatroskaStream, SegmentInfo, Tags, Warning,

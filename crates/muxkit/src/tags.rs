@@ -10,11 +10,13 @@ use super::id::{self, Id};
 
 /// The names of the statistics counted from a track's blocks, in the
 /// order a Tag holds them
-const COUNTED_STATISTICS: [&str; 4] = ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES"];
+pub(super) const COUNTED_STATISTICS: [&str; 4] =
+    ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES"];
 
 /// The names of the tags that say what counted a track's statistics, and
 /// when
-const STATISTICS_WRITER: [&str; 2] = ["_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC"];
+pub(super) const STATISTICS_WRITER: [&str; 2] =
+    ["_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC"];
 
 /// What a rewritten or a spliced track's blocks add up to
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,6 +32,18 @@ pub(super) struct Statistics {
 }
 
 impl Statistics {
+    /// What a track of `frames` frames and `bytes` bytes adds up to, from
+    /// its first block's time to its last block's end
+    pub(super) fn counted(frames: u64, bytes: u64, lasts: Duration) -> Statistics {
+        Statistics {
+            frames,
+            bytes,
+            start: Some(Duration::ZERO),
+            end: lasts,
+            last: None,
+        }
+    }
+
     /// A block at `time` in the Segment, lasting `duration`. A block of no
     /// duration lasts as long as the time since the block before it
     pub(super) fn add(&mut self, time: Duration, duration: Duration, bytes: u64) {
@@ -60,7 +74,7 @@ impl Statistics {
 
     /// The value of the SimpleTag `name`, the statistics written at `date`
     /// by `app`. `None` when it names no statistic
-    fn value(&self, name: &str, date: SystemTime, app: &str) -> Option<String> {
+    pub(super) fn value(&self, name: &str, date: SystemTime, app: &str) -> Option<String> {
         let value = match name {
             "BPS" => self.bits_per_second().to_string(),
             // 01:02:03.040000000
@@ -75,14 +89,37 @@ impl Statistics {
             "NUMBER_OF_BYTES" => self.bytes.to_string(),
             "_STATISTICS_WRITING_APP" => app.to_owned(),
             // 2001-02-03 04:05:06, in UTC
-            "_STATISTICS_WRITING_DATE_UTC" => {
-                let date = humantime::format_rfc3339_seconds(date).to_string();
-                date.trim_end_matches('Z').replacen('T', " ", 1)
-            }
+            "_STATISTICS_WRITING_DATE_UTC" => utc(date),
             _ => return None,
         };
         Some(value)
     }
+}
+
+/// `date` in UTC, as `2001-02-03 04:05:06`. A DateUTC holds the years 1708
+/// to 2293, so a date before 1970 is one a source may have
+fn utc(date: SystemTime) -> String {
+    let seconds = match date.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => since.as_secs() as i64,
+        // a second that has begun counts as the one before it
+        Err(before) => -(before.duration().as_nanos().div_ceil(1_000_000_000) as i64),
+    };
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+
+    // the days of the calendar count in eras of 400 years that start on a
+    // 1 March, so that a leap day is an era's last
+    let days = days + 719_468;
+    let (era, day_of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+
+    let (hours, minutes, seconds) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}")
 }
 
 /// What the copy changes in the Tags
@@ -368,6 +405,33 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::*;
+
+    /// Each date is the one the calendar gives it, leap days and the years
+    /// before 1970 too, where a DateUTC may lie
+    #[test]
+    fn a_date_is_written_as_the_calendar_has_it() {
+        let cases: [(i64, &str); 8] = [
+            (0, "1970-01-01 00:00:00"),
+            (1_700_000_000, "2023-11-14 22:13:20"),
+            (951_825_600, "2000-02-29 12:00:00"),
+            (-1, "1969-12-31 23:59:59"),
+            (-2_203_891_200, "1900-03-01 00:00:00"),
+            (4_107_542_400, "2100-03-01 00:00:00"),
+            (-8_267_875_200, "1708-01-02 00:00:00"),
+            (10_000_000_000, "2286-11-20 17:46:40"),
+        ];
+        for (seconds, written) in cases {
+            let date = match seconds >= 0 {
+                true => SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64),
+                false => SystemTime::UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs()),
+            };
+            assert_eq!(utc(date), written, "{seconds} seconds from 1970");
+        }
+
+        // a second that has begun before 1970 is the one before it
+        let before = SystemTime::UNIX_EPOCH - Duration::from_millis(500);
+        assert_eq!(utc(before), "1969-12-31 23:59:59");
+    }
     use crate::TEST_APP;
     use crate::testing::{Element, tag};
 

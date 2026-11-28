@@ -3,6 +3,12 @@
 //! none of the crate's code (`spec/oracle.rs`). What a test asserts is a
 //! clause of the RFCs, or the frames and times the caller put in
 
+#[path = "spec/muxer.rs"]
+mod muxer;
+#[path = "spec/muxer_cases.rs"]
+mod muxer_cases;
+#[path = "spec/muxer_rules.rs"]
+mod muxer_rules;
 #[path = "spec/oracle.rs"]
 mod oracle;
 #[path = "spec/reader.rs"]

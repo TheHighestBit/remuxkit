@@ -293,19 +293,28 @@ pub fn write_element(out: &mut Vec<u8>, id: Id, data: &[u8]) {
 
 /// Element `id` holding `value` in as few bytes as it takes
 pub fn write_uint(out: &mut Vec<u8>, id: Id, value: u64) {
-    let zeros = (value.leading_zeros() / 8).min(7) as usize;
-    write_element(out, id, &value.to_be_bytes()[zeros..]);
+    write_element(out, id, &value.to_be_bytes()[8 - uint_length(value)..]);
+}
+
+/// The fewest bytes that hold `value`, one at least
+pub(crate) fn uint_length(value: u64) -> usize {
+    8 - (value.leading_zeros() / 8).min(7) as usize
 }
 
 /// Element `id` holding the signed `value` in as few bytes as it takes
 pub fn write_int(out: &mut Vec<u8>, id: Id, value: i64) {
-    // the bytes that only repeat the sign are left out
+    write_element(out, id, &value.to_be_bytes()[8 - int_length(value)..]);
+}
+
+/// The fewest bytes that hold the signed `value`: the bytes that only
+/// repeat the sign are left out
+pub(crate) fn int_length(value: i64) -> usize {
     let sign_bits = match value < 0 {
         true => value.leading_ones(),
         false => value.leading_zeros(),
     };
-    let dropped = ((sign_bits - 1) / 8) as usize;
-    write_element(out, id, &value.to_be_bytes()[dropped..]);
+
+    8 - ((sign_bits - 1) / 8) as usize
 }
 
 /// `child` with `value`, in as many bytes as its old value took where it

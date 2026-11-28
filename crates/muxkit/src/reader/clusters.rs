@@ -88,6 +88,8 @@ pub(super) enum Take {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Block {
     pub(super) track: u64,
+    /// Its cluster's Timestamp, in ticks
+    pub(super) cluster: u64,
     /// Its cluster's Timestamp plus its own, in ticks
     pub(super) ticks: i64,
     /// Whether it is a SimpleBlock
@@ -478,6 +480,7 @@ impl<I: Input> Clusters<I> {
 
         Ok(Step::Block(Block {
             track: found.track,
+            cluster: found.cluster,
             ticks: found.ticks,
             simple: true,
             keyframe: head.keyframe(),
@@ -590,6 +593,7 @@ impl<I: Input> Clusters<I> {
 
         Ok(Step::Block(Block {
             track: found.track,
+            cluster: found.cluster,
             ticks: found.ticks,
             simple: false,
             keyframe: false,
