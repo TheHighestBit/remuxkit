@@ -3,10 +3,10 @@ use std::ops::ControlFlow;
 
 use super::super::Error;
 use super::super::chain::{CuedClusters, cluster_at, walk_chain};
-use super::super::copy::{ends_cluster, segment_child};
 use super::super::ebml::{Header, void_header};
 use super::super::id::{self, Id};
 use super::super::layout::{Layout, Placed, passed_over};
+use super::super::read::{ends_cluster, segment_child};
 use super::elements::NewElement;
 use super::writes::{Piece, Write, in_one_block};
 

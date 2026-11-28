@@ -5,6 +5,7 @@ use super::test_files::{
     every_tear_reads_old_or_new, info, segment_of, tracks, void, written,
 };
 use super::{AttachmentChanges, InPlaceEdits, edit_in_place};
+use crate::matroska::test_media_type;
 use crate::testing::{cluster, matroska, simple_block};
 
 #[test]
@@ -66,7 +67,7 @@ fn a_cut_never_takes_a_cluster_an_old_span_of_a_wrong_size_hides() {
         ..InPlaceEdits::default()
     };
 
-    edit_in_place(&path, &edits, &mut |_| {}).unwrap();
+    edit_in_place(&path, &edits, test_media_type, &mut |_| {}).unwrap();
     let after = std::fs::read(&path).unwrap();
     assert_eq!(after.len(), source.len(), "nothing is cut");
     let cluster_at = source.len() - last_len;

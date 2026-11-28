@@ -153,7 +153,7 @@ fn the_copy_converts_each_av1_unit_and_leaves_no_old_metadata_in_the_av1c() {
     std::fs::write(&input, matroska_av1(&config, &units)).unwrap();
     let conversion = track_1_pass(&input, Some(to_81_with_offsets()), None);
 
-    let stripped = CodecPrivateEdit::WithoutDynamicMetadata;
+    let stripped = CodecPrivateEdit::FromCaller;
     let job = converting_copy(&input, &output, conversion, AV1_TRACKS, stripped);
     assert_eq!(rewrite(&job).unwrap(), Vec::<String>::new());
     check(&output).unwrap();
@@ -203,7 +203,7 @@ fn the_copy_of_an_av1_track_writes_the_files_its_hevc_twin_writes() {
     // the HEVC file's one track has UID 1
     for (name, tracks, codec_private) in [
         ("hevc", &[(1, 1)][..], CodecPrivateEdit::Keep),
-        ("av1", AV1_TRACKS, CodecPrivateEdit::WithoutDynamicMetadata),
+        ("av1", AV1_TRACKS, CodecPrivateEdit::FromCaller),
     ] {
         let input = path(&format!("{name}.mkv"));
         let pass = track_1_pass(&input, Some(to_81_with_offsets()), Some(files(name)));
@@ -238,7 +238,7 @@ fn a_copy_that_grows_units_under_a_decoder_model_warns_once_naming_the_track() {
         hdr10plus_in: Some(json.clone()),
         ..track_1_pass(&input, None, None)
     };
-    let edit = CodecPrivateEdit::WithoutDynamicMetadata;
+    let edit = CodecPrivateEdit::FromCaller;
     let job = converting_copy(&input, &output, injecting.clone(), AV1_TRACKS, edit);
     let grown = Summary {
         grown_under_decoder_model: 3,

@@ -323,7 +323,7 @@ fn copy_av1_matroska(
     };
     let earliest_source_time = carrying.source_times.iter().copied().min().unwrap_or(0);
     let mut frame_numbers = Vec::new();
-    let mut copier = Copier::open(encoded.path, output, edits)?;
+    let mut copier = Copier::open(encoded.path, output, edits, &crate::CALLER)?;
     while copier.read_next_cluster()? {
         cancelled()?;
         let tick = copier.timestamp_scale();

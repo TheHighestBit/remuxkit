@@ -3,7 +3,6 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::Error;
-use super::copy::{read_data, skip};
 use super::ebml::{
     Child, Header, find_child, float_child, read_child_header, readable_children, uint_child,
 };
@@ -13,6 +12,7 @@ use super::identity::{
     MasteringMetadata, TrackEntry, TrackFlags, Video,
 };
 use super::layout::{Layout, Placed, passed_over};
+use super::read::{read_data, skip};
 
 /// The largest field a read takes. A larger field is stepped over, as are a
 /// CodecPrivate and a FileData

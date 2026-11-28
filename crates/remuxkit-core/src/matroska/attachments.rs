@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use super::Error;
 use super::ebml::{Header, write_element, write_uint};
 use super::id;
-use crate::cover::picture_mime;
 
-/// The bytes of a file's start that tell a picture's format
-const PICTURE_HEAD: u64 = 64;
+/// The bytes of a file's start that its media type is told by
+const START_BYTES: u64 = 64;
 
 /// The bytes a stream moves at a time
 const STREAM_PART: usize = 1 << 20;
@@ -32,6 +31,10 @@ pub(crate) struct AddedAttachment {
     pub(crate) name: String,
 }
 
+/// Names the media type of a file to attach, from its path and from the
+/// start of its bytes, 64 of them at most
+pub(crate) type MediaTypeOf = fn(&Path, &[u8]) -> &'static str;
+
 /// An added file, opened, with the bytes its AttachedFile holds ahead of
 /// the file's own: the AttachedFile's header, FileName, FileMediaType,
 /// FileUID and the header of FileData
@@ -45,10 +48,11 @@ pub(super) struct AddedFile {
 
 impl AddedFile {
     /// Opens `added`. Its FileUID is drawn anew while `taken` has it, and
-    /// `taken` gains it
+    /// `taken` gains it. `media_type` names its FileMediaType
     pub(super) fn open(
         added: &AddedAttachment,
         taken: &mut HashSet<u64>,
+        media_type: MediaTypeOf,
     ) -> Result<AddedFile, Error> {
         let named = |error: io::Error| {
             let path = added.path.display();
@@ -58,7 +62,7 @@ impl AddedFile {
         let length = file.metadata().map_err(named)?.len();
         let mut start = Vec::new();
         (&mut file)
-            .take(PICTURE_HEAD)
+            .take(START_BYTES)
             .read_to_end(&mut start)
             .map_err(named)?;
         file.seek(SeekFrom::Start(0)).map_err(named)?;
@@ -83,29 +87,6 @@ impl AddedFile {
     /// The bytes the AttachedFile takes, its header included
     pub(super) fn element_length(&self) -> u64 {
         self.head.len() as u64 + self.length
-    }
-}
-
-/// The FileMediaType of a file attached from `path`. A JPEG or a PNG is told
-/// by `start`, the start of its bytes. A font or an XML file is told by its
-/// extension, as mkvmerge names them. Any other file takes the first type
-/// its extension has
-fn media_type(path: &Path, start: &[u8]) -> &'static str {
-    if let Some(mime) = picture_mime(start) {
-        return mime;
-    }
-
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("ttf") => "font/ttf",
-        Some("otf") => "font/otf",
-        Some("ttc") => "font/collection",
-        Some("xml") => "application/xml",
-        _ => mime_guess::from_path(path)
-            .first_raw()
-            .unwrap_or("application/octet-stream"),
     }
 }
 
@@ -146,32 +127,6 @@ fn new_file_uid(taken: &HashSet<u64>) -> Result<u64, Error> {
         // a FileUID is never 0
         if uid != 0 && !taken.contains(&uid) {
             return Ok(uid);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_picture_is_told_by_its_bytes_and_other_files_by_their_extension() {
-        let jpeg = b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01";
-        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
-        let cases: [(&str, &[u8], &str); 10] = [
-            ("cover.bin", jpeg, "image/jpeg"),
-            ("cover.jpg", png, "image/png"),
-            ("font.ttf", b"\0\x01\0\0", "font/ttf"),
-            ("FONTS.TTC", b"ttcf", "font/collection"),
-            ("font.otf", b"OTTO", "font/otf"),
-            ("meta.xml", b"<a/>", "application/xml"),
-            ("notes.txt", b"notes", "text/plain"),
-            ("forced.srt", b"1", "application/x-subrip"),
-            ("photo.webp", b"RIFF", "image/webp"),
-            ("blob", b"blob", "application/octet-stream"),
-        ];
-        for (name, bytes, expected) in cases {
-            assert_eq!(media_type(Path::new(name), bytes), expected, "{name}");
         }
     }
 }

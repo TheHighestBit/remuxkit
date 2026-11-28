@@ -3,13 +3,14 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::Path;
 
-use super::copy::{
-    DEFAULT_TIMESTAMP_SCALE, MAX_BLOCK_HEAD, block_head, cut_short, ends_cluster, read_data, skip,
-    timestamp_scale, too_large, unknown_size,
-};
+use super::block::{MAX_BLOCK_HEAD, block_head};
 use super::ebml::{Header, child, first_child, read_uint};
 use super::id::{self, Id};
 use super::layout::{Layout, read_placed};
+use super::read::{
+    DEFAULT_TIMESTAMP_SCALE, cut_short, ends_cluster, read_data, skip, timestamp_scale, too_large,
+    unknown_size,
+};
 use super::{Error, FrameBuf};
 
 /// The most bytes of clusters a read takes. A minute of a Blu-ray's

@@ -5,11 +5,13 @@ use super::super::check::check;
 use super::super::ebml::Header;
 use super::super::id::{self, Id};
 use super::super::layout::Layout;
-use super::super::{EntryEdits, Error, check_edited_positions, identify};
+use super::super::{
+    Edit, EntryEdits, Error, Language, TrackFlag, check_edited_positions, identify,
+};
 use super::writes::{Piece, Plan, Step, Write};
 use super::{DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place, plan};
 use crate::matroska::Identity;
-use crate::spec::{Edit, TrackFlag};
+use crate::matroska::test_media_type;
 use crate::testing::{Element, cluster, matroska, seek_head, simple_block, tag, track_entry};
 
 /// A title longer than any room ahead of the clusters of `listed_file`
@@ -166,7 +168,7 @@ pub(super) fn written(dir: &Path, bytes: &[u8]) -> PathBuf {
 
 /// The file at `path` after `edits`, checked for its positions
 pub(super) fn edited(path: &Path, edits: &InPlaceEdits) -> Identity {
-    edit_in_place(path, edits, &mut |_| {}).unwrap();
+    edit_in_place(path, edits, test_media_type, &mut |_| {}).unwrap();
     check(path).unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     check_edited_positions(path, &edits.written_ids(), &stop).unwrap();
@@ -194,6 +196,14 @@ pub(super) fn flags(set: &[(TrackFlag, bool)]) -> EntryEdits {
     EntryEdits {
         flags: set.iter().copied().collect::<BTreeMap<_, _>>(),
         ..EntryEdits::default()
+    }
+}
+
+/// The language an edit sets: its ISO 639-2 code and its BCP 47 tag
+pub(super) fn language(iso_639_2: &str, bcp47: &str) -> Language {
+    Language {
+        iso_639_2: iso_639_2.to_owned(),
+        bcp47: bcp47.to_owned(),
     }
 }
 
@@ -310,7 +320,7 @@ pub(super) fn file_after(original: &[u8], plan: &Plan, done: usize, torn: usize)
 pub(super) fn every_stop_reads_old_or_new(source: &[u8], edits: &InPlaceEdits) {
     let dir = tempfile::tempdir().unwrap();
     let path = written(dir.path(), source);
-    let plan = plan(&path, edits).unwrap();
+    let plan = plan(&path, edits, test_media_type).unwrap();
     let writes = writes_of(&plan).len();
     for done in 0..=writes {
         let state = file_after(source, &plan, done, 0);
@@ -324,7 +334,7 @@ pub(super) fn every_stop_reads_old_or_new(source: &[u8], edits: &InPlaceEdits) {
 pub(super) fn every_tear_reads_old_or_new(source: &[u8], edits: &InPlaceEdits, block: u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = written(dir.path(), source);
-    let plan = plan(&path, edits).unwrap();
+    let plan = plan(&path, edits, test_media_type).unwrap();
     for (done, write) in writes_of(&plan).into_iter().enumerate() {
         let end = write.at + write.length();
         let boundaries = (write.at / block + 1) * block..end;

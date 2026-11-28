@@ -165,15 +165,21 @@ impl Conversion {
         changes_rpus || self.hdr10plus.is_some()
     }
 
+    /// Whether an AV1 track's av1C loses the config OBUs that hold a Dolby
+    /// Vision RPU or HDR10+ metadata. mkvmerge copies the first unit's RPU
+    /// and HDR10+ there when it muxes an IVF file. The frames hold what the
+    /// pass writes, so that copy would be stale. A change of either kind
+    /// takes both out of the av1C. So does a pass over mkvmerge's mux of an
+    /// IVF file, changed or not. HDR10+ AV1 keeps HDR10+ out of the av1C
+    pub(crate) fn strips_av1c(&self) -> bool {
+        self.changes_dynamic_metadata() || self.muxed_ivf.is_some()
+    }
+
     /// The edit of an AV1 track's av1C where a Matroska copy writes the
-    /// track's entry. The frames hold what the pass writes. mkvmerge's copy
-    /// of the first frame's metadata in the av1C would be stale. A change of
-    /// either kind takes both out of the av1C. So does a pass over mkvmerge's
-    /// mux of an IVF file, changed or not. HDR10+ AV1 keeps HDR10+ out of the
-    /// av1C
+    /// track's entry. `CALLER` gives the av1C
     pub(crate) fn av1c_edit(&self) -> CodecPrivateEdit {
-        match self.changes_dynamic_metadata() || self.muxed_ivf.is_some() {
-            true => CodecPrivateEdit::WithoutDynamicMetadata,
+        match self.strips_av1c() {
+            true => CodecPrivateEdit::FromCaller,
             false => CodecPrivateEdit::Keep,
         }
     }

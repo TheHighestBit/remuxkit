@@ -1,14 +1,12 @@
 use std::collections::VecDeque;
 use std::io::{self, Read};
 
-use super::copy::{
-    DEFAULT_TIMESTAMP_SCALE, block_data, block_head, cut_short, read_data, timestamp_scale,
-    unknown_size, write_block, write_frame,
-};
+use super::block::{block_data, block_head, write_block, write_frame};
 use super::ebml::{
     Header, child, children, read_int, read_uint, rebuild, uint_child, write_int, write_uint,
 };
 use super::id;
+use super::read::{DEFAULT_TIMESTAMP_SCALE, cut_short, read_data, timestamp_scale, unknown_size};
 use super::{Error, Frame};
 
 /// What the reader of an encoded stream finds, in the stream's order

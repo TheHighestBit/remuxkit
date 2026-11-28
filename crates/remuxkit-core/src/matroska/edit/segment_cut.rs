@@ -3,10 +3,10 @@ use std::ops::ControlFlow;
 
 use super::super::Error;
 use super::super::chain::walk_chain;
-use super::super::copy::ends_cluster;
 use super::super::ebml::children;
 use super::super::id;
 use super::super::layout::{Layout, Placed, passed_over, read_placed};
+use super::super::read::ends_cluster;
 use super::writes::{Piece, Write};
 
 /// The largest freed span whose data a cut reads to trust its size

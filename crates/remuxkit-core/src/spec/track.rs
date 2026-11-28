@@ -187,6 +187,40 @@ impl TrackFlag {
     }
 }
 
+/// The flag of a track's entry that the selection's flag sets
+impl From<TrackFlag> for crate::matroska::TrackFlag {
+    fn from(flag: TrackFlag) -> crate::matroska::TrackFlag {
+        use crate::matroska::TrackFlag as Entry;
+
+        match flag {
+            TrackFlag::Default => Entry::Default,
+            TrackFlag::Forced => Entry::Forced,
+            TrackFlag::HearingImpaired => Entry::HearingImpaired,
+            TrackFlag::VisualImpaired => Entry::VisualImpaired,
+            TrackFlag::Commentary => Entry::Commentary,
+            TrackFlag::Original => Entry::Original,
+            TrackFlag::TextDescriptions => Entry::TextDescriptions,
+        }
+    }
+}
+
+/// The selection's flag that sets the flag of a track's entry
+impl From<crate::matroska::TrackFlag> for TrackFlag {
+    fn from(flag: crate::matroska::TrackFlag) -> TrackFlag {
+        use crate::matroska::TrackFlag as Entry;
+
+        match flag {
+            Entry::Default => TrackFlag::Default,
+            Entry::Forced => TrackFlag::Forced,
+            Entry::HearingImpaired => TrackFlag::HearingImpaired,
+            Entry::VisualImpaired => TrackFlag::VisualImpaired,
+            Entry::Commentary => TrackFlag::Commentary,
+            Entry::Original => TrackFlag::Original,
+            Entry::TextDescriptions => TrackFlag::TextDescriptions,
+        }
+    }
+}
+
 /// The names the CLI's probe table, the CHANGES lines and the details view
 /// print
 impl std::fmt::Display for TrackFlag {
@@ -271,5 +305,22 @@ mod tests {
             read(r#"{"source":1,"id":0,"derived":1}"#),
             TrackRef::new(1, 0).nth_derived(1)
         );
+    }
+
+    #[test]
+    fn each_flag_sets_the_entry_flag_of_its_name_and_the_other_way() {
+        use crate::matroska::TrackFlag as Entry;
+
+        let entry_flags = [
+            Entry::Default,
+            Entry::Forced,
+            Entry::HearingImpaired,
+            Entry::VisualImpaired,
+            Entry::Commentary,
+            Entry::Original,
+            Entry::TextDescriptions,
+        ];
+        assert_eq!(TrackFlag::ALL.map(Entry::from), entry_flags);
+        assert_eq!(entry_flags.map(TrackFlag::from), TrackFlag::ALL);
     }
 }

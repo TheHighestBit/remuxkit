@@ -15,7 +15,7 @@ use crate::matroska::{
 };
 use crate::ops::Step;
 use crate::probe::Level6;
-use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, VideoCodec};
+use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, VideoCodec};
 
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
@@ -238,9 +238,9 @@ fn entry_edit_fields(
 ) -> fmt::Result {
     field(f, "mappings", mapping_lines(mappings))?;
     match codec_private {
-        CodecPrivateEdit::WithoutDynamicMetadata => {
-            field(f, "av1C", ["without its RPU and HDR10+"])
-        }
+        // the one CodecPrivate a plan asks of the caller is the av1C of
+        // `Conversion::av1c_edit`
+        CodecPrivateEdit::FromCaller => field(f, "av1C", ["without its RPU and HDR10+"]),
         CodecPrivateEdit::Keep => Ok(()),
     }
 }
@@ -455,7 +455,10 @@ pub(in crate::ops) fn in_place_edit_lines(edits: &InPlaceEdits) -> Vec<String> {
 /// What `entry` sets: each flag, the name and the language
 fn entry_lines(entry: &EntryEdits) -> Vec<String> {
     let mut set: Vec<String> = (entry.flags.iter())
-        .map(|(flag, on)| format!("{flag} {}", if *on { "on" } else { "off" }))
+        .map(|(flag, on)| {
+            let flag = TrackFlag::from(*flag);
+            format!("{flag} {}", if *on { "on" } else { "off" })
+        })
         .collect();
     match &entry.name {
         Edit::Set(name) => set.push(format!("name {name:?}")),
@@ -463,7 +466,10 @@ fn entry_lines(entry: &EntryEdits) -> Vec<String> {
         Edit::Keep => {}
     }
     if let Some(language) = &entry.language {
-        set.push(format!("language {language} ({})", language.legacy_code()));
+        set.push(format!(
+            "language {} ({})",
+            language.bcp47, language.iso_639_2
+        ));
     }
 
     set

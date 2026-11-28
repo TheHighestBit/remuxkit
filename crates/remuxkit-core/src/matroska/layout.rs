@@ -6,10 +6,10 @@ use memchr::memmem;
 
 use super::Error;
 use super::chain::{segment_end, walk_chain};
-use super::copy::{read_data, segment_child, skip, unknown_size};
 use super::ebml::{Header, children};
 use super::id::{self, Id};
 use super::index::seek_entries;
+use super::read::{read_data, segment_child, skip, unknown_size};
 
 /// The largest SeekHead a read takes. One that lists every cluster of a
 /// long film is a few hundred KiB

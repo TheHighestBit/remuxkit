@@ -2,11 +2,11 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 
 use super::Error;
-use super::copy::end_of_unknown_size;
 use super::ebml::Header;
 use super::id;
 use super::index::cued_clusters;
 use super::layout::{Placed, read_placed};
+use super::read::end_of_unknown_size;
 
 /// The largest Cues a read takes for the places of the clusters
 const MOST_CUES_BYTES: u64 = 256 << 20;

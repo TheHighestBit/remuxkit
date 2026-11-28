@@ -160,7 +160,7 @@ pub(crate) fn rewrite(
 
     let len = fs::metadata(&job.input)?.len();
     let mut progress = Progress::new(len, progress);
-    let copier = Copier::open(&job.input, &job.output, job.edits.clone())?;
+    let copier = Copier::open(&job.input, &job.output, job.edits.clone(), &crate::CALLER)?;
     let left_hardware = Arc::new(AtomicBool::new(false));
     let decoder = hardware.map(|hardware| hardware.decoder);
     let encodes = (job.encodes.iter())
@@ -498,6 +498,64 @@ mod tests {
             matches!(stopped, Err(Failure::Pass(dovi::Failure::Cancelled))),
             "got: {stopped:?}"
         );
+    }
+
+    #[test]
+    fn a_copy_names_remuxkit_as_the_app_and_each_attached_file_by_its_kind() {
+        use crate::matroska::{AddedAttachment, AttachmentEdits, identify};
+
+        let info = vec![
+            Element::uint(id::TIMESTAMP_SCALE, 1_000_000),
+            Element::Data(id::MUXING_APP, b"test".to_vec()),
+            Element::Data(id::WRITING_APP, b"test".to_vec()),
+        ];
+        let file = matroska(vec![
+            Element::Master(id::INFO, info),
+            Element::Master(id::TRACKS, vec![track_entry(1, 101, Vec::new())]),
+            cluster(0, vec![simple_block(1, 0, b"video")]),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+        fs::write(&input, file).unwrap();
+        // a picture is told by its bytes, whatever its name
+        let files = [
+            ("cover.bin", testing::png_header(1, 1)),
+            ("font.otf", b"OTTO".to_vec()),
+            ("notes.txt", b"notes".to_vec()),
+        ];
+        let added = files.iter().map(|(name, bytes)| {
+            fs::write(dir.path().join(name), bytes).unwrap();
+            AddedAttachment {
+                path: dir.path().join(name),
+                name: (*name).to_owned(),
+            }
+        });
+        let mut job = job(&input, &output, vec![kept((1, 101))], Vec::new());
+        job.edits.attachments = Some(AttachmentEdits {
+            kept: Vec::new(),
+            added: added.collect(),
+        });
+        // the copy runs no ffmpeg
+        let ffmpeg = &ToolProgram::External("no-such-ffmpeg".into());
+        rewrite_on_cpu(&job, ffmpeg, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+
+        let app = concat!("remuxkit ", env!("CARGO_PKG_VERSION"));
+        let copy = fs::read(&output).unwrap();
+        for named in [id::MUXING_APP, id::WRITING_APP] {
+            let element = Element::Data(named, app.as_bytes().to_vec()).bytes();
+            let written = copy.windows(element.len()).any(|bytes| bytes == element);
+            assert!(written, "element {named:#x} does not name {app}");
+        }
+        let attached = identify(&output).unwrap().attachments;
+        let attached: Vec<(Option<&str>, Option<&str>)> = (attached.iter())
+            .map(|file| (file.name.as_deref(), file.media_type.as_deref()))
+            .collect();
+        let expected = [
+            (Some("cover.bin"), Some("image/png")),
+            (Some("font.otf"), Some("font/otf")),
+            (Some("notes.txt"), Some("text/plain")),
+        ];
+        assert_eq!(attached, expected);
     }
 
     /// The bundle's helper as ffmpeg, and mkvmerge from `tools/`. `None`

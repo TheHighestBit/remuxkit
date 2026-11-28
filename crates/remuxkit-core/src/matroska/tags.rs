@@ -6,7 +6,6 @@ use super::ebml::{
     Child, Header, children, read_uint, rebuild, write_element, write_master, write_uint,
 };
 use super::id::{self, Id};
-use super::info::APP;
 
 /// The names of the statistics counted from a track's blocks, in the
 /// order a Tag holds them
@@ -58,9 +57,9 @@ impl Statistics {
         self.bytes * 8000 / duration.as_millis() as u64
     }
 
-    /// The value of the SimpleTag `name`, the statistics written at `date`.
-    /// `None` when it names no statistic
-    fn value(&self, name: &str, date: SystemTime) -> Option<String> {
+    /// The value of the SimpleTag `name`, the statistics written at `date`
+    /// by `app`. `None` when it names no statistic
+    fn value(&self, name: &str, date: SystemTime, app: &str) -> Option<String> {
         let value = match name {
             "BPS" => self.bits_per_second().to_string(),
             // 01:02:03.040000000
@@ -73,7 +72,7 @@ impl Statistics {
             }
             "NUMBER_OF_FRAMES" => self.frames.to_string(),
             "NUMBER_OF_BYTES" => self.bytes.to_string(),
-            "_STATISTICS_WRITING_APP" => APP.to_owned(),
+            "_STATISTICS_WRITING_APP" => app.to_owned(),
             // 2001-02-03 04:05:06, in UTC
             "_STATISTICS_WRITING_DATE_UTC" => {
                 let date = humantime::format_rfc3339_seconds(date).to_string();
@@ -103,6 +102,28 @@ pub(super) struct TagEdits<'a> {
     pub(super) spliced: Vec<u64>,
     /// When the statistics are written
     pub(super) date: SystemTime,
+    /// The app the statistics name as their writer
+    pub(super) app: &'a str,
+}
+
+impl<'a> TagEdits<'a> {
+    /// The edits that drop targets and write no statistics
+    pub(super) fn without_statistics(
+        output_uids: &'a HashSet<u64>,
+        drop_chapters: bool,
+        attachment_uids: Option<&'a HashSet<u64>>,
+    ) -> TagEdits<'a> {
+        TagEdits {
+            output_uids,
+            drop_chapters,
+            attachment_uids,
+            statistics: HashMap::new(),
+            spliced: Vec::new(),
+            // without statistics nothing is dated, and nothing names an app
+            date: SystemTime::UNIX_EPOCH,
+            app: "",
+        }
+    }
 }
 
 impl TagEdits<'_> {
@@ -156,7 +177,7 @@ impl Tags {
         }
         for uid in edits.spliced.iter().filter(|uid| !counted.contains(uid)) {
             let statistics = edits.statistics.get(uid).copied().unwrap_or_default();
-            write_statistics_tag(&mut data, *uid, &statistics, edits.date);
+            write_statistics_tag(&mut data, *uid, &statistics, edits.date, edits.app);
         }
 
         if data.is_empty() {
@@ -172,7 +193,13 @@ impl Tags {
 
 /// A new Tag for track `uid` that holds its `statistics`, written at
 /// `date`
-fn write_statistics_tag(out: &mut Vec<u8>, uid: u64, statistics: &Statistics, date: SystemTime) {
+fn write_statistics_tag(
+    out: &mut Vec<u8>,
+    uid: u64,
+    statistics: &Statistics,
+    date: SystemTime,
+    app: &str,
+) {
     let simple_tag = |tag: &mut Vec<u8>, name: &str, value: &str| {
         let mut fields = Vec::new();
         write_element(&mut fields, id::TAG_NAME, name.as_bytes());
@@ -185,7 +212,7 @@ fn write_statistics_tag(out: &mut Vec<u8>, uid: u64, statistics: &Statistics, da
     let mut tag = Vec::new();
     write_element(&mut tag, id::TARGETS, &targets);
     for name in COUNTED_STATISTICS.into_iter().chain(STATISTICS_WRITER) {
-        let value = statistics.value(name, date).unwrap_or_default();
+        let value = statistics.value(name, date, app).unwrap_or_default();
         simple_tag(&mut tag, name, &value);
     }
 
@@ -239,7 +266,7 @@ fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<Option<u
                 Ok(())
             })?,
             (id::SIMPLE_TAG, Some(statistics)) => {
-                write_statistic(out, &field, statistics, edits.date)?;
+                write_statistic(out, &field, statistics, edits.date, edits.app)?;
             }
             _ => out.extend_from_slice(field.bytes),
         }
@@ -255,11 +282,12 @@ fn write_statistic(
     simple_tag: &Child,
     statistics: &Statistics,
     date: SystemTime,
+    app: &str,
 ) -> Result<(), Error> {
     let fields = children(simple_tag.data)?;
     let name = fields.iter().find(|f| f.header.id == id::TAG_NAME);
     let name = name.map(|name| String::from_utf8_lossy(name.data));
-    let value = name.and_then(|name| statistics.value(name.trim_end_matches('\0'), date));
+    let value = name.and_then(|name| statistics.value(name.trim_end_matches('\0'), date, app));
     let Some(value) = value else {
         out.extend_from_slice(simple_tag.bytes);
         return Ok(());
@@ -287,6 +315,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::*;
+    use crate::matroska::TEST_APP;
     use crate::testing::{Element, tag};
 
     const TITLE: [(&str, &str); 1] = [("TITLE", "t")];
@@ -303,6 +332,7 @@ mod tests {
             statistics: HashMap::new(),
             spliced: Vec::new(),
             date: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+            app: TEST_APP,
         }
     }
 
@@ -397,7 +427,7 @@ mod tests {
             "01:01:01.040000000",
             "3",
             "6000",
-            APP,
+            TEST_APP,
             "2033-05-18 03:33:20",
         ]);
         let expected = [

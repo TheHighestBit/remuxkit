@@ -1,10 +1,8 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::time::SystemTime;
 
-use super::super::Error;
-use super::super::attachments::{AddedFile, stream};
+use super::super::attachments::{AddedFile, MediaTypeOf, stream};
 use super::super::ebml::{
     Child, Header, Rebuilt, children, find_child, read_uint, readable_children, rebuild_to_end,
     uint_child, write_element, write_master,
@@ -13,9 +11,9 @@ use super::super::id::{self, Id};
 use super::super::identify::{read_children, read_fields};
 use super::super::layout::{Layout, Placed, read_placed};
 use super::super::tags::{TagEdits, Tags};
+use super::super::{Edit, Error, TrackFlag};
 use super::writes::{Piece, Write};
 use super::{AttachmentChanges, InPlaceEdits, TrackEdit, refused};
-use crate::spec::{Edit, TrackFlag};
 
 /// The largest Info an edit reads
 const MOST_INFO_BYTES: u64 = 1 << 20;
@@ -120,6 +118,7 @@ pub(super) fn changes<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     edits: &InPlaceEdits,
+    media_type: MediaTypeOf,
 ) -> Result<Changes, Error> {
     let mut changes = Changes::default();
     changes
@@ -134,7 +133,7 @@ pub(super) fn changes<R: Read + Seek>(
 
     let mut deleted = HashSet::new();
     if let Some(attachments) = &edits.attachments {
-        let (replacement, uids) = attachments_with(input, layout, attachments)?;
+        let (replacement, uids) = attachments_with(input, layout, attachments, media_type)?;
         changes.replacements.extend(replacement);
         deleted = uids;
     }
@@ -453,6 +452,7 @@ fn attachments_with<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     changes: &AttachmentChanges,
+    media_type: MediaTypeOf,
 ) -> Result<(Option<Replacement>, HashSet<u64>), Error> {
     let mut instances = Vec::new();
     let mut place = 0;
@@ -524,7 +524,7 @@ fn attachments_with<R: Read + Seek>(
     }
 
     for added in &changes.added {
-        let file = AddedFile::open(added, &mut taken)?;
+        let file = AddedFile::open(added, &mut taken, media_type)?;
         data.push(Piece::Bytes(file.head));
         data.push(Piece::Attached {
             path: added.path.clone(),
@@ -607,14 +607,7 @@ fn tags_without<R: Read + Seek>(
     }
 
     let kept_attachments = &attachment_uids - deleted;
-    let edits = TagEdits {
-        output_uids: &track_uids,
-        drop_chapters,
-        attachment_uids: Some(&kept_attachments),
-        statistics: Default::default(),
-        spliced: Vec::new(),
-        date: SystemTime::now(),
-    };
+    let edits = TagEdits::without_statistics(&track_uids, drop_chapters, Some(&kept_attachments));
     let mut bytes = Vec::new();
     let remains = tags.write(&mut bytes, &edits)?;
     if remains && old.len() == 1 && bytes == old_bytes {

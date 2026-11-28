@@ -2,12 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::super::check::check;
-use super::super::{AddedAttachment, EntryEdits, identify};
+use super::super::{AddedAttachment, Edit, EntryEdits, TrackFlag, identify};
 use super::test_files::{every_stop_reads_old_or_new, every_tear_reads_old_or_new};
 use super::{AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place};
 use crate::languages::LanguageTag;
 use crate::matroska::Identity;
-use crate::spec::{Edit, TrackFlag};
 use crate::testing::{self, dev_tool, mpeg4_ac3_file, run_mkvmerge, run_tool};
 
 /// The file of identify_tests whose first SeekHead points to a second one
@@ -147,7 +146,13 @@ impl Tools {
         std::fs::copy(file, &ours).unwrap();
         std::fs::copy(file, &theirs).unwrap();
 
-        edit_in_place(&ours, edits, &mut |_| {}).unwrap();
+        edit_in_place(
+            &ours,
+            edits,
+            crate::cover::attachment_media_type,
+            &mut |_| {},
+        )
+        .unwrap();
         check(&ours).unwrap();
         self.mkvpropedit(&theirs, args);
 
@@ -212,7 +217,7 @@ fn edits_to_an_mkvmerge_file_read_as_mkvpropedits_do() {
         ..EntryEdits::default()
     };
     let sound = EntryEdits {
-        language: Some(LanguageTag::parse("de-AT").unwrap()),
+        language: Some((&LanguageTag::parse("de-AT").unwrap()).into()),
         flags: [(TrackFlag::Commentary, true)].into(),
         ..EntryEdits::default()
     };
@@ -428,7 +433,7 @@ fn edits_to_an_ffmpeg_file_with_crc_32s_read_as_mkvpropedits_do() {
         tracks: vec![track_edit(
             1,
             EntryEdits {
-                language: Some(LanguageTag::parse("fr-CA").unwrap()),
+                language: Some((&LanguageTag::parse("fr-CA").unwrap()).into()),
                 flags: [(TrackFlag::HearingImpaired, true)].into(),
                 ..EntryEdits::default()
             },

@@ -10,29 +10,37 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::attachments::AttachmentEdits;
+use super::attachments::{AttachmentEdits, MediaTypeOf};
+use super::block::{BlockHead, block_data, block_head, write_block};
 use super::ebml::{
-    Child, Header, Rebuilt, child, children, first_child, read_uint, read_vint, rebuild,
-    rebuild_to_end, uint_child, vint_length, write_element, write_uint, write_uint_like,
-    write_vint, write_void,
+    Child, Header, Rebuilt, child, children, first_child_of_all, read_uint, rebuild,
+    rebuild_to_end, write_element, write_uint, write_uint_like, write_void,
 };
 use super::feed::{FeedPart, write_feed_cluster, write_feed_start};
 use super::flac::FlacTotals;
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
 use super::info::{self, BlockSpan, InfoFields, InfoWritten};
+use super::read::{
+    DEFAULT_TIMESTAMP_SCALE, MAX_READ, cut_short, ends_cluster, read_data, read_data_into,
+    timestamp_scale, too_large, unknown_size,
+};
 use super::splice::{
     EncodedBlock, Placed, PlacementQueue, SplicedBlock, SplicedInto, cluster_at_or_before,
     cluster_in_reach, retimed, write_spliced,
 };
 use super::tags::{Statistics, TagEdits, Tags};
-use super::tracks::{OutputTrack, TrackSet, codec_private};
-use super::{Error, Frame, FrameBuf};
-use crate::spec::Edit;
+use super::tracks::{CodecPrivateOf, OutputTrack, TrackSet, codec_private};
+use super::{Edit, Error, Frame, FrameBuf};
 use attachments::SourceAttachments;
 
-/// The input is read and the output written through buffers this big
+/// The output is written through a buffer this big
 const BUFFER: usize = 1 << 20;
+
+/// The input is read through a buffer this big. It holds the headers. A
+/// read as large as the buffer or larger goes past it, straight into the
+/// bytes it fills, so a cluster is not copied a second time on its way in
+const INPUT_BUFFER: usize = 64 << 10;
 
 /// Info and Tracks are each followed by a Void of at least this many bytes,
 /// so that an edit in place has room to change them
@@ -49,9 +57,6 @@ const SPLICED_AUDIO_ROOM: u64 = 1024;
 /// CodecPrivate holds x265's settings
 const SPLICED_VIDEO_ROOM: u64 = 8 * 1024;
 
-/// An element read whole past this size is taken for a damaged size
-const MAX_READ: u64 = 1 << 28;
-
 /// The most buffers of written clusters kept to read and rebuild later
 /// clusters in
 const SPARE_CLUSTER_BUFFERS: usize = 2;
@@ -63,18 +68,6 @@ const LARGE_CLUSTER_BUFFER: usize = 32 << 20;
 /// Holding more than this for frames still to come fails the copy
 /// since it indicates a malformed file with keyframes too far apart.
 const MAX_HELD: u64 = 1 << 30;
-
-/// The bits of a block's flags that say how its frames are laced. Both
-/// are 0 for a block of one frame
-const LACED: u8 = 0x06;
-
-/// The longest block head: an eight-byte track number, the timecode and
-/// the flags
-pub(super) const MAX_BLOCK_HEAD: usize = 8 + 2 + 1;
-
-/// Matroska's TimestampScale where Info gives none: a tick lasts a
-/// millisecond
-pub(super) const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 /// A fed audio track with no block for this long has ended. The copy then
 /// ends its feed. ffmpeg keeps an encode's last blocks until its feed
@@ -104,6 +97,18 @@ pub(crate) struct CopyEdits {
     pub(crate) title: Edit<String>,
     /// `None` keeps the source's attachments as they are, where they are
     pub(crate) attachments: Option<AttachmentEdits>,
+}
+
+/// What the caller of a copy decides for the file the copy writes
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caller<'a> {
+    /// MuxingApp and WritingApp, and the app the statistics tags name
+    pub(crate) app: &'a str,
+    /// Names the media type of each file the copy attaches
+    pub(crate) media_type: MediaTypeOf,
+    /// Gives the CodecPrivate of each track whose edit is
+    /// `CodecPrivateEdit::FromCaller`
+    pub(crate) codec_private: CodecPrivateOf,
 }
 
 /// A block of a rewritten track, handed out for its frame to be replaced
@@ -258,6 +263,8 @@ pub(crate) struct Copier {
     drop_chapters: bool,
     /// `None` when the copy keeps the source's attachments as they are
     attachments: Option<AttachmentEdits>,
+    /// Names the media type of each added attachment
+    media_type: MediaTypeOf,
     source_attachments: SourceAttachments,
     /// How a message names each fed track, by its input number
     names: BTreeMap<u64, String>,
@@ -328,17 +335,18 @@ impl Copier {
         input: &Path,
         output_path: &Path,
         edits: CopyEdits,
+        caller: &Caller,
     ) -> Result<Copier, Error> {
         let kept = edits.tracks.iter().filter_map(OutputTrack::kept);
         let statistics = kept
             .filter(|track| track.rewritten)
             .map(|track| (track.number, Statistics::default()))
             .collect();
-        let tracks = TrackSet::new(edits.tracks, &edits.fed)?;
+        let tracks = TrackSet::new(edits.tracks, &edits.fed, caller.codec_private)?;
         let encodes = (tracks.fed())
             .map(|from| (from, EncodeState::default()))
             .collect();
-        let mut input = BufReader::with_capacity(BUFFER, File::open(input)?);
+        let mut input = BufReader::with_capacity(INPUT_BUFFER, File::open(input)?);
         let mut source_attachments = SourceAttachments::default();
         if edits.attachments.is_some() {
             source_attachments = SourceAttachments::find(&mut input)?;
@@ -378,12 +386,13 @@ impl Copier {
             ended: false,
             info: InfoFields {
                 title: edits.title,
-                ..InfoFields::new()?
+                ..InfoFields::new(caller.app)?
             },
             info_written: None,
             tracks,
             drop_chapters: edits.drop_chapters,
             attachments: edits.attachments,
+            media_type: caller.media_type,
             source_attachments,
             names: edits.names,
             carried: edits.carried,
@@ -793,6 +802,7 @@ impl Copier {
             statistics: rewritten.chain(spliced).collect(),
             spliced: self.tracks.spliced_uids(),
             date: self.info.date,
+            app: &self.info.app,
         };
         let mut tags = Vec::new();
         if self.tags.write(&mut tags, &edits)? {
@@ -1491,6 +1501,9 @@ impl Copier {
 
         // each cued block, and where it went
         let mut found = Vec::new();
+        // a block's rank is read by the cues without a CueRelativePosition
+        // alone. A source with none of those has no rank counted
+        let ranked = self.cues.files_by_rank();
         let mut ranks: HashMap<(u64, u64), usize> = HashMap::new();
         // the cue points of the spliced blocks
         let mut added: Vec<(u64, Found)> = Vec::new();
@@ -1540,15 +1553,21 @@ impl Copier {
 
                     number += 1;
                     if let Some(source) = cued {
-                        let rank = ranks.entry((head.track, time)).or_default();
+                        let rank = match ranked {
+                            true => {
+                                let next = ranks.entry((head.track, time)).or_default();
+                                *next += 1;
+                                *next - 1
+                            }
+                            false => 0,
+                        };
                         let block = CuedBlock {
                             cluster: source,
                             relative: child.at as u64,
                             track: head.track,
                             time,
-                            rank: *rank,
+                            rank,
                         };
-                        *rank += 1;
                         // from the cluster's data, its CRC-32 included
                         let at = Found {
                             cluster: position,
@@ -1660,14 +1679,6 @@ fn fed_name(names: &BTreeMap<u64, String>, number: u64) -> String {
     (names.get(&number).cloned()).unwrap_or_else(|| format!("track {number}"))
 }
 
-/// Info's TimestampScale, nanoseconds per tick
-pub(super) fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
-    match first_child(info, id::TIMESTAMP_SCALE)? {
-        Some(scale) => read_uint(scale.data),
-        None => Ok(DEFAULT_TIMESTAMP_SCALE),
-    }
-}
-
 /// The EBML header, with DocTypeVersion at least 4 and EBMLMaxSizeLength
 /// at least 8: BlockAdditionMapping is a version 4 element, and the
 /// Segment's size takes eight bytes. A missing DocTypeVersion is added
@@ -1712,129 +1723,6 @@ fn write_ebml_header(out: &mut Vec<u8>, header: Header, data: &[u8]) -> Result<(
     })
 }
 
-/// `element`, a SimpleBlock or a BlockGroup, as a block of `track`, with
-/// `frame` in place of its own where given, and without the BlockMores
-/// whose BlockAddIDs `removed` holds
-pub(super) fn write_block(
-    out: &mut Vec<u8>,
-    element: &Child,
-    track: u64,
-    frame: Option<Frame>,
-    removed: Option<&HashSet<u64>>,
-) -> Result<(), Error> {
-    if element.header.id == id::SIMPLE_BLOCK {
-        return write_frame(out, element, track, None, frame);
-    }
-
-    rebuild(out, element.header, element.data, |out, child| {
-        match (child.header.id, removed) {
-            (id::BLOCK, _) => write_frame(out, &child, track, None, frame)?,
-            (id::BLOCK_ADDITIONS, Some(removed)) => write_additions(out, &child, removed)?,
-            _ => out.extend_from_slice(child.bytes),
-        }
-        Ok(())
-    })
-}
-
-/// `element`, a BlockAdditions, without the BlockMores whose BlockAddIDs
-/// `removed` holds. Left out when none remains
-fn write_additions(
-    out: &mut Vec<u8>,
-    element: &Child,
-    removed: &HashSet<u64>,
-) -> Result<(), Error> {
-    let mut written = Vec::new();
-    let mut kept = false;
-    rebuild(&mut written, element.header, element.data, |out, more| {
-        if more.header.id == id::BLOCK_MORE {
-            let fields = children(more.data)?;
-            // a BlockMore without a BlockAddID has 1
-            if removed.contains(&uint_child(&fields, id::BLOCK_ADD_ID)?.unwrap_or(1)) {
-                return Ok(());
-            }
-            kept = true;
-        }
-        out.extend_from_slice(more.bytes);
-        Ok(())
-    })?;
-    if kept {
-        out.extend(written);
-    }
-
-    Ok(())
-}
-
-/// `block`, a Block or a SimpleBlock, as a block of `track`, with
-/// `timecode` and `frame` in place of its own where given. A new track
-/// number takes as few bytes as it can
-pub(super) fn write_frame(
-    out: &mut Vec<u8>,
-    block: &Child,
-    track: u64,
-    timecode: Option<i16>,
-    frame: Option<Frame>,
-) -> Result<(), Error> {
-    let head = block_head(block.data)?;
-    let mut new_head = Vec::with_capacity(head.length + 1);
-    if track == head.track && timecode.is_none() {
-        new_head.extend_from_slice(&block.data[..head.length]);
-    } else {
-        write_vint(&mut new_head, track, vint_length(track));
-        new_head.extend(timecode.unwrap_or(head.timecode).to_be_bytes());
-        // the flags are the head's last byte
-        new_head.push(block.data[head.length - 1]);
-    }
-    let frame = frame.unwrap_or(&block.data[head.length..]);
-
-    block
-        .header
-        .resized((new_head.len() + frame.len()) as u64)
-        .write(out);
-    out.extend_from_slice(&new_head);
-    out.extend_from_slice(frame);
-    Ok(())
-}
-
-/// What the copy reads of a Block or SimpleBlock ahead of its frame
-pub(super) struct BlockHead {
-    pub(super) track: u64,
-    pub(super) timecode: i16,
-    flags: u8,
-    /// The bytes the head takes
-    pub(super) length: usize,
-}
-
-impl BlockHead {
-    /// Whether the block's flags give it a lacing
-    pub(super) fn laced(&self) -> bool {
-        self.flags & LACED != 0
-    }
-
-    /// The lacing bits of the block's flags
-    pub(super) fn lacing(&self) -> u8 {
-        self.flags & LACED
-    }
-
-    /// The keyframe flag of a SimpleBlock. A Block has none
-    pub(super) fn keyframe(&self) -> bool {
-        self.flags & 0x80 != 0
-    }
-}
-
-pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
-    let cut = || Error::Format("a block is cut short".to_owned());
-    let (track, n) = read_vint(data).ok_or_else(cut)?;
-    let n = usize::from(n);
-    let rest = data.get(n..n + 3).ok_or_else(cut)?;
-
-    Ok(BlockHead {
-        track,
-        timecode: i16::from_be_bytes([rest[0], rest[1]]),
-        flags: rest[2],
-        length: n + 3,
-    })
-}
-
 /// Fails for a laced block. The frames of a laced block are not one
 /// access unit
 fn refuse_laced(head: &BlockHead) -> Result<(), Error> {
@@ -1872,19 +1760,6 @@ fn carried_frames(timestamp: u64, blocks: &[Child]) -> Result<Vec<(u64, FrameBuf
     Ok(frames)
 }
 
-/// The block of `element`, a SimpleBlock or a BlockGroup
-pub(super) fn block_data<'a>(element: &Child<'a>) -> Result<&'a [u8], Error> {
-    if element.header.id == id::SIMPLE_BLOCK {
-        return Ok(element.data);
-    }
-
-    children(element.data)?
-        .into_iter()
-        .find(|c| c.header.id == id::BLOCK)
-        .map(|c| c.data)
-        .ok_or_else(|| Error::Format("a BlockGroup has no Block".to_owned()))
-}
-
 /// Whether `element`, a SimpleBlock or a BlockGroup, holds a keyframe. A
 /// SimpleBlock says so in its flags. A BlockGroup holds a keyframe when
 /// it has no ReferenceBlock
@@ -1904,120 +1779,9 @@ fn block_duration(element: &Child) -> Result<Option<u64>, Error> {
         return Ok(None);
     }
 
-    uint_child(&children(element.data)?, id::BLOCK_DURATION)
-}
-
-/// Reads past the element of `header`
-pub(super) fn skip(input: &mut BufReader<impl Read + Seek>, header: Header) -> Result<(), Error> {
-    let size = header.size.ok_or_else(|| unknown_size(header.id))?;
-    let size = i64::try_from(size)
-        .map_err(|_| Error::Format(format!("element {:#x} is too large", header.id)))?;
-    input.seek_relative(size)?;
-
-    Ok(())
-}
-
-/// The data of `header`'s element, read whole
-pub(super) fn read_data(input: &mut impl Read, header: Header) -> Result<Vec<u8>, Error> {
-    read_data_into(input, header, Vec::new())
-}
-
-/// `read_data` into `data`, in place of what it held
-fn read_data_into(
-    input: &mut impl Read,
-    header: Header,
-    mut data: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    let size = header.size.ok_or_else(|| unknown_size(header.id))?;
-    if size > MAX_READ {
-        return Err(too_large(header.id, MAX_READ));
-    }
-
-    data.clear();
-    data.reserve_exact(size as usize);
-    input.take(size).read_to_end(&mut data)?;
-    if (data.len() as u64) < size {
-        return Err(cut_short(header.id));
-    }
-    Ok(data)
-}
-
-/// A Segment's children, and what starts a file or a Segment. Any of them
-/// ends a cluster of unknown size
-pub(super) fn ends_cluster(id: Id) -> bool {
-    matches!(
-        id,
-        id::SEEK_HEAD
-            | id::INFO
-            | id::TRACKS
-            | id::CHAPTERS
-            | id::CLUSTER
-            | id::CUES
-            | id::ATTACHMENTS
-            | id::TAGS
-            | id::EBML
-            | id::SEGMENT
-    )
-}
-
-/// Whether an element `id` may be a child of a Segment
-pub(super) fn segment_child(id: Id) -> bool {
-    matches!(
-        id,
-        id::SEEK_HEAD
-            | id::INFO
-            | id::TRACKS
-            | id::CHAPTERS
-            | id::CLUSTER
-            | id::CUES
-            | id::ATTACHMENTS
-            | id::TAGS
-            | id::VOID
-            | id::CRC_32
-    )
-}
-
-/// Where an element of unknown size ends. Its data starts at `at`. It ends
-/// at the first child that cannot be its own, or at `end`
-pub(super) fn end_of_unknown_size<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    mut at: u64,
-    end: u64,
-) -> Result<u64, Error> {
-    while at < end {
-        input.seek(SeekFrom::Start(at))?;
-        let Some(header) = Header::read(input)? else {
-            return Ok(end);
-        };
-        if ends_cluster(header.id) {
-            return Ok(at);
-        }
-
-        let size = header.size.ok_or_else(|| {
-            Error::Format(format!(
-                "element {:#x} of unknown size lies in another",
-                header.id
-            ))
-        })?;
-        at += header.len() as u64 + size;
-    }
-
-    Ok(end)
-}
-
-pub(super) fn unknown_size(id: Id) -> Error {
-    Error::Format(format!("element {id:#x} has an unknown size"))
-}
-
-pub(super) fn cut_short(id: Id) -> Error {
-    Error::Format(format!("the file ends inside element {id:#x}"))
-}
-
-/// Why an element `id` is not read: it is larger than `most` bytes
-pub(super) fn too_large(id: Id, most: u64) -> Error {
-    Error::Format(format!(
-        "element {id:#x} is larger than {most} bytes, likely a damaged size"
-    ))
+    first_child_of_all(element.data, id::BLOCK_DURATION)?
+        .map(|duration| read_uint(duration.data))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -2026,10 +1790,11 @@ mod tests {
 
     use super::*;
     use crate::matroska::check::{Checked, check};
-    use crate::matroska::ebml::write_master;
-    use crate::matroska::info::{APP, date_utc};
+    use crate::matroska::ebml::{uint_child, write_master};
+    use crate::matroska::info::date_utc;
     use crate::matroska::splice::{Encoded, EncodedStream};
     use crate::matroska::tracks::{CodecPrivateEdit, KeptTrack, MappingEdits, SplicedTrack};
+    use crate::matroska::{TEST_APP, TEST_CALLER};
     use crate::testing::{
         self, Element, block, block_group, cluster, cue_point, dev_tool, ebml_header, matroska,
         mpeg4_ac3_file, run_mkvmerge, run_tool, seek_head, simple_block, tag, track_entry,
@@ -2052,6 +1817,7 @@ mod tests {
             segment_uuid: [7; 16],
             date: std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000),
             title: Edit::Keep,
+            app: TEST_APP.to_owned(),
         }
     }
 
@@ -2097,7 +1863,7 @@ mod tests {
         let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
         fs::write(&from, input).unwrap();
 
-        let mut copier = Copier::open(&from, &to, edits)?;
+        let mut copier = Copier::open(&from, &to, edits, &TEST_CALLER)?;
         fix_info_fields(&mut copier);
         let mut waiting: HashMap<u64, VecDeque<(u64, FrameBuf)>> = HashMap::new();
         while let Some(block) = copier.next()? {
@@ -2137,7 +1903,7 @@ mod tests {
         let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
         fs::write(&from, input).unwrap();
 
-        let copier = Copier::open(&from, &to, kept(&ALL, rewritten)).unwrap();
+        let copier = Copier::open(&from, &to, kept(&ALL, rewritten), &TEST_CALLER).unwrap();
         (dir, copier)
     }
 
@@ -2378,7 +2144,7 @@ mod tests {
 
     /// Info as the copy writes it, at `scale` nanoseconds a tick
     pub(super) fn info_at(scale: u64) -> Element {
-        let app = |id| Element::Data(id, APP.as_bytes().to_vec());
+        let app = |id| Element::Data(id, TEST_APP.as_bytes().to_vec());
         let fields = info_fields();
         let date = date_utc(fields.date).to_be_bytes();
         Element::Master(
@@ -3154,7 +2920,7 @@ mod tests {
         let (source, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
         fs::write(&source, input).unwrap();
 
-        let mut copier = Copier::open(&source, &to, edits)?;
+        let mut copier = Copier::open(&source, &to, edits, &TEST_CALLER)?;
         fix_info_fields(&mut copier);
         assert_eq!(copier.next()?, None, "no track is rewritten");
         splice_stream(&mut copier, from, stream)?;
@@ -3260,7 +3026,7 @@ mod tests {
             ("DURATION", "00:00:00.064000000"),
             ("NUMBER_OF_FRAMES", "2"),
             ("NUMBER_OF_BYTES", "12"),
-            ("_STATISTICS_WRITING_APP", APP),
+            ("_STATISTICS_WRITING_APP", TEST_APP),
             ("_STATISTICS_WRITING_DATE_UTC", "2033-05-18 03:33:20"),
             (
                 "_STATISTICS_TAGS",
@@ -3598,7 +3364,7 @@ mod tests {
             ..kept(&ALL, &[])
         };
 
-        let copier = Copier::open(&from, &to, edits).unwrap();
+        let copier = Copier::open(&from, &to, edits, &TEST_CALLER).unwrap();
         (dir, copier)
     }
 
@@ -3784,7 +3550,7 @@ mod tests {
         let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
         fs::write(&from, &input).unwrap();
         let edits = kept_with_spliced(&[1, 3], 1, false);
-        let mut copier = Copier::open(&from, &to, edits).unwrap();
+        let mut copier = Copier::open(&from, &to, edits, &TEST_CALLER).unwrap();
         let held = |copier: &mut Copier| {
             copier.flush().unwrap();
             copier.held.len()
@@ -3825,7 +3591,7 @@ mod tests {
         let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
         fs::write(&from, &input).unwrap();
         let edits = kept_with_spliced(&[1, 3], 1, false);
-        let mut copier = Copier::open(&from, &to, edits).unwrap();
+        let mut copier = Copier::open(&from, &to, edits, &TEST_CALLER).unwrap();
         copier.max_held = 250;
 
         // the encode returns nothing
@@ -4037,7 +3803,8 @@ mod tests {
             fed: vec![2],
             ..every_track(Path::new(&input), &[])
         };
-        let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
+        let mut copier =
+            Copier::open(Path::new(&input), Path::new(&output), edits, &TEST_CALLER).unwrap();
         assert_eq!(copier.next().unwrap(), None);
         let parts = copier.take_feed_parts().into_iter();
         let stream: Vec<u8> = parts.flat_map(|part| part.bytes).collect();
@@ -4093,7 +3860,8 @@ mod tests {
             ..Default::default()
         };
         edits.tracks[1] = OutputTrack::Spliced(replaced);
-        let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
+        let mut copier =
+            Copier::open(Path::new(&input), Path::new(&output), edits, &TEST_CALLER).unwrap();
         assert_eq!(copier.next().unwrap(), None);
         let encoded = BufReader::new(File::open(&stream).unwrap());
         splice_stream(&mut copier, 2, encoded).unwrap();
@@ -4169,7 +3937,8 @@ mod tests {
         let clip = PathBuf::from(clip);
         let dir = tempfile::tempdir().unwrap();
         let copied = dir.path().join("copy.mkv");
-        let mut copier = Copier::open(&clip, &copied, every_track(&clip, &[1])).unwrap();
+        let mut copier =
+            Copier::open(&clip, &copied, every_track(&clip, &[1]), &TEST_CALLER).unwrap();
         let mut waiting = VecDeque::new();
         let mut blocks = 0;
         while let Some(block) = copier.next().unwrap() {
@@ -4213,7 +3982,7 @@ mod tests {
         let clip = PathBuf::from(clip);
         let dir = tempfile::tempdir().unwrap();
         let copied = dir.path().join("copy.mkv");
-        let copier = Copier::open(&clip, &copied, every_track(&clip, &[])).unwrap();
+        let copier = Copier::open(&clip, &copied, every_track(&clip, &[]), &TEST_CALLER).unwrap();
         copier.finish().unwrap();
         let length = fs::metadata(&copied).unwrap().len();
         let checked = check(&copied).unwrap();
@@ -4274,7 +4043,7 @@ mod tests {
         let edits = every_track(&clip, &[1]);
         let mut kept = edits.tracks.iter().filter_map(OutputTrack::kept);
         let uid = kept.find(|track| track.number == 1).unwrap().uid;
-        let mut copier = Copier::open(&clip, &copied, edits).unwrap();
+        let mut copier = Copier::open(&clip, &copied, edits, &TEST_CALLER).unwrap();
         while let Some(block) = copier.next().unwrap() {
             let (track, decoded, frame) = (block.track, block.decoded, block.frame.to_vec());
             copier.replace(track, decoded, frame).unwrap();

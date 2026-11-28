@@ -114,8 +114,9 @@ impl Copier {
         };
         let kept = kept_files(&edits, &self.source_attachments.files);
         let mut taken: HashSet<u64> = edits.kept.iter().copied().collect();
+        let media_type = self.media_type;
         let added = (edits.added.iter())
-            .map(|added| AddedFile::open(added, &mut taken))
+            .map(|added| AddedFile::open(added, &mut taken, media_type))
             .collect::<Result<Vec<_>, _>>()?;
         if kept.is_empty() && added.is_empty() {
             return Ok(());

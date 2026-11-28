@@ -291,6 +291,12 @@ impl Cues {
         }
     }
 
+    /// Whether any cue is filed by its rank, for want of a
+    /// CueRelativePosition
+    pub(super) fn files_by_rank(&self) -> bool {
+        !self.by_rank.is_empty()
+    }
+
     /// Whether a cue names a block of the source cluster at `cluster`
     pub(super) fn names(&self, cluster: u64) -> bool {
         self.clusters.contains(&cluster)

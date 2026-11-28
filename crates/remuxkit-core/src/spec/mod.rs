@@ -18,6 +18,7 @@ use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
 
+pub use crate::matroska::Edit;
 pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{
     bakes_both_layers, bakes_fel, default_fel_use, fel_expands_brightness, has_bakeable_layers,
@@ -206,18 +207,6 @@ impl TrackSelection {
             TrackFlag::TextDescriptions => &self.text_descriptions,
         }
     }
-}
-
-/// Tri-state edit for values where mkvmerge distinguishes "don't touch"
-/// from "set" and "remove"
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Edit<T> {
-    /// Keep whatever the source has
-    #[default]
-    Keep,
-    Set(T),
-    /// Remove the value from the output
-    Clear,
 }
 
 /// One entry of the output's attachment set

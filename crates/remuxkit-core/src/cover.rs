@@ -57,6 +57,29 @@ fn io_error(error: ExtractError) -> io::Error {
     }
 }
 
+/// The FileMediaType of a file attached from `path`. A JPEG or a PNG is told
+/// by `start`, the start of its bytes. A font or an XML file is told by its
+/// extension, as mkvmerge names them. Any other file takes the first type
+/// its extension has
+pub(crate) fn attachment_media_type(path: &Path, start: &[u8]) -> &'static str {
+    if let Some(mime) = picture_mime(start) {
+        return mime;
+    }
+
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("ttc") => "font/collection",
+        Some("xml") => "application/xml",
+        _ => mime_guess::from_path(path)
+            .first_raw()
+            .unwrap_or("application/octet-stream"),
+    }
+}
+
 /// The MIME type of the JPEG or the PNG that `bytes` start. `None` for
 /// anything else
 pub fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -126,6 +149,31 @@ pub fn cover_name(path: &Path) -> Result<String, CoverError> {
 mod tests {
     use super::*;
     use crate::testing::png_header;
+
+    #[test]
+    fn a_picture_is_told_by_its_bytes_and_other_files_by_their_extension() {
+        let jpeg = b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01";
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+        let cases: [(&str, &[u8], &str); 10] = [
+            ("cover.bin", jpeg, "image/jpeg"),
+            ("cover.jpg", png, "image/png"),
+            ("font.ttf", b"\0\x01\0\0", "font/ttf"),
+            ("FONTS.TTC", b"ttcf", "font/collection"),
+            ("font.otf", b"OTTO", "font/otf"),
+            ("meta.xml", b"<a/>", "application/xml"),
+            ("notes.txt", b"notes", "text/plain"),
+            ("forced.srt", b"1", "application/x-subrip"),
+            ("photo.webp", b"RIFF", "image/webp"),
+            ("blob", b"blob", "application/octet-stream"),
+        ];
+        for (name, bytes, expected) in cases {
+            assert_eq!(
+                attachment_media_type(Path::new(name), bytes),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn cover_name_reads_the_file() {

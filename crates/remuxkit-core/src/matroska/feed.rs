@@ -2,10 +2,9 @@ use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 
-use super::copy::write_block;
+use super::block::write_block;
 use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
-use super::info::APP;
 use super::layout::{Layout, read_placed};
 use super::track_start::{MOST_TRACKS_BYTES, track_entry};
 use super::{Error, Frame, FrameBuf};
@@ -127,7 +126,7 @@ pub(crate) fn write_feed_frame(out: &mut Vec<u8>, timestamp: u64, frame: Frame, 
 /// A Matroska file of one track, written as a feed is. Its timestamp scale
 /// is 1, so each frame keeps its time to the nanosecond. matroska-demuxer
 /// reads no Info without a MuxingApp and a WritingApp, so its Info names
-/// remuxkit as both. mkvmerge reads it as any Matroska file
+/// the caller's app as both. mkvmerge reads it as any Matroska file
 pub(crate) struct OneTrackMatroska<W: Write> {
     out: W,
     /// The bytes of the cluster written last
@@ -136,12 +135,13 @@ pub(crate) struct OneTrackMatroska<W: Write> {
 
 impl<W: Write> OneTrackMatroska<W> {
     /// The file of the track whose entry's data is `entry`, written to
-    /// `out`. Its start is written at once
-    pub(crate) fn new(mut out: W, entry: &[u8]) -> Result<OneTrackMatroska<W>, Error> {
+    /// `out`, with `app` as its MuxingApp and WritingApp. Its start is
+    /// written at once
+    pub(crate) fn new(mut out: W, entry: &[u8], app: &str) -> Result<OneTrackMatroska<W>, Error> {
         let mut info = Vec::new();
         write_uint(&mut info, id::TIMESTAMP_SCALE, 1);
-        write_element(&mut info, id::MUXING_APP, APP.as_bytes());
-        write_element(&mut info, id::WRITING_APP, APP.as_bytes());
+        write_element(&mut info, id::MUXING_APP, app.as_bytes());
+        write_element(&mut info, id::WRITING_APP, app.as_bytes());
         let mut start = Vec::new();
         write_start(&mut start, &info, entry)?;
         out.write_all(&start)?;

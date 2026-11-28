@@ -2,17 +2,16 @@ use std::path::Path;
 
 use super::super::ebml::{Header, children, read_uint};
 use super::super::id::{self, Id};
-use super::super::{AddedAttachment, EntryEdits, Error, identify};
+use super::super::{AddedAttachment, Edit, EntryEdits, Error, TrackFlag, identify};
 use super::test_files::{
     TITLE_NO_FRONT_ROOM_HOLDS, attachments, chapter_tags, chapters, clusters, deleted, edited,
-    every_stop_reads_old_or_new, every_tear_reads_old_or_new, flags, info, layout_of, listed_file,
-    named, segment_of, text, titled, top_level, track_edit, tracks, tracks_with_private, void,
-    written,
+    every_stop_reads_old_or_new, every_tear_reads_old_or_new, flags, info, language, layout_of,
+    listed_file, named, segment_of, text, titled, top_level, track_edit, tracks,
+    tracks_with_private, void, written,
 };
 use super::writes::{self, Step, Write};
 use super::{AttachmentChanges, InPlaceEdits, edit_in_place, plan};
-use crate::languages::LanguageTag;
-use crate::spec::{Edit, TrackFlag};
+use crate::matroska::test_media_type;
 use crate::testing::{Element, ebml_header, matroska, seek_head, simple_block, tag};
 
 #[test]
@@ -28,7 +27,7 @@ fn a_value_of_the_same_length_is_written_over_its_own_bytes() {
         tracks: vec![track_edit(1, flags(&[(TrackFlag::Default, false)]))],
         ..InPlaceEdits::default()
     };
-    let plan = plan(&path, &edits).unwrap();
+    let plan = plan(&path, &edits, test_media_type).unwrap();
     let lengths: Vec<u64> = plan.writes().map(Write::length).collect();
     assert_eq!(lengths, [1, 1], "the title's byte and the flag's");
 
@@ -87,7 +86,7 @@ fn a_language_raises_the_doc_type_version_to_4() {
     bytes.extend(&file[ebml_header("matroska", 4, 8).bytes().len()..]);
     let path = written(dir.path(), &bytes);
     let entry = EntryEdits {
-        language: Some(LanguageTag::parse("de-AT").unwrap()),
+        language: Some(language("ger", "de-AT")),
         ..EntryEdits::default()
     };
     let edits = InPlaceEdits {
@@ -184,7 +183,7 @@ fn an_attachment_of_another_uid_is_not_deleted() {
         ..InPlaceEdits::default()
     };
 
-    let refused = edit_in_place(&path, &edits, &mut |_| {});
+    let refused = edit_in_place(&path, &edits, test_media_type, &mut |_| {});
     assert!(
         matches!(&refused, Err(Error::Format(reason)) if reason.contains("another UID")),
         "{refused:?}"
@@ -276,7 +275,7 @@ fn bytes_like_chapters_in_a_frame_are_neither_read_nor_voided() {
         ..InPlaceEdits::default()
     };
 
-    edit_in_place(&path, &edits, &mut |_| {}).unwrap();
+    edit_in_place(&path, &edits, test_media_type, &mut |_| {}).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
@@ -293,7 +292,7 @@ fn a_segment_of_unknown_size_keeps_it_and_a_last_cluster_gets_one() {
     let path = written(dir.path(), &bytes);
 
     let title = TITLE_NO_FRONT_ROOM_HOLDS;
-    edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
+    edit_in_place(&path, &titled(title), test_media_type, &mut |_| {}).unwrap();
     let identity = identify(&path).unwrap();
     assert_eq!(identity.title.as_deref(), Some(title));
     let bytes = std::fs::read(&path).unwrap();
@@ -379,7 +378,7 @@ fn two_tracks_of_the_same_entries_that_no_seek_head_tells_apart_are_refused() {
     );
     let before = std::fs::read(&path).unwrap();
 
-    let refused = edit_in_place(&path, &named(1, "First"), &mut |_| {});
+    let refused = edit_in_place(&path, &named(1, "First"), test_media_type, &mut |_| {});
     assert!(
         matches!(&refused, Err(Error::Format(reason)) if reason.contains("same entries")),
         "{refused:?}"
@@ -396,7 +395,12 @@ fn a_segment_size_too_short_for_the_new_size_is_refused() {
     bytes.extend(Element::Master(id::SEGMENT, segment).bytes());
     let path = written(dir.path(), &bytes);
 
-    let refused = edit_in_place(&path, &titled(&"a".repeat(80)), &mut |_| {});
+    let refused = edit_in_place(
+        &path,
+        &titled(&"a".repeat(80)),
+        test_media_type,
+        &mut |_| {},
+    );
     assert!(
         matches!(&refused, Err(Error::Format(reason)) if reason.contains("Segment's size")),
         "{refused:?}"
@@ -425,7 +429,7 @@ fn a_failure_while_appending_cuts_the_file_back() {
         ..InPlaceEdits::default()
     };
 
-    let plan = plan(&path, &edits).unwrap();
+    let plan = plan(&path, &edits, test_media_type).unwrap();
     // the file shrinks after the plan reads its length
     std::fs::write(&added, [7; 10]).unwrap();
     let failed = writes::apply(&path, &plan, &mut |_| {});
@@ -447,7 +451,7 @@ fn a_refused_edit_writes_nothing() {
         ..InPlaceEdits::default()
     };
 
-    let refused = edit_in_place(&path, &edits, &mut |_| {});
+    let refused = edit_in_place(&path, &edits, test_media_type, &mut |_| {});
     assert!(
         matches!(&refused, Err(Error::Format(reason)) if reason.contains("track 3")),
         "{refused:?}"
@@ -565,7 +569,7 @@ fn an_edit_that_appends_to_a_file_cut_inside_its_last_cluster_is_refused() {
     let path = written(dir.path(), &bytes);
 
     let title = TITLE_NO_FRONT_ROOM_HOLDS;
-    let refused = edit_in_place(&path, &titled(title), &mut |_| {});
+    let refused = edit_in_place(&path, &titled(title), test_media_type, &mut |_| {});
     assert!(
         matches!(&refused, Err(Error::Format(reason)) if reason.contains("past the end of the file")),
         "{refused:?}"
@@ -581,7 +585,7 @@ fn a_sync_parts_the_segment_size_from_the_seek_heads() {
         &listed_file(vec![info("A"), tracks(), clusters()]),
     );
     let title = TITLE_NO_FRONT_ROOM_HOLDS;
-    let plan = plan(&path, &titled(title)).unwrap();
+    let plan = plan(&path, &titled(title), test_media_type).unwrap();
     let segment_at = layout_of(&path).segment.at;
 
     let sized = (plan.steps.iter())

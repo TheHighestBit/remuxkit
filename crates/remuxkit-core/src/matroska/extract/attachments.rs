@@ -2,10 +2,10 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 
 use super::ExtractError;
 use crate::matroska::Error;
-use crate::matroska::copy::unknown_size;
 use crate::matroska::id;
 use crate::matroska::identify::read_children;
 use crate::matroska::layout::{Layout, Placed};
+use crate::matroska::read::unknown_size;
 
 /// The FileData of each AttachedFile, by its place from 1. The places count
 /// over the Attachments in the order the read finds them. An AttachedFile

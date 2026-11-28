@@ -7,13 +7,21 @@ use super::tests::{
     room, three_tracks, top_level, two_blocks, uid,
 };
 use super::*;
-use crate::languages::LanguageTag;
 use crate::matroska::attachments::AddedAttachment;
+use crate::matroska::ebml::uint_child;
 use crate::matroska::tracks::EntryEdits;
-use crate::spec::{Edit, TrackFlag};
+use crate::matroska::{Language, TrackFlag};
 use crate::testing::{
     Element, block_group, cluster, matroska, seek_head, simple_block, tag, track_entry,
 };
+
+/// The language an edit sets: its ISO 639-2 code and its BCP 47 tag
+fn language(iso_639_2: &str, bcp47: &str) -> Language {
+    Language {
+        iso_639_2: iso_639_2.to_owned(),
+        bcp47: bcp47.to_owned(),
+    }
+}
 
 /// The source's attachments: a font with FileUID 5 and a picture with 6
 fn attachments() -> Element {
@@ -165,7 +173,7 @@ fn each_entry_takes_its_flags_its_name_and_its_language() {
     *entry_of(&mut edits, 2) = EntryEdits {
         flags: BTreeMap::new(),
         name: Edit::Set("German".to_owned()),
-        language: Some(LanguageTag::parse("deu-AT").unwrap()),
+        language: Some(language("ger", "de-AT")),
     };
     // FlagDefault is written at its default value too
     *entry_of(&mut edits, 3) = EntryEdits {
@@ -285,7 +293,7 @@ fn a_spliced_track_takes_the_edits_of_its_entry() {
     *entry_of(&mut edits, 3) = EntryEdits {
         flags: BTreeMap::from([(TrackFlag::Default, true)]),
         name: Edit::Set("Commentary".to_owned()),
-        language: Some(LanguageTag::parse("fre").unwrap()),
+        language: Some(language("fre", "fr")),
     };
 
     let copied = copied_with_an_encode(&matroska(elements), edits, &two_blocks()).unwrap();

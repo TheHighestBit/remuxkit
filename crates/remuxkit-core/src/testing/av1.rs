@@ -199,7 +199,7 @@ pub(crate) fn copy_rewriting_av1_frames(
         ..CopyEdits::default()
     };
 
-    let mut copier = Copier::open(source, output, edits).unwrap();
+    let mut copier = Copier::open(source, output, edits, &crate::CALLER).unwrap();
     while let Some(block) = copier.next().unwrap() {
         let (track, decoded) = (block.track, block.decoded);
         let frame = rewrite(decoded as usize, block.frame);

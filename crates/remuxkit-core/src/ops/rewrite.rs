@@ -251,19 +251,20 @@ pub(super) fn entry_edits(changes: &[Change]) -> HashMap<TrackRef, EntryEdits> {
             Change::Flag {
                 track, flag, set, ..
             } => {
-                entries.entry(*track).or_default().flags.insert(*flag, *set);
+                let flags = &mut entries.entry(*track).or_default().flags;
+                flags.insert((*flag).into(), *set);
             }
             Change::Default { .. } => {
                 for (track, set) in change.default_flag_edits() {
                     let flags = &mut entries.entry(track).or_default().flags;
-                    flags.insert(TrackFlag::Default, set);
+                    flags.insert(TrackFlag::Default.into(), set);
                 }
             }
             Change::Language { track, to, .. } => {
                 // the plan compiles a spec before validate refuses a tag
                 // that does not parse
                 if let Ok(tag) = LanguageTag::parse(to) {
-                    entries.entry(*track).or_default().language = Some(tag);
+                    entries.entry(*track).or_default().language = Some((&tag).into());
                 }
             }
             Change::Name { track, to, .. } => {

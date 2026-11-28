@@ -130,6 +130,14 @@ pub(crate) fn av1c_without_dynamic_metadata(av1c: &[u8]) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
+/// The av1C a Matroska copy gives track `number`, whose entry holds `av1c`,
+/// where `Conversion::av1c_edit` asks for one: `av1c` without its dynamic
+/// metadata. Fails with the message the copy fails with
+pub(crate) fn copied_av1c(number: u64, av1c: &[u8]) -> Result<Vec<u8>, String> {
+    av1c_without_dynamic_metadata(av1c)
+        .map_err(|reason| format!("the av1C of track {number} cannot be read: {reason}"))
+}
+
 /// The metadata of a metadata OBU, by its type (AV1 5.8.1)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TypedMetadata<'a> {

@@ -3,6 +3,7 @@ use super::edit_in_place;
 use super::test_files::{
     TITLE_NO_FRONT_ROOM_HOLDS, clusters, edited, info, listed_file, titled, tracks, void, written,
 };
+use crate::matroska::test_media_type;
 use crate::testing::{Element, matroska};
 
 /// A file whose Segment holds nothing that has room for a longer title,
@@ -22,7 +23,12 @@ fn keeps_what_follows_the_segment(after: &[u8]) {
     let (source, segment_end) = followed_by(after);
     let path = written(dir.path(), &source);
 
-    let edited = edit_in_place(&path, &titled(TITLE_NO_FRONT_ROOM_HOLDS), &mut |_| {});
+    let edited = edit_in_place(
+        &path,
+        &titled(TITLE_NO_FRONT_ROOM_HOLDS),
+        test_media_type,
+        &mut |_| {},
+    );
     let bytes = std::fs::read(&path).unwrap();
     match edited {
         Err(Error::Format(reason)) => {

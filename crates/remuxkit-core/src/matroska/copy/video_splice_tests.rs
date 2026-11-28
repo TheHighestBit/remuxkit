@@ -5,7 +5,9 @@ use super::tests::{
     fields_of, info, info_at, kept, room, segment, splice_stream, uid,
 };
 use super::*;
+use crate::matroska::TEST_CALLER;
 use crate::matroska::check::check;
+use crate::matroska::ebml::uint_child;
 use crate::matroska::tracks::{BlockAdditionMapping, SplicedTrack};
 use crate::testing::{
     self, Element, block, block_group, cluster, dev_tool, matroska, mpeg4_ac3_file, run_mkvmerge,
@@ -167,7 +169,7 @@ fn a_cluster_waits_until_a_video_block_is_placed_at_or_past_its_end() {
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
     fs::write(&from, &input).unwrap();
-    let mut copier = Copier::open(&from, &to, replacing_the_video()).unwrap();
+    let mut copier = Copier::open(&from, &to, replacing_the_video(), &TEST_CALLER).unwrap();
     assert_eq!(copier.next().unwrap(), None);
     let held = |copier: &mut Copier| {
         copier.flush().unwrap();
@@ -481,7 +483,7 @@ fn each_keyframe_of_a_spliced_video_track_gets_a_cue_point() {
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
     fs::write(&from, &input).unwrap();
-    let mut copier = Copier::open(&from, &to, edits).unwrap();
+    let mut copier = Copier::open(&from, &to, edits, &TEST_CALLER).unwrap();
     assert_eq!(copier.next().unwrap(), None);
     splice_stream(&mut copier, VIDEO, &video[..]).unwrap();
     splice_stream(&mut copier, 2, &audio[..]).unwrap();
@@ -538,7 +540,8 @@ fn an_hevc_stream_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
         ..Default::default()
     };
     edits.tracks[0] = OutputTrack::Spliced(replaced);
-    let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
+    let mut copier =
+        Copier::open(Path::new(&input), Path::new(&output), edits, &TEST_CALLER).unwrap();
     assert_eq!(copier.next().unwrap(), None);
     let encoded = BufReader::new(File::open(&stream).unwrap());
     splice_stream(&mut copier, VIDEO, encoded).unwrap();
@@ -592,7 +595,7 @@ fn the_frames_of_a_carried_track_go_out_with_its_feed() {
         carried: vec![VIDEO],
         ..replacing_the_video()
     };
-    let mut copier = Copier::open(&from, &to, edits).unwrap();
+    let mut copier = Copier::open(&from, &to, edits, &TEST_CALLER).unwrap();
     assert_eq!(copier.next().unwrap(), None);
     assert_eq!(copier.timestamp_scale(), 1_000_000);
 
@@ -640,7 +643,7 @@ fn a_carried_block_takes_a_new_frame_and_its_source_frames_time() {
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
     fs::write(&from, &input).unwrap();
-    let mut copier = Copier::open(&from, &to, replacing_the_video()).unwrap();
+    let mut copier = Copier::open(&from, &to, replacing_the_video(), &TEST_CALLER).unwrap();
     assert_eq!(copier.next().unwrap(), None);
     let entry = track_entry(1, 999, vec![Element::uint(id::TRACK_TYPE, 1)]);
     copier.take_encoded_entry(VIDEO, 1, &entry.data()).unwrap();

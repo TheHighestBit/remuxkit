@@ -2,10 +2,9 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::{ControlFlow, Range};
 
-use crate::matroska::copy::{
-    MAX_BLOCK_HEAD, block_head, ends_cluster, read_data, too_large, unknown_size,
-};
+use crate::matroska::block::{MAX_BLOCK_HEAD, block_head};
 use crate::matroska::ebml::{Header, children, first_child, read_int, read_uint, read_vint};
+use crate::matroska::read::{ends_cluster, read_data, too_large, unknown_size};
 use crate::matroska::{Error, id};
 
 /// The largest block a read takes. A frame of 8K video in a high quality
@@ -205,10 +204,13 @@ impl ClusterReader {
             blocks: Vec::new(),
         };
         let mut left = size;
+        // where the next child starts. A child that is read takes the bytes
+        // of its element and no more, so the count holds, and the input is
+        // asked where it is once a cluster and not three times a block
+        let mut at = self.position()?;
         loop {
-            let at = self.position()?;
-            match self.cluster_child(&mut left, &mut cluster, wanted) {
-                Ok(ControlFlow::Continue(())) => {}
+            match self.cluster_child(at, &mut left, &mut cluster, wanted) {
+                Ok(ControlFlow::Continue(whole)) => at += whole,
                 Ok(ControlFlow::Break(())) => return Ok(cluster),
                 Err(stop) => {
                     self.stopped(at, stop)?;
@@ -218,20 +220,22 @@ impl ClusterReader {
         }
     }
 
-    /// Reads the cluster's next child into `cluster`. `left` counts the
-    /// cluster's bytes still to read. Breaks at the cluster's end
+    /// Reads the cluster's next child, which starts at `at`, into
+    /// `cluster`. `left` counts the cluster's bytes still to read.
+    /// Continues with the bytes the child took. Breaks at the cluster's end
     fn cluster_child(
         &mut self,
+        at: u64,
         left: &mut Option<u64>,
         cluster: &mut ReadCluster,
         wanted: &dyn Fn(u64) -> bool,
-    ) -> Result<ControlFlow<()>, Stop> {
+    ) -> Result<ControlFlow<(), u64>, Stop> {
+        debug_assert_eq!(self.position().ok(), Some(at), "the count left the input");
         if *left == Some(0) {
             return Ok(ControlFlow::Break(()));
         }
 
-        let at = self.position()?;
-        let Some(field) = self.next_header_in_cluster()? else {
+        let Some(field) = self.next_header_in_cluster(at)? else {
             return match left {
                 Some(_) => Err(Stop::CutShort),
                 None => Ok(ControlFlow::Break(())),
@@ -268,12 +272,12 @@ impl ClusterReader {
         };
         cluster.blocks.extend(block);
 
-        Ok(ControlFlow::Continue(()))
+        Ok(ControlFlow::Continue(whole))
     }
 
-    /// The next header inside a cluster. `None` at the file's end
-    fn next_header_in_cluster(&mut self) -> Result<Option<Header>, Stop> {
-        let at = self.position()?;
+    /// The next header inside a cluster, which starts at `at`. `None` at
+    /// the file's end
+    fn next_header_in_cluster(&mut self, at: u64) -> Result<Option<Header>, Stop> {
         match Header::read(&mut self.input) {
             Err(Error::Format(_)) if at + MOST_HEADER_BYTES > self.len => Err(Stop::CutShort),
             read => Ok(read?),

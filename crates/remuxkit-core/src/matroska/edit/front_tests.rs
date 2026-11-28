@@ -3,14 +3,13 @@ use std::path::Path;
 use super::super::id::{self, Id};
 use super::test_files::{
     attachments, chapter_tags, chapters, clusters, edited, every_stop_reads_old_or_new,
-    every_tear_reads_old_or_new, file_after, flags, info, layout_of, named, segment_of,
+    every_tear_reads_old_or_new, file_after, flags, info, language, layout_of, named, segment_of,
     short_listed_file, short_seek_head, titled, top_level, track_edit, tracks, tracks_with_private,
     void, writes_of, written,
 };
 use super::{AddedAttachment, AttachmentChanges, InPlaceEdits, plan};
-use crate::languages::LanguageTag;
-use crate::matroska::EntryEdits;
-use crate::spec::{Edit, TrackFlag};
+use crate::matroska::test_media_type;
+use crate::matroska::{Edit, EntryEdits, TrackFlag};
 use crate::testing::{Element, matroska};
 
 /// The IDs of the Segment's children ahead of its first Cluster, as a
@@ -68,7 +67,7 @@ fn packed_file_with(pad: usize, private: usize) -> Vec<u8> {
 fn states(source: &[u8], edits: &InPlaceEdits, block: u64) -> Vec<(Vec<u8>, String)> {
     let dir = tempfile::tempdir().unwrap();
     let path = written(dir.path(), source);
-    let plan = plan(&path, edits).unwrap();
+    let plan = plan(&path, edits, test_media_type).unwrap();
     let writes = writes_of(&plan);
     let mut states = Vec::new();
     for (done, write) in writes.iter().enumerate() {
@@ -151,9 +150,10 @@ fn round_name(round: usize) -> String {
 /// One of ten edits of Tracks in a row, each of track 2's name, language
 /// and flags
 fn tracks_edit(round: usize) -> InPlaceEdits {
+    let (iso_639_2, bcp47) = [("fre", "fr"), ("ger", "de"), ("jpn", "ja")][round % 3];
     let entry = EntryEdits {
         name: Edit::Set(round_name(round)),
-        language: Some(LanguageTag::parse(["fr", "de", "ja"][round % 3]).unwrap()),
+        language: Some(language(iso_639_2, bcp47)),
         ..flags(&[
             (TrackFlag::Forced, round.is_multiple_of(2)),
             (TrackFlag::Default, round.is_multiple_of(3)),

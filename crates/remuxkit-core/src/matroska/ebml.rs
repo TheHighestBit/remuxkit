@@ -213,6 +213,23 @@ pub(crate) fn first_child(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Erro
     Ok(None)
 }
 
+/// The first child `id` of the master whose data is `data`, once every
+/// child is read. A child that cannot be read fails, as with `children`,
+/// and no list of them is made
+pub(crate) fn first_child_of_all(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Error> {
+    let mut first = None;
+    let mut at = 0;
+    while at < data.len() {
+        let found = child(data, at)?;
+        at += found.bytes.len();
+        if first.is_none() && found.header.id == id {
+            first = Some(found);
+        }
+    }
+
+    Ok(first)
+}
+
 /// The children of the master whose data is `data`, in order, up to the
 /// first that cannot be read
 pub(crate) fn readable_children(data: &[u8]) -> Vec<Child<'_>> {

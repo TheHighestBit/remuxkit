@@ -1,13 +1,9 @@
 use std::io::{self, Seek, SeekFrom, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::Error;
 use super::ebml::{Header, Rebuilt, children, rebuild_to_end, write_element};
 use super::id::{self, Id};
-use crate::spec::Edit;
-
-/// MuxingApp and WritingApp
-pub(super) const APP: &str = concat!("remuxkit ", env!("CARGO_PKG_VERSION"));
+use super::{Edit, Error};
 
 /// What the copy writes into Info
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,11 +11,13 @@ pub(super) struct InfoFields {
     pub(super) segment_uuid: [u8; 16],
     pub(super) date: SystemTime,
     pub(super) title: Edit<String>,
+    /// MuxingApp and WritingApp
+    pub(super) app: String,
 }
 
 impl InfoFields {
-    /// A new SegmentUUID, and now
-    pub(super) fn new() -> Result<InfoFields, Error> {
+    /// A new SegmentUUID, now, and `app` as the writer
+    pub(super) fn new(app: &str) -> Result<InfoFields, Error> {
         let mut segment_uuid = [0; 16];
         getrandom::fill(&mut segment_uuid).map_err(io::Error::from)?;
 
@@ -27,10 +25,11 @@ impl InfoFields {
             segment_uuid,
             date: SystemTime::now(),
             title: Edit::Keep,
+            app: app.to_owned(),
         })
     }
 
-    /// Info with these fields, and remuxkit as MuxingApp and WritingApp. A
+    /// Info with these fields, and the app as MuxingApp and WritingApp. A
     /// missing one is added after the last field. `duration` replaces the
     /// source's Duration as an eight-byte float, in ticks. A source without
     /// a Duration gets none
@@ -45,8 +44,8 @@ impl InfoFields {
         let mut fields: Vec<(Id, &[u8])> = vec![
             (id::SEGMENT_UUID, &self.segment_uuid),
             (id::DATE_UTC, &date),
-            (id::MUXING_APP, APP.as_bytes()),
-            (id::WRITING_APP, APP.as_bytes()),
+            (id::MUXING_APP, self.app.as_bytes()),
+            (id::WRITING_APP, self.app.as_bytes()),
         ];
         if let Edit::Set(title) = &self.title {
             fields.push((id::TITLE, title.as_bytes()));
@@ -195,6 +194,7 @@ pub(super) fn date_utc(date: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matroska::TEST_APP;
     use crate::testing::Element;
 
     fn written(input: &Element) -> Vec<u8> {
@@ -206,6 +206,7 @@ mod tests {
             segment_uuid: [7; 16],
             date: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
             title,
+            app: TEST_APP.to_owned(),
         };
         let bytes = input.bytes();
         let header = Header::parse(&bytes).unwrap();
@@ -216,7 +217,7 @@ mod tests {
     }
 
     fn app(id: Id) -> Element {
-        Element::Data(id, APP.as_bytes().to_vec())
+        Element::Data(id, TEST_APP.as_bytes().to_vec())
     }
 
     #[test]

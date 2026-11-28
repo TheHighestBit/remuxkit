@@ -171,7 +171,9 @@ impl<W: Write + Seek> Writer<W> {
             Framing::WebVtt { header } => Writer::WebVtt(WebVttWriter::new(out, &header)?),
             Framing::Pgs => Writer::Pgs(PgsWriter { out }),
             Framing::VobSub(index) => Writer::VobSub(VobSubWriter::new(out, index)),
-            Framing::Matroska { entry } => Writer::Matroska(OneTrackMatroska::new(out, &entry)?),
+            Framing::Matroska { entry } => {
+                Writer::Matroska(OneTrackMatroska::new(out, &entry, crate::APP)?)
+            }
         })
     }
 

@@ -42,8 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use self::blocks::{ClusterReader, ReadBlock};
 use self::framing::{Framing, Writer};
-use super::copy::{DEFAULT_TIMESTAMP_SCALE, timestamp_scale};
 use super::layout::{Layout, read_placed};
+use super::read::{DEFAULT_TIMESTAMP_SCALE, timestamp_scale};
 use super::track_start::{MOST_INFO_BYTES, MOST_TRACKS_BYTES, track_entry};
 use super::{Error, id};
 use crate::dovi::{Progress, job_outcome};
@@ -59,8 +59,11 @@ pub use self::output_formats::{
 pub(crate) use self::source_track::SourceTrack;
 pub(crate) use self::wav::codec_in_wav;
 
-/// The read buffer under the clusters
-const READ_BUFFER: usize = 1 << 20;
+/// The read buffer under the clusters. It holds the headers and the small
+/// blocks. A seek over a larger block of a track nobody reads leaves the
+/// buffer, so that block's bytes are never read. A buffer of 1 MiB read
+/// every byte of the file
+const READ_BUFFER: usize = 64 << 10;
 
 /// The write buffer of each file written
 const WRITE_BUFFER: usize = 1 << 20;

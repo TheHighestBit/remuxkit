@@ -301,6 +301,17 @@ impl LanguageTag {
     }
 }
 
+/// The tag as a track's entry stores it: its ISO 639-2 code in the legacy
+/// Language element, and the tag itself in LanguageBCP47
+impl From<&LanguageTag> for crate::matroska::Language {
+    fn from(tag: &LanguageTag) -> crate::matroska::Language {
+        crate::matroska::Language {
+            iso_639_2: tag.legacy_code().to_owned(),
+            bcp47: tag.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for LanguageTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(tag) = self.grandfathered {
@@ -757,5 +768,21 @@ mod tests {
                 *preferred
             );
         }
+    }
+
+    #[test]
+    fn a_tag_gives_a_track_entry_its_two_codes() {
+        use crate::matroska::Language;
+
+        let entry = |tag: &str| Language::from(&LanguageTag::parse(tag).unwrap());
+        let codes = |iso_639_2: &str, bcp47: &str| Language {
+            iso_639_2: iso_639_2.to_owned(),
+            bcp47: bcp47.to_owned(),
+        };
+
+        assert_eq!(entry("deu-AT"), codes("ger", "de-AT"));
+        assert_eq!(entry("fre"), codes("fre", "fr"));
+        // an extended language takes its macrolanguage's code
+        assert_eq!(entry("yue"), codes("chi", "yue"));
     }
 }

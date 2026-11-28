@@ -11,7 +11,7 @@ use super::source::{Av1Source, Demuxed, PickedFrame, Source};
 use super::writer::{UnitTime, UnitWriter};
 use super::{CHUNK, Conversion, Failure, Nal, TemporalUnit};
 use crate::backends::mkvmerge::write_timestamps;
-use crate::matroska::{CodecPrivateEdit, OneTrackMatroska};
+use crate::matroska::OneTrackMatroska;
 use crate::mp4::{
     EnhancementLayerSets, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
     Mp4Error, Track, TrackBlocks, TrackClock, lengthened_to_start_at_0,
@@ -397,7 +397,7 @@ pub(super) fn write_converted_av1_matroska(
     );
     let picked = movie.picked(track, &[VideoCodec::Av1], moved, before_zero)?;
     let mut entry = picked.entry.clone();
-    if conversion.av1c_edit() == CodecPrivateEdit::WithoutDynamicMetadata
+    if conversion.strips_av1c()
         && let Some(av1c) = &entry.codec_private
     {
         let edited = av1c_without_dynamic_metadata(av1c)
@@ -408,7 +408,7 @@ pub(super) fn write_converted_av1_matroska(
     let data = entry.track_entry_data_with(1, &conversion.mappings);
     let out = BufWriter::with_capacity(CHUNK, File::create(output)?);
     let units = Av1MatroskaUnits {
-        out: OneTrackMatroska::new(out, &data)?,
+        out: OneTrackMatroska::new(out, &data, crate::APP)?,
         time: None,
         keyframe: false,
         written: 0,

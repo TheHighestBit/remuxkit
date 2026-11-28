@@ -37,8 +37,7 @@ use std::path::Path;
 
 use super::id::{self, Id};
 use super::layout::Layout;
-use super::{AddedAttachment, EntryEdits, Error};
-use crate::spec::Edit;
+use super::{AddedAttachment, Edit, EntryEdits, Error, MediaTypeOf};
 
 /// What an edit in place changes in a Matroska file
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,22 +107,25 @@ pub(crate) struct DeletedAttachment {
 
 /// Edits the Matroska file `path` in place. A stop at any point leaves the
 /// old or the new values readable. Nothing is written when the edit is
-/// refused. `progress` hears the share of the bytes written
+/// refused. `media_type` names the media type of each file the edit
+/// attaches. `progress` hears the share of the bytes written
 pub(crate) fn edit_in_place(
     path: &Path,
     edits: &InPlaceEdits,
+    media_type: MediaTypeOf,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), Error> {
-    let plan = plan(path, edits)?;
+    let plan = plan(path, edits, media_type)?;
 
     writes::apply(path, &plan, progress)
 }
 
-/// The writes that make `edits` to the file `path`
-fn plan(path: &Path, edits: &InPlaceEdits) -> Result<writes::Plan, Error> {
+/// The writes that make `edits` to the file `path`. `media_type` names the
+/// media type of each file they attach
+fn plan(path: &Path, edits: &InPlaceEdits, media_type: MediaTypeOf) -> Result<writes::Plan, Error> {
     let mut input = BufReader::new(File::open(path)?);
     let layout = Layout::read(&mut input)?;
-    let changes = elements::changes(&mut input, &layout, edits)?;
+    let changes = elements::changes(&mut input, &layout, edits, media_type)?;
 
     room_search::plan(&mut input, &layout, changes)
 }

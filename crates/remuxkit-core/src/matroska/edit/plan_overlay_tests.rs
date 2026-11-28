@@ -8,6 +8,7 @@ use super::test_files::{
     written,
 };
 use super::writes::Step;
+use crate::matroska::test_media_type;
 use crate::testing::matroska;
 
 #[test]
@@ -18,7 +19,12 @@ fn the_overlay_reads_each_state_as_the_writes_leave_the_file() {
     let source = matroska(segment_of(&listed, 0, elements));
     let path = written(dir.path(), &source);
     // two passes, with copies that read the file and a cut
-    let plan = plan(&path, &titled("A title longer than the first")).unwrap();
+    let plan = plan(
+        &path,
+        &titled("A title longer than the first"),
+        test_media_type,
+    )
+    .unwrap();
     let mut input = BufReader::new(std::fs::File::open(&path).unwrap());
     let total = writes_of(&plan).len();
 

@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::Error;
 use super::attachments::stream;
+use super::block::{MAX_BLOCK_HEAD, block_head};
 use super::chain::{CuedClusters, element_end, segment_end, walk_chain};
-use super::copy::{MAX_BLOCK_HEAD, block_head, read_data, skip};
 use super::ebml::{Header, children, read_child_header, read_uint, uint_child};
 use super::id::{self, Id};
 use super::index::seek_entries;
 use super::layout::{MOST_SEEK_HEAD_BYTES, Placed};
+use super::read::{read_data, skip};
 
 /// Small, since the check reads headers and skips what lies between them
 const READ_BUFFER: usize = 4 << 10;

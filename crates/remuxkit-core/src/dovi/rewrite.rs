@@ -261,7 +261,7 @@ pub(super) fn copy_converted_av1_track(
 
     let len = fs::metadata(input)?.len();
     let mut progress = Progress::new(len, progress);
-    let mut copier = Copier::open(input, output, edits)?;
+    let mut copier = Copier::open(input, output, edits, &crate::CALLER)?;
     while copier.read_next_cluster()? {
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);

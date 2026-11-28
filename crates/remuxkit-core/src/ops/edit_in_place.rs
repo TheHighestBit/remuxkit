@@ -4,6 +4,7 @@ use super::Step;
 use super::graph::Node;
 use super::rewrite::{entry_edits, title_edit};
 use crate::changes::changes;
+use crate::cover::attachment_media_type;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{
@@ -87,9 +88,16 @@ fn in_place_edits(spec: &RemuxSpec, context: &PlanContext) -> InPlaceEdits {
     }
 }
 
+/// Makes the edits of `edit` to its file. `attachment_media_type` names the
+/// media type of each file it attaches. `progress` hears the share of the
+/// bytes written
+fn make(edit: &InPlaceEdit, progress: &mut dyn FnMut(f32)) -> Result<(), matroska::Error> {
+    edit_in_place(&edit.path, &edit.edits, attachment_media_type, progress)
+}
+
 /// `edit` as a job's work. A cancel does not stop it
 pub(super) fn run(edit: &InPlaceEdit, sink: &Sink) -> Result<JobOutcome, JobError> {
-    match edit_in_place(&edit.path, &edit.edits, &mut |share| sink.progress(share)) {
+    match make(edit, &mut |share| sink.progress(share)) {
         Ok(()) => Ok(JobOutcome::Success),
         Err(matroska::Error::Io(error)) => Err(JobError::EditInPlaceIo(error)),
         Err(matroska::Error::Format(reason)) => {
@@ -98,5 +106,71 @@ pub(super) fn run(edit: &InPlaceEdit, sink: &Sink) -> Result<JobOutcome, JobErro
                 errors: vec![reason],
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matroska::{id, identify};
+    use crate::testing::{
+        Element, cluster, matroska, png_header, seek_head, simple_block, track_entry,
+    };
+
+    #[test]
+    fn a_file_an_edit_attaches_is_named_by_its_bytes_or_its_extension() {
+        let info = vec![
+            Element::uint(id::TIMESTAMP_SCALE, 1_000_000),
+            Element::Data(id::MUXING_APP, b"test".to_vec()),
+            Element::Data(id::WRITING_APP, b"test".to_vec()),
+        ];
+        let info = Element::Master(id::INFO, info);
+        let tracks = Element::Master(id::TRACKS, vec![track_entry(1, 101, Vec::new())]);
+        // an edit needs a SeekHead that lists what it moves
+        let info_at = seek_head(&[(id::INFO, 0), (id::TRACKS, 0)]).bytes().len() as u64;
+        let tracks_at = info_at + info.bytes().len() as u64;
+        let file = matroska(vec![
+            seek_head(&[(id::INFO, info_at), (id::TRACKS, tracks_at)]),
+            info,
+            tracks,
+            cluster(0, vec![simple_block(1, 0, b"video")]),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("film.mkv");
+        std::fs::write(&path, file).unwrap();
+        // a picture is told by its bytes, whatever its name
+        let files = [
+            ("cover.bin", png_header(1, 1)),
+            ("font.otf", b"OTTO".to_vec()),
+        ];
+        let added = files.iter().map(|(name, bytes)| {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+            AddedAttachment {
+                path: dir.path().join(name),
+                name: (*name).to_owned(),
+            }
+        });
+        let edit = InPlaceEdit {
+            path: path.clone(),
+            edits: InPlaceEdits {
+                attachments: Some(AttachmentChanges {
+                    deleted: Vec::new(),
+                    added: added.collect(),
+                }),
+                ..InPlaceEdits::default()
+            },
+        };
+
+        make(&edit, &mut |_| {}).unwrap();
+
+        let attached = identify(&path).unwrap().attachments;
+        let attached: Vec<(Option<&str>, Option<&str>)> = (attached.iter())
+            .map(|file| (file.name.as_deref(), file.media_type.as_deref()))
+            .collect();
+        let expected = [
+            (Some("cover.bin"), Some("image/png")),
+            (Some("font.otf"), Some("font/otf")),
+        ];
+        assert_eq!(attached, expected);
     }
 }

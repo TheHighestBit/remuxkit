@@ -7,6 +7,7 @@ use super::test_files::{
     listed_file, segment_of, text, titled, top_level, tracks, void, written,
 };
 use super::{AttachmentChanges, InPlaceEdits, edit_in_place};
+use crate::matroska::test_media_type;
 use crate::testing::{Element, cluster, cue_point, ebml_header, matroska, seek_head, simple_block};
 
 #[test]
@@ -146,7 +147,7 @@ fn a_void_over_other_elements_is_not_taken() {
     std::fs::write(&path, &bytes).unwrap();
 
     let title = "a title as long as the swollen Void would hold";
-    edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
+    edit_in_place(&path, &titled(title), test_media_type, &mut |_| {}).unwrap();
     let identity = identify(&path).unwrap();
     assert_eq!(identity.title.as_deref(), Some(title));
     assert_eq!(identity.attachments.len(), 1);
@@ -250,7 +251,7 @@ fn a_cue_that_names_no_cluster_never_leads_an_edit_into_a_frame() {
 
     // an Info of 45 bytes, which the first of the frame's Voids would hold
     let title = "a title of thirty characters..";
-    edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
+    edit_in_place(&path, &titled(title), test_media_type, &mut |_| {}).unwrap();
     assert_eq!(identify(&path).unwrap().title.as_deref(), Some(title));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(
@@ -351,7 +352,13 @@ fn a_listed_element_whose_size_runs_into_a_cluster_opens_no_room() {
     let source = wrong_size_chapters_file(None, false);
     let path = written(dir.path(), &source);
 
-    edit_in_place(&path, &one_byte_attached(dir.path()), &mut |_| {}).unwrap();
+    edit_in_place(
+        &path,
+        &one_byte_attached(dir.path()),
+        test_media_type,
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(identify(&path).unwrap().attachments.len(), 1);
     let after = std::fs::read(&path).unwrap();
     let frame_at = frame_voids_at(&source);
@@ -372,7 +379,13 @@ fn a_cue_on_the_end_of_a_wrong_size_element_opens_no_room() {
         let source = wrong_size_chapters_file(on_chapters_end, fourth);
         let path = written(dir.path(), &source);
 
-        edit_in_place(&path, &one_byte_attached(dir.path()), &mut |_| {}).unwrap();
+        edit_in_place(
+            &path,
+            &one_byte_attached(dir.path()),
+            test_media_type,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(identify(&path).unwrap().attachments.len(), 1);
         let after = std::fs::read(&path).unwrap();
         assert_eq!(
@@ -419,7 +432,7 @@ fn an_element_only_the_search_found_is_never_written() {
     let clip_at = bytes.len() - clip.len();
 
     let title = TITLE_NO_FRONT_ROOM_HOLDS;
-    edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
+    edit_in_place(&path, &titled(title), test_media_type, &mut |_| {}).unwrap();
     assert_eq!(identify(&path).unwrap().title.as_deref(), Some(title));
     let after = std::fs::read(&path).unwrap();
     assert_eq!(after[clip_at..bytes.len()], clip[..], "the clip stays");

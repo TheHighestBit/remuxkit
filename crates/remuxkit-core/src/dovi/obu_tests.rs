@@ -747,3 +747,30 @@ fn metadata_written_before_each_shown_frame_decodes_onto_that_frame() {
         assert_eq!(dav1d_frame_metadata(file), decoded, "{}", file.display());
     }
 }
+
+#[test]
+fn an_av1c_loses_its_rpu_and_its_hdr10plus_alone() {
+    use crate::dovi::static_hdr10_obus;
+    use crate::testing::av1::{SVT_STATIC_HDR10, hdr10plus_obu, rpu_obu};
+
+    let statics = static_hdr10_obus(SVT_STATIC_HDR10);
+    let dynamic = [hdr10plus_obu(400), rpu_obu("pianist")];
+    // mkvmerge copies the first unit's metadata into the av1C
+    let muxed = crate::dovi::av1c(0, &[&statics[..], &dynamic].concat());
+    let static_alone = crate::dovi::av1c(0, &statics);
+
+    let stripped = av1c_without_dynamic_metadata(&muxed);
+    assert_eq!(stripped, Ok(static_alone.clone()));
+    // with nothing to take out, the av1C stays byte for byte
+    let unchanged = av1c_without_dynamic_metadata(&static_alone);
+    assert_eq!(unchanged, Ok(static_alone));
+    // bytes that are no av1C fail
+    let failed = av1c_without_dynamic_metadata(&[1, 2]);
+    assert!(failed.is_err(), "got: {failed:?}");
+
+    // a copy gets the same av1C, and a message that names the track
+    assert_eq!(copied_av1c(3, &muxed), stripped);
+    let message = copied_av1c(3, &[1, 2]).unwrap_err();
+    let start = "the av1C of track 3 cannot be read: ";
+    assert!(message.starts_with(start), "got: {message}");
+}

@@ -2,6 +2,19 @@
 // its default depth of 128
 #![recursion_limit = "256"]
 
+/// What remuxkit names itself in the files it writes: their MuxingApp,
+/// their WritingApp and the app of their statistics tags
+pub(crate) const APP: &str = concat!("remuxkit ", env!("CARGO_PKG_VERSION"));
+
+/// What remuxkit decides for a Matroska file it copies: its own name, the
+/// media type of each attached file, and an AV1 track's av1C without the
+/// RPU and the HDR10+ metadata that mkvmerge copied into it
+pub(crate) const CALLER: matroska::Caller<'static> = matroska::Caller {
+    app: APP,
+    media_type: cover::attachment_media_type,
+    codec_private: dovi::copied_av1c,
+};
+
 pub mod backends;
 pub mod changes;
 pub(crate) mod copy;
