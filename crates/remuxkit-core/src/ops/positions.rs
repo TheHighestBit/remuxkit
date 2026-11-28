@@ -3,61 +3,49 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use muxkit::{check_edited_positions, check_positions, id::Id};
+use muxkit::{check_edited_positions, id::Id};
 use tokio::sync::Notify;
 
 use super::Step;
 use crate::job::Divergence;
 
-/// How much of a container its position check reads
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PositionCheck {
-    /// Every position, for a file the copy wrote
-    Whole,
-    /// What an edit in place may change. The elements of these IDs have
-    /// their CRC-32s checked
-    Edited(Vec<Id>),
-}
-
-/// The check `steps` call for. A step that writes the container anew calls
-/// for the whole check. Else a step that edits it in place calls for the
-/// check of the edit. `None` when no step writes a Matroska file of
-/// remuxkit's
-fn check_of<'a>(steps: impl Iterator<Item = &'a Step>) -> Option<PositionCheck> {
+/// The IDs of the elements the edits in place among `steps` write. `None`
+/// when no step edits a file in place.
+///
+/// A file that a step writes anew is not checked here. The check of a
+/// whole file visits each cluster and each cue point, which is tens of
+/// thousands of scattered reads of a film, and what it could find is a
+/// writer's wrong position, which the writer's own tests are there for.
+/// An edit in place changes the user's only copy, and its check reads
+/// what lies ahead of the clusters alone
+fn written_in_place<'a>(steps: impl Iterator<Item = &'a Step>) -> Option<Vec<Id>> {
     let mut written: Option<Vec<Id>> = None;
     for step in steps {
-        match step {
-            Step::Rewrite(_) => return Some(PositionCheck::Whole),
-            Step::EditInPlace(edit) => {
-                let ids = edit.edits.written_ids();
-                written.get_or_insert_default().extend(ids);
-            }
-            _ => {}
+        if let Step::EditInPlace(edit) = step {
+            let ids = edit.edits.written_ids();
+            written.get_or_insert_default().extend(ids);
         }
     }
 
-    written.map(PositionCheck::Edited)
+    written
 }
 
-/// The divergence of the container at `path` when its positions do not
-/// check. `steps` are the job's. A cancel stops the check, and the
-/// divergence says so
+/// The divergence of the container at `path` when the positions an edit
+/// in place wrote do not check. `steps` are the job's. A cancel stops the
+/// check, and the divergence says so
 pub(crate) async fn verify<'a>(
     steps: impl Iterator<Item = &'a Step>,
     path: &Path,
     cancel: &Notify,
 ) -> Vec<Divergence> {
-    let Some(check) = check_of(steps) else {
+    let Some(written) = written_in_place(steps) else {
         return Vec::new();
     };
 
     let stop = Arc::new(AtomicBool::new(false));
     let task = {
         let (path, stop) = (path.to_owned(), Arc::clone(&stop));
-        tokio::task::spawn_blocking(move || match &check {
-            PositionCheck::Whole => check_positions(&path, &stop),
-            PositionCheck::Edited(written) => check_edited_positions(&path, written, &stop),
-        })
+        tokio::task::spawn_blocking(move || check_edited_positions(&path, &written, &stop))
     };
     tokio::pin!(task);
     let checked = tokio::select! {
@@ -116,11 +104,7 @@ mod tests {
         let fields: Vec<&str> = diverged.iter().map(|d| d.field.as_str()).collect();
         assert_eq!(fields, ["positions"]);
         let unchecked = verify([&remux].into_iter(), &path, &cancel).await;
-        assert_eq!(
-            unchecked,
-            Vec::new(),
-            "a mkvmerge step writes no file of remuxkit's"
-        );
+        assert_eq!(unchecked, Vec::new(), "only an edit in place is checked");
     }
 
     #[test]
@@ -133,10 +117,7 @@ mod tests {
             },
         }));
 
-        let edited = check_of([&edit].into_iter());
-        assert_eq!(
-            edited,
-            Some(PositionCheck::Edited(vec![id::SEEK_HEAD, id::INFO]))
-        );
+        let written = written_in_place([&edit].into_iter());
+        assert_eq!(written, Some(vec![id::SEEK_HEAD, id::INFO]));
     }
 }
