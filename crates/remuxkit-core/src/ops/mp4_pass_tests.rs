@@ -311,7 +311,7 @@ fn verify_expects_the_colour_of_a_converted_mp4_video() {
         let mut written = probe.clone();
         written.container.format = Some("matroska,webm".to_owned());
         video_mut(&mut written).header = header;
-        let found = remux::verify(&spec, &plan_context(&probe), &written).into_iter();
+        let found = remux::verify(&spec, &plan_context(&probe), &written, &[]).into_iter();
         found
             .filter(|divergence| divergence.field.starts_with("colour"))
             .collect::<Vec<_>>()
@@ -620,7 +620,7 @@ fn verify_expects_the_readers_entry_of_a_video_read_from_its_matroska_file() {
     avc.hdr = p81;
     avc.common.mp4.as_mut().unwrap().mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeVideo);
     let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
-    let found = |written: &MediaInfo| remux::verify(&spec, &plan_context(&probe), written);
+    let found = |written: &MediaInfo| remux::verify(&spec, &plan_context(&probe), written, &[]);
 
     assert_eq!(
         found(&written_video("V_MPEG4/ISO/AVC", p81, 72)),
@@ -644,11 +644,14 @@ fn verify_expects_the_readers_entry_of_a_video_read_from_its_matroska_file() {
     wide_pq(video_mut(&mut coloured));
     let spec = RemuxSpec::keeping_all(&coloured, "in.mp4", "out.mkv");
     let mut written = written_video("V_MPEG4/ISO/AVC", p81, 72);
-    let found = remux::verify(&spec, &plan_context(&coloured), &written);
+    let found = remux::verify(&spec, &plan_context(&coloured), &written, &[]);
     let lost = diverged(0, "colour primaries", "9", "(none)");
     assert!(found.contains(&lost), "{found:?}");
     video_mut(&mut written).header = coloured.video(0).and_then(|video| video.header.clone());
-    assert_eq!(remux::verify(&spec, &plan_context(&coloured), &written), []);
+    assert_eq!(
+        remux::verify(&spec, &plan_context(&coloured), &written, &[]),
+        []
+    );
 }
 
 /// A pass writes every block of an MP4 video it converts, and verify counts
@@ -662,7 +665,7 @@ fn verify_counts_the_frames_of_a_converted_mp4_video() {
         let mut written = probe.clone();
         written.container.format = Some("matroska,webm".to_owned());
         video_mut(&mut written).common.frames = Some(frames);
-        let found = remux::verify(&spec, &plan_context(&probe), &written);
+        let found = remux::verify(&spec, &plan_context(&probe), &written, &[]);
         (found.into_iter())
             .filter(|divergence| divergence.field == "frames")
             .collect::<Vec<_>>()

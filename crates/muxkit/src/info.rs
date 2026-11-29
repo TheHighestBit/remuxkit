@@ -147,6 +147,14 @@ impl BlockSpan {
         self.end = self.end.max(end);
     }
 
+    /// Holds the Segment to last until `end` at the least, once a block is
+    /// added
+    pub(super) fn reach(&mut self, end: Duration) {
+        if self.start.is_some() {
+            self.end = self.end.max(end);
+        }
+    }
+
     /// From the earliest block's time to the latest block's end. `None`
     /// before a block is added
     pub(super) fn lasts(&self) -> Option<Duration> {

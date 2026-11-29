@@ -7,6 +7,6 @@ Changes:
   video #0 HDR10+: dropped
 
 Steps:
-  1. remux (mkvmerge)
-  2. convert (dolby_vision)
-  3. remux (mkvmerge)
+  1. remux
+  2. convert
+  3. remux

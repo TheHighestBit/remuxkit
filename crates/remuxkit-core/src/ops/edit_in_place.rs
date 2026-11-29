@@ -14,9 +14,6 @@ use crate::local::Sink;
 use crate::plan::PlanContext;
 use crate::spec::{RemuxSpec, attachment_name};
 
-/// The engine name shown for the edit step
-pub(super) const ENGINE: &str = "remuxkit";
-
 /// The edits of a file in place
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InPlaceEdit {

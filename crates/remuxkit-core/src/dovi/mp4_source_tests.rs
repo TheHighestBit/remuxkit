@@ -298,6 +298,7 @@ fn a_converted_av1_track_of_an_mp4_goes_into_a_matroska_file_of_its_own() {
     let input = av1_mp4(dir.path());
     let (output, ivf) = (dir.path().join("out.mkv"), dir.path().join("out.ivf"));
     let record = BlockAdditionMapping {
+        id_value: None,
         name: Some("Dolby Vision configuration".to_owned()),
         id_type: DVVC,
         extra_data: [&[1, 0, 0x14, 0x0D, 0x10][..], &[0; 19]].concat(),

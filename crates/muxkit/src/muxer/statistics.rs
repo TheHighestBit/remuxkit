@@ -27,16 +27,48 @@ pub(super) struct Counted {
     start: Option<Duration>,
     /// The latest block's end
     end: Duration,
+    blocks: u64,
+    /// The time of the block that starts last, and whether it says how
+    /// long it lasts
+    latest: Duration,
+    latest_lasts: bool,
 }
 
 impl Counted {
-    /// A block of `frames` frames and `bytes` bytes at `time`, lasting
-    /// `lasts`
-    pub(super) fn add(&mut self, time: Duration, lasts: Duration, frames: u64, bytes: u64) {
+    /// A block of `frames` frames and `bytes` bytes at `time`. `lasts` is
+    /// how long it lasts by its duration or by its track's
+    /// DefaultDuration, and `None` where neither says
+    pub(super) fn add(&mut self, time: Duration, lasts: Option<Duration>, frames: u64, bytes: u64) {
         self.frames += frames;
         self.bytes += bytes;
         self.start = Some(self.start.map_or(time, |start| start.min(time)));
-        self.end = self.end.max(time.saturating_add(lasts));
+        self.end = (self.end).max(time.saturating_add(lasts.unwrap_or_default()));
+        if self.blocks == 0 || time >= self.latest {
+            (self.latest, self.latest_lasts) = (time, lasts.is_some());
+        }
+        self.blocks += 1;
+    }
+
+    /// Takes the block that starts last to last as long as the track's
+    /// blocks lie apart on average, where nothing says how long it lasts.
+    /// For a track of frames that follow one another, audio or video: its
+    /// end is then the end of its last frame, and not that frame's start.
+    /// mkvmerge reads a frame's length from the frame itself, codec by
+    /// codec, which this crate does not. Nothing in RFC 9559 says how
+    /// long such a block lasts
+    pub(super) fn close(&mut self) {
+        let Some(start) = self.start.filter(|_| !self.latest_lasts && self.blocks > 1) else {
+            return;
+        };
+
+        let apart = self.latest.saturating_sub(start).as_nanos() / u128::from(self.blocks - 1);
+        let apart = Duration::from_nanos(u64::try_from(apart).unwrap_or(u64::MAX));
+        self.end = self.end.max(self.latest.saturating_add(apart));
+    }
+
+    /// When the latest block ends. `None` without a block
+    pub(super) fn end(&self) -> Option<Duration> {
+        self.start.map(|_| self.end)
     }
 
     /// From the earliest block's time to the latest block's end

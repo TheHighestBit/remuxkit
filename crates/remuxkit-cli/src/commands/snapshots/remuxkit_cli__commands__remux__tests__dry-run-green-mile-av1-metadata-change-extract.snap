@@ -7,7 +7,7 @@ Changes:
   extract video #0 · video.ivf · 26.5 GiB
 
 Steps:
-  1. convert (dolby_vision)
-  2. remux (mkvmerge)
+  1. convert
+  2. remux
 
 Estimate: 31.9 GiB → 31.9 GiB

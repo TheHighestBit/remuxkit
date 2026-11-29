@@ -127,6 +127,7 @@ impl DolbyVisionRecord {
     /// for a `dvwC`, which mkvmerge does not copy (`r_qtmp4.cpp:3404`)
     pub(crate) fn mapping(&self) -> Option<BlockAdditionMapping> {
         (&self.kind.0 != b"dvwC").then(|| BlockAdditionMapping {
+            id_value: None,
             name: None,
             id_type: u32::from_be_bytes(self.kind.0).into(),
             extra_data: self.body.clone(),

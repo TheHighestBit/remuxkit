@@ -17,6 +17,8 @@ mod reader;
 mod reader_cases;
 #[path = "spec/reader_rules.rs"]
 mod reader_rules;
+#[path = "spec/remux.rs"]
+mod remux;
 
 use std::fs;
 use std::path::{Path, PathBuf};

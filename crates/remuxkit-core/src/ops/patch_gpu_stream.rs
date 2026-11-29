@@ -2,9 +2,6 @@ use super::Step;
 use super::graph::Node;
 use crate::dovi::GpuStreamPass;
 
-/// How a job names what writes a GPU encode's patch
-pub(super) const ENGINE: &str = "remuxkit";
-
 /// The node of `pass`: it reads the encode, and writes the stream and the
 /// file of its frames' times
 pub(super) fn patching(pass: GpuStreamPass) -> Node {

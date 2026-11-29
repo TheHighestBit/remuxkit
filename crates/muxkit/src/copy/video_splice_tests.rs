@@ -394,6 +394,7 @@ fn a_spliced_video_entry_gets_its_own_mappings_and_room_for_its_codec_private() 
     let codec_private = Element::Data(id::CODEC_PRIVATE, vec![0x5A; 3000]);
     let stream = encoded_video_with(vec![codec_private], vec![simple_block(1, 0, b"e0")]);
     let carried = BlockAdditionMapping {
+        id_value: None,
         name: None,
         id_type: DVVC,
         extra_data: vec![8, 1],

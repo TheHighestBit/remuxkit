@@ -41,6 +41,7 @@ mod mp4_pass_tests;
 mod mp4_video_inputs;
 #[cfg(test)]
 mod mp4_video_inputs_tests;
+pub(crate) mod mux;
 mod patch_gpu_stream;
 pub(crate) mod positions;
 pub(crate) mod remux;
@@ -69,6 +70,7 @@ use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
 use crate::measure_child;
+use crate::mux as muxer;
 use crate::plan::{PlanContext, StepInfo, StepKind};
 use crate::raw_frames;
 use crate::spec::{CodecEncoder, Destination, RemuxSpec, TrackRef, VideoCodec};
@@ -77,9 +79,6 @@ use graph::{Graph, Node};
 
 /// Appended to a path while a job is writing it
 pub(crate) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
-
-/// The engine words of a copy that converts a track and encodes another
-const CONVERTING_AND_ENCODING_ENGINES: &str = "dolby_vision, ffmpeg";
 
 /// The title and the verb of a pass over the frames' metadata. A pass that
 /// only adds metadata the track lacks injects it. Any other converts
@@ -146,8 +145,10 @@ pub(crate) enum Step {
     /// The conversion written directly into the output, without a
     /// separate remux step
     Rewrite(Box<copy::Rewrite>),
-    /// Writes the new container
+    /// Writes the new container with mkvmerge
     Remux { args: Vec<OsString> },
+    /// Writes the new container with remuxkit's own muxer
+    Mux(Box<muxer::Mux>),
     /// Edits the source in place
     EditInPlace(Box<edit_in_place::InPlaceEdit>),
     /// A shell one-liner standing in for a tool
@@ -258,6 +259,9 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         Destination::NewFile { path } if copying => {
             rewrite::add(&mut graph, spec, context, rewritten, path);
         }
+        Destination::NewFile { path } if mux::muxes(spec, probes) => {
+            mux::add(&mut graph, spec, context, path);
+        }
         Destination::NewFile { path } => {
             let lowered = transform::lower(spec, probes, &converted, &scratches, &relabelled);
             let kept = &lowered.spec.tracks;
@@ -331,44 +335,29 @@ impl StepCoders {
 
 impl Step {
     pub(crate) fn info(&self) -> StepInfo {
-        let (title, verb, engine, kind) = match self {
+        let (title, verb, kind) = match self {
             Step::Extract(_) | Step::ExtractThroughFfmpeg { .. } => {
-                let engine = match self {
-                    Step::Extract(_) => extract::ENGINE,
-                    _ => "ffmpeg",
-                };
-                ("extract", "extracting", engine, StepKind::Extract)
+                ("extract", "extracting", StepKind::Extract)
             }
             Step::Convert(c) if c.generate.is_some() => {
-                ("generate", "generating", dovi::ENGINE, StepKind::Transform)
+                ("generate", "generating", StepKind::Transform)
             }
             // a pass that writes no stream only writes the metadata files
-            Step::Convert(c) if c.output.is_none() => {
-                ("extract", "extracting", dovi::ENGINE, StepKind::Extract)
-            }
+            Step::Convert(c) if c.output.is_none() => ("extract", "extracting", StepKind::Extract),
             Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => {
-                ("encode", "encoding", "ffmpeg", StepKind::Transform)
-            }
-            Step::Rewrite(rewrite) if !rewrite.encodes.is_empty() => {
-                let (title, verb) = pass_title(rewrite.injects());
-                (
-                    title,
-                    verb,
-                    CONVERTING_AND_ENCODING_ENGINES,
-                    StepKind::Transform,
-                )
+                ("encode", "encoding", StepKind::Transform)
             }
             Step::Rewrite(rewrite) => {
                 let (title, verb) = pass_title(rewrite.injects());
-                (title, verb, dovi::ENGINE, StepKind::Transform)
+                (title, verb, StepKind::Transform)
             }
             Step::Convert(conversion) => {
                 let (title, verb) = pass_title(conversion.injects);
-                (title, verb, dovi::ENGINE, StepKind::Transform)
+                (title, verb, StepKind::Transform)
             }
             Step::Carry(carry) => {
                 let (title, verb) = pass_title(carry.injects);
-                (title, verb, dovi::ENGINE, StepKind::Transform)
+                (title, verb, StepKind::Transform)
             }
             // a patch without static values writes the siting or the matrix
             Step::PatchGpuStream(pass) => (
@@ -377,28 +366,21 @@ impl Step {
                     None => "write colour",
                 },
                 "writing",
-                patch_gpu_stream::ENGINE,
                 StepKind::Transform,
             ),
-            Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
-            Step::MeasureHdr10Plus(_) => ("measure", "measuring", "ffmpeg", StepKind::Transform),
-            Step::Bake(_) => ("bake", "baking", "ffmpeg", StepKind::Transform),
-            Step::Encode { .. } => ("encode", "encoding", "ffmpeg", StepKind::Transform),
-            Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
-            Step::EditInPlace(_) => (
-                "edit",
-                "editing",
-                edit_in_place::ENGINE,
-                StepKind::EditInPlace,
-            ),
+            Step::Generate { .. } => ("generate", "generating", StepKind::Transform),
+            Step::MeasureHdr10Plus(_) => ("measure", "measuring", StepKind::Transform),
+            Step::Bake(_) => ("bake", "baking", StepKind::Transform),
+            Step::Encode { .. } => ("encode", "encoding", StepKind::Transform),
+            Step::Remux { .. } | Step::Mux(_) => ("remux", "remuxing", StepKind::Remux),
+            Step::EditInPlace(_) => ("edit", "editing", StepKind::EditInPlace),
             #[cfg(test)]
-            Step::Script { .. } => ("script", "running", "script", StepKind::Remux),
+            Step::Script { .. } => ("script", "running", StepKind::Remux),
         };
 
         StepInfo {
             title: title.to_owned(),
             verb,
-            engine,
             kind,
             interruptible: self.interruptible(),
         }
@@ -626,6 +608,10 @@ impl Step {
                 }))
             }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
+            Step::Mux(mux) => {
+                let mux = mux.clone();
+                Ok(local::spawn(move |sink| muxer::run(&mux, sink)))
+            }
             Step::EditInPlace(edit) => {
                 let edit = edit.clone();
                 Ok(local::spawn(move |sink| edit_in_place::run(&edit, sink)))
@@ -711,8 +697,8 @@ mod tests {
         shown_frame_metadata,
     };
     use crate::testing::{
-        audio, dev_tools, dolby_vision_7, hdr10, info, matroska_info, plan_context, run_mkvmerge,
-        run_tool, subtitle, video,
+        attachment, audio, dev_tools, dolby_vision_7, hdr10, info, matroska_info, plan_context,
+        run_mkvmerge, run_tool, subtitle, video,
     };
 
     pub(super) struct TestCtx {
@@ -1064,7 +1050,6 @@ mod tests {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
             let node = &graph[ix];
-            let info = node.step.info();
             let args = match &node.step {
                 Step::Extract(extraction) => extraction_line(extraction),
                 Step::ExtractThroughFfmpeg { args, .. }
@@ -1073,6 +1058,14 @@ mod tests {
                 Step::EditInPlace(edit) => {
                     let edits = graph::in_place_edit_lines(&edit.edits);
                     format!("{} · {}", edit.path.display(), edits.join(" · "))
+                }
+                Step::Mux(mux) => {
+                    let (input, output) = (mux.input.display(), mux.output.display());
+                    let mut line = format!("{input} -> {output}");
+                    for edit in graph::mux_lines(mux) {
+                        line.push_str(&format!(" · {edit}"));
+                    }
+                    line
                 }
                 Step::Convert(c) => conversion_line(c),
                 Step::Carry(carry) => carry_line(carry),
@@ -1154,7 +1147,7 @@ mod tests {
                 }
                 Step::Script { .. } => unreachable!(),
             };
-            out.push_str(&format!("{} ({}): {}\n", info.title, info.engine, args));
+            out.push_str(&format!("{}: {}\n", graph::step_label(&node.step), args));
         }
 
         out
@@ -1767,8 +1760,8 @@ mod tests {
         let context = plan_context(&probe);
         let compiled = |spec: &RemuxSpec| compile(spec, &context, graph::anchor(spec));
         let titled = |graph: &Graph| {
-            let info = graph[graph.order().unwrap()[0]].step.info();
-            (info.title, info.engine)
+            let step = &graph[graph.order().unwrap()[0]].step;
+            (step.info().title, graph::engine(step))
         };
 
         // a track replaced by its encode, which is also extracted
@@ -1816,8 +1809,40 @@ mod tests {
         insta::assert_snapshot!("copy-encodes-and-conversion", render(&graph));
     }
 
+    /// A new Matroska file of the input's tracks as they are is one step
+    /// of the muxer, which reads the input and each attached file
     #[test]
-    fn each_reason_to_fall_back_takes_mkvmerge() {
+    fn a_plain_remux_is_one_step_of_the_muxer_with_its_edits() {
+        let mut probe = film();
+        probe.tracks[2].common_mut().unwrap().uid = None;
+        probe.attachments = vec![attachment(1), attachment(2)];
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.select_tracks(&[3, 0, 2].map(TrackRef::input)).unwrap();
+        spec.title = Edit::Set("Film".to_owned());
+        spec.tracks[0].forced = Some(true);
+        spec.tracks[2].language = Some("de-AT".to_owned());
+        spec.keep_chapters = false;
+        spec.attachments = vec![
+            AttachmentSelection::Keep(2),
+            AttachmentSelection::Attach {
+                path: "art/poster.png".into(),
+                name: Some("cover.png".to_owned()),
+            },
+        ];
+
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[mux] = order.as_slice() else {
+            panic!("one step, got {}", order.len());
+        };
+        assert_eq!(graph[mux].reads, paths(&["in.mkv", "art/poster.png"]));
+        assert_eq!(graph[mux].writes, paths(&["out.mkv"]));
+        assert_eq!(graph::step_label(&graph[mux].step), "remux (remuxkit)");
+        insta::assert_snapshot!("mux-edits", render(&graph));
+    }
+
+    #[test]
+    fn each_reason_to_fall_back_leaves_the_copy() {
         let probe = film();
         let changed = |change: &dyn Fn(&mut MediaInfo)| {
             let mut probe = film();
@@ -1923,8 +1948,7 @@ mod tests {
         for (reason, spec, context) in cases {
             let graph = compile(&spec, &context, graph::anchor(&spec));
             let steps: Vec<String> = (graph.order().unwrap().into_iter())
-                .map(|ix| graph[ix].step.info())
-                .map(|info| format!("{} ({})", info.title, info.engine))
+                .map(|ix| graph::step_label(&graph[ix].step))
                 .collect();
             out.push_str(&format!("{reason}: {}\n", steps.join(", ")));
         }

@@ -1,6 +1,5 @@
 ---
 source: crates/remuxkit-cli/src/commands/remux.rs
-assertion_line: 411
 expression: rendered
 ---
 Changes:
@@ -9,4 +8,4 @@ Changes:
   default audio: #1 → #2
 
 Steps:
-  1. edit (remuxkit)
+  1. edit

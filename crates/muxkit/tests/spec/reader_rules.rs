@@ -146,6 +146,51 @@ fn a_block_before_0_behind_a_later_cluster_is_given_at_0_with_a_warning() {
     assert_eq!(stream.take_warnings().len(), 1);
 }
 
+/// The look for a block before 0 may be left to the read of the packets,
+/// which then tells of the blocks `moved_by` would have moved the file
+/// for. Those are the blocks of the clusters ahead of the first one whose
+/// Timestamp rules such a block out: a block lies at most 32,768 ticks
+/// before its cluster (RFC 9559 10.2). A block of a track that is not read
+/// counts, as it does for `moved_by`
+#[test]
+fn the_read_of_the_packets_can_look_for_a_block_before_0() {
+    // what the read met, beside whether the look ahead moves the file
+    let met = |clusters: &[Element], tracks_read: &[u64]| {
+        let file = matroska([vec![info(), tracks()], clusters.to_vec()].concat());
+        let mut ahead = MatroskaFile::open(Cursor::new(&file[..])).unwrap();
+        let moved = ahead.moved_by().unwrap() > Duration::ZERO;
+
+        let mut reader = MatroskaFile::open(Cursor::new(&file[..])).unwrap();
+        reader.read_tracks(tracks_read);
+        reader.look_as_blocks_are_read();
+        assert_eq!(reader.moved_by().unwrap(), Duration::ZERO);
+        assert!(!reader.met_a_block_before_0(), "ahead of the first packet");
+        while reader.next_packet().unwrap().is_some() {}
+        (reader.met_a_block_before_0(), moved)
+    };
+
+    // a block at 0 is none before it
+    let none = [
+        cluster(0, vec![frame(1, 0, b"a")]),
+        cluster(100, vec![frame(2, -100, b"at 0")]),
+    ];
+    assert_eq!(met(&none, &[1, 2]), (false, false));
+    let in_the_first = [cluster(0, vec![frame(1, -5, b"early"), frame(2, 0, b"b")])];
+    assert_eq!(met(&in_the_first, &[1, 2]), (true, true));
+    let in_a_later = [
+        cluster(0, vec![frame(1, 0, b"a")]),
+        cluster(100, vec![frame(1, 0, b"b"), frame(2, -101, b"early")]),
+    ];
+    assert_eq!(met(&in_a_later, &[1, 2]), (true, true));
+    assert_eq!(met(&in_a_later, &[1]), (true, true), "of a track not read");
+    // behind a cluster that can hold none, where both looks have ended
+    let behind = [
+        cluster(40_000, vec![frame(1, 0, b"far")]),
+        cluster(0, vec![frame(1, -5, b"early")]),
+    ];
+    assert_eq!(met(&behind, &[1, 2]), (false, false));
+}
+
 /// RFC 8794 6.2: an Unknown-Sized Element ends, among others, where "The
 /// end of the Parent Element with a known size has been reached". A
 /// cluster of unknown size in a Segment of known size ends with the

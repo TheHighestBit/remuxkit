@@ -43,12 +43,19 @@ fn identity_plans_change_nothing() {
         let [step] = &plan.steps[..] else {
             panic!("{name}: a remux is one step, got {}", plan.steps.len());
         };
-        assert_eq!(step.engine, "mkvmerge");
+        assert_eq!(step.title, "remux");
 
         let size = info.container.size_bytes;
         assert!(size.is_some(), "{name}: the fixtures know their size");
         assert_eq!(plan.estimate.input_bytes, size, "fixture: {name}");
-        assert_eq!(plan.estimate.output_bytes, size, "fixture: {name}");
+        // the muxer writes every track plain, and a track that is stored
+        // under zlib grows by about half the bytes its statistics count
+        let grown: u64 = (info.selectable())
+            .filter(|(_, common)| common.content_encoding_algorithms.as_deref() == Some("0"))
+            .filter_map(|(_, common)| Some(common.size_bytes? / 2))
+            .sum();
+        let written = size.map(|size| size + grown);
+        assert_eq!(plan.estimate.output_bytes, written, "fixture: {name}");
     }
 }
 
@@ -77,10 +84,12 @@ fn green_mile_curated_plan() {
     assert_eq!(plan.errors, Vec::new());
     insta::assert_snapshot!("green-mile-curated-changes", lines(&plan.changes));
 
-    // 34 215 479 539 bytes less the 20 dropped tracks' NUMBER_OF_BYTES
+    // 34 215 479 539 bytes less the 20 dropped tracks' NUMBER_OF_BYTES,
+    // and half the 35 953 460 bytes of the kept PGS tracks, which are
+    // stored under zlib and come out plain
     assert_eq!(plan.estimate.input_bytes, Some(34_215_479_539));
-    assert_eq!(plan.estimate.output_bytes, Some(33_402_964_108));
-    assert_eq!(plan.estimate.saves(), Some(812_515_431));
+    assert_eq!(plan.estimate.output_bytes, Some(33_420_940_838));
+    assert_eq!(plan.estimate.saves(), Some(794_538_701));
 }
 
 #[test]
@@ -137,10 +146,12 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     ));
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
-    let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["remuxkit", "mkvmerge"]);
-    assert_eq!(plan.steps[0].title, "extract");
-    assert!(plan.estimate.output_bytes < plan.estimate.input_bytes);
+    let titles: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["extract", "remux"]);
+    // the dropped track comes off what the file would be with it
+    let (_, whole) = identity("green-mile");
+    let with_it = remuxkit_core::plan::plan(&whole, &plan_context(&info));
+    assert!(plan.estimate.output_bytes < with_it.estimate.output_bytes);
     insta::assert_snapshot!("green-mile-drop-and-keep-changes", lines(&plan.changes));
 
     // in place beside a flag edit: the extraction still reads first
@@ -151,8 +162,8 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
         .push(Extraction::track(TrackRef::input(4), "green-mile.eng.sup"));
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
-    let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["remuxkit", "remuxkit"]);
+    let titles: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["extract", "edit"]);
 
     // untouched: the read alone, and no container to size
     let (info, mut spec) = identity("green-mile");
@@ -161,8 +172,8 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
         .push(Extraction::track(TrackRef::input(4), "green-mile.eng.sup"));
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
-    let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["remuxkit"]);
+    let titles: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["extract"]);
     assert_eq!(plan.estimate.output_bytes, None);
     assert!(
         matches!(plan.changes[..], [Change::Extract { .. }]),

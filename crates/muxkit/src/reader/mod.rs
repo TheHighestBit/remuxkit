@@ -307,6 +307,16 @@ impl Reading {
         self.list_entries();
     }
 
+    /// Each track whose encodings the reader cannot undo, with why
+    fn refused(&self) -> Vec<(u64, &str)> {
+        let refused = self.tracks.iter().filter_map(|track| {
+            let reason = track.refused.as_deref()?;
+            Some((track.number, reason))
+        });
+
+        refused.collect()
+    }
+
     /// Each track that has an entry, with its TrackTimestampScale where
     /// that is not 1
     fn own_scales(&self) -> Vec<(u64, Option<f64>)> {
@@ -322,6 +332,19 @@ impl Reading {
         let largest = scales.fold(1.0, f64::max);
 
         (32_768.0 * largest).ceil() as u64
+    }
+
+    /// Whether the block the walk `found` lies before 0, as the look for
+    /// such a block counts it. A block of a track that has no entry does
+    /// not
+    fn lies_before_0(&self, found: Found) -> bool {
+        // a block at or after its cluster's Timestamp does not
+        if found.ticks >= i64::try_from(found.cluster).unwrap_or(i64::MAX) {
+            return false;
+        }
+
+        let track = self.tracks.iter().find(|t| t.number == found.track);
+        track.is_some_and(|track| block_tick(found.cluster, found.ticks, track.own_scale) < 0)
     }
 
     /// What the walk does with the block it `found`. A block of a track

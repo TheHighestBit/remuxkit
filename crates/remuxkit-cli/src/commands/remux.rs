@@ -139,8 +139,7 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
     out.push('\n');
     out.push_str(&label(th, "Steps"));
     for (i, step) in plan.steps.iter().enumerate() {
-        let engine = th.paint(DIM, format!("({})", step.engine));
-        out.push_str(&format!("  {}. {} {engine}\n", i + 1, step.title));
+        out.push_str(&format!("  {}. {}\n", i + 1, step.title));
     }
 
     if let Some(input) = plan.estimate.input_bytes {
@@ -664,7 +663,6 @@ fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Them
     };
     let mut out = label(th, "Steps");
     for (i, s) in steps.steps().iter().enumerate() {
-        let engine = th.paint(DIM, format!("({})", s.engine));
         let measured_on = (steps.measuring_device(i)).map(|device| format!("measured on {device}"));
         let coders: String = [steps.decoder(i), measured_on.as_deref(), steps.encoder(i)]
             .into_iter()
@@ -672,11 +670,7 @@ fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Them
             .map(|coder| th.paint(DIM, format!(" · {coder}")))
             .collect();
         let state = describe(steps.state(i), steps.took(i), "done".to_owned());
-        out.push_str(&format!(
-            "  {}. {} {engine}{coders} · {state}\n",
-            i + 1,
-            s.title
-        ));
+        out.push_str(&format!("  {}. {}{coders} · {state}\n", i + 1, s.title));
     }
     let found = match verification {
         Some(Verification::Clean) => "clean".to_owned(),
@@ -934,7 +928,7 @@ mod tests {
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
         let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
-        assert_eq!(p.steps[0].engine, "remuxkit");
+        assert_eq!(p.steps[0].title, "edit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2395,8 +2389,8 @@ mod tests {
         assert!(spec.tracks.iter().all(|t| !t.track_ref().is_derived()));
         let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
-        let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
-        assert_eq!(engines, ["ffmpeg", "remuxkit"]);
+        let titles: Vec<&str> = p.steps.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["encode", "edit"]);
     }
 
     #[test]
@@ -2432,12 +2426,12 @@ mod tests {
             spec.extracts,
             [Extraction::attachment(2, "fonts/lantern.ttf")]
         );
-        let engines: Vec<_> = plan(&spec, &plan_context(&lantern))
+        let titles: Vec<String> = plan(&spec, &plan_context(&lantern))
             .steps
-            .iter()
-            .map(|s| s.engine)
+            .into_iter()
+            .map(|s| s.title)
             .collect();
-        assert_eq!(engines, ["remuxkit", "remuxkit"]);
+        assert_eq!(titles, ["extract", "edit"]);
 
         opts.extract_attachments = vec![(ExtractRef::Attachment(9), None)];
         let err = lantern_spec(&opts).unwrap_err();
@@ -2500,8 +2494,8 @@ mod tests {
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
         let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
-        let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
-        assert_eq!(engines, ["remuxkit", "remuxkit"]);
+        let titles: Vec<&str> = p.steps.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["extract", "edit"]);
 
         opts.extract = vec![(ExtractRef::Track(TrackRef::input(99)), None)];
         let err = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap_err();

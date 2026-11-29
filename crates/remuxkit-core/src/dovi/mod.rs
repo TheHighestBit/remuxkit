@@ -94,9 +94,6 @@ use writer::{AnnexBWriter, UnitSink, UnitTime, UnitWriter};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 
-/// The engine word on the step and the rail
-pub(crate) const ENGINE: &str = "dolby_vision";
-
 /// Bytes per read and per write
 const CHUNK: usize = 100_000;
 

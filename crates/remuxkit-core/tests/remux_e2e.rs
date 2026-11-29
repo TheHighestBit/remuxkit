@@ -223,8 +223,10 @@ async fn ffmpeg_copies_the_codecs_the_extraction_does_not_write() {
         Extraction::track(TrackRef::input(1), &opus),
     ];
     let steps = plan(&spec, &testing::plan_context(&info)).steps;
-    let engines: Vec<&str> = steps.iter().map(|step| step.engine).collect();
-    assert_eq!(engines, ["remuxkit", "ffmpeg"]);
+    // remuxkit's own extraction, then ffmpeg's of the track it does not
+    // write
+    let titles: Vec<&str> = steps.iter().map(|step| step.title.as_str()).collect();
+    assert_eq!(titles, ["extract", "extract"]);
 
     let report = job::run(&tools, &spec).wait().await.unwrap();
     match &report.verification {
@@ -1107,10 +1109,10 @@ async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
     // the copy names the track as it writes it. With a synced track,
     // mkvmerge sets the name after ffmpeg has run
     let routes: [(&str, bool, &[&str]); 2] = [
-        ("copy", false, &["ffmpeg"]),
-        ("mkvmerge", true, &["ffmpeg", "mkvmerge"]),
+        ("copy", false, &["encode"]),
+        ("mkvmerge", true, &["encode", "remux"]),
     ];
-    for (route, synced, expected_engines) in routes {
+    for (route, synced, expected_steps) in routes {
         let dir = test_dir(&format!("derived-{route}"));
         // an English and a German AC-3
         let input = synthesize(&tools.ffmpeg, &dir).await;
@@ -1129,8 +1131,8 @@ async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
 
         let context = PlanContext::read(&tools, &spec).await.unwrap();
         let planned = plan(&spec, &context).steps;
-        let engines: Vec<&str> = planned.iter().map(|step| step.engine).collect();
-        assert_eq!(engines, expected_engines, "{route}");
+        let titles: Vec<&str> = planned.iter().map(|step| step.title.as_str()).collect();
+        assert_eq!(titles, expected_steps, "{route}");
 
         let mut running = job::run(&tools, &spec);
         while running.events.recv().await.is_some() {}

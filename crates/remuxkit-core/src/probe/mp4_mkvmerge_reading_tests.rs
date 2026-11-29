@@ -119,7 +119,7 @@ fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
     let remuxed = probed(&output);
     assert_eq!(common(&remuxed.tracks[1]).frames, Some(frames));
     let spec = RemuxSpec::keeping_all(&info, &path, &output);
-    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed);
+    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed, &[]);
     assert!(found.is_empty(), "{found:?}");
     let codec_id = common(&remuxed.tracks[1]).codec_id.as_deref();
     assert_eq!(codec_id, Some("A_QUICKTIME"));
@@ -296,7 +296,7 @@ fn an_mjpeg_mov_is_warned_of_and_its_passthrough_verifies() {
     let codec_id = common(&remuxed.tracks[0]).codec_id.as_deref();
     assert_eq!(codec_id, Some("V_QUICKTIME"));
     let spec = RemuxSpec::keeping_all(&info, &path, &output);
-    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed);
+    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed, &[]);
     assert!(found.is_empty(), "{found:?}");
     let warned = warnings(&spec, &plan_context(&info));
     let mislabelled = |w: &Warning| matches!(w, Warning::Mp4TrackMislabelled { .. });
@@ -345,7 +345,7 @@ fn a_kept_quicktime_text_track_is_warned_of() {
     assert_eq!(muxkit::identify(&output).unwrap().tracks.len(), 1);
     // verify does not look for the track mkvmerge leaves out
     let remuxed = probed(&output);
-    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed);
+    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed, &[]);
     assert!(found.is_empty(), "{found:?}");
 }
 

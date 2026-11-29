@@ -15,7 +15,7 @@ Warnings:
   ! audio #3 is already lossy ac3: encoding it to aac lowers its quality further
 
 Steps:
-  1. encode (ffmpeg)
-  2. remux (mkvmerge)
+  1. encode
+  2. remux
 
 Estimate: 31.9 GiB → ?

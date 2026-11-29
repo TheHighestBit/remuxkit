@@ -9,7 +9,7 @@ Changes:
   extract video #0 HDR10+ · in.hdr10plus.json
 
 Steps:
-  1. generate (dolby_vision)
-  2. inject (dolby_vision)
+  1. generate
+  2. inject
 
 Estimate: 5.2 GiB → 5.2 GiB

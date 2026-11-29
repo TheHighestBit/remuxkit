@@ -7,6 +7,6 @@ Changes:
   subtitle #5 sync: -1500 ms × 25000/23976
 
 Steps:
-  1. remux (mkvmerge)
+  1. remux
 
 Estimate: 31.9 GiB → 31.9 GiB

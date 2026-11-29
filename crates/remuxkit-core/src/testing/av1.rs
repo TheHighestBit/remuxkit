@@ -142,6 +142,7 @@ impl DynamicHdrAv1Source {
     /// Returns the blocks' new frames in file order
     fn copy_with_metadata(&self, encoded: &Path) -> Vec<TemporalUnitBuf> {
         let record = BlockAdditionMapping {
+            id_value: None,
             name: Some("Dolby Vision configuration".to_owned()),
             id_type: DVVC,
             extra_data: [&RECORD_10_1[..], &[0; 24 - RECORD_10_1.len()]].concat(),

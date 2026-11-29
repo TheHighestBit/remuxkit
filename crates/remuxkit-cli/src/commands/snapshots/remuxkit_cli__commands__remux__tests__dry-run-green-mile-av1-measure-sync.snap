@@ -7,8 +7,8 @@ Changes:
   audio #1 sync: +250 ms
 
 Steps:
-  1. measure (ffmpeg)
-  2. convert (dolby_vision)
-  3. remux (mkvmerge)
+  1. measure
+  2. convert
+  3. remux
 
 Estimate: 31.9 GiB → 31.9 GiB

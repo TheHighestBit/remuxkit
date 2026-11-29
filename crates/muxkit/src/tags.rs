@@ -305,6 +305,38 @@ fn write_statistics_tag(
     write_element(out, id::TAG, &tag);
 }
 
+/// `tags`, Tag elements one after another, each without the targets
+/// `edits` drop. A Tag that loses all its targets of one kind is left out
+pub(super) fn without_targets(tags: &[u8], edits: &TagEdits) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in children(tags)? {
+        if tag.header.id == id::TAG {
+            write_tag(&mut out, tag.bytes, edits)?;
+        }
+    }
+
+    Ok(out)
+}
+
+/// The UID of each track the Tag elements `tags` name
+pub(super) fn named_tracks(tags: &[u8]) -> Result<HashSet<u64>, Error> {
+    let mut uids = HashSet::new();
+    for tag in children(tags)? {
+        for field in children(tag.data)? {
+            if field.header.id != id::TARGETS {
+                continue;
+            }
+            for target in children(field.data)? {
+                if target.header.id == id::TAG_TRACK_UID {
+                    uids.insert(read_uint(target.data)?);
+                }
+            }
+        }
+    }
+
+    Ok(uids)
+}
+
 /// `tag` without its dropped targets. A Tag that loses all its targets of
 /// one kind is left out, since without them it would apply to every
 /// track, edition, chapter or attachment. Returns the UID of the track

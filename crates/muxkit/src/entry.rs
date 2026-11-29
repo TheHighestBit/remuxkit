@@ -1,6 +1,7 @@
-use super::Error;
 use super::ebml::{Header, Rebuilt, children, read_uint, rebuild_to_end, write_element};
 use super::id::{self, Id};
+use super::tracks::{BlockAdditionMapping, EntryEdits, operation_names_kept};
+use super::{Edit, Error, Language, TrackFlag};
 
 /// One entry of Tracks. It holds the entry's children as bytes, so a child
 /// that no method names is kept
@@ -49,6 +50,111 @@ impl TrackEntry {
             .into_iter()
             .find(|field| field.header.id == id)
             .map(|field| field.data)
+    }
+
+    /// Sets the TrackUID, in as few bytes as it takes
+    pub fn set_uid(&mut self, uid: u64) {
+        let zeros = (uid.leading_zeros() / 8).min(7) as usize;
+        self.set_child(id::TRACK_UID, Some(&uid.to_be_bytes()[zeros..]));
+    }
+
+    /// Sets `flag`, in place of the entry's own
+    pub fn set_flag(&mut self, flag: TrackFlag, set: bool) {
+        self.edit(&EntryEdits {
+            flags: [(flag, set)].into(),
+            ..EntryEdits::default()
+        });
+    }
+
+    /// Sets the Name, in place of the entry's own. `None` removes it
+    pub fn set_name(&mut self, name: Option<&str>) {
+        self.edit(&EntryEdits {
+            name: name.map_or(Edit::Clear, |name| Edit::Set(name.to_owned())),
+            ..EntryEdits::default()
+        });
+    }
+
+    /// Writes LanguageBCP47 and the legacy Language, in place of the
+    /// entry's own
+    pub fn set_language(&mut self, language: &Language) {
+        self.edit(&EntryEdits {
+            language: Some(language.clone()),
+            ..EntryEdits::default()
+        });
+    }
+
+    /// Whether a BlockAdditionMapping of the entry is for the BlockMores
+    /// of BlockAddID `id`
+    pub fn maps_block_add_id(&self, id: u64) -> bool {
+        let value_of = |mapping: &[u8]| {
+            let fields = children(mapping).unwrap_or_default();
+            let value = fields
+                .into_iter()
+                .find(|f| f.header.id == id::BLOCK_ADD_ID_VALUE);
+            value.and_then(|value| read_uint(value.data).ok())
+        };
+        let fields = children(&self.data).unwrap_or_default();
+        let mut mappings = (fields.iter()).filter(|f| f.header.id == id::BLOCK_ADDITION_MAPPING);
+
+        mappings.any(|mapping| value_of(mapping.data) == Some(id))
+    }
+
+    /// Adds `mapping` at the entry's end
+    pub fn add_mapping(&mut self, mapping: &BlockAdditionMapping) {
+        let header = Header::new(id::TRACK_ENTRY, 0);
+        let mut body = Vec::new();
+        let rebuilt = rebuild_to_end(&mut body, header, &self.data, |out, rebuilt| {
+            match rebuilt {
+                Rebuilt::Child(field) => out.extend_from_slice(field.bytes),
+                Rebuilt::End => mapping.write(out),
+            }
+            Ok(())
+        });
+        // the data read as children when the entry was made
+        if rebuilt.is_ok() {
+            self.data = body;
+        }
+    }
+
+    /// Makes `edits` in the entry, as the copy and the edit in place make
+    /// them. Each field they set takes the place of the entry's own, at
+    /// the entry's end, and a name they clear goes
+    fn edit(&mut self, edits: &EntryEdits) {
+        let header = Header::new(id::TRACK_ENTRY, 0);
+        let mut body = Vec::new();
+        let rebuilt = rebuild_to_end(&mut body, header, &self.data, |out, rebuilt| {
+            match rebuilt {
+                Rebuilt::Child(field) if edits.replaces(field.header.id) => {}
+                Rebuilt::Child(field) => out.extend_from_slice(field.bytes),
+                Rebuilt::End => edits.write(out),
+            }
+            Ok(())
+        });
+        // the data read as children when the entry was made
+        if rebuilt.is_ok() {
+            self.data = body;
+        }
+    }
+
+    /// Removes each TrackOperation that names a track whose UID is not in
+    /// `kept`: it would read a track the file does not have. Fails for a
+    /// TrackOperation that does not read
+    pub fn retain_operation_tracks(&mut self, kept: &[u64]) -> Result<(), Error> {
+        let header = Header::new(id::TRACK_ENTRY, 0);
+        let mut body = Vec::new();
+        rebuild_to_end(&mut body, header, &self.data, |out, rebuilt| {
+            if let Rebuilt::Child(field) = rebuilt {
+                let dropped = field.header.id == id::TRACK_OPERATION
+                    && !operation_names_kept(field.data, &|uid| kept.contains(&uid))?;
+                if !dropped {
+                    out.extend_from_slice(field.bytes);
+                }
+            }
+            Ok(())
+        })?;
+        self.data = body;
+
+        Ok(())
     }
 
     /// `None` removes the CodecPrivate

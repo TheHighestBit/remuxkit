@@ -86,6 +86,12 @@ pub struct MatroskaFile<R: Read + Seek> {
     moved_by: Option<Duration>,
     /// The furthest byte the packets given so far reach
     reached: u64,
+    /// While the read of the packets looks for a block before 0 itself:
+    /// the ticks from which a cluster's Timestamp rules such a block out.
+    /// `None` without that look, and once it has ended
+    looks_below: Option<u64>,
+    /// Whether that look met a block before 0
+    met_before_0: bool,
     warnings: Vec<Warning>,
 }
 
@@ -227,6 +233,8 @@ impl<R: Read + Seek> MatroskaFile<R> {
             attachments,
             moved_by: None,
             reached: 0,
+            looks_below: None,
+            met_before_0: false,
             warnings,
         })
     }
@@ -307,6 +315,13 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.reading.keep_encodings(numbers);
     }
 
+    /// Each track whose encodings the reader cannot undo, by TrackNumber,
+    /// with why: `is compressed with bzlib`. A packet of such a track
+    /// fails unless `keep_encodings` names the track
+    pub fn refused_encodings(&self) -> Vec<(u64, &str)> {
+        self.reading.refused()
+    }
+
     /// How far the reader moves every time later. It is more than zero for
     /// a file whose earliest block lies before 0. The first call looks for
     /// such a block: it reads the head of each block of the clusters that
@@ -337,6 +352,28 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.moved_by = Some(moved_by);
 
         moved_by
+    }
+
+    /// Moves no time, and leaves the look for a block before 0 to the read
+    /// of the packets: `met_a_block_before_0` tells once a block shows
+    /// that `moved_by` would have moved the file for. Few files hold one,
+    /// and the look ahead reads the head of each block of a film's first
+    /// half minute. A caller that has to move such a file reads it again
+    /// from its start, with `moved_by`. `moved_by` gives no move after
+    /// this. For a reader that has given no packet yet
+    pub fn look_as_blocks_are_read(&mut self) {
+        self.reading.moved = 0;
+        self.moved_by = Some(Duration::ZERO);
+        self.looks_below = Some(self.reading.most_before_its_cluster());
+    }
+
+    /// Whether a block the read has come past lies before 0, among the
+    /// clusters `moved_by` looks at: those ahead of the first one whose
+    /// Timestamp rules such a block out. A block of a track that is not
+    /// read counts, as it does for `moved_by`. Only after
+    /// `look_as_blocks_are_read`
+    pub fn met_a_block_before_0(&self) -> bool {
+        self.met_before_0
     }
 
     /// The time of the packet `next_packet` gives next. `None` at the end
@@ -386,7 +423,20 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.moved_by()?;
         loop {
             let reading = &self.reading;
-            let read = self.clusters.next(&mut |found| reading.take(found));
+            let (looks_below, met_before_0) = (&mut self.looks_below, &mut self.met_before_0);
+            let read = self.clusters.next(&mut |found| {
+                // the look ends at the first cluster that can hold no
+                // block before 0, as the look ahead does
+                match *looks_below {
+                    Some(below) if found.cluster < below => {
+                        *met_before_0 |= reading.lies_before_0(found);
+                    }
+                    Some(_) => *looks_below = None,
+                    None => {}
+                }
+
+                reading.take(found)
+            });
             self.reached = self.reached.max(self.clusters.position());
             match read {
                 Ok(Some(block)) => return self.reading.hold(block, &self.clusters.held),

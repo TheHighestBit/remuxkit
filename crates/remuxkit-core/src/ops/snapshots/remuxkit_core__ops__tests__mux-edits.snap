@@ -1,0 +1,5 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: render(&graph)
+---
+remux (remuxkit): in.mkv -> out.mkv · tracks 4 1 3~ · title "Film" · no chapters · track 1: forced on · track 3: language de-AT (ger) · attachments: add "cover.png", keep 2

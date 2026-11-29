@@ -281,7 +281,7 @@ impl Head {
 /// element would scale that time again (RFC 9559, 11.2)
 pub(super) fn number_entry(entry: &mut TrackEntry, number: u64, uid: u64) {
     set_uint(entry, id::TRACK_NUMBER, number);
-    set_uint(entry, id::TRACK_UID, uid);
+    entry.set_uid(uid);
     if entry.child(id::TRACK_TIMESTAMP_SCALE).is_some() {
         entry.set_child(id::TRACK_TIMESTAMP_SCALE, None);
     }

@@ -33,11 +33,14 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 /// it: track count, order, kinds, every explicitly requested edit, and the
 /// attachment set item by item. `context` is what the job read before it
 /// ran. A kept track that mkvmerge leaves out is not looked for
-/// (`left_out_by_mkvmerge`)
+/// (`left_out_by_mkvmerge`). `drawn` holds the TrackUID that the plan of
+/// remuxkit's muxer drew for a track, by the track's place in the output
+/// (`mux::drawn_uids`): that track is expected under it
 pub(crate) fn verify(
     spec: &RemuxSpec,
     context: &PlanContext,
     output: &MediaInfo,
+    drawn: &[(usize, u64)],
 ) -> Vec<Divergence> {
     let PlanContext {
         sources: probes,
@@ -163,11 +166,22 @@ pub(crate) fn verify(
         });
         let selected = resolved.as_ref().unwrap_or(selected);
 
-        if remade.is_none()
-            && let (Some(expected), Some(actual)) = (selected.uid, common.uid)
-            && expected != actual
-        {
-            out.push(diverged("uid", expected.to_string(), actual.to_string()));
+        // a track keeps its UID. A UID of 0 is none (RFC 9559,
+        // 5.1.4.1.2), and no output has it. Where the muxer's plan drew
+        // one, the output has that one
+        let planned = drawn.iter().find(|(place, _)| *place == position);
+        let unmet = match planned {
+            Some((_, drawn)) => (common.uid != Some(*drawn)).then_some(*drawn),
+            None => {
+                let own = selected.uid.filter(|uid| *uid != 0 && remade.is_none());
+                own.filter(|own| common.uid.is_some_and(|written| written != *own))
+            }
+        };
+        if let Some(expected) = unmet {
+            let actual = common
+                .uid
+                .map_or_else(|| "(none)".to_owned(), |uid| uid.to_string());
+            out.push(diverged("uid", expected.to_string(), actual));
             continue;
         }
 
@@ -496,8 +510,13 @@ fn attachments(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<D
 /// How verify tells attachments apart: filename and size
 type Identity<'a> = (Option<&'a str>, Option<u64>);
 
+/// An attachment without a FileName is written with an empty one, since
+/// an AttachedFile has to have one (RFC 9559, 5.1.6.1.2). So an empty name
+/// is none
 fn identity(a: &Attachment) -> Identity<'_> {
-    (a.filename.as_deref(), a.size)
+    let name = a.filename.as_deref().filter(|name| !name.is_empty());
+
+    (name, a.size)
 }
 
 /// Sizes compare only when both are known
@@ -608,7 +627,10 @@ mod tests {
     fn identity_is_clean() {
         let output = info(vec![video(0), audio(common(1)), subtitle(2)]);
         let spec = RemuxSpec::keeping_all(&output, "in.mkv", "out.mkv");
-        assert_eq!(verify(&spec, &plan_context(&output), &output), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&output), &output, &[]),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -625,7 +647,7 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
         let check = |source: &MediaInfo, spec: &RemuxSpec, output_audio| {
             let output = info(vec![video(0), audio(output_audio)]);
-            lines(&verify(spec, &plan_context(source), &output))
+            lines(&verify(spec, &plan_context(source), &output, &[]))
         };
 
         // a Matroska source counts its frames, whatever its length tag says
@@ -693,7 +715,7 @@ mod tests {
         source.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let spec = RemuxSpec::keeping_all(&source, "in.mp4", "out.mkv");
 
-        lines(&verify(&spec, &plan_context(&source), &info(output)))
+        lines(&verify(&spec, &plan_context(&source), &info(output), &[]))
     }
 
     /// remuxkit's reader counts the blocks of an MP4 track whose sample
@@ -778,11 +800,14 @@ mod tests {
         done.title = Some("Main".to_owned());
         let mut output = info(vec![video(0), audio(done)]);
         output.container.title = Some("New Title".to_owned());
-        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &output, &[]),
+            Vec::new()
+        );
 
         // ...and one where nothing was applied
         let untouched = info(vec![video(0), audio(common(1))]);
-        let fields: Vec<String> = verify(&spec, &plan_context(&source), &untouched)
+        let fields: Vec<String> = verify(&spec, &plan_context(&source), &untouched, &[])
             .into_iter()
             .map(|d| d.field)
             .collect();
@@ -795,7 +820,7 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
 
         let short = info(vec![video(0)]);
-        let divergences = verify(&spec, &plan_context(&source), &short);
+        let divergences = verify(&spec, &plan_context(&source), &short, &[]);
         assert_eq!(divergences.len(), 1);
         assert_eq!(
             divergences[0],
@@ -808,12 +833,35 @@ mod tests {
         );
 
         let swapped = info(vec![video(0), subtitle(1)]);
-        let divergences = verify(&spec, &plan_context(&source), &swapped);
+        let divergences = verify(&spec, &plan_context(&source), &swapped, &[]);
         assert_eq!(divergences.len(), 1);
         assert_eq!(divergences[0].field, "kind");
         assert_eq!(
             divergences[0].to_string(),
             "track 1 kind: expected audio, got subtitle"
+        );
+    }
+
+    /// A TrackUID is not 0 (RFC 9559, 5.1.4.1.2), so no output has a
+    /// source's 0. Where the muxer's plan drew a UID, the output's track
+    /// is held to that one, at its place in the output
+    #[test]
+    fn a_uid_of_0_is_none_and_a_drawn_uid_is_expected() {
+        let with_uid = |index: u32, uid: u64| {
+            let mut c = common(index);
+            c.uid = Some(uid);
+            c
+        };
+        let source = info(vec![audio(with_uid(0, 111)), audio(with_uid(1, 0))]);
+        let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        let written = info(vec![audio(with_uid(0, 111)), audio(with_uid(1, 999))]);
+        let context = plan_context(&source);
+
+        assert_eq!(verify(&spec, &context, &written, &[]), Vec::new());
+        assert_eq!(verify(&spec, &context, &written, &[(1, 999)]), Vec::new());
+        assert_eq!(
+            lines(&verify(&spec, &context, &written, &[(1, 555)])),
+            ["track 1 uid: expected 555, got 999"]
         );
     }
 
@@ -829,12 +877,15 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
 
         // the same tracks in the same order verify clean
-        assert_eq!(verify(&spec, &plan_context(&source), &source), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &source, &[]),
+            Vec::new()
+        );
 
         // ...but swapped within the class, every per-field check would
         // pass; only the UID identity betrays the wrong order
         let swapped = info(vec![audio(with_uid(0, 222)), audio(with_uid(1, 111))]);
-        let fields: Vec<String> = verify(&spec, &plan_context(&source), &swapped)
+        let fields: Vec<String> = verify(&spec, &plan_context(&source), &swapped, &[])
             .into_iter()
             .map(|d| d.field)
             .collect();
@@ -855,7 +906,8 @@ mod tests {
             verify(
                 &spec,
                 &plan_context(&source),
-                &info(vec![audio(normalized)])
+                &info(vec![audio(normalized)]),
+                &[]
             ),
             Vec::new()
         );
@@ -870,7 +922,8 @@ mod tests {
             verify(
                 &cased,
                 &plan_context(&source),
-                &info(vec![audio(canonical)])
+                &info(vec![audio(canonical)]),
+                &[]
             ),
             Vec::new()
         );
@@ -881,14 +934,24 @@ mod tests {
         let mut legacy = common(0);
         legacy.language = Some("ger".to_owned());
         assert_eq!(
-            verify(&german, &plan_context(&source), &info(vec![audio(legacy)])),
+            verify(
+                &german,
+                &plan_context(&source),
+                &info(vec![audio(legacy)]),
+                &[]
+            ),
             Vec::new()
         );
 
         let mut wrong = common(0);
         wrong.language = Some("ger".to_owned());
         wrong.language_ietf = Some("de".to_owned());
-        let divergences = verify(&spec, &plan_context(&source), &info(vec![audio(wrong)]));
+        let divergences = verify(
+            &spec,
+            &plan_context(&source),
+            &info(vec![audio(wrong)]),
+            &[],
+        );
         assert_eq!(divergences.len(), 1);
         assert_eq!(
             divergences[0].to_string(),
@@ -906,13 +969,16 @@ mod tests {
         let mut empty = common(0);
         empty.title = Some(String::new());
         let output = info(vec![audio(empty)]);
-        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &output, &[]),
+            Vec::new()
+        );
 
         let mut kept = common(0);
         kept.title = Some("still here".to_owned());
         let mut output = info(vec![audio(kept)]);
         output.container.title = Some("still titled".to_owned());
-        let fields: Vec<String> = verify(&spec, &plan_context(&source), &output)
+        let fields: Vec<String> = verify(&spec, &plan_context(&source), &output, &[])
             .into_iter()
             .map(|d| d.field)
             .collect();
@@ -937,15 +1003,34 @@ mod tests {
             att(2, "a.ttf", 50),
             att(3, "cover.jpg", 100),
         ];
-        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &output, &[]),
+            Vec::new()
+        );
 
         let mut one_twin = spec.clone();
         one_twin
             .attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(3)));
         assert_eq!(
-            lines(&verify(&one_twin, &plan_context(&source), &output)),
+            lines(&verify(&one_twin, &plan_context(&source), &output, &[])),
             ["dropped attachment: expected (none), got \"a.ttf\" (50 bytes)"]
+        );
+    }
+
+    #[test]
+    fn an_attachment_without_a_name_comes_out_with_an_empty_one() {
+        let mut source = info(vec![video(0)]);
+        let mut unnamed = att(1, "", 100);
+        unnamed.filename = None;
+        source.attachments = vec![unnamed];
+        let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+
+        let mut output = info(vec![video(0)]);
+        output.attachments = vec![att(1, "", 100)];
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &output, &[]),
+            Vec::new()
         );
     }
 
@@ -966,13 +1051,16 @@ mod tests {
         // no file behind art/new.png, so its size is unknown and uncompared
         let mut output = info(vec![video(0)]);
         output.attachments = vec![att(1, "a.ttf", 50), att(2, "cover.png", 200)];
-        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &output, &[]),
+            Vec::new()
+        );
 
         // the font shrank, the cover never arrived
         let mut output = info(vec![video(0)]);
         output.attachments = vec![att(1, "a.ttf", 49)];
         assert_eq!(
-            lines(&verify(&spec, &plan_context(&source), &output)),
+            lines(&verify(&spec, &plan_context(&source), &output, &[])),
             [
                 "kept attachment: expected \"a.ttf\" (50 bytes), got (missing)",
                 "added attachment: expected \"cover.png\", got (missing)",
@@ -989,12 +1077,15 @@ mod tests {
         spec.attachments.clear();
 
         assert_eq!(
-            lines(&verify(&spec, &plan_context(&source), &source)),
+            lines(&verify(&spec, &plan_context(&source), &source, &[])),
             ["dropped attachment: expected (none), got \"font.ttf\" (50 bytes)"]
         );
 
         let clean = info(vec![video(0), audio(common(1))]);
-        assert_eq!(verify(&spec, &plan_context(&source), &clean), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &clean, &[]),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -1057,11 +1148,14 @@ mod tests {
             v.dovi = Some(dovi(8, false));
             v.rpu = Some(rpu(8));
         });
-        assert_eq!(verify(&spec, &plan_context(&source), &done), Vec::new());
+        assert_eq!(
+            verify(&spec, &plan_context(&source), &done, &[]),
+            Vec::new()
+        );
 
         // the stream as it was: the record and the RPU both say so
         assert_eq!(
-            lines(&verify(&spec, &plan_context(&source), &source)),
+            lines(&verify(&spec, &plan_context(&source), &source, &[])),
             [
                 "track 0 Dolby Vision: expected P8.1, got P7",
                 "track 0 RPU profile: expected 8, got 7",
@@ -1071,14 +1165,14 @@ mod tests {
         let mut layered = done.clone();
         set(&mut layered, &|v| v.dovi = Some(dovi(8, true)));
         assert_eq!(
-            lines(&verify(&spec, &plan_context(&source), &layered)),
+            lines(&verify(&spec, &plan_context(&source), &layered, &[])),
             ["track 0 Dolby Vision layers: expected BL+RPU, got BL+EL+RPU"]
         );
 
         let mut no_rpu = done.clone();
         set(&mut no_rpu, &|v| v.rpu = None);
         assert_eq!(
-            lines(&verify(&spec, &plan_context(&source), &no_rpu)),
+            lines(&verify(&spec, &plan_context(&source), &no_rpu, &[])),
             ["track 0 RPU profile: expected 8, got (none)"]
         );
 
@@ -1089,7 +1183,7 @@ mod tests {
             v.header = Some(TrackHeader::default());
         });
         assert_eq!(
-            lines(&verify(&spec, &plan_context(&source), &stripped)),
+            lines(&verify(&spec, &plan_context(&source), &stripped, &[])),
             [
                 "track 0 language: expected \"eng\", got (none)",
                 "track 0 colour primaries: expected 9, got (none)",
@@ -1126,7 +1220,7 @@ mod tests {
         });
         let fields = |spec: &RemuxSpec, frame_rate| -> Vec<String> {
             let output = with_rate(&source, "matroska,webm", frame_rate);
-            let checked = verify(spec, &plan_context(&source), &output);
+            let checked = verify(spec, &plan_context(&source), &output, &[]);
 
             checked.into_iter().map(|d| d.field).collect()
         };
@@ -1141,7 +1235,7 @@ mod tests {
             dynamic_metadata_in_av1c: true,
         });
         let stale_fields = |spec: &RemuxSpec| -> Vec<String> {
-            let checked = verify(spec, &plan_context(&source), &stale);
+            let checked = verify(spec, &plan_context(&source), &stale, &[]);
 
             checked.into_iter().map(|d| d.field).collect()
         };
@@ -1169,7 +1263,7 @@ mod tests {
         let vp9 = with_rate(&vp9, "ivf", rate(24000, 1001));
         let plain = RemuxSpec::keeping_all(&vp9, "in.ivf", "out.mkv");
         let muxed = with_rate(&vp9, "matroska,webm", rate(1000, 1));
-        assert_eq!(verify(&plain, &plan_context(&vp9), &muxed), []);
+        assert_eq!(verify(&plain, &plan_context(&vp9), &muxed, &[]), []);
     }
 
     #[test]
@@ -1194,7 +1288,7 @@ mod tests {
             };
             v.common.default = true;
 
-            let checked = verify(&spec, &plan_context(&source), &output);
+            let checked = verify(&spec, &plan_context(&source), &output, &[]);
             assert_eq!(checked, [], "{format}");
         }
     }
@@ -1229,7 +1323,7 @@ mod tests {
         let checked = |made: TrackCommon| {
             let mut output = info(vec![video(0), audio(main.clone()), audio(made)]);
             output.tracks[0].common_mut().unwrap().start_secs = Some(0.0);
-            lines(&verify(&spec, &plan_context(&source), &output))
+            lines(&verify(&spec, &plan_context(&source), &output, &[]))
         };
 
         // the AC-3 as mkvmerge wrote it: ffmpeg's UID, the language of its
@@ -1298,7 +1392,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
         spec.transforms = vec![encoding(None)];
         let checked = |spec: &RemuxSpec, output: &MediaInfo| {
-            lines(&verify(spec, &plan_context(&source), output))
+            lines(&verify(spec, &plan_context(&source), output, &[]))
         };
 
         // the FLAC as mkvmerge wrote it, with the UID ffmpeg drew and the

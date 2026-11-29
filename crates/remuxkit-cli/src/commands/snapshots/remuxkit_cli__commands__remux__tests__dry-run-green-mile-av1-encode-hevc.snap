@@ -8,6 +8,6 @@ Changes:
   video #0 active area: 0/0/0/0 → 0/0/276/276
 
 Steps:
-  1. encode (ffmpeg)
+  1. encode
 
 Estimate: 31.9 GiB → ?

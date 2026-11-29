@@ -578,6 +578,47 @@ fn a_tracks_statistics_count_from_its_earliest_block() {
     assert_eq!((tags[0].0, &tags[0].1[..]), (Some(50), &[12][..]));
 }
 
+/// A block says how long it lasts by its duration, or by its track's
+/// DefaultDuration. Where neither does, RFC 9559 has no rule for where a
+/// track's last frame ends. This is the muxer's choice: the last block of
+/// an audio or a video track is taken to last as long as the track's
+/// blocks lie apart on average, so that the track and the Segment end
+/// with the last frame, and not where it starts. mkvmerge reads each
+/// frame's length from the frame itself. A subtitle's blocks do not
+/// follow one another, and its last block lasts nothing. Neither does a
+/// track's only block: one block says nothing of how far apart they lie
+#[test]
+fn a_last_frame_of_no_stated_length_lasts_as_its_tracks_frames_lie_apart() {
+    let mut head = Head::new(options());
+    let sound = head.add_track(audio(12)).unwrap();
+    let text = head.add_track(subtitles(13)).unwrap();
+    let once = head.add_track(audio(14)).unwrap();
+    let packets = [
+        (sound, key(0, &[0; 10])),
+        (text, key(0, b"a line")),
+        (once, key(500, &[0; 10])),
+        (sound, key(1000, &[0; 10])),
+        (sound, key(2000, &[0; 10])),
+        (text, key(2500, b"another")),
+    ];
+    let (file, finished) = muxed(head, &packets);
+    let lasting: Vec<Duration> = finished.tracks.iter().map(|t| t.duration).collect();
+    assert_eq!(lasting, [MILLIS(3000), MILLIS(2500), MILLIS(0)]);
+    assert_eq!(finished.duration, Some(MILLIS(3000)));
+
+    let document = valid(&file);
+    let duration = document.first("Info").unwrap().child("Duration").unwrap();
+    let ticks = f64::from_be_bytes(duration.bytes(&file).try_into().unwrap());
+    assert_eq!(ticks, 3000.0);
+    let tags = tags_of(&document);
+    let stated = |track: usize| {
+        let found = tags[track].2.iter().find(|(name, _)| name == "DURATION");
+        found.map(|(_, value)| value.as_str())
+    };
+    assert_eq!(stated(0), Some("00:00:03.000000000"));
+    assert_eq!(stated(1), Some("00:00:02.500000000"));
+}
+
 /// What the muxer does with tags beyond the plain case. Each rule but the
 /// second is the muxer's choice, and mkvmerge's:
 ///

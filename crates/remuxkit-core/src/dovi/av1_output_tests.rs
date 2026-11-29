@@ -81,6 +81,7 @@ fn a_pass_copies_an_av1_track_alone_into_matroska_for_mkvmerge() {
     let input = film_in_matroska(dir.path());
     let output = dir.path().join("out.mkv");
     let record = BlockAdditionMapping {
+        id_value: None,
         name: Some("Dolby Vision configuration".to_owned()),
         id_type: DVVC,
         extra_data: [&[1, 0, 0x14, 0x0D, 0x10][..], &[0; 19]].concat(),

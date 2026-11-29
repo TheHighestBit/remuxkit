@@ -13,6 +13,7 @@ use crate::extract::SourceContainer;
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
+use crate::mux::Mux;
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, VideoCodec};
@@ -20,8 +21,7 @@ use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, VideoCodec
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let info = self.step.info();
-        write!(f, "{} ({})", info.title, info.engine)?;
+        write!(f, "{}", step_label(&self.step))?;
         field(f, "reads", self.reads.iter().map(|p| p.display()))?;
         field(f, "writes", self.writes.iter().map(|p| p.display()))?;
         field(f, "rewrites", self.rewrites.iter().map(|p| p.display()))?;
@@ -42,6 +42,7 @@ impl fmt::Display for Node {
                 field(f, "args", self.arg_lines(args))
             }
             Step::EditInPlace(edit) => field(f, "edits", in_place_edit_lines(&edit.edits)),
+            Step::Mux(mux) => field(f, "mux", mux_lines(mux)),
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => {
                 conversion_fields(f, c)?;
@@ -378,6 +379,72 @@ pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
     lines.extend(mappings.add.iter().map(added_mapping_line));
     if let Some(max) = mappings.max_block_addition_id {
         lines.push(format!("max block addition id {max}"));
+    }
+
+    lines
+}
+
+/// The tool or the library that does the work of `step`. A frontend names
+/// none: this tells a graph's steps apart where two do the same work, as
+/// mkvmerge and remuxkit's own muxer both remux
+pub(in crate::ops) fn engine(step: &Step) -> &'static str {
+    match step {
+        Step::Extract(_) | Step::Mux(_) | Step::EditInPlace(_) | Step::PatchGpuStream(_) => {
+            "remuxkit"
+        }
+        Step::ExtractThroughFfmpeg { .. }
+        | Step::MeasureHdr10Plus(_)
+        | Step::Bake(_)
+        | Step::Encode { .. } => "ffmpeg",
+        // a copy that converts nothing only encodes
+        Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => "ffmpeg",
+        Step::Rewrite(rewrite) if !rewrite.encodes.is_empty() => "dolby_vision, ffmpeg",
+        Step::Rewrite(_) | Step::Convert(_) | Step::Carry(_) | Step::Generate { .. } => {
+            "dolby_vision"
+        }
+        Step::Remux { .. } => "mkvmerge",
+        #[cfg(test)]
+        Step::Script { .. } => "script",
+    }
+}
+
+/// `extract (ffmpeg)`: the step's title and its engine
+pub(in crate::ops) fn step_label(step: &Step) -> String {
+    format!("{} ({})", step.info().title, engine(step))
+}
+
+/// What a mux writes, a line each: `tracks 1 3~ 2` by the input's
+/// TrackNumbers in the output's order, with `~` after a track whose UID is
+/// drawn, then `title "Film"`, `no chapters`, `track 3: forced on` by the
+/// output's order, and `attachments: add "cover.png", keep 2`
+pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
+    let numbers = mux.tracks.iter().map(|track| match track.drawn {
+        true => format!("{}~", track.number),
+        false => track.number.to_string(),
+    });
+    let numbers: Vec<String> = numbers.collect();
+    let mut lines = vec![format!("tracks {}", numbers.join(" "))];
+    match &mux.title {
+        Edit::Set(title) => lines.push(format!("title {title:?}")),
+        Edit::Clear => lines.push("title removed".to_owned()),
+        Edit::Keep => {}
+    }
+    if !mux.keep_chapters {
+        lines.push("no chapters".to_owned());
+    }
+
+    for (place, track) in mux.tracks.iter().enumerate() {
+        let set = entry_lines(&track.entry);
+        if !set.is_empty() {
+            lines.push(format!("track {}: {}", place + 1, set.join(", ")));
+        }
+    }
+
+    let added = (mux.attached.iter()).map(|added| format!("add {:?}", added.name));
+    let kept = (mux.kept_attachments.iter()).map(|place| format!("keep {place}"));
+    let all: Vec<String> = added.chain(kept).collect();
+    if !all.is_empty() {
+        lines.push(format!("attachments: {}", all.join(", ")));
     }
 
     lines

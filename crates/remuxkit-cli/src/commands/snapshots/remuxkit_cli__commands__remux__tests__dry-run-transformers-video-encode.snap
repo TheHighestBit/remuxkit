@@ -7,6 +7,6 @@ Changes:
   video #0 Dolby Vision: P7 → P8.1
 
 Steps:
-  1. encode (ffmpeg)
+  1. encode
 
 Estimate: 35.1 MiB → ?

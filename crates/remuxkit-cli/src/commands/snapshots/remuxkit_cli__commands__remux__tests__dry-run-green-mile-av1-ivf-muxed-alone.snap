@@ -6,6 +6,6 @@ Changes:
   video #0 Dolby Vision: P10 → P10.1
 
 Steps:
-  1. remux (mkvmerge)
-  2. convert (dolby_vision)
-  3. remux (mkvmerge)
+  1. remux
+  2. convert
+  3. remux

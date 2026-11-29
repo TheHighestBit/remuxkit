@@ -221,19 +221,29 @@ pub struct MappingEdits {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockAdditionMapping {
+    /// BlockAddIDValue: the BlockAddID of the BlockMores the mapping is
+    /// for. `None` for a mapping that says something of the track as a
+    /// whole
+    pub id_value: Option<u64>,
     pub name: Option<String>,
     pub id_type: u64,
+    /// Written when it holds a byte
     pub extra_data: Vec<u8>,
 }
 
 impl BlockAdditionMapping {
     pub fn write(&self, out: &mut Vec<u8>) {
         let mut data = Vec::new();
+        if let Some(value) = self.id_value {
+            write_uint(&mut data, id::BLOCK_ADD_ID_VALUE, value);
+        }
         if let Some(name) = &self.name {
             write_element(&mut data, id::BLOCK_ADD_ID_NAME, name.as_bytes());
         }
         write_uint(&mut data, id::BLOCK_ADD_ID_TYPE, self.id_type);
-        write_element(&mut data, id::BLOCK_ADD_ID_EXTRA_DATA, &self.extra_data);
+        if !self.extra_data.is_empty() {
+            write_element(&mut data, id::BLOCK_ADD_ID_EXTRA_DATA, &self.extra_data);
+        }
         write_element(out, id::BLOCK_ADDITION_MAPPING, &data);
     }
 }
@@ -799,22 +809,7 @@ impl TrackSet {
 
     /// Whether every track a TrackOperation's `data` names is kept
     fn names_kept(&self, data: &[u8]) -> Result<bool, Error> {
-        for child in children(data)? {
-            let kept = match child.header.id {
-                id::TRACK_COMBINE_PLANES | id::TRACK_PLANE | id::TRACK_JOIN_BLOCKS => {
-                    self.names_kept(child.data)?
-                }
-                id::TRACK_PLANE_UID | id::TRACK_JOIN_UID => {
-                    self.uids.contains(&read_uint(child.data)?)
-                }
-                _ => true,
-            };
-            if !kept {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
+        operation_names_kept(data, &|uid| self.uids.contains(&uid))
     }
 
     /// Chapters without the dropped tracks: their UIDs are removed from
@@ -827,41 +822,71 @@ impl TrackSet {
         header: Header,
         data: &[u8],
     ) -> Result<(), Error> {
+        let kept = |uid| self.uids.contains(&uid);
+
         rebuild(out, header, data, |out, child| {
-            self.write_chapter_child(out, child)
+            write_chapter_child(out, child, &kept)
         })
     }
+}
 
-    fn write_chapter_child(&self, out: &mut Vec<u8>, child: Child) -> Result<(), Error> {
-        match child.header.id {
-            id::EDITION_ENTRY | id::CHAPTER_ATOM => {
-                rebuild(out, child.header, child.data, |out, child| {
-                    self.write_chapter_child(out, child)
-                })
+/// Whether every track a TrackOperation's `data` names is one `kept`
+/// takes
+pub(super) fn operation_names_kept(data: &[u8], kept: &dyn Fn(u64) -> bool) -> Result<bool, Error> {
+    for child in children(data)? {
+        let names_kept = match child.header.id {
+            id::TRACK_COMBINE_PLANES | id::TRACK_PLANE | id::TRACK_JOIN_BLOCKS => {
+                operation_names_kept(child.data, kept)?
             }
-            id::CHAPTER_TRACK => {
-                let mut track = Vec::new();
-                let mut kept = false;
-                rebuild(&mut track, child.header, child.data, |out, field| {
-                    if field.header.id == id::CHAPTER_TRACK_UID {
-                        if !self.uids.contains(&read_uint(field.data)?) {
-                            return Ok(());
-                        }
-                        kept = true;
+            id::TRACK_PLANE_UID | id::TRACK_JOIN_UID => kept(read_uint(child.data)?),
+            _ => true,
+        };
+        if !names_kept {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// `child`, a child of Chapters, of an EditionEntry or of a ChapterAtom,
+/// without the tracks `kept` does not take: their UIDs are removed from
+/// every ChapterTrack that names a kept track. One that names dropped
+/// tracks alone stays as it is, since without it the chapter would apply
+/// to every track
+pub(super) fn write_chapter_child(
+    out: &mut Vec<u8>,
+    child: Child,
+    kept: &dyn Fn(u64) -> bool,
+) -> Result<(), Error> {
+    match child.header.id {
+        id::EDITION_ENTRY | id::CHAPTER_ATOM => {
+            rebuild(out, child.header, child.data, |out, child| {
+                write_chapter_child(out, child, kept)
+            })
+        }
+        id::CHAPTER_TRACK => {
+            let mut track = Vec::new();
+            let mut names_kept = false;
+            rebuild(&mut track, child.header, child.data, |out, field| {
+                if field.header.id == id::CHAPTER_TRACK_UID {
+                    if !kept(read_uint(field.data)?) {
+                        return Ok(());
                     }
-                    out.extend_from_slice(field.bytes);
-                    Ok(())
-                })?;
-                match kept {
-                    true => out.extend(track),
-                    false => out.extend_from_slice(child.bytes),
+                    names_kept = true;
                 }
+                out.extend_from_slice(field.bytes);
                 Ok(())
+            })?;
+            match names_kept {
+                true => out.extend(track),
+                false => out.extend_from_slice(child.bytes),
             }
-            _ => {
-                out.extend_from_slice(child.bytes);
-                Ok(())
-            }
+            Ok(())
+        }
+        _ => {
+            out.extend_from_slice(child.bytes);
+            Ok(())
         }
     }
 }
@@ -1384,6 +1409,7 @@ mod tests {
         );
 
         let dolby_vision = BlockAdditionMapping {
+            id_value: None,
             name: Some("Dolby Vision configuration".to_owned()),
             id_type: DVVC,
             extra_data: vec![3],

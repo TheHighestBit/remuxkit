@@ -1,8 +1,13 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::ebml::{children, read_float, read_int, read_uint, readable_children};
+use crate::ebml::{
+    Header, Rebuilt, children, read_float, read_int, read_uint, readable_children, rebuild_to_end,
+};
 use crate::read::DEFAULT_TIMESTAMP_SCALE;
+use crate::tags::{TagEdits, named_tracks, without_targets};
+use crate::tracks::write_chapter_child;
 use crate::{Error, id};
 
 /// The children of `data` that read, as the bytes they take, and why the
@@ -157,6 +162,30 @@ impl Chapters {
     pub fn data(&self) -> &[u8] {
         &self.data
     }
+
+    /// Removes each ChapterTrackUID that is not in `kept`, from every
+    /// ChapterTrack that names a kept track too. A ChapterTrack that names
+    /// no kept track stays as it is: without it its chapter would apply to
+    /// every track. Fails for chapters that do not read that far
+    pub fn retain_tracks(&mut self, kept: &[u64]) -> Result<(), Error> {
+        let mut data = Vec::new();
+        let header = Header::new(id::CHAPTERS, 0);
+        // a CRC-32 the element starts with is counted again
+        rebuild_to_end(
+            &mut data,
+            header,
+            &self.data,
+            |out, rebuilt| match rebuilt {
+                Rebuilt::Child(child) => {
+                    write_chapter_child(out, child, &|uid| kept.contains(&uid))
+                }
+                Rebuilt::End => Ok(()),
+            },
+        )?;
+        self.data = data;
+
+        Ok(())
+    }
 }
 
 /// The Tag elements of a source, as bytes, so nothing in them is lost
@@ -195,6 +224,43 @@ impl Tags {
     /// The Tag elements, one after another
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// Removes each TagTrackUID that is not in `kept`. A Tag that loses
+    /// every track it named is left out: without them it would describe
+    /// every track. One that names no track, or track 0, stays
+    pub fn retain_tracks(&mut self, kept: &[u64]) -> Result<(), Error> {
+        let kept: HashSet<u64> = kept.iter().copied().collect();
+
+        self.without(&TagEdits::without_statistics(&kept, false, None))
+    }
+
+    /// Removes each TagEditionUID and each TagChapterUID, for a file
+    /// without its source's chapters. A Tag that named any is left out
+    pub fn remove_chapter_targets(&mut self) -> Result<(), Error> {
+        let every_track = named_tracks(&self.data)?;
+
+        self.without(&TagEdits::without_statistics(&every_track, true, None))
+    }
+
+    /// Removes each TagAttachmentUID that is not in `kept`. A Tag that
+    /// loses every attachment it named is left out
+    pub fn retain_attachments(&mut self, kept: &[u64]) -> Result<(), Error> {
+        let every_track = named_tracks(&self.data)?;
+        let kept: HashSet<u64> = kept.iter().copied().collect();
+
+        self.without(&TagEdits::without_statistics(
+            &every_track,
+            false,
+            Some(&kept),
+        ))
+    }
+
+    /// The Tags without the targets `edits` drop
+    fn without(&mut self, edits: &TagEdits) -> Result<(), Error> {
+        self.data = without_targets(&self.data, edits)?;
+
+        Ok(())
     }
 }
 

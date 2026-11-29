@@ -33,9 +33,6 @@ use crate::tools::Tools;
 
 pub use crate::extract::{extension, files_written, refused_format};
 
-/// How a job names what extracts in process
-pub(super) const ENGINE: &str = "remuxkit";
-
 /// `clip.eng.srt` is written as `clip.eng.remuxkit-tmp.srt` until the job
 /// completes. The marker goes before the extension, since VobSub's `.sub`
 /// takes the name the extraction is given

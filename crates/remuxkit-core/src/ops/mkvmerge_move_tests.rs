@@ -252,7 +252,7 @@ fn output_of(spec: &RemuxSpec, probe: &MediaInfo, starts: &[f64]) -> MediaInfo {
 /// output's tracks start at `starts`, in seconds
 fn expected_starts(spec: &RemuxSpec, probe: &MediaInfo, starts: &[f64]) -> Vec<(usize, String)> {
     let output = output_of(spec, probe, starts);
-    let found = remux::verify(spec, &plan_context(probe), &output);
+    let found = remux::verify(spec, &plan_context(probe), &output, &[]);
 
     (found.into_iter())
         .filter(|divergence| divergence.field == "start")

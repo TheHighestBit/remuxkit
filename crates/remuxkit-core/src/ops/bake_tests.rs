@@ -122,11 +122,9 @@ pub(super) fn compiled(spec: &RemuxSpec, probe: &MediaInfo) -> Graph {
 /// The title and the engine of each step, in the order they run
 pub(super) fn steps(graph: &Graph) -> Vec<String> {
     let order = graph.order().unwrap();
-    let infos = order.iter().map(|&node| graph[node].step.info());
+    let steps = order.iter().map(|&node| &graph[node].step);
 
-    infos
-        .map(|info| format!("{} ({})", info.title, info.engine))
-        .collect()
+    steps.map(crate::ops::graph::step_label).collect()
 }
 
 #[test]
@@ -544,7 +542,7 @@ pub(super) fn baked_film() -> MediaInfo {
 /// What `remux::verify` reports of `output`, written for `spec` from
 /// `probe`
 pub(super) fn verified(spec: &RemuxSpec, probe: &MediaInfo, output: &MediaInfo) -> Vec<String> {
-    let divergences = remux::verify(spec, &plan_context(probe), output);
+    let divergences = remux::verify(spec, &plan_context(probe), output, &[]);
 
     divergences.iter().map(ToString::to_string).collect()
 }

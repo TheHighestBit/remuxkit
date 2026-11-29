@@ -60,6 +60,7 @@ impl Record {
     /// The mapping mkvmerge writes it in
     pub(crate) fn mapping(&self) -> BlockAdditionMapping {
         BlockAdditionMapping {
+            id_value: None,
             name: Some("Dolby Vision configuration".to_owned()),
             id_type: if self.profile > 7 { DVVC } else { DVCC },
             extra_data: self.bytes().to_vec(),

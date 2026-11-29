@@ -9,6 +9,6 @@ Warnings:
   ! video #0 loses its Dolby Vision: its P10.0 picture is IPT, which shows in wrong colours without it
 
 Steps:
-  1. convert (dolby_vision)
+  1. convert
 
 Estimate: 31.9 GiB → 31.9 GiB

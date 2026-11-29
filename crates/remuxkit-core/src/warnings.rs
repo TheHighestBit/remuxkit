@@ -1,5 +1,7 @@
 use std::fmt;
 
+use muxkit::encoding::unread_encoding;
+
 use crate::backends::ffmpeg::whole_mastering_display;
 use crate::backends::mkvmerge::nearest_signed_millis;
 use crate::cover::is_cover_name;
@@ -10,12 +12,13 @@ use crate::ops::extract::{
 use crate::ops::mkvmerge_mislabels::{
     left_mislabelled, left_out_by_mkvmerge, placed_by_ffprobe_starts,
 };
+use crate::ops::mux;
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{
     ContainerInfo, DvProfile, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Refusal, SpatialAudio,
-    TrackKind, UnreadByMkvmerge, VideoTrack,
+    TrackEncoding, TrackKind, UnreadByMkvmerge, VideoTrack,
 };
 use crate::spec::{
     AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, RemuxSpec,
@@ -95,6 +98,16 @@ pub enum Warning {
     /// IPT, which shows in wrong colours without it. `picture` is the
     /// track's profile
     IptPictureLosesDolbyVision { track: TrackRef, picture: DvProfile },
+    /// A kept track of a Matroska file whose frames are stored under an
+    /// encoding remuxkit's reader does not undo, in a file its muxer
+    /// writes. The output holds the track as it is stored, where every
+    /// other track comes out plain. `encoding` is what the reader says of
+    /// it: `is compressed with bzlib`
+    KeptEncoded {
+        track: TrackRef,
+        kind: TrackKind,
+        encoding: String,
+    },
     /// A kept track of an MP4 file that mkvmerge does not read, and leaves
     /// out of the output (`left_out_by_mkvmerge`). `unread` is what the
     /// track holds
@@ -206,6 +219,7 @@ impl Warning {
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
             | Warning::BrighterFelDropped { track }
             | Warning::IptPictureLosesDolbyVision { track, .. }
+            | Warning::KeptEncoded { track, .. }
             | Warning::Mp4TrackLeftOut { track, .. }
             | Warning::Mp4TablesDisagree { track, .. }
             | Warning::Mp4ExtractionRefused { track, .. }
@@ -231,6 +245,7 @@ impl Warning {
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. }
             | Warning::BrighterFelDropped { .. }
             | Warning::IptPictureLosesDolbyVision { .. }
+            | Warning::KeptEncoded { .. }
             | Warning::Mp4TrackLeftOut { .. }
             | Warning::Mp4TablesDisagree { .. }
             | Warning::Mp4ExtractionRefused { .. }
@@ -255,6 +270,9 @@ impl Warning {
             ),
             Warning::NoDefaultAudio => {
                 "no kept track is the default, so a player picks one by its own rule".to_owned()
+            }
+            Warning::KeptEncoded { encoding, .. } => {
+                format!("{encoding}, which remuxkit does not undo: the output holds it as it is stored")
             }
             Warning::CoverNaming { .. } => {
                 "not named cover.* or cover_land.*: players will not show it as cover art"
@@ -362,6 +380,7 @@ impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Warning::DurationGap { track, kind, .. }
+            | Warning::KeptEncoded { track, kind, .. }
             | Warning::Mp4TrackLeftOut { track, kind, .. }
             | Warning::Mp4TablesDisagree { track, kind, .. }
             | Warning::Mp4ExtractionRefused { track, kind, .. }
@@ -408,12 +427,36 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
         out.extend(no_default_audio(spec, probes));
         out.extend(cover_naming(spec, probes));
         out.extend(name_clashes(spec, probes));
+        out.extend(tracks_kept_encoded(spec, probes));
         out.extend(mp4_tracks_made_less(spec, probes));
         out.extend(mp4_tracks_left_mislabelled(spec, probes));
         out.extend(mp4_scratch_tracks_placed_by_ffprobe(spec, probes));
     }
 
     out
+}
+
+/// The kept tracks that remuxkit's muxer writes as they are stored, since
+/// its reader does not undo their encoding. It warns of the muxer's files
+/// alone. What mkvmerge makes of such a track in the files it still writes
+/// is its own: v100 leaves a bzlib track out
+fn tracks_kept_encoded(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    if !mux::muxes(spec, probes) {
+        return Vec::new();
+    }
+
+    let kept = spec.tracks.iter().filter_map(|selection| {
+        let (kind, common) = probes[0].track(selection.id)?;
+        let unread = |e: &TrackEncoding| unread_encoding(e.kind, e.algorithm);
+
+        Some(Warning::KeptEncoded {
+            track: selection.track_ref(),
+            kind,
+            encoding: common.content_encodings.iter().find_map(unread)?,
+        })
+    });
+
+    kept.collect()
 }
 
 /// The kept tracks of MP4 files that the output holds less of: a track
@@ -963,6 +1006,35 @@ mod tests {
         assert!(warned(&spec));
         spec.tracks[1].default = Some(true);
         assert!(!warned(&spec), "another track is made the default");
+    }
+
+    /// The muxer writes every track plain but one whose encoding its
+    /// reader does not undo. The warning is of the muxer's files, and a
+    /// file mkvmerge writes has none
+    #[test]
+    fn a_track_the_muxer_keeps_as_it_is_stored_is_warned_of() {
+        use crate::probe::TrackEncoding;
+        let compressed = |algorithm| TrackEncoding { kind: 0, algorithm };
+        let mut zlib = subtitle(1);
+        zlib.common_mut().unwrap().content_encodings = vec![compressed(0)];
+        let mut bzlib = subtitle(2);
+        bzlib.common_mut().unwrap().content_encodings = vec![compressed(1)];
+        let probe = crate::testing::matroska_info(vec![video(0), zlib, bzlib]);
+        let warned = |to: &str| {
+            let spec = RemuxSpec::keeping_all(&probe, "in.mkv", to);
+            let all = warnings(&spec, &plan_context(&probe));
+            let lines = all.iter().map(ToString::to_string);
+            lines.collect::<Vec<String>>()
+        };
+
+        assert_eq!(
+            warned("out.mkv"),
+            [
+                "subtitle #2 is compressed with bzlib, which remuxkit does not undo: the output \
+                 holds it as it is stored"
+            ]
+        );
+        assert_eq!(warned("out.webm"), Vec::<String>::new());
     }
 
     fn lasting(track: Track, secs: f64) -> Track {

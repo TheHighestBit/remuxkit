@@ -11,4 +11,4 @@ Warnings:
   ! audio #1 has 8 channels: encoding it to eac3 downmixes it to 6
 
 Steps:
-  1. encode (ffmpeg)
+  1. encode

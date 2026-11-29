@@ -35,9 +35,9 @@ mod webvtt;
 
 use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use muxkit::encoding::Decoder;
@@ -48,6 +48,7 @@ use crate::dovi::{Progress, job_outcome};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::spec::same_path;
+use crate::watched::{Watch, Watched, heard_a_cancel};
 
 pub(crate) use self::mp4_source::read_mp4_cover;
 pub use self::output_formats::{
@@ -95,80 +96,6 @@ impl From<Error> for ExtractError {
                 ExtractError::Source(format!("the track of TrackNumber {number} {reason}"))
             }
         }
-    }
-}
-
-/// What a read of the source fails with once the extraction is cancelled
-#[derive(Debug, thiserror::Error)]
-#[error("the extraction was cancelled")]
-struct CancelHeard;
-
-/// Whether `error` is a read's that heard a cancel
-fn heard_a_cancel(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<CancelHeard>())
-}
-
-/// What the read of a source hears and tells
-struct Watch<'a> {
-    cancel: &'a AtomicBool,
-    progress: RefCell<Progress<'a>>,
-    /// Whether the read's place tells the progress. It does while the
-    /// clusters are read, from the first to the last, and not while the
-    /// read jumps about the file for what lies beside them
-    telling: Cell<bool>,
-    /// The furthest byte told of. A read that goes back, as one past
-    /// damage does, tells nothing
-    furthest: Cell<u64>,
-}
-
-impl Watch<'_> {
-    /// Fails once the extraction is cancelled
-    fn hear(&self) -> io::Result<()> {
-        match self.cancel.load(Relaxed) {
-            true => Err(io::Error::other(CancelHeard)),
-            false => Ok(()),
-        }
-    }
-
-    /// Tells that the read stands at byte `at`
-    fn tell(&self, at: u64) {
-        if self.telling.get() && at > self.furthest.get() {
-            self.furthest.set(at);
-            self.progress.borrow_mut().at(at);
-        }
-    }
-}
-
-/// The file an extraction reads. Each read of its bytes hears the cancel
-/// and tells its place, so both hold for a track of few blocks too: the
-/// reader gives nothing while it passes over the blocks of the other
-/// tracks
-struct Watched<'w, 'a> {
-    file: File,
-    at: u64,
-    watch: &'w Watch<'a>,
-}
-
-impl Read for Watched<'_, '_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.watch.hear()?;
-        let read = self.file.read(bytes)?;
-        self.at += read as u64;
-        self.watch.tell(self.at);
-
-        Ok(read)
-    }
-}
-
-impl Seek for Watched<'_, '_> {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.watch.hear()?;
-        self.at = self.file.seek(to)?;
-        self.watch.tell(self.at);
-
-        Ok(self.at)
     }
 }
 

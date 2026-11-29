@@ -682,10 +682,9 @@ impl<W: Write + Seek> Muxer<W> {
         state.last_ticks = Some(time);
         state.laced |= written.laced;
         state.highest_add_id = state.highest_add_id.max(written.highest_add_id);
-        let lasts = lasts.unwrap_or_default();
         let bytes = frame_bytes + written.addition_bytes;
         state.counted.add(packet.time, lasts, frames, bytes);
-        self.span.add(packet.time, lasts);
+        self.span.add(packet.time, lasts.unwrap_or_default());
 
         if cluster.blocks >= MOST_CLUSTER_BLOCKS || cluster.frame_bytes > MOST_CLUSTER_BYTES {
             self.write_cluster()?;
@@ -850,6 +849,16 @@ impl<W: Write + Seek> Muxer<W> {
         self.sink.alive()?;
         self.write_cluster()?;
         let data_at = self.segment_data_at;
+        // an audio or a video track ends with its last frame, and so does
+        // the Segment
+        for track in &mut self.tracks {
+            if matches!(track.kind, Kind::Video | Kind::Audio) {
+                track.counted.close();
+            }
+            if let Some(end) = track.counted.end() {
+                self.span.reach(end);
+            }
+        }
 
         // the SeekHead lists what the file has, in the file's order
         let mut listed = vec![(id::INFO, self.info_place.at - data_at)];

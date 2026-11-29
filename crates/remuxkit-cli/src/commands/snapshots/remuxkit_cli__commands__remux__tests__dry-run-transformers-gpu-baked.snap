@@ -7,9 +7,9 @@ Changes:
   video #0 Dolby Vision: P7 → none
 
 Steps:
-  1. bake (ffmpeg)
-  2. remux (mkvmerge)
-  3. write hdr10 (remuxkit)
-  4. remux (mkvmerge)
+  1. bake
+  2. remux
+  3. write hdr10
+  4. remux
 
 Estimate: 35.1 MiB → ?

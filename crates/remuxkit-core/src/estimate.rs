@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use muxkit::encoding::unread_encoding;
+
+use crate::ops::mux;
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, TrackCommon};
 use crate::spec::{Destination, Encode, Intents, RemuxSpec, TrackRef};
@@ -19,7 +22,8 @@ impl Estimate {
 }
 
 /// Container size minus every dropped track and attachment, plus every
-/// borrowed track and attached file.
+/// borrowed track and attached file, and what the tracks that come out
+/// plain grow by.
 ///
 /// Only a new file has a size to estimate: in place and untouched leave
 /// it empty and the frontends have nothing to show
@@ -53,6 +57,7 @@ pub fn estimate(spec: &RemuxSpec, context: &PlanContext) -> Estimate {
         .flat_map(|(source, probe)| sizes(spec, source, probe, true))
         .chain(spec.attached_files().map(|(path, _)| file_size(path)))
         .chain(after)
+        .chain(inflated(spec, probes).map(Some))
         .sum();
 
     // added first: a borrowed encoded track is added, then shed, whole
@@ -63,6 +68,29 @@ pub fn estimate(spec: &RemuxSpec, context: &PlanContext) -> Estimate {
             .zip(added)
             .map(|((input, shed), added)| (input + added).saturating_sub(shed)),
     }
+}
+
+/// What each kept track that is stored under zlib grows by in a file
+/// remuxkit's muxer writes, which holds every track plain. A track's
+/// statistics count its frames as they are plain
+/// (`src/merge/packet.cpp:44-53`), and zlib stores a PGS track in a little
+/// over half of that [measured: 499 KB of 917 KB]. So the track grows by
+/// about half its size. A track of unknown size counts for nothing
+fn inflated<'a>(spec: &'a RemuxSpec, probes: &'a [MediaInfo]) -> impl Iterator<Item = u64> + 'a {
+    let muxed = mux::muxes(spec, probes);
+    let kept = spec.tracks.iter().filter(move |_| muxed);
+
+    kept.filter_map(move |selection| {
+        let (_, common) = probes[0].track(selection.id)?;
+        let encodings = &common.content_encodings;
+        let zlib = encodings.iter().any(|e| (e.kind, e.algorithm) == (0, 0));
+        // a track with an encoding the reader does not undo stays as it is
+        let undone = (encodings.iter()).all(|e| unread_encoding(e.kind, e.algorithm).is_none());
+
+        (zlib && undone)
+            .then(|| probes[0].track_size(common))?
+            .map(|size| size / 2)
+    })
 }
 
 /// The kept tracks the spec encodes. Each gives the size of the track it
@@ -177,6 +205,39 @@ mod tests {
         let e = estimate(&spec, &plan_context(&probe));
         assert_eq!(e.output_bytes, Some(2_050_000_000));
         assert_eq!(e.saves(), Some(100_000_000));
+    }
+
+    /// A file the muxer writes holds every track plain. A track stored
+    /// under zlib grows by about half the size its statistics count, which
+    /// is its plain size. A bzlib track stays as it is stored, and so does
+    /// every track of a file mkvmerge writes
+    #[test]
+    fn a_track_that_comes_out_inflated_counts_for_what_it_grows_by() {
+        use crate::probe::TrackEncoding;
+        let compressed = |algorithm| TrackEncoding { kind: 0, algorithm };
+        let with_subtitles = |algorithm| {
+            let mut pgs = subtitle(3);
+            let common = pgs.common_mut().unwrap();
+            common.size_bytes = Some(30_000_000);
+            common.content_encodings = vec![compressed(algorithm)];
+            let mut probe = probe();
+            probe.tracks.push(pgs);
+            probe.container.format = Some("matroska,webm".to_owned());
+            crate::testing::number_as_mkvmerge(&mut probe);
+            probe
+        };
+        let output_of = |probe: &MediaInfo, to: &str| {
+            let spec = RemuxSpec::keeping_all(probe, "in.mkv", to);
+            estimate(&spec, &plan_context(probe)).output_bytes
+        };
+
+        let zlib = with_subtitles(0);
+        assert_eq!(output_of(&zlib, "out.mkv"), Some(2_165_000_000));
+        assert_eq!(output_of(&zlib, "out.webm"), Some(2_150_000_000));
+        assert_eq!(
+            output_of(&with_subtitles(1), "out.mkv"),
+            Some(2_150_000_000)
+        );
     }
 
     #[test]

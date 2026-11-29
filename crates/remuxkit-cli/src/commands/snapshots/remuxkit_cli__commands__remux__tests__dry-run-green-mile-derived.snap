@@ -13,6 +13,6 @@ Warnings:
   ! audio #1.1 has 8 channels: encoding it to ac3 downmixes it to 6
 
 Steps:
-  1. encode (ffmpeg)
+  1. encode
 
 Estimate: 31.9 GiB → 32.7 GiB

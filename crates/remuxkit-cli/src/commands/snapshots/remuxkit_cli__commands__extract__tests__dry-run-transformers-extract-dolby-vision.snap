@@ -10,4 +10,4 @@ Warnings:
   ! video #0 loses its FEL, which carries extra brightness information
 
 Steps:
-  1. convert (dolby_vision)
+  1. convert

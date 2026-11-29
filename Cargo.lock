@@ -3080,6 +3080,7 @@ dependencies = [
  "bytemuck",
  "dolby_vision",
  "fearless_simd",
+ "getrandom 0.4.3",
  "hdr10plus",
  "hevc_parser",
  "imagesize",

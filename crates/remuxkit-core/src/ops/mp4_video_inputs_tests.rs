@@ -582,7 +582,7 @@ async fn a_remux_of_an_mp4_keeps_the_videos_last_gop() {
     );
 
     let lost_gop = probe::probe_with(&tools, &plain).await.unwrap();
-    let found = remux::verify(&spec, &plan_context(&probe), &lost_gop);
+    let found = remux::verify(&spec, &plan_context(&probe), &lost_gop, &[]);
     let frames = found.iter().find(|divergence| divergence.field == "frames");
     let frames = frames.map(|divergence| (divergence.track, divergence.expected.as_str()));
     assert_eq!(frames, Some((Some(0), "72")), "{found:?}");

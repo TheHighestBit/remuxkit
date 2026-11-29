@@ -1651,10 +1651,9 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
-        let step = |title: &str, verb, engine, kind, interruptible| plan::StepInfo {
+        let step = |title: &str, verb, kind, interruptible| plan::StepInfo {
             title: title.to_owned(),
             verb,
-            engine,
             kind,
             interruptible,
         };
@@ -1663,20 +1662,8 @@ mod tests {
                 spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
                 steps: plan::JobSteps::new(vec![
-                    step(
-                        "extract",
-                        "extracting",
-                        "remuxkit",
-                        plan::StepKind::Extract,
-                        true,
-                    ),
-                    step(
-                        "edit",
-                        "editing",
-                        "remuxkit",
-                        plan::StepKind::EditInPlace,
-                        false,
-                    ),
+                    step("extract", "extracting", plan::StepKind::Extract, true),
+                    step("edit", "editing", plan::StepKind::EditInPlace, false),
                 ]),
             },
             started: Instant::now(),
@@ -1735,12 +1722,8 @@ mod tests {
         });
         let plan = plan::plan(&spec, &plan_context(&probe));
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
-        let steps: Vec<(&str, &str)> = plan
-            .steps
-            .iter()
-            .map(|s| (s.title.as_str(), s.engine))
-            .collect();
-        assert_eq!(steps, [("convert", "dolby_vision"), ("remux", "mkvmerge")]);
+        let steps: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(steps, ["convert", "remux"]);
 
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
@@ -1778,10 +1761,9 @@ mod tests {
 
     #[test]
     fn a_failure_before_the_in_place_step_keeps_the_edits() {
-        let step = |title: &str, verb, engine, kind, interruptible| plan::StepInfo {
+        let step = |title: &str, verb, kind, interruptible| plan::StepInfo {
             title: title.to_owned(),
             verb,
-            engine,
             kind,
             interruptible,
         };
@@ -1802,20 +1784,8 @@ mod tests {
             let file = app.files.get_mut(id).unwrap();
             file.probe = Probe::ready(probe, Path::new("a.mkv"));
             let mut steps = plan::JobSteps::new(vec![
-                step(
-                    "extract",
-                    "extracting",
-                    "remuxkit",
-                    plan::StepKind::Extract,
-                    true,
-                ),
-                step(
-                    "edit",
-                    "editing",
-                    "remuxkit",
-                    plan::StepKind::EditInPlace,
-                    false,
-                ),
+                step("extract", "extracting", plan::StepKind::Extract, true),
+                step("edit", "editing", plan::StepKind::EditInPlace, false),
             ]);
             if let Some(at) = at {
                 steps.event(&JobEvent::Step(at), Instant::now());

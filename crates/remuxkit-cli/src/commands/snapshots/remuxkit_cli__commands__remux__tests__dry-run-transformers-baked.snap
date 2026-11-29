@@ -7,9 +7,9 @@ Changes:
   video #0 Dolby Vision: P7 → P8.1
 
 Steps:
-  1. bake (ffmpeg)
-  2. remux (mkvmerge)
-  3. convert (dolby_vision)
-  4. remux (mkvmerge)
+  1. bake
+  2. remux
+  3. convert
+  4. remux
 
 Estimate: 35.1 MiB → ?

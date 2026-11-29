@@ -61,8 +61,6 @@ pub struct StepInfo {
     pub title: String,
     /// What the step does while it runs, in lower case: `generating`
     pub verb: &'static str,
-    /// The tool or library doing the work
-    pub engine: &'static str,
     pub kind: StepKind,
     /// Whether cancel may kill the tool mid-run
     pub interruptible: bool,
@@ -425,7 +423,6 @@ mod tests {
         let step = |title: &str, kind| StepInfo {
             title: title.to_owned(),
             verb: "working",
-            engine: "tool",
             kind,
             interruptible: true,
         };

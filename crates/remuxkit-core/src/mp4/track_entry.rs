@@ -60,6 +60,7 @@ impl MatroskaEntry {
             .and_then(|record| record.mapping());
         let enhancement_layer =
             (self.enhancement_layer.as_ref()).map(|hvce| BlockAdditionMapping {
+                id_value: None,
                 name: None,
                 id_type: u32::from_be_bytes(*b"hvcE").into(),
                 extra_data: hvce.clone(),

@@ -186,10 +186,10 @@ fn the_plan_of_a_relabelled_track_shows_its_extraction_and_no_change() {
     let plan = crate::plan::plan(&spec, &plan_context(&probe));
     assert_eq!((plan.changes, plan.errors), (Vec::new(), Vec::new()));
     assert_eq!(plan.warnings, Vec::new());
-    let steps: Vec<(&str, &str)> = (plan.steps.iter())
-        .map(|step| (step.title.as_str(), step.engine))
+    let steps: Vec<&str> = (plan.steps.iter())
+        .map(|step| step.title.as_str())
         .collect();
-    assert_eq!(steps, [("extract", "remuxkit"), ("remux", "mkvmerge")]);
+    assert_eq!(steps, ["extract", "remux"]);
 }
 
 /// TrueHD goes to a `.thd` file, PCM to a `.wav` file, whatever the byte
@@ -263,7 +263,7 @@ fn a_kept_track_mkvmerge_does_not_read_is_left_out_of_its_arguments_and_of_verif
     let left_out = |w: &&Warning| matches!(w, Warning::Mp4TrackLeftOut { .. });
     let warned = warnings(&spec, &plan_context(&probe));
     assert_eq!(warned.iter().filter(left_out).count(), 2, "{warned:?}");
-    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output);
+    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output, &[]);
     assert_eq!(found(&matroska_info(vec![video(0)])), Vec::new());
 
     // the encode reads the audio through ffmpeg
@@ -580,7 +580,7 @@ fn verify_expects_the_track_mkvmerge_writes_of_the_scratch_file() {
     sound.common.codec = "pcm_s24be".to_owned();
     (sound.channels, sound.sample_rate, sound.bit_depth) = (Some(2), Some(48_000), Some(24));
     let spec = keeping_all(&probe);
-    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output);
+    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output, &[]);
 
     let clean = written_pcm("A_PCM/INT/LIT", "pcm_s24le", 2, 24, 0.5);
     assert_eq!(found(&clean), Vec::new());
@@ -619,7 +619,7 @@ fn verify_fails_a_track_passed_through_as_quicktime_unexpectedly() {
     let mut probe = late_audio("A_AC3", None);
     probe.tracks[0].common_mut().unwrap().codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
     let spec = keeping_all(&probe);
-    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output);
+    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output, &[]);
 
     assert_eq!(
         found(&written_as("V_QUICKTIME", "A_AC3")),
@@ -634,7 +634,10 @@ fn verify_fails_a_track_passed_through_as_quicktime_unexpectedly() {
     passed_through.tracks[0].common_mut().unwrap().codec_id = Some("V_QUICKTIME".to_owned());
     let spec = RemuxSpec::keeping_all(&passed_through, "in.mkv", "out.mkv");
     let context = plan_context(&passed_through);
-    assert_eq!(remux::verify(&spec, &context, &passed_through), Vec::new());
+    assert_eq!(
+        remux::verify(&spec, &context, &passed_through, &[]),
+        Vec::new()
+    );
 }
 
 /// Verify accepts the passthrough the plan warned of: a copy as
@@ -651,7 +654,7 @@ fn verify_accepts_a_passthrough_the_plan_warned_of() {
     audio.codec_id = None;
     audio.mp4.as_mut().unwrap().mkvmerge_mislabel = QUICKTIME;
     let spec = keeping_all(&probe);
-    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output);
+    let found = |output: &MediaInfo| remux::verify(&spec, &plan_context(&probe), output, &[]);
 
     let warned = warnings(&spec, &plan_context(&probe));
     let mislabelled = |w: &&Warning| matches!(w, Warning::Mp4TrackMislabelled { .. });

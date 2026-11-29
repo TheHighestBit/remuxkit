@@ -88,6 +88,14 @@ pub enum JobError {
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
 
+    #[error("the remux failed{}", error_list(errors))]
+    Mux { errors: Vec<String> },
+
+    /// The muxer could not read its source, write its output or read a
+    /// file it attaches
+    #[error("the remux could not read or write a file")]
+    MuxIo(#[source] std::io::Error),
+
     /// `Tools::decode_on` names a GPU that does not decode a step's sources
     /// here. The job checks it before its first step
     #[error("the GPU to decode on: {reason}")]
@@ -495,9 +503,10 @@ async fn drive(
 
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => {
-            let mut container = ops::remux::verify(spec, &context, &output);
-            let steps = order.iter().map(|&ix| &graph[ix].step);
-            container.extend(ops::positions::verify(steps, spec.target(), cancel).await);
+            let steps = || order.iter().map(|&ix| &graph[ix].step);
+            let drawn = ops::mux::drawn_uids(steps());
+            let mut container = ops::remux::verify(spec, &context, &output, &drawn);
+            container.extend(ops::positions::verify(steps(), spec.target(), cancel).await);
             container.append(&mut divergences);
             (verdict(container), Some(output))
         }

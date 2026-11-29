@@ -539,9 +539,8 @@ fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Mess
         coders.extend(steps.decoder(i).map(|d| format!("decoding: {d}")));
         coders.extend(steps.measuring_device(i).map(|m| format!("measuring: {m}")));
         coders.extend(steps.encoder(i).map(|e| format!("encoding: {e}")));
-        let label = format!("{} · {}", s.title, s.engine);
         let took = time(state, steps.took(i));
-        step_row(Some(i + 1), label, coders, state, took)
+        step_row(Some(i + 1), s.title.clone(), coders, state, took)
     });
     let state = steps.verify_state();
     let verify_took = time(state, steps.verify_took());
@@ -567,7 +566,7 @@ fn finished_steps<'a>(
     step_list(&run.steps, verify, Instant::now())
 }
 
-/// One step of a job, with its glyph, its number, title and engine, and how
+/// One step of a job, with its glyph, its number and title, and how
 /// long it has run or took. Each of `coders` is a line of its own under the
 /// title. The verify has no number, and its word stands in line with the
 /// steps' titles
@@ -943,15 +942,16 @@ fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
     steps(&plan.steps)
 }
 
-/// `remux · mkvmerge`; a numbered PLAN only when there is more than one step
+/// `remux`; a numbered PLAN only when there is more than one step
 fn steps<'a>(steps: &'a [StepInfo]) -> Element<'a, Message> {
     let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
     match steps {
-        [step] => line(format!("{} · {}", step.title, step.engine)).into(),
+        [step] => line(step.title.clone()).into(),
         many => {
-            let lines = many.iter().enumerate().map(|(i, step)| {
-                line(format!("{}. {} · {}", i + 1, step.title, step.engine)).into()
-            });
+            let lines = many
+                .iter()
+                .enumerate()
+                .map(|(i, step)| line(format!("{}. {}", i + 1, step.title)).into());
 
             column![heading("PLAN".to_owned()), column(lines).spacing(3)]
                 .spacing(SECTION_GAP)

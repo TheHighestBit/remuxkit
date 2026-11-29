@@ -9,5 +9,5 @@ Changes:
   extract video #0 · in.hevc
 
 Steps:
-  1. encode (ffmpeg)
-  2. convert (dolby_vision)
+  1. encode
+  2. convert

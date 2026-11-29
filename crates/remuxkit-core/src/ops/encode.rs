@@ -447,7 +447,6 @@ mod tests {
             StepInfo {
                 title: "encode".to_owned(),
                 verb: "encoding",
-                engine: "ffmpeg",
                 kind: StepKind::Transform,
                 interruptible: true,
             }
