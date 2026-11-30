@@ -169,8 +169,8 @@ pub enum MetadataLossCause {
     /// remuxkit's MP4 reader does not serve the track for the carry. The
     /// refusal says why
     Mp4CarryRefused(Mp4Refusal),
-    /// The output is a WebM file. mkvmerge writes no Dolby Vision record
-    /// into one. An encode leaves the track's own RPUs out of it too
+    /// The output is a WebM file, which holds no Dolby Vision record. An
+    /// encode leaves the track's own RPUs out of it too
     Webm,
     /// The output is a WebM file, and the track's encode is extracted beside
     /// it. The encode is carried once, so its extraction leaves the track's
@@ -702,8 +702,8 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 /// an HEVC or AV1 track of a Matroska file, or of an MP4 file that
 /// remuxkit's MP4 reader serves for the carry. The warning of an MP4 track
 /// names the reader's refusal. The track's HDR format and its first frame
-/// say what it has. mkvmerge writes no Dolby Vision record
-/// into a WebM file, so an encode leaves the track's own RPUs out of one,
+/// say what it has. A WebM file holds no Dolby Vision record, so an
+/// encode leaves the track's own RPUs out of one,
 /// and out of the encode's extraction beside it. Validation refuses a copy
 /// with Dolby Vision into one. An encode carries the track's own HDR10+
 /// only at version 1. A Dolby Vision intent stops the WebM loss, and an
@@ -1010,7 +1010,8 @@ mod tests {
 
     /// The muxer writes every track plain but one whose encoding its
     /// reader does not undo. The warning is of the muxer's files, and a
-    /// file mkvmerge writes has none
+    /// file mkvmerge writes has none. It writes each one whose input is no
+    /// Matroska file
     #[test]
     fn a_track_the_muxer_keeps_as_it_is_stored_is_warned_of() {
         use crate::probe::TrackEncoding;
@@ -1020,21 +1021,23 @@ mod tests {
         let mut bzlib = subtitle(2);
         bzlib.common_mut().unwrap().content_encodings = vec![compressed(1)];
         let probe = crate::testing::matroska_info(vec![video(0), zlib, bzlib]);
-        let warned = |to: &str| {
-            let spec = RemuxSpec::keeping_all(&probe, "in.mkv", to);
-            let all = warnings(&spec, &plan_context(&probe));
+        let warned = |probe: &MediaInfo| {
+            let spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+            let all = warnings(&spec, &plan_context(probe));
             let lines = all.iter().map(ToString::to_string);
             lines.collect::<Vec<String>>()
         };
 
         assert_eq!(
-            warned("out.mkv"),
+            warned(&probe),
             [
                 "subtitle #2 is compressed with bzlib, which remuxkit does not undo: the output \
                  holds it as it is stored"
             ]
         );
-        assert_eq!(warned("out.webm"), Vec::<String>::new());
+        let mut of_another_format = probe.clone();
+        of_another_format.container.format = Some("mpegts".to_owned());
+        assert_eq!(warned(&of_another_format), Vec::<String>::new());
     }
 
     fn lasting(track: Track, secs: f64) -> Track {

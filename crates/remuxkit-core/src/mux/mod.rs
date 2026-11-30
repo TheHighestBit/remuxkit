@@ -1,4 +1,4 @@
-//! A new Matroska file written by remuxkit's own muxer
+//! A new Matroska or WebM file written by remuxkit's own muxer
 
 mod queue;
 #[cfg(test)]
@@ -7,6 +7,8 @@ mod sync;
 mod tap;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod webm_tests;
 
 use std::fs::File;
 use std::io::{self, BufWriter, Cursor, IntoInnerError, Read, Seek, SeekFrom};
@@ -54,8 +56,8 @@ const T35_MAPPING_TYPE: u64 = 4;
 /// The CodecID of a track of DVD subtitle pictures
 const VOBSUB_CODEC_ID: &[u8] = b"S_VOBSUB";
 
-/// A new Matroska file of tracks of Matroska files, each as its file has
-/// it or with its times corrected
+/// A new Matroska or WebM file of tracks of Matroska files, each as its
+/// file has it or with its times corrected
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mux {
     /// The files the tracks are read from: the input, then the job's
@@ -63,6 +65,10 @@ pub(crate) struct Mux {
     /// the tags of the whole file and the TimestampScale are the input's
     pub(crate) sources: Vec<PathBuf>,
     pub(crate) output: PathBuf,
+    /// Whether the output is a WebM file. Its blocks then lie in the order
+    /// of their times, whatever order its sources have them in, and its
+    /// ticks are milliseconds
+    pub(crate) webm: bool,
     /// The output's tracks, in its order
     pub(crate) tracks: Vec<MuxedTrack>,
     pub(crate) title: Edit<String>,
@@ -201,20 +207,36 @@ impl Given {
     }
 }
 
+/// Which read of its file gives a track's packets
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBy {
+    /// The one read of the file in its own order
+    TheFile,
+    /// A reader of the tracks of the file that have this sync
+    Sync(TrackSync),
+    /// A reader of the one track, which is named by its place among the
+    /// output's tracks
+    Track(usize),
+}
+
 /// One read of a file. A file is read once for the tracks that go out in
 /// its own order, shifted ones among them, which the reader's lanes put
 /// where their new times belong. A track the plan reads by itself has a
 /// reader of its own, with the tracks of its file that share its sync: its
 /// new times lie further from where the file has its blocks than the lanes
 /// hold. The merge of the readers by time places it, as mkvmerge places a
-/// synced track
+/// synced track.
+///
+/// Each track of a WebM output has a reader of its own. A WebM file's
+/// blocks never go back in time, and a file may hold its tracks' blocks in
+/// another order than that. The merge of the readers by time puts them in
+/// it
 struct Reader<'w, 'a> {
     file: MatroskaFile<Watched<'w, 'a>>,
     /// The file it reads, by its place among the job's sources
     source: usize,
-    /// The sync of the tracks it reads by themselves. `None` for the
-    /// reader of the tracks that share the read of their file
-    alone: Option<TrackSync>,
+    /// Which of the file's tracks it reads
+    read_by: ReadBy,
     /// Whether it goes by the file's cue points, and sees no block of
     /// another track
     by_cues: bool,
@@ -223,10 +245,17 @@ struct Reader<'w, 'a> {
     turn: Option<Turn>,
 }
 
-/// The reader of `track`: its file, and the sync of the tracks that are
-/// read by themselves with it
-fn reader_of(track: &MuxedTrack) -> (usize, Option<TrackSync>) {
-    (track.source, track.sync.filter(|_| track.alone))
+/// The reader of the track at `place` among the tracks of `job`: its file,
+/// and which read of the file
+fn reader_of(job: &Mux, place: usize) -> (usize, ReadBy) {
+    let track = &job.tracks[place];
+    let read_by = match track.sync.filter(|_| track.alone) {
+        _ if job.webm => ReadBy::Track(place),
+        Some(sync) => ReadBy::Sync(sync),
+        None => ReadBy::TheFile,
+    };
+
+    (track.source, read_by)
 }
 
 /// A track the output keeps, as the mux of its packets needs it
@@ -245,6 +274,8 @@ struct Kept<'a> {
 struct Written {
     /// Its number in the output
     number: TrackNumber,
+    /// The track as the job's messages name it
+    label: String,
     /// Its entry as the output has it, but for what the muxer sets itself
     entry: TrackEntry,
     /// Whether its entry has yet to say what the BlockMores of BlockAddID 4
@@ -278,7 +309,16 @@ impl Written {
             self.unmapped_t35 = false;
         }
 
-        let times = muxer.write(self.number, packet)?;
+        // the muxer names a track by its number in the output, which no
+        // message of the job goes by
+        let times = muxer
+            .write(self.number, packet)
+            .map_err(|error| match error {
+                muxkit::Error::Track { reason, .. } => {
+                    MuxError::Failed(format!("track {} {reason}", self.label))
+                }
+                other => other.into(),
+            })?;
         self.given.add(packet);
         if let Some(tap) = &mut self.tap {
             tap.write(packet, times)?;
@@ -334,20 +374,36 @@ fn of_packet(job: &Mux, source: usize, error: muxkit::Error) -> MuxError {
     }
 }
 
-/// What each reader of `job` reads: a file, and the sync of the tracks it
-/// reads by themselves. The readers of the input come first, and of a
-/// file's readers the one of the tracks that share its read. Where the
-/// turns of two readers come at one time, the first reader's goes first
-fn read_by(job: &Mux) -> Vec<(usize, Option<TrackSync>)> {
-    let mut readers: Vec<(usize, Option<TrackSync>)> = Vec::new();
-    for reader in job.tracks.iter().map(reader_of) {
+/// What each reader of `job` reads: a file, and which of its tracks. Where
+/// the turns of two readers come at one time, the first reader's goes
+/// first.
+///
+/// The readers of the input come first, and of a file's readers the one of
+/// the tracks that share its read. The others keep the order of their
+/// tracks in the output. A WebM job has a reader a track, and they are in
+/// the order of the output's tracks whatever files they read: of two blocks
+/// at one time, the one of the earlier track goes first
+fn read_by(job: &Mux) -> Vec<(usize, ReadBy)> {
+    let mut readers: Vec<(usize, ReadBy)> = Vec::new();
+    for reader in (0..job.tracks.len()).map(|place| reader_of(job, place)) {
         if !readers.contains(&reader) {
             readers.push(reader);
         }
     }
-    readers.sort_by_key(|(source, alone)| (*source, alone.is_some()));
+    if !job.webm {
+        readers.sort_by_key(|(source, read_by)| (*source, *read_by != ReadBy::TheFile));
+    }
 
     readers
+}
+
+/// `error` of a track's entry that the output does not take, with the
+/// track named by the label the job has for it
+fn of_entry(track: &MuxedTrack, error: muxkit::Error) -> MuxError {
+    match error {
+        muxkit::Error::Format(why) => MuxError::Failed(format!("track {}: {why}", track.label)),
+        other => other.into(),
+    }
 }
 
 /// What the tags, the chapters and the entries of `source` name its kept
@@ -389,8 +445,11 @@ fn start<'a, 'w, 'p>(
     };
     options.title = title.filter(|title| !title.is_empty());
     // the input's own scale, so that every time of its tracks passes
-    // unchanged. An extra's times round to it
-    if let Some(scale) = NonZeroU64::new(info.timestamp_scale) {
+    // unchanged. An extra's times round to it. A WebM file counts in
+    // milliseconds, and the times of a finer source round to them
+    if job.webm {
+        options.doc_type = DocType::WebM;
+    } else if let Some(scale) = NonZeroU64::new(info.timestamp_scale) {
         options.timestamp_scale = TimestampScale::Nanos(scale);
     }
     let mut head = Head::new(options);
@@ -399,15 +458,16 @@ fn start<'a, 'w, 'p>(
     // stored. The plan warns of an encoding the probe names
     // (`Warning::KeptEncoded`), and of no other
     for reader in readers.iter_mut() {
-        let read_by = (reader.source, reader.alone);
-        let own = |track: &&MuxedTrack| reader_of(track) == read_by;
-        let numbers: Vec<u64> = (job.tracks.iter().filter(own))
-            .map(|track| track.number)
+        let read_by = (reader.source, reader.read_by);
+        let own: Vec<&MuxedTrack> = (job.tracks.iter().enumerate())
+            .filter(|(place, _)| reader_of(job, *place) == read_by)
+            .map(|(_, track)| track)
             .collect();
+        let numbers: Vec<u64> = own.iter().map(|track| track.number).collect();
         reader.file.read_tracks(&numbers);
         let mut as_stored = Vec::new();
         for (number, reason) in reader.file.refused_encodings() {
-            let planned = job.tracks.iter().filter(own).find(|t| t.number == number);
+            let planned = own.iter().find(|t| t.number == number);
             let Some(track) = planned else {
                 continue;
             };
@@ -431,8 +491,8 @@ fn start<'a, 'w, 'p>(
 
         // a reader of tracks by themselves goes straight to their blocks
         // where the file's cue points list each one
-        if reader.alone.is_some() && !how.walked.contains(&reader.source) {
-            let counted = (job.tracks.iter().filter(own)).map(|track| {
+        if reader.read_by != ReadBy::TheFile && !how.walked.contains(&reader.source) {
+            let counted = own.iter().map(|track| {
                 let mut entries = reader.file.tracks().iter();
                 let entry = entries.find(|entry| entry.number() == Some(track.number))?;
                 Some((track.number, subtitle_blocks_counted(&reader.file, entry)?))
@@ -446,8 +506,8 @@ fn start<'a, 'w, 'p>(
     }
 
     let mut tracks = Vec::with_capacity(job.tracks.len());
-    for track in &job.tracks {
-        let of_track = |reader: &Reader| (reader.source, reader.alone) == reader_of(track);
+    for (place, track) in job.tracks.iter().enumerate() {
+        let of_track = |reader: &Reader| (reader.source, reader.read_by) == reader_of(job, place);
         let gone = || MuxError::Failed(format!("the source no longer has track {}", track.label));
         let place = readers.iter().position(of_track).ok_or_else(gone)?;
         let lane = readers[place].lanes.lane_of(track.sync);
@@ -494,7 +554,8 @@ fn start<'a, 'w, 'p>(
             entry.set_uid(track.uid);
         }
 
-        let number = head.add_track(entry.clone())?;
+        let number = head.add_track(entry.clone());
+        let number = number.map_err(|error| of_entry(track, error))?;
         // verify expects the plan's UID of each track
         if head.track_uid(number) != Some(track.uid) {
             return Err(MuxError::Failed(format!(
@@ -502,7 +563,10 @@ fn start<'a, 'w, 'p>(
                 track.label
             )));
         }
-        let webm = reader.file.doc_type() == DocType::WebM;
+        // a WebM file's entries do not say what the BlockMores of
+        // BlockAddID 4 hold, and a reader of one does not ask
+        let from_webm = reader.file.doc_type() == DocType::WebM;
+        let unmapped_t35 = from_webm && !job.webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID);
         let codec_id = entry.child(id::CODEC_ID).unwrap_or_default();
         let vobsub = codec_id.strip_suffix(b"\0").unwrap_or(codec_id) == VOBSUB_CODEC_ID;
         let synced = track.sync.map(|sync| match vobsub {
@@ -516,7 +580,8 @@ fn start<'a, 'w, 'p>(
             synced,
             written: Written {
                 number,
-                unmapped_t35: webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID),
+                label: track.label.clone(),
+                unmapped_t35,
                 entry,
                 given: Given::default(),
                 tap,
@@ -556,11 +621,18 @@ fn start<'a, 'w, 'p>(
     // the clusters
     let chapters = input.chapters().filter(|_| job.keep_chapters).cloned();
     if let Some(mut chapters) = chapters {
-        let edited = chapters.retain_tracks(&kept_uids).and_then(|()| {
-            let mut renamed = changed(&named).into_iter();
-            renamed.try_for_each(|(from, to)| chapters.retarget_track(from, to))
-        });
-        match edited {
+        let mut edit = || {
+            chapters.retain_tracks(&kept_uids)?;
+            for (from, to) in changed(&named) {
+                chapters.retarget_track(from, to)?;
+            }
+            match job.webm {
+                true => chapters.retain_webm_elements(),
+                false => Ok(()),
+            }
+        };
+        match edit() {
+            Ok(()) if chapters.is_empty() => {}
             Ok(()) => head.set_chapters(chapters),
             Err(error) => warnings.push(format!(
                 "the source's chapters do not read, and are left out: {error}"
@@ -577,6 +649,9 @@ fn start<'a, 'w, 'p>(
             tag.retain_attachments(&kept_files)?;
             for (from, to) in changed(&named) {
                 tag.retarget_track(from, to)?;
+            }
+            if job.webm {
+                tag.retain_webm_elements()?;
             }
             Ok(tag)
         });
@@ -597,6 +672,9 @@ fn start<'a, 'w, 'p>(
                 let mut of_tracks = tag.of_tracks(&uids)?;
                 for (from, to) in changed(&named) {
                     of_tracks.retarget_track(from, to)?;
+                }
+                if job.webm {
+                    of_tracks.retain_webm_elements()?;
                 }
                 Ok(of_tracks)
             });
@@ -855,12 +933,12 @@ fn written(
     let watch = Watch::new(cancel, len, progress);
     // each reader buffers its own reads
     let mut readers = Vec::with_capacity(files.len());
-    for (file, (source, alone)) in files.into_iter().zip(read_by) {
+    for (file, (source, read_by)) in files.into_iter().zip(read_by) {
         let opened = MatroskaFile::open(Watched::new(file, &watch));
         readers.push(Reader {
             file: opened.map_err(|error| of_source(job, source, error))?,
             source,
-            alone,
+            read_by,
             by_cues: false,
             lanes: Lanes::new(job.most_held_bytes),
             turn: None,
@@ -1037,13 +1115,24 @@ fn merge<W: io::Write + Seek>(
                         Some(synced) => synced.packet(&packet).map_err(named)?,
                         None => Some(packet),
                     };
-                    match (placed, read) {
-                        (Some(packet), Turn::Hold { .. }) => {
+                    // a lace that a sync cuts at 0 starts with its first
+                    // frame that is kept, later than the turn it was read
+                    // on. It waits in its lane for the turn of that time
+                    let lands_after = |packet: &Packet<'_>, turn: i128| {
+                        i128::try_from(packet.time.as_nanos()).is_ok_and(|lands| lands > turn)
+                    };
+                    let waits = match (&placed, read) {
+                        (Some(_), Turn::Hold { .. }) => true,
+                        (Some(packet), Turn::Read { time }) => lands_after(packet, time),
+                        _ => false,
+                    };
+                    match placed {
+                        Some(packet) if waits => {
                             let held = lanes.hold(*lane, index, &packet);
                             held.map_err(|why| of_source(job, source, MuxError::Failed(why)))?;
                         }
-                        (Some(packet), _) => written.write(muxer, &packet)?,
-                        (None, _) => {}
+                        Some(packet) => written.write(muxer, &packet)?,
+                        None => {}
                     }
                 }
             }

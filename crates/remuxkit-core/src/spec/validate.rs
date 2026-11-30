@@ -15,6 +15,8 @@ use super::{
     TrackSync, TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu,
     container_refuses_encode, default_layout, same_path,
 };
+use muxkit::encoding::unread_encoding;
+
 use crate::backends::mkvmerge;
 use crate::changes::{Change, changes};
 use crate::dovi;
@@ -489,6 +491,12 @@ pub enum SpecError {
     #[error("track {track} is {codec}, which a WebM file does not hold")]
     NotInWebm { track: TrackRef, codec: String },
 
+    /// WebM has no ContentCompression, and remuxkit undoes zlib and header
+    /// stripping alone. `encoding` says what the track is, as
+    /// `is compressed with bzlib`
+    #[error("track {track} {encoding}, which a WebM file does not hold")]
+    CompressedInWebm { track: TrackRef, encoding: String },
+
     /// The output would carry profile 7 RPUs, and an encode holds the
     /// base layer only. `codec` is the encode's
     #[error(
@@ -529,7 +537,7 @@ pub enum SpecError {
     )]
     BakeDolbyVisionTarget { track: TrackRef, codec: VideoCodec },
 
-    /// mkvmerge leaves the record out of a WebM file. Players find Dolby
+    /// A WebM file holds no Dolby Vision record. Players find Dolby
     /// Vision by its record
     #[error(
         "track {track} goes into a WebM file, which holds no Dolby Vision record: remove its Dolby Vision or write Matroska"
@@ -812,8 +820,21 @@ impl RemuxSpec {
                 let codec = codec.to_owned();
                 errors.push(SpecError::NotInWebm { track, codec });
             }
-            // a copy keeps its RPUs, and mkvmerge leaves the record out of a
-            // WebM file
+            // a track that stays compressed is stored so in the output
+            // (`Warning::KeptEncoded`), and WebM has no compression
+            let stays_compressed = |common: &TrackCommon| {
+                let mut compressions = common.content_encodings.iter().filter(|e| e.kind == 0);
+                compressions.find_map(|e| unread_encoding(e.kind, e.algorithm))
+            };
+            if webm
+                && !track.is_derived()
+                && self.transform(track).is_none_or(|i| i.encode().is_none())
+                && let Some((_, common)) = known.get(&track.base())
+                && let Some(encoding) = stays_compressed(common)
+            {
+                errors.push(SpecError::CompressedInWebm { track, encoding });
+            }
+            // a copy keeps its RPUs, and a WebM file holds no record
             let video = probes.get(track.source).and_then(|p| p.video(track.id));
             let set = self.transform(track).and_then(Intents::video);
             if let Some(video) = video
@@ -1152,8 +1173,8 @@ impl RemuxSpec {
                         errors.push(SpecError::TransformMp4CarryRefused { track, refusal });
                         continue;
                     }
-                    // mkvmerge leaves the record out of a WebM file. A
-                    // removal writes no RPUs into the track
+                    // a WebM file holds no record. A removal writes no RPUs
+                    // into the track
                     let refused_by_webm = (set.dolby_vision.as_ref())
                         .is_some_and(|dv| webm_rules_out(dv.target, video, Some(set), into_webm));
                     let encoded = set.encode.is_some();
@@ -1421,7 +1442,8 @@ fn target_choices(
 /// A day. A longer shift moves a track away from any film
 const SYNC_SHIFT_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The codecs mkvmerge writes into a WebM file
+/// The CodecIDs of the tracks a WebM file holds, as remuxkit's muxer and
+/// mkvmerge write one
 const WEBM_CODECS: &[&str] = &["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", "A_OPUS"];
 
 /// Whether `path` ends in a separator, `.` or `..`
@@ -3223,6 +3245,50 @@ mod tests {
         };
         assert_eq!(validated("out.webm"), Err(vec![refused]));
         assert_eq!(validated("out.mkv"), Ok(()));
+    }
+
+    /// WebM has no ContentCompression. remuxkit undoes zlib and header
+    /// stripping, so such a track goes into a WebM file plain. A track it
+    /// keeps as it is stored is refused by what it is, where a Matroska
+    /// output takes it with a warning
+    #[test]
+    fn a_track_that_stays_compressed_is_refused_in_webm() {
+        use crate::probe::TrackEncoding;
+        let stored_under = |algorithm: u64| {
+            let mut track = coded(video(0), "V_VP9");
+            let common = track.common_mut().unwrap();
+            common.content_encodings = vec![TrackEncoding { kind: 0, algorithm }];
+            let mut probe = info(vec![track]);
+            probe.container.format = Some("matroska,webm".to_owned());
+            probe
+        };
+        let validated = |probe: &MediaInfo, output: &str| {
+            let spec = RemuxSpec::keeping_all(probe, "in.mkv", output);
+            spec.validate(&plan_context(probe))
+        };
+
+        let bzlib = stored_under(1);
+        let refused = SpecError::CompressedInWebm {
+            track: TrackRef::input(0),
+            encoding: "is compressed with bzlib".to_owned(),
+        };
+        assert_eq!(
+            refused.to_string(),
+            "track 0 is compressed with bzlib, which a WebM file does not hold"
+        );
+        assert_eq!(validated(&bzlib, "out.webm"), Err(vec![refused]));
+        assert_eq!(validated(&bzlib, "out.mkv"), Ok(()));
+        // zlib, and header stripping
+        assert_eq!(validated(&stored_under(0), "out.webm"), Ok(()));
+        assert_eq!(validated(&stored_under(3), "out.webm"), Ok(()));
+        // an encrypted track is WebM's own, and is none of this rule's
+        let mut encrypted = stored_under(0);
+        let common = encrypted.tracks[0].common_mut().unwrap();
+        common.content_encodings = vec![TrackEncoding {
+            kind: 1,
+            algorithm: 0,
+        }];
+        assert_eq!(validated(&encrypted, "out.webm"), Ok(()));
     }
 
     #[test]

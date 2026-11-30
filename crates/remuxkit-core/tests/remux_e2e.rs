@@ -79,6 +79,35 @@ async fn synthesize(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
     input
 }
 
+/// Two seconds of test pattern as AV1 with an Opus track, in a Matroska
+/// file: tracks that a WebM file holds
+async fn synthesize_for_webm(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
+    let input = dir.join("input.mkv");
+    // the encoder writes its settings to the terminal at any other level
+    let status = ffmpeg
+        .command()
+        .env("SVT_LOG", "1")
+        .args(["-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x240:rate=25",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .args(["-map", "0:v", "-map", "1:a"])
+        .args(["-c:v", "libsvtav1", "-preset", "11", "-c:a", "libopus"])
+        .args(["-metadata", "title=Synthetic Source"])
+        .args(["-metadata:s:a:0", "language=eng"])
+        .arg(&input)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+
+    assert!(status.success(), "ffmpeg generates the input for WebM");
+    input
+}
+
 /// Two seconds of test pattern with an AC-3 track and an SRT track, both
 /// English; the SRT source file is removed so the directory stays countable
 async fn synthesize_with_subtitle(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
@@ -663,6 +692,93 @@ async fn webm_output_enforces_webm_compliance() {
         !dir.join("out.webm").exists() && !dir.join("out.webm.remuxkit-tmp").exists(),
         "nothing may be left behind"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.webm` output of tracks WebM holds is written by remuxkit's muxer in
+/// one step and verifies clean, as it is and with its audio moved. The
+/// file says that it is a WebM file, counts in milliseconds, and has its
+/// blocks in the order of their times, which the WebM guidelines ask of a
+/// muxer
+#[tokio::test]
+async fn a_webm_output_is_written_in_time_order_and_verifies() {
+    use muxkit::{DocType, MatroskaFile};
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("webm-written");
+    let input = synthesize_for_webm(&tools.ffmpeg, &dir).await;
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+
+    for (name, shift_ms) in [("plain.webm", None), ("moved.webm", Some(300))] {
+        let output = dir.join(name);
+        let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+        if let Some(shift_ms) = shift_ms {
+            spec.transforms.push(TrackTransform {
+                track: TrackRef::input(1),
+                intents: Intents::Audio(AudioIntents {
+                    sync: Some(TrackSync {
+                        shift_ms,
+                        stretch: None,
+                    }),
+                    encode: None,
+                }),
+            });
+        }
+
+        let mut running = job::run(&tools, &spec);
+        let mut events = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            events.push(event);
+        }
+        let report = running.wait().await.unwrap();
+        assert!(
+            matches!(report.outcome, JobOutcome::Success),
+            "{name}: {:?}",
+            report.outcome
+        );
+        assert!(
+            matches!(report.verification, Verification::Clean),
+            "{name}: {:?}",
+            report.verification
+        );
+        assert_eq!(steps_announced(&events), [0], "{name}: the muxer's step");
+
+        let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+        assert_eq!(written.doc_type(), DocType::WebM, "{name}");
+        assert_eq!(written.info().timestamp_scale, 1_000_000, "{name}");
+        // the file is the muxer's, and not mkvmerge's
+        let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+        assert!(muxing_app.starts_with("muxkit "), "{name}: {muxing_app}");
+        let mut times = Vec::new();
+        let mut of_audio = Vec::new();
+        while let Some((number, packet)) = written.next_packet().unwrap() {
+            times.push(packet.time);
+            if number == 2 {
+                of_audio.push(packet.time);
+            }
+        }
+        assert!(times.len() > 100, "{name}: {} packets", times.len());
+        assert!(times.is_sorted(), "{name}: a block goes back in time");
+        // the audio starts where the shift puts its first packet, which
+        // the source has within a frame of 0
+        let moved = std::time::Duration::from_millis(shift_ms.unwrap_or(0) as u64);
+        let a_frame = std::time::Duration::from_millis(25);
+        assert!(
+            of_audio[0] >= moved && of_audio[0] < moved + a_frame,
+            "{name}: {:?}",
+            of_audio[0]
+        );
+
+        let probed = probe::probe_with(&tools, &output).await.unwrap();
+        let codecs: Vec<&str> = (probed.selectable())
+            .map(|(_, common)| common.codec.as_str())
+            .collect();
+        assert_eq!(codecs, ["av1", "opus"], "{name}");
+        assert_eq!(probed.container.title.as_deref(), Some("Synthetic Source"));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

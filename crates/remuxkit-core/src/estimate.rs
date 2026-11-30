@@ -211,22 +211,24 @@ mod tests {
     /// A file the muxer writes holds every track plain. A track stored
     /// under zlib grows by about half the size its statistics count, which
     /// is its plain size. A bzlib track stays as it is stored, and so does
-    /// every track of a file mkvmerge writes
+    /// every track of a file mkvmerge writes, as it writes each one whose
+    /// input is no Matroska file
     #[test]
     fn a_track_that_comes_out_inflated_counts_for_what_it_grows_by() {
         use crate::probe::TrackEncoding;
         let compressed = |algorithm| TrackEncoding { kind: 0, algorithm };
-        let with_subtitles = |algorithm| {
+        let in_a_file_of = |format: &str, algorithm| {
             let mut pgs = subtitle(3);
             let common = pgs.common_mut().unwrap();
             common.size_bytes = Some(30_000_000);
             common.content_encodings = vec![compressed(algorithm)];
             let mut probe = probe();
             probe.tracks.push(pgs);
-            probe.container.format = Some("matroska,webm".to_owned());
+            probe.container.format = Some(format.to_owned());
             crate::testing::number_as_mkvmerge(&mut probe);
             probe
         };
+        let with_subtitles = |algorithm| in_a_file_of("matroska,webm", algorithm);
         let output_of = |probe: &MediaInfo, to: &str| {
             let spec = RemuxSpec::keeping_all(probe, "in.mkv", to);
             estimate(&spec, &plan_context(probe)).output_bytes
@@ -234,7 +236,10 @@ mod tests {
 
         let zlib = with_subtitles(0);
         assert_eq!(output_of(&zlib, "out.mkv"), Some(2_165_000_000));
-        assert_eq!(output_of(&zlib, "out.webm"), Some(2_150_000_000));
+        assert_eq!(
+            output_of(&in_a_file_of("mpegts", 0), "out.mkv"),
+            Some(2_150_000_000)
+        );
         assert_eq!(
             output_of(&with_subtitles(1), "out.mkv"),
             Some(2_150_000_000)

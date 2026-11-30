@@ -47,7 +47,7 @@ pub(crate) async fn run(
     }
     probing.finish_and_clear();
 
-    // mkvmerge writes a WebM file for a `.webm` name
+    // a `.webm` name gets a WebM file
     let matroska = ["mkv", "mka", "mks", "mk3d", "webm"];
     let named = output
         .as_deref()

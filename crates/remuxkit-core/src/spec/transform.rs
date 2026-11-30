@@ -1304,7 +1304,7 @@ pub fn encode_rules_out(
 
 /// Whether a WebM output refuses `target` for `video`, whose intents are
 /// `intents`. `into_webm` says whether the output is a WebM file that keeps
-/// the track. mkvmerge writes no Dolby Vision record into one. So a WebM
+/// the track. A WebM file holds no Dolby Vision record. So a WebM
 /// file takes no RPUs that a pass writes into an AV1 track, and a removal
 /// alone runs (`SpecError::DolbyVisionInWebm`)
 pub fn webm_rules_out(
@@ -1321,7 +1321,7 @@ pub fn webm_rules_out(
 /// Whether a WebM output refuses the copy of `video`, whose intents are
 /// `intents`. `into_webm` says whether the output is a WebM file that keeps
 /// the track. A copy without a Dolby Vision intent keeps the track's RPUs
-/// in its frames. mkvmerge writes no Dolby Vision record into a WebM file.
+/// in its frames. A WebM file holds no Dolby Vision record.
 /// So a WebM file takes no copy of an AV1 track with Dolby Vision, and a
 /// removal runs (`SpecError::DolbyVisionInWebm`)
 pub(crate) fn webm_rules_out_copy(
@@ -1341,7 +1341,7 @@ pub(crate) fn webm_rules_out_copy(
 /// keeps the track. False when the track is encoded and the pass cannot
 /// carry RPUs across the encode.
 ///
-/// mkvmerge leaves the Dolby Vision record out of a WebM file. An encode
+/// A WebM file holds no Dolby Vision record. An encode
 /// then leaves the track's own RPUs out too. Validation refuses any other
 /// RPUs there
 pub fn carries_rpu(
@@ -1363,8 +1363,8 @@ pub fn carries_rpu(
 
 /// Whether the encode that `intents` asks of `video` carries the track's
 /// own RPUs. `container` is the file the track is in. `into_webm` says
-/// whether the output is a WebM file that keeps the track. mkvmerge leaves
-/// the Dolby Vision record out of a WebM file, so an encode leaves the
+/// whether the output is a WebM file that keeps the track. A WebM file
+/// holds no Dolby Vision record, so an encode leaves the
 /// track's own RPUs out of it too. True when `intents` asks for no encode
 pub(crate) fn encode_carries_own_rpus(
     video: &VideoTrack,

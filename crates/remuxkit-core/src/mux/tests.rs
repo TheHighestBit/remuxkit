@@ -170,6 +170,7 @@ pub(super) fn job(dir: &Path, source: &[u8]) -> Mux {
     Mux {
         sources: vec![input],
         output: dir.join("out.mkv"),
+        webm: false,
         tracks: vec![kept(1, 101), kept(2, 102), kept(3, 103)],
         title: Edit::Keep,
         keep_chapters: true,
@@ -529,7 +530,7 @@ fn a_zlib_track_comes_out_plain_and_a_bzlib_track_as_it_is_stored() {
 
 /// A file of one video track, numbered 1 with the UID 101, whose two
 /// blocks each have a BlockMore of BlockAddID 4, under `doc_type`
-fn file_with_t35_additions(doc_type: &str) -> Vec<u8> {
+pub(super) fn file_with_t35_additions(doc_type: &str) -> Vec<u8> {
     let additions = || {
         let more = vec![
             Element::uint(id::BLOCK_ADD_ID, 4),

@@ -23,6 +23,8 @@ mod reader_rules;
 mod remux;
 #[path = "spec/several_sources.rs"]
 mod several_sources;
+#[path = "spec/webm.rs"]
+mod webm;
 
 use std::fs;
 use std::path::{Path, PathBuf};

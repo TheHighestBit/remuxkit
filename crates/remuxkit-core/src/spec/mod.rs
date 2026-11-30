@@ -132,8 +132,8 @@ impl Destination {
 pub enum WrittenInto {
     /// A Matroska file written anew. It records the track's Dolby Vision
     Matroska,
-    /// A WebM file written anew. mkvmerge writes no Dolby Vision record
-    /// into one
+    /// A WebM file written anew. It holds no Dolby Vision record: neither
+    /// remuxkit's muxer nor mkvmerge writes one into it
     Webm,
     /// No container written anew: a file of the track's own, such as its
     /// stream or its RPUs alone. Neither holds a record
@@ -607,8 +607,8 @@ impl RemuxSpec {
         }
     }
 
-    /// Whether a WebM file written anew keeps `track`. mkvmerge writes no
-    /// Dolby Vision record into one
+    /// Whether a WebM file written anew keeps `track`. Such a file holds
+    /// no Dolby Vision record
     pub fn keeps_in_webm(&self, track: TrackRef) -> bool {
         self.written_into(track) == WrittenInto::Webm
     }

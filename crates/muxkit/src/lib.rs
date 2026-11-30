@@ -36,6 +36,7 @@ mod tags;
 pub mod testing;
 mod track_start;
 mod tracks;
+mod webm;
 
 use std::io;
 
@@ -160,7 +161,8 @@ pub enum Error {
     /// gave breaks the rules of the call
     #[error("{0}")]
     Format(String),
-    /// A reader cannot give a block of the track of TrackNumber `number`.
+    /// A reader cannot give a block of the track of TrackNumber `number`,
+    /// or a muxer cannot take a packet of the output's track `number`.
     /// `reason` says what the track is or has, as `has data that does not
     /// inflate`
     #[error("track {number} {reason}")]

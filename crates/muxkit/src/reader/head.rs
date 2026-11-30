@@ -10,7 +10,7 @@ use crate::tags::{
     TagEdits, named_tracks, of_tracks, retargeted, simple_tags_of_track, without_targets,
 };
 use crate::tracks::{write_chapter_child, write_retargeted_chapter_child};
-use crate::{Error, id};
+use crate::{Error, id, webm};
 
 /// The children of `data` that read, as the bytes they take, and why the
 /// rest does not read. An element whose children all read has no such
@@ -189,6 +189,23 @@ impl Chapters {
         Ok(())
     }
 
+    /// Keeps of the chapters what a WebM file holds: each edition's
+    /// chapters with their UIDs, their times and their names. What says
+    /// that an edition is ordered, hidden or the default goes, and so does
+    /// what says that a chapter is hidden, is disabled or belongs to a
+    /// track. A WebM file's muxer does this itself. Fails for chapters
+    /// that do not read
+    pub fn retain_webm_elements(&mut self) -> Result<(), Error> {
+        self.data = webm::chapters(&self.data)?;
+
+        Ok(())
+    }
+
+    /// Whether the Chapters hold no edition
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     /// Gives each ChapterTrackUID of `from` the value `to`, for a track
     /// whose TrackUID the output changes. Fails for chapters that do not
     /// read that far
@@ -304,6 +321,17 @@ impl Tags {
     /// TrackUID the output changes
     pub fn retarget_track(&mut self, from: u64, to: u64) -> Result<(), Error> {
         self.data = retargeted(&self.data, from, to)?;
+
+        Ok(())
+    }
+
+    /// Keeps of the Tags what a WebM file holds. A SimpleTag inside a
+    /// SimpleTag goes. A Tag that names an edition, a chapter or an
+    /// attachment is left out: WebM has no element that names one, and
+    /// without it the Tag would describe the whole file. A WebM file's
+    /// muxer does this itself. Fails for a Tag that does not read
+    pub fn retain_webm_elements(&mut self) -> Result<(), Error> {
+        self.data = webm::tags(&self.data)?;
 
         Ok(())
     }

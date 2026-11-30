@@ -171,7 +171,8 @@ fn read(tag: Child<'_>) -> Option<Read<'_>> {
 
 /// `tags`, the Tag elements of a file, with the statistics of `tracks` in
 /// place of those the tags hold, as mkvmerge writes them. Each track is
-/// its UID and what its blocks add up to.
+/// its UID and what its blocks add up to. Without a `writer` the tags lose
+/// the statistics they hold, and get none.
 ///
 /// - A track's statistics go to the end of the Tag that describes the
 ///   track alone, and to a new Tag where there is none.
@@ -181,7 +182,11 @@ fn read(tag: Child<'_>) -> Option<Read<'_>> {
 ///   it. A Tag left with none is left out.
 /// - A Tag that does not read is written as it is. The file is written by
 ///   then, and no Tag is worth it
-pub(super) fn with_statistics(tags: &[u8], tracks: &[(u64, Counted)], writer: Writer) -> Vec<u8> {
+pub(super) fn with_statistics(
+    tags: &[u8],
+    tracks: &[(u64, Counted)],
+    writer: Option<Writer>,
+) -> Vec<u8> {
     let elements = children(tags).unwrap_or_default();
     let read: Vec<Option<Read>> = (elements.iter())
         .map(|tag| read(*tag).filter(|_| tag.header.id == id::TAG))
@@ -239,6 +244,7 @@ pub(super) fn with_statistics(tags: &[u8], tracks: &[(u64, Counted)], writer: Wr
             .first()
             .filter(|uid| alone && !given.contains(uid));
         let counted = takes.and_then(|uid| tracks.iter().find(|(track, _)| track == uid));
+        let counted = counted.zip(writer);
         let kept = |name: &[u8]| !replaced(&described, name);
         let source_id = tag
             .simple
@@ -261,7 +267,7 @@ pub(super) fn with_statistics(tags: &[u8], tracks: &[(u64, Counted)], writer: Wr
                 }
                 Rebuilt::Child(child) => out.extend_from_slice(child.bytes),
                 Rebuilt::End => {
-                    if let Some((_, counted)) = counted {
+                    if let Some(((_, counted), writer)) = counted {
                         write_statistics(out, counted, writer, source_id);
                     }
                 }
@@ -272,12 +278,15 @@ pub(super) fn with_statistics(tags: &[u8], tracks: &[(u64, Counted)], writer: Wr
             Ok(header) => {
                 header.write(&mut out);
                 out.extend(body);
-                given.extend(counted.map(|(uid, _)| *uid));
+                given.extend(counted.map(|((uid, _), _)| *uid));
             }
             Err(_) => out.extend_from_slice(element.bytes),
         }
     }
 
+    let Some(writer) = writer else {
+        return out;
+    };
     for (uid, counted) in tracks.iter().filter(|(uid, _)| !given.contains(uid)) {
         let mut targets = Vec::new();
         write_uint(&mut targets, id::TARGET_TYPE_VALUE, TRACK_LEVEL);

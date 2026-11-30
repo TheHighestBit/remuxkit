@@ -17,16 +17,16 @@ use crate::spec::{
 };
 
 /// Whether remuxkit's own muxer writes the output of `spec`. It does for a
-/// new Matroska file whose every kept track is a Matroska file's own, the
-/// input's or an extra's, as the file has it or with its times corrected.
-/// A converted or an encoded track, a track of a file that is no Matroska
-/// file and a WebM output keep the route they have
+/// new Matroska or WebM file whose every kept track is a Matroska file's
+/// own, the input's or an extra's, as the file has it or with its times
+/// corrected. A converted or an encoded track and a track of a file that is
+/// no Matroska file keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
-    let (Destination::NewFile { path }, Some(input)) = (&spec.destination, probes.first()) else {
+    let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
     };
     // the input gives the output's title, chapters and attachments
-    if mkvmerge::wants_webm(path) || !input.container.is_matroska() {
+    if !input.container.is_matroska() {
         return false;
     }
     // the copy writes the file where it also converts or encodes for it
@@ -323,6 +323,7 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
     let mux = Mux {
         sources: spec.sources().map(Path::to_owned).collect(),
         output: output.to_owned(),
+        webm: mkvmerge::wants_webm(spec.target()),
         tracks,
         title: rewrite::title_edit(&changes(spec, context)),
         keep_chapters: spec.keep_chapters,
@@ -428,7 +429,7 @@ mod tests {
         assert!(taken(&dropped, &probes), "a transform of a dropped track");
 
         let webm = edited(&|s| s.destination = Destination::new_file("out.webm"));
-        assert!(!taken(&webm, &probes), "a WebM output");
+        assert!(taken(&webm, &probes), "a WebM output");
         let in_place = edited(&|s| s.destination = Destination::InPlace);
         assert!(!taken(&in_place, &probes), "an edit in place");
         let sync = edited(&|s| s.transforms.push(synced(TrackRef::input(1))));
@@ -813,6 +814,48 @@ mod tests {
             })
             .collect();
         assert_eq!(bounds, [4 * HELD_BUDGET]);
+    }
+
+    /// The name of the output says which kind of file the mux writes: a
+    /// WebM file for `.webm` in any case, and a Matroska file for the rest
+    #[test]
+    fn the_mux_of_a_webm_name_writes_a_webm_file() {
+        let probe = film();
+        let context = plan_context(&probe);
+        let webm_of = |output: &str| -> Vec<bool> {
+            let spec = RemuxSpec::keeping_all(&probe, "in.mkv", output);
+            let graph = compile(&spec, &context, anchor(&spec));
+            let steps = graph.order().unwrap().into_iter();
+            steps
+                .filter_map(|ix| match &graph[ix].step {
+                    Step::Mux(mux) => Some(mux.webm),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(webm_of("out.webm"), [true]);
+        assert_eq!(webm_of("out.WebM"), [true]);
+        assert_eq!(webm_of("out.mkv"), [false]);
+        assert_eq!(webm_of("out.webm.mkv"), [false]);
+
+        // the plan's debug print says which kind, on the line after the
+        // tracks
+        let lines_of = |output: &str| {
+            let spec = RemuxSpec::keeping_all(&probe, "in.mkv", output);
+            let graph = compile(&spec, &context, anchor(&spec));
+            let mut muxes = graph.order().unwrap().into_iter();
+            let mux = muxes.find_map(|ix| match &graph[ix].step {
+                Step::Mux(mux) => Some(crate::ops::graph::mux_lines(mux)),
+                _ => None,
+            });
+            mux.unwrap()
+        };
+        assert_eq!(
+            lines_of("out.webm"),
+            ["tracks 1 2 3 4", "as WebM, each track read by itself"]
+        );
+        assert_eq!(lines_of("out.mkv"), ["tracks 1 2 3 4"]);
     }
 
     /// Verify expects the UID the plan drew for a track, at the track's

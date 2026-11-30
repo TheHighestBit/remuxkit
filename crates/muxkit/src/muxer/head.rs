@@ -6,14 +6,14 @@ use std::time::SystemTime;
 use crate::ebml::{Header, children, read_float, read_uint, write_element, write_uint};
 use crate::id::{self, Id};
 use crate::info::date_utc;
-use crate::{Chapters, Error, Tags, TrackEntry};
+use crate::{Chapters, DocType, Error, Tags, TrackEntry, webm};
 
 /// MuxingApp: the library that wrote the file
 const MUXING_APP: &str = concat!("muxkit ", env!("CARGO_PKG_VERSION"));
 
-/// The nanoseconds one tick lasts in a file with a video track, and
-/// Matroska's default
-const MILLISECOND: u64 = 1_000_000;
+/// The nanoseconds one tick lasts in a file with a video track and in a
+/// WebM file, and Matroska's default
+pub(super) const MILLISECOND: u64 = 1_000_000;
 
 /// The most bytes an attachment holds. An element's size counts to 2^56 -
 /// 2 (RFC 8794, 6.1), and the AttachedFile and the Attachments around the
@@ -39,6 +39,22 @@ pub enum TimestampScale {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MuxerOptions {
+    /// `DocType::WebM` writes a file by the WebM guidelines, which hold a
+    /// muxer to more than RFC 9559 does.
+    ///
+    /// - A track is VP8, VP9 or AV1 video, or Vorbis or Opus audio. Any
+    ///   other is refused.
+    /// - A tick lasts a millisecond, and a `timestamp_scale` of anything
+    ///   else is refused.
+    /// - No block lies before the block written ahead of it. A packet that
+    ///   would is refused, so the caller gives the packets of all tracks
+    ///   in the order of their times.
+    /// - The file has no SegmentUUID, no BlockAdditionMapping, no
+    ///   statistics tags and no CodecState, and a DisplayUnit of pixels.
+    ///   Its entries, its chapters and its tags lose the elements WebM
+    ///   lists as unsupported, and a BlockGroup the children no field of
+    ///   a packet names.
+    pub doc_type: DocType,
     /// WritingApp. MuxingApp names this crate
     pub writing_app: String,
     pub title: Option<String>,
@@ -48,7 +64,7 @@ pub struct MuxerOptions {
     pub segment_uuid: Option<[u8; 16]>,
     pub timestamp_scale: TimestampScale,
     /// Whether every track gets statistics tags, in place of any its tags
-    /// hold
+    /// hold. A WebM file gets none, and loses those its tags hold
     pub statistics: bool,
     /// The bytes of Void after Info and after Tracks, for edits in place.
     /// The muxer leaves that many or a few more
@@ -56,10 +72,11 @@ pub struct MuxerOptions {
 }
 
 impl MuxerOptions {
-    /// A file dated now, with statistics, 1024 bytes of room and a
-    /// TimestampScale by its tracks
+    /// A Matroska file dated now, with statistics, 1024 bytes of room and
+    /// a TimestampScale by its tracks
     pub fn new(writing_app: impl Into<String>) -> MuxerOptions {
         MuxerOptions {
+            doc_type: DocType::Matroska,
             writing_app: writing_app.into(),
             title: None,
             date: Some(SystemTime::now()),
@@ -165,8 +182,15 @@ impl Head {
 
     /// Adds a track after the tracks added so far. Its TrackNumber is
     /// written anew. Its UID is kept, or drawn when it has none, has 0, or
-    /// an earlier track has it
+    /// an earlier track has it.
+    ///
+    /// Fails for a track of a codec that a WebM file does not hold, and
+    /// for one whose frames are stored compressed, where the head is a
+    /// WebM file's
     pub fn add_track(&mut self, mut entry: TrackEntry) -> Result<TrackNumber, Error> {
+        if self.options.doc_type == DocType::WebM {
+            webm::fit_entry(&mut entry)?;
+        }
         let number = self.tracks.len() as u64 + 1;
         let uid = match entry.uid() {
             Some(uid) if uid != 0 && !self.has_track_uid(uid) => uid,
@@ -362,16 +386,20 @@ fn sampling_frequency(entry: &TrackEntry) -> f64 {
     rate.filter(|rate| rate.is_finite()).unwrap_or(8000.0)
 }
 
-/// The EBML header of a Matroska file of `version`. A reader of version 2
-/// reads what the muxer writes: nothing in it needs a later one to be
-/// played
-pub(super) fn write_ebml_header(out: &mut Vec<u8>, version: u64) {
+/// The EBML header of a file of `doc_type` and `version`. A reader of
+/// version 2 reads what the muxer writes: nothing in it needs a later one
+/// to be played
+pub(super) fn write_ebml_header(out: &mut Vec<u8>, doc_type: DocType, version: u64) {
+    let doc_type: &[u8] = match doc_type {
+        DocType::Matroska => b"matroska",
+        DocType::WebM => b"webm",
+    };
     let mut fields = Vec::new();
     write_uint(&mut fields, id::EBML_VERSION, 1);
     write_uint(&mut fields, id::EBML_READ_VERSION, 1);
     write_uint(&mut fields, id::EBML_MAX_ID_LENGTH, 4);
     write_uint(&mut fields, id::EBML_MAX_SIZE_LENGTH, 8);
-    write_element(&mut fields, id::DOC_TYPE, b"matroska");
+    write_element(&mut fields, id::DOC_TYPE, doc_type);
     write_uint(&mut fields, id::DOC_TYPE_VERSION, version);
     write_uint(&mut fields, id::DOC_TYPE_READ_VERSION, 2);
     write_element(out, id::EBML, &fields);
@@ -413,7 +441,8 @@ pub(super) struct InfoFields {
     pub(super) writing_app: String,
     pub(super) title: Option<String>,
     pub(super) date: Option<SystemTime>,
-    pub(super) segment_uuid: [u8; 16],
+    /// `None` in a WebM file, which has none
+    pub(super) segment_uuid: Option<[u8; 16]>,
 }
 
 impl InfoFields {
@@ -429,7 +458,9 @@ impl InfoFields {
         if let Some(title) = &self.title {
             write_element(&mut data, id::TITLE, title.as_bytes());
         }
-        write_element(&mut data, id::SEGMENT_UUID, &self.segment_uuid);
+        if let Some(uuid) = &self.segment_uuid {
+            write_element(&mut data, id::SEGMENT_UUID, uuid);
+        }
         if let Some(duration) = duration {
             write_element(&mut data, id::DURATION, &duration.to_be_bytes());
         }

@@ -9,15 +9,15 @@ use std::time::Duration;
 use self::blocks::Block;
 use self::cues::{Cue, write_cues};
 use self::head::{
-    Added, InfoFields, Kind, attached_file_start, default_duration, doc_type_version, number_entry,
-    set_uint, timestamp_scale, write_ebml_header,
+    Added, InfoFields, Kind, MILLISECOND, attached_file_start, default_duration, doc_type_version,
+    number_entry, set_uint, timestamp_scale, write_ebml_header,
 };
 use self::statistics::{Counted, Writer, with_statistics};
 use crate::ebml::{Header, read_uint, write_element, write_uint, write_void};
 use crate::id::{self, Id};
 use crate::index::{SEEK_HEAD_SPAN, write_seek_head};
 use crate::info::BlockSpan;
-use crate::{Error, Packet, TrackEntry};
+use crate::{DocType, Error, Packet, TrackEntry, webm};
 
 pub use self::head::{Attachment, AttachmentData, Head, MuxerOptions, TimestampScale, TrackNumber};
 
@@ -315,12 +315,17 @@ struct Cluster {
     has_state: bool,
 }
 
-/// Writes one Matroska file: its packets in the order they are given, in
-/// clusters the muxer starts
+/// Writes one Matroska or WebM file: its packets in the order they are
+/// given, in clusters the muxer starts
 pub struct Muxer<W: Write + Seek> {
     sink: Sink<W>,
     info: InfoFields,
     statistics: bool,
+    /// Whether the file is a WebM file
+    webm: bool,
+    /// The time of the block written last, of any track, in ticks. A WebM
+    /// file's blocks never go back from it
+    last_ticks: Option<u64>,
     /// Where the Segment's header starts, and where its data does
     segment_at: u64,
     segment_data_at: u64,
@@ -395,22 +400,45 @@ impl<W: Write + Seek> Muxer<W> {
         let Head {
             options,
             tracks,
-            chapters,
-            tags,
+            mut chapters,
+            mut tags,
             attachments,
         } = head;
-        // a SegmentUUID has one bit set at least (RFC 9559, 5.1.2.1)
+        let webm = options.doc_type == DocType::WebM;
+        // a SegmentUUID has one bit set at least (RFC 9559, 5.1.2.1). WebM
+        // lists the element as unsupported
         let segment_uuid = match options.segment_uuid {
-            Some(uuid) if uuid != [0; 16] => uuid,
+            _ if webm => None,
+            Some(uuid) if uuid != [0; 16] => Some(uuid),
             _ => {
                 let mut uuid = [0; 16];
                 getrandom::fill(&mut uuid).map_err(io::Error::from)?;
-                uuid
+                Some(uuid)
             }
         };
         let entries = tracks.iter().filter_map(|track| track.entry.as_ref());
         let late = tracks.iter().any(|track| track.entry.is_none());
-        let scale = timestamp_scale(options.timestamp_scale, entries, late);
+        // "The TimecodeScale element SHOULD be set to a default of
+        // 1.000.000 nanoseconds", which a muxer treats as a MUST (WebM
+        // guidelines, "Muxer Guidelines"). mkvmerge gives a WebM file of
+        // audio alone a finer scale (`src/merge/output_control.cpp:468`)
+        let scale = match options.timestamp_scale {
+            TimestampScale::Nanos(asked) if webm && asked.get() != MILLISECOND => {
+                return Err(Error::Format(format!(
+                    "a WebM file counts its times in milliseconds, and a TimestampScale of \
+                     {asked} ns was asked for"
+                )));
+            }
+            _ if webm => MILLISECOND,
+            asked => timestamp_scale(asked, entries, late),
+        };
+        if webm {
+            if let Some(kept) = &mut chapters {
+                kept.retain_webm_elements()?;
+            }
+            chapters = chapters.filter(|chapters| !chapters.is_empty());
+            tags = webm::tags(&tags)?;
+        }
         let info = InfoFields {
             timestamp_scale: scale,
             writing_app: options.writing_app,
@@ -420,7 +448,8 @@ impl<W: Write + Seek> Muxer<W> {
         };
 
         let mut out = Vec::new();
-        write_ebml_header(&mut out, doc_type_version(chapters.as_ref()));
+        let version = doc_type_version(chapters.as_ref());
+        write_ebml_header(&mut out, options.doc_type, version);
         let segment_at = out.len() as u64;
         // of unknown size until the end, so that a file cut short reads
         let unsized_segment = Header {
@@ -528,6 +557,8 @@ impl<W: Write + Seek> Muxer<W> {
         Ok(Muxer {
             sink,
             statistics: options.statistics,
+            webm,
+            last_ticks: None,
             segment_at,
             segment_data_at,
             info_place,
@@ -552,9 +583,11 @@ impl<W: Write + Seek> Muxer<W> {
     ///
     /// Fails for a track the head did not add, for one whose entry has not
     /// come, for a time of 2^63 ticks or more, and for a lace of more
-    /// frames than one holds. Once the output failed, every call fails:
-    /// the file is not whole, and nothing more can be written where it
-    /// belongs.
+    /// frames than one holds. In a WebM file it fails for a packet whose
+    /// time lies before the packet written ahead of it, of any track, and
+    /// for one with a CodecState, with `Error::Track` of the output's
+    /// track. Once the output failed, every call fails: the file is not
+    /// whole, and nothing more can be written where it belongs.
     ///
     /// What a packet holds is written as it is given. A BlockAddID of 0,
     /// or one a packet has twice, which RFC 9559, 5.1.3.5.2.3, rules out,
@@ -579,6 +612,40 @@ impl<W: Write + Seek> Muxer<W> {
         let too_late = || Error::Format("a time past what the output's ticks hold".to_owned());
         let time = ticks(packet.time.as_nanos(), scale).filter(|time| i64::try_from(*time).is_ok());
         let time = time.ok_or_else(too_late)?;
+        // the table of the WebM guidelines lists each child of a BlockGroup
+        // that WebM has, and a field of a packet names each of them. What
+        // else a source's group held goes
+        let fitted;
+        let packet = match self.webm && !packet.unnamed_children.is_empty() {
+            true => {
+                fitted = Packet {
+                    unnamed_children: &[],
+                    ..*packet
+                };
+                &fitted
+            }
+            false => packet,
+        };
+        if self.webm {
+            let refused = |reason: String| Error::Track {
+                number: track.get(),
+                reason,
+            };
+            // "All absolute (block + cluster) timecodes MUST be
+            // monotonically increasing" (WebM guidelines, "Muxer
+            // Guidelines")
+            if let Some(before) = self.last_ticks.filter(|before| time < *before) {
+                return Err(refused(format!(
+                    "has a block at {time} ms, after a block at {before} ms. The times of a \
+                     WebM file's blocks never go back"
+                )));
+            }
+            if packet.codec_state.is_some() {
+                return Err(refused(
+                    "has a block with a CodecState, which a WebM file does not hold".to_owned(),
+                ));
+            }
+        }
         let frames = packet.frames.count() as u64;
         // a packet that states no duration lasts its track's DefaultDuration
         let lasts = packet.duration.or_else(|| {
@@ -695,6 +762,7 @@ impl<W: Write + Seek> Muxer<W> {
         }
 
         state.last_ticks = Some(time);
+        self.last_ticks = Some(time);
         state.laced |= written.laced;
         state.highest_add_id = state.highest_add_id.max(written.highest_add_id);
         let bytes = frame_bytes + written.addition_bytes;
@@ -806,7 +874,8 @@ impl<W: Write + Seek> Muxer<W> {
     /// was. Tracks has the bytes of the entries the file started with,
     /// the room asked for each entry that comes late, and the room the
     /// options ask for. `finish` sets a MaxBlockAdditionID in each entry,
-    /// and an entry is held to what it takes with that
+    /// and an entry is held to what it takes with that. In a WebM file it
+    /// fails for an entry of a codec that WebM does not hold
     pub fn replace_entry(
         &mut self,
         track: TrackNumber,
@@ -817,6 +886,9 @@ impl<W: Write + Seek> Muxer<W> {
         let state = self.tracks.get(index).ok_or_else(|| {
             Error::Format(format!("track {} is none of the output's", track.get()))
         })?;
+        if self.webm {
+            webm::fit_entry(&mut entry)?;
+        }
         number_entry(&mut entry, track.get(), state.uid);
 
         let others = (self.tracks.iter().enumerate())
@@ -905,15 +977,19 @@ impl<W: Write + Seek> Muxer<W> {
             .filter(|track| track.entry.is_some())
             .map(|track| (track.uid, track.counted))
             .collect();
-        let tags = match self.statistics {
-            true => {
+        // a WebM file states no statistics, as mkvmerge's states none
+        // (`src/merge/output_control.cpp:1607`). Those its tags came with
+        // go: nothing says that they still count what the file holds
+        let tags = match (self.webm, self.statistics) {
+            (true, _) => with_statistics(&self.tags, &counted, None),
+            (false, true) => {
                 let writer = Writer {
                     app: &self.info.writing_app,
                     date: self.info.date,
                 };
-                with_statistics(&self.tags, &counted, writer)
+                with_statistics(&self.tags, &counted, Some(writer))
             }
-            false => std::mem::take(&mut self.tags),
+            (false, false) => std::mem::take(&mut self.tags),
         };
         if !tags.is_empty() {
             let at = self.sink.written + cues_length - data_at;

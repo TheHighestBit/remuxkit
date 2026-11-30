@@ -430,6 +430,9 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
     });
     let numbers: Vec<String> = numbers.collect();
     let mut lines = vec![format!("tracks {}", numbers.join(" "))];
+    if mux.webm {
+        lines.push("as WebM, each track read by itself".to_owned());
+    }
     match &mux.title {
         Edit::Set(title) => lines.push(format!("title {title:?}")),
         Edit::Clear => lines.push("title removed".to_owned()),
