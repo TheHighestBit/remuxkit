@@ -3,6 +3,8 @@
 //! none of the crate's code (`spec/oracle.rs`). What a test asserts is a
 //! clause of the RFCs, or the frames and times the caller put in
 
+#[path = "spec/by_cues.rs"]
+mod by_cues;
 #[path = "spec/muxer.rs"]
 mod muxer;
 #[path = "spec/muxer_cases.rs"]
@@ -19,6 +21,8 @@ mod reader_cases;
 mod reader_rules;
 #[path = "spec/remux.rs"]
 mod remux;
+#[path = "spec/several_sources.rs"]
+mod several_sources;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -33,18 +33,18 @@ mod vobsub;
 mod wav;
 mod webvtt;
 
-use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use muxkit::ebml::read_uint;
 use muxkit::encoding::Decoder;
-use muxkit::{AttachedFile, Error, MatroskaFile, Packet, SourceTrack, Warning, id};
+use muxkit::{AttachedFile, Error, MatroskaFile, Packet, SourceTrack, TrackEntry, Warning, id};
 
 use self::framing::{Framing, Writer};
-use crate::dovi::{Progress, job_outcome};
+use crate::dovi::job_outcome;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::spec::same_path;
@@ -54,10 +54,14 @@ pub(crate) use self::mp4_source::read_mp4_cover;
 pub use self::output_formats::{
     Route, extension, files_written, holds_times, refused_format, route,
 };
+pub(crate) use self::vobsub::set_stop_delay;
 pub(crate) use self::wav::codec_in_wav;
 
 /// The write buffer of each file written
 const WRITE_BUFFER: usize = 1 << 20;
+
+/// The TrackType of a subtitle track
+const SUBTITLE_TRACK_TYPE: u64 = 17;
 
 /// Why an extraction stopped
 #[derive(Debug, thiserror::Error)]
@@ -242,20 +246,30 @@ fn extract_matroska(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, ExtractError> {
+    // subtitles are read by the file's cue points where those list each of
+    // their blocks. Cue points that then lead to no block are wrong, and
+    // the files are written again from the read of every cluster
+    if let Some(warnings) = extract_matroska_by(extraction, progress, cancel, true)? {
+        return Ok(warnings);
+    }
+    let by_the_walk = extract_matroska_by(extraction, progress, cancel, false)?;
+
+    Ok(by_the_walk.unwrap_or_default())
+}
+
+/// `extract` of a Matroska file, by its cue points where `by_cues` and
+/// they list each block of the tracks. `None` once a cue point leads to no
+/// block of its track: the files then hold what was written until then
+fn extract_matroska_by(
+    extraction: &SourceExtraction,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+    by_cues: bool,
+) -> Result<Option<Vec<String>>, ExtractError> {
     let file = File::open(&extraction.source)?;
     let len = file.metadata()?.len();
-    let watch = Watch {
-        cancel,
-        progress: RefCell::new(Progress::new(len, progress)),
-        telling: Cell::new(false),
-        furthest: Cell::new(0),
-    };
-    let watched = Watched {
-        file,
-        at: 0,
-        watch: &watch,
-    };
-    let mut reader = MatroskaFile::open(watched)?;
+    let watch = Watch::new(cancel, len, progress);
+    let mut reader = MatroskaFile::open(Watched::new(file, &watch))?;
     // what the reader left out beside the clusters, such as Chapters that
     // do not read, is no part of what an extraction writes. What it left
     // out of Info or Tracks is
@@ -326,11 +340,14 @@ fn extract_matroska(
         };
         warnings.extend(left_out.iter().filter(of_times).map(ToString::to_string));
         watch.telling.set(true);
-        warnings.extend(write_tracks(&mut reader, checked)?);
+        let Some(written) = write_tracks(&mut reader, checked, by_cues)? else {
+            return Ok(None);
+        };
+        warnings.extend(written);
     }
-    watch.progress.borrow_mut().at(len);
+    watch.tell_the_end();
 
-    Ok(warnings)
+    Ok(Some(warnings))
 }
 
 /// The attachment at `place`, from 1, among `files`. Fails when the file
@@ -421,18 +438,60 @@ fn check_track(
     })
 }
 
+/// The writer of the `checked` track, with its file made
+fn open_writer(checked: Checked) -> Result<Writing, ExtractError> {
+    let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&checked.frames_path)?);
+    let track = checked.track;
+
+    Ok(Writing {
+        writer: Writer::new(checked.framing, track.number, &track.label, out)?,
+        track,
+    })
+}
+
 /// The writers of the `checked` tracks, each with its file made
 fn open_writers(checked: Vec<Checked>) -> Result<Vec<Writing>, ExtractError> {
-    let mut writing = Vec::with_capacity(checked.len());
-    for track in checked {
-        let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&track.frames_path)?);
-        writing.push(Writing {
-            writer: Writer::new(track.framing, track.track.number, &track.track.label, out)?,
-            track: track.track,
-        });
+    checked.into_iter().map(open_writer).collect()
+}
+
+/// The file of one track, written from the packets that another step reads
+/// and gives it. An extraction reads a track from its source. A track whose
+/// packets a step changes on their way into the output is written from
+/// those packets instead, so that its file holds what the output holds
+pub(crate) struct TrackWriter {
+    writing: Writing,
+}
+
+impl TrackWriter {
+    /// Makes the file of `request`, a track whose entry is `entry`. The
+    /// entry is the one that fits the packets `write` is given. Fails for a
+    /// codec with no file format
+    pub(crate) fn create(
+        request: &TrackExtraction,
+        entry: &TrackEntry,
+    ) -> Result<TrackWriter, ExtractError> {
+        let refused = |reason| ExtractError::Track {
+            track: request.label.clone(),
+            reason,
+        };
+        let track = SourceTrack::from_entry(entry.data())?;
+        let decoder = Decoder::new(&track.encodings).map_err(refused)?;
+        let checked = check_track(request, entry.data(), &track, decoder, &mut Vec::new())?;
+
+        Ok(TrackWriter {
+            writing: open_writer(checked)?,
+        })
     }
 
-    Ok(writing)
+    /// Writes the frames of `packet`, each at the time the packet gives it
+    pub(crate) fn write(&mut self, packet: &Packet) -> Result<(), ExtractError> {
+        self.writing.write_packet(packet, Duration::ZERO)
+    }
+
+    /// Ends the file. Returns its warnings
+    pub(crate) fn finish(self) -> Result<Vec<String>, ExtractError> {
+        finish_writers(vec![self.writing])
+    }
 }
 
 /// Ends the file of each of `writing`. Returns the files' warnings
@@ -462,21 +521,78 @@ fn of_read(error: Error, writing: &[Writing]) -> ExtractError {
     }
 }
 
+/// How many blocks the track of `entry` has, where it is a subtitle track
+/// whose statistics are the file's own: the tag that counts its frames
+/// names the file's WritingApp as the app that counted them. Statistics
+/// another app counted came with the track from another file, and may
+/// count blocks that this file does not have.
+///
+/// A reader goes by a file's cue points for a track only where they list
+/// this many blocks of it (`MatroskaFile::read_by_cues`). That pays for
+/// subtitles, which are a few blocks among the many of a film: the walk of
+/// the clusters for them reads the head of every block
+pub(crate) fn subtitle_blocks_counted<R: Read + Seek>(
+    file: &MatroskaFile<R>,
+    entry: &TrackEntry,
+) -> Option<u64> {
+    let track_type = entry.child(id::TRACK_TYPE);
+    if track_type.and_then(|data| read_uint(data).ok()) != Some(SUBTITLE_TRACK_TYPE) {
+        return None;
+    }
+
+    let statistics = file.tags()?.simple_tags_of_track(entry.uid()?);
+    let value = |name: &str| {
+        let tag = statistics.iter().find(|(tag, _)| tag == name);
+        tag.map(|(_, value)| value.as_str())
+    };
+    let app = file.info().writing_app.as_deref()?;
+    if value("_STATISTICS_WRITING_APP") != Some(app) {
+        return None;
+    }
+
+    value("NUMBER_OF_FRAMES")?.parse().ok()
+}
+
 /// Writes the frames of the `checked` tracks from the clusters `reader`
-/// reads. Returns the files' warnings, and those of the read. The source
-/// hears the cancel and tells the progress, at each read of its bytes
+/// reads, or by the file's cue points where `by_cues` and they list each
+/// block of the tracks. Returns the files' warnings, and those of the
+/// read. `None` once a cue point leads to no block of its track. The
+/// source hears the cancel and tells the progress, at each read of its
+/// bytes
 fn write_tracks(
     reader: &mut MatroskaFile<Watched>,
     checked: Vec<Checked>,
-) -> Result<Vec<String>, ExtractError> {
+    by_cues: bool,
+) -> Result<Option<Vec<String>>, ExtractError> {
     let mut writing = open_writers(checked)?;
     let numbers: Vec<u64> = writing.iter().map(|w| w.track.number).collect();
-    reader.read_tracks(&numbers);
+    // subtitles alone are read by the file's cue points, where those list
+    // each of their blocks
+    let counted = numbers.iter().map(|number| {
+        let mut entries = reader.tracks().iter();
+        let entry = entries.find(|entry| entry.number() == Some(*number))?;
+        Some((*number, subtitle_blocks_counted(reader, entry)?))
+    });
+    let counted: Option<Vec<(u64, u64)>> = counted.collect();
+    let by_cues = match counted.filter(|counted| by_cues && !counted.is_empty()) {
+        Some(counted) => reader.read_by_cues(&counted)?,
+        None => false,
+    };
+    if !by_cues {
+        reader.read_tracks(&numbers);
+    }
     // a file that is written keeps the source's times. The move is taken
     // off each packet again, so the reader makes the one that needs no look
     // at the clusters for a block before 0
     let moved_by = reader.move_by_the_most();
     loop {
+        // the read of the next packet fails here, where nothing of the
+        // reader is borrowed yet
+        match reader.next_time() {
+            Ok(_) => {}
+            Err(_) if reader.a_cue_point_led_astray() => return Ok(None),
+            Err(error) => return Err(of_read(error, &writing)),
+        }
         let read = reader.next_packet();
         let Some((number, packet)) = read.map_err(|error| of_read(error, &writing))? else {
             break;
@@ -491,7 +607,7 @@ fn write_tracks(
         .collect();
     warnings.extend(finish_writers(writing)?);
 
-    Ok(warnings)
+    Ok(Some(warnings))
 }
 
 /// The data of the attachment at `place`, from 1, of the Matroska file

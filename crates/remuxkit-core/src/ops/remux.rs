@@ -193,8 +193,15 @@ pub(crate) fn verify(
         // its last GOP. mkvmerge drops a cut-off last frame and repacks
         // PCM, so a frame or a short run of them may go. Without a count,
         // the stored length is checked. A pass writes each block of an MP4
-        // video it converts, and those frames are counted as a copy's
+        // video it converts, and those frames are counted as a copy's.
+        //
+        // A track whose times a sync alone corrects is a copy too, but for
+        // the frames the sync moves before the start, which are left out:
+        // those of as long as the track is moved earlier
         let copied = written_anew && intents.is_none();
+        let synced = intents.filter(|intents| (*intents).clone().with_sync(None).is_empty());
+        let synced = synced.and_then(Intents::sync).filter(|_| written_anew);
+        let moved_earlier_secs = synced.map_or(0.0, |sync| -sync.shift_ms.min(0) as f64 / 1000.0);
         let converted_mp4 = converted.is_some()
             && probe.is_some_and(|probe| {
                 transform::converts_mp4_video(spec, probe, selected.track_ref())
@@ -209,15 +216,19 @@ pub(crate) fn verify(
             .and_then(|c| c.codec_id.as_deref())
             .is_some_and(|id| id.starts_with("A_PCM/"));
         let counted = (source.and_then(|c| c.frames)).zip(common.frames);
+        let every_frame = copied || synced.is_some() || converted_mp4;
         match counted {
-            Some((frames, actual))
-                if (copied || converted_mp4) && media && (matroska || mp4_entry) && !pcm =>
-            {
+            Some((frames, actual)) if every_frame && media && (matroska || mp4_entry) && !pcm => {
                 let missing = frames.saturating_sub(actual);
                 let missing_secs = source
                     .and_then(|c| c.duration_secs)
                     .map(|secs| secs * missing as f64 / frames.max(1) as f64);
-                let short = missing_secs.map_or(missing > 1, |secs| secs > COPY_SHORTFALL_SECS);
+                // without a length nothing tells how many frames lie in the
+                // time a sync leaves out
+                let short = match missing_secs {
+                    Some(secs) => secs > COPY_SHORTFALL_SECS + moved_earlier_secs,
+                    None => moved_earlier_secs == 0.0,
+                };
                 if missing > 1 && short {
                     out.push(diverged("frames", frames.to_string(), actual.to_string()));
                 }
@@ -678,6 +689,53 @@ mod tests {
         source.container.format = Some("aac".to_owned());
         let spec = RemuxSpec::keeping_all(&source, "in.aac", "out.mkv");
         assert!(check(&source, &spec, timed(59.0, 0.4, None)).is_empty());
+    }
+
+    /// A sync moves a track's times and takes no frame of it, but for the
+    /// frames it moves before the start, which the output leaves out. So a
+    /// synced track holds every frame of its source that lies behind the
+    /// time it is moved earlier by
+    #[test]
+    fn a_synced_track_holds_each_frame_its_sync_leaves_in() {
+        use crate::spec::{AudioIntents, Intents, TrackSync, TrackTransform};
+
+        // 1875 frames of 32 ms
+        let of = |frames: u64| TrackCommon {
+            duration_secs: Some(60.0),
+            start_secs: Some(0.0),
+            frames: Some(frames),
+            ..common(1)
+        };
+        let mut source = info(vec![video(0), audio(of(1875))]);
+        source.container.format = Some("matroska,webm".to_owned());
+        let check = |shift_ms: i64, frames: u64| {
+            let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+            spec.transforms.push(TrackTransform {
+                track: TrackRef::input(1),
+                intents: Intents::Audio(AudioIntents {
+                    sync: Some(TrackSync {
+                        shift_ms,
+                        stretch: None,
+                    }),
+                    encode: None,
+                }),
+            });
+            let output = info(vec![video(0), audio(of(frames))]);
+            lines(&verify(&spec, &plan_context(&source), &output, &[]))
+        };
+
+        // moved later, the track loses nothing
+        assert_eq!(check(250, 1875), Vec::<String>::new());
+        assert_eq!(
+            check(250, 1840),
+            ["track 1 frames: expected 1875, got 1840"]
+        );
+        // moved two seconds earlier, it loses the 63 frames of those
+        assert_eq!(check(-2000, 1812), Vec::<String>::new());
+        assert_eq!(
+            check(-2000, 1775),
+            ["track 1 frames: expected 1875, got 1775"]
+        );
     }
 
     /// A track of `index` that lasts `duration` seconds from 0, of `frames`

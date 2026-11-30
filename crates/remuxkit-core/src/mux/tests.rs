@@ -21,11 +21,17 @@ use crate::testing::{Element, block_group, cluster, matroska, simple_block, trac
 const CHAPTER_UID: u32 = 0x73C4;
 const CHAPTER_TIME_START: u32 = 0x91;
 
-fn text(id: u32, value: &str) -> Element {
+pub(super) fn text(id: u32, value: &str) -> Element {
     Element::Data(id, value.as_bytes().to_vec())
 }
 
-fn entry(number: u64, uid: u64, track_type: u64, codec: &str, rest: Vec<Element>) -> Element {
+pub(super) fn entry(
+    number: u64,
+    uid: u64,
+    track_type: u64,
+    codec: &str,
+    rest: Vec<Element>,
+) -> Element {
     let mut fields = vec![
         Element::uint(id::TRACK_TYPE, track_type),
         text(id::CODEC_ID, codec),
@@ -61,7 +67,7 @@ fn compressed(algorithm: u64) -> Element {
     )
 }
 
-fn info(title: Option<&str>) -> Element {
+pub(super) fn info(title: Option<&str>) -> Element {
     let mut fields = vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)];
     fields.extend(title.map(|title| text(id::TITLE, title)));
     Element::Master(id::INFO, fields)
@@ -70,7 +76,7 @@ fn info(title: Option<&str>) -> Element {
 /// A film of a video, an audio and a subtitle track, numbered 1 to 3 with
 /// the UIDs 101 to 103. It has a chapter, a tag of the audio track, a tag
 /// of the chapter and a tag of each attachment in `attachments`
-fn film(attachments: Vec<Element>) -> Vec<u8> {
+pub(super) fn film(attachments: Vec<Element>) -> Vec<u8> {
     let tracks = Element::Master(
         id::TRACKS,
         vec![
@@ -141,44 +147,49 @@ fn film(attachments: Vec<Element>) -> Vec<u8> {
     matroska(segment)
 }
 
-fn kept(number: u64, uid: u64) -> MuxedTrack {
+pub(super) fn kept(number: u64, uid: u64) -> MuxedTrack {
     MuxedTrack {
+        source: 0,
         number,
         // as a job names its tracks: from 0, in the order of the entries
         label: (number - 1).to_string(),
         uid,
-        drawn: false,
+        named: Some(uid),
         entry: EntryEdits::default(),
+        sync: None,
+        alone: false,
+        tap: None,
     }
 }
 
 /// The mux of `source`, written as `in.mkv` in `dir`, into `out.mkv`,
 /// keeping its three tracks, its chapters and no attachment
-fn job(dir: &Path, source: &[u8]) -> Mux {
+pub(super) fn job(dir: &Path, source: &[u8]) -> Mux {
     let input = dir.join("in.mkv");
     std::fs::write(&input, source).unwrap();
     Mux {
-        input,
+        sources: vec![input],
         output: dir.join("out.mkv"),
         tracks: vec![kept(1, 101), kept(2, 102), kept(3, 103)],
         title: Edit::Keep,
         keep_chapters: true,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
+        most_held_bytes: 1 << 30,
     }
 }
 
 /// Runs `job`, and gives its warnings
-fn run(job: &Mux) -> Result<Vec<String>, MuxError> {
+pub(super) fn run(job: &Mux) -> Result<Vec<String>, MuxError> {
     mux(job, &mut |_| {}, &AtomicBool::new(false))
 }
 
-fn output(job: &Mux) -> MatroskaFile<File> {
+pub(super) fn output(job: &Mux) -> MatroskaFile<File> {
     MatroskaFile::open(File::open(&job.output).unwrap()).unwrap()
 }
 
 /// The frames of the output, each with the TrackNumber it has there
-fn frames(job: &Mux) -> Vec<(u64, Vec<u8>)> {
+pub(super) fn frames(job: &Mux) -> Vec<(u64, Vec<u8>)> {
     let mut reader = output(job);
     let mut frames = Vec::new();
     while let Some((number, packet)) = reader.next_packet().unwrap() {
@@ -189,7 +200,7 @@ fn frames(job: &Mux) -> Vec<(u64, Vec<u8>)> {
 }
 
 /// The value of each COMMENT the output's tags hold
-fn comments(job: &Mux) -> Vec<String> {
+pub(super) fn comments(job: &Mux) -> Vec<String> {
     let reader = output(job);
     let Some(tags) = reader.tags() else {
         return Vec::new();
@@ -290,7 +301,7 @@ fn each_track_has_the_uid_of_the_plan() {
     let mut job = job(dir.path(), &film(Vec::new()));
     job.tracks[1] = MuxedTrack {
         uid: 0x0102_0304_0506,
-        drawn: true,
+        named: None,
         ..kept(2, 102)
     };
     run(&job).unwrap();
@@ -762,8 +773,14 @@ fn a_block_before_0_behind_a_later_cluster_is_written_at_0_with_a_warning() {
     assert_eq!(times, [0, 40_000]);
 }
 
-/// A film of 400 clusters of audio beside a subtitle track of one line
-fn long_film() -> Vec<u8> {
+/// A film of 400 clusters of audio beside a subtitle track of one line,
+/// which lies at the film's start
+pub(super) fn long_film() -> Vec<u8> {
+    long_film_with_its_line_in(0)
+}
+
+/// `long_film` with its one line in the cluster at `cluster`, from 0
+pub(super) fn long_film_with_its_line_in(cluster_of_line: u64) -> Vec<u8> {
     let tracks = Element::Master(
         id::TRACKS,
         vec![
@@ -774,7 +791,7 @@ fn long_film() -> Vec<u8> {
     let mut segment = vec![info(None), tracks];
     for n in 0..400u64 {
         let mut blocks = vec![simple_block(2, 0, &[7; 2000])];
-        if n == 0 {
+        if n == cluster_of_line {
             blocks.push(simple_block(1, 0, b"the one line"));
         }
         segment.push(cluster(n * 32, blocks));

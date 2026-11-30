@@ -1,25 +1,31 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use muxkit::AddedAttachment;
 
+use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
 use super::{Step, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
+use crate::extract::{Route, files_written, route};
 use crate::mux::{Mux, MuxedTrack};
 use crate::plan::PlanContext;
-use crate::probe::MediaInfo;
-use crate::spec::{Destination, RemuxSpec, TrackRef, attachment_name};
+use crate::probe::{MediaInfo, TrackCommon, TrackKind};
+use crate::spec::{
+    Destination, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync, attachment_name,
+};
 
 /// Whether remuxkit's own muxer writes the output of `spec`. It does for a
-/// new Matroska file that keeps tracks of a Matroska input alone, each as
-/// the input has it. A converted, an encoded or a synced track, a track of
-/// an extra and a WebM output keep the route they have
+/// new Matroska file whose every kept track is a Matroska file's own, the
+/// input's or an extra's, as the file has it or with its times corrected.
+/// A converted or an encoded track, a track of a file that is no Matroska
+/// file and a WebM output keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { path }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
     };
+    // the input gives the output's title, chapters and attachments
     if mkvmerge::wants_webm(path) || !input.container.is_matroska() {
         return false;
     }
@@ -30,12 +36,154 @@ pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
 
     // the muxer takes a track by the TrackNumber of its entry
     let numbered = |track: TrackRef| {
-        let common = input.track(track.id).map(|(_, common)| common);
-        track.source == 0 && !track.is_derived() && common.is_some_and(|c| c.number.is_some())
+        let probe = probes.get(track.source);
+        let probe = probe.filter(|probe| probe.container.is_matroska());
+        let common = probe.and_then(|probe| probe.track(track.id));
+        !track.is_derived() && common.is_some_and(|(_, common)| common.number.is_some())
     };
-    let as_it_is = |track: TrackRef| numbered(track) && spec.transform(track).is_none();
+    // a sync is the one transform the muxer makes itself
+    let only_synced = |intents: &Intents| intents.clone().with_sync(None).is_empty();
+    let as_it_is =
+        |track: TrackRef| numbered(track) && spec.transform(track).is_none_or(only_synced);
 
     spec.tracks.iter().all(|t| as_it_is(t.track_ref()))
+}
+
+/// The most bytes of a file's packets the plan expects the mux to hold for
+/// the file's shifted tracks, by the tracks' average rates. A track whose
+/// shift would hold more is read by a reader of its own
+const HELD_BUDGET: u64 = 256 << 20;
+
+/// The most bytes of one file's packets the mux holds before it fails:
+/// four times what the plan expects, which leaves a file's busiest scenes
+/// room over its average
+const MOST_HELD_BYTES: u64 = 4 * HELD_BUDGET;
+
+/// The bytes a second of a track whose rate nothing tells: a UHD Blu-ray's
+/// at its most
+const UNTOLD_BYTES_A_SECOND: f64 = 12_500_000.0;
+
+/// The most bytes a second a subtitle track that states no size is counted
+/// for: a megabit, which is several times what a track of pictures takes.
+/// At its file's rate, a shift of the subtitles of a film without
+/// statistics by a few minutes would take a second read of the film
+const UNTOLD_SUBTITLE_BYTES_A_SECOND: f64 = 125_000.0;
+
+/// A length in seconds that a rate can be counted by
+fn seconds(secs: Option<f64>) -> Option<f64> {
+    secs.filter(|secs| secs.is_finite() && *secs > 0.0)
+}
+
+/// How many bytes a second of its file `track` takes, by its size and its
+/// length. `None` for a track that states no size
+fn bytes_a_second(probe: &MediaInfo, track: &TrackCommon) -> Option<f64> {
+    let lasts = seconds(track.duration_secs).or(seconds(probe.container.duration_secs));
+    let sized = probe.track_size(track).zip(lasts);
+
+    sized.map(|(bytes, secs)| bytes as f64 / secs)
+}
+
+/// How many bytes a second the file of `probe` takes
+fn bytes_a_second_of_file(probe: &MediaInfo) -> f64 {
+    let container = &probe.container;
+    let sized = container.size_bytes.zip(seconds(container.duration_secs));
+
+    sized.map_or(UNTOLD_BYTES_A_SECOND, |(bytes, secs)| bytes as f64 / secs)
+}
+
+/// Says which of `tracks`, the kept tracks of one file, the mux reads by
+/// themselves. `rates` holds the bytes a second of each that states its
+/// size, and `of_file` the bytes a second of the file.
+///
+/// The one read of a file gives its tracks in the file's order, and the
+/// mux holds a shifted track's packets, or the others', until their turn
+/// comes. A track waits for as long as it is moved later than the track
+/// that is moved the earliest. So a shift of an audio track by a second
+/// holds a second of the film, and one by ten minutes would hold ten.
+///
+/// A stretched track drifts from where its file has it for as long as the
+/// file runs, so it is always read by itself. So is the track that is
+/// shifted the furthest, while the others would wait for more than
+/// `HELD_BUDGET` bytes.
+///
+/// The tracks that state no size take what the others leave of their
+/// file's rate between them. They are counted once, for as long as the
+/// one of them waits that waits the longest: counted at the file's rate
+/// each, the subtitles of a film without statistics would be read by
+/// themselves for a shift of a few seconds
+fn read_far_synced_tracks_alone(
+    tracks: &mut [&mut MuxedTrack],
+    rates: &[Option<f64>],
+    of_file: f64,
+) {
+    for track in tracks.iter_mut() {
+        track.alone = track.sync.is_some_and(|sync| sync.stretch.is_some());
+    }
+
+    let stated: f64 = rates.iter().flatten().sum();
+    let of_the_rest = (of_file - stated).max(0.0);
+    let shift_ms = |track: &MuxedTrack| track.sync.map_or(0, |sync| sync.shift_ms);
+    loop {
+        let shared = || tracks.iter().zip(rates).filter(|(track, _)| !track.alone);
+        let Some(earliest) = shared().map(|(track, _)| shift_ms(track)).min() else {
+            return;
+        };
+        let waits = |track: &MuxedTrack| (shift_ms(track) - earliest) as f64 / 1000.0;
+        let of_sized: f64 = shared()
+            .filter_map(|(track, rate)| Some(waits(track) * (*rate)?))
+            .sum();
+        let unsized_wait = shared()
+            .filter(|(_, rate)| rate.is_none())
+            .map(|(track, _)| waits(track))
+            .fold(0.0, f64::max);
+        let held = of_sized + unsized_wait * of_the_rest;
+        if held <= HELD_BUDGET as f64 {
+            return;
+        }
+
+        let shifted = shared().filter(|(track, _)| track.sync.is_some());
+        let furthest = shifted.max_by_key(|(track, _)| shift_ms(track).unsigned_abs());
+        let Some(sync) = furthest.map(|(track, _)| track.sync) else {
+            return;
+        };
+        for track in tracks.iter_mut().filter(|track| track.sync == sync) {
+            track.alone = true;
+        }
+    }
+}
+
+/// The correction the mux of `spec` makes of the times of `track`. `None`
+/// for a track that keeps its times, as one does whose sync moves nothing
+fn sync_of(spec: &RemuxSpec, track: TrackRef) -> Option<TrackSync> {
+    let sync = spec.transform(track).and_then(Intents::sync);
+
+    sync.filter(|sync| !sync.asks_nothing())
+}
+
+/// The tracks whose extraction the mux of `spec` writes itself, each with
+/// the path of its file: a kept track whose times the mux corrects, where
+/// remuxkit writes the file of its codec. The file then holds the times the
+/// output has. An extraction of any other track is a read of its source,
+/// whose bytes are the same either way. Empty where the muxer does not
+/// write the output
+pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, PathBuf)> {
+    if !muxes(spec, probes) {
+        return Vec::new();
+    }
+
+    let tapped = spec.extracts.iter().filter_map(|extraction| {
+        let Extraction::Track { track, path } = extraction else {
+            return None;
+        };
+        let kept = spec.tracks.iter().any(|t| t.track_ref() == *track);
+        let (_, common) = probes.get(track.source)?.track(track.id)?;
+        let in_process = output_codec_id(spec, *track, common).and_then(route);
+        let written = kept && sync_of(spec, *track).is_some();
+
+        (written && in_process == Some(Route::InProcess)).then(|| (*track, path.clone()))
+    });
+
+    tapped.collect()
 }
 
 /// A TrackUID that `taken` does not hold: drawn at random, or the lowest
@@ -52,65 +200,140 @@ fn draw_uid(taken: &dyn Fn(u64) -> bool) -> u64 {
     (1..).find(|uid| !taken(*uid)).unwrap_or(u64::MAX)
 }
 
-/// The tracks the output of `spec` keeps of `input`, in its order, each
-/// with the UID the output gives it. A track keeps its UID. One without a
-/// UID, or with the UID of an earlier track of the output, gets one drawn
-/// here, so that verify knows which to expect
+/// The tracks the output of `spec` keeps, in its order, each with the UID
+/// the output gives it. A track keeps its UID. One without a UID, or with
+/// the UID of an earlier track of the output, gets one drawn here, so that
+/// verify knows which to expect. So does an extra's track that has the UID
+/// of a track of the input the output drops
 fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
-    let input = &context.sources[0];
+    let probes = &context.sources;
     let mut entries = rewrite::entry_edits(&changes(spec, context));
-    let of_input: HashSet<u64> = (input.tracks.iter())
+    let tapped = tapped(spec, probes);
+    // a drawn UID is no track's of any source, kept or not: a tag or a
+    // chapter of a source names its tracks by theirs
+    let of_sources: HashSet<u64> = (probes.iter())
+        .flat_map(|probe| probe.tracks.iter())
         .filter_map(|track| track.common()?.uid)
         .collect();
     let mut given: HashSet<u64> = HashSet::new();
+    // each UID that names a kept track of a source, with the source
+    let mut naming: HashSet<(usize, u64)> = HashSet::new();
+    // the input's chapters keep the ChapterTrackUID of a track the output
+    // drops. An extra's track that kept such a UID would be the one those
+    // chapters name
+    let kept_of_input: HashSet<u64> = (spec.tracks.iter())
+        .map(|selection| selection.track_ref())
+        .filter(|track| track.source == 0)
+        .map(|track| track.id)
+        .collect();
+    let dropped_of_input: HashSet<u64> = (probes.first().into_iter())
+        .flat_map(|probe| probe.tracks.iter())
+        .filter_map(|track| track.common())
+        .filter(|common| !kept_of_input.contains(&u64::from(common.index)))
+        .filter_map(|common| common.uid)
+        .collect();
 
     let mut tracks = Vec::with_capacity(spec.tracks.len());
+    let mut rates = Vec::with_capacity(spec.tracks.len());
     for selection in &spec.tracks {
-        let common = input.track(selection.id).map(|(_, common)| common);
-        let Some((common, number)) = common.and_then(|c| Some((c, c.number?))) else {
+        let track = selection.track_ref();
+        let Some(probe) = probes.get(track.source) else {
             continue;
         };
+        let common = probe.track(selection.id);
+        let Some((kind, common, number)) = common.and_then(|(kind, c)| Some((kind, c, c.number?)))
+        else {
+            continue;
+        };
+        let of_untold_subtitles = || {
+            let most = UNTOLD_SUBTITLE_BYTES_A_SECOND.min(bytes_a_second_of_file(probe));
+            (kind == TrackKind::Subtitle).then_some(most)
+        };
+        rates.push(bytes_a_second(probe, common).or_else(of_untold_subtitles));
 
-        let own = common.uid.filter(|uid| *uid != 0 && !given.contains(uid));
-        // a drawn UID is no other track's of the input, kept or not: a
-        // tag or a chapter of the input names its tracks by theirs
-        let uid =
-            own.unwrap_or_else(|| draw_uid(&|uid| given.contains(&uid) || of_input.contains(&uid)));
+        // what a file names a track by is the UID of the first kept track
+        // that has it. A UID of 0 is none (RFC 9559, 5.1.4.1.2)
+        let named = common.uid.filter(|uid| *uid != 0);
+        let named = named.filter(|uid| naming.insert((track.source, *uid)));
+        let of_a_dropped_track = |uid: &u64| track.source > 0 && dropped_of_input.contains(uid);
+        let own = named.filter(|uid| !given.contains(uid) && !of_a_dropped_track(uid));
+        let uid = own
+            .unwrap_or_else(|| draw_uid(&|uid| given.contains(&uid) || of_sources.contains(&uid)));
         given.insert(uid);
+        let tap = tapped.iter().find(|(tapped, _)| *tapped == track);
+        // the changes tell a class's default tracks from the input's own.
+        // An extra's track that is one in its file, and is none in the
+        // output, is no change by that count. Each flag the spec sets
+        // against the track's own is an edit of its entry all the same
+        let mut entry = entries.remove(&track).unwrap_or_default();
+        for flag in TrackFlag::ALL {
+            if let Some(set) = selection.flag(flag).filter(|set| flag.of(common) != *set) {
+                entry.flags.insert(flag.into(), set);
+            }
+        }
         tracks.push(MuxedTrack {
+            source: track.source,
             number,
-            label: selection.track_ref().to_string(),
+            label: track.to_string(),
             uid,
-            drawn: own.is_none(),
-            entry: entries.remove(&selection.track_ref()).unwrap_or_default(),
+            named,
+            entry,
+            sync: sync_of(spec, track),
+            alone: false,
+            tap: tap.map(|(_, path)| path.clone()),
         });
+    }
+
+    for (source, probe) in probes.iter().enumerate() {
+        let of_source = tracks.iter_mut().zip(&rates);
+        let (mut of_source, rates): (Vec<&mut MuxedTrack>, Vec<Option<f64>>) = of_source
+            .filter(|(track, _)| track.source == source)
+            .map(|(track, rate)| (track, *rate))
+            .unzip();
+        read_far_synced_tracks_alone(&mut of_source, &rates, bytes_a_second_of_file(probe));
     }
 
     tracks
 }
 
-/// Adds to `graph` the mux of the input of `spec` into `output`
+/// Adds to `graph` the mux of the sources of `spec` into `output`
 pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, output: &Path) {
-    let mut reads = vec![spec.input.clone()];
+    let tracks = tracks(spec, context);
+    // the input, and each extra a kept track is read from
+    let read = |source: &usize| *source == 0 || tracks.iter().any(|t| t.source == *source);
+    let sources = spec
+        .sources()
+        .enumerate()
+        .filter(|(source, _)| read(source));
+    let mut reads: Vec<PathBuf> = sources.map(|(_, path)| path.to_owned()).collect();
     reads.extend(spec.attached_files().map(|(path, _)| path.to_owned()));
     let attached = spec.attached_files().map(|(path, name)| AddedAttachment {
         path: path.to_owned(),
         name: attachment_name(path, name),
     });
+    // the file of each track the mux also writes by itself
+    let mut writes = vec![output.to_owned()];
+    for (track, path) in tapped(spec, &context.sources) {
+        let probed = context.sources.get(track.source);
+        let common = probed.and_then(|probe| probe.track(track.id));
+        let codec_id = common.and_then(|(_, common)| output_codec_id(spec, track, common));
+        writes.extend(files_written(&path, codec_id));
+    }
 
     let mux = Mux {
-        input: spec.input.clone(),
+        sources: spec.sources().map(Path::to_owned).collect(),
         output: output.to_owned(),
-        tracks: tracks(spec, context),
+        tracks,
         title: rewrite::title_edit(&changes(spec, context)),
         keep_chapters: spec.keep_chapters,
         attached: attached.collect(),
         kept_attachments: spec.kept_attachments().collect(),
+        most_held_bytes: MOST_HELD_BYTES,
     };
     graph.add(Node {
         step: Step::Mux(Box::new(mux)),
         reads,
-        writes: vec![output.to_owned()],
+        writes,
         rewrites: None,
     });
 }
@@ -123,7 +346,7 @@ pub(crate) fn drawn_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec<(
         _ => None,
     });
     let tracks = mux.iter().flat_map(|mux| mux.tracks.iter().enumerate());
-    let drawn = tracks.filter(|(_, track)| track.drawn);
+    let drawn = tracks.filter(|(_, track)| track.drawn());
 
     drawn.map(|(place, track)| (place, track.uid)).collect()
 }
@@ -134,8 +357,8 @@ mod tests {
     use crate::ops::compile;
     use crate::ops::graph::anchor;
     use crate::spec::{
-        AudioIntents, DolbyVision, DvTarget, Edit, Intents, TrackSelection, TrackSync,
-        TrackTransform, VideoIntents,
+        AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit, Intents,
+        TrackSelection, TrackSync, TrackTransform, VideoIntents,
     };
     use crate::testing::{
         audio, dolby_vision_7, info, matroska_info, plan_context, subtitle, video,
@@ -174,10 +397,11 @@ mod tests {
         }
     }
 
-    /// The muxer writes a new Matroska file of a Matroska input's tracks
-    /// as they are. Whatever else a job asks for keeps the route it has
+    /// The muxer writes a new Matroska file of the tracks of Matroska
+    /// files, as they are or with their times corrected. Whatever else a
+    /// job asks for keeps the route it has
     #[test]
-    fn the_muxer_takes_a_new_matroska_file_of_the_input_s_tracks_as_they_are() {
+    fn the_muxer_takes_a_new_matroska_file_of_matroska_tracks_as_they_are_or_synced() {
         let probe = film();
         let plain = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         let edited = |edit: &dyn Fn(&mut RemuxSpec)| {
@@ -208,18 +432,55 @@ mod tests {
         let in_place = edited(&|s| s.destination = Destination::InPlace);
         assert!(!taken(&in_place, &probes), "an edit in place");
         let sync = edited(&|s| s.transforms.push(synced(TrackRef::input(1))));
-        assert!(!taken(&sync, &probes), "a synced track");
+        assert!(taken(&sync, &probes), "a synced track");
         let converted = edited(&|s| s.transforms.push(to_profile_81(TrackRef::input(0))));
         assert!(!taken(&converted, &probes), "a converted track");
-
-        let extra = info(vec![audio(0)]);
-        let borrowed = edited(&|s| {
-            s.extras.push("extra.mka".into());
-            let track = TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap();
-            s.tracks.push(track);
+        // ffmpeg encodes the track, and mkvmerge places what it wrote
+        let synced_encode = edited(&|s| {
+            let mut transform = synced(TrackRef::input(1));
+            if let Intents::Audio(audio) = &mut transform.intents {
+                audio.encode = Some(AudioEncode {
+                    codec: AudioCodec::Flac,
+                    bitrate_kbps: None,
+                    downmix: None,
+                });
+            }
+            s.transforms.push(transform);
         });
+        assert!(
+            !taken(&synced_encode, &probes),
+            "a synced and encoded track"
+        );
+
+        let borrowing = |extra: &MediaInfo| {
+            edited(&|s| {
+                s.extras.push("extra.mka".into());
+                let track = TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap();
+                s.tracks.push(track);
+            })
+        };
+        let extra = matroska_info(vec![audio(0)]);
         let with_extra = [probe.clone(), extra.clone()];
-        assert!(!taken(&borrowed, &with_extra), "a track of an extra");
+        assert!(
+            taken(&borrowing(&extra), &with_extra),
+            "a track of an extra"
+        );
+        let synced_extra = {
+            let mut spec = borrowing(&extra);
+            spec.transforms.push(synced(TrackRef::new(1, 0)));
+            spec
+        };
+        assert!(
+            taken(&synced_extra, &with_extra),
+            "a synced track of an extra"
+        );
+        // mkvmerge still reads what is no Matroska file
+        let bare = info(vec![audio(0)]);
+        let with_bare = [probe.clone(), bare.clone()];
+        assert!(
+            !taken(&borrowing(&bare), &with_bare),
+            "a track of a bare stream"
+        );
 
         let mut mp4 = film();
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
@@ -245,7 +506,7 @@ mod tests {
         let tracks = tracks(&spec, &plan_context(&probe));
         let numbers: Vec<u64> = tracks.iter().map(|track| track.number).collect();
         assert_eq!(numbers, [1, 2, 3, 4]);
-        let drawn: Vec<bool> = tracks.iter().map(|track| track.drawn).collect();
+        let drawn: Vec<bool> = tracks.iter().map(MuxedTrack::drawn).collect();
         assert_eq!(drawn, [false, true, true, true]);
         assert_eq!(tracks[0].uid, 101);
         let uids: HashSet<u64> = tracks.iter().map(|track| track.uid).collect();
@@ -257,7 +518,301 @@ mod tests {
         let mut alone = spec.clone();
         alone.tracks.remove(0);
         let tracks = super::tracks(&alone, &plan_context(&probe));
-        assert_eq!((tracks[2].uid, tracks[2].drawn), (101, false));
+        assert_eq!((tracks[2].uid, tracks[2].drawn()), (101, false));
+    }
+
+    /// A TrackUID is one track's in a file (RFC 9559, 5.1.4.1.2). Of two
+    /// kept tracks of two files that have one UID, the first in the output
+    /// keeps it and the other gets one drawn, which is no track's of
+    /// either file. Each is still named by its own UID in its own file
+    #[test]
+    fn of_two_files_tracks_with_one_uid_the_later_in_the_output_gets_one_drawn() {
+        let probe = film();
+        // the extra's track has the UID of the input's video track
+        let extra = matroska_info(vec![audio(0)]);
+        let context = PlanContext {
+            sources: vec![probe.clone(), extra.clone()],
+            ..plan_context(&probe)
+        };
+        let borrowed = TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap();
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mka".into());
+        spec.tracks.push(borrowed.clone());
+
+        let planned = tracks(&spec, &context);
+        let (video, of_extra) = (&planned[0], &planned[4]);
+        assert_eq!((video.uid, video.drawn()), (101, false));
+        assert!(of_extra.drawn());
+        assert_eq!(of_extra.named, Some(101));
+        assert!(![0, 101, 102, 103, 104].contains(&of_extra.uid));
+
+        // the extra's track ahead of the input's in the output
+        spec.tracks.rotate_right(1);
+        let planned = tracks(&spec, &context);
+        let (of_extra, video) = (&planned[0], &planned[1]);
+        assert_eq!((of_extra.source, of_extra.uid), (1, 101));
+        assert!(!of_extra.drawn());
+        assert!(video.drawn());
+        assert_eq!((video.source, video.named), (0, Some(101)));
+        assert!(![0, 101, 102, 103, 104].contains(&video.uid));
+    }
+
+    /// The input's chapters may list the tracks a chapter is for, by their
+    /// UIDs, and a ChapterTrack of a dropped track stays as it is. An
+    /// extra's track with that UID would come to be the one the chapter
+    /// names, so it gets a UID drawn. A TagTrackUID or a ChapterTrackUID
+    /// names the track of its own file (RFC 9559, 5.1.8.1.1.3, 5.1.7.1.4.9)
+    #[test]
+    fn an_extras_track_does_not_keep_the_uid_of_a_dropped_track_of_the_input() {
+        let probe = film();
+        let extra = matroska_info(vec![audio(0)]);
+        let context = PlanContext {
+            sources: vec![probe.clone(), extra.clone()],
+            ..plan_context(&probe)
+        };
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mka".into());
+        // the input's video track, which has the UID 101, is dropped
+        spec.tracks.remove(0);
+        let borrowed = TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap();
+        spec.tracks.push(borrowed);
+
+        let planned = tracks(&spec, &context);
+        let of_extra = planned.last().unwrap();
+        assert_eq!((of_extra.source, of_extra.named), (1, Some(101)));
+        assert!(of_extra.drawn());
+        assert!(![0, 101, 102, 103, 104].contains(&of_extra.uid));
+
+        // an input's track keeps the UID of a dropped track of an extra:
+        // nothing of an extra comes along that names a track it does not
+        // give
+        let two_dubs = matroska_info(vec![audio(0), audio(1)]);
+        let context = PlanContext {
+            sources: vec![probe.clone(), two_dubs.clone()],
+            ..plan_context(&probe)
+        };
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mka".into());
+        let second = TrackSelection::keeping_from(1, &two_dubs.tracks[1]).unwrap();
+        spec.tracks.push(second);
+        let planned = tracks(&spec, &context);
+        assert_eq!((planned[0].uid, planned[0].drawn()), (101, false));
+    }
+
+    /// A file has one default track of a class where the user picks one.
+    /// An extra's track that is the default in its own file, and is not
+    /// in the output, has the flag cleared in its entry: the spec says so,
+    /// and verify holds the output to the spec
+    #[test]
+    fn an_extras_track_takes_the_flags_the_spec_gives_it() {
+        let probe = film();
+        let mut extra = matroska_info(vec![audio(0)]);
+        extra.tracks[0].common_mut().unwrap().default = true;
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mka".into());
+        let mut borrowed = TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap();
+        borrowed.default = Some(false);
+        spec.tracks.push(borrowed);
+        let context = PlanContext {
+            sources: vec![probe, extra],
+            ..plan_context(&film())
+        };
+
+        let tracks = tracks(&spec, &context);
+        let of_extra = tracks.last().unwrap();
+        assert_eq!((of_extra.source, of_extra.label.as_str()), (1, "A0"));
+        let flags: Vec<(muxkit::TrackFlag, bool)> =
+            (of_extra.entry.flags.iter().map(|(flag, set)| (*flag, *set))).collect();
+        assert_eq!(flags, [(muxkit::TrackFlag::Default, false)]);
+        // the input's own tracks keep the flags they have
+        assert!(tracks[..4].iter().all(|track| track.entry.flags.is_empty()));
+    }
+
+    /// A shifted track shares the one read of its file while the mux has
+    /// few bytes to hold for it: a track waits for as long as it is moved
+    /// later than the earliest one. A stretched track, and one whose shift
+    /// would hold more than a quarter of a gibibyte of the others, is read
+    /// by itself
+    #[test]
+    fn a_stretched_or_a_far_shifted_track_is_read_by_itself() {
+        // two hours of video at 10 MB a second, two audio tracks at 80 kB
+        // a second, and subtitles
+        let mut probe = film();
+        probe.container.duration_secs = Some(7200.0);
+        let sizes = [72_000_000_000u64, 576_000_000, 576_000_000, 50_000];
+        for (track, size) in probe.tracks.iter_mut().zip(sizes) {
+            track.common_mut().unwrap().size_bytes = Some(size);
+        }
+        let shifted = |id: u64, shift_ms: i64, stretch: Option<&str>| {
+            let sync = Some(TrackSync {
+                shift_ms,
+                stretch: stretch.map(|ratio| ratio.parse().unwrap()),
+            });
+            let kind = probe.track(id).unwrap().0;
+            TrackTransform {
+                track: TrackRef::input(id),
+                intents: Intents::of(kind).with_sync(sync),
+            }
+        };
+        let alone = |transforms: Vec<TrackTransform>| -> Vec<bool> {
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+            spec.transforms = transforms;
+            let tracks = tracks(&spec, &plan_context(&probe));
+            tracks.iter().map(|track| track.alone).collect()
+        };
+        let shared = [false; 4];
+
+        // 80 ms of the film wait for the audio
+        assert_eq!(alone(vec![shifted(1, -80, None)]), shared);
+        // ten minutes of subtitles wait, which are a few kB
+        assert_eq!(alone(vec![shifted(3, 600_000, None)]), shared);
+        // half an hour of an audio track waits, 144 MB
+        assert_eq!(alone(vec![shifted(1, 1_800_000, None)]), shared);
+        // two minutes of the film would wait for the audio, 1.2 GB
+        assert_eq!(
+            alone(vec![shifted(1, -120_000, None)]),
+            [false, true, false, false]
+        );
+        // with the far one read by itself, the near one shares the read
+        assert_eq!(
+            alone(vec![shifted(1, -120_000, None), shifted(2, -80, None)]),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            alone(vec![shifted(3, 250, Some("25/24"))]),
+            [false, false, false, true]
+        );
+    }
+
+    /// An extraction holds what the output holds. The mux corrects a synced
+    /// track's times, so it writes that track's file itself, from the
+    /// packets the output gets, and no read of the source writes it again.
+    /// The file of a track whose times stay is a read of its source
+    #[test]
+    fn the_mux_writes_the_file_of_a_track_whose_times_it_corrects() {
+        let mut probe = film();
+        for (track, codec_id) in [(1, "A_AC3"), (3, "S_TEXT/UTF8")] {
+            probe.tracks[track].common_mut().unwrap().codec_id = Some(codec_id.to_owned());
+        }
+        let probes = [probe.clone()];
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extracts = vec![
+            Extraction::Track {
+                track: TrackRef::input(3),
+                path: "lines.srt".into(),
+            },
+            Extraction::Track {
+                track: TrackRef::input(1),
+                path: "audio.ac3".into(),
+            },
+        ];
+        assert_eq!(tapped(&spec, &probes), []);
+
+        let later = TrackSync {
+            shift_ms: 250,
+            stretch: None,
+        };
+        spec.transforms = vec![TrackTransform {
+            track: TrackRef::input(3),
+            intents: Intents::of(probe.track(3).unwrap().0).with_sync(Some(later)),
+        }];
+        let lines = (TrackRef::input(3), PathBuf::from("lines.srt"));
+        assert_eq!(tapped(&spec, &probes), [lines]);
+
+        // what each step of the job writes of the tracks: the mux the
+        // lines beside the output, and the read of the source the audio
+        let steps_of = |spec: &RemuxSpec| {
+            let graph = compile(spec, &plan_context(&probe), anchor(spec));
+            let order = graph.order().unwrap().into_iter();
+            let (mut by_the_mux, mut by_a_read) = (Vec::new(), Vec::new());
+            for step in order.map(|ix| &graph[ix].step) {
+                match step {
+                    Step::Mux(mux) => {
+                        let taps = mux.tracks.iter().map(|track| track.tap.clone());
+                        by_the_mux = taps.collect();
+                    }
+                    Step::Extract(extraction) => {
+                        let tracks = extraction.tracks.iter();
+                        by_a_read.extend(tracks.map(|track| track.path.clone()));
+                    }
+                    _ => {}
+                }
+            }
+
+            (by_the_mux, by_a_read)
+        };
+        let (by_the_mux, by_a_read) = steps_of(&spec);
+        assert_eq!(
+            by_the_mux,
+            [None, None, None, Some(PathBuf::from("lines.srt"))]
+        );
+        assert_eq!(by_a_read, [PathBuf::from("audio.ac3")]);
+
+        // a synced track the output drops is read from its source: nothing
+        // corrects its times
+        spec.tracks.pop();
+        assert_eq!(tapped(&spec, &probes), []);
+        let (by_the_mux, by_a_read) = steps_of(&spec);
+        assert_eq!(by_the_mux, [None, None, None]);
+        assert_eq!(by_a_read.len(), 2);
+    }
+
+    /// A file without statistics states no size of a track, and its tracks
+    /// take its bytes between them. A shift that makes the others wait is
+    /// counted once at the file's rate, not once for each track that waits
+    #[test]
+    fn the_tracks_of_a_file_without_sizes_wait_at_the_files_rate_between_them() {
+        // two hours at 8 MB a second
+        let mut probe = film();
+        probe.container.duration_secs = Some(7200.0);
+        probe.container.size_bytes = Some(57_600_000_000);
+        for track in &mut probe.tracks {
+            let common = track.common_mut().unwrap();
+            (common.size_bytes, common.bit_rate) = (None, None);
+        }
+        let alone = |id: u64, shift_ms: i64| -> Vec<bool> {
+            let sync = Some(TrackSync {
+                shift_ms,
+                stretch: None,
+            });
+            let kind = probe.track(id).unwrap().0;
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(id),
+                intents: Intents::of(kind).with_sync(sync),
+            }];
+            let tracks = tracks(&spec, &plan_context(&probe));
+            tracks.iter().map(|track| track.alone).collect()
+        };
+
+        // the other three tracks wait for 12 seconds: 96 MB of the file,
+        // and 288 MB were each of them counted at the file's rate
+        assert_eq!(alone(3, -12_000), [false; 4]);
+        // a minute of the file is 480 MB
+        assert_eq!(alone(3, -60_000), [false, false, false, true]);
+        // the subtitles themselves wait. A megabit a second is the most
+        // they are counted for, so ten minutes of them are 75 MB
+        assert_eq!(alone(3, 600_000), [false; 4]);
+        // an audio track that waits may be most of the file
+        assert_eq!(alone(1, 12_000), [false; 4]);
+        assert_eq!(alone(1, 60_000), [false, true, false, false]);
+    }
+
+    /// The mux fails once it holds four times what the plan expects it to
+    #[test]
+    fn the_mux_holds_four_times_what_the_plan_expects_at_the_most() {
+        let probe = film();
+        let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let context = plan_context(&probe);
+        let graph = compile(&spec, &context, anchor(&spec));
+        let muxes = graph.order().unwrap().into_iter();
+        let bounds: Vec<u64> = muxes
+            .filter_map(|ix| match &graph[ix].step {
+                Step::Mux(mux) => Some(mux.most_held_bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bounds, [4 * HELD_BUDGET]);
     }
 
     /// Verify expects the UID the plan drew for a track, at the track's

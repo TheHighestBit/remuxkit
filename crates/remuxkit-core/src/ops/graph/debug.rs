@@ -16,7 +16,7 @@ use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
 use crate::mux::Mux;
 use crate::ops::Step;
 use crate::probe::Level6;
-use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, VideoCodec};
+use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, TrackRef, VideoCodec};
 
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
@@ -413,14 +413,20 @@ pub(in crate::ops) fn step_label(step: &Step) -> String {
     format!("{} ({})", step.info().title, engine(step))
 }
 
-/// What a mux writes, a line each: `tracks 1 3~ 2` by the input's
-/// TrackNumbers in the output's order, with `~` after a track whose UID is
-/// drawn, then `title "Film"`, `no chapters`, `track 3: forced on` by the
-/// output's order, and `attachments: add "cover.png", keep 2`
+/// What a mux writes, a line each: `tracks 1 3~ A:2` by the TrackNumbers
+/// in the output's order, with `~` after a track whose UID is drawn and
+/// `A:` ahead of a track of the first extra, then `title "Film"`, `no
+/// chapters`, `track 3: forced on, sync +250 ms, also to "sub.srt"` by the
+/// output's order, and `attachments: add "cover.png", keep 2`. A synced
+/// track that a reader of its own reads says `read by itself`
 pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
-    let numbers = mux.tracks.iter().map(|track| match track.drawn {
-        true => format!("{}~", track.number),
-        false => track.number.to_string(),
+    let numbers = mux.tracks.iter().map(|track| {
+        let file = match track.source {
+            0 => String::new(),
+            source => format!("{}:", TrackRef::source_label(source)),
+        };
+        let drawn = if track.drawn() { "~" } else { "" };
+        format!("{file}{}{drawn}", track.number)
     });
     let numbers: Vec<String> = numbers.collect();
     let mut lines = vec![format!("tracks {}", numbers.join(" "))];
@@ -434,7 +440,13 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
     }
 
     for (place, track) in mux.tracks.iter().enumerate() {
-        let set = entry_lines(&track.entry);
+        let mut set = entry_lines(&track.entry);
+        set.extend(track.sync.map(|sync| match track.alone {
+            true => format!("sync {sync}, read by itself"),
+            false => format!("sync {sync}"),
+        }));
+        let file = track.tap.as_ref().and_then(|path| path.file_name());
+        set.extend(file.map(|file| format!("also to {:?}", file.to_string_lossy())));
         if !set.is_empty() {
             lines.push(format!("track {}: {}", place + 1, set.join(", ")));
         }

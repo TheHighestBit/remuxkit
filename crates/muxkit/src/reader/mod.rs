@@ -472,6 +472,11 @@ impl Reading {
         self.current.map(|current| current.time)
     }
 
+    /// The TrackNumber of the packet `give` gives next
+    fn track(&self) -> Option<u64> {
+        self.current.map(|current| current.track)
+    }
+
     /// The packet held, with its TrackNumber. `held` is the walk's data of
     /// its block
     fn give<'a>(&'a mut self, held: &'a Held) -> Option<(u64, Packet<'a>)> {

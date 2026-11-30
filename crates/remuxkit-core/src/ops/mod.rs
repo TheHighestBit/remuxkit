@@ -176,9 +176,13 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         .transforms
         .iter()
         .filter(|t| t.intents.encode().is_some());
+    // The mux writes the file of a track whose times it corrects, which
+    // then holds the times the output has
+    let tapped = mux::tapped(spec, probes).into_iter();
     let skipped: Vec<TrackRef> = chained
         .chain(encoded.map(|t| t.track))
         .chain(spec.derived_tracks())
+        .chain(tapped.map(|(track, _)| track))
         .collect();
     // mkvmerge writes some audio of an MP4 under a wrong CodecID or byte
     // order. The extraction of the file writes each such track to a
@@ -1060,7 +1064,7 @@ mod tests {
                     format!("{} · {}", edit.path.display(), edits.join(" · "))
                 }
                 Step::Mux(mux) => {
-                    let (input, output) = (mux.input.display(), mux.output.display());
+                    let (input, output) = (mux.input().display(), mux.output.display());
                     let mut line = format!("{input} -> {output}");
                     for edit in graph::mux_lines(mux) {
                         line.push_str(&format!(" · {edit}"));

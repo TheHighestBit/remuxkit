@@ -1,15 +1,20 @@
 //! A new Matroska file written by remuxkit's own muxer
 
+mod queue;
+#[cfg(test)]
+mod several_sources_tests;
+mod sync;
+mod tap;
 #[cfg(test)]
 mod tests;
 
-use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{self, BufWriter, Cursor, IntoInnerError, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use muxkit::ebml::children;
 use muxkit::encoding::{ContentEncoding, unread_encoding};
@@ -19,12 +24,16 @@ use muxkit::{
     TrackNumber, id,
 };
 
+use self::queue::{Lanes, Turn};
+use self::sync::{SyncedPackets, stretched_nanos};
+use self::tap::Tap;
 use crate::backends::mkvmerge::font_media_type;
 use crate::cover::attachment_media_type;
-use crate::dovi::{Progress, job_outcome};
+use crate::dovi::job_outcome;
+use crate::extract::subtitle_blocks_counted;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
-use crate::spec::Edit;
+use crate::spec::{Edit, TrackSync};
 use crate::watched::{Watch, Watched, heard_a_cancel};
 
 /// The write buffer of the output
@@ -42,11 +51,17 @@ const UNTOLD_MEDIA_TYPE: &str = "application/octet-stream";
 const T35_BLOCK_ADD_ID: u64 = 4;
 const T35_MAPPING_TYPE: u64 = 4;
 
-/// A new Matroska file of tracks of one Matroska file, each as the file
-/// has it
+/// The CodecID of a track of DVD subtitle pictures
+const VOBSUB_CODEC_ID: &[u8] = b"S_VOBSUB";
+
+/// A new Matroska file of tracks of Matroska files, each as its file has
+/// it or with its times corrected
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mux {
-    pub(crate) input: PathBuf,
+    /// The files the tracks are read from: the input, then the job's
+    /// extras in their order. The title, the chapters, the attachments,
+    /// the tags of the whole file and the TimestampScale are the input's
+    pub(crate) sources: Vec<PathBuf>,
     pub(crate) output: PathBuf,
     /// The output's tracks, in its order
     pub(crate) tracks: Vec<MuxedTrack>,
@@ -57,21 +72,55 @@ pub(crate) struct Mux {
     pub(crate) attached: Vec<AddedAttachment>,
     /// The places of the input's attachments the output keeps
     pub(crate) kept_attachments: Vec<u64>,
+    /// The most bytes of packets the mux holds of one read of a file, for
+    /// the tracks of it that are shifted against each other. The job fails
+    /// past it
+    pub(crate) most_held_bytes: u64,
 }
 
-/// A track of the input that the output keeps
+impl Mux {
+    pub(crate) fn input(&self) -> &Path {
+        self.sources.first().map_or(Path::new(""), PathBuf::as_path)
+    }
+}
+
+/// A track that the output keeps
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MuxedTrack {
-    /// The TrackNumber of its entry in the input
+    /// The file it is read from, by its place among the job's sources
+    pub(crate) source: usize,
+    /// The TrackNumber of its entry in its file
     pub(crate) number: u64,
-    /// The track as messages name it, such as `2`
+    /// The track as messages name it, such as `2` or `A0`
     pub(crate) label: String,
     /// The TrackUID the output gives it
     pub(crate) uid: u64,
-    /// Whether the plan drew `uid`, for a track that has none in the
-    /// input, or one that an earlier track of the output has
-    pub(crate) drawn: bool,
+    /// The TrackUID by which the tags, the chapters and the entries of its
+    /// file name it. `None` for a track nothing there names: one that has
+    /// no UID, has 0, or has the UID of an earlier kept track of its file
+    pub(crate) named: Option<u64>,
     pub(crate) entry: EntryEdits,
+    /// The correction of its times
+    pub(crate) sync: Option<TrackSync>,
+    /// Whether a reader of its own reads it, with the tracks of its file
+    /// that share its sync, and not the one read of its file. The plan
+    /// says so of a synced track whose new times lie further from where
+    /// the file has its blocks than the mux holds packets for: a
+    /// stretched one, and one that is shifted far
+    pub(crate) alone: bool,
+    /// The file its packets are also written to, as the output has them:
+    /// the track's extraction, where the output's times are not its
+    /// file's
+    pub(crate) tap: Option<PathBuf>,
+}
+
+impl MuxedTrack {
+    /// Whether the plan drew the track's UID. It did for a track nothing
+    /// names in its file, and for one whose UID an earlier track of the
+    /// output has
+    pub(crate) fn drawn(&self) -> bool {
+        self.named != Some(self.uid)
+    }
 }
 
 /// Why a mux wrote no file
@@ -152,9 +201,48 @@ impl Given {
     }
 }
 
+/// One read of a file. A file is read once for the tracks that go out in
+/// its own order, shifted ones among them, which the reader's lanes put
+/// where their new times belong. A track the plan reads by itself has a
+/// reader of its own, with the tracks of its file that share its sync: its
+/// new times lie further from where the file has its blocks than the lanes
+/// hold. The merge of the readers by time places it, as mkvmerge places a
+/// synced track
+struct Reader<'w, 'a> {
+    file: MatroskaFile<Watched<'w, 'a>>,
+    /// The file it reads, by its place among the job's sources
+    source: usize,
+    /// The sync of the tracks it reads by themselves. `None` for the
+    /// reader of the tracks that share the read of their file
+    alone: Option<TrackSync>,
+    /// Whether it goes by the file's cue points, and sees no block of
+    /// another track
+    by_cues: bool,
+    lanes: Lanes,
+    /// What the output takes of it next. `None` at its end
+    turn: Option<Turn>,
+}
+
+/// The reader of `track`: its file, and the sync of the tracks that are
+/// read by themselves with it
+fn reader_of(track: &MuxedTrack) -> (usize, Option<TrackSync>) {
+    (track.source, track.sync.filter(|_| track.alone))
+}
+
 /// A track the output keeps, as the mux of its packets needs it
 struct Kept<'a> {
     planned: &'a MuxedTrack,
+    /// The reader that gives its packets, by its place among the readers
+    reader: usize,
+    /// Its lane among that reader's
+    lane: usize,
+    /// What makes its packets the output's, where it is synced
+    synced: Option<SyncedPackets>,
+    written: Written,
+}
+
+/// What the output has of a track, and what its packets are written with
+struct Written {
     /// Its number in the output
     number: TrackNumber,
     /// Its entry as the output has it, but for what the muxer sets itself
@@ -168,6 +256,36 @@ struct Kept<'a> {
     /// the first such BlockMore (`src/input/r_matroska.cpp:331-349`)
     unmapped_t35: bool,
     given: Given,
+    tap: Option<Tap>,
+}
+
+impl Written {
+    /// Writes `packet` of the track, and into the track's own file where
+    /// it has one
+    fn write<W: io::Write + Seek>(
+        &mut self,
+        muxer: &mut Muxer<W>,
+        packet: &Packet<'_>,
+    ) -> Result<(), MuxError> {
+        if self.unmapped_t35 && packet.additions.get(T35_BLOCK_ADD_ID).is_some() {
+            self.entry.add_mapping(&BlockAdditionMapping {
+                id_value: Some(T35_BLOCK_ADD_ID),
+                name: None,
+                id_type: T35_MAPPING_TYPE,
+                extra_data: Vec::new(),
+            });
+            muxer.replace_entry(self.number, self.entry.clone())?;
+            self.unmapped_t35 = false;
+        }
+
+        let times = muxer.write(self.number, packet)?;
+        self.given.add(packet);
+        if let Some(tap) = &mut self.tap {
+            tap.write(packet, times)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// What a job's output starts with
@@ -178,15 +296,91 @@ struct Start<'a> {
     warnings: Vec<String>,
 }
 
-/// The head of `job`'s output, read from `reader`: the title, the kept
-/// tracks' entries under the plan's edits, the chapters and the tags
-/// without what names a dropped track, and the attachments
-fn start<'a>(
+/// `error` of a read of the file at `path`, an extra's, with the file
+/// named. A job reads several files, and only the input goes without
+/// saying
+fn in_extra(error: MuxError, path: &Path) -> MuxError {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    match error {
+        MuxError::Cancelled => MuxError::Cancelled,
+        MuxError::Io(error) => {
+            MuxError::Io(io::Error::new(error.kind(), format!("{name}: {error}")))
+        }
+        MuxError::Failed(reason) => MuxError::Failed(format!("{name}: {reason}")),
+    }
+}
+
+/// The error of a read of `source`, one of the sources of `job`
+fn of_source(job: &Mux, source: usize, error: impl Into<MuxError>) -> MuxError {
+    match job.sources.get(source) {
+        Some(path) if source > 0 => in_extra(error.into(), path),
+        _ => error.into(),
+    }
+}
+
+/// The error of a packet's read from `source`, with the track it names
+/// named by the label the job has for it. The reader names a track by its
+/// TrackNumber
+fn of_packet(job: &Mux, source: usize, error: muxkit::Error) -> MuxError {
+    match error {
+        muxkit::Error::Track { number, reason } => {
+            let of_file = |track: &&MuxedTrack| track.source == source && track.number == number;
+            let track = job.tracks.iter().find(of_file);
+            let label = track.map_or_else(|| number.to_string(), |t| t.label.clone());
+            MuxError::Failed(format!("track {label} {reason}"))
+        }
+        other => of_source(job, source, other),
+    }
+}
+
+/// What each reader of `job` reads: a file, and the sync of the tracks it
+/// reads by themselves. The readers of the input come first, and of a
+/// file's readers the one of the tracks that share its read. Where the
+/// turns of two readers come at one time, the first reader's goes first
+fn read_by(job: &Mux) -> Vec<(usize, Option<TrackSync>)> {
+    let mut readers: Vec<(usize, Option<TrackSync>)> = Vec::new();
+    for reader in job.tracks.iter().map(reader_of) {
+        if !readers.contains(&reader) {
+            readers.push(reader);
+        }
+    }
+    readers.sort_by_key(|(source, alone)| (*source, alone.is_some()));
+
+    readers
+}
+
+/// What the tags, the chapters and the entries of `source` name its kept
+/// tracks by, each with the TrackUID the output gives that track
+fn named_tracks(job: &Mux, source: usize) -> Vec<(u64, u64)> {
+    let of_source = job.tracks.iter().filter(|track| track.source == source);
+
+    of_source
+        .filter_map(|track| Some((track.named?, track.uid)))
+        .collect()
+}
+
+/// The head of `job`'s output, read from `readers`: the title, the kept
+/// tracks' entries under the plan's edits, the input's chapters and tags
+/// without what names a dropped track, the tags of each extra's kept
+/// tracks, and the attachments. `input_alone` reads the input where no
+/// track of it is kept. `how` says which files no reader goes through by
+/// the cue points
+fn start<'a, 'w, 'p>(
     job: &'a Mux,
-    reader: &mut MatroskaFile<Watched<'_, '_>>,
+    readers: &mut [Reader<'w, 'p>],
+    input_alone: Option<&mut MatroskaFile<Watched<'w, 'p>>>,
+    how: &How,
 ) -> Result<Start<'a>, MuxError> {
     let mut warnings = Vec::new();
-    let info = reader.info();
+    let no_input = || MuxError::Failed("the job has no input".to_owned());
+    let info = match input_alone.as_deref() {
+        Some(input) => input.info().clone(),
+        None => {
+            let input = readers.iter().find(|reader| reader.source == 0);
+            input.ok_or_else(no_input)?.file.info().clone()
+        }
+    };
     let mut options = MuxerOptions::new(crate::APP);
     let title = match &job.title {
         Edit::Keep => info.title.clone(),
@@ -194,54 +388,80 @@ fn start<'a>(
         Edit::Clear => None,
     };
     options.title = title.filter(|title| !title.is_empty());
-    // the input's own scale, so that every time passes unchanged
+    // the input's own scale, so that every time of its tracks passes
+    // unchanged. An extra's times round to it
     if let Some(scale) = NonZeroU64::new(info.timestamp_scale) {
         options.timestamp_scale = TimestampScale::Nanos(scale);
     }
     let mut head = Head::new(options);
-    let webm = reader.doc_type() == DocType::WebM;
 
     // a track whose encodings the reader cannot undo stays as it is
     // stored. The plan warns of an encoding the probe names
     // (`Warning::KeptEncoded`), and of no other
-    let planned = |number: u64| job.tracks.iter().find(|track| track.number == number);
-    let numbers: Vec<u64> = job.tracks.iter().map(|track| track.number).collect();
-    reader.read_tracks(&numbers);
-    let mut as_stored = Vec::new();
-    for (number, reason) in reader.refused_encodings() {
-        let Some(track) = planned(number) else {
-            continue;
-        };
-        as_stored.push(number);
-        let entry = reader.tracks().iter().find(|e| e.number() == Some(number));
-        let encodings = entry.and_then(|entry| entry.child(id::CONTENT_ENCODINGS));
-        let encodings = encodings.and_then(|data| ContentEncoding::read_all(data).ok());
-        let named = encodings.unwrap_or_default();
-        let named = named
-            .iter()
-            .any(|e| unread_encoding(e.kind, e.algorithm).is_some());
-        if !named {
-            warnings.push(format!(
-                "track {} {reason}. The output holds it as it is stored",
-                track.label
-            ));
+    for reader in readers.iter_mut() {
+        let read_by = (reader.source, reader.alone);
+        let own = |track: &&MuxedTrack| reader_of(track) == read_by;
+        let numbers: Vec<u64> = (job.tracks.iter().filter(own))
+            .map(|track| track.number)
+            .collect();
+        reader.file.read_tracks(&numbers);
+        let mut as_stored = Vec::new();
+        for (number, reason) in reader.file.refused_encodings() {
+            let planned = job.tracks.iter().filter(own).find(|t| t.number == number);
+            let Some(track) = planned else {
+                continue;
+            };
+            as_stored.push(number);
+            let mut entries = reader.file.tracks().iter();
+            let entry = entries.find(|e| e.number() == Some(number));
+            let encodings = entry.and_then(|entry| entry.child(id::CONTENT_ENCODINGS));
+            let encodings = encodings.and_then(|data| ContentEncoding::read_all(data).ok());
+            let named = encodings.unwrap_or_default();
+            let named = named
+                .iter()
+                .any(|e| unread_encoding(e.kind, e.algorithm).is_some());
+            if !named {
+                warnings.push(format!(
+                    "track {} {reason}. The output holds it as it is stored",
+                    track.label
+                ));
+            }
+        }
+        reader.file.keep_encodings(&as_stored);
+
+        // a reader of tracks by themselves goes straight to their blocks
+        // where the file's cue points list each one
+        if reader.alone.is_some() && !how.walked.contains(&reader.source) {
+            let counted = (job.tracks.iter().filter(own)).map(|track| {
+                let mut entries = reader.file.tracks().iter();
+                let entry = entries.find(|entry| entry.number() == Some(track.number))?;
+                Some((track.number, subtitle_blocks_counted(&reader.file, entry)?))
+            });
+            let counted: Option<Vec<(u64, u64)>> = counted.collect();
+            if let Some(counted) = counted.filter(|counted| !counted.is_empty()) {
+                let by_cues = reader.file.read_by_cues(&counted);
+                reader.by_cues = by_cues.map_err(|error| of_source(job, read_by.0, error))?;
+            }
         }
     }
-    reader.keep_encodings(&as_stored);
 
-    // what names a track names it by the UID it has in the input. A track
-    // whose UID the plan drew has none there that is its alone
-    let kept_uids: Vec<u64> = (job.tracks.iter())
-        .filter(|track| !track.drawn)
-        .map(|track| track.uid)
-        .collect();
     let mut tracks = Vec::with_capacity(job.tracks.len());
     for track in &job.tracks {
-        let mut entries = reader.tracks().iter();
+        let of_track = |reader: &Reader| (reader.source, reader.alone) == reader_of(track);
+        let gone = || MuxError::Failed(format!("the source no longer has track {}", track.label));
+        let place = readers.iter().position(of_track).ok_or_else(gone)?;
+        let lane = readers[place].lanes.lane_of(track.sync);
+        let reader = &readers[place];
+        let mut entries = reader.file.tracks().iter();
         let entry = entries.find(|entry| entry.number() == Some(track.number));
-        let mut entry = entry.cloned().ok_or_else(|| {
-            MuxError::Failed(format!("the source no longer has track {}", track.label))
-        })?;
+        let mut entry = entry.cloned().ok_or_else(gone)?;
+        // the file of the track's packets holds them under the entry its
+        // reader gives
+        let tap = match &track.tap {
+            Some(path) => Some(Tap::open(path, &track.label, &entry)?),
+            None => None,
+        };
+
         for (flag, set) in &track.entry.flags {
             entry.set_flag(*flag, *set);
         }
@@ -253,8 +473,24 @@ fn start<'a>(
         if let Some(language) = &track.entry.language {
             entry.set_language(language);
         }
-        entry.retain_operation_tracks(&kept_uids)?;
-        if track.drawn {
+        // a TrackOperation names tracks by their UIDs. One that names a
+        // track the output has under another UID goes, as one that names
+        // a dropped track does
+        let under_their_own: Vec<u64> = (named_tracks(job, track.source).iter())
+            .filter(|(named, given)| named == given)
+            .map(|(named, _)| *named)
+            .collect();
+        entry.retain_operation_tracks(&under_their_own)?;
+        // a stretch lengthens each frame, and so what a frame lasts where
+        // its block does not say
+        if let Some(sync) = track.sync.filter(|sync| sync.stretch.is_some())
+            && let Some(default) = entry.default_duration()
+        {
+            let nanos = i128::try_from(default.as_nanos()).unwrap_or(i128::MAX);
+            let stretched = u64::try_from(stretched_nanos(sync, nanos)).ok();
+            entry.set_default_duration(stretched.map(Duration::from_nanos));
+        }
+        if track.drawn() {
             entry.set_uid(track.uid);
         }
 
@@ -266,30 +502,72 @@ fn start<'a>(
                 track.label
             )));
         }
+        let webm = reader.file.doc_type() == DocType::WebM;
+        let codec_id = entry.child(id::CODEC_ID).unwrap_or_default();
+        let vobsub = codec_id.strip_suffix(b"\0").unwrap_or(codec_id) == VOBSUB_CODEC_ID;
+        let synced = track.sync.map(|sync| match vobsub {
+            true => SyncedPackets::of_vobsub(sync),
+            false => SyncedPackets::new(sync),
+        });
         tracks.push(Kept {
             planned: track,
-            number,
-            unmapped_t35: webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID),
-            entry,
-            given: Given::default(),
+            reader: place,
+            lane,
+            synced,
+            written: Written {
+                number,
+                unmapped_t35: webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID),
+                entry,
+                given: Given::default(),
+                tap,
+            },
         });
     }
 
-    let kept_files = attachments(job, reader, &mut head, &mut warnings)?;
+    // an extra gives its tracks, and what else it holds stays behind. The
+    // tags of its kept tracks come with them
+    let mut tags_of_extras = Vec::new();
+    for source in 1..job.sources.len() {
+        let reader = readers.iter().find(|reader| reader.source == source);
+        if let Some(tags) = reader.and_then(|reader| reader.file.tags()) {
+            tags_of_extras.push((source, tags.clone()));
+        }
+    }
 
+    let input = match input_alone {
+        Some(input) => input,
+        None => {
+            let input = readers.iter_mut().find(|reader| reader.source == 0);
+            &mut input.ok_or_else(no_input)?.file
+        }
+    };
+    let kept_files = attachments(job, input, &mut head, &mut warnings)?;
+
+    // what names a track names it by the UID it has in its file. A track
+    // whose UID the output changes is named by the new one
+    let named = named_tracks(job, 0);
+    let kept_uids: Vec<u64> = named.iter().map(|(named, _)| *named).collect();
+    let changed = |named: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        let changed = named.iter().filter(|(named, given)| named != given);
+        changed.copied().collect()
+    };
     // chapters that do not read whole are left out, and so is each tag
     // that does not, as the reader leaves out what it cannot read beside
     // the clusters
-    let chapters = reader.chapters().filter(|_| job.keep_chapters).cloned();
+    let chapters = input.chapters().filter(|_| job.keep_chapters).cloned();
     if let Some(mut chapters) = chapters {
-        match chapters.retain_tracks(&kept_uids) {
+        let edited = chapters.retain_tracks(&kept_uids).and_then(|()| {
+            let mut renamed = changed(&named).into_iter();
+            renamed.try_for_each(|(from, to)| chapters.retarget_track(from, to))
+        });
+        match edited {
             Ok(()) => head.set_chapters(chapters),
             Err(error) => warnings.push(format!(
                 "the source's chapters do not read, and are left out: {error}"
             )),
         }
     }
-    let tags = reader.tags().map(Tags::data).unwrap_or_default();
+    let tags = input.tags().map(Tags::data).unwrap_or_default();
     for tag in children(tags).unwrap_or_default() {
         let edited = Tags::from_source(tag.bytes).and_then(|mut tag| {
             tag.retain_tracks(&kept_uids)?;
@@ -297,6 +575,9 @@ fn start<'a>(
                 tag.remove_chapter_targets()?;
             }
             tag.retain_attachments(&kept_files)?;
+            for (from, to) in changed(&named) {
+                tag.retarget_track(from, to)?;
+            }
             Ok(tag)
         });
         match edited {
@@ -305,6 +586,31 @@ fn start<'a>(
             Err(error) => warnings.push(format!(
                 "a tag of the source does not read, and is left out: {error}"
             )),
+        }
+    }
+
+    for (source, tags) in tags_of_extras {
+        let named = named_tracks(job, source);
+        let uids: Vec<u64> = named.iter().map(|(named, _)| *named).collect();
+        for tag in children(tags.data()).unwrap_or_default() {
+            let of_tracks = Tags::from_source(tag.bytes).and_then(|tag| {
+                let mut of_tracks = tag.of_tracks(&uids)?;
+                for (from, to) in changed(&named) {
+                    of_tracks.retarget_track(from, to)?;
+                }
+                Ok(of_tracks)
+            });
+            match of_tracks {
+                Ok(tag) if tag.is_empty() => {}
+                Ok(tag) => head.add_tags(&tag),
+                Err(error) => {
+                    let file = job.sources[source].file_name().unwrap_or_default();
+                    warnings.push(format!(
+                        "a tag of {} does not read, and is left out: {error}",
+                        file.to_string_lossy()
+                    ));
+                }
+            }
         }
     }
 
@@ -423,7 +729,7 @@ fn attachments(
     if rest.peek().is_none() {
         return Ok(kept_files);
     }
-    let source = Arc::new(Mutex::new(File::open(&job.input)?));
+    let source = Arc::new(Mutex::new(File::open(job.input())?));
     for file in rest {
         let Some(data) = file.data.clone() else {
             continue;
@@ -465,11 +771,11 @@ fn attachments(
 }
 
 /// Writes the output of `job`. Blocks until the file is written. Each read
-/// of the input hears `cancel`, and tells `progress` the share of the
-/// input read. Returns the warnings of what the reader met in the input
-/// and went on from, such as an end that is cut off.
+/// of a source hears `cancel`, and tells `progress` the share of the
+/// sources read. Returns the warnings of what the readers met in the
+/// sources and went on from, such as an end that is cut off.
 ///
-/// A frame the reader cannot give, such as one of a zlib track that does
+/// A frame a reader cannot give, such as one of a zlib track that does
 /// not inflate, fails the mux, and the message names the track. Leaving
 /// the frame out would lose it without a word that anyone reads, and
 /// mkvmerge wrote the file as far as that frame. The track can be dropped
@@ -482,119 +788,298 @@ pub(crate) fn mux(
     // mkvmerge moves it. Few files hold one, and the look for it reads the
     // head of each block of the first half minute, a film's first 200 MB.
     // So the file is written as one that holds none, and written again
-    // from its start, with the look, once such a block shows
-    if let Some(warnings) = written(job, progress, cancel, false)? {
-        return Ok(warnings);
+    // from its start, with the look, once such a block shows.
+    //
+    // A file whose cue points lead a read to no block is written again
+    // too, read cluster by cluster. Each pass that ends early tells the
+    // next one more, so there is one for each source and two more at the
+    // most
+    let mut how = How::default();
+    for _ in 0..job.sources.len() + 2 {
+        match written(job, progress, cancel, &how)? {
+            Ended::Whole(warnings) => return Ok(warnings),
+            Ended::AtABlockBefore0 => how.looked = true,
+            Ended::AtACuePointAstray(source) => how.walked.push(source),
+        }
     }
 
-    Ok(written(job, progress, cancel, true)?.unwrap_or_default())
+    Err(MuxError::Failed(
+        "a source reads another way each time it is read".to_owned(),
+    ))
 }
 
-/// Writes the output of `job`, with the look for a block before 0 ahead
-/// of the packets when `looked`. Without it, `None` once the read of the
-/// packets meets such a block: the output then holds what was written
-/// until then, at times that are not moved
+/// How a pass over the sources of a job reads them
+#[derive(Debug, Default)]
+struct How {
+    /// Whether each file is looked at for a block before 0 ahead of its
+    /// packets
+    looked: bool,
+    /// The files, by their places among the job's sources, that are read
+    /// cluster by cluster whatever their cue points list
+    walked: Vec<usize>,
+}
+
+/// What a pass over the sources of a job ended with
+enum Ended {
+    /// The output, whole. Its warnings
+    Whole(Vec<String>),
+    /// A block before 0, which the pass did not look for. The output holds
+    /// what was written until then, at times that are not moved
+    AtABlockBefore0,
+    /// A cue point of this source that leads to no block of its track. The
+    /// output holds what was written until then
+    AtACuePointAstray(usize),
+}
+
+/// Writes the output of `job` in one pass over its sources, which reads
+/// them as `how` says
 fn written(
     job: &Mux,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
-    looked: bool,
-) -> Result<Option<Vec<String>>, MuxError> {
-    let file = File::open(&job.input)?;
-    let len = file.metadata()?.len();
-    let watch = Watch {
-        cancel,
-        progress: RefCell::new(Progress::new(len, progress)),
-        telling: Cell::new(false),
-        furthest: Cell::new(0),
+    how: &How,
+) -> Result<Ended, MuxError> {
+    let read_by = read_by(job);
+    let mut files = Vec::with_capacity(read_by.len());
+    let mut len = 0u64;
+    for (source, _) in &read_by {
+        let opened = (job.sources.get(*source))
+            .ok_or_else(|| io::Error::other("a track names a source the job does not have"))
+            .and_then(File::open)
+            .and_then(|file| Ok((file.metadata()?.len(), file)));
+        let (file_len, file) = opened.map_err(|error| of_source(job, *source, error))?;
+        // a file that two readers read through counts twice
+        len = len.saturating_add(file_len);
+        files.push(file);
+    }
+    let watch = Watch::new(cancel, len, progress);
+    // each reader buffers its own reads
+    let mut readers = Vec::with_capacity(files.len());
+    for (file, (source, alone)) in files.into_iter().zip(read_by) {
+        let opened = MatroskaFile::open(Watched::new(file, &watch));
+        readers.push(Reader {
+            file: opened.map_err(|error| of_source(job, source, error))?,
+            source,
+            alone,
+            by_cues: false,
+            lanes: Lanes::new(job.most_held_bytes),
+            turn: None,
+        });
+    }
+    // the input gives the title, the chapters, the tags and the
+    // attachments, whether a track of it is kept or not
+    let mut input_alone = match readers.iter().any(|reader| reader.source == 0) {
+        true => None,
+        false => {
+            let input = Watched::new(File::open(job.input())?, &watch);
+            Some(MatroskaFile::open(input)?)
+        }
     };
-    let watched = Watched {
-        file,
-        at: 0,
-        watch: &watch,
-    };
-    // the reader buffers its own reads
-    let mut reader = MatroskaFile::open(watched)?;
     let Start {
         head,
         mut tracks,
         mut warnings,
-    } = start(job, &mut reader)?;
-    if looked {
-        reader.moved_by()?;
-    } else {
-        reader.look_as_blocks_are_read();
+    } = start(job, &mut readers, input_alone.as_mut(), how)?;
+    drop(input_alone);
+    // a reader that goes by the cue points sees no block of another track,
+    // and so none before 0. A reader of its file that reads the clusters
+    // meets such a block for it. Without one it looks ahead itself
+    let walked: Vec<usize> = (readers.iter().filter(|reader| !reader.by_cues))
+        .map(|reader| reader.source)
+        .collect();
+    for reader in &mut readers {
+        let source = reader.source;
+        if how.looked || (reader.by_cues && !walked.contains(&source)) {
+            let moved = reader.file.moved_by();
+            moved.map_err(|error| of_source(job, source, error))?;
+        } else {
+            reader.file.look_as_blocks_are_read();
+        }
+    }
+
+    // a reader that goes by the cue points jumps from one block of its
+    // tracks to the next, so its place says nothing of how far the mux has
+    // come. The readers that read their files through tell that
+    let read_through = readers.iter().filter(|reader| !reader.by_cues);
+    let read_through: u64 = read_through.map(|reader| reader.file.len()).sum();
+    if read_through > 0 {
+        for reader in readers.iter().filter(|reader| reader.by_cues) {
+            reader.file.get_ref().tell_nothing();
+        }
+        watch.reads_in_all(read_through);
     }
 
     let output = BufWriter::with_capacity(WRITE_BUFFER, File::create(&job.output)?);
     let mut muxer = Muxer::start(output, head)?;
     watch.telling.set(true);
-    loop {
-        // the reader names a track by its TrackNumber, and a message by
-        // the label the job has for it
-        let next = reader.next_packet().map_err(|error| match error {
-            muxkit::Error::Track { number, reason } => {
-                let track = job.tracks.iter().find(|track| track.number == number);
-                let label = track.map_or_else(|| number.to_string(), |t| t.label.clone());
-                MuxError::Failed(format!("track {label} {reason}"))
+    let merged = merge(job, &mut readers, &mut tracks, &mut muxer);
+    // the read a cue point led astray fails. The file's blocks may be whole
+    // all the same, so it is read again without its cue points
+    let astray = |reader: &&Reader| reader.file.a_cue_point_led_astray();
+    if let Some(reader) = readers.iter().find(astray) {
+        return Ok(Ended::AtACuePointAstray(reader.source));
+    }
+    if !merged? {
+        return Ok(Ended::AtABlockBefore0);
+    }
+
+    for reader in &mut readers {
+        let met = reader.file.take_warnings();
+        let named = |warning: &muxkit::Warning| match job.sources.get(reader.source) {
+            Some(path) if reader.source > 0 => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("{}: {warning}", name.to_string_lossy())
             }
-            other => other.into(),
-        })?;
-        let Some((number, packet)) = next else {
-            break;
+            _ => warning.to_string(),
         };
-        // a file has few tracks, and a list of them is searched faster
-        // than a map is
-        let found = tracks.iter_mut().find(|t| t.planned.number == number);
-        let Some(track) = found else {
-            continue;
-        };
-        if track.unmapped_t35 && packet.additions.get(T35_BLOCK_ADD_ID).is_some() {
-            track.entry.add_mapping(&BlockAdditionMapping {
-                id_value: Some(T35_BLOCK_ADD_ID),
-                name: None,
-                id_type: T35_MAPPING_TYPE,
-                extra_data: Vec::new(),
-            });
-            muxer.replace_entry(track.number, track.entry.clone())?;
-            track.unmapped_t35 = false;
-        }
-        muxer.write(track.number, &packet)?;
-        track.given.add(&packet);
-        if reader.met_a_block_before_0() {
-            return Ok(None);
+        for warning in met.iter().map(named) {
+            // a file read twice says the same of itself twice
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
         }
     }
-    // the block may be a dropped track's, behind the last packet given
-    if reader.met_a_block_before_0() {
-        return Ok(None);
-    }
-    let met = reader.take_warnings();
-    warnings.extend(met.iter().map(ToString::to_string));
 
     let finished = muxer.finish()?;
     finished.output.into_inner()?;
     // the statistics the output states are the muxer's own count. This
-    // one is of what the reader gave
+    // one is of what the readers gave
     let counted = finished.tracks.iter().map(|track| Given {
         frames: track.frames,
         bytes: track.bytes,
     });
-    for (track, counted) in tracks.iter().zip(counted) {
-        if counted != track.given {
+    let mut taps = Vec::new();
+    for (track, counted) in tracks.into_iter().zip(counted) {
+        let given = track.written.given;
+        if counted != given {
             return Err(MuxError::Failed(format!(
                 "the source gave {} frames of {} bytes of track {}, and the output counts {} of \
                  {}",
-                track.given.frames,
-                track.given.bytes,
-                track.planned.label,
-                counted.frames,
-                counted.bytes
+                given.frames, given.bytes, track.planned.label, counted.frames, counted.bytes
             )));
         }
+        taps.extend(track.written.tap);
+    }
+    for tap in taps {
+        warnings.extend(tap.finish()?);
+    }
+    watch.tell_the_end();
+
+    Ok(Ended::Whole(warnings))
+}
+
+/// Writes the packets of `tracks` that `readers` give into `muxer`, in the
+/// order of their times. `false` once a reader meets a block before 0 that
+/// it did not look for
+fn merge<W: io::Write + Seek>(
+    job: &Mux,
+    readers: &mut [Reader<'_, '_>],
+    tracks: &mut [Kept<'_>],
+    muxer: &mut Muxer<W>,
+) -> Result<bool, MuxError> {
+    for (place, reader) in readers.iter_mut().enumerate() {
+        reader.turn = turn_of(job, place, reader, tracks)?;
+    }
+    loop {
+        // the reader whose turn comes first. One file is written in its
+        // own order, and several are merged by time
+        let mut first: Option<(usize, i128)> = None;
+        for (place, reader) in readers.iter().enumerate() {
+            if let Some(turn) = &reader.turn
+                && first.is_none_or(|(_, earliest)| turn.time() < earliest)
+            {
+                first = Some((place, turn.time()));
+            }
+        }
+        let Some((place, _)) = first else {
+            break;
+        };
+
+        let Reader {
+            file,
+            source,
+            lanes,
+            turn,
+            ..
+        } = &mut readers[place];
+        let source = *source;
+        match turn.take() {
+            Some(Turn::Queued { lane, .. }) => {
+                if let Some(held) = lanes.take(lane) {
+                    let track = &mut tracks[held.track];
+                    track.written.write(muxer, &held.packet.as_packet())?;
+                    lanes.give_back(held.packet);
+                }
+            }
+            // the packet goes out as it is read, or waits in its lane for
+            // a lane that holds nothing yet
+            Some(read @ (Turn::Read { .. } | Turn::Hold { .. })) => {
+                let next = file.next_packet();
+                let next = next.map_err(|error| of_packet(job, source, error))?;
+                // a file has few tracks, and a list of them is searched
+                // faster than a map is
+                let number = next.as_ref().map(|(number, _)| *number);
+                let of_reader =
+                    |track: &Kept| track.reader == place && Some(track.planned.number) == number;
+                let index = tracks.iter().position(of_reader);
+                if let (Some((_, packet)), Some(index)) = (next, index) {
+                    let Kept {
+                        planned,
+                        lane,
+                        synced,
+                        written,
+                        ..
+                    } = &mut tracks[index];
+                    let label = &planned.label;
+                    let named = |why: String| MuxError::Failed(format!("track {label}: {why}"));
+                    // a packet a sync puts before 0 is left out
+                    let placed = match synced {
+                        Some(synced) => synced.packet(&packet).map_err(named)?,
+                        None => Some(packet),
+                    };
+                    match (placed, read) {
+                        (Some(packet), Turn::Hold { .. }) => {
+                            let held = lanes.hold(*lane, index, &packet);
+                            held.map_err(|why| of_source(job, source, MuxError::Failed(why)))?;
+                        }
+                        (Some(packet), _) => written.write(muxer, &packet)?,
+                        (None, _) => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        let reader = &mut readers[place];
+        if reader.file.met_a_block_before_0() {
+            return Ok(false);
+        }
+        reader.turn = turn_of(job, place, reader, tracks)?;
     }
 
-    Ok(Some(warnings))
+    // the block may be a dropped track's, behind the last packet given
+    Ok(!readers.iter().any(|r| r.file.met_a_block_before_0()))
+}
+
+/// What the output takes next of `reader`, the reader at `place`: its next
+/// packet, a packet one of its lanes holds, or nothing until more of it is
+/// read. `None` at its end
+fn turn_of(
+    job: &Mux,
+    place: usize,
+    reader: &mut Reader<'_, '_>,
+    tracks: &[Kept],
+) -> Result<Option<Turn>, MuxError> {
+    let source = reader.source;
+    let named = |error| of_packet(job, source, error);
+    let time = reader.file.next_time().map_err(named)?;
+    let number = reader.file.next_track().map_err(named)?;
+    let next = time.zip(number).map(|(time, number)| {
+        let of_reader = |track: &&Kept| track.reader == place && track.planned.number == number;
+        let lane = tracks.iter().find(of_reader).map_or(0, |track| track.lane);
+        (lane, time)
+    });
+
+    Ok(reader.lanes.turn(next))
 }
 
 /// `mux` as a step of a job

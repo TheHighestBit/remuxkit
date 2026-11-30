@@ -17,20 +17,35 @@ pub(crate) fn heard_a_cancel(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<CancelHeard>())
 }
 
-/// What the read of a source hears and tells
+/// What the reads of a step's sources hear and tell
 pub(crate) struct Watch<'a> {
-    pub(crate) cancel: &'a AtomicBool,
-    pub(crate) progress: RefCell<Progress<'a>>,
-    /// Whether the read's place tells the progress. It does while the
+    cancel: &'a AtomicBool,
+    progress: RefCell<Progress<'a>>,
+    /// Whether a read's place tells the progress. It does while the
     /// clusters are read, from the first to the last, and not while the
     /// read jumps about the file for what lies beside them
     pub(crate) telling: Cell<bool>,
-    /// The furthest byte told of. A read that goes back, as one past
-    /// damage does, tells nothing
-    pub(crate) furthest: Cell<u64>,
+    /// The bytes told of so far, over every file the step reads
+    told: Cell<u64>,
 }
 
-impl Watch<'_> {
+impl<'a> Watch<'a> {
+    /// The watch of a step that reads `len` bytes in all: the lengths of
+    /// its files, a file counted once for each time it is read through. It
+    /// tells nothing until `telling` is set
+    pub(crate) fn new(
+        cancel: &'a AtomicBool,
+        len: u64,
+        progress: &'a mut dyn FnMut(f32),
+    ) -> Watch<'a> {
+        Watch {
+            cancel,
+            progress: RefCell::new(Progress::new(len, progress)),
+            telling: Cell::new(false),
+            told: Cell::new(0),
+        }
+    }
+
     /// Fails once the step is cancelled
     fn hear(&self) -> io::Result<()> {
         match self.cancel.load(Relaxed) {
@@ -39,23 +54,70 @@ impl Watch<'_> {
         }
     }
 
-    /// Tells that the read stands at byte `at`
-    fn tell(&self, at: u64) {
-        if self.telling.get() && at > self.furthest.get() {
-            self.furthest.set(at);
-            self.progress.borrow_mut().at(at);
-        }
+    /// Tells that a read came `bytes` further into its file than any
+    /// before it
+    fn tell(&self, bytes: u64) {
+        let told = self.told.get().saturating_add(bytes);
+        self.told.set(told);
+        self.progress.borrow_mut().at(told);
+    }
+
+    /// Makes the bytes the step reads `len` in all. For a step that learns
+    /// only from its files which of them it reads through
+    pub(crate) fn reads_in_all(&self, len: u64) {
+        self.progress.borrow_mut().of(len);
+    }
+
+    /// Tells that every byte is read
+    pub(crate) fn tell_the_end(&self) {
+        self.progress.borrow_mut().at(u64::MAX);
     }
 }
 
-/// The file a step reads. Each read of its bytes hears the cancel
-/// and tells its place, so both hold for a track of few blocks too: the
-/// reader gives nothing while it passes over the blocks of the other
-/// tracks
+/// A file a step reads. Each read of its bytes hears the cancel and tells
+/// its place, so both hold for a track of few blocks too: the reader gives
+/// nothing while it passes over the blocks of the other tracks
 pub(crate) struct Watched<'w, 'a> {
-    pub(crate) file: File,
-    pub(crate) at: u64,
-    pub(crate) watch: &'w Watch<'a>,
+    file: File,
+    at: u64,
+    /// The furthest byte of the file told of. A read that goes back, as
+    /// one past damage does, tells nothing
+    furthest: u64,
+    /// Whether the file's reads tell no place
+    untold: Cell<bool>,
+    watch: &'w Watch<'a>,
+}
+
+impl<'w, 'a> Watched<'w, 'a> {
+    /// `file`, read from its start under `watch`
+    pub(crate) fn new(file: File, watch: &'w Watch<'a>) -> Watched<'w, 'a> {
+        Watched {
+            file,
+            at: 0,
+            furthest: 0,
+            untold: Cell::new(false),
+            watch,
+        }
+    }
+
+    /// Makes the file's reads tell no place from here on. They still hear
+    /// the cancel. For a file whose read jumps from one block to the next
+    /// and so says nothing of how far its step has come
+    pub(crate) fn tell_nothing(&self) {
+        self.untold.set(true);
+    }
+
+    /// Tells the read's place once it is further than any before it
+    fn tell(&mut self) {
+        if self.untold.get() {
+            return;
+        }
+
+        if self.watch.telling.get() && self.at > self.furthest {
+            self.watch.tell(self.at - self.furthest);
+            self.furthest = self.at;
+        }
+    }
 }
 
 impl Read for Watched<'_, '_> {
@@ -63,7 +125,7 @@ impl Read for Watched<'_, '_> {
         self.watch.hear()?;
         let read = self.file.read(bytes)?;
         self.at += read as u64;
-        self.watch.tell(self.at);
+        self.tell();
 
         Ok(read)
     }
@@ -73,8 +135,74 @@ impl Seek for Watched<'_, '_> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.watch.hear()?;
         self.at = self.file.seek(to)?;
-        self.watch.tell(self.at);
+        self.tell();
 
         Ok(self.at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_of(bytes: &[u8]) -> File {
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        file
+    }
+
+    /// A reader of few blocks seeks from one to the next and reads little,
+    /// so a seek hears the cancel as a read does
+    #[test]
+    fn a_seek_and_a_read_hear_the_cancel() {
+        let cancel = AtomicBool::new(false);
+        let mut progress = |_: f32| {};
+        let watch = Watch::new(&cancel, 8, &mut progress);
+        let mut watched = Watched::new(file_of(b"01234567"), &watch);
+        assert_eq!(watched.seek(SeekFrom::Start(4)).unwrap(), 4);
+        let mut byte = [0];
+        watched.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"4");
+
+        cancel.store(true, Relaxed);
+        let stopped = watched.seek(SeekFrom::Start(0)).unwrap_err();
+        assert!(heard_a_cancel(&stopped));
+        let stopped = watched.read(&mut byte).unwrap_err();
+        assert!(heard_a_cancel(&stopped));
+    }
+
+    /// Each file tells how much further its read came, and the watch adds
+    /// the files up. A file that is told to tell nothing adds nothing, and
+    /// the end is told whatever was read
+    #[test]
+    fn the_files_of_a_step_tell_their_places_between_them() {
+        let cancel = AtomicBool::new(false);
+        let told = RefCell::new(Vec::new());
+        let mut progress = |share: f32| told.borrow_mut().push(share);
+        let watch = Watch::new(&cancel, 16, &mut progress);
+        let mut first = Watched::new(file_of(b"01234567"), &watch);
+        let mut second = Watched::new(file_of(b"01234567"), &watch);
+        let mut half = [0; 4];
+
+        // nothing is told until the step says so
+        first.read_exact(&mut half).unwrap();
+        assert_eq!(*told.borrow(), [0.0f32; 0]);
+        watch.telling.set(true);
+        first.read_exact(&mut half).unwrap();
+        second.read_exact(&mut half).unwrap();
+        // a read that goes back tells nothing
+        first.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(*told.borrow(), [0.5, 0.75]);
+
+        // the second file's read jumps about, and the step reads the first
+        // one through
+        second.tell_nothing();
+        watch.reads_in_all(8);
+        second.read_exact(&mut half).unwrap();
+        assert_eq!(*told.borrow(), [0.5, 0.75]);
+        watch.tell_the_end();
+        assert_eq!(told.borrow().last(), Some(&1.0));
     }
 }

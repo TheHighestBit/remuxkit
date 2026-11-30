@@ -30,11 +30,12 @@ pub(super) trait Input: Read {
     /// Passes over the next `count` bytes
     fn pass_over(&mut self, count: u64) -> io::Result<()>;
 
-    /// Where the input stands, for `back_to` after a look ahead. `None`
-    /// for an input that cannot go back
+    /// Where the input stands, in bytes from its start, for `back_to`
+    /// after a look ahead. `None` for an input that cannot go back
     fn mark(&mut self) -> io::Result<Option<u64>>;
 
-    /// Puts the input back where `mark` found it
+    /// Puts the input back at `mark`, a place `mark` found or one that
+    /// lies some bytes ahead of it
     fn back_to(&mut self, mark: u64) -> io::Result<()>;
 }
 
@@ -239,6 +240,87 @@ impl<I: Input> Clusters<I> {
     /// Whether the walk has come to its end
     pub(super) fn ended(&self) -> bool {
         self.ended
+    }
+
+    /// Enters the Cluster whose header the input reads next, and reads on
+    /// to its Timestamp. Returns where the cluster's data starts. For a
+    /// read that then goes straight to one block of the cluster, and
+    /// passes over what lies ahead of it.
+    ///
+    /// The Timestamp should come first, and does not have to (RFC 9559,
+    /// 5.1.3.1). Where a block lies ahead of it, the Timestamp is looked
+    /// for behind that block as the walk looks for it, and the walk then
+    /// stands at that block.
+    ///
+    /// Fails for an element that is no Cluster, and for a cluster that
+    /// holds no block
+    pub(super) fn enter_cluster(&mut self) -> Result<u64, Stop> {
+        let header = self.header()?.ok_or(Stop::CutShort)?;
+        if header.id != id::CLUSTER {
+            let reason = format!("element {:#x} lies where a Cluster should", header.id);
+            return Err(Stop::Damaged(reason));
+        }
+
+        let data_at = self.at;
+        let mut cluster = Cluster {
+            timestamp: None,
+            left: header.size,
+        };
+        while cluster.timestamp.is_none() {
+            let no_timestamp = || Stop::Damaged("a Cluster's Timestamp is not found".to_owned());
+            if cluster.left == Some(0) {
+                return Err(no_timestamp());
+            }
+
+            let field = self.header()?.ok_or(Stop::CutShort)?;
+            let size = field.size.ok_or_else(|| unknown_size(field.id))?;
+            let whole = field.len() as u64 + size;
+            let behind = match cluster.left {
+                Some(left) => Some(left.checked_sub(whole).ok_or_else(no_timestamp)?),
+                None => None,
+            };
+            match field.id {
+                id::TIMESTAMP => cluster.timestamp = Some(read_uint(self.small(size)?.get())?),
+                id::SIMPLE_BLOCK | id::BLOCK_GROUP => {
+                    let Some(after_header) = self.input.mark()? else {
+                        let reason = "a block lies ahead of its cluster's Timestamp";
+                        return Err(Stop::Damaged(reason.to_owned()));
+                    };
+                    cluster.timestamp = Some(self.timestamp_ahead(size, behind)?);
+                    // a cue point may name this block, so the walk goes
+                    // back to where it starts, with the cluster's bytes
+                    // counted as they were
+                    self.input.back_to(after_header - field.len() as u64)?;
+                    self.at = self.element_at;
+                    break;
+                }
+                id if cluster.left.is_none() && ends_cluster(id) => return Err(no_timestamp()),
+                _ => self.pass_over(size)?,
+            }
+            cluster.left = behind;
+        }
+        self.cluster = Some(cluster);
+
+        Ok(data_at)
+    }
+
+    /// Passes over what lies between where the walk stands in its cluster
+    /// and byte `to`, where a child of that cluster starts. Fails when `to`
+    /// lies behind the walk, or past the cluster
+    pub(super) fn pass_over_in_cluster_to(&mut self, to: u64) -> Result<(), Stop> {
+        let outside = || Stop::Damaged("a place in a Cluster lies outside of it".to_owned());
+        let gap = to.checked_sub(self.at).ok_or_else(outside)?;
+        let Some(cluster) = &mut self.cluster else {
+            return Err(outside());
+        };
+        if let Some(left) = &mut cluster.left {
+            *left = left.checked_sub(gap).ok_or_else(outside)?;
+        }
+        if to > self.len {
+            return Err(Stop::CutShort);
+        }
+
+        self.pass_over(gap)
     }
 
     /// Ends the walk where it stands

@@ -299,7 +299,7 @@ fn padding_packet(room: usize) -> Vec<u8> {
 /// Sets the stop delay of the SPU `spu` to `duration` nanoseconds, unless
 /// it differs by less than a millisecond. An SPU without a stop command is
 /// left as it is
-fn set_stop_delay(spu: &mut [u8], duration: u64) {
+pub(crate) fn set_stop_delay(spu: &mut [u8], duration: u64) {
     let Some(at) = stop_command_sequence(spu) else {
         return;
     };

@@ -6,8 +6,10 @@ use crate::ebml::{
     Header, Rebuilt, children, read_float, read_int, read_uint, readable_children, rebuild_to_end,
 };
 use crate::read::DEFAULT_TIMESTAMP_SCALE;
-use crate::tags::{TagEdits, named_tracks, without_targets};
-use crate::tracks::write_chapter_child;
+use crate::tags::{
+    TagEdits, named_tracks, of_tracks, retargeted, simple_tags_of_track, without_targets,
+};
+use crate::tracks::{write_chapter_child, write_retargeted_chapter_child};
 use crate::{Error, id};
 
 /// The children of `data` that read, as the bytes they take, and why the
@@ -186,6 +188,27 @@ impl Chapters {
 
         Ok(())
     }
+
+    /// Gives each ChapterTrackUID of `from` the value `to`, for a track
+    /// whose TrackUID the output changes. Fails for chapters that do not
+    /// read that far
+    pub fn retarget_track(&mut self, from: u64, to: u64) -> Result<(), Error> {
+        let mut data = Vec::new();
+        let header = Header::new(id::CHAPTERS, 0);
+        // a CRC-32 the element starts with is counted again
+        rebuild_to_end(
+            &mut data,
+            header,
+            &self.data,
+            |out, rebuilt| match rebuilt {
+                Rebuilt::Child(child) => write_retargeted_chapter_child(out, child, from, to),
+                Rebuilt::End => Ok(()),
+            },
+        )?;
+        self.data = data;
+
+        Ok(())
+    }
 }
 
 /// The Tag elements of a source, as bytes, so nothing in them is lost
@@ -254,6 +277,35 @@ impl Tags {
             false,
             Some(&kept),
         ))
+    }
+
+    /// The name and the string of each SimpleTag of the Tags that name
+    /// track `uid` and nothing else: what a file says of the one track,
+    /// its statistics among it. In the file's order
+    pub fn simple_tags_of_track(&self, uid: u64) -> Vec<(String, String)> {
+        simple_tags_of_track(&self.data, uid)
+    }
+
+    /// The Tags that go with the tracks `uids` into another file: each Tag
+    /// that names one of them, without its TagTrackUIDs of other tracks. A
+    /// Tag that names no track stays behind, as does one of TagTrackUID 0,
+    /// which stands for every track of the file it is in. So does a Tag
+    /// that names an edition, a chapter or an attachment too: those stay
+    /// with their file
+    pub fn of_tracks(&self, uids: &[u64]) -> Result<Tags, Error> {
+        let uids: HashSet<u64> = uids.iter().copied().collect();
+
+        Ok(Tags {
+            data: of_tracks(&self.data, &uids)?,
+        })
+    }
+
+    /// Gives each TagTrackUID of `from` the value `to`, for a track whose
+    /// TrackUID the output changes
+    pub fn retarget_track(&mut self, from: u64, to: u64) -> Result<(), Error> {
+        self.data = retargeted(&self.data, from, to)?;
+
+        Ok(())
     }
 
     /// The Tags without the targets `edits` drop

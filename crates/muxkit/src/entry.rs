@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::ebml::{Header, Rebuilt, children, read_uint, rebuild_to_end, write_element};
 use super::id::{self, Id};
 use super::tracks::{BlockAdditionMapping, EntryEdits, operation_names_kept};
@@ -160,6 +162,30 @@ impl TrackEntry {
     /// `None` removes the CodecPrivate
     pub fn set_codec_private(&mut self, codec_private: Option<&[u8]>) {
         self.set_child(id::CODEC_PRIVATE, codec_private);
+    }
+
+    /// The DefaultDuration: how long a frame of the track lasts where its
+    /// block does not say
+    pub fn default_duration(&self) -> Option<Duration> {
+        let nanos = self.child(id::DEFAULT_DURATION);
+
+        nanos
+            .and_then(|data| read_uint(data).ok())
+            .map(Duration::from_nanos)
+    }
+
+    /// Sets the DefaultDuration, in as few bytes as it takes. `None`
+    /// removes it, as does a duration of 0, which RFC 9559, 5.1.4.1.12,
+    /// rules out, or one past what its nanoseconds count
+    pub fn set_default_duration(&mut self, duration: Option<Duration>) {
+        let nanos = duration.and_then(|duration| u64::try_from(duration.as_nanos()).ok());
+        match nanos.filter(|nanos| *nanos > 0) {
+            Some(nanos) => {
+                let zeros = (nanos.leading_zeros() / 8).min(7) as usize;
+                self.set_child(id::DEFAULT_DURATION, Some(&nanos.to_be_bytes()[zeros..]));
+            }
+            None => self.set_child(id::DEFAULT_DURATION, None),
+        }
     }
 
     /// Sets or removes any child. `data` is the child's data. A child that

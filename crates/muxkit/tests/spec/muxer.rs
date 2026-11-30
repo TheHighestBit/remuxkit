@@ -1278,3 +1278,52 @@ fn a_file_without_a_track_entry_has_no_tracks_element() {
     assert_eq!(tracks.all("TrackEntry").count(), 1);
     assert_eq!(document.first("SeekHead").unwrap().all("Seek").count(), 4);
 }
+
+/// What `write` says of a packet is what the file holds of it. A block's
+/// time counts in the Segment's ticks from its cluster's Timestamp (RFC
+/// 9559 10.1), so it lies on a tick. A BlockDuration counts in ticks too
+/// (5.1.3.5.3). A block without one lasts what its track's
+/// DefaultDuration says, in nanoseconds (5.1.4.1.12), and a block of a
+/// track that has neither states no length
+#[test]
+fn write_tells_when_the_file_has_a_packet_and_for_how_long() {
+    let mut head = Head::new(options());
+    let paced = vec![Element::uint(DEFAULT_DURATION, 32_500_000)];
+    let entries = [entry_of(2, "A_AC3", 12, paced), subtitles(13)];
+    let [sound, lines] = entries.map(|entry| head.add_track(entry).unwrap());
+
+    let nanos = Duration::from_nanos;
+    let mut line = key(0, b"a line");
+    line.time = nanos(942_709_376);
+    line.duration = Some(nanos(2_085_418_752));
+    line.keep_duration = true;
+    let mut frame = key(0, b"audio");
+    frame.time = nanos(1_000_400_000);
+    let mut unpaced = key(0, b"another");
+    unpaced.time = nanos(5_000_600_000);
+
+    let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
+    let given = [(lines, line), (sound, frame), (lines, unpaced)];
+    let told = given.map(|(track, packet)| muxer.write(track, &packet).unwrap());
+    let file = muxer.finish().unwrap().output.into_inner();
+    let document = valid_and_seekable(&file);
+
+    // the subtitle's end is 3028.128 ms, which the tick of 3028 ms is
+    // nearest to
+    let told: Vec<(Duration, Option<Duration>)> = told
+        .iter()
+        .map(|times| (times.time, times.duration))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (MILLIS(943), Some(MILLIS(2085))),
+            (MILLIS(1000), Some(nanos(32_500_000))),
+            (MILLIS(5001), None),
+        ]
+    );
+    let held: Vec<(i64, Option<u64>)> = (document.blocks().iter())
+        .map(|block| (block.time, block.duration))
+        .collect();
+    assert_eq!(held, [(943, Some(2085)), (1000, None), (5001, None)]);
+}

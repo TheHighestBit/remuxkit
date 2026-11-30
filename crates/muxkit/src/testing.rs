@@ -6,7 +6,9 @@ use std::io::Write;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use crate::ebml::{Header, vint_length, write_element, write_master, write_vint};
+use crate::ebml::{
+    Header, children, read_uint, vint_length, write_element, write_master, write_vint,
+};
 use crate::id;
 
 /// An element of a Matroska file. Sizes take as few bytes as they can, but
@@ -174,6 +176,36 @@ pub fn seek_head(entries: &[(u32, u64)]) -> Element {
         )
     });
     Element::Master(id::SEEK_HEAD, seeks.collect())
+}
+
+/// `file` with the first cue point of `track` a byte off its block, as a
+/// stale cue point is. For a file whose Segment states its size
+pub fn with_a_cue_point_astray(file: &[u8], track: u64) -> Vec<u8> {
+    let place_in_file = |part: &[u8]| part.as_ptr() as usize - file.as_ptr() as usize;
+    let top = children(file).unwrap();
+    let segment = top.iter().find(|e| e.header.id == id::SEGMENT).unwrap();
+    let parts = children(segment.data).unwrap();
+    let cues = parts.iter().find(|e| e.header.id == id::CUES).unwrap();
+    for point in children(cues.data).unwrap() {
+        for field in children(point.data).unwrap() {
+            if field.header.id != id::CUE_TRACK_POSITIONS {
+                continue;
+            }
+
+            let named = children(field.data).unwrap();
+            let of = |id| named.iter().find(|child| child.header.id == id);
+            if of(id::CUE_TRACK).map(|t| read_uint(t.data).unwrap()) != Some(track) {
+                continue;
+            }
+
+            let relative = of(id::CUE_RELATIVE_POSITION).unwrap();
+            let mut astray = file.to_vec();
+            astray[place_in_file(relative.data) + relative.data.len() - 1] ^= 1;
+            return astray;
+        }
+    }
+
+    panic!("the file has no cue point of track {track}");
 }
 
 /// A CuePoint at `time` naming a block of `track` in the cluster at

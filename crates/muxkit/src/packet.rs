@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use super::{Frame, FrameBuf};
+use super::Frame;
 
 /// What a track holds at one time: one frame, or the frames of a lace,
 /// with what goes with them. A reader gives packets and a writer writes
@@ -58,42 +58,27 @@ impl<'a> Packet<'a> {
 
     /// The packet with everything it borrows held on its own
     pub fn to_buf(&self) -> PacketBuf {
-        let mut frames = FrameBuf::new();
-        let mut frame_ranges = Vec::with_capacity(self.frames.count());
-        for frame in self.frames.iter() {
-            frame_ranges.push(frames.len()..frames.len() + frame.len());
-            frames.extend_from_slice(frame);
-        }
+        let mut held = PacketBuf::default();
+        held.data.reserve_exact(self.data_bytes());
+        held.hold(self);
 
-        let mut additions = Vec::new();
-        let mut addition_ranges = Vec::with_capacity(self.additions.count());
-        for (id, additional) in self.additions.iter() {
-            addition_ranges.push((id, additions.len()..additions.len() + additional.len()));
-            additions.extend_from_slice(additional);
-        }
+        held
+    }
 
-        PacketBuf {
-            time: self.time,
-            duration: self.duration,
-            keep_duration: self.keep_duration,
-            keyframe: self.keyframe,
-            discardable: self.discardable,
-            invisible: self.invisible,
-            laced: self.frames.is_laced(),
-            frames,
-            frame_ranges,
-            additions,
-            addition_ranges,
-            discard_padding: self.discard_padding,
-            codec_state: self.codec_state.map(<[u8]>::to_vec),
-            references: self.references.to_vec(),
-            unnamed_children: self.unnamed_children.to_vec(),
-        }
+    /// The bytes of the packet's frames and BlockAdditionals
+    fn data_bytes(&self) -> usize {
+        let frames = self.frames.iter().map(<[u8]>::len);
+        let additions = self
+            .additions
+            .iter()
+            .map(|(_, additional)| additional.len());
+
+        frames.chain(additions).sum()
     }
 }
 
 /// A `Packet` held on its own
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PacketBuf {
     time: Duration,
     duration: Option<Duration>,
@@ -103,12 +88,11 @@ pub struct PacketBuf {
     invisible: bool,
     /// Whether the frames are those of a lace
     laced: bool,
-    /// The frames, one after another
-    frames: FrameBuf,
+    /// The frames, one after another, then each BlockAdditional
+    data: Vec<u8>,
+    /// Where each frame lies in `data`
     frame_ranges: Vec<Range<usize>>,
-    /// Each BlockAdditional, one after another
-    additions: Vec<u8>,
-    /// Each BlockAddID, and where its BlockAdditional lies in `additions`
+    /// Each BlockAddID, and where its BlockAdditional lies in `data`
     addition_ranges: Vec<(u64, Range<usize>)>,
     discard_padding: Option<i64>,
     codec_state: Option<Vec<u8>>,
@@ -117,10 +101,76 @@ pub struct PacketBuf {
 }
 
 impl PacketBuf {
+    /// Makes the buffer hold `packet` in place of what it held, in the
+    /// room it has. A queue of packets that takes its buffers back then
+    /// allocates only while its packets grow.
+    ///
+    /// Room that is too small grows to a power of two. So buffers that
+    /// grew for packets of about one size have the same room, and each
+    /// holds the others' packets without growing again
+    pub fn hold(&mut self, packet: &Packet<'_>) {
+        self.time = packet.time;
+        self.duration = packet.duration;
+        self.keep_duration = packet.keep_duration;
+        self.keyframe = packet.keyframe;
+        self.discardable = packet.discardable;
+        self.invisible = packet.invisible;
+        self.laced = packet.frames.is_laced();
+        self.discard_padding = packet.discard_padding;
+
+        self.data.clear();
+        let bytes = packet.data_bytes();
+        if self.data.capacity() < bytes {
+            let room = bytes.checked_next_power_of_two().unwrap_or(bytes);
+            self.data.reserve_exact(room);
+        }
+        self.frame_ranges.clear();
+        for frame in packet.frames.iter() {
+            let start = self.data.len();
+            self.data.extend_from_slice(frame);
+            self.frame_ranges.push(start..self.data.len());
+        }
+        self.addition_ranges.clear();
+        for (id, additional) in packet.additions.iter() {
+            let start = self.data.len();
+            self.data.extend_from_slice(additional);
+            self.addition_ranges.push((id, start..self.data.len()));
+        }
+
+        match (&mut self.codec_state, packet.codec_state) {
+            (Some(held), Some(state)) => {
+                held.clear();
+                held.extend_from_slice(state);
+            }
+            (held, state) => *held = state.map(<[u8]>::to_vec),
+        }
+        self.references.clear();
+        self.references.extend_from_slice(packet.references);
+        self.unnamed_children.clear();
+        self.unnamed_children
+            .extend_from_slice(packet.unnamed_children);
+    }
+
+    /// The bytes of the packet's frames and BlockAdditionals
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// The bytes of frames and BlockAdditionals the buffer has room for.
+    /// It is what the buffer takes of memory, but for a few dozen bytes
+    pub fn room(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Whether the packet holds no byte of a frame or a BlockAdditional
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn as_packet(&self) -> Packet<'_> {
         let frames = match (self.laced, &self.frame_ranges[..]) {
-            (false, [only]) => Frames::one(&self.frames[only.clone()]),
-            _ => Frames::laced(&self.frames, &self.frame_ranges),
+            (false, [only]) => Frames::one(&self.data[only.clone()]),
+            _ => Frames::laced(&self.data, &self.frame_ranges),
         };
 
         Packet {
@@ -131,7 +181,7 @@ impl PacketBuf {
             discardable: self.discardable,
             invisible: self.invisible,
             frames,
-            additions: Additions::listed(&self.additions, &self.addition_ranges),
+            additions: Additions::listed(&self.data, &self.addition_ranges),
             discard_padding: self.discard_padding,
             codec_state: self.codec_state.as_deref(),
             references: &self.references,
@@ -172,6 +222,23 @@ impl<'a> Frames<'a> {
     /// Whether the frames are those of a lace, however many it holds
     pub fn is_laced(&self) -> bool {
         self.laced.is_some()
+    }
+
+    /// The frames but the first `count`, as the frames of a lace. For a
+    /// caller that leaves out the frames of a lace that lie before its
+    /// file's start
+    pub fn without_first(&self, count: usize) -> Frames<'a> {
+        match self.laced {
+            Some(frames) => Frames {
+                data: self.data,
+                laced: Some(&frames[count.min(frames.len())..]),
+            },
+            None if count == 0 => *self,
+            None => Frames {
+                data: self.data,
+                laced: Some(&[]),
+            },
+        }
     }
 
     /// The frame of a packet that is not laced

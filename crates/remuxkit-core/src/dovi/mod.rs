@@ -228,6 +228,12 @@ impl<'a> Progress<'a> {
         }
     }
 
+    /// Makes the whole `len` bytes, for a caller that learns after the
+    /// start how much it reads
+    pub(crate) fn of(&mut self, len: u64) {
+        self.len = len;
+    }
+
     pub(crate) fn at(&mut self, bytes: u64) {
         let share = if self.len == 0 {
             1.0

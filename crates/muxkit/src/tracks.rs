@@ -891,6 +891,31 @@ pub(super) fn write_chapter_child(
     }
 }
 
+/// `child`, a child of Chapters, of an EditionEntry or of a ChapterAtom,
+/// with each ChapterTrackUID of `from` naming `to`
+pub(super) fn write_retargeted_chapter_child(
+    out: &mut Vec<u8>,
+    child: Child,
+    from: u64,
+    to: u64,
+) -> Result<(), Error> {
+    match child.header.id {
+        id::EDITION_ENTRY | id::CHAPTER_ATOM | id::CHAPTER_TRACK => {
+            rebuild(out, child.header, child.data, |out, child| {
+                write_retargeted_chapter_child(out, child, from, to)
+            })
+        }
+        id::CHAPTER_TRACK_UID if read_uint(child.data)? == from => {
+            write_uint(out, id::CHAPTER_TRACK_UID, to);
+            Ok(())
+        }
+        _ => {
+            out.extend_from_slice(child.bytes);
+            Ok(())
+        }
+    }
+}
+
 /// The Video master of a spliced video track's entry. `encoded` is the
 /// data of the master ffmpeg wrote. `fed` is the data of the master of
 /// the track the encode reads.

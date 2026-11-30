@@ -318,6 +318,133 @@ pub(super) fn without_targets(tags: &[u8], edits: &TagEdits) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+/// Each UID a Targets of the Tag whose data is `tag` names, with the kind
+/// of target it is
+fn target_uids(tag: &[u8]) -> Result<Vec<(Id, u64)>, Error> {
+    let mut targets = Vec::new();
+    for field in children(tag)? {
+        if field.header.id != id::TARGETS {
+            continue;
+        }
+        for target in children(field.data)? {
+            if is_target_uid(target.header.id) {
+                targets.push((target.header.id, read_uint(target.data)?));
+            }
+        }
+    }
+
+    Ok(targets)
+}
+
+/// The Tag `tag`, with each UID of its Targets that `kept` does not take
+/// left out, and each one it takes written as `kept` gives it. A CRC-32
+/// the Tag or its Targets start with is counted again
+fn write_tag_with_targets(
+    out: &mut Vec<u8>,
+    tag: &Child,
+    kept: &dyn Fn(Id, u64) -> Option<u64>,
+) -> Result<(), Error> {
+    rebuild(out, tag.header, tag.data, |out, field| {
+        if field.header.id != id::TARGETS {
+            out.extend_from_slice(field.bytes);
+            return Ok(());
+        }
+
+        rebuild(out, field.header, field.data, |out, target| {
+            let id = target.header.id;
+            if !is_target_uid(id) {
+                out.extend_from_slice(target.bytes);
+                return Ok(());
+            }
+
+            let uid = read_uint(target.data)?;
+            match kept(id, uid) {
+                Some(written) if written == uid => out.extend_from_slice(target.bytes),
+                Some(written) => write_uint(out, id, written),
+                None => {}
+            }
+            Ok(())
+        })
+    })
+}
+
+/// `tags`, Tag elements one after another, with each TagTrackUID of `from`
+/// naming `to`. A Tag that does not name `from` goes out byte for byte
+pub(super) fn retargeted(tags: &[u8], from: u64, to: u64) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in children(tags)? {
+        let names = |(id, uid): &(Id, u64)| (*id, *uid) == (id::TAG_TRACK_UID, from);
+        if tag.header.id != id::TAG || !target_uids(tag.data)?.iter().any(names) {
+            out.extend_from_slice(tag.bytes);
+            continue;
+        }
+
+        write_tag_with_targets(&mut out, &tag, &|id, uid| match (id, uid) {
+            (id::TAG_TRACK_UID, uid) if uid == from => Some(to),
+            (_, uid) => Some(uid),
+        })?;
+    }
+
+    Ok(out)
+}
+
+/// The Tag elements of `tags` that go with the tracks `uids` into another
+/// file: each Tag that names one of them, and names no edition, chapter or
+/// attachment, which stay behind. Its TagTrackUIDs of other tracks are
+/// left out, and so is one of 0, which stands for every track of the file
+/// the Tag is in
+pub(super) fn of_tracks(tags: &[u8], uids: &HashSet<u64>) -> Result<Vec<u8>, Error> {
+    let goes = |id: Id, uid: u64| id == id::TAG_TRACK_UID && uid != 0 && uids.contains(&uid);
+    let mut out = Vec::new();
+    for tag in children(tags)? {
+        if tag.header.id != id::TAG {
+            continue;
+        }
+
+        let targets = target_uids(tag.data)?;
+        let names_other = targets.iter().any(|(id, _)| *id != id::TAG_TRACK_UID);
+        if names_other || !targets.iter().any(|(id, uid)| goes(*id, *uid)) {
+            continue;
+        }
+
+        match targets.iter().all(|(id, uid)| goes(*id, *uid)) {
+            true => out.extend_from_slice(tag.bytes),
+            false => {
+                write_tag_with_targets(&mut out, &tag, &|id, uid| goes(id, uid).then_some(uid))?
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// The name and the string of each SimpleTag of the Tag elements `tags`
+/// that name track `uid` and nothing else, as a track's statistics do. A
+/// Tag that does not read gives none
+pub(super) fn simple_tags_of_track(tags: &[u8], uid: u64) -> Vec<(String, String)> {
+    let text = |data: &[u8]| {
+        let text = String::from_utf8_lossy(data);
+        text.trim_end_matches('\0').to_owned()
+    };
+    let mut found = Vec::new();
+    for tag in children(tags).unwrap_or_default() {
+        if target_uids(tag.data).ok() != Some(vec![(id::TAG_TRACK_UID, uid)]) {
+            continue;
+        }
+
+        let fields = children(tag.data).unwrap_or_default();
+        for simple in fields.iter().filter(|f| f.header.id == id::SIMPLE_TAG) {
+            let inside = children(simple.data).unwrap_or_default();
+            let of = |id| inside.iter().find(|field| field.header.id == id);
+            if let (Some(name), Some(string)) = (of(id::TAG_NAME), of(id::TAG_STRING)) {
+                found.push((text(name.data), text(string.data)));
+            }
+        }
+    }
+
+    found
+}
+
 /// The UID of each track the Tag elements `tags` name
 pub(super) fn named_tracks(tags: &[u8]) -> Result<HashSet<u64>, Error> {
     let mut uids = HashSet::new();

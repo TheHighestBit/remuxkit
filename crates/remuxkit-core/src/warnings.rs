@@ -446,7 +446,7 @@ fn tracks_kept_encoded(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     }
 
     let kept = spec.tracks.iter().filter_map(|selection| {
-        let (kind, common) = probes[0].track(selection.id)?;
+        let (kind, common) = probes.get(selection.source)?.track(selection.id)?;
         let unread = |e: &TrackEncoding| unread_encoding(e.kind, e.algorithm);
 
         Some(Warning::KeptEncoded {

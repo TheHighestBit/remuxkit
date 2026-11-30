@@ -344,6 +344,19 @@ pub struct Muxer<W: Write + Seek> {
     tags: Vec<u8>,
 }
 
+/// When a file has a packet, and for how long, as a reader of the file
+/// counts both. A time is written on the tick nearest to it, so both may
+/// differ from the packet's own by up to half a tick
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockTimes {
+    /// The block's time, on a tick of the file
+    pub time: Duration,
+    /// The block's BlockDuration, in whole ticks. For a block without one,
+    /// what its track's DefaultDuration says of its frames. `None` where
+    /// the file states neither
+    pub duration: Option<Duration>,
+}
+
 /// What a finished file holds
 #[derive(Debug)]
 pub struct Finished<W> {
@@ -545,8 +558,10 @@ impl<W: Write + Seek> Muxer<W> {
     ///
     /// What a packet holds is written as it is given. A BlockAddID of 0,
     /// or one a packet has twice, which RFC 9559, 5.1.3.5.2.3, rules out,
-    /// is the source's, and is not mended
-    pub fn write(&mut self, track: TrackNumber, packet: &Packet<'_>) -> Result<(), Error> {
+    /// is the source's, and is not mended.
+    ///
+    /// Returns when the file has the packet, and for how long
+    pub fn write(&mut self, track: TrackNumber, packet: &Packet<'_>) -> Result<BlockTimes, Error> {
         self.sink.alive()?;
         let scale = self.info.timestamp_scale;
         let index = track.index();
@@ -686,11 +701,24 @@ impl<W: Write + Seek> Muxer<W> {
         state.counted.add(packet.time, lasts, frames, bytes);
         self.span.add(packet.time, lasts.unwrap_or_default());
 
+        // a block without a BlockDuration lasts what its track's
+        // DefaultDuration says of its frames
+        let by_entry = state
+            .default_duration
+            .and_then(|default| default.checked_mul(frames));
+        let on_ticks = |ticks: u64| Duration::from_nanos(ticks.saturating_mul(scale));
+        let times = BlockTimes {
+            time: on_ticks(time),
+            duration: duration
+                .map(on_ticks)
+                .or(by_entry.map(Duration::from_nanos)),
+        };
+
         if cluster.blocks >= MOST_CLUSTER_BLOCKS || cluster.frame_bytes > MOST_CLUSTER_BYTES {
             self.write_cluster()?;
         }
 
-        Ok(())
+        Ok(times)
     }
 
     /// Writes the cluster's header ahead of its blocks, and the cluster in

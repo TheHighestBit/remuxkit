@@ -49,8 +49,8 @@ pub use feed::{OneTrackMatroska, read_track_entry, write_feed_frame, write_feed_
 pub use identify::identify;
 pub use identity::Identity;
 pub use muxer::{
-    Attachment, AttachmentData, Finished, Head, Muxer, MuxerOptions, TimestampScale, TrackNumber,
-    TrackStatistics,
+    Attachment, AttachmentData, BlockTimes, Finished, Head, Muxer, MuxerOptions, TimestampScale,
+    TrackNumber, TrackStatistics,
 };
 pub use packet::{Additions, Frames, Packet, PacketBuf};
 pub use reader::{

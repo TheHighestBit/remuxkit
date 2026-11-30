@@ -183,6 +183,38 @@ pub(super) fn cued_clusters(data: &[u8]) -> Result<Vec<u64>, Error> {
     Ok(positions)
 }
 
+/// Where each cue point of track `track` in the Cues `data` puts its
+/// block: its cluster's position in the Segment's data, and the block's
+/// place in that cluster's data. In the file's order, and each place once.
+/// `None` when a cue point of the track names no cluster, or no place in
+/// it, as the cue points of older files do
+pub(super) fn cued_blocks_of(data: &[u8], track: u64) -> Result<Option<Vec<(u64, u64)>>, Error> {
+    let mut places = Vec::new();
+    for point in children(data)? {
+        if point.header.id != id::CUE_POINT {
+            continue;
+        }
+
+        let fields = children(point.data)?;
+        let track_positions = fields
+            .iter()
+            .filter(|f| f.header.id == id::CUE_TRACK_POSITIONS);
+        for track_positions in track_positions {
+            match named(track_positions.data)? {
+                (Some(of), Some(cluster), Some(relative)) if of == track => {
+                    places.push((cluster, relative));
+                }
+                (Some(of), ..) if of == track => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+
+    places.sort_unstable();
+    places.dedup();
+    Ok(Some(places))
+}
+
 /// Where the output has a cued block
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Found {

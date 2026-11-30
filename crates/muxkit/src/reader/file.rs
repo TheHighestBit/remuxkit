@@ -1,12 +1,13 @@
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
-use super::clusters::{Clusters, Found, Input, MOST_HEADER_BYTES, Stop, Take};
+use super::clusters::{Block, Clusters, Found, Input, MOST_HEADER_BYTES, Stop, Take};
 use super::head::{AttachedFile, Chapters, DocType, SegmentInfo, Tags, readable};
 use super::{Reading, Warning, block_tick};
 use crate::ebml::{Header, readable_children};
 use crate::id::{self, Id};
 use crate::identify::{read_fields_of_each, tracks_elements};
+use crate::index::cued_blocks_of;
 use crate::layout::{Layout, Placed, read_placed};
 use crate::track_start::{MOST_INFO_BYTES, MOST_TRACKS_BYTES};
 use crate::{Error, Packet, TrackEntry};
@@ -25,8 +26,39 @@ const RESYNC_CHUNK: usize = 1 << 16;
 /// The bytes a Cluster's element starts with
 const CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 
+/// The bytes the first read asks for where the reader lands by a jump and
+/// may need little of what lies there. The buffer would ask for all it
+/// holds, and a read costs by its bytes: 0.6 ms for 64 KiB against 0.2 ms
+/// for 4 KiB, on a SATA SSD that is slow at random reads
+const LANDING_READ: usize = 4 << 10;
+
+/// The input under a file's buffer. The buffer asks it for as much as it
+/// holds, and `next_at_most` keeps one read shorter, where the reader
+/// knows that it needs little of what lies there
+struct Capped<R> {
+    input: R,
+    /// The most bytes the next read takes. That read sets it back to no
+    /// bound
+    next_at_most: usize,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let most = std::mem::replace(&mut self.next_at_most, usize::MAX);
+        let most = most.min(bytes.len());
+
+        self.input.read(&mut bytes[..most])
+    }
+}
+
+impl<R: Seek> Seek for Capped<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.input.seek(to)
+    }
+}
+
 /// A file's input, which passes over bytes by a seek
-struct Seeking<R>(BufReader<R>);
+struct Seeking<R>(BufReader<Capped<R>>);
 
 impl<R: Read> Read for Seeking<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -50,6 +82,16 @@ impl<R: Read> Read for Seeking<R> {
 
 impl<R: Read + Seek> Input for Seeking<R> {
     fn pass_over(&mut self, count: u64) -> io::Result<()> {
+        // a pass that lands a buffer or more past what is held went over a
+        // large block, a video frame of a track nobody reads. Often the
+        // next thing there is the head of another one. So the first read
+        // is short, and a whole buffer follows only where blocks to walk
+        // do. On a film read for one audio track, 38 % of the buffers
+        // filled at such a place were left after a block's head
+        let held = self.0.buffer().len() as u64;
+        if count.saturating_sub(held) >= READ_BUFFER as u64 {
+            self.0.get_mut().next_at_most = LANDING_READ;
+        }
         let count = i64::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
 
         self.0.seek_relative(count)
@@ -64,6 +106,64 @@ impl<R: Read + Seek> Input for Seeking<R> {
     }
 }
 
+/// The read of some tracks by the file's cue points
+struct ByCues {
+    /// Where each block of the tracks lies: the byte of the file its
+    /// cluster starts at, the block's place in that cluster's data, and
+    /// its track. In the file's order
+    places: Vec<(u64, u64, u64)>,
+    /// How many of `places` are read
+    read: usize,
+    /// The cluster the read is in: the byte it starts at, and the byte its
+    /// data starts at
+    cluster: Option<(u64, u64)>,
+    /// The bytes a read of a block asks for, for each track: enough for
+    /// the largest block the track has had, from `LANDING_READ` to all the
+    /// buffer holds
+    block_reads: Vec<(u64, usize)>,
+}
+
+impl ByCues {
+    /// The bytes the read of the block at place `at` asks for: what its
+    /// track's blocks take, and as much more as reaches each block behind
+    /// it in its cluster that one buffer holds with it. So blocks that lie
+    /// close together still come by one read
+    fn reach(&self, at: usize) -> usize {
+        let asked = |track: u64| {
+            let of_track = self.block_reads.iter().find(|(of, _)| *of == track);
+            of_track.map_or(READ_BUFFER, |(_, asked)| *asked)
+        };
+        let Some(&(cluster_at, first, track)) = self.places.get(at) else {
+            return READ_BUFFER;
+        };
+
+        let mut reach = asked(track);
+        for &(of_cluster, relative, track) in &self.places[at + 1..] {
+            let apart = usize::try_from(relative.saturating_sub(first)).unwrap_or(usize::MAX);
+            let with_it = apart.saturating_add(asked(track));
+            if of_cluster != cluster_at || with_it > READ_BUFFER {
+                break;
+            }
+
+            reach = reach.max(with_it);
+        }
+
+        reach
+    }
+
+    /// Notes that a block of `track` took `bytes` bytes, so that the read
+    /// of its next one asks for as much
+    fn took(&mut self, track: u64, bytes: u64) {
+        let asked = self.block_reads.iter_mut().find(|(of, _)| *of == track);
+        if let Some((_, asked)) = asked
+            && bytes > *asked as u64
+        {
+            let enough = usize::try_from(bytes).unwrap_or(READ_BUFFER);
+            *asked = enough.next_power_of_two().min(READ_BUFFER);
+        }
+    }
+}
+
 /// A Matroska or WebM file read with seeks.
 ///
 /// `open` reads what the file holds ahead of its clusters and what its
@@ -75,6 +175,11 @@ pub struct MatroskaFile<R: Read + Seek> {
     clusters: Clusters<Seeking<R>>,
     len: u64,
     first_cluster: Option<u64>,
+    /// Where the Segment's data starts, which a cue point counts from
+    segment_data_at: u64,
+    /// Where the file has its Cues
+    cues: Option<Placed>,
+    by_cues: Option<ByCues>,
     doc_type: DocType,
     info: SegmentInfo,
     chapters: Option<Chapters>,
@@ -92,6 +197,8 @@ pub struct MatroskaFile<R: Read + Seek> {
     looks_below: Option<u64>,
     /// Whether that look met a block before 0
     met_before_0: bool,
+    /// Whether a cue point the read went by led to no block of its track
+    led_astray: bool,
     warnings: Vec<Warning>,
 }
 
@@ -105,10 +212,14 @@ impl<R: Read + Seek> MatroskaFile<R> {
     /// it out) or does not read. Such a file is broken: every time counts
     /// by the scale
     pub fn open(input: R) -> Result<MatroskaFile<R>, Error> {
+        let input = Capped {
+            input,
+            next_at_most: usize::MAX,
+        };
         let mut input = BufReader::with_capacity(READ_BUFFER, input);
         let layout = Layout::read(&mut input)?;
         let len = input.seek(SeekFrom::End(0))?;
-        let whole = |input: &mut BufReader<R>, element: Placed, most: u64| {
+        let whole = |input: &mut BufReader<Capped<R>>, element: Placed, most: u64| {
             let too_large = || {
                 let id = element.header.id;
                 Error::Format(format!("element {id:#x} is larger than {most} bytes"))
@@ -123,7 +234,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
             warnings.push(Warning::LeftOut { id, at, reason });
         };
         // the data of `element`, and the children of it that read
-        let mut held = |input: &mut BufReader<R>, element: Placed, most: u64| {
+        let mut held = |input: &mut BufReader<Capped<R>>, element: Placed, most: u64| {
             let data = match whole(input, element, most) {
                 Ok(data) => data,
                 Err(Error::Io(error)) => return Err(Error::Io(error)),
@@ -225,6 +336,9 @@ impl<R: Read + Seek> MatroskaFile<R> {
             clusters: Clusters::new(Seeking(input), start, len, end),
             len,
             first_cluster: layout.first_cluster,
+            segment_data_at: segment,
+            cues: layout.first(id::CUES),
+            by_cues: None,
             doc_type: DocType::of_header(&ebml),
             reading: Reading::new(info.timestamp_scale, entries),
             info,
@@ -235,8 +349,14 @@ impl<R: Read + Seek> MatroskaFile<R> {
             reached: 0,
             looks_below: None,
             met_before_0: false,
+            led_astray: false,
             warnings,
         })
+    }
+
+    /// The input the reader reads. Its place is the reader's to keep
+    pub fn get_ref(&self) -> &R {
+        &self.clusters.input.0.get_ref().input
     }
 
     pub fn doc_type(&self) -> DocType {
@@ -315,6 +435,82 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.reading.keep_encodings(numbers);
     }
 
+    /// Reads the blocks of `tracks` alone, each a TrackNumber with how
+    /// many blocks the track has, and goes by the file's cue points to
+    /// find them, where those list that many blocks of each. The reader
+    /// then goes straight to each block, and reads nothing of what lies
+    /// between them. Returns whether it does.
+    ///
+    /// Nothing makes a file's Cues list every block of a track. So the
+    /// caller says how many blocks each track has, by a count it trusts,
+    /// such as the track's own statistics. `false` leaves the reader as it
+    /// was: the file has no Cues that read, they list another number of
+    /// blocks of one of the tracks, or a cue point of one does not say
+    /// where in its cluster the block lies.
+    ///
+    /// The packets are those `read_tracks` of the same tracks gives, in
+    /// the file's order. A cue point that leads to no block of its track
+    /// fails the read, and `a_cue_point_led_astray` then says so: the
+    /// count held and the Cues are wrong all the same, so a block may lie
+    /// where no cue point leads. A caller that wants the track reads the
+    /// file again without them. The reader sees no other track's blocks,
+    /// so it meets no block before 0 as it reads
+    /// (`look_as_blocks_are_read`). For a reader that has given no packet
+    /// yet.
+    ///
+    /// It pays for a track of few blocks, such as subtitles. Each block
+    /// costs a read of its cluster's start and one of its own, where the
+    /// walk of a track of many blocks reads on from one to the next
+    pub fn read_by_cues(&mut self, tracks: &[(u64, u64)]) -> Result<bool, Error> {
+        let Some(cues) = self.cues else {
+            return Ok(false);
+        };
+
+        let back = self.clusters.position();
+        let input = &mut self.clusters.input.0;
+        let data = read_placed(input, cues, MOST_HEAD_BYTES);
+        input.seek(SeekFrom::Start(back))?;
+        let data = match data {
+            Ok(Some(data)) => data,
+            Ok(None) | Err(Error::Format(_) | Error::Track { .. }) => return Ok(false),
+            Err(Error::Io(error)) => return Err(Error::Io(error)),
+        };
+        let mut places = Vec::new();
+        for (number, blocks) in tracks {
+            // Cues that do not read are Cues that list nothing
+            let Ok(Some(listed)) = cued_blocks_of(&data, *number) else {
+                return Ok(false);
+            };
+            if listed.len() as u64 != *blocks {
+                return Ok(false);
+            }
+
+            for (cluster, relative) in listed {
+                let Some(cluster_at) = self.segment_data_at.checked_add(cluster) else {
+                    return Ok(false);
+                };
+                places.push((cluster_at, relative, *number));
+            }
+        }
+        // a place two tracks are said to lie at is one block's alone
+        places.sort_unstable();
+        let shared = |pair: &[(u64, u64, u64)]| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1);
+        if places.windows(2).any(shared) {
+            return Ok(false);
+        }
+
+        let numbers: Vec<u64> = tracks.iter().map(|(number, _)| *number).collect();
+        self.reading.read_tracks(&numbers);
+        self.by_cues = Some(ByCues {
+            places,
+            read: 0,
+            cluster: None,
+            block_reads: numbers.iter().map(|n| (*n, LANDING_READ)).collect(),
+        });
+
+        Ok(true)
+    }
+
     /// Each track whose encodings the reader cannot undo, by TrackNumber,
     /// with why: `is compressed with bzlib`. A packet of such a track
     /// fails unless `keep_encodings` names the track
@@ -376,11 +572,25 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.met_before_0
     }
 
+    /// Whether a read failed because a cue point led to no block of its
+    /// track. Only after `read_by_cues`
+    pub fn a_cue_point_led_astray(&self) -> bool {
+        self.led_astray
+    }
+
     /// The time of the packet `next_packet` gives next. `None` at the end
     pub fn next_time(&mut self) -> Result<Option<Duration>, Error> {
         self.fill()?;
 
         Ok(self.reading.time())
+    }
+
+    /// The TrackNumber of the packet `next_packet` gives next. `None` at
+    /// the end
+    pub fn next_track(&mut self) -> Result<Option<u64>, Error> {
+        self.fill()?;
+
+        Ok(self.reading.track())
     }
 
     /// The next packet in file order, with its TrackNumber. `None` at the
@@ -421,6 +631,10 @@ impl<R: Read + Seek> MatroskaFile<R> {
         }
 
         self.moved_by()?;
+        if self.by_cues.is_some() {
+            return self.fill_by_cues();
+        }
+
         loop {
             let reading = &self.reading;
             let (looks_below, met_before_0) = (&mut self.looks_below, &mut self.met_before_0);
@@ -443,6 +657,86 @@ impl<R: Read + Seek> MatroskaFile<R> {
                 Ok(None) => return Ok(()),
                 Err(stop) => self.stopped(stop)?,
             }
+        }
+    }
+
+    /// Reads the block the next cue point names, for a reader that goes by
+    /// the cue points. Nothing is held past the last one
+    fn fill_by_cues(&mut self) -> Result<(), Error> {
+        let Some(cues) = &mut self.by_cues else {
+            return Ok(());
+        };
+        let Some(&(cluster_at, relative, track)) = cues.places.get(cues.read) else {
+            self.clusters.end();
+            return Ok(());
+        };
+        let reach = cues.reach(cues.read);
+        cues.read += 1;
+
+        let why = match self.cued_block(cluster_at, relative, track, reach) {
+            Ok(block) => return self.reading.hold(block, &self.clusters.held),
+            Err(Stop::Io(error)) => return Err(Error::Io(error)),
+            Err(Stop::CutShort) => "the file ends there".to_owned(),
+            Err(Stop::Damaged(reason)) => reason,
+        };
+        self.led_astray = true;
+
+        Err(Error::Track {
+            number: track,
+            reason: format!("has a cue point that leads to no block of it: {why}"),
+        })
+    }
+
+    /// The block of `track` that starts `relative` bytes into the data of
+    /// the cluster at byte `cluster_at`, read. Fails where no block of the
+    /// track starts there. The read of the block asks the input for
+    /// `reach` bytes
+    fn cued_block(
+        &mut self,
+        cluster_at: u64,
+        relative: u64,
+        track: u64,
+        reach: usize,
+    ) -> Result<Block, Stop> {
+        let entered = self.by_cues.as_ref().and_then(|cues| cues.cluster);
+        let data_at = match entered.filter(|(at, _)| *at == cluster_at) {
+            Some((_, data_at)) => data_at,
+            None => {
+                self.restart_at(cluster_at)?;
+                // the cluster's header and Timestamp, and the block with
+                // them where one buffer holds both
+                let with_block = usize::try_from(relative)
+                    .ok()
+                    .and_then(|ahead| ahead.checked_add(reach + MOST_HEADER_BYTES as usize));
+                let asked = with_block.filter(|bytes| *bytes <= READ_BUFFER);
+                self.clusters.input.0.get_mut().next_at_most = asked.unwrap_or(LANDING_READ);
+                let data_at = self.clusters.enter_cluster()?;
+                if let Some(cues) = &mut self.by_cues {
+                    cues.cluster = Some((cluster_at, data_at));
+                }
+                data_at
+            }
+        };
+        let outside = || Stop::Damaged("it lies past what a file holds".to_owned());
+        let block_at = data_at.checked_add(relative).ok_or_else(outside)?;
+        self.clusters.pass_over_in_cluster_to(block_at)?;
+
+        // a block the buffer holds is no read of the input, so the bound
+        // is taken off again behind it
+        self.clusters.input.0.get_mut().next_at_most = reach;
+        let read = self.clusters.next(&mut |found| match found.track == track {
+            true => Take::Read,
+            false => Take::Stop,
+        });
+        self.clusters.input.0.get_mut().next_at_most = usize::MAX;
+        let took = self.clusters.position().saturating_sub(block_at);
+        if let Some(cues) = &mut self.by_cues {
+            cues.took(track, took);
+        }
+        self.reached = self.reached.max(self.clusters.position());
+        match read? {
+            Some(block) if self.clusters.element_at() == block_at => Ok(block),
+            _ => Err(Stop::Damaged("something else lies there".to_owned())),
         }
     }
 

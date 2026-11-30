@@ -81,14 +81,15 @@ fn inflated<'a>(spec: &'a RemuxSpec, probes: &'a [MediaInfo]) -> impl Iterator<I
     let kept = spec.tracks.iter().filter(move |_| muxed);
 
     kept.filter_map(move |selection| {
-        let (_, common) = probes[0].track(selection.id)?;
+        let probe = probes.get(selection.source)?;
+        let (_, common) = probe.track(selection.id)?;
         let encodings = &common.content_encodings;
         let zlib = encodings.iter().any(|e| (e.kind, e.algorithm) == (0, 0));
         // a track with an encoding the reader does not undo stays as it is
         let undone = (encodings.iter()).all(|e| unread_encoding(e.kind, e.algorithm).is_none());
 
         (zlib && undone)
-            .then(|| probes[0].track_size(common))?
+            .then(|| probe.track_size(common))?
             .map(|size| size / 2)
     })
 }
