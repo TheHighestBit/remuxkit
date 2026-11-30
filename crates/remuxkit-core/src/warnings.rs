@@ -544,7 +544,9 @@ fn mp4_extractions_refused(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
                 continue;
             };
             let left_out = left_out_by_mkvmerge(spec, probe, track);
-            if refusal == Mp4Refusal::FileUnread || left_out {
+            // the file's own note says so of every track
+            let of_the_file = matches!(refusal, Mp4Refusal::FileUnread | Mp4Refusal::Fragmented);
+            if of_the_file || left_out {
                 continue;
             }
 

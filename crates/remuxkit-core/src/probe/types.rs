@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::{CodedHeaders, FfprobeObject, Mp4Facts, Mp4Refusal, VideoLevel};
+use super::{CodedHeaders, FfprobeObject, Mp4Answer, Mp4Facts, Mp4Refusal, VideoLevel};
 
 /// Represents one stream element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -299,10 +299,14 @@ pub struct ContainerInfo {
     #[serde(skip)]
     pub mkvmerge_reads: Option<bool>,
     /// Why remuxkit's own reader reads none of the MP4 file's tracks, as
-    /// its error says it: "the file is fragmented". `None` for a file it
+    /// its error says it: "the file has no moov box". `None` for a file it
     /// reads, and for a file that is no MP4
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mp4_reader_failure: Option<String>,
+    /// The MP4 file is fragmented. remuxkit's reader reads it for the
+    /// muxer alone (`TrackCommon::fragmented`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mp4_fragmented: bool,
 }
 
 impl ContainerInfo {
@@ -320,9 +324,15 @@ impl ContainerInfo {
             .is_some_and(|f| f.split(',').any(|name| matches!(name, "mp4" | "mov")))
     }
 
-    /// Why remuxkit's MP4 reader reads none of the file's tracks, as a
-    /// sentence. `None` for a file it reads, and for a file that is no MP4
+    /// What remuxkit's MP4 reader does not do with the file, as a
+    /// sentence: it reads none of its tracks, with the reason, or it reads
+    /// a fragmented file for a remux alone. `None` for a file it reads for
+    /// every feature, and for a file that is no MP4
     pub fn mp4_reader_note(&self) -> Option<String> {
+        if self.mp4_fragmented {
+            return Some(Mp4Refusal::Fragmented.to_string());
+        }
+
         let reason = self.mp4_reader_failure.as_deref()?;
 
         Some(format!("{}: {reason}", Mp4Refusal::FileUnread))
@@ -462,9 +472,53 @@ pub struct TrackCommon {
     pub ffprobe: Option<FfprobeObject>,
     /// What remuxkit's own reader of an MP4 file says of the track. `None`
     /// for a track of another container, for a track of an MP4 file the
-    /// reader does not read, and for a derived track
+    /// reader does not read, and for a derived track. `None` too for a
+    /// track of a fragmented file (`fragmented`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mp4: Option<Mp4Facts>,
+    /// What remuxkit's reader says of the track, a track of a fragmented
+    /// MP4 file. The muxer takes such a track by it. The rest of the plan
+    /// takes the file as it did before the reader read fragments: `mp4`
+    /// is `None`, and each feature of the reader is refused for the file
+    /// (`Mp4Refusal::Fragmented`)
+    // TODO: attach a fragmented file's tracks as a flat file's, once no
+    // job of an MP4 file takes mkvmerge. Its extractions open then
+    #[serde(skip)]
+    pub fragmented: Option<FragmentedTrack>,
+}
+
+impl TrackCommon {
+    /// What remuxkit's reader says of the track, a track of an MP4 file,
+    /// flat or fragmented
+    pub fn reader_facts(&self) -> Option<Mp4Facts> {
+        self.mp4.or(self.fragmented.map(|track| track.facts))
+    }
+
+    /// `reader_facts` as the plan answers of them: each feature of the
+    /// reader is refused for a track of a fragmented file
+    pub fn reader_facts_as_planned(&self) -> Option<Mp4Facts> {
+        let refused = Mp4Answer::Refused(Mp4Refusal::Fragmented);
+        let of_fragmented = self.fragmented.map(|track| Mp4Facts {
+            extraction: refused,
+            pass: refused,
+            carry: refused,
+            bake: refused,
+            ..track.facts
+        });
+
+        self.mp4.or(of_fragmented)
+    }
+}
+
+/// A track of a fragmented MP4 file as remuxkit's reader reads it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentedTrack {
+    /// The `tkhd` track_ID, which the muxer takes the track by
+    pub track_id: u32,
+    /// The Matroska CodecID of the track's entry. `None` for a track whose
+    /// entry the reader refuses
+    pub codec_id: Option<&'static str>,
+    pub facts: Mp4Facts,
 }
 
 /// A ContentEncoding of a Matroska entry

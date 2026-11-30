@@ -368,23 +368,19 @@ fn covers_are_written_as_their_images_hold_them() {
 #[test]
 fn the_covers_of_a_file_whose_tracks_the_reader_refuses_are_written() {
     let dir = tempfile::tempdir().unwrap();
-    let fragmented = [
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=duration=0.5",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "frag_keyframe+empty_moov",
-    ];
-    let input = ffmpeg_to_file(dir.path(), "in.mp4", &fragmented);
+    let sine = ["-f", "lavfi", "-i", "sine=duration=0.5", "-c:a", "aac"];
+    let input = ffmpeg_to_file(dir.path(), "in.mp4", &sine);
     let mut tag = Tag::read_from_path(&input).unwrap();
     tag.add_artwork(Img::new(ImgFmt::Jpeg, vec![4; 24]));
     tag.write_to_path(&input).unwrap();
+    // a track without its `stts`, under another name
+    let mut file = std::fs::read(&input).unwrap();
+    let stts = file.windows(4).position(|kind| kind == b"stts").unwrap();
+    file[stts..stts + 4].copy_from_slice(b"none");
+    std::fs::write(&input, file).unwrap();
     assert!(
         crate::mp4::Movie::read(&mut std::fs::File::open(&input).unwrap()).is_err(),
-        "the reader refuses a fragmented file"
+        "the reader does not read a track without an stts"
     );
     let output = dir.path().join("cover.jpg");
 

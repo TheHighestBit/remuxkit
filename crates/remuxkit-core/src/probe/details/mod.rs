@@ -293,7 +293,7 @@ fn audio_sections(audio: &AudioTrack) -> Vec<Section> {
     fields.maybe("dialnorm", dialnorm.map(|db| format!("{db} dB")));
 
     let mut sections = vec![common_section(common)];
-    sections.extend(common.mp4.as_ref().map(mp4_section));
+    sections.extend(common.reader_facts_as_planned().as_ref().map(mp4_section));
     sections.push(fields.section("AUDIO"));
     sections.extend(ffprobe_section("FFPROBE STREAM", common.ffprobe.as_deref()));
     sections
@@ -313,7 +313,7 @@ fn subtitle_sections(subtitle: &SubtitleTrack) -> Vec<Section> {
     );
 
     let mut sections = vec![common_section(common)];
-    sections.extend(common.mp4.as_ref().map(mp4_section));
+    sections.extend(common.reader_facts_as_planned().as_ref().map(mp4_section));
     sections.push(fields.section("SUBTITLE"));
     sections.extend(ffprobe_section("FFPROBE STREAM", common.ffprobe.as_deref()));
     sections
@@ -350,6 +350,8 @@ fn common_section(common: &TrackCommon) -> Section {
         ffprobe: _,
         // a section of its own lists it
         mp4,
+        // the same section lists it
+        fragmented: _,
     } = common;
 
     let mut fields = Fields::default();

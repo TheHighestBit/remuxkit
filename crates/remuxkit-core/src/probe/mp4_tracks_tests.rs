@@ -601,24 +601,35 @@ fn an_av1_mp4_has_its_first_rpu_and_what_its_stream_carries() {
     assert_eq!(facts.bake, refused(Mp4Refusal::NoEnhancementLayer));
 }
 
-/// The reader refuses a fragmented file. ffprobe reads it, and so does the
-/// probe
+/// The reader does not read a file whose tracks share a track_ID. ffprobe
+/// reads it, and so does the probe
 #[test]
 fn a_file_the_reader_refuses_keeps_opening_with_its_reason() {
     let dir = tempfile::tempdir().unwrap();
     let picture = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=1"];
-    let fragmented = ["-c:v", "mpeg4", "-movflags", "frag_keyframe+empty_moov"];
-    let path = ffmpeg_to_file(
-        dir.path(),
-        "frag.mp4",
-        &[&picture[..], &fragmented].concat(),
-    );
+    let sound = ["-f", "lavfi", "-i", "sine=duration=1"];
+    let codecs = ["-c:v", "mpeg4", "-c:a", "aac"];
+    let args = [&picture[..], &sound, &codecs].concat();
+    let path = ffmpeg_to_file(dir.path(), "odd.mp4", &args);
+    // the track_ID of a `tkhd` of version 0 follows its type, its version
+    // and flags and its two times. The second track takes the first's
+    let mut file = std::fs::read(&path).unwrap();
+    let kinds = file.windows(4).enumerate();
+    let headers: Vec<usize> = kinds
+        .filter(|(_, kind)| kind == b"tkhd")
+        .map(|(at, _)| at)
+        .collect();
+    file[headers[1] + 16..headers[1] + 20].copy_from_slice(&1u32.to_be_bytes());
+    std::fs::write(&path, file).unwrap();
 
     let info = probed(&path);
-    let reason = info.container.mp4_reader_failure.as_deref();
-    assert_eq!(reason, Some("the file is fragmented"));
+    let reason = info.container.mp4_reader_failure.clone().unwrap();
+    assert_eq!(reason, "moov: two tracks have track_ID 1");
     let note = info.container.mp4_reader_note().unwrap();
-    assert!(note.ends_with(": the file is fragmented"), "{note}");
+    assert_eq!(
+        note,
+        format!("remuxkit's MP4 reader does not read the file: {reason}")
+    );
     let video = common(&info.tracks[0]);
     assert_eq!((video.number, video.mp4), (None, None));
     let answer = video.mp4_answer(&info.container, Mp4Feature::Extraction);
@@ -629,6 +640,57 @@ fn a_file_the_reader_refuses_keeps_opening_with_its_reason() {
     let matroska = testing::matroska_info(vec![testing::video(0)]);
     let answer = (common(&matroska.tracks[0])).mp4_answer(&matroska.container, Mp4Feature::Pass);
     assert_eq!(answer, None);
+}
+
+/// The reader reads a fragmented file, and the muxer takes its tracks by
+/// what the reader says of each. That lies apart from what the rest of the
+/// plan reads, which takes the file as one the reader does not read
+#[test]
+fn a_fragmented_files_tracks_have_the_readers_facts_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let sound = ["-f", "lavfi", "-i", "sine=duration=1"];
+    let fragmented = ["-c:a", "aac", "-movflags", "frag_keyframe+empty_moov"];
+    let path = ffmpeg_to_file(dir.path(), "frag.m4a", &[&sound[..], &fragmented].concat());
+
+    let info = probed(&path);
+    assert!(info.container.mp4_fragmented);
+    assert_eq!(info.container.mp4_reader_failure, None);
+    let note = info.container.mp4_reader_note();
+    let alone = "remuxkit's MP4 reader reads a fragmented file for a remux alone";
+    assert_eq!(note.as_deref(), Some(alone));
+    let audio = common(&info.tracks[0]);
+    assert_eq!((audio.number, audio.mp4), (None, None));
+    // each other feature of the reader is refused for the file
+    let answer = audio.mp4_answer(&info.container, Mp4Feature::Extraction);
+    assert_eq!(
+        answer.and_then(Mp4Answer::refusal),
+        Some(Mp4Refusal::Fragmented)
+    );
+    let read = audio.fragmented.unwrap();
+    assert_eq!(read.track_id, 1);
+    assert_eq!(read.facts.extraction, Mp4Answer::Served);
+    assert_eq!(read.facts.first_block_nanos, Some(0));
+    assert_eq!(audio.reader_facts(), Some(read.facts));
+    // the details show what the plan answers
+    let shown = audio.reader_facts_as_planned().unwrap();
+    let refused = Mp4Answer::Refused(Mp4Refusal::Fragmented);
+    assert_eq!(
+        [shown.extraction, shown.pass, shown.carry, shown.bake],
+        [refused; 4]
+    );
+    assert_eq!(shown.first_block_nanos, read.facts.first_block_nanos);
+
+    // a flat file's track has its facts where the whole plan reads them
+    let flat = ffmpeg_to_file(
+        dir.path(),
+        "flat.m4a",
+        &[&sound[..], &["-c:a", "aac"]].concat(),
+    );
+    let info = probed(&flat);
+    let audio = common(&info.tracks[0]);
+    assert!(audio.mp4.is_some() && audio.fragmented.is_none());
+    assert!(!info.container.mp4_fragmented);
+    assert_eq!(info.container.mp4_reader_note(), None);
 }
 
 /// Cut and flipped copies of the built file. They reach the parsers of the

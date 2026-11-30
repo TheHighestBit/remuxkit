@@ -174,7 +174,12 @@ fn facts(info: &MediaInfo) -> Vec<Chip> {
 
     // the reason is the file's, and no row shows it
     if let Some(note) = c.mp4_reader_note() {
-        facts.push(Chip::new("MP4 not read", |t| t.warning).tip(Some(note)));
+        let label = if c.mp4_fragmented {
+            "Fragmented MP4"
+        } else {
+            "MP4 not read"
+        };
+        facts.push(Chip::new(label, |t| t.warning).tip(Some(note)));
     }
 
     facts

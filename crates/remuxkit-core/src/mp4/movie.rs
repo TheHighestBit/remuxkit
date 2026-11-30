@@ -1,16 +1,18 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 
+use super::Mp4Error;
 use super::boxes::{BoxPath, Container, Fields, FourCc, checked_children};
 use super::clock::{Move, Packing, TrackClock};
 use super::edits::{EditList, EditRefusal, parse_elst};
+use super::fragments::{add_fragment, parse_mvex};
 use super::head::{Chapter, MOST_CHAPTER_NAME_BYTES, MovieHead, chapters};
 use super::sample_entry::{SampleDescriptions, SampleEntry, parse_stsd};
 use super::sample_tables::{SampleTables, parse_stbl};
 use super::top_level::{TopLevel, read_top_level};
-use super::{FileRefusal, Mp4Error};
 
-/// The `moov` of an MP4 file: its tracks and how they are timed
+/// The `moov` of an MP4 file: its tracks and how they are timed, with the
+/// samples of the file's fragments
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Movie {
     /// From `mvhd`: the ticks a second of track and edit durations
@@ -28,6 +30,13 @@ pub(crate) struct Movie {
     pub(crate) head: MovieHead,
     /// In bytes
     pub(crate) file_length: u64,
+    /// The `moov` has an `mvex`, or the file a `moof`
+    pub(crate) fragmented: bool,
+    /// The file ends inside a `moof`, or holds a `moof` that does not
+    /// read. The tracks have the samples of the fragments ahead of it. A
+    /// fragmented file that ends inside a box's header counts: the box
+    /// after a fragment's `mdat` is the next `moof` as a rule
+    pub(crate) ends_inside_a_fragment: bool,
 }
 
 /// From a `trak`
@@ -136,6 +145,24 @@ pub enum Refusal {
     /// The edit refusal's message goes on from "the track's edit list"
     #[error("the track's edit list {0}")]
     Edits(EditRefusal),
+    /// A `tfdt` that lies before the end of the track's samples so far.
+    /// Such a fragment holds frames twice, or out of order
+    #[error("a fragment of the track starts before the fragment ahead of it ends")]
+    FragmentOverlap,
+    /// A `tfhd` or the `trex` names another sample description than the
+    /// first
+    #[error("a fragment of the track uses sample description {0}")]
+    FragmentDescription(u32),
+    #[error("the track's own sample tables disagree, and fragments follow them")]
+    FragmentsAfterMismatch,
+    /// A fragment that decodes past the 292 years a time in nanoseconds
+    /// counts
+    #[error("a fragment of the track decodes later than the reader counts")]
+    FragmentTime,
+    /// More samples than a track holds, or more sizes or sync samples than
+    /// the reader lists
+    #[error("the track's fragments hold more samples than the reader reads")]
+    FragmentsTooLarge,
 }
 
 impl Movie {
@@ -216,10 +243,6 @@ impl Movie {
 fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     let path = BoxPath::top(b"moov");
     let moov = Container::read(&top_level.movie, &path)?;
-    if moov.first(b"mvex").is_some() {
-        return Err(FileRefusal::Fragmented.into());
-    }
-
     let mvhd_path = path.child(b"mvhd");
     let mut mvhd = Fields::new(moov.required(b"mvhd")?, &mvhd_path);
     let (version, _) = mvhd.version_and_flags()?;
@@ -247,6 +270,33 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
         }
     }
 
+    // the samples of `moov` come first, and each fragment's follow them.
+    // A `moof` that does not read ends the tracks at the one before it,
+    // as a file that a recorder left cut short ends them
+    let defaults = match moov.first(b"mvex") {
+        Some(mvex) => parse_mvex(mvex, &path.child(b"mvex"))?,
+        None => Default::default(),
+    };
+    let mut ends_inside_a_fragment = false;
+    for (moof_at, moof) in &top_level.fragments {
+        let added = add_fragment(
+            &mut tracks,
+            &defaults,
+            *moof_at,
+            moof,
+            top_level.file_length,
+        );
+        match added {
+            Ok(()) => {}
+            Err(Mp4Error::Malformed { .. }) => {
+                ends_inside_a_fragment = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let fragmented = moov.first(b"mvex").is_some() || !top_level.fragments.is_empty();
+
     // mkvmerge and ffmpeg leave a chapter track out of the tracks they
     // read (`r_qtmp4.cpp:325`; `mov.c:9920-9965`). Only the ids of tracks
     // are kept, so a forged `chap` of many ids costs nothing
@@ -269,6 +319,10 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
         chapter_track,
         head: head.unwrap_or_default(),
         file_length: top_level.file_length,
+        fragmented,
+        ends_inside_a_fragment: ends_inside_a_fragment
+            || top_level.ends_inside_a_moof
+            || (fragmented && top_level.ends_inside_a_header),
     })
 }
 

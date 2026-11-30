@@ -4,7 +4,7 @@ use super::edits::{EditList, EditRefusal, MediaEdit};
 use super::movie::{Movie, Refusal, Track};
 use super::sample_entry::{EntryFields, SoundExtension, SoundFields, VisualFields};
 use super::top_level::MOST_MOVIE_BYTES;
-use super::{FileRefusal, FourCc, Mp4Error};
+use super::{FourCc, Mp4Error};
 use crate::testing::{
     IDENTITY_MATRIX, Mp4Edit, Mp4File, Mp4Sample, Mp4Track, hvcc, mp4_box, mp4_full_box,
     mp4_large_box, sample_entry, sound_entry, visual_entry,
@@ -296,26 +296,6 @@ fn a_track_that_another_names_as_its_chapters_is_left_out() {
     let file = Mp4File::new(vec![video, audio(2, 3), chapters]);
 
     assert_eq!(ids(&read(&file.bytes()).unwrap()), [1, 2]);
-}
-
-#[test]
-fn a_fragmented_file_is_refused_by_name() {
-    let mut fragmented = Mp4File::new(vec![video(1, 3)]);
-    fragmented.movie_boxes = vec![mp4_box(b"mvex", &mp4_full_box(b"trex", 0, 0, &[0; 20]))];
-    assert!(matches!(
-        read(&fragmented.bytes()),
-        Err(Mp4Error::Refused(FileRefusal::Fragmented))
-    ));
-
-    let mut fragments = Mp4File::new(vec![video(1, 3)]).bytes();
-    fragments.extend(mp4_box(
-        b"moof",
-        &mp4_full_box(b"mfhd", 0, 0, &[0, 0, 0, 1]),
-    ));
-    assert!(matches!(
-        read(&fragments),
-        Err(Mp4Error::Refused(FileRefusal::Fragmented))
-    ));
 }
 
 #[test]

@@ -29,8 +29,10 @@ pub(crate) enum PayloadChange {
 ///
 /// The sample is a 16-bit length, the text, then modifier boxes. A text
 /// behind a UTF-16 byte-order mark becomes UTF-8. Characters a `styl`
-/// record sets in italics go between `<i>` and `</i>`. A UTF-8 text that
-/// does not decode keeps its bytes and loses its styles
+/// record sets in italics go between `<i>` and `</i>`. A line of the
+/// frame ends with CR LF, as mkvmerge's text packetizer ends it unless a
+/// reader asks otherwise (`p_textsubs.h:28`, `p_textsubs.cpp:90`). A UTF-8
+/// text that does not decode keeps its bytes and loses its styles
 pub(crate) fn timed_text_frame(sample: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
     let Some((length, rest)) = sample.split_first_chunk::<2>() else {
@@ -77,6 +79,10 @@ pub(crate) fn timed_text_frame(sample: &[u8], out: &mut Vec<u8>) -> bool {
             italic = inside;
         }
 
+        if character == '\n' {
+            out.push(b'\r');
+        }
+
         let mut bytes = [0; 4];
         out.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
     }
@@ -90,9 +96,9 @@ pub(crate) fn timed_text_frame(sample: &[u8], out: &mut Vec<u8>) -> bool {
 
 /// What the frame writes of each of `characters`, as mkvmerge's text
 /// packetizer writes it (`p_textsubs.cpp:89-105`). `None` for a character
-/// it drops. A lone CR becomes a LF, and the CR of a CR LF is dropped.
-/// The spaces and tabs at the edges of each line are dropped. So are the
-/// line breaks the text ends with
+/// it drops. Each line break is one LF here: a lone CR becomes one, and
+/// the CR of a CR LF is dropped. The spaces and tabs at the edges of each
+/// line are dropped. So are the line breaks the text ends with
 fn written_characters(characters: &[char]) -> Vec<Option<char>> {
     let mut written: Vec<Option<char>> = (characters.iter().enumerate())
         .map(|(at, &character)| match character {
@@ -249,7 +255,7 @@ mod tests {
         let hclr = crate::testing::mp4_box(b"hclr", &[0; 4]);
         assert_eq!(
             frame(&sample(b"One\nTwo", &hclr)).as_deref(),
-            Some("One\nTwo")
+            Some("One\r\nTwo")
         );
         // a length past the sample takes what is there
         assert_eq!(frame(&[0, 9, b'a', b'b']).as_deref(), Some("ab"));
@@ -293,7 +299,10 @@ mod tests {
     fn the_blanks_at_the_edges_of_a_line_are_dropped() {
         let italics = styl(&[(0, 4, ITALIC), (11, 13, ITALIC)]);
         let framed = frame(&sample(b"One \t\n two\n- \nlast ", &italics));
-        assert_eq!(framed.as_deref(), Some("<i>One</i>\ntwo\n<i>-</i>\nlast"));
+        assert_eq!(
+            framed.as_deref(),
+            Some("<i>One</i>\r\ntwo\r\n<i>-</i>\r\nlast")
+        );
         // a blank inside a line stays
         let italics = styl(&[(0, 2, ITALIC)]);
         let framed = frame(&sample(b"- [GASPS]", &italics));
@@ -301,13 +310,13 @@ mod tests {
     }
 
     #[test]
-    fn line_breaks_become_lf_and_the_text_ends_on_its_last_line() {
+    fn line_breaks_become_cr_lf_and_the_text_ends_on_its_last_line() {
         // a lone CR breaks the line, and a CR LF is one break
-        assert_eq!(frame(&sample(b"a \rb", &[])).as_deref(), Some("a\nb"));
-        assert_eq!(frame(&sample(b"a\r\n b", &[])).as_deref(), Some("a\nb"));
+        assert_eq!(frame(&sample(b"a \rb", &[])).as_deref(), Some("a\r\nb"));
+        assert_eq!(frame(&sample(b"a\r\n b", &[])).as_deref(), Some("a\r\nb"));
         assert_eq!(
             frame(&sample(b"\r\r\nx", &[])).as_deref(),
-            Some("\n\nx"),
+            Some("\r\n\r\nx"),
             "the breaks a text starts with stay"
         );
 
@@ -318,7 +327,10 @@ mod tests {
             Some("<i>Hello</i>")
         );
         assert_eq!(frame(&sample(b"end\r\n", &[])).as_deref(), Some("end"));
-        assert_eq!(frame(&sample(b"x \n\n y", &[])).as_deref(), Some("x\n\ny"));
+        assert_eq!(
+            frame(&sample(b"x \n\n y", &[])).as_deref(),
+            Some("x\r\n\r\ny")
+        );
         assert_eq!(frame(&sample(b"x\n \t\n  ", &[])).as_deref(), Some("x"));
 
         // a text left empty makes no frame

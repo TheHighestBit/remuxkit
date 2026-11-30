@@ -1121,7 +1121,9 @@ fn written(
         let movie = match read {
             true => {
                 let opened = File::open(file.path()).map_err(Into::into);
-                let movie = opened.and_then(|file| Ok(Movie::read(&mut BufReader::new(file))?));
+                // the walk of the boxes seeks from one to the next, which
+                // empties a buffer each time
+                let movie = opened.and_then(|mut file| Ok(Movie::read(&mut file)?));
                 Some(movie.map_err(|error: MuxError| of_source(job, source, error))?)
             }
             false => None,

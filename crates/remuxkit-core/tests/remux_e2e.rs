@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use remuxkit_core::error::Error;
-use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, Verification};
+use remuxkit_core::job::{self, JobEvent, JobOutcome, Verification};
 use remuxkit_core::plan::{PlanContext, plan};
 use remuxkit_core::probe;
 use remuxkit_core::spec::{
@@ -646,9 +646,7 @@ async fn webm_output_enforces_webm_compliance() {
     }
     assert!(!dir.join("out.webm").exists(), "nothing may be left behind");
 
-    // the reader refuses a fragmented MP4, so its tracks name no codec. The
-    // HEVC video is refused by the codec it probes as. mkvmerge's own
-    // refusal of the AC-3 tracks in WebM is what stops the job without it.
+    // the reader names the codec of each track of a fragmented MP4 too.
     // ffmpeg writes AC-3 into a fragmented MP4 only with `delay_moov`
     let fragmented = dir.join("input-fragmented.mp4");
     let status = tools
@@ -673,20 +671,22 @@ async fn webm_output_enforces_webm_compliance() {
         "ffmpeg copies the input into a fragmented MP4"
     );
     let info = probe::probe_with(&tools, &fragmented).await.unwrap();
-    assert!(info.container.mp4_reader_failure.is_some());
     let mut spec = RemuxSpec::keeping_all(&info, fragmented.clone(), dir.join("out.webm"));
     match job::run(&tools, &spec).wait().await {
-        Err(Error::InvalidSpec { errors }) => assert_eq!(errors, [refused(0, "hevc")]),
-        other => panic!("expected the video to be refused, got: {other:?}"),
+        Err(Error::InvalidSpec { errors }) => assert_eq!(
+            errors,
+            [refused(0, "hevc"), refused(1, "ac3"), refused(2, "ac3")]
+        ),
+        other => panic!("expected every track to be refused, got: {other:?}"),
     }
 
     spec.select_tracks(&[TrackRef::input(1), TrackRef::input(2)])
         .unwrap();
-    let mut running = job::run(&tools, &spec);
-    while running.events.recv().await.is_some() {}
-    match running.wait().await {
-        Err(Error::Job(JobError::Failed { .. })) => {}
-        other => panic!("expected mkvmerge to refuse, got: {other:?}"),
+    match job::run(&tools, &spec).wait().await {
+        Err(Error::InvalidSpec { errors }) => {
+            assert_eq!(errors, [refused(1, "ac3"), refused(2, "ac3")]);
+        }
+        other => panic!("expected both tracks to be refused, got: {other:?}"),
     }
     assert!(
         !dir.join("out.webm").exists() && !dir.join("out.webm.remuxkit-tmp").exists(),
@@ -829,6 +829,88 @@ async fn an_mp4_input_is_written_by_the_muxer_and_verifies() {
             ("aac", Some("ger"), false),
         ];
         assert_eq!(said, expected[..tracks], "{name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fragmented MP4 input is written by remuxkit's muxer in one step, and
+/// verifies clean. The output has every frame of the file, and its tracks
+/// start as far apart as the file's do: ffmpeg's fragmenter writes no edit
+/// list, so the picture starts later than the sound by the frames its
+/// encoder reorders
+#[tokio::test]
+async fn a_fragmented_mp4_is_written_by_the_muxer_and_verifies() {
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("mp4-fragmented");
+    let flat = synthesize_mp4(&tools.ffmpeg, &dir).await;
+    let input = dir.join("fragmented.mp4");
+    let status = (tools.ffmpeg.command())
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&flat)
+        .args(["-map", "0", "-c", "copy"])
+        .args(["-movflags", "frag_keyframe+empty_moov+default_base_moof"])
+        .arg(&input)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg fragments the MP4 input");
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    assert_eq!(written.info().title.as_deref(), Some("An MP4 film"));
+    let mut counted = [0u32; 3];
+    while let Some((number, _)) = written.next_packet().unwrap() {
+        counted[(number - 1) as usize] += 1;
+    }
+    assert_eq!(counted[0], 50, "two seconds at 25 frames a second");
+    assert!(counted[1..].iter().all(|count| *count > 80), "{counted:?}");
+
+    // each track against the first audio track, in the file and in the
+    // output, as ffprobe reads both
+    let probed = probe::probe_with(&tools, &output).await.unwrap();
+    let apart = |info: &probe::MediaInfo| -> Vec<f64> {
+        let starts: Vec<f64> = (info.selectable())
+            .map(|(_, common)| common.start_secs.unwrap())
+            .collect();
+        starts.iter().map(|start| start - starts[1]).collect()
+    };
+    let (of_file, of_output) = (apart(&info), apart(&probed));
+    assert!(
+        of_file[0] > 0.0,
+        "the picture starts after the sound: {of_file:?}"
+    );
+    for (in_file, in_output) in of_file.iter().zip(&of_output) {
+        assert!(
+            (in_file - in_output).abs() < 0.001,
+            "{of_file:?} {of_output:?}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);

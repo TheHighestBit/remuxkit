@@ -586,8 +586,9 @@ fn a_kept_track_the_reader_does_not_time_moves_its_file_by_ffprobes_starts() {
     assert_eq!(offsets(&unprimed, &probe), no_values);
 }
 
-/// ffmpeg's fragmented MP4 has no edit list, and the reader does not read
-/// it. ffprobe starts its video two frames in
+/// ffmpeg's fragmented MP4 has no edit list, and the plan of a job that
+/// mkvmerge writes reads none of what the reader says of it. ffprobe
+/// starts its video two frames in
 #[test]
 fn a_file_the_reader_does_not_read_moves_by_ffprobes_starts() {
     let no_values = Vec::<String>::new();
@@ -595,7 +596,9 @@ fn a_file_the_reader_does_not_read_moves_by_ffprobes_starts() {
     let options = ["-movflags", "frag_keyframe+empty_moov"];
     let file = copied_with_options(dir.path(), &primed(dir.path()), "frag.mp4", &options);
     let probe = probed(&file);
-    assert!(probe.container.mp4_reader_failure.is_some());
+    // the plan reads none of the reader's facts of a fragmented file
+    assert!(probe.container.mp4_fragmented);
+    assert!(probe.selectable().all(|(_, common)| common.mp4.is_none()));
 
     let video_alone = job_keeping(&probe, &[VIDEO], &[VIDEO]);
     assert_eq!(offsets(&video_alone, &probe), ["-0.083417"]);

@@ -5,6 +5,7 @@ mod edits;
 mod enhancement_layer;
 mod entry;
 mod file_order;
+mod fragments;
 mod head;
 mod movie;
 mod payload;
@@ -27,6 +28,10 @@ mod ffmpeg_encode_times_tests;
 mod ffprobe_packets_tests;
 #[cfg(test)]
 mod file_order_tests;
+#[cfg(test)]
+mod fragments_tables_tests;
+#[cfg(test)]
+mod fragments_tests;
 #[cfg(test)]
 mod head_tests;
 #[cfg(test)]
@@ -83,9 +88,6 @@ pub(crate) enum Mp4Error {
 /// A kind of file the reader does not read, though the file is sound
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum FileRefusal {
-    /// The file has `mvex` in its `moov`, or a top-level `moof`
-    #[error("the file is fragmented")]
-    Fragmented,
     /// A `cmov` whose `dcom` names another compressor than zlib
     #[error("the file's moov box is compressed, and not with zlib")]
     CompressedMovie,

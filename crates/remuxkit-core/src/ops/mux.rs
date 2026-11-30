@@ -17,11 +17,21 @@ use crate::spec::{
 };
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
-/// Matroska file, or an MP4 file that remuxkit's MP4 reader reads
+/// Matroska file, or an MP4 file that remuxkit's MP4 reader reads, flat or
+/// fragmented
 fn read_by_the_muxer(probe: &MediaInfo) -> bool {
     let container = &probe.container;
 
     container.is_matroska() || (container.is_mp4() && container.mp4_reader_failure.is_none())
+}
+
+/// The number the muxer takes `common` by, a track of a file one of its
+/// readers reads: the TrackNumber of a Matroska file's entry, and the
+/// track_ID of an MP4 file's track
+fn number_in_its_file(common: &TrackCommon) -> Option<u64> {
+    let of_fragmented = common.fragmented.map(|track| track.track_id.into());
+
+    common.number.or(of_fragmented)
 }
 
 /// Whether the muxer takes `common`, a kept track of the file of `probe`,
@@ -37,14 +47,14 @@ fn read_by_the_muxer(probe: &MediaInfo) -> bool {
 /// a track keeps its job on mkvmerge
 // TODO: take each track the reader serves, once no MP4 job needs mkvmerge
 fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
-    if common.number.is_none() || !read_by_the_muxer(probe) {
+    if number_in_its_file(common).is_none() || !read_by_the_muxer(probe) {
         return false;
     }
     if !probe.container.is_mp4() {
         return true;
     }
 
-    common.mp4.is_some_and(|facts| {
+    common.reader_facts().is_some_and(|facts| {
         facts.extraction == Mp4Answer::Served
             && facts.first_block_nanos.is_some()
             && facts.table_mismatch.is_none()
@@ -277,7 +287,8 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
             continue;
         };
         let common = probe.track(selection.id);
-        let Some((kind, common, number)) = common.and_then(|(kind, c)| Some((kind, c, c.number?)))
+        let Some((kind, common, number)) =
+            common.and_then(|(kind, c)| Some((kind, c, number_in_its_file(c)?)))
         else {
             continue;
         };
@@ -939,7 +950,7 @@ mod tests {
         assert!(muxes(&dropped, std::slice::from_ref(&mislabelled)));
 
         let mut unread = film.clone();
-        unread.container.mp4_reader_failure = Some("the file is fragmented".to_owned());
+        unread.container.mp4_reader_failure = Some("the file has no moov box".to_owned());
         assert!(!taken(&unread));
 
         // an MP4 extra of a Matroska input, and a Matroska extra of an MP4
@@ -971,6 +982,78 @@ mod tests {
                 [of_mp4(input, "in"), of_mp4(extra, "extra")]
             );
         }
+    }
+
+    /// `mp4_film` as the probe gives a fragmented file: the reader's facts
+    /// of each track apart, under its track_ID
+    fn fragmented_mp4_film() -> MediaInfo {
+        let mut probe = mp4_film();
+        probe.container.mp4_fragmented = true;
+        for track in &mut probe.tracks {
+            let common = track.common_mut().unwrap();
+            let track_id = common.number.take().unwrap() as u32;
+            let facts = common.mp4.take().unwrap();
+            common.fragmented = Some(crate::probe::FragmentedTrack {
+                track_id,
+                codec_id: None,
+                facts,
+            });
+        }
+
+        probe
+    }
+
+    /// The muxer takes the tracks of a fragmented MP4 file as it takes a
+    /// flat file's: each that the reader serves, by its track_ID. A job
+    /// that mkvmerge still writes is planned as it was before the reader
+    /// read fragments: what the reader says of a fragmented file's tracks
+    /// changes nothing of it
+    #[test]
+    fn the_muxer_takes_a_fragmented_mp4_and_the_rest_of_the_plan_reads_it_as_before() {
+        let film = fragmented_mp4_film();
+        let spec = RemuxSpec::keeping_all(&film, "in.mp4", "out.mkv");
+        assert!(muxes(&spec, std::slice::from_ref(&film)));
+        let tracks = super::tracks(&spec, &plan_context(&film));
+        let numbers: Vec<u64> = tracks.iter().map(|track| track.number).collect();
+        assert_eq!(numbers, [1, 2, 3]);
+
+        // a track the reader does not serve keeps the job from the muxer
+        let mut refused = film.clone();
+        let facts = &mut refused.tracks[1].common_mut().unwrap().fragmented;
+        facts.as_mut().unwrap().facts.first_block_nanos = None;
+        assert!(!muxes(&spec, std::slice::from_ref(&refused)));
+
+        // the file as the probe gave it before the reader read fragments:
+        // one that the reader did not read
+        let mut before = film.clone();
+        before.container.mp4_fragmented = false;
+        before.container.mp4_reader_failure = Some("the reader read no fragments".to_owned());
+        for track in &mut before.tracks {
+            track.common_mut().unwrap().fragmented = None;
+        }
+        assert!(!muxes(&spec, std::slice::from_ref(&before)));
+
+        // an encode keeps the job on mkvmerge. Its plan is the same with
+        // and without the reader's facts
+        let mut encoded = spec.clone();
+        encoded.transforms.push(TrackTransform {
+            track: TrackRef::input(1),
+            intents: Intents::Audio(AudioIntents {
+                sync: None,
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Flac,
+                    bitrate_kbps: None,
+                    downmix: None,
+                }),
+            }),
+        });
+        assert!(!muxes(&encoded, std::slice::from_ref(&film)));
+        // each step of the plan, with all it is given
+        let planned = |probe: &MediaInfo| {
+            compile(&encoded, &plan_context(probe), anchor(&encoded)).to_string()
+        };
+        assert!(planned(&film).contains("mkvmerge"), "{}", planned(&film));
+        assert_eq!(planned(&film), planned(&before));
     }
 
     /// The entry remuxkit's MP4 reader makes of a track states no flag, so

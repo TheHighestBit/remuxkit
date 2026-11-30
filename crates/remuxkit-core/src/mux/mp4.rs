@@ -26,6 +26,11 @@ const MOVIE: &[u8] = b"MOVIE";
 /// 639-2 and in BCP 47
 const UNDETERMINED: &[u8] = b"und";
 
+/// What a mux says once of a fragmented file that ends inside a box, or
+/// holds a `moof` that does not read
+const ENDS_INSIDE_A_FRAGMENT: &str =
+    "the source ends inside a fragment. Its tracks end with the fragment before it";
+
 /// How long a block of PCM lasts. An MP4 file may hold a track's PCM in
 /// chunks of any length, and a whole track in one. mkvmerge writes PCM in
 /// packets of 40 ms (`src/output/p_pcm.cpp:41-42`)
@@ -116,9 +121,15 @@ pub(super) fn tracks_of<'w, 'a, 'm>(
     // where the kept tracks hold most of the file, its readers together
     // read it through, and a track of small blocks reads its own from the
     // system's cache through a small buffer. Tracks of small blocks alone
-    // read the file through, which a disk reads faster than their blocks
+    // read the file through, which a disk reads faster than their blocks.
+    // Not a track whose blocks lie further apart than a buffer is long,
+    // as a subtitle track's do: a full buffer for each block would read
+    // the film for a few cues
     let kept_bytes: u64 = read.iter().map(|(_, _, clock)| clock.bytes()).sum();
     let read_through = kept_bytes > movie.file_length / 2;
+    let far_apart = |clock: &TrackClock| {
+        movie.file_length / u64::from(clock.block_count().max(1)) > READ_BUFFER as u64
+    };
     let mut tracks = Vec::with_capacity(read.len());
     for (track, entry, clock) in &read {
         let delay = match delayed == Some(entry.track_id) {
@@ -130,11 +141,14 @@ pub(super) fn tracks_of<'w, 'a, 'm>(
         };
         let blocks = TrackBlocks::cut_to(entry.track_id, clock, moved, entry.payload, PCM_BLOCK);
         let handle = Watched::new(File::open(path)?, watch);
-        let buffer = match read_through {
+        let buffer = match read_through || far_apart(clock) {
             true => buffer_of(clock),
             false => READ_BUFFER,
         };
         let blocks = FileOrderReader::with_buffer(handle, movie.file_length, vec![blocks], buffer);
+        // the first of the file's kept tracks says it
+        let cut_short =
+            (movie.ends_inside_a_fragment && tracks.is_empty()).then_some(ENDS_INSIDE_A_FRAGMENT);
         tracks.push(Mp4Track {
             blocks: blocks?,
             number: entry.track_id.into(),
@@ -142,7 +156,7 @@ pub(super) fn tracks_of<'w, 'a, 'm>(
             states_durations: matches!(entry.media, MediaFacts::Subtitles),
             file_length: movie.file_length,
             cut_short: false,
-            warnings: Vec::new(),
+            warnings: cut_short.into_iter().map(str::to_owned).collect(),
         });
     }
 

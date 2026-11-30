@@ -247,6 +247,9 @@ impl MatroskaEntry {
             (Some(pcm), Some(size)) => Packing::Chunks {
                 sample_bytes: if size == 1 { pcm.frame_bytes } else { size },
             },
+            (Some(pcm), None) if track.tables.has_fragments() => Packing::SizedChunks {
+                frame_bytes: pcm.frame_bytes,
+            },
             (None, Some(1)) => return Err(EntryRefusal::OneByteSamples.into()),
             _ => Packing::Samples,
         };

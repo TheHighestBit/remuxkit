@@ -192,6 +192,10 @@ pub enum Mp4Refusal {
     /// is `ContainerInfo::mp4_reader_failure`
     #[error("remuxkit's MP4 reader does not read the file")]
     FileUnread,
+    /// The file is fragmented. The reader gives its tracks to the muxer,
+    /// and to no other feature
+    #[error("remuxkit's MP4 reader reads a fragmented file for a remux alone")]
+    Fragmented,
     /// No track the reader reads has ffprobe's stream id as its `tkhd`
     /// track_ID
     #[error("the file has no track of the stream's id")]
@@ -264,7 +268,8 @@ impl TrackCommon {
     /// track of a file in `container`. `None` for a track of a file that
     /// is no MP4. `None` too for a track the reader has no facts of in a
     /// file it reads: a derived track, which no file holds yet. A track of
-    /// an MP4 file the reader does not read is refused for the file
+    /// an MP4 file the reader does not read is refused for the file, and
+    /// so is a track of a fragmented file
     pub fn mp4_answer(&self, container: &ContainerInfo, feature: Mp4Feature) -> Option<Mp4Answer> {
         if !container.is_mp4() {
             return None;
@@ -272,6 +277,7 @@ impl TrackCommon {
 
         match self.mp4 {
             Some(facts) => Some(facts.answer(feature)),
+            None if container.mp4_fragmented => Some(Mp4Answer::Refused(Mp4Refusal::Fragmented)),
             None => (container.mp4_reader_failure.is_some())
                 .then_some(Mp4Answer::Refused(Mp4Refusal::FileUnread)),
         }

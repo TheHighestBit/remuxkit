@@ -434,7 +434,9 @@ fn a_fragmented_mp4_is_read_in_one_input() {
     let args = [&picture[..], &sound, &fragmented].concat();
     let path = ffmpeg_to_file(dir.path(), "frag.mp4", &args);
     let probe = probed(&path);
-    assert!(probe.container.mp4_reader_failure.is_some());
+    // the plan reads none of the reader's facts of a fragmented file
+    assert!(probe.container.mp4_fragmented);
+    assert!(probe.selectable().all(|(_, common)| common.mp4.is_none()));
 
     let spec = RemuxSpec::keeping_all(&probe, &path, dir.path().join("out.mkv"));
     let args = lowered_args(&spec, &probe, &[], &[]);

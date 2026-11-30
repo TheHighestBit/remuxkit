@@ -19,6 +19,12 @@ pub(crate) enum Packing {
     /// PCM this way when `stsz` gives every sample one size
     /// (`r_qtmp4.cpp:2823-2854`)
     Chunks { sample_bytes: u32 },
+    /// A block a chunk, of the bytes the tables give its samples: PCM
+    /// whose samples are not all of one size. ffmpeg writes a fragmented
+    /// QuickTime file so, a sample a frame in the `moov` and a sample a
+    /// packet in the fragments, where a fragment's run is a chunk. A cut
+    /// of a chunk falls between two frames of `frame_bytes`
+    SizedChunks { frame_bytes: u32 },
 }
 
 /// `ticks` of `timescale` in whole nanoseconds, rounded toward 0 as
@@ -92,7 +98,8 @@ enum TickedBlocks<'a> {
     Samples(Samples<'a>),
     Chunks {
         chunks: Skip<Chunks<'a>>,
-        sample_bytes: u32,
+        /// `None` takes a chunk's bytes from its samples' sizes
+        sample_bytes: Option<u32>,
     },
 }
 
@@ -104,7 +111,11 @@ impl<'a> TickedBlocks<'a> {
             Packing::Samples => TickedBlocks::Samples(tables.samples_from(number)),
             Packing::Chunks { sample_bytes } => TickedBlocks::Chunks {
                 chunks: tables.chunks().skip(number as usize),
-                sample_bytes,
+                sample_bytes: Some(sample_bytes),
+            },
+            Packing::SizedChunks { .. } => TickedBlocks::Chunks {
+                chunks: tables.chunks().skip(number as usize),
+                sample_bytes: None,
             },
         }
     }
@@ -128,7 +139,10 @@ impl Iterator for TickedBlocks<'_> {
                 sample_bytes,
             } => chunks.next().map(|chunk| TickedBlock {
                 offset: chunk.offset,
-                size: u64::from(chunk.samples) * u64::from(*sample_bytes),
+                size: match sample_bytes {
+                    Some(bytes) => u64::from(chunk.samples) * u64::from(*bytes),
+                    None => chunk.size,
+                },
                 decode_time: chunk.decode_time,
                 composition_offset: chunk.composition_offset,
                 duration: chunk.duration,
@@ -201,7 +215,7 @@ impl<'a> TrackClock<'a> {
         let timescale = track.media.timescale;
         let block_count = match packing {
             Packing::Samples => tables.count(),
-            Packing::Chunks { .. } => tables.chunks().count() as u32,
+            Packing::Chunks { .. } | Packing::SizedChunks { .. } => tables.chunks().count() as u32,
         };
         let whole = || (0..block_count, 0);
         let (kept, shift) = match track.edits {
@@ -298,7 +312,10 @@ impl<'a> TrackClock<'a> {
     pub(crate) fn blocks_cut_to(&self, moved: Move, piece: Duration) -> TimedBlocks<'a> {
         let cut = match self.packing {
             Packing::Samples => None,
-            Packing::Chunks { sample_bytes } => {
+            Packing::Chunks { sample_bytes }
+            | Packing::SizedChunks {
+                frame_bytes: sample_bytes,
+            } => {
                 let ticks =
                     piece.as_nanos() * u128::from(self.timescale) / u128::from(NANOS_PER_SECOND);
                 let piece_ticks = u64::try_from(ticks).unwrap_or(u64::MAX).max(1);
@@ -525,7 +542,7 @@ impl ChunkCut {
         let rest = TickedBlock {
             offset: chunk.offset + size,
             size: chunk.size - size,
-            decode_time: chunk.decode_time + duration,
+            decode_time: chunk.decode_time.saturating_add(duration),
             duration: chunk.duration - duration,
             ..chunk
         };

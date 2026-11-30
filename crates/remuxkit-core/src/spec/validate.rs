@@ -808,10 +808,15 @@ impl RemuxSpec {
             // `EncodeHevcInWebm` checks a video encode
             let webm = matches!(&self.destination, Destination::NewFile { path } if mkvmerge::wants_webm(path));
             let encoded = (self.transform(track)).is_some_and(|i| i.video_encode().is_some());
+            // the reader names the codec of a fragmented MP4 file's track
+            // apart (`TrackCommon::fragmented`)
+            let of_fragmented =
+                |common: &TrackCommon| common.fragmented.and_then(|track| track.codec_id);
             if webm
                 && !encoded
                 && let Some((_, common)) = known.get(&track.base())
-                && let Some(codec_id) = ops::extract::output_codec_id(self, track, common)
+                && let Some(codec_id) =
+                    ops::extract::output_codec_id(self, track, common).or(of_fragmented(common))
                 && !WEBM_CODECS.contains(&codec_id)
             {
                 // the codec as ffprobe names it, as the rest of the app does
@@ -3245,6 +3250,36 @@ mod tests {
         };
         assert_eq!(validated("out.webm"), Err(vec![refused]));
         assert_eq!(validated("out.mkv"), Ok(()));
+    }
+
+    /// The reader names the codec of a fragmented MP4 file's track apart
+    /// from the rest of what the plan reads. A track of a codec that WebM
+    /// does not hold is refused for a `.webm` output by it, before
+    /// anything runs
+    #[test]
+    fn a_fragmented_mp4_track_is_refused_in_webm_by_its_codec() {
+        use crate::probe::{FragmentedTrack, Mp4Answer};
+        use crate::testing::mp4_extraction_facts;
+
+        let mut probe = info(vec![audio(0, None), audio(1, None)]);
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        probe.container.mp4_fragmented = true;
+        for (track, codec_id) in probe.tracks.iter_mut().zip(["A_AC3", "A_OPUS"]) {
+            let common = track.common_mut().unwrap();
+            common.codec_id = None;
+            common.fragmented = Some(FragmentedTrack {
+                track_id: common.index + 1,
+                codec_id: Some(codec_id),
+                facts: mp4_extraction_facts(Mp4Answer::Served),
+            });
+        }
+        let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.webm");
+
+        let refused = SpecError::NotInWebm {
+            track: TrackRef::input(0),
+            codec: probe.track(0).unwrap().1.codec.clone(),
+        };
+        assert_eq!(spec.validate(&plan_context(&probe)), Err(vec![refused]));
     }
 
     /// WebM has no ContentCompression. remuxkit undoes zlib and header

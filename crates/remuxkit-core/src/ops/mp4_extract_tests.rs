@@ -221,7 +221,7 @@ fn an_mp4_track_the_reader_refuses_is_refused_by_its_reason() {
     // file, and none for each track
     let mut unread = info(vec![video(0), audio(1)]);
     unread.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
-    unread.container.mp4_reader_failure = Some("the file is fragmented".to_owned());
+    unread.container.mp4_reader_failure = Some("the file has no moov box".to_owned());
     assert_eq!(
         extraction_errors(&unread, AUDIO),
         Err(vec![SpecError::ExtractMp4Refused {

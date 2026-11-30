@@ -414,7 +414,7 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     // a file the reader did not read
     let mut unread = probe.clone();
     video_mut(&mut unread).common.mp4 = None;
-    unread.container.mp4_reader_failure = Some("the file is fragmented".to_owned());
+    unread.container.mp4_reader_failure = Some("the file has no moov box".to_owned());
     let spec = converting(&unread, to_target(DvTarget::Profile81));
     let errors = validated(&spec, &unread).unwrap_err();
     let file_unread = SpecError::TransformMp4Refused {

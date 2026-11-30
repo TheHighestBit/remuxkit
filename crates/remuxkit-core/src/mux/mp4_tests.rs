@@ -15,8 +15,8 @@ use super::tests::{comments, film, output, run};
 use super::{Mux, MuxError, MuxedTrack, Source, mux};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
-    Mp4Edit, Mp4File, Mp4Sample, Mp4Track, dops, esds, hvcc, mp4_box, mp4_full_box, sound_entry,
-    timed_text_entry, timed_text_sample, visual_entry,
+    Mp4Edit, Mp4File, Mp4Run, Mp4Sample, Mp4Track, dops, esds, hvcc, mp4_box, mp4_full_box,
+    mp4_mvex, sound_entry, timed_text_entry, timed_text_sample, visual_entry, with_fragments,
 };
 
 /// The AudioSpecificConfig of AAC-LC in stereo at 48 kHz
@@ -916,6 +916,121 @@ fn a_cut_short_mp4_ends_its_tracks_with_a_warning() {
         panic!("the file has no track 7");
     };
     assert_eq!(why, "the source no longer has track 6");
+}
+
+/// A file of `video(1, 0)` and `audio(2, 0, 'a')`, neither with a sample
+/// of its own, followed by `fragments`
+fn fragmented(fragments: &[Vec<Mp4Run>]) -> Vec<u8> {
+    let mut file = Mp4File::new(vec![video(1, 0), audio(2, 0, 'a')]);
+    file.moov_first = true;
+    file.movie_boxes = vec![mp4_mvex(&[1, 2])];
+
+    with_fragments(&file.bytes(), fragments)
+}
+
+/// A run of `count` samples of track 1, the video, or of track 2, the
+/// audio, named as `video` and `audio` name theirs from `first`. It states
+/// `decode_time` as its fragment's `tfdt`
+fn fragment_run(track_id: u32, first: u8, count: u8, decode_time: Option<u64>) -> Mp4Run {
+    let numbers = first..first + count;
+    let samples = numbers.map(|n| match track_id {
+        1 => {
+            let mut sample = Mp4Sample::new(format!("v{n}").as_bytes(), 40);
+            sample.sync = n == first;
+            sample
+        }
+        _ => Mp4Sample::new(format!("a{n}").as_bytes(), 1024),
+    });
+
+    Mp4Run {
+        track_id,
+        decode_time,
+        samples: samples.collect(),
+    }
+}
+
+/// A fragmented file holds its samples in fragments, each with a table of
+/// its own. The output has every track's samples in the order of their
+/// times, as it has a flat file's. A fragment decodes at the time it
+/// states (ISO/IEC 14496-12, 8.8.12): tracks that start apart stay apart,
+/// which mkvmerge does not keep, and the earliest starts at 0
+#[test]
+fn the_fragments_of_an_mp4_go_out_in_the_order_of_their_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = fragmented(&[
+        vec![fragment_run(1, 0, 2, None), fragment_run(2, 0, 2, None)],
+        vec![fragment_run(1, 2, 1, None), fragment_run(2, 2, 2, None)],
+    ]);
+    let job = job(dir.path(), &file, &[1, 2]);
+    assert_eq!(super::tests::run(&job).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        packets(&job),
+        [
+            packet(1, 0, "v0"),
+            packet(2, 0, "a0"),
+            packet(2, 21_000, "a1"),
+            packet(1, 40_000, "v1"),
+            packet(2, 43_000, "a2"),
+            packet(2, 64_000, "a3"),
+            packet(1, 80_000, "v2"),
+        ]
+    );
+    let mut reader = output(&job);
+    let mut keys = Vec::new();
+    while let Some((number, packet)) = reader.next_packet().unwrap() {
+        keys.extend((number == 1).then_some(packet.keyframe));
+    }
+    assert_eq!(keys, [true, false, true]);
+
+    // the video ten and a half seconds in, the audio ten, in ticks of
+    // 1000 and of 48000 a second. A second fragment of video after a gap
+    let apart = fragmented(&[
+        vec![
+            fragment_run(1, 0, 2, Some(10_500)),
+            fragment_run(2, 0, 2, Some(480_000)),
+        ],
+        vec![fragment_run(1, 2, 1, Some(10_700))],
+    ]);
+    let job = self::job(dir.path(), &apart, &[1, 2]);
+    assert_eq!(super::tests::run(&job).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        packets(&job),
+        [
+            packet(2, 0, "a0"),
+            packet(2, 21_000, "a1"),
+            packet(1, 500_000, "v0"),
+            packet(1, 540_000, "v1"),
+            packet(1, 700_000, "v2"),
+        ]
+    );
+}
+
+/// A recorder writes fragments so that a file it did not finish still
+/// plays. A file that ends inside a `moof` gives the fragments before it,
+/// with one warning
+#[test]
+fn an_mp4_that_ends_inside_a_fragment_gives_the_fragments_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = fragmented(&[vec![
+        fragment_run(1, 0, 2, None),
+        fragment_run(2, 0, 2, None),
+    ]]);
+    let both = fragmented(&[
+        vec![fragment_run(1, 0, 2, None), fragment_run(2, 0, 2, None)],
+        vec![fragment_run(1, 2, 2, None)],
+    ]);
+    // inside the second `moof`
+    let cut = &both[..first.len() + 20];
+
+    let job = job(dir.path(), cut, &[1, 2]);
+    assert_eq!(
+        super::tests::run(&job).unwrap(),
+        ["the source ends inside a fragment. Its tracks end with the fragment before it"]
+    );
+    let frames: Vec<String> = (packets(&job).into_iter())
+        .map(|(_, _, frame)| frame)
+        .collect();
+    assert_eq!(frames, ["v0", "a0", "a1", "v1"]);
 }
 
 /// A mux of an MP4 hears a cancel at its reads, and tells its progress as

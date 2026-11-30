@@ -5,6 +5,13 @@ use std::ops::Range;
 
 use super::Mp4Error;
 use super::boxes::{BoxPath, Container, Fields, u32_at};
+use super::top_level::MOST_MOVIE_BYTES;
+
+/// The most entries the list of a track's sample sizes, or of its sync
+/// samples, takes from fragments: as many as an `stsz` holds in the
+/// largest `moov` the reader reads. A `trun` can name samples without a
+/// byte of its own for each
+const MOST_LISTED_SAMPLES: usize = (MOST_MOVIE_BYTES / 4) as usize;
 
 /// From `stts`: `count` samples that each last `delta` ticks
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,11 +47,17 @@ struct GroupRun {
 /// A run of `count()` samples that share one value of a table
 trait SampleRun {
     fn count(&self) -> u32;
+
+    fn count_mut(&mut self) -> &mut u32;
 }
 
 impl SampleRun for TimeRun {
     fn count(&self) -> u32 {
         self.count
+    }
+
+    fn count_mut(&mut self) -> &mut u32 {
+        &mut self.count
     }
 }
 
@@ -52,11 +65,156 @@ impl SampleRun for CompositionOffsetRun {
     fn count(&self) -> u32 {
         self.count
     }
+
+    fn count_mut(&mut self) -> &mut u32 {
+        &mut self.count
+    }
 }
 
 impl SampleRun for GroupRun {
     fn count(&self) -> u32 {
         self.count
+    }
+
+    fn count_mut(&mut self) -> &mut u32 {
+        &mut self.count
+    }
+}
+
+/// Cuts `runs` to their first `samples` samples. Returns how many of them
+/// the runs hold
+fn truncate_runs<R: SampleRun>(runs: &mut Vec<R>, samples: u32) -> u32 {
+    let mut left = samples;
+    runs.retain_mut(|run| {
+        let kept = run.count().min(left);
+        *run.count_mut() = kept;
+        left -= kept;
+        kept > 0
+    });
+
+    samples - left
+}
+
+/// Where a track's decode times leave the sum of the durations ahead:
+/// sample `sample`, from 0, decodes `ticks` later than that. A fragment
+/// whose `tfdt` lies past the samples ahead of it makes one
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeJump {
+    sample: u32,
+    ticks: u64,
+}
+
+/// One sample of a run of a fragment
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RunSample {
+    pub(super) duration: u32,
+    pub(super) size: u32,
+    pub(super) composition_offset: i32,
+    pub(super) sync: bool,
+}
+
+/// The samples of one run of a fragment
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RunSamples {
+    /// A sample for each entry of the `trun`
+    Listed(Vec<RunSample>),
+    /// `count` samples of a `trun` that states no field of them: each is
+    /// `sample`, but that the first is a sync sample or not by
+    /// `first_is_sync`. They cost the tables no more than one sample does,
+    /// where the samples ahead of them are of their size and all sync
+    /// samples
+    Alike {
+        count: u32,
+        sample: RunSample,
+        first_is_sync: bool,
+    },
+}
+
+impl RunSamples {
+    pub(super) fn count(&self) -> u32 {
+        match self {
+            // a `trun` counts its samples in 32 bits
+            RunSamples::Listed(samples) => samples.len() as u32,
+            RunSamples::Alike { count, .. } => *count,
+        }
+    }
+
+    /// The bytes of the samples together
+    pub(super) fn bytes(&self) -> u64 {
+        match self {
+            RunSamples::Listed(samples) => (samples.iter())
+                .map(|sample| u64::from(sample.size))
+                .fold(0, u64::saturating_add),
+            RunSamples::Alike { count, sample, .. } => u64::from(*count) * u64::from(sample.size),
+        }
+    }
+
+    /// How long the samples last together, in the `mdhd` timescale
+    pub(super) fn duration(&self) -> u64 {
+        match self {
+            RunSamples::Listed(samples) => (samples.iter())
+                .map(|sample| u64::from(sample.duration))
+                .fold(0, u64::saturating_add),
+            RunSamples::Alike { count, sample, .. } => {
+                u64::from(*count) * u64::from(sample.duration)
+            }
+        }
+    }
+
+    /// Each sample's size, in order
+    fn sizes(&self) -> impl Iterator<Item = u32> + '_ {
+        let (listed, alike): (&[RunSample], Option<(u32, u32)>) = match self {
+            RunSamples::Listed(samples) => (samples, None),
+            RunSamples::Alike { count, sample, .. } => (&[], Some((*count, sample.size))),
+        };
+        let alike = alike
+            .into_iter()
+            .flat_map(|(count, size)| (0..count).map(move |_| size));
+
+        listed.iter().map(|sample| sample.size).chain(alike)
+    }
+
+    /// The one size every sample has. `None` when they differ, and for no
+    /// samples
+    fn one_size(&self) -> Option<u32> {
+        match self {
+            RunSamples::Listed(samples) => {
+                let size = samples.first()?.size;
+                samples
+                    .iter()
+                    .all(|sample| sample.size == size)
+                    .then_some(size)
+            }
+            RunSamples::Alike { count, sample, .. } => (*count > 0).then_some(sample.size),
+        }
+    }
+
+    /// The samples as runs of ones that are sync samples and ones that are
+    /// not: how many, and which
+    fn sync_runs(&self) -> Vec<(u32, bool)> {
+        let mut runs: Vec<(u32, bool)> = Vec::new();
+        let mut push = |count: u32, sync: bool| match runs.last_mut() {
+            Some((ahead, of)) if *of == sync => *ahead += count,
+            _ if count > 0 => runs.push((count, sync)),
+            _ => {}
+        };
+        match self {
+            RunSamples::Listed(samples) => {
+                for sample in samples {
+                    push(1, sample.sync);
+                }
+            }
+            RunSamples::Alike {
+                count,
+                sample,
+                first_is_sync,
+            } => {
+                push((*count).min(1), *first_is_sync);
+                push(count.saturating_sub(1), sample.sync);
+            }
+        }
+
+        runs
     }
 }
 
@@ -165,6 +323,20 @@ pub(crate) struct SampleTables {
     chunks: Vec<u64>,
     count: u32,
     mismatch: Option<SampleCountMismatch>,
+    /// From the `tfdt` of fragments, in the order of their samples
+    jumps: Vec<TimeJump>,
+    /// Whether the samples of a fragment follow the tables' own. Each
+    /// table then holds the track's samples and no more
+    has_fragments: bool,
+    /// When the last sample ends decoding, in the `mdhd` timescale, for a
+    /// track with fragments
+    samples_end: u64,
+    /// When the next sample decodes unless its fragment says: at
+    /// `samples_end`, or later by the samples of no bytes that fragments
+    /// held since
+    decode_end: u64,
+    /// The bytes of the samples that runs of `RunSamples::Alike` added
+    alike_bytes: u64,
 }
 
 /// One sample of a track
@@ -202,6 +374,17 @@ impl SampleTables {
         self.mismatch
     }
 
+    /// Whether the samples of a fragment follow the tables' own
+    pub(crate) fn has_fragments(&self) -> bool {
+        self.has_fragments
+    }
+
+    /// The bytes of the samples that fragments added without a field of
+    /// their own in a `trun`. A file holds no more of them than its length
+    pub(super) fn alike_bytes(&self) -> u64 {
+        self.alike_bytes
+    }
+
     /// Whether the sizes come from `stz2`
     pub(crate) fn has_compact_sizes(&self) -> bool {
         matches!(self.sizes, SampleSizes::Packed { .. })
@@ -229,6 +412,227 @@ impl SampleTables {
             .map(|(delta, _)| delta)
     }
 
+    /// When the track's last sample ends decoding, in the `mdhd`
+    /// timescale. The first sample of a fragment without a `tfdt` decodes
+    /// then. The tables are made ready for a fragment's samples
+    /// (`follow_with_fragments`)
+    pub(super) fn decode_end(&mut self) -> u64 {
+        self.follow_with_fragments();
+
+        self.decode_end
+    }
+
+    /// Makes each table hold the track's samples and no more, so that a
+    /// sample added to each has one number in all of them. The tables of
+    /// `moov` agree on their count here: a track whose tables disagree
+    /// takes no fragments. A table may still hold a different count where
+    /// it holds less than a value a sample: the composition offsets, the
+    /// sync samples, the `rap ` groups, and a run of `stsc` past the last
+    /// chunk
+    fn follow_with_fragments(&mut self) {
+        if self.has_fragments {
+            return;
+        }
+
+        let count = self.count;
+        truncate_runs(&mut self.times, count);
+        let offsets = truncate_runs(&mut self.composition_offsets, count);
+        if offsets < count {
+            self.composition_offsets.push(CompositionOffsetRun {
+                count: count - offsets,
+                offset: 0,
+            });
+        }
+
+        truncate_runs(&mut self.random_access, count);
+        if let Some(sync) = &mut self.sync {
+            sync.truncate(sync.partition_point(|&number| number <= count));
+        }
+
+        // a fragment's run is the chunk after the last one a run of
+        // `stsc` covers, so the chunks hold no other
+        if self.chunk_runs.is_empty() {
+            self.chunks.clear();
+        }
+
+        let chunk_count = self.chunks.len();
+        self.chunk_runs
+            .retain(|run| run.first_chunk as usize <= chunk_count);
+        let sizes = std::mem::replace(&mut self.sizes, SampleSizes::Listed(Vec::new()));
+        self.sizes = match sizes {
+            SampleSizes::Constant { size, .. } => SampleSizes::Constant { size, count },
+            SampleSizes::Listed(mut sizes) => {
+                sizes.truncate(count as usize);
+                SampleSizes::Listed(sizes)
+            }
+            packed @ SampleSizes::Packed { .. } => {
+                SampleSizes::Listed((0..count).map(|number| packed.size(number)).collect())
+            }
+        };
+        self.samples_end = self.decode_time_at(RunPlace::of(&self.times, count));
+        self.decode_end = self.samples_end;
+        self.has_fragments = true;
+    }
+
+    /// Adds `samples`, the samples of one run of a fragment, after the
+    /// track's samples so far. Their bytes lie one after another from
+    /// `offset` in the file, and the first decodes at `decode_time`, which
+    /// is not before `decode_end`. The run is a chunk of the track.
+    ///
+    /// Returns false, with nothing added, where the track would hold more
+    /// than `u32::MAX` samples, or its list of sizes or of sync samples
+    /// more than `MOST_LISTED_SAMPLES` entries
+    pub(super) fn add_run(&mut self, offset: u64, decode_time: u64, samples: &RunSamples) -> bool {
+        self.follow_with_fragments();
+        let added = samples.count();
+        let Some(count) = self.count.checked_add(added) else {
+            return false;
+        };
+        if added == 0 {
+            return true;
+        }
+
+        let sync_runs = samples.sync_runs();
+        if !self.lists_take(samples, &sync_runs) {
+            return false;
+        }
+
+        let first = self.count;
+        self.add_sizes(samples);
+        self.add_sync_samples(&sync_runs);
+        if decode_time > self.samples_end {
+            self.jumps.push(TimeJump {
+                sample: first,
+                ticks: decode_time - self.samples_end,
+            });
+        }
+
+        let mut time = |count: u32, delta: u32| match self.times.last_mut() {
+            Some(run) if run.delta == delta => run.count += count,
+            _ => self.times.push(TimeRun { count, delta }),
+        };
+        let mut composition = |count: u32, offset: i32| match self.composition_offsets.last_mut() {
+            Some(run) if run.offset == offset => run.count += count,
+            _ => self
+                .composition_offsets
+                .push(CompositionOffsetRun { count, offset }),
+        };
+        match samples {
+            RunSamples::Listed(samples) => {
+                for sample in samples {
+                    time(1, sample.duration);
+                    composition(1, sample.composition_offset);
+                }
+            }
+            RunSamples::Alike { sample, .. } => {
+                time(added, sample.duration);
+                composition(added, sample.composition_offset);
+            }
+        }
+
+        if let RunSamples::Alike { .. } = samples {
+            self.alike_bytes = self.alike_bytes.saturating_add(samples.bytes());
+        }
+
+        self.chunks.push(offset);
+        let run_of_this_size =
+            (self.chunk_runs.last()).is_some_and(|run| run.samples_per_chunk == added);
+        if !run_of_this_size {
+            self.chunk_runs.push(ChunkRun {
+                first_chunk: self.chunks.len() as u32,
+                samples_per_chunk: added,
+            });
+        }
+
+        self.count = count;
+        self.samples_end = (decode_time.max(self.samples_end)).saturating_add(samples.duration());
+        self.decode_end = self.samples_end;
+
+        true
+    }
+
+    /// Lets the next sample decode no earlier than `decode_time`: samples
+    /// of no bytes, which make no sample of the track, last until then
+    pub(super) fn decode_from(&mut self, decode_time: u64) {
+        self.follow_with_fragments();
+        self.decode_end = self.decode_end.max(decode_time);
+    }
+
+    /// Whether the list of the track's sizes and the list of its sync
+    /// samples each hold no more than `MOST_LISTED_SAMPLES` entries with
+    /// `samples` after the track's own. `sync_runs` are the samples'
+    /// (`RunSamples::sync_runs`). One size stands for all while every
+    /// sample has it, and no list of sync samples for every sample being
+    /// one
+    fn lists_take(&self, samples: &RunSamples, sync_runs: &[(u32, bool)]) -> bool {
+        let first = self.count as usize;
+        let added = samples.count() as usize;
+        let one_size = samples.one_size();
+        let sizes_listed = match &self.sizes {
+            SampleSizes::Constant { size, .. } if one_size == Some(*size) => 0,
+            _ if first == 0 && one_size.is_some() => 0,
+            SampleSizes::Constant { .. } => first + added,
+            SampleSizes::Listed(sizes) => sizes.len() + added,
+            // `follow_with_fragments` lists the sizes of `stz2`
+            SampleSizes::Packed { .. } => return false,
+        };
+
+        let sync_added: usize = (sync_runs.iter().filter(|(_, sync)| *sync))
+            .map(|(count, _)| *count as usize)
+            .sum();
+        let sync_listed = match &self.sync {
+            None if sync_added == added => 0,
+            None => first + sync_added,
+            Some(sync) => sync.len() + sync_added,
+        };
+
+        sizes_listed <= MOST_LISTED_SAMPLES && sync_listed <= MOST_LISTED_SAMPLES
+    }
+
+    /// Puts the sizes of `samples` after those of the track's samples
+    fn add_sizes(&mut self, samples: &RunSamples) {
+        let first = self.count;
+        let count = first + samples.count();
+        let one_size = samples.one_size();
+        let stays_one = match &self.sizes {
+            SampleSizes::Constant { size, .. } => one_size == Some(*size),
+            _ => false,
+        };
+        // a track whose first samples are a fragment's
+        if let Some(size) = one_size.filter(|_| stays_one || first == 0) {
+            self.sizes = SampleSizes::Constant { size, count };
+            return;
+        }
+
+        if let SampleSizes::Constant { size, .. } = self.sizes {
+            self.sizes = SampleSizes::Listed(vec![size; first as usize]);
+        }
+
+        if let SampleSizes::Listed(sizes) = &mut self.sizes {
+            sizes.extend(samples.sizes());
+        }
+    }
+
+    /// Puts the sync samples of `sync_runs`, the runs of a fragment's
+    /// samples that are sync samples and that are not, after the track's
+    fn add_sync_samples(&mut self, sync_runs: &[(u32, bool)]) {
+        if self.sync.is_none() && sync_runs.iter().all(|(_, sync)| *sync) {
+            return;
+        }
+
+        // without a list every sample so far is a sync sample
+        let first = self.count;
+        let list = self.sync.get_or_insert_with(|| (1..=first).collect());
+        let mut number = first;
+        for &(count, sync) in sync_runs {
+            if sync {
+                list.extend(number + 1..=number + count);
+            }
+
+            number += count;
+        }
+    }
+
     /// The samples in decode order
     pub(crate) fn samples(&self) -> Samples<'_> {
         self.samples_from(0)
@@ -244,6 +648,7 @@ impl SampleTables {
             next: 0,
             time: RunPlace::of(&self.times, 0),
             decode_time: 0,
+            jump_at: 0,
             composition: RunPlace::of(&self.composition_offsets, 0),
             sync_at: 0,
             group: RunPlace::of(&self.random_access, 0),
@@ -262,6 +667,7 @@ impl SampleTables {
             offset: 0,
             time: RunPlace::default(),
             decode_time: 0,
+            jump_at: 0,
             composition: RunPlace::default(),
             sync_at: 0,
             group: RunPlace::default(),
@@ -408,7 +814,11 @@ pub(crate) struct Samples<'a> {
     offset: u64,
     /// The next sample's place in `stts`
     time: RunPlace,
+    /// The durations of the samples ahead of the next one, and the jumps
+    /// ahead of it
     decode_time: u64,
+    /// The first jump that is not ahead of the next sample
+    jump_at: usize,
     /// The next sample's place in `ctts`. Past the runs, an offset is 0
     composition: RunPlace,
     /// Where in `stss` the next sample's number is looked for
@@ -431,7 +841,11 @@ impl Samples<'_> {
         }
 
         self.time = RunPlace::of(&tables.times, number);
-        self.decode_time = tables.decode_time_at(self.time);
+        self.jump_at = tables.jumps.partition_point(|jump| jump.sample < number);
+        let jumped: u64 = (tables.jumps[..self.jump_at].iter())
+            .map(|jump| jump.ticks)
+            .sum();
+        self.decode_time = tables.decode_time_at(self.time).saturating_add(jumped);
         self.composition = RunPlace::of(&tables.composition_offsets, number);
         self.group = RunPlace::of(&tables.random_access, number);
         if let Some(sync) = &tables.sync {
@@ -460,6 +874,12 @@ impl Iterator for Samples<'_> {
 
             self.offset = *tables.chunks.get(self.chunk)?;
             self.left_in_chunk = tables.chunk_runs.get(self.chunk_run)?.samples_per_chunk;
+        }
+
+        let jump = tables.jumps.get(self.jump_at);
+        if let Some(jump) = jump.filter(|jump| jump.sample == number) {
+            self.decode_time = self.decode_time.saturating_add(jump.ticks);
+            self.jump_at += 1;
         }
 
         let duration = self.time.next_sample_run(&tables.times)?.delta;
@@ -492,8 +912,9 @@ impl Iterator for Samples<'_> {
         self.next += 1;
         self.left_in_chunk -= 1;
         self.offset = self.offset.saturating_add(u64::from(size));
-        // at most u32::MAX samples of at most u32::MAX ticks each
-        self.decode_time += u64::from(duration);
+        // at most u32::MAX samples of at most u32::MAX ticks each, and
+        // the jumps of a fragmented track
+        self.decode_time = self.decode_time.saturating_add(duration.into());
 
         Some(sample)
     }
@@ -537,6 +958,8 @@ pub(crate) struct Chunks<'a> {
     next: u32,
     time: RunPlace,
     decode_time: u64,
+    /// The first jump that is not ahead of the next chunk
+    jump_at: usize,
     composition: RunPlace,
     /// Where in `stss` the next chunk's first sample is looked for
     sync_at: usize,
@@ -587,8 +1010,16 @@ impl Iterator for Chunks<'_> {
                 .advance(&tables.composition_offsets, samples, |_, _| {});
             self.group
                 .advance(&tables.random_access, samples, |_, _| {});
+            // a fragment's run is a chunk, so a jump lies at a chunk's start
+            while let Some(jump) = tables.jumps.get(self.jump_at)
+                && jump.sample <= first
+            {
+                self.decode_time = self.decode_time.saturating_add(jump.ticks);
+                self.jump_at += 1;
+            }
+
             let decode_time = self.decode_time;
-            self.decode_time += duration;
+            self.decode_time = self.decode_time.saturating_add(duration);
             self.next += samples;
 
             return Some(ChunkSamples {
@@ -645,6 +1076,11 @@ pub(super) fn parse_stbl(stbl: &Container, file_length: u64) -> Result<SampleTab
         chunks,
         count: 0,
         mismatch: None,
+        jumps: Vec::new(),
+        has_fragments: false,
+        samples_end: 0,
+        decode_end: 0,
+        alike_bytes: 0,
     };
     let sized = match tables.sizes {
         SampleSizes::Constant { size, count } => {

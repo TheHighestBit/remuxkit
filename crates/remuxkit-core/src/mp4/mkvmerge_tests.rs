@@ -256,10 +256,7 @@ fn assert_read_as_mkvmerge(
                 let text = String::from_utf8_lossy(&ours.2);
                 let written_text = String::from_utf8_lossy(&theirs.2);
                 let plain = text.replace("<i>", "").replace("</i>", "");
-                (
-                    plain.into_bytes(),
-                    written_text.replace('\r', "").into_bytes(),
-                )
+                (plain.into_bytes(), written_text.into_owned().into_bytes())
             }
             _ => (ours.2.clone(), theirs.2.clone()),
         };
@@ -583,7 +580,7 @@ fn a_built_timed_text_track_of_styles_and_empty_samples_is_read_as_mkvmerge_writ
     let cues: Vec<String> = (read.frames.iter())
         .map(|(_, _, data)| String::from_utf8_lossy(data).into_owned())
         .collect();
-    assert_eq!(cues, ["<i>Lyrics</i>", "Said<i> of</i>f\n<i>screen</i>"]);
+    assert_eq!(cues, ["<i>Lyrics</i>", "Said<i> of</i>f\r\n<i>screen</i>"]);
     let times: Vec<i64> = read
         .frames
         .iter()

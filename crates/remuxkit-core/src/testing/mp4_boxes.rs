@@ -825,6 +825,81 @@ pub fn with_track_edits(file: &[u8], place: usize, edits: &[(u32, i32)]) -> Vec<
     [&file[..moov_at], &moov].concat()
 }
 
+/// One run of a track in a fragment of a built file
+#[derive(Debug, Clone)]
+pub struct Mp4Run {
+    pub track_id: u32,
+    /// The `tfdt` of the run's `traf`. `None` writes none
+    pub decode_time: Option<u64>,
+    pub samples: Vec<Mp4Sample>,
+}
+
+/// An `mvex` of a `trex` for each of `track_ids`. Each names the first
+/// sample description, and gives no other default
+pub fn mp4_mvex(track_ids: &[u32]) -> Vec<u8> {
+    let trex = |track_id: &u32| {
+        let fields = [*track_id, 1, 0, 0, 0].map(u32::to_be_bytes);
+        mp4_full_box(b"trex", 0, 0, fields.as_flattened())
+    };
+    let boxes: Vec<u8> = track_ids.iter().flat_map(trex).collect();
+
+    mp4_box(b"mvex", &boxes)
+}
+
+/// `file`, a built MP4 file, followed by `fragments`: a `moof` and an
+/// `mdat` for each. A `moof` holds a `traf` for each run: a `tfhd` that
+/// counts from the `moof`, a `tfdt` where the run states its time, and a
+/// `trun` of version 1 that states each sample's duration, size, flags and
+/// composition offset. The `mdat` holds the runs' samples in their order
+pub fn with_fragments(file: &[u8], fragments: &[Vec<Mp4Run>]) -> Vec<u8> {
+    // a data offset, and each field of a sample
+    const STATES_ALL: u32 = 0x1 | 0x100 | 0x200 | 0x400 | 0x800;
+    // a sample that depends on no other, and one that does and is no sync
+    // sample
+    const SYNC: u32 = 0x0200_0000;
+    const NOT_SYNC: u32 = 0x0101_0000;
+    const DEFAULT_BASE_IS_MOOF: u32 = 0x2_0000;
+
+    let mut out = file.to_vec();
+    for (sequence, runs) in (1u32..).zip(fragments) {
+        // `data_at` is where the first run's bytes start, from the `moof`
+        let moof = |data_at: u32| {
+            let mut boxes = mp4_full_box(b"mfhd", 0, 0, &sequence.to_be_bytes());
+            let mut run_at = data_at;
+            for run in runs {
+                let track_id = run.track_id.to_be_bytes();
+                let tfhd = mp4_full_box(b"tfhd", 0, DEFAULT_BASE_IS_MOOF, &track_id);
+                let tfdt = (run.decode_time).map_or(Vec::new(), |time| {
+                    mp4_full_box(b"tfdt", 1, 0, &time.to_be_bytes())
+                });
+                let mut trun = (run.samples.len() as u32).to_be_bytes().to_vec();
+                trun.extend(run_at.to_be_bytes());
+                for sample in &run.samples {
+                    let size = sample.bytes.len() as u32;
+                    trun.extend(sample.duration.to_be_bytes());
+                    trun.extend(size.to_be_bytes());
+                    trun.extend(if sample.sync { SYNC } else { NOT_SYNC }.to_be_bytes());
+                    trun.extend(sample.composition_offset.to_be_bytes());
+                    run_at += size;
+                }
+
+                let trun = mp4_full_box(b"trun", 1, STATES_ALL, &trun);
+                boxes.extend(mp4_box(b"traf", &[tfhd, tfdt, trun].concat()));
+            }
+
+            mp4_box(b"moof", &boxes)
+        };
+        // the `moof` is as long whatever the offset it states
+        let moof_length = moof(0).len() as u32;
+        out.extend(moof(moof_length + 8));
+        let samples = runs.iter().flat_map(|run| &run.samples);
+        let data: Vec<u8> = samples.flat_map(|sample| sample.bytes.clone()).collect();
+        out.extend(mp4_box(b"mdat", &data));
+    }
+
+    out
+}
+
 /// The MP4 `file`, its `moov` last, without the edit list of its track at
 /// `place`, from 0
 pub fn without_track_edits(file: &[u8], place: usize) -> Vec<u8> {

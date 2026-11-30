@@ -10,6 +10,7 @@ use super::mkvmerge_codecs::{
     mkvmerge_packetizes_audio, mkvmerge_packetizes_video, mkvmerge_pcm_type, mkvmerge_reads_as_pcm,
 };
 use super::mp4_answers::{MkvmergeMislabel, Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
+use super::types::FragmentedTrack;
 use super::{
     FfprobeMembers, FfprobeValue, MediaInfo, ProjectionPose, RpuInfo, Track, TrackHeader,
     TrackStart, member,
@@ -57,6 +58,8 @@ pub(super) struct Mp4TrackRead {
     /// Where the track's first kept block lies, and what the start of an
     /// HEVC or AV1 track's stream says
     start: TrackStart,
+    /// The track's file is fragmented
+    of_fragmented_file: bool,
 }
 
 /// Where the first block an MP4 track's edit keeps lies. The probe reads
@@ -149,6 +152,7 @@ fn read_track<R: Read + Seek>(
         display_size: display_size(track),
         facts: mp4_facts(track, entry, clock.as_ref(), codec, rpu),
         start,
+        of_fragmented_file: movie.fragmented,
     })
 }
 
@@ -421,6 +425,10 @@ pub(super) fn attach_mp4_tracks(
             return Vec::new();
         }
     };
+    if read.iter().any(|track| track.of_fragmented_file) {
+        attach_fragmented_tracks(info, read);
+        return Vec::new();
+    }
 
     let mut starts = Vec::new();
     let mut nth_video = 0;
@@ -436,6 +444,26 @@ pub(super) fn attach_mp4_tracks(
     }
 
     starts
+}
+
+/// Gives each track of `info`, the probe of a fragmented MP4 file, what
+/// the reader says of it, apart from what the plan reads of a flat file's
+/// track (`TrackCommon::fragmented`). Every part of the plan but the muxer
+/// takes the file as one whose tracks the reader does not serve
+fn attach_fragmented_tracks(info: &mut MediaInfo, read: Vec<Mp4TrackRead>) {
+    info.container.mp4_fragmented = true;
+    for track in &mut info.tracks {
+        let Some(common) = track.common_mut() else {
+            continue;
+        };
+        let track_id = stream_track_id(common.ffprobe.as_deref());
+        let tied = read.iter().find(|read| Some(read.track_id) == track_id);
+        common.fragmented = tied.map(|read| FragmentedTrack {
+            track_id: read.track_id,
+            codec_id: read.codec_id,
+            facts: read.facts,
+        });
+    }
 }
 
 /// Gives `track` what the reader read of its own track among `read`, and

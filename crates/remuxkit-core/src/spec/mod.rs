@@ -797,6 +797,7 @@ pub fn derived_baseline(source: &TrackCommon) -> TrackCommon {
         bit_rate: None,
         frames: None,
         mp4: None,
+        fragmented: None,
         ..source.clone()
     }
 }

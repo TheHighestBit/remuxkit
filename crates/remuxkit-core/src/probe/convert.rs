@@ -21,6 +21,7 @@ impl From<RawFormat> for ContainerInfo {
             mkvmerge_reads: None,
             // from remuxkit's own read of an MP4 file, set later
             mp4_reader_failure: None,
+            mp4_fragmented: false,
         }
     }
 }
@@ -457,7 +458,8 @@ fn common(raw: &RawStream) -> TrackCommon {
         content_encodings: Vec::new(),     // from the Matroska entry, attached later
         block_additions: false,            // from the Matroska entry, attached later
         ffprobe: None,                     // the whole stream object, attached by `parse`
-        mp4: None, // from remuxkit's own read of an MP4 file, attached later
+        mp4: None,        // from remuxkit's own read of an MP4 file, attached later
+        fragmented: None, // the same
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,

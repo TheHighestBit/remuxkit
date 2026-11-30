@@ -5,7 +5,8 @@ use flate2::read::ZlibDecoder;
 use super::boxes::{BoxHeader, BoxPath, Container, FourCc};
 use super::{FileRefusal, Mp4Error};
 
-/// The largest `moov` the reader reads into memory. A 3-hour film with a
+/// The largest `moov` the reader reads into memory, with the `moof` boxes
+/// of a fragmented file. A 3-hour film with a
 /// TrueHD track needs about 60 MB, its tables about 55 MB of that. This
 /// leaves room for four such tracks, and bounds what a forged size costs.
 /// The parse of a real file holds about twice its `moov` at its peak. The
@@ -24,20 +25,37 @@ pub(super) struct TopLevel {
     /// The file has no `ftyp`, or names QuickTime's brand in it
     pub(super) quicktime: bool,
     pub(super) file_length: u64,
+    /// Each `moof` in the order of the file: where it starts, and its body
+    pub(super) fragments: Vec<(u64, Vec<u8>)>,
+    /// A `moof` that does not fit in the file ended the walk
+    pub(super) ends_inside_a_moof: bool,
+    /// The file ends with fewer bytes than a box's header takes, after
+    /// its last whole box
+    pub(super) ends_inside_a_header: bool,
 }
 
 /// Walks the top-level boxes of `input` with seeks, from its start to its
-/// end, and reads the first `moov`. A malformed box ends the walk once the
-/// `moov` is read, so the rest of a cut file is left alone
+/// end, and reads the first `moov` and every `moof`. `sidx` and `mfra` are
+/// not read, as mkvmerge reads neither. A malformed box ends the walk once
+/// the `moov` is read, so the rest of a cut file is left alone
 pub(super) fn read_top_level<R: Read + Seek>(input: &mut R) -> Result<TopLevel, Mp4Error> {
     let file_length = input.seek(SeekFrom::End(0))?;
     let mut movie = None;
     let mut quicktime = None;
+    let mut fragments = Vec::new();
+    let mut read_bytes = 0u64;
+    let mut ends_inside_a_moof = false;
+    let mut ended_early = false;
     let mut at = 0;
     while file_length - at >= 8 {
         let (header, size) = match read_header(input, at, file_length - at) {
             Ok(header) => header,
-            Err(Mp4Error::Malformed { .. }) if movie.is_some() => break,
+            // the path of a top-level box is its type
+            Err(Mp4Error::Malformed { path, .. }) if movie.is_some() => {
+                ends_inside_a_moof = path == "moof";
+                ended_early = true;
+                break;
+            }
             Err(error) => return Err(error),
         };
         let body_at = at + u64::from(header.length);
@@ -45,17 +63,25 @@ pub(super) fn read_top_level<R: Read + Seek>(input: &mut R) -> Result<TopLevel, 
 
         match &header.kind.0 {
             b"moov" if movie.is_none() => {
-                if body_length > MOST_MOVIE_BYTES {
+                read_bytes = read_bytes.saturating_add(body_length);
+                if read_bytes > MOST_MOVIE_BYTES {
                     return Err(Mp4Error::MovieTooLarge(size));
                 }
 
                 movie = Some(plain_movie(read_body(input, body_at, body_length)?)?);
             }
+            b"moof" => {
+                read_bytes = read_bytes.saturating_add(body_length);
+                if read_bytes > MOST_MOVIE_BYTES {
+                    return Err(Mp4Error::MovieTooLarge(read_bytes));
+                }
+
+                fragments.push((at, read_body(input, body_at, body_length)?));
+            }
             b"ftyp" if quicktime.is_none() => {
                 let length = body_length.min(MOST_FILE_TYPE_BYTES);
                 quicktime = Some(names_quicktime(&read_body(input, body_at, length)?));
             }
-            b"moof" => return Err(FileRefusal::Fragmented.into()),
             // `mdat`, `free`, `skip`, `wide` and boxes the reader does not know
             _ => {}
         }
@@ -67,6 +93,9 @@ pub(super) fn read_top_level<R: Read + Seek>(input: &mut R) -> Result<TopLevel, 
         movie: movie.ok_or(Mp4Error::NoMovie)?,
         quicktime: quicktime.unwrap_or(true),
         file_length,
+        fragments,
+        ends_inside_a_moof,
+        ends_inside_a_header: at < file_length && !ended_early,
     })
 }
 

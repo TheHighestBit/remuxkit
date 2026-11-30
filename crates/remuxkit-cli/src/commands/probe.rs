@@ -489,6 +489,7 @@ mod tests {
                 title: Some("The Green Mile (1999)".to_owned()),
                 mkvmerge_reads: None,
                 mp4_reader_failure: None,
+                mp4_fragmented: false,
             },
             tracks: vec![audio(common(0, "ac3"))],
         };
@@ -514,7 +515,7 @@ mod tests {
             container: ContainerInfo {
                 format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
                 duration_secs: Some(60.0),
-                mp4_reader_failure: Some("the file is fragmented".to_owned()),
+                mp4_reader_failure: Some("the file has no moov box".to_owned()),
                 ..ContainerInfo::default()
             },
             tracks: vec![audio(common(0, "aac")), audio(common(1, "aac"))],
@@ -528,6 +529,14 @@ mod tests {
             )),
             "got: {out:?}"
         );
+
+        // a fragmented file is read, for a remux alone
+        let mut fragmented = info;
+        fragmented.container.mp4_reader_failure = None;
+        fragmented.container.mp4_fragmented = true;
+        let out = render(&fragmented, &Theme::plain());
+        let note = "! remuxkit's MP4 reader reads a fragmented file for a remux alone\n";
+        assert!(out.contains(note), "got: {out:?}");
         assert_eq!(out.matches(&note).count(), 1);
     }
 
