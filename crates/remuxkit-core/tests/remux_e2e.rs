@@ -696,6 +696,144 @@ async fn webm_output_enforces_webm_compliance() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two seconds of test pattern in an MP4 file with a title: HEVC, and two
+/// AAC tracks of which the second is no default track
+async fn synthesize_mp4(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
+    let input = dir.join("input.mp4");
+    let status = ffmpeg
+        .command()
+        .args(["-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x240:rate=25",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=2"])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+        .args(["-c:v", "libx265", "-preset", "ultrafast", "-c:a", "aac"])
+        .args(["-x265-params", "log-level=error"])
+        .args(["-metadata", "title=An MP4 film"])
+        .args(["-metadata:s:a:0", "language=eng"])
+        .args(["-metadata:s:a:1", "language=ger"])
+        .args(["-disposition:a:1", "0"])
+        .arg(&input)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+
+    assert!(status.success(), "ffmpeg generates the MP4 input");
+    input
+}
+
+/// An MP4 input whose tracks remuxkit's MP4 reader serves is written by
+/// remuxkit's muxer in one step, and verifies clean: plain, and with a
+/// track dropped and another moved. The output has the file's title, its
+/// cover as an attachment, and each track under the flags and the language
+/// the file gives it
+#[tokio::test]
+async fn an_mp4_input_is_written_by_the_muxer_and_verifies() {
+    use muxkit::{DocType, MatroskaFile};
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("mp4-written");
+    let input = synthesize_mp4(&tools.ffmpeg, &dir).await;
+    let mut tag = mp4ameta::Tag::read_from_path(&input).unwrap();
+    tag.add_artwork(mp4ameta::Img::new(
+        mp4ameta::ImgFmt::Png,
+        b"not really a png".to_vec(),
+    ));
+    tag.write_to_path(&input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+
+    for (name, moved) in [("plain.mkv", false), ("moved.mkv", true)] {
+        let output = dir.join(name);
+        let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+        if moved {
+            // without the second audio track, and the first 250 ms later
+            spec.select_tracks(&[TrackRef::input(0), TrackRef::input(1)])
+                .unwrap();
+            spec.transforms.push(TrackTransform {
+                track: TrackRef::input(1),
+                intents: Intents::Audio(AudioIntents {
+                    sync: Some(TrackSync {
+                        shift_ms: 250,
+                        stretch: None,
+                    }),
+                    encode: None,
+                }),
+            });
+        }
+
+        let mut running = job::run(&tools, &spec);
+        let mut events = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            events.push(event);
+        }
+        let report = running.wait().await.unwrap();
+        assert!(
+            matches!(report.outcome, JobOutcome::Success),
+            "{name}: {:?}",
+            report.outcome
+        );
+        assert!(
+            matches!(report.verification, Verification::Clean),
+            "{name}: {:?}",
+            report.verification
+        );
+        assert_eq!(steps_announced(&events), [0], "{name}: the muxer's step");
+
+        let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+        assert_eq!(written.doc_type(), DocType::Matroska, "{name}");
+        let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+        assert!(muxing_app.starts_with("muxkit "), "{name}: {muxing_app}");
+        assert_eq!(written.info().title.as_deref(), Some("An MP4 film"));
+        let covers: Vec<Option<&str>> = (written.attachments().iter())
+            .map(|file| file.name.as_deref())
+            .collect();
+        assert_eq!(covers, [Some("cover.png")], "{name}");
+        let tracks = if moved { 2 } else { 3 };
+        let mut first = vec![None; tracks];
+        let mut counted = vec![0u32; tracks];
+        while let Some((number, packet)) = written.next_packet().unwrap() {
+            let place = (number - 1) as usize;
+            first[place].get_or_insert(packet.time);
+            counted[place] += 1;
+        }
+        assert_eq!(counted[0], 50, "{name}: two seconds at 25 frames a second");
+        assert!(counted[1..].iter().all(|count| *count > 80), "{name}");
+        // the audio starts first: its encoder puts a frame ahead of the
+        // sound, which the file's edit list plays before 0. The tracks are
+        // moved together so that this frame lies at 0, and the picture
+        // starts a frame of audio later. The shift then moves the audio
+        let shift = std::time::Duration::from_millis(if moved { 250 } else { 0 });
+        let a_frame = std::time::Duration::from_millis(25);
+        assert_eq!(first[1], Some(shift), "{name}");
+        let video = first[0].unwrap();
+        assert!(!video.is_zero() && video < a_frame, "{name}: {video:?}");
+
+        let probed = probe::probe_with(&tools, &output).await.unwrap();
+        let said: Vec<(&str, Option<&str>, bool)> = (probed.selectable())
+            .map(|(_, common)| {
+                let language = common.language.as_deref();
+                (common.codec.as_str(), language, common.default)
+            })
+            .collect();
+        // the probe gives an undetermined language as none
+        let expected = [
+            ("hevc", None, true),
+            ("aac", Some("eng"), true),
+            ("aac", Some("ger"), false),
+        ];
+        assert_eq!(said, expected[..tracks], "{name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `.webm` output of tracks WebM holds is written by remuxkit's muxer in
 /// one step and verifies clean, as it is and with its audio moved. The
 /// file says that it is a WebM file, counts in milliseconds, and has its

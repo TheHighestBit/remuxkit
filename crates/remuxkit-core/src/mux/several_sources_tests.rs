@@ -16,7 +16,7 @@ use super::tests::{
     comments, entry, film, info, job, kept, long_film, long_film_with_its_line_in, output, run,
     text,
 };
-use super::{Mux, MuxError, MuxedTrack, mux};
+use super::{Mux, MuxError, MuxedTrack, Source, mux};
 use crate::probe::Rational;
 use crate::spec::TrackSync;
 use crate::testing::{Element, block_group, cluster, matroska, simple_block};
@@ -116,7 +116,7 @@ fn job_with_extra(dir: &Path, input: &[u8], extra: &[u8]) -> Mux {
     let mut job = job(dir, input);
     let path = dir.join("extra.mka");
     std::fs::write(&path, extra).unwrap();
-    job.sources.push(path);
+    job.sources.push(Source::Matroska(path));
 
     job
 }

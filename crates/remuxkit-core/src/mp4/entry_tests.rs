@@ -304,6 +304,7 @@ fn the_channels_of_ac3_and_eac3_come_from_the_first_frame() {
         sampling_frequency: 48000.0,
         channels: 6,
         bit_depth: None,
+        output_sampling_frequency: None,
     };
     assert_eq!(ac3, expected);
     assert_eq!(
@@ -323,6 +324,41 @@ fn audio_facts_of(track: Mp4Track) -> AudioFacts {
         MediaFacts::Audio(facts) => facts,
         other => panic!("{other:?}"),
     }
+}
+
+/// An AudioSpecificConfig says how many channels its stream holds, and the
+/// rate the decoder puts out where it states SBR (ISO/IEC 14496-3,
+/// 1.6.2.1). mkvmerge takes both from it (`r_qtmp4.cpp:3210-3212`,
+/// `src/output/p_aac.cpp:70-79`). An entry's own field may say 2 of a mono
+/// stream
+#[test]
+fn the_channels_and_the_sbr_rate_of_aac_come_from_its_config() {
+    let facts = |config: &[u8]| {
+        let entry = stereo(b"mp4a", &[esds(0x40, Some(config))]);
+        let facts = audio_facts_of(audio(entry, &[0; 4]));
+        (
+            facts.sampling_frequency,
+            facts.channels,
+            facts.output_sampling_frequency,
+        )
+    };
+
+    // AAC-LC at 44.1 kHz in mono: object type 2, rate index 4, 1 channel
+    assert_eq!(facts(&[0x12, 0x08]), (44100.0, 1, None));
+    // SBR to 48 kHz over a core of 24 kHz. Stated first: object type 5,
+    // the core's rate, 2 channels, SBR's rate, then the core's type 2
+    assert_eq!(
+        facts(&[0x2B, 0x11, 0x88, 0x00]),
+        (24000.0, 2, Some(48000.0))
+    );
+    // and stated at the end, behind a config that a decoder without SBR
+    // reads whole: the sync extension 0x2B7, type 5, the flag, the rate
+    let at_the_end = [0x13, 0x10, 0x56, 0xE5, 0x98];
+    assert_eq!(facts(&at_the_end), (24000.0, 2, Some(48000.0)));
+    // the same core without the statement
+    assert_eq!(facts(&[0x13, 0x10]), (24000.0, 2, None));
+    // a channel configuration of 0 names no count, and the entry's stands
+    assert_eq!(facts(&[0x12, 0x00]), (44100.0, 2, None));
 }
 
 #[test]

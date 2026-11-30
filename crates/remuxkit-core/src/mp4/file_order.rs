@@ -1,21 +1,27 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{self, BufReader, Read, Seek};
+use std::time::Duration;
 
 use super::Mp4Error;
 use super::clock::{Move, TimedBlock, TimedBlocks, TrackClock};
 use super::payload::{PayloadChange, flip_signs, swap_bytes, timed_text_frame};
 
-/// The read buffer under the reads
-const READ_BUFFER: usize = 1 << 20;
+/// The read buffer under the reads, unless the reader is given another.
+/// A gap between two blocks that is shorter than the buffer is read
+/// through. A longer one is a seek. A seek past the buffer fills the
+/// buffer anew. So a gap shorter than the buffer costs no more bytes read
+/// through than skipped. On files whose tracks interleave a sample at a
+/// time, every buffer from 0 to 4 MiB reads a sparse track alone in about
+/// the time of the whole file
+pub(crate) const READ_BUFFER: usize = 1 << 20;
 
-/// A gap between two blocks that is shorter is read through. A longer one
-/// is a seek. A seek past the buffer fills the buffer anew. So a gap
-/// shorter than the buffer costs no more bytes read through than skipped.
-/// On files whose tracks interleave a sample at a time, every threshold
-/// from 0 to 4 MiB reads a sparse track in about the time of the whole
-/// file
-const MOST_GAP_READ_THROUGH: u64 = READ_BUFFER as u64;
+/// The least buffer `buffer_of` gives
+const LEAST_READ_BUFFER: usize = 16 << 10;
+
+/// How many of its blocks, by their average size, `buffer_of` gives a
+/// track's buffer room for
+const BLOCKS_A_BUFFER: u64 = 16;
 
 /// The largest block the reader reads. mkvmerge takes a sample of 100 MiB
 /// or more as empty (`r_qtmp4.cpp:1459-1462`). ffmpeg refuses one past
@@ -48,6 +54,34 @@ impl<'a> TrackBlocks<'a> {
             bytes: clock.bytes(),
         }
     }
+
+    /// `new`, with each chunk of a track packed by chunks cut into blocks
+    /// that last `piece` (`TrackClock::blocks_cut_to`)
+    pub(crate) fn cut_to(
+        track_id: u32,
+        clock: &TrackClock<'a>,
+        moved: Move,
+        payload: PayloadChange,
+        piece: Duration,
+    ) -> TrackBlocks<'a> {
+        TrackBlocks {
+            blocks: clock.blocks_cut_to(moved, piece),
+            ..TrackBlocks::new(track_id, clock, moved, payload)
+        }
+    }
+}
+
+/// A buffer of about `BLOCKS_A_BUFFER` blocks of `clock`, for a reader of
+/// the track whose file another reader reads through. Its blocks then come
+/// from the system's cache, and the buffer holds little of the other
+/// tracks' bytes
+pub(crate) fn buffer_of(clock: &TrackClock) -> usize {
+    let average = clock.bytes() / u64::from(clock.block_count().max(1));
+    let wanted = usize::try_from(average.saturating_mul(BLOCKS_A_BUFFER));
+
+    wanted.map_or(READ_BUFFER, |wanted| {
+        wanted.clamp(LEAST_READ_BUFFER, READ_BUFFER)
+    })
 }
 
 /// One frame of a track
@@ -73,8 +107,8 @@ struct ReadTrack<'a> {
 
 /// The frames of several tracks of one file, read in the order their
 /// bytes lie in the file, through one buffer. The reads run forward. A
-/// gap below `MOST_GAP_READ_THROUGH` is read through, a longer one is a
-/// seek. A `tx3g` sample of no text is read and makes no frame
+/// gap shorter than the buffer is read through, a longer one is a seek. A
+/// `tx3g` sample of no text is read and makes no frame
 #[derive(Debug)]
 pub(crate) struct FileOrderReader<'a, R> {
     input: BufReader<R>,
@@ -100,7 +134,17 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
         file_length: u64,
         tracks: Vec<TrackBlocks<'a>>,
     ) -> io::Result<Self> {
-        let mut input = BufReader::with_capacity(READ_BUFFER, input);
+        Self::with_buffer(input, file_length, tracks, READ_BUFFER)
+    }
+
+    /// `new`, with a read buffer of `buffer` bytes
+    pub(crate) fn with_buffer(
+        input: R,
+        file_length: u64,
+        tracks: Vec<TrackBlocks<'a>>,
+        buffer: usize,
+    ) -> io::Result<Self> {
+        let mut input = BufReader::with_capacity(buffer, input);
         let position = input.stream_position()?;
         let bytes = tracks.iter().map(|track| track.bytes).sum();
         let mut ahead = BinaryHeap::new();
@@ -188,6 +232,16 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
         }))
     }
 
+    /// The time of the frame `next` gives next, in nanoseconds: its
+    /// block's, after the track's edit and the move. `None` once every
+    /// track is read. A reader of one track takes its turn by it among the
+    /// readers of other tracks
+    pub(crate) fn next_time(&self) -> Option<i64> {
+        let Reverse((_, place)) = self.ahead.peek()?;
+
+        self.tracks[*place].next.as_ref().map(|block| block.time)
+    }
+
     /// The bytes of the blocks read so far, of every track
     pub(crate) fn bytes_read(&self) -> u64 {
         self.bytes_read
@@ -202,7 +256,7 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
     /// Reads the `size` bytes at `offset` into `self.block`
     fn read_block(&mut self, offset: u64, size: u64) -> io::Result<()> {
         let gap = offset.wrapping_sub(self.position);
-        if offset > self.position && gap < MOST_GAP_READ_THROUGH {
+        if offset > self.position && gap < self.input.capacity() as u64 {
             let passed = io::copy(&mut (&mut self.input).take(gap), &mut io::sink())?;
             if passed < gap {
                 return Err(io::ErrorKind::UnexpectedEof.into());

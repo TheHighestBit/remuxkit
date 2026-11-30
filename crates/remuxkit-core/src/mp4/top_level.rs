@@ -1,6 +1,8 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use super::boxes::{BoxHeader, BoxPath, FourCc};
+use flate2::read::ZlibDecoder;
+
+use super::boxes::{BoxHeader, BoxPath, Container, FourCc};
 use super::{FileRefusal, Mp4Error};
 
 /// The largest `moov` the reader reads into memory. A 3-hour film with a
@@ -47,7 +49,7 @@ pub(super) fn read_top_level<R: Read + Seek>(input: &mut R) -> Result<TopLevel, 
                     return Err(Mp4Error::MovieTooLarge(size));
                 }
 
-                movie = Some(read_body(input, body_at, body_length)?);
+                movie = Some(plain_movie(read_body(input, body_at, body_length)?)?);
             }
             b"ftyp" if quicktime.is_none() => {
                 let length = body_length.min(MOST_FILE_TYPE_BYTES);
@@ -66,6 +68,60 @@ pub(super) fn read_top_level<R: Read + Seek>(input: &mut R) -> Result<TopLevel, 
         quicktime: quicktime.unwrap_or(true),
         file_length,
     })
+}
+
+/// `body`, the body of a `moov`, as its boxes. QuickTime may hold them
+/// compressed: a `cmov` of a `dcom`, which names the compressor, and a
+/// `cmvd`, the size of the whole `moov` and then its compressed bytes.
+/// mkvmerge and ffmpeg inflate one that zlib made
+/// (`r_qtmp4.cpp:437-507, 616-621`; `libavformat/mov.c`, `mov_read_cmov`).
+/// mkvmerge goes on where the data inflates to another size than the one
+/// stated, and reads tracks that lie beside the `cmov`. Here the first is
+/// refused, and the `cmov` alone is read
+fn plain_movie(body: Vec<u8>) -> Result<Vec<u8>, Mp4Error> {
+    let path = BoxPath::top(b"moov");
+    let Some(compressed) = Container::read(&body, &path)?.first(b"cmov") else {
+        return Ok(body);
+    };
+
+    let path = path.child(b"cmov");
+    let compressed = Container::read(compressed, &path)?;
+    if compressed.required(b"dcom")?.get(..4) != Some(b"zlib") {
+        return Err(FileRefusal::CompressedMovie.into());
+    }
+
+    let data_path = path.child(b"cmvd");
+    let cut_short = || data_path.malformed("it is cut short");
+    let (size, data) =
+        (compressed.required(b"cmvd")?.split_first_chunk::<4>()).ok_or_else(cut_short)?;
+    let size = u64::from(u32::from_be_bytes(*size));
+    if size > MOST_MOVIE_BYTES {
+        return Err(Mp4Error::MovieTooLarge(size));
+    }
+
+    // a byte past the size it states shows data that inflates to more.
+    // The bytes are taken as they inflate: a few kilobytes can state any
+    // size
+    let mut plain = Vec::new();
+    let inflated = ZlibDecoder::new(data)
+        .take(size + 1)
+        .read_to_end(&mut plain);
+    if inflated.is_err() || plain.len() as u64 != size {
+        return Err(data_path.malformed("its data does not inflate to the size it states"));
+    }
+
+    // what it holds is a whole `moov` box
+    let not_a_movie = || data_path.malformed("its data is no moov box");
+    let header = BoxHeader::parse(&plain).ok_or_else(not_a_movie)?;
+    let whole = header.size_within(size, &data_path)?;
+    if &header.kind.0 != b"moov" {
+        return Err(not_a_movie());
+    }
+
+    plain.truncate(whole as usize);
+    plain.drain(..usize::from(header.length));
+
+    Ok(plain)
 }
 
 /// The header of the box at `at`, and the box's size. `room` bytes are

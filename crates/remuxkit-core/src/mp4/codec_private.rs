@@ -133,22 +133,106 @@ pub(super) fn alac_config(alac: &[u8]) -> Option<Vec<u8>> {
     Some(alac.get(4..4 + ALAC_CONFIG_BYTES)?.to_vec())
 }
 
-/// The rate an AudioSpecificConfig states first, as mkvmerge reads it.
-/// With SBR, it is the core's rate. `None` for a config cut short, or a
-/// rate of 0 or of a reserved index
-pub(super) fn aac_rate(config: &[u8]) -> Option<u32> {
-    let mut r = BitReader::endian(config, BigEndian);
-    // the audio object type, which 31 extends by 6 bits
-    if r.read::<5, u8>().ok()? == 31 {
-        r.skip(6).ok()?;
-    }
+/// What an AudioSpecificConfig states of its stream (ISO/IEC 14496-3,
+/// 1.6.2.1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AacConfig {
+    /// The rate it states first. With SBR, it is the core's rate
+    pub(super) rate: u32,
+    /// The channels of its channel configuration. `None` for a
+    /// configuration that names no count, as 0 does. The stream lays its
+    /// channels out itself then
+    pub(super) channels: Option<u32>,
+    /// The rate the decoder puts out, where the config states SBR
+    pub(super) output_rate: Option<u32>,
+}
 
+/// The audio object types of SBR and of parametric stereo. The rate SBR
+/// puts out follows either
+const AAC_SBR: u8 = 5;
+const AAC_PARAMETRIC_STEREO: u8 = 29;
+
+/// The audio object types of AAC Main, LC, SSR and LTP
+const AAC_PLAIN_KINDS: std::ops::RangeInclusive<u8> = 1..=4;
+
+/// What starts the statement of SBR at the end of a config. A decoder that
+/// knows no SBR reads the config up to it
+const AAC_SYNC_EXTENSION: u16 = 0x2B7;
+
+/// The channels by channel configuration. 0 where the table names no count
+const AAC_CHANNELS: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 24, 8, 0];
+
+/// `config`, an AudioSpecificConfig, as mkvmerge reads one
+/// (`src/common/aac.cpp:1225-1300`). mkvmerge also takes a rate of 22.05
+/// to 24 kHz as SBR that the config does not state, which is not read
+/// here. `None` for a config cut short, or a rate of 0 or of a reserved
+/// index
+pub(super) fn aac_config(config: &[u8]) -> Option<AacConfig> {
+    let mut r = BitReader::endian(config, BigEndian);
+    let object_type = aac_object_type(&mut r)?;
+    let rate = aac_sampling_rate(&mut r)?;
+    let configuration = r.read::<4, u8>().ok()?;
+    let channels = Some(AAC_CHANNELS[usize::from(configuration)]).filter(|count| *count != 0);
+    let output_rate = match object_type {
+        AAC_SBR | AAC_PARAMETRIC_STEREO => aac_sampling_rate(&mut r),
+        // a program config element lies ahead of the statement otherwise
+        kind if AAC_PLAIN_KINDS.contains(&kind) && channels.is_some() => {
+            aac_sync_extension_rate(&mut r)
+        }
+        _ => None,
+    };
+
+    Some(AacConfig {
+        rate,
+        channels,
+        output_rate,
+    })
+}
+
+/// An audio object type, which 31 extends by 6 bits
+fn aac_object_type<R: BitRead>(r: &mut R) -> Option<u8> {
+    match r.read::<5, u8>().ok()? {
+        31 => Some(32 + r.read::<6, u8>().ok()?),
+        kind => Some(kind),
+    }
+}
+
+/// A rate by its index, or in the 24 bits that follow index 15. `None`
+/// for a rate of 0 or of a reserved index
+fn aac_sampling_rate<R: BitRead>(r: &mut R) -> Option<u32> {
     let rate = match r.read::<4, u8>().ok()? {
         15 => r.read::<24, u32>().ok()?,
         index => *MPEG4_AUDIO_RATES.get(usize::from(index))?,
     };
 
     (rate != 0).then_some(rate)
+}
+
+/// The rate of SBR that the config of a plain kind of AAC states at its
+/// end, behind its GASpecificConfig. `None` for a config that states none
+fn aac_sync_extension_rate<R: BitRead>(r: &mut R) -> Option<u32> {
+    // the frame length flag, then whether the stream depends on a core
+    // coder, whose delay follows in 14 bits
+    r.skip(1).ok()?;
+    if r.read_bit().ok()? {
+        r.skip(14).ok()?;
+    }
+
+    // the extension flag, and the one flag it brings a plain kind
+    if r.read_bit().ok()? {
+        r.skip(1).ok()?;
+    }
+
+    if r.read::<11, u16>().ok()? != AAC_SYNC_EXTENSION {
+        return None;
+    }
+
+    let states_sbr = aac_object_type(r)? == AAC_SBR && r.read_bit().ok()?;
+    if !states_sbr {
+        return None;
+    }
+
+    aac_sampling_rate(r)
 }
 
 /// The rate and the bits a sample of FLAC's STREAMINFO, from the

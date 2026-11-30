@@ -6,8 +6,8 @@ use super::Mp4Error;
 use super::boxes::{ChildBox, FourCc, checked_children};
 use super::clock::{NANOS_PER_SECOND, Packing, rescaled_to_nearest};
 use super::codec_private::{
-    ElementaryStream, aac_rate, alac_config, alac_rate_and_bits, flac_private, flac_rate_and_bits,
-    opus_head, parse_esds, srat_rate, truehd_rate, vobsub_index,
+    ElementaryStream, aac_config, alac_config, alac_rate_and_bits, flac_private,
+    flac_rate_and_bits, opus_head, parse_esds, srat_rate, truehd_rate, vobsub_index,
 };
 use super::movie::{Movie, Track};
 use super::payload::PayloadChange;
@@ -111,6 +111,8 @@ pub(crate) struct AudioFacts {
     /// For PCM, FLAC and ALAC. `None` for a lossy codec. `None` for TrueHD
     /// too: ffmpeg writes a sample size of 16 into every TrueHD entry
     pub(crate) bit_depth: Option<u32>,
+    /// The rate AAC's decoder puts out, where its config states SBR
+    pub(crate) output_sampling_frequency: Option<f64>,
 }
 
 /// A track's Dolby Vision configuration record
@@ -654,8 +656,15 @@ fn audio_facts(
         }
     };
     let rate = stated_rate(entry, codec).map_or(rate, f64::from);
+    let aac = match (codec.codec_id, codec.codec_private.as_deref()) {
+        ("A_AAC", Some(config)) => aac_config(config),
+        _ => None,
+    };
     let channels = match codec.codec_id {
         "A_AC3" | "A_EAC3" => first.and_then(ac3_channels).unwrap_or(channels),
+        // an entry may say 2 of a mono stream. mkvmerge takes the config's
+        // count too (`r_qtmp4.cpp:3210-3211`)
+        "A_AAC" => aac.and_then(|config| config.channels).unwrap_or(channels),
         _ => channels,
     };
     let bit_depth = match (codec.pcm, codec.codec_id) {
@@ -668,6 +677,7 @@ fn audio_facts(
         sampling_frequency: rate,
         channels,
         bit_depth,
+        output_sampling_frequency: aac.and_then(|config| config.output_rate).map(f64::from),
     }
 }
 
@@ -699,7 +709,7 @@ fn field_rate(field: u32, timescale: u32) -> u32 {
 fn stated_rate(entry: &SampleEntry, codec: &Codec) -> Option<u32> {
     let private = codec.codec_private.as_deref();
     let rate = match (codec.codec_id, private) {
-        ("A_AAC", Some(config)) => aac_rate(config),
+        ("A_AAC", Some(config)) => aac_config(config).map(|config| config.rate),
         ("A_FLAC", Some(private)) => flac_rate_and_bits(private).map(|(rate, _)| rate),
         ("A_ALAC", Some(config)) => alac_rate_and_bits(config).map(|(rate, _)| rate),
         ("A_TRUEHD", _) => configuration_box(entry, b"dmlp").and_then(truehd_rate),

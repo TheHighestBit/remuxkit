@@ -1,0 +1,409 @@
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::path::Path;
+use std::time::Duration;
+
+use muxkit::ebml::{write_element, write_uint};
+use muxkit::{Attachment, AttachmentData, Chapters, Head, Packet, Tags, TrackEntry, id};
+
+use super::MuxError;
+use crate::backends::mkvmerge::mp4_cover_name;
+use crate::mp4::{
+    Chapter, EditList, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
+    MovieHead, Mp4Error, Packing, READ_BUFFER, Track, TrackBlocks, TrackClock, buffer_of,
+};
+use crate::probe::mp4_cover_images;
+use crate::watched::{Watch, Watched};
+
+/// The nanoseconds of a second
+const NANOS_PER_SECOND: f64 = 1e9;
+
+/// TargetTypeValue and TargetType of a Tag that describes a whole film
+const MOVIE_LEVEL: u64 = 50;
+const MOVIE: &[u8] = b"MOVIE";
+
+/// The language of a chapter's name where nothing states one, in ISO
+/// 639-2 and in BCP 47
+const UNDETERMINED: &[u8] = b"und";
+
+/// How long a block of PCM lasts. An MP4 file may hold a track's PCM in
+/// chunks of any length, and a whole track in one. mkvmerge writes PCM in
+/// packets of 40 ms (`src/output/p_pcm.cpp:41-42`)
+const PCM_BLOCK: Duration = Duration::from_millis(40);
+
+impl From<Mp4Error> for MuxError {
+    fn from(error: Mp4Error) -> MuxError {
+        match error {
+            Mp4Error::Io(error) => error.into(),
+            other => MuxError::Failed(other.to_string()),
+        }
+    }
+}
+
+/// A kept track of an MP4 file to read: its track_ID, and the label the
+/// job names it by
+pub(super) struct Asked<'j> {
+    pub(super) number: u64,
+    pub(super) label: &'j str,
+}
+
+/// One kept track of an MP4 file, as a reader of the mux.
+///
+/// An MP4 file's tables say where each block of a track lies. So a track
+/// is read forward through a buffer of its own, and nothing of another
+/// track is passed over. The mux's merge of its readers by time is the
+/// merge of a file's tracks
+pub(super) struct Mp4Track<'w, 'a, 'm> {
+    blocks: FileOrderReader<'m, Watched<'w, 'a>>,
+    /// The track_ID, which is the track's number in the plan
+    number: u64,
+    entry: TrackEntry,
+    /// Whether each packet says how long it lasts, as a subtitle's has to
+    states_durations: bool,
+    file_length: u64,
+    /// Whether the file ended inside a block of the track
+    cut_short: bool,
+    warnings: Vec<String>,
+}
+
+/// The readers of the tracks `asked` of the MP4 file at `path`, whose
+/// `moov` is `movie`, in the order asked. Each reads through a handle of
+/// its own that `watch` hears.
+///
+/// The tracks are timed by their edit lists, then moved so that the
+/// earliest of them starts at 0, as mkvmerge moves the tracks it reads of
+/// a file (`r_qtmp4.cpp:363-406`). The first audio track among them, in
+/// the file's order, is then moved earlier by the file's encoder delay
+/// (`encoder_delay_nanos`), and its packets before 0 are left out. A
+/// chunk of PCM goes out in blocks of `PCM_BLOCK`
+pub(super) fn tracks_of<'w, 'a, 'm>(
+    movie: &'m Movie,
+    path: &Path,
+    asked: &[Asked],
+    watch: &'w Watch<'a>,
+) -> Result<Vec<Mp4Track<'w, 'a, 'm>>, MuxError> {
+    let mut input = BufReader::new(File::open(path)?);
+    let mut read = Vec::with_capacity(asked.len());
+    for ask in asked {
+        let label = ask.label;
+        let gone = || MuxError::Failed(format!("the source no longer has track {label}"));
+        let refused =
+            |why: String| MuxError::Failed(format!("track {label} cannot be read: {why}"));
+        let track_id = u32::try_from(ask.number).ok();
+        let track = track_id.and_then(|track_id| movie.track(track_id));
+        let track = track.ok_or_else(gone)?;
+        let entry = match MatroskaEntry::read(movie, track, &mut input) {
+            Ok(entry) => entry,
+            Err(EntryError::Refused(refusal)) => return Err(refused(refusal.to_string())),
+            Err(EntryError::Read(error)) => return Err(error.into()),
+        };
+        let clock = TrackClock::of(track, movie.timescale, entry.packing);
+        let clock = clock.map_err(|refusal| refused(refusal.to_string()))?;
+        read.push((track, entry, clock));
+    }
+
+    let moved = Move::of_starts(read.iter().filter_map(|(_, _, clock)| clock.start()));
+    let is_audio = |entry: &MatroskaEntry| matches!(entry.media, MediaFacts::Audio(_));
+    let delayed = movie.tracks.iter().find_map(|of_file| {
+        let track_id = of_file.header.track_id;
+        let kept = read
+            .iter()
+            .find(|(track, ..)| track.header.track_id == track_id);
+        kept.filter(|(_, entry, _)| is_audio(entry))
+            .map(|_| track_id)
+    });
+
+    // where the kept tracks hold most of the file, its readers together
+    // read it through, and a track of small blocks reads its own from the
+    // system's cache through a small buffer. Tracks of small blocks alone
+    // read the file through, which a disk reads faster than their blocks
+    let kept_bytes: u64 = read.iter().map(|(_, _, clock)| clock.bytes()).sum();
+    let read_through = kept_bytes > movie.file_length / 2;
+    let mut tracks = Vec::with_capacity(read.len());
+    for (track, entry, clock) in &read {
+        let delay = match delayed == Some(entry.track_id) {
+            true => encoder_delay_nanos(movie, track, entry),
+            false => 0,
+        };
+        let moved = Move {
+            nanos: moved.nanos.saturating_sub(delay),
+        };
+        let blocks = TrackBlocks::cut_to(entry.track_id, clock, moved, entry.payload, PCM_BLOCK);
+        let handle = Watched::new(File::open(path)?, watch);
+        let buffer = match read_through {
+            true => buffer_of(clock),
+            false => READ_BUFFER,
+        };
+        let blocks = FileOrderReader::with_buffer(handle, movie.file_length, vec![blocks], buffer);
+        tracks.push(Mp4Track {
+            blocks: blocks?,
+            number: entry.track_id.into(),
+            entry: track_entry(track, entry, clock)?,
+            states_durations: matches!(entry.media, MediaFacts::Subtitles),
+            file_length: movie.file_length,
+            cut_short: false,
+            warnings: Vec::new(),
+        });
+    }
+
+    Ok(tracks)
+}
+
+/// How far the encoder delay of `movie` moves `track` earlier, in
+/// nanoseconds: the samples `iTunSMPB` states, at the rate of the track's
+/// `entry`, as mkvmerge counts them (`r_qtmp4.cpp:409-415`). 0 for a file
+/// that states none.
+///
+/// 0 too for a track whose edit list starts the media past its start. Such
+/// an edit leaves the encoder's samples out itself, and mkvmerge takes
+/// them off a second time
+fn encoder_delay_nanos(movie: &Movie, track: &Track, entry: &MatroskaEntry) -> i64 {
+    let MediaFacts::Audio(audio) = &entry.media else {
+        return 0;
+    };
+    let starts_late = match track.edits {
+        EditList::Media(edit) => edit.media_time > 0,
+        EditList::Delayed { media, .. } => media.media_time > 0,
+        EditList::Absent | EditList::Unsupported(_) => false,
+    };
+    let samples = movie.head.encoder_delay_samples.filter(|_| !starts_late);
+    let rate = audio.sampling_frequency;
+    if rate < 1.0 {
+        return 0;
+    }
+
+    samples.map_or(0, |samples| {
+        (samples as f64 * NANOS_PER_SECOND / rate) as i64
+    })
+}
+
+/// How long each frame of an audio track lasts, where its tables give all
+/// of them but the last one length. mkvmerge states that DefaultDuration
+/// of AAC, AC-3, E-AC-3, MP3 and FLAC, from the codec's frame length, and
+/// none of Opus or ALAC. `None` for a track of one block, and for one
+/// whose blocks differ
+fn constant_frame_duration(clock: &TrackClock) -> Option<Duration> {
+    let mut durations = clock.blocks(Move::default()).map(|block| block.duration);
+    let first = durations.next().filter(|nanos| *nanos > 0)?;
+    let mut rest = durations.peekable();
+    rest.peek()?;
+    while let Some(nanos) = rest.next() {
+        if nanos != first && rest.peek().is_some() {
+            return None;
+        }
+    }
+
+    Some(Duration::from_nanos(first))
+}
+
+/// The entry of `track` as the output takes it: what `entry` holds, under
+/// the track_ID as its number, with the track's name and its enabled flag,
+/// and with a DefaultDuration for audio of one frame length. PCM states
+/// none: its blocks are cut from its chunks. mkvmerge takes the name from
+/// the `trak`'s `udta/name`, without the white space around it, and the
+/// flag from `tkhd` (`r_qtmp4.cpp:984-999, 1674, 2173`)
+fn track_entry(
+    track: &Track,
+    entry: &MatroskaEntry,
+    clock: &TrackClock,
+) -> Result<TrackEntry, MuxError> {
+    let data = entry.track_entry_data(entry.track_id.into());
+    let mut output = TrackEntry::from_source(&data)?;
+    let of_frames =
+        matches!(entry.media, MediaFacts::Audio(_)) && entry.packing == Packing::Samples;
+    if of_frames {
+        output.set_default_duration(constant_frame_duration(clock));
+    }
+    let name = track.name.as_deref().map(String::from_utf8_lossy);
+    let name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if name.is_some() {
+        output.set_name(name);
+    }
+    if !track.header.is_enabled() {
+        output.set_child(id::FLAG_ENABLED, Some(&[0]));
+    }
+
+    Ok(output)
+}
+
+impl Mp4Track<'_, '_, '_> {
+    /// The track_ID
+    pub(super) fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub(super) fn entry(&self) -> &TrackEntry {
+        &self.entry
+    }
+
+    /// The bytes of the track's file
+    pub(super) fn file_length(&self) -> u64 {
+        self.file_length
+    }
+
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// The time of the packet `next_packet` gives next. `None` at the
+    /// track's end. A block that the encoder delay puts before 0 is read
+    /// and left out here
+    pub(super) fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
+        loop {
+            let next = self.blocks.next_time().filter(|_| !self.cut_short);
+            match next {
+                None => return Ok(None),
+                Some(nanos) if nanos >= 0 => {
+                    return Ok(Some(Duration::from_nanos(nanos.cast_unsigned())));
+                }
+                Some(_) => {}
+            }
+
+            if let Err(error) = self.blocks.next() {
+                cut_short_or(error, &mut self.cut_short, &mut self.warnings)?;
+            }
+        }
+    }
+
+    /// The track's next packet. `None` at the track's end, which is where
+    /// the file ends when it ends inside a block of the track
+    pub(super) fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
+        if self.next_time()?.is_none() {
+            return Ok(None);
+        }
+
+        match self.blocks.next() {
+            Ok(Some(frame)) => {
+                let time = Duration::from_nanos(frame.time.max(0).cast_unsigned());
+                let mut packet = Packet::new(time, frame.data);
+                packet.keyframe = frame.keyframe;
+                packet.duration = Some(Duration::from_nanos(frame.duration));
+                packet.keep_duration = self.states_durations;
+
+                Ok(Some(packet))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                cut_short_or(error, &mut self.cut_short, &mut self.warnings)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// What a failed read of a block makes of its track. A file that ends
+/// inside a block ends the track there, with a warning, as a Matroska file
+/// that is cut short ends its tracks. Any other failure fails the mux
+fn cut_short_or(
+    error: Mp4Error,
+    cut_short: &mut bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), MuxError> {
+    match error {
+        Mp4Error::SampleOutsideFile { .. } => {
+            *cut_short = true;
+            warnings.push("the source ends inside a sample. Its tracks end there".to_owned());
+            Ok(())
+        }
+        other => Err(other.into()),
+    }
+}
+
+/// The Chapters of `chapters`, as mkvmerge writes an MP4 file's: one
+/// edition, and each chapter with a UID that is drawn, its start, and its
+/// name (`src/common/chapters/chapters.cpp:251-354`). mkvmerge says of
+/// each name that it is English, which its chapter parser falls back on
+/// (`chapters.cpp:271-274`). An MP4 file does not say what language its
+/// chapters are named in, so here the language is undetermined. `None`
+/// without a chapter
+pub(super) fn chapters_of(chapters: &[Chapter]) -> Result<Option<Chapters>, MuxError> {
+    if chapters.is_empty() {
+        return Ok(None);
+    }
+
+    let mut drawn: Vec<u64> = Vec::with_capacity(chapters.len());
+    let mut edition = Vec::new();
+    for chapter in chapters {
+        // a ChapterUID is not 0, and no two chapters share one (RFC 9559,
+        // 5.1.7.1.4.1)
+        let uid = loop {
+            let uid = getrandom::u64().map_err(io::Error::from)?;
+            if uid != 0 && !drawn.contains(&uid) {
+                break uid;
+            }
+        };
+        drawn.push(uid);
+
+        let mut display = Vec::new();
+        write_element(&mut display, id::CHAP_STRING, chapter.name.as_bytes());
+        write_element(&mut display, id::CHAP_LANGUAGE, UNDETERMINED);
+        write_element(&mut display, id::CHAP_LANGUAGE_BCP47, UNDETERMINED);
+        let mut atom = Vec::new();
+        write_uint(&mut atom, id::CHAPTER_UID, uid);
+        write_uint(&mut atom, id::CHAPTER_TIME_START, chapter.nanos);
+        write_element(&mut atom, id::CHAPTER_DISPLAY, &display);
+        write_element(&mut edition, id::CHAPTER_ATOM, &atom);
+    }
+    let mut data = Vec::new();
+    write_element(&mut data, id::EDITION_ENTRY, &edition);
+
+    Ok(Some(Chapters::from_source(&data)?))
+}
+
+/// A Tag of the whole file with the COMMENT and the ENCODER that the
+/// `ilst` of an MP4 file states, as mkvmerge writes them
+/// (`r_qtmp4.cpp:2180-2196`). `None` for a file that states neither
+pub(super) fn tags_of(head: &MovieHead) -> Result<Option<Tags>, MuxError> {
+    let stated = [("COMMENT", &head.comment), ("ENCODER", &head.encoder)];
+    let stated: Vec<(&str, &str)> = (stated.iter())
+        .filter_map(|(name, value)| Some((*name, value.as_deref()?)))
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    if stated.is_empty() {
+        return Ok(None);
+    }
+
+    let mut targets = Vec::new();
+    write_uint(&mut targets, id::TARGET_TYPE_VALUE, MOVIE_LEVEL);
+    write_element(&mut targets, id::TARGET_TYPE, MOVIE);
+    let mut tag = Vec::new();
+    write_element(&mut tag, id::TARGETS, &targets);
+    for (name, value) in stated {
+        let mut simple = Vec::new();
+        write_element(&mut simple, id::TAG_NAME, name.as_bytes());
+        write_element(&mut simple, id::TAG_STRING, value.as_bytes());
+        write_element(&mut tag, id::SIMPLE_TAG, &simple);
+    }
+    let mut data = Vec::new();
+    write_element(&mut data, id::TAG, &tag);
+
+    Ok(Some(Tags::from_source(&data)?))
+}
+
+/// Adds to `head` the covers of the MP4 file at `path` that `kept` names,
+/// each by its place among the file's covers from 1, under the name
+/// mkvmerge gives a cover of its format
+pub(super) fn add_covers(head: &mut Head, path: &Path, kept: &[u64]) -> Result<(), MuxError> {
+    if kept.is_empty() {
+        return Ok(());
+    }
+
+    let unread = || MuxError::Failed("the source's covers cannot be read".to_owned());
+    let images = mp4_cover_images(path).ok_or_else(unread)?;
+    let kept_images = (images.into_iter().zip(1u64..)).filter(|(_, place)| kept.contains(place));
+    for (image, _) in kept_images {
+        let (name, media_type) = mp4_cover_name(image.fmt);
+        head.add_attachment(Attachment {
+            name: name.to_owned(),
+            media_type: media_type.to_owned(),
+            description: None,
+            uid: None,
+            data: AttachmentData::Bytes(image.data),
+        })?;
+    }
+
+    Ok(())
+}

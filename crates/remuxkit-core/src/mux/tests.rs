@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use muxkit::testing::{ebml_header, tag};
 use muxkit::{AddedAttachment, EntryEdits, MatroskaFile, id};
 
-use super::{Mux, MuxError, MuxedTrack, mux};
+use super::{Mux, MuxError, MuxedTrack, Source, mux};
 use crate::spec::Edit;
 use crate::testing::{Element, block_group, cluster, matroska, simple_block, track_entry, zlib};
 
@@ -168,7 +168,7 @@ pub(super) fn job(dir: &Path, source: &[u8]) -> Mux {
     let input = dir.join("in.mkv");
     std::fs::write(&input, source).unwrap();
     Mux {
-        sources: vec![input],
+        sources: vec![Source::Matroska(input)],
         output: dir.join("out.mkv"),
         webm: false,
         tracks: vec![kept(1, 101), kept(2, 102), kept(3, 103)],

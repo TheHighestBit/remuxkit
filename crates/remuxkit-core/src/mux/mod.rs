@@ -1,5 +1,8 @@
 //! A new Matroska or WebM file written by remuxkit's own muxer
 
+mod mp4;
+#[cfg(test)]
+mod mp4_tests;
 mod queue;
 #[cfg(test)]
 mod several_sources_tests;
@@ -11,7 +14,7 @@ mod tests;
 mod webm_tests;
 
 use std::fs::File;
-use std::io::{self, BufWriter, Cursor, IntoInnerError, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, BufWriter, Cursor, IntoInnerError, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -26,6 +29,7 @@ use muxkit::{
     TrackNumber, id,
 };
 
+use self::mp4::{Asked, Mp4Track};
 use self::queue::{Lanes, Turn};
 use self::sync::{SyncedPackets, stretched_nanos};
 use self::tap::Tap;
@@ -35,6 +39,7 @@ use crate::dovi::job_outcome;
 use crate::extract::subtitle_blocks_counted;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
+use crate::mp4::Movie;
 use crate::spec::{Edit, TrackSync};
 use crate::watched::{Watch, Watched, heard_a_cancel};
 
@@ -56,14 +61,35 @@ const T35_MAPPING_TYPE: u64 = 4;
 /// The CodecID of a track of DVD subtitle pictures
 const VOBSUB_CODEC_ID: &[u8] = b"S_VOBSUB";
 
-/// A new Matroska or WebM file of tracks of Matroska files, each as its
-/// file has it or with its times corrected
+/// A file that the tracks of a mux are read from, by what reads it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    Matroska(PathBuf),
+    /// An MP4 file that remuxkit's MP4 reader reads
+    Mp4(PathBuf),
+}
+
+impl Source {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Source::Matroska(path) | Source::Mp4(path) => path,
+        }
+    }
+
+    fn is_mp4(&self) -> bool {
+        matches!(self, Source::Mp4(_))
+    }
+}
+
+/// A new Matroska or WebM file of tracks of Matroska and MP4 files, each
+/// as its file has it or with its times corrected
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mux {
     /// The files the tracks are read from: the input, then the job's
-    /// extras in their order. The title, the chapters, the attachments,
-    /// the tags of the whole file and the TimestampScale are the input's
-    pub(crate) sources: Vec<PathBuf>,
+    /// extras in their order. The title, the chapters, the attachments
+    /// and the tags of the whole file are the input's, and so is the
+    /// TimestampScale where the input is a Matroska file
+    pub(crate) sources: Vec<Source>,
     pub(crate) output: PathBuf,
     /// Whether the output is a WebM file. Its blocks then lie in the order
     /// of their times, whatever order its sources have them in, and its
@@ -86,7 +112,16 @@ pub(crate) struct Mux {
 
 impl Mux {
     pub(crate) fn input(&self) -> &Path {
-        self.sources.first().map_or(Path::new(""), PathBuf::as_path)
+        self.sources.first().map_or(Path::new(""), Source::path)
+    }
+
+    /// The file of `source`, one of the job's sources by its place
+    fn path_of(&self, source: usize) -> Option<&Path> {
+        self.sources.get(source).map(Source::path)
+    }
+
+    fn reads_mp4(&self, source: usize) -> bool {
+        self.sources.get(source).is_some_and(Source::is_mp4)
     }
 }
 
@@ -230,9 +265,12 @@ enum ReadBy {
 /// Each track of a WebM output has a reader of its own. A WebM file's
 /// blocks never go back in time, and a file may hold its tracks' blocks in
 /// another order than that. The merge of the readers by time puts them in
-/// it
-struct Reader<'w, 'a> {
-    file: MatroskaFile<Watched<'w, 'a>>,
+/// it.
+///
+/// Each kept track of an MP4 file has a reader of its own too
+/// (`Mp4Track`)
+struct Reader<'w, 'a, 'm> {
+    file: Reading<'w, 'a, 'm>,
     /// The file it reads, by its place among the job's sources
     source: usize,
     /// Which of the file's tracks it reads
@@ -245,12 +283,110 @@ struct Reader<'w, 'a> {
     turn: Option<Turn>,
 }
 
+/// What a reader reads
+enum Reading<'w, 'a, 'm> {
+    Matroska(Box<MatroskaFile<Watched<'w, 'a>>>),
+    Mp4(Box<Mp4Track<'w, 'a, 'm>>),
+}
+
+impl<'w, 'a> Reading<'w, 'a, '_> {
+    fn matroska(&self) -> Option<&MatroskaFile<Watched<'w, 'a>>> {
+        match self {
+            Reading::Matroska(file) => Some(file.as_ref()),
+            Reading::Mp4(_) => None,
+        }
+    }
+
+    fn matroska_mut(&mut self) -> Option<&mut MatroskaFile<Watched<'w, 'a>>> {
+        match self {
+            Reading::Matroska(file) => Some(file.as_mut()),
+            Reading::Mp4(_) => None,
+        }
+    }
+
+    /// The bytes of the file that is read
+    fn file_length(&self) -> u64 {
+        match self {
+            Reading::Matroska(file) => file.len(),
+            Reading::Mp4(track) => track.file_length(),
+        }
+    }
+
+    /// Whether the read met a block before 0 that it did not look for. An
+    /// MP4 track's times are moved to 0 ahead of its read
+    fn met_a_block_before_0(&self) -> bool {
+        self.matroska()
+            .is_some_and(MatroskaFile::met_a_block_before_0)
+    }
+
+    /// The time of the packet `next_packet` gives next, in the file's own
+    /// count. `None` at the end. `source` is the file's place among the
+    /// sources of `job`
+    fn next_time(&mut self, job: &Mux, source: usize) -> Result<Option<Duration>, MuxError> {
+        match self {
+            Reading::Matroska(file) => {
+                let time = file.next_time();
+                time.map_err(|error| of_packet(job, source, error))
+            }
+            Reading::Mp4(track) => {
+                let time = track.next_time();
+                time.map_err(|error| of_source(job, source, error))
+            }
+        }
+    }
+
+    /// The number, in its file, of the track of the next packet
+    fn next_track(&mut self, job: &Mux, source: usize) -> Result<Option<u64>, MuxError> {
+        match self {
+            Reading::Matroska(file) => {
+                let number = file.next_track();
+                number.map_err(|error| of_packet(job, source, error))
+            }
+            Reading::Mp4(track) => {
+                let number = track.number();
+                Ok(self.next_time(job, source)?.map(|_| number))
+            }
+        }
+    }
+
+    /// The next packet, with its track's number in its file
+    fn next_packet(
+        &mut self,
+        job: &Mux,
+        source: usize,
+    ) -> Result<Option<(u64, Packet<'_>)>, MuxError> {
+        match self {
+            Reading::Matroska(file) => {
+                let next = file.next_packet();
+                next.map_err(|error| of_packet(job, source, error))
+            }
+            Reading::Mp4(track) => {
+                let number = track.number();
+                let next = track.next_packet();
+                let next = next.map_err(|error| of_source(job, source, error))?;
+                Ok(next.map(|packet| (number, packet)))
+            }
+        }
+    }
+
+    /// What the read met and went on from
+    fn take_warnings(&mut self) -> Vec<String> {
+        match self {
+            Reading::Matroska(file) => {
+                let met = file.take_warnings();
+                met.iter().map(ToString::to_string).collect()
+            }
+            Reading::Mp4(track) => track.take_warnings(),
+        }
+    }
+}
+
 /// The reader of the track at `place` among the tracks of `job`: its file,
 /// and which read of the file
 fn reader_of(job: &Mux, place: usize) -> (usize, ReadBy) {
     let track = &job.tracks[place];
     let read_by = match track.sync.filter(|_| track.alone) {
-        _ if job.webm => ReadBy::Track(place),
+        _ if job.webm || job.reads_mp4(track.source) => ReadBy::Track(place),
         Some(sync) => ReadBy::Sync(sync),
         None => ReadBy::TheFile,
     };
@@ -328,6 +464,16 @@ impl Written {
     }
 }
 
+/// The job's input, which gives the output its title, its chapters, its
+/// tags and its attachments
+enum Input<'r, 'w, 'a, 'm> {
+    /// A Matroska file that a reader of the job reads
+    OfAReader,
+    /// A Matroska file no track of which is kept, opened for its head
+    Alone(&'r mut MatroskaFile<Watched<'w, 'a>>),
+    Mp4(&'m Movie),
+}
+
 /// What a job's output starts with
 struct Start<'a> {
     head: Head,
@@ -353,7 +499,7 @@ fn in_extra(error: MuxError, path: &Path) -> MuxError {
 
 /// The error of a read of `source`, one of the sources of `job`
 fn of_source(job: &Mux, source: usize, error: impl Into<MuxError>) -> MuxError {
-    match job.sources.get(source) {
+    match job.path_of(source) {
         Some(path) if source > 0 => in_extra(error.into(), path),
         _ => error.into(),
     }
@@ -419,37 +565,42 @@ fn named_tracks(job: &Mux, source: usize) -> Vec<(u64, u64)> {
 /// The head of `job`'s output, read from `readers`: the title, the kept
 /// tracks' entries under the plan's edits, the input's chapters and tags
 /// without what names a dropped track, the tags of each extra's kept
-/// tracks, and the attachments. `input_alone` reads the input where no
-/// track of it is kept. `how` says which files no reader goes through by
-/// the cue points
+/// tracks, and the attachments. `input` is the job's input. `how` says
+/// which files no reader goes through by the cue points
 fn start<'a, 'w, 'p>(
     job: &'a Mux,
-    readers: &mut [Reader<'w, 'p>],
-    input_alone: Option<&mut MatroskaFile<Watched<'w, 'p>>>,
+    readers: &mut [Reader<'w, 'p, '_>],
+    input: Input<'_, 'w, 'p, '_>,
     how: &How,
 ) -> Result<Start<'a>, MuxError> {
     let mut warnings = Vec::new();
     let no_input = || MuxError::Failed("the job has no input".to_owned());
-    let info = match input_alone.as_deref() {
-        Some(input) => input.info().clone(),
-        None => {
-            let input = readers.iter().find(|reader| reader.source == 0);
-            input.ok_or_else(no_input)?.file.info().clone()
+    // the input's title, and the scale of a Matroska input
+    let (own_title, own_scale) = match &input {
+        Input::Mp4(movie) => (movie.head.title.clone(), None),
+        Input::Alone(file) => (file.info().title.clone(), Some(file.info().timestamp_scale)),
+        Input::OfAReader => {
+            let reader = readers.iter().find(|reader| reader.source == 0);
+            let file = reader.and_then(|reader| reader.file.matroska());
+            let info = file.ok_or_else(no_input)?.info();
+            (info.title.clone(), Some(info.timestamp_scale))
         }
     };
     let mut options = MuxerOptions::new(crate::APP);
     let title = match &job.title {
-        Edit::Keep => info.title.clone(),
+        Edit::Keep => own_title,
         Edit::Set(title) => Some(title.clone()),
         Edit::Clear => None,
     };
     options.title = title.filter(|title| !title.is_empty());
-    // the input's own scale, so that every time of its tracks passes
-    // unchanged. An extra's times round to it. A WebM file counts in
-    // milliseconds, and the times of a finer source round to them
+    // a Matroska input's own scale, so that every time of its tracks
+    // passes unchanged. An extra's times round to it. A WebM file counts
+    // in milliseconds, and the times of a finer source round to them. The
+    // output of any other input takes its scale by its tracks, as mkvmerge
+    // gives it one
     if job.webm {
         options.doc_type = DocType::WebM;
-    } else if let Some(scale) = NonZeroU64::new(info.timestamp_scale) {
+    } else if let Some(scale) = own_scale.and_then(NonZeroU64::new) {
         options.timestamp_scale = TimestampScale::Nanos(scale);
     }
     let mut head = Head::new(options);
@@ -459,20 +610,23 @@ fn start<'a, 'w, 'p>(
     // (`Warning::KeptEncoded`), and of no other
     for reader in readers.iter_mut() {
         let read_by = (reader.source, reader.read_by);
+        let Some(file) = reader.file.matroska_mut() else {
+            continue;
+        };
         let own: Vec<&MuxedTrack> = (job.tracks.iter().enumerate())
             .filter(|(place, _)| reader_of(job, *place) == read_by)
             .map(|(_, track)| track)
             .collect();
         let numbers: Vec<u64> = own.iter().map(|track| track.number).collect();
-        reader.file.read_tracks(&numbers);
+        file.read_tracks(&numbers);
         let mut as_stored = Vec::new();
-        for (number, reason) in reader.file.refused_encodings() {
+        for (number, reason) in file.refused_encodings() {
             let planned = own.iter().find(|t| t.number == number);
             let Some(track) = planned else {
                 continue;
             };
             as_stored.push(number);
-            let mut entries = reader.file.tracks().iter();
+            let mut entries = file.tracks().iter();
             let entry = entries.find(|e| e.number() == Some(number));
             let encodings = entry.and_then(|entry| entry.child(id::CONTENT_ENCODINGS));
             let encodings = encodings.and_then(|data| ContentEncoding::read_all(data).ok());
@@ -487,19 +641,19 @@ fn start<'a, 'w, 'p>(
                 ));
             }
         }
-        reader.file.keep_encodings(&as_stored);
+        file.keep_encodings(&as_stored);
 
         // a reader of tracks by themselves goes straight to their blocks
         // where the file's cue points list each one
-        if reader.read_by != ReadBy::TheFile && !how.walked.contains(&reader.source) {
+        if read_by.1 != ReadBy::TheFile && !how.walked.contains(&read_by.0) {
             let counted = own.iter().map(|track| {
-                let mut entries = reader.file.tracks().iter();
+                let mut entries = file.tracks().iter();
                 let entry = entries.find(|entry| entry.number() == Some(track.number))?;
-                Some((track.number, subtitle_blocks_counted(&reader.file, entry)?))
+                Some((track.number, subtitle_blocks_counted(file, entry)?))
             });
             let counted: Option<Vec<(u64, u64)>> = counted.collect();
             if let Some(counted) = counted.filter(|counted| !counted.is_empty()) {
-                let by_cues = reader.file.read_by_cues(&counted);
+                let by_cues = file.read_by_cues(&counted);
                 reader.by_cues = by_cues.map_err(|error| of_source(job, read_by.0, error))?;
             }
         }
@@ -512,9 +666,14 @@ fn start<'a, 'w, 'p>(
         let place = readers.iter().position(of_track).ok_or_else(gone)?;
         let lane = readers[place].lanes.lane_of(track.sync);
         let reader = &readers[place];
-        let mut entries = reader.file.tracks().iter();
-        let entry = entries.find(|entry| entry.number() == Some(track.number));
-        let mut entry = entry.cloned().ok_or_else(gone)?;
+        let mut entry = match &reader.file {
+            Reading::Matroska(file) => {
+                let mut entries = file.tracks().iter();
+                let entry = entries.find(|entry| entry.number() == Some(track.number));
+                entry.cloned().ok_or_else(gone)?
+            }
+            Reading::Mp4(of_track) => of_track.entry().clone(),
+        };
         // the file of the track's packets holds them under the entry its
         // reader gives
         let tap = match &track.tap {
@@ -565,7 +724,7 @@ fn start<'a, 'w, 'p>(
         }
         // a WebM file's entries do not say what the BlockMores of
         // BlockAddID 4 hold, and a reader of one does not ask
-        let from_webm = reader.file.doc_type() == DocType::WebM;
+        let from_webm = reader.file.matroska().map(MatroskaFile::doc_type) == Some(DocType::WebM);
         let unmapped_t35 = from_webm && !job.webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID);
         let codec_id = entry.child(id::CODEC_ID).unwrap_or_default();
         let vobsub = codec_id.strip_suffix(b"\0").unwrap_or(codec_id) == VOBSUB_CODEC_ID;
@@ -594,19 +753,25 @@ fn start<'a, 'w, 'p>(
     let mut tags_of_extras = Vec::new();
     for source in 1..job.sources.len() {
         let reader = readers.iter().find(|reader| reader.source == source);
-        if let Some(tags) = reader.and_then(|reader| reader.file.tags()) {
+        let file = reader.and_then(|reader| reader.file.matroska());
+        if let Some(tags) = file.and_then(MatroskaFile::tags) {
             tags_of_extras.push((source, tags.clone()));
         }
     }
 
-    let input = match input_alone {
-        Some(input) => input,
-        None => {
-            let input = readers.iter_mut().find(|reader| reader.source == 0);
-            &mut input.ok_or_else(no_input)?.file
+    let (mut input, movie) = match input {
+        Input::Alone(file) => (Some(file), None),
+        Input::Mp4(movie) => (None, Some(movie)),
+        Input::OfAReader => {
+            let reader = readers.iter_mut().find(|reader| reader.source == 0);
+            let file = reader.and_then(|reader| reader.file.matroska_mut());
+            (Some(file.ok_or_else(no_input)?), None)
         }
     };
-    let kept_files = attachments(job, input, &mut head, &mut warnings)?;
+    let kept_files = attachments(job, input.as_deref_mut(), &mut head, &mut warnings)?;
+    if movie.is_some() {
+        mp4::add_covers(&mut head, job.input(), &job.kept_attachments)?;
+    }
 
     // what names a track names it by the UID it has in its file. A track
     // whose UID the output changes is named by the new one
@@ -619,7 +784,15 @@ fn start<'a, 'w, 'p>(
     // chapters that do not read whole are left out, and so is each tag
     // that does not, as the reader leaves out what it cannot read beside
     // the clusters
-    let chapters = input.chapters().filter(|_| job.keep_chapters).cloned();
+    let of_movie = match movie.filter(|_| job.keep_chapters) {
+        Some(movie) => {
+            let mut file = BufReader::new(File::open(job.input())?);
+            mp4::chapters_of(&movie.chapters(&mut file)?)?
+        }
+        None => None,
+    };
+    let of_file = input.as_deref().and_then(MatroskaFile::chapters);
+    let chapters = of_file.filter(|_| job.keep_chapters).cloned().or(of_movie);
     if let Some(mut chapters) = chapters {
         let mut edit = || {
             chapters.retain_tracks(&kept_uids)?;
@@ -639,7 +812,13 @@ fn start<'a, 'w, 'p>(
             )),
         }
     }
-    let tags = input.tags().map(Tags::data).unwrap_or_default();
+    let of_movie = match movie {
+        Some(movie) => mp4::tags_of(&movie.head)?,
+        None => None,
+    };
+    let of_file = input.as_deref().and_then(MatroskaFile::tags);
+    let tags = of_file.or(of_movie.as_ref());
+    let tags = tags.map(Tags::data).unwrap_or_default();
     for tag in children(tags).unwrap_or_default() {
         let edited = Tags::from_source(tag.bytes).and_then(|mut tag| {
             tag.retain_tracks(&kept_uids)?;
@@ -682,7 +861,7 @@ fn start<'a, 'w, 'p>(
                 Ok(tag) if tag.is_empty() => {}
                 Ok(tag) => head.add_tags(&tag),
                 Err(error) => {
-                    let file = job.sources[source].file_name().unwrap_or_default();
+                    let file = job.sources[source].path().file_name().unwrap_or_default();
                     warnings.push(format!(
                         "a tag of {} does not read, and is left out: {error}",
                         file.to_string_lossy()
@@ -729,12 +908,13 @@ struct Attached<'a> {
 ///   attachment still names it, where mkvmerge draws a new one.
 fn attachments(
     job: &Mux,
-    reader: &mut MatroskaFile<Watched<'_, '_>>,
+    mut reader: Option<&mut MatroskaFile<Watched<'_, '_>>>,
     head: &mut Head,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<u64>, MuxError> {
     let kept = |file: &&AttachedFile| job.kept_attachments.contains(&file.place);
-    let kept: Vec<AttachedFile> = (reader.attachments().iter())
+    let of_input = reader.as_deref().map(MatroskaFile::attachments);
+    let kept: Vec<AttachedFile> = (of_input.unwrap_or_default().iter())
         .filter(kept)
         // a probe lists no attachment without data
         .filter(|file| file.data.as_ref().is_some_and(|data| data.end > data.start))
@@ -767,6 +947,9 @@ fn attachments(
         });
         let mut twin = None;
         for file in alike.filter(|file| !taken(file.uid)) {
+            let Some(reader) = reader.as_deref_mut() else {
+                break;
+            };
             let mut bytes = Vec::with_capacity(length as usize);
             reader.copy_attachment(file, &mut bytes)?;
             if std::fs::read(&added.path).map_err(named)? == bytes {
@@ -921,7 +1104,7 @@ fn written(
     let mut files = Vec::with_capacity(read_by.len());
     let mut len = 0u64;
     for (source, _) in &read_by {
-        let opened = (job.sources.get(*source))
+        let opened = (job.path_of(*source))
             .ok_or_else(|| io::Error::other("a track names a source the job does not have"))
             .and_then(File::open)
             .and_then(|file| Ok((file.metadata()?.len(), file)));
@@ -930,13 +1113,62 @@ fn written(
         len = len.saturating_add(file_len);
         files.push(file);
     }
+    // the `moov` of each MP4 source, which its tracks' readers read by.
+    // The input's is read whether a track of it is kept or not
+    let mut movies: Vec<Option<Movie>> = Vec::with_capacity(job.sources.len());
+    for (source, file) in job.sources.iter().enumerate() {
+        let read = (source == 0 || read_by.iter().any(|(of, _)| *of == source)) && file.is_mp4();
+        let movie = match read {
+            true => {
+                let opened = File::open(file.path()).map_err(Into::into);
+                let movie = opened.and_then(|file| Ok(Movie::read(&mut BufReader::new(file))?));
+                Some(movie.map_err(|error: MuxError| of_source(job, source, error))?)
+            }
+            false => None,
+        };
+        movies.push(movie);
+    }
+
     let watch = Watch::new(cancel, len, progress);
+    // the readers of each MP4 source's kept tracks, by the tracks' places
+    // in the output
+    let mut of_mp4: Vec<Option<Mp4Track>> = job.tracks.iter().map(|_| None).collect();
+    for (source, movie) in movies.iter().enumerate() {
+        let Some((movie, path)) = movie.as_ref().zip(job.path_of(source)) else {
+            continue;
+        };
+        let kept = job.tracks.iter().enumerate();
+        let kept: Vec<(usize, &MuxedTrack)> = kept.filter(|(_, t)| t.source == source).collect();
+        let asked: Vec<Asked> = (kept.iter())
+            .map(|(_, track)| Asked {
+                number: track.number,
+                label: &track.label,
+            })
+            .collect();
+        let tracks = mp4::tracks_of(movie, path, &asked, &watch);
+        let tracks = tracks.map_err(|error| of_source(job, source, error))?;
+        for ((place, _), track) in kept.into_iter().zip(tracks) {
+            of_mp4[place] = Some(track);
+        }
+    }
+
     // each reader buffers its own reads
     let mut readers = Vec::with_capacity(files.len());
     for (file, (source, read_by)) in files.into_iter().zip(read_by) {
-        let opened = MatroskaFile::open(Watched::new(file, &watch));
+        let of_track = match read_by {
+            ReadBy::Track(place) => of_mp4.get_mut(place).and_then(Option::take),
+            ReadBy::TheFile | ReadBy::Sync(_) => None,
+        };
+        let reading = match of_track {
+            Some(track) => Reading::Mp4(Box::new(track)),
+            None => {
+                let opened = MatroskaFile::open(Watched::new(file, &watch));
+                let opened = opened.map_err(|error| of_source(job, source, error))?;
+                Reading::Matroska(Box::new(opened))
+            }
+        };
         readers.push(Reader {
-            file: opened.map_err(|error| of_source(job, source, error))?,
+            file: reading,
             source,
             read_by,
             by_cues: false,
@@ -946,18 +1178,24 @@ fn written(
     }
     // the input gives the title, the chapters, the tags and the
     // attachments, whether a track of it is kept or not
-    let mut input_alone = match readers.iter().any(|reader| reader.source == 0) {
+    let of_a_reader = readers.iter().any(|reader| reader.source == 0);
+    let mut input_alone = match of_a_reader || job.reads_mp4(0) {
         true => None,
         false => {
             let input = Watched::new(File::open(job.input())?, &watch);
             Some(MatroskaFile::open(input)?)
         }
     };
+    let input = match (movies.first().and_then(Option::as_ref), &mut input_alone) {
+        (Some(movie), _) => Input::Mp4(movie),
+        (None, Some(file)) => Input::Alone(file),
+        (None, None) => Input::OfAReader,
+    };
     let Start {
         head,
         mut tracks,
         mut warnings,
-    } = start(job, &mut readers, input_alone.as_mut(), how)?;
+    } = start(job, &mut readers, input, how)?;
     drop(input_alone);
     // a reader that goes by the cue points sees no block of another track,
     // and so none before 0. A reader of its file that reads the clusters
@@ -967,11 +1205,15 @@ fn written(
         .collect();
     for reader in &mut readers {
         let source = reader.source;
-        if how.looked || (reader.by_cues && !walked.contains(&source)) {
-            let moved = reader.file.moved_by();
+        let looks = how.looked || (reader.by_cues && !walked.contains(&source));
+        let Some(file) = reader.file.matroska_mut() else {
+            continue;
+        };
+        if looks {
+            let moved = file.moved_by();
             moved.map_err(|error| of_source(job, source, error))?;
         } else {
-            reader.file.look_as_blocks_are_read();
+            file.look_as_blocks_are_read();
         }
     }
 
@@ -979,10 +1221,11 @@ fn written(
     // tracks to the next, so its place says nothing of how far the mux has
     // come. The readers that read their files through tell that
     let read_through = readers.iter().filter(|reader| !reader.by_cues);
-    let read_through: u64 = read_through.map(|reader| reader.file.len()).sum();
+    let read_through: u64 = read_through.map(|reader| reader.file.file_length()).sum();
     if read_through > 0 {
-        for reader in readers.iter().filter(|reader| reader.by_cues) {
-            reader.file.get_ref().tell_nothing();
+        let by_cues = readers.iter().filter(|reader| reader.by_cues);
+        for file in by_cues.filter_map(|reader| reader.file.matroska()) {
+            file.get_ref().tell_nothing();
         }
         watch.reads_in_all(read_through);
     }
@@ -993,7 +1236,10 @@ fn written(
     let merged = merge(job, &mut readers, &mut tracks, &mut muxer);
     // the read a cue point led astray fails. The file's blocks may be whole
     // all the same, so it is read again without its cue points
-    let astray = |reader: &&Reader| reader.file.a_cue_point_led_astray();
+    let astray = |reader: &&Reader| {
+        let file = reader.file.matroska();
+        file.is_some_and(MatroskaFile::a_cue_point_led_astray)
+    };
     if let Some(reader) = readers.iter().find(astray) {
         return Ok(Ended::AtACuePointAstray(reader.source));
     }
@@ -1003,14 +1249,14 @@ fn written(
 
     for reader in &mut readers {
         let met = reader.file.take_warnings();
-        let named = |warning: &muxkit::Warning| match job.sources.get(reader.source) {
+        let named = |warning: String| match job.path_of(reader.source) {
             Some(path) if reader.source > 0 => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 format!("{}: {warning}", name.to_string_lossy())
             }
-            _ => warning.to_string(),
+            _ => warning,
         };
-        for warning in met.iter().map(named) {
+        for warning in met.into_iter().map(named) {
             // a file read twice says the same of itself twice
             if !warnings.contains(&warning) {
                 warnings.push(warning);
@@ -1051,7 +1297,7 @@ fn written(
 /// it did not look for
 fn merge<W: io::Write + Seek>(
     job: &Mux,
-    readers: &mut [Reader<'_, '_>],
+    readers: &mut [Reader<'_, '_, '_>],
     tracks: &mut [Kept<'_>],
     muxer: &mut Muxer<W>,
 ) -> Result<bool, MuxError> {
@@ -1092,8 +1338,7 @@ fn merge<W: io::Write + Seek>(
             // the packet goes out as it is read, or waits in its lane for
             // a lane that holds nothing yet
             Some(read @ (Turn::Read { .. } | Turn::Hold { .. })) => {
-                let next = file.next_packet();
-                let next = next.map_err(|error| of_packet(job, source, error))?;
+                let next = file.next_packet(job, source)?;
                 // a file has few tracks, and a list of them is searched
                 // faster than a map is
                 let number = next.as_ref().map(|(number, _)| *number);
@@ -1155,13 +1400,12 @@ fn merge<W: io::Write + Seek>(
 fn turn_of(
     job: &Mux,
     place: usize,
-    reader: &mut Reader<'_, '_>,
+    reader: &mut Reader<'_, '_, '_>,
     tracks: &[Kept],
 ) -> Result<Option<Turn>, MuxError> {
     let source = reader.source;
-    let named = |error| of_packet(job, source, error);
-    let time = reader.file.next_time().map_err(named)?;
-    let number = reader.file.next_track().map_err(named)?;
+    let time = reader.file.next_time(job, source)?;
+    let number = reader.file.next_track(job, source)?;
     let next = time.zip(number).map(|(time, number)| {
         let of_reader = |track: &&Kept| track.reader == place && track.planned.number == number;
         let lane = tracks.iter().find(of_reader).map_or(0, |track| track.lane);

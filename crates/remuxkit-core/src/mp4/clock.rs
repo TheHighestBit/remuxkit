@@ -1,5 +1,6 @@
 use std::iter::{Skip, Take};
 use std::ops::Range;
+use std::time::Duration;
 
 use super::edits::{EditList, MediaEdit};
 use super::movie::{Refusal, Track};
@@ -285,6 +286,33 @@ impl<'a> TrackClock<'a> {
             blocks: self.ticked_blocks(),
             timescale: self.timescale,
             shift: self.shift.saturating_add(moved.nanos),
+            cut: None,
+            rest: None,
+        }
+    }
+
+    /// `blocks`, with each chunk of a track packed by chunks cut into
+    /// blocks that last `piece`. The last block of a chunk takes what is
+    /// left of it, which is less than two pieces. A chunk shorter than two
+    /// pieces is one block. So is each block of a track packed by samples
+    pub(crate) fn blocks_cut_to(&self, moved: Move, piece: Duration) -> TimedBlocks<'a> {
+        let cut = match self.packing {
+            Packing::Samples => None,
+            Packing::Chunks { sample_bytes } => {
+                let ticks =
+                    piece.as_nanos() * u128::from(self.timescale) / u128::from(NANOS_PER_SECOND);
+                let piece_ticks = u64::try_from(ticks).unwrap_or(u64::MAX).max(1);
+
+                Some(ChunkCut {
+                    sample_bytes,
+                    piece_ticks,
+                })
+            }
+        };
+
+        TimedBlocks {
+            cut,
+            ..self.blocks(moved)
         }
     }
 
@@ -460,6 +488,52 @@ pub(crate) struct TimedBlock {
     pub(crate) keyframe: bool,
 }
 
+/// How the chunks of a track packed by chunks are cut into blocks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkCut {
+    sample_bytes: u32,
+    /// The ticks of the track's timescale that a cut block lasts
+    piece_ticks: u64,
+}
+
+impl ChunkCut {
+    /// The first block of `chunk`, and what is left of the chunk behind
+    /// it. A chunk shorter than two pieces is one block. A block is cut
+    /// between two samples
+    fn first_of(self, chunk: TickedBlock) -> (TickedBlock, Option<TickedBlock>) {
+        let sample_bytes = u64::from(self.sample_bytes.max(1));
+        let samples = chunk.size / sample_bytes;
+        // the samples of a piece, at the ticks a sample of the chunk lasts
+        let piece = match chunk.duration {
+            0 => 0,
+            ticks => u128::from(self.piece_ticks) * u128::from(samples) / u128::from(ticks),
+        };
+        let piece = u64::try_from(piece).unwrap_or(u64::MAX);
+        if piece == 0 || samples < piece.saturating_mul(2) {
+            return (chunk, None);
+        }
+
+        let size = piece * sample_bytes;
+        let duration = u128::from(chunk.duration) * u128::from(piece) / u128::from(samples);
+        // a part of the chunk's own duration
+        let duration = duration as u64;
+        let first = TickedBlock {
+            size,
+            duration,
+            ..chunk
+        };
+        let rest = TickedBlock {
+            offset: chunk.offset + size,
+            size: chunk.size - size,
+            decode_time: chunk.decode_time + duration,
+            duration: chunk.duration - duration,
+            ..chunk
+        };
+
+        (first, Some(rest))
+    }
+}
+
 /// The blocks a track's edit keeps, in decode order, on its clock
 #[derive(Debug, Clone)]
 pub(crate) struct TimedBlocks<'a> {
@@ -467,13 +541,28 @@ pub(crate) struct TimedBlocks<'a> {
     timescale: u32,
     /// The edit's shift and the move, in nanoseconds
     shift: i64,
+    /// How each chunk is cut into blocks. `None` leaves each whole
+    cut: Option<ChunkCut>,
+    /// What is left of the chunk being cut
+    rest: Option<TickedBlock>,
 }
 
 impl Iterator for TimedBlocks<'_> {
     type Item = TimedBlock;
 
     fn next(&mut self) -> Option<TimedBlock> {
-        let block = self.blocks.find(|block| block.size > 0)?;
+        let block = match self.rest.take() {
+            Some(rest) => rest,
+            None => self.blocks.find(|block| block.size > 0)?,
+        };
+        let block = match self.cut {
+            None => block,
+            Some(cut) => {
+                let (first, rest) = cut.first_of(block);
+                self.rest = rest;
+                first
+            }
+        };
 
         Some(TimedBlock {
             offset: block.offset,
@@ -485,6 +574,9 @@ impl Iterator for TimedBlocks<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.blocks.size_hint().1)
+        // a cut makes more blocks than the track has chunks
+        let most = self.blocks.size_hint().1.filter(|_| self.cut.is_none());
+
+        (0, most)
     }
 }

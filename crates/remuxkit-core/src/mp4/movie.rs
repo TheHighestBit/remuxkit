@@ -1,8 +1,10 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use super::boxes::{BoxPath, Container, Fields, FourCc, checked_children};
+use super::clock::{Move, Packing, TrackClock};
 use super::edits::{EditList, EditRefusal, parse_elst};
+use super::head::{Chapter, MOST_CHAPTER_NAME_BYTES, MovieHead, chapters};
 use super::sample_entry::{SampleDescriptions, SampleEntry, parse_stsd};
 use super::sample_tables::{SampleTables, parse_stbl};
 use super::top_level::{TopLevel, read_top_level};
@@ -20,6 +22,10 @@ pub(crate) struct Movie {
     pub(crate) matrix: [i32; 9],
     /// In `moov` order. A chapter track is left out
     pub(crate) tracks: Vec<Track>,
+    /// The first track that another names as its chapters
+    chapter_track: Option<Track>,
+    /// What `udta` says of the whole file
+    pub(crate) head: MovieHead,
     /// In bytes
     pub(crate) file_length: u64,
 }
@@ -144,6 +150,67 @@ impl Movie {
     pub(crate) fn track(&self, track_id: u32) -> Option<&Track> {
         (self.tracks.iter()).find(|track| track.header.track_id == track_id)
     }
+
+    /// The file's chapters, in the order of their times: those of `chpl`,
+    /// and without any the names of its chapter track, which are read from
+    /// `input`. mkvmerge takes them in that order too
+    /// (`r_qtmp4.cpp:1007-1037, 1191-1228`).
+    ///
+    /// A chapter of the track starts where the track's clock puts its
+    /// sample, after the track's edit list. One that the edit starts
+    /// before 0 starts at 0, and one that it ends there is left out.
+    /// mkvmerge counts each sample's own time. So does this where the
+    /// clock does not read the edit list. A sample of two bytes or fewer,
+    /// one of more bytes than a name takes, and one that does not read
+    /// whole make no chapter
+    pub(crate) fn chapters<R: Read + Seek>(&self, input: &mut R) -> Result<Vec<Chapter>, Mp4Error> {
+        let listed = self.head.chapter_list();
+        let Some(track) = self.chapter_track.as_ref().filter(|_| listed.is_empty()) else {
+            return Ok(listed);
+        };
+
+        let unedited;
+        let track = match track.refusal {
+            Some(Refusal::Edits(_)) => {
+                unedited = Track {
+                    edits: EditList::Absent,
+                    refusal: None,
+                    ..track.clone()
+                };
+                &unedited
+            }
+            _ => track,
+        };
+        let Ok(clock) = TrackClock::of(track, self.timescale, Packing::Samples) else {
+            return Ok(listed);
+        };
+
+        let mut names = Vec::new();
+        for block in clock.blocks(Move::default()) {
+            let ends = block.offset.saturating_add(block.size);
+            if block.size <= 2 || block.size > MOST_CHAPTER_NAME_BYTES || ends > self.file_length {
+                continue;
+            }
+
+            let shown_until = block.time.saturating_add_unsigned(block.duration);
+            if block.time < 0 && shown_until <= 0 {
+                continue;
+            }
+
+            let mut sample = vec![0; block.size as usize];
+            input.seek(SeekFrom::Start(block.offset))?;
+            input.read_exact(&mut sample)?;
+            // the name's length in two bytes, then the name
+            let length = usize::from(u16::from_be_bytes([sample[0], sample[1]]));
+            if let Some(name) = sample.get(2..2 + length) {
+                names.push((block.time.max(0).cast_unsigned(), name.to_vec()));
+            }
+        }
+
+        Ok(chapters(
+            names.iter().map(|(nanos, name)| (*nanos, name.as_slice())),
+        ))
+    }
 }
 
 fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
@@ -151,10 +218,6 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     let moov = Container::read(&top_level.movie, &path)?;
     if moov.first(b"mvex").is_some() {
         return Err(FileRefusal::Fragmented.into());
-    }
-
-    if moov.first(b"cmov").is_some() {
-        return Err(FileRefusal::CompressedMovie.into());
     }
 
     let mvhd_path = path.child(b"mvhd");
@@ -193,13 +256,18 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
         .flat_map(TrackReference::track_ids)
         .filter(|track_id| keys.contains(track_id))
         .collect();
-    tracks.retain(|track| !chapters.contains(&track.header.track_id));
+    let is_chapters = |track: &Track| chapters.contains(&track.header.track_id);
+    let chapter_track = tracks.iter().find(|track| is_chapters(track)).cloned();
+    tracks.retain(|track| !is_chapters(track));
+    let head = moov.first(b"udta").map(MovieHead::read);
 
     Ok(Movie {
         timescale,
         duration,
         matrix,
         tracks,
+        chapter_track,
+        head: head.unwrap_or_default(),
         file_length: top_level.file_length,
     })
 }

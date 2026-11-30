@@ -10,7 +10,7 @@ use muxkit::testing::{ebml_header, simple_tag, tag};
 use muxkit::{DocType, id};
 
 use super::tests::{comments, entry, file_with_t35_additions, film, job, kept, output, run};
-use super::{Mux, MuxError, MuxedTrack};
+use super::{Mux, MuxError, MuxedTrack, Source};
 use crate::spec::TrackSync;
 use crate::testing::{Element, cluster, matroska, simple_block};
 
@@ -177,7 +177,7 @@ fn of_two_files_blocks_at_one_time_the_earlier_tracks_goes_first_in_a_webm_outpu
     let extra = dir.path().join("dub.mka");
     std::fs::write(&extra, dub).unwrap();
     let mut job = webm_job(dir.path(), &film);
-    job.sources.push(extra);
+    job.sources.push(Source::Matroska(extra));
     // the dub ahead of the film's video
     job.tracks = vec![
         MuxedTrack {
@@ -342,7 +342,7 @@ fn a_webm_output_places_a_synced_track_and_a_track_of_an_extra_by_their_times() 
     let extra = dir.path().join("dub.mka");
     std::fs::write(&extra, dub).unwrap();
     let mut job = webm_job(dir.path(), &film_track_after_track());
-    job.sources.push(extra);
+    job.sources.push(Source::Matroska(extra));
     job.tracks = vec![
         kept(1, 101),
         MuxedTrack {

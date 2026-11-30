@@ -9,24 +9,61 @@ use super::{Step, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::extract::{Route, files_written, route};
-use crate::mux::{Mux, MuxedTrack};
+use crate::mux::{Mux, MuxedTrack, Source};
 use crate::plan::PlanContext;
-use crate::probe::{MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind};
 use crate::spec::{
     Destination, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync, attachment_name,
 };
 
+/// Whether one of the muxer's readers reads the file of `probe`: a
+/// Matroska file, or an MP4 file that remuxkit's MP4 reader reads
+fn read_by_the_muxer(probe: &MediaInfo) -> bool {
+    let container = &probe.container;
+
+    container.is_matroska() || (container.is_mp4() && container.mp4_reader_failure.is_none())
+}
+
+/// Whether the muxer takes `common`, a kept track of the file of `probe`,
+/// from the file. It takes a Matroska file's track by the TrackNumber of
+/// its entry, and an MP4 file's by its track_ID, which the probe gives as
+/// the number too.
+///
+/// Of an MP4 file it takes a track that remuxkit's MP4 reader serves, that
+/// has a block, whose tables agree, and that mkvmerge reads and writes
+/// right as well. The plan and verify expect of any other track what
+/// mkvmerge makes of it: a track it leaves out is warned of and not
+/// looked for, and one it would mislabel is read from a scratch file. Such
+/// a track keeps its job on mkvmerge
+// TODO: take each track the reader serves, once no MP4 job needs mkvmerge
+fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
+    if common.number.is_none() || !read_by_the_muxer(probe) {
+        return false;
+    }
+    if !probe.container.is_mp4() {
+        return true;
+    }
+
+    common.mp4.is_some_and(|facts| {
+        facts.extraction == Mp4Answer::Served
+            && facts.first_block_nanos.is_some()
+            && facts.table_mismatch.is_none()
+            && facts.unread_by_mkvmerge.is_none()
+            && facts.mkvmerge_mislabel.is_none()
+    })
+}
+
 /// Whether remuxkit's own muxer writes the output of `spec`. It does for a
-/// new Matroska or WebM file whose every kept track is a Matroska file's
-/// own, the input's or an extra's, as the file has it or with its times
-/// corrected. A converted or an encoded track and a track of a file that is
-/// no Matroska file keep the route they have
+/// new Matroska or WebM file whose every kept track is a Matroska or an
+/// MP4 file's own, the input's or an extra's, as the file has it or with
+/// its times corrected. A converted or an encoded track and a track of a
+/// file of another kind keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
     };
     // the input gives the output's title, chapters and attachments
-    if !input.container.is_matroska() {
+    if !read_by_the_muxer(input) {
         return false;
     }
     // the copy writes the file where it also converts or encodes for it
@@ -34,12 +71,11 @@ pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
         return false;
     }
 
-    // the muxer takes a track by the TrackNumber of its entry
     let numbered = |track: TrackRef| {
         let probe = probes.get(track.source);
-        let probe = probe.filter(|probe| probe.container.is_matroska());
-        let common = probe.and_then(|probe| probe.track(track.id));
-        !track.is_derived() && common.is_some_and(|(_, common)| common.number.is_some())
+        let common = probe.and_then(|probe| Some((probe, probe.track(track.id)?.1)));
+        !track.is_derived()
+            && common.is_some_and(|(probe, common)| taken_from_its_file(probe, common))
     };
     // a sync is the one transform the muxer makes itself
     let only_synced = |intents: &Intents| intents.clone().with_sync(None).is_empty();
@@ -266,9 +302,18 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         // output, is no change by that count. Each flag the spec sets
         // against the track's own is an edit of its entry all the same
         let mut entry = entries.remove(&track).unwrap_or_default();
+        // the entry the MP4 reader makes of a track states no flag, so
+        // each of the track's reads as its default there: a default track
+        // that is nothing else
+        let of_mp4 = probe.container.is_mp4();
         for flag in TrackFlag::ALL {
-            if let Some(set) = selection.flag(flag).filter(|set| flag.of(common) != *set) {
-                entry.flags.insert(flag.into(), set);
+            let wanted = selection.flag(flag).unwrap_or(flag.of(common));
+            let in_its_entry = match of_mp4 {
+                true => flag == TrackFlag::Default,
+                false => flag.of(common),
+            };
+            if wanted != in_its_entry {
+                entry.flags.insert(flag.into(), wanted);
             }
         }
         tracks.push(MuxedTrack {
@@ -320,8 +365,15 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
         writes.extend(files_written(&path, codec_id));
     }
 
+    let kind_of = |(source, path): (usize, &Path)| {
+        let probe = context.sources.get(source);
+        match probe.is_some_and(|probe| probe.container.is_mp4()) {
+            true => Source::Mp4(path.to_owned()),
+            false => Source::Matroska(path.to_owned()),
+        }
+    };
     let mux = Mux {
-        sources: spec.sources().map(Path::to_owned).collect(),
+        sources: spec.sources().enumerate().map(kind_of).collect(),
         output: output.to_owned(),
         webm: mkvmerge::wants_webm(spec.target()),
         tracks,
@@ -355,14 +407,17 @@ pub(crate) fn drawn_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mp4::SampleCountMismatch;
     use crate::ops::compile;
     use crate::ops::graph::anchor;
+    use crate::probe::{MkvmergeMislabel, Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
     use crate::spec::{
         AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit, Intents,
         TrackSelection, TrackSync, TrackTransform, VideoIntents,
     };
     use crate::testing::{
-        audio, dolby_vision_7, info, matroska_info, plan_context, subtitle, video,
+        audio, dolby_vision_7, info, matroska_info, mp4_extraction_facts, plan_context, subtitle,
+        video,
     };
 
     /// A video, two audio tracks and a subtitle track, numbered 1 to 4 with
@@ -814,6 +869,154 @@ mod tests {
             })
             .collect();
         assert_eq!(bounds, [4 * HELD_BUDGET]);
+    }
+
+    /// The probe of an MP4 file of a video and two audio tracks, each
+    /// under its track_ID as its number. remuxkit's MP4 reader serves each,
+    /// and mkvmerge reads and writes each right
+    fn mp4_film() -> MediaInfo {
+        let mut probe = info(vec![video(0), audio(1), audio(2)]);
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        for track in &mut probe.tracks {
+            let common = track.common_mut().unwrap();
+            common.number = Some(u64::from(common.index) + 1);
+            common.uid = None;
+            common.mp4 = Some(mp4_extraction_facts(Mp4Answer::Served));
+        }
+
+        probe
+    }
+
+    /// The muxer takes the tracks of an MP4 file that remuxkit's MP4 reader
+    /// serves, as the input's or as an extra's. A file the reader does not
+    /// read keeps mkvmerge, and so does a track the reader does not serve,
+    /// one without a block, one whose tables disagree, and one that
+    /// mkvmerge leaves out or would mislabel: the plan and verify still
+    /// expect of each what mkvmerge makes of it
+    #[test]
+    fn the_muxer_takes_the_tracks_of_an_mp4_that_its_reader_serves() {
+        let film = mp4_film();
+        let taken = |probe: &MediaInfo| {
+            let spec = RemuxSpec::keeping_all(probe, "in.mp4", "out.mkv");
+            muxes(&spec, std::slice::from_ref(probe))
+        };
+        assert!(taken(&film));
+
+        let with_facts = |change: &dyn Fn(&mut Mp4Facts)| {
+            let mut probe = film.clone();
+            change(probe.tracks[1].common_mut().unwrap().mp4.as_mut().unwrap());
+            probe
+        };
+        let refused = Mp4Answer::Refused(Mp4Refusal::NoTrack);
+        let disagreeing = SampleCountMismatch {
+            sized: 3,
+            timed: 2,
+            chunked: 3,
+        };
+        type Change<'c> = &'c dyn Fn(&mut Mp4Facts);
+        let kept_by_mkvmerge: [(&str, Change); 5] = [
+            ("the reader refuses it", &|facts| facts.extraction = refused),
+            ("it has no block", &|facts| facts.first_block_nanos = None),
+            ("its tables disagree", &|facts| {
+                facts.table_mismatch = Some(disagreeing)
+            }),
+            ("mkvmerge leaves it out", &|facts| {
+                facts.unread_by_mkvmerge = Some(UnreadByMkvmerge::WebVtt);
+            }),
+            ("mkvmerge would mislabel it", &|facts| {
+                facts.mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeAudio);
+            }),
+        ];
+        for (why, change) in kept_by_mkvmerge {
+            assert!(!taken(&with_facts(change)), "{why}");
+        }
+        // the track dropped, the job is the muxer's again
+        let mut dropped = RemuxSpec::keeping_all(&film, "in.mp4", "out.mkv");
+        dropped.tracks.remove(1);
+        let mislabelled = with_facts(&|facts| {
+            facts.mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeAudio);
+        });
+        assert!(muxes(&dropped, std::slice::from_ref(&mislabelled)));
+
+        let mut unread = film.clone();
+        unread.container.mp4_reader_failure = Some("the file is fragmented".to_owned());
+        assert!(!taken(&unread));
+
+        // an MP4 extra of a Matroska input, and a Matroska extra of an MP4
+        let matroska = self::film();
+        for (input, extra) in [(&matroska, &film), (&film, &matroska)] {
+            let mut spec = RemuxSpec::keeping_all(input, "in", "out.mkv");
+            spec.extras.push("extra".into());
+            spec.tracks
+                .push(TrackSelection::keeping_from(1, &extra.tracks[1]).unwrap());
+            let probes = [input.clone(), extra.clone()];
+            assert!(muxes(&spec, &probes));
+
+            let context = PlanContext {
+                sources: probes.to_vec(),
+                ..plan_context(input)
+            };
+            let graph = compile(&spec, &context, anchor(&spec));
+            let mut steps = graph.order().unwrap().into_iter();
+            let kinds = steps.find_map(|ix| match &graph[ix].step {
+                Step::Mux(mux) => Some(mux.sources.clone()),
+                _ => None,
+            });
+            let of_mp4 = |probe: &MediaInfo, path: &str| match probe.container.is_mp4() {
+                true => Source::Mp4(path.into()),
+                false => Source::Matroska(path.into()),
+            };
+            assert_eq!(
+                kinds.unwrap(),
+                [of_mp4(input, "in"), of_mp4(extra, "extra")]
+            );
+        }
+    }
+
+    /// The entry remuxkit's MP4 reader makes of a track states no flag, so
+    /// each flag reads as its default there: a default track, and nothing
+    /// else. The plan sets each flag that the output has otherwise, whether
+    /// the file has it so or the job asks for it. A drawn UID stands in for
+    /// the one an MP4 track does not have
+    #[test]
+    fn the_plan_sets_each_flag_of_an_mp4_track_that_is_not_its_entrys_default() {
+        let mut probe = mp4_film();
+        // the second audio track: not a default track, and a commentary
+        let common = probe.tracks[2].common_mut().unwrap();
+        common.default = false;
+        common.commentary = true;
+        probe.tracks[0].common_mut().unwrap().default = true;
+        probe.tracks[1].common_mut().unwrap().default = true;
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+        // the job makes the first audio track a forced one that is no default
+        spec.tracks[1].forced = Some(true);
+        spec.tracks[1].default = Some(false);
+
+        let tracks = super::tracks(&spec, &plan_context(&probe));
+        let flags: Vec<Vec<(muxkit::TrackFlag, bool)>> = (tracks.iter())
+            .map(|track| {
+                let mut flags: Vec<_> = track
+                    .entry
+                    .flags
+                    .iter()
+                    .map(|(f, set)| (*f, *set))
+                    .collect();
+                flags.sort_by_key(|(flag, _)| format!("{flag:?}"));
+                flags
+            })
+            .collect();
+        use muxkit::TrackFlag as Entry;
+        assert_eq!(
+            flags,
+            [
+                vec![],
+                vec![(Entry::Default, false), (Entry::Forced, true)],
+                vec![(Entry::Commentary, true), (Entry::Default, false)],
+            ]
+        );
+        let numbers: Vec<u64> = tracks.iter().map(|track| track.number).collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        assert!(tracks.iter().all(|track| track.drawn() && track.uid != 0));
     }
 
     /// The name of the output says which kind of file the mux writes: a

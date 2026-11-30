@@ -30,6 +30,7 @@ pub(crate) fn covers(input: &Path) -> Option<Vec<Attachment>> {
 /// among them, from 1, is the id of its attachment. `None` when the file is
 /// not MP4 or cannot be read
 pub(crate) fn mp4_cover_images(input: &Path) -> Option<Vec<ImgBuf>> {
+    // TODO: read the covers of a file whose `moov` is compressed
     let images_alone = ReadConfig {
         read_meta_items: true,
         read_image_data: true,

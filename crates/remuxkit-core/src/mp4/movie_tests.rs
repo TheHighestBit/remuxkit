@@ -299,7 +299,7 @@ fn a_track_that_another_names_as_its_chapters_is_left_out() {
 }
 
 #[test]
-fn a_fragmented_or_compressed_file_is_refused_by_name() {
+fn a_fragmented_file_is_refused_by_name() {
     let mut fragmented = Mp4File::new(vec![video(1, 3)]);
     fragmented.movie_boxes = vec![mp4_box(b"mvex", &mp4_full_box(b"trex", 0, 0, &[0; 20]))];
     assert!(matches!(
@@ -315,16 +315,6 @@ fn a_fragmented_or_compressed_file_is_refused_by_name() {
     assert!(matches!(
         read(&fragments),
         Err(Mp4Error::Refused(FileRefusal::Fragmented))
-    ));
-
-    let compressed = [
-        mp4_box(b"ftyp", b"qt  \0\0\0\0"),
-        mp4_box(b"moov", &mp4_box(b"cmov", &mp4_box(b"dcom", b"zlib"))),
-    ]
-    .concat();
-    assert!(matches!(
-        read(&compressed),
-        Err(Mp4Error::Refused(FileRefusal::CompressedMovie))
     ));
 }
 

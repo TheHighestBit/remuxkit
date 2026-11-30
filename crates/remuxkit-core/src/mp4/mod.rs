@@ -5,6 +5,7 @@ mod edits;
 mod enhancement_layer;
 mod entry;
 mod file_order;
+mod head;
 mod movie;
 mod payload;
 mod sample_entry;
@@ -26,6 +27,8 @@ mod ffmpeg_encode_times_tests;
 mod ffprobe_packets_tests;
 #[cfg(test)]
 mod file_order_tests;
+#[cfg(test)]
+mod head_tests;
 #[cfg(test)]
 mod mkvmerge_tests;
 #[cfg(test)]
@@ -50,7 +53,8 @@ pub(crate) use self::{
         Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, colr_colour, display_size,
         esds_object_type, projection_pose, specified_colour,
     },
-    file_order::{FileOrderReader, TrackBlocks},
+    file_order::{FileOrderReader, READ_BUFFER, TrackBlocks, buffer_of},
+    head::{Chapter, MovieHead},
     movie::{Movie, Refusal, Track},
     payload::PayloadChange,
     sample_tables::SampleCountMismatch,
@@ -82,6 +86,7 @@ pub(crate) enum FileRefusal {
     /// The file has `mvex` in its `moov`, or a top-level `moof`
     #[error("the file is fragmented")]
     Fragmented,
-    #[error("the file's moov box is compressed")]
+    /// A `cmov` whose `dcom` names another compressor than zlib
+    #[error("the file's moov box is compressed, and not with zlib")]
     CompressedMovie,
 }
