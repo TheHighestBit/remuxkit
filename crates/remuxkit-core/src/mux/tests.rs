@@ -14,7 +14,9 @@ use muxkit::{AddedAttachment, EntryEdits, MatroskaFile, id};
 
 use super::{Mux, MuxError, MuxedTrack, Source, mux};
 use crate::spec::Edit;
-use crate::testing::{Element, block_group, cluster, matroska, simple_block, track_entry, zlib};
+use crate::testing::{
+    self, Element, block_group, cluster, matroska, simple_block, track_entry, zlib,
+};
 
 /// ChapterUID and ChapterTimeStart, which a ChapterAtom has to have (RFC
 /// 9559, 5.1.7.1.4.1 and 5.1.7.1.4.2)
@@ -182,7 +184,12 @@ pub(super) fn job(dir: &Path, source: &[u8]) -> Mux {
 
 /// Runs `job`, and gives its warnings
 pub(super) fn run(job: &Mux) -> Result<Vec<String>, MuxError> {
-    mux(job, &mut |_| {}, &AtomicBool::new(false))
+    mux(
+        job,
+        &testing::ffmpeg(),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
 }
 
 pub(super) fn output(job: &Mux) -> MatroskaFile<File> {
@@ -830,6 +837,7 @@ fn a_mux_of_a_track_of_few_blocks_can_be_cancelled() {
     let cancel = AtomicBool::new(false);
     let result = mux(
         &job,
+        &testing::ffmpeg(),
         &mut |share| {
             if share >= 0.1 {
                 cancel.store(true, Relaxed);
@@ -851,7 +859,13 @@ fn a_mux_tells_its_progress() {
     let mut job = job(dir.path(), &long_film());
     job.tracks = vec![kept(1, 101), kept(2, 102)];
     let mut told = vec![0.0];
-    mux(&job, &mut |share| told.push(share), &AtomicBool::new(false)).unwrap();
+    mux(
+        &job,
+        &testing::ffmpeg(),
+        &mut |share| told.push(share),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
 
     assert_eq!(told.last(), Some(&1.0));
     assert!(told.len() > 10, "told of {} steps", told.len());

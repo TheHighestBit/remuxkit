@@ -5,7 +5,7 @@ use muxkit::AddedAttachment;
 
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
-use super::{Step, rewrite};
+use super::{Step, piped, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::extract::{Route, files_written, route};
@@ -17,18 +17,25 @@ use crate::spec::{
 };
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
-/// Matroska file, or an MP4 file that remuxkit's MP4 reader reads, flat or
-/// fragmented
+/// Matroska file, an MP4 file that remuxkit's MP4 reader reads, flat or
+/// fragmented, or a file of a kind that ffmpeg's pipe carries
 fn read_by_the_muxer(probe: &MediaInfo) -> bool {
     let container = &probe.container;
+    let by_a_reader =
+        container.is_matroska() || (container.is_mp4() && container.mp4_reader_failure.is_none());
 
-    container.is_matroska() || (container.is_mp4() && container.mp4_reader_failure.is_none())
+    by_a_reader || piped::carries_file(probe)
 }
 
-/// The number the muxer takes `common` by, a track of a file one of its
-/// readers reads: the TrackNumber of a Matroska file's entry, and the
-/// track_ID of an MP4 file's track
-fn number_in_its_file(common: &TrackCommon) -> Option<u64> {
+/// The number the muxer takes `common` by, a track of the file of `probe`,
+/// which one of its readers reads: the TrackNumber of a Matroska file's
+/// entry, the track_ID of an MP4 file's track, and the stream's index in a
+/// file that ffmpeg's pipe carries
+fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
+    if piped::carries_file(probe) {
+        return Some(common.index.into());
+    }
+
     let of_fragmented = common.fragmented.map(|track| track.track_id.into());
 
     common.number.or(of_fragmented)
@@ -44,11 +51,17 @@ fn number_in_its_file(common: &TrackCommon) -> Option<u64> {
 /// right as well. The plan and verify expect of any other track what
 /// mkvmerge makes of it: a track it leaves out is warned of and not
 /// looked for, and one it would mislabel is read from a scratch file. Such
-/// a track keeps its job on mkvmerge
+/// a track keeps its job on mkvmerge.
+///
+/// Of a file that ffmpeg's pipe carries it takes each track of a codec the
+/// pipe was tested with
 // TODO: take each track the reader serves, once no MP4 job needs mkvmerge
 fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
-    if number_in_its_file(common).is_none() || !read_by_the_muxer(probe) {
+    if number_in_its_file(probe, common).is_none() || !read_by_the_muxer(probe) {
         return false;
+    }
+    if piped::carries_file(probe) {
+        return piped::carries(probe, common);
     }
     if !probe.container.is_mp4() {
         return true;
@@ -65,9 +78,10 @@ fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
 
 /// Whether remuxkit's own muxer writes the output of `spec`. It does for a
 /// new Matroska or WebM file whose every kept track is a Matroska or an
-/// MP4 file's own, the input's or an extra's, as the file has it or with
-/// its times corrected. A converted or an encoded track and a track of a
-/// file of another kind keep the route they have
+/// MP4 file's own, or one of a file that ffmpeg's pipe carries, the input's
+/// or an extra's, as the file has it or with its times corrected. A
+/// converted or an encoded track and a track of a file of another kind
+/// keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
@@ -288,7 +302,7 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         };
         let common = probe.track(selection.id);
         let Some((kind, common, number)) =
-            common.and_then(|(kind, c)| Some((kind, c, number_in_its_file(c)?)))
+            common.and_then(|(kind, c)| Some((kind, c, number_in_its_file(probe, c)?)))
         else {
             continue;
         };
@@ -315,11 +329,16 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         let mut entry = entries.remove(&track).unwrap_or_default();
         // the entry the MP4 reader makes of a track states no flag, so
         // each of the track's reads as its default there: a default track
-        // that is nothing else
-        let of_mp4 = probe.container.is_mp4();
+        // that is nothing else. So does the entry of a track of ffmpeg's
+        // pipe. Such a track is a default track unless the spec says
+        // otherwise, as mkvmerge writes it: none of the pipe's kinds of
+        // file says which of its tracks is one
+        let piped = piped::carries_file(probe);
+        let states_no_flag = probe.container.is_mp4() || piped;
         for flag in TrackFlag::ALL {
-            let wanted = selection.flag(flag).unwrap_or(flag.of(common));
-            let in_its_entry = match of_mp4 {
+            let own = flag.of(common) || (piped && flag == TrackFlag::Default);
+            let wanted = selection.flag(flag).unwrap_or(own);
+            let in_its_entry = match states_no_flag {
                 true => flag == TrackFlag::Default,
                 false => flag.of(common),
             };
@@ -376,12 +395,12 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
         writes.extend(files_written(&path, codec_id));
     }
 
-    let kind_of = |(source, path): (usize, &Path)| {
-        let probe = context.sources.get(source);
-        match probe.is_some_and(|probe| probe.container.is_mp4()) {
-            true => Source::Mp4(path.to_owned()),
-            false => Source::Matroska(path.to_owned()),
+    let kind_of = |(source, path): (usize, &Path)| match context.sources.get(source) {
+        Some(probe) if piped::carries_file(probe) => {
+            Source::Remuxed(piped::remuxing(spec, probe, source, path))
         }
+        Some(probe) if probe.container.is_mp4() => Source::Mp4(path.to_owned()),
+        _ => Source::Matroska(path.to_owned()),
     };
     let mux = Mux {
         sources: spec.sources().enumerate().map(kind_of).collect(),

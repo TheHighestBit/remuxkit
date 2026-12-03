@@ -5,6 +5,7 @@ mod matroska_hevc;
 mod mp4_boxes;
 mod mp4_edit_shapes;
 mod mp4_entries;
+mod mpeg_ts;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,10 @@ pub use mp4_edit_shapes::{Mp4EditShapes, beside_primed_aac};
 pub use mp4_entries::{
     alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
     timed_text_sample, wave,
+};
+pub use mpeg_ts::{
+    TS_AC3, TS_HEVC, TS_PGS, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TS_VIDEO_STREAM, TsStream,
+    TsUnit, hdmv_mpeg_ts, mpeg_ts,
 };
 pub use muxkit::testing::{
     Element, block, block_group, cluster, matroska, seek_head, simple_block, track_entry, zlib,

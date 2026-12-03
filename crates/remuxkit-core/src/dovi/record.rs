@@ -68,6 +68,27 @@ impl Record {
     }
 }
 
+/// `record`, the data of a block addition mapping of `id_type`, as
+/// mkvmerge writes a Dolby Vision record: the version, the profile, the
+/// level, the three flags and the compatibility id, and zeros after them.
+/// `None` for a mapping of another type, and for a record that is too
+/// short to hold the id.
+///
+/// ffmpeg passes on the bits after the id as it reads them. An MPEG-TS
+/// file's descriptor may hold ones there, which the record gives a
+/// meaning that the descriptor did not
+pub(crate) fn record_as_mkvmerge_writes_it(id_type: u64, record: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(id_type, DVCC | DVVC) || record.len() < 5 {
+        return None;
+    }
+
+    let mut plain = vec![0; record.len()];
+    plain[..4].copy_from_slice(&record[..4]);
+    plain[4] = record[4] & 0xF0;
+
+    Some(plain)
+}
+
 /// What a pass with `dolby_vision` and `hdr10plus` makes of `video`'s
 /// block addition mappings. The pass writes a track of `codec`. `None`
 /// when the profile of the RPUs it writes is unknown, which an RPU file
@@ -288,6 +309,28 @@ mod tests {
     const PQ: [u64; 3] = [9, 9, 16];
     const HLG: [u64; 3] = [9, 9, 18];
     const SDR: [u64; 3] = [1, 1, 1];
+
+    /// The record ffmpeg wrote of a transport stream's descriptor, and the
+    /// one mkvmerge wrote of the same file: profile 8, level 10, with RPUs
+    /// and a base layer, compatibility id 1 [measured]
+    #[test]
+    fn a_record_has_zeros_after_its_compatibility_id_as_mkvmerge_writes_it() {
+        let mut of_ffmpeg = [0u8; 24];
+        of_ffmpeg[..5].copy_from_slice(&[0x01, 0x00, 0x10, 0x55, 0x1C]);
+        let mut of_mkvmerge = [0u8; 24];
+        of_mkvmerge[..5].copy_from_slice(&[0x01, 0x00, 0x10, 0x55, 0x10]);
+
+        for id_type in [DVCC, DVVC] {
+            let plain = record_as_mkvmerge_writes_it(id_type, &of_ffmpeg);
+            assert_eq!(plain.as_deref(), Some(&of_mkvmerge[..]));
+            let same = record_as_mkvmerge_writes_it(id_type, &of_mkvmerge);
+            assert_eq!(same.as_deref(), Some(&of_mkvmerge[..]));
+        }
+        // a mapping of another type is no record, and neither are bytes
+        // that end ahead of the id
+        assert_eq!(record_as_mkvmerge_writes_it(ITU_T_T35, &of_ffmpeg), None);
+        assert_eq!(record_as_mkvmerge_writes_it(DVVC, &of_ffmpeg[..4]), None);
+    }
 
     /// A picture of `width` × `height`, a frame each `duration` ns, whose
     /// header gives the primaries, matrix and transfer of `colour`

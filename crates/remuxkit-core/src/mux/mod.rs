@@ -3,6 +3,13 @@
 mod mp4;
 #[cfg(test)]
 mod mp4_tests;
+mod piped;
+#[cfg(test)]
+mod piped_head_tests;
+#[cfg(test)]
+mod piped_tests;
+#[cfg(test)]
+mod piped_times_tests;
 mod queue;
 #[cfg(test)]
 mod several_sources_tests;
@@ -30,6 +37,8 @@ use muxkit::{
 };
 
 use self::mp4::{Asked, Mp4Track};
+pub(crate) use self::piped::Remuxing;
+use self::piped::{AskedOfPipe, PipedFile};
 use self::queue::{Lanes, Turn};
 use self::sync::{SyncedPackets, stretched_nanos};
 use self::tap::Tap;
@@ -41,6 +50,7 @@ use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::mp4::Movie;
 use crate::spec::{Edit, TrackSync};
+use crate::tools::ToolProgram;
 use crate::watched::{Watch, Watched, heard_a_cancel};
 
 /// The write buffer of the output
@@ -67,28 +77,39 @@ pub(crate) enum Source {
     Matroska(PathBuf),
     /// An MP4 file that remuxkit's MP4 reader reads
     Mp4(PathBuf),
+    /// A file of another kind, which ffmpeg writes as Matroska on a pipe
+    Remuxed(Remuxing),
 }
 
 impl Source {
     pub(crate) fn path(&self) -> &Path {
         match self {
             Source::Matroska(path) | Source::Mp4(path) => path,
+            Source::Remuxed(remuxing) => &remuxing.path,
         }
     }
 
     fn is_mp4(&self) -> bool {
         matches!(self, Source::Mp4(_))
     }
+
+    fn remuxing(&self) -> Option<&Remuxing> {
+        match self {
+            Source::Remuxed(remuxing) => Some(remuxing),
+            Source::Matroska(_) | Source::Mp4(_) => None,
+        }
+    }
 }
 
-/// A new Matroska or WebM file of tracks of Matroska and MP4 files, each
-/// as its file has it or with its times corrected
+/// A new Matroska or WebM file of tracks of Matroska and MP4 files and of
+/// files ffmpeg reads, each as its file has it or with its times corrected
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mux {
     /// The files the tracks are read from: the input, then the job's
     /// extras in their order. The title, the chapters, the attachments
     /// and the tags of the whole file are the input's, and so is the
-    /// TimestampScale where the input is a Matroska file
+    /// TimestampScale where the input is a Matroska file. An input that
+    /// ffmpeg reads gives them with its kept tracks, and none without one
     pub(crate) sources: Vec<Source>,
     pub(crate) output: PathBuf,
     /// Whether the output is a WebM file. Its blocks then lie in the order
@@ -123,6 +144,11 @@ impl Mux {
     fn reads_mp4(&self, source: usize) -> bool {
         self.sources.get(source).is_some_and(Source::is_mp4)
     }
+
+    /// What ffmpeg's pipe of `source` takes, where ffmpeg reads the file
+    fn remuxing(&self, source: usize) -> Option<&Remuxing> {
+        self.sources.get(source).and_then(Source::remuxing)
+    }
 }
 
 /// A track that the output keeps
@@ -130,7 +156,8 @@ impl Mux {
 pub(crate) struct MuxedTrack {
     /// The file it is read from, by its place among the job's sources
     pub(crate) source: usize,
-    /// The TrackNumber of its entry in its file
+    /// The TrackNumber of its entry in its file. The track_ID of an MP4
+    /// file's track, and the stream's index in a file ffmpeg reads
     pub(crate) number: u64,
     /// The track as messages name it, such as `2` or `A0`
     pub(crate) label: String,
@@ -268,7 +295,10 @@ enum ReadBy {
 /// it.
 ///
 /// Each kept track of an MP4 file has a reader of its own too
-/// (`Mp4Track`)
+/// (`Mp4Track`).
+///
+/// A read of a file that ffmpeg reads is an ffmpeg of its own, which
+/// writes the read's tracks on a pipe (`PipedFile`)
 struct Reader<'w, 'a, 'm> {
     file: Reading<'w, 'a, 'm>,
     /// The file it reads, by its place among the job's sources
@@ -287,20 +317,28 @@ struct Reader<'w, 'a, 'm> {
 enum Reading<'w, 'a, 'm> {
     Matroska(Box<MatroskaFile<Watched<'w, 'a>>>),
     Mp4(Box<Mp4Track<'w, 'a, 'm>>),
+    Piped(Box<PipedFile<'w, 'a>>),
 }
 
 impl<'w, 'a> Reading<'w, 'a, '_> {
     fn matroska(&self) -> Option<&MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_ref()),
-            Reading::Mp4(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) => None,
         }
     }
 
     fn matroska_mut(&mut self) -> Option<&mut MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_mut()),
-            Reading::Mp4(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) => None,
+        }
+    }
+
+    fn piped(&self) -> Option<&PipedFile<'w, 'a>> {
+        match self {
+            Reading::Piped(file) => Some(file.as_ref()),
+            Reading::Matroska(_) | Reading::Mp4(_) => None,
         }
     }
 
@@ -309,11 +347,13 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
         match self {
             Reading::Matroska(file) => file.len(),
             Reading::Mp4(track) => track.file_length(),
+            Reading::Piped(file) => file.file_length(),
         }
     }
 
     /// Whether the read met a block before 0 that it did not look for. An
-    /// MP4 track's times are moved to 0 ahead of its read
+    /// MP4 track's times are moved to 0 ahead of its read, and the read of
+    /// a pipe leaves out what its move puts before 0
     fn met_a_block_before_0(&self) -> bool {
         self.matroska()
             .is_some_and(MatroskaFile::met_a_block_before_0)
@@ -332,6 +372,10 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let time = track.next_time();
                 time.map_err(|error| of_source(job, source, error))
             }
+            Reading::Piped(file) => {
+                let time = file.next_time();
+                time.map_err(|error| of_source(job, source, error))
+            }
         }
     }
 
@@ -345,6 +389,10 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             Reading::Mp4(track) => {
                 let number = track.number();
                 Ok(self.next_time(job, source)?.map(|_| number))
+            }
+            Reading::Piped(file) => {
+                let number = file.next_track();
+                number.map_err(|error| of_source(job, source, error))
             }
         }
     }
@@ -366,6 +414,10 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let next = next.map_err(|error| of_source(job, source, error))?;
                 Ok(next.map(|packet| (number, packet)))
             }
+            Reading::Piped(file) => {
+                let next = file.next_packet();
+                next.map_err(|error| of_source(job, source, error))
+            }
         }
     }
 
@@ -377,6 +429,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 met.iter().map(ToString::to_string).collect()
             }
             Reading::Mp4(track) => track.take_warnings(),
+            Reading::Piped(file) => file.take_warnings(),
         }
     }
 }
@@ -467,11 +520,15 @@ impl Written {
 /// The job's input, which gives the output its title, its chapters, its
 /// tags and its attachments
 enum Input<'r, 'w, 'a, 'm> {
-    /// A Matroska file that a reader of the job reads
+    /// A Matroska file that a reader of the job reads, or a file that
+    /// ffmpeg reads for one
     OfAReader,
     /// A Matroska file no track of which is kept, opened for its head
     Alone(&'r mut MatroskaFile<Watched<'w, 'a>>),
     Mp4(&'m Movie),
+    /// A file that ffmpeg reads, no track of which is kept. No ffmpeg
+    /// reads it, and the output takes nothing of it
+    Unread,
 }
 
 /// What a job's output starts with
@@ -562,6 +619,24 @@ fn named_tracks(job: &Mux, source: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// What the head that `reader` read names the tracks of its file by, each
+/// with the TrackUID the output gives that track. The head of ffmpeg's
+/// stream names the tracks of that stream alone, by the UIDs ffmpeg gave
+/// them
+fn named_by(job: &Mux, reader: &Reader<'_, '_, '_>) -> Vec<(u64, u64)> {
+    let Some(file) = reader.file.piped() else {
+        return named_tracks(job, reader.source);
+    };
+    let of_source = job
+        .tracks
+        .iter()
+        .filter(|track| track.source == reader.source);
+
+    of_source
+        .filter_map(|track| Some((file.uid_in_stream(track.number)?, track.uid)))
+        .collect()
+}
+
 /// The head of `job`'s output, read from `readers`: the title, the kept
 /// tracks' entries under the plan's edits, the input's chapters and tags
 /// without what names a dropped track, the tags of each extra's kept
@@ -581,10 +656,18 @@ fn start<'a, 'w, 'p>(
         Input::Alone(file) => (file.info().title.clone(), Some(file.info().timestamp_scale)),
         Input::OfAReader => {
             let reader = readers.iter().find(|reader| reader.source == 0);
-            let file = reader.and_then(|reader| reader.file.matroska());
-            let info = file.ok_or_else(no_input)?.info();
-            (info.title.clone(), Some(info.timestamp_scale))
+            match reader.map(|reader| &reader.file) {
+                Some(Reading::Matroska(file)) => {
+                    let info = file.info();
+                    (info.title.clone(), Some(info.timestamp_scale))
+                }
+                // ffmpeg's stream counts in milliseconds, whatever the
+                // file counts in
+                Some(Reading::Piped(file)) => (file.info().title.clone(), None),
+                Some(Reading::Mp4(_)) | None => return Err(no_input()),
+            }
         }
+        Input::Unread => (None, None),
     };
     let mut options = MuxerOptions::new(crate::APP);
     let title = match &job.title {
@@ -673,6 +756,7 @@ fn start<'a, 'w, 'p>(
                 entry.cloned().ok_or_else(gone)?
             }
             Reading::Mp4(of_track) => of_track.entry().clone(),
+            Reading::Piped(file) => file.entry(track.number).cloned().ok_or_else(gone)?,
         };
         // the file of the track's packets holds them under the entry its
         // reader gives
@@ -755,18 +839,36 @@ fn start<'a, 'w, 'p>(
         let reader = readers.iter().find(|reader| reader.source == source);
         let file = reader.and_then(|reader| reader.file.matroska());
         if let Some(tags) = file.and_then(MatroskaFile::tags) {
-            tags_of_extras.push((source, tags.clone()));
+            tags_of_extras.push((source, named_tracks(job, source), tags.clone()));
+        }
+    }
+    // each read of a file by ffmpeg has the tags of its own tracks. The
+    // first read of the input gives the input's tags, further down
+    for (place, reader) in readers.iter().enumerate() {
+        let first_of_input = reader.source == 0 && readers[..place].iter().all(|r| r.source != 0);
+        let tags = reader.file.piped().and_then(PipedFile::tags);
+        if let Some(tags) = tags.filter(|_| !first_of_input) {
+            tags_of_extras.push((reader.source, named_by(job, reader), tags.clone()));
         }
     }
 
+    // the chapters and the tags of an input that ffmpeg reads, which the
+    // first read of it has ahead of its packets
+    let of_input = readers.iter().find(|reader| reader.source == 0);
+    let named_in_input = of_input.map(|reader| named_by(job, reader));
+    let piped = of_input.and_then(|reader| reader.file.piped());
+    let of_pipe = piped.map(|file| (file.chapters().cloned(), file.tags().cloned()));
+    let (chapters_of_pipe, tags_of_pipe) = of_pipe.unwrap_or_default();
     let (mut input, movie) = match input {
         Input::Alone(file) => (Some(file), None),
         Input::Mp4(movie) => (None, Some(movie)),
+        Input::OfAReader if piped.is_some() => (None, None),
         Input::OfAReader => {
             let reader = readers.iter_mut().find(|reader| reader.source == 0);
             let file = reader.and_then(|reader| reader.file.matroska_mut());
             (Some(file.ok_or_else(no_input)?), None)
         }
+        Input::Unread => (None, None),
     };
     let kept_files = attachments(job, input.as_deref_mut(), &mut head, &mut warnings)?;
     if movie.is_some() {
@@ -775,7 +877,7 @@ fn start<'a, 'w, 'p>(
 
     // what names a track names it by the UID it has in its file. A track
     // whose UID the output changes is named by the new one
-    let named = named_tracks(job, 0);
+    let named = named_in_input.unwrap_or_else(|| named_tracks(job, 0));
     let kept_uids: Vec<u64> = named.iter().map(|(named, _)| *named).collect();
     let changed = |named: &[(u64, u64)]| -> Vec<(u64, u64)> {
         let changed = named.iter().filter(|(named, given)| named != given);
@@ -792,6 +894,7 @@ fn start<'a, 'w, 'p>(
         None => None,
     };
     let of_file = input.as_deref().and_then(MatroskaFile::chapters);
+    let of_file = of_file.or(chapters_of_pipe.as_ref());
     let chapters = of_file.filter(|_| job.keep_chapters).cloned().or(of_movie);
     if let Some(mut chapters) = chapters {
         let mut edit = || {
@@ -817,7 +920,7 @@ fn start<'a, 'w, 'p>(
         None => None,
     };
     let of_file = input.as_deref().and_then(MatroskaFile::tags);
-    let tags = of_file.or(of_movie.as_ref());
+    let tags = of_file.or(tags_of_pipe.as_ref()).or(of_movie.as_ref());
     let tags = tags.map(Tags::data).unwrap_or_default();
     for tag in children(tags).unwrap_or_default() {
         let edited = Tags::from_source(tag.bytes).and_then(|mut tag| {
@@ -843,8 +946,7 @@ fn start<'a, 'w, 'p>(
         }
     }
 
-    for (source, tags) in tags_of_extras {
-        let named = named_tracks(job, source);
+    for (source, named, tags) in tags_of_extras {
         let uids: Vec<u64> = named.iter().map(|(named, _)| *named).collect();
         for tag in children(tags.data()).unwrap_or_default() {
             let of_tracks = Tags::from_source(tag.bytes).and_then(|tag| {
@@ -1042,6 +1144,7 @@ fn attachments(
 /// mkvmerge wrote the file as far as that frame. The track can be dropped
 pub(crate) fn mux(
     job: &Mux,
+    ffmpeg: &ToolProgram,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, MuxError> {
@@ -1057,7 +1160,7 @@ pub(crate) fn mux(
     // most
     let mut how = How::default();
     for _ in 0..job.sources.len() + 2 {
-        match written(job, progress, cancel, &how)? {
+        match written(job, ffmpeg, progress, cancel, &how)? {
             Ended::Whole(warnings) => return Ok(warnings),
             Ended::AtABlockBefore0 => how.looked = true,
             Ended::AtACuePointAstray(source) => how.walked.push(source),
@@ -1093,9 +1196,11 @@ enum Ended {
 }
 
 /// Writes the output of `job` in one pass over its sources, which reads
-/// them as `how` says
+/// them as `how` says. `ffmpeg` reads the sources that neither of
+/// remuxkit's readers reads
 fn written(
     job: &Mux,
+    ffmpeg: &ToolProgram,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
     how: &How,
@@ -1111,7 +1216,7 @@ fn written(
         let (file_len, file) = opened.map_err(|error| of_source(job, *source, error))?;
         // a file that two readers read through counts twice
         len = len.saturating_add(file_len);
-        files.push(file);
+        files.push((file, file_len));
     }
     // the `moov` of each MP4 source, which its tracks' readers read by.
     // The input's is read whether a track of it is kept or not
@@ -1156,14 +1261,27 @@ fn written(
 
     // each reader buffers its own reads
     let mut readers = Vec::with_capacity(files.len());
-    for (file, (source, read_by)) in files.into_iter().zip(read_by) {
+    for ((file, file_len), (source, read_by)) in files.into_iter().zip(read_by) {
         let of_track = match read_by {
             ReadBy::Track(place) => of_mp4.get_mut(place).and_then(Option::take),
             ReadBy::TheFile | ReadBy::Sync(_) => None,
         };
-        let reading = match of_track {
-            Some(track) => Reading::Mp4(Box::new(track)),
-            None => {
+        let reading = match (of_track, job.remuxing(source)) {
+            (Some(track), _) => Reading::Mp4(Box::new(track)),
+            (None, Some(remuxing)) => {
+                let own = (job.tracks.iter().enumerate())
+                    .filter(|(place, _)| reader_of(job, *place) == (source, read_by));
+                let asked: Vec<AskedOfPipe> = own
+                    .map(|(_, track)| AskedOfPipe {
+                        stream: track.number,
+                        label: &track.label,
+                    })
+                    .collect();
+                let opened = PipedFile::open(ffmpeg, remuxing, &asked, file_len, &watch);
+                let opened = opened.map_err(|error| of_source(job, source, error))?;
+                Reading::Piped(Box::new(opened))
+            }
+            (None, None) => {
                 let opened = MatroskaFile::open(Watched::new(file, &watch));
                 let opened = opened.map_err(|error| of_source(job, source, error))?;
                 Reading::Matroska(Box::new(opened))
@@ -1181,7 +1299,8 @@ fn written(
     // the input gives the title, the chapters, the tags and the
     // attachments, whether a track of it is kept or not
     let of_a_reader = readers.iter().any(|reader| reader.source == 0);
-    let mut input_alone = match of_a_reader || job.reads_mp4(0) {
+    let piped = job.remuxing(0).is_some();
+    let mut input_alone = match of_a_reader || job.reads_mp4(0) || piped {
         true => None,
         false => {
             let input = Watched::new(File::open(job.input())?, &watch);
@@ -1191,7 +1310,8 @@ fn written(
     let input = match (movies.first().and_then(Option::as_ref), &mut input_alone) {
         (Some(movie), _) => Input::Mp4(movie),
         (None, Some(file)) => Input::Alone(file),
-        (None, None) => Input::OfAReader,
+        (None, None) if of_a_reader => Input::OfAReader,
+        (None, None) => Input::Unread,
     };
     let Start {
         head,
@@ -1418,8 +1538,13 @@ fn turn_of(
 }
 
 /// `mux` as a step of a job
-pub(crate) fn run(job: &Mux, sink: &Sink) -> Result<JobOutcome, JobError> {
-    match mux(job, &mut |share| sink.progress(share), sink.cancel()) {
+pub(crate) fn run(job: &Mux, ffmpeg: &ToolProgram, sink: &Sink) -> Result<JobOutcome, JobError> {
+    match mux(
+        job,
+        ffmpeg,
+        &mut |share| sink.progress(share),
+        sink.cancel(),
+    ) {
         Ok(warnings) => Ok(job_outcome(warnings, sink)),
         Err(MuxError::Cancelled) => Err(JobError::Cancelled),
         Err(MuxError::Io(error)) => Err(JobError::MuxIo(error)),

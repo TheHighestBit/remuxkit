@@ -47,7 +47,7 @@ impl<'a> Watch<'a> {
     }
 
     /// Fails once the step is cancelled
-    fn hear(&self) -> io::Result<()> {
+    pub(crate) fn hear(&self) -> io::Result<()> {
         match self.cancel.load(Relaxed) {
             true => Err(io::Error::other(CancelHeard)),
             false => Ok(()),
@@ -56,7 +56,7 @@ impl<'a> Watch<'a> {
 
     /// Tells that a read came `bytes` further into its file than any
     /// before it
-    fn tell(&self, bytes: u64) {
+    pub(crate) fn tell(&self, bytes: u64) {
         let told = self.told.get().saturating_add(bytes);
         self.told.set(told);
         self.progress.borrow_mut().at(told);

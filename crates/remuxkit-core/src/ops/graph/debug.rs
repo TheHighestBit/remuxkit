@@ -13,7 +13,7 @@ use crate::extract::SourceContainer;
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
-use crate::mux::Mux;
+use crate::mux::{Mux, Source};
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, TrackRef, VideoCodec};
@@ -440,6 +440,26 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
     }
     if !mux.keep_chapters {
         lines.push("no chapters".to_owned());
+    }
+
+    for (source, file) in mux.sources.iter().enumerate() {
+        let Source::Remuxed(remuxing) = file else {
+            continue;
+        };
+        let mut line = match source {
+            0 => "the input read by ffmpeg".to_owned(),
+            source => format!("file {} read by ffmpeg", TrackRef::source_label(source)),
+        };
+        if remuxing.moved_nanos != 0 {
+            line.push_str(&format!(
+                ", moved by {} ms",
+                remuxing.moved_nanos / 1_000_000
+            ));
+        }
+        for option in &remuxing.input_options {
+            line.push_str(&format!(" {option}"));
+        }
+        lines.push(line);
     }
 
     for (place, track) in mux.tracks.iter().enumerate() {

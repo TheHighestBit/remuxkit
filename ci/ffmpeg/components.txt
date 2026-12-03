@@ -170,7 +170,9 @@ bsf hevc_metadata
 bsf filter_units
 bsf av1_metadata
 bsf hevc_mp4toannexb
-bsf extract_extradata windows,linux  # av1_qsv looks it up by name
+# libavformat looks it up by name for the CodecPrivate of a transport
+# stream's H.264 or HEVC, and av1_qsv does
+bsf extract_extradata
 
 hwaccel cuda windows,linux
 hwaccel d3d11va windows

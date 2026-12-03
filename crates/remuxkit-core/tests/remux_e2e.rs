@@ -1496,3 +1496,84 @@ async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A transport stream goes through ffmpeg's pipe into remuxkit's muxer.
+/// The output starts with the earlier of its two tracks, and the other
+/// starts as much later as the file has it
+#[tokio::test]
+async fn a_transport_stream_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::testing::{
+        TS_AC3, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TsStream, TsUnit, ffmpeg_to_file, mpeg_ts,
+    };
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("transport-stream");
+    // a second of AC-3 at 192 kb/s and 48 kHz: frames of 768 bytes that
+    // last 32 ms, 2880 ticks of the stream's clock (ATSC A/52, table 5.18)
+    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+    let ac3 = ffmpeg_to_file(
+        &dir,
+        "tone.ac3",
+        &[
+            "-f", "lavfi", "-i", tone, "-ac", "2", "-c:a", "ac3", "-b:a", "192k", "-f", "ac3",
+        ],
+    );
+    let bytes = std::fs::read(ac3).unwrap();
+    let frames: Vec<&[u8]> = bytes.chunks(768).collect();
+    let stream = |pid: u16, start: u64| TsStream {
+        pid,
+        stream_type: TS_AC3,
+        stream_id: TS_PRIVATE_STREAM_1,
+        language: None,
+        units: (frames.iter().enumerate())
+            .map(|(n, frame)| TsUnit::at(start + n as u64 * 2880, frame.to_vec()))
+            .collect(),
+    };
+    // 10 s into the stream's clock, and a tenth of a second later
+    let start = 10 * TS_TICKS_PER_SECOND;
+    let input = dir.join("in.ts");
+    let file = mpeg_ts(&[stream(0x100, start + 9_000), stream(0x101, start)]);
+    std::fs::write(&input, file).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("mpegts"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let mut first: [Option<Duration>; 2] = [None; 2];
+    let mut counted = [0usize; 2];
+    while let Some((number, packet)) = written.next_packet().unwrap() {
+        let track = (number - 1) as usize;
+        first[track].get_or_insert(packet.time);
+        counted[track] += 1;
+    }
+    assert_eq!(counted, [frames.len(); 2]);
+    // to the millisecond: the output counts in the ticks of its sound
+    let millis = |time: Option<Duration>| (time.unwrap().as_micros() + 500) / 1000;
+    assert_eq!([millis(first[0]), millis(first[1])], [100, 0]);
+}

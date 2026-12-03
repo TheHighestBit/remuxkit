@@ -3,7 +3,7 @@ use muxkit::id;
 use muxkit::{BlockAdditionMapping, MappingEdits};
 
 use super::entry::{AudioFacts, Colour, MatroskaEntry, MediaFacts, VideoFacts, specified_colour};
-use crate::languages::{self, LanguageTag};
+use crate::languages;
 use crate::probe::ProjectionPose;
 
 /// Matroska's Range of limited and of full range video
@@ -48,7 +48,7 @@ impl MatroskaEntry {
         write_uint(&mut data, id::TRACK_TYPE, self.track_type());
         write_uint(&mut data, id::FLAG_LACING, 0);
         let language = self.language.as_deref().unwrap_or(UNDETERMINED);
-        let (iso_639_2, bcp_47) = language_forms(language);
+        let (iso_639_2, bcp_47) = languages::matroska_forms(language);
         write_element(&mut data, id::LANGUAGE, iso_639_2.as_bytes());
         write_element(&mut data, id::CODEC_ID, self.codec_id.as_bytes());
         if let Some(pre_skip) = self.opus_pre_skip() {
@@ -109,18 +109,6 @@ impl MatroskaEntry {
         let pre_skip = head.get(10..)?.first_chunk()?;
 
         (self.codec_id == "A_OPUS").then(|| u16::from_le_bytes(*pre_skip))
-    }
-}
-
-/// `code`, the language of an `mdhd`, as Language holds it and as
-/// LanguageBCP47 does: the code of ISO 639-2 in its bibliographic form,
-/// and the tag of RFC 5646 (RFC 9559, 5.1.4.1.19 and 5.1.4.1.20). German is
-/// `ger` and `de`, whether the `mdhd` says `ger` or `deu`. A code that
-/// names no language stands in both as it is
-fn language_forms(code: &str) -> (String, String) {
-    match LanguageTag::parse(languages::tag_for(code)) {
-        Ok(tag) => (tag.legacy_code().to_owned(), tag.to_string()),
-        Err(_) => (code.to_owned(), code.to_owned()),
     }
 }
 

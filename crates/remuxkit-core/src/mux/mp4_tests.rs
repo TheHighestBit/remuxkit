@@ -15,7 +15,7 @@ use super::tests::{comments, film, output, run};
 use super::{Mux, MuxError, MuxedTrack, Source, mux};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
-    Mp4Edit, Mp4File, Mp4Run, Mp4Sample, Mp4Track, dops, esds, hvcc, mp4_box, mp4_full_box,
+    self, Mp4Edit, Mp4File, Mp4Run, Mp4Sample, Mp4Track, dops, esds, hvcc, mp4_box, mp4_full_box,
     mp4_mvex, sound_entry, timed_text_entry, timed_text_sample, visual_entry, with_fragments,
 };
 
@@ -1043,14 +1043,20 @@ fn a_mux_of_an_mp4_can_be_cancelled_and_tells_its_progress() {
 
     let cancel = AtomicBool::new(false);
     let mut told = Vec::new();
-    mux(&job, &mut |share| told.push(share), &cancel).unwrap();
+    mux(
+        &job,
+        &testing::ffmpeg(),
+        &mut |share| told.push(share),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(told.last(), Some(&1.0));
     assert!(told.is_sorted(), "{told:?}");
     let under_way = told.iter().any(|share| *share > 0.0 && *share < 1.0);
     assert!(under_way, "{told:?}");
 
     cancel.store(true, Relaxed);
-    let cancelled = mux(&job, &mut |_| {}, &cancel);
+    let cancelled = mux(&job, &testing::ffmpeg(), &mut |_| {}, &cancel);
     assert!(
         matches!(cancelled, Err(MuxError::Cancelled)),
         "{cancelled:?}"

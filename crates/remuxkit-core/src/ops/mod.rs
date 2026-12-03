@@ -43,6 +43,9 @@ mod mp4_video_inputs;
 mod mp4_video_inputs_tests;
 pub(crate) mod mux;
 mod patch_gpu_stream;
+mod piped;
+#[cfg(test)]
+mod piped_tests;
 pub(crate) mod positions;
 pub(crate) mod remux;
 pub(crate) mod rewrite;
@@ -613,8 +616,8 @@ impl Step {
             }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::Mux(mux) => {
-                let mux = mux.clone();
-                Ok(local::spawn(move |sink| muxer::run(&mux, sink)))
+                let (mux, ffmpeg) = (mux.clone(), tools.ffmpeg.clone());
+                Ok(local::spawn(move |sink| muxer::run(&mux, &ffmpeg, sink)))
             }
             Step::EditInPlace(edit) => {
                 let edit = edit.clone();

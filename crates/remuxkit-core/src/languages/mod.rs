@@ -49,6 +49,23 @@ pub fn canonical(tag: &str) -> String {
     LanguageTag::parse(tag).map_or_else(|_| tag.to_owned(), |t| t.to_string())
 }
 
+/// `code`, an ISO 639 code of any length, as a Matroska Language holds it
+/// and as a LanguageBCP47 does: the code of ISO 639-2 in its bibliographic
+/// form, and the tag of RFC 5646 (RFC 9559, 5.1.4.1.19 and 5.1.4.1.20).
+/// German is `ger` and `de`, whether `code` says `ger` or `deu`. A code
+/// that names no language stands in both as it is
+pub(crate) fn matroska_forms(code: &str) -> (String, String) {
+    matroska_forms_of_a_language(code).unwrap_or_else(|| (code.to_owned(), code.to_owned()))
+}
+
+/// `code`, an ISO 639 code of any length, as a Matroska Language holds it
+/// and as a LanguageBCP47 does. `None` for a code that names no language
+pub(crate) fn matroska_forms_of_a_language(code: &str) -> Option<(String, String)> {
+    let tag = LanguageTag::parse(tag_for(code)).ok()?;
+
+    Some((tag.legacy_code().to_owned(), tag.to_string()))
+}
+
 /// Whether `tag` is one BCP 47 registered whole, such as `i-klingon`. Case
 /// does not matter
 pub fn is_grandfathered(tag: &str) -> bool {

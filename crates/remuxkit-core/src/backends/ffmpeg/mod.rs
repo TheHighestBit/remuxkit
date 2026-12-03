@@ -7,6 +7,7 @@ mod ffmpeg_tests;
 mod first_frames;
 mod hardware;
 mod log;
+mod pipe_args;
 mod video_encoder_args;
 
 use std::ffi::OsString;
@@ -42,6 +43,7 @@ pub(crate) use log::{
     DecoderFallback, KEPT_ERRORS, Log, concealed_errors_warning, error_message,
     names_only_null_context,
 };
+pub(crate) use pipe_args::{PipedStream, matroska_pipe_args};
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 
 use super::{Job, JobHandle, pump, spawn_child};

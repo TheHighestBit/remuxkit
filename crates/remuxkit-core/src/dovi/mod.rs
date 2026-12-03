@@ -76,7 +76,7 @@ pub(crate) use probe::{HevcStart, av1_unit_rpu, hevc_start_of_record, hevc_track
 pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
 };
-pub(crate) use record::{frame_nanos, frame_rate_fraction};
+pub(crate) use record::{frame_nanos, frame_rate_fraction, record_as_mkvmerge_writes_it};
 pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;

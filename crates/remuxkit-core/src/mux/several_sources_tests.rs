@@ -19,7 +19,7 @@ use super::tests::{
 use super::{Mux, MuxError, MuxedTrack, Source, mux};
 use crate::probe::Rational;
 use crate::spec::TrackSync;
-use crate::testing::{Element, block_group, cluster, matroska, simple_block};
+use crate::testing::{self, Element, block_group, cluster, matroska, simple_block};
 
 const CHAPTER_UID: u32 = 0x73C4;
 const CHAPTER_TIME_START: u32 = 0x91;
@@ -778,7 +778,13 @@ fn a_subtitle_tracks_blocks_are_counted_by_the_files_own_statistics() {
 /// What a mux of `job` tells of its progress, from 0 on
 fn progress_of(job: &Mux) -> Vec<f32> {
     let mut told = vec![0.0];
-    mux(job, &mut |share| told.push(share), &AtomicBool::new(false)).unwrap();
+    mux(
+        job,
+        &testing::ffmpeg(),
+        &mut |share| told.push(share),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
 
     told
 }
@@ -875,6 +881,7 @@ fn a_mux_of_several_readers_can_be_cancelled() {
         let cancel = AtomicBool::new(false);
         let result = mux(
             &job,
+            &testing::ffmpeg(),
             &mut |share| {
                 if share >= 0.1 {
                     cancel.store(true, Relaxed);

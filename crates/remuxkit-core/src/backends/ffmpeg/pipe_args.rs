@@ -1,0 +1,104 @@
+use std::ffi::OsString;
+use std::path::Path;
+
+use super::file;
+
+/// A stream of a file that ffmpeg writes on a pipe
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PipedStream {
+    /// The input's stream
+    pub(crate) stream: u64,
+    /// The codec ffmpeg writes it in. `None` for the stream as the file
+    /// has it
+    pub(crate) codec: Option<&'static str>,
+}
+
+/// The arguments that write `streams` of `input` as one Matroska stream on
+/// ffmpeg's stdout. The stream's tracks are numbered from 1 in the order
+/// of `streams`. `input_options` stand ahead of the input.
+///
+/// `-copyts` keeps each time as the file has it. Without it ffmpeg starts
+/// the file at 0, and so moves subtitles that start late.
+///
+/// Each stream is mapped by its index. `-map 0` would take a stream of
+/// data too, and one fails the Matroska muxer.
+///
+/// ffmpeg's Matroska muxer moves every track later once a time lies before
+/// 0. `-avoid_negative_ts disabled` keeps it from that.
+///
+/// `-fflags +bitexact` leaves out the tag that names ffmpeg's muxer
+pub(crate) fn matroska_pipe_args(
+    input: &Path,
+    input_options: &[String],
+    streams: &[PipedStream],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["-copyts".into()];
+    args.extend(input_options.iter().map(OsString::from));
+    args.extend(["-i".into(), file(input)]);
+    for piped in streams {
+        args.extend(["-map".into(), format!("0:{}", piped.stream).into()]);
+    }
+
+    args.extend(["-c", "copy"].map(OsString::from));
+    for (place, piped) in streams.iter().enumerate() {
+        if let Some(codec) = piped.codec {
+            args.extend([format!("-c:{place}").into(), codec.into()]);
+        }
+    }
+
+    let output = [
+        "-avoid_negative_ts",
+        "disabled",
+        "-fflags",
+        "+bitexact",
+        "-f",
+        "matroska",
+        "pipe:1",
+    ];
+    args.extend(output.map(OsString::from));
+
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(args: &[OsString]) -> Vec<String> {
+        let text = args.iter().map(|arg| arg.to_string_lossy().into_owned());
+
+        text.collect()
+    }
+
+    /// ffmpeg reads an option for the file that follows it, and names an
+    /// output stream by its place among the mapped ones (ffmpeg's manual,
+    /// "Stream specifiers")
+    #[test]
+    fn the_reads_options_stand_ahead_of_the_input_and_a_codec_names_its_mapped_stream() {
+        let streams = [
+            PipedStream {
+                stream: 4,
+                codec: None,
+            },
+            PipedStream {
+                stream: 1,
+                codec: Some("srt"),
+            },
+        ];
+        let options = ["-fflags".to_owned(), "+genpts".to_owned()];
+        let args = text(&matroska_pipe_args(Path::new("a.avi"), &options, &streams));
+
+        let input = args.iter().position(|arg| arg == "-i").unwrap();
+        assert_eq!(args[..input], ["-copyts", "-fflags", "+genpts"]);
+        assert_eq!(args[input + 1], "file:a.avi");
+        // the streams in the order asked for, each by its index
+        let maps: Vec<&str> = (args.windows(2).filter(|pair| pair[0] == "-map"))
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(maps, ["0:4", "0:1"]);
+        // every stream copied, and the second mapped one in its codec
+        let copy = args.iter().position(|arg| arg == "-c").unwrap();
+        assert_eq!(args[copy..copy + 4], ["-c", "copy", "-c:1", "srt"]);
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+    }
+}

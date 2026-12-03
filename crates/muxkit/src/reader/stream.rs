@@ -207,6 +207,14 @@ impl<R: Read> MatroskaStream<R> {
         Ok(self.reading.time())
     }
 
+    /// The TrackNumber of the packet `next_packet` gives next. `None` at
+    /// the end
+    pub fn next_track(&mut self) -> Result<Option<u64>, Error> {
+        self.fill()?;
+
+        Ok(self.reading.track())
+    }
+
     /// The next packet in the stream's order, with its TrackNumber. `None`
     /// at the end
     pub fn next_packet(&mut self) -> Result<Option<(u64, Packet<'_>)>, Error> {
