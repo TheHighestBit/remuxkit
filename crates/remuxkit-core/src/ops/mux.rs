@@ -5,7 +5,7 @@ use muxkit::AddedAttachment;
 
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
-use super::{Step, piped, rewrite};
+use super::{Step, adts, piped, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::extract::{Route, files_written, route};
@@ -18,21 +18,22 @@ use crate::spec::{
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
 /// Matroska file, an MP4 file that remuxkit's MP4 reader reads, flat or
-/// fragmented, or a file of a kind that ffmpeg's pipe carries
+/// fragmented, a bare ADTS file, or a file of a kind that ffmpeg's pipe
+/// carries
 fn read_by_the_muxer(probe: &MediaInfo) -> bool {
     let container = &probe.container;
     let by_a_reader =
         container.is_matroska() || (container.is_mp4() && container.mp4_reader_failure.is_none());
 
-    by_a_reader || piped::carries_file(probe)
+    by_a_reader || adts::reads_file(probe) || piped::carries_file(probe)
 }
 
 /// The number the muxer takes `common` by, a track of the file of `probe`,
 /// which one of its readers reads: the TrackNumber of a Matroska file's
 /// entry, the track_ID of an MP4 file's track, and the stream's index in a
-/// file that ffmpeg's pipe carries
+/// file that ffmpeg's pipe carries or in a bare ADTS file
 fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
-    if piped::carries_file(probe) {
+    if piped::carries_file(probe) || adts::reads_file(probe) {
         return Some(common.index.into());
     }
 
@@ -334,9 +335,12 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         // otherwise, as mkvmerge writes it: none of the pipe's kinds of
         // file says which of its tracks is one
         let piped = piped::carries_file(probe);
-        let states_no_flag = probe.container.is_mp4() || piped;
+        // the entry of a bare ADTS file's track states no flag either, and
+        // the file says of no track that it is a default one
+        let unflagged = piped || adts::reads_file(probe);
+        let states_no_flag = probe.container.is_mp4() || unflagged;
         for flag in TrackFlag::ALL {
-            let own = flag.of(common) || (piped && flag == TrackFlag::Default);
+            let own = flag.of(common) || (unflagged && flag == TrackFlag::Default);
             let wanted = selection.flag(flag).unwrap_or(own);
             let in_its_entry = match states_no_flag {
                 true => flag == TrackFlag::Default,
@@ -400,10 +404,24 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
             Source::Remuxed(piped::remuxing(spec, probe, source, path))
         }
         Some(probe) if probe.container.is_mp4() => Source::Mp4(path.to_owned()),
+        Some(probe) if adts::reads_file(probe) => Source::Adts(path.to_owned()),
         _ => Source::Matroska(path.to_owned()),
     };
+    let mut sources: Vec<Source> = spec.sources().enumerate().map(kind_of).collect();
+    // the scratch file ffmpeg writes a transport stream's kept AAC into,
+    // which the mux writes and removes
+    for (source, file) in sources.iter_mut().enumerate() {
+        let probe = context.sources.get(source);
+        if let (Source::Remuxed(remuxing), Some(probe)) = (file, probe)
+            && adts::written_through_scratch(spec, probe, source)
+        {
+            let scratch = graph.scratch_path(&format!("{source}.mkv"));
+            writes.push(scratch.clone());
+            remuxing.scratch = Some(scratch);
+        }
+    }
     let mux = Mux {
-        sources: spec.sources().enumerate().map(kind_of).collect(),
+        sources,
         output: output.to_owned(),
         webm: mkvmerge::wants_webm(spec.target()),
         tracks,

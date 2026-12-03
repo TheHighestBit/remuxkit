@@ -13,6 +13,7 @@ use crate::ops::mkvmerge_mislabels::{
     left_mislabelled, left_out_by_mkvmerge, placed_by_ffprobe_starts,
 };
 use crate::ops::mux;
+use crate::ops::piped_subtitles::texts_read_as_windows_1252;
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
@@ -158,6 +159,10 @@ pub enum Warning {
     /// the reader does not time one of them. mkvmerge would place its own
     /// copy by its own starts, which can differ
     Mp4TrackPlacedByFfprobe { track: TrackRef, kind: TrackKind },
+    /// A kept track of a file of text subtitles whose text is neither
+    /// UTF-16 behind its byte order mark nor valid UTF-8. remuxkit's muxer
+    /// reads it as Windows-1252
+    TextReadAsWindows1252 { track: TrackRef },
 }
 
 /// Why an encode leaves a track's dynamic HDR metadata behind
@@ -226,7 +231,8 @@ impl Warning {
             | Warning::Mp4ExtractionMovedByFfprobe { track, .. }
             | Warning::Mp4ExtractionDelayed { track, .. }
             | Warning::Mp4TrackMislabelled { track, .. }
-            | Warning::Mp4TrackPlacedByFfprobe { track, .. } => Some(*track),
+            | Warning::Mp4TrackPlacedByFfprobe { track, .. }
+            | Warning::TextReadAsWindows1252 { track } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
             }
@@ -253,6 +259,7 @@ impl Warning {
             | Warning::Mp4ExtractionDelayed { .. }
             | Warning::Mp4TrackMislabelled { .. }
             | Warning::Mp4TrackPlacedByFfprobe { .. }
+            | Warning::TextReadAsWindows1252 { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
@@ -372,6 +379,9 @@ impl Warning {
             Warning::Mp4TrackPlacedByFfprobe { .. } => {
                 "is placed by ffprobe's starts, which can differ from mkvmerge's: remuxkit's MP4 reader does not time every track of the file".to_owned()
             }
+            Warning::TextReadAsWindows1252 { .. } => {
+                "is not UTF-8 text: read as Windows-1252".to_owned()
+            }
         }
     }
 }
@@ -406,6 +416,9 @@ impl fmt::Display for Warning {
             | Warning::IptPictureLosesDolbyVision { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Video, self.detail())
             }
+            Warning::TextReadAsWindows1252 { track } => {
+                write!(f, "{} #{track} {}", TrackKind::Subtitle, self.detail())
+            }
         }
     }
 }
@@ -431,6 +444,7 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
         out.extend(mp4_tracks_made_less(spec, probes));
         out.extend(mp4_tracks_left_mislabelled(spec, probes));
         out.extend(mp4_scratch_tracks_placed_by_ffprobe(spec, probes));
+        out.extend(texts_read_as_windows_1252(spec, probes));
     }
 
     out

@@ -2,7 +2,7 @@ use std::io;
 
 use bitstream_io::BitRead;
 
-use super::{AudioFacts, ExtendedSurround, SpatialAudio, bit_reader, invalid_data};
+use super::{AudioFacts, ExtendedSurround, FirstFrame, SpatialAudio, bit_reader, invalid_data};
 
 const DTS_CORE_SYNC: u32 = 0x7FFE_8001;
 const DTS_EXSS_SYNC: u32 = 0x6458_2025;
@@ -30,10 +30,27 @@ const DTS_X_FRAMES: usize = 2;
 /// The core's `EXT_AUDIO_ID` of the XCh extension, a discrete back centre
 const DTS_EXT_AUDIO_XCH: u8 = 0;
 
+/// The samples of each channel in a PCM sample block of the core (ETSI TS
+/// 102 114)
+const SAMPLE_BLOCK_SAMPLES: u32 = 32;
+
+/// The core's sample rates by `SFREQ`. 0 is a code that names none (ETSI
+/// TS 102 114)
+const CORE_RATES: [u32; 16] = [
+    0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000, 0, 0,
+];
+
+/// The bits of a sample of the source by the core's `PCMR`. 0 is a code
+/// that names none (ETSI TS 102 114)
+const SOURCE_BITS: [u8; 8] = [16, 16, 20, 20, 0, 24, 24, 0];
+
 /// DTS-ES comes from the first core. DTS:X comes from the extension
 /// substream frames
 pub(super) fn read_dts_facts(frames: &[u8]) -> AudioFacts {
-    let mut facts = AudioFacts::default();
+    let mut facts = AudioFacts {
+        starts_with_a_frame: frame_bytes(frames).is_some_and(|bytes| bytes <= frames.len()),
+        ..AudioFacts::default()
+    };
     let mut core_read = false;
     let mut frames_with_x = 0;
 
@@ -48,6 +65,7 @@ pub(super) fn read_dts_facts(frames: &[u8]) -> AudioFacts {
                 if !core_read {
                     core_read = true;
                     facts.extended_surround = core.extended_surround;
+                    facts.first_frame = core.first_frame;
                 }
 
                 core_frame_end(rest, core.frame_size)
@@ -79,6 +97,21 @@ pub(super) fn read_dts_facts(frames: &[u8]) -> AudioFacts {
     facts
 }
 
+/// The bytes of the frame that `bytes` starts with: a core or an extension
+/// substream, as its header states them. They may run past `bytes`. A core
+/// takes the bytes up to an extension substream that follows it. `None`
+/// where `bytes` starts with neither, or with a header that does not read
+pub(super) fn frame_bytes(bytes: &[u8]) -> Option<usize> {
+    match u32::from_be_bytes(*bytes.first_chunk()?) {
+        DTS_CORE_SYNC => {
+            let core = read_core_header(bytes).ok()?;
+            Some(core_frame_end(bytes, core.frame_size))
+        }
+        DTS_EXSS_SYNC => extension_substream_frame_size(bytes).ok(),
+        _ => None,
+    }
+}
+
 /// An extension substream after a core starts at the next 32-bit
 /// boundary. A core after a core starts at its end
 fn core_frame_end(rest: &[u8], frame_size: usize) -> usize {
@@ -95,6 +128,8 @@ fn core_frame_end(rest: &[u8], frame_size: usize) -> usize {
 struct CoreHeader {
     frame_size: usize,
     extended_surround: Option<ExtendedSurround>,
+    /// `None` for a rate code that names no rate
+    first_frame: Option<FirstFrame>,
 }
 
 /// DTS-ES is the ES flag of the source PCM resolution, or an XCh extension
@@ -103,10 +138,12 @@ fn read_core_header(frame: &[u8]) -> io::Result<CoreHeader> {
     // sync, frame type, deficit sample count
     r.skip(32 + 1 + 5)?;
     let crc_present = r.read_bit()?;
-    r.skip(7)?; // PCM sample blocks
+    let sample_blocks = r.read::<7, u32>()? + 1;
     let frame_size = r.read::<14, u32>()? as usize + 1;
-    // the fields from the channel arrangement to HDCD
-    r.skip(6 + 4 + 5 + 5)?;
+    r.skip(6)?; // the channel arrangement
+    let rate = CORE_RATES[usize::from(r.read::<4, u8>()?)];
+    // the fields from the bit rate to HDCD
+    r.skip(5 + 5)?;
     let extension = r.read::<3, u8>()?;
     let extended_coding = r.read_bit()?;
     // audio sync word insertion, LFE, predictor history
@@ -120,10 +157,16 @@ fn read_core_header(frame: &[u8]) -> io::Result<CoreHeader> {
     let pcm_resolution = r.read::<3, u8>()?;
     let es = pcm_resolution & 1 != 0;
     let xch = extended_coding && extension == DTS_EXT_AUDIO_XCH;
+    let source_bits = SOURCE_BITS[usize::from(pcm_resolution)];
 
     Ok(CoreHeader {
         frame_size,
         extended_surround: (es || xch).then_some(ExtendedSurround::DtsEs),
+        first_frame: (rate > 0).then_some(FirstFrame {
+            samples: sample_blocks * SAMPLE_BLOCK_SAMPLES,
+            rate,
+            source_bits: (source_bits > 0).then_some(source_bits),
+        }),
     })
 }
 

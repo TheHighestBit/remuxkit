@@ -3,8 +3,8 @@ use std::io::{self, SeekFrom};
 use bitstream_io::BitRead;
 
 use super::{
-    AudioFacts, Bits, ExtendedSurround, ObjectLayout, SURROUND_EX_MODE, atmos_from_layout,
-    bit_reader, invalid_data, read_program_assignment,
+    AudioFacts, Bits, ExtendedSurround, FirstFrame, ObjectLayout, SURROUND_EX_MODE,
+    atmos_from_layout, bit_reader, invalid_data, read_program_assignment,
 };
 
 const AC3_SYNC_WORD: [u8; 2] = [0x0B, 0x77];
@@ -41,10 +41,27 @@ const EMDF_SYNC_WORD: u16 = 0x5838;
 const EMDF_PAYLOAD_OAMD: u32 = 11;
 const EMDF_PAYLOAD_JOC: u32 = 14;
 
+/// The samples of each channel in an audio block (ATSC A/52)
+const BLOCK_SAMPLES: u32 = 256;
+
+/// The audio blocks of an AC-3 syncframe, and of an E-AC-3 syncframe at a
+/// reduced rate (ATSC A/52)
+const AC3_BLOCKS: u32 = 6;
+
+/// The sample rates of `fscod` (ATSC A/52)
+const RATES: [u32; 3] = [48_000, 44_100, 32_000];
+
+/// The sample rates of E-AC-3's `fscod2`, which an `fscod` of 3 calls for
+/// (ATSC A/52, Annex E)
+const HALF_RATES: [u32; 3] = [24_000, 22_050, 16_000];
+
 /// Dialnorm and Surround EX come from the first access unit. Objects and
 /// the bed come from the first object audio metadata
 pub(super) fn read_ac3_facts(frames: &[u8]) -> AudioFacts {
-    let mut facts = AudioFacts::default();
+    let mut facts = AudioFacts {
+        starts_with_a_frame: syncframe_bytes(frames).is_some_and(|bytes| bytes <= frames.len()),
+        ..AudioFacts::default()
+    };
     let mut units = 0;
     let mut units_with_joc = 0;
     let mut joc_in_unit = false;
@@ -62,6 +79,11 @@ pub(super) fn read_ac3_facts(frames: &[u8]) -> AudioFacts {
                 facts.dialnorm = Some(dialnorm_db(header.dialnorm));
                 facts.extended_surround =
                     header.surround_ex.then_some(ExtendedSurround::SurroundEx);
+                facts.first_frame = header.rate.map(|rate| FirstFrame {
+                    samples: header.blocks * BLOCK_SAMPLES,
+                    rate,
+                    source_bits: None,
+                });
             }
 
             units += 1;
@@ -138,6 +160,16 @@ fn coded_channels(acmod: u8, lfeon: bool) -> u16 {
 /// A frame cut short takes all the bytes left. A frame whose stated size
 /// is below a header's ends the walk
 fn split_syncframe(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let size = syncframe_bytes(bytes)?;
+
+    Some(bytes.split_at(size.min(bytes.len())))
+}
+
+/// The bytes of the AC-3 or E-AC-3 syncframe that `bytes` starts with, as
+/// its header states them. They may run past `bytes`. `None` where `bytes`
+/// starts with no syncframe header, or with one whose stated size is below
+/// a header's
+pub(super) fn syncframe_bytes(bytes: &[u8]) -> Option<usize> {
     let [s0, s1, b2, b3, b4, b5, ..] = *bytes else {
         return None;
     };
@@ -157,11 +189,8 @@ fn split_syncframe(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     };
 
     let size = words * 2;
-    if size < AC3_HEADER_BYTES {
-        return None;
-    }
 
-    Some(bytes.split_at(size.min(bytes.len())))
+    (size >= AC3_HEADER_BYTES).then_some(size)
 }
 
 fn ac3_frame_words(fscod: u8, frmsizecod: u8) -> Option<usize> {
@@ -187,6 +216,10 @@ struct SyncframeHeader {
     channels: u16,
     dialnorm: u8,
     surround_ex: bool,
+    /// The audio blocks of the frame
+    blocks: u32,
+    /// The sample rate in Hz. `None` for a reserved code
+    rate: Option<u32>,
 }
 
 fn read_syncframe_header(frame: &[u8]) -> io::Result<SyncframeHeader> {
@@ -203,8 +236,10 @@ fn read_syncframe_header(frame: &[u8]) -> io::Result<SyncframeHeader> {
 }
 
 fn read_ac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
-    // syncword, crc1, fscod and frmsizecod
-    r.skip(16 + 16 + 8)?;
+    // syncword and crc1
+    r.skip(16 + 16)?;
+    let fscod = r.read::<2, u8>()?;
+    r.skip(6)?; // frmsizecod
     let bsid = r.read::<5, u8>()?;
     r.skip(3)?; // bsmod
     let acmod = r.read::<3, u8>()?;
@@ -237,6 +272,8 @@ fn read_ac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
         channels: coded_channels(acmod, lfeon),
         dialnorm,
         surround_ex: is_surround_ex(acmod, dsurexmod),
+        blocks: AC3_BLOCKS,
+        rate: RATES.get(usize::from(fscod)).copied(),
     })
 }
 
@@ -275,11 +312,15 @@ fn read_eac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
     let substreamid = r.read::<3, u8>()?;
     r.skip(11)?;
     let fscod = r.read::<2, u8>()?;
-    let blocks = if fscod == 3 {
-        r.skip(2)?; // fscod2
-        6
+    let (blocks, rate) = if fscod == 3 {
+        let fscod2 = r.read::<2, u8>()?;
+        (AC3_BLOCKS, HALF_RATES.get(usize::from(fscod2)).copied())
     } else {
-        [1, 2, 3, 6][usize::from(r.read::<2, u8>()?)]
+        let numblkscod = r.read::<2, u8>()?;
+        (
+            [1, 2, 3, 6][usize::from(numblkscod)],
+            Some(RATES[usize::from(fscod)]),
+        )
     };
     let acmod = r.read::<3, u8>()?;
     let lfeon = r.read_bit()?;
@@ -325,6 +366,8 @@ fn read_eac3_bsi(r: &mut Bits) -> io::Result<SyncframeHeader> {
         channels,
         dialnorm,
         surround_ex: is_surround_ex(acmod, dsurexmod),
+        blocks,
+        rate,
     })
 }
 
@@ -616,10 +659,17 @@ mod tests {
         let production = ["-mixing_level", "100", "-room_type", "large"];
         let ex_on = ["-dsurex_mode", "on"];
         let dolby_surround = ["-dsur_mode", "on", "-dialnorm", "-12"];
+        // six blocks of 256 samples at 48 kHz, as each encoder writes them
         let facts = |surround_ex: bool, dialnorm: i8| AudioFacts {
             spatial: SpatialAudio::None,
             extended_surround: surround_ex.then_some(ExtendedSurround::SurroundEx),
             dialnorm: Some(dialnorm),
+            first_frame: Some(FirstFrame {
+                samples: 1536,
+                rate: 48_000,
+                source_bits: None,
+            }),
+            starts_with_a_frame: true,
         };
         let cases = [
             (
@@ -710,6 +760,56 @@ mod tests {
         frame.resize(16, 0);
 
         frame
+    }
+
+    /// An E-AC-3 independent syncframe of 16 bytes at `fscod`, whose next
+    /// two bits are `numblkscod`, or `fscod2` where `fscod` is 3. It holds
+    /// no audio
+    fn independent_syncframe(fscod: u8, code: u8) -> Vec<u8> {
+        let mut writer = BitWriter::endian(Vec::new(), BigEndian);
+        writer.write::<16, u16>(0x0B77).unwrap();
+        writer.write::<2, u8>(0).unwrap(); // strmtyp
+        writer.write::<3, u8>(0).unwrap(); // substreamid
+        writer.write::<11, u16>(7).unwrap(); // frmsiz: 8 words
+        writer.write::<2, u8>(fscod).unwrap();
+        writer.write::<2, u8>(code).unwrap();
+        writer.write::<3, u8>(2).unwrap(); // acmod 2/0
+        writer.write_bit(false).unwrap(); // lfeon
+        writer.write::<5, u8>(16).unwrap(); // bsid
+        writer.write::<5, u8>(31).unwrap(); // dialnorm
+        writer.byte_align().unwrap();
+        let mut frame = writer.into_writer();
+        frame.resize(16, 0);
+
+        frame
+    }
+
+    /// An AC-3 syncframe holds six blocks of 256 samples. An E-AC-3
+    /// syncframe holds the blocks `numblkscod` names: one, two, three or
+    /// six. At a reduced rate, which `fscod2` names, it holds six (ATSC
+    /// A/52, Annex E)
+    #[test]
+    fn the_first_frame_gives_its_samples_and_its_rate() {
+        let first = |frames: &[u8], codec: AudioFactsCodec| {
+            let frame = read_audio_facts(codec, frames).first_frame.unwrap();
+            (frame.samples, frame.rate)
+        };
+        for rate in [48_000, 44_100, 32_000] {
+            let stream = encoded("ac3", "stereo", rate, &[]);
+            assert_eq!(first(&stream, AudioFactsCodec::Ac3), (1536, rate));
+        }
+
+        let eac3 = |fscod, code| first(&independent_syncframe(fscod, code), AudioFactsCodec::Eac3);
+        assert_eq!(eac3(0, 0), (256, 48_000));
+        assert_eq!(eac3(0, 1), (512, 48_000));
+        assert_eq!(eac3(1, 2), (768, 44_100));
+        assert_eq!(eac3(2, 3), (1536, 32_000));
+        assert_eq!(eac3(3, 0), (1536, 24_000));
+        assert_eq!(eac3(3, 1), (1536, 22_050));
+        assert_eq!(eac3(3, 2), (1536, 16_000));
+        // a reserved `fscod2` names no rate
+        let reserved = read_audio_facts(AudioFactsCodec::Eac3, &independent_syncframe(3, 3));
+        assert_eq!(reserved.first_frame, None);
     }
 
     /// Every AC-3 syncframe is found at each sample rate. At 44.1 kHz an

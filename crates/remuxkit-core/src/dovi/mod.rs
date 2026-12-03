@@ -73,6 +73,7 @@ pub(crate) use obu_static_hdr10_tests::assert_static_hdr10_in_key_units;
 #[cfg(test)]
 pub(crate) use obu_tests::{av1c, delimiter, hidden, scalable_shown, show_existing, shown, unit};
 pub(crate) use probe::{HevcStart, av1_unit_rpu, hevc_start_of_record, hevc_track_start};
+pub(crate) use record::Record as ConfigurationRecord;
 pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
 };

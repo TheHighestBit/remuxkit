@@ -1,9 +1,16 @@
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use crate::dovi::Progress;
+
+/// How often the watcher of a step's children looks at the cancel
+const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// What a read of a source fails with once its step is cancelled
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +34,9 @@ pub(crate) struct Watch<'a> {
     pub(crate) telling: Cell<bool>,
     /// The bytes told of so far, over every file the step reads
     told: Cell<u64>,
+    /// The children whose output the step's reads wait on, which a cancel
+    /// kills. `None` where nothing kills them
+    killed: Option<&'a KilledAtCancel>,
 }
 
 impl<'a> Watch<'a> {
@@ -43,6 +53,24 @@ impl<'a> Watch<'a> {
             progress: RefCell::new(Progress::new(len, progress)),
             telling: Cell::new(false),
             told: Cell::new(0),
+            killed: None,
+        }
+    }
+
+    /// The watch, whose step's children that `children` holds are killed
+    /// at a cancel
+    pub(crate) fn killing(self, children: &'a KilledAtCancel) -> Watch<'a> {
+        Watch {
+            killed: Some(children),
+            ..self
+        }
+    }
+
+    /// Has `child` killed at a cancel, where the step's children are. A
+    /// read of its output that waits for ever then ends
+    pub(crate) fn kill_at_cancel(&self, child: &Arc<Mutex<Child>>) {
+        if let Some(killed) = self.killed {
+            killed.add(child);
         }
     }
 
@@ -71,6 +99,36 @@ impl<'a> Watch<'a> {
     /// Tells that every byte is read
     pub(crate) fn tell_the_end(&self) {
         self.progress.borrow_mut().at(u64::MAX);
+    }
+}
+
+/// The children of a step whose output its reads wait on. A read of a pipe
+/// on which a child writes nothing hears no cancel. A thread of its own
+/// kills each child at a cancel, and the read ends
+#[derive(Default)]
+pub(crate) struct KilledAtCancel {
+    children: Mutex<Vec<Weak<Mutex<Child>>>>,
+}
+
+impl KilledAtCancel {
+    fn add(&self, child: &Arc<Mutex<Child>>) {
+        let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+        children.push(Arc::downgrade(child));
+    }
+
+    /// Kills each child once `cancel` is set. Returns then, or once the
+    /// sender of `ended` is dropped. A child added later is not killed. A
+    /// read hears the cancel itself before it waits on such a child
+    pub(crate) fn kill_at_cancel(&self, cancel: &AtomicBool, ended: &Receiver<()>) {
+        while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(CANCEL_POLL) {
+            if cancel.load(Relaxed) {
+                let children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+                for child in children.iter().filter_map(Weak::upgrade) {
+                    let _ = child.lock().unwrap_or_else(PoisonError::into_inner).kill();
+                }
+                return;
+            }
+        }
     }
 }
 

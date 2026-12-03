@@ -307,6 +307,45 @@ pub struct ContainerInfo {
     /// muxer alone (`TrackCommon::fragmented`)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mp4_fragmented: bool,
+    /// How the text of a SubRip, SSA or ASS file is encoded, where it is
+    /// not UTF-8. `None` for text that is UTF-8, and for a file of another
+    /// kind
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_encoding: Option<TextEncoding>,
+    /// Whether the `Format:` line of an SSA or ASS script's events names
+    /// fields in an order that ffmpeg does not read them in
+    /// (`first_event_field`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ssa_events_reordered: bool,
+    /// The tag a FLAC or WavPack file ends with. `None` for a file that
+    /// ends with no tag, and for a file of another kind
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_tag: Option<EndTag>,
+    /// Whether a WavPack file has a correction file beside it. mkvmerge
+    /// looks for the file's name with a `c` added: `x.wvc` beside `x.wv`
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub correction_file: bool,
+}
+
+/// A tag at the end of a file of sound
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum EndTag {
+    /// An ID3v1 tag: the last 128 bytes, which begin `TAG`
+    Id3v1,
+    /// An APE tag, which ends with a footer of 32 bytes that begins
+    /// `APETAGEX`
+    Ape,
+}
+
+/// How the text of a file of text subtitles is encoded, where it is not
+/// UTF-8
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum TextEncoding {
+    /// UTF-16 behind its byte order mark
+    Utf16,
+    /// Neither UTF-16 behind its byte order mark nor valid UTF-8. remuxkit
+    /// reads such a text as Windows-1252
+    Windows1252,
 }
 
 impl ContainerInfo {
@@ -1249,6 +1288,27 @@ pub struct AudioTrack {
     pub spatial: SpatialAudio, // from the profile and the first frames
     pub extended_surround: Option<ExtendedSurround>, // from the first frames
     pub dialnorm: Option<i8>,  // dB, from the first frames, AC-3 and E-AC-3 only
+    /// What the header of the first frame says of the track's frames. The
+    /// muxer times a track that ffmpeg's pipe carries by it
+    #[serde(skip)]
+    pub first_frame: Option<FirstFrame>,
+    /// Whether the first packet the probe read of the track starts with a
+    /// whole frame of its codec. Of a bare TrueHD or MLP file the probe
+    /// reads the file's first bytes. `None` where it read neither
+    #[serde(skip)]
+    pub starts_with_a_frame: Option<bool>,
+}
+
+/// What the header of an audio track's first frame says of its frames
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstFrame {
+    /// The samples of each channel that the frame holds
+    pub samples: u32,
+    /// The rate the frame's samples are counted at, in Hz. A DTS core
+    /// counts at its own rate, which an extension may double
+    pub rate: u32,
+    /// The bits of a sample of the source, where a DTS core states them
+    pub source_bits: Option<u8>,
 }
 
 impl AudioTrack {

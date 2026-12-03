@@ -7,7 +7,7 @@ use super::{Reading, Warning};
 use crate::ebml::{Header, children};
 use crate::read::{read_data, too_large, unknown_size};
 use crate::track_start::{MOST_INFO_BYTES, MOST_TRACKS_BYTES};
-use crate::{Error, Packet, TrackEntry, id};
+use crate::{Error, Frames, Packet, TrackEntry, id};
 
 /// The read buffer under the stream
 const READ_BUFFER: usize = 64 << 10;
@@ -213,6 +213,14 @@ impl<R: Read> MatroskaStream<R> {
         self.fill()?;
 
         Ok(self.reading.track())
+    }
+
+    /// The frames of the packet `next_packet` gives next. The packet stays
+    /// to be given. `None` at the end
+    pub fn next_frames(&mut self) -> Result<Option<Frames<'_>>, Error> {
+        self.fill()?;
+
+        Ok(self.reading.frames(&self.clusters.held))
     }
 
     /// The next packet in the stream's order, with its TrackNumber. `None`

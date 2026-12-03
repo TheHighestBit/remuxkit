@@ -187,11 +187,12 @@ fn a_file_or_a_track_the_pipe_was_not_tested_with_keeps_the_route_it_has() {
     };
     assert!(taken(&film, &[0, 1, 2]));
 
-    // AAC in a transport stream is in ADTS, which the pipe does not carry
-    let mut with_aac = film.clone();
-    with_aac.tracks[1].common_mut().unwrap().codec = "aac".to_owned();
-    assert!(!taken(&with_aac, &[0, 1, 2]));
-    assert!(taken(&with_aac, &[0, 2]), "the track dropped");
+    // ffmpeg's Matroska muxer writes AAC in LATM as A_MS/ACM, where
+    // mkvmerge writes A_AAC
+    let mut with_latm = film.clone();
+    with_latm.tracks[1].common_mut().unwrap().codec = "aac_latm".to_owned();
+    assert!(!taken(&with_latm, &[0, 1, 2]));
+    assert!(taken(&with_latm, &[0, 2]), "the track dropped");
 
     // ffmpeg's Matroska has no time before 0 to give a block
     let mut early = film.clone();

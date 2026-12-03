@@ -20,6 +20,12 @@ pub const TS_AC3: u8 = 0x81;
 /// `stream_type` of HEVC video (ISO/IEC 13818-1, table 2-34)
 pub const TS_HEVC: u8 = 0x24;
 
+/// `stream_type` of AAC in ADTS (ISO/IEC 13818-1, table 2-34)
+pub const TS_ADTS_AAC: u8 = 0x0F;
+
+/// `stream_id` of the first audio stream (ISO/IEC 13818-1, table 2-22)
+pub const TS_AUDIO_STREAM: u8 = 0xC0;
+
 /// `stream_type` of a Blu-ray's PGS subtitles. ffmpeg reads it as PGS only
 /// in a program registered as `HDMV` [measured]
 pub const TS_PGS: u8 = 0x90;

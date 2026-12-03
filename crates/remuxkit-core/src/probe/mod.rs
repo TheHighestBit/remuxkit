@@ -20,9 +20,17 @@ mod mp4_mkvmerge_reading_tests;
 mod mp4_tracks;
 #[cfg(test)]
 mod mp4_tracks_tests;
+mod sound_file_extras;
+#[cfg(test)]
+mod sound_file_extras_tests;
+mod text_encoding;
+#[cfg(test)]
+mod text_encoding_tests;
 mod types;
 
-pub(crate) use audio_facts::ac3_channels;
+pub(crate) use audio_facts::{
+    ac3_channels, ac3_syncframe_bytes, dts_frame_bytes, starts_with_a_major_sync,
+};
 pub use coded_headers::CodedHeaders;
 pub(crate) use coded_headers::some_values;
 pub(crate) use ffprobe_object::member;
@@ -38,6 +46,8 @@ pub use types::*;
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
 use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
+use sound_file_extras::{has_correction_file, read_end_tag};
+use text_encoding::read_text_facts;
 
 use std::path::{Path, PathBuf};
 
@@ -75,13 +85,21 @@ const UNFINISHED_READ: &str = "the read did not finish";
 ///   file's entries and attachments, and an MP4 file's covers and tracks.
 ///   remuxkit's own reader reads the MP4's tracks, and the start of each
 ///   HEVC and AV1 track's stream. A file it cannot read keeps ffprobe's
-///   view, with the reader's reason on the container.
+///   view, with the reader's reason on the container. A file without a
+///   video track has no frame to stop the read of the first frame at. That
+///   read is stopped once ffprobe tells the tracks.
 /// - Then, beside each other: the first frames of each AC-3, E-AC-3,
 ///   TrueHD and DTS track, the first frame of each further video track,
 ///   and the start of each video track (`read_track_starts`). An MP4 video
 ///   track whose first frame is not of the reader's first block is read
 ///   once more there, without its edit list (`first_kept_frame`).
 /// - An IVF file's frame times give its length and its bit rate.
+/// - A file of text subtitles is read for how its text is encoded, and a
+///   script for the order of its events' fields.
+/// - A FLAC or WavPack file is read for the tag it ends with. A WavPack
+///   file's correction file is looked for beside it.
+/// - A bare TrueHD or MLP file is read for whether it starts with an access
+///   unit that has a major sync.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -103,11 +121,22 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         _ => {}
     }
 
-    let (metadata, first_read, container_read) = tokio::join!(
-        ffprobe::run(tools, METADATA_ARGS, input),
-        frame_probe(tools, input, 0, None),
-        tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_mp4(input.to_owned())),
-    );
+    let mut first_frame = Box::pin(frame_probe(tools, input, 0, None));
+    let head = async {
+        tokio::join!(
+            ffprobe::run(tools, METADATA_ARGS, input),
+            tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_mp4(input.to_owned())),
+        )
+    };
+    tokio::pin!(head);
+    let mut first_read = None;
+    let (metadata, container_read) = tokio::select! {
+        read = &mut head => read,
+        read = &mut first_frame => {
+            first_read = Some(read);
+            head.await
+        }
+    };
 
     let metadata = metadata.map_err(|e| e.at(input))?;
     let container_read = container_read.ok().flatten();
@@ -116,6 +145,16 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     let mp4_starts = attach_container_read(&mut info, container_read);
     let audio_tracks = audio_fact_tracks(&info.tracks);
     let video_count = video_tracks(&info.tracks);
+    // ffprobe reads a file without video to its end for a first frame. The
+    // drop of its read kills it
+    let first_read = match first_read {
+        _ if video_count == 0 => {
+            drop(first_frame);
+            None
+        }
+        Some(read) => read,
+        None => first_frame.await,
+    };
     let first_block = |nth: usize| {
         (mp4_starts.iter())
             .find(|(place, _)| *place == nth)
@@ -145,6 +184,12 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     if info.container.is_ivf() {
         set_ivf_length_from_frame_times(input, &mut info).await;
     }
+    let text = read_text_facts(input, &info.container).await;
+    info.container.text_encoding = text.encoding;
+    info.container.ssa_events_reordered = text.ssa_events_reordered;
+    info.container.end_tag = read_end_tag(input, &info.container).await;
+    info.container.correction_file = has_correction_file(input, &info.container).await;
+    audio_facts::read_bare_truehd_start(&mut info, input).await;
 
     Ok(info)
 }
@@ -895,6 +940,58 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The probe reads the first frame of a file's first video track. A file
+    /// without one is probed as well, without that read
+    #[tokio::test]
+    async fn the_first_frame_of_a_video_track_is_read_and_a_file_without_one_needs_none() {
+        let tools = crate::testing::dev_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let picture = "testsrc2=size=64x48:rate=25:duration=1";
+        let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+        let film = dir.path().join("film.mkv");
+        let args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            picture,
+            "-f",
+            "lavfi",
+            "-i",
+            tone,
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "ac3",
+            film.to_str().unwrap(),
+        ];
+        crate::testing::run_tool(&tools.ffmpeg, &args);
+        let sound = dir.path().join("sound.ac3");
+        let args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            tone,
+            "-c:a",
+            "ac3",
+            sound.to_str().unwrap(),
+        ];
+        crate::testing::run_tool(&tools.ffmpeg, &args);
+
+        let info = probe_with(&tools, &film).await.unwrap();
+        let Track::Video(video) = &info.tracks[0] else {
+            panic!("expected a video track")
+        };
+        assert!(video.bitstream.is_some(), "the first frame is read");
+
+        let info = probe_with(&tools, &sound).await.unwrap();
+        assert_eq!(info.container.format.as_deref(), Some("ac3"));
+        assert!(matches!(&info.tracks[..], [Track::Audio(_)]));
     }
 
     #[test]

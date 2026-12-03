@@ -268,6 +268,8 @@ fn audio_sections(audio: &AudioTrack) -> Vec<Section> {
         spatial,
         extended_surround,
         dialnorm,
+        first_frame: _,
+        starts_with_a_frame: _,
     } = audio;
 
     let mut fields = Fields::default();

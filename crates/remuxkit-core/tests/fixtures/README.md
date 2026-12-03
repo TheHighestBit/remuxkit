@@ -56,3 +56,40 @@ The probe fixtures' audio:
 | `green-mile/audio-1.bin` | one AC-3 5.1 frame        | Dolby Surround EX, dialnorm -31 |
 | `green-mile/audio-2.bin` | one AC-3 2.0 frame        | Dolby Surround, dialnorm -31    |
 | `pianist/audio-0.bin`    | two DTS-HD MA frames      | no ES, no DTS:X                 |
+
+## Piped sound
+
+`piped-sound/` holds files of sound alone for the tests of ffmpeg's pipe
+(`src/mux/piped_sound_tests.rs`, `tests/remux_e2e.rs`): a tone in each
+codec the linked ffmpeg has no encoder for. Each was made with the full
+ffmpeg n8.1.2 of `tools/reference-ffmpeg`:
+
+| file        | command                                                                                                                                  |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `tone.dts`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5 -ac 2 -c:a dca -strict -2 -b:a 384k -f dts tone.dts`               |
+| `tone.thd`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5 -ac 2 -c:a truehd -strict -2 -f truehd tone.thd`                   |
+| `tone.mlp`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5 -ac 2 -c:a mlp -strict -2 -f mlp tone.mlp`                         |
+| `tone.mp3`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 -ac 1 -c:a libmp3lame -b:a 64k -write_xing 0 -id3v2_version 0 -f mp3 tone.mp3` |
+| `tone.mp2`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 -ac 1 -c:a mp2 -b:a 64k -f mp2 tone.mp2`                              |
+| `tone.tta`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=24000:duration=3 -ac 1 -c:a tta -f tta tone.tta`                                       |
+| `tone.caf`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 -ac 1 -c:a alac -f caf tone.caf`                                      |
+| `tone.wv`   | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 -ac 1 -c:a wavpack -frame_size 4000 -f wv tone.wv`                    |
+| `tone-22050.mp3` | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=22050:duration=1 -ac 1 -c:a libmp3lame -b:a 32k -write_xing 0 -id3v2_version 0 -f mp3 tone-22050.mp3`: MPEG-2 Layer III, 576 samples a frame |
+| `tone-22050.wv`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=22050:duration=1.4 -ac 1 -c:a wavpack -frame_size 15384 -f wv tone-22050.wv`: blocks of 15,384 samples, whose start and length round to another tick of the output when the nanoseconds are cut down |
+
+## Piped pictures
+
+`piped-pictures/` holds small synthetic files of the kinds that ffmpeg's
+pipe carries into the muxer and that the bundle cannot write. The mux tests
+read them. Each was made with a full build of ffmpeg n8.1.2 (`ffmpeg
+-hide_banner -v error -y -bitexact` ahead of each command below).
+
+| fixture              | what it is                                                                                 | command |
+| -------------------- | ------------------------------------------------------------------------------------------ | ------- |
+| `program-stream.vob` | a second of MPEG-2 with B frames, AC-3 and MP2, the sound 210 ms ahead of the picture      | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -f lavfi -i sine=frequency=440:sample_rate=48000 -map 0 -map 1 -map 2 -t 1 -c:v mpeg2video -bf 2 -g 12 -vf setpts=PTS+0.2/TB -c:a:0 ac3 -b:a:0 64k -c:a:1 mp2 -b:a:1 64k -ac 1 -f vob program-stream.vob` |
+| `mpeg1-mp2.mpg`      | a second of MPEG-1 with B frames, and MP2, in a program stream of MPEG-2's form            | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -c:v mpeg1video -bf 2 -g 12 -c:a mp2 -b:a 64k -ac 1 -f vob mpeg1-mp2.mpg` |
+| `pulldown.m2v`       | 13 frames of bare MPEG-2 film with B frames, flagged for 3:2 pulldown at 30000/1001        | `-f lavfi -i testsrc2=size=64x48:rate=24000/1001 -frames:v 13 -c:v mpeg2video -bf 2 -g 12 -f mpeg2video film.m2v`, then by hand: frame_rate_code 4 in the sequence header, progressive_sequence 0 in the sequence extension, and in each picture coding extension progressive_frame 1, chroma_420_type 1, and top_field_first and repeat_first_field by the picture's place in the order shown: (1,1) (0,0) (0,1) (1,0) |
+| `h264-aac.flv`       | a second of H.264 with B frames, and AAC                                                   | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v libx264 -preset ultrafast -bf 2 -g 12 -c:a aac -b:a 32k -ac 1 -f flv h264-aac.flv` |
+| `sorenson-mp3.flv`   | a second of Sorenson H.263 and MP3                                                         | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v flv -g 12 -c:a libmp3lame -b:a 32k -ac 1 -f flv sorenson-mp3.flv` |
+| `h264-mp3.avi`       | a second of H.264 without B frames, and MP3                                                | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v libx264 -preset ultrafast -bf 0 -g 12 -c:a libmp3lame -b:a 32k -ac 1 -f avi h264-mp3.avi` |
+| `h264-joined.avi`    | three seconds of H.264 without B frames joined to a second with them. ffprobe prints `has_b_frames` 0. Its first B slice is in its 78th packet, as `-bsf:v trace_headers` reads it | `-f lavfi -i testsrc2=size=64x48:rate=25 -t 3 -c:v libx264 -preset fast -bf 0 -g 12 -f avi a.avi`, then `-f lavfi -i testsrc2=size=64x48:rate=25 -t 1 -c:v libx264 -preset fast -bf 2 -g 12 -f avi b.avi`, then `-f concat -i list.txt -c copy -f avi h264-joined.avi`, where `list.txt` holds the lines `file 'a.avi'` and `file 'b.avi'` |

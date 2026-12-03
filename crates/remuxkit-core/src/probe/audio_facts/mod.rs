@@ -1,12 +1,14 @@
 mod ac3;
 mod dts;
 mod truehd;
+mod wavpack;
 
 use std::io::{self, Cursor};
+use std::path::Path;
 
 use bitstream_io::{BigEndian, BitRead, BitReader};
 
-use super::types::{ExtendedSurround, SpatialAudio};
+use super::types::{ExtendedSurround, FirstFrame, MediaInfo, SpatialAudio, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudioFactsCodec {
@@ -14,6 +16,7 @@ pub(crate) enum AudioFactsCodec {
     Eac3,
     TrueHd,
     Dts,
+    WavPack,
 }
 
 impl AudioFactsCodec {
@@ -24,6 +27,7 @@ impl AudioFactsCodec {
             "eac3" => Some(AudioFactsCodec::Eac3),
             "truehd" => Some(AudioFactsCodec::TrueHd),
             "dts" => Some(AudioFactsCodec::Dts),
+            "wavpack" => Some(AudioFactsCodec::WavPack),
             _ => None,
         }
     }
@@ -35,6 +39,7 @@ impl AudioFactsCodec {
             AudioFactsCodec::Eac3 => "eac3",
             AudioFactsCodec::TrueHd => "truehd",
             AudioFactsCodec::Dts => "dts",
+            AudioFactsCodec::WavPack => "wavpack",
         }
     }
 }
@@ -46,6 +51,13 @@ pub(crate) struct AudioFacts {
     pub(crate) extended_surround: Option<ExtendedSurround>,
     /// dB, AC-3 and E-AC-3 only
     pub(crate) dialnorm: Option<i8>,
+    /// What the header of the first frame says of the frames. `None` for
+    /// TrueHD, whose rate tells its frames, and for a DTS track without a
+    /// core
+    pub(crate) first_frame: Option<FirstFrame>,
+    /// Whether the frames start with a whole frame of the codec. A TrueHD
+    /// track starts with an access unit that has a major sync
+    pub(crate) starts_with_a_frame: bool,
 }
 
 /// `frames` are the track's first frames, end to end, with no container.
@@ -56,6 +68,7 @@ pub(crate) fn read_audio_facts(codec: AudioFactsCodec, frames: &[u8]) -> AudioFa
         AudioFactsCodec::Ac3 | AudioFactsCodec::Eac3 => ac3::read_ac3_facts(frames),
         AudioFactsCodec::TrueHd => truehd::read_truehd_facts(frames),
         AudioFactsCodec::Dts => dts::read_dts_facts(frames),
+        AudioFactsCodec::WavPack => wavpack::read_wavpack_facts(frames),
     }
 }
 
@@ -64,6 +77,67 @@ pub(crate) fn read_audio_facts(codec: AudioFactsCodec, frames: &[u8]) -> AudioFa
 /// not start with a syncframe whose header reads
 pub(crate) fn ac3_channels(unit: &[u8]) -> Option<u32> {
     ac3::read_ac3_channels(unit)
+}
+
+/// The bytes of the AC-3 or E-AC-3 syncframe that `bytes` starts with, as
+/// its header states them (ATSC A/52). They may run past `bytes`. `None`
+/// where `bytes` starts with no syncframe
+pub(crate) fn ac3_syncframe_bytes(bytes: &[u8]) -> Option<usize> {
+    ac3::syncframe_bytes(bytes)
+}
+
+/// The bytes of the DTS frame that `bytes` starts with, a core or an
+/// extension substream, as its header states them. A core takes the bytes
+/// up to an extension substream that follows it. They may run past
+/// `bytes`. `None` where `bytes` starts with neither
+pub(crate) fn dts_frame_bytes(bytes: &[u8]) -> Option<usize> {
+    dts::frame_bytes(bytes)
+}
+
+/// Whether `bytes` start with an access unit that has a major sync, of
+/// TrueHD or of MLP by ffprobe's name of the format, `truehd` or `mlp`
+pub(crate) fn starts_with_a_major_sync(bytes: &[u8], format: &str) -> bool {
+    let major_sync = truehd::major_sync_of_format(format);
+
+    major_sync.is_some_and(|major_sync| truehd::starts_with_a_major_sync(bytes, major_sync))
+}
+
+/// The bytes of a bare TrueHD or MLP file's start that show whether it
+/// starts with an access unit that has a major sync
+const ACCESS_UNIT_START_BYTES: usize = 8;
+
+/// Sets whether the bare TrueHD or MLP file `input` starts with an access
+/// unit that has a major sync, on the file's sound track. `info` is the
+/// file's probe. A file of another format, or one that cannot be read, is
+/// left as it is.
+///
+/// ffmpeg's parser passes over the bytes ahead of the first such unit. The
+/// first packet the probe reads shows none of them. A file of TrueHD with
+/// its AC-3 frames between the units starts with an AC-3 frame. ffmpeg's
+/// parser loses most of the units of such a file [measured].
+///
+/// Must be called from within a tokio runtime
+pub(crate) async fn read_bare_truehd_start(info: &mut MediaInfo, input: &Path) {
+    use tokio::io::AsyncReadExt as _;
+
+    let format = info.container.format.as_deref().unwrap_or_default();
+    if truehd::major_sync_of_format(format).is_none() {
+        return;
+    }
+    let Ok(mut file) = tokio::fs::File::open(input).await else {
+        return;
+    };
+    let mut start = [0; ACCESS_UNIT_START_BYTES];
+    if file.read_exact(&mut start).await.is_err() {
+        return;
+    }
+
+    let starts_with_a_frame = starts_with_a_major_sync(&start, format);
+    for track in &mut info.tracks {
+        if let Track::Audio(audio) = track {
+            audio.starts_with_a_frame = Some(starts_with_a_frame);
+        }
+    }
 }
 
 type Bits<'a> = BitReader<Cursor<&'a [u8]>, BigEndian>;
@@ -216,8 +290,21 @@ mod tests {
         }
     }
 
+    /// What the header of a first frame says of the frames, at 48 kHz
+    pub(super) fn frames_of(samples: u32, source_bits: Option<u8>) -> Option<FirstFrame> {
+        Some(FirstFrame {
+            samples,
+            rate: 48_000,
+            source_bits,
+        })
+    }
+
     /// The first frames of real tracks give their dialnorm, Surround EX,
-    /// DTS-ES, and Atmos objects and bed
+    /// DTS-ES, Atmos objects and bed, and how long their frames last. An
+    /// AC-3 or E-AC-3 frame of six blocks holds 1536 samples, and a DTS
+    /// core of 16 sample blocks holds 512. Each fixture's header codes 48
+    /// kHz. A TrueHD frame's rate gives its samples, and its facts leave
+    /// them out. Each fixture starts with a whole frame of its codec
     #[test]
     fn reads_the_facts_of_real_tracks() {
         let cases = [
@@ -228,6 +315,8 @@ mod tests {
                 AudioFacts {
                     extended_surround: Some(ExtendedSurround::SurroundEx),
                     dialnorm: Some(-31),
+                    first_frame: frames_of(1536, None),
+                    starts_with_a_frame: true,
                     ..AudioFacts::default()
                 },
             ),
@@ -238,6 +327,8 @@ mod tests {
                 AC3_STEREO,
                 AudioFacts {
                     dialnorm: Some(-27),
+                    first_frame: frames_of(1536, None),
+                    starts_with_a_frame: true,
                     ..AudioFacts::default()
                 },
             ),
@@ -247,6 +338,8 @@ mod tests {
                 EAC3_5_1,
                 AudioFacts {
                     dialnorm: Some(-29),
+                    first_frame: frames_of(1536, None),
+                    starts_with_a_frame: true,
                     ..AudioFacts::default()
                 },
             ),
@@ -257,6 +350,8 @@ mod tests {
                 AudioFacts {
                     spatial: atmos_with(15, "LFE"),
                     dialnorm: Some(-22),
+                    first_frame: frames_of(1536, None),
+                    starts_with_a_frame: true,
                     ..AudioFacts::default()
                 },
             ),
@@ -266,6 +361,7 @@ mod tests {
                 TRUEHD_ATMOS,
                 AudioFacts {
                     spatial: atmos_with(11, "LFE"),
+                    starts_with_a_frame: true,
                     ..AudioFacts::default()
                 },
             ),
@@ -275,6 +371,9 @@ mod tests {
                 DTS_ES,
                 AudioFacts {
                     extended_surround: Some(ExtendedSurround::DtsEs),
+                    // a PCMR of 5: 24 bits, the surrounds mastered in DTS-ES
+                    first_frame: frames_of(512, Some(24)),
+                    starts_with_a_frame: true,
                     ..AudioFacts::default()
                 },
             ),
@@ -282,12 +381,76 @@ mod tests {
                 "dts-hd-ma",
                 AudioFactsCodec::Dts,
                 DTS_HD_MA,
-                AudioFacts::default(),
+                // a PCMR of 6: 24 bits
+                AudioFacts {
+                    first_frame: frames_of(512, Some(24)),
+                    starts_with_a_frame: true,
+                    ..AudioFacts::default()
+                },
             ),
         ];
 
         for (name, codec, frames, expected) in cases {
             assert_eq!(read_audio_facts(codec, frames), expected, "{name}");
+        }
+    }
+
+    /// A track's first frames that do not start with a whole frame of its
+    /// codec: behind bytes that are no frame, from a frame's second byte, or
+    /// with the first frame cut short. A TrueHD track starts with an access
+    /// unit that has a major sync
+    #[test]
+    fn says_whether_the_first_frames_start_with_a_whole_frame() {
+        let ahead = b"no frame here, ".repeat(10);
+        let cases = [
+            (AudioFactsCodec::Ac3, AC3_STEREO),
+            (AudioFactsCodec::Eac3, EAC3_5_1),
+            (AudioFactsCodec::TrueHd, TRUEHD_ATMOS),
+            (AudioFactsCodec::Dts, DTS_HD_MA),
+        ];
+
+        for (codec, frames) in cases {
+            let starts = |bytes: &[u8]| read_audio_facts(codec, bytes).starts_with_a_frame;
+            assert!(starts(frames), "{codec:?}");
+            assert!(
+                !starts(&[&ahead[..], frames].concat()),
+                "{codec:?} behind bytes"
+            );
+            assert!(!starts(&frames[1..]), "{codec:?} from its second byte");
+        }
+        let cut = |codec, frames: &[u8]| read_audio_facts(codec, &frames[..100]);
+        assert!(!cut(AudioFactsCodec::Ac3, AC3_STEREO).starts_with_a_frame);
+        assert!(!cut(AudioFactsCodec::Dts, DTS_HD_MA).starts_with_a_frame);
+    }
+
+    /// The probe reads the first bytes of a bare TrueHD or MLP file, since
+    /// ffmpeg's parser passes over what lies ahead of the first access unit
+    /// with a major sync. A file that starts with an AC-3 frame does not
+    /// start with such a unit. An MLP file starts with MLP's major sync. A
+    /// file of another format is not read
+    #[tokio::test]
+    async fn reads_whether_a_bare_truehd_file_starts_with_a_unit_that_has_a_major_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let ac3_frame = &AC3_STEREO[..ac3::syncframe_bytes(AC3_STEREO).unwrap()];
+        let cases = [
+            ("truehd", TRUEHD_ATMOS.to_vec(), Some(true)),
+            ("truehd", [ac3_frame, TRUEHD_ATMOS].concat(), Some(false)),
+            ("mlp", TRUEHD_ATMOS.to_vec(), Some(false)),
+            ("ac3", AC3_STEREO.to_vec(), None),
+        ];
+
+        for (n, (format, bytes, expected)) in cases.into_iter().enumerate() {
+            let path = dir.path().join(format!("{n}.{format}"));
+            std::fs::write(&path, bytes).unwrap();
+            let mut info = crate::testing::info(vec![crate::testing::audio(0)]);
+            info.container.format = Some(format.to_owned());
+
+            read_bare_truehd_start(&mut info, &path).await;
+
+            let Track::Audio(audio) = &info.tracks[0] else {
+                unreachable!();
+            };
+            assert_eq!(audio.starts_with_a_frame, expected, "case {n}");
         }
     }
 

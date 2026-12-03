@@ -1,11 +1,47 @@
 //! A new Matroska or WebM file written by remuxkit's own muxer
 
+mod adts;
+mod adts_source;
+#[cfg(test)]
+mod adts_source_tests;
+#[cfg(test)]
+mod adts_tests;
+mod b_pictures;
+#[cfg(test)]
+mod b_pictures_tests;
 mod mp4;
 #[cfg(test)]
 mod mp4_tests;
+mod pcm;
 mod piped;
 #[cfg(test)]
+mod piped_avi_tests;
+#[cfg(test)]
+mod piped_cancel_tests;
+mod piped_clock;
+#[cfg(test)]
+mod piped_clock_tests;
+mod piped_entry;
+#[cfg(test)]
+mod piped_entry_tests;
+#[cfg(test)]
+mod piped_flv_tests;
+#[cfg(test)]
 mod piped_head_tests;
+#[cfg(test)]
+mod piped_picture_tests;
+mod piped_record;
+#[cfg(test)]
+mod piped_record_tests;
+mod piped_scratch;
+#[cfg(test)]
+mod piped_scratch_tests;
+mod piped_sound;
+#[cfg(test)]
+mod piped_sound_tests;
+#[cfg(test)]
+mod piped_subtitle_tests;
+mod piped_subtitles;
 #[cfg(test)]
 mod piped_tests;
 #[cfg(test)]
@@ -13,19 +49,35 @@ mod piped_times_tests;
 mod queue;
 #[cfg(test)]
 mod several_sources_tests;
+mod sound_frames;
+#[cfg(test)]
+mod sound_frames_tests;
+mod ssa;
+#[cfg(test)]
+mod ssa_tests;
+mod subrip;
+#[cfg(test)]
+mod subrip_tests;
 mod sync;
 mod tap;
 #[cfg(test)]
 mod tests;
+mod vobsub;
+#[cfg(test)]
+mod vobsub_tests;
 #[cfg(test)]
 mod webm_tests;
+mod windows_1252;
+#[cfg(test)]
+mod windows_1252_tests;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Cursor, IntoInnerError, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use muxkit::ebml::children;
@@ -36,10 +88,16 @@ use muxkit::{
     TrackNumber, id,
 };
 
+use self::adts_source::AdtsTrack;
 use self::mp4::{Asked, Mp4Track};
 pub(crate) use self::piped::Remuxing;
 use self::piped::{AskedOfPipe, PipedFile};
+pub(crate) use self::piped_clock::PipedClock;
+use self::piped_scratch::scratch_of_read;
+pub(crate) use self::piped_sound::PipedSound;
+pub(crate) use self::piped_subtitles::PipedSubtitles;
 use self::queue::{Lanes, Turn};
+pub(crate) use self::ssa::first_event_field;
 use self::sync::{SyncedPackets, stretched_nanos};
 use self::tap::Tap;
 use crate::backends::mkvmerge::font_media_type;
@@ -51,7 +109,7 @@ use crate::local::Sink;
 use crate::mp4::Movie;
 use crate::spec::{Edit, TrackSync};
 use crate::tools::ToolProgram;
-use crate::watched::{Watch, Watched, heard_a_cancel};
+use crate::watched::{KilledAtCancel, Watch, Watched, heard_a_cancel};
 
 /// The write buffer of the output
 const WRITE_BUFFER: usize = 1 << 20;
@@ -79,12 +137,14 @@ pub(crate) enum Source {
     Mp4(PathBuf),
     /// A file of another kind, which ffmpeg writes as Matroska on a pipe
     Remuxed(Remuxing),
+    /// A bare ADTS file of AAC, which remuxkit's ADTS reader reads
+    Adts(PathBuf),
 }
 
 impl Source {
     pub(crate) fn path(&self) -> &Path {
         match self {
-            Source::Matroska(path) | Source::Mp4(path) => path,
+            Source::Matroska(path) | Source::Mp4(path) | Source::Adts(path) => path,
             Source::Remuxed(remuxing) => &remuxing.path,
         }
     }
@@ -96,8 +156,12 @@ impl Source {
     fn remuxing(&self) -> Option<&Remuxing> {
         match self {
             Source::Remuxed(remuxing) => Some(remuxing),
-            Source::Matroska(_) | Source::Mp4(_) => None,
+            Source::Matroska(_) | Source::Mp4(_) | Source::Adts(_) => None,
         }
+    }
+
+    fn is_adts(&self) -> bool {
+        matches!(self, Source::Adts(_))
     }
 }
 
@@ -148,6 +212,10 @@ impl Mux {
     /// What ffmpeg's pipe of `source` takes, where ffmpeg reads the file
     fn remuxing(&self, source: usize) -> Option<&Remuxing> {
         self.sources.get(source).and_then(Source::remuxing)
+    }
+
+    fn reads_adts(&self, source: usize) -> bool {
+        self.sources.get(source).is_some_and(Source::is_adts)
     }
 }
 
@@ -318,27 +386,28 @@ enum Reading<'w, 'a, 'm> {
     Matroska(Box<MatroskaFile<Watched<'w, 'a>>>),
     Mp4(Box<Mp4Track<'w, 'a, 'm>>),
     Piped(Box<PipedFile<'w, 'a>>),
+    Adts(Box<AdtsTrack<'w, 'a>>),
 }
 
 impl<'w, 'a> Reading<'w, 'a, '_> {
     fn matroska(&self) -> Option<&MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_ref()),
-            Reading::Mp4(_) | Reading::Piped(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) | Reading::Adts(_) => None,
         }
     }
 
     fn matroska_mut(&mut self) -> Option<&mut MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_mut()),
-            Reading::Mp4(_) | Reading::Piped(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) | Reading::Adts(_) => None,
         }
     }
 
     fn piped(&self) -> Option<&PipedFile<'w, 'a>> {
         match self {
             Reading::Piped(file) => Some(file.as_ref()),
-            Reading::Matroska(_) | Reading::Mp4(_) => None,
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Adts(_) => None,
         }
     }
 
@@ -348,6 +417,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             Reading::Matroska(file) => file.len(),
             Reading::Mp4(track) => track.file_length(),
             Reading::Piped(file) => file.file_length(),
+            Reading::Adts(track) => track.file_length(),
         }
     }
 
@@ -376,6 +446,10 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let time = file.next_time();
                 time.map_err(|error| of_source(job, source, error))
             }
+            Reading::Adts(track) => {
+                let time = track.next_time();
+                time.map_err(|error| of_source(job, source, error))
+            }
         }
     }
 
@@ -394,6 +468,8 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let number = file.next_track();
                 number.map_err(|error| of_source(job, source, error))
             }
+            // the file's one stream, at index 0
+            Reading::Adts(_) => Ok(self.next_time(job, source)?.map(|_| 0)),
         }
     }
 
@@ -418,6 +494,11 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let next = file.next_packet();
                 next.map_err(|error| of_source(job, source, error))
             }
+            Reading::Adts(track) => {
+                let next = track.next_packet();
+                let next = next.map_err(|error| of_source(job, source, error))?;
+                Ok(next.map(|packet| (0, packet)))
+            }
         }
     }
 
@@ -430,6 +511,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             }
             Reading::Mp4(track) => track.take_warnings(),
             Reading::Piped(file) => file.take_warnings(),
+            Reading::Adts(track) => track.take_warnings(),
         }
     }
 }
@@ -527,7 +609,8 @@ enum Input<'r, 'w, 'a, 'm> {
     Alone(&'r mut MatroskaFile<Watched<'w, 'a>>),
     Mp4(&'m Movie),
     /// A file that ffmpeg reads, no track of which is kept. No ffmpeg
-    /// reads it, and the output takes nothing of it
+    /// reads it, and the output takes nothing of it. A bare ADTS file gives
+    /// the output nothing beside its track either
     Unread,
 }
 
@@ -664,7 +747,7 @@ fn start<'a, 'w, 'p>(
                 // ffmpeg's stream counts in milliseconds, whatever the
                 // file counts in
                 Some(Reading::Piped(file)) => (file.info().title.clone(), None),
-                Some(Reading::Mp4(_)) | None => return Err(no_input()),
+                Some(Reading::Mp4(_) | Reading::Adts(_)) | None => return Err(no_input()),
             }
         }
         Input::Unread => (None, None),
@@ -757,6 +840,7 @@ fn start<'a, 'w, 'p>(
             }
             Reading::Mp4(of_track) => of_track.entry().clone(),
             Reading::Piped(file) => file.entry(track.number).cloned().ok_or_else(gone)?,
+            Reading::Adts(of_track) => of_track.entry().clone(),
         };
         // the file of the track's packets holds them under the entry its
         // reader gives
@@ -1158,18 +1242,31 @@ pub(crate) fn mux(
     // too, read cluster by cluster. Each pass that ends early tells the
     // next one more, so there is one for each source and two more at the
     // most
-    let mut how = How::default();
-    for _ in 0..job.sources.len() + 2 {
-        match written(job, ffmpeg, progress, cancel, &how)? {
-            Ended::Whole(warnings) => return Ok(warnings),
-            Ended::AtABlockBefore0 => how.looked = true,
-            Ended::AtACuePointAstray(source) => how.walked.push(source),
+    //
+    // The read of a source that ffmpeg reads waits on ffmpeg, which may
+    // write nothing for long. A thread of its own kills ffmpeg at a cancel
+    let children = KilledAtCancel::default();
+    let (muxing, mux_ended) = mpsc::channel::<()>();
+    let children = &children;
+    thread::scope(|scope| {
+        if job.sources.iter().any(|source| source.remuxing().is_some()) {
+            scope.spawn(move || children.kill_at_cancel(cancel, &mux_ended));
         }
-    }
+        // dropped when the mux ends, also by a panic. That ends the watcher
+        let _muxing = muxing;
+        let mut how = How::default();
+        for _ in 0..job.sources.len() + 2 {
+            match written(job, ffmpeg, children, progress, cancel, &how)? {
+                Ended::Whole(warnings) => return Ok(warnings),
+                Ended::AtABlockBefore0 => how.looked = true,
+                Ended::AtACuePointAstray(source) => how.walked.push(source),
+            }
+        }
 
-    Err(MuxError::Failed(
-        "a source reads another way each time it is read".to_owned(),
-    ))
+        Err(MuxError::Failed(
+            "a source reads another way each time it is read".to_owned(),
+        ))
+    })
 }
 
 /// How a pass over the sources of a job reads them
@@ -1197,10 +1294,12 @@ enum Ended {
 
 /// Writes the output of `job` in one pass over its sources, which reads
 /// them as `how` says. `ffmpeg` reads the sources that neither of
-/// remuxkit's readers reads
+/// remuxkit's readers reads. A cancel kills each ffmpeg that `children`
+/// holds
 fn written(
     job: &Mux,
     ffmpeg: &ToolProgram,
+    children: &KilledAtCancel,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
     how: &How,
@@ -1216,6 +1315,13 @@ fn written(
         let (file_len, file) = opened.map_err(|error| of_source(job, *source, error))?;
         // a file that two readers read through counts twice
         len = len.saturating_add(file_len);
+        // ffmpeg's write of a scratch file of it counts as one more read
+        if job
+            .remuxing(*source)
+            .is_some_and(|remuxing| remuxing.scratch.is_some())
+        {
+            len = len.saturating_add(file_len);
+        }
         files.push((file, file_len));
     }
     // the `moov` of each MP4 source, which its tracks' readers read by.
@@ -1236,7 +1342,7 @@ fn written(
         movies.push(movie);
     }
 
-    let watch = Watch::new(cancel, len, progress);
+    let watch = Watch::new(cancel, len, progress).killing(children);
     // the readers of each MP4 source's kept tracks, by the tracks' places
     // in the output
     let mut of_mp4: Vec<Option<Mp4Track>> = job.tracks.iter().map(|_| None).collect();
@@ -1277,9 +1383,24 @@ fn written(
                         label: &track.label,
                     })
                     .collect();
+                // each read of the file writes a scratch file of its own
+                let nth = readers
+                    .iter()
+                    .filter(|reader: &&Reader| reader.source == source);
+                let scratch = (remuxing.scratch.as_deref())
+                    .map(|scratch| scratch_of_read(scratch, nth.count()));
+                let remuxing = &Remuxing {
+                    scratch,
+                    ..remuxing.clone()
+                };
                 let opened = PipedFile::open(ffmpeg, remuxing, &asked, file_len, &watch);
                 let opened = opened.map_err(|error| of_source(job, source, error))?;
                 Reading::Piped(Box::new(opened))
+            }
+            (None, None) if job.reads_adts(source) => {
+                let opened = AdtsTrack::open(file, file_len, &watch);
+                let opened = opened.map_err(|error| of_source(job, source, error))?;
+                Reading::Adts(Box::new(opened))
             }
             (None, None) => {
                 let opened = MatroskaFile::open(Watched::new(file, &watch));
@@ -1300,7 +1421,7 @@ fn written(
     // attachments, whether a track of it is kept or not
     let of_a_reader = readers.iter().any(|reader| reader.source == 0);
     let piped = job.remuxing(0).is_some();
-    let mut input_alone = match of_a_reader || job.reads_mp4(0) || piped {
+    let mut input_alone = match of_a_reader || job.reads_mp4(0) || piped || job.reads_adts(0) {
         true => None,
         false => {
             let input = Watched::new(File::open(job.input())?, &watch);
@@ -1310,7 +1431,7 @@ fn written(
     let input = match (movies.first().and_then(Option::as_ref), &mut input_alone) {
         (Some(movie), _) => Input::Mp4(movie),
         (None, Some(file)) => Input::Alone(file),
-        (None, None) if of_a_reader => Input::OfAReader,
+        (None, None) if of_a_reader && !job.reads_adts(0) => Input::OfAReader,
         (None, None) => Input::Unread,
     };
     let Start {

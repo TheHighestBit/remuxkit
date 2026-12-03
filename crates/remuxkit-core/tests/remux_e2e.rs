@@ -1577,3 +1577,430 @@ async fn a_transport_stream_is_written_by_the_muxer_and_verifies() {
     let millis = |time: Option<Duration>| (time.unwrap().as_micros() + 500) / 1000;
     assert_eq!([millis(first[0]), millis(first[1])], [100, 0]);
 }
+
+/// A file of sound alone goes through the probe, the plan, ffmpeg's pipe
+/// and the muxer. The probe reads the first frame of the DTS fixture: 16
+/// blocks of 32 samples at 48 kHz (ETSI TS 102 114). Each frame lies at its
+/// count of frames from 0, and the entry states the DefaultDuration that
+/// mkvmerge states: one frame, 10,666,667 ns to the nearest nanosecond
+#[tokio::test]
+async fn a_file_of_sound_alone_is_written_by_the_muxer_frame_by_frame() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("sound-alone");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-sound/tone.dts");
+    let input = dir.join("in.dts");
+    std::fs::copy(fixture, &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("dts"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let lasts = written.tracks()[0].default_duration();
+    assert_eq!(lasts, Some(Duration::from_nanos(10_666_667)));
+    let scale = u128::from(written.info().timestamp_scale);
+    let mut frames = 0;
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        let counted = frames * 512 * 1_000_000_000 / 48_000;
+        let off = packet.time.as_nanos().abs_diff(counted);
+        assert!(
+            off <= scale / 2,
+            "frame {frames} lies {off} ns from its count"
+        );
+        frames += 1;
+    }
+    assert_eq!(frames, 47);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A SubRip file whose text is in Windows-1252 goes through ffmpeg's pipe
+/// into remuxkit's muxer. The probe says the text is not UTF-8, the plan
+/// warns that it is read as Windows-1252, and the output holds the cues in
+/// UTF-8 with mkvmerge's line ends
+#[tokio::test]
+async fn a_subrip_file_in_windows_1252_is_written_by_the_muxer_in_utf8_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::probe::TextEncoding;
+    use remuxkit_core::warnings::Warning;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("subrip-windows-1252");
+    let input = dir.join("in.srt");
+    // "Grüße" and "– €" in Windows-1252, where 0x96 is the en dash and 0x80
+    // the euro sign
+    let cues = b"1\r\n00:00:01,000 --> 00:00:02,500\r\nGr\xFC\xDFe\r\n\x96 \x80\r\n\r\n\
+                 2\r\n00:00:04,000 --> 00:00:05,000\r\nEnd\r\n";
+    std::fs::write(&input, cues).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("srt"));
+    assert_eq!(
+        info.container.text_encoding,
+        Some(TextEncoding::Windows1252)
+    );
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    let warned = plan(&spec, &testing::plan_context(&info)).warnings;
+    let read = Warning::TextReadAsWindows1252 {
+        track: TrackRef::input(0),
+    };
+    assert!(warned.contains(&read), "{warned:?}");
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let mut blocks = Vec::new();
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        let text = packet.frames.iter().collect::<Vec<_>>().concat();
+        blocks.push((
+            packet.time,
+            packet.duration,
+            String::from_utf8(text).unwrap(),
+        ));
+    }
+    let block = |at_ms, lasts_ms, text: &str| {
+        let lasts = Some(Duration::from_millis(lasts_ms));
+        (Duration::from_millis(at_ms), lasts, text.to_owned())
+    };
+    assert_eq!(
+        blocks,
+        [block(1000, 1500, "Grüße\r\n– €"), block(4000, 1000, "End")]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An AVI file goes through ffmpeg's pipe into remuxkit's muxer. Its
+/// picture has no B frames, so each frame is shown at the place its chunk
+/// has among the picture's: two seconds at 25 frames a second
+#[tokio::test]
+async fn an_avi_file_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::testing::ffmpeg_to_file;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("avi");
+    let picture = "testsrc2=size=64x48:rate=25:duration=2";
+    let tone = "sine=frequency=440:sample_rate=48000:duration=2";
+    let input = ffmpeg_to_file(
+        &dir,
+        "in.avi",
+        &[
+            "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", tone, "-c:v", "mpeg4", "-bf", "0",
+            "-c:a", "ac3", "-f", "avi",
+        ],
+    );
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("avi"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+    while let Some((number, packet)) = written.next_packet().unwrap() {
+        times[(number - 1) as usize].push(packet.time);
+    }
+    let frames: Vec<Duration> = (0..50).map(|n| Duration::from_millis(40 * n)).collect();
+    assert_eq!(times[0], frames);
+    assert_eq!(times[1].first(), Some(&Duration::ZERO));
+}
+
+/// A transport stream with AAC in ADTS goes through a scratch Matroska file
+/// that ffmpeg writes, into remuxkit's muxer. The AAC track has the entry
+/// mkvmerge writes of it, and the scratch file is gone after the job
+#[tokio::test]
+async fn a_transport_stream_with_aac_is_written_through_a_scratch_file_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::testing::{
+        TS_AC3, TS_ADTS_AAC, TS_AUDIO_STREAM, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TsStream,
+        TsUnit, ffmpeg_to_file, mpeg_ts,
+    };
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("transport-stream-aac");
+    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+    let encoded = |name: &str, codec: &[&str]| {
+        let args = [&["-f", "lavfi", "-i", tone, "-ac", "2"][..], codec].concat();
+        std::fs::read(ffmpeg_to_file(&dir, name, &args)).unwrap()
+    };
+    // AC-3 at 192 kb/s and 48 kHz: frames of 768 bytes that last 2880
+    // ticks of the stream's clock (ATSC A/52, table 5.18)
+    let ac3 = encoded("tone.ac3", &["-c:a", "ac3", "-b:a", "192k", "-f", "ac3"]);
+    let ac3: Vec<&[u8]> = ac3.chunks(768).collect();
+    // AAC in ADTS, each frame as long as its header's aac_frame_length
+    // says, and 1024 samples: 1920 ticks (ISO/IEC 13818-7, 6.2)
+    let adts = encoded("tone.aac", &["-c:a", "aac", "-f", "adts"]);
+    let mut aac: Vec<&[u8]> = Vec::new();
+    let mut at = 0;
+    while at < adts.len() {
+        let length = usize::from(adts[at + 3] & 0x03) << 11
+            | usize::from(adts[at + 4]) << 3
+            | usize::from(adts[at + 5]) >> 5;
+        aac.push(&adts[at..at + length]);
+        at += length;
+    }
+    let start = 10 * TS_TICKS_PER_SECOND;
+    let stream = |pid, stream_type, stream_id, frames: &[&[u8]], ticks: u64| TsStream {
+        pid,
+        stream_type,
+        stream_id,
+        language: None,
+        units: (frames.iter().enumerate())
+            .map(|(n, frame)| TsUnit::at(start + n as u64 * ticks, frame.to_vec()))
+            .collect(),
+    };
+    let input = dir.join("in.ts");
+    let file = mpeg_ts(&[
+        stream(0x100, TS_AC3, TS_PRIVATE_STREAM_1, &ac3, 2880),
+        stream(0x101, TS_ADTS_AAC, TS_AUDIO_STREAM, &aac, 1920),
+    ]);
+    std::fs::write(&input, file).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let aac_entry = written.tracks()[1].clone();
+    // AAC LC, 48 kHz, two channels (ISO/IEC 14496-3, 1.6.2.1)
+    assert_eq!(aac_entry.codec_private(), Some(&[0x11, 0x90][..]));
+    assert_eq!(
+        aac_entry.default_duration(),
+        Some(Duration::from_nanos(21_333_333))
+    );
+    let mut counted = [0usize; 2];
+    while let Some((number, packet)) = written.next_packet().unwrap() {
+        counted[(number - 1) as usize] += 1;
+        if number == 2 {
+            let frame = packet.frames.iter().next().unwrap();
+            assert_eq!(frame, &aac[counted[1] - 1][7..]);
+        }
+    }
+    assert_eq!(counted, [ac3.len(), aac.len()]);
+    // nothing of the job's scratch is left beside the output
+    let left: Vec<String> = (std::fs::read_dir(&dir).unwrap())
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("remuxkit-tmp"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bare AC-3 file goes through the probe, the plan, ffmpeg's pipe and
+/// the muxer. The bytes after its last frame are left out, and the job
+/// warns of how many there were. A file with bytes ahead of its first frame
+/// keeps mkvmerge: ffmpeg gives those bytes as a packet of their own, and
+/// the probe finds no frame at the start of the track [measured]. Each
+/// output holds the tone's frames and nothing else, as mkvmerge writes
+/// them, and verifies
+#[tokio::test]
+async fn bytes_of_an_ac3_file_that_hold_no_frame_are_left_out_as_mkvmerge_leaves_them_out() {
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("sound-no-frame");
+    let tone = dir.join("tone.ac3");
+    let tone_text = tone.to_string_lossy().into_owned();
+    let sine = "sine=frequency=440:sample_rate=48000:duration=1";
+    let encode = [
+        "-v", "error", "-f", "lavfi", "-i", sine, "-ac", "2", "-c:a", "ac3",
+    ];
+    testing::run_tool(
+        &tools.ffmpeg,
+        &[&encode[..], &["-f", "ac3", &tone_text]].concat(),
+    );
+    let frames = std::fs::read(&tone).unwrap();
+    let no_frame: Vec<u8> = b"no frame here, "
+        .iter()
+        .copied()
+        .cycle()
+        .take(500)
+        .collect();
+
+    for (name, file, by_the_muxer) in [
+        ("after.ac3", [&frames[..], &no_frame].concat(), true),
+        ("ahead.ac3", [&no_frame[..], &frames].concat(), false),
+    ] {
+        let input = dir.join(name);
+        std::fs::write(&input, file).unwrap();
+        let info = probe::probe_with(&tools, &input).await.unwrap();
+        let output = dir.join(format!("{name}.mkv"));
+        let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+        let mut running = job::run(&tools, &spec);
+        let mut events = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            events.push(event);
+        }
+        let report = running.wait().await.unwrap();
+
+        assert!(
+            matches!(report.verification, Verification::Clean),
+            "{name}: {:?}",
+            report.verification
+        );
+        let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+        let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+        assert_eq!(
+            muxing_app.starts_with("muxkit "),
+            by_the_muxer,
+            "{name}: {muxing_app}"
+        );
+        let warned = |event: &JobEvent| match event {
+            JobEvent::Warning(warning) => warning.contains("500 bytes"),
+            _ => false,
+        };
+        assert!(events.iter().any(warned), "{name}: {events:?}");
+        // mkvmerge laces the frames of its blocks
+        let mut written_frames = Vec::new();
+        while let Some((_, packet)) = written.next_packet().unwrap() {
+            written_frames.extend(packet.frames.iter().map(<[u8]>::to_vec));
+        }
+        // a frame of 192 kbit/s at 48 kHz takes 384 words (ATSC A/52)
+        assert!(
+            written_frames.iter().all(|frame| frame.len() == 768),
+            "{name}"
+        );
+        assert!(
+            written_frames.concat() == frames,
+            "{name}: the tone's frames"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An AVI file of three seconds of H.264 without B frames joined to a
+/// second with them. ffprobe tells the picture's order by its first
+/// headers, which have no B frames, and the plan gives the file to
+/// remuxkit's muxer. The read fails by name at the first B picture, which
+/// `trace_headers` finds in the 78th packet (`tests/fixtures/README.md`)
+#[tokio::test]
+async fn an_avi_with_b_frames_after_frames_without_them_fails_by_name() {
+    use remuxkit_core::job::JobError;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("avi-joined");
+    let input = dir.join("in.avi");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-pictures/h264-joined.avi");
+    std::fs::copy(fixture, &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("avi"));
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.mkv"));
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+    match running.wait().await {
+        Err(Error::Job(JobError::Mux { errors })) => {
+            let named = |error: &String| error.contains("packet 78") && error.contains("B picture");
+            assert!(errors.iter().any(named), "{errors:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,17 +1,31 @@
+use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use muxkit::ebml::{children, read_uint, write_element, write_uint};
 use muxkit::{
-    Chapters, Language, MatroskaStream, Packet, SegmentInfo, Tags, TrackEntry, Warning, id,
+    BlockAdditionMapping, Chapters, Language, MatroskaStream, Packet, SegmentInfo, Tags,
+    TrackEntry, Warning, id,
 };
 
 use super::MuxError;
+use super::b_pictures::BPicturesRefused;
+use super::piped_clock::{PipedClock, StepsAhead};
+use super::piped_entry;
+use super::piped_record::with_made_record;
+use super::piped_scratch::{
+    ScratchFile, aac_entry_as_mkvmerge_writes_it, follow_the_write, without_kept_room,
+};
+use super::piped_sound::{PipedSound, SoundClocks};
+use super::piped_subtitles::{PipedSubtitles, SubtitlesAhead};
 use crate::backends::blocking_spawn_child;
-use crate::backends::ffmpeg::{Log, PipedStream, error_message, matroska_pipe_args, piped_command};
+use crate::backends::ffmpeg::{
+    Log, PipedStream, error_message, matroska_file_args, matroska_pipe_args, piped_command,
+};
 use crate::dovi::record_as_mkvmerge_writes_it;
 use crate::languages;
 use crate::tools::ToolProgram;
@@ -82,16 +96,10 @@ const FLAGS: [id::Id; 7] = [
     id::FLAG_COMMENTARY,
 ];
 
-/// The CodecIDs of audio whose samples have a bit depth: PCM, and the
-/// codecs that keep every bit
-const SAMPLED_CODEC_IDS: [&str; 6] = [
-    "A_FLAC",
-    "A_TRUEHD",
-    "A_MLP",
-    "A_ALAC",
-    "A_TTA1",
-    "A_WAVPACK4",
-];
+/// The CodecIDs of audio whose entry states a bit depth, as mkvmerge writes
+/// it: PCM, and the codecs that keep every bit but TrueHD, MLP and ALAC
+/// [measured]
+const SAMPLED_CODEC_IDS: [&str; 3] = ["A_FLAC", "A_TTA1", "A_WAVPACK4"];
 
 /// The CodecIDs of the pictures whose frames a Matroska file holds as its
 /// CodecPrivate says: each NAL unit behind its length
@@ -115,6 +123,24 @@ pub(crate) struct Remuxing {
     /// Where the file ends, in nanoseconds of its own times. `None` where
     /// its length is not known. Its read tells how far it has come by it
     pub(crate) ends_nanos: Option<u64>,
+    /// What the plan knows of each kept sound stream of the file
+    pub(crate) sound: Vec<PipedSound>,
+    /// The kind of a file of subtitles, whose packets the output takes as
+    /// mkvmerge writes them. `None` for a file of another kind
+    pub(crate) subtitles: Option<PipedSubtitles>,
+    /// The scratch Matroska file that ffmpeg writes the read's tracks to,
+    /// where the pipe cannot carry them. ffmpeg's Matroska muxer writes
+    /// AAC in ADTS only to an output it can seek back in
+    pub(crate) scratch: Option<PathBuf>,
+    /// The Dolby Vision record made of the first RPU of a stream whose
+    /// RPUs the file declares no record of, by the stream's index
+    pub(crate) dolby_vision: Vec<(u64, BlockAdditionMapping)>,
+    /// The clock of the file's times
+    pub(crate) clock: PipedClock,
+    /// The streams that the pipe carries only because each of their frames
+    /// is shown in the order it is decoded in. A B picture in one of them
+    /// fails the read
+    pub(crate) in_decode_order: Vec<u64>,
 }
 
 /// A kept track of a piped file, as the reader of it is asked for it
@@ -125,18 +151,36 @@ pub(super) struct AskedOfPipe<'j> {
     pub(super) label: &'j str,
 }
 
-/// ffmpeg's stdout. Each read of it hears the cancel
+/// What ffmpeg's stream is read from
+enum FfmpegOutput {
+    Pipe(ChildStdout),
+    /// A scratch file that ffmpeg has written
+    Scratch(File),
+}
+
+impl Read for FfmpegOutput {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            FfmpegOutput::Pipe(pipe) => pipe.read(bytes),
+            FfmpegOutput::Scratch(file) => file.read(bytes),
+        }
+    }
+}
+
+/// ffmpeg's stream. Each read of it hears the cancel
 struct Heard<'w, 'a> {
-    pipe: ChildStdout,
+    pipe: FfmpegOutput,
     watch: &'w Watch<'a>,
 }
 
 impl Read for Heard<'_, '_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.watch.hear()?;
+        let read = self.pipe.read(bytes);
+        // a cancel kills ffmpeg, which ends a read of its pipe that waits
+        self.watch.hear()?;
 
-        // TODO: kill ffmpeg at a cancel, which is not heard while it writes nothing
-        self.pipe.read(bytes)
+        read
     }
 }
 
@@ -242,17 +286,23 @@ fn read_log(stderr: ChildStderr) -> PipeLog {
 /// of it does not name the file: the mux names an extra in each message
 /// of its read
 struct Ffmpeg {
-    child: Child,
+    /// A cancel kills it from another thread
+    child: Arc<Mutex<Child>>,
     log: Option<JoinHandle<PipeLog>>,
 }
 
 impl Ffmpeg {
+    /// The child, also after a thread panicked with the lock held
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Waits for ffmpeg, which has closed its stdout, and gives how its run
     /// ended (`PipeLog::outcome`). `stream` is what the read of its stream
     /// met
     fn finish(&mut self, stream: ReadOfStream) -> Result<bool, MuxError> {
         let read = self.log.take().and_then(|log| log.join().ok());
-        let code = self.child.wait().ok().and_then(|status| status.code());
+        let code = self.child().wait().ok().and_then(|status| status.code());
 
         read.map_or(Ok(false), |read| read.outcome(code, stream))
     }
@@ -266,9 +316,9 @@ impl Ffmpeg {
         }
 
         // ffmpeg may wait on a pipe that nothing reads any more
-        let _ = self.child.kill();
+        let _ = self.child().kill();
         let read = self.log.take().and_then(|log| log.join().ok());
-        let _ = self.child.wait();
+        let _ = self.child().wait();
         match read {
             Some(read) if read.log.error_count > 0 => failed(&read.log),
             _ => match error {
@@ -306,8 +356,9 @@ fn stepped_back(latest: Duration, next: Duration) -> MuxError {
 
 impl Drop for Ffmpeg {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = self.child();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -323,6 +374,9 @@ pub(super) struct PipedFile<'w, 'a> {
     labels: Vec<String>,
     /// The entry of each track of the pipe, as the output takes it
     entries: Vec<TrackEntry>,
+    /// Whether the output states each track of the pipe a DefaultDuration
+    /// in place of ffmpeg's
+    restated: Vec<bool>,
     /// The TrackUID ffmpeg gave each track of the pipe. The stream's tags
     /// name a track by it
     uids: Vec<Option<u64>>,
@@ -330,6 +384,8 @@ pub(super) struct PipedFile<'w, 'a> {
     /// How many packets of each track the move put before 0
     left_out: Vec<u64>,
     subtitle_times: SubtitleTimes,
+    /// The packets of a file of subtitles, read one ahead
+    subtitles: Option<SubtitlesAhead>,
     ended: bool,
     /// How far ahead of the file's end the stream stopped, where the file
     /// ended with a packet without a time
@@ -342,9 +398,20 @@ pub(super) struct PipedFile<'w, 'a> {
     starts: Duration,
     /// Where the file ends, in its own times
     ends: Option<Duration>,
+    /// The bytes of the step's reads that ffmpeg's write of a scratch file
+    /// counts for, ahead of the read of the file. 0 for a read of the pipe
+    written_ahead: u64,
     /// The furthest byte of the file told of
     told: u64,
     watch: &'w Watch<'a>,
+    /// How each track of the pipe times its packets
+    sound: SoundClocks,
+    clock: PipedClock,
+    steps: StepsAhead,
+    b_pictures: BPicturesRefused,
+    /// The scratch file read, which is removed with the read. It is the
+    /// last field, so the stream and ffmpeg let go of it first
+    _scratch: Option<ScratchFile>,
 }
 
 /// The times of the packets of a pipe's subtitle tracks, as far as the
@@ -374,10 +441,37 @@ impl SubtitleTimes {
     }
 }
 
+/// Tells `watch` how far a read of a file of `file_length` bytes came, at
+/// `time`. That is the share of the file's span, from its start to its end,
+/// that `time` came to, after the `written_ahead` bytes that the write of a
+/// scratch file counted for. `told` holds the bytes told before
+fn tell_share(
+    watch: &Watch<'_>,
+    told: &mut u64,
+    (file_length, written_ahead): (u64, u64),
+    (starts, ends): (Duration, Option<Duration>),
+    time: Duration,
+) {
+    if let Some(ends) = ends.filter(|ends| *ends > starts) {
+        let span = (ends - starts).as_nanos();
+        let come = time.saturating_sub(starts).as_nanos().min(span);
+        let at = written_ahead + (u128::from(file_length) * come / span) as u64;
+        if watch.telling.get() && at > *told {
+            watch.tell(at - *told);
+            *told = at;
+        }
+    }
+}
+
 impl<'w, 'a> PipedFile<'w, 'a> {
     /// Starts the ffmpeg that writes the streams `asked` of the file of
     /// `remuxing`, and reads its stream up to the first packet. The file is
-    /// `file_length` bytes long
+    /// `file_length` bytes long.
+    ///
+    /// Where the read has a scratch file, ffmpeg writes the stream there,
+    /// and the read of the file waits for ffmpeg's end. The write tells the
+    /// progress of the read's first `file_length` bytes, and the read of
+    /// the file the progress of as many more. A cancel kills ffmpeg
     pub(super) fn open(
         ffmpeg: &ToolProgram,
         remuxing: &Remuxing,
@@ -397,7 +491,12 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 codec: codec_of(asked.stream),
             })
             .collect();
-        let args = matroska_pipe_args(&remuxing.path, &remuxing.input_options, &streams);
+        let scratch = remuxing.scratch.as_deref().map(ScratchFile::new);
+        let (path, options) = (&remuxing.path, &remuxing.input_options);
+        let args = match &scratch {
+            Some(scratch) => matroska_file_args(path, options, &streams, scratch.path()),
+            None => matroska_pipe_args(path, options, &streams),
+        };
         let mut command = piped_command(ffmpeg, &[], &args);
         command.stdin(Stdio::null());
         let mut child = blocking_spawn_child(&mut command).map_err(|error| {
@@ -406,13 +505,33 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         let log = thread::spawn(move || read_log(stderr));
+        let child = Arc::new(Mutex::new(child));
+        watch.kill_at_cancel(&child);
         let mut ffmpeg = Ffmpeg {
             child,
             log: Some(log),
         };
+        // a cancel ahead of the kill's watch kills no ffmpeg. The drop of
+        // `ffmpeg` kills this one
+        watch.hear()?;
 
+        let starts = Duration::from_nanos(remuxing.starts_nanos);
+        let ends = remuxing.ends_nanos.map(Duration::from_nanos);
+        let output = match &scratch {
+            None => FfmpegOutput::Pipe(stdout),
+            Some(scratch) => {
+                // ffmpeg's stdout carries its progress, and ends with ffmpeg
+                let span = ends.map(|ends| ends.saturating_sub(starts));
+                follow_the_write(stdout, span, file_length, watch)?;
+                watch.hear()?;
+                match File::open(scratch.path()) {
+                    Ok(file) => FfmpegOutput::Scratch(file),
+                    Err(error) => return Err(ffmpeg.stopped(error.into())),
+                }
+            }
+        };
         let pipe = Heard {
-            pipe: stdout,
+            pipe: output,
             watch,
         };
         let stream = match MatroskaStream::open(pipe) {
@@ -421,18 +540,40 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         };
         let mut entries = Vec::with_capacity(asked.len());
         let mut uids = Vec::with_capacity(asked.len());
-        for place in 0..asked.len() {
+        for (place, of_pipe) in asked.iter().enumerate() {
             let number = place as u64 + 1;
             let mut written = stream.tracks().iter();
             let entry = written.find(|entry| entry.number() == Some(number));
             uids.push(entry.and_then(TrackEntry::uid));
             let entry =
                 entry.ok_or_else(|| muxkit::Error::Format(format!("it has no track {number}")));
-            match entry.and_then(as_the_output_takes_it) {
+            let entry = entry
+                .and_then(as_the_output_takes_it)
+                .and_then(|mut entry| {
+                    without_kept_room(&mut entry);
+                    aac_entry_as_mkvmerge_writes_it(&mut entry)?;
+                    with_made_record(&mut entry, &remuxing.dolby_vision, of_pipe.stream);
+                    Ok(entry)
+                });
+            match entry {
                 Ok(entry) => entries.push(entry),
                 Err(error) => return Err(ffmpeg.stopped(error)),
             }
         }
+
+        let streams: Vec<u64> = asked.iter().map(|asked| asked.stream).collect();
+        let sound = SoundClocks::new(&mut entries, &streams, &remuxing.sound, &remuxing.path);
+        let sound = match sound {
+            Ok(sound) => sound,
+            Err(error) => return Err(ffmpeg.stopped(error)),
+        };
+        let subtitles = match remuxing.subtitles {
+            Some(file) => match SubtitlesAhead::new(file, &mut entries) {
+                Ok(ahead) => Some(ahead),
+                Err(reason) => return Err(MuxError::Failed(reason)),
+            },
+            None => None,
+        };
 
         let of_subtitles: Vec<bool> = (entries.iter())
             .map(|entry| {
@@ -440,18 +581,29 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 track_type.and_then(|data| read_uint(data).ok()) == Some(SUBTITLES)
             })
             .collect();
+        let restated: Vec<bool> = (entries.iter().zip(1u64..))
+            .map(|(entry, number)| {
+                let mut written = stream.tracks().iter();
+                let written = written.find(|written| written.number() == Some(number));
+                written.and_then(TrackEntry::default_duration) != entry.default_duration()
+            })
+            .collect();
+        let steps = StepsAhead::new(remuxing.clock, &entries);
+        let b_pictures = BPicturesRefused::new(&entries, &streams, &remuxing.in_decode_order)?;
 
         Ok(PipedFile {
             stream,
             ffmpeg,
-            streams: asked.iter().map(|asked| asked.stream).collect(),
+            streams,
             labels: asked.iter().map(|asked| asked.label.to_owned()).collect(),
             entries,
+            restated,
             subtitle_times: SubtitleTimes {
                 of_subtitles,
                 latest: vec![None; asked.len()],
                 did_not_rise: false,
             },
+            subtitles,
             uids,
             moved_nanos: remuxing.moved_nanos,
             left_out: vec![0; asked.len()],
@@ -459,10 +611,16 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             ended_untimed: None,
             latest: None,
             file_length,
-            starts: Duration::from_nanos(remuxing.starts_nanos),
-            ends: remuxing.ends_nanos.map(Duration::from_nanos),
-            told: 0,
+            starts,
+            ends,
+            written_ahead: scratch.as_ref().map_or(0, |_| file_length),
+            told: scratch.as_ref().map_or(0, |_| file_length),
             watch,
+            sound,
+            clock: remuxing.clock,
+            steps,
+            b_pictures,
+            _scratch: scratch,
         })
     }
 
@@ -493,8 +651,10 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         self.stream.tags()
     }
 
+    /// The bytes of the step's reads that the read counts for: the file's,
+    /// and as many more for ffmpeg's write of a scratch file
     pub(super) fn file_length(&self) -> u64 {
-        self.file_length
+        self.written_ahead + self.file_length
     }
 
     /// `time` of the file as the output has it. `None` for a time the move
@@ -506,10 +666,20 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         u64::try_from(moved).ok().map(Duration::from_nanos)
     }
 
-    /// Reads on to the next packet the output takes. At the stream's end
-    /// it waits for ffmpeg, whose failure fails the read
+    /// Reads on to the next packet the output takes. A file of subtitles
+    /// has that packet read ahead, since a rule of its kind may leave a
+    /// packet out. At the stream's end it waits for ffmpeg, whose failure
+    /// fails the read
     fn settle(&mut self) -> Result<(), MuxError> {
         while !self.ended {
+            if self
+                .subtitles
+                .as_ref()
+                .is_some_and(|ahead| ahead.ahead().is_some())
+            {
+                break;
+            }
+
             let time = match self.stream.next_time() {
                 Ok(time) => time,
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
@@ -540,14 +710,40 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             };
             // the first packet of the read has nothing to be compared with
             if let Some(latest) = self.latest
+                && self.clock.wraps()
                 && time > latest + HALF_A_CLOCK_PERIOD
             {
                 return Err(stepped_back(latest, time));
             }
 
+            let place = self.next_place()?;
+            let label = self.labels.get(place).map_or("", String::as_str);
+            self.steps.record_packet_time(place, time, label)?;
             self.latest = Some(self.latest.map_or(time, |latest| latest.max(time)));
             if self.moved(time).is_some() {
-                break;
+                // a packet of sound that holds no whole frame is left out
+                match self.sound.left_out_without_a_frame(&mut self.stream) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+
+                let Some(subtitles) = self.subtitles.as_mut() else {
+                    break;
+                };
+
+                // a rule of the file's kind may leave the packet out
+                match self.stream.next_packet() {
+                    Ok(Some((number, packet))) => {
+                        if !subtitles.read_ahead(number, &packet) {
+                            let place = usize::try_from(number).unwrap_or(0).wrapping_sub(1);
+                            self.subtitle_times.record_packet_time(place, packet.time);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+                continue;
             }
 
             match self.stream.next_packet() {
@@ -582,20 +778,72 @@ impl<'w, 'a> PipedFile<'w, 'a> {
 
     /// The time of the packet `next_packet` gives next. `None` at the end
     pub(super) fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
-        self.settle()?;
+        self.settle_blocks()?;
+        if let Some((_, time)) = self.sound.next_block(self.ended) {
+            return Ok(Some(time));
+        }
+        if let Some((_, time)) = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead) {
+            return Ok(self.moved(time));
+        }
         if self.ended {
             return Ok(None);
         }
 
-        match self.stream.next_time() {
-            Ok(time) => Ok(time.and_then(|time| self.moved(time))),
+        let time = match self.stream.next_time() {
+            Ok(time) => time.and_then(|time| self.moved(time)),
+            Err(error) => return Err(self.ffmpeg.stopped(error)),
+        };
+        let place = self.next_place()?;
+
+        time.map(|time| self.sound.time_of(place, time)).transpose()
+    }
+
+    /// The place among the pipe's tracks of the track of the stream's next
+    /// packet
+    fn next_place(&mut self) -> Result<usize, MuxError> {
+        match self.stream.next_track() {
+            Ok(number) => {
+                let place = number.and_then(|number| usize::try_from(number).ok());
+                Ok(place.unwrap_or(0).wrapping_sub(1))
+            }
             Err(error) => Err(self.ffmpeg.stopped(error)),
+        }
+    }
+
+    /// `settle`, and where the stream's next packet is of a track of PCM,
+    /// reads on until a block of the track is whole. The PCM of a block may
+    /// come in several packets of the stream. A packet may hold several
+    /// blocks
+    fn settle_blocks(&mut self) -> Result<(), MuxError> {
+        loop {
+            self.settle()?;
+            let ahead = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead);
+            if self.ended || ahead.is_some() || self.sound.next_block(false).is_some() {
+                return Ok(());
+            }
+
+            let place = self.next_place()?;
+            if !self.sound.cuts_blocks(place) {
+                return Ok(());
+            }
+
+            match self.stream.next_packet() {
+                Ok(Some((_, packet))) => self.sound.take_pcm(place, &packet),
+                Ok(None) => {}
+                Err(error) => return Err(self.ffmpeg.stopped(error)),
+            }
         }
     }
 
     /// The index, in the file, of the stream of the next packet
     pub(super) fn next_track(&mut self) -> Result<Option<u64>, MuxError> {
-        self.settle()?;
+        self.settle_blocks()?;
+        if let Some((place, _)) = self.sound.next_block(self.ended) {
+            return Ok(self.streams.get(place).copied());
+        }
+        if let Some((number, _)) = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead) {
+            return Ok(self.stream_of(number));
+        }
         if self.ended {
             return Ok(None);
         }
@@ -615,15 +863,28 @@ impl<'w, 'a> PipedFile<'w, 'a> {
 
     /// The next packet, with the index of its stream in the file
     pub(super) fn next_packet(&mut self) -> Result<Option<(u64, Packet<'_>)>, MuxError> {
-        self.settle()?;
-        if self.ended {
+        self.settle_blocks()?;
+        let the_end = self.ended;
+        if let Some((place, time)) = self.sound.next_block(the_end) {
+            let span = (self.starts, self.ends);
+            let lengths = (self.file_length, self.written_ahead);
+            tell_share(self.watch, &mut self.told, lengths, span, time);
+            let stream = self.streams.get(place).copied();
+            let block = self.sound.give_block(place, the_end);
+            return Ok(stream.zip(block));
+        }
+        let ahead = self.subtitles.as_mut().and_then(SubtitlesAhead::take);
+        if ahead.is_none() && self.ended {
             return Ok(None);
         }
 
         let moved_nanos = self.moved_nanos;
-        let next = match self.stream.next_packet() {
-            Ok(next) => next,
-            Err(error) => return Err(self.ffmpeg.stopped(error)),
+        let next = match ahead {
+            Some(ahead) => Some(ahead),
+            None => match self.stream.next_packet() {
+                Ok(next) => next,
+                Err(error) => return Err(self.ffmpeg.stopped(error)),
+            },
         };
         let Some((number, mut packet)) = next else {
             return Ok(None);
@@ -634,22 +895,20 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             return Err(MuxError::Failed(reason));
         };
         self.subtitle_times.record_packet_time(place, packet.time);
-
-        // the share of the file's span, from its start to its end, that the
-        // stream came to
-        if let Some(ends) = self.ends.filter(|ends| *ends > self.starts) {
-            let span = (ends - self.starts).as_nanos();
-            let come = packet.time.saturating_sub(self.starts).as_nanos().min(span);
-            let at = (u128::from(self.file_length) * come / span) as u64;
-            if self.watch.telling.get() && at > self.told {
-                self.watch.tell(at - self.told);
-                self.told = at;
-            }
+        let label = self.labels.get(place).map_or("", String::as_str);
+        self.b_pictures.count(place, &packet, label)?;
+        if self.restated.get(place) == Some(&true) {
+            piped_entry::last_by_the_restated_default(&mut packet);
         }
+
+        let span = (self.starts, self.ends);
+        let lengths = (self.file_length, self.written_ahead);
+        tell_share(self.watch, &mut self.told, lengths, span, packet.time);
 
         // `settle` left out each packet the move puts before 0
         let nanos = packet.time.as_nanos() as i128 + i128::from(moved_nanos);
         packet.time = Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
+        self.sound.count(place, &mut packet)?;
 
         Ok(Some((*stream, packet)))
     }
@@ -675,6 +934,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 "track {label}: {packets} before the output's start left out"
             ));
         }
+        warnings.extend(self.sound.take_warnings(&self.labels));
 
         warnings
     }
@@ -692,11 +952,16 @@ impl<'w, 'a> PipedFile<'w, 'a> {
 /// Its display size is in pixels, as mkvmerge writes it. ffmpeg writes an
 /// anamorphic picture's display size as a ratio.
 ///
-/// It states a bit depth for audio whose samples have one. ffmpeg writes
-/// the width of its decoder's samples for any other audio: 32 for AC-3.
+/// It states a bit depth for PCM, FLAC, TTA and WavPack, as mkvmerge writes
+/// it. ffmpeg writes the width of its decoder's samples for any other
+/// audio: 32 for AC-3.
 ///
 /// Its Dolby Vision record is as mkvmerge writes one
 /// (`record_as_mkvmerge_writes_it`).
+///
+/// The DefaultDuration of an MPEG-1 or MPEG-2 picture, a display size that
+/// is not known and the CodecPrivate of MPEG audio are as mkvmerge writes
+/// them (`piped_entry`).
 ///
 /// Fails for a track of H.264 or HEVC without a CodecPrivate. ffmpeg makes
 /// one of a transport stream's frames with its `extract_extradata` filter.
@@ -749,6 +1014,9 @@ pub(super) fn as_the_output_takes_it(written: &TrackEntry) -> Result<TrackEntry,
     if let Some(video) = in_pixels.transpose()?.flatten() {
         entry.set_child(id::VIDEO, Some(&video));
     }
+    piped_entry::leave_out_an_unknown_display_unit(&mut entry)?;
+    piped_entry::restate_the_mpeg_video_default_duration(&mut entry);
+    piped_entry::leave_out_the_codec_private_of_mpeg_audio(&mut entry);
 
     let codec_id = written.child(id::CODEC_ID).map(text).unwrap_or_default();
     let configured = written

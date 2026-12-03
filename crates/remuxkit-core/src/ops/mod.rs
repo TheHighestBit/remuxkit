@@ -1,3 +1,4 @@
+mod adts;
 pub(crate) mod audio_encode_check;
 #[cfg(test)]
 mod av1_carry_tests;
@@ -44,6 +45,22 @@ mod mp4_video_inputs_tests;
 pub(crate) mod mux;
 mod patch_gpu_stream;
 mod piped;
+#[cfg(test)]
+mod piped_aac_tests;
+mod piped_dovi;
+#[cfg(test)]
+mod piped_dovi_tests;
+#[cfg(test)]
+mod piped_kinds_tests;
+mod piped_picture;
+#[cfg(test)]
+mod piped_picture_tests;
+mod piped_sound;
+#[cfg(test)]
+mod piped_sound_tests;
+#[cfg(test)]
+mod piped_subtitle_tests;
+pub(crate) mod piped_subtitles;
 #[cfg(test)]
 mod piped_tests;
 pub(crate) mod positions;

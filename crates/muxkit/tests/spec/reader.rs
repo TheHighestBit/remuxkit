@@ -663,6 +663,33 @@ fn a_stream_gives_what_the_file_of_its_bytes_gives() {
     assert_eq!(stream.tags(), reader.tags());
 }
 
+/// `next_frames` gives the frames of the packet that `next_packet` gives
+/// next, and leaves the packet to be given. After the last packet it gives
+/// none
+#[test]
+fn a_stream_shows_the_next_packets_frames_and_leaves_the_packet() {
+    let file = file_with(Some("A title"), Vec::new(), matroska);
+    let read = read_by_the_oracle(&file, 1_000_000);
+    let mut stream = MatroskaStream::open(&file[..]).unwrap();
+    let shown = |stream: &mut MatroskaStream<&[u8]>| {
+        let frames = stream.next_frames().unwrap();
+        frames.map(|frames| frames.iter().map(<[u8]>::to_vec).collect::<Vec<_>>())
+    };
+
+    for block in &read {
+        assert_eq!(shown(&mut stream).as_ref(), Some(&block.frames));
+        assert_eq!(
+            shown(&mut stream).as_ref(),
+            Some(&block.frames),
+            "a second look"
+        );
+        let (track, packet) = stream.next_packet().unwrap().unwrap();
+        assert_eq!(given(track, &packet), *block);
+    }
+
+    assert_eq!(shown(&mut stream), None);
+}
+
 /// A pipe gives no second look, so a stream that ends inside an element
 /// fails, where a file ends its tracks with a warning
 #[test]

@@ -6,6 +6,7 @@ mod mp4_boxes;
 mod mp4_edit_shapes;
 mod mp4_entries;
 mod mpeg_ts;
+mod vobsub;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,9 +51,11 @@ pub use mpeg_ts::{
     TS_AC3, TS_HEVC, TS_PGS, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TS_VIDEO_STREAM, TsStream,
     TsUnit, hdmv_mpeg_ts, mpeg_ts,
 };
+pub use mpeg_ts::{TS_ADTS_AAC, TS_AUDIO_STREAM};
 pub use muxkit::testing::{
     Element, block, block_group, cluster, matroska, seek_head, simple_block, track_entry, zlib,
 };
+pub use vobsub::{VobSubCue, sub_picture_unit, vobsub_pair};
 
 /// The bundle's helper as ffmpeg
 pub fn ffmpeg() -> ToolProgram {
@@ -766,6 +769,8 @@ pub fn audio(index: u32) -> Track {
         spatial: SpatialAudio::None,
         extended_surround: None,
         dialnorm: None,
+        first_frame: None,
+        starts_with_a_frame: None,
     })
 }
 

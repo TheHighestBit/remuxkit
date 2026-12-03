@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::file;
+use super::{PROGRESS, file};
 
 /// A stream of a file that ffmpeg writes on a pipe
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +56,23 @@ pub(crate) fn matroska_pipe_args(
         "pipe:1",
     ];
     args.extend(output.map(OsString::from));
+
+    args
+}
+
+/// `matroska_pipe_args`, with the stream written to the file `output` in
+/// place of stdout. ffmpeg then writes its progress on stdout
+pub(crate) fn matroska_file_args(
+    input: &Path,
+    input_options: &[String],
+    streams: &[PipedStream],
+    output: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = PROGRESS.map(OsString::from).to_vec();
+    args.extend(matroska_pipe_args(input, input_options, streams));
+    if let Some(last) = args.last_mut() {
+        *last = file(output);
+    }
 
     args
 }

@@ -43,6 +43,9 @@ decoder h264
 decoder vc1
 decoder mpeg2video
 decoder mpeg4
+# an FLV file's Sorenson H.263 picture has the size its first frame states,
+# where the file's metadata does not state one
+decoder flv
 decoder libdav1d
 decoder av1
 decoder vp9
@@ -173,6 +176,9 @@ bsf hevc_mp4toannexb
 # libavformat looks it up by name for the CodecPrivate of a transport
 # stream's H.264 or HEVC, and av1_qsv does
 bsf extract_extradata
+# the Matroska muxer inserts it for AAC in ADTS, which a transport stream
+# carries
+bsf aac_adtstoasc
 
 hwaccel cuda windows,linux
 hwaccel d3d11va windows

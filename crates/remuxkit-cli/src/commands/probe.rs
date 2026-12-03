@@ -413,6 +413,8 @@ mod tests {
             },
             extended_surround: None,
             dialnorm: None,
+            first_frame: None,
+            starts_with_a_frame: None,
         });
 
         assert_eq!(
@@ -432,6 +434,8 @@ mod tests {
             spatial: SpatialAudio::None,
             extended_surround: None,
             dialnorm: None,
+            first_frame: None,
+            starts_with_a_frame: None,
         })
     }
 
@@ -490,6 +494,10 @@ mod tests {
                 mkvmerge_reads: None,
                 mp4_reader_failure: None,
                 mp4_fragmented: false,
+                text_encoding: None,
+                ssa_events_reordered: false,
+                end_tag: None,
+                correction_file: false,
             },
             tracks: vec![audio(common(0, "ac3"))],
         };

@@ -477,19 +477,34 @@ impl Reading {
         self.current.map(|current| current.track)
     }
 
-    /// The packet held, with its TrackNumber. `held` is the walk's data of
-    /// its block
-    fn give<'a>(&'a mut self, held: &'a Held) -> Option<(u64, Packet<'a>)> {
-        let current = self.current.take()?;
+    /// The frames of the packet held, which stays held. `held` is the
+    /// walk's data of its block
+    fn frames<'a>(&'a self, held: &'a Held) -> Option<Frames<'a>> {
+        let current = self.current?;
+
+        Some(self.frames_of(current, held))
+    }
+
+    /// The frames of `current`, whose data `held` or `decoded` holds
+    fn frames_of<'a>(&'a self, current: Current, held: &'a Held) -> Frames<'a> {
         let decoded = &self.decoded;
         let (data, ranges) = match current.decoded_frames {
             true => (&decoded.frames[..], &decoded.frame_ranges[..]),
             false => (held.block(), &held.frames[..]),
         };
-        let frames = match (current.laced, ranges) {
+
+        match (current.laced, ranges) {
             (false, [only]) => Frames::one(&data[only.clone()]),
             _ => Frames::laced(data, ranges),
-        };
+        }
+    }
+
+    /// The packet held, with its TrackNumber. `held` is the walk's data of
+    /// its block
+    fn give<'a>(&'a mut self, held: &'a Held) -> Option<(u64, Packet<'a>)> {
+        let current = self.current.take()?;
+        let frames = self.frames_of(current, held);
+        let decoded = &self.decoded;
         let additions = match current.decoded_frames {
             true => Additions::listed(&decoded.additions, &decoded.listed),
             false => Additions::listed(&held.additions, &held.listed),

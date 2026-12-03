@@ -7,6 +7,7 @@ use muxkit::ebml::{write_element, write_uint};
 use muxkit::{Attachment, AttachmentData, Chapters, Head, Packet, Tags, TrackEntry, id};
 
 use super::MuxError;
+use super::pcm::PCM_BLOCK;
 use crate::backends::mkvmerge::mp4_cover_name;
 use crate::mp4::{
     Chapter, EditList, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
@@ -30,11 +31,6 @@ const UNDETERMINED: &[u8] = b"und";
 /// holds a `moof` that does not read
 const ENDS_INSIDE_A_FRAGMENT: &str =
     "the source ends inside a fragment. Its tracks end with the fragment before it";
-
-/// How long a block of PCM lasts. An MP4 file may hold a track's PCM in
-/// chunks of any length, and a whole track in one. mkvmerge writes PCM in
-/// packets of 40 ms (`src/output/p_pcm.cpp:41-42`)
-const PCM_BLOCK: Duration = Duration::from_millis(40);
 
 impl From<Mp4Error> for MuxError {
     fn from(error: Mp4Error) -> MuxError {

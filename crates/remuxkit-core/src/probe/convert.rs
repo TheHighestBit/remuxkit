@@ -22,6 +22,13 @@ impl From<RawFormat> for ContainerInfo {
             // from remuxkit's own read of an MP4 file, set later
             mp4_reader_failure: None,
             mp4_fragmented: false,
+            // from the probe's own read of a file of text subtitles, set
+            // later
+            text_encoding: None,
+            ssa_events_reordered: false,
+            // from the probe's own read of a file of sound, set later
+            end_tag: None,
+            correction_file: false,
         }
     }
 }
@@ -115,6 +122,8 @@ pub(crate) fn attach_audio_facts(tracks: &mut [Track], nth: usize, frames: &[u8]
     }
     audio.extended_surround = facts.extended_surround;
     audio.dialnorm = facts.dialnorm;
+    audio.first_frame = facts.first_frame;
+    audio.starts_with_a_frame = Some(facts.starts_with_a_frame);
 }
 
 /// Adds first-frame analysis data to the `nth` video track
@@ -425,6 +434,8 @@ impl From<RawStream> for Track {
                 spatial: ffprobe::spatial_audio_of_profile(raw.profile.as_deref()),
                 extended_surround: None, // from the first frames, attached later
                 dialnorm: None,          // from the first frames, attached later
+                first_frame: None,       // from the first frames, attached later
+                starts_with_a_frame: None, // from the first frames, attached later
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {

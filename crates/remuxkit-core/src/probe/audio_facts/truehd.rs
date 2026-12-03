@@ -8,7 +8,29 @@ use super::{
 };
 
 const TRUEHD_MAJOR_SYNC: [u8; 4] = [0xF8, 0x72, 0x6F, 0xBA];
+const MLP_MAJOR_SYNC: [u8; 4] = [0xF8, 0x72, 0x6F, 0xBB];
 const TRUEHD_SIGNATURE: u16 = 0xB752;
+
+/// Where the major sync lies in an access unit that has one: after the
+/// unit's length and its input timing
+const MAJOR_SYNC_AT: usize = 4;
+
+/// Whether `bytes` start with an access unit that has the major sync
+/// `major_sync`. ffmpeg's parser passes over the bytes ahead of the first
+/// such unit (`libavcodec/mlp_parser.c`)
+pub(super) fn starts_with_a_major_sync(bytes: &[u8], major_sync: [u8; 4]) -> bool {
+    bytes.get(MAJOR_SYNC_AT..MAJOR_SYNC_AT + 4) == Some(&major_sync)
+}
+
+/// The major sync of a bare file of ffprobe's format `format`, TrueHD or
+/// MLP
+pub(super) fn major_sync_of_format(format: &str) -> Option<[u8; 4]> {
+    match format {
+        "truehd" => Some(TRUEHD_MAJOR_SYNC),
+        "mlp" => Some(MLP_MAJOR_SYNC),
+        _ => None,
+    }
+}
 
 /// The `substream_info` bit of a 16-channel presentation. Atmos is
 /// carried in that presentation
@@ -19,16 +41,23 @@ const TRUEHD_LS_RS: u16 = 1 << 3;
 
 /// The first major sync with the right signature gives the facts
 pub(super) fn read_truehd_facts(frames: &[u8]) -> AudioFacts {
+    let starts_with_a_frame = starts_with_a_major_sync(frames, TRUEHD_MAJOR_SYNC);
     let mut rest = frames;
     while let Some(at) = rest.windows(4).position(|w| w == TRUEHD_MAJOR_SYNC) {
         if let Some(facts) = read_major_sync(&rest[at..]) {
-            return facts;
+            return AudioFacts {
+                starts_with_a_frame,
+                ..facts
+            };
         }
 
         rest = &rest[at + 1..];
     }
 
-    AudioFacts::default()
+    AudioFacts {
+        starts_with_a_frame,
+        ..AudioFacts::default()
+    }
 }
 
 /// `None` when the signature is wrong. A 16-channel presentation without

@@ -459,6 +459,18 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
         for option in &remuxing.input_options {
             line.push_str(&format!(" {option}"));
         }
+        if !remuxing.in_decode_order.is_empty() {
+            let streams: Vec<String> = (remuxing.in_decode_order.iter())
+                .map(u64::to_string)
+                .collect();
+            line.push_str(&format!(
+                ", failed at a B picture of stream {}",
+                streams.join(" ")
+            ));
+        }
+        if remuxing.scratch.is_some() {
+            line.push_str(", through a scratch file");
+        }
         lines.push(line);
     }
 

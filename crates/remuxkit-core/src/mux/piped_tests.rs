@@ -10,7 +10,7 @@ use muxkit::{BlockAdditionMapping, EntryEdits, TrackEntry, id};
 
 use super::piped::{AskedOfPipe, PipeLog, PipedFile, ReadOfStream, as_the_output_takes_it};
 use super::tests::{output, run};
-use super::{Mux, MuxError, MuxedTrack, Remuxing, Source, mux};
+use super::{Mux, MuxError, MuxedTrack, PipedClock, Remuxing, Source, mux};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
     self, TS_AC3, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TsStream, TsUnit, ffmpeg_to_file,
@@ -89,6 +89,12 @@ pub(super) fn piped_job(path: PathBuf, moved_nanos: i64, streams: &[u64]) -> Mux
         moved_nanos,
         starts_nanos: 0,
         ends_nanos: None,
+        sound: Vec::new(),
+        subtitles: None,
+        scratch: None,
+        dolby_vision: Vec::new(),
+        clock: PipedClock::TransportStream,
+        in_decode_order: Vec::new(),
     };
     let tracks = streams.iter().enumerate();
 
@@ -666,16 +672,16 @@ fn bit_depth_of(entry: &TrackEntry) -> Option<u64> {
 
 /// ffmpeg writes the width of its decoder's samples as the bit depth of
 /// any audio: 32 for AC-3. The output states one for audio whose samples
-/// have one
+/// have one, as mkvmerge writes it. mkvmerge states none for TrueHD, MLP
+/// and ALAC [measured]
 #[test]
 fn a_piped_entry_keeps_its_bit_depth_only_for_audio_whose_samples_have_one() {
     let sampled = [
         "A_PCM/INT/LIT",
         "A_PCM/FLOAT/IEEE",
         "A_FLAC",
-        "A_TRUEHD",
-        "A_MLP",
-        "A_ALAC",
+        "A_TTA1",
+        "A_WAVPACK4",
     ];
     for codec_id in sampled {
         let taken = as_the_output_takes_it(&entry_of_ffmpeg(codec_id, 24)).unwrap();
@@ -689,6 +695,9 @@ fn a_piped_entry_keeps_its_bit_depth_only_for_audio_whose_samples_have_one() {
         "A_MPEG/L3",
         "A_OPUS",
         "A_VORBIS",
+        "A_TRUEHD",
+        "A_MLP",
+        "A_ALAC",
     ] {
         let taken = as_the_output_takes_it(&entry_of_ffmpeg(codec_id, 32)).unwrap();
         assert_eq!(bit_depth_of(&taken), None, "{codec_id}");
@@ -847,6 +856,12 @@ fn a_piped_read_names_the_stream_of_the_packet_it_gives_next() {
         moved_nanos: 0,
         starts_nanos: 0,
         ends_nanos: None,
+        sound: Vec::new(),
+        subtitles: None,
+        scratch: None,
+        dolby_vision: Vec::new(),
+        clock: PipedClock::TransportStream,
+        in_decode_order: Vec::new(),
     };
     let asked = [1, 0].map(|stream| AskedOfPipe { stream, label: "a" });
     let cancel = AtomicBool::new(false);
