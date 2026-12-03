@@ -14,11 +14,20 @@ pub enum FelUse {
     BaseLayer,
 }
 
+/// Whether the first RPU of `video` describes a MEL. A MEL holds no
+/// residual, so a bake of it would compose the base layer alone
+pub(crate) fn has_mel(video: &VideoTrack) -> bool {
+    video
+        .rpu
+        .is_some_and(|rpu| rpu.enhancement == Some(Enhancement::Mel))
+}
+
 /// Whether `video` holds both layers a bake composes. It does when its
 /// first RPU is profile 7 and the access unit of that RPU holds NAL units
-/// of the enhancement layer. The layers are read out of an HEVC track of a
-/// Matroska file, and out of an MP4 track that remuxkit's MP4 reader serves
-/// for the bake. `container` is the file the track is in
+/// of the enhancement layer. A MEL is not a layer a bake composes. The
+/// layers are read out of an HEVC track of a Matroska file, and out of an
+/// MP4 track that remuxkit's MP4 reader serves for the bake. `container` is
+/// the file the track is in
 pub(crate) fn has_bakeable_layers(video: &VideoTrack, container: &ContainerInfo) -> bool {
     let layered = video
         .rpu
@@ -28,7 +37,7 @@ pub(crate) fn has_bakeable_layers(video: &VideoTrack, container: &ContainerInfo)
         None => container.is_matroska(),
     };
 
-    layered && read && is_hevc(video)
+    layered && !has_mel(video) && read && is_hevc(video)
 }
 
 /// Why remuxkit's MP4 reader does not serve `video`, a track of an MP4 file
@@ -80,9 +89,9 @@ pub(crate) fn fel_expands_brightness(video: &VideoTrack) -> bool {
 
 /// What the encode of `video` starts from when the spec does not say.
 /// `container` is the file the track is in. `None` for a track without
-/// both layers. A FEL that expands brightness is baked. Otherwise the base
-/// layer is encoded alone. The precision a FEL adds is lost in the encode.
-/// A MEL adds nothing
+/// both layers, and for a MEL. A FEL that expands brightness is baked.
+/// Otherwise the base layer is encoded alone. The precision a FEL adds is
+/// lost in the encode
 pub(crate) fn default_fel_use(video: &VideoTrack, container: &ContainerInfo) -> Option<FelUse> {
     if !has_bakeable_layers(video, container) {
         return None;
@@ -196,6 +205,12 @@ mod tests {
         assert!(!has_bakeable_layers(&fel_in_matroska(av1).0, &matroska));
         let (unread, _) = fel_in_matroska(|video| video.rpu = None);
         assert!(!has_bakeable_layers(&unread, &matroska));
+        // a MEL holds nothing to bake
+        let (mel, _) = fel_in_matroska(|video| {
+            video.rpu.as_mut().unwrap().enhancement = Some(Enhancement::Mel);
+        });
+        assert!(!has_bakeable_layers(&mel, &matroska));
+        assert_eq!(default_fel_use(&mel, &matroska), None);
 
         // an MP4 track that remuxkit's MP4 reader serves for the bake
         let mp4 = as_mp4(matroska);

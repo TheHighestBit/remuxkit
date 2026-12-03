@@ -23,7 +23,7 @@ use crate::probe::{
 pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{
     bakes_both_layers, bakes_fel, default_fel_use, fel_expands_brightness, has_bakeable_layers,
-    mp4_bake_refusal,
+    has_mel, mp4_bake_refusal,
 };
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{

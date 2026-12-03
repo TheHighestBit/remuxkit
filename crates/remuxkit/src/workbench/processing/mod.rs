@@ -640,7 +640,7 @@ fn hdr10plus_measurable(track: TrackRef, probe: &MediaInfo) -> bool {
 }
 
 /// What an encode of `track` starts from when it does not say. `None` for
-/// a track without both layers, and for a track offered no encode
+/// a track without both layers, for a MEL, and for a track offered no encode
 fn fel_default_of(track: TrackRef, probe: &MediaInfo) -> Option<FelUse> {
     offers(track, probe).iter().find_map(|offer| match offer {
         Offer::VideoEncode { fel_default, .. } => *fel_default,

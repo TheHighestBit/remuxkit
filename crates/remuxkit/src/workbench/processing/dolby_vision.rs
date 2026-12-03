@@ -347,7 +347,7 @@ pub(super) fn bake_only_view<'a>(
 /// The Dolby Vision section: the switch, the name, the profile the track
 /// has or becomes, and the RPU extraction. `fel_default` is the FEL use of
 /// an encode whose `fel` is `None`. A track without both layers has no
-/// `fel_default`, and no Bake FEL row
+/// `fel_default`, and no Bake FEL row. Neither has a MEL
 pub(super) fn view<'a>(
     track: TrackRef,
     facts: Facts,

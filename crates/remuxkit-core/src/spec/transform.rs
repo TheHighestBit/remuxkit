@@ -1059,7 +1059,7 @@ pub enum Offer {
         pix_fmt: Option<String>,
         interlaced: bool,
         /// What the encode starts from when its `fel` is `None`. `None`
-        /// for a track without both layers of a bake
+        /// for a track without both layers of a bake, and for a MEL
         fel_default: Option<FelUse>,
     },
 }

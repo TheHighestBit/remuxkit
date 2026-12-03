@@ -3,7 +3,7 @@ use super::video_encode::chroma_halved;
 use super::{
     DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec,
     VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, encode_carries_own_rpus,
-    encode_rules_out, encodes_video_of, has_bakeable_layers, implied_dolby_vision, is_pq,
+    encode_rules_out, encodes_video_of, has_bakeable_layers, has_mel, implied_dolby_vision, is_pq,
     is_wide_gamut, mp4_bake_refusal,
 };
 use crate::backends::ffmpeg::decodes_full_range;
@@ -209,6 +209,11 @@ fn bake_blockers(
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> Vec<SpecError> {
+    // a MEL holds nothing to bake, whether or not its layers can be read
+    if has_mel(video) {
+        return vec![SpecError::BakeMel { track }];
+    }
+
     // the missing layers stop the bake, so its RPUs are not checked
     if let Some(refusal) = mp4_bake_refusal(video, container) {
         return vec![SpecError::BakeMp4Refused { track, refusal }];

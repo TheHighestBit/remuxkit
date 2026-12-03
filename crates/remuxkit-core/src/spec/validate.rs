@@ -515,6 +515,13 @@ pub enum SpecError {
     )]
     BakeWithoutLayers { track: TrackRef },
 
+    /// A bake of a MEL would compose the base layer alone. The track's
+    /// first RPU says which layer it holds
+    #[error(
+        "track {track} bakes its FEL, and its enhancement layer is a MEL, which holds nothing to bake"
+    )]
+    BakeMel { track: TrackRef },
+
     /// A track of an MP4 file that the job bakes, and that remuxkit's MP4
     /// reader does not serve for the bake
     #[error("track {track} bakes its FEL, whose layers cannot be read: {refusal}")]

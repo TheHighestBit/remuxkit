@@ -5,15 +5,19 @@ use remuxkit_core::spec::default_layout;
 
 use crate::widgets::Chip;
 
-/// The HDR format's chip. A Dolby Vision track whose frames also carry
-/// HDR10+ gets a second chip for it
+/// The HDR format's chip. A profile 7 chip names the enhancement layer the
+/// track's first RPU describes: `DV P7 FEL`. A Dolby Vision track whose
+/// frames also carry HDR10+ gets a second chip for it
 pub(super) fn hdr_chips(v: &VideoTrack) -> Vec<Chip> {
     let chip = match v.hdr {
         HdrFormat::Sdr => return Vec::new(),
         HdrFormat::Hdr10 => Chip::new("HDR10", |t| t.video),
         HdrFormat::Hdr10Plus => Chip::new("HDR10+", |t| t.video),
         HdrFormat::DolbyVision(p) => {
-            Chip::new(format!("DV {}", changes::profile(p)), |t| t.dolby_vision)
+            let layer = v.rpu.and_then(|rpu| rpu.enhancement);
+            let profile = changes::profile_and_layer(p, layer);
+
+            Chip::new(format!("DV {profile}"), |t| t.dolby_vision)
         }
     };
     let mut chips = vec![chip.tip(hdr_tip(v))];
@@ -269,7 +273,8 @@ mod tests {
     }
 
     /// A bare HEVC stream holds no record. Its first RPU describes a FEL,
-    /// and the line names the layer only where the stream holds it
+    /// and the line names the layer only where the stream holds it. The
+    /// chip names the kind of layer the first RPU describes
     #[test]
     fn a_track_without_a_record_names_the_enhancement_layer_its_stream_holds() {
         let fel = Some(Enhancement::Fel);
@@ -278,9 +283,16 @@ mod tests {
         };
         let line = "Dolby Vision 7 · BL + RPU";
         assert_eq!(dolby_vision_line(&p7).as_deref(), Some(line));
+        assert_eq!(labels(&p7), ["DV P7 FEL"]);
 
         p7.rpu.as_mut().expect("an RPU").el_units = true;
         let line = "Dolby Vision 7 · BL + EL + RPU";
         assert_eq!(dolby_vision_line(&p7).as_deref(), Some(line));
+
+        p7.rpu.as_mut().expect("an RPU").enhancement = Some(Enhancement::Mel);
+        assert_eq!(labels(&p7), ["DV P7 MEL"]);
+        // an RPU the probe could not read
+        p7.rpu = None;
+        assert_eq!(labels(&p7), ["DV P7"]);
     }
 }

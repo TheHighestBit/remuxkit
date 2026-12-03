@@ -213,20 +213,30 @@ fn an_mp4_fel_that_expands_brightness_is_baked_by_default_and_measured() {
     assert_eq!(losses(&spec, &probe), []);
 }
 
-/// A MEL adds nothing a bake keeps, so the encode of an MP4 MEL keeps its
-/// base layer by default, as out of Matroska
+/// A MEL holds nothing to bake, so the encode of an MP4 MEL is offered no
+/// bake and keeps its base layer, as out of Matroska. A bake asked of it is
+/// refused
 #[test]
-fn an_mp4_mel_is_not_baked_by_default() {
+fn an_mp4_mel_is_not_baked() {
     let mut mel = film_in_mp4(0, 0);
     edit_video(&mut mel, |video| {
         video.rpu.as_mut().unwrap().enhancement = Some(Enhancement::Mel);
     });
-    assert_eq!(offered_fel_use(&mel), Some(FelUse::BaseLayer));
+    assert_eq!(offered_fel_use(&mel), None);
     let spec = baking_mp4(&mel, DvTarget::Profile81, None);
     assert_eq!(spec.validate(&plan_context(&mel)), Ok(()));
     let steps = steps(&compiled(&spec, &mel));
     assert_eq!(steps[0], "encode (ffmpeg)");
     assert!(!steps.contains(&"bake (ffmpeg)".to_owned()), "{steps:?}");
+
+    let mut composed = spec;
+    edit_video_intents(&mut composed, |set| {
+        set.encode.as_mut().unwrap().fel = Some(FelUse::Composed);
+    });
+    assert_eq!(
+        composed.validate(&plan_context(&mel)),
+        Err(vec![SpecError::BakeMel { track: VIDEO }])
+    );
 }
 
 /// An MP4 track whose first access unit holds no enhancement layer has
