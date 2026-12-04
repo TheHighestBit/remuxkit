@@ -464,11 +464,14 @@ pub(crate) struct TrackWriter {
 
 impl TrackWriter {
     /// Makes the file of `request`, a track whose entry is `entry`. The
-    /// entry is the one that fits the packets `write` is given. Fails for a
-    /// codec with no file format
+    /// entry is the one that fits the packets `write` is given. An IVF file
+    /// is written at `ivf_rate` frames a second, a numerator and a
+    /// denominator, where it is given: the rate of the IVF file the track
+    /// is read from. Fails for a codec with no file format
     pub(crate) fn create(
         request: &TrackExtraction,
         entry: &TrackEntry,
+        ivf_rate: Option<(u32, u32)>,
     ) -> Result<TrackWriter, ExtractError> {
         let refused = |reason| ExtractError::Track {
             track: request.label.clone(),
@@ -476,7 +479,10 @@ impl TrackWriter {
         };
         let track = SourceTrack::from_entry(entry.data())?;
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        let checked = check_track(request, entry.data(), &track, decoder, &mut Vec::new())?;
+        let mut checked = check_track(request, entry.data(), &track, decoder, &mut Vec::new())?;
+        if let (Framing::Ivf(header), Some(rate)) = (&mut checked.framing, ivf_rate) {
+            *header = header.at_rate(rate);
+        }
 
         Ok(TrackWriter {
             writing: open_writer(checked)?,

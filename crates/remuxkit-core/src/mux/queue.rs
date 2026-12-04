@@ -231,6 +231,26 @@ impl Lanes {
         }
     }
 
+    /// Counts `bytes` of the reader's packets that wait outside the lanes,
+    /// for the frames of a conversion. They count against the lanes' bound.
+    /// `false` once the lanes and those packets hold more than the bound
+    pub(super) fn hold_outside(&mut self, bytes: u64) -> bool {
+        self.held_bytes += bytes;
+
+        self.held_bytes <= self.most_held_bytes
+    }
+
+    /// Counts `bytes` of the packets that waited outside the lanes as gone
+    pub(super) fn release_outside(&mut self, bytes: u64) {
+        self.held_bytes = self.held_bytes.saturating_sub(bytes);
+    }
+
+    /// The most bytes of packets the lanes and the packets outside them hold
+    /// between them
+    pub(super) fn most_held_bytes(&self) -> u64 {
+        self.most_held_bytes
+    }
+
     /// The packet `lane` has held the longest
     pub(super) fn take(&mut self, lane: usize) -> Option<Held> {
         let held = self.lanes.get_mut(lane)?.queue.pop_front()?;

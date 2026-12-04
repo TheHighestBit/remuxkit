@@ -834,6 +834,104 @@ async fn an_mp4_input_is_written_by_the_muxer_and_verifies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Runs the job of `spec` with `tools`, and asserts that it succeeds,
+/// verifies clean and is one step. `name` names the job in a message
+async fn run_in_one_step(tools: &Tools, spec: &RemuxSpec, name: &str) {
+    let mut running = job::run(tools, spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{name}: {:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{name}: {:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "{name}: one step");
+}
+
+/// An MP4 input of PQ whose video takes its RPUs from a file goes through
+/// the probe, the plan, remuxkit's muxer and verify, in one step. Each
+/// packet of the output lies where the plain remux of the file puts it,
+/// with its flags. Each frame holds its frame of the plain remux and then
+/// the file's RPU, after its last unit. The video is of Dolby Vision
+/// profile 8, as the RPU is
+#[tokio::test]
+async fn an_mp4_input_converted_is_written_by_the_muxer_and_verifies() {
+    use muxkit::MatroskaFile;
+    use remuxkit_core::probe::{DvProfile, HdrFormat};
+    use remuxkit_core::spec::{DolbyVision, RpuSource};
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("mp4-converted");
+    let input = dir.join("in.mp4");
+    testing::pq_source(&tools.ffmpeg, &[], &input);
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    // the source's 48 frames
+    let rpu = testing::rpu_nal("pianist");
+    let rpus = dir.join("in.bin");
+    std::fs::write(&rpus, testing::rpu_file_of(&vec![rpu.clone(); 48])).unwrap();
+
+    let plain = dir.join("plain.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), plain.clone());
+    run_in_one_step(&tools, &spec, "plain").await;
+    let converted = dir.join("converted.mkv");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), converted.clone());
+    spec.transforms.push(TrackTransform {
+        track: TrackRef::input(0),
+        intents: Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                source: RpuSource::File(rpus.clone()),
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        }),
+    });
+    run_in_one_step(&tools, &spec, "converted").await;
+
+    let packets = |path: &Path| {
+        let mut file = MatroskaFile::open(std::fs::File::open(path).unwrap()).unwrap();
+        let mut packets = Vec::new();
+        while let Some((track, packet)) = file.next_packet().unwrap() {
+            let frame = packet.frames.iter().collect::<Vec<_>>().concat();
+            packets.push((track, packet.time, packet.keyframe, frame));
+        }
+        packets
+    };
+    // the hvcC of x265 puts four bytes of length in front of each unit
+    let with_rpu = |frame: &[u8]| {
+        let length = (rpu.len() as u32).to_be_bytes();
+        [frame, &length, &rpu].concat()
+    };
+    let expected: Vec<_> = (packets(&plain).into_iter())
+        .map(|(track, time, keyframe, frame)| match track {
+            1 => (track, time, keyframe, with_rpu(&frame)),
+            _ => (track, time, keyframe, frame),
+        })
+        .collect();
+    let written = packets(&converted);
+    assert_eq!(written.len(), 48);
+    assert!(written == expected, "the converted packets");
+
+    let probed = probe::probe_with(&tools, &converted).await.unwrap();
+    let video = probed.video(0).expect("a video track");
+    assert!(
+        matches!(video.hdr, HdrFormat::DolbyVision(DvProfile::P8 { .. })),
+        "{:?}",
+        video.hdr
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A fragmented MP4 input is written by remuxkit's muxer in one step, and
 /// verifies clean. The output has every frame of the file, and its tracks
 /// start as far apart as the file's do: ffmpeg's fragmenter writes no edit

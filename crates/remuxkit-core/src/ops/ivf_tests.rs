@@ -1,8 +1,9 @@
 //! Which jobs with an IVF file of AV1 remuxkit's muxer writes, reading the
 //! file itself, and which keep today's route: mkvmerge's mux of the file
 //! into scratch Matroska, a pass, and mkvmerge's remux. The muxer takes a
-//! job that keeps the file's track as it is, or beside a sync of another
-//! track. A job whose pass changes the track's frames keeps today's route
+//! job that keeps the file's track as it is, beside a sync of another
+//! track, or converted by a pass. A job that encodes the track keeps
+//! today's route
 
 use std::path::{Path, PathBuf};
 
@@ -130,12 +131,13 @@ fn a_plain_remux_of_an_ivf_file_is_one_step_of_the_muxer() {
     assert_eq!(ivf.mappings, []);
 }
 
-/// A pass that changes the track's frames keeps today's route: mkvmerge
-/// muxes the file into scratch Matroska, the pass converts it, and
-/// mkvmerge writes the output. So do an encode, and the drop of the RPUs or
-/// the HDR10+ (`chain` in `ops/transform.rs`)
+/// The mux reads the file and converts its track's frames as it writes
+/// them, whatever the pass changes: the RPUs, the HDR10+, or both
+/// dropped. The steps that make a metadata file for the pass come ahead of
+/// it. An encode keeps today's route: mkvmerge muxes the file into scratch
+/// Matroska, and mkvmerge writes the output
 #[test]
-fn a_job_whose_pass_changes_the_frames_keeps_todays_route() {
+fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
     let probe = ivf_probe();
     let spec = plain(&probe, "out.mkv");
     let dolby_vision = |dolby_vision: DolbyVision| VideoIntents {
@@ -187,14 +189,18 @@ fn a_job_whose_pass_changes_the_frames_keeps_todays_route() {
     ];
     for (case, set) in converted {
         let steps = steps_of(&with_intents(&spec, set), std::slice::from_ref(&probe));
-        let route = [
-            Kind::Mkvmerge,
-            Kind::Pass {
-                writes_a_stream: true,
-            },
-            Kind::Mkvmerge,
-        ];
-        assert!(steps.ends_with(&route), "{case}: {steps:?}");
+        let Some(Kind::Mux(sources)) = steps.last() else {
+            panic!("{case}: {steps:?}");
+        };
+        assert!(
+            matches!(sources[..], [Source::Ivf(_)]),
+            "{case}: {sources:?}"
+        );
+        assert!(!steps.contains(&Kind::Mkvmerge), "{case}: {steps:?}");
+        let writes_a_stream = Kind::Pass {
+            writes_a_stream: true,
+        };
+        assert!(!steps.contains(&writes_a_stream), "{case}: {steps:?}");
     }
 
     let encoded = VideoIntents {

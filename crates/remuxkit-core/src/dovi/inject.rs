@@ -16,6 +16,9 @@ struct FileNals {
     /// What the file holds one and many of, for the messages
     noun: (&'static str, &'static str),
     nals: Vec<NalBuf>,
+    /// The entries passed over at the file's start, of frames the pass
+    /// does not see. The messages count them
+    passed_over: u64,
 }
 
 impl FileNals {
@@ -24,6 +27,7 @@ impl FileNals {
             name,
             noun,
             nals: Vec::new(),
+            passed_over: 0,
         }
     }
 
@@ -32,13 +36,16 @@ impl FileNals {
         self.nals
             .get(display as usize)
             .map(Vec::as_slice)
-            .ok_or_else(|| {
-                failed(&format!(
-                    "{} holds {} for more frames",
-                    self.name,
-                    self.count()
-                ))
-            })
+            .ok_or_else(|| self.ran_out())
+    }
+
+    /// The failure of a frame past the file's last entry
+    fn ran_out(&self) -> Failure {
+        failed(&format!(
+            "{} holds {} for more frames",
+            self.name,
+            self.count()
+        ))
     }
 
     /// Fails when the file holds a NAL unit for another number of frames
@@ -51,13 +58,20 @@ impl FileNals {
             "{} holds {} for {}",
             self.name,
             self.count(),
-            plural(frames, ("frame", "frames"))
+            plural(frames + self.passed_over, ("frame", "frames"))
         )))
     }
 
-    /// `2 RPUs`
+    /// `2 RPUs`, with those passed over
     fn count(&self) -> String {
-        plural(self.nals.len() as u64, self.noun)
+        plural(self.nals.len() as u64 + self.passed_over, self.noun)
+    }
+
+    /// Passes over the NAL units of the first `frames` frames shown
+    fn pass_over(&mut self, frames: u64) {
+        let gone = usize::try_from(frames).map_or(self.nals.len(), |n| n.min(self.nals.len()));
+        self.nals.drain(..gone);
+        self.passed_over += gone as u64;
     }
 }
 
@@ -147,6 +161,39 @@ impl Injection {
             first: 0,
             frames: 0,
         }))
+    }
+
+    /// The injection without the entries of the first `frames` frames
+    /// shown: frames the source holds and the pass does not see, all shown
+    /// ahead of those it sees. The frame shown first that the pass sees
+    /// takes entry `frames` of each file
+    pub(crate) fn passing_over(mut self, frames: u64) -> Injection {
+        for file in [&mut self.rpus, &mut self.hdr10plus].into_iter().flatten() {
+            file.pass_over(frames);
+        }
+
+        self
+    }
+
+    /// How many frames the files hold entries for. Where the two files
+    /// differ, the file of fewer entries counts
+    pub(crate) fn frames_with_entries(&self) -> u64 {
+        self.of_fewer_entries()
+            .map_or(0, |file| file.nals.len() as u64)
+    }
+
+    /// The failure of a frame past the last one the files hold an entry
+    /// for. It names the file of fewer entries
+    pub(crate) fn frame_without_entry(&self) -> Failure {
+        self.of_fewer_entries()
+            .map_or_else(|| failed("no metadata file is read"), FileNals::ran_out)
+    }
+
+    /// The file of fewer entries, the RPU file where the two hold as many
+    fn of_fewer_entries(&self) -> Option<&FileNals> {
+        let files = [&self.rpus, &self.hdr10plus].into_iter().flatten();
+
+        files.min_by_key(|file| file.nals.len())
     }
 
     pub(crate) fn writes_rpus(&self) -> bool {

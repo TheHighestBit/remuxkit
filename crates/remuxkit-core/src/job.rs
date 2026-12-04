@@ -721,12 +721,13 @@ mod tests {
             downmix: None,
         };
         // the driver prunes the extra nothing reads, and compiles against
-        // the staging name. The copy is one step, the chain two. An
-        // encoded and extracted track stays inside the copy, and adds
-        // ffmpeg's step to the chain
+        // the staging name. The copy is one step, and so is the mux that
+        // converts the track of a WebM output. An encoded and extracted
+        // track stays inside the copy. Into WebM it keeps mkvmerge's
+        // route: ffmpeg's step, the pass and mkvmerge's
         let cases = [
             ("out.mkv", false, 1),
-            ("out.webm", false, 2),
+            ("out.webm", false, 1),
             ("out.mkv", true, 1),
             ("out.webm", true, 3),
         ];

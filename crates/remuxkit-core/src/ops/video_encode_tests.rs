@@ -1477,6 +1477,7 @@ fn an_ivf_of_an_av1_encode_is_verified_by_its_first_rpu_and_its_hdr10plus() {
             &ivf,
             &files,
             false,
+            false,
         );
         found.iter().map(ToString::to_string).collect::<Vec<_>>()
     };

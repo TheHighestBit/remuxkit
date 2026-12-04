@@ -6,6 +6,9 @@ mod conversion;
 mod convert;
 #[cfg(test)]
 mod convert_av1_tests;
+mod converting;
+#[cfg(test)]
+mod converting_tests;
 mod display_order;
 mod extract;
 #[cfg(test)]
@@ -45,6 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 pub(crate) use carry::carry_tests::write_real_source;
 pub(crate) use carry::{Carry, GpuStreamPass, Mp4SourceClock, SplicedCarry, SplicedGpuStreamPatch};
 pub(crate) use conversion::{Conversion, MuxedIvf, StreamFormat};
+pub(crate) use converting::Converting;
 pub(crate) use display_order::{is_irap, nal_type};
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};
 pub use files::{hdr10plus_file, rpu_file};
@@ -268,10 +272,7 @@ pub(crate) fn convert(
     cancel: &AtomicBool,
 ) -> Result<(convert::Summary, Vec<String>), Failure> {
     // read before the output is created, since a file may not match
-    let injection = inject::Injection::read(
-        conversion.rpu_in.as_deref(),
-        conversion.hdr10plus_in.as_deref(),
-    )?;
+    let injection = conversion.read_injection()?;
     let (summary, written_warnings) = match (&conversion.output, conversion.output_format) {
         (None, _) => {
             let pass = conversion.pass(UnitSink, injection);

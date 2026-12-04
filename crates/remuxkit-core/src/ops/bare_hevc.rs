@@ -35,22 +35,31 @@ pub(super) fn reads_file(probe: &MediaInfo) -> bool {
     video.is_some_and(recorded)
 }
 
+/// `video`, the track of a bare HEVC stream, with the frame duration the
+/// framer times it by: the one the probe reads of the first SPS's timing,
+/// or 40 ms. ffprobe gives a stream that states no timing a frame rate of
+/// 1200000
+pub(super) fn timed_as_framed(video: &VideoTrack) -> VideoTrack {
+    let header = video.header.clone().unwrap_or_default();
+    let frame_nanos = header.default_duration.unwrap_or(UNTIMED_FRAME_NANOS);
+
+    VideoTrack {
+        header: Some(TrackHeader {
+            default_duration: Some(frame_nanos),
+            ..header
+        }),
+        ..video.clone()
+    }
+}
+
 /// The bare HEVC stream at `path`, the file of `probe`, as the mux reads it.
 /// The stream gets the record mkvmerge makes of RPUs of each profile the
 /// framer writes, whether the probe read an RPU or not. The framer takes
 /// the one its first RPU names. A record's level counts the frames by the
-/// duration the probe reads of the first SPS's timing, or 40 ms
+/// duration the framer times them by (`timed_as_framed`)
 pub(super) fn bare_hevc(probe: &MediaInfo, path: &Path) -> BareHevc {
     let records = hevc_track(probe).map(|video| {
-        let header = video.header.clone().unwrap_or_default();
-        let frame_nanos = header.default_duration.unwrap_or(UNTIMED_FRAME_NANOS);
-        let timed = VideoTrack {
-            header: Some(TrackHeader {
-                default_duration: Some(frame_nanos),
-                ..header
-            }),
-            ..video.clone()
-        };
+        let timed = timed_as_framed(video);
         let record = |profile| ConfigurationRecord::new(profile, VideoCodec::Hevc, &timed);
         let records = RECORDED_PROFILES.map(|profile| (profile, record(profile).mapping()));
 

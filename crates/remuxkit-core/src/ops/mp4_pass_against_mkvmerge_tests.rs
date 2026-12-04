@@ -1,5 +1,7 @@
+use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_VPS};
 use matroska_demuxer::{Frame, MatroskaFile, TrackType};
@@ -19,34 +21,60 @@ use crate::tools::Tools;
 /// A block of a video track
 #[derive(Debug, PartialEq)]
 struct VideoBlock {
-    time: u64,
-    /// `None` when the block states none
+    time: Duration,
+    /// Its BlockDuration
+    duration: Option<Duration>,
+    /// `None` where a comparison leaves it out
     keyframe: Option<bool>,
     frame: FrameBuf,
 }
 
 /// The blocks of the video track of the Matroska file `file`, in file
-/// order
+/// order. matroska_demuxer reads each block's frame, time, BlockDuration
+/// and the keyframe flag of a SimpleBlock. It gives no keyframe mark of a
+/// block in a BlockGroup, so muxkit's reader gives those marks
 fn video_frames(file: &Path) -> Vec<VideoBlock> {
-    let input = BufReader::new(std::fs::File::open(file).unwrap());
-    let mut demuxer = MatroskaFile::open(input).unwrap();
+    let mut demuxer = MatroskaFile::open(BufReader::new(File::open(file).unwrap())).unwrap();
     let video = (demuxer.tracks().iter())
         .find(|track| track.track_type() == TrackType::Video)
         .map(|track| track.track_number().get())
         .expect("a video track");
+    let tick = demuxer.info().timestamp_scale().get();
+    let mut marks = keyframe_marks(file, video).into_iter();
     let mut frames = Vec::new();
     let mut frame = Frame::default();
     while demuxer.next_frame(&mut frame).unwrap() {
-        if frame.track == video {
-            frames.push(VideoBlock {
-                time: frame.timestamp,
-                keyframe: frame.is_keyframe,
-                frame: frame.data.clone(),
-            });
+        if frame.track != video {
+            continue;
         }
+        let mark = marks.next().expect("muxkit's reader gives as many blocks");
+        frames.push(VideoBlock {
+            time: Duration::from_nanos(frame.timestamp * tick),
+            duration: frame
+                .duration
+                .map(|ticks| Duration::from_nanos(ticks * tick)),
+            keyframe: frame.is_keyframe.or(Some(mark)),
+            frame: frame.data.clone(),
+        });
     }
 
     frames
+}
+
+/// Whether each block of track `track` of the Matroska file `file` is a
+/// keyframe, in file order, as muxkit's reader marks it. A block is a
+/// keyframe as RFC 9559 says, whichever its form: a SimpleBlock by its
+/// flag, a BlockGroup by naming no other block (10.2)
+fn keyframe_marks(file: &Path, track: u64) -> Vec<bool> {
+    let mut matroska = muxkit::MatroskaFile::open(File::open(file).unwrap()).unwrap();
+    let mut marks = Vec::new();
+    while let Some((number, packet)) = matroska.next_packet().unwrap() {
+        if number == track {
+            marks.push(packet.keyframe);
+        }
+    }
+
+    marks
 }
 
 /// The probe of `path`
@@ -103,20 +131,26 @@ enum Difference {
     EverySampleSync,
 }
 
-/// `frames` of an HEVC track as `difference` lets them differ: each with
-/// its time, and its units but the parameter sets of a unit that is no IRAP
+/// `frames` of a video track as the comparison with mkvmerge's Matroska
+/// takes them: without their BlockDurations, and as `difference` lets them
+/// differ. That leaves each frame's time, and its units but the parameter
+/// sets of a unit that is no IRAP
 fn as_compared(frames: Vec<VideoBlock>, difference: Difference) -> Vec<VideoBlock> {
-    if difference == Difference::None {
-        return frames;
-    }
-
     let compared = frames.into_iter().map(|block| {
+        if difference == Difference::None {
+            return VideoBlock {
+                duration: None,
+                ..block
+            };
+        }
+
         let (units, _) = length_prefixed_units(&block.frame, 4);
         let irap = is_irap(&units);
         let kept = (units.into_iter())
             .filter(|nal| irap || !matches!(nal[0] >> 1, NAL_VPS | NAL_SPS | NAL_PPS));
         VideoBlock {
             time: block.time,
+            duration: None,
             keyframe: None,
             frame: kept.flatten().copied().collect(),
         }
@@ -128,7 +162,10 @@ fn as_compared(frames: Vec<VideoBlock>, difference: Difference) -> Vec<VideoBloc
 /// Asserts that the job converting the video of the MP4 `mp4` with `set`
 /// writes the track that the same job writes of mkvmerge's Matroska of the
 /// video (`-A -S`), frame for frame and time for time, but for
-/// `difference`. Its files are written into `dir`
+/// `difference`. Each block keeps the BlockDuration of the job's plain
+/// remux of the MP4. The muxer's plain remux of an MP4 states BlockDurations
+/// on other blocks than mkvmerge's Matroska of it [measured]. Its files are
+/// written into `dir`
 async fn assert_converts_as_its_matroska(
     tools: &Tools,
     dir: &Path,
@@ -140,14 +177,22 @@ async fn assert_converts_as_its_matroska(
     let video = dir.join("video.mkv");
     let video_alone = ["-q", "-A", "-S", "-o", &text(&video), &text(mp4)];
     run_mkvmerge(&tools.mkvmerge, &video_alone);
-    let (ours, theirs) = (dir.join("ours.mkv"), dir.join("theirs.mkv"));
+    let [ours, theirs, plain] =
+        ["ours.mkv", "theirs.mkv", "remuxed.mkv"].map(|name| dir.join(name));
     let ours_probe = converted(tools, mp4, Some(set), &ours).await;
     let theirs_probe = converted(tools, &video, Some(set), &theirs).await;
+    converted(tools, mp4, None, &plain).await;
     let dolby_vision = |probe: &MediaInfo| {
         let video = probe.video(0).expect("a video track");
         (video.hdr, video.dovi.clone())
     };
     assert_eq!(dolby_vision(&ours_probe), dolby_vision(&theirs_probe));
+    let durations = |file: &Path| -> Vec<Option<Duration>> {
+        (video_frames(file).into_iter())
+            .map(|block| block.duration)
+            .collect()
+    };
+    assert_eq!(durations(&ours), durations(&plain), "{}", mp4.display());
 
     let ours = as_compared(video_frames(&ours), difference);
     let theirs = as_compared(video_frames(&theirs), difference);

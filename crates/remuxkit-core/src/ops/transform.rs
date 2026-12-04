@@ -15,7 +15,7 @@ use super::mkvmerge_move::{
 use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
 use super::video_encode_check::{FRAME_RATE_SLACK, display_aspect_of_encode};
-use super::{Step, encode, mux, patch_gpu_stream};
+use super::{Step, bare_hevc, encode, mux, patch_gpu_stream};
 use crate::backends::{ffmpeg, mkvmerge};
 use crate::changes;
 use crate::dovi::{
@@ -360,6 +360,10 @@ impl Pass {
             None if container.is_ivf() && video.rpu.is_some() => Some(DolbyVision::default()),
             dolby_vision => dolby_vision.clone(),
         };
+        // the record's level counts a bare stream's frames by the duration
+        // the framer times them by, as the record of its plain remux does
+        let framed = (container.is_hevc_stream()).then(|| bare_hevc::timed_as_framed(video));
+        let video = framed.as_ref().unwrap_or(video);
         // VideoCodec::of names HEVC and AV1 alone, and validate refuses a
         // conversion of any other codec. An RPU file not read has no
         // profile, and validate refuses it
@@ -1119,31 +1123,52 @@ impl Chain {
     /// added to `graph`
     pub(crate) fn rewritten(&self, graph: &mut Graph, source: &Path, number: u64) -> Rewritten {
         let pass = (self.passes.first()).expect("a chain with no pass keeps no track");
-        if let Pass::PatchGpuStream { patch, .. } = pass {
-            return Rewritten::GpuStreamPatch {
+        let format = StreamFormat::Matroska;
+        match pass {
+            Pass::PatchGpuStream { patch, .. } => Rewritten::GpuStreamPatch {
                 track: number,
                 patch: *patch,
-            };
+            },
+            Pass::Carry { .. } => {
+                let made_before = self.made_before(graph, source, format, Some(number));
+                let carry = pass.carry_of(self.name(), source.to_owned(), number, &made_before);
+                let carry = carry.expect("a carry's pass makes a carry");
+                Rewritten::Carry(Box::new(Carry {
+                    rpu_out: self.rpu_out.clone(),
+                    hdr10plus_out: self.hdr10plus_out.clone(),
+                    injects: self.injects,
+                    ..carry
+                }))
+            }
+            Pass::Dovi { .. } => {
+                let converted = self.conversion_in_the_output(graph, source, format, Some(number));
+                Rewritten::Conversion(Box::new(converted))
+            }
         }
+    }
 
-        let format = StreamFormat::Matroska;
-        let made_before = self.made_before(graph, source, format, Some(number));
-        let (rpu_out, hdr10plus_out) = (self.rpu_out.clone(), self.hdr10plus_out.clone());
-
+    /// The conversion that the writer of the output makes of the frames of
+    /// the track numbered `number` in `source`, as it writes them: the
+    /// Matroska copy, or the mux. `format` says how `source` numbers the
+    /// track. A bare stream's has no number. The conversion writes the
+    /// chain's metadata extractions. The steps that measure the track's
+    /// HDR10+ and that generate its RPUs are added to `graph`
+    pub(crate) fn conversion_in_the_output(
+        &self,
+        graph: &mut Graph,
+        source: &Path,
+        format: StreamFormat,
+        number: Option<u64>,
+    ) -> Conversion {
+        let pass = (self.passes.first()).expect("a chain with no pass keeps no track");
+        let made_before = self.made_before(graph, source, format, number);
         let (source, name) = (source.to_owned(), self.name());
-        match pass.carry_of(name.clone(), source.clone(), number, &made_before) {
-            Some(carry) => Rewritten::Carry(Box::new(Carry {
-                rpu_out,
-                hdr10plus_out,
-                injects: self.injects,
-                ..carry
-            })),
-            None => Rewritten::Conversion(Box::new(Conversion {
-                rpu_out,
-                hdr10plus_out,
-                injects: self.injects,
-                ..pass.conversion(source, format, Some(number), name, None, &made_before)
-            })),
+
+        Conversion {
+            rpu_out: self.rpu_out.clone(),
+            hdr10plus_out: self.hdr10plus_out.clone(),
+            injects: self.injects,
+            ..pass.conversion(source, format, number, name, None, &made_before)
         }
     }
 
@@ -1777,7 +1802,13 @@ pub(crate) fn resolve(
 /// a record of profile 10, with the compatibility id of its colour. Its
 /// RPUs must be of the profile the target gives them. Its av1C must hold
 /// no RPU and no HDR10+. Verify checks the av1C of an IVF file's track
-/// muxed without an encode beside its frame rate (`muxed_ivf_check`)
+/// muxed without an encode beside its frame rate (`muxed_ivf_check`).
+///
+/// `record_by_remuxkit` says that remuxkit's copy or its muxer wrote the
+/// track's record. An HEVC track's record then has the compatibility id
+/// of `source`'s colour, as the probe gives it, as it has in AV1
+/// (`dovi::written_record_profile`)
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     intents: &Intents,
     source: &VideoTrack,
@@ -1786,6 +1817,7 @@ pub(crate) fn check(
     container: &ContainerInfo,
     files: &HdrMetadataFiles,
     into_webm: bool,
+    record_by_remuxkit: bool,
 ) -> Vec<Divergence> {
     let Intents::Video(set) = intents else {
         // nothing to check for sync
@@ -1803,6 +1835,12 @@ pub(crate) fn check(
         // the profile the record names, which follows the output's codec
         let codec = output_codec(source, set.encode);
         let recorded = from.and_then(|p| dv.target.output_profile(p, codec, source));
+        let recorded = match codec {
+            Some(VideoCodec::Hevc) if record_by_remuxkit => recorded.map(|profile| {
+                dovi::written_record_profile(profile.number(), VideoCodec::Hevc, source)
+            }),
+            _ => recorded,
+        };
 
         if !container.is_bare_stream() {
             let actual = match video.hdr {
@@ -2393,10 +2431,12 @@ mod tests {
         });
         let matroska = matroska_info(Vec::new()).container;
         let files = HdrMetadataFiles::new();
-        check(&intents, &source, &matroska, &written, &bare, &files, false)
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        check(
+            &intents, &source, &matroska, &written, &bare, &files, false, false,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect()
     }
 
     #[test]
@@ -2447,7 +2487,7 @@ mod tests {
         let files = HdrMetadataFiles::new();
         let fields_from = |source: &VideoTrack, written: &VideoTrack| -> Vec<String> {
             let found = check(
-                &intents, source, &matroska, written, &matroska, &files, false,
+                &intents, source, &matroska, written, &matroska, &files, false, false,
             );
             found
                 .into_iter()
@@ -2550,6 +2590,99 @@ mod tests {
         assert_eq!(checked(edited, Some(applied)), Vec::<String>::new());
     }
 
+    /// remuxkit's copy and its muxer write an HEVC track's record with the
+    /// compatibility id of the colour the probe gives the track. A source
+    /// whose record says id 2 under a colour of PQ comes out with id 1, and
+    /// verify expects 1 of it. Where mkvmerge writes the record, verify
+    /// expects the id the source's record gives
+    #[test]
+    fn a_record_remuxkit_writes_is_expected_with_the_id_of_the_tracks_colour() {
+        // BT.2020 and PQ
+        let p82 = DvProfile::P8 { compat_id: 2 };
+        let Track::Video(mut source) = wide_pq_dolby_vision(0, p82, 8, None) else {
+            unreachable!()
+        };
+        let record = |compat_id| DoviInfo {
+            profile: 8,
+            level: 6,
+            rpu_present: true,
+            el_present: false,
+            bl_present: true,
+            compat_id,
+        };
+        source.dovi = Some(record(2));
+        let written_with = |compat_id| {
+            let mut written = (*source).clone();
+            written.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id });
+            written.dovi = Some(record(compat_id));
+            written
+        };
+        let intents = Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision::default()),
+            ..VideoIntents::default()
+        });
+        let matroska = matroska_info(Vec::new()).container;
+        let files = HdrMetadataFiles::new();
+        let lines = |written: &VideoTrack, by_remuxkit: bool| -> Vec<String> {
+            let found = check(
+                &intents,
+                &source,
+                &matroska,
+                written,
+                &matroska,
+                &files,
+                false,
+                by_remuxkit,
+            );
+            found.iter().map(ToString::to_string).collect()
+        };
+
+        assert_eq!(lines(&written_with(1), true), Vec::<String>::new());
+        assert_eq!(
+            lines(&written_with(2), true),
+            ["Dolby Vision: expected P8.1, got P8.2"]
+        );
+        assert_eq!(lines(&written_with(2), false), Vec::<String>::new());
+        assert_eq!(
+            lines(&written_with(1), false),
+            ["Dolby Vision: expected P8.2, got P8.1"]
+        );
+    }
+
+    /// An AV1 track's record names profile 10 with the compatibility id of
+    /// its RPUs and its colour, whichever muxer writes it: 0 over RPUs of
+    /// profile 5, under a colour of PQ. Verify expects that of a track whose
+    /// record remuxkit writes too
+    #[test]
+    fn an_av1_tracks_record_is_expected_with_the_id_of_its_rpus_whoever_writes_it() {
+        let p10 = DvProfile::P10 { compat_id: 0 };
+        let Track::Video(mut source) = wide_pq_dolby_vision(0, p10, 5, None) else {
+            unreachable!()
+        };
+        as_av1_track(&mut source);
+        let intents = Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision::default()),
+            ..VideoIntents::default()
+        });
+        let matroska = matroska_info(Vec::new()).container;
+        let files = HdrMetadataFiles::new();
+
+        for by_remuxkit in [true, false] {
+            let found = check(
+                &intents,
+                &source,
+                &matroska,
+                &source,
+                &matroska,
+                &files,
+                false,
+                by_remuxkit,
+            );
+            let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+            assert_eq!(lines, Vec::<String>::new(), "by remuxkit: {by_remuxkit}");
+        }
+    }
+
     #[test]
     fn a_file_or_a_generated_rpu_is_checked_against_the_profile_it_brings() {
         let Track::Video(source) = hdr10(0) else {
@@ -2574,7 +2707,7 @@ mod tests {
         let lines = |set: VideoIntents, video: &VideoTrack| -> Vec<String> {
             let intents = Intents::Video(set);
             let found = check(
-                &intents, &source, &matroska, video, &matroska, &files, false,
+                &intents, &source, &matroska, video, &matroska, &files, false, false,
             );
             found.iter().map(ToString::to_string).collect()
         };

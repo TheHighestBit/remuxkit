@@ -8,14 +8,16 @@ use super::mkvmerge_move::{
     baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs,
 };
 use super::source_of_encode::source_of_encode;
-use super::{STAGING_SUFFIX, audio_encode_check, encode, transform, video_encode_check};
+use super::{
+    STAGING_SUFFIX, audio_encode_check, encode, mux, rewrite, transform, video_encode_check,
+};
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{Attachment, ContainerInfo, HeaderElement, MediaInfo, TrackHeader, TrackKind};
 use crate::spec::{
-    Destination, Edit, Intents, RemuxSpec, TrackFlag, TrackSelection, attachment_name, bakes_fel,
-    kept_values,
+    Destination, Edit, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection, attachment_name,
+    bakes_fel, kept_values,
 };
 
 /// How much shorter than its source a copied track may run. An audio
@@ -27,6 +29,17 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
     let mut os = output.as_os_str().to_owned();
     os.push(STAGING_SUFFIX);
     PathBuf::from(os)
+}
+
+/// Whether remuxkit writes the Dolby Vision record of `track`, a converted
+/// or encoded track that the output of `spec` keeps: the copy writes every
+/// kept track's, and the mux a track's it converts. Each writes the record
+/// of `dovi::mapping_edits`, whose compatibility id is the colour's.
+/// mkvmerge writes the record of any other
+pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> bool {
+    let by_the_mux = mux::muxes(spec, probes) && mux::converts(spec, probes, track);
+
+    rewrite::copies(spec, probes) || by_the_mux
 }
 
 /// Check a probe of the produced output against the spec that produced
@@ -144,9 +157,11 @@ pub(crate) fn verify(
         }
 
         // a converted or an encoded track is new to mkvmerge, so its UID
-        // is new too. The lowering resolved its edits from the source
-        // track, or from the baseline of a derived track. The output is
-        // expected to hold those resolved values
+        // is new too where mkvmerge writes the output. remuxkit's muxer
+        // keeps a converted track's UID, or draws one, which `drawn`
+        // holds. The lowering resolved its edits from the source track, or
+        // from the baseline of a derived track. The output is expected to
+        // hold those resolved values
         let probe = probes.get(selected.source);
         let intents = spec
             .transform(selected.track_ref())
@@ -312,6 +327,7 @@ pub(crate) fn verify(
             && let Some(video) = output.video(u64::from(common.index))
         {
             let into_webm = spec.keeps_in_webm(selected.track_ref());
+            let record_by_remuxkit = record_by_remuxkit(spec, probes, selected.track_ref());
             let encoded_from =
                 source_of_encode(intents, source, &source_probe.container, into_webm);
             // each header element the lowering passed on must be back.
@@ -352,6 +368,7 @@ pub(crate) fn verify(
                 &output.container,
                 files,
                 into_webm,
+                record_by_remuxkit,
             ));
             out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),

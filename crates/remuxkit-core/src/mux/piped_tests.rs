@@ -75,6 +75,7 @@ pub(super) fn piped_track(place: usize, stream: u64) -> MuxedTrack {
         sync: None,
         alone: false,
         tap: None,
+        conversion: None,
     }
 }
 

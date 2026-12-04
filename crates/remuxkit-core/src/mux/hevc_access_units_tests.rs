@@ -64,6 +64,7 @@ pub(super) fn bare_hevc_job(path: PathBuf, most_held_bytes: u64) -> Mux {
             sync: None,
             alone: false,
             tap: None,
+            conversion: None,
         }],
         title: Edit::Keep,
         keep_chapters: true,

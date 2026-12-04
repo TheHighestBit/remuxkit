@@ -60,6 +60,11 @@ impl IvfHeader {
         }
     }
 
+    /// The header at `rate` frames a second, a numerator and a denominator
+    pub(super) fn at_rate(self, rate: (u32, u32)) -> IvfHeader {
+        IvfHeader { rate, ..self }
+    }
+
     fn is_av1(&self) -> bool {
         &self.fourcc == b"AV01"
     }

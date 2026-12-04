@@ -530,8 +530,12 @@ fn mp4_tracks_left_mislabelled(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Wa
 }
 
 /// The kept tracks of MP4 files that mkvmerge reads from scratch files,
-/// placed by ffprobe's starts
+/// placed by ffprobe's starts. remuxkit's muxer reads no scratch file
 fn mp4_scratch_tracks_placed_by_ffprobe(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    if mux::muxes(spec, probes) {
+        return Vec::new();
+    }
+
     (spec.tracks.iter().map(TrackSelection::track_ref))
         .filter_map(|track| {
             let probe = probes.get(track.source)?;

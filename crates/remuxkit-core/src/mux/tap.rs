@@ -26,8 +26,15 @@ pub(super) struct Tap {
 impl Tap {
     /// Makes the file at `path` for the track messages name as `label`.
     /// `entry` is the entry that fits the track's packets, as its reader
-    /// gives it
-    pub(super) fn open(path: &Path, label: &str, entry: &TrackEntry) -> Result<Tap, MuxError> {
+    /// gives it. A track of an IVF file has its file's `ivf_rate`, a
+    /// numerator and a denominator: the file written holds that rate, and
+    /// counts each frame's time in its steps
+    pub(super) fn open(
+        path: &Path,
+        label: &str,
+        entry: &TrackEntry,
+        ivf_rate: Option<(u32, u32)>,
+    ) -> Result<Tap, MuxError> {
         let request = TrackExtraction {
             number: entry.number().unwrap_or_default(),
             label: label.to_owned(),
@@ -36,7 +43,7 @@ impl Tap {
         };
 
         Ok(Tap {
-            writer: TrackWriter::create(&request, entry)?,
+            writer: TrackWriter::create(&request, entry, ivf_rate)?,
         })
     }
 

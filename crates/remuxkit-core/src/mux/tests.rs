@@ -164,6 +164,7 @@ pub(super) fn kept(number: u64, uid: u64) -> MuxedTrack {
         sync: None,
         alone: false,
         tap: None,
+        conversion: None,
     }
 }
 

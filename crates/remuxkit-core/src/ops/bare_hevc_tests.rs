@@ -182,11 +182,62 @@ fn a_stream_gets_the_record_of_each_profile_the_framer_writes() {
     assert_eq!(records(untimed)[2].1, (dvvc, vec![1, 0, 0x10, 0x25, 0x10]));
 }
 
-/// A stream whose first RPU names a profile of which the framer writes no
-/// record keeps mkvmerge, and so does a job that converts the stream's
-/// Dolby Vision or encodes it. A file of another codec does too
+/// The mux that converts the stream writes the record of the conversion,
+/// and counts its level as the kept stream's record counts it: at the
+/// duration of the first SPS, and at 40 ms where the SPS states none,
+/// whatever rate ffprobe names. 1920 × 1080 at 25 frames a second is level
+/// 4, and at 23 it is level 3
 #[test]
-fn a_stream_of_another_profile_and_a_converted_or_encoded_one_keep_their_route() {
+fn a_converted_streams_record_counts_its_level_as_the_kept_streams_does() {
+    let dvvc = u64::from(u32::from_be_bytes(*b"dvvC"));
+    let record_of_the_conversion = |track: Track| {
+        let stream = bare(track);
+        let mut spec = RemuxSpec::keeping_all(&stream, "in.hevc", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Profile81,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+                encode: None,
+            }),
+        });
+        let mux = planned(&spec, std::slice::from_ref(&stream));
+        let conversion = mux.tracks[0].conversion.as_ref();
+        let added = &conversion.expect("the mux converts the track").mappings.add;
+
+        (added.iter())
+            .map(|mapping| (mapping.id_type, mapping.extra_data[..5].to_vec()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut untimed = wide_pq_dolby_vision(0, DvProfile::Other(8), 8, None);
+    if let Track::Video(video) = &mut untimed {
+        video.frame_rate = Some(Rational {
+            num: 1_200_000,
+            den: 1,
+        });
+    }
+    assert_eq!(
+        record_of_the_conversion(untimed),
+        [(dvvc, vec![1, 0, 0x10, 0x25, 0x10])]
+    );
+
+    let at_the_sps_duration = timed(wide_pq_dolby_vision(0, DvProfile::Other(8), 8, None));
+    assert_eq!(
+        record_of_the_conversion(at_the_sps_duration),
+        [(dvvc, vec![1, 0, 0x10, 0x1D, 0x10])]
+    );
+}
+
+/// A stream whose first RPU names a profile of which the framer writes no
+/// record keeps mkvmerge, converted or not, and so does a job that encodes
+/// the stream. A file of another codec does too. The mux converts the
+/// stream's Dolby Vision as it writes it
+#[test]
+fn a_stream_of_another_profile_and_an_encoded_one_keep_their_route() {
     let taken = |stream: &MediaInfo, transforms: Vec<TrackTransform>| {
         let mut spec = RemuxSpec::keeping_all(stream, "in.hevc", "out.mkv");
         spec.transforms = transforms;
@@ -208,7 +259,8 @@ fn a_stream_of_another_profile_and_a_converted_or_encoded_one_keep_their_route()
             encode: None,
         }),
     };
-    assert!(!taken(&p8, vec![to_81]));
+    assert!(taken(&p8, vec![to_81.clone()]));
+    assert!(!taken(&p4, vec![to_81]));
     let encoded = TrackTransform {
         track: TrackRef::input(0),
         intents: Intents::Video(VideoIntents {

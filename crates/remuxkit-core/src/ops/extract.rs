@@ -1049,6 +1049,7 @@ fn track_check(
                                     &file.container,
                                     files,
                                     into_webm,
+                                    false,
                                 ));
 
                                 short

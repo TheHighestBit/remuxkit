@@ -137,6 +137,16 @@ impl<W: UnitWriter> Pass<W> {
         &mut self.out
     }
 
+    /// Whether the pass writes the metadata of files into the frames
+    pub(crate) fn takes_metadata_files(&self) -> bool {
+        self.injection.is_some()
+    }
+
+    /// The metadata files the pass writes into the frames
+    pub(crate) fn injection(&self) -> Option<&Injection> {
+        self.injection.as_ref()
+    }
+
     /// Whether the pass needs each access unit's display number. It does to
     /// keep metadata for files and to write metadata files. Its driver then
     /// tells it each access unit and where the unit is shown

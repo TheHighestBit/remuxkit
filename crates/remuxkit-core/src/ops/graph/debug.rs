@@ -42,7 +42,19 @@ impl fmt::Display for Node {
                 field(f, "args", self.arg_lines(args))
             }
             Step::EditInPlace(edit) => field(f, "edits", in_place_edit_lines(&edit.edits)),
-            Step::Mux(mux) => field(f, "mux", mux_lines(mux)),
+            Step::Mux(mux) => {
+                field(f, "mux", mux_lines(mux))?;
+                for (place, track) in mux.tracks.iter().enumerate() {
+                    let Some(conversion) = &track.conversion else {
+                        continue;
+                    };
+                    field(f, "converted", [format!("track {}", place + 1)])?;
+                    conversion_fields(f, conversion)?;
+                    field(f, "mappings", mapping_lines(&conversion.mappings))?;
+                }
+
+                Ok(())
+            }
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => {
                 conversion_fields(f, c)?;
@@ -389,6 +401,9 @@ pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
 /// mkvmerge and remuxkit's own muxer both remux
 pub(in crate::ops) fn engine(step: &Step) -> &'static str {
     match step {
+        Step::Mux(mux) if mux.tracks.iter().any(|track| track.conversion.is_some()) => {
+            "remuxkit, dolby_vision"
+        }
         Step::Extract(_) | Step::Mux(_) | Step::EditInPlace(_) | Step::PatchGpuStream(_) => {
             "remuxkit"
         }

@@ -366,6 +366,12 @@ impl OneTrackFile for IvfTrack<'_, '_> {
         std::mem::take(&mut self.warnings)
     }
 
+    fn ivf_rate(&self) -> Option<(u32, u32)> {
+        let header = self.clock.header;
+
+        Some((header.rate, header.scale))
+    }
+
     fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
         Ok(self
             .next

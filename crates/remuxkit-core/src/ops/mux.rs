@@ -8,12 +8,14 @@ use super::graph::{Graph, Node};
 use super::{Step, adts, bare_h264, bare_hevc, ivf, piped, piped_rewritten_text, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
+use crate::dovi::Conversion;
 use crate::extract::{Route, files_written, route};
 use crate::mux::{Mux, MuxedTrack, Source};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind};
 use crate::spec::{
-    Destination, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync, attachment_name,
+    Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync,
+    attachment_name,
 };
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
@@ -88,13 +90,55 @@ fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
     })
 }
 
+/// Whether the mux of `spec` converts the frames of `track` as a stage of
+/// its packets: a video track that one pass converts, with no encode, of a
+/// file one of the muxer's own readers reads. A converted track of a file
+/// that ffmpeg's pipe carries keeps its route
+pub(crate) fn converts(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> bool {
+    let set = spec.transform(track).and_then(Intents::video);
+    let one_pass = set.is_some_and(|set| set.encode.is_none() && set.asks_metadata_pass());
+    let probe = probes.get(track.source);
+    let own_reader =
+        probe.is_some_and(|probe| read_by_the_muxer(probe) && !piped::carries_file(probe));
+
+    one_pass && own_reader
+}
+
+/// Whether the mux of `spec` reads the RPUs or the HDR10+ metadata that the
+/// job extracts of `track` out of the track's frames, as it writes them. It
+/// does for a track that the output keeps as its file has it, of a Matroska
+/// file or a bare HEVC stream. Its pass changes neither the frames nor the
+/// entry.
+///
+/// The mux fails where the reader of such a file leaves a frame out, as a
+/// read of the track of its own fails. The MP4 reader and the IVF reader
+/// end a track at a frame the file ends inside, with a warning alone. So an
+/// extraction of a track of an MP4 or an IVF file is a read of its own. An
+/// extraction of a track that the output drops is a read of its own too.
+/// So is one of a track of a file that ffmpeg's pipe carries, and one in a
+/// job that the copy or mkvmerge writes
+pub(crate) fn reads_metadata_out_as_it_writes(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    track: TrackRef,
+) -> bool {
+    let of_track =
+        |subject| matches!(subject, ExtractRef::Rpu(t) | ExtractRef::Hdr10Plus(t) if t == track);
+    let extracted = spec.extracts.iter().any(|e| of_track(e.subject()));
+    let as_it_is = spec.transform(track).is_none_or(Intents::is_empty);
+    let failing_where_cut = (probes.get(track.source))
+        .is_some_and(|probe| probe.container.is_matroska() || bare_hevc::reads_file(probe));
+
+    extracted && as_it_is && failing_where_cut && spec.new_file_keeps(track) && muxes(spec, probes)
+}
+
 /// Whether remuxkit's own muxer writes the output of `spec`. It does for a
 /// new Matroska or WebM file whose every kept track is a Matroska or an
 /// MP4 file's own, a bare ADTS file's, a bare H.264 or HEVC stream's or an
 /// IVF file's, or one of a file that ffmpeg's pipe carries, the input's or
-/// an extra's, as the file has it or with its times corrected. A
-/// converted or an encoded track and a track of a file of another kind
-/// keep the route they have
+/// an extra's, as the file has it, with its times corrected, or with its
+/// frames converted (`converts`). An encoded track and a track of a file of
+/// another kind keep the route they have. So does a job the copy takes
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
@@ -114,12 +158,13 @@ pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
         !track.is_derived()
             && common.is_some_and(|(probe, common)| taken_from_its_file(probe, common))
     };
-    // a sync is the one transform the muxer makes itself
+    // a sync and a conversion are the transforms the muxer makes itself
     let only_synced = |intents: &Intents| intents.clone().with_sync(None).is_empty();
-    let as_it_is =
-        |track: TrackRef| numbered(track) && spec.transform(track).is_none_or(only_synced);
+    let made_by_the_mux = |track: TrackRef| {
+        spec.transform(track).is_none_or(only_synced) || converts(spec, probes, track)
+    };
 
-    spec.tracks.iter().all(|t| as_it_is(t.track_ref()))
+    (spec.tracks.iter()).all(|t| numbered(t.track_ref()) && made_by_the_mux(t.track_ref()))
 }
 
 /// The most bytes of a file's packets the plan expects the mux to hold for
@@ -234,11 +279,11 @@ fn sync_of(spec: &RemuxSpec, track: TrackRef) -> Option<TrackSync> {
 }
 
 /// The tracks whose extraction the mux of `spec` writes itself, each with
-/// the path of its file: a kept track whose times the mux corrects, where
-/// remuxkit writes the file of its codec. The file then holds the times the
-/// output has. An extraction of any other track is a read of its source,
-/// whose bytes are the same either way. Empty where the muxer does not
-/// write the output
+/// the path of its file: a kept track whose times the mux corrects or whose
+/// frames it converts, where remuxkit writes the file of its codec. The
+/// file then holds the times and the frames the output has. An extraction
+/// of any other track is a read of its source, whose bytes are the same
+/// either way. Empty where the muxer does not write the output
 pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, PathBuf)> {
     if !muxes(spec, probes) {
         return Vec::new();
@@ -251,7 +296,8 @@ pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, P
         let kept = spec.tracks.iter().any(|t| t.track_ref() == *track);
         let (_, common) = probes.get(track.source)?.track(track.id)?;
         let in_process = output_codec_id(spec, *track, common).and_then(route);
-        let written = kept && sync_of(spec, *track).is_some();
+        let made_by_the_mux = sync_of(spec, *track).is_some() || converts(spec, probes, *track);
+        let written = kept && made_by_the_mux;
 
         (written && in_process == Some(Route::InProcess)).then(|| (*track, path.clone()))
     });
@@ -374,6 +420,7 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
             sync: sync_of(spec, track),
             alone: false,
             tap: tap.map(|(_, path)| path.clone()),
+            conversion: None,
         });
     }
 
@@ -389,9 +436,32 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
     tracks
 }
 
-/// Adds to `graph` the mux of the sources of `spec` into `output`
-pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, output: &Path) {
-    let tracks = tracks(spec, context);
+/// Adds to `graph` the mux of the sources of `spec` into `output`.
+/// `converted` holds the conversion of each kept track that the mux
+/// converts (`converts`), or reads metadata out of
+/// (`reads_metadata_out_as_it_writes`)
+pub(crate) fn add(
+    graph: &mut Graph,
+    spec: &RemuxSpec,
+    context: &PlanContext,
+    converted: Vec<(TrackRef, Conversion)>,
+    output: &Path,
+) {
+    let mut tracks = tracks(spec, context);
+    // each converted track by its number in its file
+    for (track, conversion) in converted {
+        let Some(probe) = context.sources.get(track.source) else {
+            continue;
+        };
+        let number = probe
+            .track(track.id)
+            .and_then(|(_, common)| number_in_its_file(probe, common));
+        let of_track =
+            |kept: &&mut MuxedTrack| kept.source == track.source && Some(kept.number) == number;
+        if let Some(kept) = tracks.iter_mut().find(of_track) {
+            kept.conversion = Some(conversion);
+        }
+    }
     // the input, and each extra a kept track is read from
     let read = |source: &usize| *source == 0 || tracks.iter().any(|t| t.source == *source);
     let sources = spec
@@ -406,6 +476,14 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
     });
     // the file of each track the mux also writes by itself
     let mut writes = vec![output.to_owned()];
+    // the metadata files each conversion writes into the frames, and those
+    // it writes of them
+    for conversion in tracks.iter().filter_map(|track| track.conversion.as_ref()) {
+        let taken = [&conversion.rpu_in, &conversion.hdr10plus_in];
+        reads.extend(taken.into_iter().flatten().cloned());
+        let made = [&conversion.rpu_out, &conversion.hdr10plus_out];
+        writes.extend(made.into_iter().flatten().cloned());
+    }
     for (track, path) in tapped(spec, &context.sources) {
         let probed = context.sources.get(track.source);
         let common = probed.and_then(|probe| probe.track(track.id));

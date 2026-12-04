@@ -271,6 +271,7 @@ fn ivf_job(
             sync: None,
             alone: false,
             tap: None,
+            conversion: None,
         }],
         title: Edit::Keep,
         keep_chapters: true,

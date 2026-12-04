@@ -52,6 +52,10 @@ mod mp4_video_inputs;
 #[cfg(test)]
 mod mp4_video_inputs_tests;
 pub(crate) mod mux;
+#[cfg(test)]
+mod mux_conversion_tests;
+#[cfg(test)]
+mod mux_metadata_read_out_tests;
 mod patch_gpu_stream;
 mod piped;
 #[cfg(test)]
@@ -191,7 +195,8 @@ pub(crate) enum Step {
     Rewrite(Box<copy::Rewrite>),
     /// Writes the new container with mkvmerge
     Remux { args: Vec<OsString> },
-    /// Writes the new container with remuxkit's own muxer
+    /// Writes the new container with remuxkit's own muxer, which may convert
+    /// the frames of a track on their way
     Mux(Box<muxer::Mux>),
     /// Edits the source in place
     EditInPlace(Box<edit_in_place::InPlaceEdit>),
@@ -206,6 +211,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     let mut graph = Graph::new(anchor);
     let chains = transform::chains(spec, context);
     let copying = rewrite::copies(spec, probes);
+    let muxing = mux::muxes(spec, probes);
 
     // the extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted. A chain
@@ -261,9 +267,12 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
     // the chains' steps, each reading the track out of its source file.
     // The copy converts or carries the kept tracks, or writes their static
-    // values, as it writes the output
+    // values, as it writes the output. The mux converts the kept tracks as
+    // it writes them. It also reads the metadata out of a kept track that
+    // it writes as the track's file has it
     let mut converted: Vec<transform::Converted> = Vec::new();
     let mut rewritten = Vec::new();
+    let mut converted_by_the_mux = Vec::new();
     for c in &chains {
         let Some(probe) = probes.get(c.track.source) else {
             continue;
@@ -276,13 +285,21 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
         // only a container written anew carries the converted stream. A
         // chain that only reads converts nothing, so the container takes
-        // the track from its source
+        // the track from its source. The mux reads such a chain's metadata
+        // out of the track as it writes it, where its rule takes the track.
+        // Any other such chain is a read of its own
         let kept = spec.new_file_keeps(c.track) && c.changes_stream();
         if copying
             && kept
             && let Some(number) = number
         {
             rewritten.push(c.rewritten(&mut graph, source, number));
+            continue;
+        }
+        let read_out = mux::reads_metadata_out_as_it_writes(spec, probes, c.track);
+        if (muxing && kept) || read_out {
+            let conversion = c.conversion_in_the_output(&mut graph, source, format, number);
+            converted_by_the_mux.push((c.track, conversion));
             continue;
         }
 
@@ -307,8 +324,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         Destination::NewFile { path } if copying => {
             rewrite::add(&mut graph, spec, context, rewritten, path);
         }
-        Destination::NewFile { path } if mux::muxes(spec, probes) => {
-            mux::add(&mut graph, spec, context, path);
+        Destination::NewFile { path } if muxing => {
+            mux::add(&mut graph, spec, context, converted_by_the_mux, path);
         }
         Destination::NewFile { path } => {
             let lowered = transform::lower(spec, probes, &converted, &scratches, &relabelled);
@@ -420,6 +437,12 @@ impl Step {
             Step::MeasureHdr10Plus(_) => ("measure", "measuring", StepKind::Transform),
             Step::Bake(_) => ("bake", "baking", StepKind::Transform),
             Step::Encode { .. } => ("encode", "encoding", StepKind::Transform),
+            // a mux that converts a track is that track's pass. A pass that
+            // only reads the metadata out of a track converts nothing
+            Step::Mux(mux) if mux.converted().next().is_some() => {
+                let (title, verb) = pass_title(mux.converted().all(|c| c.injects));
+                (title, verb, StepKind::Transform)
+            }
             Step::Remux { .. } | Step::Mux(_) => ("remux", "remuxing", StepKind::Remux),
             Step::EditInPlace(_) => ("edit", "editing", StepKind::EditInPlace),
             #[cfg(test)]
@@ -1113,6 +1136,17 @@ mod tests {
                     for edit in graph::mux_lines(mux) {
                         line.push_str(&format!(" · {edit}"));
                     }
+                    for (place, track) in mux.tracks.iter().enumerate() {
+                        let Some(c) = &track.conversion else {
+                            continue;
+                        };
+                        let place = place + 1;
+                        line.push_str(&format!(" · track {place}: {}", conversion_line(c)));
+                        let mappings = mapping_lines(&c.mappings);
+                        if !mappings.is_empty() {
+                            line.push_str(&format!(" · mappings {}", mappings.join(", ")));
+                        }
+                    }
                     line
                 }
                 Step::Convert(c) => conversion_line(c),
@@ -1554,21 +1588,27 @@ mod tests {
         spec.transforms.push(profile81(TrackRef::input(1)));
         let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
-        let &[extract, convert, remux] = order.as_slice() else {
-            panic!("three steps, got {}", order.len());
+        let &[extract, mux] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
         };
 
-        // the extraction is node 0, so the scratch file is numbered 1
-        let converted = PathBuf::from("out.mkv.remuxkit-tmp.1.hevc");
+        // the mux converts the second track of its input as it writes it
         assert_eq!(graph[extract].writes, [PathBuf::from("first.hevc")]);
-        assert_eq!(graph[convert].reads, paths(&["in.mkv"]));
-        assert_eq!(graph[convert].writes, from_ref(&converted));
-        let Step::Convert(c) = &graph[convert].step else {
-            panic!("a conversion");
+        assert_eq!(graph[mux].reads, paths(&["in.mkv"]));
+        let Step::Mux(mux) = &graph[mux].step else {
+            panic!("a mux");
         };
-        assert_eq!((c.format, c.track), (StreamFormat::Matroska, Some(2)));
-        assert!(graph[remux].reads.contains(&converted));
-        assert_eq!(graph.freed_by(&order, 2), [converted.as_path()]);
+        let converted: Vec<(usize, &dovi::Conversion)> = (mux.tracks.iter().enumerate())
+            .filter_map(|(place, track)| Some((place, track.conversion.as_ref()?)))
+            .collect();
+        let [(place, c)] = converted[..] else {
+            panic!("one conversion");
+        };
+        assert_eq!(
+            (place, c.format, c.track),
+            (1, StreamFormat::Matroska, Some(2))
+        );
+        assert!(graph.scratch().is_empty());
         insta::assert_snapshot!("chain-second-track", render(&graph));
     }
 

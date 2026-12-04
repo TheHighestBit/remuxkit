@@ -67,6 +67,10 @@ pub(super) struct NalStreamTrack<'w, 'a, R> {
     file_length: u64,
     most_held_bytes: u64,
     ended: bool,
+    /// The frames left out at the stream's start
+    left_out_at_start: u64,
+    /// Whether a unit was left out where the stream ends inside it
+    cut_short: bool,
     warnings: Vec<String>,
 }
 
@@ -95,6 +99,8 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
             file_length,
             most_held_bytes,
             ended: false,
+            left_out_at_start: 0,
+            cut_short: false,
             warnings: Vec::new(),
         };
         track.read_a_run()?;
@@ -111,6 +117,7 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
         // the frames left out at the stream's start are all read with its
         // first run
         let left_out = track.run.left_out();
+        track.left_out_at_start = left_out;
         if left_out > 0 {
             track.warnings.push(format!(
                 "{left_out} frames at the stream's start refer to frames it does not hold, and \
@@ -183,6 +190,7 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
             // ends ahead of it
             UnitPlace::Unread => {
                 self.run.drop_unit(start);
+                self.cut_short = true;
                 self.warnings
                     .push("the stream ends inside a unit. The unit is left out".to_owned());
                 self.end();
@@ -230,6 +238,14 @@ impl<R: AccessUnitRules> OneTrackFile for NalStreamTrack<'_, '_, R> {
 
     fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
+    }
+
+    fn frames_left_out_at_its_start(&self) -> u64 {
+        self.left_out_at_start
+    }
+
+    fn left_a_frame_out_past_its_start(&self) -> bool {
+        self.cut_short
     }
 
     fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {

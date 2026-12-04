@@ -77,6 +77,7 @@ fn kept_of(source: usize, track_id: u64, uid: u64) -> MuxedTrack {
         sync: None,
         alone: false,
         tap: None,
+        conversion: None,
     }
 }
 

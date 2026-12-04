@@ -13,6 +13,17 @@ mod b_pictures;
 #[cfg(test)]
 mod b_pictures_tests;
 mod bare_entry;
+mod conversion;
+#[cfg(test)]
+mod conversion_entry_tests;
+#[cfg(test)]
+mod conversion_held_tests;
+#[cfg(test)]
+mod conversion_left_out_tests;
+#[cfg(test)]
+mod conversion_read_out_tests;
+#[cfg(test)]
+mod conversion_tests;
 mod flac_end_tags;
 #[cfg(test)]
 mod flac_end_tags_tests;
@@ -182,6 +193,7 @@ use muxkit::{
 };
 
 use self::adts_source::AdtsTrack;
+use self::conversion::ConversionStage;
 use self::h264_stream::open_bare_h264;
 pub(crate) use self::h264_stream::read_first_sps;
 use self::hevc_stream::open_bare_hevc;
@@ -208,7 +220,7 @@ use self::tap::Tap;
 pub(crate) use self::utf16::utf8_of_utf16;
 use crate::backends::mkvmerge::font_media_type;
 use crate::cover::attachment_media_type;
-use crate::dovi::job_outcome;
+use crate::dovi::{Conversion, job_outcome};
 use crate::extract::subtitle_blocks_counted;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -293,8 +305,10 @@ impl Source {
 }
 
 /// A new Matroska or WebM file of tracks of Matroska and MP4 files and of
-/// files ffmpeg reads, each as its file has it or with its times corrected
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// files ffmpeg reads, each as its file has it or with its times corrected.
+/// A track's frames may go through a conversion on their way
+/// (`MuxedTrack::conversion`)
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mux {
     /// The files the tracks are read from: the input, then the job's
     /// extras in their order. The title, the chapters, the attachments
@@ -317,8 +331,8 @@ pub(crate) struct Mux {
     /// The places of the input's attachments the output keeps
     pub(crate) kept_attachments: Vec<u64>,
     /// The most bytes of packets the mux holds of one read of a file, for
-    /// the tracks of it that are shifted against each other. The job fails
-    /// past it
+    /// the tracks of it that are shifted against each other, and for the
+    /// frames a conversion gives back late. The job fails past it
     pub(crate) most_held_bytes: u64,
 }
 
@@ -344,10 +358,17 @@ impl Mux {
     fn reads_one_track_file(&self, source: usize) -> bool {
         (self.sources.get(source)).is_some_and(Source::holds_one_track)
     }
+
+    /// The conversions of the tracks whose frames the mux changes
+    pub(crate) fn converted(&self) -> impl Iterator<Item = &Conversion> {
+        let conversions = self.tracks.iter().filter_map(|t| t.conversion.as_ref());
+
+        conversions.filter(|conversion| conversion.changes_frames())
+    }
 }
 
 /// A track that the output keeps
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MuxedTrack {
     /// The file it is read from, by its place among the job's sources
     pub(crate) source: usize,
@@ -372,9 +393,15 @@ pub(crate) struct MuxedTrack {
     /// stretched one, and one that is shifted far
     pub(crate) alone: bool,
     /// The file its packets are also written to, as the output has them:
-    /// the track's extraction, where the output's times are not its
-    /// file's
+    /// the track's extraction, where the output's times or frames are not
+    /// its file's
     pub(crate) tap: Option<PathBuf>,
+    /// The pass its frames go through on their way to the output, ahead of
+    /// its sync and its tap. The pass changes the frames alone. Each packet
+    /// keeps its time, its duration and its flags. A pass without an intent
+    /// leaves the frames as they are, and writes the metadata files it reads
+    /// out of them
+    pub(crate) conversion: Option<Conversion>,
 }
 
 impl MuxedTrack {
@@ -504,6 +531,9 @@ struct Reader<'w, 'a, 'm> {
     /// another track
     by_cues: bool,
     lanes: Lanes,
+    /// The passes of its converted tracks, and the packets that wait for
+    /// their frames
+    stage: ConversionStage,
     /// What the output takes of it next. `None` at its end
     turn: Option<Turn>,
 }
@@ -631,14 +661,53 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
 
     /// What the read met and went on from
     fn take_warnings(&mut self) -> Vec<String> {
+        self.take_warnings_noting_frames_left_out().0
+    }
+
+    /// What the read met and went on from, and whether it left frames out
+    /// past the file's start: where a Matroska file is cut short or
+    /// damaged, or a bare stream ends inside a frame. An MP4 track that ends
+    /// at a sample the file ends inside is not noted. A metadata file for
+    /// such a track holds more entries than the track gives frames, which
+    /// fails its pass
+    fn take_warnings_noting_frames_left_out(&mut self) -> (Vec<String>, bool) {
         match self {
             Reading::Matroska(file) => {
                 let met = file.take_warnings();
-                met.iter().map(ToString::to_string).collect()
+                let cut = |warning: &muxkit::Warning| {
+                    matches!(
+                        warning,
+                        muxkit::Warning::CutShort { .. } | muxkit::Warning::Damaged { .. }
+                    )
+                };
+                let left_out = met.iter().any(cut);
+                (met.iter().map(ToString::to_string).collect(), left_out)
             }
-            Reading::Mp4(track) => track.take_warnings(),
-            Reading::Piped(file) => file.take_warnings(),
-            Reading::OneTrack(file) => file.take_warnings(),
+            Reading::Mp4(track) => (track.take_warnings(), false),
+            Reading::Piped(file) => (file.take_warnings(), false),
+            Reading::OneTrack(file) => {
+                let left_out = file.left_a_frame_out_past_its_start();
+                (file.take_warnings(), left_out)
+            }
+        }
+    }
+
+    /// The frame rate of the header of an IVF file that is read, a
+    /// numerator and a denominator
+    fn ivf_rate(&self) -> Option<(u32, u32)> {
+        match self {
+            Reading::OneTrack(file) => file.ivf_rate(),
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Piped(_) => None,
+        }
+    }
+
+    /// The frames of the file's track that the reader leaves out ahead of
+    /// every frame it gives. A bare stream's leading pictures are such
+    /// frames
+    fn frames_left_out_at_its_start(&self) -> u64 {
+        match self {
+            Reading::OneTrack(file) => file.frames_left_out_at_its_start(),
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Piped(_) => 0,
         }
     }
 }
@@ -959,6 +1028,9 @@ fn start<'a, 'w, 'p>(
         let place = readers.iter().position(of_track).ok_or_else(gone)?;
         let lane = readers[place].lanes.lane_of(track.sync);
         let reader = &readers[place];
+        // a WebM file's entries do not say what the BlockMores of
+        // BlockAddID 4 hold, and a reader of one does not ask
+        let from_webm = reader.file.matroska().map(MatroskaFile::doc_type) == Some(DocType::WebM);
         let mut entry = match &reader.file {
             Reading::Matroska(file) => {
                 let mut entries = file.tracks().iter();
@@ -969,10 +1041,21 @@ fn start<'a, 'w, 'p>(
             Reading::Piped(file) => file.entry(track.number).cloned().ok_or_else(gone)?,
             Reading::OneTrack(file) => file.entry().clone(),
         };
+        // a converted track's packets hold the frames of its pass, under
+        // the entry the conversion makes
+        if let Some(conversion) = &track.conversion {
+            let reader = &mut readers[place];
+            let ahead = reader.file.frames_left_out_at_its_start();
+            let converted = reader.stage.add_track(track, conversion, &entry, ahead);
+            entry = converted.map_err(|error| of_source(job, track.source, error))?;
+        }
         // the file of the track's packets holds them under the entry its
         // reader gives
         let tap = match &track.tap {
-            Some(path) => Some(Tap::open(path, &track.label, &entry)?),
+            Some(path) => {
+                let ivf_rate = readers[place].file.ivf_rate();
+                Some(Tap::open(path, &track.label, &entry, ivf_rate)?)
+            }
             None => None,
         };
 
@@ -1017,9 +1100,6 @@ fn start<'a, 'w, 'p>(
                 track.label
             )));
         }
-        // a WebM file's entries do not say what the BlockMores of
-        // BlockAddID 4 hold, and a reader of one does not ask
-        let from_webm = reader.file.matroska().map(MatroskaFile::doc_type) == Some(DocType::WebM);
         let unmapped_t35 = from_webm && !job.webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID);
         let codec_id = entry.child(id::CODEC_ID).unwrap_or_default();
         let vobsub = codec_id.strip_suffix(b"\0").unwrap_or(codec_id) == VOBSUB_CODEC_ID;
@@ -1347,7 +1427,8 @@ fn attachments(
 /// Writes the output of `job`. Blocks until the file is written. Each read
 /// of a source hears `cancel`, and tells `progress` the share of the
 /// sources read. Returns the warnings of what the readers met in the
-/// sources and went on from, such as an end that is cut off.
+/// sources and went on from, such as an end that is cut off, and those of
+/// the tracks' conversions.
 ///
 /// A frame a reader cannot give, such as one of a zlib track that does
 /// not inflate, fails the mux, and the message names the track. Leaving
@@ -1564,6 +1645,7 @@ fn written(
             read_by,
             by_cues: false,
             lanes: Lanes::new(job.most_held_bytes),
+            stage: ConversionStage::default(),
             turn: None,
         });
     }
@@ -1642,7 +1724,9 @@ fn written(
     }
 
     for reader in &mut readers {
-        let met = reader.file.take_warnings();
+        warnings.extend(reader.stage.finish(job, reader.source)?);
+        let mut met = reader.stage.take_reader_warnings();
+        met.extend(reader.file.take_warnings());
         let named = |warning: String| match job.path_of(reader.source) {
             Some(path) if reader.source > 0 => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
@@ -1717,6 +1801,7 @@ fn merge<W: io::Write + Seek>(
             file,
             source,
             lanes,
+            stage,
             turn,
             ..
         } = &mut readers[place];
@@ -1732,7 +1817,7 @@ fn merge<W: io::Write + Seek>(
             // the packet goes out as it is read, or waits in its lane for
             // a lane that holds nothing yet
             Some(read @ (Turn::Read { .. } | Turn::Hold { .. })) => {
-                let next = file.next_packet(job, source)?;
+                let next = stage.next_packet(file, lanes, job, source)?;
                 // a file has few tracks, and a list of them is searched
                 // faster than a map is
                 let number = next.as_ref().map(|(number, _)| *number);
@@ -1798,8 +1883,8 @@ fn turn_of(
     tracks: &[Kept],
 ) -> Result<Option<Turn>, MuxError> {
     let source = reader.source;
-    let time = reader.file.next_time(job, source)?;
-    let number = reader.file.next_track(job, source)?;
+    let time = reader.stage.next_time(&mut reader.file, job, source)?;
+    let number = reader.stage.next_track(&mut reader.file, job, source)?;
     let next = time.zip(number).map(|(time, number)| {
         let of_reader = |track: &&Kept| track.reader == place && track.planned.number == number;
         let lane = tracks.iter().find(of_reader).map_or(0, |track| track.lane);

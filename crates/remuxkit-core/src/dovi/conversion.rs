@@ -2,8 +2,12 @@ use std::path::PathBuf;
 
 use muxkit::{CodecPrivateEdit, MappingEdits};
 
+use super::inject::Injection;
 use super::writer::UnitWriter;
-use super::{Generate, convert, decoder_model_warning, extract, inject, summary_warnings};
+use super::{
+    Failure, Generate, convert, decoder_model_warning, extract, inject, require_rpus,
+    summary_warnings,
+};
 use crate::probe::ContainerInfo;
 use crate::spec::{DolbyVision, Hdr10Plus};
 
@@ -153,10 +157,23 @@ impl Conversion {
             .copying_units_if(copies_units)
     }
 
+    /// The metadata files the pass writes into the frames, read whole. A
+    /// file that does not read fails here, ahead of anything the pass
+    /// writes. `None` without either file
+    pub(crate) fn read_injection(&self) -> Result<Option<Injection>, Failure> {
+        Injection::read(self.rpu_in.as_deref(), self.hdr10plus_in.as_deref())
+    }
+
     /// Whether the pass uses the track's own RPUs, so the track must have
     /// them
     pub(super) fn requires_rpus(&self) -> bool {
         self.dolby_vision.is_some() && self.rpu_in.is_none()
+    }
+
+    /// Whether the pass is asked to change the frames. A pass without an
+    /// intent only reads them, for the metadata files it writes out of them
+    pub(crate) fn changes_frames(&self) -> bool {
+        self.dolby_vision.is_some() || self.hdr10plus.is_some()
     }
 
     /// Whether the pass changes the track's RPUs or its HDR10+ metadata
@@ -183,6 +200,17 @@ impl Conversion {
             true => CodecPrivateEdit::FromCaller,
             false => CodecPrivateEdit::Keep,
         }
+    }
+
+    /// The warnings of the pass, which ended with the counts of `summary`.
+    /// Fails where the pass used the track's own RPUs and found none
+    pub(crate) fn warnings_of_ended_pass(
+        &self,
+        summary: &convert::Summary,
+    ) -> Result<Vec<String>, Failure> {
+        require_rpus(self.requires_rpus(), summary)?;
+
+        Ok(self.warnings(summary))
     }
 
     /// The warnings of the pass whose counts are `summary`

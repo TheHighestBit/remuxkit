@@ -2,18 +2,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use muxkit::copy::{Block, Copier, CopyEdits};
-use muxkit::{Frame, KeptTrack, OutputTrack};
+use muxkit::copy::{Copier, CopyEdits};
+use muxkit::{KeptTrack, OutputTrack};
 
-use super::convert::{Pass, Summary};
-use super::display_order::{Timestamps, is_irap};
+use super::convert::Summary;
+use super::converting::Converting;
 use super::inject::Injection;
-use super::matroska::{Record, units};
-use super::obu::SequenceHeader;
 use super::source::Av1Source;
-use super::writer::FrameWriter;
-use super::{Conversion, Failure, Progress, require_rpus};
-use crate::spec::VideoCodec;
+use super::{Conversion, Failure, Progress};
 
 /// The conversions of a Matroska copy, one per converted track. The copy
 /// hands out the blocks of those tracks, and takes their new frames back
@@ -32,96 +28,6 @@ struct Track<'a> {
     blocks: u64,
 }
 
-/// A converted track's pass
-struct Converting {
-    pass: Pass<FrameWriter>,
-    reading: BlockReading,
-}
-
-/// How the blocks of a converted track reach its pass
-enum BlockReading {
-    /// Each block is an HEVC access unit. Each NAL unit in it follows its
-    /// length, in `length_size` bytes. `timestamps` gives each unit its
-    /// display place
-    Hevc {
-        timestamps: Timestamps,
-        length_size: usize,
-    },
-    /// Each block is an AV1 temporal unit, which shows one frame.
-    /// `sequence` is the sequence header in force
-    Av1 { sequence: SequenceHeader },
-}
-
-impl Converting {
-    /// The pass of `conversion` over the track whose first block is
-    /// `first`. `injection` holds the metadata files the pass writes. The
-    /// track's CodecID and CodecPrivate say how its blocks are read. A
-    /// track of any codec but AV1 is read as HEVC
-    fn begin(
-        conversion: &Conversion,
-        injection: Option<Injection>,
-        first: &Block,
-    ) -> Result<Converting, Failure> {
-        let codec_private = first.codec_private.ok_or_else(|| {
-            Failure::Stream(format!("track {} has no codec private data", first.track))
-        })?;
-        let av1 = first.codec_id == Some(VideoCodec::Av1.codec_id().as_bytes());
-        let (frames, reading) = match av1 {
-            true => {
-                let sequence =
-                    SequenceHeader::in_source_av1c(codec_private).map_err(Failure::Stream)?;
-                let reading = BlockReading::Av1 { sequence };
-                (FrameWriter::of_temporal_units(), reading)
-            }
-            false => {
-                let length_size = Record::parse(codec_private)?.length_size;
-                let reading = BlockReading::Hevc {
-                    timestamps: Timestamps::default(),
-                    length_size,
-                };
-                (FrameWriter::of_access_units(length_size), reading)
-            }
-        };
-
-        Ok(Converting {
-            pass: conversion.pass(frames, injection),
-            reading,
-        })
-    }
-
-    /// Block `decoded` of the track
-    fn block(&mut self, decoded: u64, timestamp: u64, frame: Frame) -> Result<(), Failure> {
-        match &mut self.reading {
-            BlockReading::Av1 { sequence } => self.pass.temporal_unit(decoded, frame, sequence),
-            BlockReading::Hevc {
-                timestamps,
-                length_size,
-            } => {
-                // a converted frame is about as long as its source frame
-                self.pass.writer().reserve_frame(decoded, frame.len());
-                let nals = units(frame, *length_size);
-                self.pass
-                    .placed(timestamps.push(timestamp, is_irap(&nals)))?;
-                self.pass.begin_unit(decoded)?;
-                for nal in nals {
-                    self.pass.nal(nal)?;
-                }
-
-                self.pass.end_unit()
-            }
-        }
-    }
-
-    /// Ends the pass. Returns what it counted, and the frames it still held
-    fn finish(mut self) -> Result<(Summary, FrameWriter), Failure> {
-        if let BlockReading::Hevc { timestamps, .. } = &mut self.reading {
-            self.pass.placed(timestamps.finish())?;
-        }
-
-        self.pass.finish()
-    }
-}
-
 impl<'a> Conversions<'a> {
     /// Reads the metadata files each of `conversions` writes into its
     /// track. Each conversion names its track and has no output. A copy
@@ -133,10 +39,7 @@ impl<'a> Conversions<'a> {
             let number = conversion.track.ok_or_else(|| {
                 Failure::Stream("a conversion of the copy names no track".to_owned())
             })?;
-            let injection = Injection::read(
-                conversion.rpu_in.as_deref(),
-                conversion.hdr10plus_in.as_deref(),
-            )?;
+            let injection = conversion.read_injection()?;
             tracks.push(Track {
                 number,
                 conversion,
@@ -165,13 +68,22 @@ impl<'a> Conversions<'a> {
                 Some(converting) => converting,
                 none => {
                     let injection = track.injection.take();
-                    none.insert(Converting::begin(track.conversion, injection, &block)?)
+                    let (codec_id, codec_private) = (block.codec_id, block.codec_private);
+                    let named = number.to_string();
+                    let begun = Converting::begin(
+                        track.conversion,
+                        injection,
+                        &named,
+                        codec_id,
+                        codec_private,
+                    )?;
+                    none.insert(begun)
                 }
             };
 
-            converting.block(block.decoded, block.timestamp, block.frame)?;
+            converting.frame(block.decoded, block.timestamp, block.frame)?;
             track.blocks += 1;
-            for (decoded, frame) in converting.pass.writer().take() {
+            for (decoded, frame) in converting.take() {
                 copier.replace(number, decoded, frame)?;
             }
         }
@@ -185,8 +97,7 @@ impl<'a> Conversions<'a> {
     pub(crate) fn finish(self, copier: &mut Copier) -> Result<Vec<String>, Failure> {
         let mut warnings = Vec::new();
         for (conversion, summary) in self.end_passes(copier)? {
-            require_rpus(conversion.requires_rpus(), &summary)?;
-            warnings.extend(conversion.warnings(&summary));
+            warnings.extend(conversion.warnings_of_ended_pass(&summary)?);
         }
 
         Ok(warnings)
@@ -297,6 +208,7 @@ pub(super) mod tests {
     use muxkit::ebml::{Child, Header, children, uint_child};
     use muxkit::{CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
 
+    use super::super::matroska::{Record, units};
     use super::super::record::mapping_edits;
     use super::super::{Nal, StreamFormat, Unit, convert};
     use super::*;
