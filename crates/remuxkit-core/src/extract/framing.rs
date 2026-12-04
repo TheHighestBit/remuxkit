@@ -10,7 +10,7 @@ use super::caf::{AlacConfig, CafWriter};
 use super::hevc::{HevcWriter, hevc_record};
 use super::ivf::{IvfHeader, IvfWriter};
 use super::mpeg_video::MpegVideoWriter;
-use super::ogg::{OggWriter, VorbisHeaders};
+use super::ogg::OggWriter;
 use super::pgs::PgsWriter;
 use super::raw::RawWriter;
 use super::srt::SrtWriter;
@@ -20,6 +20,7 @@ use super::wav::{WavFormat, WavWriter};
 use super::webvtt::WebVttWriter;
 use super::{DecodedFrame, ExtractError};
 use crate::dovi::Record;
+use crate::vorbis_headers::VorbisHeaders;
 
 /// How a track's frames go into its file
 pub(super) enum Framing {

@@ -122,6 +122,8 @@ struct Read<'a> {
     tracks: Vec<u64>,
     /// How many editions, chapters and attachments it names
     others: usize,
+    /// Whether its Targets state a TargetType
+    typed: bool,
     /// The TagName and the TagString of each SimpleTag it holds itself,
     /// in the order of its SimpleTags
     simple: Vec<(&'a [u8], &'a [u8])>,
@@ -135,6 +137,7 @@ fn read(tag: Child<'_>) -> Option<Read<'_>> {
         level: TRACK_LEVEL,
         tracks: Vec::new(),
         others: 0,
+        typed: false,
         simple: Vec::new(),
     };
     for field in children(tag.data).ok()? {
@@ -143,6 +146,7 @@ fn read(tag: Child<'_>) -> Option<Read<'_>> {
                 for target in children(field.data).ok()? {
                     match target.header.id {
                         id::TARGET_TYPE_VALUE => read.level = read_uint(target.data).ok()?,
+                        id::TARGET_TYPE => read.typed = true,
                         id::TAG_TRACK_UID => read.tracks.push(read_uint(target.data).ok()?),
                         id::TAG_EDITION_UID | id::TAG_CHAPTER_UID | id::TAG_ATTACHMENT_UID => {
                             read.others += 1;
@@ -175,7 +179,8 @@ fn read(tag: Child<'_>) -> Option<Read<'_>> {
 /// the statistics they hold, and get none.
 ///
 /// - A track's statistics go to the end of the Tag that describes the
-///   track alone, and to a new Tag where there is none.
+///   track alone and states no TargetType, and to a new Tag where there is
+///   none. mkvmerge looks for such a Tag (`src/common/track_statistics.cpp`).
 /// - A Tag that describes one of the tracks loses the SimpleTags its
 ///   `_STATISTICS_TAGS` lists, and those that say who counted them. Its
 ///   other SimpleTags stay, and so does a SOURCE_ID, though MakeMKV lists
@@ -238,8 +243,9 @@ pub(super) fn with_statistics(
             continue;
         };
 
-        // the Tag of one track alone takes that track's statistics
-        let alone = tag.tracks.len() == 1 && tag.others == 0;
+        // the Tag of one track alone, of no TargetType, takes that track's
+        // statistics
+        let alone = tag.tracks.len() == 1 && tag.others == 0 && !tag.typed;
         let takes = described
             .first()
             .filter(|uid| alone && !given.contains(uid));

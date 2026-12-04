@@ -22,6 +22,49 @@ pub(super) fn starts_with_a_major_sync(bytes: &[u8], major_sync: [u8; 4]) -> boo
     bytes.get(MAJOR_SYNC_AT..MAJOR_SYNC_AT + 4) == Some(&major_sync)
 }
 
+/// The bits of an access unit's first 16 that state its length in words of
+/// 16 bits. The other 4 are a check nibble
+const ACCESS_UNIT_WORDS: u16 = 0x0FFF;
+
+/// The bytes of an access unit's header: its length and its input timing.
+/// No unit is shorter
+const ACCESS_UNIT_HEADER_BYTES: usize = 4;
+
+/// Whether `start`, the first bytes of a bare TrueHD or MLP file, holds an
+/// AC-3 or E-AC-3 syncframe at its very start or between two access units
+/// after the first unit that has the major sync `major_sync`.
+///
+/// The read goes from unit to unit by each unit's length. It ends at the
+/// end of `start`, and at a unit that states a length below a unit's
+/// header
+pub(super) fn holds_ac3_frames(start: &[u8], major_sync: [u8; 4]) -> bool {
+    let ac3_at = |at: usize| super::ac3::syncframe_bytes(&start[at..]).is_some();
+    if ac3_at(0) {
+        return true;
+    }
+
+    let first_unit =
+        (0..start.len()).find(|at| starts_with_a_major_sync(&start[*at..], major_sync));
+    let Some(mut at) = first_unit else {
+        return false;
+    };
+    while let Some(header) = start.get(at..at + 2) {
+        if ac3_at(at) {
+            return true;
+        }
+
+        let words = u16::from_be_bytes([header[0], header[1]]) & ACCESS_UNIT_WORDS;
+        let unit = usize::from(words) * 2;
+        if unit < ACCESS_UNIT_HEADER_BYTES {
+            return false;
+        }
+
+        at += unit;
+    }
+
+    false
+}
+
 /// The major sync of a bare file of ffprobe's format `format`, TrueHD or
 /// MLP
 pub(super) fn major_sync_of_format(format: &str) -> Option<[u8; 4]> {

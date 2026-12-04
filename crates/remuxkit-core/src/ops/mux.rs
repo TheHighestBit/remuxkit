@@ -5,7 +5,7 @@ use muxkit::AddedAttachment;
 
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
-use super::{Step, adts, bare_h264, bare_hevc, ivf, piped, rewrite};
+use super::{Step, adts, bare_h264, bare_hevc, ivf, piped, piped_rewritten_text, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::extract::{Route, files_written, route};
@@ -437,6 +437,17 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
             let scratch = graph.scratch_path(&format!("{source}.mkv"));
             writes.push(scratch.clone());
             remuxing.scratch = Some(scratch);
+        }
+    }
+    // the copy of a text file that ffmpeg reads in place of the file, which
+    // the mux writes and removes
+    for (source, file) in sources.iter_mut().enumerate() {
+        let probe = context.sources.get(source);
+        if let (Source::Remuxed(remuxing), Some(probe)) = (file, probe)
+            && let Some(copy) = piped_rewritten_text::text_copy_of(probe, source, graph)
+        {
+            writes.push(copy.path.clone());
+            remuxing.text_copy = Some(copy);
         }
     }
     let mux = Mux {

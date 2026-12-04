@@ -1,11 +1,10 @@
 use std::io::{self, Write};
-use std::panic::{self, AssertUnwindSafe};
 
-use lewton::audio::get_decoded_sample_count;
-use lewton::header::{IdentHeader, SetupHeader, read_header_ident, read_header_setup};
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 
 use super::{DecodedFrame, ExtractError};
+use crate::opus_packet::opus_packet_samples;
+use crate::vorbis_headers::VorbisHeaders;
 
 /// The page body after which a page ends, at the packet that passes it
 const PAGE_BYTES: usize = 4096;
@@ -18,80 +17,6 @@ const VENDOR: &[u8] = b"remuxkit";
 
 /// The rate Opus granules count samples at
 const OPUS_RATE: u64 = 48_000;
-
-/// What a Vorbis track's CodecPrivate holds
-pub(super) struct VorbisHeaders {
-    /// The identification, comment and setup headers
-    packets: [Vec<u8>; 3],
-    ident: IdentHeader,
-    setup: SetupHeader,
-}
-
-impl VorbisHeaders {
-    /// The headers of the decoded CodecPrivate `codec_private`, the three
-    /// packets in Xiph lacing. Fails naming why they cannot be read
-    pub(super) fn parse(codec_private: &[u8]) -> Result<VorbisHeaders, String> {
-        let unreadable = || "has Vorbis headers that cannot be read".to_owned();
-        let packets = xiph_packets(codec_private).ok_or_else(unreadable)?;
-        let ident = read_header_ident(&packets[0]).map_err(|_| unreadable())?;
-        let blocksizes = (ident.blocksize_0, ident.blocksize_1);
-        let setup = read_header_setup(&packets[2], ident.audio_channels, blocksizes)
-            .map_err(|_| unreadable())?;
-
-        Ok(VorbisHeaders {
-            packets,
-            ident,
-            setup,
-        })
-    }
-
-    /// The block size of the audio packet `packet`. `None` for a packet
-    /// that cannot be read. lewton keeps the modes private, so the size
-    /// comes from the sample count it reports. A short block reports
-    /// exactly `short / 2`, and no other block does
-    pub(super) fn block_size(&self, packet: &[u8]) -> Option<u64> {
-        // lewton indexes the modes by a damaged packet's mode number
-        // unchecked
-        let decoded = panic::catch_unwind(AssertUnwindSafe(|| {
-            get_decoded_sample_count(&self.ident, &self.setup, packet)
-        }));
-        let decoded = decoded.ok()?.ok()?;
-        let short = 1 << self.ident.blocksize_0;
-        let long = 1 << self.ident.blocksize_1;
-
-        Some(if decoded as u64 == short / 2 {
-            short
-        } else {
-            long
-        })
-    }
-}
-
-/// The three packets of a CodecPrivate in Xiph lacing: the count less 1,
-/// the sizes of all but the last as bytes that add up, then the packets
-fn xiph_packets(data: &[u8]) -> Option<[Vec<u8>; 3]> {
-    let (&count, mut rest) = data.split_first()?;
-    if count != 2 {
-        return None;
-    }
-
-    let mut sizes = [0; 2];
-    for size in &mut sizes {
-        loop {
-            let (&byte, after) = rest.split_first()?;
-            rest = after;
-            *size += usize::from(byte);
-            if byte != 255 {
-                break;
-            }
-        }
-    }
-
-    let (first, rest) = rest.split_at_checked(sizes[0])?;
-    let (second, third) = rest.split_at_checked(sizes[1])?;
-
-    Some([first.to_vec(), second.to_vec(), third.to_vec()])
-}
 
 /// How a stream counts its granule positions: the samples up to the end of
 /// each packet. A packet's DiscardPadding comes off its granule
@@ -252,26 +177,9 @@ fn padding_samples(discard_padding: i64, rate: u64) -> u64 {
 }
 
 /// The samples at 48 kHz an Opus packet holds, by its TOC byte. 0 for a
-/// packet too short to say
+/// packet that RFC 6716 calls malformed, one too short to say among them
 fn opus_samples(packet: &[u8]) -> u64 {
-    let Some(&toc) = packet.first() else {
-        return 0;
-    };
-
-    // SILK, hybrid, then CELT configurations, in samples per frame
-    let config = toc >> 3;
-    let frame: u64 = match config {
-        0..=11 => [480, 960, 1920, 2880][usize::from(config & 3)],
-        12..=15 => [480, 960][usize::from(config & 1)],
-        _ => [120, 240, 480, 960][usize::from(config & 3)],
-    };
-    let frames = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => packet.get(1).map_or(0, |count| u64::from(count & 0x3F)),
-    };
-
-    frame * frames
+    opus_packet_samples(packet).map_or(0, u64::from)
 }
 
 #[cfg(test)]
@@ -288,18 +196,5 @@ mod tests {
         assert_eq!(opus_samples(&[0x83, 0x06]), 720);
         assert_eq!(opus_samples(&[0x83]), 0);
         assert_eq!(opus_samples(&[]), 0);
-    }
-
-    #[test]
-    fn xiph_lacing_splits_the_three_headers() {
-        let mut laced = vec![2, 255, 1, 3];
-        laced.extend([1; 256]);
-        laced.extend([2; 3]);
-        laced.extend([3; 5]);
-        let [first, second, third] = xiph_packets(&laced).unwrap();
-        assert_eq!((first.len(), second.len(), third), (256, 3, vec![3; 5]));
-
-        assert!(xiph_packets(&[1, 3, 0, 0, 0]).is_none());
-        assert!(xiph_packets(&[2, 3, 3, 0]).is_none());
     }
 }

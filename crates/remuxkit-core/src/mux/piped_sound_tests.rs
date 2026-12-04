@@ -61,6 +61,7 @@ pub(super) fn sound_alone_job(path: PathBuf, first_frame: Option<FirstFrame>) ->
         stream: 0,
         first_frame,
         counted: true,
+        ffmpeg_ticks_a_second: None,
     }];
 
     job
@@ -351,35 +352,6 @@ fn a_piped_read_times_its_next_packet_at_the_packets_count() {
         frames += 1;
     }
     assert_eq!(frames, 47);
-}
-
-/// ffmpeg times a bare AC-3 file in ticks of 90 kHz, and cuts a frame of
-/// 1536 samples at 44.1 kHz, 3134.69 ticks, down to 3134. Its times drift
-/// from the frames' count by more than a millisecond within three seconds
-/// [measured]. The read fails, as for a file of changing frame length. The
-/// plan leaves such a file to mkvmerge
-#[test]
-fn ffmpegs_times_of_ac3_at_44_1_khz_drift_from_the_frames_count() {
-    let dir = tempfile::tempdir().unwrap();
-    let tone = "sine=frequency=440:sample_rate=44100:duration=3";
-    let path = ffmpeg_to_file(
-        dir.path(),
-        "tone.ac3",
-        &[
-            "-f", "lavfi", "-i", tone, "-ac", "2", "-c:a", "ac3", "-f", "ac3",
-        ],
-    );
-    let job = sound_alone_job(path, frames_of(1536, 44_100));
-
-    match run(&job) {
-        Err(MuxError::Failed(reason)) => {
-            assert!(
-                reason.contains("frames do not follow its frame length"),
-                "{reason}"
-            );
-        }
-        other => panic!("{other:?}"),
-    }
 }
 
 /// A file with a container of its own goes out with the samples it
@@ -700,6 +672,7 @@ fn the_sound_of_a_transport_stream_states_the_default_duration_mkvmerge_states()
             stream,
             first_frame,
             counted: false,
+            ffmpeg_ticks_a_second: None,
         })
         .to_vec();
 

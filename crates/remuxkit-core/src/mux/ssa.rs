@@ -20,11 +20,11 @@ const ASS_STYLES: &[u8] = b"[V4+ Styles]";
 /// of `[Events]`, and nothing of one that follows it [measured]. remuxkit's
 /// muxer attaches no font of a script. remuxkit's mkvmerge route attaches
 /// none either, since it passes `--no-attachments`
-const LEFT_OUT_SECTIONS: [&[u8]; 2] = [b"[Fonts]", b"[Graphics]"];
+pub(super) const LEFT_OUT_SECTIONS: [&[u8]; 2] = [b"[Fonts]", b"[Graphics]"];
 
 /// How the sections start that mkvmerge keeps in the CodecPrivate, in any
 /// case. A section of another name goes with the section ahead of it
-const KEPT_SECTIONS: [&[u8]; 4] = [
+pub(super) const KEPT_SECTIONS: [&[u8]; 4] = [
     b"[Script Info]",
     b"[V4 Styles]",
     b"[V4+ Styles]",
@@ -32,7 +32,7 @@ const KEPT_SECTIONS: [&[u8]; 4] = [
 ];
 
 /// How the section of a script's events starts, in any case
-const EVENTS: &[u8] = b"[Events]";
+pub(super) const EVENTS: &[u8] = b"[Events]";
 
 /// How the line starts that names the fields of a script's events, in any
 /// case
@@ -40,7 +40,7 @@ const FORMAT: &[u8] = b"Format:";
 
 /// The fields of an event after its first, in the order ffmpeg reads every
 /// script's events in
-const FIELDS_AFTER_THE_FIRST: [&str; 9] = [
+pub(super) const FIELDS_AFTER_THE_FIRST: [&str; 9] = [
     "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text",
 ];
 
@@ -105,6 +105,16 @@ pub(super) fn ssa_header_as_mkvmerge_writes_it(header: &[u8]) -> Vec<u8> {
     written
 }
 
+/// Whether `line`, a line of a script without its line end, starts one of
+/// the sections `KEPT_SECTIONS` and `LEFT_OUT_SECTIONS` name. The muxer's
+/// reads of a script find a section so
+pub(crate) fn starts_a_named_section(line: &[u8]) -> bool {
+    let named = without_spaces_and_tabs_at_its_ends(line);
+    let mut sections = KEPT_SECTIONS.iter().chain(&LEFT_OUT_SECTIONS);
+
+    sections.any(|section| starts_with(named, section))
+}
+
 /// The first field of the events of the script whose header is `header`,
 /// by the `Format:` line of its `[Events]` section. The header may hold
 /// the events too.
@@ -130,7 +140,20 @@ pub(crate) fn first_event_field(header: &[u8]) -> Result<FirstEventField, String
         return Ok(FirstEventField::Layer);
     };
 
-    let names = String::from_utf8_lossy(&format[FORMAT.len()..]);
+    first_field_in_ffmpegs_order(&format[FORMAT.len()..]).ok_or_else(|| {
+        format!(
+            "ffmpeg reads the script's events in another order of fields than its line `{}`",
+            String::from_utf8_lossy(format)
+        )
+    })
+}
+
+/// The first field of events whose fields are `names`, the text of a
+/// `Format:` line after its colon, where ffmpeg reads the fields in that
+/// order: ASS's, or SSA's with Marked first. `None` for another order. The
+/// blanks around a name and its case are not read
+pub(super) fn first_field_in_ffmpegs_order(names: &[u8]) -> Option<FirstEventField> {
+    let names = String::from_utf8_lossy(names);
     let names: Vec<&str> = names
         .split(',')
         .map(|name| name.trim_matches([' ', '\t']))
@@ -146,12 +169,7 @@ pub(crate) fn first_event_field(header: &[u8]) -> Result<FirstEventField, String
         _ => None,
     };
 
-    first.filter(|_| after_the_first).ok_or_else(|| {
-        format!(
-            "ffmpeg reads the script's events in another order of fields than its line `{}`",
-            String::from_utf8_lossy(format)
-        )
-    })
+    first.filter(|_| after_the_first)
 }
 
 /// An event of a script as mkvmerge writes it in a block, from the event
@@ -190,7 +208,7 @@ fn without_line_end(line: &[u8]) -> &[u8] {
 }
 
 /// Whether `line` starts with `start`, in any case
-fn starts_with(line: &[u8], start: &[u8]) -> bool {
+pub(super) fn starts_with(line: &[u8], start: &[u8]) -> bool {
     line.get(..start.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(start))
 }

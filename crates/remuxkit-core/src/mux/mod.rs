@@ -13,6 +13,12 @@ mod b_pictures;
 #[cfg(test)]
 mod b_pictures_tests;
 mod bare_entry;
+mod flac_end_tags;
+#[cfg(test)]
+mod flac_end_tags_tests;
+mod flac_frame_numbers;
+#[cfg(test)]
+mod flac_frame_numbers_tests;
 mod frame_run;
 #[cfg(test)]
 mod frame_run_tests;
@@ -50,24 +56,48 @@ mod ivf_source_tests;
 mod mp4;
 #[cfg(test)]
 mod mp4_tests;
+mod mpeg_video_headers;
+#[cfg(test)]
+mod mpeg_video_headers_tests;
+mod mpeg_video_times;
+#[cfg(test)]
+mod mpeg_video_times_tests;
 mod nal_stream;
+mod ogg_tags;
+#[cfg(test)]
+mod ogg_tags_tests;
 mod one_track;
 mod pcm;
+#[cfg(test)]
+mod pcm_tests;
 mod piped;
 #[cfg(test)]
 mod piped_avi_tests;
+#[cfg(test)]
+mod piped_bare_picture_tests;
 #[cfg(test)]
 mod piped_cancel_tests;
 mod piped_clock;
 #[cfg(test)]
 mod piped_clock_tests;
+mod piped_decode_times;
+#[cfg(test)]
+mod piped_decode_times_tests;
 mod piped_entry;
 #[cfg(test)]
 mod piped_entry_tests;
+mod piped_ffmpeg;
+#[cfg(test)]
+mod piped_ffmpeg_tests;
 #[cfg(test)]
 mod piped_flv_tests;
 #[cfg(test)]
 mod piped_head_tests;
+#[cfg(test)]
+mod piped_lpcm_tests;
+mod piped_ogg;
+#[cfg(test)]
+mod piped_ogg_tests;
 #[cfg(test)]
 mod piped_picture_tests;
 mod piped_record;
@@ -78,14 +108,25 @@ mod piped_scratch;
 mod piped_scratch_tests;
 mod piped_sound;
 #[cfg(test)]
+mod piped_sound_ahead_tests;
+#[cfg(test)]
 mod piped_sound_tests;
+#[cfg(test)]
+mod piped_sound_ticks_tests;
+#[cfg(test)]
+mod piped_steps_tests;
 #[cfg(test)]
 mod piped_subtitle_tests;
 mod piped_subtitles;
 #[cfg(test)]
 mod piped_tests;
+mod piped_text_copy;
+#[cfg(test)]
+mod piped_text_copy_tests;
 #[cfg(test)]
 mod piped_times_tests;
+#[cfg(test)]
+mod piped_wav_tests;
 mod queue;
 #[cfg(test)]
 mod several_sources_tests;
@@ -93,6 +134,9 @@ mod sound_frames;
 #[cfg(test)]
 mod sound_frames_tests;
 mod ssa;
+mod ssa_event_order;
+#[cfg(test)]
+mod ssa_event_order_tests;
 #[cfg(test)]
 mod ssa_tests;
 mod subrip;
@@ -102,9 +146,18 @@ mod sync;
 mod tap;
 #[cfg(test)]
 mod tests;
+mod utf16;
+#[cfg(test)]
+mod utf16_tests;
+mod vc1_private;
+#[cfg(test)]
+mod vc1_private_tests;
 mod vobsub;
 #[cfg(test)]
 mod vobsub_tests;
+mod vorbis_times;
+#[cfg(test)]
+mod vorbis_times_tests;
 #[cfg(test)]
 mod webm_tests;
 mod windows_1252;
@@ -136,6 +189,7 @@ pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
 pub(crate) use self::ivf_source::IvfFile;
 use self::ivf_source::IvfTrack;
 use self::mp4::{Asked, Mp4Track};
+pub(crate) use self::mpeg_video_headers::starts_at_an_i_picture;
 use self::one_track::OneTrackFile;
 pub(crate) use self::piped::Remuxing;
 use self::piped::{AskedOfPipe, PipedFile};
@@ -143,10 +197,15 @@ pub(crate) use self::piped_clock::PipedClock;
 use self::piped_scratch::scratch_of_read;
 pub(crate) use self::piped_sound::PipedSound;
 pub(crate) use self::piped_subtitles::PipedSubtitles;
+pub(crate) use self::piped_text_copy::TextCopy;
 use self::queue::{Lanes, Turn};
-pub(crate) use self::ssa::first_event_field;
+pub(crate) use self::ssa::starts_a_named_section;
+pub(crate) use self::ssa_event_order::{
+    ssa_event_outside_the_events, ssa_events_reordered, ssa_script_in_ffmpegs_order,
+};
 use self::sync::{SyncedPackets, stretched_nanos};
 use self::tap::Tap;
+pub(crate) use self::utf16::utf8_of_utf16;
 use crate::backends::mkvmerge::font_media_type;
 use crate::cover::attachment_media_type;
 use crate::dovi::job_outcome;
@@ -1454,15 +1513,19 @@ fn written(
                 // each read of the file writes a scratch file of its own
                 let nth = readers
                     .iter()
-                    .filter(|reader: &&Reader| reader.source == source);
-                let scratch = (remuxing.scratch.as_deref())
-                    .map(|scratch| scratch_of_read(scratch, nth.count()));
+                    .filter(|reader: &&Reader| reader.source == source)
+                    .count();
+                let scratch =
+                    (remuxing.scratch.as_deref()).map(|scratch| scratch_of_read(scratch, nth));
+                let text_copy = (remuxing.text_copy.as_ref()).map(|copy| copy.of_read(nth));
                 let remuxing = &Remuxing {
                     scratch,
+                    text_copy,
                     ..remuxing.clone()
                 };
                 let opened = PipedFile::open(ffmpeg, remuxing, &asked, file_len, &watch);
-                let opened = opened.map_err(|error| of_source(job, source, error))?;
+                let mut opened = opened.map_err(|error| of_source(job, source, error))?;
+                opened.hold_at_most(job.most_held_bytes);
                 Reading::Piped(Box::new(opened))
             }
             (None, None) => match job.sources.get(source) {

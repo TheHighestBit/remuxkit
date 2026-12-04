@@ -14,7 +14,14 @@ COPYING text eol=lf
 *.mkv binary
 # the framer's fixtures are streams the tests read as they are
 *.h264 binary
+# the bare MPEG-1 and MPEG-2 fixtures are streams the tests read as they are
+*.m1v binary
+*.m2v binary
 # the probe's fixtures are bytes the tests read as they are
 *.bin binary
+# the piped sound fixtures are streams the tests read as they are
+*.dts binary
 # the extraction goldens are compared byte for byte
 crates/remuxkit-core/src/extract/goldens/** binary
+# the Ogg fixtures are pages the tests read as they are
+*.ogg binary

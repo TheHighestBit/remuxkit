@@ -16,7 +16,12 @@ use crate::testing::{self, audio, info, matroska_info, plan_context, video};
 
 /// A file of `format` whose one track, at index 0, is sound of `codec` at
 /// `rate`. The probe read its first frame as `first_frame`
-fn sound_file(format: &str, codec: &str, rate: u32, first_frame: Option<FirstFrame>) -> MediaInfo {
+pub(super) fn sound_file(
+    format: &str,
+    codec: &str,
+    rate: u32,
+    first_frame: Option<FirstFrame>,
+) -> MediaInfo {
     let mut track = audio(0);
     let Track::Audio(sound) = &mut track else {
         unreachable!();
@@ -34,7 +39,7 @@ fn sound_file(format: &str, codec: &str, rate: u32, first_frame: Option<FirstFra
 }
 
 /// The header of a first frame of `samples` at `rate`
-fn frames_of(samples: u32, rate: u32) -> Option<FirstFrame> {
+pub(super) fn frames_of(samples: u32, rate: u32) -> Option<FirstFrame> {
     Some(FirstFrame {
         samples,
         rate,
@@ -43,7 +48,7 @@ fn frames_of(samples: u32, rate: u32) -> Option<FirstFrame> {
 }
 
 /// The mux that the plan of `spec` over `probes` has
-fn planned(spec: &RemuxSpec, probes: &[MediaInfo]) -> Mux {
+pub(super) fn planned(spec: &RemuxSpec, probes: &[MediaInfo]) -> Mux {
     let context = PlanContext {
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
@@ -60,7 +65,7 @@ fn planned(spec: &RemuxSpec, probes: &[MediaInfo]) -> Mux {
 
 /// Whether the muxer writes the output of a job that keeps every track of
 /// `file`
-fn on_the_pipe(file: &MediaInfo) -> bool {
+pub(super) fn on_the_pipe(file: &MediaInfo) -> bool {
     let spec = RemuxSpec::keeping_all(file, "in.snd", "out.mkv");
 
     muxes(&spec, std::slice::from_ref(file))
@@ -101,39 +106,32 @@ fn each_kind_of_sound_alone_goes_through_ffmpegs_pipe_and_keeps_its_times() {
             panic!("{format} {codec}");
         };
         assert_eq!(remuxing.moved_nanos, 0, "{format} {codec}");
+        // ffmpeg's raw reader times a bare AC-3, E-AC-3 or DTS file in
+        // ticks of 90 kHz (`libavformat/rawdec.c`)
+        let raw = ["ac3", "eac3", "dts"].contains(&format);
         let sound = PipedSound {
             stream: 0,
             first_frame,
             counted: true,
+            ffmpeg_ticks_a_second: raw.then_some(90_000),
         };
         assert_eq!(remuxing.sound, [sound], "{format} {codec}");
     }
 }
 
-/// What the pipe does not carry keeps mkvmerge: AAC in LATM, W64, each
-/// codec of Ogg, PCM of a kind not tested, MPEG audio of Layer I, a
-/// codec whose frame length the probe did not read, and a DTS track
-/// without a core.
-///
-/// ffmpeg times a bare AC-3, E-AC-3 or DTS file in whole ticks of 90 kHz.
-/// At 44.1 kHz a frame lasts no whole number of them, and ffmpeg's times
-/// drift from the frames' count
+/// What the pipe does not carry keeps mkvmerge: AAC in LATM, W64, PCM of a
+/// kind not tested, MPEG audio of Layer I, a codec whose frame length the
+/// probe did not read, and a DTS track without a core
 #[test]
 fn a_file_of_sound_the_pipe_does_not_carry_keeps_mkvmerge() {
     let cases = [
         ("loas", "aac_latm", 48_000, None),
         ("w64", "pcm_s16le", 48_000, None),
-        ("ogg", "vorbis", 48_000, None),
-        ("ogg", "opus", 48_000, None),
-        ("ogg", "flac", 48_000, None),
-        ("wav", "pcm_f32le", 48_000, None),
+        ("wav", "adpcm_ms", 48_000, None),
         ("mp3", "mp1", 44_100, None),
         ("eac3", "eac3", 48_000, None),
         ("dts", "dts", 48_000, None),
         ("wv", "wavpack", 44_100, None),
-        ("ac3", "ac3", 44_100, None),
-        ("eac3", "eac3", 44_100, frames_of(1536, 44_100)),
-        ("dts", "dts", 44_100, frames_of(512, 44_100)),
     ];
 
     for (format, codec, rate, first_frame) in cases {
@@ -205,20 +203,19 @@ fn a_transport_streams_sound_is_not_counted_and_takes_its_first_frame() {
         stream: 0,
         first_frame: frames_of(1536, 48_000),
         counted: false,
+        ffmpeg_ticks_a_second: None,
     };
     assert_eq!(remuxing.sound, [sound]);
 }
 
 /// A kept sound track whose first packet the probe read, and which starts
 /// with no whole frame of its codec, keeps mkvmerge, in a file of each
-/// kind. ffmpeg's stream of such a track does not hold mkvmerge's frames. A
-/// track that starts with a frame, and one whose start the probe did not
-/// read, go through ffmpeg's pipe
+/// kind but a bare AC-3 or E-AC-3 file. ffmpeg's stream of such a track
+/// does not hold mkvmerge's frames. A track that starts with a frame, and
+/// one whose start the probe did not read, go through ffmpeg's pipe
 #[test]
 fn a_sound_track_that_does_not_start_with_a_frame_keeps_mkvmerge() {
     let cases = [
-        ("ac3", "ac3", 48_000, None),
-        ("eac3", "eac3", 48_000, frames_of(1536, 48_000)),
         ("dts", "dts", 48_000, frames_of(512, 48_000)),
         ("truehd", "truehd", 48_000, None),
         ("mlp", "mlp", 48_000, None),
@@ -246,8 +243,9 @@ fn a_sound_track_that_does_not_start_with_a_frame_keeps_mkvmerge() {
 
 /// The probe reads whether the first packet ffmpeg gives of a track starts
 /// with a frame. ffmpeg gives the bytes ahead of an AC-3 file's first frame
-/// as a packet of their own [measured]. Such a file keeps mkvmerge, and the
-/// file of its frames alone goes through ffmpeg's pipe
+/// as a packet of their own [measured]. The read leaves such a packet out,
+/// so the file goes through ffmpeg's pipe, as the file of its frames alone
+/// does
 #[tokio::test]
 async fn the_probe_finds_no_frame_at_the_start_of_an_ac3_file_with_bytes_ahead() {
     let dir = tempfile::tempdir().unwrap();
@@ -282,6 +280,6 @@ async fn the_probe_finds_no_frame_at_the_start_of_an_ac3_file_with_bytes_ahead()
             Some(starts_with_a_frame),
             "{name}"
         );
-        assert_eq!(on_the_pipe(&file), starts_with_a_frame, "{name}");
+        assert!(on_the_pipe(&file), "{name}");
     }
 }

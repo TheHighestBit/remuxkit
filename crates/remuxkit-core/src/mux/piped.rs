@@ -1,55 +1,32 @@
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, Read};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdout, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use muxkit::ebml::{children, read_uint, write_element, write_uint};
+use muxkit::ebml::read_uint;
 use muxkit::{
-    BlockAdditionMapping, Chapters, Language, MatroskaStream, Packet, SegmentInfo, Tags,
-    TrackEntry, Warning, id,
+    BlockAdditionMapping, Chapters, MatroskaStream, Packet, SegmentInfo, Tags, TrackEntry, Warning,
+    id,
 };
 
 use super::MuxError;
 use super::b_pictures::BPicturesRefused;
+use super::mpeg_video_times::PicturesTimedByHeaders;
 use super::piped_clock::{PipedClock, StepsAhead};
-use super::piped_entry;
+use super::piped_decode_times::DecodeTimes;
+use super::piped_entry::{self, as_the_output_takes_it};
+use super::piped_ffmpeg::{Ffmpeg, FfmpegOutput, Heard, ReadOfStream};
+use super::piped_ogg::OggTrack;
 use super::piped_record::with_made_record;
 use super::piped_scratch::{
     ScratchFile, aac_entry_as_mkvmerge_writes_it, follow_the_write, without_kept_room,
 };
 use super::piped_sound::{PipedSound, SoundClocks};
 use super::piped_subtitles::{PipedSubtitles, SubtitlesAhead};
-use crate::backends::blocking_spawn_child;
-use crate::backends::ffmpeg::{
-    Log, PipedStream, error_message, matroska_file_args, matroska_pipe_args, piped_command,
-};
-use crate::dovi::record_as_mkvmerge_writes_it;
-use crate::languages;
+use super::piped_text_copy::{TextCopy, WrittenTextCopy, write_text_copy};
+use crate::backends::ffmpeg::{PipedStream, matroska_file_args, matroska_pipe_args};
 use crate::tools::ToolProgram;
 use crate::watched::Watch;
-
-/// What ffmpeg's log says of a stream whose times it changed. ffmpeg
-/// writes such a stream and exits with 0
-const CHANGED_TIMES: &str = "Non-monotonic DTS";
-
-/// How a line of ffmpeg's log starts that is of a subtitle stream it
-/// writes. The segments of a PGS picture each have a decode time, earlier
-/// than the picture is shown, and ffmpeg says of each that it changed it.
-/// ffmpeg raises the time a picture is shown at only where that time is
-/// earlier than the decode time of the packet before it
-const OF_A_SUBTITLE_STREAM: &str = "[sost#";
-
-/// What ffmpeg's log says where a read of the source fails midway. ffmpeg
-/// ends the stream there and exits with 0 (`fftools/ffmpeg_demux.c`)
-const DEMUX_ERROR: &str = "Error during demuxing";
-
-/// What ffmpeg's log says of a stream at a step of the file's clock. With
-/// `-copyts` ffmpeg says it only where it moved every later time of the
-/// stream by an offset of its own
-const MOVED_AT_A_STEP: &str = "timestamp discontinuity";
 
 /// Half the period of a transport stream's clock: 2^32 ticks of 90 kHz.
 /// libavformat adds 2^33 ticks to each time that lies more than 60 s below
@@ -58,10 +35,6 @@ const MOVED_AT_A_STEP: &str = "timestamp discontinuity";
 /// A step ahead by more than half the period is a step back by less than
 /// half
 const HALF_A_CLOCK_PERIOD: Duration = Duration::from_nanos((1 << 32) * 1_000_000_000 / 90_000);
-
-/// What ffmpeg's Matroska muxer says of a packet without a time. ffmpeg
-/// ends its run there
-const UNTIMED_PACKET: &str = "Can't write packet with unknown timestamp";
 
 /// How near a file's end a packet without a time ends the file's tracks.
 /// A file that is cut inside a frame ends with such a packet. A second
@@ -75,35 +48,6 @@ const CUT_SHORT_TAIL_SHARE: u32 = 20;
 
 /// The TrackType of subtitles (RFC 9559, 5.1.4.1.3)
 const SUBTITLES: u64 = 17;
-
-/// The language of a track whose language is not known, in ISO 639-2 and
-/// in BCP 47
-const UNDETERMINED: &str = "und";
-
-/// The DisplayUnit of a display size that is a ratio (RFC 9559,
-/// 5.1.4.1.28.14)
-const DISPLAY_ASPECT_RATIO: u64 = 3;
-
-/// The flags of an entry. ffmpeg writes them by what its reader makes of
-/// the file, and the plan sets each one the output has
-const FLAGS: [id::Id; 7] = [
-    id::FLAG_DEFAULT,
-    id::FLAG_FORCED,
-    id::FLAG_HEARING_IMPAIRED,
-    id::FLAG_VISUAL_IMPAIRED,
-    id::FLAG_TEXT_DESCRIPTIONS,
-    id::FLAG_ORIGINAL,
-    id::FLAG_COMMENTARY,
-];
-
-/// The CodecIDs of audio whose entry states a bit depth, as mkvmerge writes
-/// it: PCM, and the codecs that keep every bit but TrueHD, MLP and ALAC
-/// [measured]
-const SAMPLED_CODEC_IDS: [&str; 3] = ["A_FLAC", "A_TTA1", "A_WAVPACK4"];
-
-/// The CodecIDs of the pictures whose frames a Matroska file holds as its
-/// CodecPrivate says: each NAL unit behind its length
-const CONFIGURED_CODEC_IDS: [&str; 2] = ["V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"];
 
 /// A file that neither of remuxkit's readers reads. ffmpeg reads it and
 /// writes its kept tracks as a Matroska stream on a pipe
@@ -141,6 +85,16 @@ pub(crate) struct Remuxing {
     /// is shown in the order it is decoded in. A B picture in one of them
     /// fails the read
     pub(crate) in_decode_order: Vec<u64>,
+    /// The copy of a text subtitle file that ffmpeg reads in place of the
+    /// file. `None` where ffmpeg reads the file itself
+    pub(crate) text_copy: Option<TextCopy>,
+    /// Whether the file is a bare MPEG-1 or MPEG-2 video stream. The read
+    /// times its frames by their headers (`PicturesTimedByHeaders`)
+    pub(crate) bare_mpeg_video: bool,
+    /// The packets that end in an Ogg file's pages, its header packets among
+    /// them, as the probe counted them (`OggFacts::packets`). `None` for a
+    /// file of another kind, and for one whose pages end no packet
+    pub(crate) ogg_packets: Option<NonZeroU64>,
 }
 
 /// A kept track of a piped file, as the reader of it is asked for it
@@ -149,197 +103,6 @@ pub(super) struct AskedOfPipe<'j> {
     pub(super) stream: u64,
     /// The track as the job's messages name it
     pub(super) label: &'j str,
-}
-
-/// What ffmpeg's stream is read from
-enum FfmpegOutput {
-    Pipe(ChildStdout),
-    /// A scratch file that ffmpeg has written
-    Scratch(File),
-}
-
-impl Read for FfmpegOutput {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self {
-            FfmpegOutput::Pipe(pipe) => pipe.read(bytes),
-            FfmpegOutput::Scratch(file) => file.read(bytes),
-        }
-    }
-}
-
-/// ffmpeg's stream. Each read of it hears the cancel
-struct Heard<'w, 'a> {
-    pipe: FfmpegOutput,
-    watch: &'w Watch<'a>,
-}
-
-impl Read for Heard<'_, '_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.watch.hear()?;
-        let read = self.pipe.read(bytes);
-        // a cancel kills ffmpeg, which ends a read of its pipe that waits
-        self.watch.hear()?;
-
-        read
-    }
-}
-
-/// What ffmpeg's log says of a run that writes a file on a pipe
-#[derive(Default)]
-pub(super) struct PipeLog {
-    log: Log,
-    /// The first line that says ffmpeg changed a time of sound or picture
-    changed_times: Option<String>,
-    /// The first line that says ffmpeg changed a time of subtitles
-    changed_subtitle_time: Option<String>,
-    /// The first line that says a read of the source failed
-    demux_error: Option<String>,
-    /// The first line that says ffmpeg moved the times after a step of the
-    /// file's clock
-    moved_at_a_step: Option<String>,
-}
-
-/// What the read of ffmpeg's stream met, which its log does not say
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct ReadOfStream {
-    /// Whether the stream stopped near enough to the file's end that a
-    /// packet without a time there is the file's last frame
-    pub(super) at_the_end: bool,
-    /// Whether a packet of a subtitle track lay at or before the packet
-    /// before it on that track
-    pub(super) subtitle_did_not_rise: bool,
-}
-
-impl PipeLog {
-    /// Takes one line of the log
-    pub(super) fn read(&mut self, line: &str) {
-        match line.trim_start().starts_with(OF_A_SUBTITLE_STREAM) {
-            true => keep_first(&mut self.changed_subtitle_time, line, CHANGED_TIMES),
-            false => keep_first(&mut self.changed_times, line, CHANGED_TIMES),
-        }
-        keep_first(&mut self.demux_error, line, DEMUX_ERROR);
-        keep_first(&mut self.moved_at_a_step, line, MOVED_AT_A_STEP);
-        self.log.read(line);
-    }
-
-    /// How the run ended that exited with `code`, whose stream read as
-    /// `read` says.
-    ///
-    /// It fails for a run that failed, for one whose read of the source
-    /// failed midway, and for one that moved the times after a step of the
-    /// file's clock. It fails for a run that changed a time of sound or
-    /// picture. It fails for a run that changed a time of subtitles, where
-    /// a subtitle's time did not rise.
-    ///
-    /// A run that stopped near the file's end at a packet without a time
-    /// read all the file gives: `true`, and the job warns of it
-    pub(super) fn outcome(&self, code: Option<i32>, read: ReadOfStream) -> Result<bool, MuxError> {
-        let untimed = |error: &String| error.contains(UNTIMED_PACKET);
-        let ends_untimed = read.at_the_end && self.log.errors.iter().any(untimed);
-        if code != Some(0) && !ends_untimed {
-            return Err(failed(&self.log));
-        }
-
-        if let Some(line) = &self.demux_error {
-            let reason = format!("ffmpeg could not read all of the source: {line}");
-            return Err(MuxError::Failed(reason));
-        }
-
-        if let Some(line) = &self.moved_at_a_step {
-            let reason = format!("the source's times step, and ffmpeg moved what follows: {line}");
-            return Err(MuxError::Failed(reason));
-        }
-
-        let subtitle_time =
-            (self.changed_subtitle_time.as_ref()).filter(|_| read.subtitle_did_not_rise);
-        match self.changed_times.as_ref().or(subtitle_time) {
-            Some(line) => Err(MuxError::Failed(format!(
-                "ffmpeg changed a time of the source as it read it: {line}"
-            ))),
-            None => Ok(code != Some(0)),
-        }
-    }
-}
-
-/// Keeps `line` of ffmpeg's log in `kept`, where it says `says` and `kept`
-/// holds no line yet. The line is kept without the addresses of its
-/// contexts
-fn keep_first(kept: &mut Option<String>, line: &str, says: &str) {
-    if kept.is_none() && line.contains(says) {
-        *kept = Some(error_message(line));
-    }
-}
-
-fn read_log(stderr: ChildStderr) -> PipeLog {
-    let mut read = PipeLog::default();
-    let mut reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        read.read(&String::from_utf8_lossy(&line));
-        line.clear();
-    }
-
-    read
-}
-
-/// The ffmpeg of a pipe, with the thread that reads its log. A message
-/// of it does not name the file: the mux names an extra in each message
-/// of its read
-struct Ffmpeg {
-    /// A cancel kills it from another thread
-    child: Arc<Mutex<Child>>,
-    log: Option<JoinHandle<PipeLog>>,
-}
-
-impl Ffmpeg {
-    /// The child, also after a thread panicked with the lock held
-    fn child(&self) -> MutexGuard<'_, Child> {
-        self.child.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Waits for ffmpeg, which has closed its stdout, and gives how its run
-    /// ended (`PipeLog::outcome`). `stream` is what the read of its stream
-    /// met
-    fn finish(&mut self, stream: ReadOfStream) -> Result<bool, MuxError> {
-        let read = self.log.take().and_then(|log| log.join().ok());
-        let code = self.child().wait().ok().and_then(|status| status.code());
-
-        read.map_or(Ok(false), |read| read.outcome(code, stream))
-    }
-
-    /// The failure of a read of the pipe that `error` stopped. ffmpeg's
-    /// own errors say more than a stream that ends early does
-    fn stopped(&mut self, error: muxkit::Error) -> MuxError {
-        let error = MuxError::from(error);
-        if matches!(error, MuxError::Cancelled) {
-            return error;
-        }
-
-        // ffmpeg may wait on a pipe that nothing reads any more
-        let _ = self.child().kill();
-        let read = self.log.take().and_then(|log| log.join().ok());
-        let _ = self.child().wait();
-        match read {
-            Some(read) if read.log.error_count > 0 => failed(&read.log),
-            _ => match error {
-                MuxError::Failed(reason) => {
-                    MuxError::Failed(format!("ffmpeg's stream of the source: {reason}"))
-                }
-                other => other,
-            },
-        }
-    }
-}
-
-/// The failure of an ffmpeg whose log is `log`
-fn failed(log: &Log) -> MuxError {
-    let errors = log.failure_errors();
-    let reason = match errors.is_empty() {
-        true => "it gave no reason".to_owned(),
-        false => errors.join("; "),
-    };
-
-    MuxError::Failed(format!("ffmpeg did not read the source: {reason}"))
 }
 
 /// The failure of a read whose next time, `next`, lies more than half the
@@ -354,17 +117,10 @@ fn stepped_back(latest: Duration, next: Duration) -> MuxError {
     ))
 }
 
-impl Drop for Ffmpeg {
-    fn drop(&mut self) {
-        let mut child = self.child();
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 /// The read of a file through ffmpeg's pipe: the tracks the reader was
 /// asked for, in the pipe's order, at the times the file's move gives them.
-/// A packet the move puts before 0 is left out
+/// A packet the move puts before 0 is left out, but of a track at decode
+/// times (`DecodeTimes`)
 pub(super) struct PipedFile<'w, 'a> {
     stream: MatroskaStream<Heard<'w, 'a>>,
     ffmpeg: Ffmpeg,
@@ -409,6 +165,14 @@ pub(super) struct PipedFile<'w, 'a> {
     clock: PipedClock,
     steps: StepsAhead,
     b_pictures: BPicturesRefused,
+    decode_times: DecodeTimes,
+    pictures: PicturesTimedByHeaders,
+    /// The read of an Ogg file's one track
+    ogg: Option<OggTrack>,
+    /// The copy of the text that ffmpeg read, which is removed with the
+    /// read. It follows the stream and ffmpeg, so ffmpeg lets go of it
+    /// first
+    _text_copy: Option<WrittenTextCopy>,
     /// The scratch file read, which is removed with the read. It is the
     /// last field, so the stream and ffmpeg let go of it first
     _scratch: Option<ScratchFile>,
@@ -492,28 +256,19 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             })
             .collect();
         let scratch = remuxing.scratch.as_deref().map(ScratchFile::new);
-        let (path, options) = (&remuxing.path, &remuxing.input_options);
+        // the copy is dropped after `ffmpeg`, which reads it
+        let text_copy = (remuxing.text_copy.as_ref())
+            .map(|copy| write_text_copy(&remuxing.path, copy))
+            .transpose()?;
+        let read = text_copy
+            .as_ref()
+            .map_or(&*remuxing.path, WrittenTextCopy::path);
+        let (path, options) = (read, &remuxing.input_options);
         let args = match &scratch {
             Some(scratch) => matroska_file_args(path, options, &streams, scratch.path()),
             None => matroska_pipe_args(path, options, &streams),
         };
-        let mut command = piped_command(ffmpeg, &[], &args);
-        command.stdin(Stdio::null());
-        let mut child = blocking_spawn_child(&mut command).map_err(|error| {
-            MuxError::Failed(format!("ffmpeg did not start to read the source: {error}"))
-        })?;
-        let stdout = child.stdout.take().expect("stdout was piped");
-        let stderr = child.stderr.take().expect("stderr was piped");
-        let log = thread::spawn(move || read_log(stderr));
-        let child = Arc::new(Mutex::new(child));
-        watch.kill_at_cancel(&child);
-        let mut ffmpeg = Ffmpeg {
-            child,
-            log: Some(log),
-        };
-        // a cancel ahead of the kill's watch kills no ffmpeg. The drop of
-        // `ffmpeg` kills this one
-        watch.hear()?;
+        let (mut ffmpeg, stdout) = Ffmpeg::start(ffmpeg, &args, watch)?;
 
         let starts = Duration::from_nanos(remuxing.starts_nanos);
         let ends = remuxing.ends_nanos.map(Duration::from_nanos);
@@ -567,8 +322,22 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             Ok(sound) => sound,
             Err(error) => return Err(ffmpeg.stopped(error)),
         };
+        let format_lines = text_copy
+            .as_ref()
+            .map_or(&[][..], WrittenTextCopy::format_lines);
+        let ogg = match (remuxing.clock, entries.first_mut()) {
+            (PipedClock::OggGranules, Some(entry)) => {
+                let uid = uids.first().copied().flatten();
+                OggTrack::new(entry, uid, &remuxing.path, remuxing.ogg_packets)
+            }
+            _ => Ok(None),
+        };
+        let ogg = match ogg {
+            Ok(ogg) => ogg,
+            Err(error) => return Err(ffmpeg.stopped(error)),
+        };
         let subtitles = match remuxing.subtitles {
-            Some(file) => match SubtitlesAhead::new(file, &mut entries) {
+            Some(file) => match SubtitlesAhead::new(file, &mut entries, format_lines) {
                 Ok(ahead) => Some(ahead),
                 Err(reason) => return Err(MuxError::Failed(reason)),
             },
@@ -588,8 +357,18 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 written.and_then(TrackEntry::default_duration) != entry.default_duration()
             })
             .collect();
-        let steps = StepsAhead::new(remuxing.clock, &entries);
+        let steps = StepsAhead::new(remuxing.clock, &entries, remuxing.moved_nanos);
         let b_pictures = BPicturesRefused::new(&entries, &streams, &remuxing.in_decode_order)?;
+        let decode_times = DecodeTimes::new(&entries);
+        let labels: Vec<&str> = asked.iter().map(|asked| asked.label).collect();
+        let bare_mpeg_video = remuxing.bare_mpeg_video;
+        let pictures = PicturesTimedByHeaders::new(
+            &mut entries,
+            &labels,
+            bare_mpeg_video,
+            &remuxing.path,
+            file_length,
+        )?;
 
         Ok(PipedFile {
             stream,
@@ -620,8 +399,18 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             clock: remuxing.clock,
             steps,
             b_pictures,
+            decode_times,
+            pictures,
+            ogg,
+            _text_copy: text_copy,
             _scratch: scratch,
         })
+    }
+
+    /// Holds the frames that wait for their times, of a track timed by its
+    /// headers, to `most_held_bytes` at the most. The read fails past it
+    pub(super) fn hold_at_most(&mut self, most_held_bytes: u64) {
+        self.pictures.hold_at_most(most_held_bytes);
     }
 
     /// The entry of the stream at index `stream` of the file
@@ -643,11 +432,24 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         self.stream.info()
     }
 
+    /// The stream's chapters. An Ogg file has none. The plan keeps mkvmerge
+    /// for an Opus or a Vorbis stream whose comments name chapters, and
+    /// mkvmerge reads no chapters of a FLAC stream's comments
     pub(super) fn chapters(&self) -> Option<&Chapters> {
+        if self.ogg.is_some() {
+            return None;
+        }
+
         self.stream.chapters()
     }
 
+    /// The stream's tags. An Ogg file's are the ones mkvmerge writes of its
+    /// comments
     pub(super) fn tags(&self) -> Option<&Tags> {
+        if let Some(ogg) = &self.ogg {
+            return ogg.tags();
+        }
+
         self.stream.tags()
     }
 
@@ -664,6 +466,14 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let moved = nanos + i128::from(self.moved_nanos);
 
         u64::try_from(moved).ok().map(Duration::from_nanos)
+    }
+
+    /// The nanoseconds each time of the pipe's track at `place` is moved by.
+    /// It is the file's move, less each step of the clock that the track
+    /// showed (`StepsAhead`)
+    fn moved_nanos_of(&self, place: usize) -> i64 {
+        self.moved_nanos
+            .saturating_sub(self.steps.closed_nanos(place))
     }
 
     /// Reads on to the next packet the output takes. A file of subtitles
@@ -685,8 +495,15 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
             };
             // the stream's reader gives a block before the stream's start
-            // at 0, which is not where the file has it
-            if let Some(met) = self.stream.take_warnings().first() {
+            // at 0, which is not where the file has it. A Vorbis stream of
+            // an Ogg file starts so, and is counted from 0
+            let mut warnings = self.stream.take_warnings();
+            let ogg = &mut self.ogg;
+            warnings.retain(|met| {
+                !ogg.as_mut()
+                    .is_some_and(|ogg| ogg.takes_a_start_before_0(met))
+            });
+            if let Some(met) = warnings.first() {
                 let reason = match met {
                     Warning::BeforeStart { by, .. } => {
                         format!(
@@ -706,8 +523,17 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 };
                 let ends_untimed = self.ffmpeg.finish(read)?;
                 self.ended_untimed = tail.filter(|_| ends_untimed);
+                self.sound.check_end_tags_cut()?;
+                if let Some(ogg) = &self.ogg {
+                    ogg.check_packets_given()?;
+                }
+
                 return Ok(());
             };
+            // a packet of an Ogg file read ahead is not the last one
+            if self.ogg.as_ref().is_some_and(OggTrack::holds_a_packet) {
+                break;
+            }
             // the first packet of the read has nothing to be compared with
             if let Some(latest) = self.latest
                 && self.clock.wraps()
@@ -720,12 +546,24 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             let label = self.labels.get(place).map_or("", String::as_str);
             self.steps.record_packet_time(place, time, label)?;
             self.latest = Some(self.latest.map_or(time, |latest| latest.max(time)));
-            if self.moved(time).is_some() {
+            let moved = self
+                .decode_times
+                .moved(place, time, self.moved_nanos_of(place));
+            if moved.is_some() {
                 // a packet of sound that holds no whole frame is left out
                 match self.sound.left_out_without_a_frame(&mut self.stream) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+
+                if let Some(ogg) = self.ogg.as_mut() {
+                    match self.stream.next_packet() {
+                        Ok(Some((_, packet))) => ogg.read_ahead(&packet)?,
+                        Ok(None) => {}
+                        Err(error) => return Err(self.ffmpeg.stopped(error)),
+                    }
+                    continue;
                 }
 
                 let Some(subtitles) = self.subtitles.as_mut() else {
@@ -782,18 +620,26 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         if let Some((_, time)) = self.sound.next_block(self.ended) {
             return Ok(Some(time));
         }
+        if let Some((_, time)) = self.pictures.next_frame() {
+            return Ok(Some(time));
+        }
         if let Some((_, time)) = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead) {
             return Ok(self.moved(time));
+        }
+        if let Some(time) = self.ogg.as_ref().and_then(OggTrack::time_ahead) {
+            return Ok(Some(time));
         }
         if self.ended {
             return Ok(None);
         }
 
         let time = match self.stream.next_time() {
-            Ok(time) => time.and_then(|time| self.moved(time)),
+            Ok(time) => time,
             Err(error) => return Err(self.ffmpeg.stopped(error)),
         };
         let place = self.next_place()?;
+        let moved_nanos = self.moved_nanos_of(place);
+        let time = time.and_then(|time| self.decode_times.moved(place, time, moved_nanos));
 
         time.map(|time| self.sound.time_of(place, time)).transpose()
     }
@@ -813,22 +659,61 @@ impl<'w, 'a> PipedFile<'w, 'a> {
     /// `settle`, and where the stream's next packet is of a track of PCM,
     /// reads on until a block of the track is whole. The PCM of a block may
     /// come in several packets of the stream. A packet may hold several
-    /// blocks
+    /// blocks.
+    ///
+    /// Where the next packet is of a track timed by its headers, reads on
+    /// until the time of the track's next frame is known. An I or P frame's
+    /// time comes with the next I or P frame
     fn settle_blocks(&mut self) -> Result<(), MuxError> {
         loop {
             self.settle()?;
+            if self.ended {
+                self.pictures.end(&self.labels)?;
+            }
             let ahead = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead);
             if self.ended || ahead.is_some() || self.sound.next_block(false).is_some() {
                 return Ok(());
             }
+            if self.pictures.next_frame().is_some() {
+                return Ok(());
+            }
 
             let place = self.next_place()?;
+            // a track of PCM that ends before the file does gives its last
+            // block once the stream's next packet lies a second past it
+            let time = match self.stream.next_time() {
+                Ok(time) => time,
+                Err(error) => return Err(self.ffmpeg.stopped(error)),
+            };
+            let moved_nanos = self.moved_nanos_of(place);
+            if let Some(time) =
+                time.and_then(|time| self.decode_times.moved(place, time, moved_nanos))
+            {
+                self.sound.end_pcm_held_behind(time);
+            }
+            // a picture timed by its headers waits for the frames after it
+            if self.pictures.times(place) {
+                let label = self.labels.get(place).map_or("", String::as_str);
+                match self.stream.next_packet() {
+                    Ok(Some((_, packet))) => self.pictures.take(place, &packet, label)?,
+                    Ok(None) => {}
+                    Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+                continue;
+            }
             if !self.sound.cuts_blocks(place) {
                 return Ok(());
             }
 
+            let moved_nanos = self.moved_nanos_of(place);
             match self.stream.next_packet() {
-                Ok(Some((_, packet))) => self.sound.take_pcm(place, &packet),
+                Ok(Some((_, packet))) => {
+                    let time = self.decode_times.moved(place, packet.time, moved_nanos);
+                    let label = self.labels.get(place).map_or("", String::as_str);
+                    self.sound
+                        .time_pcm(place, time.unwrap_or_default(), label)?;
+                    self.sound.take_pcm(place, &packet);
+                }
                 Ok(None) => {}
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
             }
@@ -841,8 +726,14 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         if let Some((place, _)) = self.sound.next_block(self.ended) {
             return Ok(self.streams.get(place).copied());
         }
+        if let Some((place, _)) = self.pictures.next_frame() {
+            return Ok(self.streams.get(place).copied());
+        }
         if let Some((number, _)) = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead) {
             return Ok(self.stream_of(number));
+        }
+        if self.ogg.as_ref().is_some_and(OggTrack::holds_a_packet) {
+            return Ok(self.streams.first().copied());
         }
         if self.ended {
             return Ok(None);
@@ -873,6 +764,20 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             let block = self.sound.give_block(place, the_end);
             return Ok(stream.zip(block));
         }
+        if let Some(packet) = self.ogg.as_mut().and_then(|ogg| ogg.take(the_end)) {
+            let span = (self.starts, self.ends);
+            let lengths = (self.file_length, self.written_ahead);
+            tell_share(self.watch, &mut self.told, lengths, span, packet.time);
+            return Ok(self.streams.first().map(|stream| (*stream, packet)));
+        }
+        if let Some((place, time)) = self.pictures.next_frame() {
+            let span = (self.starts, self.ends);
+            let lengths = (self.file_length, self.written_ahead);
+            tell_share(self.watch, &mut self.told, lengths, span, time);
+            let stream = self.streams.get(place).copied();
+            let frame = self.pictures.give_frame(place);
+            return Ok(stream.zip(frame));
+        }
         let ahead = self.subtitles.as_mut().and_then(SubtitlesAhead::take);
         if ahead.is_none() && self.ended {
             return Ok(None);
@@ -897,6 +802,8 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         self.subtitle_times.record_packet_time(place, packet.time);
         let label = self.labels.get(place).map_or("", String::as_str);
         self.b_pictures.count(place, &packet, label)?;
+        self.decode_times
+            .record_packet_time(place, packet.time, label)?;
         if self.restated.get(place) == Some(&true) {
             piped_entry::last_by_the_restated_default(&mut packet);
         }
@@ -905,7 +812,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let lengths = (self.file_length, self.written_ahead);
         tell_share(self.watch, &mut self.told, lengths, span, packet.time);
 
-        // `settle` left out each packet the move puts before 0
+        // `settle` left out each packet the move puts before 0, but of a
+        // track at decode times, which goes out at 0
+        let moved_nanos = moved_nanos.saturating_sub(self.steps.closed_nanos(place));
         let nanos = packet.time.as_nanos() as i128 + i128::from(moved_nanos);
         packet.time = Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
         self.sound.count(place, &mut packet)?;
@@ -935,146 +844,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             ));
         }
         warnings.extend(self.sound.take_warnings(&self.labels));
+        warnings.extend(self.steps.take_warnings());
+        warnings.extend(self.pictures.take_warnings(&self.labels));
 
         warnings
     }
-}
-
-/// `written`, an entry of ffmpeg's stream, as the output takes it.
-///
-/// It states no flag. The plan sets each flag the output has.
-///
-/// Its language is in both of its forms. ffmpeg writes the code of ISO
-/// 639-2 alone. Where ffmpeg lists the codes of a transport stream's
-/// descriptor, `eng,fre`, the first is the track's language. A code that
-/// names no language is `und`, as mkvmerge writes it.
-///
-/// Its display size is in pixels, as mkvmerge writes it. ffmpeg writes an
-/// anamorphic picture's display size as a ratio.
-///
-/// It states a bit depth for PCM, FLAC, TTA and WavPack, as mkvmerge writes
-/// it. ffmpeg writes the width of its decoder's samples for any other
-/// audio: 32 for AC-3.
-///
-/// Its Dolby Vision record is as mkvmerge writes one
-/// (`record_as_mkvmerge_writes_it`).
-///
-/// The DefaultDuration of an MPEG-1 or MPEG-2 picture, a display size that
-/// is not known and the CodecPrivate of MPEG audio are as mkvmerge writes
-/// them (`piped_entry`).
-///
-/// Fails for a track of H.264 or HEVC without a CodecPrivate. ffmpeg makes
-/// one of a transport stream's frames with its `extract_extradata` filter.
-/// A build without that filter writes the frames as the stream has them,
-/// behind start codes, which no reader of the output takes
-pub(super) fn as_the_output_takes_it(written: &TrackEntry) -> Result<TrackEntry, muxkit::Error> {
-    let mut data = Vec::with_capacity(written.data().len());
-    for child in children(written.data())? {
-        if child.header.id != id::BLOCK_ADDITION_MAPPING {
-            data.extend_from_slice(child.bytes);
-            continue;
-        }
-
-        let fields = children(child.data)?;
-        let of_type = fields
-            .iter()
-            .find(|field| field.header.id == id::BLOCK_ADD_ID_TYPE);
-        let id_type = of_type.and_then(|field| read_uint(field.data).ok());
-        let mut mapping = Vec::with_capacity(child.data.len());
-        for field in fields {
-            let record = (field.header.id == id::BLOCK_ADD_ID_EXTRA_DATA)
-                .then(|| record_as_mkvmerge_writes_it(id_type?, field.data))
-                .flatten();
-            match record {
-                Some(record) => write_element(&mut mapping, field.header.id, &record),
-                None => mapping.extend_from_slice(field.bytes),
-            }
-        }
-        write_element(&mut data, id::BLOCK_ADDITION_MAPPING, &mapping);
-    }
-
-    let mut entry = TrackEntry::from_source(&data)?;
-    for flag in FLAGS {
-        entry.set_child(flag, None);
-    }
-
-    let text = |data: &[u8]| {
-        let text = String::from_utf8_lossy(data);
-        text.trim_end_matches('\0').to_owned()
-    };
-    if let Some(codes) = written.child(id::LANGUAGE).map(text) {
-        let first = codes.split(',').next().unwrap_or_default();
-        let undetermined = || (UNDETERMINED.to_owned(), UNDETERMINED.to_owned());
-        let (iso_639_2, bcp47) =
-            languages::matroska_forms_of_a_language(first).unwrap_or_else(undetermined);
-        entry.set_language(&Language { iso_639_2, bcp47 });
-    }
-
-    let in_pixels = written.child(id::VIDEO).map(display_size_in_pixels);
-    if let Some(video) = in_pixels.transpose()?.flatten() {
-        entry.set_child(id::VIDEO, Some(&video));
-    }
-    piped_entry::leave_out_an_unknown_display_unit(&mut entry)?;
-    piped_entry::restate_the_mpeg_video_default_duration(&mut entry);
-    piped_entry::leave_out_the_codec_private_of_mpeg_audio(&mut entry);
-
-    let codec_id = written.child(id::CODEC_ID).map(text).unwrap_or_default();
-    let configured = written
-        .codec_private()
-        .is_some_and(|private| !private.is_empty());
-    if CONFIGURED_CODEC_IDS.contains(&&codec_id[..]) && !configured {
-        let reason = format!("ffmpeg gave its {codec_id} track no CodecPrivate");
-        return Err(muxkit::Error::Format(reason));
-    }
-
-    let sampled = codec_id.starts_with("A_PCM/") || SAMPLED_CODEC_IDS.contains(&&codec_id[..]);
-    if let Some(audio) = written.child(id::AUDIO).filter(|_| !sampled) {
-        let mut master = Vec::with_capacity(audio.len());
-        for child in children(audio)? {
-            if child.header.id != id::BIT_DEPTH {
-                master.extend_from_slice(child.bytes);
-            }
-        }
-        entry.set_child(id::AUDIO, Some(&master));
-    }
-
-    Ok(entry)
-}
-
-/// `video`, the data of an entry's Video master, with its display size in
-/// pixels, where the master gives it as a ratio. `None` where the master
-/// gives it in pixels.
-///
-/// The display height is the picture's height, its crops taken off. The
-/// display width is the width the ratio gives that height, to the nearest
-/// pixel. mkvmerge writes 1047 by 576 for a picture of 720 by 576 at
-/// 20:11. A DisplayUnit of pixels is the default (RFC 9559, 5.1.4.1.28.14)
-fn display_size_in_pixels(video: &[u8]) -> Result<Option<Vec<u8>>, muxkit::Error> {
-    let fields = children(video)?;
-    let value = |id: id::Id| {
-        let field = fields.iter().find(|field| field.header.id == id);
-        field.and_then(|field| read_uint(field.data).ok())
-    };
-    if value(id::DISPLAY_UNIT) != Some(DISPLAY_ASPECT_RATIO) {
-        return Ok(None);
-    }
-
-    let crops = value(id::PIXEL_CROP_TOP).unwrap_or(0) + value(id::PIXEL_CROP_BOTTOM).unwrap_or(0);
-    let height = value(id::PIXEL_HEIGHT).and_then(|height| height.checked_sub(crops));
-    let ratio = value(id::DISPLAY_WIDTH).zip(value(id::DISPLAY_HEIGHT));
-    let (Some(height), Some((wide, high))) = (height, ratio.filter(|(_, high)| *high > 0)) else {
-        return Ok(None);
-    };
-    let width = (2 * height * wide + high) / (2 * high);
-    let mut master = Vec::with_capacity(video.len());
-    for field in &fields {
-        match field.header.id {
-            id::DISPLAY_UNIT => {}
-            id::DISPLAY_WIDTH => write_uint(&mut master, id::DISPLAY_WIDTH, width),
-            id::DISPLAY_HEIGHT => write_uint(&mut master, id::DISPLAY_HEIGHT, height),
-            _ => master.extend_from_slice(field.bytes),
-        }
-    }
-
-    Ok(Some(master))
 }

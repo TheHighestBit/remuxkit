@@ -3118,6 +3118,7 @@ dependencies = [
  "bitstream-io",
  "bitvec_helpers",
  "bytemuck",
+ "crc",
  "dolby_vision",
  "fearless_simd",
  "flate2",

@@ -164,9 +164,10 @@ fn a_flac_file_that_ends_with_a_tag_or_a_wavpack_file_that_ends_with_id3v1_keeps
 }
 
 /// ffmpeg reads a script's events in ASS's order or SSA's. mkvmerge reads
-/// them by the script's Format line
+/// them by the script's Format line. A script whose events the muxer cannot
+/// put into ffmpeg's order keeps mkvmerge
 #[test]
-fn a_script_whose_events_are_in_another_order_keeps_mkvmerge() {
+fn a_script_whose_events_cannot_be_put_into_ffmpegs_order_keeps_mkvmerge() {
     let mut script = file_of("ass", subtitle(0), "ass", None);
     assert!(on_the_pipe(&script));
 

@@ -76,6 +76,7 @@ ffmpeg n8.1.2 of `tools/reference-ffmpeg`:
 | `tone.wv`   | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 -ac 1 -c:a wavpack -frame_size 4000 -f wv tone.wv`                    |
 | `tone-22050.mp3` | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=22050:duration=1 -ac 1 -c:a libmp3lame -b:a 32k -write_xing 0 -id3v2_version 0 -f mp3 tone-22050.mp3`: MPEG-2 Layer III, 576 samples a frame |
 | `tone-22050.wv`  | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=22050:duration=1.4 -ac 1 -c:a wavpack -frame_size 15384 -f wv tone-22050.wv`: blocks of 15,384 samples, whose start and length round to another tick of the output when the nanoseconds are cut down |
+| `tone-44100.dts` | `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1.5 -ac 1 -c:a dca -strict -2 -b:a 192k -f dts tone-44100.dts`: 130 frames of 512 samples at 44.1 kHz, which last no whole number of ticks of 90 kHz |
 
 ## Piped pictures
 
@@ -93,6 +94,8 @@ read them. Each was made with a full build of ffmpeg n8.1.2 (`ffmpeg
 | `sorenson-mp3.flv`   | a second of Sorenson H.263 and MP3                                                         | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v flv -g 12 -c:a libmp3lame -b:a 32k -ac 1 -f flv sorenson-mp3.flv` |
 | `h264-mp3.avi`       | a second of H.264 without B frames, and MP3                                                | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v libx264 -preset ultrafast -bf 0 -g 12 -c:a libmp3lame -b:a 32k -ac 1 -f avi h264-mp3.avi` |
 | `h264-joined.avi`    | three seconds of H.264 without B frames joined to a second with them. ffprobe prints `has_b_frames` 0. Its first B slice is in its 78th packet, as `-bsf:v trace_headers` reads it | `-f lavfi -i testsrc2=size=64x48:rate=25 -t 3 -c:v libx264 -preset fast -bf 0 -g 12 -f avi a.avi`, then `-f lavfi -i testsrc2=size=64x48:rate=25 -t 1 -c:v libx264 -preset fast -bf 2 -g 12 -f avi b.avi`, then `-f concat -i list.txt -c copy -f avi h264-joined.avi`, where `list.txt` holds the lines `file 'a.avi'` and `file 'b.avi'` |
+| `open-gop.m2v`       | 25 frames of bare MPEG-2 at 25 Hz with B frames, in groups of 12 whose second and third are open | `-f lavfi -i testsrc2=size=64x48:rate=25 -frames:v 25 -c:v mpeg2video -bf 2 -g 12 -f mpeg2video open-gop.m2v` |
+| `mpeg1.m1v`          | 25 frames of bare MPEG-1 at 25 Hz with B frames                                             | `-f lavfi -i testsrc2=size=64x48:rate=25 -frames:v 25 -c:v mpeg1video -bf 2 -g 12 -f mpeg1video mpeg1.m1v` |
 
 ## Bare H.264
 
@@ -111,3 +114,14 @@ output by the old route are those of mkvmerge v100.
 | `no-b-pictures.h264`         | no B pictures, which libx264 writes with a picture order count of type 2, at 25, of the Main profile | `-f lavfi -i testsrc2=size=64x48:rate=25:duration=2 -c:v libx264 -bitexact -x264-params keyint=25:min-keyint=25:scenecut=0:bframes=0 -profile:v main -f h264 no-b-pictures.h264` |
 | `mbaff.h264`                 | interlaced: frames of macroblock pairs (MBAFF), frame_mbs_only_flag 0, at 25 | `-f lavfi -i testsrc2=size=64x48:rate=25:duration=2 -c:v libx264 -bitexact -x264-params keyint=25:min-keyint=25:scenecut=0:bframes=2:interlaced=1:tff=1 -f h264 mbaff.h264` |
 | `delimiters-and-slices.h264` | access unit delimiters, and four slices of three macroblocks a picture, at 25 | `-f lavfi -i testsrc2=size=64x48:rate=25:duration=2 -c:v libx264 -bitexact -x264-params keyint=25:min-keyint=25:scenecut=0:bframes=2:aud=1:slice-max-mbs=3 -f h264 delimiters-and-slices.h264` |
+
+## Piped Ogg
+
+`piped-ogg/` holds Vorbis in Ogg, which the linked ffmpeg has no encoder
+for, for the tests of ffmpeg's pipe (`src/mux/vorbis_times_tests.rs`,
+`src/mux/piped_ogg_tests.rs`, `tests/remux_e2e.rs`). It was made with the
+full ffmpeg n8.1.2 of `tools/reference-ffmpeg`:
+
+| fixture      | what it is | command |
+| ------------ | ---------- | ------- |
+| `clicks.ogg` | a second of 10 ms clicks each 250 ms, mono at 44.1 kHz, on pages of 100 ms: blocks of 256 and 2048 samples, a short one first and at each click | `ffmpeg -f lavfi -i "aevalsrc='if(lt(mod(t,0.25),0.01),sin(2*PI*900*t),0)':d=1:s=44100" -c:a libvorbis -page_duration 100000 -fflags +bitexact -flags:a +bitexact -map_metadata -1 clicks.ogg` |

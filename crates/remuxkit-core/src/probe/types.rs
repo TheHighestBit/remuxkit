@@ -312,15 +312,35 @@ pub struct ContainerInfo {
     /// kind
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_encoding: Option<TextEncoding>,
-    /// Whether the `Format:` line of an SSA or ASS script's events names
+    /// Whether a `Format:` line of an SSA or ASS script's events names
     /// fields in an order that ffmpeg does not read them in
-    /// (`first_event_field`)
+    /// (`ssa_events_reordered`)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ssa_events_reordered: bool,
+    /// Whether remuxkit's muxer can put a reordered script's events into the
+    /// order ffmpeg reads them in, so that ffmpeg reads each field mkvmerge
+    /// reads (`ssa_script_in_ffmpegs_order`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ssa_events_rewritable: bool,
+    /// What the probe found in a SubRip file or a script that ffmpeg's reader
+    /// reads unlike mkvmerge's. `None` for a text read alike, and for a file
+    /// of another kind
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_read_unlike_mkvmerge: Option<TextReadUnlikeMkvmerge>,
     /// The tag a FLAC or WavPack file ends with. `None` for a file that
     /// ends with no tag, and for a file of another kind
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_tag: Option<EndTag>,
+    /// How many bytes the tags at the end of a FLAC or WavPack file take.
+    /// `None` for a file that ends with no tag, for one whose tags do not
+    /// each state their length, and for a file of another kind
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_tag_bytes: Option<u64>,
+    /// Whether a bare TrueHD file holds AC-3 frames ahead of its access
+    /// units or between them, as a Blu-ray's TrueHD track carries them.
+    /// mkvmerge writes the AC-3 frames as a track of their own
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truehd_with_ac3: bool,
     /// Whether a WavPack file has a correction file beside it. mkvmerge
     /// looks for the file's name with a `c` added: `x.wvc` beside `x.wv`
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -330,6 +350,42 @@ pub struct ContainerInfo {
     /// no SPS that reads
     #[serde(skip_serializing_if = "Option::is_none")]
     pub h264_first_sps: Option<H264FirstSps>,
+    /// Whether ffprobe lists a picture of the file as a stream of the
+    /// attached_pic disposition: a cover in an Ogg file's comments or in a
+    /// file's tags. The probe lists no track of it
+    #[serde(skip)]
+    pub attached_pictures: bool,
+    /// What the probe read of an Ogg file's pages and comments. `None` for
+    /// a file of another kind, and for one whose pages do not read
+    #[serde(skip)]
+    pub ogg: Option<OggFacts>,
+    /// Whether a bare MPEG-1 or MPEG-2 video stream starts with a sequence
+    /// header and an I picture. `false` for a stream that starts otherwise,
+    /// and for a file of another kind
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mpeg_video_starts_at_an_i_picture: bool,
+}
+
+/// What the probe read of an Ogg file's pages and comments
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OggFacts {
+    /// The logical streams: those multiplexed at the file's start, and those
+    /// chained after them
+    pub streams: u32,
+    /// Whether a page of a stream is missing: its sequence number skips one
+    pub missing_page: bool,
+    /// Whether a comment of the first stream's Opus or Vorbis comment header
+    /// names a chapter: its name starts with `CHAPTER`. mkvmerge writes such
+    /// comments as chapters
+    pub chapter_comments: bool,
+    /// Whether the first stream is of Opus, and its OpusHead states an input
+    /// sample rate of 0, which RFC 7845, 5.1, reads as unspecified. mkvmerge
+    /// then writes a SamplingFrequency of 0
+    pub opus_rate_unspecified: bool,
+    /// The packets that end in the first stream's pages, its header packets
+    /// among them. A packet that goes on over pages counts on the page it
+    /// ends on
+    pub packets: u64,
 }
 
 /// What the first SPS of a bare H.264 stream says of its pictures
@@ -349,6 +405,8 @@ pub enum EndTag {
     /// An APE tag, which ends with a footer of 32 bytes that begins
     /// `APETAGEX`
     Ape,
+    /// An ID3v2 tag, which ends with a footer of 10 bytes that begins `3DI`
+    Id3v2,
 }
 
 /// How the text of a file of text subtitles is encoded, where it is not
@@ -360,6 +418,41 @@ pub enum TextEncoding {
     /// Neither UTF-16 behind its byte order mark nor valid UTF-8. remuxkit
     /// reads such a text as Windows-1252
     Windows1252,
+}
+
+/// A thing in a SubRip file or a script that ffmpeg's reader reads unlike
+/// mkvmerge's [measured]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum TextReadUnlikeMkvmerge {
+    /// A NUL (U+0000). ffmpeg's reader of SubRip stops at it, and its reader
+    /// of scripts ends a line at it. mkvmerge reads on to the file's end
+    Nul,
+    /// A carriage return of a script that no line feed follows. ffmpeg's
+    /// reader of scripts ends a line at a line feed alone. mkvmerge ends one
+    /// at a carriage return too
+    LoneCarriageReturn,
+    /// A line of a SubRip file that one reader takes for a timing line and
+    /// the other does not, or takes for other times
+    /// (`timing_lines_read_otherwise`). So is the timing line of a cue that
+    /// ends before it starts. mkvmerge leaves the cue out, and ffmpeg keeps
+    /// it until the next cue
+    SubripTimingLine,
+    /// A line of a script that starts with `Dialogue:` in any case, and not
+    /// with `Dialogue: `. mkvmerge reads `Dialogue: ` in any case as an
+    /// event. ffmpeg reads `Dialogue:` in this case, with blanks or none
+    /// after it
+    DialogueLineForm,
+    /// A line of a script that mkvmerge takes for the start of a section,
+    /// and the muxer's reads of a script do not (`starts_a_named_section`)
+    SectionLine,
+    /// An event of a script outside its `[Events]` section, or ahead of
+    /// every `Format:` line of it. ffmpeg reads an event anywhere
+    EventOutsideTheEvents,
+    /// An event of a script whose times ffmpeg and mkvmerge do not read
+    /// alike (`has_an_event_whose_times_read_otherwise`). mkvmerge leaves out
+    /// an event that starts before 0 or ends before it starts, and ffmpeg
+    /// keeps it
+    EventTimes,
 }
 
 impl ContainerInfo {
@@ -1312,8 +1405,7 @@ pub struct AudioTrack {
     #[serde(skip)]
     pub first_frame: Option<FirstFrame>,
     /// Whether the first packet the probe read of the track starts with a
-    /// whole frame of its codec. Of a bare TrueHD or MLP file the probe
-    /// reads the file's first bytes. `None` where it read neither
+    /// whole frame of its codec. `None` where it read none
     #[serde(skip)]
     pub starts_with_a_frame: Option<bool>,
 }

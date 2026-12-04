@@ -84,25 +84,6 @@ fn subrip_ssa_ass_and_vobsub_files_go_to_the_muxer() {
     )));
 }
 
-/// ffmpeg's reader of SubRip cuts a character that starts a line of a file
-/// in UTF-16 to its first byte [measured]. Its reader of scripts keeps it
-/// whole
-#[test]
-fn a_subrip_file_in_utf16_keeps_mkvmerge() {
-    let utf16 = Some(TextEncoding::Utf16);
-    assert!(!on_the_pipe(&subtitle_file("srt", "subrip", 1, 1.0, utf16)));
-    assert!(on_the_pipe(&subtitle_file("ass", "ass", 1, 1.0, utf16)));
-
-    let windows_1252 = Some(TextEncoding::Windows1252);
-    assert!(on_the_pipe(&subtitle_file(
-        "srt",
-        "subrip",
-        1,
-        1.0,
-        windows_1252
-    )));
-}
-
 /// The plan reads the text of a file that is neither UTF-16 behind its mark
 /// nor valid UTF-8 as Windows-1252, and every other text as ffmpeg gives it
 #[test]
@@ -130,7 +111,7 @@ fn the_plan_names_the_kind_of_a_subtitle_file_and_how_its_text_is_read() {
         of("ass", "ass", windows_1252),
         Some(PipedSubtitles::Ssa { windows_1252: true })
     );
-    // ffmpeg reads UTF-16 itself
+    // ffmpeg reads a copy of a text in UTF-16, which is UTF-8
     assert_eq!(
         of("ass", "ass", Some(TextEncoding::Utf16)),
         Some(PipedSubtitles::Ssa {

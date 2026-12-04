@@ -7,7 +7,7 @@ use std::time::Duration;
 use muxkit::ebml::{children, read_uint, write_element, write_uint};
 use muxkit::{TrackEntry, id};
 
-use super::piped::as_the_output_takes_it;
+use super::piped_entry::as_the_output_takes_it;
 
 /// An entry of `codec_id` as ffmpeg writes one, with `codec_private`, a
 /// DefaultDuration of `default_duration` and a Video master of `video`

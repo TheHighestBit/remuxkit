@@ -30,6 +30,13 @@ pub const TS_AUDIO_STREAM: u8 = 0xC0;
 /// in a program registered as `HDMV` [measured]
 pub const TS_PGS: u8 = 0x90;
 
+/// `stream_type` of VC-1 video (SMPTE RP 227)
+pub const TS_VC1: u8 = 0xEA;
+
+/// `stream_type` of a Blu-ray's LPCM. ffmpeg reads it as LPCM only in a
+/// program registered as `HDMV` (`libavformat/mpegts.c`)
+pub const TS_LPCM: u8 = 0x80;
+
 /// `stream_id` of the first private stream, which carries AC-3 and PGS
 pub const TS_PRIVATE_STREAM_1: u8 = 0xBD;
 

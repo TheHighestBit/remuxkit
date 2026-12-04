@@ -6,16 +6,18 @@ use crate::spec::RemuxSpec;
 /// ffprobe's names. The probe reads the first frame's header
 const FRAME_LENGTH_IN_THE_HEADER: [&str; 3] = ["eac3", "dts", "wavpack"];
 
-/// The codecs whose bare files ffmpeg times in ticks of 90 kHz. Its raw
-/// reader sets no clock of its own (`libavformat/rawdec.c`), and cuts each
-/// frame's length down to a whole tick
+/// The formats, as ffprobe names them, of the bare files that ffmpeg times
+/// in ticks of 90 kHz. Its raw reader sets no clock of its own
+/// (`libavformat/rawdec.c`). ffmpeg cuts each frame's length down to a
+/// whole tick (`parse_packet`, `libavformat/demux.c`)
 const TIMED_IN_90_KHZ: [&str; 3] = ["ac3", "eac3", "dts"];
 
 /// The ticks a second of ffmpeg's clock for a bare AC-3, E-AC-3 or DTS file
 const TICKS_A_SECOND: u64 = 90_000;
 
-/// The samples of each channel in an AC-3 frame (ATSC A/52)
-const AC3_FRAME_SAMPLES: u64 = 1536;
+/// The formats, as ffprobe names them, of the bare files whose bytes ahead
+/// of the first frame the read of ffmpeg's stream leaves out
+const BYTES_AHEAD_LEFT_OUT: [&str; 2] = ["ac3", "eac3"];
 
 /// The probe's sound track of `common`, a track of the file of `probe`
 fn sound_track<'a>(probe: &'a MediaInfo, common: &TrackCommon) -> Option<&'a Track> {
@@ -32,43 +34,35 @@ fn sound_track<'a>(probe: &'a MediaInfo, common: &TrackCommon) -> Option<&'a Tra
 /// count its frames anew. A track that is not of sound can. The frame
 /// length is known ahead of the read. A codec whose frame header states
 /// it needs the probe's read of the first frame. A DTS track without a
-/// core has none.
-///
-/// ffmpeg's time of each frame of a bare AC-3, E-AC-3 or DTS file lies
-/// within a millisecond of the frame's count only where the frame lasts a
-/// whole number of ffmpeg's ticks. Its times drift from the count by 27 ms
-/// over 120 s of AC-3 at 44.1 kHz [measured]
-// TODO: AC-3, E-AC-3 and DTS at 44.1 kHz, whose times in ffmpeg's stream
-// drift from the frames' count
+/// core has none
 pub(super) fn frames_countable(probe: &MediaInfo, common: &TrackCommon) -> bool {
     let Some(Track::Audio(audio)) = sound_track(probe, common) else {
         return true;
     };
 
     let codec = common.codec.as_str();
-    if FRAME_LENGTH_IN_THE_HEADER.contains(&codec) && audio.first_frame.is_none() {
-        return false;
-    }
-    if !TIMED_IN_90_KHZ.contains(&codec) {
-        return true;
-    }
 
-    let of_ac3 = || Some((AC3_FRAME_SAMPLES, u64::from(audio.sample_rate?)));
-    let first_frame = (audio.first_frame).map(|frame| (frame.samples.into(), frame.rate.into()));
-    let whole_ticks =
-        |(samples, rate): (u64, u64)| rate > 0 && (samples * TICKS_A_SECOND).is_multiple_of(rate);
-
-    first_frame.or_else(of_ac3).is_some_and(whole_ticks)
+    !FRAME_LENGTH_IN_THE_HEADER.contains(&codec) || audio.first_frame.is_some()
 }
 
 /// Whether the probe read the start of `common`, a track of the file of
-/// `probe`, and found no whole frame of its codec there.
+/// `probe`, and found no whole frame of its codec there, where the read of
+/// ffmpeg's stream does not leave such a start out.
 ///
-/// ffmpeg's stream of such a track does not hold mkvmerge's frames.
-/// ffmpeg's parser loses most units of a TrueHD file with AC-3 frames
-/// between its units. ffmpeg times the first AC-3 frames after such a
-/// start of a program stream one frame late [measured]
+/// ffmpeg's stream of such a track does not hold mkvmerge's frames. ffmpeg
+/// times the first AC-3 frames after such a start of a program stream one
+/// frame late [measured].
+///
+/// ffmpeg gives the bytes ahead of the first frame of a bare AC-3 or E-AC-3
+/// file as a packet of their own, which it times as a frame [measured].
+/// The read leaves that packet out with a warning. It starts the file's
+/// count of frames at the first whole frame, as mkvmerge does
 pub(super) fn starts_without_a_frame(probe: &MediaInfo, common: &TrackCommon) -> bool {
+    let format = probe.container.format.as_deref().unwrap_or_default();
+    if BYTES_AHEAD_LEFT_OUT.contains(&format) {
+        return false;
+    }
+
     match sound_track(probe, common) {
         Some(Track::Audio(audio)) => audio.starts_with_a_frame == Some(false),
         _ => false,
@@ -84,6 +78,8 @@ pub(super) fn sound_of(
     source: usize,
     counted: bool,
 ) -> Vec<PipedSound> {
+    let format = probe.container.format.as_deref().unwrap_or_default();
+    let ticked = counted && TIMED_IN_90_KHZ.contains(&format);
     let kept = spec.tracks.iter().filter(|track| track.source == source);
     let sound = kept.filter_map(|track| {
         let (_, common) = probe.track(track.id)?;
@@ -94,6 +90,7 @@ pub(super) fn sound_of(
             stream: common.index.into(),
             first_frame: audio.first_frame,
             counted,
+            ffmpeg_ticks_a_second: ticked.then_some(TICKS_A_SECOND),
         })
     });
 

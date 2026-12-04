@@ -7,6 +7,7 @@ use muxkit::ebml::{children, read_float, read_uint, write_uint};
 use muxkit::{Frames, MatroskaStream, Packet, TrackEntry, id};
 
 use super::MuxError;
+use super::flac_end_tags::FlacEndTags;
 use super::pcm::PcmBlocks;
 use super::sound_frames::{FramedCodec, FramesInPacket, frames_in_packet};
 use crate::probe::FirstFrame;
@@ -111,6 +112,10 @@ pub(crate) struct PipedSound {
     /// Whether each of its frames lies at its count of frames from 0, as
     /// mkvmerge times a file of sound alone
     pub(crate) counted: bool,
+    /// The ticks a second of the clock that ffmpeg times a counted frame
+    /// in, where ffmpeg cuts each frame's length down to a whole tick of
+    /// it. `None` where ffmpeg times the frames by their samples
+    pub(crate) ffmpeg_ticks_a_second: Option<u64>,
 }
 
 /// How mkvmerge rounds a count of samples to nanoseconds
@@ -204,6 +209,22 @@ impl Framing {
 
         Duration::from_nanos(nanos(samples, self.rate, self.starts))
     }
+
+    /// Where ffmpeg's stream has frame `frame`, counted from 0. `ticks` is
+    /// the ticks a second of the clock that ffmpeg times the frames in, by
+    /// a length cut down to a whole tick. Where it is `None`, ffmpeg times
+    /// them by their samples
+    fn start_in_ffmpeg(&self, frame: u64, ticks: Option<u64>) -> Duration {
+        let Some(ticks) = ticks.filter(|ticks| *ticks > 0) else {
+            return self.start_of(frame);
+        };
+
+        let ticks = u128::from(ticks);
+        let frame_ticks = u128::from(self.samples) * ticks / u128::from(self.rate);
+        let nanos = u128::from(frame) * frame_ticks * NANOS_PER_SECOND / ticks;
+
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
 }
 
 /// The CodecID of `entry`, without the zeros a string may end with
@@ -229,7 +250,7 @@ fn of_audio(entry: &TrackEntry, child: id::Id) -> Option<&[u8]> {
 }
 
 /// The SamplingFrequency of `entry`, where it is a whole number of Hz
-fn rate_of(entry: &TrackEntry) -> Option<u64> {
+pub(super) fn rate_of(entry: &TrackEntry) -> Option<u64> {
     let rate = read_float(of_audio(entry, id::SAMPLING_FREQUENCY)?).ok()?;
 
     (rate >= 1.0 && rate.fract() == 0.0 && rate < 1e9).then_some(rate as u64)
@@ -352,7 +373,7 @@ fn tta_last_frame_nanos(samples: u64, before: u64, rate: u64) -> u64 {
 /// The samples of each channel in the FLAC frame `frame`, as its header
 /// states them (the FLAC format, "Frame header"). `None` for a header that
 /// does not read
-fn flac_frame_samples(frame: &[u8]) -> Option<u64> {
+pub(super) fn flac_frame_samples(frame: &[u8]) -> Option<u64> {
     let header = frame.get(..5)?;
     // the sync code, a reserved bit, and the blocking strategy
     if header[0] != 0xFF || header[1] & 0xFE != 0xF8 {
@@ -529,13 +550,15 @@ enum Clock {
     Piped,
     /// Each frame at its count of frames from 0. `given` frames are given.
     /// ffmpeg wrote `written` packets. A packet left out for holding no
-    /// whole frame counts among them
+    /// whole frame counts among them. `ffmpeg_ticks` is the
+    /// `PipedSound::ffmpeg_ticks_a_second` of the track
     Counted {
         framing: Framing,
+        ffmpeg_ticks: Option<u64>,
         given: u64,
         written: u64,
     },
-    /// PCM, in blocks counted from 0
+    /// PCM, in blocks counted from the track's first time
     Blocked(PcmBlocks),
 }
 
@@ -549,6 +572,9 @@ pub(super) struct SoundClocks {
     framed: Vec<Option<FramedCodec>>,
     /// The bytes left out of each track that hold no whole frame
     left_out_bytes: Vec<u64>,
+    /// The tags at the end of each track's FLAC file, which are cut off
+    /// its last packet. `None` for a track of another kind
+    end_tags: Vec<Option<FlacEndTags>>,
 }
 
 impl SoundClocks {
@@ -568,11 +594,13 @@ impl SoundClocks {
     ) -> Result<SoundClocks, muxkit::Error> {
         let mut clocks = Vec::with_capacity(entries.len());
         let mut framed = Vec::with_capacity(entries.len());
+        let mut end_tags = Vec::with_capacity(entries.len());
         for (entry, stream) in entries.iter_mut().zip(streams) {
             framed.push(FramedCodec::of_codec_id(codec_id_of(entry)));
             let planned = sound.iter().find(|sound| sound.stream == *stream);
             let first_frame = planned.and_then(|sound| sound.first_frame);
             let counted = planned.is_some_and(|sound| sound.counted);
+            let ffmpeg_ticks = planned.and_then(|sound| sound.ffmpeg_ticks_a_second);
             let track_type = entry
                 .child(id::TRACK_TYPE)
                 .and_then(|data| read_uint(data).ok());
@@ -588,6 +616,7 @@ impl SoundClocks {
             {
                 entry.set_child(id::CODEC_PRIVATE, Some(&private));
             }
+            end_tags.push(flac_file.then(|| FlacEndTags::of_file(path)).flatten());
             // ffmpeg times the frames of a FLAC file whose STREAMINFO states a
             // rate of 0 in ticks of 90 kHz. Frames of 104 ms lie 51 ms apart
             // in its stream [measured]
@@ -610,7 +639,8 @@ impl SoundClocks {
                 with_bit_depth(entry, bits)?;
             }
 
-            let blocks = pcm_blocks_of(entry).filter(|_| counted);
+            // a Blu-ray's LPCM comes as PCM, and is cut as a WAV file's is
+            let blocks = pcm_blocks_of(entry);
             if let Some(blocks) = &blocks {
                 let block = Duration::from_nanos(blocks.block_nanos());
                 entry.set_default_duration(Some(block));
@@ -620,9 +650,10 @@ impl SoundClocks {
             }
 
             let clock = match (counted, framing, blocks) {
-                (true, _, Some(blocks)) => Clock::Blocked(blocks),
+                (_, _, Some(blocks)) => Clock::Blocked(blocks),
                 (true, Some(framing), None) => Clock::Counted {
                     framing,
+                    ffmpeg_ticks,
                     given: 0,
                     written: 0,
                 },
@@ -635,6 +666,7 @@ impl SoundClocks {
             left_out_bytes: vec![0; clocks.len()],
             clocks,
             framed,
+            end_tags,
         })
     }
 
@@ -643,12 +675,14 @@ impl SoundClocks {
     /// frames given.
     ///
     /// ffmpeg times a packet that holds no frame as a frame [measured].
-    /// `time` is held to the count of the packets ffmpeg wrote. The read
-    /// fails where it lies more than a millisecond from that count: the
-    /// file's frames do not follow its frame length
+    /// `time` is held to where ffmpeg times a packet after as many packets
+    /// as it wrote (`Framing::start_in_ffmpeg`). The read fails where it
+    /// lies more than a millisecond from there: the file's frames do not
+    /// follow its frame length
     pub(super) fn time_of(&self, place: usize, time: Duration) -> Result<Duration, MuxError> {
         let Some(Clock::Counted {
             framing,
+            ffmpeg_ticks,
             given,
             written,
         }) = self.clocks.get(place)
@@ -656,12 +690,12 @@ impl SoundClocks {
             return Ok(time);
         };
 
-        let at_written = framing.start_of(*written);
+        let at_written = framing.start_in_ffmpeg(*written, *ffmpeg_ticks);
         if time.abs_diff(at_written) > COUNT_HELD_TO {
             return Err(MuxError::Failed(format!(
                 "the source's frames do not follow its frame length of {} samples at {} Hz: \
-                 packet {written} lies at {time:?} in ffmpeg's stream, where {written} frames end \
-                 at {at_written:?}",
+                 packet {written} lies at {time:?} in ffmpeg's stream, where that frame length \
+                 puts it at {at_written:?}",
                 framing.samples, framing.rate
             )));
         }
@@ -727,16 +761,21 @@ impl SoundClocks {
     }
 
     /// Cuts `packet`, the next packet of the pipe's track at `place`, to the
-    /// whole frames in it (`cut_to_whole_frames`), times it as `time_of`
-    /// does, and counts it. A counted frame lasts what mkvmerge
+    /// whole frames in it (`cut_to_whole_frames`), and the tags at the end
+    /// of a FLAC file off it (`FlacEndTags::cut_off`). Times it as
+    /// `time_of` does, and counts it. A counted frame lasts what mkvmerge
     /// gives it
     pub(super) fn count(&mut self, place: usize, packet: &mut Packet<'_>) -> Result<(), MuxError> {
         self.cut_to_whole_frames(place, packet);
+        if let Some(Some(tags)) = self.end_tags.get_mut(place) {
+            tags.cut_off(packet)?;
+        }
         packet.time = self.time_of(place, packet.time)?;
         let Some(Clock::Counted {
             framing,
             given,
             written,
+            ..
         }) = self.clocks.get_mut(place)
         else {
             return Ok(());
@@ -764,9 +803,55 @@ impl SoundClocks {
         Ok(())
     }
 
+    /// Fails where a track's FLAC file ends with tags, and no packet of
+    /// ffmpeg's stream ended with the file's last bytes
+    /// (`FlacEndTags::check_cut`). The read checks it at the stream's end
+    pub(super) fn check_end_tags_cut(&self) -> Result<(), MuxError> {
+        let mut tags = self.end_tags.iter().flatten();
+
+        tags.try_for_each(FlacEndTags::check_cut)
+    }
+
     /// Whether the pipe's track at `place` is PCM, which is cut into blocks
     pub(super) fn cuts_blocks(&self, place: usize) -> bool {
         matches!(self.clocks.get(place), Some(Clock::Blocked(_)))
+    }
+
+    /// Takes `time` as where the output has the next packet of the pipe's
+    /// track at `place`, PCM (`PcmBlocks::time_next`). The track's label
+    /// is `label`. Fails where the packet lies more than half a millisecond
+    /// from the end of the PCM before it
+    pub(super) fn time_pcm(
+        &mut self,
+        place: usize,
+        time: Duration,
+        label: &str,
+    ) -> Result<(), MuxError> {
+        let Some(Clock::Blocked(blocks)) = self.clocks.get_mut(place) else {
+            return Ok(());
+        };
+
+        blocks.time_next(time).map_err(|off| {
+            MuxError::Failed(format!(
+                "the PCM of track {label} at {:.3} s lies {:.3} ms from the end of the PCM before \
+                 it, and the muxer keeps no gap in PCM",
+                time.as_secs_f64(),
+                off.as_secs_f64() * 1000.0
+            ))
+        })
+    }
+
+    /// Gives the PCM that a track of PCM holds as a short block next, where
+    /// `time`, the time of the pipe's next packet, lies more than a second
+    /// past the blocks the track has given (`PcmBlocks::end_held_behind`).
+    /// A packet of the track itself that lies so far is a gap. The gap
+    /// fails the read once the packet is timed (`time_pcm`)
+    pub(super) fn end_pcm_held_behind(&mut self, time: Duration) {
+        for clock in &mut self.clocks {
+            if let Clock::Blocked(blocks) = clock {
+                blocks.end_held_behind(time);
+            }
+        }
     }
 
     /// Takes `packet` of the pipe's track at `place`, PCM, into the

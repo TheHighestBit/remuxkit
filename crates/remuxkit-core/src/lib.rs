@@ -33,6 +33,9 @@ pub mod measure_child;
 pub(crate) mod mp4;
 pub(crate) mod mux;
 pub mod ops;
+pub(crate) mod opus_packet;
+#[cfg(test)]
+mod opus_packet_tests;
 pub mod plan;
 pub mod probe;
 pub(crate) mod raw_frames;
@@ -43,5 +46,8 @@ pub(crate) mod static_hdr10;
 #[doc(hidden)]
 pub mod testing;
 pub mod tools;
+pub(crate) mod vorbis_headers;
+#[cfg(test)]
+mod vorbis_headers_tests;
 pub mod warnings;
 pub(crate) mod watched;

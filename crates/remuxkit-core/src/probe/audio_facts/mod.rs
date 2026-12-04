@@ -1,6 +1,10 @@
 mod ac3;
+#[cfg(test)]
+mod ac3_facts_ahead_tests;
 mod dts;
 mod truehd;
+#[cfg(test)]
+mod truehd_with_ac3_tests;
 mod wavpack;
 
 use std::io::{self, Cursor};
@@ -8,7 +12,7 @@ use std::path::Path;
 
 use bitstream_io::{BigEndian, BitRead, BitReader};
 
-use super::types::{ExtendedSurround, FirstFrame, MediaInfo, SpatialAudio, Track};
+use super::types::{ExtendedSurround, FirstFrame, MediaInfo, SpatialAudio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudioFactsCodec {
@@ -102,42 +106,40 @@ pub(crate) fn starts_with_a_major_sync(bytes: &[u8], format: &str) -> bool {
     major_sync.is_some_and(|major_sync| truehd::starts_with_a_major_sync(bytes, major_sync))
 }
 
-/// The bytes of a bare TrueHD or MLP file's start that show whether it
-/// starts with an access unit that has a major sync
-const ACCESS_UNIT_START_BYTES: usize = 8;
+/// The bytes of a bare TrueHD or MLP file's start that the probe reads for
+/// AC-3 frames. A Blu-ray's TrueHD track holds an AC-3 frame every 32 ms
+const TRUEHD_START_BYTES: u64 = 64 * 1024;
 
-/// Sets whether the bare TrueHD or MLP file `input` starts with an access
-/// unit that has a major sync, on the file's sound track. `info` is the
-/// file's probe. A file of another format, or one that cannot be read, is
-/// left as it is.
+/// Sets whether the bare TrueHD or MLP file `input` holds AC-3 frames ahead
+/// of its access units or between them (`ContainerInfo::truehd_with_ac3`).
+/// `info` is the file's probe. A file of another format, or one that
+/// cannot be read, is left as it is.
 ///
-/// ffmpeg's parser passes over the bytes ahead of the first such unit. The
-/// first packet the probe reads shows none of them. A file of TrueHD with
-/// its AC-3 frames between the units starts with an AC-3 frame. ffmpeg's
-/// parser loses most of the units of such a file [measured].
+/// ffmpeg's parser loses most of the units of such a file [measured].
+/// mkvmerge writes its AC-3 frames as a track of their own.
 ///
 /// Must be called from within a tokio runtime
 pub(crate) async fn read_bare_truehd_start(info: &mut MediaInfo, input: &Path) {
     use tokio::io::AsyncReadExt as _;
 
     let format = info.container.format.as_deref().unwrap_or_default();
-    if truehd::major_sync_of_format(format).is_none() {
-        return;
-    }
-    let Ok(mut file) = tokio::fs::File::open(input).await else {
+    let Some(major_sync) = truehd::major_sync_of_format(format) else {
         return;
     };
-    let mut start = [0; ACCESS_UNIT_START_BYTES];
-    if file.read_exact(&mut start).await.is_err() {
+    let Ok(file) = tokio::fs::File::open(input).await else {
+        return;
+    };
+    let mut start = Vec::new();
+    if file
+        .take(TRUEHD_START_BYTES)
+        .read_to_end(&mut start)
+        .await
+        .is_err()
+    {
         return;
     }
 
-    let starts_with_a_frame = starts_with_a_major_sync(&start, format);
-    for track in &mut info.tracks {
-        if let Track::Audio(audio) = track {
-            audio.starts_with_a_frame = Some(starts_with_a_frame);
-        }
-    }
+    info.container.truehd_with_ac3 = truehd::holds_ac3_frames(&start, major_sync);
 }
 
 type Bits<'a> = BitReader<Cursor<&'a [u8]>, BigEndian>;
@@ -421,37 +423,6 @@ mod tests {
         let cut = |codec, frames: &[u8]| read_audio_facts(codec, &frames[..100]);
         assert!(!cut(AudioFactsCodec::Ac3, AC3_STEREO).starts_with_a_frame);
         assert!(!cut(AudioFactsCodec::Dts, DTS_HD_MA).starts_with_a_frame);
-    }
-
-    /// The probe reads the first bytes of a bare TrueHD or MLP file, since
-    /// ffmpeg's parser passes over what lies ahead of the first access unit
-    /// with a major sync. A file that starts with an AC-3 frame does not
-    /// start with such a unit. An MLP file starts with MLP's major sync. A
-    /// file of another format is not read
-    #[tokio::test]
-    async fn reads_whether_a_bare_truehd_file_starts_with_a_unit_that_has_a_major_sync() {
-        let dir = tempfile::tempdir().unwrap();
-        let ac3_frame = &AC3_STEREO[..ac3::syncframe_bytes(AC3_STEREO).unwrap()];
-        let cases = [
-            ("truehd", TRUEHD_ATMOS.to_vec(), Some(true)),
-            ("truehd", [ac3_frame, TRUEHD_ATMOS].concat(), Some(false)),
-            ("mlp", TRUEHD_ATMOS.to_vec(), Some(false)),
-            ("ac3", AC3_STEREO.to_vec(), None),
-        ];
-
-        for (n, (format, bytes, expected)) in cases.into_iter().enumerate() {
-            let path = dir.path().join(format!("{n}.{format}"));
-            std::fs::write(&path, bytes).unwrap();
-            let mut info = crate::testing::info(vec![crate::testing::audio(0)]);
-            info.container.format = Some(format.to_owned());
-
-            read_bare_truehd_start(&mut info, &path).await;
-
-            let Track::Audio(audio) = &info.tracks[0] else {
-                unreachable!();
-            };
-            assert_eq!(audio.starts_with_a_frame, expected, "case {n}");
-        }
     }
 
     /// A programme of a bed and objects, as an Atmos stream with a 5.1 bed

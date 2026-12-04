@@ -47,7 +47,7 @@ fn write_time(bytes: &mut [u8], time: u64) {
 /// three bits of its 14th byte (2.5.3). The system header, the padding
 /// stream and the second private stream have no PES header. ffmpeg's reader
 /// passes over a pack header, and so reads no SCR (`libavformat/mpeg.c`)
-fn later(vob: &[u8], ticks: u64) -> Vec<u8> {
+pub(super) fn later(vob: &[u8], ticks: u64) -> Vec<u8> {
     let mut moved = vob.to_vec();
     let mut at = 0;
     while at + 4 <= moved.len() {
@@ -77,7 +77,7 @@ fn later(vob: &[u8], ticks: u64) -> Vec<u8> {
 /// The fixture's program stream of a second of MPEG-2, AC-3 and MP2 moved
 /// `first` later, then a copy of the fixture moved `copy` later, written as
 /// `in.vob` in `dir`
-fn joined_program_stream(dir: &Path, first: Duration, copy: Duration) -> PathBuf {
+pub(super) fn joined_program_stream(dir: &Path, first: Duration, copy: Duration) -> PathBuf {
     let vob = std::fs::read(fixture_in(dir, "program-stream.vob")).unwrap();
     let ticks = |later: Duration| later.as_millis() as u64 * TICKS_PER_SECOND / 1000;
     let path = dir.join("in.vob");
@@ -106,14 +106,18 @@ fn program_stream_job(path: PathBuf) -> Mux {
 }
 
 /// The fixture lasts a second, and the copy of it starts 4 s after it does.
-/// Each track then steps about 3 s ahead
+/// Each track then steps about 3 s ahead. The fixture's sound ends more than
+/// a frame of its picture before the picture does, so the tracks' steps
+/// differ by more than a frame, and the step is not closed
 #[test]
-fn a_program_stream_whose_clock_steps_more_than_a_second_ahead_fails_by_name() {
+fn a_program_stream_whose_tracks_step_ahead_by_lengths_a_frame_apart_fails_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = stepping_program_stream(dir.path(), Duration::from_secs(4));
 
     match run(&program_stream_job(path)) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains("s ahead"), "{reason}"),
+        Err(MuxError::Failed(reason)) => {
+            assert!(reason.contains("another track steps"), "{reason}");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -246,9 +250,10 @@ fn entry_of(track_type: u64) -> TrackEntry {
 }
 
 /// In a program stream, a packet of sound or picture more than a second
-/// after the latest packet of its track fails the read. One a second after
-/// it does not. A subtitle track is not held to a step, and nor is a track
-/// of a file on another clock
+/// after the latest packet of its track fails the read where the track
+/// states no frame length. One a second after it does not. A subtitle
+/// track is not held to a step, and nor is a track of a file on another
+/// clock
 #[test]
 fn a_program_streams_sound_or_picture_is_held_to_a_step_of_a_second() {
     let entries = [entry_of(1), entry_of(2), entry_of(17)];
@@ -258,7 +263,7 @@ fn a_program_streams_sound_or_picture_is_held_to_a_step_of_a_second() {
         PipedClock::TransportStream,
         PipedClock::Own,
     ] {
-        let mut steps = StepsAhead::new(clock, &entries);
+        let mut steps = StepsAhead::new(clock, &entries, 0);
         for place in 0..entries.len() {
             let mut record = |time| steps.record_packet_time(place, time, "x");
             assert!(record(at(10)).is_ok());

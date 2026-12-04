@@ -1,13 +1,15 @@
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use super::piped_dovi::{needs_a_record_not_made, records_made_of_rpus};
+use super::piped_lpcm::{lpcm_encoders, lpcm_without_an_encoder};
+use super::piped_ogg::ogg_file_carried;
 use super::piped_picture::{carried_in_decode_order, shown_in_decode_order};
+use super::piped_rewritten_text::ssa_events_cannot_be_put_in_ffmpegs_order;
 use super::piped_sound::{frames_countable, sound_of, starts_without_a_frame};
 use super::piped_subtitles::piped_subtitles;
 use crate::mux::{PipedClock, Remuxing};
-use crate::probe::{
-    EndTag, FfprobeValue, MediaInfo, TextEncoding, Track, TrackCommon, TrackKind, member,
-};
+use crate::probe::{EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member};
 use crate::spec::RemuxSpec;
 
 /// The nanoseconds of a millisecond
@@ -34,6 +36,9 @@ struct PipedKind {
     input_options: &'static [&'static str],
     /// The clock of the file's times
     clock: PipedClock,
+    /// Whether the file is a bare MPEG-1 or MPEG-2 video stream, whose
+    /// frames the read times by their headers
+    bare_mpeg_video: bool,
 }
 
 impl PipedKind {
@@ -47,6 +52,7 @@ impl PipedKind {
             codecs_in_decode_order: &[],
             input_options: &[],
             clock: PipedClock::Own,
+            bare_mpeg_video: false,
         }
     }
 
@@ -60,13 +66,12 @@ impl PipedKind {
 }
 
 /// The codecs the pipe carries of a transport stream
-// TODO: VC-1. The pipe has its blocks at their decode times, as mkvmerge
-// writes them. The move puts the first of them before 0, where mkvmerge
-// writes them at 0
 const OF_A_TRANSPORT_STREAM: &[&str] = &[
     "h264",
     "hevc",
     "mpeg2video",
+    // at decode times (`DecodeTimes`)
+    "vc1",
     "ac3",
     "eac3",
     "dts",
@@ -76,6 +81,8 @@ const OF_A_TRANSPORT_STREAM: &[&str] = &[
     "dvb_subtitle",
     // in ADTS, through a scratch file (`adts::written_through_scratch`)
     "aac",
+    // decoded and written as PCM (`piped_lpcm`)
+    "pcm_bluray",
 ];
 
 /// ffmpeg's options for the read of a bare AC-3, E-AC-3 or DTS file.
@@ -111,13 +118,24 @@ const KINDS: &[PipedKind] = &[
     PipedKind::at_its_own_times("tta", &["tta"]),
     PipedKind::at_its_own_times("caf", &["alac"]),
     PipedKind::at_its_own_times("wv", &["wavpack"]),
-    PipedKind::at_its_own_times("wav", &["pcm_s16le", "pcm_s24le"]),
-    // TODO: Opus in Ogg. ffmpeg's stream has each packet but the first 1 ms
-    // later than mkvmerge's file has it
-    // TODO: Vorbis in Ogg. ffmpeg's stream has the first packet 3 ms before
-    // 0, and a file that starts before 0 is not carried
-    // TODO: FLAC in Ogg. mkvmerge writes most frames of an Ogg page at one
-    // time, the time of the page
+    // TODO: DTS in a WAV file. ffmpeg reads the DTS of IEC 61937 bursts in
+    // PCM as DTS, where mkvmerge writes the PCM
+    PipedKind::at_its_own_times(
+        "wav",
+        &[
+            "pcm_s16le",
+            "pcm_s24le",
+            "pcm_u8",
+            "pcm_s32le",
+            "pcm_f32le",
+            "pcm_f64le",
+            "ac3",
+        ],
+    ),
+    PipedKind {
+        clock: PipedClock::OggGranules,
+        ..PipedKind::at_its_own_times("ogg", &["opus", "flac", "vorbis"])
+    },
     PipedKind::at_its_own_times("srt", &["subrip"]),
     PipedKind::at_its_own_times("ass", &["ass"]),
     PipedKind::at_its_own_times("vobsub", &["dvd_subtitle"]),
@@ -141,8 +159,13 @@ const KINDS: &[PipedKind] = &[
     },
     // TODO: VP6, of which no file was at hand
     PipedKind::moved("flv", &["h264", "aac", "mp3", "flv1"]),
-    // TODO: bare MPEG-2, whose last reference frame `+genpts` times a field
-    // off where the stream has pulldown flags or field pictures
+    // The read times a bare stream's frames by their headers. ffmpeg's
+    // Matroska muxer stops at the first frame without `+genpts`
+    PipedKind {
+        input_options: &["-fflags", "+genpts"],
+        bare_mpeg_video: true,
+        ..PipedKind::at_its_own_times("mpegvideo", &["mpeg2video", "mpeg1video"])
+    },
 ];
 
 /// The kind of the file of `probe`, where ffmpeg's pipe carries it.
@@ -161,23 +184,38 @@ const KINDS: &[PipedKind] = &[
 /// RPU, and the plan makes one of profile 5 or 8 so too
 /// (`records_made_of_rpus`).
 ///
-/// Nor is a SubRip file in UTF-16. ffmpeg's reader of SubRip cuts each
-/// character that starts a line of such a file to its first byte
-/// (`ff_text_peek_r8`, `libavformat/subtitles.c`). The text it writes is
-/// then not UTF-8.
+/// Nor is an SSA or ASS script whose events cannot be put into the order
+/// ffmpeg reads them in (`ssa_events_cannot_be_put_in_ffmpegs_order`).
 ///
-/// Nor is an SSA or ASS script whose events are in an order that ffmpeg
-/// does not read them in (`first_event_field`). mkvmerge reads them by the
-/// script's `Format:` line.
+/// Nor is a SubRip file or a script in which the probe found a thing that
+/// ffmpeg's reader reads unlike mkvmerge's
+/// (`ContainerInfo::text_read_unlike_mkvmerge`).
 ///
 /// Nor is a WavPack file with a correction file beside it. mkvmerge writes
 /// each block of the correction file as a BlockAddition of the block it
 /// corrects. ffmpeg's stream holds the file alone.
 ///
 /// Nor is a WavPack file that ends with an ID3v1 tag. ffmpeg's read fails
-/// at the tag [measured]. Nor is a FLAC file that ends with an ID3v1 or an
-/// APE tag. ffmpeg's stream holds the tag in the file's last frame
-/// [measured]
+/// at the tag [measured].
+///
+/// Nor is a FLAC file that ends with a tag whose length the file's end
+/// does not state. ffmpeg's stream holds the tags at a FLAC file's end in
+/// the file's last frame [measured]. The read cuts off only tags whose
+/// length the probe read (`ContainerInfo::end_tag_bytes`).
+///
+/// Nor is a bare TrueHD file with AC-3 frames among its units
+/// (`ContainerInfo::truehd_with_ac3`). ffmpeg's parser loses most of its
+/// units [measured]. mkvmerge writes the AC-3 frames as a track of their
+/// own.
+///
+/// Nor is an Ogg file of more than one stream, one with a hole, one that
+/// starts late, one with a cover picture, or one whose comments name
+/// chapters or a language that is no code (`ogg_file_carried`).
+///
+/// Nor is a bare MPEG-1 or MPEG-2 video stream that does not start with a
+/// sequence header and an I picture. ffmpeg's stream leaves out each
+/// picture ahead of the first I picture. mkvmerge leaves out such a P
+/// picture and keeps such a B picture [measured]
 fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
     let container = &probe.container;
     let names = container.format.as_deref()?;
@@ -203,14 +241,12 @@ fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
         return None;
     }
 
-    // TODO: SubRip in UTF-16, once ffmpeg's reader keeps each character whole
-    if kind.format == "srt" && container.text_encoding == Some(TextEncoding::Utf16) {
+    if ssa_events_cannot_be_put_in_ffmpegs_order(probe) {
         return None;
     }
 
-    // TODO: a script whose events are in another order, once the muxer
-    // reads them by the script's Format line
-    if kind.format == "ass" && container.ssa_events_reordered {
+    // TODO: text that ffmpeg's reader reads unlike mkvmerge's, once remuxkit reads the text itself
+    if container.text_read_unlike_mkvmerge.is_some() {
         return None;
     }
 
@@ -226,9 +262,27 @@ fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
         return None;
     }
 
-    // TODO: FLAC that ends with a tag, once the read cuts the tag off the
-    // file's last frame
-    if kind.format == "flac" && container.end_tag.is_some() {
+    // TODO: FLAC that ends with a tag of no stated length, once the read
+    // finds where the file's last frame ends
+    let end_tag_unsized = container.end_tag.is_some() && container.end_tag_bytes.is_none();
+    if kind.format == "flac" && end_tag_unsized {
+        return None;
+    }
+
+    // TODO: TrueHD with AC-3 frames among its units, once the read writes
+    // them as a track of their own
+    if kind.format == "truehd" && container.truehd_with_ac3 {
+        return None;
+    }
+
+    if kind.format == "ogg" && !ogg_file_carried(probe) {
+        return None;
+    }
+
+    // TODO: a bare MPEG-1 or MPEG-2 stream that starts ahead of its first I
+    // picture. ffmpeg's stream leaves out the pictures ahead of it, and
+    // mkvmerge keeps the B pictures among them
+    if kind.bare_mpeg_video && !container.mpeg_video_starts_at_an_i_picture {
         return None;
     }
 
@@ -259,6 +313,7 @@ pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
         && starts_from_0
         && countable
         && !starts_without_a_frame(probe, common)
+        && !lpcm_without_an_encoder(common)
 }
 
 /// `ticks` of `num`/`den` seconds each in whole milliseconds, to the
@@ -356,7 +411,7 @@ pub(super) fn remuxing(
     Remuxing {
         path: path.to_owned(),
         input_options: options.iter().map(|option| (*option).to_owned()).collect(),
-        codecs: Vec::new(),
+        codecs: lpcm_encoders(spec, probe, source),
         moved_nanos: moved_nanos(spec, probe, source),
         starts_nanos: nanos(starts),
         ends_nanos: lasts.map(|lasts| nanos(starts + lasts)),
@@ -366,5 +421,8 @@ pub(super) fn remuxing(
         dolby_vision: records_made_of_rpus(spec, probe, source),
         clock: kind_of(probe).map_or(PipedClock::Own, |kind| kind.clock),
         in_decode_order,
+        text_copy: None,
+        bare_mpeg_video: kind_of(probe).is_some_and(|kind| kind.bare_mpeg_video),
+        ogg_packets: container.ogg.and_then(|ogg| NonZeroU64::new(ogg.packets)),
     }
 }

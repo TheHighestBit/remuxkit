@@ -56,22 +56,37 @@ mod patch_gpu_stream;
 mod piped;
 #[cfg(test)]
 mod piped_aac_tests;
+#[cfg(test)]
+mod piped_bare_picture_tests;
 mod piped_dovi;
 #[cfg(test)]
 mod piped_dovi_tests;
 #[cfg(test)]
 mod piped_kinds_tests;
+#[cfg(test)]
+mod piped_left_sound_tests;
+mod piped_lpcm;
+mod piped_ogg;
+#[cfg(test)]
+mod piped_ogg_tests;
 mod piped_picture;
 #[cfg(test)]
 mod piped_picture_tests;
+mod piped_rewritten_text;
+#[cfg(test)]
+mod piped_rewritten_text_tests;
 mod piped_sound;
 #[cfg(test)]
 mod piped_sound_tests;
+#[cfg(test)]
+mod piped_streams_tests;
 #[cfg(test)]
 mod piped_subtitle_tests;
 pub(crate) mod piped_subtitles;
 #[cfg(test)]
 mod piped_tests;
+#[cfg(test)]
+mod piped_text_read_tests;
 pub(crate) mod positions;
 pub(crate) mod remux;
 pub(crate) mod rewrite;

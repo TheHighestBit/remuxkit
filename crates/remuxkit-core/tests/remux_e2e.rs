@@ -1640,6 +1640,66 @@ async fn a_file_of_sound_alone_is_written_by_the_muxer_frame_by_frame() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A bare DTS file at 44.1 kHz goes through the probe, the plan, ffmpeg's
+/// pipe and the muxer, and verifies. Each of its frames of 512 samples
+/// (ETSI TS 102 114) lies at its count of frames from 0. ffmpeg's stream
+/// has frame 129 1.29 ms early: it times the file in ticks of 90 kHz, and
+/// cuts each frame's 1044.90 ticks down to 1044 (`libavformat/rawdec.c`).
+/// The entry states the DefaultDuration that mkvmerge states: one frame,
+/// 11,609,977 ns to the nearest nanosecond
+#[tokio::test]
+async fn a_bare_dts_file_at_44_1_khz_is_written_by_the_muxer_at_its_frames_count() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("sound-alone-44-1");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-sound/tone-44100.dts");
+    let input = dir.join("in.dts");
+    std::fs::copy(fixture, &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let lasts = written.tracks()[0].default_duration();
+    assert_eq!(lasts, Some(Duration::from_nanos(11_609_977)));
+    let scale = u128::from(written.info().timestamp_scale);
+    let mut frames = 0;
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        let counted = frames * 512 * 1_000_000_000 / 44_100;
+        let off = packet.time.as_nanos().abs_diff(counted);
+        assert!(
+            off <= scale / 2,
+            "frame {frames} lies {off} ns from its count"
+        );
+        frames += 1;
+    }
+    assert_eq!(frames, 130);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A SubRip file whose text is in Windows-1252 goes through ffmpeg's pipe
 /// into remuxkit's muxer. The probe says the text is not UTF-8, the plan
 /// warns that it is read as Windows-1252, and the output holds the cues in
@@ -1882,10 +1942,9 @@ async fn a_transport_stream_with_aac_is_written_through_a_scratch_file_and_verif
 
 /// A bare AC-3 file goes through the probe, the plan, ffmpeg's pipe and
 /// the muxer. The bytes after its last frame are left out, and the job
-/// warns of how many there were. A file with bytes ahead of its first frame
-/// keeps mkvmerge: ffmpeg gives those bytes as a packet of their own, and
-/// the probe finds no frame at the start of the track [measured]. Each
-/// output holds the tone's frames and nothing else, as mkvmerge writes
+/// warns of how many there were. So are the bytes ahead of the first frame
+/// of another file, which ffmpeg gives as a packet of their own [measured].
+/// Each output holds the tone's frames and nothing else, as mkvmerge writes
 /// them, and verifies
 #[tokio::test]
 async fn bytes_of_an_ac3_file_that_hold_no_frame_are_left_out_as_mkvmerge_leaves_them_out() {
@@ -1913,9 +1972,9 @@ async fn bytes_of_an_ac3_file_that_hold_no_frame_are_left_out_as_mkvmerge_leaves
         .take(500)
         .collect();
 
-    for (name, file, by_the_muxer) in [
-        ("after.ac3", [&frames[..], &no_frame].concat(), true),
-        ("ahead.ac3", [&no_frame[..], &frames].concat(), false),
+    for (name, file) in [
+        ("after.ac3", [&frames[..], &no_frame].concat()),
+        ("ahead.ac3", [&no_frame[..], &frames].concat()),
     ] {
         let input = dir.join(name);
         std::fs::write(&input, file).unwrap();
@@ -1937,17 +1996,12 @@ async fn bytes_of_an_ac3_file_that_hold_no_frame_are_left_out_as_mkvmerge_leaves
         );
         let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
         let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
-        assert_eq!(
-            muxing_app.starts_with("muxkit "),
-            by_the_muxer,
-            "{name}: {muxing_app}"
-        );
+        assert!(muxing_app.starts_with("muxkit "), "{name}: {muxing_app}");
         let warned = |event: &JobEvent| match event {
             JobEvent::Warning(warning) => warning.contains("500 bytes"),
             _ => false,
         };
         assert!(events.iter().any(warned), "{name}: {events:?}");
-        // mkvmerge laces the frames of its blocks
         let mut written_frames = Vec::new();
         while let Some((_, packet)) = written.next_packet().unwrap() {
             written_frames.extend(packet.frames.iter().map(<[u8]>::to_vec));
@@ -2217,6 +2271,411 @@ async fn a_bare_h264_stream_is_written_by_the_muxer_and_verifies() {
         let millis = (k as u64 * 41_708_332 + 500_000) / 1_000_000;
         assert_eq!(*time, Duration::from_millis(millis), "frame {k}");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A SubRip file in UTF-16 borrowed beside a film goes through the probe,
+/// the plan, ffmpeg's pipe of a copy of its text in UTF-8, and the muxer.
+/// Each cue is whole in UTF-8, with mkvmerge's line ends and without the
+/// coordinates of its time line, as mkvmerge writes the file [measured].
+/// The copy is gone after the job
+#[tokio::test]
+async fn a_subrip_file_in_utf16_borrowed_beside_a_film_is_written_by_the_muxer() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::probe::TextEncoding;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("subrip-utf16");
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let subs = dir.join("subs.srt");
+    let cues = "1\r\n00:00:00,500 --> 00:00:01,000 X1:10 X2:20 Y1:30 Y2:40\r\n\
+                \u{E4}rger \u{20AC}\r\n\u{65E5}\u{672C} line\r\n\r\n\
+                2\r\n00:00:01,200 --> 00:00:01,800\r\n\u{C9}t\u{E9}\r\n";
+    let units = cues.encode_utf16().flat_map(u16::to_le_bytes);
+    let in_utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(units).collect();
+    std::fs::write(&subs, in_utf16).unwrap();
+    let probes = [
+        probe::probe_with(&tools, &input).await.unwrap(),
+        probe::probe_with(&tools, &subs).await.unwrap(),
+    ];
+    assert_eq!(probes[1].container.format.as_deref(), Some("srt"));
+    assert_eq!(probes[1].container.text_encoding, Some(TextEncoding::Utf16));
+    let output = dir.join("out.mkv");
+    let mut spec = RemuxSpec::keeping_all(&probes[0], input.clone(), output.clone());
+    spec.extras = vec![subs];
+    borrow_all(&mut spec, 1, &probes[1]);
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let mut cues_out = Vec::new();
+    while let Some((number, packet)) = written.next_packet().unwrap() {
+        if number == 4 {
+            let text = packet.frames.iter().collect::<Vec<_>>().concat();
+            cues_out.push((packet.time, String::from_utf8(text).unwrap()));
+        }
+    }
+    let cue = |millis, text: &str| (Duration::from_millis(millis), text.to_owned());
+    assert_eq!(
+        cues_out,
+        [
+            cue(500, "\u{E4}rger \u{20AC}\r\n\u{65E5}\u{672C} line"),
+            cue(1200, "\u{C9}t\u{E9}"),
+        ]
+    );
+    // the input, the extra and the output
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Ogg file of Opus goes through the probe, the plan, ffmpeg's pipe and
+/// the muxer, and verifies. libopus writes packets of 20 ms, and packet `n`
+/// lies at `n` × 20 ms, as mkvmerge times it. A second at 48 kHz and the
+/// pre-skip are padded out to 51 packets, so the last block states its
+/// DiscardPadding. The DATE comment is a tag DATE_RECORDED, as mkvmerge
+/// writes it
+#[tokio::test]
+async fn an_ogg_file_of_opus_is_written_by_the_muxer_packet_by_packet() {
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("ogg-opus");
+    let input = dir.join("in.opus");
+    let input_text = input.to_string_lossy().into_owned();
+    let sine = "sine=frequency=440:sample_rate=48000:duration=1";
+    let encode = [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        sine,
+        "-ac",
+        "2",
+        "-c:a",
+        "libopus",
+        "-metadata",
+        "DATE=2001",
+        "-f",
+        "ogg",
+    ];
+    testing::run_tool(&tools.ffmpeg, &[&encode[..], &[&input_text]].concat());
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("ogg"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let uid = written.tracks()[0].uid().unwrap();
+    let tags = written.tags().unwrap().simple_tags_of_track(uid);
+    assert!(
+        tags.contains(&("DATE_RECORDED".to_owned(), "2001".to_owned())),
+        "{tags:?}"
+    );
+    let scale = u128::from(written.info().timestamp_scale);
+    let mut packets = Vec::new();
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        let counted = packets.len() as u128 * 20_000_000;
+        let off = packet.time.as_nanos().abs_diff(counted);
+        assert!(
+            off <= scale / 2,
+            "packet {} lies {off} ns from its count",
+            packets.len()
+        );
+        packets.push(packet.discard_padding);
+    }
+    assert_eq!(packets.len(), 51);
+    assert!(packets.last().unwrap().is_some_and(|padding| padding > 0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Blu-ray's LPCM of 16 bits goes through the probe, the plan, ffmpeg's
+/// pipe and the muxer, beside AC-3 that is copied. The probe reads the
+/// sample format ffmpeg's decoder gives, and the pipe writes the LPCM as
+/// PCM. mkvmerge writes it as `A_PCM/INT/LIT` in blocks of 40 ms, the
+/// samples little-endian [measured]. A packet of LPCM holds a header of 4
+/// bytes, which states stereo (3), 48 kHz (1) and 16 bits (1), and the
+/// samples big-endian (`libavcodec/pcm-bluray.c`)
+#[tokio::test]
+async fn a_bluray_transport_stream_with_lpcm_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::testing::{
+        TS_AC3, TS_LPCM, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TsStream, TsUnit,
+        ffmpeg_to_file, hdmv_mpeg_ts,
+    };
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("bluray-lpcm");
+    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
+    let ac3 = ffmpeg_to_file(
+        &dir,
+        "tone.ac3",
+        &[
+            "-f", "lavfi", "-i", tone, "-ac", "2", "-c:a", "ac3", "-b:a", "192k", "-f", "ac3",
+        ],
+    );
+    let bytes = std::fs::read(ac3).unwrap();
+    let start = 10 * TS_TICKS_PER_SECOND;
+    let ac3 = TsStream {
+        pid: 0x1101,
+        stream_type: TS_AC3,
+        stream_id: TS_PRIVATE_STREAM_1,
+        language: None,
+        units: (bytes.chunks(768).enumerate())
+            .map(|(n, frame)| TsUnit::at(start + n as u64 * 2880, frame.to_vec()))
+            .collect(),
+    };
+    // packets of 5 ms, 240 samples of each channel, 450 ticks apart
+    let sample = |channel: usize, n: usize| (channel as i16 + 1) * 1000 + (n % 500) as i16;
+    let packet = |first: usize| {
+        let mut out = vec![0x03, 0xC0, 3 << 4 | 1, 1 << 6];
+        for n in first..first + 240 {
+            out.extend(
+                [0, 1]
+                    .map(|channel| sample(channel, n).to_be_bytes())
+                    .concat(),
+            );
+        }
+        out
+    };
+    let lpcm = TsStream {
+        pid: 0x1100,
+        stream_type: TS_LPCM,
+        stream_id: TS_PRIVATE_STREAM_1,
+        language: None,
+        units: (0..200)
+            .map(|n| TsUnit::at(start + n as u64 * 450, packet(n * 240)))
+            .collect(),
+    };
+    let input = dir.join("in.m2ts");
+    std::fs::write(&input, hdmv_mpeg_ts(&[lpcm, ac3])).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let codec_id = written.tracks()[0]
+        .child(muxkit::id::CODEC_ID)
+        .map(<[u8]>::to_vec);
+    assert_eq!(codec_id.as_deref(), Some(&b"A_PCM/INT/LIT"[..]));
+    let mut blocks = Vec::new();
+    let mut pcm = Vec::new();
+    while let Some((number, packet)) = written.next_packet().unwrap() {
+        if number == 1 {
+            blocks.push(packet.time);
+            pcm.extend(packet.frames.iter().flatten().copied());
+        }
+    }
+    // to the millisecond: the output counts in the ticks of its sound
+    let millis = |time: &Duration| (time.as_micros() + 500) / 1000;
+    let expected: Vec<u128> = (0..25).map(|n| 40 * n).collect();
+    assert_eq!(blocks.iter().map(millis).collect::<Vec<_>>(), expected);
+    let samples = (0..48_000).flat_map(|n| [sample(0, n), sample(1, n)]);
+    let expected: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+    assert!(pcm == expected, "the samples differ");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bare MPEG-2 stream goes through the probe, the plan, ffmpeg's pipe and
+/// the muxer. The probe reads that it starts with a sequence header and an
+/// I picture. The fixture's 13 frames at 30000/1001 a second are flagged
+/// for 3:2 pulldown. A frame that repeats its first field lasts three
+/// fields, 50050000 ns, and the others two, 33366666 ns. In the order they
+/// are shown, by their temporal_reference, each lies where the one before
+/// ends. In the order they are decoded they lie at the milliseconds below,
+/// as mkvmerge writes them [measured, mkvmerge v100]
+#[tokio::test]
+async fn a_bare_mpeg2_stream_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("bare-mpeg2");
+    let input = dir.join("in.m2v");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-pictures/pulldown.m2v");
+    std::fs::copy(fixture, &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("mpegvideo"));
+    assert!(info.container.mpeg_video_starts_at_an_i_picture);
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let entry = written.tracks()[0].clone();
+    assert_eq!(entry.child(muxkit::id::CODEC_ID), Some(&b"V_MPEG2"[..]));
+    let lasts = entry.default_duration();
+    assert_eq!(lasts, Some(Duration::from_nanos(33_366_666)));
+    let mut times = Vec::new();
+    let mut stated = Vec::new();
+    let mut keyframes = Vec::new();
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        if packet.keyframe {
+            keyframes.push(times.len());
+        }
+        times.push(packet.time);
+        stated.push(packet.keep_duration.then_some(packet.duration).flatten());
+    }
+    let millis = [0, 133, 50, 83, 250, 167, 217, 384, 300, 334, 500, 417, 467];
+    assert_eq!(times, millis.map(Duration::from_millis));
+    assert_eq!(keyframes, [0, 10]);
+    let three_fields = Some(Duration::from_millis(50));
+    let repeats = [0, 3, 4, 5, 9, 10, 11];
+    let expected: Vec<Option<Duration>> = (0..13)
+        .map(|k| three_fields.filter(|_| repeats.contains(&k)))
+        .collect();
+    assert_eq!(stated, expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Ogg file of Vorbis goes through the probe, the plan, ffmpeg's pipe and
+/// the muxer, and verifies. The fixture holds 72 packets (`tests/fixtures/
+/// README.md`, "Piped Ogg"). mkvmerge's packet 0 lies at 0, and no block
+/// states a DiscardPadding. The last block states its duration
+#[tokio::test]
+async fn an_ogg_file_of_vorbis_is_written_by_the_muxer_packet_by_packet() {
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("ogg-vorbis");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-ogg/clicks.ogg");
+    let input = dir.join("in.ogg");
+    std::fs::copy(fixture, &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("ogg"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let mut packets = Vec::new();
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        assert_eq!(packet.discard_padding, None);
+        packets.push((packet.time, packet.duration));
+    }
+    assert_eq!(packets.len(), 72);
+    assert_eq!(packets[0].0, std::time::Duration::ZERO);
+    assert!(
+        packets.last().unwrap().1.is_some(),
+        "the last block's duration"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -668,7 +668,7 @@ pub(crate) async fn verify(
             None => Found::Missing,
             Some(0) => Found::Empty,
             Some(_) => match probe::probe_with(tools, path).await {
-                Ok(file) => Found::Probed(file),
+                Ok(file) => Found::Probed(Box::new(file)),
                 Err(_) => Found::Unreadable,
             },
         };
@@ -975,7 +975,7 @@ enum Found {
     Empty,
     /// The probe could not read it
     Unreadable,
-    Probed(MediaInfo),
+    Probed(Box<MediaInfo>),
 }
 
 /// The kind of `track` and the ffprobe codec name of its extraction. The
@@ -1181,6 +1181,11 @@ mod tests {
         let mut track = common(4);
         track.codec_id = Some(codec_id.to_owned());
         (track, TrackSelection::keeping(&subtitle(4)).unwrap())
+    }
+
+    /// What the driver found at a path that `file` probed as
+    fn found_probed(file: MediaInfo) -> Found {
+        Found::Probed(Box::new(file))
     }
 
     #[test]
@@ -1704,7 +1709,7 @@ mod tests {
         assert_eq!(check(Found::Empty), diverged("(empty)"));
         assert_eq!(check(Found::Unreadable), diverged("(unreadable)"));
         assert_eq!(
-            check(Found::Probed(info(vec![coded(subtitle(0), "subrip")]))),
+            check(found_probed(info(vec![coded(subtitle(0), "subrip")]))),
             None
         );
         assert_eq!(
@@ -1713,7 +1718,7 @@ mod tests {
                 TrackKind::Subtitle,
                 "text",
                 None,
-                Found::Probed(info(vec![coded(subtitle(0), "subrip")])),
+                found_probed(info(vec![coded(subtitle(0), "subrip")])),
                 &HdrMetadataFiles::new()
             ),
             None,
@@ -1725,23 +1730,23 @@ mod tests {
                 TrackKind::Audio,
                 "pcm_s16be",
                 None,
-                Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")])),
+                found_probed(info(vec![coded(audio(common(0)), "pcm_s16le")])),
                 &HdrMetadataFiles::new()
             ),
             None
         );
         assert!(!same_codec("subrip", "text"), "one way only");
         assert_eq!(
-            check(Found::Probed(info(vec![coded(subtitle(0), "ass")]))),
+            check(found_probed(info(vec![coded(subtitle(0), "ass")]))),
             diverged("subtitle (ass)")
         );
         assert_eq!(
-            check(Found::Probed(info(vec![coded(audio(common(0)), "ac3")]))),
+            check(found_probed(info(vec![coded(audio(common(0)), "ac3")]))),
             diverged("audio (ac3)")
         );
-        assert_eq!(check(Found::Probed(info(vec![]))), diverged("no tracks"));
+        assert_eq!(check(found_probed(info(vec![]))), diverged("no tracks"));
         assert_eq!(
-            check(Found::Probed(info(vec![
+            check(found_probed(info(vec![
                 video(0),
                 coded(subtitle(1), "subrip")
             ]))),
@@ -1789,7 +1794,7 @@ mod tests {
                 el_units: false,
                 rpus_in_access_unit: 1,
             });
-            Found::Probed(file)
+            found_probed(file)
         };
         let matroska = crate::testing::matroska_info(Vec::new()).container;
         let check = |intents: Option<&Intents>, found: Found| {
@@ -1843,7 +1848,7 @@ mod tests {
                 hdr10,
                 ..BitstreamInfo::default()
             });
-            Found::Probed(file)
+            found_probed(file)
         };
         let matroska = crate::testing::matroska_info(Vec::new()).container;
         let check = |found: Found| {
@@ -1891,7 +1896,7 @@ mod tests {
                 TrackKind::Audio,
                 "flac",
                 Some(Made::Encoded(encode, &source)),
-                Found::Probed(file),
+                found_probed(file),
                 &HdrMetadataFiles::new(),
             )
             .map(|d| d.to_string())
@@ -1938,7 +1943,7 @@ mod tests {
                 TrackKind::Video,
                 "hevc",
                 Some(made_from(&intents, &source, &matroska)),
-                Found::Probed(file),
+                found_probed(file),
                 &HdrMetadataFiles::new(),
             )
             .map(|d| d.to_string())

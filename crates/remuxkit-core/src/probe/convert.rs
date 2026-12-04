@@ -26,11 +26,22 @@ impl From<RawFormat> for ContainerInfo {
             // later
             text_encoding: None,
             ssa_events_reordered: false,
+            ssa_events_rewritable: false,
+            text_read_unlike_mkvmerge: None,
             // from the probe's own read of a file of sound, set later
             end_tag: None,
+            end_tag_bytes: None,
+            truehd_with_ac3: false,
             correction_file: false,
             // from the probe's own read of a bare H.264 stream, set later
             h264_first_sps: None,
+            // from the streams, set later
+            attached_pictures: false,
+            // from the probe's own read of an Ogg file, set later
+            ogg: None,
+            // from the probe's own read of a bare MPEG-1 or MPEG-2 video
+            // stream, set later
+            mpeg_video_starts_at_an_i_picture: false,
         }
     }
 }

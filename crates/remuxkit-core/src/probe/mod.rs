@@ -7,6 +7,8 @@ pub mod details;
 #[cfg(test)]
 mod details_tests;
 pub mod display;
+#[cfg(test)]
+mod end_tag_bytes_tests;
 mod ffprobe_object;
 mod level;
 mod matroska_identity;
@@ -20,9 +22,26 @@ mod mp4_mkvmerge_reading_tests;
 mod mp4_tracks;
 #[cfg(test)]
 mod mp4_tracks_tests;
+mod mpeg_video_start;
+#[cfg(test)]
+mod mpeg_video_start_tests;
+mod ogg_comments;
+#[cfg(test)]
+mod ogg_comments_tests;
+mod ogg_pages;
+#[cfg(test)]
+mod ogg_pages_tests;
 mod sound_file_extras;
 #[cfg(test)]
 mod sound_file_extras_tests;
+mod ssa_event_lines;
+#[cfg(test)]
+mod ssa_event_lines_tests;
+mod subrip_timing_lines;
+#[cfg(test)]
+mod subrip_timing_lines_tests;
+#[cfg(test)]
+mod text_copy_facts_tests;
 mod text_encoding;
 #[cfg(test)]
 mod text_encoding_tests;
@@ -46,7 +65,12 @@ pub use types::*;
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
 use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
-use sound_file_extras::{has_correction_file, read_end_tag};
+use mpeg_video_start::read_mpeg_video_start;
+pub(crate) use ogg_comments::{Comment, comments_of_header};
+pub(crate) use ogg_pages::first_packets_of_file;
+use ogg_pages::read_ogg_facts;
+pub(crate) use sound_file_extras::end_tags_of_file;
+use sound_file_extras::{has_correction_file, read_end_tag, read_end_tag_bytes};
 use text_encoding::read_text_facts;
 
 use std::path::{Path, PathBuf};
@@ -95,13 +119,18 @@ const UNFINISHED_READ: &str = "the read did not finish";
 ///   once more there, without its edit list (`first_kept_frame`).
 /// - An IVF file's frame times give its length and its bit rate.
 /// - A file of text subtitles is read for how its text is encoded, and a
-///   script for the order of its events' fields.
+///   script for the order of its events' fields. Both are read for what
+///   ffmpeg's reader reads unlike mkvmerge's.
 /// - A FLAC or WavPack file is read for the tag it ends with. A WavPack
 ///   file's correction file is looked for beside it.
 /// - A bare TrueHD or MLP file is read for whether it starts with an access
 ///   unit that has a major sync.
 /// - A bare H.264 stream is read for what its first SPS says of its
 ///   pictures.
+/// - An Ogg file's pages are read for its logical streams and for a missing
+///   page, and its first stream's comments for chapters.
+/// - A bare MPEG-1 or MPEG-2 video stream is read for whether it starts
+///   with a sequence header and an I picture.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -189,10 +218,19 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     let text = read_text_facts(input, &info.container).await;
     info.container.text_encoding = text.encoding;
     info.container.ssa_events_reordered = text.ssa_events_reordered;
+    info.container.ssa_events_rewritable = text.ssa_events_rewritable;
+    info.container.text_read_unlike_mkvmerge = text.read_unlike_mkvmerge;
     info.container.end_tag = read_end_tag(input, &info.container).await;
+    info.container.end_tag_bytes = read_end_tag_bytes(input, &info.container).await;
     info.container.correction_file = has_correction_file(input, &info.container).await;
     audio_facts::read_bare_truehd_start(&mut info, input).await;
     info.container.h264_first_sps = read_h264_first_sps(input, &info.container).await;
+    // the planner takes an Ogg file of one track alone
+    if info.tracks.len() == 1 {
+        info.container.ogg = read_ogg_facts(input, &info.container).await;
+    }
+    info.container.mpeg_video_starts_at_an_i_picture =
+        read_mpeg_video_start(input, &info.container).await;
 
     Ok(info)
 }
@@ -684,6 +722,7 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
         .filter(|s| convert::statistics_stale(s, duration, writing_app))
         .for_each(convert::drop_statistics);
     let mkvmerge_reads = mkvmerge::reads(raw.format.format_name.as_deref(), &raw.streams);
+    let attached_pictures = raw.streams.iter().any(|s| s.disposition.attached_pic != 0);
     let mut objects = stream_objects(json).into_iter();
     let streams = raw
         .streams
@@ -693,6 +732,7 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
     Ok(MediaInfo {
         container: ContainerInfo {
             mkvmerge_reads,
+            attached_pictures,
             ..raw.format.into()
         },
         // ffprobe presents attachments as streams, so we throw those away.

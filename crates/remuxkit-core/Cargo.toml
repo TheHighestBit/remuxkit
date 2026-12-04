@@ -50,6 +50,9 @@ memchr = "2.8"
 # Reads the parameter sets, the slice headers and the SEI of a bare H.264
 # stream
 h264-reader = "0.9"
+# The version dolby_vision pulls. The read checks the CRC-16 that ends a
+# FLAC frame
+crc = "3.4.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }

@@ -471,6 +471,9 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
         if remuxing.scratch.is_some() {
             line.push_str(", through a scratch file");
         }
+        if remuxing.text_copy.is_some() {
+            line.push_str(", from a copy of its text");
+        }
         lines.push(line);
     }
 

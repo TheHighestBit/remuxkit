@@ -4,9 +4,9 @@ use std::sync::atomic::AtomicBool;
 use muxkit::SourceTrack;
 
 use super::extract;
-use super::ogg::VorbisHeaders;
 use super::test_streams::{goldens, ogg_pages, tracks_of};
 use crate::testing::{self, run_tool};
+use crate::vorbis_headers::VorbisHeaders;
 
 /// The MD5 of the audio ffmpeg decodes from `file`, as 16-bit samples.
 /// The samples a container says to leave out are kept

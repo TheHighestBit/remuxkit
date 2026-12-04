@@ -6,6 +6,7 @@ use super::ssa::{
     FirstEventField, first_event_field, ssa_codec_id, ssa_event_as_mkvmerge_writes_it,
     ssa_header_as_mkvmerge_writes_it,
 };
+use super::ssa_event_order::with_the_scripts_format_lines;
 use super::subrip::subrip_cue_as_mkvmerge_writes_it;
 use super::vobsub::vobsub_display_time;
 use super::windows_1252::utf8_of_windows_1252;
@@ -41,23 +42,30 @@ impl SubtitlesAhead {
     /// The rules of `file`. `entries` are the entries of its tracks as the
     /// output takes them. A script's entry takes mkvmerge's CodecID and
     /// CodecPrivate. Fails for a script whose events ffmpeg reads in
-    /// another order of fields (`first_event_field`)
+    /// another order of fields (`first_event_field`).
+    ///
+    /// `format_lines` are the script's own `Format:` lines of `[Events]`,
+    /// where ffmpeg read a copy with lines in its order in their place. The
+    /// CodecPrivate holds the script's own lines, as mkvmerge writes it
     pub(super) fn new(
         file: PipedSubtitles,
         entries: &mut [TrackEntry],
+        format_lines: &[Vec<u8>],
     ) -> Result<SubtitlesAhead, String> {
         let mut first = FirstEventField::Layer;
         if let PipedSubtitles::Ssa { windows_1252 } = file {
             for entry in entries {
                 let written = entry.codec_private().unwrap_or_default();
-                let header = match windows_1252 {
-                    true => utf8_of_windows_1252(written),
-                    false => written.to_vec(),
+                let as_utf8 = |text: &[u8]| match windows_1252 {
+                    true => utf8_of_windows_1252(text),
+                    false => text.to_vec(),
                 };
+                let header = as_utf8(written);
+                let own = as_utf8(&with_the_scripts_format_lines(written, format_lines));
                 first = first_event_field(&header)?;
                 let codec_id = ssa_codec_id(&header);
                 entry.set_child(id::CODEC_ID, Some(codec_id.as_bytes()));
-                let private = ssa_header_as_mkvmerge_writes_it(&header);
+                let private = ssa_header_as_mkvmerge_writes_it(&own);
                 entry.set_child(id::CODEC_PRIVATE, Some(&private));
             }
         }

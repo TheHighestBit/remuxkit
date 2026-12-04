@@ -7,6 +7,9 @@ mod mp4_boxes;
 mod mp4_edit_shapes;
 mod mp4_entries;
 mod mpeg_ts;
+mod mpeg_video;
+mod ogg_pages;
+mod vc1;
 mod vobsub;
 
 use std::collections::BTreeMap;
@@ -60,9 +63,18 @@ pub use mpeg_ts::{
     TsUnit, hdmv_mpeg_ts, mpeg_ts,
 };
 pub use mpeg_ts::{TS_ADTS_AAC, TS_AUDIO_STREAM};
+pub use mpeg_ts::{TS_LPCM, TS_VC1};
+pub use mpeg_video::{
+    MPEG_23_976, MPEG_25, MPEG_29_97, MPEG_50, MPEG_59_94, MPEG_B_PICTURE, MPEG_BOTTOM_FIELD,
+    MPEG_FRAME, MPEG_I_PICTURE, MPEG_P_PICTURE, MPEG_SEQUENCE_END, MPEG_TOP_FIELD, Mpeg2Picture,
+    mpeg_group_of_pictures, mpeg1_picture, mpeg1_sequence_header, mpeg2_picture,
+    mpeg2_sequence_header,
+};
 pub use muxkit::testing::{
     Element, block, block_group, cluster, matroska, seek_head, simple_block, track_entry, zlib,
 };
+pub use ogg_pages::{BEGINS_A_STREAM, ENDS_A_STREAM, ogg_page, ogg_page_laced, ogg_pages_of};
+pub use vc1::{Vc1Picture, vc1_entry_point, vc1_frame, vc1_sequence_header};
 pub use vobsub::{VobSubCue, sub_picture_unit, vobsub_pair};
 
 /// The bundle's helper as ffmpeg

@@ -184,18 +184,6 @@ fn the_read_looks_for_b_pictures_in_a_picture_carried_for_its_order_alone() {
     }
 }
 
-/// A bare MPEG-2 stream keeps mkvmerge, and so does a transport stream's
-/// VC-1
-#[test]
-fn a_bare_mpeg2_stream_and_a_transport_streams_vc1_keep_mkvmerge() {
-    let mut bare = info(vec![printed(video(0), "mpeg2video", 0, Some(1))]);
-    bare.container.format = Some("mpegvideo".to_owned());
-    assert!(!taken(&bare, &[0]));
-
-    assert!(!taken(&film("mpegts", "vc1", "ac3", 1), &[0, 1]));
-    assert!(taken(&film("mpegts", "vc1", "ac3", 1), &[1]));
-}
-
 /// The arguments ffmpeg reads the input of `spec` over `film` with, up to
 /// the input
 fn ahead_of_the_input(spec: &RemuxSpec, film: &MediaInfo) -> Vec<String> {

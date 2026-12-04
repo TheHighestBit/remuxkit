@@ -209,18 +209,6 @@ fn a_file_or_a_track_the_pipe_was_not_tested_with_keeps_the_route_it_has() {
     assert!(!taken(&other, &[0, 1]));
 }
 
-/// ffmpeg's Matroska muxer writes VC-1 at its decode times, and the move
-/// is a presentation time
-#[test]
-fn a_transport_stream_whose_vc1_track_is_kept_keeps_mkvmerge() {
-    let mut film = ts_film();
-    film.tracks[0].common_mut().unwrap().codec = "vc1".to_owned();
-    let taken = |tracks: &[usize]| muxes(&keeping(&film, tracks), std::slice::from_ref(&film));
-
-    assert!(!taken(&[0, 1, 2]));
-    assert!(taken(&[1, 2]), "the track dropped");
-}
-
 /// `track`, in whose frames the probe found Dolby Vision RPUs. The file
 /// declares a record of `profile`, or none
 fn with_rpus(mut track: Track, profile: Option<u8>) -> Track {

@@ -56,7 +56,8 @@ const RATES: [u32; 3] = [48_000, 44_100, 32_000];
 const HALF_RATES: [u32; 3] = [24_000, 22_050, 16_000];
 
 /// Dialnorm and Surround EX come from the first access unit. Objects and
-/// the bed come from the first object audio metadata
+/// the bed come from the first object audio metadata. Bytes ahead of the
+/// first syncframe are passed over (`first_syncframe_at`)
 pub(super) fn read_ac3_facts(frames: &[u8]) -> AudioFacts {
     let mut facts = AudioFacts {
         starts_with_a_frame: syncframe_bytes(frames).is_some_and(|bytes| bytes <= frames.len()),
@@ -67,7 +68,7 @@ pub(super) fn read_ac3_facts(frames: &[u8]) -> AudioFacts {
     let mut joc_in_unit = false;
     let mut layout = None;
 
-    let mut rest = frames;
+    let mut rest = &frames[first_syncframe_at(frames)..];
     while let Some((frame, after)) = split_syncframe(rest) {
         rest = after;
         let Ok(header) = read_syncframe_header(frame) else {
@@ -104,6 +105,23 @@ pub(super) fn read_ac3_facts(frames: &[u8]) -> AudioFacts {
     }
 
     facts
+}
+
+/// Where the first syncframe of `frames` starts that a second syncframe
+/// follows end to end, or that ends `frames`. A sync word in bytes that are
+/// no frame seldom has a syncframe at the length its header states. 0
+/// where no syncframe follows another
+fn first_syncframe_at(frames: &[u8]) -> usize {
+    let followed = |at: usize| {
+        let bytes = syncframe_bytes(&frames[at..])?;
+        let next = frames.get(at + bytes..)?;
+
+        Some(next.is_empty() || next.starts_with(&AC3_SYNC_WORD))
+    };
+
+    (0..frames.len())
+        .find(|at| followed(*at) == Some(true))
+        .unwrap_or(0)
 }
 
 /// The channels an access unit carries: those of its first syncframe, and
