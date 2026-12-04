@@ -1,6 +1,7 @@
 #[cfg(test)]
 pub(crate) mod av1;
 mod av1_test_pattern;
+mod h264_units;
 mod matroska_hevc;
 mod mp4_boxes;
 mod mp4_edit_shapes;
@@ -32,6 +33,13 @@ pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
 pub use av1_test_pattern::{
     AV1_PATTERN_FRAMES, AV1_PATTERN_RATE, AV1_PATTERN_SIZE, SVT_STATIC_HDR10_PARAMS,
     encode_av1_test_pattern, lossless_hevc_twin,
+};
+pub use h264_units::{
+    H264_ACCESS_UNIT_DELIMITER, H264_B_SLICE, H264_END_OF_SEQUENCE, H264_END_OF_STREAM,
+    H264_FILLER_DATA, H264_I_SLICE, H264_IDR_SLICE, H264_NON_IDR_SLICE, H264_P_SLICE, H264_PPS,
+    H264_RECOVERY_POINT, H264_RECOVERY_POINT_PAYLOAD, H264_SEI, H264_SI_SLICE, H264_SPS,
+    H264OrderCount, H264Slice, H264Sps, h264_pps, h264_pps_of_redundant_pictures, h264_sei,
+    h264_unit,
 };
 pub use matroska_hevc::{
     hevc_frame, hvcc, matroska_hevc, matroska_hevc_timed, matroska_hevc_with_timestamp_scale,

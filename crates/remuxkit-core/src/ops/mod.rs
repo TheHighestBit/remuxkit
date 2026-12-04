@@ -13,6 +13,9 @@ mod av1_source_tests;
 pub(crate) mod bake;
 #[cfg(test)]
 mod bake_tests;
+mod bare_h264;
+#[cfg(test)]
+mod bare_h264_tests;
 mod bare_hevc;
 #[cfg(test)]
 mod bare_hevc_tests;

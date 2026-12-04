@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::frame_run::Picture;
+use super::hevc_stream::frame_lasts;
 use super::hevc_syntax::{
     BLA_N_LP, BLA_W_LP, CRA_NUT, EOB_NUT, EOS_NUT, FD_NUT, HEADER_BYTES, IDR_N_LP, IDR_W_RADL,
     PPS_NUT, PREFIX_SEI_NUT, PpsFacts, RADL_N, RADL_R, RASL_N, RASL_R, RSV_NVCL45, RSV_NVCL47,
@@ -92,7 +93,8 @@ type UserData = BTreeMap<[u8; UUID_BYTES], PayloadBuf>;
 /// another unit that comes ahead of a picture, and at the first slice of a
 /// picture, where a picture came since the access unit being read started.
 /// Filler data and an end of bitstream are left out [measured: mkvmerge
-/// leaves them out, and keeps an end of sequence].
+/// leaves them out, and keeps an end of sequence]. The frames of each
+/// picture that is kept last as long as those of the first keyframe.
 ///
 /// The rules also gather what the track's entry is made of: the stream's
 /// parameter sets, its messages of user data unregistered until its second
@@ -105,6 +107,8 @@ pub(super) struct HevcAccessUnits {
     /// The SPS that the first keyframe's first slice names through its PPS.
     /// It describes the stream
     pub(super) first_keyframe_sps: Option<SpsFacts>,
+    /// The nanoseconds a frame of the first keyframe lasts
+    first_keyframe_frame_nanos: u64,
     pub(super) user_data: UserData,
     /// The parameter sets of the Dolby Vision enhancement layer
     pub(super) layer_sets: ParameterSets,
@@ -171,14 +175,16 @@ impl HevcAccessUnits {
         let starts = self.ahead_of_a_picture();
         self.pictured = true;
         let head = slice_head(nal, |id| self.sets.of_pps(id));
-        // the bits of the count, and whether the stream has one sub-layer
+        // the bits of the count, whether the stream has one sub-layer, and
+        // the nanoseconds a frame lasts
         let of_its_sps = |head: &SliceHead| {
             let (_, sps) = self.sets.of_pps(head.pps_id)?;
-            Some((sps.order_count_bits, sps.max_sub_layers_minus1 == 0))
+            let one_sub_layer = sps.max_sub_layers_minus1 == 0;
+            Some((sps.order_count_bits, one_sub_layer, frame_lasts(sps)))
         };
         let picture = match head {
             Ok(head) => match of_its_sps(&head) {
-                Some(sps) => self.picture(nal, kind, head, sps),
+                Some(sps) => self.picture(nal, kind, head, sps)?,
                 None => return Ok(UnitPlace::Unread),
             },
             Err(SliceUnread::Unreadable) => return Ok(UnitPlace::Unread),
@@ -205,14 +211,17 @@ impl HevcAccessUnits {
 
     /// The picture of `nal`, the first slice of a picture of `kind`, whose
     /// head is `head`. Its SPS gives the bits of the picture order count's
-    /// low part, and says whether the stream has one sub-layer
+    /// low part, says whether the stream has one sub-layer, and gives the
+    /// nanoseconds a frame lasts. Fails for a picture that is kept whose
+    /// frame lasts another time than the first keyframe's, since the
+    /// stream's frames lie one spacing apart
     fn picture(
         &mut self,
         nal: Nal,
         kind: u8,
         head: SliceHead,
-        (order_count_bits, one_sub_layer): (u32, bool),
-    ) -> Picture {
+        (order_count_bits, one_sub_layer, frame_nanos): (u32, bool, u64),
+    ) -> Result<Picture, String> {
         let lsb = head.order_count_lsb;
         let idr = matches!(kind, IDR_W_RADL | IDR_N_LP);
         let bla = (BLA_W_LP..=BLA_N_LP).contains(&kind);
@@ -263,16 +272,24 @@ impl HevcAccessUnits {
         if keyframe && self.keyframes == 0 {
             let of_its_pps = self.sets.of_pps(head.pps_id);
             self.first_keyframe_sps = of_its_pps.map(|(_, sps)| sps.clone());
+            self.first_keyframe_frame_nanos = frame_nanos;
+        }
+        if !left_out && frame_nanos != self.first_keyframe_frame_nanos {
+            return Err(
+                "is a slice that names an SPS whose frames last another time than those of the \
+                 stream's first keyframe, which remuxkit's framer does not read"
+                    .to_owned(),
+            );
         }
         self.keyframes += u64::from(keyframe);
 
-        Picture {
+        Ok(Picture {
             order: msb + lsb,
             keyframe,
             discardable: is_sub_layer_non_reference(kind) && one_sub_layer,
             left_out,
             ahead,
-        }
+        })
     }
 
     /// Gathers the parameter sets and the messages of user data

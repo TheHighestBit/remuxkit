@@ -100,6 +100,8 @@ const UNFINISHED_READ: &str = "the read did not finish";
 ///   file's correction file is looked for beside it.
 /// - A bare TrueHD or MLP file is read for whether it starts with an access
 ///   unit that has a major sync.
+/// - A bare H.264 stream is read for what its first SPS says of its
+///   pictures.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -190,6 +192,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     info.container.end_tag = read_end_tag(input, &info.container).await;
     info.container.correction_file = has_correction_file(input, &info.container).await;
     audio_facts::read_bare_truehd_start(&mut info, input).await;
+    info.container.h264_first_sps = read_h264_first_sps(input, &info.container).await;
 
     Ok(info)
 }
@@ -221,6 +224,20 @@ async fn set_ivf_length_from_frame_times(input: &Path, info: &mut MediaInfo) {
             video.common.duration_secs = Some(secs);
         }
     }
+}
+
+/// What the first SPS of `input`, a bare H.264 stream, says of its
+/// pictures, read on the blocking pool. `None` for a file of another kind,
+/// and for a stream whose head holds no SPS that reads
+async fn read_h264_first_sps(input: &Path, container: &ContainerInfo) -> Option<H264FirstSps> {
+    if !container.is_h264_stream() {
+        return None;
+    }
+
+    let input = input.to_owned();
+    let read = tokio::task::spawn_blocking(move || crate::mux::read_first_sps(&input));
+
+    read.await.ok().flatten()
 }
 
 /// The crop that cuts the black bars off `video`, a track of `input`.
@@ -992,6 +1009,33 @@ mod tests {
         let info = probe_with(&tools, &sound).await.unwrap();
         assert_eq!(info.container.format.as_deref(), Some("ac3"));
         assert!(matches!(&info.tracks[..], [Track::Audio(_)]));
+    }
+
+    /// The probe reads the first SPS of a file that ffprobe names a bare
+    /// H.264 stream, and of no other, though the file holds an SPS behind a
+    /// start code
+    #[tokio::test]
+    async fn the_probe_reads_the_first_sps_of_a_bare_h264_stream_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.bin");
+        let sps = crate::testing::H264Sps::default().nal();
+        std::fs::write(&path, [&[0, 0, 0, 1][..], &sps].concat()).unwrap();
+        let read = |format: &str| {
+            let container = ContainerInfo {
+                format: Some(format.to_owned()),
+                ..ContainerInfo::default()
+            };
+            let path = path.clone();
+            async move { read_h264_first_sps(&path, &container).await }
+        };
+
+        let facts = H264FirstSps {
+            pic_order_cnt_type: 0,
+            frames_alone: true,
+        };
+        assert_eq!(read("h264").await, Some(facts));
+        assert_eq!(read("avi").await, None);
+        assert_eq!(read("hevc").await, None);
     }
 
     #[test]

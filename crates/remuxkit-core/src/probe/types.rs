@@ -325,6 +325,20 @@ pub struct ContainerInfo {
     /// looks for the file's name with a `c` added: `x.wvc` beside `x.wv`
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub correction_file: bool,
+    /// What the first SPS of a bare H.264 stream says of its pictures.
+    /// `None` for a file of another kind, and for a stream whose head holds
+    /// no SPS that reads
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h264_first_sps: Option<H264FirstSps>,
+}
+
+/// What the first SPS of a bare H.264 stream says of its pictures
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct H264FirstSps {
+    /// pic_order_cnt_type: 0, 1 or 2
+    pub pic_order_cnt_type: u8,
+    /// frame_mbs_only_flag: each picture of the stream is a frame
+    pub frames_alone: bool,
 }
 
 /// A tag at the end of a file of sound
@@ -388,6 +402,11 @@ impl ContainerInfo {
     /// Whether the file is a bare HEVC stream
     pub fn is_hevc_stream(&self) -> bool {
         self.format.as_deref() == Some("hevc")
+    }
+
+    /// Whether the file is a bare H.264 stream
+    pub fn is_h264_stream(&self) -> bool {
+        self.format.as_deref() == Some("h264")
     }
 
     /// Whether the file is an IVF file, a bare AV1 stream with a frame

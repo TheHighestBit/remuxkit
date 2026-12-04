@@ -29,6 +29,8 @@ impl From<RawFormat> for ContainerInfo {
             // from the probe's own read of a file of sound, set later
             end_tag: None,
             correction_file: false,
+            // from the probe's own read of a bare H.264 stream, set later
+            h264_first_sps: None,
         }
     }
 }

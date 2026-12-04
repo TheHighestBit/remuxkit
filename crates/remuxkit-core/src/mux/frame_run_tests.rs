@@ -26,7 +26,7 @@ fn read(run: &mut FrameRun, unit: &[u8], starts: bool, picture: Option<Picture>)
         run.start_access_unit(start);
     }
     if let Some(picture) = picture {
-        run.picture(picture);
+        run.picture(picture, |_| false);
     }
 }
 
@@ -129,6 +129,40 @@ fn an_access_units_units_lie_behind_lengths_and_units_ahead_go_in_front() {
     ]
     .concat();
     assert_eq!(frames, [(expected, 0, true)]);
+}
+
+/// Where a picture puts units ahead of its access unit, the units of the
+/// access unit read ahead of the picture that the rules name give way to
+/// them. The others stay, behind the units put ahead
+#[test]
+fn units_named_by_the_rules_give_way_to_the_units_a_picture_puts_ahead() {
+    let mut run = FrameRun::default();
+    read_picture(&mut run, 1, picture(0, true));
+    // two units of kind 7, a unit of kind 6 between them, and the
+    // picture's first unit
+    read(&mut run, &[7, 0xA1], true, None);
+    read(&mut run, &[6, 0xA2, 0xA3], false, None);
+    read(&mut run, &[7, 0xA4], false, None);
+    let ahead = [&[0, 0, 0, 2, 7, 0xB1][..], &[0, 0, 0, 1, 8]].concat();
+    let keyframe = Picture {
+        ahead,
+        ..picture(1, true)
+    };
+    let (start, bytes) = run.begin_unit();
+    bytes.extend_from_slice(&[5, 0xC1]);
+    run.end_unit(start).unwrap();
+    run.picture(keyframe, |unit| unit[0] == 7);
+    assert_eq!(given(&mut run), [(block(1), 0, true)]);
+    read_picture(&mut run, 2, picture(2, true));
+
+    let expected = [
+        &[0, 0, 0, 2, 7, 0xB1][..],
+        &[0, 0, 0, 1, 8],
+        &[0, 0, 0, 3, 6, 0xA2, 0xA3],
+        &[0, 0, 0, 2, 5, 0xC1],
+    ]
+    .concat();
+    assert_eq!(given(&mut run), [(expected, 1, true)]);
 }
 
 /// A picture left out is not given, and its access unit's bytes go. It

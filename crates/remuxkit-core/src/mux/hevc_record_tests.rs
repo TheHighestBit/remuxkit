@@ -9,12 +9,12 @@ use std::time::Duration;
 use muxkit::ebml::{children, read_uint};
 use muxkit::{BlockAdditionMapping, TrackEntry, id};
 
-use super::hevc_access_units_tests::{annex_b, bare_hevc_job, blocks, sets, sps_at_25};
+use super::hevc_access_units_tests::{bare_hevc_job, sets, sps_at_25};
 use super::hevc_syntax_tests::{
     Bits, I_SLICE, IDR_N_LP, P_SLICE, PPS_NUT, PREFIX_SEI_NUT, Sps, TRAIL_R, header, pps, sei,
     slice, vps,
 };
-use super::tests::{output, run};
+use super::tests::{annex_b, blocks, output, run, video_field};
 use super::{Mux, MuxError, Source};
 use crate::dovi::{HVCE, NalBuf};
 use crate::testing::rpu_nal;
@@ -77,14 +77,6 @@ fn entry(job: &Mux) -> TrackEntry {
     };
 
     entry.clone()
-}
-
-/// The unsigned field `field` of the entry's Video master
-pub(super) fn video_field(entry: &TrackEntry, field: id::Id) -> Option<u64> {
-    let video = children(entry.child(id::VIDEO).unwrap()).unwrap();
-    let found = video.iter().find(|child| child.header.id == field)?;
-
-    Some(read_uint(found.data).unwrap())
 }
 
 /// The arrays of a record from its 23rd byte on: each array's first byte,
@@ -544,8 +536,8 @@ fn an_rpu_after_an_entry_made_without_a_record_fails_the_job() {
 /// The SPS that the first keyframe's first slice names through its PPS
 /// describes the stream: the entry's size, display size and frame, and the
 /// record's fields. The frames lie a frame of its timing apart. A second
-/// keyframe's SPS of the same id, of another size, timing, level, bit depth
-/// and sub-layers, describes nothing. The record holds it in place of the
+/// keyframe's SPS of the same id, of another size, level, bit depth and
+/// sub-layers, describes nothing. The record holds it in place of the
 /// first, as the latest SPS of its id
 #[test]
 fn the_first_keyframes_sps_describes_the_stream_and_the_records_fields() {
@@ -560,7 +552,7 @@ fn the_first_keyframes_sps_describes_the_stream_and_the_records_fields() {
         level: 93,
         bit_depth_luma_minus8: 0,
         bit_depth_chroma_minus8: 0,
-        timing: Some((1001, 30000)),
+        timing: Some((1, 25)),
         aspect_ratio: None,
         ..Sps::default()
     };

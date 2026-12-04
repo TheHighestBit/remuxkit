@@ -12,6 +12,8 @@ COPYING text eol=lf
 *.hevc binary
 *.ivf binary
 *.mkv binary
+# the framer's fixtures are streams the tests read as they are
+*.h264 binary
 # the probe's fixtures are bytes the tests read as they are
 *.bin binary
 # the extraction goldens are compared byte for byte

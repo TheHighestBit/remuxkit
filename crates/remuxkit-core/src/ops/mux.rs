@@ -5,7 +5,7 @@ use muxkit::AddedAttachment;
 
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
-use super::{Step, adts, bare_hevc, ivf, piped, rewrite};
+use super::{Step, adts, bare_h264, bare_hevc, ivf, piped, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::extract::{Route, files_written, route};
@@ -18,29 +18,33 @@ use crate::spec::{
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
 /// Matroska file, an MP4 file that remuxkit's MP4 reader reads, flat or
-/// fragmented, a bare ADTS file, a bare HEVC stream, an IVF file of AV1, or
-/// a file of a kind that ffmpeg's pipe carries
+/// fragmented, a bare ADTS file, a bare H.264 or HEVC stream, an IVF file
+/// of AV1, or a file of a kind that ffmpeg's pipe carries
 fn read_by_the_muxer(probe: &MediaInfo) -> bool {
     let container = &probe.container;
     let by_a_reader =
         container.is_matroska() || (container.is_mp4() && container.mp4_reader_failure.is_none());
 
-    by_a_reader
-        || adts::reads_file(probe)
+    by_a_reader || read_as_one_track(probe) || piped::carries_file(probe)
+}
+
+/// Whether a reader of remuxkit's own reads the file of `probe` as a file
+/// of one track: a bare ADTS file, a bare H.264 or HEVC stream, or an IVF
+/// file
+fn read_as_one_track(probe: &MediaInfo) -> bool {
+    adts::reads_file(probe)
+        || bare_h264::reads_file(probe)
         || bare_hevc::reads_file(probe)
         || ivf::reads_file(probe)
-        || piped::carries_file(probe)
 }
 
 /// The number the muxer takes `common` by, a track of the file of `probe`,
 /// which one of its readers reads: the TrackNumber of a Matroska file's
 /// entry, the track_ID of an MP4 file's track, and the stream's index in a
-/// file that ffmpeg's pipe carries, in a bare ADTS file, in a bare HEVC
-/// stream or in an IVF file
+/// file that ffmpeg's pipe carries, in a bare ADTS file, in a bare H.264 or
+/// HEVC stream or in an IVF file
 fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
-    let by_index =
-        adts::reads_file(probe) || bare_hevc::reads_file(probe) || ivf::reads_file(probe);
-    if piped::carries_file(probe) || by_index {
+    if piped::carries_file(probe) || read_as_one_track(probe) {
         return Some(common.index.into());
     }
 
@@ -86,9 +90,9 @@ fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
 
 /// Whether remuxkit's own muxer writes the output of `spec`. It does for a
 /// new Matroska or WebM file whose every kept track is a Matroska or an
-/// MP4 file's own, a bare ADTS file's or a bare HEVC stream's, or one of a
-/// file that ffmpeg's pipe carries, the input's or an extra's, as the file
-/// has it or with its times corrected. A
+/// MP4 file's own, a bare ADTS file's, a bare H.264 or HEVC stream's or an
+/// IVF file's, or one of a file that ffmpeg's pipe carries, the input's or
+/// an extra's, as the file has it or with its times corrected. A
 /// converted or an encoded track and a track of a file of another kind
 /// keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
@@ -344,12 +348,10 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         // file says which of its tracks is one
         let piped = piped::carries_file(probe);
         // the entry of a bare ADTS file's track states no flag either, and
-        // the file says of no track that it is a default one. A bare HEVC
-        // stream's entry states no flag, and its file says nothing of its
-        // track. Nor does an IVF file
-        let one_track =
-            adts::reads_file(probe) || bare_hevc::reads_file(probe) || ivf::reads_file(probe);
-        let unflagged = piped || one_track;
+        // the file says of no track that it is a default one. A bare H.264
+        // or HEVC stream's entry states no flag, and its file says nothing
+        // of its track. Nor does an IVF file
+        let unflagged = piped || read_as_one_track(probe);
         let states_no_flag = probe.container.is_mp4() || unflagged;
         for flag in TrackFlag::ALL {
             let own = flag.of(common) || (unflagged && flag == TrackFlag::Default);
@@ -417,6 +419,7 @@ pub(crate) fn add(graph: &mut Graph, spec: &RemuxSpec, context: &PlanContext, ou
         }
         Some(probe) if probe.container.is_mp4() => Source::Mp4(path.to_owned()),
         Some(probe) if adts::reads_file(probe) => Source::Adts(path.to_owned()),
+        Some(probe) if bare_h264::reads_file(probe) => Source::BareH264(path.to_owned()),
         Some(probe) if bare_hevc::reads_file(probe) => {
             Source::BareHevc(bare_hevc::bare_hevc(probe, path))
         }

@@ -47,6 +47,9 @@ getrandom = { version = "0.4", features = ["std"] }
 # The version muxkit pulls. The framer of a bare stream finds its start
 # codes with it
 memchr = "2.8"
+# Reads the parameter sets, the slice headers and the SEI of a bare H.264
+# stream
+h264-reader = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }

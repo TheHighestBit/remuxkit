@@ -32,6 +32,13 @@ pub(super) trait AccessUnitRules {
     /// What `nal`, the stream's next unit, is to the access units. Fails
     /// for a unit that the rules cannot read
     fn place(&mut self, nal: Nal) -> Result<UnitPlace, String>;
+
+    /// Whether `nal`, a unit read ahead of a picture in its access unit,
+    /// gives way to the units the picture puts ahead of the access unit.
+    /// Such a unit is left out. None gives way unless the rules say so
+    fn gives_way_to_the_units_ahead(&self, _nal: Nal) -> bool {
+        false
+    }
 }
 
 /// What a codec makes of its stream once the first run of frames is read
@@ -155,12 +162,16 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
             UnitPlace::Starts(picture) => {
                 self.run.start_access_unit(start);
                 if let Some(picture) = picture {
-                    self.run.picture(picture);
+                    let rules = &self.rules;
+                    let gives_way = |nal: Nal| rules.gives_way_to_the_units_ahead(nal);
+                    self.run.picture(picture, gives_way);
                 }
             }
             UnitPlace::Joins(picture) => {
                 if let Some(picture) = picture {
-                    self.run.picture(picture);
+                    let rules = &self.rules;
+                    let gives_way = |nal: Nal| rules.gives_way_to_the_units_ahead(nal);
+                    self.run.picture(picture, gives_way);
                 }
             }
             UnitPlace::Unread if read.end == UnitEnd::AtAStartCode => {

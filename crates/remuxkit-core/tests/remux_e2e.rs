@@ -2141,3 +2141,82 @@ async fn an_ivf_file_of_av1_is_written_by_the_muxer_and_verifies() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A bare H.264 stream of open GOPs goes through the probe, the plan,
+/// remuxkit's framer and the muxer, and verifies. The probe reads its first
+/// SPS: a count of type 0, of frames alone. Its 48 frames come out with
+/// the four keyframes that mkvmerge flags [measured], each frame at its
+/// count of frames: two fields of 1001/48000 s, each cut to a nanosecond,
+/// to the nearest millisecond. The DefaultDuration is mkvmerge's, the
+/// whole nanoseconds of a frame at 24000/1001 a second
+#[tokio::test]
+async fn a_bare_h264_stream_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+    use remuxkit_core::probe::H264FirstSps;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("bare-h264");
+    let input = dir.join("in.h264");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bare-h264/open-gop.h264");
+    std::fs::copy(fixture, &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("h264"));
+    let first_sps = H264FirstSps {
+        pic_order_cnt_type: 0,
+        frames_alone: true,
+    };
+    assert_eq!(info.container.h264_first_sps, Some(first_sps));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let entry = written.tracks()[0].clone();
+    assert_eq!(
+        entry.child(muxkit::id::CODEC_ID),
+        Some(&b"V_MPEG4/ISO/AVC"[..])
+    );
+    let lasts = entry.default_duration();
+    assert_eq!(lasts, Some(Duration::from_nanos(41_708_333)));
+    let mut times = Vec::new();
+    let mut keyframes = Vec::new();
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        if packet.keyframe {
+            keyframes.push(times.len());
+        }
+        times.push(packet.time);
+    }
+    assert_eq!(times.len(), 48);
+    assert_eq!(keyframes, [0, 9, 21, 36]);
+    times.sort();
+    for (k, time) in times.iter().enumerate() {
+        let millis = (k as u64 * 41_708_332 + 500_000) / 1_000_000;
+        assert_eq!(*time, Duration::from_millis(millis), "frame {k}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -20,7 +20,7 @@ use super::hevc_syntax_tests::{
     P_SLICE, PREFIX_SEI_NUT, RADL_N, RADL_R, RASL_N, RASL_R, SUFFIX_SEI_NUT, Sps, TRAIL_N, TRAIL_R,
     VPS_NUT, header, later_slice, pps, slice, slice_of, vps,
 };
-use super::tests::{output, run};
+use super::tests::{Block, annex_b, blocks, run};
 use super::{BareHevc, Mux, MuxError, MuxedTrack, Source};
 use crate::dovi::NalBuf;
 use crate::spec::Edit;
@@ -40,17 +40,6 @@ pub(super) fn sps_at_25() -> Sps {
 /// A VPS, the SPS at 25 frames a second, and a PPS
 pub(super) fn sets() -> Vec<NalBuf> {
     vec![vps(), sps_at_25().nal(), pps(0, 0, false, 0)]
-}
-
-/// `units`, each behind a start code of four bytes
-pub(super) fn annex_b(units: &[NalBuf]) -> Vec<u8> {
-    let mut stream = Vec::new();
-    for unit in units {
-        stream.extend_from_slice(&[0, 0, 0, 1]);
-        stream.extend_from_slice(unit);
-    }
-
-    stream
 }
 
 /// The mux of the bare HEVC stream at `path` into `out.mkv` beside it. The
@@ -90,40 +79,6 @@ pub(super) fn job_of(dir: &Path, units: &[NalBuf]) -> Mux {
     std::fs::write(&path, annex_b(units)).unwrap();
 
     bare_hevc_job(path, 1 << 30)
-}
-
-/// A block of the output
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Block {
-    pub(super) time: Duration,
-    pub(super) keyframe: bool,
-    pub(super) discardable: bool,
-    /// Its units, each read by the length of four bytes ahead of it
-    pub(super) units: Vec<NalBuf>,
-}
-
-/// Each block of the output of `job`, in the order of the file
-pub(super) fn blocks(job: &Mux) -> Vec<Block> {
-    let mut file = output(job);
-    let mut out = Vec::new();
-    while let Some((_, packet)) = file.next_packet().unwrap() {
-        let frame = packet.frames.iter().collect::<Vec<_>>().concat();
-        let mut units = Vec::new();
-        let mut rest = &frame[..];
-        while let Some((length, after)) = rest.split_first_chunk::<4>() {
-            let (unit, after) = after.split_at(u32::from_be_bytes(*length) as usize);
-            units.push(unit.to_vec());
-            rest = after;
-        }
-        out.push(Block {
-            time: packet.time,
-            keyframe: packet.keyframe,
-            discardable: packet.discardable,
-            units,
-        });
-    }
-
-    out
 }
 
 /// The units of each block of `job`'s output
@@ -695,4 +650,62 @@ fn a_unit_the_framer_cannot_read_inside_the_stream_fails_the_job() {
              pictures of one layer"
         )
     );
+}
+
+/// The frames of the stream lie one spacing apart, that of the SPS its
+/// first keyframe names. A picture that is kept and names an SPS whose
+/// frames last another time fails the job by name. The frames compared are
+/// those mkvmerge times: 40 ms where the SPS states no timing. An SPS that
+/// no kept picture names changes nothing, nor does one that the pictures
+/// left out ahead of the first keyframe name
+#[test]
+fn a_picture_whose_frames_last_another_time_than_the_first_keyframes_fails_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let sps_of = |id: u64, timing| {
+        Sps {
+            id,
+            timing,
+            ..Sps::default()
+        }
+        .nal()
+    };
+    let idr = |tag: u8| slice(IDR_N_LP, I_SLICE, 0, tag);
+    let p = |lsb: u64| slice(TRAIL_R, P_SLICE, lsb, lsb as u8);
+
+    let ahead = [sets(), vec![idr(0), p(1), sps_of(0, Some((1, 50)))]].concat();
+    let at = annex_b(&ahead).len() + 4;
+    let units = [ahead, vec![idr(2), p(1)]].concat();
+    assert_eq!(
+        failure(&job_of(dir.path(), &units)),
+        format!(
+            "the unit at byte {at} of the stream is a slice that names an SPS whose frames last \
+             another time than those of the stream's first keyframe, which remuxkit's framer \
+             does not read"
+        )
+    );
+
+    let read = [
+        [sets(), vec![idr(0), p(1), sps_of(0, None), idr(2), p(1)]].concat(),
+        [
+            sets(),
+            vec![idr(0), p(1), sps_of(1, Some((1, 50))), idr(2), p(1)],
+        ]
+        .concat(),
+    ];
+    for units in read {
+        let job = job_of(dir.path(), &units);
+        run(&job).unwrap();
+        assert_eq!(
+            times_in_frames(&job),
+            [(0, true), (1, false), (2, true), (3, false)]
+        );
+    }
+    let units = [
+        vec![vps(), sps_of(0, Some((1, 50))), pps(0, 0, false, 0), p(30)],
+        sets(),
+        vec![idr(0), p(1)],
+    ];
+    let job = job_of(dir.path(), &units.concat());
+    run(&job).unwrap();
+    assert_eq!(times_in_frames(&job), [(1, true), (2, false)]);
 }

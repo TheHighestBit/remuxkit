@@ -498,6 +498,7 @@ mod tests {
                 ssa_events_reordered: false,
                 end_tag: None,
                 correction_file: false,
+                h264_first_sps: None,
             },
             tracks: vec![audio(common(0, "ac3"))],
         };

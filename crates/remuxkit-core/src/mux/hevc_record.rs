@@ -1,20 +1,13 @@
 use hevc_parser::utils::add_start_code_emulation_prevention_3_byte;
-use muxkit::ebml::{write_element, write_uint};
-use muxkit::{BlockAdditionMapping, id};
+use muxkit::BlockAdditionMapping;
 
+use super::bare_entry;
 use super::hevc_access_units::ParameterSets;
 use super::hevc_syntax::{PPS_NUT, PREFIX_SEI_NUT, SPS_NUT, SpsFacts, VPS_NUT};
 use crate::dovi::{HVCE, NalBuf, PayloadBuf};
 
 /// The CodecID of a track of HEVC
 const CODEC_ID: &[u8] = b"V_MPEGH/ISO/HEVC";
-
-/// The TrackType of video (RFC 9559, 5.1.4.1.3)
-const VIDEO: u64 = 1;
-
-/// The language of a track whose language is not known, in ISO 639-2 and
-/// in BCP 47
-const UNDETERMINED: &[u8] = b"und";
 
 /// The configurationVersion of an HEVCDecoderConfigurationRecord (ISO/IEC
 /// 14496-15, 8.3.3.1.2)
@@ -162,56 +155,23 @@ fn frame_height(sps: &SpsFacts) -> u64 {
     }
 }
 
-/// The width and the height a frame of `sps` is shown at, as mkvmerge
-/// shows it: its sample aspect ratio widens the frame where the ratio is 1
-/// or more, and makes it taller where it is less, each to the nearest
-/// pixel. A frame without a ratio is shown at its own size
-pub(super) fn display_size(sps: &SpsFacts) -> (u64, u64) {
-    let (width, height) = (u64::from(sps.width), frame_height(sps));
-    let Some((across, down)) = sps.sample_aspect_ratio else {
-        return (width, height);
-    };
-    let (across, down) = (u64::from(across), u64::from(down));
-    let nearest =
-        |numerator: u64, denominator: u64| (2 * numerator + denominator) / (2 * denominator);
-
-    match across >= down {
-        true => (nearest(width * across, down), height),
-        false => (width, nearest(height * down, across)),
-    }
-}
-
-/// The data of the TrackEntry of a stream whose configuration record is
-/// `record` and which `sps` describes, as mkvmerge writes it: the number 1,
-/// the type, lacing off, the language in both forms, the codec, a frame
-/// lasting `frame_nanos`, the frame's size and its display size,
-/// `mappings`, and the record. The plan gives the track its UID
+/// The data of the TrackEntry of an HEVC stream whose configuration record
+/// is `record` and which `sps` describes. A frame lasts `frame_nanos`.
+/// `mappings` go ahead of the record
 pub(super) fn entry_data(
     record: &[u8],
     sps: &SpsFacts,
     frame_nanos: u64,
     mappings: &[BlockAdditionMapping],
 ) -> Vec<u8> {
-    let mut video = Vec::new();
-    write_uint(&mut video, id::PIXEL_WIDTH, sps.width.into());
-    write_uint(&mut video, id::PIXEL_HEIGHT, frame_height(sps));
-    let (display_width, display_height) = display_size(sps);
-    write_uint(&mut video, id::DISPLAY_WIDTH, display_width);
-    write_uint(&mut video, id::DISPLAY_HEIGHT, display_height);
+    let size = (u64::from(sps.width), frame_height(sps));
 
-    let mut data = Vec::new();
-    write_uint(&mut data, id::TRACK_NUMBER, 1);
-    write_uint(&mut data, id::TRACK_TYPE, VIDEO);
-    write_uint(&mut data, id::FLAG_LACING, 0);
-    write_element(&mut data, id::LANGUAGE, UNDETERMINED);
-    write_element(&mut data, id::CODEC_ID, CODEC_ID);
-    write_uint(&mut data, id::DEFAULT_DURATION, frame_nanos);
-    write_element(&mut data, id::LANGUAGE_BCP47, UNDETERMINED);
-    write_element(&mut data, id::VIDEO, &video);
-    for mapping in mappings {
-        mapping.write(&mut data);
-    }
-    write_element(&mut data, id::CODEC_PRIVATE, record);
-
-    data
+    bare_entry::entry_data(
+        CODEC_ID,
+        record,
+        size,
+        sps.sample_aspect_ratio,
+        frame_nanos,
+        mappings,
+    )
 }

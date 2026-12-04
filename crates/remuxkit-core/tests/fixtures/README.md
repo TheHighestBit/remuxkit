@@ -93,3 +93,21 @@ read them. Each was made with a full build of ffmpeg n8.1.2 (`ffmpeg
 | `sorenson-mp3.flv`   | a second of Sorenson H.263 and MP3                                                         | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v flv -g 12 -c:a libmp3lame -b:a 32k -ac 1 -f flv sorenson-mp3.flv` |
 | `h264-mp3.avi`       | a second of H.264 without B frames, and MP3                                                | `-f lavfi -i testsrc2=size=64x48:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -c:v libx264 -preset ultrafast -bf 0 -g 12 -c:a libmp3lame -b:a 32k -ac 1 -f avi h264-mp3.avi` |
 | `h264-joined.avi`    | three seconds of H.264 without B frames joined to a second with them. ffprobe prints `has_b_frames` 0. Its first B slice is in its 78th packet, as `-bsf:v trace_headers` reads it | `-f lavfi -i testsrc2=size=64x48:rate=25 -t 3 -c:v libx264 -preset fast -bf 0 -g 12 -f avi a.avi`, then `-f lavfi -i testsrc2=size=64x48:rate=25 -t 1 -c:v libx264 -preset fast -bf 2 -g 12 -f avi b.avi`, then `-f concat -i list.txt -c copy -f avi h264-joined.avi`, where `list.txt` holds the lines `file 'a.avi'` and `file 'b.avi'` |
+
+## Bare H.264
+
+`bare-h264/` holds bare H.264 streams, which the linked ffmpeg has no
+encoder for, for the tests of remuxkit's framer
+(`src/mux/h264_stream_tests.rs`, `tests/remux_e2e.rs`). Each holds 64 by
+48 pixels of two seconds, and was made with libx264 in the full ffmpeg
+n8.1.2 of `tools/reference-ffmpeg` (`ffmpeg -hide_banner -v error -y`
+ahead of each command below). The values the tests hold of each stream's
+output by the old route are those of mkvmerge v100.
+
+| fixture                      | what it is                                                                 | command |
+| ---------------------------- | -------------------------------------------------------------------------- | ------- |
+| `b-pyramid.h264`             | B pictures with a pyramid, closed GOPs of 24, at 24000/1001, of the High profile | `-f lavfi -i testsrc2=size=64x48:rate=24000/1001:duration=2 -c:v libx264 -bitexact -x264-params keyint=24:min-keyint=24:scenecut=0:bframes=3:b-pyramid=normal -profile:v high -f h264 b-pyramid.h264` |
+| `open-gop.h264`              | open GOPs of 12, whose keyframes after the first are I pictures that follow a recovery point | `-f lavfi -i testsrc2=size=64x48:rate=24000/1001:duration=2 -c:v libx264 -bitexact -x264-params keyint=12:min-keyint=12:scenecut=0:bframes=3:open-gop=1 -f h264 open-gop.h264` |
+| `no-b-pictures.h264`         | no B pictures, which libx264 writes with a picture order count of type 2, at 25, of the Main profile | `-f lavfi -i testsrc2=size=64x48:rate=25:duration=2 -c:v libx264 -bitexact -x264-params keyint=25:min-keyint=25:scenecut=0:bframes=0 -profile:v main -f h264 no-b-pictures.h264` |
+| `mbaff.h264`                 | interlaced: frames of macroblock pairs (MBAFF), frame_mbs_only_flag 0, at 25 | `-f lavfi -i testsrc2=size=64x48:rate=25:duration=2 -c:v libx264 -bitexact -x264-params keyint=25:min-keyint=25:scenecut=0:bframes=2:interlaced=1:tff=1 -f h264 mbaff.h264` |
+| `delimiters-and-slices.h264` | access unit delimiters, and four slices of three macroblocks a picture, at 25 | `-f lavfi -i testsrc2=size=64x48:rate=25:duration=2 -c:v libx264 -bitexact -x264-params keyint=25:min-keyint=25:scenecut=0:bframes=2:aud=1:slice-max-mbs=3 -f h264 delimiters-and-slices.h264` |

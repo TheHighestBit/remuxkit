@@ -7,6 +7,7 @@ use muxkit::{BlockAdditionMapping, TrackEntry};
 use super::MuxError;
 use super::hevc_access_units::HevcAccessUnits;
 use super::hevc_record::{configuration_record, enhancement_layer_mapping, entry_data};
+use super::hevc_syntax::SpsFacts;
 use super::nal_stream::{Described, NalStreamTrack};
 use crate::watched::Watch;
 
@@ -56,7 +57,7 @@ fn described(rules: &HevcAccessUnits, stream: &BareHevc) -> Result<Described, Mu
     let failed = |why: &str| MuxError::Failed(format!("the stream's {why}"));
     let sps =
         (rules.first_keyframe_sps.as_ref()).ok_or_else(|| failed("first keyframe names no SPS"))?;
-    let frame_nanos = sps.frame_nanos.unwrap_or(UNTIMED_FRAME_NANOS);
+    let frame_nanos = frame_lasts(sps);
     let user_data: Vec<_> = rules.user_data.values().collect();
     let record = configuration_record(sps, &rules.sets, &user_data);
     let record =
@@ -80,4 +81,9 @@ fn described(rules: &HevcAccessUnits, stream: &BareHevc) -> Result<Described, Mu
         entry: TrackEntry::from_source(&entry)?,
         spacing: 2 * (frame_nanos / 2),
     })
+}
+
+/// The nanoseconds a frame of `sps` lasts, as mkvmerge times it
+pub(super) fn frame_lasts(sps: &SpsFacts) -> u64 {
+    sps.frame_nanos.unwrap_or(UNTIMED_FRAME_NANOS)
 }

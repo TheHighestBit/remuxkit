@@ -8,15 +8,14 @@ use std::time::Duration;
 
 use muxkit::id;
 
-use super::hevc_access_units_tests::{annex_b, bare_hevc_job, blocks, sets};
-use super::hevc_record_tests::video_field;
+use super::hevc_access_units_tests::{bare_hevc_job, sets};
 use super::hevc_syntax_tests::{
     FD_NUT, I_SLICE, IDR_N_LP, P_SLICE, Sps, TRAIL_R, header, pps, slice, vps,
 };
-use super::tests::{output, run};
+use super::tests::{annex_b, blocks, output, pictures, run, video_field};
 use super::{Mux, MuxError};
 use crate::dovi::NalBuf;
-use crate::testing::{self, hevc_source, run_tool};
+use crate::testing::{self, hevc_source};
 
 /// The nanoseconds of a frame at 24000/1001 frames a second, cut to a whole
 /// nanosecond, which the SPS of libx265's encode states
@@ -26,21 +25,6 @@ const FRAME_NANOS: u64 = 41_708_333;
 /// first and the last of IRAP pictures of slices, BLA_W_LP and CRA_NUT
 const BLA_W_LP_TYPE: u8 = 16;
 const CRA_TYPE: u8 = 21;
-
-/// The md5 of each picture that the bundle's ffmpeg decodes of `file`, in
-/// the order shown
-fn pictures(file: &Path) -> Vec<String> {
-    let file = file.to_str().unwrap();
-    let (framemd5, _) = run_tool(
-        &testing::ffmpeg(),
-        &["-v", "error", "-i", file, "-f", "framemd5", "-"],
-    );
-    let lines = framemd5.lines().filter(|line| !line.starts_with('#'));
-
-    lines
-        .map(|line| line.rsplit(',').next().unwrap().trim().to_owned())
-        .collect()
-}
 
 /// Where each unit of the Annex B stream `stream` starts, behind its start
 /// code, and its type

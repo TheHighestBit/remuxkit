@@ -8,14 +8,17 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
+use muxkit::ebml::{children, read_uint};
 use muxkit::testing::{ebml_header, tag};
-use muxkit::{AddedAttachment, EntryEdits, MatroskaFile, id};
+use muxkit::{AddedAttachment, EntryEdits, MatroskaFile, TrackEntry, id};
 
 use super::{Mux, MuxError, MuxedTrack, Source, mux};
+use crate::dovi::NalBuf;
 use crate::spec::Edit;
 use crate::testing::{
-    self, Element, block_group, cluster, matroska, simple_block, track_entry, zlib,
+    self, Element, block_group, cluster, matroska, run_tool, simple_block, track_entry, zlib,
 };
 
 /// ChapterUID and ChapterTimeStart, which a ChapterAtom has to have (RFC
@@ -194,6 +197,74 @@ pub(super) fn run(job: &Mux) -> Result<Vec<String>, MuxError> {
 
 pub(super) fn output(job: &Mux) -> MatroskaFile<File> {
     MatroskaFile::open(File::open(&job.output).unwrap()).unwrap()
+}
+
+/// `units`, each behind a start code of four bytes
+pub(super) fn annex_b(units: &[NalBuf]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for unit in units {
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(unit);
+    }
+
+    stream
+}
+
+/// A block of the output
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Block {
+    pub(super) time: Duration,
+    pub(super) keyframe: bool,
+    pub(super) discardable: bool,
+    /// Its units, each read by the length of four bytes ahead of it
+    pub(super) units: Vec<NalBuf>,
+}
+
+/// Each block of the output of `job`, in the order of the file
+pub(super) fn blocks(job: &Mux) -> Vec<Block> {
+    let mut file = output(job);
+    let mut out = Vec::new();
+    while let Some((_, packet)) = file.next_packet().unwrap() {
+        let frame = packet.frames.iter().collect::<Vec<_>>().concat();
+        let mut units = Vec::new();
+        let mut rest = &frame[..];
+        while let Some((length, after)) = rest.split_first_chunk::<4>() {
+            let (unit, after) = after.split_at(u32::from_be_bytes(*length) as usize);
+            units.push(unit.to_vec());
+            rest = after;
+        }
+        out.push(Block {
+            time: packet.time,
+            keyframe: packet.keyframe,
+            discardable: packet.discardable,
+            units,
+        });
+    }
+
+    out
+}
+
+/// The unsigned field `field` of the entry's Video master
+pub(super) fn video_field(entry: &TrackEntry, field: id::Id) -> Option<u64> {
+    let video = children(entry.child(id::VIDEO).unwrap()).unwrap();
+    let found = video.iter().find(|child| child.header.id == field)?;
+
+    Some(read_uint(found.data).unwrap())
+}
+
+/// The md5 of each picture that the bundle's ffmpeg decodes of `file`, in
+/// the order shown
+pub(super) fn pictures(file: &Path) -> Vec<String> {
+    let file = file.to_str().unwrap();
+    let (framemd5, _) = run_tool(
+        &testing::ffmpeg(),
+        &["-v", "error", "-i", file, "-f", "framemd5", "-"],
+    );
+    let lines = framemd5.lines().filter(|line| !line.starts_with('#'));
+
+    lines
+        .map(|line| line.rsplit(',').next().unwrap().trim().to_owned())
+        .collect()
 }
 
 /// The frames of the output, each with the TrackNumber it has there

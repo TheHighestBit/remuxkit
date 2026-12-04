@@ -155,22 +155,44 @@ impl FrameRun {
     }
 
     /// Gives the access unit being read its picture, and puts the units the
-    /// picture names ahead of it. A keyframe that is kept ends the run read
-    /// ahead of it
-    pub(super) fn picture(&mut self, mut picture: Picture) {
-        let Some(open) = self.open.as_mut() else {
+    /// picture names ahead of it. The units of the access unit that
+    /// `gives_way` names give way to those. A keyframe that is kept ends the
+    /// run read ahead of it
+    pub(super) fn picture(&mut self, mut picture: Picture, gives_way: impl Fn(&[u8]) -> bool) {
+        let Some(start) = self.open.as_ref().map(|open| open.start) else {
             return;
         };
         let ahead = std::mem::take(&mut picture.ahead);
         if !ahead.is_empty() {
-            self.data.splice(open.start..open.start, ahead);
+            self.drop_units(start, gives_way);
+            self.data.splice(start..start, ahead);
         }
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         let ends_the_run = picture.keyframe && !picture.left_out && !self.read.is_empty();
         open.picture = Some(picture);
         if ends_the_run {
             let start = open.start;
             self.end_the_run(start);
         }
+    }
+
+    /// Leaves out each unit from `start` to the end of the bytes that
+    /// `dropped` names, in one pass
+    fn drop_units(&mut self, start: usize, dropped: impl Fn(&[u8]) -> bool) {
+        let (mut read, mut written) = (start, start);
+        while let Some(length) = (self.data.get(read..)).and_then(<[u8]>::first_chunk) {
+            let end = read + LENGTH_BYTES + u32::from_be_bytes(*length) as usize;
+            let unit = self.data.get(read + LENGTH_BYTES..end);
+            if unit.is_none_or(|unit| !dropped(unit)) {
+                let end = end.min(self.data.len());
+                self.data.copy_within(read..end, written);
+                written += end - read;
+            }
+            read = end;
+        }
+        self.data.truncate(written);
     }
 
     /// Ends the stream: the access unit being read is its last, and the

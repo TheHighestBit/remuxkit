@@ -12,9 +12,26 @@ mod annex_b_tests;
 mod b_pictures;
 #[cfg(test)]
 mod b_pictures_tests;
+mod bare_entry;
 mod frame_run;
 #[cfg(test)]
 mod frame_run_tests;
+mod h264_access_units;
+#[cfg(test)]
+mod h264_access_units_tests;
+#[cfg(test)]
+mod h264_first_slice_tests;
+#[cfg(test)]
+mod h264_parameter_sets_tests;
+mod h264_record;
+#[cfg(test)]
+mod h264_record_tests;
+mod h264_stream;
+#[cfg(test)]
+mod h264_stream_tests;
+mod h264_syntax;
+#[cfg(test)]
+mod h264_syntax_tests;
 mod hevc_access_units;
 #[cfg(test)]
 mod hevc_access_units_tests;
@@ -112,6 +129,8 @@ use muxkit::{
 };
 
 use self::adts_source::AdtsTrack;
+use self::h264_stream::open_bare_h264;
+pub(crate) use self::h264_stream::read_first_sps;
 use self::hevc_stream::open_bare_hevc;
 pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
 pub(crate) use self::ivf_source::IvfFile;
@@ -167,6 +186,8 @@ pub(crate) enum Source {
     Remuxed(Remuxing),
     /// A bare ADTS file of AAC, which remuxkit's ADTS reader reads
     Adts(PathBuf),
+    /// A bare H.264 stream, which remuxkit's framer reads
+    BareH264(PathBuf),
     /// A bare HEVC stream, which remuxkit's framer reads
     BareHevc(BareHevc),
     /// An IVF file of AV1, which remuxkit's IVF reader reads
@@ -176,7 +197,10 @@ pub(crate) enum Source {
 impl Source {
     pub(crate) fn path(&self) -> &Path {
         match self {
-            Source::Matroska(path) | Source::Mp4(path) | Source::Adts(path) => path,
+            Source::Matroska(path)
+            | Source::Mp4(path)
+            | Source::Adts(path)
+            | Source::BareH264(path) => path,
             Source::Remuxed(remuxing) => &remuxing.path,
             Source::BareHevc(stream) => &stream.path,
             Source::Ivf(ivf) => &ivf.path,
@@ -193,6 +217,7 @@ impl Source {
             Source::Matroska(_)
             | Source::Mp4(_)
             | Source::Adts(_)
+            | Source::BareH264(_)
             | Source::BareHevc(_)
             | Source::Ivf(_) => None,
         }
@@ -202,7 +227,7 @@ impl Source {
     /// remuxkit's own reads
     fn holds_one_track(&self) -> bool {
         match self {
-            Source::Adts(_) | Source::BareHevc(_) | Source::Ivf(_) => true,
+            Source::Adts(_) | Source::BareH264(_) | Source::BareHevc(_) | Source::Ivf(_) => true,
             Source::Matroska(_) | Source::Mp4(_) | Source::Remuxed(_) => false,
         }
     }
@@ -1443,6 +1468,12 @@ fn written(
             (None, None) => match job.sources.get(source) {
                 Some(Source::Adts(_)) => {
                     let opened = AdtsTrack::open(file, file_len, &watch);
+                    let opened = opened.map_err(|error| of_source(job, source, error))?;
+                    Reading::OneTrack(Box::new(opened))
+                }
+                Some(Source::BareH264(_)) => {
+                    let held = job.most_held_bytes;
+                    let opened = open_bare_h264(file, file_len, &watch, held);
                     let opened = opened.map_err(|error| of_source(job, source, error))?;
                     Reading::OneTrack(Box::new(opened))
                 }
