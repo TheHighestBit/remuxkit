@@ -697,7 +697,9 @@ mod tests {
     use super::*;
     use crate::commands::transform::{detect_crops, resolve_named_targets};
     use crate::{Crop, parse_dolby_vision};
-    use remuxkit_core::probe::{DvProfile, HdrFormat, HdrMetadataFile, Track, TrackKind};
+    use remuxkit_core::probe::{
+        CodedHeaders, DvProfile, HdrFormat, HdrMetadataFile, Track, TrackKind,
+    };
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
         ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, KeptRpus, NvencPreset, PeakSource,
@@ -1502,9 +1504,12 @@ mod tests {
 
     #[test]
     fn dry_run_renders_a_plain_remux_of_an_ivf_file() {
-        // mkvmerge muxes the file at its frame rate, and a pass takes the
-        // first unit's metadata out of the av1C and writes the frames' times
-        let ivf = green_mile_in_ivf();
+        // remuxkit's muxer reads the file itself, where the probe read a
+        // sequence header in its first frame
+        let mut ivf = green_mile_in_ivf();
+        if let Track::Video(video) = &mut ivf.tracks[0] {
+            video.coded = Some(CodedHeaders::default());
+        }
         let output = Some("out.mkv".into());
         let spec = build_spec(from_ref(&ivf), "in.ivf".into(), output, &remux_opts()).unwrap();
         assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));

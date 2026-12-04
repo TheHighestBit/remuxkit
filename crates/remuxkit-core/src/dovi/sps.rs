@@ -31,15 +31,15 @@ struct ShortTermSet {
 
 /// Reads an SPS and writes each field it reads to a new SPS. A changed
 /// field is read from `read` and written to `written` directly
-struct Transcriber<'a> {
-    read: BsIoSliceReader<'a>,
-    written: BitstreamIoWriter,
+pub(crate) struct Transcriber<'a> {
+    pub(crate) read: BsIoSliceReader<'a>,
+    pub(crate) written: BitstreamIoWriter,
 }
 
 impl Transcriber<'_> {
     /// A transcriber of the SPS `rbsp` that has copied the NAL header and
     /// the SPS up to its `vui_parameters_present_flag`
-    fn at_vui(rbsp: &[u8]) -> io::Result<Transcriber<'_>> {
+    pub(crate) fn at_vui(rbsp: &[u8]) -> io::Result<Transcriber<'_>> {
         let mut t = Transcriber {
             read: BsIoSliceReader::from_slice(rbsp),
             written: BitstreamIoWriter::with_capacity(rbsp.len() + 8),
@@ -51,7 +51,7 @@ impl Transcriber<'_> {
         Ok(t)
     }
 
-    fn bit(&mut self) -> io::Result<bool> {
+    pub(crate) fn bit(&mut self) -> io::Result<bool> {
         let bit = self.read.read_bit()?;
         self.written.write_bit(bit)?;
 
@@ -59,7 +59,7 @@ impl Transcriber<'_> {
     }
 
     /// Copies `count` bits, at most 64, and returns them
-    fn bits(&mut self, count: u32) -> io::Result<u64> {
+    pub(crate) fn bits(&mut self, count: u32) -> io::Result<u64> {
         let value = self.read.read_var::<u64>(count)?;
         self.written.write_var(count, value)?;
 
@@ -68,7 +68,7 @@ impl Transcriber<'_> {
 
     /// Copies an Exp-Golomb code and returns its code number. A signed
     /// code copies the same way
-    fn code(&mut self) -> io::Result<u64> {
+    pub(crate) fn code(&mut self) -> io::Result<u64> {
         let value = self.read.read_ue()?;
         self.written.write_ue(value)?;
 
@@ -222,7 +222,10 @@ fn copy_to_vui(t: &mut Transcriber) -> io::Result<()> {
 }
 
 /// Copies a `profile_tier_level` with its sub-layers (H.265 7.3.3)
-fn copy_profile_tier_level(t: &mut Transcriber, max_sub_layers_minus1: usize) -> io::Result<()> {
+pub(crate) fn copy_profile_tier_level(
+    t: &mut Transcriber,
+    max_sub_layers_minus1: usize,
+) -> io::Result<()> {
     // the profile's space, tier and number, its 32 compatibility flags,
     // and its 48 bits of constraints
     let profile = |t: &mut Transcriber| -> io::Result<()> {

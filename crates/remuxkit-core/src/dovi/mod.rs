@@ -60,6 +60,11 @@ use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
 pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};
 pub(crate) use mp4_source::{BlocksBeforeZero, Mp4Movie};
 pub(crate) use obu::{
+    AV1C_MARKER_AND_VERSION, OBU_FRAME, OBU_FRAME_HEADER, OBU_METADATA, OBU_REDUNDANT_FRAME_HEADER,
+    OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, ParsedObu, SHOW_EXISTING_FRAME,
+    av1c_without_dynamic_metadata, header_len, write_leb128,
+};
+pub(crate) use obu::{
     Av1c, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, TEMPORAL_DELIMITER, TypedMetadata,
     copied_av1c, is_scalable_unit, obus, starts_with_temporal_delimiter,
 };
@@ -73,6 +78,7 @@ pub(crate) use obu_static_hdr10_tests::assert_static_hdr10_in_key_units;
 #[cfg(test)]
 pub(crate) use obu_tests::{av1c, delimiter, hidden, scalable_shown, show_existing, shown, unit};
 pub(crate) use probe::{HevcStart, av1_unit_rpu, hevc_start_of_record, hevc_track_start};
+pub(crate) use record::HVCE;
 pub(crate) use record::Record as ConfigurationRecord;
 pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
@@ -83,10 +89,12 @@ pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;
 #[cfg(test)]
 pub(crate) use sei::static_hdr10_nals;
+pub(crate) use sequence_facts::SequenceFacts;
 pub(crate) use sequence_facts::sequence_facts;
 pub(crate) use source::{Av1Source, Source};
 #[cfg(test)]
 pub(crate) use sps::tests::AMF_SPS;
+pub(crate) use sps::{Transcriber, copy_profile_tier_level, frame_duration_nanos};
 #[cfg(test)]
 pub(crate) use t35::{Av1RpuSize, from_hdr10plus_sei, from_rpu_nal, to_rpu_nal};
 pub(crate) use writer::START_CODE;

@@ -11,6 +11,7 @@ use super::MuxError;
 use super::adts::{
     AFTER_A_TAG_BYTES, Configuration, Found, SAMPLING_FREQUENCIES, next_frame, tag_borne_out,
 };
+use super::one_track::OneTrackFile;
 use crate::watched::{Watch, Watched};
 
 /// The bytes read from the file at a time
@@ -135,22 +136,22 @@ impl<'w, 'a> AdtsTrack<'w, 'a> {
 
         Ok(track)
     }
+}
 
-    pub(super) fn entry(&self) -> &TrackEntry {
+impl OneTrackFile for AdtsTrack<'_, '_> {
+    fn entry(&self) -> &TrackEntry {
         &self.entry
     }
 
-    pub(super) fn file_length(&self) -> u64 {
+    fn file_length(&self) -> u64 {
         self.file_length
     }
 
-    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+    fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
     }
 
-    /// The time of the packet `next_packet` gives next. `None` at the
-    /// file's end
-    pub(super) fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
+    fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
         if self.next.is_none() && !self.ended {
             self.find_next(Some(self.configuration))?;
         }
@@ -164,8 +165,8 @@ impl<'w, 'a> AdtsTrack<'w, 'a> {
         Ok(Some(Duration::from_nanos(nanos as u64)))
     }
 
-    /// The next frame without its header. `None` at the file's end
-    pub(super) fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
+    /// The next frame without its header
+    fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
         let Some(time) = self.next_time()? else {
             return Ok(None);
         };
@@ -179,7 +180,9 @@ impl<'w, 'a> AdtsTrack<'w, 'a> {
 
         Ok(Some(packet))
     }
+}
 
+impl AdtsTrack<'_, '_> {
     /// Reads on to the next frame of `stream`, the configuration of the
     /// first frame. `None` ahead of the first frame, which gives the
     /// configuration. At the file's end there is no next frame

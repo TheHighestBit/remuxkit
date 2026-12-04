@@ -800,10 +800,11 @@ fn video_changes(
 
 /// The Dolby Vision pass a bare stream's track takes in a Matroska file
 /// without a Dolby Vision intent of `set`, when its RPUs have no record.
-/// Its RPUs are kept, and the file gains their record: mkvmerge writes one
-/// over a bare HEVC stream, and the pass over an IVF file's track writes
-/// one. `container` is the file the track is in. `written_into` is the
-/// file that holds the output's copy of the track
+/// Its RPUs are kept, and the file gains their record: the mux writes one
+/// over a bare HEVC stream, and an IVF file's track gets the one a pass
+/// writes, from the pass or from remuxkit's muxer. `container` is the file
+/// the track is in. `written_into` is the file that holds the output's copy
+/// of the track
 fn recorded_by_the_mux(
     video: &VideoTrack,
     set: &VideoIntents,
@@ -2798,8 +2799,8 @@ mod tests {
         let ivf = unrecorded("ivf", DvProfile::Other(10), true);
         let hevc = unrecorded("hevc", DvProfile::Other(8), false);
 
-        // the pass over the IVF file's track writes the record of its RPUs,
-        // and mkvmerge writes one over the HEVC stream's
+        // the IVF file's track gets the record of its RPUs a pass writes,
+        // and the mux writes one over the HEVC stream's
         let p10_1 = (
             Some(DvProfile::Other(10)),
             Some(DvProfile::P10 { compat_id: 1 }),

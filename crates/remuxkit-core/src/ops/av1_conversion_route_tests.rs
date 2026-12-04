@@ -14,7 +14,7 @@ use super::tests::{
 use super::video_encode_tests::assert_record_10_1;
 use super::{compile, graph};
 use crate::dovi::{IvfHeader, IvfReader, NalBuf, T35Buf, ivf_frame_times, rpu_info};
-use crate::probe::{self, HdrFormat, MediaInfo};
+use crate::probe::{self, CodedHeaders, HdrFormat, MediaInfo, Track};
 use crate::spec::{
     AudioIntents, Destination, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, RemuxSpec,
     TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
@@ -380,12 +380,12 @@ fn ivf_in_millis(source: &DynamicHdrAv1Source, dir: &Path) -> (PathBuf, IvfHeade
     (input, header, millis)
 }
 
-/// Runs with MKVToolNix in tools/. A plain remux of an IVF
-/// file goes through mkvmerge's mux of the file and a pass, as a conversion
-/// does. Into Matroska, the track's av1C keeps its sequence header and
-/// static values alone. Its frames keep their RPUs and HDR10+,
-/// and lie at the frames' times. The track's DefaultDuration is that of
-/// 23.976 fps, whatever the header's rate. Each job verifies clean. The
+/// Runs with MKVToolNix in tools/. remuxkit's muxer writes a
+/// plain remux of an IVF file. Into Matroska, the track's av1C keeps its
+/// sequence header and static values alone, as on mkvmerge's route. Its
+/// frames keep their RPUs and HDR10+, and lie at the frames' times. The
+/// track's DefaultDuration is that of 23.976 fps, whatever the header's
+/// rate. Each job verifies clean. The
 /// probe of an IVF file whose header counts milliseconds gives the length of
 /// its frames
 #[tokio::test]
@@ -454,11 +454,14 @@ fn the_plans_of_av1_conversions_outside_the_copy() {
     let (input, output) = (Path::new("in.ivf"), Path::new("out.mkv"));
     let muxed = converting_spec(&ivf, input, output, hdr10plus_dropped());
     insta::assert_snapshot!("ivf-muxed-and-converted", plan_of(&muxed, &ivf));
-    // a plain remux of the file goes the same way. The pass takes mkvmerge's
-    // copy of the first unit's metadata out of the av1C, and writes the
-    // frames' times
-    let plain = RemuxSpec::keeping_all(&ivf, input, output);
-    insta::assert_snapshot!("ivf-muxed-alone", plan_of(&plain, &ivf));
+    // remuxkit's muxer writes a plain remux of the file, where the probe read
+    // a sequence header in its first frame
+    let mut read = ivf.clone();
+    if let Track::Video(video) = &mut read.tracks[0] {
+        video.coded = Some(CodedHeaders::default());
+    }
+    let plain = RemuxSpec::keeping_all(&read, input, output);
+    insta::assert_snapshot!("ivf-muxed-alone", plan_of(&plain, &read));
 
     let mut extracted = RemuxSpec::keeping_all_to(&ivf, input, Destination::Untouched);
     extracted.extracts.push(Extraction::track(VIDEO, "out.ivf"));

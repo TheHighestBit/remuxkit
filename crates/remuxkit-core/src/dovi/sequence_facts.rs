@@ -30,6 +30,21 @@ pub(crate) struct SequenceFacts {
     /// `chroma_sample_position`: 0 for unknown, 1 for left, 2 for
     /// top-left. `None` for a stream without 4:2:0 chroma
     pub(crate) sample_position: Option<u8>,
+    pub(crate) seq_profile: u8,
+    /// Every frame is a shown key frame. Its header leaves out the fields
+    /// that would say so
+    pub(crate) reduced_still_picture_header: bool,
+    /// The `operating_point_idc` of the first operating point. 0 for a
+    /// reduced still picture header
+    pub(crate) operating_point_idc: u16,
+    /// `max_frame_width_minus_1` and `max_frame_height_minus_1`, each plus 1
+    pub(crate) max_frame_size: (u32, u32),
+    pub(crate) high_bitdepth: bool,
+    pub(crate) twelve_bit: bool,
+    pub(crate) mono_chrome: bool,
+    /// `subsampling_x` and `subsampling_y`. A stream without chroma has
+    /// both
+    pub(crate) subsampling: (bool, bool),
 }
 
 /// What the last sequence header among `obus` codes. `None` without one,
@@ -49,11 +64,14 @@ fn read_facts(payload: &[u8]) -> io::Result<SequenceFacts> {
     read.read_bit()?;
     let reduced_still_picture_header = read.read_bit()?;
 
-    let level = match reduced_still_picture_header {
-        true => CodedLevel {
-            code: read.read::<5, u8>()?,
-            tier: Tier::Main,
-        },
+    let (level, operating_point_idc) = match reduced_still_picture_header {
+        true => {
+            let level = CodedLevel {
+                code: read.read::<5, u8>()?,
+                tier: Tier::Main,
+            };
+            (level, 0)
+        }
         false => read_operating_points(&mut read)?,
     };
 
@@ -61,7 +79,8 @@ fn read_facts(payload: &[u8]) -> io::Result<SequenceFacts> {
     // before them say
     let width_bits = read.read_var::<u32>(4)? + 1;
     let height_bits = read.read_var::<u32>(4)? + 1;
-    read.skip_n(width_bits + height_bits)?;
+    let max_width = read.read_var::<u32>(width_bits)? + 1;
+    let max_height = read.read_var::<u32>(height_bits)? + 1;
     if !reduced_still_picture_header && read.read_bit()? {
         // delta_frame_id_length_minus_2 and additional_frame_id_length_minus_1
         read.skip_n(7)?;
@@ -76,20 +95,30 @@ fn read_facts(payload: &[u8]) -> io::Result<SequenceFacts> {
     // enable_superres, enable_cdef, enable_restoration
     read.skip_n(3)?;
 
-    let (colour, full_range, sample_position) = read_colour_config(&mut read, profile)?;
+    let colour_config = read_colour_config(&mut read, profile)?;
 
     Ok(SequenceFacts {
         level,
-        colour,
-        full_range,
-        sample_position,
+        colour: colour_config.colour,
+        full_range: colour_config.full_range,
+        sample_position: colour_config.sample_position,
+        // `seq_profile` takes 3 bits
+        seq_profile: profile as u8,
+        reduced_still_picture_header,
+        operating_point_idc,
+        max_frame_size: (max_width, max_height),
+        high_bitdepth: colour_config.high_bitdepth,
+        twelve_bit: colour_config.twelve_bit,
+        mono_chrome: colour_config.mono_chrome,
+        subsampling: colour_config.subsampling,
     })
 }
 
 /// Reads the timing info, the decoder model info and the operating points
 /// of a sequence header without a reduced still picture header, for the
-/// level and the tier of the first operating point
-fn read_operating_points(read: &mut BsIoSliceReader) -> io::Result<CodedLevel> {
+/// level, the tier and the `operating_point_idc` of the first operating
+/// point
+fn read_operating_points(read: &mut BsIoSliceReader) -> io::Result<(CodedLevel, u16)> {
     let mut decoder_model_info_present = false;
     let mut buffer_delay_bits = 0;
     if read.read_bit()? {
@@ -113,15 +142,14 @@ fn read_operating_points(read: &mut BsIoSliceReader) -> io::Result<CodedLevel> {
     let operating_points = read.read_var::<u32>(5)? + 1;
     let mut first = None;
     for _ in 0..operating_points {
-        // operating_point_idc
-        read.skip_n(12)?;
+        let operating_point_idc = read.read::<12, u16>()?;
         let code = read.read::<5, u8>()?;
         // a level past 3.3 is followed by its tier
         let tier = match code > 7 && read.read_bit()? {
             true => Tier::High,
             false => Tier::Main,
         };
-        first.get_or_insert(CodedLevel { code, tier });
+        first.get_or_insert((CodedLevel { code, tier }, operating_point_idc));
         // decoder_buffer_delay, encoder_buffer_delay and low_delay_mode_flag
         if decoder_model_info_present && read.read_bit()? {
             read.skip_n(2 * buffer_delay_bits + 1)?;
@@ -133,10 +161,12 @@ fn read_operating_points(read: &mut BsIoSliceReader) -> io::Result<CodedLevel> {
     }
 
     // there is one operating point at the least
-    Ok(first.unwrap_or(CodedLevel {
+    let level = CodedLevel {
         code: 0,
         tier: Tier::Main,
-    }))
+    };
+
+    Ok(first.unwrap_or((level, 0)))
 }
 
 /// Reads past the inter coding tools of a sequence header without a
@@ -167,13 +197,20 @@ fn skip_inter_tools(read: &mut BsIoSliceReader) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads the colour config of a stream of `seq_profile` `profile`: the
-/// colour description, the range and the sample position, as
-/// `SequenceFacts` holds them
-fn read_colour_config(
-    read: &mut BsIoSliceReader,
-    profile: u64,
-) -> io::Result<(Option<[u8; 3]>, bool, Option<u8>)> {
+/// The colour config of a sequence header, as `SequenceFacts` holds it
+/// (AV1 5.5.2)
+struct ColourConfig {
+    high_bitdepth: bool,
+    twelve_bit: bool,
+    mono_chrome: bool,
+    colour: Option<[u8; 3]>,
+    full_range: bool,
+    subsampling: (bool, bool),
+    sample_position: Option<u8>,
+}
+
+/// Reads the colour config of a stream of `seq_profile` `profile`
+fn read_colour_config(read: &mut BsIoSliceReader, profile: u64) -> io::Result<ColourConfig> {
     let high_bitdepth = read.read_bit()?;
     let twelve_bit = profile == PROFILE_PROFESSIONAL && high_bitdepth && read.read_bit()?;
     let mono_chrome = profile != PROFILE_HIGH && read.read_bit()?;
@@ -185,12 +222,21 @@ fn read_colour_config(
         ]),
         false => None,
     };
+    let config = |full_range, subsampling, sample_position| ColourConfig {
+        high_bitdepth,
+        twelve_bit,
+        mono_chrome,
+        colour,
+        full_range,
+        subsampling,
+        sample_position,
+    };
 
     if mono_chrome {
-        return Ok((colour, read.read_bit()?, None));
+        return Ok(config(read.read_bit()?, (true, true), None));
     }
     if colour == Some(SRGB) {
-        return Ok((colour, true, None));
+        return Ok(config(true, (false, false), None));
     }
 
     let full_range = read.read_bit()?;
@@ -208,7 +254,11 @@ fn read_colour_config(
         false => None,
     };
 
-    Ok((colour, full_range, sample_position))
+    Ok(config(
+        full_range,
+        (subsampled_x, subsampled_y),
+        sample_position,
+    ))
 }
 
 /// Reads past a uvlc() code (AV1 4.10.3)
@@ -324,6 +374,14 @@ mod tests {
                 colour: Some([9, 16, 9]),
                 full_range: false,
                 sample_position: Some(2),
+                seq_profile: 0,
+                reduced_still_picture_header: false,
+                operating_point_idc: 0,
+                max_frame_size: (3840, 2160),
+                high_bitdepth: true,
+                twelve_bit: false,
+                mono_chrome: false,
+                subsampling: (true, true),
             }
         );
     }

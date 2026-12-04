@@ -13,6 +13,9 @@ mod av1_source_tests;
 pub(crate) mod bake;
 #[cfg(test)]
 mod bake_tests;
+mod bare_hevc;
+#[cfg(test)]
+mod bare_hevc_tests;
 mod edit_in_place;
 pub(crate) mod encode;
 pub mod extract;
@@ -21,6 +24,9 @@ mod gpu_av1_bake_tests;
 #[cfg(test)]
 mod gpu_encode_tests;
 pub(crate) mod graph;
+mod ivf;
+#[cfg(test)]
+mod ivf_tests;
 pub(crate) mod mkvmerge_mislabels;
 #[cfg(test)]
 mod mkvmerge_mislabels_tests;

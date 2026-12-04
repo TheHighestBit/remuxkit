@@ -85,7 +85,7 @@ impl IvfHeader {
     /// numbers it at the header's rate. Without `whole_steps`, the steps are
     /// counted exactly, and the time is rounded to the nanosecond. `None`
     /// when the header names no rate
-    fn nanos(&self, steps: u64, whole_steps: bool) -> Option<u64> {
+    pub(crate) fn nanos(&self, steps: u64, whole_steps: bool) -> Option<u64> {
         if self.rate == 0 {
             return None;
         }

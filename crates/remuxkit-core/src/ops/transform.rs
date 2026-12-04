@@ -15,7 +15,7 @@ use super::mkvmerge_move::{
 use super::mp4_video_inputs::read_mp4_videos_alone;
 use super::source_of_encode::{level6_static_values, source_of_encode};
 use super::video_encode_check::{FRAME_RATE_SLACK, display_aspect_of_encode};
-use super::{Step, encode, patch_gpu_stream};
+use super::{Step, encode, mux, patch_gpu_stream};
 use crate::backends::{ffmpeg, mkvmerge};
 use crate::changes;
 use crate::dovi::{
@@ -70,8 +70,9 @@ pub(crate) struct Chain {
     /// Whether the passes only add metadata the track lacks
     pub(crate) injects: bool,
     /// Whether the track is an AV1 track of an IVF file that a container
-    /// written anew keeps without an encode. Its pass writes it for the
-    /// remux, changed or not (`keeps_av1_of_ivf`)
+    /// written anew keeps without an encode, and mkvmerge writes the
+    /// container. Its pass writes it for the remux, changed or not
+    /// (`ivf_muxed_by_mkvmerge`)
     pub(crate) kept_ivf: bool,
     /// The nanoseconds the job's move adds to the times of an MP4 track's
     /// blocks: mkvmerge's move of the file's kept tracks
@@ -579,19 +580,18 @@ impl Pass {
 }
 
 /// The chains `spec` asks for: one per video track it transforms or
-/// extracts HDR metadata from, and one per AV1 track of an IVF file that a
-/// container written anew keeps without an encode. `context` holds the
-/// probe of each source, and what the metadata files hold
+/// extracts HDR metadata from, and one per AV1 track of an IVF file that
+/// mkvmerge muxes for a container written anew (`ivf_muxed_by_mkvmerge`).
+/// `context` holds the probe of each source, and what the metadata files
+/// hold
 pub(crate) fn chains(spec: &RemuxSpec, context: &PlanContext) -> Vec<Chain> {
     let transformed = spec.transforms.iter().map(|t| t.track);
     let extracted = spec.extracts.iter().filter_map(|e| match e.subject() {
         ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
         ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
     });
-    let kept_ivf = (spec.tracks.iter().map(TrackSelection::track_ref)).filter(|&track| {
-        let probe = context.sources.get(track.source);
-        probe.is_some_and(|probe| keeps_av1_of_ivf(spec, probe, track))
-    });
+    let kept_ivf = (spec.tracks.iter().map(TrackSelection::track_ref))
+        .filter(|&track| ivf_muxed_by_mkvmerge(spec, context, track));
     let mut tracks: Vec<TrackRef> = Vec::new();
     for track in transformed.chain(extracted).chain(kept_ivf) {
         if !tracks.contains(&track) {
@@ -617,11 +617,12 @@ pub(crate) fn pass_reads_encode(spec: &RemuxSpec, context: &PlanContext, track: 
 /// mkvmerge's own mux of such a file copies the first unit's RPU and HDR10+
 /// into the av1C. HDR10+ AV1 keeps HDR10+ out of it. The mux numbers the
 /// frames at the header's rate, and leaves out their times. ffmpeg's IVF of
-/// a Matroska track has a header of 1000/1. So such a track goes through
-/// the IVF file's mux at the track's frame rate and a pass, as a converted
-/// one does. A track without that metadata needs the pass for its times
-/// alone. Verify checks each such track's frame rate and av1C
-/// (`muxed_ivf_check`)
+/// a Matroska track has a header of 1000/1. So where mkvmerge writes the
+/// output, such a track goes through the IVF file's mux at the track's
+/// frame rate and a pass, as a converted one does. A track without that
+/// metadata needs the pass for its times alone. Verify checks each such
+/// track's frame rate and av1C (`muxed_ivf_check`), whoever writes the
+/// output
 pub(crate) fn keeps_av1_of_ivf(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
     let av1 =
         (probe.video(track.id)).is_some_and(|video| VideoCodec::of(video) == Some(VideoCodec::Av1));
@@ -630,10 +631,21 @@ pub(crate) fn keeps_av1_of_ivf(spec: &RemuxSpec, probe: &MediaInfo, track: Track
     av1 && !encoded && probe.container.is_ivf() && !track.is_derived() && spec.new_file_keeps(track)
 }
 
+/// Whether `track` is an AV1 track of an IVF file that mkvmerge muxes into
+/// scratch Matroska and a pass writes for the remux (`keeps_av1_of_ivf`).
+/// remuxkit's muxer reads the file itself where it writes the output.
+/// `context` holds the probe of each source
+fn ivf_muxed_by_mkvmerge(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> bool {
+    let probe = context.sources.get(track.source);
+    let kept = probe.is_some_and(|probe| keeps_av1_of_ivf(spec, probe, track));
+
+    kept && !mux::muxes(spec, &context.sources)
+}
+
 /// The chain of `track`. A track whose metadata is extracted but whose
 /// stream stays as it is gets a pass that only reads. A kept AV1 track of an
-/// IVF file gets a pass that writes it, changed or not. A track whose
-/// measured HDR10+ alone is extracted gets no pass
+/// IVF file that mkvmerge muxes gets a pass that writes it, changed or not.
+/// A track whose measured HDR10+ alone is extracted gets no pass
 fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Chain> {
     let probe = context.sources.get(track.source)?;
     let video = probe.video(track.id)?;
@@ -744,7 +756,7 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
             set.map(all).unwrap_or_default()
         }
     };
-    let kept_ivf = keeps_av1_of_ivf(spec, probe, track);
+    let kept_ivf = ivf_muxed_by_mkvmerge(spec, context, track);
     let extraction = if passes.is_empty() && bake.is_none() {
         if !kept_ivf && rpu_out.is_none() && hdr10plus_out.is_none() {
             return None;

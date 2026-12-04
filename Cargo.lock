@@ -3090,6 +3090,7 @@ dependencies = [
  "libc",
  "libloading",
  "matroska-demuxer",
+ "memchr",
  "mime_guess",
  "mp4ameta",
  "muxkit",

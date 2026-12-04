@@ -359,8 +359,9 @@ pub(crate) fn verify(
             }));
         }
 
-        // an AV1 track of an IVF file kept without an encode goes through
-        // mkvmerge's mux and a pass, changed or not
+        // an AV1 track of an IVF file kept without an encode lies at its
+        // frames' times. remuxkit's muxer reads the file, or mkvmerge's mux
+        // and a pass write it
         if let Some(source_probe) = probe
             && transform::keeps_av1_of_ivf(spec, source_probe, selected.track_ref())
             && let Some(source) = source_probe.video(selected.id)
@@ -1304,8 +1305,8 @@ mod tests {
         assert_eq!(fields(&spec, rate(1000, 1)), ["frame rate"]);
         assert_eq!(stale_fields(&spec), ["av1C"]);
 
-        // a plain remux of the file goes through its pass too, and is checked
-        // the same way. Its av1C holds no copy of the first unit's metadata
+        // a plain remux of the file is checked the same way, whoever writes
+        // it. Its av1C holds no copy of the first unit's metadata
         spec.transforms.clear();
         assert_eq!(fields(&spec, rate(24000, 1001)), Vec::<String>::new());
         assert_eq!(fields(&spec, rate(1000, 1)), ["frame rate"]);

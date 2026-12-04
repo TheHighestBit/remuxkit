@@ -15,7 +15,7 @@ pub(super) const DVVC: u64 = u32::from_be_bytes(*b"dvvC") as u64;
 const DVWC: u64 = u32::from_be_bytes(*b"dvwC") as u64;
 
 /// The BlockAddIDType of the enhancement layer's HEVC configuration record
-const HVCE: u64 = u32::from_be_bytes(*b"hvcE") as u64;
+pub(crate) const HVCE: u64 = u32::from_be_bytes(*b"hvcE") as u64;
 
 /// The BlockAddIDType of ITU-T T.35 metadata, which HDR10+ is
 const ITU_T_T35: u64 = 4;

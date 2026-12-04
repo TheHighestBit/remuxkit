@@ -2004,3 +2004,140 @@ async fn an_avi_with_b_frames_after_frames_without_them_fails_by_name() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A bare HEVC stream of open GOPs goes through the probe, the plan,
+/// remuxkit's framer and the muxer, and verifies. Its 48 frames come out
+/// with its two keyframes flagged, each frame at its count of frames: half
+/// of the SPS's 41,708,333 ns cut to a nanosecond, twice, to the nearest
+/// millisecond of the output
+#[tokio::test]
+async fn a_bare_hevc_stream_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("bare-hevc");
+    let input = dir.join("in.hevc");
+    let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:log-level=error";
+    let output_options = ["-x265-params", x265, "-f", "hevc"];
+    testing::hevc_source(&tools.ffmpeg, &[], &output_options, &input);
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("hevc"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let lasts = written.tracks()[0].default_duration();
+    assert_eq!(lasts, Some(Duration::from_nanos(41_708_333)));
+    let mut times = Vec::new();
+    let mut keyframes = 0;
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        times.push(packet.time);
+        keyframes += usize::from(packet.keyframe);
+    }
+    assert_eq!((times.len(), keyframes), (48, 2));
+    times.sort();
+    for (k, time) in times.iter().enumerate() {
+        let millis = (k as u64 * 41_708_332 + 500_000) / 1_000_000;
+        assert_eq!(*time, Duration::from_millis(millis), "frame {k}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An IVF file of AV1 goes through the probe, the plan, remuxkit's IVF
+/// reader and the muxer, in the muxer's one step. libsvtav1 encodes two
+/// seconds of picture at 25 fps. Each frame lies at its frame header's
+/// time, 40 ms a frame, and the entry states that frame as the
+/// DefaultDuration. The first frame is a keyframe. The job verifies clean
+#[tokio::test]
+async fn an_ivf_file_of_av1_is_written_by_the_muxer_and_verifies() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("ivf");
+    let input = dir.join("in.ivf");
+    // the encoder writes its settings to the terminal at any other level
+    let status = (tools.ffmpeg.command())
+        .env("SVT_LOG", "1")
+        .args(["-v", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=duration=2:size=320x240:rate=25"])
+        .args(["-c:v", "libsvtav1", "-preset", "11", "-f", "ivf"])
+        .arg(&input)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg encodes the IVF file");
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.container.format.as_deref(), Some("ivf"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let entry = written.tracks()[0].clone();
+    assert_eq!(entry.child(muxkit::id::CODEC_ID), Some(&b"V_AV1"[..]));
+    assert_eq!(entry.default_duration(), Some(Duration::from_millis(40)));
+    let mut frames = 0u64;
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        assert_eq!(
+            packet.time,
+            Duration::from_millis(40 * frames),
+            "frame {frames}"
+        );
+        assert!(
+            packet.keyframe || frames > 0,
+            "the first frame is a keyframe"
+        );
+        frames += 1;
+    }
+    assert_eq!(frames, 50);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

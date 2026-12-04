@@ -15,13 +15,13 @@ use crate::static_hdr10::{
 };
 
 // the OBU types this module tells apart (AV1 6.2.2)
-pub(super) const OBU_SEQUENCE_HEADER: u8 = 1;
-pub(super) const OBU_TEMPORAL_DELIMITER: u8 = 2;
-pub(super) const OBU_FRAME_HEADER: u8 = 3;
+pub(crate) const OBU_SEQUENCE_HEADER: u8 = 1;
+pub(crate) const OBU_TEMPORAL_DELIMITER: u8 = 2;
+pub(crate) const OBU_FRAME_HEADER: u8 = 3;
 pub(super) const OBU_TILE_GROUP: u8 = 4;
-pub(super) const OBU_METADATA: u8 = 5;
-pub(super) const OBU_FRAME: u8 = 6;
-pub(super) const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+pub(crate) const OBU_METADATA: u8 = 5;
+pub(crate) const OBU_FRAME: u8 = 6;
+pub(crate) const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
 
 // the bits of an OBU header besides its type (AV1 5.3.2)
 const FORBIDDEN_BIT: u8 = 0x80;
@@ -30,7 +30,7 @@ pub(super) const HAS_SIZE_FIELD: u8 = 0x02;
 
 // the bits of a frame header's first byte that say it shows a picture
 // (AV1 5.9.2)
-pub(super) const SHOW_EXISTING_FRAME: u8 = 0x80;
+pub(crate) const SHOW_EXISTING_FRAME: u8 = 0x80;
 /// It follows `show_existing_frame` 0 and the two bits of `frame_type`
 const SHOW_FRAME: u8 = 0x10;
 
@@ -50,7 +50,7 @@ pub(crate) const TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
 
 /// The first byte of an av1C: its marker bit, then version 1. Three more
 /// bytes come before its config OBUs (AV1 ISOBMFF 2.3.3)
-const AV1C_MARKER_AND_VERSION: u8 = 0x81;
+pub(crate) const AV1C_MARKER_AND_VERSION: u8 = 0x81;
 
 /// The bits of an av1C's second byte that hold its `seq_level_idx_0`. The
 /// three bits of `seq_profile` come before them
@@ -165,20 +165,20 @@ pub(crate) enum DynamicMetadata<'a> {
 }
 
 impl<'a> ParsedObu<'a> {
-    pub(super) fn obu_type(&self) -> u8 {
+    pub(crate) fn obu_type(&self) -> u8 {
         obu_type(self.bytes[0])
     }
 
-    pub(super) fn has_extension(&self) -> bool {
+    pub(crate) fn has_extension(&self) -> bool {
         self.bytes[0] & EXTENSION_FLAG != 0
     }
 
-    fn has_size_field(&self) -> bool {
+    pub(crate) fn has_size_field(&self) -> bool {
         self.bytes[0] & HAS_SIZE_FIELD != 0
     }
 
     /// The OBU after its header and size field
-    pub(super) fn payload(&self) -> &'a [u8] {
+    pub(crate) fn payload(&self) -> &'a [u8] {
         &self.bytes[self.payload_start..]
     }
 
@@ -705,7 +705,7 @@ fn obu_type(header: u8) -> u8 {
 
 /// How many bytes an OBU header takes, its extension byte included.
 /// `header` is its first byte
-fn header_len(header: u8) -> usize {
+pub(crate) fn header_len(header: u8) -> usize {
     if header & EXTENSION_FLAG != 0 { 2 } else { 1 }
 }
 
@@ -755,7 +755,7 @@ pub(super) fn read_leb128(bytes: &[u8]) -> Result<(u32, usize), String> {
 }
 
 /// Appends `value` to `out` as a leb128 in the fewest bytes
-pub(super) fn write_leb128(mut value: u64, out: &mut ObuBuf) {
+pub(crate) fn write_leb128(mut value: u64, out: &mut ObuBuf) {
     loop {
         let low = (value & 0x7F) as u8;
         value >>= 7;

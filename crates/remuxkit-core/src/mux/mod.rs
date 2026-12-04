@@ -6,12 +6,35 @@ mod adts_source;
 mod adts_source_tests;
 #[cfg(test)]
 mod adts_tests;
+mod annex_b;
+#[cfg(test)]
+mod annex_b_tests;
 mod b_pictures;
 #[cfg(test)]
 mod b_pictures_tests;
+mod frame_run;
+#[cfg(test)]
+mod frame_run_tests;
+mod hevc_access_units;
+#[cfg(test)]
+mod hevc_access_units_tests;
+mod hevc_record;
+#[cfg(test)]
+mod hevc_record_tests;
+mod hevc_stream;
+#[cfg(test)]
+mod hevc_stream_tests;
+mod hevc_syntax;
+#[cfg(test)]
+mod hevc_syntax_tests;
+mod ivf_source;
+#[cfg(test)]
+mod ivf_source_tests;
 mod mp4;
 #[cfg(test)]
 mod mp4_tests;
+mod nal_stream;
+mod one_track;
 mod pcm;
 mod piped;
 #[cfg(test)]
@@ -89,7 +112,12 @@ use muxkit::{
 };
 
 use self::adts_source::AdtsTrack;
+use self::hevc_stream::open_bare_hevc;
+pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
+pub(crate) use self::ivf_source::IvfFile;
+use self::ivf_source::IvfTrack;
 use self::mp4::{Asked, Mp4Track};
+use self::one_track::OneTrackFile;
 pub(crate) use self::piped::Remuxing;
 use self::piped::{AskedOfPipe, PipedFile};
 pub(crate) use self::piped_clock::PipedClock;
@@ -139,6 +167,10 @@ pub(crate) enum Source {
     Remuxed(Remuxing),
     /// A bare ADTS file of AAC, which remuxkit's ADTS reader reads
     Adts(PathBuf),
+    /// A bare HEVC stream, which remuxkit's framer reads
+    BareHevc(BareHevc),
+    /// An IVF file of AV1, which remuxkit's IVF reader reads
+    Ivf(IvfFile),
 }
 
 impl Source {
@@ -146,6 +178,8 @@ impl Source {
         match self {
             Source::Matroska(path) | Source::Mp4(path) | Source::Adts(path) => path,
             Source::Remuxed(remuxing) => &remuxing.path,
+            Source::BareHevc(stream) => &stream.path,
+            Source::Ivf(ivf) => &ivf.path,
         }
     }
 
@@ -156,12 +190,21 @@ impl Source {
     fn remuxing(&self) -> Option<&Remuxing> {
         match self {
             Source::Remuxed(remuxing) => Some(remuxing),
-            Source::Matroska(_) | Source::Mp4(_) | Source::Adts(_) => None,
+            Source::Matroska(_)
+            | Source::Mp4(_)
+            | Source::Adts(_)
+            | Source::BareHevc(_)
+            | Source::Ivf(_) => None,
         }
     }
 
-    fn is_adts(&self) -> bool {
-        matches!(self, Source::Adts(_))
+    /// Whether the source is a file of one track that a reader of
+    /// remuxkit's own reads
+    fn holds_one_track(&self) -> bool {
+        match self {
+            Source::Adts(_) | Source::BareHevc(_) | Source::Ivf(_) => true,
+            Source::Matroska(_) | Source::Mp4(_) | Source::Remuxed(_) => false,
+        }
     }
 }
 
@@ -214,8 +257,8 @@ impl Mux {
         self.sources.get(source).and_then(Source::remuxing)
     }
 
-    fn reads_adts(&self, source: usize) -> bool {
-        self.sources.get(source).is_some_and(Source::is_adts)
+    fn reads_one_track_file(&self, source: usize) -> bool {
+        (self.sources.get(source)).is_some_and(Source::holds_one_track)
     }
 }
 
@@ -386,28 +429,29 @@ enum Reading<'w, 'a, 'm> {
     Matroska(Box<MatroskaFile<Watched<'w, 'a>>>),
     Mp4(Box<Mp4Track<'w, 'a, 'm>>),
     Piped(Box<PipedFile<'w, 'a>>),
-    Adts(Box<AdtsTrack<'w, 'a>>),
+    /// A file of one track, whose number is 0
+    OneTrack(Box<dyn OneTrackFile + 'w>),
 }
 
 impl<'w, 'a> Reading<'w, 'a, '_> {
     fn matroska(&self) -> Option<&MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_ref()),
-            Reading::Mp4(_) | Reading::Piped(_) | Reading::Adts(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) | Reading::OneTrack(_) => None,
         }
     }
 
     fn matroska_mut(&mut self) -> Option<&mut MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_mut()),
-            Reading::Mp4(_) | Reading::Piped(_) | Reading::Adts(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) | Reading::OneTrack(_) => None,
         }
     }
 
     fn piped(&self) -> Option<&PipedFile<'w, 'a>> {
         match self {
             Reading::Piped(file) => Some(file.as_ref()),
-            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Adts(_) => None,
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::OneTrack(_) => None,
         }
     }
 
@@ -417,7 +461,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             Reading::Matroska(file) => file.len(),
             Reading::Mp4(track) => track.file_length(),
             Reading::Piped(file) => file.file_length(),
-            Reading::Adts(track) => track.file_length(),
+            Reading::OneTrack(file) => file.file_length(),
         }
     }
 
@@ -446,8 +490,8 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let time = file.next_time();
                 time.map_err(|error| of_source(job, source, error))
             }
-            Reading::Adts(track) => {
-                let time = track.next_time();
+            Reading::OneTrack(file) => {
+                let time = file.next_time();
                 time.map_err(|error| of_source(job, source, error))
             }
         }
@@ -468,8 +512,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let number = file.next_track();
                 number.map_err(|error| of_source(job, source, error))
             }
-            // the file's one stream, at index 0
-            Reading::Adts(_) => Ok(self.next_time(job, source)?.map(|_| 0)),
+            Reading::OneTrack(_) => Ok(self.next_time(job, source)?.map(|_| 0)),
         }
     }
 
@@ -494,8 +537,8 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let next = file.next_packet();
                 next.map_err(|error| of_source(job, source, error))
             }
-            Reading::Adts(track) => {
-                let next = track.next_packet();
+            Reading::OneTrack(file) => {
+                let next = file.next_packet();
                 let next = next.map_err(|error| of_source(job, source, error))?;
                 Ok(next.map(|packet| (0, packet)))
             }
@@ -511,7 +554,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             }
             Reading::Mp4(track) => track.take_warnings(),
             Reading::Piped(file) => file.take_warnings(),
-            Reading::Adts(track) => track.take_warnings(),
+            Reading::OneTrack(file) => file.take_warnings(),
         }
     }
 }
@@ -747,7 +790,7 @@ fn start<'a, 'w, 'p>(
                 // ffmpeg's stream counts in milliseconds, whatever the
                 // file counts in
                 Some(Reading::Piped(file)) => (file.info().title.clone(), None),
-                Some(Reading::Mp4(_) | Reading::Adts(_)) | None => return Err(no_input()),
+                Some(Reading::Mp4(_) | Reading::OneTrack(_)) | None => return Err(no_input()),
             }
         }
         Input::Unread => (None, None),
@@ -840,7 +883,7 @@ fn start<'a, 'w, 'p>(
             }
             Reading::Mp4(of_track) => of_track.entry().clone(),
             Reading::Piped(file) => file.entry(track.number).cloned().ok_or_else(gone)?,
-            Reading::Adts(of_track) => of_track.entry().clone(),
+            Reading::OneTrack(file) => file.entry().clone(),
         };
         // the file of the track's packets holds them under the entry its
         // reader gives
@@ -1397,16 +1440,29 @@ fn written(
                 let opened = opened.map_err(|error| of_source(job, source, error))?;
                 Reading::Piped(Box::new(opened))
             }
-            (None, None) if job.reads_adts(source) => {
-                let opened = AdtsTrack::open(file, file_len, &watch);
-                let opened = opened.map_err(|error| of_source(job, source, error))?;
-                Reading::Adts(Box::new(opened))
-            }
-            (None, None) => {
-                let opened = MatroskaFile::open(Watched::new(file, &watch));
-                let opened = opened.map_err(|error| of_source(job, source, error))?;
-                Reading::Matroska(Box::new(opened))
-            }
+            (None, None) => match job.sources.get(source) {
+                Some(Source::Adts(_)) => {
+                    let opened = AdtsTrack::open(file, file_len, &watch);
+                    let opened = opened.map_err(|error| of_source(job, source, error))?;
+                    Reading::OneTrack(Box::new(opened))
+                }
+                Some(Source::BareHevc(stream)) => {
+                    let held = job.most_held_bytes;
+                    let opened = open_bare_hevc(file, file_len, &watch, held, stream);
+                    let opened = opened.map_err(|error| of_source(job, source, error))?;
+                    Reading::OneTrack(Box::new(opened))
+                }
+                Some(Source::Ivf(ivf)) => {
+                    let opened = IvfTrack::open(file, file_len, ivf, &watch);
+                    let opened = opened.map_err(|error| of_source(job, source, error))?;
+                    Reading::OneTrack(Box::new(opened))
+                }
+                _ => {
+                    let opened = MatroskaFile::open(Watched::new(file, &watch));
+                    let opened = opened.map_err(|error| of_source(job, source, error))?;
+                    Reading::Matroska(Box::new(opened))
+                }
+            },
         };
         readers.push(Reader {
             file: reading,
@@ -1421,7 +1477,8 @@ fn written(
     // attachments, whether a track of it is kept or not
     let of_a_reader = readers.iter().any(|reader| reader.source == 0);
     let piped = job.remuxing(0).is_some();
-    let mut input_alone = match of_a_reader || job.reads_mp4(0) || piped || job.reads_adts(0) {
+    let unread = job.reads_mp4(0) || piped || job.reads_one_track_file(0);
+    let mut input_alone = match of_a_reader || unread {
         true => None,
         false => {
             let input = Watched::new(File::open(job.input())?, &watch);
@@ -1431,7 +1488,7 @@ fn written(
     let input = match (movies.first().and_then(Option::as_ref), &mut input_alone) {
         (Some(movie), _) => Input::Mp4(movie),
         (None, Some(file)) => Input::Alone(file),
-        (None, None) if of_a_reader && !job.reads_adts(0) => Input::OfAReader,
+        (None, None) if of_a_reader && !job.reads_one_track_file(0) => Input::OfAReader,
         (None, None) => Input::Unread,
     };
     let Start {

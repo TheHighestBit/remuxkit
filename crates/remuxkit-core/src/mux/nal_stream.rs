@@ -1,0 +1,255 @@
+use std::fs::File;
+use std::time::Duration;
+
+use muxkit::{Packet, TrackEntry};
+
+use super::MuxError;
+use super::annex_b::{AnnexBUnits, UnitEnd};
+use super::frame_run::{FrameRun, Picture};
+use super::one_track::OneTrackFile;
+use crate::dovi::Nal;
+use crate::watched::{Watch, Watched};
+
+/// What the rules of a codec make of a unit of a bare stream
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UnitPlace {
+    /// The unit is left out of the stream
+    LeftOut,
+    /// The unit starts an access unit. `Some` for the first unit of a
+    /// picture
+    Starts(Option<Picture>),
+    /// The unit joins the access unit being read. `Some` for the first unit
+    /// of a picture
+    Joins(Option<Picture>),
+    /// The rules cannot read the unit's fields. It ends ahead of them, or
+    /// one holds a value out of its range
+    Unread,
+}
+
+/// The rules of a codec for the units of a bare stream: where an access
+/// unit starts, which units are left out, and what each picture is
+pub(super) trait AccessUnitRules {
+    /// What `nal`, the stream's next unit, is to the access units. Fails
+    /// for a unit that the rules cannot read
+    fn place(&mut self, nal: Nal) -> Result<UnitPlace, String>;
+}
+
+/// What a codec makes of its stream once the first run of frames is read
+#[derive(Debug)]
+pub(super) struct Described {
+    pub(super) entry: TrackEntry,
+    /// The nanoseconds from one frame to the next
+    pub(super) spacing: u64,
+}
+
+/// A bare stream of NAL units, as a reader of the mux: its one track, which
+/// is the stream at index 0. Each access unit goes out as one block, in the
+/// order the frames are decoded in. Frame `k` in the order they are shown
+/// in lies at `k` times the spacing, from 0. The frames left out count
+/// among them.
+///
+/// The stream is read forward once. A run of frames from one keyframe to
+/// the next is held until the keyframe that ends it is read. A run of more
+/// bytes than the reader may hold fails the job
+pub(super) struct NalStreamTrack<'w, 'a, R> {
+    units: AnnexBUnits<Watched<'w, 'a>>,
+    rules: R,
+    run: FrameRun,
+    entry: TrackEntry,
+    spacing: u64,
+    file_length: u64,
+    most_held_bytes: u64,
+    ended: bool,
+    warnings: Vec<String>,
+}
+
+impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
+    /// The reader of `file`, `file_length` bytes long, which `watch` hears,
+    /// by the codec's `rules`. It holds `most_held_bytes` of the stream at
+    /// the most. It reads the first run of frames, from the first keyframe
+    /// to the next, and then `describe` gives the entry and the spacing
+    /// from what the rules read.
+    ///
+    /// Fails for a stream without a keyframe
+    pub(super) fn open(
+        file: File,
+        file_length: u64,
+        watch: &'w Watch<'a>,
+        most_held_bytes: u64,
+        rules: R,
+        describe: impl FnOnce(&R) -> Result<Described, MuxError>,
+    ) -> Result<NalStreamTrack<'w, 'a, R>, MuxError> {
+        let mut track = NalStreamTrack {
+            units: AnnexBUnits::new(Watched::new(file, watch)),
+            rules,
+            run: FrameRun::default(),
+            entry: TrackEntry::from_source(&[])?,
+            spacing: 0,
+            file_length,
+            most_held_bytes,
+            ended: false,
+            warnings: Vec::new(),
+        };
+        track.read_a_run()?;
+        if !track.run.has_a_run() {
+            return Err(MuxError::Failed("the stream holds no keyframe".to_owned()));
+        }
+
+        let ahead = track.units.bytes_ahead();
+        if ahead > 0 {
+            track.warnings.push(format!(
+                "{ahead} bytes ahead of the stream's first start code are left out"
+            ));
+        }
+        // the frames left out at the stream's start are all read with its
+        // first run
+        let left_out = track.run.left_out();
+        if left_out > 0 {
+            track.warnings.push(format!(
+                "{left_out} frames at the stream's start refer to frames it does not hold, and \
+                 are left out"
+            ));
+        }
+        let described = describe(&track.rules)?;
+        track.entry = described.entry;
+        track.spacing = described.spacing;
+
+        Ok(track)
+    }
+
+    /// Reads units until a run of frames is read whole, or the stream ends
+    fn read_a_run(&mut self) -> Result<(), MuxError> {
+        while !self.run.has_a_run() && !self.ended {
+            self.read_a_unit()?;
+        }
+
+        Ok(())
+    }
+
+    /// Reads the next unit into the run, where the rules place it
+    fn read_a_unit(&mut self) -> Result<(), MuxError> {
+        let most = usize::try_from(self.most_held_bytes).unwrap_or(usize::MAX);
+        let (start, bytes) = self.run.begin_unit();
+        let Some(read) = self.units.next_unit(bytes, most)? else {
+            self.run.drop_unit(start);
+            self.end();
+            return Ok(());
+        };
+        // a unit that is left out counts while it is held too
+        if self.run.held_bytes() as u64 > self.most_held_bytes {
+            return Err(self.held_too_much());
+        }
+
+        let at = read.at;
+        let unit = self.run.end_unit(start).ok_or_else(|| {
+            MuxError::Failed(format!(
+                "the unit at byte {at} of the stream is longer than a block holds"
+            ))
+        })?;
+        let place = self.rules.place(unit);
+        let place = place.map_err(|why| {
+            MuxError::Failed(format!("the unit at byte {at} of the stream {why}"))
+        })?;
+        match place {
+            UnitPlace::LeftOut => self.run.drop_unit(start),
+            UnitPlace::Starts(picture) => {
+                self.run.start_access_unit(start);
+                if let Some(picture) = picture {
+                    self.run.picture(picture);
+                }
+            }
+            UnitPlace::Joins(picture) => {
+                if let Some(picture) = picture {
+                    self.run.picture(picture);
+                }
+            }
+            UnitPlace::Unread if read.end == UnitEnd::AtAStartCode => {
+                return Err(MuxError::Failed(format!(
+                    "the unit at byte {at} of the stream cannot be read"
+                )));
+            }
+            // a unit that the stream's end cuts. The access unit being read
+            // ends ahead of it
+            UnitPlace::Unread => {
+                self.run.drop_unit(start);
+                self.warnings
+                    .push("the stream ends inside a unit. The unit is left out".to_owned());
+                self.end();
+            }
+        }
+
+        let held = self.run.held_bytes() as u64;
+        if held > self.most_held_bytes {
+            return Err(self.held_too_much());
+        }
+
+        Ok(())
+    }
+
+    /// The failure of a run of frames of more bytes than the reader holds
+    fn held_too_much(&self) -> MuxError {
+        MuxError::Failed(format!(
+            "the stream's frames from one keyframe to the next hold more than {} bytes, more \
+             than the mux holds",
+            self.most_held_bytes
+        ))
+    }
+
+    /// Ends the stream at the units read
+    fn end(&mut self) {
+        self.ended = true;
+        if self.run.end_the_stream() {
+            self.warnings.push(
+                "the stream ends with units of an access unit that has no picture. They are \
+                 left out"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+impl<R: AccessUnitRules> OneTrackFile for NalStreamTrack<'_, '_, R> {
+    fn entry(&self) -> &TrackEntry {
+        &self.entry
+    }
+
+    fn file_length(&self) -> u64 {
+        self.file_length
+    }
+
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
+        self.read_a_run()?;
+        let Some(frame) = self.run.next_frame() else {
+            return Ok(None);
+        };
+        let nanos = frame.shown.checked_mul(self.spacing).ok_or_else(|| {
+            MuxError::Failed(format!(
+                "the stream's frame {} in the order shown lies past the latest time a block \
+                 holds",
+                frame.shown
+            ))
+        })?;
+
+        Ok(Some(Duration::from_nanos(nanos)))
+    }
+
+    /// The next access unit, as the stream's units behind lengths of four
+    /// bytes
+    fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
+        let Some(time) = self.next_time()? else {
+            return Ok(None);
+        };
+        let Some(frame) = self.run.take_frame() else {
+            return Ok(None);
+        };
+        let mut packet = Packet::new(time, frame.bytes);
+        packet.keyframe = frame.keyframe;
+        packet.discardable = frame.discardable;
+
+        Ok(Some(packet))
+    }
+}
