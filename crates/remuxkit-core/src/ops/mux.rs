@@ -5,6 +5,7 @@ use muxkit::AddedAttachment;
 
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
+use super::mkvmerge_mislabels::has_scratch_file;
 use super::{Step, adts, bare_h264, bare_hevc, ivf, piped, piped_rewritten_text, rewrite};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
@@ -12,7 +13,7 @@ use crate::dovi::Conversion;
 use crate::extract::{Route, files_written, route};
 use crate::mux::{Mux, MuxedTrack, Source};
 use crate::plan::PlanContext;
-use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind};
+use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind, UnreadByMkvmerge};
 use crate::spec::{
     Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync,
     attachment_name,
@@ -61,11 +62,13 @@ fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
 /// the number too.
 ///
 /// Of an MP4 file it takes a track that remuxkit's MP4 reader serves, that
-/// has a block, whose tables agree, and that mkvmerge reads and writes
-/// right as well. The plan and verify expect of any other track what
-/// mkvmerge makes of it: a track it leaves out is warned of and not
-/// looked for, and one it would mislabel is read from a scratch file. Such
-/// a track keeps its job on mkvmerge.
+/// has a block and whose tables agree. The plan and verify expect of two
+/// kinds of track what mkvmerge makes of them. Such a track keeps its job
+/// on mkvmerge. A track mkvmerge leaves out is warned of and not looked
+/// for. A track mkvmerge would mislabel is read from a scratch file, where
+/// the extraction writes one of its codec (`has_scratch_file`). QuickTime
+/// text keeps no job on mkvmerge. The muxer writes the text that mkvmerge
+/// leaves out.
 ///
 /// Of a file that ffmpeg's pipe carries it takes each track of a codec the
 /// pipe was tested with
@@ -81,12 +84,18 @@ fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
         return true;
     }
 
+    let of_fragmented = common.fragmented.and_then(|track| track.codec_id);
+    let codec_id = common.codec_id.as_deref().or(of_fragmented);
     common.reader_facts().is_some_and(|facts| {
+        let left_out = (facts.unread_by_mkvmerge)
+            .is_some_and(|unread| unread != UnreadByMkvmerge::QuickTimeText);
+        let relabelled =
+            facts.mkvmerge_mislabel.is_some() && codec_id.is_some_and(has_scratch_file);
         facts.extraction == Mp4Answer::Served
             && facts.first_block_nanos.is_some()
             && facts.table_mismatch.is_none()
-            && facts.unread_by_mkvmerge.is_none()
-            && facts.mkvmerge_mislabel.is_none()
+            && !left_out
+            && !relabelled
     })
 }
 
@@ -1046,12 +1055,15 @@ mod tests {
     /// The muxer takes the tracks of an MP4 file that remuxkit's MP4 reader
     /// serves, as the input's or as an extra's. A file the reader does not
     /// read keeps mkvmerge, and so does a track the reader does not serve,
-    /// one without a block, one whose tables disagree, and one that
-    /// mkvmerge leaves out or would mislabel: the plan and verify still
-    /// expect of each what mkvmerge makes of it
+    /// one without a block, one whose tables disagree, one that mkvmerge
+    /// leaves out, and one that mkvmerge would mislabel and is read from a
+    /// scratch file: the plan and verify still expect of each what mkvmerge
+    /// makes of it. The second track is TrueHD, which mkvmerge would pass
+    /// through
     #[test]
     fn the_muxer_takes_the_tracks_of_an_mp4_that_its_reader_serves() {
-        let film = mp4_film();
+        let mut film = mp4_film();
+        film.tracks[1].common_mut().unwrap().codec_id = Some("A_TRUEHD".to_owned());
         let taken = |probe: &MediaInfo| {
             let spec = RemuxSpec::keeping_all(probe, "in.mp4", "out.mkv");
             muxes(&spec, std::slice::from_ref(probe))
@@ -1093,6 +1105,21 @@ mod tests {
             facts.mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeAudio);
         });
         assert!(muxes(&dropped, std::slice::from_ref(&mislabelled)));
+
+        // MJPEG and A-law have no scratch file, and mkvmerge would pass
+        // them through. mkvmerge would leave QuickTime text out
+        for (codec_id, unread, mislabel) in [
+            ("V_MJPEG", None, Some(MkvmergeMislabel::QuickTimeVideo)),
+            ("A_MS/ACM", None, Some(MkvmergeMislabel::QuickTimeAudio)),
+            ("S_TEXT/UTF8", Some(UnreadByMkvmerge::QuickTimeText), None),
+        ] {
+            let mut probe = with_facts(&|facts| {
+                facts.unread_by_mkvmerge = unread;
+                facts.mkvmerge_mislabel = mislabel;
+            });
+            probe.tracks[1].common_mut().unwrap().codec_id = Some(codec_id.to_owned());
+            assert!(taken(&probe), "{codec_id}");
+        }
 
         let mut unread = film.clone();
         unread.container.mp4_reader_failure = Some("the file has no moov box".to_owned());

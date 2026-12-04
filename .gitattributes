@@ -25,3 +25,6 @@ COPYING text eol=lf
 crates/remuxkit-core/src/extract/goldens/** binary
 # the Ogg fixtures are pages the tests read as they are
 *.ogg binary
+# the MOV and 3GP fixtures are files the tests read as they are
+*.mov binary
+*.3gp binary

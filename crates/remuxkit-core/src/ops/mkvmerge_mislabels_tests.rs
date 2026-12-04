@@ -206,8 +206,7 @@ fn each_track_mkvmerge_would_mislabel_goes_through_a_scratch_file() {
     let cases = [
         ("A_PCM/INT/LIT", QUICKTIME),
         ("A_PCM/INT/LIT", SIGNED),
-        ("A_PCM/INT/BIG", QUICKTIME),
-        ("A_PCM/INT/BIG", UNSWAPPED),
+        ("A_PCM/INT/LIT", UNSWAPPED),
         ("A_PCM/FLOAT/IEEE", QUICKTIME),
         ("A_PCM/FLOAT/IEEE", UNSWAPPED),
     ];
@@ -287,12 +286,7 @@ fn a_kept_track_mkvmerge_does_not_read_is_left_out_of_its_arguments_and_of_verif
 /// another track's encode
 #[test]
 fn a_track_mkvmerge_writes_right_is_copied_from_its_file() {
-    for codec_id in [
-        "A_PCM/INT/LIT",
-        "A_PCM/INT/BIG",
-        "A_PCM/FLOAT/IEEE",
-        "A_AC3",
-    ] {
+    for codec_id in ["A_PCM/INT/LIT", "A_PCM/FLOAT/IEEE", "A_AC3"] {
         let probe = late_audio(codec_id, None);
         let spec = keeping_all(&probe);
 
@@ -354,7 +348,7 @@ fn a_track_read_from_a_scratch_file_keeps_its_options_and_its_place() {
     let probe = mp4_of(
         vec![video(0), audio(1), subtitle(2)],
         &[0, 500_000_000, 0],
-        "A_PCM/INT/BIG",
+        "A_PCM/INT/LIT",
         UNSWAPPED,
     );
     let mut spec = keeping_all(&probe);
@@ -385,7 +379,7 @@ fn a_track_read_from_a_scratch_file_keeps_its_options_and_its_place() {
 /// command line. The flags stay mkvmerge's
 #[test]
 fn the_language_and_name_of_the_mp4_go_on_the_command_line() {
-    let mut probe = late_audio("A_PCM/INT/BIG", UNSWAPPED);
+    let mut probe = late_audio("A_PCM/INT/LIT", UNSWAPPED);
     let common = probe.tracks[1].common_mut().unwrap();
     (common.language, common.title) = (Some("eng".to_owned()), Some("Mix".to_owned()));
     common.default = true;
@@ -425,7 +419,7 @@ fn a_track_the_reader_keeps_no_block_of_is_left_to_mkvmerge() {
     facts_mut(&mut empty, 1).first_block_nanos = None;
     assert_eq!(steps(&keeping_all(&empty), &empty).len(), 1);
 
-    let mut no_samples = late_audio("A_PCM/INT/BIG", UNSWAPPED);
+    let mut no_samples = late_audio("A_PCM/INT/LIT", UNSWAPPED);
     no_samples.tracks[1].common_mut().unwrap().frames = Some(0);
     assert_eq!(steps(&keeping_all(&no_samples), &no_samples).len(), 1);
 }
@@ -597,7 +591,7 @@ fn written_pcm(codec_id: &str, codec: &str, channels: u32, bits: u8, start: f64)
 /// mkvmerge would start its copy, 500 ms after the video
 #[test]
 fn verify_expects_the_track_mkvmerge_writes_of_the_scratch_file() {
-    let mut probe = late_audio("A_PCM/INT/BIG", UNSWAPPED);
+    let mut probe = late_audio("A_PCM/INT/LIT", UNSWAPPED);
     let Track::Audio(sound) = &mut probe.tracks[1] else {
         unreachable!("the second track is audio")
     };
@@ -812,7 +806,12 @@ async fn audio_after_video(tools: &Tools, file: &Path) -> Vec<f64> {
 /// under `written`, and its samples decode as the source's do. It starts
 /// after the video where it starts in mkvmerge's plain remux, with the
 /// flags, the language, the name and the enabled flag it has there. ffmpeg
-/// marks the late track disabled. The job verifies clean
+/// marks the late track disabled. The job verifies clean.
+///
+/// remuxkit's muxer writes the job of a late track that mkvmerge writes
+/// right, since the reader serves the MPEG-4 part 2 picture. It gives the
+/// disabled track FlagDefault 0, where mkvmerge leaves it at 1, as the
+/// plan's table of differences names
 #[tokio::test]
 async fn mislabelled_audio_of_an_mp4_is_remuxed_under_its_codec_and_in_place() {
     let Some(tools) = whole_job_tools() else {
@@ -871,8 +870,10 @@ async fn mislabelled_audio_of_an_mp4_is_remuxed_under_its_codec_and_in_place() {
         let codec_id = remuxed.tracks[2].common().unwrap().codec_id.as_deref();
         assert_eq!(codec_id, Some(written), "{name}");
         assert_eq!(decoded_md5(&output, 2), source_md5, "{name}");
-        let options = late_track_options(&remuxed);
-        assert_eq!(options, late_track_options(&by_mkvmerge), "{name}");
+        // the first flag is FlagDefault
+        let mut expected = late_track_options(&by_mkvmerge);
+        expected.0[0] &= mislabel.is_some();
+        assert_eq!(late_track_options(&remuxed), expected, "{name}");
         assert_eq!(
             enabled_tracks(&tools.mkvmerge, &output),
             enabled_tracks(&tools.mkvmerge, &plain),

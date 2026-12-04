@@ -72,7 +72,7 @@ pub(super) fn video_sections(video: &VideoTrack, container: &ContainerInfo) -> V
     } = header;
 
     let mut sections = vec![common_section(common)];
-    sections.extend(common.reader_facts_as_planned().as_ref().map(mp4_section));
+    sections.extend(mp4_section(common));
 
     let mut picture = Fields::default();
     picture.text("stored size", format!("{width}×{height}"));

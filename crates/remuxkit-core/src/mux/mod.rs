@@ -68,6 +68,10 @@ mod ivf_source_tests;
 mod job;
 mod mp4;
 #[cfg(test)]
+mod mp4_codec_shapes_tests;
+#[cfg(test)]
+mod mp4_codecs_tests;
+#[cfg(test)]
 mod mp4_tests;
 mod mpeg_video_headers;
 #[cfg(test)]

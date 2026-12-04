@@ -5,9 +5,7 @@ use muxkit::encoding::unread_encoding;
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
 use super::mkvmerge_mislabels::RelabelledTrack;
-use super::mkvmerge_move::{
-    ffmpeg_first_frame_nanos, mkvmerge_move_nanos, moves_by_ffprobe_starts,
-};
+use super::mkvmerge_move::{ffmpeg_first_frame_nanos, moves_by_ffprobe_starts, output_move_nanos};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
@@ -85,7 +83,7 @@ pub(crate) fn nodes(
     // file's tracks
     let container = match probes.get(source) {
         Some(probe) if probe.container.is_mp4() => SourceContainer::Mp4 {
-            moved_nanos: mkvmerge_move_nanos(spec, probe, source),
+            moved_nanos: output_move_nanos(spec, probes, source),
         },
         _ => SourceContainer::Matroska,
     };
@@ -308,7 +306,7 @@ pub(crate) fn mp4_extraction_delay_nanos(
         }
         Some(_) => return None,
     };
-    let moved = mkvmerge_move_nanos(spec, probe, track.source);
+    let moved = output_move_nanos(spec, &context.sources, track.source);
     let delay = lengthened_to_start_at_0(moved, first_frame).saturating_sub(moved);
 
     (delay > 0).then_some(delay)

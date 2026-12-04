@@ -143,11 +143,14 @@ fn each_video_entry_gives_its_codec_id_and_configuration() {
         "V_MPEG2"
     );
     let part_2 = refusal_of(video(visual_entry(b"mp4v", 64, 48, &[esds(0x20, None)])));
+    assert_eq!(part_2, EntryRefusal::NoSpecificInfo);
+    // AVC's object type, which the table does not read
+    let avc = refusal_of(video(visual_entry(b"mp4v", 64, 48, &[esds(0x21, None)])));
     let expected = EntryRefusal::UnknownObjectType {
         entry: FourCc(*b"mp4v"),
-        object_type: 0x20,
+        object_type: 0x21,
     };
-    assert_eq!(part_2, expected);
+    assert_eq!(avc, expected);
     let unknown = refusal_of(video(visual_entry(b"mjpa", 64, 48, &[])));
     assert_eq!(unknown, EntryRefusal::UnknownEntry(FourCc(*b"mjpa")));
 }
@@ -487,23 +490,25 @@ fn pcm_entry(entry: Vec<u8>) -> Result<MatroskaEntry, EntryError> {
     entry_of(track)
 }
 
+/// Every PCM entry gives little-endian samples. Big-endian ones are
+/// swapped, as mkvmerge swaps `twos` and big-endian `lpcm`
+/// (`p_pcm.cpp:49-54`)
 #[test]
 fn each_pcm_entry_takes_its_byte_order_and_bits() {
     const LITTLE: &str = "A_PCM/INT/LIT";
-    const BIG: &str = "A_PCM/INT/BIG";
     const FLOAT: &str = "A_PCM/FLOAT/IEEE";
     let same = PayloadChange::Same;
     let swapped = |width| PayloadChange::ByteSwapped { width };
     // Matroska's 8-bit PCM is unsigned
     let flipped = PayloadChange::SignFlipped;
     let cases = [
-        (pcm_sound_entry(b"twos", 16, &[]), BIG, 16, same),
+        (pcm_sound_entry(b"twos", 16, &[]), LITTLE, 16, swapped(2)),
         (pcm_sound_entry(b"twos", 8, &[]), LITTLE, 8, flipped),
         (pcm_sound_entry(b"sowt", 8, &[]), LITTLE, 8, flipped),
         (lpcm_entry(2 | 4, 8), LITTLE, 8, flipped),
         (pcm_sound_entry(b"sowt", 24, &[]), LITTLE, 24, same),
         (pcm_sound_entry(b"raw ", 8, &[]), LITTLE, 8, same),
-        (pcm_sound_entry(b"in24", 24, &[]), BIG, 24, same),
+        (pcm_sound_entry(b"in24", 24, &[]), LITTLE, 24, swapped(3)),
         (
             pcm_sound_entry(b"in24", 24, &[wave(&[enda(true)])]),
             LITTLE,
@@ -518,9 +523,9 @@ fn each_pcm_entry_takes_its_byte_order_and_bits() {
         ),
         (
             pcm_sound_entry(b"in32", 32, &[wave(&[enda(false)])]),
-            BIG,
+            LITTLE,
             32,
-            same,
+            swapped(4),
         ),
         (pcm_sound_entry(b"fl32", 32, &[]), FLOAT, 32, swapped(4)),
         (
@@ -532,9 +537,9 @@ fn each_pcm_entry_takes_its_byte_order_and_bits() {
         (pcm_sound_entry(b"fl64", 64, &[]), FLOAT, 64, swapped(8)),
         (
             pcm_sound_entry(b"ipcm", 16, &[pcmc(false, 24)]),
-            BIG,
+            LITTLE,
             24,
-            same,
+            swapped(3),
         ),
         (
             pcm_sound_entry(b"ipcm", 16, &[pcmc(true, 16)]),
@@ -556,7 +561,9 @@ fn each_pcm_entry_takes_its_byte_order_and_bits() {
         ),
         (lpcm_entry(1 | 2, 32), FLOAT, 32, swapped(4)),
         (lpcm_entry(4, 24), LITTLE, 24, same),
-        (lpcm_entry(2 | 4, 16), BIG, 16, same),
+        (lpcm_entry(2 | 4, 16), LITTLE, 16, swapped(2)),
+        // unsigned 8-bit samples have no byte order
+        (lpcm_entry(2, 8), LITTLE, 8, same),
     ];
     for (n, (entry, codec_id, bits, payload)) in cases.into_iter().enumerate() {
         let entry = pcm_entry(entry).unwrap();
@@ -635,6 +642,14 @@ fn subtitle_entries_give_text_and_vobsub_and_others_are_refused_by_name() {
         ("S_TEXT/UTF8", PayloadChange::TimedText)
     );
     assert_eq!(text.media, MediaFacts::Subtitles);
+    // QuickTime's text entry holds its fields and no box
+    let quicktime = sample_entry(b"text", &[0; 51], &[]);
+    let quicktime = entry_of(track(b"text", quicktime, &[0, 1, b'a'], 500)).unwrap();
+    assert_eq!(
+        (quicktime.codec_id, quicktime.payload),
+        ("S_TEXT/UTF8", PayloadChange::QuickTimeText)
+    );
+    assert_eq!(quicktime.codec_private, None);
 
     let palette = [0, 235, 128, 128].repeat(16);
     let mp4s = sample_entry(b"mp4s", &[], &[esds(0xE0, Some(&palette))]);
@@ -649,7 +664,6 @@ fn subtitle_entries_give_text_and_vobsub_and_others_are_refused_by_name() {
     );
 
     for (handler, fourcc, refusal) in [
-        (b"text", b"text", EntryRefusal::QuickTimeText),
         (b"text", b"wvtt", EntryRefusal::WebVtt),
         (b"subt", b"stpp", EntryRefusal::Ttml),
         (

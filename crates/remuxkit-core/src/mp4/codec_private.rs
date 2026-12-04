@@ -304,6 +304,99 @@ pub(super) fn vobsub_index(specific_info: &[u8], width: u32, height: u32) -> Vec
     format!("size: {width}x{height}\npalette: {}\n", colours.join(", ")).into_bytes()
 }
 
+/// The bytes of a BITMAPINFOHEADER
+const BITMAP_INFO_HEADER_BYTES: u32 = 40;
+
+/// A BITMAPINFOHEADER of pictures of `width` by `height` pixels of `depth`
+/// bits, compressed as `compression` names. A depth of 0 is taken as 24.
+/// The image size is the bytes of the picture uncompressed. The planes are
+/// 1, and every later field is 0. ffmpeg writes the header so
+/// (`riffenc.c`, `ff_put_bmp_header`)
+pub(super) fn bitmap_info_header(
+    width: u16,
+    height: u16,
+    depth: u16,
+    compression: [u8; 4],
+) -> Vec<u8> {
+    let depth = if depth == 0 { 24 } else { depth };
+    let image_bits = u64::from(width) * u64::from(height) * u64::from(depth);
+    let image_bytes = image_bits.div_ceil(8);
+    let mut header = Vec::with_capacity(BITMAP_INFO_HEADER_BYTES as usize);
+    header.extend(BITMAP_INFO_HEADER_BYTES.to_le_bytes());
+    header.extend(u32::from(width).to_le_bytes());
+    header.extend(u32::from(height).to_le_bytes());
+    header.extend(1u16.to_le_bytes());
+    header.extend(depth.to_le_bytes());
+    header.extend(compression);
+    // at most 65,535 by 65,535 pixels of 65,535 bits, which can pass 32 bits
+    header.extend((image_bytes as u32).to_le_bytes());
+    header.resize(BITMAP_INFO_HEADER_BYTES as usize, 0);
+
+    header
+}
+
+/// What a WAVEFORMATEX states of a sound
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WaveFormat {
+    pub(super) tag: u16,
+    pub(super) channels: u16,
+    pub(super) rate: u32,
+    pub(super) bytes_a_second: u32,
+    pub(super) bits: u16,
+}
+
+impl WaveFormat {
+    /// The WAVEFORMATEX, each field little-endian. Its block holds one
+    /// sample of each channel. It has no extra bytes
+    pub(super) fn wave_format_ex(self) -> Vec<u8> {
+        let block = u32::from(self.bits) * u32::from(self.channels) / 8;
+        let mut header = Vec::with_capacity(18);
+        header.extend(self.tag.to_le_bytes());
+        header.extend(self.channels.to_le_bytes());
+        header.extend(self.rate.to_le_bytes());
+        header.extend(self.bytes_a_second.to_le_bytes());
+        header.extend((block.min(u16::MAX.into()) as u16).to_le_bytes());
+        header.extend(self.bits.to_le_bytes());
+        header.extend(0u16.to_le_bytes());
+
+        header
+    }
+}
+
+/// The start codes of MPEG-4's video object layers, less their last 4
+/// bits, which number the layer (ISO/IEC 14496-2, 6.2.3)
+const VIDEO_OBJECT_LAYER_STARTS: u32 = 0x0000_0120 >> 4;
+
+/// The pixel aspect ratio of each `aspect_ratio_info` of a video object
+/// layer, as a width and a height. 0 is forbidden. 15 is followed by the
+/// ratio in two bytes (ISO/IEC 14496-2, table 6-12)
+const PIXEL_ASPECT_RATIOS: [(u8, u8); 6] = [(0, 0), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33)];
+
+/// The pixel aspect ratio that the first video object layer of `info`, an
+/// MPEG-4 visual DecoderSpecificInfo, states. `None` without a layer, and
+/// for a ratio that is forbidden, reserved or of a 0
+pub(super) fn mpeg4_visual_pixel_aspect(info: &[u8]) -> Option<(u8, u8)> {
+    let start_code = |code: &[u8]| {
+        let code = u32::from_be_bytes(code.try_into().unwrap_or_default());
+        code >> 4 == VIDEO_OBJECT_LAYER_STARTS
+    };
+    let start = info.windows(4).position(start_code)?;
+    let mut r = BitReader::endian(info.get(start + 4..)?, BigEndian);
+    // random_accessible_vol and video_object_type_indication
+    r.skip(9).ok()?;
+    // the layer's verid and priority follow its identifier flag
+    if r.read_bit().ok()? {
+        r.skip(7).ok()?;
+    }
+
+    let (width, height) = match r.read::<4, u8>().ok()? {
+        15 => (r.read::<8, u8>().ok()?, r.read::<8, u8>().ok()?),
+        info => *PIXEL_ASPECT_RATIOS.get(usize::from(info))?,
+    };
+
+    (width != 0 && height != 0).then_some((width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

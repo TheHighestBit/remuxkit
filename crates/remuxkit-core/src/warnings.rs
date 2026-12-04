@@ -474,9 +474,10 @@ fn tracks_kept_encoded(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 }
 
 /// The kept tracks of MP4 files that the output holds less of: a track
-/// mkvmerge does not read, which it leaves out, and a track whose sample
-/// tables disagree
+/// mkvmerge does not read, which it leaves out of a file it writes, and a
+/// track whose sample tables disagree
 fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let muxed = mux::muxes(spec, probes);
     let mut out = Vec::new();
     for track in spec.tracks.iter().map(TrackSelection::track_ref) {
         // a derived track is the encode's
@@ -491,6 +492,7 @@ fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> 
         };
 
         if let Some(unread) = facts.unread_by_mkvmerge
+            && !muxed
             && left_out_by_mkvmerge(spec, probe, track)
         {
             out.push(Warning::Mp4TrackLeftOut {
@@ -512,8 +514,12 @@ fn mp4_tracks_made_less(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> 
 }
 
 /// The kept tracks of MP4 files that mkvmerge writes mislabelled, from its
-/// own read of the file
+/// own read of the file, where mkvmerge writes the output
 fn mp4_tracks_left_mislabelled(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    if mux::muxes(spec, probes) {
+        return Vec::new();
+    }
+
     (spec.tracks.iter().map(TrackSelection::track_ref))
         .filter_map(|track| {
             let probe = probes.get(track.source)?;
@@ -550,9 +556,10 @@ fn mp4_scratch_tracks_placed_by_ffprobe(spec: &RemuxSpec, probes: &[MediaInfo]) 
 /// ffmpeg reads an encoded track for its extraction, so the reader's
 /// answer does not count for it. A file the reader does not read has its
 /// reason shown once, and none of its tracks is named. A kept track that
-/// mkvmerge leaves out is named by that warning, which says what the track
-/// holds
+/// mkvmerge leaves out of a file it writes is named by that warning, which
+/// says what the track holds
 fn mp4_extractions_refused(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let muxed = mux::muxes(spec, probes);
     let mut out = Vec::new();
     for (source, probe) in probes.iter().enumerate() {
         for (kind, common) in probe.selectable() {
@@ -561,7 +568,7 @@ fn mp4_extractions_refused(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
             let Some(SpecError::ExtractMp4Refused { refusal, .. }) = refused else {
                 continue;
             };
-            let left_out = left_out_by_mkvmerge(spec, probe, track);
+            let left_out = !muxed && left_out_by_mkvmerge(spec, probe, track);
             // the file's own note says so of every track
             let of_the_file = matches!(refusal, Mp4Refusal::FileUnread | Mp4Refusal::Fragmented);
             if of_the_file || left_out {

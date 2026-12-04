@@ -15,6 +15,8 @@ pub(crate) struct SampleEntry {
     /// They stay one buffer, so a forged entry of many small boxes costs
     /// no more than its bytes
     boxes: Vec<u8>,
+    /// The entry's bytes after its box header, as the file holds them
+    body: Vec<u8>,
 }
 
 impl SampleEntry {
@@ -29,6 +31,13 @@ impl SampleEntry {
         (self.children())
             .find(|child| child.kind.0 == *kind)
             .map(|child| child.body)
+    }
+
+    /// The entry as a box: its size in 32 bits, its type and its body
+    pub(crate) fn whole_box(&self) -> Vec<u8> {
+        let size = (8 + self.body.len()) as u32;
+
+        [&size.to_be_bytes()[..], &self.fourcc.0, &self.body].concat()
     }
 }
 
@@ -174,6 +183,7 @@ fn parse_entry(
         data_reference_index,
         fields: entry_fields,
         boxes: boxes.to_vec(),
+        body: entry.body.to_vec(),
     })
 }
 

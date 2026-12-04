@@ -1,5 +1,5 @@
 use muxkit::ebml::{write_element, write_uint};
-use muxkit::id;
+use muxkit::id::{self, Id};
 use muxkit::{BlockAdditionMapping, MappingEdits};
 
 use super::entry::{AudioFacts, Colour, MatroskaEntry, MediaFacts, VideoFacts, specified_colour};
@@ -9,6 +9,14 @@ use crate::probe::ProjectionPose;
 /// Matroska's Range of limited and of full range video
 const BROADCAST_RANGE: u64 = 1;
 const FULL_RANGE: u64 = 2;
+
+/// The IDs of FlagInterlaced and FieldOrder (RFC 9559, 5.1.4.1.28.1 and
+/// 5.1.4.1.28.2). `muxkit::id` does not name them
+const FLAG_INTERLACED: Id = 0x9A;
+const FIELD_ORDER: Id = 0x9D;
+
+/// The FlagInterlaced of a picture of two fields
+const INTERLACED: u64 = 1;
 
 /// The language of a track whose `mdhd` names none Matroska reads. A
 /// TrackEntry without Language is English
@@ -112,13 +120,18 @@ impl MatroskaEntry {
     }
 }
 
-/// The data of a Video master: the pixel size, the display size of `tkhd`,
-/// a Colour master of the `colr` values, and a Projection of the turn that
-/// the `tkhd` matrix gives the picture
+/// The data of a Video master: the pixel size, the fields of a picture of
+/// two, the display size of `tkhd`, a Colour master of the `colr` values,
+/// and a Projection of the turn that the `tkhd` matrix gives the picture
 fn video_master(video: &VideoFacts) -> Vec<u8> {
     let mut master = Vec::new();
     write_uint(&mut master, id::PIXEL_WIDTH, video.width.into());
     write_uint(&mut master, id::PIXEL_HEIGHT, video.height.into());
+    if let Some(order) = video.field_order {
+        write_uint(&mut master, FLAG_INTERLACED, INTERLACED);
+        write_uint(&mut master, FIELD_ORDER, order.into());
+    }
+
     if let Some((width, height)) = video.display_size {
         write_uint(&mut master, id::DISPLAY_WIDTH, width.into());
         write_uint(&mut master, id::DISPLAY_HEIGHT, height.into());

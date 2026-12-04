@@ -12,7 +12,7 @@ use super::{
 use crate::dovi::Progress;
 use crate::mp4::{
     EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie, Mp4Error, PayloadChange,
-    TrackBlocks, TrackClock, lengthened_to_start_at_0,
+    TrackBlocks, TrackClock, UnreadText, lengthened_to_start_at_0,
 };
 use crate::probe::mp4_cover_images;
 
@@ -194,13 +194,17 @@ fn cover_index(images: &[ImgBuf], place: u64) -> Result<usize, ExtractError> {
 
 /// Writes the frames `reader` gives into the files of the `checked`
 /// tracks. `cancel` is read once a frame. Returns the files' warnings, and
-/// the warning of a source that ends inside a sample
+/// the warning of a source that ends inside a sample. A text the reader
+/// does not read fails the extraction by the track's label
 fn write_tracks(
     mut reader: FileOrderReader<File>,
     checked: Vec<Checked>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, ExtractError> {
+    let labels: Vec<(u64, String)> = (checked.iter())
+        .map(|checked| (checked.track.number, checked.track.label.clone()))
+        .collect();
     let mut writing = open_writers(checked)?;
     let mut warnings = Vec::new();
     let mut progress = Progress::new(reader.bytes(), progress);
@@ -218,6 +222,14 @@ fn write_tracks(
                     "the source ends inside a sample at byte {offset}. Its tracks end there"
                 ));
                 break;
+            }
+            Err(Mp4Error::UnreadText { track_id }) => {
+                let number = u64::from(track_id);
+                let label = labels.iter().find(|(of, _)| *of == number);
+                return Err(ExtractError::Track {
+                    track: label.map_or_else(|| number.to_string(), |(_, label)| label.clone()),
+                    reason: UnreadText.to_string(),
+                });
             }
             Err(error) => return Err(error.into()),
         };

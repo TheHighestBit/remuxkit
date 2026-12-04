@@ -5,6 +5,7 @@ use super::{
     Track, TrackCommon, TrackEncoding,
 };
 use super::{FfprobeValue, member};
+use crate::extract::route;
 use crate::spec::TrackFlag;
 
 mod compared;
@@ -295,7 +296,7 @@ fn audio_sections(audio: &AudioTrack) -> Vec<Section> {
     fields.maybe("dialnorm", dialnorm.map(|db| format!("{db} dB")));
 
     let mut sections = vec![common_section(common)];
-    sections.extend(common.reader_facts_as_planned().as_ref().map(mp4_section));
+    sections.extend(mp4_section(common));
     sections.push(fields.section("AUDIO"));
     sections.extend(ffprobe_section("FFPROBE STREAM", common.ffprobe.as_deref()));
     sections
@@ -315,7 +316,7 @@ fn subtitle_sections(subtitle: &SubtitleTrack) -> Vec<Section> {
     );
 
     let mut sections = vec![common_section(common)];
-    sections.extend(common.reader_facts_as_planned().as_ref().map(mp4_section));
+    sections.extend(mp4_section(common));
     sections.push(fields.section("SUBTITLE"));
     sections.extend(ffprobe_section("FFPROBE STREAM", common.ffprobe.as_deref()));
     sections
@@ -405,9 +406,13 @@ fn common_section(common: &TrackCommon) -> Section {
     fields.section("TRACK")
 }
 
-/// What remuxkit's own reader of an MP4 file says of a track: where its
-/// edit starts it, and whether it serves each feature, or why not
-fn mp4_section(facts: &Mp4Facts) -> Section {
+/// What remuxkit's own reader of an MP4 file says of `common`, a track:
+/// where its edit starts it, and whether it serves each feature, or why
+/// not. The extraction of a track whose CodecID has no output format is
+/// refused in the words of the extraction's refusal. `None` for a track
+/// the reader says nothing of
+fn mp4_section(common: &TrackCommon) -> Option<Section> {
+    let facts = common.reader_facts_as_planned()?;
     // an untimed track has no start, and its extraction says why
     let Mp4Facts {
         start_nanos,
@@ -422,7 +427,7 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
         unread_by_mkvmerge,
         mkvmerge_mislabel,
         enabled,
-    } = facts;
+    } = &facts;
     let answer_text = |served: &Mp4Answer| match served {
         Mp4Answer::Served => "yes".to_owned(),
         Mp4Answer::Refused(refusal) => format!("no: {refusal}"),
@@ -455,12 +460,19 @@ fn mp4_section(facts: &Mp4Facts) -> Section {
     if !enabled {
         fields.text("enabled", "no");
     }
-    fields.text("extraction", answer_text(extraction));
+    let no_format = (common.codec_id.as_deref()).filter(|codec_id| route(codec_id).is_none());
+    let extraction = match (extraction, no_format) {
+        (Mp4Answer::Served, Some(codec_id)) => {
+            format!("no: remuxkit has no output format for {codec_id}")
+        }
+        (answer, _) => answer_text(answer),
+    };
+    fields.text("extraction", extraction);
     fields.text("pass and measure", answer_text(pass));
     fields.text("carry", answer_text(carry));
     fields.text("bake", answer_text(bake));
 
-    fields.section("MP4 READER")
+    Some(fields.section("MP4 READER"))
 }
 
 /// `nanos` in seconds, to the nanosecond: `-0.021333333 s`

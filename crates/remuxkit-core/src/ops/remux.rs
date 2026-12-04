@@ -45,10 +45,10 @@ pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: 
 /// Check a probe of the produced output against the spec that produced
 /// it: track count, order, kinds, every explicitly requested edit, and the
 /// attachment set item by item. `context` is what the job read before it
-/// ran. A kept track that mkvmerge leaves out is not looked for
-/// (`left_out_by_mkvmerge`). `drawn` holds the TrackUID that the plan of
-/// remuxkit's muxer drew for a track, by the track's place in the output
-/// (`mux::drawn_uids`): that track is expected under it
+/// ran. A kept track that mkvmerge leaves out of a file it writes is not
+/// looked for (`left_out_by_mkvmerge`). `drawn` holds the TrackUID that
+/// the plan of remuxkit's muxer drew for a track, by the track's place in
+/// the output (`mux::drawn_uids`): that track is expected under it
 pub(crate) fn verify(
     spec: &RemuxSpec,
     context: &PlanContext,
@@ -86,9 +86,11 @@ pub(crate) fn verify(
     }
 
     let actual: Vec<_> = output.selectable().collect();
+    // remuxkit's muxer writes every kept track
+    let muxed = super::mux::muxes(spec, probes);
     let left_out = |kept: &TrackSelection| {
         let probe = probes.get(kept.source);
-        probe.is_some_and(|probe| left_out_by_mkvmerge(spec, probe, kept.track_ref()))
+        !muxed && probe.is_some_and(|probe| left_out_by_mkvmerge(spec, probe, kept.track_ref()))
     };
     let expected: Vec<&TrackSelection> = spec.tracks.iter().filter(|t| !left_out(t)).collect();
 
@@ -394,7 +396,10 @@ pub(crate) fn verify(
         // mkvmerge reads a track it would write mislabelled from its MP4
         // out of the scratch file the reader wrote of it. Any other track
         // mkvmerge passes through as QuickTime is no copy of its source,
-        // unless the plan warned of it
+        // unless mkvmerge passes that track through so
+        // (`left_mislabelled`). The plan warns of that passthrough where
+        // mkvmerge writes the job. The reader's own CodecID of DNxHR is
+        // `V_QUICKTIME` too
         let relabelled = probe.and_then(|source_probe| {
             let codec_id = relabelled_codec_id(spec, source_probe, selected.track_ref())?;
             Some((source_probe, codec_id))

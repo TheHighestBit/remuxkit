@@ -125,3 +125,18 @@ full ffmpeg n8.1.2 of `tools/reference-ffmpeg`:
 | fixture      | what it is | command |
 | ------------ | ---------- | ------- |
 | `clicks.ogg` | a second of 10 ms clicks each 250 ms, mono at 44.1 kHz, on pages of 100 ms: blocks of 256 and 2048 samples, a short one first and at each click | `ffmpeg -f lavfi -i "aevalsrc='if(lt(mod(t,0.25),0.01),sin(2*PI*900*t),0)':d=1:s=44100" -c:a libvorbis -page_duration 100000 -fflags +bitexact -flags:a +bitexact -map_metadata -1 clicks.ogg` |
+
+## MP4 codecs
+
+`mp4-codecs/` holds small synthetic QuickTime and 3GP files of codecs that
+the linked ffmpeg has no encoder of. The entry tests read them
+(`src/mp4/entry_codecs_tests.rs`), and so do the mux tests
+(`src/mux/mp4_codecs_tests.rs`). Each was made with the full ffmpeg
+n8.1.2 of `tools/reference-ffmpeg` (`ffmpeg -hide_banner -v error -y
+-bitexact` ahead of each command below):
+
+| fixture        | what it is | command |
+| -------------- | ---------- | ------- |
+| `prores.mov`   | three frames of ProRes 422 Proxy (`apco`) at 64 by 48 | `-f lavfi -i testsrc2=size=64x48:rate=24 -frames:v 3 -c:v prores_ks -profile:v 0 -f mov prores.mov` |
+| `dnxhr.mov`    | three frames of DNxHR LB (`AVdh`) at 256 by 120, the encoder's smallest size | `-f lavfi -i testsrc2=size=256x120:rate=24 -frames:v 3 -c:v dnxhd -profile:v dnxhr_lb -pix_fmt yuv422p -f mov dnxhr.mov` |
+| `h263-amr.3gp` | a quarter of a second of H.263 (`s263`) at 128 by 96 with a keyframe each three frames, and AMR-NB (`samr`) at 8 kHz, whose edit list starts it 50 samples in | `-f lavfi -i testsrc2=size=128x96:rate=24 -f lavfi -i sine=frequency=440:sample_rate=8000 -t 0.25 -c:v h263 -g 3 -c:a libopencore_amrnb -b:a 12.2k -ac 1 -f 3gp h263-amr.3gp` |

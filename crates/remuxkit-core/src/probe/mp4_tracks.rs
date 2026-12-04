@@ -26,7 +26,8 @@ use crate::spec::VideoCodec;
 /// The most bytes of a video track's first frame the probe reads
 const MOST_FIRST_FRAME_BYTES: u64 = 64 << 20;
 
-/// The bytes of a `tx3g` sample of no text: its 16-bit length alone.
+/// The bytes of a `tx3g` or QuickTime `text` sample of no text: its 16-bit
+/// length alone.
 /// mkvmerge drops such a sample, as it drops one whose length is 0
 /// (`timed_text_to_text_utf8_converter.cpp:28-37`)
 const EMPTY_TEXT_BYTES: u64 = 2;
@@ -39,8 +40,9 @@ pub(super) struct Mp4TrackRead {
     /// The Matroska CodecID of the track's entry. `None` for a track whose
     /// entry the reader refuses
     codec_id: Option<&'static str>,
-    /// The blocks the track's edit keeps. A `tx3g` sample of 2 bytes or
-    /// fewer makes none. The probe does not read the samples' bytes. So a
+    /// The blocks the track's edit keeps. A `tx3g` or QuickTime `text`
+    /// sample of 2 bytes or fewer makes none. The probe does not read the
+    /// samples' bytes. So a
     /// `tx3g` text of blanks and line breaks alone counts, though the
     /// reader and mkvmerge make no block of it. `None` for a track the
     /// reader refuses
@@ -51,7 +53,7 @@ pub(super) struct Mp4TrackRead {
     pose: Option<ProjectionPose>,
     /// From the `colr` of the track's sample entry
     colour: Option<Colour>,
-    /// From `tkhd`'s width and height (`mp4::display_size`)
+    /// The entry's, or else `tkhd`'s width and height (`mp4::display_size`)
     display_size: Option<(u32, u32)>,
     /// What the reader serves of the track
     facts: Mp4Facts,
@@ -135,9 +137,11 @@ fn read_track<R: Read + Seek>(
         .as_ref()
         .ok()
         .map(|clock| match entry.map(|entry| entry.payload) {
-            Ok(PayloadChange::TimedText) => (clock.blocks(Move::default()))
-                .filter(|block| block.size > EMPTY_TEXT_BYTES)
-                .count() as u64,
+            Ok(PayloadChange::TimedText | PayloadChange::QuickTimeText) => {
+                (clock.blocks(Move::default()))
+                    .filter(|block| block.size > EMPTY_TEXT_BYTES)
+                    .count() as u64
+            }
             _ => clock.block_count().into(),
         });
     let rpu = start.rpu;
@@ -149,7 +153,10 @@ fn read_track<R: Read + Seek>(
         title: track.name.as_deref().and_then(track_name),
         pose: projection_pose(&track.header.matrix, &movie.matrix),
         colour: colr_colour(&track.entry),
-        display_size: display_size(track),
+        display_size: match entry.map(|entry| &entry.media) {
+            Ok(MediaFacts::Video(video)) => video.display_size,
+            _ => display_size(track),
+        },
         facts: mp4_facts(track, entry, clock.as_ref(), codec, rpu),
         start,
         of_fragmented_file: movie.fragmented,
@@ -301,7 +308,8 @@ fn mp4_facts(
 /// What `track`, whose entry is `entry`, holds that mkvmerge does not
 /// read. `None` when mkvmerge reads it. mkvmerge passes the sound and the
 /// video of any entry through (`r_qtmp4.cpp:2123`, `2159`). A subtitle
-/// track it reads is one the reader has an entry of.
+/// track it reads is one the reader has an entry of. QuickTime `text` is no
+/// such track.
 ///
 /// mkvmerge reads no `stz2` (`r_qtmp4.cpp:1280-1305`). It takes a track
 /// without `stsz` for one whose samples are all of a size of 0. It then
@@ -321,7 +329,7 @@ fn unread_by_mkvmerge(
     }
 
     let named = match entry {
-        Err(EntryRefusal::QuickTimeText) => Some(UnreadByMkvmerge::QuickTimeText),
+        _ if &track.entry.fourcc.0 == b"text" => Some(UnreadByMkvmerge::QuickTimeText),
         Err(EntryRefusal::WebVtt) => Some(UnreadByMkvmerge::WebVtt),
         Err(EntryRefusal::Ttml) => Some(UnreadByMkvmerge::Ttml),
         _ => None,
@@ -347,9 +355,10 @@ fn unread_by_mkvmerge(
 /// `V_QUICKTIME` (`mkvmerge_packetizes_video`). Dolby Vision AVC and AV1
 /// (`dva1`, `dvav`, `dav1`) are among them.
 ///
-/// mkvmerge has a packetizer of its own for few audio codecs. TrueHD is not
-/// among them. mkvmerge passes the samples of any other audio through as
-/// `A_QUICKTIME` (`r_qtmp4.cpp:2018-2029`, `2128-2159`). mkvmerge's PCM
+/// mkvmerge has a packetizer of its own for few audio codecs. TrueHD, AMR,
+/// A-law and mu-law are not among them. mkvmerge passes the samples of
+/// any other audio through as `A_QUICKTIME` (`r_qtmp4.cpp:2018-2029`,
+/// `2128-2159`). mkvmerge's PCM
 /// packetizer takes `twos`, `sowt`, `raw `, `lpcm` and `in24`. The PCM
 /// packetizer swaps the samples of `twos`. The PCM packetizer swaps the
 /// integers of an `lpcm` entry that says they are big-endian
@@ -364,13 +373,12 @@ fn mkvmerge_mislabel(
         return passed_through.then_some(MkvmergeMislabel::QuickTimeVideo);
     }
 
-    let entry = match entry {
-        Ok(entry) => entry,
-        Err(_) if &track.handler.0 == b"soun" => {
-            let passed_through = !mkvmerge_packetizes_audio(track.entry.fourcc);
-            return passed_through.then_some(MkvmergeMislabel::QuickTimeAudio);
-        }
-        Err(_) => return None,
+    if &track.handler.0 == b"soun" && !mkvmerge_packetizes_audio(track.entry.fourcc) {
+        return Some(MkvmergeMislabel::QuickTimeAudio);
+    }
+
+    let Ok(entry) = entry else {
+        return None;
     };
     if entry.codec_id == "A_TRUEHD" {
         return Some(MkvmergeMislabel::QuickTimeAudio);
@@ -387,12 +395,13 @@ fn mkvmerge_mislabel(
         return Some(MkvmergeMislabel::SignedAsUnsigned);
     }
 
-    // the reader swaps big-endian floats, and keeps big-endian integers
-    let entry_type = &track.entry.fourcc.0;
-    let big_endian = entry.codec_id == "A_PCM/INT/BIG"
-        || matches!(entry.payload, PayloadChange::ByteSwapped { .. });
-    let swapped_by_mkvmerge =
-        entry.codec_id == "A_PCM/INT/BIG" && matches!(entry_type, b"twos" | b"lpcm");
+    // the reader swaps every big-endian sample
+    let big_endian = matches!(entry.payload, PayloadChange::ByteSwapped { .. });
+    let swapped_by_mkvmerge = match &track.entry.fourcc.0 {
+        b"twos" => true,
+        b"lpcm" => entry.codec_id != "A_PCM/FLOAT/IEEE",
+        _ => false,
+    };
 
     (big_endian && !swapped_by_mkvmerge).then_some(MkvmergeMislabel::UnswappedBigEndian)
 }

@@ -2,7 +2,7 @@ use super::mkvmerge_mislabels::{encoded_or_converted, taken_from_scratch};
 use crate::backends::mkvmerge::nearest_signed;
 use crate::mp4::{Move, lengthened_to_start_at_0};
 use crate::probe::{ContainerInfo, MediaInfo, Mp4Facts, TrackCommon};
-use crate::spec::{RemuxSpec, TrackRef};
+use crate::spec::{Destination, RemuxSpec, TrackRef};
 
 /// The nanoseconds of a microsecond
 const NANOS_PER_MICROSECOND: i64 = 1_000;
@@ -45,6 +45,46 @@ pub(crate) fn mkvmerge_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: u
         .filter_map(|facts| facts.start_nanos);
 
     lengthened_to_start_at_0(by_ffprobe, timed_starts.min())
+}
+
+/// How far the output of `spec` moves the tracks it keeps of file `source`,
+/// in nanoseconds. `probes` holds the probe of each file.
+///
+/// remuxkit's muxer moves the kept tracks of an MP4 file so that the
+/// earliest of them starts at 0 on the reader's clocks. Its move counts
+/// every kept track, also one mkvmerge does not read. It stands where the
+/// muxer writes the job and the reader's facts time every kept track of
+/// the file. `mkvmerge_move_nanos` stands for any other job and file.
+///
+/// A job that writes no new file takes the move of the same job with a
+/// new Matroska file of its kept tracks. So its extractions lie where a
+/// remux puts the tracks
+pub(crate) fn output_move_nanos(spec: &RemuxSpec, probes: &[MediaInfo], source: usize) -> i64 {
+    let Some(probe) = probes.get(source) else {
+        return 0;
+    };
+    let with_new_file;
+    let spec = match &spec.destination {
+        Destination::NewFile { .. } => spec,
+        Destination::InPlace | Destination::Untouched => {
+            with_new_file = RemuxSpec {
+                destination: Destination::new_file(spec.input.with_extension("mkv")),
+                ..spec.clone()
+            };
+            &with_new_file
+        }
+    };
+
+    let kept: Vec<&TrackCommon> = (spec.tracks.iter())
+        .filter(|t| t.source == source)
+        .filter_map(|t| Some(probe.track(t.id)?.1))
+        .collect();
+    let muxed = !kept.is_empty() && super::mux::muxes(spec, probes);
+
+    match mp4_reader_move(&kept, &probe.container).filter(|_| muxed) {
+        Some(moved) => moved.nanos,
+        None => mkvmerge_move_nanos(spec, probe, source),
+    }
 }
 
 /// Whether `mkvmerge_move_nanos` of MP4 file `source` comes from ffprobe's

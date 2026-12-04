@@ -244,11 +244,11 @@ fn an_mp4_track_the_reader_refuses_is_refused_by_its_reason() {
 
 #[test]
 fn a_kept_track_mkvmerge_leaves_out_is_named_by_that_warning_alone() {
-    let quicktime_text = Mp4Facts {
-        unread_by_mkvmerge: Some(UnreadByMkvmerge::QuickTimeText),
-        ..Mp4Facts::refused(Mp4Refusal::Entry(EntryRefusal::QuickTimeText))
+    let web_vtt = Mp4Facts {
+        unread_by_mkvmerge: Some(UnreadByMkvmerge::WebVtt),
+        ..Mp4Facts::refused(Mp4Refusal::Entry(EntryRefusal::WebVtt))
     };
-    let probe = mp4_with_subtitles(quicktime_text);
+    let probe = mp4_with_subtitles(web_vtt);
     let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
     let found = warnings(&spec, &plan_context(&probe));
     let about_text: Vec<&Warning> = (found.iter())
@@ -257,14 +257,14 @@ fn a_kept_track_mkvmerge_leaves_out_is_named_by_that_warning_alone() {
     let left_out = Warning::Mp4TrackLeftOut {
         track: TEXT,
         kind: TrackKind::Subtitle,
-        unread: UnreadByMkvmerge::QuickTimeText,
+        unread: UnreadByMkvmerge::WebVtt,
     };
     assert_eq!(about_text, [&left_out]);
 
     // left out of the output, its extraction's refusal shows
     let mut dropped = spec.clone();
     dropped.select_tracks(&[VIDEO, AUDIO]).unwrap();
-    let refusal = Mp4Refusal::Entry(EntryRefusal::QuickTimeText);
+    let refusal = Mp4Refusal::Entry(EntryRefusal::WebVtt);
     assert_eq!(refused_extractions(&dropped, &probe), [(TEXT, refusal)]);
 }
 

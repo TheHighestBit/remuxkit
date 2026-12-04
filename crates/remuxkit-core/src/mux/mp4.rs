@@ -11,7 +11,8 @@ use super::pcm::PCM_BLOCK;
 use crate::backends::mkvmerge::mp4_cover_name;
 use crate::mp4::{
     Chapter, EditList, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
-    MovieHead, Mp4Error, Packing, READ_BUFFER, Track, TrackBlocks, TrackClock, buffer_of,
+    MovieHead, Mp4Error, Packing, READ_BUFFER, Track, TrackBlocks, TrackClock, UnreadText,
+    buffer_of,
 };
 use crate::probe::mp4_cover_images;
 use crate::watched::{Watch, Watched};
@@ -58,6 +59,8 @@ pub(super) struct Mp4Track<'w, 'a, 'm> {
     blocks: FileOrderReader<'m, Watched<'w, 'a>>,
     /// The track_ID, which is the track's number in the plan
     number: u64,
+    /// What the job names the track by
+    label: String,
     entry: TrackEntry,
     /// Whether each packet says how long it lasts, as a subtitle's has to
     states_durations: bool,
@@ -145,9 +148,14 @@ pub(super) fn tracks_of<'w, 'a, 'm>(
         // the first of the file's kept tracks says it
         let cut_short =
             (movie.ends_inside_a_fragment && tracks.is_empty()).then_some(ENDS_INSIDE_A_FRAGMENT);
+        let label = (asked
+            .iter()
+            .find(|ask| ask.number == u64::from(entry.track_id)))
+        .map_or_else(|| entry.track_id.to_string(), |ask| ask.label.to_owned());
         tracks.push(Mp4Track {
             blocks: blocks?,
             number: entry.track_id.into(),
+            label,
             entry: track_entry(track, entry, clock)?,
             states_durations: matches!(entry.media, MediaFacts::Subtitles),
             file_length: movie.file_length,
@@ -273,7 +281,7 @@ impl Mp4Track<'_, '_, '_> {
             }
 
             if let Err(error) = self.blocks.next() {
-                cut_short_or(error, &mut self.cut_short, &mut self.warnings)?;
+                cut_short_or(error, &self.label, &mut self.cut_short, &mut self.warnings)?;
             }
         }
     }
@@ -297,18 +305,21 @@ impl Mp4Track<'_, '_, '_> {
             }
             Ok(None) => Ok(None),
             Err(error) => {
-                cut_short_or(error, &mut self.cut_short, &mut self.warnings)?;
+                cut_short_or(error, &self.label, &mut self.cut_short, &mut self.warnings)?;
                 Ok(None)
             }
         }
     }
 }
 
-/// What a failed read of a block makes of its track. A file that ends
-/// inside a block ends the track there, with a warning, as a Matroska file
-/// that is cut short ends its tracks. Any other failure fails the mux
+/// What a failed read of a block makes of its track. The job names the
+/// track `label`. A file that ends inside a block ends the track there,
+/// with a warning, as a Matroska file that is cut short ends its tracks.
+/// Any other failure fails the mux. A text the reader does not read fails
+/// it by the track's label
 fn cut_short_or(
     error: Mp4Error,
+    label: &str,
     cut_short: &mut bool,
     warnings: &mut Vec<String>,
 ) -> Result<(), MuxError> {
@@ -318,6 +329,7 @@ fn cut_short_or(
             warnings.push("the source ends inside a sample. Its tracks end there".to_owned());
             Ok(())
         }
+        Mp4Error::UnreadText { .. } => Err(MuxError::Failed(format!("track {label} {UnreadText}"))),
         other => Err(other.into()),
     }
 }

@@ -301,6 +301,56 @@ fn a_track_the_reader_refuses_is_named_with_its_reason() {
     }
 }
 
+/// A QuickTime `text` track extracts to SRT, as a `tx3g` track does: a
+/// cue a sample of text, at its time. A UTF-8 byte-order mark is left out
+/// of its cue. A text of another encoding than UTF-8 or UTF-16 behind a
+/// byte-order mark fails the extraction by the track's label. A text that
+/// holds U+0000 fails it by the label too. UTF-16 without a byte-order mark
+/// holds U+0000
+#[test]
+fn a_quicktime_text_track_extracts_to_srt_and_one_it_cannot_read_fails_by_its_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mov");
+    let sample = |text: &[u8]| [&(text.len() as u16).to_be_bytes()[..], text].concat();
+    let text_track = |texts: &[&[u8]]| {
+        let samples = (texts.iter()).map(|text| Mp4Sample::new(&sample(text), 500));
+        let entry = sample_entry(b"text", &[0; 51], &[]);
+        Mp4Track::new(1, b"text", entry, 1000, samples.collect())
+    };
+    let srt = dir.path().join("text.srt");
+    let tracks = [TrackExtraction {
+        number: 1,
+        label: "0:2".to_owned(),
+        path: srt.clone(),
+        file: TrackFile::OfCodec,
+    }];
+    let extraction = SourceExtraction {
+        tracks: tracks.to_vec(),
+        ..extraction(&input, 0, &[], &[])
+    };
+
+    let file = Mp4File::new(vec![text_track(&[b"One", b"", b"\xEF\xBB\xBFTwo"])]);
+    std::fs::write(&input, file.bytes()).unwrap();
+    assert_eq!(extracted(&extraction).unwrap(), Vec::<String>::new());
+    let expected = [
+        "00:00:00,000 --> 00:00:00,500\nOne",
+        "00:00:01,000 --> 00:00:01,500\nTwo",
+    ];
+    assert_eq!(cues(&srt), expected);
+
+    // "café" in Mac OS Roman, and "hi" in UTF-16 without a mark
+    for unread in [&b"caf\x8E"[..], &[0, b'h', 0, b'i']] {
+        let file = Mp4File::new(vec![text_track(&[b"One", unread])]);
+        std::fs::write(&input, file.bytes()).unwrap();
+        let failed = extracted(&extraction);
+        let named = |track: &str| track == "0:2";
+        assert!(
+            matches!(&failed, Err(ExtractError::Track { track, .. }) if named(track)),
+            "{unread:?}: {failed:?}"
+        );
+    }
+}
+
 #[test]
 fn a_file_cut_short_ends_its_tracks_where_it_ends() {
     let dir = tempfile::tempdir().unwrap();

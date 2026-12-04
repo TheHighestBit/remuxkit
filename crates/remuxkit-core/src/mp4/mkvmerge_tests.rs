@@ -407,27 +407,21 @@ fn pcm_in_quicktime_is_read_as_mkvmerge_writes_it() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    for (name, codec, codec_id) in [
-        ("sowt.mov", "pcm_s16le", "A_PCM/INT/LIT"),
-        ("twos.mov", "pcm_s16be", "A_PCM/INT/BIG"),
-    ] {
+    for (name, codec) in [("sowt.mov", "pcm_s16le"), ("twos.mov", "pcm_s16be")] {
         let input = tone_inputs(1, 48000, "stereo");
         let args: Vec<&str> = (input.iter().map(String::as_str))
             .chain(["-c:a", codec])
             .collect();
         let file = ffmpeg_to_file(dir.path(), name, &args);
         let read = read_track(&file, 0);
-        assert_eq!(read.entry.codec_id, codec_id, "{name}");
+        assert_eq!(read.entry.codec_id, "A_PCM/INT/LIT", "{name}");
         let written = mkvmerge_track(&mkvmerge, &file, 0, &read.entry, dir.path());
-        // mkvmerge turns big-endian samples little-endian, under its own ID
-        let mut ours: Vec<u8> = read
+        // mkvmerge turns big-endian samples little-endian, as the reader does
+        let ours: Vec<u8> = read
             .frames
             .iter()
             .flat_map(|(_, _, data)| data.clone())
             .collect();
-        if codec_id == "A_PCM/INT/BIG" {
-            super::payload::swap_bytes(&mut ours, 2);
-        }
 
         let theirs: Vec<u8> = written
             .frames
@@ -446,7 +440,7 @@ fn pcm_in_quicktime_is_read_as_mkvmerge_writes_it() {
 
 /// mkvmerge writes TrueHD, ISO PCM and QuickTime's float PCM as
 /// `A_QUICKTIME`, and big-endian `in24` as little-endian. The reader gives
-/// each its own ID, and the samples' bytes, big-endian floats swapped
+/// each its own ID, and the samples' bytes, big-endian ones swapped
 #[test]
 fn the_tracks_mkvmerge_mislabels_get_their_ids_from_the_reader() {
     let Some(mkvmerge) = dev_tool("mkvmerge") else {
@@ -487,9 +481,9 @@ fn the_tracks_mkvmerge_mislabels_get_their_ids_from_the_reader() {
         (
             "in24.mov",
             "pcm_s24be",
-            "A_PCM/INT/BIG",
             "A_PCM/INT/LIT",
-            None,
+            "A_PCM/INT/LIT",
+            swapped(3),
         ),
     ];
     for (name, codec, codec_id, mislabel, width) in cases {

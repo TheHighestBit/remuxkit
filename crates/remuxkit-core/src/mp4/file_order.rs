@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use super::Mp4Error;
 use super::clock::{Move, TimedBlock, TimedBlocks, TrackClock};
-use super::payload::{PayloadChange, flip_signs, swap_bytes, timed_text_frame};
+use super::payload::{
+    PayloadChange, flip_signs, icpf_header_bytes, quicktime_text_frame, swap_bytes,
+    timed_text_frame,
+};
 
 /// The read buffer under the reads, unless the reader is given another.
 /// A gap between two blocks that is shorter than the buffer is read
@@ -108,7 +111,7 @@ struct ReadTrack<'a> {
 /// The frames of several tracks of one file, read in the order their
 /// bytes lie in the file, through one buffer. The reads run forward. A
 /// gap shorter than the buffer is read through, a longer one is a seek. A
-/// `tx3g` sample of no text is read and makes no frame
+/// `tx3g` or QuickTime `text` sample of no text is read and makes no frame
 #[derive(Debug)]
 pub(crate) struct FileOrderReader<'a, R> {
     input: BufReader<R>,
@@ -119,7 +122,7 @@ pub(crate) struct FileOrderReader<'a, R> {
     /// Where the next block of each track starts, and the track's place in
     /// `tracks`. A track with no block left has none
     ahead: BinaryHeap<Reverse<(u64, usize)>>,
-    /// The last block read, and the frame `tx3g` text makes of it
+    /// The last block read, and the frame its text makes of it
     block: Vec<u8>,
     text: Vec<u8>,
     bytes_read: u64,
@@ -180,7 +183,7 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
 
     /// The next frame in file order. `None` once every track is read
     pub(crate) fn next(&mut self) -> Result<Option<Mp4Frame<'_>>, Mp4Error> {
-        let (track_id, block, from_text) = loop {
+        let (track_id, block, from_text, skipped) = loop {
             let Some(Reverse((offset, place))) = self.ahead.pop() else {
                 return Ok(None);
             };
@@ -206,19 +209,28 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
 
             self.read_block(offset, block.size)?;
             match payload {
-                PayloadChange::Same => break (track_id, block, false),
+                PayloadChange::Same => break (track_id, block, false, 0),
                 PayloadChange::ByteSwapped { width } => {
                     swap_bytes(&mut self.block, width);
-                    break (track_id, block, false);
+                    break (track_id, block, false, 0);
                 }
                 PayloadChange::SignFlipped => {
                     flip_signs(&mut self.block);
-                    break (track_id, block, false);
+                    break (track_id, block, false, 0);
                 }
                 PayloadChange::TimedText => {
                     if timed_text_frame(&self.block, &mut self.text) {
-                        break (track_id, block, true);
+                        break (track_id, block, true, 0);
                     }
+                }
+                PayloadChange::QuickTimeText => {
+                    let framed = quicktime_text_frame(&self.block, &mut self.text);
+                    if framed.map_err(|_| Mp4Error::UnreadText { track_id })? {
+                        break (track_id, block, true, 0);
+                    }
+                }
+                PayloadChange::IcpfHeaderDropped => {
+                    break (track_id, block, false, icpf_header_bytes(&self.block));
                 }
             }
         };
@@ -228,7 +240,11 @@ impl<'a, R: Read + Seek> FileOrderReader<'a, R> {
             time: block.time,
             duration: block.duration,
             keyframe: block.keyframe,
-            data: if from_text { &self.text } else { &self.block },
+            data: if from_text {
+                &self.text
+            } else {
+                &self.block[skipped..]
+            },
         }))
     }
 

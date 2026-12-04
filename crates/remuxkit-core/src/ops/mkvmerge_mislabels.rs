@@ -113,6 +113,8 @@ pub(super) fn relabelled_tracks(
 ///   stream a pass writes of it;
 /// - one remuxkit's reader does not extract. mkvmerge then copies it
 ///   mislabelled;
+/// - one of a codec the extraction writes no scratch file of
+///   (`has_scratch_file`). mkvmerge then copies it mislabelled;
 /// - one of no samples. mkvmerge leaves it out of its output, and reads no
 ///   scratch file of no samples;
 /// - a video of a file whose move cannot be known, since remuxkit's reader
@@ -139,10 +141,7 @@ pub(crate) fn relabelled_codec_id(
         return None;
     }
 
-    let read = read_from_scratch(common.codec_id.as_deref()?);
-    debug_assert!(read.is_some(), "no scratch file of {:?}", common.codec_id);
-
-    read.map(|read| read.codec_id)
+    read_from_scratch(common.codec_id.as_deref()?).map(|read| read.codec_id)
 }
 
 /// How mkvmerge writes `track`, a track of file `probe` that `spec` keeps,
@@ -207,6 +206,12 @@ pub(crate) fn encoded_or_converted(spec: &RemuxSpec, probe: &MediaInfo, track: T
     spec.new_file_keeps(track) && made
 }
 
+/// Whether the extraction writes a scratch file of a track of `codec_id`
+/// that mkvmerge would write mislabelled (`read_from_scratch`)
+pub(crate) fn has_scratch_file(codec_id: &str) -> bool {
+    read_from_scratch(codec_id).is_some()
+}
+
 /// What mkvmerge reads of the scratch file of a track of `codec_id`.
 /// mkvmerge reads a WAV file's samples as little-endian
 /// (`wav_pcm_demuxer.cpp:40`). A video goes into a Matroska file of its
@@ -229,7 +234,7 @@ fn read_from_scratch(codec_id: &str) -> Option<ScratchRead> {
     match codec_id {
         "A_TRUEHD" => Some(of_codec("A_TRUEHD", "truehd", "thd")),
         "A_PCM/FLOAT/IEEE" => Some(of_codec("A_PCM/FLOAT/IEEE", "wav", "wav")),
-        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => Some(of_codec("A_PCM/INT/LIT", "wav", "wav")),
+        "A_PCM/INT/LIT" => Some(of_codec("A_PCM/INT/LIT", "wav", "wav")),
         "V_MPEG4/ISO/AVC" => Some(matroska("V_MPEG4/ISO/AVC")),
         "V_AV1" => Some(matroska("V_AV1")),
         _ => None,

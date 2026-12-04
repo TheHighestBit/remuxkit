@@ -1014,6 +1014,89 @@ async fn a_fragmented_mp4_is_written_by_the_muxer_and_verifies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An MP4 of MPEG-4 part 2 with B frames under an `mp4v` entry, and AAC.
+/// The probe, the plan, the mux and verify take it in one step of the
+/// muxer: remuxkit's MP4 reader reads the picture, under the CodecID
+/// ffmpeg writes of it, with every frame, and the sound. Each track lies as
+/// far from the other as the reader's clocks have them, where the AAC's
+/// first frame, which its edit list starts the media after, lies ahead of
+/// the picture
+#[tokio::test]
+async fn an_mpeg4_part_2_picture_of_an_mp4_is_read_by_the_reader() {
+    use muxkit::MatroskaFile;
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("mp4-mpeg4-part-2");
+    let input = dir.join("input.mp4");
+    let status = (tools.ffmpeg.command())
+        .args(["-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=64x48:rate=25",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .args(["-c:v", "mpeg4", "-bf", "2", "-g", "12", "-c:a", "aac"])
+        .arg(&input)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg writes the MP4 input");
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "the muxer's step");
+
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let codec_ids: Vec<String> = (written.tracks().iter())
+        .map(|entry| String::from_utf8_lossy(entry.child(muxkit::id::CODEC_ID).unwrap()).into())
+        .collect();
+    assert_eq!(codec_ids, ["V_MPEG4/ISO/ASP", "A_AAC"]);
+    let mut pictures = 0;
+    while let Some((number, _)) = written.next_packet().unwrap() {
+        pictures += u32::from(number == 1);
+    }
+    assert_eq!(pictures, 50, "two seconds at 25 frames a second");
+
+    let probed = probe::probe_with(&tools, &output).await.unwrap();
+    let starts = |info: &probe::MediaInfo, start: &dyn Fn(&probe::TrackCommon) -> f64| {
+        let starts: Vec<f64> = info.selectable().map(|(_, c)| start(c)).collect();
+        starts[0] - starts[1]
+    };
+    let on_the_clocks = |common: &probe::TrackCommon| {
+        let nanos = common.reader_facts().unwrap().start_nanos.unwrap();
+        nanos as f64 / 1e9
+    };
+    let in_file = starts(&info, &on_the_clocks);
+    let in_output = starts(&probed, &|common| common.start_secs.unwrap());
+    assert!(in_file > 0.0, "the picture after the sound: {in_file}");
+    assert!((in_file - in_output).abs() < 0.001, "{in_file} {in_output}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `.webm` output of tracks WebM holds is written by remuxkit's muxer in
 /// one step and verifies clean, as it is and with its audio moved. The
 /// file says that it is a WebM file, counts in milliseconds, and has its

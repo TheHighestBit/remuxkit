@@ -6,12 +6,13 @@ use super::Mp4Error;
 use super::boxes::{ChildBox, FourCc, checked_children};
 use super::clock::{NANOS_PER_SECOND, Packing, rescaled_to_nearest};
 use super::codec_private::{
-    ElementaryStream, aac_config, alac_config, alac_rate_and_bits, flac_private,
-    flac_rate_and_bits, opus_head, parse_esds, srat_rate, truehd_rate, vobsub_index,
+    ElementaryStream, WaveFormat, aac_config, alac_config, alac_rate_and_bits, bitmap_info_header,
+    flac_private, flac_rate_and_bits, mpeg4_visual_pixel_aspect, opus_head, parse_esds, srat_rate,
+    truehd_rate, vobsub_index,
 };
 use super::movie::{Movie, Track};
 use super::payload::PayloadChange;
-use super::sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields};
+use super::sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields};
 use crate::probe::{DoviInfo, ProjectionPose, ac3_channels};
 
 /// The most of a track's first sample read for the facts its frame header
@@ -21,6 +22,7 @@ const MOST_FIRST_SAMPLE_BYTES: u64 = 64 << 10;
 /// The object types of an `esds` the table reads (ISO/IEC 14496-1).
 /// MPEG-2 video and MPEG-2 AAC take a range each, by their profiles
 mod object_type {
+    pub(super) const MPEG4_VISUAL: u8 = 0x20;
     pub(super) const MPEG4_AUDIO: u8 = 0x40;
     pub(super) const MPEG2_VIDEO_FIRST: u8 = 0x60;
     pub(super) const MPEG2_VIDEO_LAST: u8 = 0x65;
@@ -28,6 +30,7 @@ mod object_type {
     pub(super) const MPEG2_AAC_LAST: u8 = 0x68;
     pub(super) const MPEG2_AUDIO: u8 = 0x69;
     pub(super) const MPEG1_AUDIO: u8 = 0x6B;
+    pub(super) const JPEG: u8 = 0x6C;
     pub(super) const DTS: u8 = 0xA9;
     pub(super) const VOBSUB: u8 = 0xE0;
 }
@@ -35,6 +38,15 @@ mod object_type {
 /// A `colr` value that leaves a colour field unspecified. mkvmerge leaves
 /// such a field out (`r_qtmp4.cpp:2981-2991`)
 const UNSPECIFIED_COLOUR: u16 = 2;
+
+/// The WAVEFORMATEX format tags of A-law, of mu-law and of AMR
+/// narrowband, as ffmpeg writes them (`riff.c`, `ff_codec_wav_tags`)
+const A_LAW_TAG: u16 = 0x0006;
+const MU_LAW_TAG: u16 = 0x0007;
+const AMR_NARROWBAND_TAG: u16 = 0x0038;
+
+/// The rate of AMR narrowband, in Hz. Its sound is one channel
+const AMR_NARROWBAND_RATE: f64 = 8000.0;
 
 /// The Matroska TrackType of each kind of track
 const VIDEO_TRACK_TYPE: u64 = 1;
@@ -48,9 +60,12 @@ pub(crate) struct MatroskaEntry {
     pub(crate) track_id: u32,
     /// The Matroska CodecID of the sample entry's type
     pub(crate) codec_id: &'static str,
-    /// The entry's configuration as Matroska holds it: the `hvcC`, `avcC`
-    /// or `av1C` of video, AAC's AudioSpecificConfig, an OpusHead, FLAC's
-    /// metadata blocks, the ALACSpecificConfig, or a VobSub idx header
+    /// The entry's configuration as Matroska holds it. Of video it is the
+    /// `hvcC`, `avcC` or `av1C`, MPEG-4's DecoderSpecificInfo, ProRes's
+    /// type, a QuickTime sample description or a BITMAPINFOHEADER. Of sound
+    /// it is AAC's AudioSpecificConfig, an OpusHead, FLAC's metadata
+    /// blocks, the ALACSpecificConfig or a WAVEFORMATEX. Of subtitles it is
+    /// a VobSub idx header
     pub(crate) codec_private: Option<Vec<u8>>,
     pub(crate) media: MediaFacts,
     /// The ISO 639-2 code `mdhd` packs. `None` for a Macintosh language
@@ -82,11 +97,15 @@ pub(crate) struct VideoFacts {
     /// From `colr`
     pub(crate) colour: Option<Colour>,
     pub(crate) pose: Option<ProjectionPose>,
-    /// From `tkhd` (`display_size`)
+    /// From `tkhd` (`display_size`), else from the video object layer of
+    /// MPEG-4 part 2 (`pixel_aspect_size`)
     pub(crate) display_size: Option<(u32, u32)>,
     /// The duration of the most common `stts` delta, in nanoseconds. The
     /// IVF writer and the feed take it as the frame rate
     pub(crate) frame_duration: Option<u64>,
+    /// The FieldOrder of an MJPEG picture of two fields
+    /// (`mjpeg_field_order`). `None` for any other picture
+    pub(crate) field_order: Option<u8>,
 }
 
 /// The values of a `colr` of type `nclx` or `nclc`, as ITU-T H.273 numbers
@@ -146,9 +165,6 @@ pub enum EntryRefusal {
         "the track's {entry} entry holds object type {object_type:#04x}, which remuxkit does not read"
     )]
     UnknownObjectType { entry: FourCc, object_type: u8 },
-    /// mkvmerge does not read a QuickTime `text` entry as subtitles
-    #[error("the track is QuickTime text")]
-    QuickTimeText,
     #[error("the track is WebVTT")]
     WebVtt,
     #[error("the track is TTML")]
@@ -188,6 +204,9 @@ struct Codec {
     codec_private: Option<Vec<u8>>,
     payload: PayloadChange,
     pcm: Option<PcmLayout>,
+    /// The format tag of an `A_MS/ACM` sound. Its WAVEFORMATEX is the
+    /// CodecPrivate, which the sound's facts fill
+    wave_format_tag: Option<u16>,
 }
 
 impl Codec {
@@ -197,6 +216,7 @@ impl Codec {
             codec_private,
             payload: PayloadChange::Same,
             pcm: None,
+            wave_format_tag: None,
         }
     }
 }
@@ -214,7 +234,7 @@ impl MatroskaEntry {
         let entry = &track.entry;
         let (codec, media) = match &entry.fields {
             EntryFields::Visual(visual) => {
-                let codec = video_codec(entry)?;
+                let codec = video_codec(entry, visual)?;
                 let timescale = track.media.timescale;
                 let frame_duration = (track.tables.most_common_duration())
                     .map(|delta| rescaled_to_nearest(delta.into(), NANOS_PER_SECOND, timescale));
@@ -223,8 +243,9 @@ impl MatroskaEntry {
                     height: visual.height,
                     colour: colr_colour(entry),
                     pose: projection_pose(&track.header.matrix, &movie.matrix),
-                    display_size: display_size(track),
+                    display_size: display_size(track).or_else(|| pixel_aspect_size(&codec, visual)),
                     frame_duration: frame_duration.map(|nanos| nanos as u64),
+                    field_order: mjpeg_field_order(&codec, entry),
                 };
                 (codec, MediaFacts::Video(facts))
             }
@@ -236,8 +257,11 @@ impl MatroskaEntry {
                 } else {
                     None
                 };
-                let codec = audio_codec(entry, sound, first.as_deref())?;
+                let mut codec = audio_codec(entry, sound, first.as_deref())?;
                 let facts = audio_facts(track, sound, &codec, first.as_deref());
+                if let Some(tag) = codec.wave_format_tag {
+                    codec.codec_private = Some(wave_format(tag, track, sound, &facts));
+                }
                 (codec, MediaFacts::Audio(facts))
             }
             EntryFields::Other(_) => (subtitle_codec(track)?, MediaFacts::Subtitles),
@@ -285,8 +309,9 @@ impl MatroskaEntry {
     }
 }
 
-/// The CodecID and CodecPrivate of a visual sample entry
-fn video_codec(entry: &SampleEntry) -> Result<Codec, EntryRefusal> {
+/// The CodecID and CodecPrivate of a visual sample entry whose fields are
+/// `visual`
+fn video_codec(entry: &SampleEntry, visual: &VisualFields) -> Result<Codec, EntryRefusal> {
     let required = |config: &[u8; 4]| {
         let body = entry
             .child(config)
@@ -305,11 +330,36 @@ fn video_codec(entry: &SampleEntry) -> Result<Codec, EntryRefusal> {
         b"mp4v" => {
             let stream = elementary_stream(entry)?;
             match stream.object_type {
+                object_type::MPEG4_VISUAL => {
+                    let info = stream.specific_info.ok_or(EntryRefusal::NoSpecificInfo)?;
+                    Codec::new("V_MPEG4/ISO/ASP", Some(info.to_vec()))
+                }
                 object_type::MPEG2_VIDEO_FIRST..=object_type::MPEG2_VIDEO_LAST => {
                     Codec::new("V_MPEG2", stream.specific_info.map(<[u8]>::to_vec))
                 }
+                // ffmpeg writes MJPEG into an `.mp4` so
+                object_type::JPEG => Codec::new("V_MJPEG", None),
                 _ => return Err(unknown_object_type(entry, stream)),
             }
+        }
+        b"jpeg" => Codec::new("V_MJPEG", None),
+        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Codec {
+            payload: PayloadChange::IcpfHeaderDropped,
+            ..Codec::new("V_PRORES", Some(entry.fourcc.0.to_vec()))
+        },
+        // a reader of `V_QUICKTIME` takes the codec from the description's
+        // type
+        b"AVdn" | b"AVdh" => Codec::new("V_QUICKTIME", Some(entry.whole_box())),
+        // ffmpeg keeps QuickTime's `h263`. It matches a Video for Windows
+        // type in any case (`riff.c`). It writes `H263` of 3GPP's `s263`
+        b"s263" | b"h263" => {
+            let compression = if &entry.fourcc.0 == b"h263" {
+                *b"h263"
+            } else {
+                *b"H263"
+            };
+            let header = bitmap_info_header(visual.width, visual.height, visual.depth, compression);
+            Codec::new("V_MS/VFW/FOURCC", Some(header))
         }
         _ => return Err(EntryRefusal::UnknownEntry(entry.fourcc)),
     };
@@ -357,6 +407,22 @@ fn audio_codec(
         b"Opus" => Codec::new("A_OPUS", Some(parsed_config(entry, b"dOps", opus_head)?)),
         b"fLaC" => Codec::new("A_FLAC", Some(parsed_config(entry, b"dfLa", flac_private)?)),
         b"alac" => Codec::new("A_ALAC", Some(parsed_config(entry, b"alac", alac_config)?)),
+        b"samr" => Codec {
+            wave_format_tag: Some(AMR_NARROWBAND_TAG),
+            ..Codec::new("A_MS/ACM", None)
+        },
+        b"alaw" | b"ulaw" => {
+            let tag = if &entry.fourcc.0 == b"alaw" {
+                A_LAW_TAG
+            } else {
+                MU_LAW_TAG
+            };
+            Codec {
+                pcm: Some(PcmLayout::companded(sound)),
+                wave_format_tag: Some(tag),
+                ..Codec::new("A_MS/ACM", None)
+            }
+        }
         _ => return Err(EntryRefusal::UnknownEntry(entry.fourcc)),
     };
 
@@ -409,7 +475,10 @@ fn subtitle_codec(track: &Track) -> Result<Codec, EntryRefusal> {
                 Some(vobsub_index(info, width, height)),
             ))
         }
-        b"text" => Err(EntryRefusal::QuickTimeText),
+        b"text" => Ok(Codec {
+            payload: PayloadChange::QuickTimeText,
+            ..Codec::new("S_TEXT/UTF8", None)
+        }),
         b"wvtt" => Err(EntryRefusal::WebVtt),
         b"stpp" => Err(EntryRefusal::Ttml),
         _ => Err(EntryRefusal::UnknownEntry(entry.fourcc)),
@@ -577,9 +646,10 @@ struct PcmLayout {
 
 impl PcmLayout {
     /// The layout of samples of `format` under a sound entry of `sound`.
-    /// Matroska has no big-endian float, so such samples are swapped.
-    /// Matroska's 8-bit PCM is unsigned, so signed 8-bit samples have their
-    /// sign bit flipped
+    /// Big-endian samples are swapped to little-endian. Matroska has no
+    /// big-endian float. mkvmerge swaps big-endian integers too, and players
+    /// read little-endian PCM more widely. Matroska's 8-bit PCM is
+    /// unsigned, so signed 8-bit samples have their sign bit flipped
     fn of(format: PcmFormat, sound: &SoundFields) -> Result<PcmLayout, EntryRefusal> {
         use ByteOrder::*;
         use PcmSamples::*;
@@ -589,43 +659,62 @@ impl PcmLayout {
             order,
             bits,
         } = format;
-        let codec_id = match (samples, order) {
-            (Float, _) if !matches!(bits, 32 | 64) => {
+        let codec_id = match samples {
+            Float if !matches!(bits, 32 | 64) => {
                 return Err(EntryRefusal::UnmappedFloat { bits });
             }
-            (Float, _) => "A_PCM/FLOAT/IEEE",
-            (Signed, _) if bits == 8 => "A_PCM/INT/LIT",
+            Float => "A_PCM/FLOAT/IEEE",
             // Matroska's 8-bit PCM is unsigned and its wider PCM signed
-            (Signed, _) if bits < 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
-            (Unsigned, _) if bits > 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
-            (_, Little) => "A_PCM/INT/LIT",
-            (_, Big) => "A_PCM/INT/BIG",
+            Signed if bits < 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
+            Unsigned if bits > 8 => return Err(EntryRefusal::UnmappedPcm { bits }),
+            Signed | Unsigned => "A_PCM/INT/LIT",
         };
         let payload = match (samples, order) {
-            (Float, Big) => PayloadChange::ByteSwapped {
+            (Signed, _) if bits == 8 => PayloadChange::SignFlipped,
+            (Float | Signed, Big) => PayloadChange::ByteSwapped {
                 width: bits as usize / 8,
             },
-            (Signed, _) if bits == 8 => PayloadChange::SignFlipped,
             _ => PayloadChange::Same,
-        };
-        let frame_bytes = match sound.extension {
-            SoundExtension::QuickTimeV1 {
-                bytes_per_frame,
-                samples_per_packet,
-                ..
-            } if bytes_per_frame != 0 && samples_per_packet != 0 => {
-                bytes_per_frame / samples_per_packet
-            }
-            SoundExtension::QuickTimeV2 { channels, .. } => whole_bytes(channels, bits),
-            _ => whole_bytes(sound.channels.into(), bits),
         };
 
         Ok(PcmLayout {
             codec_id,
             bits,
             payload,
-            frame_bytes,
+            frame_bytes: frame_bytes(sound, bits),
         })
+    }
+
+    /// The layout of A-law or mu-law under a sound entry of `sound`. A
+    /// sample of each channel takes a byte. ffmpeg writes 16 into the
+    /// entry's sample size [measured]
+    fn companded(sound: &SoundFields) -> PcmLayout {
+        PcmLayout {
+            codec_id: "A_MS/ACM",
+            bits: COMPANDED_BITS,
+            payload: PayloadChange::Same,
+            frame_bytes: frame_bytes(sound, COMPANDED_BITS),
+        }
+    }
+}
+
+/// The bits of a sample of A-law or of mu-law
+const COMPANDED_BITS: u32 = 8;
+
+/// The bytes of one sample of every channel of a PCM sound entry of
+/// `sound`, whose samples take `bits`. A QuickTime entry of version 1
+/// states them
+fn frame_bytes(sound: &SoundFields, bits: u32) -> u32 {
+    match sound.extension {
+        SoundExtension::QuickTimeV1 {
+            bytes_per_frame,
+            samples_per_packet,
+            ..
+        } if bytes_per_frame != 0 && samples_per_packet != 0 => {
+            bytes_per_frame / samples_per_packet
+        }
+        SoundExtension::QuickTimeV2 { channels, .. } => whole_bytes(channels, bits),
+        _ => whole_bytes(sound.channels.into(), bits),
     }
 }
 
@@ -659,6 +748,13 @@ fn audio_facts(
         }
     };
     let rate = stated_rate(entry, codec).map_or(rate, f64::from);
+    // a 3GPP file leaves the template's values in an AMR entry's channel
+    // count and rate. ffmpeg reads AMR narrowband as mono at 8 kHz
+    // whatever they say (`mov.c:2998-3003`)
+    let (rate, channels) = match &entry.fourcc.0 {
+        b"samr" => (AMR_NARROWBAND_RATE, 1),
+        _ => (rate, channels),
+    };
     let aac = match (codec.codec_id, codec.codec_private.as_deref()) {
         ("A_AAC", Some(config)) => aac_config(config),
         _ => None,
@@ -682,6 +778,102 @@ fn audio_facts(
         bit_depth,
         output_sampling_frequency: aac.and_then(|config| config.output_rate).map(f64::from),
     }
+}
+
+/// The WAVEFORMATEX of the sound of `track` of format `tag`, as ffmpeg
+/// writes it (`riffenc.c`, `ff_put_wav_header`). `sound` holds the entry's
+/// fields, and `audio` the sound's facts. A-law and mu-law take 8 bits a
+/// sample. Their bytes a second are their samples'. Any other sound takes
+/// the entry's sample size, or 16 where the entry says 0. Its bytes a
+/// second are an eighth of `bits_a_second_of` the track, rounded down.
+/// ffmpeg's read of a flat file counts them so (`mov.c`, `mov_build_index`)
+fn wave_format(tag: u16, track: &Track, sound: &SoundFields, audio: &AudioFacts) -> Vec<u8> {
+    let channels = audio.channels.min(u16::MAX.into()) as u16;
+    let rate = audio.sampling_frequency as u32;
+    let (bits, bytes_a_second) = match tag {
+        A_LAW_TAG | MU_LAW_TAG => {
+            let bytes = u64::from(rate) * u64::from(channels);
+            (COMPANDED_BITS as u16, bytes)
+        }
+        _ => {
+            let bits = if sound.sample_size == 0 {
+                16
+            } else {
+                sound.sample_size
+            };
+            (bits, bits_a_second_of(track) / 8)
+        }
+    };
+    let format = WaveFormat {
+        tag,
+        channels,
+        rate,
+        bytes_a_second: bytes_a_second.min(u32::MAX.into()) as u32,
+        bits,
+    };
+
+    format.wave_format_ex()
+}
+
+/// The bits a second of `track`: its samples' bits over their length,
+/// rounded down. 0 for a track of no length
+fn bits_a_second_of(track: &Track) -> u64 {
+    let (bytes, duration) =
+        (track.tables.samples()).fold((0u128, 0u128), |(bytes, duration), sample| {
+            (
+                bytes + u128::from(sample.size),
+                duration + u128::from(sample.duration),
+            )
+        });
+    let bits = bytes * 8 * u128::from(track.media.timescale);
+
+    match duration {
+        0 => 0,
+        duration => (bits / duration).min(u64::MAX.into()) as u64,
+    }
+}
+
+/// The display size of an MPEG-4 part 2 picture of `visual` from the pixel
+/// aspect ratio of the video object layer in its CodecPrivate, as mkvmerge
+/// takes it (`p_mpeg4_p2.cpp`, `extract_aspect_ratio`). A ratio wider than
+/// square widens the picture, and a narrower one heightens it, each to the
+/// nearest pixel. `None` for another codec, without a ratio, and for a size
+/// that is the picture's own
+fn pixel_aspect_size(codec: &Codec, visual: &VisualFields) -> Option<(u32, u32)> {
+    let info = codec
+        .codec_private
+        .as_deref()
+        .filter(|_| codec.codec_id == "V_MPEG4/ISO/ASP")?;
+    let (aspect_width, aspect_height) = mpeg4_visual_pixel_aspect(info)?;
+    let (width, height) = (u64::from(visual.width), u64::from(visual.height));
+    let (aspect_width, aspect_height) = (u64::from(aspect_width), u64::from(aspect_height));
+    let nearest = |numerator: u64, denominator: u64| {
+        ((2 * numerator + denominator) / (2 * denominator)) as u32
+    };
+    let size = match aspect_width.cmp(&aspect_height) {
+        std::cmp::Ordering::Greater => {
+            (nearest(width * aspect_width, aspect_height), height as u32)
+        }
+        _ => (width as u32, nearest(height * aspect_height, aspect_width)),
+    };
+
+    (size != (width as u32, height as u32) && size.0 != 0 && size.1 != 0).then_some(size)
+}
+
+/// The FieldOrder of an MJPEG picture of two fields: the field detail of
+/// the `fiel` of its sample entry `entry`. An MJPEG stream does not state
+/// the order of its fields. QuickTime's details 1, 6, 9 and 14 are
+/// Matroska's FieldOrder values of the same orders (RFC 9559,
+/// 5.1.4.1.28.2). ffmpeg reads those four (`mov.c`, `mov_read_fiel`).
+/// `None` for another codec, for a picture of one field, and for any other
+/// detail
+fn mjpeg_field_order(codec: &Codec, entry: &SampleEntry) -> Option<u8> {
+    let [count, detail, ..] = *entry.child(b"fiel")? else {
+        return None;
+    };
+    let ordered = codec.codec_id == "V_MJPEG" && count == 2 && matches!(detail, 1 | 6 | 9 | 14);
+
+    ordered.then_some(detail)
 }
 
 /// The whole part of a sound entry's 16.16 rate field, in Hz. A field

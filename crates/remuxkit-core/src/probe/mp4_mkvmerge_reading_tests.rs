@@ -3,7 +3,8 @@ use super::mp4_tracks_tests::{
 };
 use super::{MkvmergeMislabel, Mp4Answer, Mp4Refusal, Track, TrackKind, UnreadByMkvmerge};
 use crate::dovi::{AMF_SPS, av1c};
-use crate::mp4::{EditRefusal, EntryRefusal, Refusal};
+use crate::mp4::{EditRefusal, Refusal};
+use crate::ops::mux::muxes;
 use crate::spec::{RemuxSpec, TrackRef};
 use crate::testing::{
     Mp4Edit, Mp4Sample, Mp4Track, dev_tool, enda, esds, ffmpeg_to_file, hvcc, lpcm_entry, mp4_box,
@@ -35,8 +36,8 @@ fn a_track_the_table_has_no_row_of_counts_the_blocks_mkvmerge_reads_of_it() {
     let dir = tempfile::tempdir().unwrap();
     let cases = [
         (b"vide", visual_entry(b"dvc ", 64, 48, &[]), 3, 12),
-        (b"soun", sound_entry(b"ulaw", 0, 2, 8, 8000, &[]), 2, 12),
-        (b"soun", sound_entry(b"ulaw", 0, 1, 8, 8000, &[]), 1, 3),
+        (b"soun", sound_entry(b"ima4", 0, 2, 8, 8000, &[]), 2, 12),
+        (b"soun", sound_entry(b"ima4", 0, 1, 8, 8000, &[]), 1, 3),
         // unsigned PCM of 16 bits has no Matroska CodecID
         (b"soun", lpcm_entry(0, 16), 2, 3),
     ];
@@ -51,6 +52,126 @@ fn a_track_the_table_has_no_row_of_counts_the_blocks_mkvmerge_reads_of_it() {
     }
     let passed_through = Some(MkvmergeMislabel::QuickTimeAudio);
     assert_eq!(facts(numbered(&info, 3)).mkvmerge_mislabel, passed_through);
+}
+
+/// The reader serves the tracks of MPEG-4 part 2, MJPEG, ProRes, DNxHR,
+/// H.263, AMR, A-law and QuickTime text, each under its CodecID. What
+/// mkvmerge makes of each stays its own. mkvmerge packetizes MPEG-4 part 2
+/// and the ProRes types it knows (`codec.cpp:136-155`). It passes through
+/// as QuickTime `ap4x`, MJPEG, DNxHR, H.263, AMR and A-law
+/// (`r_qtmp4.cpp:2094-2159`). It leaves QuickTime text out.
+///
+/// The probe gives MPEG-4 part 2 the display size of its video object
+/// layer's pixel aspect ratio: 352 by 288 pixels of 128:117 at 385 by 288.
+/// A text sample of no text counts no frame, as a `tx3g` sample's
+#[test]
+fn the_reader_serves_each_codec_mkvmerge_writes_wrong_and_says_what_mkvmerge_does() {
+    let dir = tempfile::tempdir().unwrap();
+    // random_accessible_vol 0, video_object_type_indication 1,
+    // is_object_layer_identifier 0, then the extended ratio 15 of 128:117
+    let vol = [0, 0, 1, 0x20, 0, 0xBE, 0x01, 0xD4];
+    let video_quicktime = Some(MkvmergeMislabel::QuickTimeVideo);
+    let audio_quicktime = Some(MkvmergeMislabel::QuickTimeAudio);
+    let cases = [
+        (
+            b"vide",
+            visual_entry(b"mp4v", 352, 288, &[esds(0x20, Some(&vol))]),
+            "V_MPEG4/ISO/ASP",
+            None,
+        ),
+        (
+            b"vide",
+            visual_entry(b"jpeg", 64, 48, &[]),
+            "V_MJPEG",
+            video_quicktime,
+        ),
+        (
+            b"vide",
+            visual_entry(b"apch", 64, 48, &[]),
+            "V_PRORES",
+            None,
+        ),
+        (
+            b"vide",
+            visual_entry(b"ap4x", 64, 48, &[]),
+            "V_PRORES",
+            video_quicktime,
+        ),
+        (
+            b"vide",
+            visual_entry(b"AVdh", 64, 48, &[]),
+            "V_QUICKTIME",
+            video_quicktime,
+        ),
+        (
+            b"vide",
+            visual_entry(b"s263", 64, 48, &[]),
+            "V_MS/VFW/FOURCC",
+            video_quicktime,
+        ),
+        (
+            b"soun",
+            sound_entry(b"samr", 0, 1, 16, 8000, &[]),
+            "A_MS/ACM",
+            audio_quicktime,
+        ),
+        (
+            b"soun",
+            sound_entry(b"alaw", 0, 1, 16, 8000, &[]),
+            "A_MS/ACM",
+            audio_quicktime,
+        ),
+        (
+            b"text",
+            sample_entry(b"text", &[0; 51], &[]),
+            "S_TEXT/UTF8",
+            None,
+        ),
+    ];
+    let tracks = (cases.iter().zip(1..)).map(|((handler, entry, _, _), id)| {
+        let size = if &entry[4..8] == b"alaw" { 1 } else { 4 };
+        of_one_size(id, handler, entry.clone(), size)
+    });
+    let mut tracks: Vec<Mp4Track> = tracks.collect();
+    // `tkhd` states the picture's own size
+    (tracks[0].width, tracks[0].height) = (352, 288);
+    let cues = [
+        timed_text_sample("a", &[]),
+        vec![0, 0],
+        timed_text_sample("b", &[]),
+    ];
+    let cues = cues.iter().map(|cue| Mp4Sample::new(cue, 40)).collect();
+    tracks.push(Mp4Track::new(
+        10,
+        b"text",
+        sample_entry(b"text", &[0; 51], &[]),
+        1000,
+        cues,
+    ));
+    let info = probed_mp4(dir.path(), tracks);
+
+    for ((_, _, codec_id, mislabel), number) in cases.iter().zip(1..) {
+        let track = numbered(&info, number);
+        assert_eq!(
+            common(track).codec_id.as_deref(),
+            Some(*codec_id),
+            "{number}"
+        );
+        assert_eq!(facts(track).extraction, Mp4Answer::Served, "{number}");
+        assert_eq!(
+            facts(track).mkvmerge_mislabel,
+            *mislabel,
+            "{codec_id} {number}"
+        );
+    }
+    let unread = |number| facts(numbered(&info, number)).unread_by_mkvmerge;
+    assert_eq!(unread(9), Some(UnreadByMkvmerge::QuickTimeText));
+    assert!((1..9).all(|number| unread(number).is_none()));
+    let Track::Video(mpeg4) = numbered(&info, 1) else {
+        panic!("track 1 is a picture");
+    };
+    assert_eq!(mpeg4.display_size, Some((385, 288)));
+    assert_eq!(common(numbered(&info, 10)).frames, Some(2));
 }
 
 /// A `dvc ` track the table has no row of is read a block a sample. Its
@@ -92,11 +213,12 @@ fn an_entry_the_reader_refuses_and_mkvmerge_packetizes_is_not_mislabelled() {
 }
 
 /// ffmpeg writes µ-law into a MOV as samples of one byte, in chunks
-/// between the video's. Runs with MKVToolNix in tools/. mkvmerge writes a
-/// block for each chunk. It passes the track through as `A_QUICKTIME`,
-/// which the plan warns of and verify accepts
+/// between the video's. Runs with MKVToolNix in tools/. remuxkit's reader
+/// takes the track as `A_MS/ACM`. mkvmerge writes a block for each chunk,
+/// and passes the track through as `A_QUICKTIME`. remuxkit's muxer takes
+/// the plain job, and the plan warns of no passthrough
 #[test]
-fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
+fn a_mu_law_track_is_the_muxers_where_mkvmerge_would_pass_it_through() {
     let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
     };
@@ -109,7 +231,9 @@ fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
     let path = ffmpeg_to_file(dir.path(), "ulaw.mov", &args);
     let info = probed(&path);
     let ulaw = common(&info.tracks[1]);
-    assert_eq!(ulaw.codec_id, None);
+    assert_eq!(ulaw.codec_id.as_deref(), Some("A_MS/ACM"));
+    let passed_through = Some(MkvmergeMislabel::QuickTimeAudio);
+    assert_eq!(facts(&info.tracks[1]).mkvmerge_mislabel, passed_through);
     let frames = ulaw.frames.expect("the reader's count");
     assert!(frames < 24_000, "{frames} of 24,000 samples");
 
@@ -118,14 +242,13 @@ fn a_mu_law_track_counts_the_blocks_mkvmerge_writes_of_it() {
     run_mkvmerge(&mkvmerge, &["-q", "-o", &output_text, &input_text]);
     let remuxed = probed(&output);
     assert_eq!(common(&remuxed.tracks[1]).frames, Some(frames));
-    let spec = RemuxSpec::keeping_all(&info, &path, &output);
-    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed, &[]);
-    assert!(found.is_empty(), "{found:?}");
     let codec_id = common(&remuxed.tracks[1]).codec_id.as_deref();
     assert_eq!(codec_id, Some("A_QUICKTIME"));
+    let spec = RemuxSpec::keeping_all(&info, &path, &output);
+    assert!(muxes(&spec, std::slice::from_ref(&info)));
     let warned = warnings(&spec, &plan_context(&info));
     let mislabelled = |w: &Warning| matches!(w, Warning::Mp4TrackMislabelled { .. });
-    assert!(warned.iter().any(mislabelled), "{warned:?}");
+    assert!(!warned.iter().any(mislabelled), "{warned:?}");
 }
 
 /// mkvmerge passes TrueHD, and each PCM entry its PCM packetizer does not
@@ -273,10 +396,12 @@ fn each_video_mkvmerge_has_no_packetizer_of_is_named() {
 }
 
 /// ffmpeg writes MJPEG into a MOV under a `jpeg` entry. Runs with
-/// MKVToolNix in tools/. mkvmerge has no packetizer of it, and passes it
-/// through as `V_QUICKTIME`, which the plan warns of and verify accepts
+/// MKVToolNix in tools/. remuxkit's reader takes the track as `V_MJPEG`.
+/// mkvmerge has no packetizer of it, and passes it through as
+/// `V_QUICKTIME`. remuxkit's muxer takes the plain job, and the plan warns
+/// of no passthrough
 #[test]
-fn an_mjpeg_mov_is_warned_of_and_its_passthrough_verifies() {
+fn an_mjpeg_mov_is_the_muxers_where_mkvmerge_would_pass_it_through() {
     let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
     };
@@ -286,6 +411,8 @@ fn an_mjpeg_mov_is_warned_of_and_its_passthrough_verifies() {
     let args = [&picture[..], &["-c:v", "mjpeg"]].concat();
     let path = ffmpeg_to_file(dir.path(), "camera.mov", &args);
     let info = probed(&path);
+    assert_eq!(common(&info.tracks[0]).codec_id.as_deref(), Some("V_MJPEG"));
+    assert_eq!(facts(&info.tracks[0]).extraction, Mp4Answer::Served);
     let passed_through = Some(MkvmergeMislabel::QuickTimeVideo);
     assert_eq!(facts(&info.tracks[0]).mkvmerge_mislabel, passed_through);
 
@@ -296,17 +423,18 @@ fn an_mjpeg_mov_is_warned_of_and_its_passthrough_verifies() {
     let codec_id = common(&remuxed.tracks[0]).codec_id.as_deref();
     assert_eq!(codec_id, Some("V_QUICKTIME"));
     let spec = RemuxSpec::keeping_all(&info, &path, &output);
-    let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed, &[]);
-    assert!(found.is_empty(), "{found:?}");
+    assert!(muxes(&spec, std::slice::from_ref(&info)));
     let warned = warnings(&spec, &plan_context(&info));
     let mislabelled = |w: &Warning| matches!(w, Warning::Mp4TrackMislabelled { .. });
-    assert!(warned.iter().any(mislabelled), "{warned:?}");
+    assert!(!warned.iter().any(mislabelled), "{warned:?}");
 }
 
 /// mkvmerge reads no QuickTime text, and leaves the track out of the
-/// output. ffprobe shows it as subtitles
+/// output. ffprobe shows it as subtitles. remuxkit's reader serves it as
+/// `S_TEXT/UTF8`. remuxkit's muxer takes the plain job: the plan warns of
+/// no track left out, and verify looks for the track
 #[test]
-fn a_kept_quicktime_text_track_is_warned_of() {
+fn a_kept_quicktime_text_track_is_the_muxers_where_mkvmerge_would_leave_it_out() {
     let dir = tempfile::tempdir().unwrap();
     let cues = dir.path().join("cues.srt");
     std::fs::write(&cues, "1\n00:00:00,100 --> 00:00:00,500\nhello\n").unwrap();
@@ -320,21 +448,17 @@ fn a_kept_quicktime_text_track_is_warned_of() {
     let info = probed(&path);
     let text = &info.tracks[1];
     assert!(matches!(text, Track::Subtitle(_)), "{text:?}");
-    let quicktime_text = Mp4Refusal::Entry(EntryRefusal::QuickTimeText);
-    assert_eq!(facts(text).extraction, refused(quicktime_text));
+    assert_eq!(common(text).codec_id.as_deref(), Some("S_TEXT/UTF8"));
+    assert_eq!(facts(text).extraction, Mp4Answer::Served);
     let unread = Some(UnreadByMkvmerge::QuickTimeText);
     assert_eq!(facts(text).unread_by_mkvmerge, unread);
 
     let spec = RemuxSpec::keeping_all(&info, &path, dir.path().join("out.mkv"));
+    assert!(muxes(&spec, std::slice::from_ref(&info)));
     let left_out: Vec<Warning> = (warnings(&spec, &plan_context(&info)).into_iter())
         .filter(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }))
         .collect();
-    let text_track = Warning::Mp4TrackLeftOut {
-        track: TrackRef::input(1),
-        kind: TrackKind::Subtitle,
-        unread: UnreadByMkvmerge::QuickTimeText,
-    };
-    assert_eq!(left_out, [text_track]);
+    assert_eq!(left_out, []);
 
     let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
@@ -343,10 +467,10 @@ fn a_kept_quicktime_text_track_is_warned_of() {
     let (output_text, input) = (output.to_string_lossy(), path.to_string_lossy());
     run_mkvmerge(&mkvmerge, &["-q", "-o", &output_text, &input]);
     assert_eq!(muxkit::identify(&output).unwrap().tracks.len(), 1);
-    // verify does not look for the track mkvmerge leaves out
+    // verify looks for the track, which mkvmerge's output lacks
     let remuxed = probed(&output);
     let found = crate::ops::remux::verify(&spec, &plan_context(&info), &remuxed, &[]);
-    assert!(found.is_empty(), "{found:?}");
+    assert!(found.iter().any(|d| d.field == "track count"), "{found:?}");
 }
 
 /// mkvmerge reads the sizes of `stsz` alone. It reads no sample of a track
@@ -388,6 +512,34 @@ fn a_kept_track_of_compact_sample_sizes_is_warned_of() {
         unread: UnreadByMkvmerge::CompactSampleSizes,
     };
     assert_eq!(left_out, [compact_track]);
+}
+
+/// A QuickTime text track whose sizes are in `stz2` is named by its sizes,
+/// as a track of any other entry of such sizes is. Its job keeps mkvmerge,
+/// which reads no `stz2` (`r_qtmp4.cpp:1280-1305`), and the plan warns that
+/// mkvmerge leaves the track out
+#[test]
+fn a_quicktime_text_track_of_compact_sample_sizes_is_named_by_its_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cues = [timed_text_sample("One", &[]), timed_text_sample("Two", &[])];
+    let cues = cues.iter().map(|cue| Mp4Sample::new(cue, 30)).collect();
+    let mut text = Mp4Track::new(2, b"text", sample_entry(b"text", &[], &[]), 1000, cues);
+    text.compact_sizes = Some(8);
+    let info = probed_mp4(dir.path(), vec![hevc_track(&[IDR]), text]);
+
+    let unread = UnreadByMkvmerge::CompactSampleSizes;
+    assert_eq!(facts(numbered(&info, 2)).unread_by_mkvmerge, Some(unread));
+    let spec = RemuxSpec::keeping_all(&info, "in.mp4", "out.mkv");
+    assert!(!muxes(&spec, std::slice::from_ref(&info)));
+    let left_out: Vec<Warning> = (warnings(&spec, &plan_context(&info)).into_iter())
+        .filter(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }))
+        .collect();
+    let text_left_out = Warning::Mp4TrackLeftOut {
+        track: TrackRef::input(1),
+        kind: TrackKind::Subtitle,
+        unread,
+    };
+    assert_eq!(left_out, [text_left_out]);
 }
 
 /// mkvmerge leaves out a QuickTime text track by its entry, whatever its

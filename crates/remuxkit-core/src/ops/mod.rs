@@ -43,6 +43,8 @@ mod mp4_carry_encode_tests;
 #[cfg(test)]
 mod mp4_carry_tests;
 #[cfg(test)]
+mod mp4_codecs_plan_tests;
+#[cfg(test)]
 mod mp4_extract_tests;
 #[cfg(test)]
 mod mp4_pass_against_mkvmerge_tests;

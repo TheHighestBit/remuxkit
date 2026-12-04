@@ -317,3 +317,23 @@ fn an_mp4_tracks_details_show_what_the_reader_says() {
     ];
     assert_eq!(fields[..], expected);
 }
+
+/// The extraction of an MP4 track the reader serves is refused where its
+/// CodecID has no output format. The line says so in the refusal's words
+#[test]
+fn an_mp4_track_of_a_codec_without_an_output_format_is_no_extraction() {
+    let mut track = testing::audio(1);
+    let common = track.common_mut().unwrap();
+    common.codec_id = Some("A_MS/ACM".to_owned());
+    common.mp4 = Some(testing::mp4_extraction_facts(super::Mp4Answer::Served));
+
+    let details = TrackDetails::of(&track, &ContainerInfo::default());
+    let SectionBody::Fields(fields) = section(&details, "MP4 READER") else {
+        panic!("fields")
+    };
+    let refused = text("no: remuxkit has no output format for A_MS/ACM");
+    assert!(
+        fields.contains(&field(0, "extraction", refused)),
+        "{fields:?}"
+    );
+}

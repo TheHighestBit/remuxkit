@@ -21,6 +21,8 @@ mod damaged_files_tests;
 #[cfg(test)]
 mod enhancement_layer_tests;
 #[cfg(test)]
+mod entry_codecs_tests;
+#[cfg(test)]
 mod entry_tests;
 #[cfg(test)]
 mod ffmpeg_encode_times_tests;
@@ -61,7 +63,7 @@ pub(crate) use self::{
     file_order::{FileOrderReader, READ_BUFFER, TrackBlocks, buffer_of},
     head::{Chapter, MovieHead},
     movie::{Movie, Refusal, Track},
-    payload::PayloadChange,
+    payload::{PayloadChange, UnreadText},
     sample_tables::SampleCountMismatch,
 };
 
@@ -83,6 +85,8 @@ pub(crate) enum Mp4Error {
     SampleOutsideFile { track_id: u32, offset: u64 },
     #[error("a sample of track {track_id} takes {size} bytes, more than the reader reads")]
     SampleTooLarge { track_id: u32, size: u64 },
+    #[error("track {track_id} {}", UnreadText)]
+    UnreadText { track_id: u32 },
 }
 
 /// A kind of file the reader does not read, though the file is sound
