@@ -128,6 +128,9 @@ struct Waiting {
     /// Its first slice's place in `nals`
     slice: Option<usize>,
     display: Option<u64>,
+    /// Whether it goes out as its source has it, without the entries of
+    /// its place
+    as_source: bool,
 }
 
 /// An access unit whose metadata is known
@@ -216,6 +219,15 @@ impl Injection {
         Ok(())
     }
 
+    /// The access unit `decoded` goes out as its source has it. It takes
+    /// the entries of its place all the same, so no other unit takes them.
+    /// It needs no slice to put HDR10+ metadata before
+    pub(crate) fn keep_as_source(&mut self, decoded: u64) -> Result<(), Failure> {
+        self.slot(decoded)?.as_source = true;
+
+        Ok(())
+    }
+
     /// The RPU file's RPU and the HDR10+ file's SEI prefix NAL for the AV1
     /// temporal unit shown at `display`. A temporal unit is its own display
     /// frame, so it waits for no other unit. It counts among the frames
@@ -247,7 +259,8 @@ impl Injection {
 
     /// The first access unit in decode order, once its display number is
     /// known. Fails when a file ends before that number, and when HDR10+
-    /// metadata goes into a unit without a slice
+    /// metadata goes into a unit without a slice. A unit that goes out as
+    /// its source has it needs no slice
     pub(crate) fn ready(&mut self) -> Result<Option<Ready>, Failure> {
         let Some(unit) = self.waiting.front() else {
             return Ok(None);
@@ -265,7 +278,7 @@ impl Injection {
             None => None,
         };
 
-        if hdr10plus.is_some() && unit.slice.is_none() {
+        if hdr10plus.is_some() && unit.slice.is_none() && !unit.as_source {
             return Err(failed(&format!(
                 "frame {} in stream order has no slice to put its HDR10+ metadata before",
                 self.first

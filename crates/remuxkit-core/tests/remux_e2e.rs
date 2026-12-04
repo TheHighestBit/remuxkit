@@ -1040,6 +1040,105 @@ async fn a_matroska_input_converted_is_written_by_the_muxer_and_verifies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Matroska input of PQ whose 21st frame's first NAL unit length runs
+/// past the frame. Its video takes its RPUs from a file, in one step of
+/// remuxkit's muxer. The damaged frame goes out as the source has it, and
+/// the job warns of it and verifies clean. An extraction of the RPUs of
+/// that output, which the muxer reads out as it writes the track, fails by
+/// the frame's name: the frame holds no RPU that can be read. That job
+/// leaves neither its output nor the RPU file
+#[tokio::test]
+async fn a_damaged_frame_of_a_converted_track_goes_out_as_the_source_has_it() {
+    use muxkit::MatroskaFile;
+    use remuxkit_core::job::JobError;
+    use remuxkit_core::spec::{DolbyVision, RpuSource};
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("damaged-frame");
+    let clean = dir.join("clean.mkv");
+    testing::pq_source(&tools.ffmpeg, &[], &clean);
+    let video_frames = |path: &Path| {
+        let mut file = MatroskaFile::open(std::fs::File::open(path).unwrap()).unwrap();
+        let mut frames = Vec::new();
+        while let Some((track, packet)) = file.next_packet().unwrap() {
+            if track == 1 {
+                frames.push(packet.frames.iter().collect::<Vec<_>>().concat());
+            }
+        }
+        frames
+    };
+    let frame = video_frames(&clean).swap_remove(20);
+    let mut bytes = std::fs::read(&clean).unwrap();
+    let at = bytes.windows(frame.len()).position(|w| w == frame).unwrap();
+    let mut damaged = frame.clone();
+    damaged[..4].copy_from_slice(&0x7FFF_FFF0_u32.to_be_bytes());
+    bytes[at..at + frame.len()].copy_from_slice(&damaged);
+    let input = dir.join("in.mkv");
+    std::fs::write(&input, bytes).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let rpus = dir.join("in.bin");
+    let rpu = testing::rpu_nal("pianist");
+    std::fs::write(&rpus, testing::rpu_file_of(&vec![rpu; 48])).unwrap();
+
+    let converted = dir.join("converted.mkv");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), converted.clone());
+    spec.transforms.push(TrackTransform {
+        track: TrackRef::input(0),
+        intents: Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                source: RpuSource::File(rpus.clone()),
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        }),
+    });
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::SuccessWithWarnings),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    assert_eq!(steps_announced(&events), [0], "one step");
+    let warned = |event: &JobEvent| match event {
+        JobEvent::Warning(warning) => warning.starts_with("track 0: 1 frame whose NAL unit"),
+        _ => false,
+    };
+    assert_eq!(events.iter().filter(|e| warned(e)).count(), 1, "{events:?}");
+    let written = video_frames(&converted);
+    assert_eq!(written.len(), 48);
+    assert!(written[20] == damaged, "the damaged frame is the source's");
+
+    let probed = probe::probe_with(&tools, &converted).await.unwrap();
+    let output = dir.join("extracted.mkv");
+    let extracted = dir.join("out.bin");
+    let mut spec = RemuxSpec::keeping_all(&probed, converted.clone(), output.clone());
+    spec.extracts = vec![Extraction::rpu(TrackRef::input(0), &extracted)];
+    let mut running = job::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    match running.wait().await {
+        Err(Error::Job(JobError::Mux { errors })) => {
+            let named = |error: &String| error.contains("frame 20 in stream order");
+            assert!(errors.iter().any(named), "{errors:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!output.exists() && !extracted.exists(), "no file is left");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A fragmented MP4 input is written by remuxkit's muxer in one step, and
 /// verifies clean. The output has every frame of the file, and its tracks
 /// start as far apart as the file's do: ffmpeg's fragmenter writes no edit

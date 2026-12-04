@@ -3,7 +3,7 @@ use muxkit::{Frame, FrameBuf};
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
 use super::inject::Injection;
-use super::matroska::{Record, units};
+use super::matroska::{Record, length_prefixed_units};
 use super::obu::SequenceHeader;
 use super::writer::FrameWriter;
 use super::{Conversion, Failure};
@@ -14,6 +14,13 @@ use crate::spec::VideoCodec;
 pub(crate) struct Converting {
     pass: Pass<FrameWriter>,
     reading: BlockReading,
+    /// How a message names the track
+    track: String,
+    /// Whether an HEVC frame whose NAL unit lengths do not match its size
+    /// goes out as its source has it (`writing_damaged_frames_unconverted`)
+    keeps_damaged_frames: bool,
+    /// How many frames went out as their sources have them
+    damaged_frames: u64,
 }
 
 /// How the frames of a converted track reach its pass
@@ -65,7 +72,27 @@ impl Converting {
         Ok(Converting {
             pass: conversion.pass(frames, injection),
             reading,
+            track: track.to_owned(),
+            keeps_damaged_frames: false,
+            damaged_frames: 0,
         })
+    }
+
+    /// The pass writing each HEVC frame whose NAL unit lengths do not match
+    /// its size as its source has it. A length that runs past the frame's
+    /// end does not match, nor does a frame that ends inside a length. The
+    /// frame's NAL units that can be read still go through the pass.
+    /// Without this, the frame goes out with those units alone
+    // TODO: every pass writes them so, once the Matroska copy is gone
+    pub(crate) fn writing_damaged_frames_unconverted(mut self) -> Converting {
+        self.keeps_damaged_frames = true;
+        self
+    }
+
+    /// How many HEVC frames whose NAL unit lengths do not match their sizes
+    /// went out as their sources have them
+    pub(crate) fn frames_written_unconverted(&self) -> u64 {
+        self.damaged_frames
     }
 
     /// Whether the pass gives a frame back later than it takes it. An HEVC
@@ -88,7 +115,9 @@ impl Converting {
     /// Frame `decoded` of the track, counted from 0 in the order of the
     /// track's blocks. `timestamp` is the frame's time, counted in any unit.
     /// An HEVC frame past the last one the metadata files hold an entry for
-    /// fails
+    /// fails. An HEVC frame whose NAL unit lengths do not match its size
+    /// keeps its place in decode order and in display order, whether it
+    /// goes out unconverted or not
     pub(crate) fn frame(
         &mut self,
         decoded: u64,
@@ -109,9 +138,18 @@ impl Converting {
                     return Err(injection.frame_without_entry());
                 }
 
-                // a converted frame is about as long as its source frame
-                self.pass.writer().reserve_frame(decoded, frame.len());
-                let nals = units(frame, *length_size);
+                // a unit of length 0 is skipped, and damages no frame
+                let (mut nals, damaged) = length_prefixed_units(frame, *length_size);
+                nals.retain(|nal| !nal.is_empty());
+                if damaged && self.keeps_damaged_frames {
+                    self.damaged_frames += 1;
+                    self.pass.writer().write_as_source(decoded, frame);
+                    self.pass.keep_unit_as_source(decoded)?;
+                } else {
+                    // a converted frame is about as long as its source frame
+                    self.pass.writer().reserve_frame(decoded, frame.len());
+                }
+
                 self.pass
                     .placed(timestamps.push(timestamp, is_irap(&nals)))?;
                 self.pass.begin_unit(decoded)?;
@@ -143,10 +181,20 @@ impl Converting {
         self.pass.writer().give_back(frame);
     }
 
-    /// Ends the pass. Returns what it counted, and the frames it still held
+    /// Ends the pass. Returns what it counted, and the frames it still held.
+    /// Fails where a frame that went out as its source has it lacks the
+    /// metadata of a file written out of the frames. No file is written then
     pub(crate) fn finish(mut self) -> Result<(Summary, FrameWriter), Failure> {
         if let BlockReading::Hevc { timestamps, .. } = &mut self.reading {
             self.pass.placed(timestamps.finish())?;
+        }
+        if let Some((decoded, lacked)) = self.pass.unit_kept_as_source_without_metadata() {
+            return Err(Failure::Stream(format!(
+                "track {}: frame {decoded} in stream order has NAL unit lengths that do not \
+                 match its size, and the units of it that can be read hold no {lacked} for the \
+                 file written out of the frames",
+                self.track
+            )));
         }
 
         self.pass.finish()

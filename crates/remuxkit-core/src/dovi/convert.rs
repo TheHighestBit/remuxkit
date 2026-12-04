@@ -165,6 +165,30 @@ impl<W: UnitWriter> Pass<W> {
         }
     }
 
+    /// Access unit `decoded` goes out as its source has it. The driver
+    /// tells the writer so. The unit's NAL units still come to the pass,
+    /// which counts the unit. The unit takes the entries of its place in
+    /// the metadata files written into the frames, so no other unit takes
+    /// them. The metadata files written out of the frames take its metadata
+    /// from its NAL units
+    pub(crate) fn keep_unit_as_source(&mut self, decoded: u64) -> Result<(), Failure> {
+        if let Some(extracts) = &mut self.extracts {
+            extracts.keep_as_source(decoded);
+        }
+
+        match &mut self.injection {
+            Some(injection) => injection.keep_as_source(decoded),
+            None => Ok(()),
+        }
+    }
+
+    /// The first access unit that goes out as its source has it and whose
+    /// NAL units lack the metadata of a file written out of the frames, and
+    /// what the unit lacks
+    pub(crate) fn unit_kept_as_source_without_metadata(&self) -> Option<(u64, &'static str)> {
+        (self.extracts.as_ref()).and_then(Extracts::unit_kept_as_source_without_metadata)
+    }
+
     /// The access unit begun last has all its NAL units
     pub(crate) fn end_unit(&mut self) -> Result<(), Failure> {
         match self.injection {

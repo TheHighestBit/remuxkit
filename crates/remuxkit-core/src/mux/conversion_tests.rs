@@ -862,7 +862,11 @@ fn a_converted_track_without_a_block_fails() {
 
 /// The copy of `job`'s input into `output`, with track 1 converted by
 /// `conversion` under the mapping edits it states
-fn copied(job: &Mux, conversion: &Conversion, output: &Path) -> Result<Vec<String>, copy::Failure> {
+pub(super) fn copied(
+    job: &Mux,
+    conversion: &Conversion,
+    output: &Path,
+) -> Result<Vec<String>, copy::Failure> {
     use muxkit::copy::CopyEdits;
     use muxkit::{KeptTrack, OutputTrack};
 

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 
-use muxkit::FrameBuf;
+use muxkit::{Frame, FrameBuf};
 
 use super::t35::Av1RpuSize;
 use super::{Failure, Nal, TemporalUnit};
@@ -128,11 +128,22 @@ enum FrameLayout {
         length_size: usize,
         /// The unit begun and not ended yet, and its frame so far
         open: Option<(u64, FrameBuf)>,
-        /// The room each unit's frame begins with, by decode number
-        frame_room: HashMap<u64, usize>,
+        /// What each unit's frame is given ahead of the unit, by decode
+        /// number
+        given: HashMap<u64, GivenFrame>,
     },
     /// An AV1 temporal unit is its own frame
     TemporalUnits,
+}
+
+/// What an HEVC access unit's frame is given ahead of the unit
+#[derive(Debug)]
+enum GivenFrame {
+    /// Room for this many bytes, which the frame begins with
+    Room(usize),
+    /// The source's frame of the unit. It goes out in place of the NAL
+    /// units the pass writes of the unit
+    Source(FrameBuf),
 }
 
 impl FrameWriter {
@@ -142,7 +153,7 @@ impl FrameWriter {
         FrameWriter::laid_out(FrameLayout::LengthPrefixedNals {
             length_size,
             open: None,
-            frame_room: HashMap::new(),
+            given: HashMap::new(),
         })
     }
 
@@ -168,8 +179,17 @@ impl FrameWriter {
     /// Gives unit `decoded`'s frame room for `len` bytes when the unit
     /// begins. An AV1 unit is its own frame, so it takes no room
     pub(crate) fn reserve_frame(&mut self, decoded: u64, len: usize) {
-        if let FrameLayout::LengthPrefixedNals { frame_room, .. } = &mut self.layout {
-            frame_room.insert(decoded, len);
+        if let FrameLayout::LengthPrefixedNals { given, .. } = &mut self.layout {
+            given.insert(decoded, GivenFrame::Room(len));
+        }
+    }
+
+    /// Writes `frame`, the source's frame of unit `decoded`, as the unit's
+    /// frame, whatever NAL units the pass writes of the unit. An AV1 unit
+    /// is written as the pass gives it
+    pub(crate) fn write_as_source(&mut self, decoded: u64, frame: Frame) {
+        if let FrameLayout::LengthPrefixedNals { given, .. } = &mut self.layout {
+            given.insert(decoded, GivenFrame::Source(frame.to_vec()));
         }
     }
 
@@ -192,10 +212,7 @@ fn require_next(decoded: u64, next: u64) -> Result<(), Failure> {
 
 impl UnitWriter for FrameWriter {
     fn begin_unit(&mut self, decoded: u64) -> Result<(), Failure> {
-        let FrameLayout::LengthPrefixedNals {
-            open, frame_room, ..
-        } = &mut self.layout
-        else {
+        let FrameLayout::LengthPrefixedNals { open, given, .. } = &mut self.layout else {
             return Err(Failure::Stream(format!(
                 "access unit {decoded} came to the frames of an AV1 track"
             )));
@@ -207,7 +224,15 @@ impl UnitWriter for FrameWriter {
         }
 
         require_next(decoded, self.next)?;
-        let room = frame_room.remove(&decoded).unwrap_or_default();
+        let room = match given.remove(&decoded) {
+            Some(GivenFrame::Room(room)) => room,
+            // the source's frame goes out once the unit ends
+            Some(source) => {
+                given.insert(decoded, source);
+                0
+            }
+            None => 0,
+        };
         let mut frame = self.spare.take().unwrap_or_default();
         frame.clear();
         frame.reserve(room);
@@ -242,15 +267,24 @@ impl UnitWriter for FrameWriter {
     }
 
     fn end_unit(&mut self) -> Result<(), Failure> {
-        let opened = match &mut self.layout {
-            FrameLayout::LengthPrefixedNals { open, .. } => open.take(),
-            FrameLayout::TemporalUnits => None,
+        let (opened, given) = match &mut self.layout {
+            FrameLayout::LengthPrefixedNals { open, given, .. } => (open.take(), Some(given)),
+            FrameLayout::TemporalUnits => (None, None),
         };
         let Some((decoded, frame)) = opened else {
             return Err(Failure::Stream(
                 "an access unit ended before it began".to_owned(),
             ));
         };
+        // the frame of the pass's units goes nowhere, so the next unit's
+        // frame takes its room
+        let source = given.and_then(|given| given.remove(&decoded));
+        if let Some(GivenFrame::Source(source)) = source {
+            self.spare.get_or_insert(frame);
+            self.done.push_back((decoded, source));
+            return Ok(());
+        }
+
         if frame.is_empty() {
             return Err(Failure::Stream(format!(
                 "access unit {decoded} has no NAL unit left"

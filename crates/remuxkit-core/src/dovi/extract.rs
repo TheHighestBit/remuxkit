@@ -21,6 +21,8 @@ pub(crate) struct Extracts {
     rpus: Kept,
     hdr10plus: Kept,
     placed: Vec<Placed>,
+    /// The units that go out as their sources have them, by decode number
+    as_source: Vec<u64>,
 }
 
 /// The payload of each unit, by decode number
@@ -59,6 +61,7 @@ impl Extracts {
             rpus: Kept::default(),
             hdr10plus: Kept::default(),
             placed: Vec::new(),
+            as_source: Vec::new(),
         })
     }
 
@@ -108,6 +111,31 @@ impl Extracts {
 
     pub(crate) fn placed(&mut self, placed: Vec<Placed>) {
         self.placed.extend(placed);
+    }
+
+    /// The unit `decoded` goes out as its source has it. Its metadata comes
+    /// from its NAL units that can be read
+    pub(crate) fn keep_as_source(&mut self, decoded: u64) {
+        self.as_source.push(decoded);
+    }
+
+    /// The first unit that goes out as its source has it and lacks the
+    /// metadata of a file, with what it lacks. The file would repeat the
+    /// metadata of the unit before it there
+    pub(crate) fn unit_kept_as_source_without_metadata(&self) -> Option<(u64, &'static str)> {
+        let hdr10plus = self.json.is_some() || self.generate.is_some();
+        let files = [
+            (self.rpu_file.is_some(), &self.rpus, "RPU"),
+            (hdr10plus, &self.hdr10plus, "HDR10+ metadata"),
+        ];
+        let lacked = |decoded: u64| {
+            files
+                .iter()
+                .find(|(written, kept, _)| *written && kept.payload(decoded as usize).is_none())
+                .map(|(_, _, what)| (decoded, *what))
+        };
+
+        self.as_source.iter().find_map(|&decoded| lacked(decoded))
     }
 
     /// Writes every file, in display order. Returns the frames that repeat

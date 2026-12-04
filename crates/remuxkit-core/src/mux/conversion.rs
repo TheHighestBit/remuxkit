@@ -24,8 +24,11 @@ const T35_MAPPING_TYPE: u64 = 4;
 /// A converted track's packets go through its pass on their way to the
 /// output. Each keeps its time, its duration, its flags and its
 /// BlockMores. Its frame is the one the pass gives back, and its own where
-/// the pass only reads. The read gives its packets in its file's order, the
-/// converted ones among them, each at the time it has.
+/// the pass only reads. An HEVC frame whose NAL unit lengths do not match
+/// its size goes out as the source has it. Where the pass changes the
+/// track's frames, the job warns of how many such frames the track has.
+/// The read gives its packets in its file's order, the converted ones
+/// among them, each at the time it has.
 ///
 /// A pass may give a frame back later than it takes it. The read then goes
 /// on, and every packet it reads waits behind that frame's packet. The
@@ -149,6 +152,7 @@ impl ConversionStage {
             entry.codec_private(),
         );
         let converting = converting.map_err(failed)?;
+        let converting = converting.writing_damaged_frames_unconverted();
         let converted = converted_entry(entry, track.number, conversion)?;
         self.tracks.push(ConvertedTrack {
             number: track.number,
@@ -464,6 +468,7 @@ impl ConversionStage {
                 )));
             }
 
+            let unconverted = converting.frames_written_unconverted();
             let (summary, mut frames) = converting.finish().map_err(failed)?;
             for (decoded, frame) in frames.take() {
                 let label = track.label.as_str();
@@ -478,6 +483,10 @@ impl ConversionStage {
             }
             let ended = track.conversion.warnings_of_ended_pass(&summary);
             warnings.extend(ended.map_err(failed)?);
+            // a pass that only reads writes every frame as the source has it
+            if unconverted > 0 && track.conversion.changes_frames() {
+                warnings.push(unconverted_frames_warning(&track.label, unconverted));
+            }
         }
 
         Ok(())
@@ -571,6 +580,21 @@ fn give_back(
     packet.frame = Some(frame);
 
     Ok(())
+}
+
+/// The warning of the `frames` frames of track `label` whose NAL unit
+/// lengths do not match their sizes, which went out as the source has them
+fn unconverted_frames_warning(label: &str, frames: u64) -> String {
+    match frames {
+        1 => format!(
+            "track {label}: 1 frame whose NAL unit lengths do not match its size is written as \
+             the source has it, without the conversion"
+        ),
+        n => format!(
+            "track {label}: {n} frames whose NAL unit lengths do not match their sizes are \
+             written as the source has them, without the conversion"
+        ),
+    }
 }
 
 /// Lays out the BlockAdditionals of `packet` that the output keeps in

@@ -16,6 +16,8 @@ mod b_pictures_tests;
 mod bare_entry;
 mod conversion;
 #[cfg(test)]
+mod conversion_damaged_frame_tests;
+#[cfg(test)]
 mod conversion_entry_tests;
 #[cfg(test)]
 mod conversion_held_tests;
