@@ -413,10 +413,9 @@ pub(in crate::ops) fn engine(step: &Step) -> &'static str {
         | Step::Encode { .. } => "ffmpeg",
         // a copy that converts nothing only encodes
         Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => "ffmpeg",
-        Step::Rewrite(rewrite) if !rewrite.encodes.is_empty() => "dolby_vision, ffmpeg",
-        Step::Rewrite(_) | Step::Convert(_) | Step::Carry(_) | Step::Generate { .. } => {
-            "dolby_vision"
-        }
+        // the planner gives the copy no job without an encode
+        Step::Rewrite(_) => "dolby_vision, ffmpeg",
+        Step::Convert(_) | Step::Carry(_) | Step::Generate { .. } => "dolby_vision",
         Step::Remux { .. } => "mkvmerge",
         #[cfg(test)]
         Step::Script { .. } => "script",

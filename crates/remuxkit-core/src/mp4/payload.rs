@@ -310,7 +310,19 @@ fn italic_records(modifiers: &[u8]) -> Vec<Range<usize>> {
 /// Turns each value of `width` bytes in `sample` to the other byte order.
 /// A part of a value at the end is left as it is
 pub(crate) fn swap_bytes(sample: &mut [u8], width: usize) {
-    for value in sample.chunks_exact_mut(width) {
+    // the compiler swaps several values an instruction where it knows the width
+    match width {
+        2 => swap_values::<2>(sample),
+        3 => swap_values::<3>(sample),
+        4 => swap_values::<4>(sample),
+        8 => swap_values::<8>(sample),
+        _ => sample.chunks_exact_mut(width).for_each(<[u8]>::reverse),
+    }
+}
+
+/// `swap_bytes` of values of `WIDTH` bytes
+fn swap_values<const WIDTH: usize>(sample: &mut [u8]) {
+    for value in sample.as_chunks_mut::<WIDTH>().0 {
         value.reverse();
     }
 }

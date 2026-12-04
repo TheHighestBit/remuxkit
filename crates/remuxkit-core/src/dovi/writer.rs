@@ -105,7 +105,7 @@ impl UnitWriter for UnitSink {
     }
 }
 
-/// Frames for the Matroska copy, one per unit, in the track's layout
+/// Frames for a Matroska writer, one per unit, in the track's layout
 #[derive(Debug)]
 pub(crate) struct FrameWriter {
     layout: FrameLayout,
@@ -113,6 +113,9 @@ pub(crate) struct FrameWriter {
     next: u64,
     /// Finished frames by decode number, for the driver to take
     done: VecDeque<(u64, FrameBuf)>,
+    /// The frame the driver wrote last and gave back. The next unit's
+    /// frame takes its room, so that no pages are mapped anew for it
+    spare: Option<FrameBuf>,
 }
 
 /// How a unit's frame holds the unit
@@ -153,7 +156,13 @@ impl FrameWriter {
             layout,
             next: 0,
             done: VecDeque::new(),
+            spare: None,
         }
+    }
+
+    /// Takes back `frame`, a frame the driver has written
+    pub(crate) fn give_back(&mut self, frame: FrameBuf) {
+        self.spare = Some(frame);
     }
 
     /// Gives unit `decoded`'s frame room for `len` bytes when the unit
@@ -199,7 +208,10 @@ impl UnitWriter for FrameWriter {
 
         require_next(decoded, self.next)?;
         let room = frame_room.remove(&decoded).unwrap_or_default();
-        *open = Some((decoded, FrameBuf::with_capacity(room)));
+        let mut frame = self.spare.take().unwrap_or_default();
+        frame.clear();
+        frame.reserve(room);
+        *open = Some((decoded, frame));
         self.next += 1;
         Ok(())
     }

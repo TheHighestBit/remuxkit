@@ -311,8 +311,7 @@ struct Route<'a> {
 }
 
 /// The routes of a job that keeps the AV1 source's video in Matroska: the
-/// copy, mkvmerge's route beside a synced tone, an encode to HEVC and one
-/// to AV1
+/// mux, the mux beside a synced tone, an encode to HEVC and one to AV1
 fn matroska_routes<'a>(sources: &'a Av1Sources, with_tone: &'a Path) -> [Route<'a>; 4] {
     let route = |case, input, options, decoder| Route {
         case,
@@ -322,7 +321,7 @@ fn matroska_routes<'a>(sources: &'a Av1Sources, with_tone: &'a Path) -> [Route<'
     };
 
     [
-        route("copy", &sources.matroska, &[], "libdav1d"),
+        route("mux", &sources.matroska, &[], "libdav1d"),
         route("synced", with_tone, &["--sync", "1:100"], "libdav1d"),
         route(
             "hevc",
@@ -377,7 +376,8 @@ fn run_each_route(
 /// The synthetic AV1 track's GOPs hide frames and show them later. The CLI
 /// measures it out of Matroska and out of IVF to the HDR10+ JSON of its
 /// HEVC twin, the same frames coded without loss. It measures it into the
-/// copy, mkvmerge's route, an encode to HEVC and one to AV1, and into IVF.
+/// mux, the mux beside a synced tone, an encode to HEVC and one to AV1,
+/// and into IVF.
 /// Each job verifies clean. Each output's frames carry the measured HDR10+,
 /// which reads back as the JSON measured alone
 #[test]
@@ -417,9 +417,9 @@ fn a_measurement_of_an_av1_track_goes_into_each_route() {
 }
 
 /// The CLI generates RPUs from a measurement of the synthetic AV1 track
-/// into the copy, mkvmerge's route, an encode to HEVC and one to AV1, and
-/// into IVF. Each job verifies clean, which checks the record and the RPUs'
-/// profile. Each output's frames carry an RPU, and its RPUs read back as
+/// into the mux, the mux beside a synced tone, an encode to HEVC and one
+/// to AV1, and into IVF. Each job verifies clean, which checks the record
+/// and the RPUs' profile. Each output's frames carry an RPU, and its RPUs read back as
 /// those generated from the HEVC twin
 #[test]
 fn rpus_generated_from_a_measurement_of_an_av1_track_go_into_each_route() {

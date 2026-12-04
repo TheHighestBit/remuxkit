@@ -721,10 +721,10 @@ mod tests {
             downmix: None,
         };
         // the driver prunes the extra nothing reads, and compiles against
-        // the staging name. The copy is one step, and so is the mux that
-        // converts the track of a WebM output. An encoded and extracted
-        // track stays inside the copy. Into WebM it keeps mkvmerge's
-        // route: ffmpeg's step, the pass and mkvmerge's
+        // the staging name. The mux that converts the track is one step,
+        // into Matroska and into WebM. So is the copy, which converts the
+        // track beside an encoded and extracted track. Into WebM that job
+        // keeps mkvmerge's route: ffmpeg's step, the pass and mkvmerge's
         let cases = [
             ("out.mkv", false, 1),
             ("out.webm", false, 1),

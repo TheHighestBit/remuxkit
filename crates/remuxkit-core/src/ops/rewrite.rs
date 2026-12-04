@@ -29,7 +29,8 @@ use crate::spec::{
 /// Whether the Matroska copy writes the output of `spec`, in place of the
 /// scratch files and mkvmerge. `probes` holds one probe per source. It
 /// does for a new Matroska file of the input's tracks, when a track is
-/// converted or encoded
+/// encoded. The copy then also converts each kept track that a pass
+/// converts
 pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { path }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
@@ -118,8 +119,7 @@ pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
 
     // an encode that is only extracted is enough. The feed spares ffmpeg
     // a read of the input of its own
-    let kept = |track: &TrackRef| spec.tracks.iter().any(|t| t.track_ref() == *track);
-    converted.iter().any(kept) || !encoded.is_empty()
+    !encoded.is_empty()
 }
 
 /// Adds to `graph` the copy of the input of `spec` into `output`. The

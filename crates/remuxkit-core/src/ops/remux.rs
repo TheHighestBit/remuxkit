@@ -211,11 +211,16 @@ pub(crate) fn verify(
         // PCM, so a frame or a short run of them may go. Without a count,
         // the stored length is checked. A pass writes each block of an MP4
         // video it converts, and those frames are counted as a copy's.
+        // remuxkit's muxer gives a pass each frame of a track it converts.
+        // The pass gives one frame back for each it takes. Such a track is
+        // counted as a copy, by its frames or by its length.
         //
         // A track whose times a sync alone corrects is a copy too, but for
         // the frames the sync moves before the start, which are left out:
         // those of as long as the track is moved earlier
         let copied = written_anew && intents.is_none();
+        let converted_by_the_mux = muxed && mux::converts(spec, probes, selected.track_ref());
+        let kept_whole = copied || converted_by_the_mux;
         let synced = intents.filter(|intents| (*intents).clone().with_sync(None).is_empty());
         let synced = synced.and_then(Intents::sync).filter(|_| written_anew);
         let moved_earlier_secs = synced.map_or(0.0, |sync| -sync.shift_ms.min(0) as f64 / 1000.0);
@@ -233,7 +238,7 @@ pub(crate) fn verify(
             .and_then(|c| c.codec_id.as_deref())
             .is_some_and(|id| id.starts_with("A_PCM/"));
         let counted = (source.and_then(|c| c.frames)).zip(common.frames);
-        let every_frame = copied || synced.is_some() || converted_mp4;
+        let every_frame = kept_whole || synced.is_some() || converted_mp4;
         match counted {
             Some((frames, actual)) if every_frame && media && (matroska || mp4_entry) && !pcm => {
                 let missing = frames.saturating_sub(actual);
@@ -250,7 +255,7 @@ pub(crate) fn verify(
                     out.push(diverged("frames", frames.to_string(), actual.to_string()));
                 }
             }
-            _ if copied && media && (matroska || mp4) => {
+            _ if kept_whole && media && (matroska || mp4) => {
                 if let Some((shortest, _)) = source.and_then(encode::length_bounds)
                     && let Some(actual) = common.duration_secs
                     && shortest - actual > COPY_SHORTFALL_SECS

@@ -366,6 +366,34 @@ fn synced(track: TrackRef) -> TrackTransform {
     }
 }
 
+/// A job into a new Matroska file that converts one video track, encodes
+/// none, and extracts the metadata of a second video track kept as it is,
+/// is one step of the mux. The mux converts the one track and reads the
+/// metadata out of the other as it writes them. With an encode beside, the
+/// copy writes the job, and the second track keeps the read of its own
+#[test]
+fn the_mux_reads_one_track_out_beside_the_conversion_of_another() {
+    let probe = two_videos();
+    let probes = std::slice::from_ref(&probe);
+    let second = TrackRef::input(1);
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+    spec.transforms.push(to_81(VIDEO));
+    spec.extracts = vec![Extraction::hdr10plus(second, "out.json")];
+
+    assert!(reads_metadata_out_as_it_writes(&spec, probes, second));
+    let both = Kind::Mux(vec![
+        (0, StreamFormat::Matroska, Some(1), true),
+        (1, StreamFormat::Matroska, Some(2), false),
+    ]);
+    assert_eq!(steps_of(&spec, probes), [both]);
+
+    spec.transforms.push(audio_to_flac(TrackRef::input(2)));
+    assert!(!reads_metadata_out_as_it_writes(&spec, probes, second));
+    let steps = steps_of(&spec, probes);
+    assert_eq!(steps.last(), Some(&Kind::Copy), "{steps:?}");
+    assert!(steps.contains(&READ_OF_ITS_OWN), "{steps:?}");
+}
+
 /// `spec`'s one step: its title and its kind
 fn titled(spec: &RemuxSpec, probes: &[MediaInfo]) -> (String, StepKind) {
     let graph = planned(spec, probes);

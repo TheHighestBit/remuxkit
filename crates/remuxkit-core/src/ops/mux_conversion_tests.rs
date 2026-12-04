@@ -1,6 +1,7 @@
 //! Which jobs with a converted track the mux writes, converting the track's
 //! frames as it writes them, which stay with the Matroska copy, and which
-//! keep mkvmerge's route: one case for each condition of the mux's
+//! keep mkvmerge's route: one case for each condition of the mux's, and
+//! one for each kind of encode that keeps a job with the copy
 
 use std::path::{Path, PathBuf};
 
@@ -126,17 +127,18 @@ fn of_the_input() -> Kind {
     Kind::Converting(vec![(0, StreamFormat::Matroska, Some(1))])
 }
 
-/// A job the copy does not take goes to the mux, which converts the track
-/// as it writes the output: a Matroska file with a sync of another track,
-/// even a sync of 0, and a WebM file. The copy keeps the job that it takes
+/// A job that converts a track of a Matroska input and encodes none goes
+/// to the mux, which converts the track as it writes the output: a new
+/// Matroska file, one with a sync of another track, even a sync of 0, and
+/// a WebM file
 #[test]
-fn a_job_the_copy_does_not_take_is_the_muxers() {
+fn a_conversion_without_an_encode_is_the_muxers() {
     let probe = film();
     let probes = std::slice::from_ref(&probe);
 
-    let copied = converting(&probe, "in.mkv", "out.mkv");
-    assert_eq!(steps_of(&copied, probes), [Kind::Copy]);
-    assert!(!muxes(&copied, probes));
+    let plain = converting(&probe, "in.mkv", "out.mkv");
+    assert_eq!(steps_of(&plain, probes), [of_the_input()]);
+    assert!(muxes(&plain, probes));
 
     for shift_ms in [40, 0] {
         let mut beside_a_sync = converting(&probe, "in.mkv", "out.mkv");
@@ -152,6 +154,59 @@ fn a_job_the_copy_does_not_take_is_the_muxers() {
 
     let webm = converting(&probe, "in.mkv", "out.webm");
     assert_eq!(steps_of(&webm, probes), [of_the_input()]);
+}
+
+/// The FLAC encode of the audio track `track`
+fn to_flac(track: TrackRef) -> TrackTransform {
+    TrackTransform {
+        track,
+        intents: Intents::Audio(AudioIntents {
+            sync: None,
+            encode: Some(AudioEncode {
+                codec: AudioCodec::Flac,
+                bitrate_kbps: None,
+                downmix: None,
+            }),
+        }),
+    }
+}
+
+/// A new Matroska file of the input's tracks with an encode is the copy's,
+/// with a conversion beside the encode or without one. Each kind of encode
+/// keeps the job with the copy: of a kept track, of a derived track, and
+/// of a track that is only extracted
+#[test]
+fn a_job_with_an_encode_keeps_the_copy() {
+    let probe = film();
+    let probes = std::slice::from_ref(&probe);
+    let derived = TrackRef::input(1).nth_derived(1);
+
+    let mut kept = converting(&probe, "in.mkv", "out.mkv");
+    kept.transforms.push(to_flac(TrackRef::input(1)));
+    let mut of_derived = converting(&probe, "in.mkv", "out.mkv");
+    of_derived.keep_derived(derived, probes).unwrap();
+    of_derived.transforms.push(to_flac(derived));
+    let mut extracted = converting(&probe, "in.mkv", "out.mkv");
+    extracted
+        .select_tracks(&[VIDEO, TrackRef::input(1)])
+        .unwrap();
+    extracted.transforms.push(to_flac(TrackRef::input(2)));
+    extracted
+        .extracts
+        .push(Extraction::track(TrackRef::input(2), Path::new("in.flac")));
+    let mut alone = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+    alone.transforms.push(to_flac(TrackRef::input(1)));
+
+    let cases = [
+        ("a kept track encoded", kept),
+        ("a derived track encoded", of_derived),
+        ("a track encoded and only extracted", extracted),
+        ("an encode and no conversion", alone),
+    ];
+    for (case, spec) in cases {
+        assert_eq!(steps_of(&spec, probes), [Kind::Copy], "{case}");
+        assert!(!muxes(&spec, probes), "{case}");
+    }
 }
 
 /// The mux takes a track whose chain is one pass and no encode. An encode
@@ -456,34 +511,27 @@ fn a_mux_injects_where_every_pass_injects_and_converts_otherwise() {
 }
 
 /// Verify expects of a converted track the record its writer writes. The
-/// copy and the mux write remuxkit's record, whose compatibility id is the
-/// colour's. mkvmerge writes its own
+/// copy, which converts beside an encode, and the mux write remuxkit's
+/// record, whose compatibility id is the colour's. mkvmerge writes its own
 #[test]
 fn the_copy_and_the_mux_write_the_record_of_a_converted_track() {
     let probe = film();
     let probes = std::slice::from_ref(&probe);
     let written_by_remuxkit = |spec: &RemuxSpec| record_by_remuxkit(spec, probes, VIDEO);
 
-    let copied = converting(&probe, "in.mkv", "out.mkv");
+    let mut copied = converting(&probe, "in.mkv", "out.mkv");
+    copied.transforms.push(to_flac(TrackRef::input(1)));
     assert_eq!(steps_of(&copied, probes), [Kind::Copy]);
     assert!(written_by_remuxkit(&copied));
 
-    let muxed = converting(&probe, "in.mkv", "out.webm");
-    assert_eq!(steps_of(&muxed, probes), [of_the_input()]);
-    assert!(written_by_remuxkit(&muxed));
+    for output in ["out.mkv", "out.webm"] {
+        let muxed = converting(&probe, "in.mkv", output);
+        assert_eq!(steps_of(&muxed, probes), [of_the_input()], "{output}");
+        assert!(written_by_remuxkit(&muxed), "{output}");
+    }
 
     let mut by_mkvmerge = converting(&probe, "in.mkv", "out.webm");
-    by_mkvmerge.transforms.push(TrackTransform {
-        track: TrackRef::input(1),
-        intents: Intents::Audio(AudioIntents {
-            sync: None,
-            encode: Some(AudioEncode {
-                codec: AudioCodec::Flac,
-                bitrate_kbps: None,
-                downmix: None,
-            }),
-        }),
-    });
+    by_mkvmerge.transforms.push(to_flac(TrackRef::input(1)));
     assert!(steps_of(&by_mkvmerge, probes).contains(&Kind::Mkvmerge));
     assert!(!written_by_remuxkit(&by_mkvmerge));
 }

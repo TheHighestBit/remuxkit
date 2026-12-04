@@ -137,6 +137,12 @@ impl Converting {
         self.pass.writer().take()
     }
 
+    /// Takes back `frame`, a frame `take` gave that is written. A later
+    /// frame takes its room
+    pub(crate) fn give_back(&mut self, frame: FrameBuf) {
+        self.pass.writer().give_back(frame);
+    }
+
     /// Ends the pass. Returns what it counted, and the frames it still held
     pub(crate) fn finish(mut self) -> Result<(Summary, FrameWriter), Failure> {
         if let BlockReading::Hevc { timestamps, .. } = &mut self.reading {

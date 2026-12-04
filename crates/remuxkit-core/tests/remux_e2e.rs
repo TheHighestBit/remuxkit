@@ -932,6 +932,114 @@ async fn an_mp4_input_converted_is_written_by_the_muxer_and_verifies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Matroska input of PQ whose video takes its RPUs from a file goes
+/// through the probe, the plan, remuxkit's muxer and verify, in one step.
+/// Each packet of the output lies where the plain remux of the file puts
+/// it, with its flags. Each frame holds its frame of the plain remux and
+/// then the file's RPU of its place in display order, after its last unit.
+/// Each RPU of the file has an L1 average of its own. The video is of Dolby
+/// Vision profile 8, as the RPUs are. Its Dolby Vision removed again in one
+/// step of the muxer, each packet holds the plain remux's frame again
+#[tokio::test]
+async fn a_matroska_input_converted_is_written_by_the_muxer_and_verifies() {
+    use dolby_vision::rpu::dovi_rpu::DoviRpu;
+    use dolby_vision::rpu::extension_metadata::blocks::ExtMetadataBlock;
+    use muxkit::MatroskaFile;
+    use remuxkit_core::probe::{DvProfile, HdrFormat};
+    use remuxkit_core::spec::{DolbyVision, DvTarget, RpuSource};
+
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("matroska-converted");
+    let input = dir.join("in.mkv");
+    testing::pq_source(&tools.ffmpeg, &[], &input);
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    // an RPU for each of the source's 48 frames, by its place in display
+    // order
+    let of_place = |place: u16| {
+        let mut rpu = DoviRpu::parse_unspec62_nalu(&testing::rpu_nal("pianist")).unwrap();
+        let dm = (rpu.vdr_dm_data.as_mut()).expect("the RPU has DM data");
+        let Some(ExtMetadataBlock::Level1(level1)) = dm.get_block(1) else {
+            panic!("the RPU has no L1 block");
+        };
+        let mut level1 = level1.clone();
+        level1.avg_pq = 1000 + place;
+        dm.replace_metadata_block(ExtMetadataBlock::Level1(level1))
+            .unwrap();
+        rpu.modified = true;
+        rpu.write_hevc_unspec62_nalu().unwrap()
+    };
+    let by_place: Vec<Vec<u8>> = (0..48).map(of_place).collect();
+    let rpus = dir.join("in.bin");
+    std::fs::write(&rpus, testing::rpu_file_of(&by_place)).unwrap();
+
+    let plain = dir.join("plain.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), plain.clone());
+    run_in_one_step(&tools, &spec, "plain").await;
+    let converted = dir.join("converted.mkv");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), converted.clone());
+    let video_converted = |dolby_vision| TrackTransform {
+        track: TrackRef::input(0),
+        intents: Intents::Video(VideoIntents {
+            dolby_vision: Some(dolby_vision),
+            ..VideoIntents::default()
+        }),
+    };
+    spec.transforms.push(video_converted(DolbyVision {
+        source: RpuSource::File(rpus.clone()),
+        ..DolbyVision::default()
+    }));
+    run_in_one_step(&tools, &spec, "converted").await;
+
+    let packets = |path: &Path| {
+        let mut file = MatroskaFile::open(std::fs::File::open(path).unwrap()).unwrap();
+        let muxing_app = file.info().muxing_app.clone().unwrap_or_default();
+        assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+        let mut packets = Vec::new();
+        while let Some((track, packet)) = file.next_packet().unwrap() {
+            let frame = packet.frames.iter().collect::<Vec<_>>().concat();
+            packets.push((track, packet.time, packet.keyframe, frame));
+        }
+        packets
+    };
+    let as_plain = packets(&plain);
+    // a frame's place in display order is the place of its time among the
+    // frames' times
+    let mut shown: Vec<_> = as_plain.iter().map(|(_, time, _, _)| *time).collect();
+    shown.sort_unstable();
+    // the hvcC of x265 puts four bytes of length in front of each unit
+    let with_rpu = |time, frame: &[u8]| {
+        let rpu = &by_place[shown.binary_search(&time).unwrap()];
+        let length = (rpu.len() as u32).to_be_bytes();
+        [frame, &length, rpu].concat()
+    };
+    let expected: Vec<_> = (as_plain.iter())
+        .map(|(track, time, keyframe, frame)| (*track, *time, *keyframe, with_rpu(*time, frame)))
+        .collect();
+    let written = packets(&converted);
+    assert_eq!(written.len(), 48);
+    assert!(written == expected, "the converted packets");
+    let probed = probe::probe_with(&tools, &converted).await.unwrap();
+    let video = probed.video(0).expect("a video track");
+    assert!(
+        matches!(video.hdr, HdrFormat::DolbyVision(DvProfile::P8 { .. })),
+        "{:?}",
+        video.hdr
+    );
+
+    let removed = dir.join("removed.mkv");
+    let mut spec = RemuxSpec::keeping_all(&probed, converted.clone(), removed.clone());
+    spec.transforms.push(video_converted(DolbyVision {
+        target: DvTarget::Removed,
+        ..DolbyVision::default()
+    }));
+    run_in_one_step(&tools, &spec, "removed").await;
+    assert!(packets(&removed) == as_plain, "the packets without RPUs");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A fragmented MP4 input is written by remuxkit's muxer in one step, and
 /// verifies clean. The output has every frame of the file, and its tracks
 /// start as far apart as the file's do: ffmpeg's fragmenter writes no edit

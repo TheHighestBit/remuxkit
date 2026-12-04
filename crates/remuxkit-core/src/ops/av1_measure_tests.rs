@@ -18,18 +18,18 @@ fn measured() -> VideoIntents {
 }
 
 /// A measurement of the AV1 `green-mile` decodes it as AV1, as each plan's
-/// measure line says: in the copy, on mkvmerge's route beside a synced
-/// audio track, and from an IVF file into IVF. The measured JSON goes into
-/// the pass that writes the track
+/// measure line says: in the mux, alone and beside a synced audio track,
+/// and from an IVF file into IVF. The measured JSON goes into the pass
+/// that writes the track
 #[test]
 fn the_plans_of_a_measurement_of_an_av1_track() {
     let green = green_mile_in_av1();
     let (input, output) = (Path::new("in.mkv"), Path::new("out.mkv"));
-    let in_the_copy = converting_spec(&green, input, output, measured());
-    assert_eq!(in_the_copy.validate(&plan_context(&green)), Ok(()));
-    insta::assert_snapshot!("av1-measured-in-the-copy", plan_of(&in_the_copy, &green));
+    let in_the_mux = converting_spec(&green, input, output, measured());
+    assert_eq!(in_the_mux.validate(&plan_context(&green)), Ok(()));
+    insta::assert_snapshot!("av1-measured-in-the-mux", plan_of(&in_the_mux, &green));
 
-    let mut synced = in_the_copy;
+    let mut synced = in_the_mux;
     synced.transforms.push(tone_synced());
     assert_eq!(synced.validate(&plan_context(&green)), Ok(()));
     insta::assert_snapshot!("av1-measured-with-sync", plan_of(&synced, &green));

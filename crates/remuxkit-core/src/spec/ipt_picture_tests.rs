@@ -78,11 +78,10 @@ fn ipt_source(profile: DvProfile, edit: impl FnOnce(&mut VideoTrack)) -> MediaIn
 /// Where a job writes the stream of track 0
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
-    /// Kept in a new Matroska file. Out of a Matroska file the copy writes
-    /// it
+    /// Kept in a new Matroska file
     Kept,
-    /// Kept beside the audio, which mkvmerge syncs
-    Mkvmerge,
+    /// Kept in a new Matroska file beside the audio, which the job syncs
+    KeptBesideSyncedAudio,
     /// Extracted as a file of its own, and not kept
     Extracted,
     /// Encoded to the codec and kept
@@ -94,7 +93,7 @@ enum Route {
 /// Every route of a Matroska source
 const ROUTES: [Route; 7] = [
     Route::Kept,
-    Route::Mkvmerge,
+    Route::KeptBesideSyncedAudio,
     Route::Extracted,
     Route::Encoded(VideoCodec::Hevc),
     Route::Encoded(VideoCodec::Av1),
@@ -103,10 +102,10 @@ const ROUTES: [Route; 7] = [
 ];
 
 /// The routes of a Matroska source without an encode, which the offers see
-const COPY_ROUTES: [Route; 3] = [Route::Kept, Route::Mkvmerge, Route::Extracted];
+const ROUTES_WITHOUT_AN_ENCODE: [Route; 3] =
+    [Route::Kept, Route::KeptBesideSyncedAudio, Route::Extracted];
 
-/// The routes of an IVF file, which mkvmerge muxes into Matroska, and
-/// which is never encoded
+/// The routes of an IVF file, which is never encoded
 const IVF_ROUTES: [Route; 2] = [Route::Kept, Route::Extracted];
 
 /// Each source with an IPT picture, its routes and its profile
@@ -127,7 +126,7 @@ fn on_route(probe: &MediaInfo, route: Route, dolby_vision: DolbyVision) -> Remux
             VideoCodec::Hevc => x265_encode(),
             VideoCodec::Av1 => svt_av1_encode(),
         }),
-        Route::Kept | Route::Mkvmerge | Route::Extracted => None,
+        Route::Kept | Route::KeptBesideSyncedAudio | Route::Extracted => None,
     };
     let set = VideoIntents {
         dolby_vision: Some(dolby_vision),
@@ -140,7 +139,7 @@ fn on_route(probe: &MediaInfo, route: Route, dolby_vision: DolbyVision) -> Remux
         intents: Intents::Video(set),
     });
     match route {
-        Route::Mkvmerge => spec.transforms.push(TrackTransform {
+        Route::KeptBesideSyncedAudio => spec.transforms.push(TrackTransform {
             track: AUDIO,
             intents: Intents::of(TrackKind::Audio).with_sync(Some(TrackSync {
                 shift_ms: 40,
@@ -390,8 +389,8 @@ fn offered(probe: &MediaInfo) -> (Vec<DvTarget>, bool, bool, bool) {
 #[test]
 fn the_offers_leave_out_what_validation_refuses_in_a_written_stream() {
     let sources = [
-        (p5_hevc(), &COPY_ROUTES[..]),
-        (p10_0_av1(), &COPY_ROUTES[..]),
+        (p5_hevc(), &ROUTES_WITHOUT_AN_ENCODE[..]),
+        (p10_0_av1(), &ROUTES_WITHOUT_AN_ENCODE[..]),
         (p10_0_ivf(), &IVF_ROUTES[..]),
     ];
     for (probe, routes) in sources {

@@ -1380,7 +1380,7 @@ mod tests {
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change", rendered);
 
-        // on mkvmerge's route the pass writes a Matroska copy of the track
+        // the step that converts the track moves a synced track too
         opts.sync = vec![(TrackRef::input(1), shift(250))];
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
@@ -1399,7 +1399,7 @@ mod tests {
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-av1-measure", rendered);
 
-        // on mkvmerge's route the pass writes a Matroska copy of the track
+        // the step that converts the track moves a synced track too
         opts.sync = vec![(TrackRef::input(1), shift(250))];
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
@@ -1474,8 +1474,8 @@ mod tests {
 
     #[test]
     fn dry_run_renders_a_metadata_change_of_an_av1_track_kept_and_extracted() {
-        // the copy converts the track, and the pass writes its IVF out of
-        // the copy
+        // the mux converts the track, and writes its IVF from the
+        // converted frames
         let av1 = green_mile_in_av1();
         let video = TrackRef::input(0);
         let mut opts = remux_opts();

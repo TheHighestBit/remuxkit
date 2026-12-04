@@ -156,7 +156,7 @@ pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     if !read_by_the_muxer(input) {
         return false;
     }
-    // the copy writes the file where it also converts or encodes for it
+    // the copy writes the file where it also encodes for it
     if rewrite::copies(spec, probes) {
         return false;
     }
@@ -619,10 +619,10 @@ mod tests {
     }
 
     /// The muxer writes a new Matroska file of the tracks of Matroska
-    /// files, as they are or with their times corrected. Whatever else a
-    /// job asks for keeps the route it has
+    /// files, as they are, with their times corrected, or with a video
+    /// track converted. Whatever else a job asks for keeps the route it has
     #[test]
-    fn the_muxer_takes_a_new_matroska_file_of_matroska_tracks_as_they_are_or_synced() {
+    fn the_muxer_takes_a_new_matroska_file_of_matroska_tracks_as_they_are_synced_or_converted() {
         let probe = film();
         let plain = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         let edited = |edit: &dyn Fn(&mut RemuxSpec)| {
@@ -655,7 +655,7 @@ mod tests {
         let sync = edited(&|s| s.transforms.push(synced(TrackRef::input(1))));
         assert!(taken(&sync, &probes), "a synced track");
         let converted = edited(&|s| s.transforms.push(to_profile_81(TrackRef::input(0))));
-        assert!(!taken(&converted, &probes), "a converted track");
+        assert!(taken(&converted, &probes), "a converted track");
         // ffmpeg encodes the track, and mkvmerge places what it wrote
         let synced_encode = edited(&|s| {
             let mut transform = synced(TrackRef::input(1));

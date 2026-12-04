@@ -20,6 +20,8 @@ mod conversion_entry_tests;
 #[cfg(test)]
 mod conversion_held_tests;
 #[cfg(test)]
+mod conversion_kept_block_tests;
+#[cfg(test)]
 mod conversion_left_out_tests;
 #[cfg(test)]
 mod conversion_read_out_tests;

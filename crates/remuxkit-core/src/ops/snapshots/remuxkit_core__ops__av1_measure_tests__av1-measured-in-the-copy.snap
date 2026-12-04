@@ -1,6 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/av1_measure_tests.rs
-expression: "plan_of(&in_the_copy, &green)"
----
-measure (ffmpeg): in.mkv Matroska track Some(1) -> out.mkv.remuxkit-tmp.0.json · of AV1
-convert (dolby_vision): in.mkv -> out.mkv · tracks 1* 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 · in.mkv Matroska track Some(1) -> (none) None Some(Measured) · hdr10+ in out.mkv.remuxkit-tmp.0.json
