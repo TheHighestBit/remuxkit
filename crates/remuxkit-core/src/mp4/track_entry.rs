@@ -121,8 +121,9 @@ impl MatroskaEntry {
 }
 
 /// The data of a Video master: the pixel size, the fields of a picture of
-/// two, the display size of `tkhd`, a Colour master of the `colr` values,
-/// and a Projection of the turn that the `tkhd` matrix gives the picture
+/// two, the display size mkvmerge gives the picture, a Colour master of the
+/// `colr` values, and a Projection of the turn that the `tkhd` matrix gives
+/// the picture
 fn video_master(video: &VideoFacts) -> Vec<u8> {
     let mut master = Vec::new();
     write_uint(&mut master, id::PIXEL_WIDTH, video.width.into());

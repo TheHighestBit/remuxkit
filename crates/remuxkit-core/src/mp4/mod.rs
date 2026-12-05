@@ -19,6 +19,8 @@ mod clock_tests;
 #[cfg(test)]
 mod damaged_files_tests;
 #[cfg(test)]
+mod display_size_tests;
+#[cfg(test)]
 mod enhancement_layer_tests;
 #[cfg(test)]
 mod entry_codecs_tests;

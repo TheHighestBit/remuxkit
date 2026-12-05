@@ -2,7 +2,7 @@ use h264_reader::Context;
 use h264_reader::nal::pps::{PicParameterSet, PpsError};
 use h264_reader::nal::sei::{HeaderType, SeiReader};
 use h264_reader::nal::slice::{SliceHeader, SliceHeaderError};
-use h264_reader::nal::sps::{FrameMbsFlags, PicOrderCntType, SeqParameterSet};
+use h264_reader::nal::sps::{AspectRatioInfo, FrameMbsFlags, PicOrderCntType, SeqParameterSet};
 use h264_reader::nal::{Nal as _, NalHeader, RefNal};
 use h264_reader::rbsp::BitRead;
 
@@ -55,6 +55,32 @@ pub(super) fn read_sps(sps: Nal) -> Option<SeqParameterSet> {
     let read = SeqParameterSet::from_bits(nal.rbsp_bits()).ok()?;
 
     read.pixel_dimensions().is_ok().then_some(read)
+}
+
+/// The sample aspect ratio mkvmerge takes from `avcc`, an H.264
+/// configuration record (`avc/util.cpp`, `extract_par`). It is the ratio
+/// of the first SPS whose VUI states a known aspect_ratio_idc. `None` where
+/// that idc leaves the ratio unspecified, and for a ratio with a term of 0
+pub(crate) fn record_sample_aspect_ratio(avcc: &[u8]) -> Option<(u32, u32)> {
+    // numOfSequenceParameterSets, then each set after its length
+    let count = avcc.get(5)? & 0x1F;
+    let mut sets = avcc.get(6..)?;
+    for _ in 0..count {
+        let length = usize::from(u16::from_be_bytes(*sets.first_chunk()?));
+        let sps = sets.get(2..2 + length)?;
+        sets = &sets[2 + length..];
+        let vui = read_sps(sps).and_then(|sps| sps.vui_parameters);
+        match vui.and_then(|vui| vui.aspect_ratio_info) {
+            None | Some(AspectRatioInfo::Reserved(_)) => continue,
+            Some(ratio) => {
+                return ratio
+                    .get()
+                    .map(|(across, down)| (across.into(), down.into()));
+            }
+        }
+    }
+
+    None
 }
 
 /// Why a PPS is not read

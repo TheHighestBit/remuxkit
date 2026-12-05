@@ -53,7 +53,8 @@ pub(super) struct Mp4TrackRead {
     pose: Option<ProjectionPose>,
     /// From the `colr` of the track's sample entry
     colour: Option<Colour>,
-    /// The entry's, or else `tkhd`'s width and height (`mp4::display_size`)
+    /// The entry's (`VideoFacts::display_size`), or else `tkhd`'s width and
+    /// height (`mp4::display_size`)
     display_size: Option<(u32, u32)>,
     /// What the reader serves of the track
     facts: Mp4Facts,

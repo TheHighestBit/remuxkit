@@ -45,6 +45,8 @@ mod mp4_carry_tests;
 #[cfg(test)]
 mod mp4_codecs_plan_tests;
 #[cfg(test)]
+mod mp4_display_size_tests;
+#[cfg(test)]
 mod mp4_encode_entry_tests;
 #[cfg(test)]
 mod mp4_extract_tests;

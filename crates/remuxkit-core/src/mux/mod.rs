@@ -222,6 +222,7 @@ use self::encoded::EncodedRead;
 use self::feed::{Feeds, start_encodes};
 use self::h264_stream::open_bare_h264;
 pub(crate) use self::h264_stream::read_first_sps;
+pub(crate) use self::h264_syntax::record_sample_aspect_ratio;
 use self::hevc_stream::open_bare_hevc;
 pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
 pub(crate) use self::ivf_source::IvfFile;

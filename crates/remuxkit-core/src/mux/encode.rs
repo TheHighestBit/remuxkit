@@ -38,7 +38,8 @@ pub(crate) struct Encoding {
     pub(crate) ivf_rate: Option<(u32, u32)>,
     /// The aspect the encoded picture is shown at, a width over a height,
     /// where the fed track is a picture of an MP4 file. The MP4 reader's
-    /// entry holds no `pasp` and no display matrix, and ffmpeg's encode of
-    /// the fed track does not see them. `None` for every other encode
+    /// entry shows the picture at the size mkvmerge does. That size takes
+    /// no `pasp` and no display matrix, whose shape the probe gives the
+    /// pixels. `None` for every other encode
     pub(crate) shown_aspect: Option<(u64, u64)>,
 }

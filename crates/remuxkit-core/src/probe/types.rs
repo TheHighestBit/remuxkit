@@ -751,9 +751,11 @@ pub struct VideoTrack {
     /// container than MP4
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<ProjectionPose>,
-    /// The width and height mkvmerge shows the picture at, from an MP4
-    /// track's `tkhd`. `None` when they are the picture's own, and for a
-    /// track of another container than MP4
+    /// The width and height mkvmerge shows the picture of an MP4 track at:
+    /// its `tkhd` size, else the size the pixel aspect ratio of its H.264
+    /// SPS or its MPEG-4 part 2 video object layer gives it. `None` when
+    /// they are the picture's own, and for a track of another container
+    /// than MP4
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_size: Option<(u32, u32)>,
     pub pix_fmt: Option<String>,

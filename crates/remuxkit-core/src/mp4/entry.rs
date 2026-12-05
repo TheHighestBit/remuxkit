@@ -13,6 +13,7 @@ use super::codec_private::{
 use super::movie::{Movie, Track};
 use super::payload::PayloadChange;
 use super::sample_entry::{EntryFields, SampleEntry, SoundExtension, SoundFields, VisualFields};
+use crate::mux::record_sample_aspect_ratio;
 use crate::probe::{DoviInfo, ProjectionPose, ac3_channels};
 
 /// The most of a track's first sample read for the facts its frame header
@@ -97,8 +98,9 @@ pub(crate) struct VideoFacts {
     /// From `colr`
     pub(crate) colour: Option<Colour>,
     pub(crate) pose: Option<ProjectionPose>,
-    /// From `tkhd` (`display_size`), else from the video object layer of
-    /// MPEG-4 part 2 (`pixel_aspect_size`)
+    /// From `tkhd` (`display_size`), else from the pixel aspect ratio of
+    /// the video object layer of MPEG-4 part 2 or of an H.264 SPS
+    /// (`pixel_aspect_size`)
     pub(crate) display_size: Option<(u32, u32)>,
     /// The duration of the most common `stts` delta, in nanoseconds. The
     /// IVF writer and the feed take it as the frame rate
@@ -833,18 +835,23 @@ fn bits_a_second_of(track: &Track) -> u64 {
     }
 }
 
-/// The display size of an MPEG-4 part 2 picture of `visual` from the pixel
-/// aspect ratio of the video object layer in its CodecPrivate, as mkvmerge
-/// takes it (`p_mpeg4_p2.cpp`, `extract_aspect_ratio`). A ratio wider than
+/// The display size of a picture of `visual` from the pixel aspect ratio
+/// its CodecPrivate states, as mkvmerge takes it. It is the ratio of the
+/// video object layer of MPEG-4 part 2 (`p_mpeg4_p2.cpp`), and of an SPS of
+/// an H.264 record (`p_avc.cpp`). mkvmerge reads no ratio of an HEVC
+/// record, as its read of an SPS there finds no VPS. A ratio wider than
 /// square widens the picture, and a narrower one heightens it, each to the
 /// nearest pixel. `None` for another codec, without a ratio, and for a size
 /// that is the picture's own
 fn pixel_aspect_size(codec: &Codec, visual: &VisualFields) -> Option<(u32, u32)> {
-    let info = codec
-        .codec_private
-        .as_deref()
-        .filter(|_| codec.codec_id == "V_MPEG4/ISO/ASP")?;
-    let (aspect_width, aspect_height) = mpeg4_visual_pixel_aspect(info)?;
+    let info = codec.codec_private.as_deref()?;
+    let (aspect_width, aspect_height) = match codec.codec_id {
+        "V_MPEG4/ISO/ASP" => {
+            mpeg4_visual_pixel_aspect(info).map(|(across, down)| (across.into(), down.into()))?
+        }
+        "V_MPEG4/ISO/AVC" => record_sample_aspect_ratio(info)?,
+        _ => return None,
+    };
     let (width, height) = (u64::from(visual.width), u64::from(visual.height));
     let (aspect_width, aspect_height) = (u64::from(aspect_width), u64::from(aspect_height));
     let nearest = |numerator: u64, denominator: u64| {
