@@ -304,6 +304,7 @@ fn an_encrypted_track_and_one_of_several_descriptions_stay_listed_with_their_rea
     encrypted.entries = vec![visual_entry(b"encv", 64, 48, &[mp4_box(b"sinf", &[])])];
     let mut several = audio(2, 2);
     several.entries.push(aac_entry());
+    several.chunk_descriptions = vec![1, 2];
     let mut enhancement = video(3, 2);
     enhancement.references = vec![(*b"vdep", vec![1])];
     let file = Mp4File::new(vec![encrypted, several, enhancement, audio(4, 2)]);
@@ -314,7 +315,7 @@ fn an_encrypted_track_and_one_of_several_descriptions_stay_listed_with_their_rea
         refusals,
         [
             Some(Refusal::Encrypted),
-            Some(Refusal::SampleDescriptions(2)),
+            Some(Refusal::SampleDescriptions { count: 2, used: 2 }),
             Some(Refusal::EnhancementLayer { base: 1 }),
             None,
         ]
@@ -322,15 +323,67 @@ fn an_encrypted_track_and_one_of_several_descriptions_stay_listed_with_their_rea
     assert_eq!(movie.tracks[1].entry.fourcc, FourCc(*b"mp4a"));
 }
 
+/// A track of several sample descriptions is served under the one that
+/// every run of `stsc` names, whichever it is. That entry decides what the
+/// track is
 #[test]
-fn an_encrypted_entry_after_the_first_refuses_the_track_as_encrypted() {
-    let mut track = video(1, 2);
-    let encrypted = visual_entry(b"encv", 64, 48, &[mp4_box(b"sinf", &[])]);
-    track.entries.push(encrypted);
+fn a_track_whose_chunks_use_one_of_its_descriptions_is_served_under_that_one() {
+    let mut track = video(1, 3);
+    track.entries = vec![aac_entry(), hevc_entry(), aac_entry()];
+    track.chunk_descriptions = vec![2];
 
     let track = only_track(&Mp4File::new(vec![track]));
-    assert_eq!(track.refusal, Some(Refusal::Encrypted));
+    assert_eq!(track.refusal, None);
     assert_eq!(track.entry.fourcc, FourCc(*b"hvc1"));
+    assert_eq!(track.description, 2);
+    assert!(matches!(track.entry.fields, EntryFields::Visual(_)));
+}
+
+/// A track whose chunks use a second description, or one its `stsd` does
+/// not hold, stays refused, and its words say so
+#[test]
+fn a_track_whose_chunks_use_two_descriptions_or_a_missing_one_is_refused() {
+    let refusal = |descriptions: Vec<u32>| {
+        let mut track = video(1, 3);
+        track.entries = vec![hevc_entry(), hevc_entry()];
+        track.chunk_descriptions = descriptions;
+        only_track(&Mp4File::new(vec![track])).refusal
+    };
+
+    assert_eq!(refusal(vec![1, 1, 1]), None);
+    assert_eq!(refusal(vec![2, 2, 2]), None);
+    let second_in_use = refusal(vec![2, 2, 1]);
+    assert_eq!(
+        second_in_use,
+        Some(Refusal::SampleDescriptions { count: 2, used: 2 })
+    );
+    assert_eq!(
+        second_in_use.unwrap().to_string(),
+        "the track has 2 sample descriptions, and its chunks use 2 of them",
+    );
+    let missing = refusal(vec![3]);
+    assert_eq!(missing, Some(Refusal::MissingSampleDescription(3)));
+    assert_eq!(
+        missing.unwrap().to_string(),
+        "the track's chunks use sample description 3, which it does not have",
+    );
+}
+
+/// The description the chunks use decides whether the track is encrypted,
+/// where they use one
+#[test]
+fn an_encrypted_description_the_chunks_do_not_use_refuses_nothing() {
+    let encrypted = visual_entry(b"encv", 64, 48, &[mp4_box(b"sinf", &[])]);
+    let refusal = |descriptions: Vec<u32>| {
+        let mut track = video(1, 2);
+        track.entries = vec![encrypted.clone(), hevc_entry()];
+        track.chunk_descriptions = descriptions;
+        only_track(&Mp4File::new(vec![track])).refusal
+    };
+
+    assert_eq!(refusal(vec![2]), None);
+    assert_eq!(refusal(vec![1]), Some(Refusal::Encrypted));
+    assert_eq!(refusal(vec![1, 2]), Some(Refusal::Encrypted));
 }
 
 #[test]

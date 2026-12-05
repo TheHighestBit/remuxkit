@@ -109,7 +109,6 @@ fn check_tracks<'a>(
         let source_track = SourceTrack::from_entry(&data)?;
         checked.push(check_track(
             request,
-            &data,
             &source_track,
             Decoder::default(),
             taken,

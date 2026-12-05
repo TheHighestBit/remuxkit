@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::estimate::encoded_size;
 use crate::languages;
+use crate::ops::mux::left_out_of_the_output;
 use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
 use crate::probe::{
@@ -1015,6 +1016,21 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
             size: std::fs::metadata(path).ok().map(|m| m.len()),
         });
     }
+
+    // a track the output leaves out has no change in it but its
+    // extractions
+    out.retain(|change| {
+        let extraction = matches!(
+            change,
+            Change::Extract { .. } | Change::ExtractRpu { .. } | Change::ExtractHdr10Plus { .. }
+        );
+        let left_out = change.track().is_some_and(|track| {
+            let probe = probes.get(track.source);
+            probe.is_some_and(|probe| left_out_of_the_output(spec, probe, track).is_some())
+        });
+
+        extraction || !left_out
+    });
 
     out
 }

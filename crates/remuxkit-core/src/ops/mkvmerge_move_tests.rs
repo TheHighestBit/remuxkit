@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::slice::from_ref;
 
 use super::fed_by_the_mux;
+use super::mkvmerge_move::output_move_nanos;
 use super::mp4_carry_tests::picked_steps;
 use super::mp4_pass_tests::mp4_of;
 use super::tests::{render, run_clean, whole_job_tools};
 use super::video_encode_tests::{encoding, film, kept_by_mkvmerge, with_the_audio_synced};
 use super::{Step, compile, graph, remux};
 use crate::dovi::{AMF_SPS, Nal};
+use crate::mp4::EntryRefusal;
 use crate::mp4::{EditList, MatroskaEntry, Move, Movie, TrackClock};
-use crate::probe::{self, MediaInfo, UnreadByMkvmerge};
+use crate::probe::{self, FragmentedTrack, MediaInfo, Mp4Facts, Mp4Refusal, TrackKind, Uncarried};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, Extraction, Intents, Preset, RemuxSpec,
     TrackRef, TrackTransform, VideoEncode, VideoIntents, X265Preset,
@@ -19,10 +21,11 @@ use crate::spec::{
 use crate::static_hdr10::tests::P3_1000_PROBED;
 use crate::testing::{
     Mp4Edit, Mp4File, Mp4Sample, Mp4Track, audio, esds, ffmpeg_to_file, hdr10, hevc_frame, hvcc,
-    mp4_box, nvenc_encode, plan_context, probed, run_mkvmerge, sample_entry, sound_entry,
-    timed_text_entry, timed_text_sample, video, visual_entry, with_track_edits, x265_encode,
+    mp4_box, nvenc_encode, plan_context, probed, run_mkvmerge, sample_entry, sound_entry, subtitle,
+    timed_text_entry, timed_text_sample, visual_entry, with_track_edits, x265_encode,
 };
 use crate::tools::Tools;
+use crate::warnings::{Warning, warnings};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 const AUDIO: TrackRef = TrackRef::input(1);
@@ -565,38 +568,12 @@ fn the_unkept_encode_of_a_cut_video_starts_at_ffmpegs_first_frame() {
     assert_eq!(offsets(&spec, &probe), Vec::<String>::new());
 }
 
-/// mkvmerge reads no track whose sizes are in `stz2`. The output keeps the
-/// encode of such a track, which ffmpeg reads. So the move counts it as it
-/// counts a track of `stsz` sizes. The video's edit starts its media two
-/// frames before its first shown frame. The AAC is behind an empty edit of
-/// 200 ms
+/// A track the reader does not time takes no part in the move of its
+/// file. The output writes no such track: validate refuses a job that
+/// keeps one. The move of the tracks the reader times starts the earliest
+/// of them at 0
 #[test]
-fn an_encoded_track_of_compact_sample_sizes_counts_in_the_move() {
-    let mut probe = kept_by_mkvmerge(&mp4_of(
-        vec![video(0), audio(1)],
-        &[83_416_666, 200_000_000],
-    ));
-    for (track, start) in probe.tracks.iter_mut().zip([0.0, 0.2]) {
-        track.common_mut().unwrap().start_secs = Some(start);
-    }
-    let spec = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
-    let placed = |probe: &MediaInfo| (offsets(&spec, probe), syncs(&spec, probe));
-    let of_stsz = placed(&probe);
-    assert_eq!(of_stsz.0, ["-0.083417"]);
-    assert_eq!(of_stsz.1, ["1:117"]);
-
-    let video = probe.tracks[0].common_mut().unwrap().mp4.as_mut().unwrap();
-    video.unread_by_mkvmerge = Some(UnreadByMkvmerge::CompactSampleSizes);
-    assert_eq!(placed(&probe), of_stsz);
-}
-
-/// mkvmerge moves an MP4 by every track it reads. A kept track the reader
-/// does not time leaves that move unknown. The file then moves by
-/// ffprobe's starts, as it did before the reader. mkvmerge's move leaves no
-/// track it reads before 0, so a track the reader times starts at 0 or
-/// later
-#[test]
-fn a_kept_track_the_reader_does_not_time_moves_its_file_by_ffprobes_starts() {
+fn a_track_the_reader_does_not_time_takes_no_part_in_the_move() {
     let no_values = Vec::<String>::new();
     let dir = tempfile::tempdir().unwrap();
     let two_edits = vec![Mp4Edit::new(500, 0), Mp4Edit::new(481, 24576)];
@@ -615,10 +592,8 @@ fn a_kept_track_the_reader_does_not_time_moves_its_file_by_ffprobes_starts() {
         "ffprobe starts each at 0"
     );
 
-    // with the track the reader does not time, ffprobe's starts move
-    // nothing. The reader starts the primed AAC 21 ms before 0, and the
-    // move starts it at 0. Without the untimed track, the reader's move is
-    // the primed AAC's
+    // the reader starts the primed AAC 21 ms before 0, and the move starts
+    // it at 0, with the untimed track and without it
     let all = job_keeping(&probe, &[VIDEO, AUDIO, TrackRef::input(2)], &[VIDEO]);
     assert_eq!(offsets(&all, &probe), ["0.021333"]);
     assert_eq!(
@@ -628,7 +603,7 @@ fn a_kept_track_the_reader_does_not_time_moves_its_file_by_ffprobes_starts() {
     let timed = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
     assert_eq!(offsets(&timed, &probe), ["0.021333"]);
 
-    // the video the reader times starts at 0, as ffprobe's starts put it
+    // the video starts at 0, and nothing moves
     let unprimed = job_keeping(&probe, &[VIDEO, TrackRef::input(2)], &[VIDEO]);
     assert_eq!(offsets(&unprimed, &probe), no_values);
 }
@@ -655,12 +630,12 @@ fn a_file_the_reader_does_not_read_moves_by_ffprobes_starts() {
     assert_eq!(offsets(&video_encoded, &probe), no_values);
 }
 
-/// mkvmerge reads no CEA-608 track, whose handler is `clcp`. It reads
-/// timed text under a `text`, `sbtl` or `subp` handler alone. Each such
-/// track starts at 0 here, before the video's empty edit ends. The video
-/// alone sets the move
+/// The output leaves out a CEA-608 track, whose handler is `clcp`, and it
+/// takes no part in the move. It writes timed text under a `subt` handler,
+/// which counts. Each such track starts at 0 here, before the video's empty
+/// edit ends
 #[test]
-fn tracks_mkvmerge_does_not_read_take_no_part_in_the_move() {
+fn a_track_the_output_leaves_out_takes_no_part_in_the_move() {
     let dir = tempfile::tempdir().unwrap();
     let cues = || {
         let cue = timed_text_sample("One", &[]);
@@ -672,17 +647,22 @@ fn tracks_mkvmerge_does_not_read_take_no_part_in_the_move() {
     let tracks = vec![hevc_track(Some(delayed)), captions, text];
     let file = built_mp4(dir.path(), "captions.mp4", tracks);
     let probe = probed(&file);
-    let unread: Vec<Option<UnreadByMkvmerge>> = (probe.selectable())
-        .map(|(_, common)| common.mp4.unwrap().unread_by_mkvmerge)
+    let uncarried: Vec<Option<Uncarried>> = (probe.selectable())
+        .map(|(_, common)| common.mp4.unwrap().uncarried)
         .collect();
-    let handler = |kind: &[u8; 4]| Some(UnreadByMkvmerge::Handler(kind.into()));
-    assert_eq!(unread, [None, handler(b"clcp"), handler(b"subt")]);
+    let clcp = Uncarried::Handler(b"clcp".into());
+    assert_eq!(uncarried, [None, Some(clcp), None]);
     let ffprobe_starts = (probe.selectable()).map(|(_, c)| c.start_secs);
     assert!(ffprobe_starts.eq([Some(0.5), Some(0.0), Some(0.0)]));
 
-    let kept = [VIDEO, TrackRef::input(1), TrackRef::input(2)];
-    let video_encoded = job_keeping(&probe, &kept, &[VIDEO]);
-    assert_eq!(offsets(&video_encoded, &probe), ["-0.5"]);
+    let moved = |kept: &[TrackRef]| {
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+        spec.select_tracks(kept).unwrap();
+        output_move_nanos(&spec, from_ref(&probe), 0)
+    };
+    assert_eq!(moved(&[VIDEO, TrackRef::input(1)]), -500_000_000);
+    let with_text = [VIDEO, TrackRef::input(1), TrackRef::input(2)];
+    assert_eq!(moved(&with_text), 0);
 }
 
 /// mkvmerge keeps a Matroska file's times. The encode puts its scratch
@@ -875,4 +855,101 @@ async fn a_video_edited_from_its_media_start_and_moved_to_0_is_encoded_at_0() {
     let output = dir.path().join("both-encoded.mkv");
     let starts = starts_of_run(&tools, both_encoded, &delayed, &output).await;
     assert_eq!(starts, [Some(0.0), Some(0.117)]);
+}
+
+/// A video whose edit list the reader does not time, from 0, sound behind
+/// an empty edit of 500 ms and cues behind one of 1 s. The cues' extraction
+/// in a job that writes no new file lines up with the file as ffprobe
+/// reads it: the video starts it at 0, and the cues start at 1 s. The job
+/// says so. A remux refuses the video, and moves the sound and the cues by
+/// the reader's starts. So does a job of no new file whose kept tracks the
+/// reader all times
+#[test]
+fn a_job_of_no_new_file_moves_by_ffprobes_starts_where_the_reader_does_not_time_a_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let cues = || {
+        let cue = timed_text_sample("One", &[]);
+        vec![Mp4Sample::new(&cue, 500), Mp4Sample::new(&cue, 500)]
+    };
+    let file_of = |name: &str, video_edits: Vec<Mp4Edit>| {
+        let mut text = Mp4Track::new(3, b"subt", timed_text_entry(), 1000, cues());
+        text.edits = Some(vec![Mp4Edit::new(1000, -1), Mp4Edit::new(1000, 0)]);
+        let sound = aac_track(2, vec![Mp4Edit::new(500, -1), Mp4Edit::new(981, 0)]);
+        let tracks = vec![hevc_track(Some(video_edits)), sound, text];
+        probed(&built_mp4(dir.path(), name, tracks))
+    };
+    // the video plays 200 ms, and again from 400 ms in
+    let untimed = file_of(
+        "untimed.mp4",
+        vec![Mp4Edit::new(200, 0), Mp4Edit::new(200, 400)],
+    );
+    let timed = file_of("timed.mp4", vec![Mp4Edit::new(1000, 0)]);
+    let video_facts = |probe: &MediaInfo| probe.video(0).unwrap().common.mp4.unwrap();
+    assert!(!video_facts(&untimed).timed);
+    assert!(video_facts(&timed).timed);
+    let text = TrackRef::input(2);
+    let moved_by_ffprobe = |probe: &MediaInfo, spec: &RemuxSpec| {
+        let found = warnings(spec, &plan_context(probe));
+        let moved = |w: &Warning| matches!(w, Warning::Mp4ExtractionMovedByFfprobe { track, .. } if *track == text);
+        found.iter().any(moved)
+    };
+    let extracting = |probe: &MediaInfo, destination| {
+        let mut spec = RemuxSpec::keeping_all_to(probe, "in.mp4", destination);
+        spec.extracts = vec![Extraction::track(text, "in.srt")];
+        spec
+    };
+
+    let alone = extracting(&untimed, Destination::Untouched);
+    assert_eq!(output_move_nanos(&alone, from_ref(&untimed), 0), 0);
+    assert!(moved_by_ffprobe(&untimed, &alone));
+    let words = Warning::Mp4ExtractionMovedByFfprobe {
+        track: text,
+        kind: TrackKind::Subtitle,
+    };
+    assert_eq!(
+        words.detail(),
+        "is extracted with times moved by ffprobe's starts, which can differ from a remux's: remuxkit's MP4 reader does not time every track of the file"
+    );
+
+    let mut remux = extracting(&untimed, Destination::new_file("out.mkv"));
+    remux.select_tracks(&[AUDIO, text]).unwrap();
+    assert_eq!(
+        output_move_nanos(&remux, from_ref(&untimed), 0),
+        -500_000_000
+    );
+    assert!(!moved_by_ffprobe(&untimed, &remux));
+
+    let timed_alone = extracting(&timed, Destination::Untouched);
+    assert_eq!(output_move_nanos(&timed_alone, from_ref(&timed), 0), 0);
+    assert!(!moved_by_ffprobe(&timed, &timed_alone));
+}
+
+/// The facts of a fragmented file are the reader's too. A track the
+/// output leaves out takes no part in the move there either: TTML that
+/// ffprobe starts ahead of the video
+#[test]
+fn a_track_the_output_leaves_out_of_a_fragmented_file_takes_no_part_in_the_move() {
+    let mut probe = mp4_of(vec![hdr10(0), subtitle(1)], &[0, 0]);
+    probe.container.mp4_fragmented = true;
+    let ttml = Mp4Facts {
+        uncarried: Some(Uncarried::Ttml),
+        ..Mp4Facts::refused(Mp4Refusal::Entry(EntryRefusal::Ttml))
+    };
+    for (common, start, facts) in [(0, 1.0, None), (1, 0.5, Some(ttml))] {
+        let common = probe.tracks[common].common_mut().unwrap();
+        let facts = facts.or(common.mp4).unwrap();
+        common.start_secs = Some(start);
+        common.fragmented = Some(FragmentedTrack {
+            track_id: common.number.unwrap() as u32,
+            codec_id: None,
+            facts,
+        });
+        common.mp4 = None;
+    }
+    let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+
+    assert_eq!(
+        output_move_nanos(&spec, from_ref(&probe), 0),
+        -1_000_000_000
+    );
 }

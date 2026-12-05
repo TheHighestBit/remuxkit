@@ -1,9 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use super::mkvmerge_mislabels::{
-    ScratchPlacement, left_out_by_mkvmerge, passed_through_check, relabelled_check,
-    relabelled_codec_id, relabelled_video_check,
-};
 use super::mkvmerge_move::{
     baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, fed_moved_secs,
     mkvmerge_move_secs, reader_start_and_length_secs,
@@ -48,8 +44,8 @@ pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: 
 /// Check a probe of the produced output against the spec that produced
 /// it: track count, order, kinds, every explicitly requested edit, and the
 /// attachment set item by item. `context` is what the job read before it
-/// ran. A kept track that mkvmerge leaves out of a file it writes is not
-/// looked for (`left_out_by_mkvmerge`). `planned` holds the TrackUID that
+/// ran. A kept track that the output leaves out is not looked for
+/// (`mux::left_out_of_the_output`). `planned` holds the TrackUID that
 /// the plan of remuxkit's muxer drew for a track or gave an encoded one, by
 /// the track's place in the output (`mux::planned_uids`): that track is
 /// expected under it
@@ -91,11 +87,10 @@ pub(crate) fn verify(
     }
 
     let actual: Vec<_> = output.selectable().collect();
-    // remuxkit's muxer writes every kept track
     let muxed = super::mux::muxes(spec, probes);
     let left_out = |kept: &TrackSelection| {
         let probe = probes.get(kept.source);
-        !muxed && probe.is_some_and(|probe| left_out_by_mkvmerge(spec, probe, kept.track_ref()))
+        probe.is_some_and(|p| mux::left_out_of_the_output(spec, p, kept.track_ref()).is_some())
     };
     let expected: Vec<&TrackSelection> = spec.tracks.iter().filter(|t| !left_out(t)).collect();
 
@@ -211,10 +206,9 @@ pub(crate) fn verify(
         // a copy holds every frame of its source. A Matroska source counts
         // them in its statistics, which a stale length tag does not
         // mislead. remuxkit's reader counts the blocks of an MP4 track
-        // whose sample entry it reads. mkvmerge writes each of them. A
-        // video that mkvmerge reads beside other tracks of its MP4 can lose
-        // its last GOP. mkvmerge drops a cut-off last frame and repacks
-        // PCM, so a frame or a short run of them may go. Without a count,
+        // whose sample entry it reads, and the muxer writes each of them.
+        // mkvmerge drops a cut-off last frame and repacks PCM, so a frame or
+        // a short run of them may go. Without a count,
         // the stored length is checked. A pass writes each block of an MP4
         // video it converts, and those frames are counted as a copy's.
         // remuxkit's muxer gives a pass each frame of a track it converts.
@@ -420,55 +414,6 @@ pub(crate) fn verify(
             }));
         }
 
-        // mkvmerge reads a track it would write mislabelled from its MP4
-        // out of the scratch file the reader wrote of it. Any other track
-        // mkvmerge passes through as QuickTime is no copy of its source,
-        // unless mkvmerge passes that track through so
-        // (`left_mislabelled`). The plan warns of that passthrough where
-        // mkvmerge writes the job. The reader's own CodecID of DNxHR is
-        // `V_QUICKTIME` too
-        let relabelled = probe.and_then(|source_probe| {
-            let codec_id = relabelled_codec_id(spec, source_probe, selected.track_ref())?;
-            Some((source_probe, codec_id))
-        });
-        let written_at = u64::from(common.index);
-        let relabelled_video = relabelled.and_then(|(source_probe, codec_id)| {
-            Some((
-                codec_id,
-                source_probe.video(selected.id)?,
-                output.video(written_at)?,
-            ))
-        });
-        let relabelled_audio = relabelled.and_then(|(source_probe, codec_id)| {
-            let tracks = (source_probe.audio(selected.id)?, output.audio(written_at)?);
-            Some((source_probe, codec_id, tracks))
-        });
-        if let Some((codec_id, source, video)) = relabelled_video {
-            out.extend(relabelled_video_check(codec_id, position, source, video));
-        } else if let Some((source_probe, codec_id, (source, audio))) = relabelled_audio {
-            let sync = intents.and_then(Intents::sync);
-            let sync_secs = sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0);
-            let start = copy_start_secs(spec, source_probe, selected.source, &source.common);
-            let placement = start
-                .zip(video_starts)
-                .map(|(start, video_starts)| ScratchPlacement {
-                    start_secs: start + sync_secs,
-                    video_starts,
-                });
-            out.extend(relabelled_check(
-                codec_id,
-                position,
-                source,
-                audio,
-                placement.as_ref(),
-            ));
-        } else if let Some(source_probe) = probe
-            && let Some(passed_through) =
-                passed_through_check(spec, source_probe, selected.track_ref(), position, common)
-        {
-            out.push(passed_through);
-        }
-
         if let Some((encode, source)) = encoded
             && let Some(audio) = output.audio(u64::from(common.index))
         {
@@ -504,7 +449,7 @@ pub(crate) fn verify(
 /// What `written`, the header of the output's track at `position`, lacks
 /// of `expected`: each element of `expected` whose value it does not hold.
 /// The elements of `unchecked` are not checked
-pub(super) fn header_check(
+fn header_check(
     position: usize,
     expected: Option<&TrackHeader>,
     written: Option<&TrackHeader>,

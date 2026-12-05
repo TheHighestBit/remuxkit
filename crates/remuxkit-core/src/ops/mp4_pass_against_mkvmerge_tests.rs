@@ -10,7 +10,7 @@ use muxkit::FrameBuf;
 use super::tests::{run_clean, whole_job_tools};
 use crate::dovi::{is_irap, length_prefixed_units, write_real_source};
 use crate::fel::compose_track_tests::DualLayerSource;
-use crate::probe::{self, DvProfile, HdrFormat, MediaInfo, MkvmergeMislabel};
+use crate::probe::{self, DvProfile, HdrFormat, MediaInfo};
 use crate::spec::{
     ActiveArea, DolbyVision, DvTarget, Intents, RemuxSpec, TrackRef, TrackTransform, VideoIntents,
 };
@@ -309,10 +309,8 @@ fn as_dav1(mp4: &Path, path: &Path) {
     std::fs::write(path, file).unwrap();
 }
 
-/// Runs with mkvmerge in tools/. mkvmerge writes a copy of Dolby Vision AV1
-/// of a `dav1` entry as `V_QUICKTIME`. The job reads it from a Matroska file
-/// the reader writes of it, and writes the frames and the record that
-/// mkvmerge writes of the same track under `av01`
+/// A copy of Dolby Vision AV1 of a `dav1` entry comes out `V_AV1`, in its
+/// Dolby Vision. It holds the frames of the same track under `av01`
 #[tokio::test]
 async fn a_dolby_vision_av1_copy_of_a_dav1_entry_comes_out_av1() {
     let Some(tools) = whole_job_tools() else {
@@ -323,22 +321,10 @@ async fn a_dolby_vision_av1_copy_of_a_dav1_entry_comes_out_av1() {
     let av01 = copied_into_mp4(dir.path(), "av01.mp4", &source.matroska, &[], &[]);
     let dav1 = dir.path().join("dav1.mp4");
     as_dav1(&av01, &dav1);
-    let probe = probed(&tools, &dav1).await;
-    let facts = probe.video(0).and_then(|video| video.common.mp4).unwrap();
-    assert_eq!(
-        facts.mkvmerge_mislabel,
-        Some(MkvmergeMislabel::QuickTimeVideo)
-    );
 
-    let text = |path: &Path| path.to_string_lossy().into_owned();
-    let (passed, plain) = (dir.path().join("passed.mkv"), dir.path().join("plain.mkv"));
-    run_mkvmerge(&tools.mkvmerge, &["-q", "-o", &text(&passed), &text(&dav1)]);
-    let (json, _) = run_mkvmerge(&tools.mkvmerge, &["-J", &text(&passed)]);
-    assert!(json.contains("V_QUICKTIME"), "mkvmerge's own copy");
-    run_mkvmerge(&tools.mkvmerge, &["-q", "-o", &text(&plain), &text(&av01)]);
-
-    let ours = dir.path().join("ours.mkv");
+    let (ours, plain) = (dir.path().join("ours.mkv"), dir.path().join("plain.mkv"));
     let written = converted(&tools, &dav1, None, &ours).await;
+    converted(&tools, &av01, None, &plain).await;
     let video = written.video(0).unwrap();
     assert_eq!(video.common.codec_id.as_deref(), Some("V_AV1"));
     let p10 = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 1 });
@@ -347,7 +333,7 @@ async fn a_dolby_vision_av1_copy_of_a_dav1_entry_comes_out_av1() {
         video_frames(&ours) == video_frames(&plain),
         "the frames of av01"
     );
-    let ours = text(&ours);
+    let ours = ours.to_string_lossy().into_owned();
     run_tool(
         &testing::ffmpeg(),
         &["-v", "error", "-i", &ours, "-f", "null", "-"],

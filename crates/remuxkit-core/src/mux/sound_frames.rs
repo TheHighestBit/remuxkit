@@ -275,6 +275,25 @@ fn frame_at(codec: FramedCodec, bytes: &[u8]) -> Start {
     frame.map_or(Start::Nothing, Start::Frame)
 }
 
+/// Where each TrueHD or MLP access unit of `bytes` lies, where `bytes`
+/// holds whole units and nothing else. `None` for a unit whose length is
+/// below a unit's header or runs past the end
+pub(super) fn access_units(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
+    let mut units = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let end = at + access_unit_bytes(&bytes[at..])?;
+        if end > bytes.len() {
+            return None;
+        }
+
+        units.push(at..end);
+        at = end;
+    }
+
+    (!units.is_empty()).then_some(units)
+}
+
 /// The bytes of the TrueHD or MLP access unit that `bytes` starts with: the
 /// low 12 bits of its first 16, in words of 16 bits. `None` for a length
 /// below a unit's header

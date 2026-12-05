@@ -32,15 +32,13 @@ pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
 /// scratch Matroska files of the job: ffmpeg's encodes, and the copies of a
 /// carry or a pass. `moved_ms` holds the milliseconds added to every time of
 /// a track, by the track's ref. `timestamps` holds the file a stream's frame
-/// times are read from, by the stream's source id. `disabled` holds the
-/// tracks written disabled
+/// times are read from, by the stream's source id
 pub fn args(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     scratch_matroska: &[usize],
     moved_ms: &[(TrackRef, i64)],
     timestamps: &[(usize, PathBuf)],
-    disabled: &[TrackRef],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
 
@@ -92,7 +90,6 @@ pub fn args(
             &probes[0],
             probes.get(source_id),
             moved_ms,
-            disabled,
             scratch_matroska.contains(&source_id),
         );
         // ffmpeg tags each track it writes with its encoder's name. A pass's
@@ -165,9 +162,8 @@ fn timestamps_of_track_0(file: &Path) -> [OsString; 2] {
 
 /// One file's block ahead of its path: its selected tracks by class.
 /// `moved_ms` holds what is added to every time of a track, by the track's
-/// ref. `disabled` holds the tracks written disabled. `scratch_matroska`
-/// says whether the file is a scratch Matroska file: an encode ffmpeg
-/// wrote, or the copy of a carry or a pass
+/// ref. `scratch_matroska` says whether the file is a scratch Matroska
+/// file: an encode ffmpeg wrote, or the copy of a carry or a pass
 #[expect(
     clippy::too_many_arguments,
     reason = "one caller hands over all a file has"
@@ -180,7 +176,6 @@ fn file_args(
     input: &MediaInfo,
     own: Option<&MediaInfo>,
     moved_ms: &[(TrackRef, i64)],
-    disabled: &[TrackRef],
     scratch_matroska: bool,
 ) {
     for (kind, keep_flag, none_flag) in [
@@ -217,12 +212,6 @@ fn file_args(
 
     for track in tracks {
         track_edit_args(args, track);
-        if disabled.contains(&track.track_ref()) {
-            args.extend([
-                "--track-enabled-flag".into(),
-                format!("{}:0", track.id).into(),
-            ]);
-        }
         let moved = moved_ms
             .iter()
             .find(|(moved, _)| *moved == track.track_ref());
@@ -469,7 +458,7 @@ mod tests {
 
     /// The arguments of a job that encodes nothing
     fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
-        args(spec, probes, &[], &[], &[], &[])
+        args(spec, probes, &[], &[], &[])
     }
 
     #[tokio::test]
@@ -872,7 +861,7 @@ mod tests {
         ]);
         s.extras = vec!["scratch.mka".into()];
 
-        let scratch = args(&s, from_ref(&probe()), &[1], &[], &[], &[]);
+        let scratch = args(&s, from_ref(&probe()), &[1], &[], &[]);
         let block = [
             "--no-chapters",
             "--no-attachments",

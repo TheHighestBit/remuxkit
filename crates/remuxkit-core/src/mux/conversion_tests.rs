@@ -21,7 +21,7 @@ use super::tests::{annex_b, film, kept, run};
 use super::{BareHevc, IvfFile, Mux, MuxError, MuxedTrack, Source};
 use crate::copy::{self, Rewrite};
 use crate::dovi::{Conversion, Nal, NalBuf, ObuBuf, StreamFormat, TemporalUnitBuf, shown};
-use crate::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile, extract};
+use crate::extract::{SourceContainer, SourceExtraction, TrackExtraction, extract};
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, RpuSource, TrackSync};
 use crate::testing::av1::{
     DynamicHdrAv1Source, hdr10plus_obu, matroska_av1, rpu_level1_average, rpu_obu,
@@ -661,7 +661,6 @@ fn a_converted_tracks_extraction_is_the_extraction_of_the_output() {
             number: 1,
             label: "0".to_owned(),
             path: of_output.clone(),
-            file: TrackFile::OfCodec,
         }],
         attachments: Vec::new(),
     };

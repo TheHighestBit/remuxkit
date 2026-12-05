@@ -111,19 +111,6 @@ pub(crate) struct TrackExtraction {
     /// The track as messages name it, such as `2` or `A0`
     pub(crate) label: String,
     pub(crate) path: PathBuf,
-    /// The kind of file `path` is
-    pub(crate) file: TrackFile,
-}
-
-/// The kind of file a track is extracted to
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrackFile {
-    /// The file format of the track's codec
-    OfCodec,
-    /// A Matroska file of the track alone, under the track's entry. Its
-    /// frames are as the source stores them, each at its time. mkvmerge
-    /// reads it in place of a track it would misread
-    Matroska,
 }
 
 /// An attachment to extract, and the file it goes to
@@ -279,14 +266,6 @@ fn extract_matroska_by(
         _ => false,
     };
     let tracks_left_out = left_out.iter().find(of_tracks).map(ToString::to_string);
-    // a track that goes into a Matroska file of its own goes as the source
-    // stores it, under the entry the source has
-    let as_stored = |request: &&TrackExtraction| request.file == TrackFile::Matroska;
-    let as_stored: Vec<u64> = (extraction.tracks.iter())
-        .filter(as_stored)
-        .map(|request| request.number)
-        .collect();
-    reader.keep_encodings(&as_stored);
 
     let mut checked = Vec::with_capacity(extraction.tracks.len());
     let mut taken: Vec<(String, PathBuf)> = Vec::new();
@@ -308,13 +287,7 @@ fn extract_matroska_by(
         // the reader undoes the encodings it can, and its entry then names
         // none. One that is left names what the reader cannot undo
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        checked.push(check_track(
-            request,
-            entry.data(),
-            &track,
-            decoder,
-            &mut taken,
-        )?);
+        checked.push(check_track(request, &track, decoder, &mut taken)?);
     }
 
     let mut attached = Vec::with_capacity(extraction.attachments.len());
@@ -396,13 +369,12 @@ fn take_attachment_path(
     take_paths(taken, &name, std::slice::from_ref(&request.path))
 }
 
-/// `request`, a track whose entry's data is `entry`, checked for its file.
-/// The entry gives `track`. `decoder` is of the encodings the reader left
-/// on it, which its file's format has to undo itself. The paths it takes
-/// go into `taken`. Fails for a codec with no file format
+/// `request`, a track of the entry `track` gives, checked for its file.
+/// `decoder` is of the encodings the reader left on it, which its file's
+/// format has to undo itself. The paths it takes go into `taken`. Fails for
+/// a codec with no file format
 fn check_track(
     request: &TrackExtraction,
-    entry: &[u8],
     track: &SourceTrack,
     decoder: Decoder,
     taken: &mut Vec<(String, PathBuf)>,
@@ -411,20 +383,7 @@ fn check_track(
         track: request.label.clone(),
         reason,
     };
-    let framing = match request.file {
-        TrackFile::OfCodec => Framing::of(track, &decoder, &request.path).map_err(refused)?,
-        // the rule of when the frames came decoded under an entry that
-        // declared encodings. The reader gives such a track as it is
-        // stored, under its entry, so the rule is the job's alone now
-        TrackFile::Matroska if !track.encodings.is_empty() => {
-            return Err(refused(
-                "is encoded, and goes into no Matroska file of its own".to_owned(),
-            ));
-        }
-        TrackFile::Matroska => Framing::Matroska {
-            entry: entry.to_vec(),
-        },
-    };
+    let framing = Framing::of(track, &decoder, &request.path).map_err(refused)?;
     let files = framing.files(&request.path);
     take_paths(taken, &format!("track {}", request.label), &files)?;
 
@@ -492,7 +451,7 @@ impl TrackWriter {
         };
         let track = SourceTrack::from_entry(entry.data())?;
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        let mut checked = check_track(request, entry.data(), &track, decoder, &mut Vec::new())?;
+        let mut checked = check_track(request, &track, decoder, &mut Vec::new())?;
         if let Framing::Ivf(header, _) = &mut checked.framing {
             *header = match ivf_steps {
                 IvfSteps::OfTheTrack => *header,

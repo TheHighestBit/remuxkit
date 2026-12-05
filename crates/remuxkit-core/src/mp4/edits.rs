@@ -9,7 +9,8 @@ const NORMAL_RATE: i32 = 0x1_0000;
 pub(crate) enum EditList {
     /// No `elst`, or one without entries
     Absent,
-    /// One media edit at rate 1
+    /// One media edit at rate 1. Media edits that play the media on, each
+    /// from where the one before it ends, are one (`played_on`)
     Media(MediaEdit),
     /// An empty edit, then one media edit at rate 1
     Delayed {
@@ -60,8 +61,21 @@ struct Edit {
     media_rate: i32,
 }
 
+/// The timescales an edit list is read in
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Timescales {
+    /// From `mvhd`. Never 0
+    pub(super) movie: u32,
+    /// From `mdhd`. Never 0
+    pub(super) media: u32,
+}
+
 /// The edit list in the body of an `elst`
-pub(super) fn parse_elst(body: &[u8], path: &BoxPath) -> Result<EditList, Mp4Error> {
+pub(super) fn parse_elst(
+    body: &[u8],
+    path: &BoxPath,
+    timescales: Timescales,
+) -> Result<EditList, Mp4Error> {
     let mut fields = Fields::new(body, path);
     let (version, _) = fields.version_and_flags()?;
     let count = fields.u32()?;
@@ -85,12 +99,12 @@ pub(super) fn parse_elst(body: &[u8], path: &BoxPath) -> Result<EditList, Mp4Err
         })
         .collect();
 
-    Ok(edit_list_from(&edits))
+    Ok(edit_list_from(&edits, timescales))
 }
 
 /// The shape of `edits`. mkvmerge skips the entries it cannot apply, and
 /// times the rest (`r_qtmp4.cpp:2685-2788`). The clock refuses them instead
-fn edit_list_from(edits: &[Edit]) -> EditList {
+fn edit_list_from(edits: &[Edit], timescales: Timescales) -> EditList {
     let (empty, media) = match edits {
         [] => return EditList::Absent,
         [first, rest @ ..] if first.media_time == -1 => (Some(first), rest),
@@ -119,7 +133,10 @@ fn edit_list_from(edits: &[Edit]) -> EditList {
             segment_duration: edit.segment_duration,
             media_time: edit.media_time as u64,
         },
-        several => return EditList::Unsupported(EditRefusal::SeveralMediaEdits(several.len())),
+        several => match played_on(several, timescales) {
+            Some(media) => media,
+            None => return EditList::Unsupported(EditRefusal::SeveralMediaEdits(several.len())),
+        },
     };
 
     match empty {
@@ -129,6 +146,38 @@ fn edit_list_from(edits: &[Edit]) -> EditList {
         },
         None => EditList::Media(media),
     }
+}
+
+/// `edits`, media edits at rate 1, as one media edit, where each edit
+/// starts the media where the one before it ends. An edit ends at its media
+/// time and its segment duration. The segment duration is in the movie's
+/// timescale, so it is rounded to one of its ticks. A start less than one
+/// such tick from that end follows on. `None` where an edit leaves a gap
+/// or plays media twice, and where an edit ahead of the last plays the
+/// media to its end
+fn played_on(edits: &[Edit], timescales: Timescales) -> Option<MediaEdit> {
+    let movie = i128::from(timescales.movie);
+    let media = i128::from(timescales.media);
+    // both ends in ticks of the media times the movie's timescale, where a
+    // tick of the movie's timescale is `media`
+    let follows = |pair: &[Edit]| {
+        let [edit, next] = pair else {
+            return false;
+        };
+        let ends = i128::from(edit.media_time) * movie + i128::from(edit.segment_duration) * media;
+        let starts = i128::from(next.media_time) * movie;
+        edit.segment_duration != 0 && (starts - ends).abs() < media
+    };
+    let last = edits.last()?;
+    let segment_duration = match last.segment_duration {
+        0 => 0,
+        _ => (edits.iter()).fold(0u64, |sum, edit| sum.saturating_add(edit.segment_duration)),
+    };
+
+    (edits.windows(2).all(follows)).then_some(MediaEdit {
+        segment_duration,
+        media_time: edits[0].media_time as u64,
+    })
 }
 
 #[cfg(test)]
@@ -141,6 +190,16 @@ mod tests {
             media_time,
             media_rate: NORMAL_RATE,
         }
+    }
+
+    /// A movie of milliseconds and media of 24 ticks a second
+    const MILLIS_AND_24: Timescales = Timescales {
+        movie: 1000,
+        media: 24,
+    };
+
+    fn edit_list_from(edits: &[Edit]) -> EditList {
+        super::edit_list_from(edits, MILLIS_AND_24)
     }
 
     #[test]
@@ -196,6 +255,85 @@ mod tests {
         assert_eq!(
             refused(&[slow_empty, edit(600, 0)]),
             EditRefusal::Rate(0x8000),
+        );
+    }
+
+    /// Media edits that play the media on, each from where the one before
+    /// it ends, are one media edit from the first one's media time. Its
+    /// segment is all of theirs. 500 ms at 24 ticks a second is 12 ticks
+    #[test]
+    fn media_edits_that_play_the_media_on_are_one_media_edit() {
+        let joined = |segment_duration, media_time| {
+            EditList::Media(MediaEdit {
+                segment_duration,
+                media_time,
+            })
+        };
+
+        assert_eq!(
+            edit_list_from(&[edit(500, 2), edit(500, 14), edit(1000, 26)]),
+            joined(2000, 2),
+        );
+        assert_eq!(
+            edit_list_from(&[edit(10, -1), edit(500, 2), edit(500, 14)]),
+            EditList::Delayed {
+                empty: 10,
+                media: MediaEdit {
+                    segment_duration: 1000,
+                    media_time: 2,
+                },
+            },
+        );
+        // a last edit that plays the media to its end makes one that does
+        assert_eq!(edit_list_from(&[edit(500, 2), edit(0, 14)]), joined(0, 2));
+    }
+
+    /// The segment of an edit is rounded to a tick of the movie's
+    /// timescale. 10 frames of 1001 ticks of 24000 a second last 250.25
+    /// ticks of 600 a second
+    #[test]
+    fn a_start_less_than_one_tick_of_the_movie_from_the_edit_before_follows_on() {
+        let timescales = Timescales {
+            movie: 600,
+            media: 24_000,
+        };
+        let shape = |edits: &[Edit]| super::edit_list_from(edits, timescales);
+        let media_edit = |segment_duration| {
+            EditList::Media(MediaEdit {
+                segment_duration,
+                media_time: 0,
+            })
+        };
+
+        assert_eq!(shape(&[edit(250, 0), edit(250, 10_010)]), media_edit(500));
+        assert_eq!(shape(&[edit(251, 0), edit(250, 10_010)]), media_edit(501));
+        // one tick of the movie, 40 of the media, is not a rounding
+        assert_eq!(
+            shape(&[edit(250, 0), edit(250, 10_040)]),
+            EditList::Unsupported(EditRefusal::SeveralMediaEdits(2)),
+        );
+        assert_eq!(
+            shape(&[edit(250, 0), edit(250, 9_960)]),
+            EditList::Unsupported(EditRefusal::SeveralMediaEdits(2)),
+        );
+    }
+
+    /// An edit that leaves out media, plays media twice, or plays the
+    /// media to its end ahead of another edit keeps the list refused
+    #[test]
+    fn media_edits_with_a_gap_or_an_overlap_stay_refused() {
+        let refused = EditList::Unsupported(EditRefusal::SeveralMediaEdits(2));
+
+        // a gap of one tick of the media
+        assert_eq!(edit_list_from(&[edit(500, 2), edit(500, 15)]), refused);
+        // an overlap of one tick
+        assert_eq!(edit_list_from(&[edit(500, 2), edit(500, 13)]), refused);
+        // the same media again
+        assert_eq!(edit_list_from(&[edit(500, 2), edit(500, 2)]), refused);
+        assert_eq!(edit_list_from(&[edit(0, 2), edit(500, 2)]), refused);
+        assert_eq!(
+            edit_list_from(&[edit(500, 2), edit(500, 14), edit(500, 27)]),
+            EditList::Unsupported(EditRefusal::SeveralMediaEdits(3)),
         );
     }
 }

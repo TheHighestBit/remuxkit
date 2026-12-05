@@ -6,7 +6,7 @@ use muxkit::{BlockTimes, Packet, TrackEntry};
 use super::MuxError;
 use super::conversion::failed;
 use crate::dovi::{Failure, retime_ivf_frames};
-use crate::extract::{ExtractError, IvfSteps, TrackExtraction, TrackFile, TrackWriter};
+use crate::extract::{ExtractError, IvfSteps, TrackExtraction, TrackWriter};
 
 /// The CodecID of an AV1 track
 const AV1_CODEC_ID: &[u8] = b"V_AV1";
@@ -72,7 +72,6 @@ impl Tap {
             number: entry.number().unwrap_or_default(),
             label: label.to_owned(),
             path: path.to_owned(),
-            file: TrackFile::OfCodec,
         };
 
         Ok(Tap {

@@ -57,8 +57,8 @@ fn flac() -> Intents {
 /// Runs with MKVToolNix in tools/. ffmpeg's QuickTime file states the
 /// languages of its tracks in Macintosh codes, which remuxkit's MP4 reader
 /// does not read. The probe reads English. An encode of the sound states
-/// the probe's language, as mkvmerge's route wrote it, and the job
-/// verifies clean
+/// the probe's language, as every track of an MP4 file does whose entry
+/// states none, and the job verifies clean
 #[tokio::test]
 async fn an_encode_of_a_quicktime_tracks_sound_states_the_language_the_probe_reads() {
     let Some(tools) = whole_job_tools() else {

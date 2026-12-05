@@ -85,8 +85,9 @@ pub(super) fn baking(
     let fed_number = number_in_its_file(probe, &video.common)?;
     let fed_path = spec.source_path(track.source)?;
     // the chain's one pass is the carry or the patch
-    let rewritten =
-        (!chain.passes.is_empty()).then(|| chain.rewritten(graph, fed_path, fed_number));
+    let fed_format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Matroska);
+    let rewritten = (!chain.passes.is_empty())
+        .then(|| chain.rewritten(graph, fed_path, fed_format, fed_number));
     let format = bake.stream_format();
     let into_extraction = (chain.extraction.clone()).filter(|_| rewritten.is_none());
     let stream = match &into_extraction {

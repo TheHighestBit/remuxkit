@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::encode::Encodes;
-use super::mux::{muxes, taken_from_its_file};
+use super::mux::{NotForTheMuxer, muxes, taken_from_its_file};
 use super::mux_bakes::bakes;
 use super::rewrite::fed_encodings;
 use super::transform::Rewritten;
@@ -20,7 +20,14 @@ use crate::spec::{
 };
 
 /// Whether remuxkit's muxer runs the encodes of `spec`, where it writes
-/// the output. `probes` holds the probe of each source.
+/// the output (`encode_not_run`)
+pub(super) fn runs_encodes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
+    encode_not_run(spec, probes).is_none()
+}
+
+/// The first encode of `spec` that remuxkit's muxer does not run, where it
+/// writes the output. `probes` holds the probe of each source. `None` where
+/// the muxer runs every encode of the job.
 ///
 /// The mux feeds each fed track to its ffmpeg as the reader of the track's
 /// file reads it. It feeds the track of every kept encode, and of every
@@ -34,7 +41,7 @@ use crate::spec::{
 /// step. A bake encodes in a step of its own, and the mux reads its stream
 /// (`mux_bakes`). The mux reads the track of a kept bake too, for the
 /// bake's carry and its move. So the track's file counts as a fed track's
-pub(super) fn runs_encodes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
+pub(super) fn encode_not_run(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<NotForTheMuxer> {
     let encoded = spec
         .transforms
         .iter()
@@ -43,11 +50,11 @@ pub(super) fn runs_encodes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
         let sound = t.intents.audio_encode().is_some();
         let fed = spec.new_file_keeps(t.track) || (sound && extracted(spec, t.track));
         if fed && !fed_from_its_file(probes, t.track.base()) {
-            return false;
+            return Some(NotForTheMuxer::Encode { track: t.track });
         }
     }
 
-    one_gpu_encoder(spec, probes)
+    (!one_gpu_encoder(spec, probes)).then_some(NotForTheMuxer::TwoGpuEncoders)
 }
 
 /// Whether `spec` extracts `track` as a file of its own

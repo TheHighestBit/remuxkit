@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use muxkit::id;
 
 use super::test_streams::entry;
-use super::{ExtractError, SourceExtraction, TrackExtraction, TrackFile, extract};
+use super::{ExtractError, SourceExtraction, TrackExtraction, extract};
 use crate::testing::{Element, cluster, matroska, simple_block};
 
 /// A subtitle track of one line at the start of a file of 4000 clusters of
@@ -46,7 +46,6 @@ fn extraction_of_track_1(dir: &std::path::Path) -> SourceExtraction {
             number: 1,
             label: "0".to_owned(),
             path: dir.join("out.srt"),
-            file: TrackFile::OfCodec,
         }],
         ..SourceExtraction::default()
     }
@@ -113,7 +112,6 @@ fn extracted_lines(source: &[u8]) -> (String, Vec<String>) {
             number: 2,
             label: "1".to_owned(),
             path: dir.path().join("out.srt"),
-            file: TrackFile::OfCodec,
         }],
         ..SourceExtraction::default()
     };
@@ -252,7 +250,6 @@ fn a_frame_that_does_not_inflate_names_its_track_by_its_label() {
             number: 1,
             label: "0".to_owned(),
             path: dir.path().join("out.srt"),
-            file: TrackFile::OfCodec,
         }],
         ..SourceExtraction::default()
     };
@@ -291,7 +288,6 @@ fn an_entry_that_does_not_read_costs_its_track_alone_and_says_why() {
             number,
             label: (number - 1).to_string(),
             path: dir.path().join(name),
-            file: TrackFile::OfCodec,
         }],
         ..SourceExtraction::default()
     };

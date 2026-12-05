@@ -1,6 +1,5 @@
 use std::slice::from_ref;
 
-use crate::mp4::CarryEditRefusal;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
@@ -15,13 +14,11 @@ use crate::spec::{
 use crate::testing::{
     as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_bake_facts,
     mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_pass_facts, plan_context,
-    wide_pq_dolby_vision,
+    read_as_mp4, wide_pq_dolby_vision,
 };
 use crate::warnings::{Warning, warnings};
 
 const VIDEO: TrackRef = TrackRef::input(0);
-
-const MP4: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
 /// A Matroska file whose track 0 is `video` as 3840 by 2160 pixels at 10
 /// bits, and whose track 1 is audio. `edit` changes the video track
@@ -50,7 +47,7 @@ fn profile_7() -> MediaInfo {
 }
 
 fn in_mp4(mut probe: MediaInfo) -> MediaInfo {
-    probe.container.format = Some(MP4.to_owned());
+    read_as_mp4(&mut probe);
     probe
 }
 
@@ -871,8 +868,18 @@ fn a_bake_needs_both_layers_in_the_frames() {
         let composed = choosing(encode, FelUse::Composed);
         let set = encoded_to(composed, DvTarget::Profile81);
         assert_eq!(refused(&profile_7(), set), from_ref(&error), "{codec}");
-        let from_mp4 = refused(&in_mp4(baked_by_default()), encoded(composed));
-        assert_eq!(from_mp4, from_ref(&error), "{codec}");
+        // the reader of an MP4 file says so itself
+        let no_layer = Mp4Refusal::NoEnhancementLayer;
+        let facts = Mp4Facts {
+            bake: Mp4Answer::Refused(no_layer),
+            ..mp4_carry_facts()
+        };
+        let from_mp4 = refused(&baked_by_default_in_mp4(facts), encoded(composed));
+        let refused_by_the_reader = SpecError::BakeMp4Refused {
+            track: VIDEO,
+            refusal: no_layer,
+        };
+        assert_eq!(from_mp4, [refused_by_the_reader], "{codec}");
     }
 }
 
@@ -1197,26 +1204,15 @@ fn a_removal_beside_an_encode_the_carry_refuses_is_checked_as_out_of_matroska() 
         ..removed_rpus.clone()
     };
     let no_hdr10plus = SpecError::NoHdr10Plus { track: VIDEO };
-    // the reader refuses the first track the pass too
-    let moved_start = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
-    let refused_by_reader = [
-        (
-            Mp4Refusal::NotHevcOrAv1,
-            Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1),
-            SpecError::TransformMp4Refused {
-                track: VIDEO,
-                refusal: Mp4Refusal::NotHevcOrAv1,
-            },
-        ),
-        (
-            moved_start,
-            Mp4Answer::Served,
-            SpecError::TransformMp4CarryRefused {
-                track: VIDEO,
-                refusal: moved_start,
-            },
-        ),
-    ];
+    // the reader refuses the track the pass too
+    let refused_by_reader = [(
+        Mp4Refusal::NotHevcOrAv1,
+        Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1),
+        SpecError::TransformMp4Refused {
+            track: VIDEO,
+            refusal: Mp4Refusal::NotHevcOrAv1,
+        },
+    )];
     for (refusal, pass, error) in refused_by_reader {
         let mut mp4 = in_mp4(pq());
         let Track::Video(video) = &mut mp4.tracks[0] else {

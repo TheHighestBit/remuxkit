@@ -30,6 +30,7 @@ mod object_type {
     pub(super) const MPEG2_AAC_FIRST: u8 = 0x66;
     pub(super) const MPEG2_AAC_LAST: u8 = 0x68;
     pub(super) const MPEG2_AUDIO: u8 = 0x69;
+    pub(super) const MPEG1_VIDEO: u8 = 0x6A;
     pub(super) const MPEG1_AUDIO: u8 = 0x6B;
     pub(super) const JPEG: u8 = 0x6C;
     pub(super) const DTS: u8 = 0xA9;
@@ -340,6 +341,9 @@ fn video_codec(entry: &SampleEntry, visual: &VisualFields) -> Result<Codec, Entr
                 object_type::MPEG2_VIDEO_FIRST..=object_type::MPEG2_VIDEO_LAST => {
                     Codec::new("V_MPEG2", stream.specific_info.map(<[u8]>::to_vec))
                 }
+                object_type::MPEG1_VIDEO => {
+                    Codec::new("V_MPEG1", stream.specific_info.map(<[u8]>::to_vec))
+                }
                 // ffmpeg writes MJPEG into an `.mp4` so
                 object_type::JPEG => Codec::new("V_MJPEG", None),
                 _ => return Err(unknown_object_type(entry, stream)),
@@ -364,10 +368,72 @@ fn video_codec(entry: &SampleEntry, visual: &VisualFields) -> Result<Codec, Entr
             let header = bitmap_info_header(visual.width, visual.height, visual.depth, compression);
             Codec::new("V_MS/VFW/FOURCC", Some(header))
         }
-        _ => return Err(EntryRefusal::UnknownEntry(entry.fourcc)),
+        // mkvmerge writes Sorenson Video 1 so (`r_qtmp4.cpp:1873-1878`)
+        _ if matches!(&lowercase(entry.fourcc), b"svq1" | b"svqi") => {
+            let header = bitmap_info_header(visual.width, visual.height, visual.depth, *b"SVQ1");
+            Codec::new("V_MS/VFW/FOURCC", Some(header))
+        }
+        _ if named_by_mkvmerge(entry) => {
+            return Err(EntryRefusal::UnknownEntry(entry.fourcc));
+        }
+        // mkvmerge writes any other entry so, as a QuickTime description.
+        // The whole picture is written where the entry's `clap` crops it
+        _ => Codec::new("V_QUICKTIME", Some(entry.whole_box())),
     };
 
     Ok(codec)
+}
+
+/// The object types of an `esds` that decide the codec mkvmerge writes a
+/// visual entry under, ahead of the entry's type (`codec.cpp:341-359`)
+const OBJECT_TYPES_MKVMERGE_NAMES: &[u8] = &[
+    object_type::MPEG4_VISUAL,
+    object_type::MPEG4_AUDIO,
+    0x60,
+    0x61,
+    0x62,
+    0x63,
+    0x64,
+    0x65,
+    0x66,
+    0x67,
+    0x68,
+    0x69,
+    object_type::MPEG1_VIDEO,
+    object_type::MPEG1_AUDIO,
+    object_type::DTS,
+    0xDD,
+    object_type::VOBSUB,
+];
+
+/// Whether mkvmerge writes the visual entry `entry` under a CodecID of a
+/// codec it names, where the reader has no row for the entry. Its codec is
+/// named by the object type of its `esds`, or by its type in any case
+/// (`codec.cpp:136-154`). Such an entry is refused. mkvmerge writes the
+/// rest as `V_QUICKTIME`
+fn named_by_mkvmerge(entry: &SampleEntry) -> bool {
+    let of_esds = elementary_stream(entry)
+        .is_ok_and(|stream| OBJECT_TYPES_MKVMERGE_NAMES.contains(&stream.object_type));
+    let named = match &lowercase(entry.fourcc) {
+        // MPEG-1 and MPEG-2, MPEG-4 part 2, AVC, HEVC, AV1 and ProRes
+        b"mpeg" | b"mpg1" | b"mpg2" | b"mpgv" | b"mp1v" | b"mp2v" | b"h262" => true,
+        [b'm', b'1' | b'2', b'v', _] => true,
+        b"3iv2" | b"xvid" | b"xvix" | b"divx" | b"dx50" | b"fmp4" | b"mp4v" => true,
+        [b'a', b'v', b'c', _] | b"h264" | b"x264" => true,
+        b"hevc" | b"hvc1" | b"hev1" | b"h265" | b"x265" | b"dvh1" | b"dvhe" => true,
+        b"av01" | b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" => true,
+        // VP8 and VP9
+        [b'v', b'p', b'8' | b'9', digit] => digit.is_ascii_digit(),
+        b"vp09" => true,
+        _ => false,
+    };
+
+    of_esds || named
+}
+
+/// The four letters of `fourcc`, each in lower case
+fn lowercase(fourcc: FourCc) -> [u8; 4] {
+    fourcc.0.map(|letter| letter.to_ascii_lowercase())
 }
 
 /// The CodecID and CodecPrivate of a sound sample entry. `first` is the
@@ -493,12 +559,6 @@ fn unknown_object_type(entry: &SampleEntry, stream: ElementaryStream) -> EntryRe
         entry: entry.fourcc,
         object_type: stream.object_type,
     }
-}
-
-/// The object type of the `esds` among the boxes of the sample entry
-/// `entry`. `None` without one, and for one cut short
-pub(crate) fn esds_object_type(entry: &SampleEntry) -> Option<u8> {
-    parse_esds(entry.child(b"esds")?).map(|stream| stream.object_type)
 }
 
 /// The stream an entry's `esds` describes

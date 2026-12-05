@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -318,6 +318,9 @@ pub(crate) struct SampleTables {
     sync: Option<Vec<u32>>,
     random_access: Vec<GroupRun>,
     chunk_runs: Vec<ChunkRun>,
+    /// The sample descriptions the runs of `stsc` name, from 1, each once
+    /// and in order
+    descriptions: Vec<u32>,
     sizes: SampleSizes,
     /// From `stco` or `co64`: where each chunk starts in the file
     chunks: Vec<u64>,
@@ -361,6 +364,12 @@ pub(crate) struct Sample {
 }
 
 impl SampleTables {
+    /// The sample descriptions the runs of `stsc` name, from 1, each once
+    /// and in order
+    pub(super) fn descriptions(&self) -> &[u32] {
+        &self.descriptions
+    }
+
     /// The samples the track has: the least of the counts its tables give
     pub(crate) fn count(&self) -> u32 {
         self.count
@@ -383,11 +392,6 @@ impl SampleTables {
     /// their own in a `trun`. A file holds no more of them than its length
     pub(super) fn alike_bytes(&self) -> u64 {
         self.alike_bytes
-    }
-
-    /// Whether the sizes come from `stz2`
-    pub(crate) fn has_compact_sizes(&self) -> bool {
-        matches!(self.sizes, SampleSizes::Packed { .. })
     }
 
     /// The size `stsz` gives every sample, when it gives them one
@@ -1053,7 +1057,9 @@ pub(super) fn parse_stbl(stbl: &Container, file_length: u64) -> Result<SampleTab
         Some(body) => parse_stss(body, &path.child(b"stss"))?,
         None => None,
     };
-    let chunk_runs = parse_stsc(stbl.required(b"stsc")?, &path.child(b"stsc"))?;
+    let stsc = stbl.required(b"stsc")?;
+    let chunk_runs = parse_stsc(stsc, &path.child(b"stsc"))?;
+    let descriptions = stsc_descriptions(stsc, &path.child(b"stsc"))?;
     let sizes = match (stbl.first(b"stsz"), stbl.first(b"stz2")) {
         (Some(body), _) => parse_stsz(body, &path.child(b"stsz"))?,
         (None, Some(body)) => parse_stz2(body, &path.child(b"stz2"))?,
@@ -1072,6 +1078,7 @@ pub(super) fn parse_stbl(stbl: &Container, file_length: u64) -> Result<SampleTab
         sync,
         random_access,
         chunk_runs,
+        descriptions,
         sizes,
         chunks,
         count: 0,
@@ -1180,6 +1187,15 @@ fn parse_stsc(body: &[u8], path: &BoxPath) -> Result<Vec<ChunkRun>, Mp4Error> {
     }
 
     Ok(runs)
+}
+
+/// The sample descriptions the runs of an `stsc` name, each once and in
+/// order
+fn stsc_descriptions(body: &[u8], path: &BoxPath) -> Result<Vec<u32>, Mp4Error> {
+    let runs = table_entries(body, path, 12)?.as_chunks::<12>().0.iter();
+    let named: BTreeSet<u32> = runs.map(|run| u32_at(run, 8)).collect();
+
+    Ok(named.into_iter().collect())
 }
 
 fn parse_stsz(body: &[u8], path: &BoxPath) -> Result<SampleSizes, Mp4Error> {

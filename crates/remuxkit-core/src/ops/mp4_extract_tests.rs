@@ -3,14 +3,15 @@ use std::path::{Path, PathBuf};
 use super::Step;
 use super::extract::nodes;
 use super::tests::run_clean;
+use crate::changes::changes;
 use crate::extract::{SourceContainer, SourceExtraction};
 use crate::mp4::{EntryRefusal, FourCc, Refusal};
 use crate::probe::{
-    self, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, Track, TrackKind, UnreadByMkvmerge,
+    self, LeftOut, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, Track, TrackKind, Uncarried,
 };
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, ExtractRef, Extraction, Intents, RemuxSpec,
-    SpecError, TrackRef, TrackTransform, VideoIntents,
+    SpecError, SubtitleIntents, TrackRef, TrackSync, TrackTransform, VideoIntents,
 };
 use crate::testing::{
     attachment, audio, dev_tools, ffmpeg_to_file, info, mp4_extraction_facts, plan_context, probed,
@@ -74,7 +75,7 @@ fn primed_with_text(dir: &Path) -> PathBuf {
 
 /// The extraction step of the tracks `spec` extracts from its input
 fn extraction_step(spec: &RemuxSpec, probe: &MediaInfo) -> SourceExtraction {
-    let found = nodes(spec, std::slice::from_ref(probe), 0, &[], &[]);
+    let found = nodes(spec, std::slice::from_ref(probe), 0, &[]);
     let [node] = &found[..] else {
         panic!("one step, got {}", found.len());
     };
@@ -194,9 +195,12 @@ fn an_mp4_track_the_reader_refuses_is_refused_by_its_reason() {
             refusal: encrypted
         }])
     );
-    // the track's row says why it has no extraction
-    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    // the track's row says why it has no extraction. A job that keeps the
+    // track names it in its refusal alone
+    let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mp4", Destination::Untouched);
     assert_eq!(refused_extractions(&spec, &probe), [(TEXT, encrypted)]);
+    let remuxed = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    assert_eq!(refused_extractions(&remuxed, &probe), []);
 
     // ffmpeg reads an encoded track, which then extracts
     let mut ulaw = probe.clone();
@@ -242,10 +246,13 @@ fn an_mp4_track_the_reader_refuses_is_refused_by_its_reason() {
     );
 }
 
+/// A kept WebVTT track is left out of the output, and the warning that
+/// says so is the one that names it. Its extraction's refusal shows only
+/// in a job that extracts it
 #[test]
-fn a_kept_track_mkvmerge_leaves_out_is_named_by_that_warning_alone() {
+fn a_kept_track_the_output_leaves_out_is_named_by_that_warning_alone() {
     let web_vtt = Mp4Facts {
-        unread_by_mkvmerge: Some(UnreadByMkvmerge::WebVtt),
+        uncarried: Some(Uncarried::WebVtt),
         ..Mp4Facts::refused(Mp4Refusal::Entry(EntryRefusal::WebVtt))
     };
     let probe = mp4_with_subtitles(web_vtt);
@@ -257,15 +264,19 @@ fn a_kept_track_mkvmerge_leaves_out_is_named_by_that_warning_alone() {
     let left_out = Warning::Mp4TrackLeftOut {
         track: TEXT,
         kind: TrackKind::Subtitle,
-        unread: UnreadByMkvmerge::WebVtt,
+        reason: LeftOut::Uncarried(Uncarried::WebVtt),
     };
     assert_eq!(about_text, [&left_out]);
 
-    // left out of the output, its extraction's refusal shows
+    // dropped, nothing is said of it
     let mut dropped = spec.clone();
     dropped.select_tracks(&[VIDEO, AUDIO]).unwrap();
+    assert_eq!(refused_extractions(&dropped, &probe), []);
+    // a job that extracts it is told that it cannot be
+    let mut extracting = dropped.clone();
+    extracting.extracts = vec![Extraction::track(TEXT, "in.vtt")];
     let refusal = Mp4Refusal::Entry(EntryRefusal::WebVtt);
-    assert_eq!(refused_extractions(&dropped, &probe), [(TEXT, refusal)]);
+    assert_eq!(refused_extractions(&extracting, &probe), [(TEXT, refusal)]);
 }
 
 #[test]
@@ -342,43 +353,6 @@ fn an_extracted_video_that_starts_ahead_of_the_output_is_warned_of_its_delay() {
     assert_eq!(delayed(&spec, &probe), []);
 }
 
-/// The tracks the warnings of `spec` name as extracted with times moved by
-/// ffprobe's starts
-fn moved_by_ffprobe(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<TrackRef> {
-    let found = warnings(spec, &plan_context(probe));
-
-    (found.into_iter())
-        .filter_map(|warning| match warning {
-            Warning::Mp4ExtractionMovedByFfprobe { track, .. } => Some(track),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn an_extraction_beside_a_track_the_reader_does_not_time_says_so() {
-    let mut probe = mp4_with_subtitles(mp4_extraction_facts(Mp4Answer::Served));
-    let untimed = Mp4Facts::refused(Mp4Refusal::Track(Refusal::SampleDescriptions(2)));
-    probe.tracks[1].common_mut().unwrap().mp4 = Some(untimed);
-    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
-    spec.extracts = vec![
-        Extraction::track(VIDEO, "out.hevc"),
-        Extraction::track(TEXT, "out.srt"),
-    ];
-
-    // the bare stream holds no times
-    assert_eq!(moved_by_ffprobe(&spec, &probe), [TEXT]);
-
-    // without the untimed track, the move is the reader's
-    let mut without_audio = spec.clone();
-    without_audio.select_tracks(&[VIDEO, TEXT]).unwrap();
-    assert_eq!(moved_by_ffprobe(&without_audio, &probe), []);
-
-    // a file the reader times whole
-    let timed = mp4_with_subtitles(mp4_extraction_facts(Mp4Answer::Served));
-    assert_eq!(moved_by_ffprobe(&spec, &timed), []);
-}
-
 /// ffmpeg names an MPEG audio track of an MP4 MP3, whatever its layer.
 /// The reader takes the layer from the frames. An MPEG-1 layer 2 track
 /// extracts to an MP2 file, and verify expects the codec its CodecID names
@@ -401,4 +375,68 @@ async fn an_mp2_track_of_an_mp4_is_extracted_and_verifies() {
         dir.path().join("in.mp2"),
     )];
     run_clean(&tools, &spec).await;
+}
+
+/// The facts of a TTML track, which the output leaves out
+fn ttml_facts() -> Mp4Facts {
+    Mp4Facts {
+        uncarried: Some(Uncarried::Ttml),
+        ..Mp4Facts::refused(Mp4Refusal::Entry(EntryRefusal::Ttml))
+    }
+}
+
+/// A track the output leaves out has no change listed: not the language
+/// the spec gives it, nor its sync. A track the output writes has its own
+#[test]
+fn a_track_the_output_leaves_out_has_no_change_listed() {
+    let probe = mp4_with_subtitles(ttml_facts());
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    for track in &mut spec.tracks {
+        track.language = Some("fr".to_owned());
+    }
+    spec.transforms = vec![TrackTransform {
+        track: TEXT,
+        intents: Intents::Subtitle(SubtitleIntents {
+            sync: Some(TrackSync {
+                shift_ms: 250,
+                stretch: None,
+            }),
+        }),
+    }];
+
+    let listed = changes(&spec, &plan_context(&probe));
+    let of = |track: TrackRef| listed.iter().filter(|c| c.track() == Some(track)).count();
+    assert_eq!(of(TEXT), 0, "{listed:?}");
+    assert_eq!(of(AUDIO), 1, "{listed:?}");
+}
+
+/// A job whose every kept track the output leaves out writes no file. It
+/// is refused before it starts, and the refusal says what each track is.
+/// So is such a job that extracts a track too
+#[test]
+fn a_job_whose_every_kept_track_is_left_out_is_refused() {
+    let probe = mp4_with_subtitles(ttml_facts());
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    spec.select_tracks(&[TEXT]).unwrap();
+
+    let refused = SpecError::NothingLeftToWrite {
+        left_out: vec![(TEXT, LeftOut::Uncarried(Uncarried::Ttml))],
+    };
+    assert_eq!(
+        refused.to_string(),
+        "nothing is left to write: track 2 is TTML, which remuxkit does not carry into Matroska"
+    );
+    assert_eq!(
+        spec.validate(&plan_context(&probe)),
+        Err(vec![refused.clone()])
+    );
+    let mut extracting = spec.clone();
+    extracting.extracts = vec![Extraction::track(AUDIO, "in.ac3")];
+    let errors = extracting.validate(&plan_context(&probe)).unwrap_err();
+    assert!(errors.contains(&refused), "{errors:?}");
+
+    // a track the output writes is enough
+    let mut with_audio = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    with_audio.select_tracks(&[AUDIO, TEXT]).unwrap();
+    assert_eq!(with_audio.validate(&plan_context(&probe)), Ok(()));
 }

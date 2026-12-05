@@ -845,9 +845,20 @@ pub fn mp4_extraction_facts(extraction: Mp4Answer) -> Mp4Facts {
         carry: refused,
         bake: refused,
         table_mismatch: None,
-        unread_by_mkvmerge: None,
-        mkvmerge_mislabel: None,
+        uncarried: None,
         enabled: true,
+        language_stated: true,
+    }
+}
+
+/// `probe` as the probe gives an MP4 file that remuxkit's MP4 reader reads.
+/// Each track keeps its number as its track_ID. A track without the
+/// reader's facts gets `mp4_extraction_facts` of a served extraction
+pub fn read_as_mp4(probe: &mut MediaInfo) {
+    probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    for common in probe.tracks.iter_mut().filter_map(Track::common_mut) {
+        let served = mp4_extraction_facts(Mp4Answer::Served);
+        common.mp4.get_or_insert(served);
     }
 }
 

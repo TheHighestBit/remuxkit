@@ -22,7 +22,7 @@ use super::{Step, mux};
 use crate::fel::bake::BakedIvf;
 use crate::mux::{BAKED_TRACK_NUMBER, BakedStream, Source};
 use crate::plan::{PlanContext, StepKind};
-use crate::probe::{FragmentedTrack, Hdr10Info, MediaInfo, Mp4Answer, Mp4Facts, UnreadByMkvmerge};
+use crate::probe::{FragmentedTrack, Hdr10Info, MediaInfo, Mp4Answer, Mp4Facts};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Edit, Extraction,
     FelUse, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoEncode,
@@ -585,8 +585,8 @@ fn the_carry_in_the_mux_takes_the_bakes_measurement_and_writes_the_metadata_file
 }
 
 /// The film of `film_in_mp4` beside a QuickTime text track, which the
-/// reader starts 100 ms before the video and the AAC. mkvmerge does not
-/// read such a track. remuxkit's muxer takes it
+/// reader starts 100 ms before the video and the AAC. remuxkit's muxer
+/// takes it
 fn mp4_beside_early_text() -> MediaInfo {
     let mut probe = film_in_mp4(0, 0);
     edit_video(&mut probe, |video| {
@@ -601,7 +601,6 @@ fn mp4_beside_early_text() -> MediaInfo {
     common.mp4 = Some(Mp4Facts {
         start_nanos: Some(-100_000_000),
         first_block_nanos: Some(-100_000_000),
-        unread_by_mkvmerge: Some(UnreadByMkvmerge::QuickTimeText),
         ..crate::testing::mp4_extraction_facts(Mp4Answer::Served)
     });
     probe.tracks.push(text);
@@ -612,8 +611,8 @@ fn mp4_beside_early_text() -> MediaInfo {
 /// The bake of an MP4 video is read by the mux by the track's track_ID. It
 /// writes its frames at the move the mux gives the file's kept tracks,
 /// which brings the earliest of them to 0. The AAC's priming starts it
-/// first. A kept track that mkvmerge does not read counts too. The baked
-/// track takes a UID drawn, since an MP4 track has none
+/// first. A kept track of QuickTime text counts too. The baked track takes
+/// a UID drawn, since an MP4 track has none
 #[test]
 fn the_bake_of_an_mp4_video_takes_the_move_of_every_kept_track() {
     let mut primed = film_in_mp4(0, -PRIMING_NANOS);

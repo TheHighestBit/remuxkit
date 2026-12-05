@@ -303,6 +303,9 @@ pub struct Mp4Track {
     pub samples: Vec<Mp4Sample>,
     /// The samples of each chunk, in order. The last count repeats
     pub chunk_sizes: Vec<u32>,
+    /// The sample description each chunk uses, from 1, in order. The last
+    /// repeats. None makes each chunk use the first
+    pub chunk_descriptions: Vec<u32>,
     /// `None` writes no `edts`
     pub edits: Option<Vec<Mp4Edit>>,
     /// Each `tref` child: its type and the track ids it names
@@ -348,6 +351,7 @@ impl Mp4Track {
             language: UNDETERMINED_LANGUAGE,
             samples,
             chunk_sizes: vec![1],
+            chunk_descriptions: Vec::new(),
             edits: None,
             references: Vec::new(),
             name: None,
@@ -532,18 +536,24 @@ impl Mp4Track {
         mp4_box(b"stbl", &boxes.concat())
     }
 
-    /// The `stsc`: a run for each change in the samples a chunk holds
+    /// The `stsc`: a run for each change in the samples a chunk holds, or
+    /// in the description it uses
     fn stsc(&self) -> Vec<u8> {
-        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        let mut descriptions = self.chunk_descriptions.iter().copied();
+        let mut description = 1;
         for (first_chunk, chunk) in (1u32..).zip(self.chunks()) {
             let size = chunk.len() as u32;
-            if runs.last().is_none_or(|&(_, last)| last != size) {
-                runs.push((first_chunk, size));
+            description = descriptions.next().unwrap_or(description);
+            let same = |&(_, last, used): &(u32, u32, u32)| last == size && used == description;
+            if !runs.last().is_some_and(same) {
+                runs.push((first_chunk, size, description));
             }
         }
 
-        // each run's chunks take sample description 1
-        let entry = |&(first_chunk, size): &(u32, u32)| words(&[first_chunk, size, 1]);
+        let entry = |&(first_chunk, size, description): &(u32, u32, u32)| {
+            words(&[first_chunk, size, description])
+        };
 
         mp4_full_box(b"stsc", 0, 0, &counted(runs.iter().map(entry)))
     }

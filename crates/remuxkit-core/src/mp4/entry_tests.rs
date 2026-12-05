@@ -151,8 +151,106 @@ fn each_video_entry_gives_its_codec_id_and_configuration() {
         object_type: 0x21,
     };
     assert_eq!(avc, expected);
-    let unknown = refusal_of(video(visual_entry(b"mjpa", 64, 48, &[])));
-    assert_eq!(unknown, EntryRefusal::UnknownEntry(FourCc(*b"mjpa")));
+}
+
+/// A visual entry of a name the table has no row for is written as
+/// mkvmerge writes it: `V_QUICKTIME`, its whole description the
+/// CodecPrivate. A sound entry of such a name is refused by it
+#[test]
+fn a_video_entry_of_no_row_is_a_quicktime_description_and_a_sound_one_is_refused() {
+    let made_up = visual_entry(b"zqx7", 64, 48, &[mp4_box(b"zcfg", &[1, 2, 3])]);
+    let entry = entry_of(video(made_up.clone())).unwrap();
+    assert_eq!(entry.codec_id, "V_QUICKTIME");
+    assert_eq!(entry.codec_private, Some(made_up));
+    let MediaFacts::Video(facts) = entry.media else {
+        panic!("video");
+    };
+    assert_eq!((facts.width, facts.height), (64, 48));
+
+    let sound = refusal_of(audio(stereo(b"zqx7", &[]), &[0; 4]));
+    assert_eq!(sound, EntryRefusal::UnknownEntry(FourCc(*b"zqx7")));
+}
+
+/// A visual entry of no row whose clean aperture crops its picture is
+/// written with its whole picture, as mkvmerge writes it. So is one whose
+/// clean aperture is the whole picture
+#[test]
+fn a_video_entry_of_no_row_that_crops_its_picture_is_written_with_its_whole_picture() {
+    // the width over 1, the height over 1, and offsets of 0 over 1
+    let clap = |width: u32, height: u32| {
+        let fields = [width, 1, height, 1, 0, 1, 0, 1].map(u32::to_be_bytes);
+        mp4_box(b"clap", fields.as_flattened())
+    };
+    for clean_width in [60, 64] {
+        let description = visual_entry(b"zqx7", 64, 48, &[clap(clean_width, 48)]);
+        let entry = entry_of(video(description.clone())).unwrap();
+        assert_eq!(entry.codec_id, "V_QUICKTIME", "{clean_width}");
+        assert_eq!(entry.codec_private, Some(description), "{clean_width}");
+        let MediaFacts::Video(facts) = entry.media else {
+            panic!("video");
+        };
+        assert_eq!((facts.width, facts.height), (64, 48), "{clean_width}");
+    }
+}
+
+/// Sorenson Video 1 is written as mkvmerge writes it: under a Video for
+/// Windows header of its size, 24 bits a pixel and `SVQ1`, in any case of
+/// its type's letters
+#[test]
+fn sorenson_video_1_takes_a_bitmap_info_header() {
+    let mut header = vec![40, 0, 0, 0, 64, 0, 0, 0, 48, 0, 0, 0, 1, 0, 24, 0];
+    header.extend(b"SVQ1");
+    // the image's bytes, 64 by 48 by 3
+    header.extend([0x00, 0x24, 0, 0]);
+    header.extend([0; 16]);
+    for fourcc in [b"SVQ1", b"svq1", b"svqi"] {
+        let entry = entry_of(video(visual_entry(fourcc, 64, 48, &[]))).unwrap();
+        assert_eq!(entry.codec_id, "V_MS/VFW/FOURCC", "{fourcc:?}");
+        assert_eq!(entry.codec_private.as_ref(), Some(&header), "{fourcc:?}");
+    }
+}
+
+/// MPEG-1 video under `mp4v` is `V_MPEG1`, with its `esds`'s
+/// decoder-specific info as the CodecPrivate
+#[test]
+fn mpeg_1_video_under_its_object_type_is_v_mpeg1() {
+    let header = [0, 0, 1, 0xB3, 4, 3];
+    let mpeg1 = entry_of(video(visual_entry(
+        b"mp4v",
+        64,
+        48,
+        &[esds(0x6A, Some(&header))],
+    )));
+    let mpeg1 = mpeg1.unwrap();
+    assert_eq!(
+        (mpeg1.codec_id, mpeg1.codec_private),
+        ("V_MPEG1", Some(header.to_vec()))
+    );
+}
+
+/// An entry mkvmerge writes under a CodecID of a codec it names stays
+/// refused where the table has no row for it: MPEG-1 and MPEG-2, MPEG-4
+/// part 2, AVC, HEVC, ProRes and VP8 by their other types, and any entry
+/// whose `esds` names such a codec
+#[test]
+fn a_video_entry_mkvmerge_names_a_codec_of_stays_refused() {
+    for fourcc in [
+        b"mpg2", b"m1v1", b"mp1v", b"h262", b"XVID", b"divx", b"fmp4", b"h264", b"AVC1", b"x265",
+        b"HEVC", b"APCH", b"vp80", b"VP90",
+    ] {
+        let refused = refusal_of(video(visual_entry(fourcc, 64, 48, &[])));
+        assert_eq!(
+            refused,
+            EntryRefusal::UnknownEntry(FourCc(*fourcc)),
+            "{fourcc:?}"
+        );
+    }
+
+    let with_esds = visual_entry(b"zqx7", 64, 48, &[esds(0x20, Some(&[1, 2]))]);
+    assert_eq!(
+        refusal_of(video(with_esds)),
+        EntryRefusal::UnknownEntry(FourCc(*b"zqx7"))
+    );
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use muxkit::ebml::{vint_length, write_vint};
 use muxkit::id;
 
-use super::{ExtractError, SourceExtraction, TrackExtraction, TrackFile, extract};
+use super::{ExtractError, SourceExtraction, TrackExtraction, extract};
 use crate::testing::{Element, block, matroska};
 
 /// The VPS of a 64 by 64 Main stream
@@ -257,7 +257,6 @@ pub(super) fn tracks_of(
         number,
         label: number.to_string(),
         path,
-        file: TrackFile::OfCodec,
     });
 
     SourceExtraction {

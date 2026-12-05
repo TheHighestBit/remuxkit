@@ -21,11 +21,12 @@ use crate::backends::mkvmerge;
 use crate::changes::{Change, changes};
 use crate::dovi;
 use crate::languages::{LanguageTag, TagError};
-use crate::ops;
+use crate::ops::{self, NewFileWriter, NotForTheMuxer};
 use crate::plan::PlanContext;
 use crate::probe::{
-    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, Mp4Answer,
-    Mp4Feature, Mp4Refusal, RpuInfo, TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
+    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, LeftOut, MediaInfo,
+    Mp4Answer, Mp4Feature, Mp4Refusal, RpuInfo, TrackCommon, TrackKind, VideoTrack,
+    pix_fmt_bit_depth,
 };
 
 /// The largest file an attachment takes. ffmpeg reads a larger binary
@@ -103,6 +104,39 @@ pub enum SpecError {
 
     #[error("mkvmerge cannot read `{}`", path.display())]
     NotForMkvmerge { path: PathBuf },
+
+    /// An MP4 file that a new file is written from, and that remuxkit's MP4
+    /// reader reads none of. `reason` is the reader's own
+    #[error("`{}` cannot be remuxed: {}: {reason}", path.display(), Mp4Refusal::FileUnread)]
+    Mp4FileUnread { path: PathBuf, reason: String },
+
+    /// A kept track of an MP4 file that the muxer does not write, and that
+    /// the output does not leave out (`Mp4Facts::remux_refusal`). An
+    /// encoded track is refused where the mux cannot feed its encode
+    /// (`Mp4Facts::encode_refusal`)
+    #[error("track {track} cannot be remuxed: {refusal}. Leave it out to run the job")]
+    Mp4TrackRefused {
+        track: TrackRef,
+        refusal: Mp4Refusal,
+    },
+
+    /// A new file whose every kept track the output leaves out
+    /// (`ops::mux::left_out_of_the_output`). Such a file holds no track.
+    /// `left_out` holds each kept track and why it is left out
+    #[error("nothing is left to write: {}", left_out_words(left_out))]
+    NothingLeftToWrite { left_out: Vec<(TrackRef, LeftOut)> },
+
+    /// An MP4 file of a job that mkvmerge would write, since `beside` keeps
+    /// the job from remuxkit's muxer. mkvmerge writes some MP4 tracks under
+    /// a CodecID or in a byte order that is not theirs
+    #[error(
+        "`{}` cannot be remuxed in the same job as {beside}: remuxkit hands such a job to mkvmerge, which does not read every MP4 track right. Leave one of the two out to run the job",
+        path.display()
+    )]
+    Mp4BesideMkvmerge {
+        path: PathBuf,
+        beside: NotForTheMuxer,
+    },
 
     /// ffmpeg decodes no LPCM of 20 bits a sample. mkvmerge writes such a
     /// track as noise [measured]
@@ -767,6 +801,9 @@ impl RemuxSpec {
                         errors.push(SpecError::NotForMkvmerge { path });
                     }
                 }
+                errors.extend(mp4_remux_refusals(self, probes));
+                errors.extend(mp4_files_beside_mkvmerge(self, probes));
+                errors.extend(nothing_left_to_write(self, probes));
 
                 let staging = ops::remux::staging_path(path);
                 if self
@@ -1471,6 +1508,119 @@ const SYNC_SHIFT_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 /// mkvmerge write one
 const WEBM_CODECS: &[&str] = &["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", "A_OPUS"];
 
+/// The refusals of the MP4 files that the remux of `spec` into a new file
+/// reads, and of the tracks it keeps of them. `probes` holds the probe of
+/// each source.
+///
+/// The muxer reads the input for the output's title, chapters and
+/// attachments, and each file a kept track is of. A kept track is refused
+/// as `ops::mux::mp4_remux_refusal` says. A base track is named once
+fn mp4_remux_refusals(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
+    let mut errors = Vec::new();
+    let mut read: Vec<usize> = (spec.tracks.iter()).map(|t| t.source).chain([0]).collect();
+    read.sort_unstable();
+    read.dedup();
+    for source in read {
+        let probe = probes.get(source);
+        let failure = probe.and_then(|probe| probe.container.mp4_reader_failure.as_ref());
+        if let (Some(reason), Some(path)) = (failure, spec.source_path(source)) {
+            let (path, reason) = (path.to_owned(), reason.clone());
+            errors.push(SpecError::Mp4FileUnread { path, reason });
+        }
+    }
+
+    let mut named = std::collections::HashSet::new();
+    for track in spec.tracks.iter().map(TrackSelection::track_ref) {
+        let probe = probes.get(track.source);
+        let refusal = probe.and_then(|probe| ops::mux::mp4_remux_refusal(spec, probe, track));
+        if let Some(refusal) = refusal
+            && named.insert(track.base())
+        {
+            errors.push(SpecError::Mp4TrackRefused { track, refusal });
+        }
+    }
+
+    errors
+}
+
+/// The refusal of a new file of `spec` whose every kept track the output
+/// leaves out. `probes` holds the probe of each source. A job that also
+/// extracts is refused too: its new file would hold no track
+fn nothing_left_to_write(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<SpecError> {
+    let left_out: Option<Vec<(TrackRef, LeftOut)>> = (spec.tracks.iter())
+        .map(|t| {
+            let track = t.track_ref();
+            let probe = probes.get(track.source)?;
+            Some((track, ops::mux::left_out_of_the_output(spec, probe, track)?))
+        })
+        .collect();
+
+    left_out
+        .filter(|left_out| !left_out.is_empty())
+        .map(|left_out| SpecError::NothingLeftToWrite { left_out })
+}
+
+/// The words of `NothingLeftToWrite`: each track and why it is left out
+fn left_out_words(left_out: &[(TrackRef, LeftOut)]) -> String {
+    let words: Vec<String> = (left_out.iter())
+        .map(|(track, reason)| format!("track {track} {reason}"))
+        .collect();
+
+    words.join("; ")
+}
+
+/// The refusal of each MP4 file that a job of `spec` reads, where mkvmerge
+/// would write the job. `probes` holds the probe of each source.
+///
+/// The job reads its input, and each file a kept track is of. mkvmerge
+/// writes some MP4 tracks under a CodecID or in a byte order that is not
+/// theirs, and verify does not see it. A file the reader reads none of has
+/// a refusal of its own. So does a job whose first thing that keeps it from
+/// the muxer is an MP4 file that the reader reads none of, or a track whose
+/// remux the reader refuses (`mp4_remux_refusals`)
+// TODO: this refusal goes with mkvmerge
+fn mp4_files_beside_mkvmerge(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
+    let Some(NewFileWriter::Mkvmerge(beside)) = ops::new_file_writer(spec, probes) else {
+        return Vec::new();
+    };
+    let unread = |source: usize| {
+        let probe = probes.get(source);
+        probe.is_some_and(|probe| probe.container.mp4_reader_failure.is_some())
+    };
+    let refused = |track: TrackRef| {
+        let probe = probes.get(track.source);
+        probe.is_some_and(|probe| ops::mux::mp4_remux_refusal(spec, probe, track).is_some())
+    };
+    let named_by_a_refusal = match &beside {
+        NotForTheMuxer::Input { .. } => unread(0),
+        NotForTheMuxer::Track { track } | NotForTheMuxer::Encode { track } => {
+            unread(track.source) || refused(*track)
+        }
+        NotForTheMuxer::NoNewFile
+        | NotForTheMuxer::TrackChange { .. }
+        | NotForTheMuxer::TwoGpuEncoders => false,
+    };
+    if named_by_a_refusal {
+        return Vec::new();
+    }
+
+    let mut read: Vec<usize> = (spec.tracks.iter()).map(|t| t.source).chain([0]).collect();
+    read.sort_unstable();
+    read.dedup();
+    let mp4 = |source: &usize| {
+        let probe = probes.get(*source);
+        probe.is_some_and(|probe| probe.container.is_mp4()) && !unread(*source)
+    };
+
+    (read.into_iter().filter(mp4))
+        .filter_map(|source| spec.source_path(source))
+        .map(|path| SpecError::Mp4BesideMkvmerge {
+            path: path.to_owned(),
+            beside: beside.clone(),
+        })
+        .collect()
+}
+
 /// Whether `path` ends in a separator, `.` or `..`
 fn names_a_folder(path: &Path) -> bool {
     let path = path.as_os_str().to_string_lossy();
@@ -2105,8 +2255,8 @@ mod tests {
         SubtitleIntents, TrackSelection, TrackSync, TrackTransform, VideoIntents, offers,
     };
     use crate::testing::{
-        as_av1_track, attachment, hdr10, info, number_as_mkvmerge, plan_context, subtitle, video,
-        x265_encode,
+        as_av1_track, attachment, hdr10, info, number_as_mkvmerge, plan_context, read_as_mp4,
+        subtitle, video, x265_encode,
     };
     use std::path::Path;
     use std::slice::from_ref;
@@ -3145,10 +3295,10 @@ mod tests {
             spec.validate(&plan_context(probe))
         };
 
-        let mut mp4 = dolby_vision(DvProfile::P7);
-        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let mut ts = dolby_vision(DvProfile::P7);
+        ts.container.format = Some("mpegts".to_owned());
         assert_eq!(
-            with_transform(&mp4),
+            with_transform(&ts),
             Err(vec![SpecError::TransformContainerUnread { track: video }])
         );
         // the pane's offers ask the same gate; an audio track has only its
@@ -3183,7 +3333,7 @@ mod tests {
                 }
             ]
         ));
-        assert!(without_the_encode(&mp4).is_empty());
+        assert!(without_the_encode(&ts).is_empty());
         assert!(without_the_encode(&matroska()).is_empty());
 
         // profile 8.1 has no 8.1 to become. Its RPUs are mapped, and the
@@ -4061,7 +4211,8 @@ mod tests {
         };
         assert_eq!(from("mpegts"), [refused("MPEG-TS")]);
         assert_eq!(from("mpeg"), [refused("MPEG-PS")]);
-        assert!(from("mov,mp4,m4a,3gp,3g2,mj2").is_empty());
+        let from_mp4 = encode_errors(read_as_mp4, encode(AudioCodec::Flac, None, None));
+        assert!(from_mp4.is_empty(), "{from_mp4:?}");
         assert!(from("ac3").is_empty(), "a bare stream is read as it is");
         assert_eq!(
             refused("MPEG-TS").to_string(),
@@ -4939,12 +5090,12 @@ mod tests {
         );
 
         // the container hands the stream over, and the track exists
-        let mut mp4 = pq(Some(10));
-        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
-        let mut spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
+        let mut ts = pq(Some(10));
+        ts.container.format = Some("mpegts".to_owned());
+        let mut spec = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
         spec.extracts.push(Extraction::rpu(video, "out.rpu.bin"));
         assert_eq!(
-            spec.validate(&plan_context(&mp4)),
+            spec.validate(&plan_context(&ts)),
             Err(vec![SpecError::ExtractNotMatroska {
                 subject: ExtractRef::Rpu(video),
             }])

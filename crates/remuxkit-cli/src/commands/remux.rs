@@ -15,6 +15,7 @@ use remuxkit_core::spec::{
     TrackSelection, attachment_name, read_hdr_metadata_files, same_path,
 };
 use remuxkit_core::tools::Tools;
+use remuxkit_core::warnings::Warning;
 
 use crate::theme::{DIM, Theme, WARN};
 use crate::{RemuxOpts, Reported, flag_option, progress};
@@ -119,7 +120,10 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
         out.push('\n');
     }
 
-    if plan.changes.is_empty() {
+    let leaves_out = (plan.warnings.iter()).any(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }));
+    if plan.changes.is_empty() && leaves_out {
+        out.push_str("No changes but the tracks left out.\n");
+    } else if plan.changes.is_empty() {
         out.push_str("No changes: the output would match the source.\n");
     } else {
         out.push_str(&label(th, "Changes"));
@@ -696,9 +700,12 @@ mod tests {
 
     use super::*;
     use crate::commands::transform::{detect_crops, resolve_named_targets};
+    use crate::theme::Theme;
     use crate::{Crop, parse_dolby_vision};
+    use remuxkit_core::plan::plan;
     use remuxkit_core::probe::{
-        CodedHeaders, DvProfile, HdrFormat, HdrMetadataFile, Track, TrackKind,
+        CodedHeaders, DvProfile, HdrFormat, HdrMetadataFile, Mp4Answer, Mp4Facts, Mp4Refusal,
+        Track, TrackKind, Uncarried,
     };
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
@@ -707,8 +714,9 @@ mod tests {
         VideoEncode, VideoEncoder, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
-        dev_tools, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0, jpeg_file,
-        letterboxed_file, plan_context, png_file, x265_encode,
+        dev_tools, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0, info,
+        jpeg_file, letterboxed_file, mp4_extraction_facts, plan_context, png_file, subtitle, video,
+        x265_encode,
     };
 
     fn remux_opts() -> RemuxOpts {
@@ -2654,5 +2662,38 @@ mod tests {
             refused(&opts),
             "--measure-hdr10plus: track 0 also has --drop-hdr10plus"
         );
+    }
+
+    /// A dry run of a job that leaves out a kept track does not say that
+    /// the output would match the source
+    #[test]
+    fn a_dry_run_that_leaves_a_track_out_does_not_say_the_output_matches_the_source() {
+        let mut mp4 = info(vec![video(0), subtitle(1)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let served = mp4_extraction_facts(Mp4Answer::Served);
+        let ttml = Mp4Facts {
+            extraction: Mp4Answer::Refused(Mp4Refusal::NoTrack),
+            first_block_nanos: None,
+            uncarried: Some(Uncarried::Ttml),
+            ..served
+        };
+        for (track, facts) in mp4.tracks.iter_mut().zip([served, ttml]) {
+            let common = match track {
+                Track::Video(video) => &mut video.common,
+                Track::Subtitle(subtitle) => &mut subtitle.common,
+                _ => panic!("a video and a subtitle"),
+            };
+            common.number = Some(u64::from(common.index) + 1);
+            common.mp4 = Some(facts);
+        }
+        let spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&mp4)), &Theme::plain());
+        assert!(
+            rendered.contains("No changes but the tracks left out."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("would match the source"), "{rendered}");
+        assert!(rendered.contains("is left out"), "{rendered}");
     }
 }

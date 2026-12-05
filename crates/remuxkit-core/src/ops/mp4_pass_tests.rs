@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::slice::from_ref;
 
-use super::tests::render;
 use super::video_encode_tests::kept_by_mkvmerge;
 use super::{Step, compile, fed_by_the_mux, graph, probe_as_the_job_reads, remux};
 use crate::changes::changes;
@@ -9,15 +8,15 @@ use crate::dovi::{Conversion, StreamFormat};
 use crate::job::Divergence;
 use crate::mp4::{CarryEditRefusal, SampleCountMismatch};
 use crate::probe::{
-    DvProfile, FragmentedTrack, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer, Mp4Facts,
-    Mp4Refusal, ProjectionPose, Track, TrackHeader, TrackKind, VideoTrack,
+    DvProfile, FragmentedTrack, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, ProjectionPose, Track,
+    TrackHeader, VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents,
     Offer, RemuxSpec, SpecError, TrackRef, TrackTransform, VideoIntents, offers,
 };
 use crate::testing::{
-    as_av1_track, audio, dolby_vision_7, info, mp4_extraction_facts, plan_context, video,
+    as_av1_track, audio, dolby_vision_7, info, mp4_extraction_facts, plan_context,
     wide_pq_dolby_vision, x265_encode,
 };
 use crate::warnings::{MetadataLossCause, Warning, warnings};
@@ -72,8 +71,9 @@ fn p7_beside_audio(video_start: i64, audio_start: i64) -> MediaInfo {
 }
 
 /// `probe` with the sample tables of its track at `place` in disagreement.
-/// remuxkit's muxer leaves the jobs of such a file to mkvmerge
-/// (`ops::mux::muxes`), whose route a test of these holds
+/// remuxkit's muxer does not take such a track (`ops::mux::muxes`), and
+/// validate refuses its job. The plan still gives such a job mkvmerge's
+/// route, which a test of these holds
 fn left_to_mkvmerge(mut probe: MediaInfo, place: usize) -> MediaInfo {
     let common = probe.tracks[place].common_mut().unwrap();
     let facts = common.mp4.as_mut().unwrap();
@@ -186,40 +186,6 @@ fn a_converted_mp4_video_is_read_from_its_bare_stream_at_the_times_of_its_file()
         .collect();
     assert_eq!(moved, [83_416_666]);
     assert_eq!(values(&remux_args(&spec, &b_frames), "--sync"), ["1:83"]);
-}
-
-/// Where mkvmerge writes the output and remuxkit's reader does not time a
-/// kept track, the job's move is ffprobe's. The converted video's stream
-/// is placed by it, and the plan says so. remuxkit's muxer reads no
-/// scratch file, and the plan of its job warns of none
-#[test]
-fn a_converted_mp4_video_placed_by_ffprobes_starts_is_warned_of() {
-    let mut probe = left_to_mkvmerge(p7_beside_audio(0, -21_333_333), 1);
-    let spec = converting(&probe, to_target(DvTarget::Profile81));
-    let placed = |probe: &MediaInfo| {
-        let found = warnings(&spec, &plan_context(probe)).into_iter();
-        let placed = found.filter(|w| matches!(w, Warning::Mp4TrackPlacedByFfprobe { .. }));
-        placed.collect::<Vec<_>>()
-    };
-    assert_eq!(placed(&probe), Vec::new());
-
-    probe.tracks[1]
-        .common_mut()
-        .unwrap()
-        .mp4
-        .as_mut()
-        .unwrap()
-        .timed = false;
-    let warned = Warning::Mp4TrackPlacedByFfprobe {
-        track: VIDEO,
-        kind: TrackKind::Video,
-    };
-    assert_eq!(placed(&probe), [warned]);
-
-    let facts = probe.tracks[1].common_mut().unwrap().mp4.as_mut().unwrap();
-    facts.table_mismatch = None;
-    assert!(super::mux::muxes(&spec, std::slice::from_ref(&probe)));
-    assert_eq!(placed(&probe), Vec::new());
 }
 
 /// Where mkvmerge writes the output, a converted MP4 video keeps the turn
@@ -747,75 +713,6 @@ fn an_mp4_video_is_measured_out_of_its_file_by_its_track_id() {
     assert_eq!(measurement.files.json, Path::new("in.json"));
 }
 
-/// mkvmerge writes a copied Dolby Vision AVC or AV1 video of an MP4 as
-/// `V_QUICKTIME`. The job's extraction of the file writes the video into a
-/// Matroska file of its own, under the reader's entry, and mkvmerge reads it
-/// there. Its blocks hold their times after the job's move, so it takes no
-/// sync, and the plan warns of nothing
-#[test]
-fn a_dolby_vision_avc_copy_of_an_mp4_is_read_from_a_matroska_file_of_its_own() {
-    let mut probe = mp4_of(vec![video(0), audio(1)], &[0, -21_333_333]);
-    let avc = video_mut(&mut probe);
-    avc.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
-    let facts = avc.common.mp4.as_mut().unwrap();
-    facts.pass = Mp4Answer::Refused(Mp4Refusal::NotHevcOrAv1);
-    facts.mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeVideo);
-    let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
-
-    let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
-    let rendered = render(&graph);
-    let scratch = "out.mkv.remuxkit-tmp.0.0.mkv";
-    assert!(
-        rendered.contains(&format!("in.mp4 tracks 1:{scratch}")),
-        "{rendered}"
-    );
-    let args = remux_args(&spec, &probe);
-    let at = args.iter().position(|arg| arg == scratch).expect("read");
-    assert_eq!(args[at - 1], "--no-track-tags");
-    assert_eq!(values(&args, "--sync"), Vec::<&str>::new());
-    let mislabelled = |spec: &RemuxSpec, probe: &MediaInfo| {
-        let found = warnings(spec, &plan_context(probe)).into_iter();
-        found
-            .filter(|w| matches!(w, Warning::Mp4TrackMislabelled { .. }))
-            .count()
-    };
-    assert_eq!(mislabelled(&spec, &probe), 0);
-
-    // without the reader's move the blocks' times are not known, and
-    // mkvmerge passes the video through
-    let mut untimed = probe.clone();
-    let facts = untimed.tracks[1]
-        .common_mut()
-        .unwrap()
-        .mp4
-        .as_mut()
-        .unwrap();
-    facts.timed = false;
-    let spec = RemuxSpec::keeping_all(&untimed, "in.mp4", "out.mkv");
-    assert!(
-        !render(&compile(
-            &spec,
-            &plan_context(&untimed),
-            graph::anchor(&spec)
-        ))
-        .contains(scratch)
-    );
-    assert_eq!(mislabelled(&spec, &untimed), 1);
-}
-
-/// The output's track at place 0, of `codec_id`, in the Dolby Vision of
-/// `hdr`, holding `frames`
-fn written_video(codec_id: &str, hdr: HdrFormat, frames: u64) -> MediaInfo {
-    let mut written = info(vec![video(0)]);
-    written.container.format = Some("matroska,webm".to_owned());
-    let written_video = video_mut(&mut written);
-    written_video.common.codec_id = Some(codec_id.to_owned());
-    written_video.common.frames = Some(frames);
-    written_video.hdr = hdr;
-
-    written
-}
-
 /// A divergence of the output's track at `track`
 fn diverged(track: usize, field: &str, expected: &str, actual: &str) -> Divergence {
     Divergence {
@@ -824,53 +721,6 @@ fn diverged(track: usize, field: &str, expected: &str, actual: &str) -> Divergen
         expected: expected.to_owned(),
         actual: actual.to_owned(),
     }
-}
-
-/// Verify expects the reader's CodecID of a Dolby Vision video read from
-/// its Matroska file, and the Dolby Vision of its source. It counts the
-/// frames as a copy's
-#[test]
-fn verify_expects_the_readers_entry_of_a_video_read_from_its_matroska_file() {
-    let p81 = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
-    let mut probe = mp4_of(vec![video(0)], &[0]);
-    let avc = video_mut(&mut probe);
-    avc.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
-    avc.common.frames = Some(72);
-    avc.hdr = p81;
-    avc.common.mp4.as_mut().unwrap().mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeVideo);
-    let spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
-    let found = |written: &MediaInfo| remux::verify(&spec, &plan_context(&probe), written, &[]);
-
-    assert_eq!(
-        found(&written_video("V_MPEG4/ISO/AVC", p81, 72)),
-        Vec::new()
-    );
-    assert_eq!(
-        found(&written_video("V_QUICKTIME", p81, 72)),
-        [diverged(0, "codec", "V_MPEG4/ISO/AVC", "V_QUICKTIME")]
-    );
-    assert_eq!(
-        found(&written_video("V_MPEG4/ISO/AVC", HdrFormat::Sdr, 72)),
-        [diverged(0, "Dolby Vision", "P8.1", "SDR")]
-    );
-    assert_eq!(
-        found(&written_video("V_MPEG4/ISO/AVC", p81, 45)),
-        [diverged(0, "frames", "72", "45")]
-    );
-
-    // the colour of the source's `colr`
-    let mut coloured = probe.clone();
-    wide_pq(video_mut(&mut coloured));
-    let spec = RemuxSpec::keeping_all(&coloured, "in.mp4", "out.mkv");
-    let mut written = written_video("V_MPEG4/ISO/AVC", p81, 72);
-    let found = remux::verify(&spec, &plan_context(&coloured), &written, &[]);
-    let lost = diverged(0, "colour primaries", "9", "(none)");
-    assert!(found.contains(&lost), "{found:?}");
-    video_mut(&mut written).header = coloured.video(0).and_then(|video| video.header.clone());
-    assert_eq!(
-        remux::verify(&spec, &plan_context(&coloured), &written, &[]),
-        []
-    );
 }
 
 /// A pass writes every block of an MP4 video it converts, and verify counts

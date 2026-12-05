@@ -116,6 +116,8 @@ mod mp4_codec_shapes_tests;
 mod mp4_codecs_tests;
 #[cfg(test)]
 mod mp4_tests;
+#[cfg(test)]
+mod mp4_truehd_tests;
 mod mpeg4_vop;
 #[cfg(test)]
 mod mpeg4_vop_tests;

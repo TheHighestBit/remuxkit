@@ -11,7 +11,6 @@ use super::mp4_carry_tests::{AUDIO, PRIMING_NANOS, carries, losses, picked_steps
 use super::mp4_pass_tests::{VIDEO, mp4_of, values};
 use super::source_of_encode::source_of_encode;
 use super::tests::{run_clean, whole_job_tools};
-use super::video_encode_tests::{flac_audio, kept_by_mkvmerge};
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{Carry, Mp4SourceClock, StreamFormat};
 use crate::fel::bake::Bake;
@@ -20,7 +19,6 @@ use crate::mp4::CarryEditRefusal;
 use crate::mux::BakedStream;
 use crate::probe::{
     self, BitstreamInfo, ContainerCrop, Enhancement, MediaInfo, Mp4Answer, Mp4Refusal, Rational,
-    TrackKind,
 };
 use crate::spec::{
     DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, Offer, Preset, RemuxSpec,
@@ -28,7 +26,6 @@ use crate::spec::{
     bake_measures_hdr10plus, offers,
 };
 use crate::testing::{Mp4EditShapes, ffmpeg_to_file, plan_context, run_mkvmerge, x265_encode};
-use crate::warnings::{DynamicMetadata, MetadataLossCause, Warning, warnings};
 
 /// `bake_tests::film` in an MP4 file at 23.976 frames a second. Its video's
 /// track_ID is 1 and its AAC's 2. remuxkit's MP4 reader serves the video
@@ -169,23 +166,6 @@ fn an_mp4_video_is_baked_at_the_jobs_move_and_carried_at_the_bakes_times() {
     assert_eq!(carry.output.as_deref(), Some(Path::new("out.hevc")));
 }
 
-/// mkvmerge's `--sync` in the remux that writes the output of `spec` on
-/// `probe`, the job's last
-fn output_syncs(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
-    let remuxes = picked_steps(spec, probe, |step| match step {
-        Step::Remux { args } => Some(args.clone()),
-        _ => None,
-    });
-    let args: Vec<String> = (remuxes.last().expect("a remux").iter())
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-
-    values(&args, "--sync")
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
 /// The encode of a profile 7 FEL MP4 whose FEL brightens the picture bakes
 /// it by default, as out of Matroska. Its HDR10+ is measured again on the
 /// baked picture, and the CHANGES list says the FEL is baked
@@ -286,10 +266,8 @@ fn a_bake_asked_of_an_mp4_track_without_its_layers_names_the_readers_reason() {
 /// ffmpeg's encode would not keep the times of a track behind an empty
 /// edit, so the reader refuses it the carry. The bake reads the track
 /// through the reader, so its carry takes the track's RPUs, and verify
-/// counts the bake's frames. In a job mkvmerge writes, the encode of the
-/// base layer drops the metadata, as ffmpeg's own read of the file would
-/// not keep the reader's times. The mux feeds the base layer's encode as
-/// the reader reads it, which carries the RPUs of profile 7: they ask for a
+/// counts the bake's frames. The mux feeds the base layer's encode as the
+/// reader reads it, which carries the RPUs of profile 7: they ask for a
 /// target, as out of Matroska
 #[test]
 fn the_bake_of_an_mp4_video_the_carry_refuses_carries_its_rpus() {
@@ -315,18 +293,6 @@ fn the_bake_of_an_mp4_video_the_carry_refuses_carries_its_rpus() {
         set.encode.as_mut().unwrap().fel = Some(FelUse::BaseLayer);
         set.dolby_vision = None;
     });
-    let by_mkvmerge = kept_by_mkvmerge(&delayed);
-    assert_eq!(base_layer.validate(&plan_context(&by_mkvmerge)), Ok(()));
-    let lost = Warning::DynamicMetadataLost {
-        track: VIDEO,
-        lost: DynamicMetadata {
-            dolby_vision: true,
-            enhancement_layer: true,
-            hdr10plus: false,
-        },
-        cause: MetadataLossCause::Mp4CarryRefused(refusal),
-    };
-    assert_eq!(losses(&base_layer, &by_mkvmerge), [lost]);
     let refused = SpecError::EncodeDropsEnhancementLayer {
         track: VIDEO,
         codec: VideoCodec::Hevc,
@@ -377,57 +343,6 @@ fn verify_expects_the_bake_of_an_mp4_video_at_the_readers_times() {
     });
     let clean = diverged.clone().map(|(shape, _)| (shape, Vec::new()));
     assert_eq!(diverged, clean);
-}
-
-/// A kept track the reader does not time leaves the job's move to
-/// ffprobe's starts, 0 for both tracks here. They hide the frames a cut
-/// keeps ahead of its edit, which the reader starts half a second before
-/// 0. The move starts them at 0, as mkvmerge's move does. The bake writes
-/// them from 0. The muxer does not take a track the reader keeps no block
-/// of, so mkvmerge writes the job. The AAC beside the bake takes the same
-/// move: its copy by a sync, since mkvmerge reads it alone, and its encode
-/// by its offset. The plan says the baked track is placed by ffprobe's
-/// starts
-#[test]
-fn the_tracks_beside_a_bake_moved_by_ffprobes_starts_move_with_its_cut() {
-    let mut cut = film_in_mp4(-490_000_000, 0);
-    cut.container.start_secs = Some(0.0);
-    for track in &mut cut.tracks {
-        let common = track.common_mut().unwrap();
-        common.start_secs = Some(0.0);
-        if common.index == 1 {
-            // the reader keeps no block of a track it does not time
-            let facts = common.mp4.as_mut().unwrap();
-            facts.timed = false;
-            (facts.start_nanos, facts.first_block_nanos) = (None, None);
-            facts.end_nanos = None;
-        }
-    }
-    let spec = baking_mp4(&cut, DvTarget::Profile81, None);
-    let context = plan_context(&cut);
-    assert_eq!(spec.validate(&context), Ok(()));
-    let (bake, carry) = bake_and_carry(&spec, &cut);
-    assert_eq!(bake.moved_nanos, 490_000_000);
-    assert_eq!(carry.mp4.map(|clock| clock.moved_nanos), Some(490_000_000));
-    assert_eq!(output_syncs(&spec, &cut), ["1:490"]);
-    let placed = Warning::Mp4TrackPlacedByFfprobe {
-        track: VIDEO,
-        kind: TrackKind::Video,
-    };
-    assert!(warnings(&spec, &context).contains(&placed));
-
-    let mut encoded = spec.clone();
-    encoded.transforms.push(flac_audio());
-    assert_eq!(encoded.validate(&context), Ok(()));
-    let offsets = picked_steps(&encoded, &cut, |step| match step {
-        Step::Encode { args, .. } => {
-            let at = args.iter().position(|arg| arg == "-output_ts_offset")?;
-            Some(args[at + 1].to_string_lossy().into_owned())
-        }
-        _ => None,
-    });
-    assert_eq!(offsets, ["0.49"]);
-    assert_eq!(output_syncs(&encoded, &cut), Vec::<String>::new());
 }
 
 /// ffmpeg's encode of an MP4 takes the container's crop off. The bake reads

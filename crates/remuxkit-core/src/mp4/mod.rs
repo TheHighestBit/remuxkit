@@ -60,9 +60,9 @@ pub(crate) use self::{
     enhancement_layer::{EnhancementLayerSets, with_enhancement_layer_sets},
     entry::{
         Colour, EntryError, EntryRefusal, MatroskaEntry, MediaFacts, colr_colour, display_size,
-        esds_object_type, projection_pose, specified_colour,
+        projection_pose, specified_colour,
     },
-    file_order::{FileOrderReader, READ_BUFFER, TrackBlocks, buffer_of},
+    file_order::{FileOrderReader, Mp4Frame, READ_BUFFER, TrackBlocks, buffer_of},
     head::{Chapter, MovieHead},
     movie::{Movie, Refusal, Track},
     payload::{PayloadChange, UnreadText},

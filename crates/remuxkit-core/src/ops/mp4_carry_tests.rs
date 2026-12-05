@@ -1,23 +1,19 @@
-use super::mp4_pass_tests::{
-    VIDEO, converting, measurable_mp4, measured, mp4_of, remux_args, values, video_mut,
-};
-use super::tests::render;
-use super::video_encode_tests::{flac_audio, kept_by_mkvmerge};
+use std::path::Path;
+
+use super::mp4_pass_tests::{VIDEO, converting, measurable_mp4, measured, mp4_of, video_mut};
+use super::video_encode_tests::kept_by_mkvmerge;
 use super::{Step, compile, graph};
 use crate::changes::{Change, TransformChange, changes};
-use crate::dovi::{Carry, Mp4SourceClock, StreamFormat};
-use crate::hdr10plus_measure::Measurement;
+use crate::dovi::{Carry, StreamFormat};
 use crate::mp4::CarryEditRefusal;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, MediaInfo, Mp4Answer, Mp4Refusal, TrackKind,
 };
-use crate::spec::{
-    DolbyVision, DvTarget, Extraction, Hdr10Plus, RemuxSpec, SpecError, TrackRef, VideoIntents,
-};
+use crate::spec::{Extraction, RemuxSpec, TrackRef, VideoIntents};
 use crate::testing::{
     audio, hdr10, plan_context, svt_av1_encode, wide_pq_dolby_vision, x265_encode,
 };
-use crate::warnings::{DynamicMetadata, MetadataLossCause, Warning, warnings};
+use crate::warnings::{Warning, warnings};
 
 pub(super) const AUDIO: TrackRef = TrackRef::input(1);
 
@@ -108,41 +104,6 @@ fn dolby_vision_changes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
     dolby_vision.map(|change| change.to_string()).collect()
 }
 
-/// The encode of a Dolby Vision MP4 that the reader serves for the carry
-/// carries its RPUs and its HDR10+, as an encode out of Matroska does. The
-/// carry reads the track at the job's move, and pairs its frames with the
-/// encode's by the move and ffprobe's start of the file. The plan warns of
-/// no loss, and the CHANGES list shows no removal
-#[test]
-fn an_mp4_video_encode_carries_its_rpus_and_its_hdr10plus() {
-    // the AAC's priming starts it first
-    let primed = p81_beside_audio(0, -PRIMING_NANOS);
-    let spec = converting(&primed, encoded());
-    assert_eq!(spec.validate(&plan_context(&primed)), Ok(()));
-    let [carry] = &carries(&spec, &primed)[..] else {
-        panic!("one carry");
-    };
-    assert_eq!((carry.source.to_str(), carry.track), (Some("in.mp4"), 1));
-    let clock = Mp4SourceClock {
-        moved_nanos: PRIMING_NANOS,
-        ffprobe_start_micros: 0,
-    };
-    assert_eq!(carry.mp4, Some(clock));
-    // the encode's offset is the move in whole microseconds
-    assert_eq!(carry.file_start, 21_333_000);
-    // the RPUs and the HDR10+ are carried as they are
-    assert_eq!((&carry.dolby_vision, &carry.hdr10plus), (&None, &None));
-    assert_eq!(carry.output_format, StreamFormat::Raw);
-    let times = carry.timestamps.clone().expect("a times file for mkvmerge");
-    let args = remux_args(&spec, &primed);
-    assert_eq!(
-        values(&args, "--timestamps"),
-        [format!("0:{}", times.display())]
-    );
-    assert_eq!(losses(&spec, &primed), []);
-    assert_eq!(dolby_vision_changes(&spec, &primed), Vec::<String>::new());
-}
-
 /// B-frames without an edit list start the video after 0, and ffprobe
 /// starts the file there. The video alone is the mux's, which feeds it to
 /// its encode as the reader reads it, and carries its metadata in the same
@@ -182,56 +143,6 @@ fn an_av1_encode_of_an_mp4_video_carries_its_rpus_as_profile_10_1() {
     );
 }
 
-/// A track with no edit list and composition offsets below 0 starts before
-/// 0. A job that keeps it moves it to 0. A job that extracts its encode
-/// alone moves it by its other kept tracks, and the carry moves it on to 0.
-///
-/// The encode of such a track has a scratch file of its own, at an offset
-/// that starts it at 0. ffmpeg's Matroska muxer would otherwise move the
-/// kept audio's encode in the file they share
-#[test]
-fn an_mp4_video_the_move_leaves_before_0_is_carried_from_0() {
-    let early = p81_beside_audio(-83_416_666, 0);
-    let spec = converting(&early, encoded());
-    let [kept] = &carries(&spec, &early)[..] else {
-        panic!("one carry");
-    };
-    assert_eq!(kept.mp4.map(|clock| clock.moved_nanos), Some(83_416_666));
-
-    let mut extracted = converting(&early, encoded());
-    extracted.transforms.push(flac_audio());
-    extracted.select_tracks(&[AUDIO]).unwrap();
-    extracted.extracts = vec![Extraction::track(VIDEO, "out.hevc")];
-    let context = plan_context(&early);
-    assert_eq!(extracted.validate(&context), Ok(()));
-    let [alone] = &carries(&extracted, &early)[..] else {
-        panic!("one carry");
-    };
-    assert_eq!(alone.mp4.map(|clock| clock.moved_nanos), Some(83_416_666));
-    // the move in whole microseconds
-    assert_eq!(alone.file_start, 83_417_000);
-
-    let graph = compile(&extracted, &context, graph::anchor(&extracted));
-    let order = graph.order().unwrap();
-    let encode = (order.iter())
-        .find(|&&node| matches!(graph[node].step, Step::Encode { .. }))
-        .expect("an encode");
-    let Step::Encode { tracks, args, .. } = &graph[*encode].step else {
-        unreachable!("an encode");
-    };
-    assert_eq!(*tracks, [[AUDIO], [VIDEO]]);
-    // the kept audio's encode moves by 0
-    let offsets: Vec<String> = (args.windows(2))
-        .filter(|pair| pair[0] == "-output_ts_offset")
-        .map(|pair| pair[1].to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(offsets, ["0.083417"]);
-    let (encoded, _) = alone.encoded.as_ref().expect("the encode the carry reads");
-    let scratches = &graph[*encode].writes;
-    assert_eq!(scratches.len(), 2, "{scratches:?}");
-    assert_eq!(&scratches[1], encoded);
-}
-
 /// The AV1 encode of a video that the carry reads, extracted alone, starts
 /// at 0 in its IVF file. The video starts ahead of the kept audio, so the
 /// file starts it later than beside the output. ffprobe starts the video
@@ -260,97 +171,6 @@ fn an_extracted_encode_the_carry_reads_is_warned_of_its_delay() {
     assert_eq!(delayed, [video_delayed]);
 }
 
-/// In a job mkvmerge keeps, ffmpeg's encode reads an MP4 file itself. Where
-/// the edit list of a Dolby Vision video would not keep the reader's times
-/// in that read, the encode leaves the metadata behind, and the warning
-/// names the reader's refusal. A Dolby Vision intent beside
-/// the encode is refused with the reader's reason
-#[test]
-fn an_mp4_video_encode_the_reader_does_not_serve_for_the_carry_drops_its_metadata() {
-    let refusals = [
-        CarryEditRefusal::EmptyEdit,
-        CarryEditRefusal::MovedStart,
-        CarryEditRefusal::TrimmedEnd,
-    ];
-    for refusal in refusals.map(Mp4Refusal::CarryEdit) {
-        let probe = with_carry(p81_beside_audio(0, 0), Mp4Answer::Refused(refusal));
-        let spec = converting(&probe, encoded());
-        assert_eq!(spec.validate(&plan_context(&probe)), Ok(()), "{refusal}");
-        assert_eq!(carries(&spec, &probe), [], "{refusal}");
-        let lost = Warning::DynamicMetadataLost {
-            track: VIDEO,
-            lost: DynamicMetadata {
-                dolby_vision: true,
-                enhancement_layer: false,
-                hdr10plus: true,
-            },
-            cause: MetadataLossCause::Mp4CarryRefused(refusal),
-        };
-        assert_eq!(losses(&spec, &probe), [lost], "{refusal}");
-        assert_eq!(
-            dolby_vision_changes(&spec, &probe),
-            ["video #0 Dolby Vision: P8.1 → none"],
-            "{refusal}"
-        );
-
-        // the removal of what the encode leaves out runs as the job without
-        // it. The loss it asks for is not warned of
-        let plain = render(&compile(&spec, &plan_context(&probe), graph::anchor(&spec)));
-        let removing = |dolby_vision: Option<DvTarget>, hdr10plus| {
-            let target = |target| DolbyVision {
-                target,
-                ..DolbyVision::default()
-            };
-            let set = VideoIntents {
-                dolby_vision: dolby_vision.map(target),
-                hdr10plus,
-                ..encoded()
-            };
-            converting(&probe, set)
-        };
-        let both = removing(Some(DvTarget::Removed), Some(Hdr10Plus::Drop));
-        let context = plan_context(&probe);
-        assert_eq!(both.validate(&context), Ok(()), "{refusal}");
-        let planned = render(&compile(&both, &context, graph::anchor(&both)));
-        assert_eq!(planned, plain, "{refusal}");
-        assert_eq!(losses(&both, &probe), [], "{refusal}");
-        assert_eq!(
-            dolby_vision_changes(&both, &probe),
-            ["video #0 Dolby Vision: P8.1 → none"],
-            "{refusal}"
-        );
-        let rpus_alone = removing(Some(DvTarget::Removed), None);
-        assert_eq!(rpus_alone.validate(&context), Ok(()), "{refusal}");
-        let hdr10plus_lost = Warning::DynamicMetadataLost {
-            track: VIDEO,
-            lost: DynamicMetadata {
-                dolby_vision: false,
-                enhancement_layer: false,
-                hdr10plus: true,
-            },
-            cause: MetadataLossCause::Mp4CarryRefused(refusal),
-        };
-        assert_eq!(losses(&rpus_alone, &probe), [hdr10plus_lost], "{refusal}");
-        let hdr10plus_alone = removing(None, Some(Hdr10Plus::Drop));
-        assert_eq!(hdr10plus_alone.validate(&context), Ok(()), "{refusal}");
-
-        // any other change of the metadata is refused
-        let refused = SpecError::TransformMp4CarryRefused {
-            track: VIDEO,
-            refusal,
-        };
-        let converted = removing(Some(DvTarget::Profile81), None);
-        assert_eq!(
-            converted.validate(&context),
-            Err(vec![refused.clone()]),
-            "{refusal}"
-        );
-        let file = removing(None, Some(Hdr10Plus::File("in.json".into())));
-        let checked = file.validate(&context).unwrap_err();
-        assert!(checked.contains(&refused), "{refusal}: {checked:?}");
-    }
-}
-
 /// ffmpeg's encode reads every frame of an MP4 track that the reader serves
 /// for the carry. Its progress counts them. It leaves out the frames
 /// outside other edit lists, so a track the reader does not serve counts
@@ -375,15 +195,13 @@ fn the_encode_of_an_mp4_track_counts_its_frames_where_the_carry_takes_its_edits(
     assert_eq!(counted(&cut), None);
 }
 
-/// The measure of an MP4 encode reads the picture ffmpeg encodes. ffmpeg's
-/// encode takes the container's crop of an MP4 off, and the feed holds
-/// none, so the measure takes it off first. The job is mkvmerge's, whose
-/// encode ffmpeg reads the file for
+/// The measure of an MP4 encode that the mux feeds reads the MP4 file
+/// itself, as an MP4 file, by the track's track_ID. The mux writes the
+/// output. The measure takes the container's crop off the picture first,
+/// as ffmpeg's encode of an MP4 file takes it off
 #[test]
-fn the_measure_of_an_mp4_encode_takes_the_containers_crop_off() {
+fn the_measure_of_an_mp4_encode_reads_the_mp4_and_takes_the_containers_crop_off() {
     let mut probe = measurable_mp4();
-    // without a track_ID the video is not the muxer's
-    probe.tracks[0].common_mut().unwrap().number = None;
     video_mut(&mut probe).cropping = Some(ContainerCrop {
         left: 0,
         right: 0,
@@ -396,43 +214,21 @@ fn the_measure_of_an_mp4_encode_takes_the_containers_crop_off() {
     };
     let spec = converting(&probe, set);
     assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
-    let measurements: Vec<Measurement> = picked_steps(&spec, &probe, |step| match step {
-        Step::MeasureHdr10Plus(measurement) => Some((**measurement).clone()),
+    let steps = picked_steps(&spec, &probe, |step| match step {
+        Step::MeasureHdr10Plus(measurement) => Some(Some((**measurement).clone())),
+        Step::Mux(_) => Some(None),
         _ => None,
     });
-    let [measurement] = &measurements[..] else {
-        panic!("one measurement");
+    let [Some(measurement), None] = &steps[..] else {
+        panic!("the measurement, then the mux: {steps:?}");
     };
+    assert_eq!(
+        (measurement.input.as_path(), measurement.format),
+        (Path::new("in.mp4"), StreamFormat::Mp4)
+    );
+    assert_eq!(measurement.track, Some(1));
     assert_eq!(
         measurement.filters.first().map(String::as_str),
         Some("crop=w=iw-0-0:h=ih-140-140:x=0:y=140")
     );
-    assert_eq!(measurement.format, StreamFormat::Mp4);
-}
-
-/// A kept track the reader does not time leaves the job's move to
-/// ffprobe's starts. The carry still pairs by the reader's clock of the
-/// video, so the encode is carried
-#[test]
-fn an_mp4_video_beside_an_untimed_track_is_carried() {
-    let mut probe = p81_beside_audio(0, -PRIMING_NANOS);
-    let audio = probe.tracks[1].common_mut().unwrap();
-    audio.mp4.as_mut().unwrap().timed = false;
-    let spec = converting(&probe, encoded());
-    let [carry] = &carries(&spec, &probe)[..] else {
-        panic!("one carry");
-    };
-    // ffprobe starts both tracks at 0
-    assert_eq!(carry.mp4.map(|clock| clock.moved_nanos), Some(0));
-    assert_eq!(losses(&spec, &probe), []);
-    let kind = |w: &Warning| {
-        matches!(
-            w,
-            Warning::Mp4TrackPlacedByFfprobe {
-                kind: TrackKind::Video,
-                ..
-            }
-        )
-    };
-    assert!(!warnings(&spec, &plan_context(&probe)).iter().any(kind));
 }

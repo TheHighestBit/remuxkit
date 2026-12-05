@@ -34,9 +34,6 @@ pub(crate) mod graph;
 mod ivf;
 #[cfg(test)]
 mod ivf_tests;
-pub(crate) mod mkvmerge_mislabels;
-#[cfg(test)]
-mod mkvmerge_mislabels_tests;
 mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
@@ -55,15 +52,15 @@ mod mp4_encode_entry_tests;
 #[cfg(test)]
 mod mp4_extract_tests;
 #[cfg(test)]
+mod mp4_kept_tracks_tests;
+#[cfg(test)]
 mod mp4_move_tests;
 #[cfg(test)]
 mod mp4_pass_against_mkvmerge_tests;
 #[cfg(test)]
 mod mp4_pass_tests;
-mod mp4_video_inputs;
-#[cfg(test)]
-mod mp4_video_inputs_tests;
 pub(crate) mod mux;
+pub use mux::NotForTheMuxer;
 #[cfg(test)]
 mod mux_against_copy_tests;
 mod mux_bakes;
@@ -150,6 +147,7 @@ use crate::local;
 use crate::measure_child;
 use crate::mux::{self as muxer, MuxWork};
 use crate::plan::{PlanContext, StepInfo, StepKind};
+use crate::probe::MediaInfo;
 use crate::raw_frames;
 use crate::spec::{CodecEncoder, Destination, RemuxSpec, TrackRef, VideoCodec};
 use crate::tools::{DecodeOn, Tools};
@@ -245,15 +243,45 @@ pub(crate) enum Step {
     Script { script: String },
 }
 
+/// What writes the output of a job into a new file
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NewFileWriter {
+    /// remuxkit's own muxer
+    Muxer,
+    /// The Matroska copy of the input. It writes a job with an encode that
+    /// the muxer leaves
+    Copy,
+    /// mkvmerge, where neither the muxer nor the copy writes the job. It
+    /// holds the first thing that keeps the job from the muxer
+    Mkvmerge(NotForTheMuxer),
+}
+
+/// What writes the output of `spec`. `probes` holds the probe of each
+/// source as the mux reads it (`as_the_mux_feeds`). `None` for a job that
+/// writes no new file. `compile` picks each job's route by it
+pub(crate) fn new_file_writer(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<NewFileWriter> {
+    if !matches!(spec.destination, Destination::NewFile { .. }) {
+        return None;
+    }
+
+    let writer = match mux::not_for_the_muxer(spec, probes) {
+        None => NewFileWriter::Muxer,
+        Some(_) if rewrite::copies(spec, probes) => NewFileWriter::Copy,
+        Some(not_for_the_muxer) => NewFileWriter::Mkvmerge(not_for_the_muxer),
+    };
+
+    Some(writer)
+}
+
 /// The steps that realize `spec`, with the files each touches
 pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) -> Graph {
     let context = &*as_the_mux_feeds(spec, context);
     let probes = &context.sources;
     let mut graph = Graph::new(anchor);
     let chains = transform::chains(spec, context);
-    let muxing = mux::muxes(spec, probes);
-    // the copy writes a job with an encode that the muxer leaves
-    let copying = !muxing && rewrite::copies(spec, probes);
+    let writer = new_file_writer(spec, probes);
+    let muxing = writer == Some(NewFileWriter::Muxer);
+    let copying = writer == Some(NewFileWriter::Copy);
     let fed = mux_encodes::fed_tracks(spec, probes);
 
     // the extractions first: a cancel during the long read is a clean
@@ -277,12 +305,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         .chain(spec.derived_tracks())
         .chain(tapped.map(|(track, _)| track))
         .collect();
-    // mkvmerge writes some audio of an MP4 under a wrong CodecID or byte
-    // order. The extraction of the file writes each such track to a
-    // scratch file, which mkvmerge reads right
-    let relabelled = mkvmerge_mislabels::relabelled_tracks(spec, probes, &mut graph);
     for source in 0..=spec.extras.len() {
-        for node in extract::nodes(spec, probes, source, &skipped, &relabelled) {
+        for node in extract::nodes(spec, probes, source, &skipped) {
             graph.add(node);
         }
     }
@@ -351,7 +375,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             && kept
             && let Some(number) = number
         {
-            rewritten.push(c.rewritten(&mut graph, source, number));
+            rewritten.push(c.rewritten(&mut graph, source, format, number));
             continue;
         }
         // a fragmented MP4 file's track is fed by its track_ID
@@ -359,7 +383,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             .and_then(|video| mux::number_in_its_file(probe, &video.common))
             .filter(|_| fed.contains(&c.track));
         if kept && let Some(number) = fed_number {
-            rewritten_by_the_mux.push((c.track, c.rewritten(&mut graph, source, number)));
+            let rewritten = c.rewritten(&mut graph, source, format, number);
+            rewritten_by_the_mux.push((c.track, rewritten));
             continue;
         }
         // the mux reads the stream of a kept bake, which the bake's step
@@ -402,13 +427,11 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             rewrite::add(&mut graph, spec, context, rewritten, path);
         }
         Destination::NewFile { path } => {
-            let lowered = transform::lower(spec, probes, &converted, &scratches, &relabelled);
+            let lowered = transform::lower(spec, probes, &converted, &scratches);
             let kept = &lowered.spec.tracks;
             // mkvmerge opens the input and every extra with a kept track,
-            // the converted streams, the encoded tracks and the relabelled
-            // ones among them. An MP4 whose video is read alone is opened
-            // twice. mkvmerge also opens the timestamps file of each carried
-            // stream
+            // the converted streams and the encoded tracks among them.
+            // mkvmerge also opens the timestamps file of each carried stream
             let sources = lowered
                 .spec
                 .sources()
@@ -425,7 +448,6 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
                         &lowered.scratch_matroska,
                         &lowered.moved_ms,
                         &lowered.timestamps,
-                        &lowered.disabled,
                     ),
                 },
                 reads: sources.chain(timestamps).chain(attached).collect(),

@@ -3212,11 +3212,12 @@ mod tests {
     }
 
     /// `track`, a video, in an MP4 file whose reader serves the track for
-    /// the pass and not for the carry
+    /// the pass and not for the carry. The track's track_ID is 1
     fn carry_refused_in_mp4(mut track: Track) -> Bench {
         let Track::Video(video) = &mut track else {
             unreachable!("a video track")
         };
+        video.common.number = Some(1);
         video.common.mp4 = Some(testing::mp4_pass_facts());
         let mut b = Bench::new(vec![info(vec![track])]);
         b.context.sources[0].container.format = Some(MP4.to_owned());
@@ -3225,14 +3226,13 @@ mod tests {
 
     /// `track`, a video, in an MP4 file whose reader serves the track for
     /// the pass. The reader refuses its carry to an encode that reads the
-    /// file itself, for a cut. The muxer takes the track by its track_ID
-    /// where `numbered`
-    fn cut_in_mp4(mut track: Track, numbered: bool) -> Bench {
+    /// file itself, for a cut. The muxer takes the track by its track_ID, 1
+    fn cut_in_mp4(mut track: Track) -> Bench {
         let Track::Video(video) = &mut track else {
             unreachable!("a video track")
         };
         video.common.mp4 = Some(testing::mp4_cut_facts());
-        video.common.number = numbered.then_some(1);
+        video.common.number = Some(1);
         let mut b = Bench::new(vec![info(vec![track])]);
         b.context.sources[0].container.format = Some(MP4.to_owned());
         b
@@ -3242,34 +3242,29 @@ mod tests {
     /// it, so a cut lets the metadata change across the encode, as validate
     /// answers. The encode that starts drops the profile 7 video's
     /// enhancement layer, so it takes a set of profile 8.1. The RPU and
-    /// HDR10+ extractions stay beside it. In a job mkvmerge keeps, the carry
-    /// stays refused. The encode then takes no set, and the extractions go
-    /// with the pane's sections
+    /// HDR10+ extractions stay beside it
     #[test]
     fn the_metadata_extractions_stay_beside_an_encode_the_mux_feeds() {
-        for (numbered, kept) in [(true, 2), (false, 0)] {
-            let mut video = testing::dolby_vision_7(0);
-            if let Track::Video(video) = &mut video {
-                video.bitstream = Some(BitstreamInfo {
-                    dv_rpu: true,
-                    hdr10plus: true,
-                    hdr10plus_version: Some(1),
-                    ..BitstreamInfo::default()
-                });
-            }
-            let mut b = cut_in_mp4(video, numbered);
-            b.send(Message::ExtractRpu(input(0)));
-            b.send(Message::ExtractHdr10Plus(input(0)));
-            assert_eq!(b.edits.spec.extracts.len(), 2, "{numbered}");
-
-            b.send(Message::VideoEdit(input(0), VideoEdit::Encode(true)));
-            b.refresh();
-            assert_eq!(b.edits.spec.extracts.len(), kept, "{numbered}");
-            let target = dolby_vision_set(&b).map(|dv| dv.target);
-            let expected = numbered.then_some(DvTarget::Profile81);
-            assert_eq!(target, expected, "{numbered}");
-            assert_eq!(b.edits.spec.validate(&b.context), Ok(()), "{numbered}");
+        let mut video = testing::dolby_vision_7(0);
+        if let Track::Video(video) = &mut video {
+            video.bitstream = Some(BitstreamInfo {
+                dv_rpu: true,
+                hdr10plus: true,
+                hdr10plus_version: Some(1),
+                ..BitstreamInfo::default()
+            });
         }
+        let mut b = cut_in_mp4(video);
+        b.send(Message::ExtractRpu(input(0)));
+        b.send(Message::ExtractHdr10Plus(input(0)));
+        assert_eq!(b.edits.spec.extracts.len(), 2);
+
+        b.send(Message::VideoEdit(input(0), VideoEdit::Encode(true)));
+        b.refresh();
+        assert_eq!(b.edits.spec.extracts.len(), 2);
+        let target = dolby_vision_set(&b).map(|dv| dv.target);
+        assert_eq!(target, Some(DvTarget::Profile81));
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
     }
 
     /// The RPU and HDR10+ extractions go with the pane's sections, whose
@@ -3333,7 +3328,7 @@ mod tests {
     #[test]
     fn a_parked_dolby_vision_set_comes_back_beside_an_encode_the_mux_feeds() {
         let av1 = testing::green_mile_in_av1().tracks[0].clone();
-        let mut b = cut_in_mp4(av1, true);
+        let mut b = cut_in_mp4(av1);
         let video_edit = |edit| Message::VideoEdit(input(0), edit);
         let pick = |b: &mut Bench, path: &str| {
             b.edits.spec.destination = Destination::new_file(path);

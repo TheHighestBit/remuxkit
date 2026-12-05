@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use super::Mp4Error;
 use super::boxes::{BoxPath, Container, Fields, FourCc, checked_children};
 use super::clock::{Move, Packing, TrackClock};
-use super::edits::{EditList, EditRefusal, parse_elst};
+use super::edits::{EditList, EditRefusal, Timescales, parse_elst};
 use super::fragments::{add_fragment, parse_mvex};
 use super::head::{Chapter, MOST_CHAPTER_NAME_BYTES, MovieHead, chapters};
 use super::sample_entry::{SampleDescriptions, SampleEntry, parse_stsd};
@@ -52,9 +52,12 @@ pub(crate) struct Track {
     /// forged `tref` of many small boxes costs no more than its bytes
     references: Vec<u8>,
     pub(crate) edits: EditList,
-    /// The first entry of `stsd`. The others are not parsed, since a track
-    /// of several is refused
+    /// The entry of `stsd` the track's samples use: the one every run of
+    /// `stsc` names. The others are not parsed. A track whose chunks use
+    /// more than one is refused, and has the first
     pub(crate) entry: SampleEntry,
+    /// The number of `entry` in the `stsd`, from 1
+    pub(crate) description: u32,
     pub(crate) tables: SampleTables,
     /// Why the reader serves none of the track's samples
     pub(crate) refusal: Option<Refusal>,
@@ -136,8 +139,14 @@ fn references_in(tref: &[u8]) -> impl Iterator<Item = TrackReference<'_>> {
 pub enum Refusal {
     #[error("the track is encrypted")]
     Encrypted,
-    #[error("the track has {0} sample descriptions")]
-    SampleDescriptions(u32),
+    /// A track of several sample descriptions whose chunks do not use one
+    /// alone
+    #[error("the track has {count} sample descriptions, and its chunks use {used} of them")]
+    SampleDescriptions { count: u32, used: u32 },
+    /// A track of several sample descriptions whose chunks use one its
+    /// `stsd` does not hold
+    #[error("the track's chunks use sample description {0}, which it does not have")]
+    MissingSampleDescription(u32),
     /// A dual-track Dolby Vision profile 7 file's enhancement layer, which
     /// names its base layer in `tref vdep`
     #[error("the track is an enhancement layer of track {base}")]
@@ -150,7 +159,7 @@ pub enum Refusal {
     #[error("a fragment of the track starts before the fragment ahead of it ends")]
     FragmentOverlap,
     /// A `tfhd` or the `trex` names another sample description than the
-    /// first
+    /// one the track's chunks use
     #[error("a fragment of the track uses sample description {0}")]
     FragmentDescription(u32),
     #[error("the track's own sample tables disagree, and fragments follow them")]
@@ -259,7 +268,7 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     let mut tracks = Vec::new();
     for (n, body) in moov.all(b"trak").enumerate() {
         let path = path.nth_child(b"trak", n + 1);
-        tracks.push(parse_trak(body, &path, top_level)?);
+        tracks.push(parse_trak(body, &path, top_level, timescale)?);
     }
 
     let mut keys = HashSet::new();
@@ -326,11 +335,24 @@ fn parse_moov(top_level: &TopLevel) -> Result<Movie, Mp4Error> {
     })
 }
 
-fn parse_trak(body: &[u8], path: &BoxPath, top_level: &TopLevel) -> Result<Track, Mp4Error> {
+/// The track in the body of a `trak`, of a movie of `movie_timescale`
+fn parse_trak(
+    body: &[u8],
+    path: &BoxPath,
+    top_level: &TopLevel,
+    movie_timescale: u32,
+) -> Result<Track, Mp4Error> {
     let trak = Container::read(body, path)?;
     let header = parse_tkhd(trak.required(b"tkhd")?, &path.child(b"tkhd"))?;
+    let mdia_path = path.child(b"mdia");
+    let mdia = Container::read(trak.required(b"mdia")?, &mdia_path)?;
+    let media = parse_mdhd(mdia.required(b"mdhd")?, &mdia_path.child(b"mdhd"))?;
+    let timescales = Timescales {
+        movie: movie_timescale,
+        media: media.timescale,
+    };
     let edits = match trak.first(b"edts") {
-        Some(body) => parse_edts(body, &path.child(b"edts"))?,
+        Some(body) => parse_edts(body, &path.child(b"edts"), timescales)?,
         None => EditList::Absent,
     };
     let references = match trak.first(b"tref") {
@@ -342,9 +364,6 @@ fn parse_trak(body: &[u8], path: &BoxPath, top_level: &TopLevel) -> Result<Track
         None => None,
     };
 
-    let mdia_path = path.child(b"mdia");
-    let mdia = Container::read(trak.required(b"mdia")?, &mdia_path)?;
-    let media = parse_mdhd(mdia.required(b"mdhd")?, &mdia_path.child(b"mdhd"))?;
     let handler = parse_hdlr(mdia.required(b"hdlr")?, &mdia_path.child(b"hdlr"))?;
 
     let minf_path = mdia_path.child(b"minf");
@@ -353,10 +372,12 @@ fn parse_trak(body: &[u8], path: &BoxPath, top_level: &TopLevel) -> Result<Track
     let stbl = Container::read(minf.required(b"stbl")?, &stbl_path)?;
     let stsd_path = stbl_path.child(b"stsd");
     let quicktime = top_level.quicktime;
-    let descriptions = parse_stsd(stbl.required(b"stsd")?, &stsd_path, handler, quicktime)?;
     let tables = parse_stbl(&stbl, top_level.file_length)?;
+    let named = tables.descriptions();
+    let stsd = stbl.required(b"stsd")?;
+    let descriptions = parse_stsd(stsd, &stsd_path, handler, quicktime, named)?;
 
-    let refusal = track_refusal(&descriptions, &references, edits);
+    let refusal = track_refusal(&descriptions, named, &references, edits);
 
     Ok(Track {
         header,
@@ -365,27 +386,35 @@ fn parse_trak(body: &[u8], path: &BoxPath, top_level: &TopLevel) -> Result<Track
         name,
         references,
         edits,
-        entry: descriptions.first,
+        entry: descriptions.in_use,
+        description: descriptions.number,
         tables,
         refusal,
     })
 }
 
 /// Why the reader serves none of a track's samples, when it does not.
+/// `named` holds the sample descriptions the runs of `stsc` name.
 /// `references` is the body of the track's `tref`
 fn track_refusal(
     descriptions: &SampleDescriptions,
+    named: &[u32],
     references: &[u8],
     edits: EditList,
 ) -> Option<Refusal> {
+    let count = descriptions.count;
+    let missing = (named.iter()).find(|number| !(1..=count).contains(*number));
     let base_layer = references_in(references)
         .find(|reference| &reference.kind.0 == b"vdep")
         .and_then(|reference| reference.track_ids().next());
 
     if descriptions.encrypted {
         Some(Refusal::Encrypted)
-    } else if descriptions.count != 1 {
-        Some(Refusal::SampleDescriptions(descriptions.count))
+    } else if let Some(&number) = missing.filter(|_| count != 1) {
+        Some(Refusal::MissingSampleDescription(number))
+    } else if count != 1 && named.len() != 1 {
+        let used = named.len() as u32;
+        Some(Refusal::SampleDescriptions { count, used })
     } else if let Some(base) = base_layer {
         Some(Refusal::EnhancementLayer { base })
     } else if let EditList::Unsupported(refusal) = edits {
@@ -451,9 +480,9 @@ fn parse_hdlr(body: &[u8], path: &BoxPath) -> Result<FourCc, Mp4Error> {
 
 /// The edit list in the body of an `edts`. An `edts` without an `elst`
 /// has none
-fn parse_edts(body: &[u8], path: &BoxPath) -> Result<EditList, Mp4Error> {
+fn parse_edts(body: &[u8], path: &BoxPath, timescales: Timescales) -> Result<EditList, Mp4Error> {
     match Container::read(body, path)?.first(b"elst") {
-        Some(body) => parse_elst(body, &path.child(b"elst")),
+        Some(body) => parse_elst(body, &path.child(b"elst"), timescales),
         None => Ok(EditList::Absent),
     }
 }

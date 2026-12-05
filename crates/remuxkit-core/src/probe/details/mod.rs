@@ -410,11 +410,13 @@ fn common_section(common: &TrackCommon) -> Section {
 /// What remuxkit's own reader of an MP4 file says of `common`, a track:
 /// where its edit starts it, and whether it serves each feature, or why
 /// not. The extraction of a track whose CodecID has no output format is
-/// refused in the words of the extraction's refusal. `None` for a track
-/// the reader says nothing of
+/// refused in the words of the extraction's refusal. The remux of a track
+/// of a fragmented file is answered as the muxer reads the file. `None`
+/// for a track the reader says nothing of
 fn mp4_section(common: &TrackCommon) -> Option<Section> {
     let facts = common.reader_facts_as_planned()?;
-    // an untimed track has no start, and its extraction says why
+    // an untimed track has no start, and its extraction says why. The
+    // remux says what a track it does not carry is
     let Mp4Facts {
         start_nanos,
         first_block_nanos,
@@ -425,9 +427,9 @@ fn mp4_section(common: &TrackCommon) -> Option<Section> {
         carry,
         bake,
         table_mismatch,
-        unread_by_mkvmerge,
-        mkvmerge_mislabel,
+        uncarried: _,
         enabled,
+        language_stated: _,
     } = &facts;
     let answer_text = |served: &Mp4Answer| match served {
         Mp4Answer::Served => "yes".to_owned(),
@@ -452,12 +454,6 @@ fn mp4_section(common: &TrackCommon) -> Option<Section> {
         "sample tables",
         tables.unwrap_or_else(|| "agree".to_owned()),
     );
-    if let Some(unread) = unread_by_mkvmerge {
-        fields.text("left out by mkvmerge", unread.to_string());
-    }
-    if let Some(mislabel) = mkvmerge_mislabel {
-        fields.text("mkvmerge writes it as", mislabel.to_string());
-    }
     if !enabled {
         fields.text("enabled", "no");
     }
@@ -468,12 +464,27 @@ fn mp4_section(common: &TrackCommon) -> Option<Section> {
         }
         (answer, _) => answer_text(answer),
     };
+    fields.text("remux", remux_text(common.reader_facts()?));
     fields.text("extraction", extraction);
     fields.text("pass and measure", answer_text(pass));
     fields.text("carry", answer_text(carry));
     fields.text("bake", answer_text(bake));
 
     Some(fields.section("MP4 READER"))
+}
+
+/// What a remux into a new Matroska file does with a track of which
+/// remuxkit's MP4 reader says `facts`, where the job keeps the track as its
+/// file has it
+fn remux_text(facts: Mp4Facts) -> String {
+    if let Some(left_out) = facts.left_out_of_a_remux() {
+        return format!("left out: it {left_out}");
+    }
+
+    match facts.remux_refusal() {
+        Some(refusal) => format!("no: {refusal}"),
+        None => "yes".to_owned(),
+    }
 }
 
 /// `nanos` in seconds, to the nanosecond: `-0.021333333 s`

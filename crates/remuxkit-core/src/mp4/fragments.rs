@@ -339,7 +339,7 @@ fn add_track_fragment(track: &mut Track, fragment: &TrackFragment) {
     // a reader of one description takes 0 as the first
     track.refusal = if track.tables.mismatch().is_some() {
         Some(Refusal::FragmentsAfterMismatch)
-    } else if fragment.description > 1 {
+    } else if fragment.description.max(1) != track.description {
         Some(Refusal::FragmentDescription(fragment.description))
     } else if starts < ends {
         Some(Refusal::FragmentOverlap)

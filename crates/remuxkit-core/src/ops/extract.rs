@@ -4,7 +4,6 @@ use muxkit::encoding::unread_encoding;
 
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
-use super::mkvmerge_mislabels::RelabelledTrack;
 use super::mkvmerge_move::{ffmpeg_first_frame_nanos, moves_by_ffprobe_starts, output_move_nanos};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
@@ -12,8 +11,8 @@ use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::ffmpeg::{self, CopiedStream};
 use crate::dovi::{self, IvfHeader};
 use crate::extract::{
-    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, TrackFile,
-    codec_in_wav, holds_times, route,
+    AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, codec_in_wav,
+    holds_times, route,
 };
 use crate::job::{Divergence, Extracted};
 use crate::languages;
@@ -63,9 +62,7 @@ pub(crate) fn files(spec: &RemuxSpec, e: &Extraction, probes: &[MediaInfo]) -> V
 
 /// The steps that write the extractions of tracks and attachments from file
 /// `source`, each with the files it writes. The extraction in process reads
-/// the file once. The extraction in process also writes the scratch file of
-/// each of `relabelled` that is a track of the file. ffmpeg copies the
-/// codecs it does not write.
+/// the file once. ffmpeg copies the codecs it does not write.
 /// The tracks in `skipped` are left out. A conversion or an encode writes
 /// their files
 pub(crate) fn nodes(
@@ -73,7 +70,6 @@ pub(crate) fn nodes(
     probes: &[MediaInfo],
     source: usize,
     skipped: &[TrackRef],
-    relabelled: &[RelabelledTrack],
 ) -> Vec<Node> {
     let Some(input) = spec.source_path(source) else {
         return Vec::new();
@@ -128,7 +124,6 @@ pub(crate) fn nodes(
                             number,
                             label: track.to_string(),
                             path: path.clone(),
-                            file: TrackFile::OfCodec,
                         });
                         in_process_writes.extend(e.files(spec, probes));
                     }
@@ -146,16 +141,6 @@ pub(crate) fn nodes(
             | Extraction::Rpu { .. }
             | Extraction::Hdr10Plus { .. } => {}
         }
-    }
-
-    for relabelled in relabelled.iter().filter(|r| r.track.source == source) {
-        in_process.tracks.push(TrackExtraction {
-            number: relabelled.number,
-            label: relabelled.track.to_string(),
-            path: relabelled.path.clone(),
-            file: relabelled.file,
-        });
-        in_process_writes.push(relabelled.path.clone());
     }
 
     let reads = vec![input.to_owned()];
@@ -249,9 +234,9 @@ pub fn extraction_refusal(
 }
 
 /// Whether remuxkit's MP4 reader extracts `track` of `probe`, as the output
-/// of `spec` carries it, into a file whose times move by ffprobe's starts.
-/// That move stands in when the reader does not time a track the move
-/// counts. ffprobe's start of a track can differ from mkvmerge's
+/// of `spec` carries it, into a file whose times move by ffprobe's starts
+/// (`moves_by_ffprobe_starts`). That move stands in where the reader does
+/// not time a track of a job that writes no new file
 pub(crate) fn moved_by_ffprobe_starts(
     spec: &RemuxSpec,
     probe: &MediaInfo,
@@ -1223,7 +1208,7 @@ mod tests {
         ];
 
         let probes = [probe];
-        let nodes = nodes(&spec, &probes, 0, &[], &[]);
+        let nodes = nodes(&spec, &probes, 0, &[]);
         let [in_process, copied] = &nodes[..] else {
             panic!("two steps, got {}", nodes.len());
         };

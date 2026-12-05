@@ -41,14 +41,19 @@ impl SampleEntry {
     }
 }
 
-/// What a track's `stsd` holds. Only its first entry is parsed, since a
-/// track of several is refused
+/// What a track's `stsd` holds. Only the entry the track's samples use is
+/// parsed
 #[derive(Debug)]
 pub(super) struct SampleDescriptions {
-    pub(super) first: SampleEntry,
+    /// The entry the runs of `stsc` all name, or the first where they do
+    /// not name one entry of the `stsd`
+    pub(super) in_use: SampleEntry,
+    /// The number of `in_use`, from 1
+    pub(super) number: u32,
     /// At least 1
     pub(super) count: u32,
-    /// An entry is `encv` or `enca`
+    /// `in_use` is `encv` or `enca`. So is an entry, where the runs of
+    /// `stsc` do not name one entry
     pub(super) encrypted: bool,
 }
 
@@ -108,16 +113,17 @@ pub(crate) enum SoundExtension {
     },
 }
 
-/// The body of an `stsd`, for a track of `handler`. A sound entry of
-/// version 1 or 2 takes QuickTime's layout in a QuickTime file, and in any
-/// file under an `stsd` of version 0, as ffmpeg reads it (`mov.c`,
-/// `mov_parse_stsd_audio`). An `stsd` of no entries fails, as it fails
-/// ffmpeg's read of the file
+/// The body of an `stsd`, for a track of `handler` whose runs of `stsc`
+/// name the entries `named`. A sound entry of version 1 or 2 takes
+/// QuickTime's layout in a QuickTime file, and in any file under an `stsd`
+/// of version 0, as ffmpeg reads it (`mov.c`, `mov_parse_stsd_audio`). An
+/// `stsd` of no entries fails, as it fails ffmpeg's read of the file
 pub(super) fn parse_stsd(
     body: &[u8],
     path: &BoxPath,
     handler: FourCc,
     quicktime: bool,
+    named: &[u32],
 ) -> Result<SampleDescriptions, Mp4Error> {
     let mut fields = Fields::new(body, path);
     let (version, _) = fields.version_and_flags()?;
@@ -131,17 +137,33 @@ pub(super) fn parse_stsd(
         Some(entry) => entry,
         None => Err(path.malformed(format!("it holds {n} of its {count} entries"))),
     };
-    let entry = next_entry(0)?;
-    let mut encrypted = is_encrypted(entry.kind);
-    let quicktime_sound = quicktime || version == 0;
-    let first = parse_entry(entry, &path.child(entry.kind), handler, quicktime_sound)?;
+    let one_named = match named {
+        [one] if (1..=count).contains(one) => Some(*one),
+        _ => None,
+    };
+    let number = one_named.unwrap_or(1);
+    let mut in_use = None;
+    let mut any_encrypted = false;
     // the other entries are only counted and looked at for encryption
-    for n in 1..count {
-        encrypted |= is_encrypted(next_entry(n)?.kind);
+    for n in 0..count {
+        let entry = next_entry(n)?;
+        any_encrypted |= is_encrypted(entry.kind);
+        if n + 1 == number {
+            in_use = Some(entry);
+        }
     }
 
+    let entry = in_use.expect("the entry in use is one of the count");
+    let encrypted = match one_named {
+        Some(_) => is_encrypted(entry.kind),
+        None => any_encrypted,
+    };
+    let quicktime_sound = quicktime || version == 0;
+    let in_use = parse_entry(entry, &path.child(entry.kind), handler, quicktime_sound)?;
+
     Ok(SampleDescriptions {
-        first,
+        in_use,
+        number,
         count,
         encrypted,
     })

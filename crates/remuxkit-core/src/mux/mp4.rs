@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufReader};
+use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,13 +10,14 @@ use muxkit::{Attachment, AttachmentData, Chapters, Head, Packet, Tags, TrackEntr
 
 use super::MuxError;
 use super::pcm::PCM_BLOCK;
+use super::sound_frames::access_units;
 use crate::backends::mkvmerge::mp4_cover_name;
 use crate::mp4::{
     Chapter, EditList, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
-    MovieHead, Mp4Error, Packing, READ_BUFFER, Track, TrackBlocks, TrackClock, UnreadText,
-    buffer_of, lengthened_to_start_at_0,
+    MovieHead, Mp4Error, Mp4Frame, Packing, READ_BUFFER, Track, TrackBlocks, TrackClock,
+    UnreadText, buffer_of, lengthened_to_start_at_0,
 };
-use crate::probe::mp4_cover_images;
+use crate::probe::{mp4_cover_images, starts_with_a_major_sync};
 use crate::watched::{Watch, Watched};
 
 /// The nanoseconds of a second
@@ -27,6 +30,9 @@ const MOVIE: &[u8] = b"MOVIE";
 /// The language of a chapter's name where nothing states one, in ISO
 /// 639-2 and in BCP 47
 const UNDETERMINED: &[u8] = b"und";
+
+/// The CodecID of TrueHD
+const TRUEHD: &str = "A_TRUEHD";
 
 /// What a mux says once of a fragmented file that ends inside a box, or
 /// holds a `moof` that does not read
@@ -69,6 +75,63 @@ pub(super) struct Mp4Track<'w, 'a, 'm> {
     /// Whether the file ended inside a block of the track
     cut_short: bool,
     warnings: Vec<String>,
+    /// Whether the track is TrueHD, whose samples are cut into their
+    /// access units
+    truehd: bool,
+    held: HeldUnits,
+}
+
+/// The access units of a TrueHD sample that are still to be handed out,
+/// each a block of its own, and the sample's bytes
+#[derive(Default)]
+struct HeldUnits {
+    bytes: Vec<u8>,
+    units: VecDeque<HeldUnit>,
+}
+
+struct HeldUnit {
+    range: Range<usize>,
+    /// In nanoseconds
+    time: i64,
+    duration: u64,
+    keyframe: bool,
+}
+
+impl HeldUnits {
+    /// Holds the access units of `frame`, a TrueHD sample, where it holds
+    /// whole units alone (`access_units`). They share its duration evenly,
+    /// the first at its time. A unit is a key frame where it starts with a
+    /// major sync. `false` for a sample of no whole units
+    fn hold(&mut self, frame: &Mp4Frame) -> bool {
+        let Some(units) = access_units(frame.data) else {
+            return false;
+        };
+        let count = units.len() as u128;
+        let time = |n: u128| frame.time + (u128::from(frame.duration) * n / count) as i64;
+        self.bytes.clear();
+        self.bytes.extend_from_slice(frame.data);
+        self.units = (units.into_iter().zip(0..))
+            .map(|(range, n)| HeldUnit {
+                keyframe: starts_with_a_major_sync(&frame.data[range.clone()], "truehd"),
+                time: time(n),
+                duration: (time(n + 1) - time(n)) as u64,
+                range,
+            })
+            .collect();
+
+        true
+    }
+
+    /// The next unit as a packet. `None` once every unit is handed out
+    fn next_packet(&mut self) -> Option<Packet<'_>> {
+        let unit = self.units.pop_front()?;
+        let time = Duration::from_nanos(unit.time.max(0).cast_unsigned());
+        let mut packet = Packet::new(time, &self.bytes[unit.range]);
+        packet.keyframe = unit.keyframe;
+        packet.duration = Some(Duration::from_nanos(unit.duration));
+
+        Some(packet)
+    }
 }
 
 /// Track `number` of `movie`, the `moov` of a file that `input` reads, with
@@ -221,6 +284,8 @@ pub(super) fn tracks_of<'w, 'a, 'm>(
             file_length: movie.file_length,
             cut_short: false,
             warnings: cut_short.into_iter().map(str::to_owned).collect(),
+            truehd: entry.codec_id == TRUEHD,
+            held: HeldUnits::default(),
         });
     }
 
@@ -258,8 +323,8 @@ fn encoder_delay_nanos(movie: &Movie, track: &Track, entry: &MatroskaEntry) -> i
 /// How long each frame of an audio track lasts, where its tables give all
 /// of them but the last one length. mkvmerge states that DefaultDuration
 /// of AAC, AC-3, E-AC-3, MP3 and FLAC, from the codec's frame length, and
-/// none of Opus or ALAC. `None` for a track of one block, and for one
-/// whose blocks differ
+/// none of Opus, ALAC or TrueHD. `None` for a track of one block, and for
+/// one whose blocks differ
 fn constant_frame_duration(clock: &TrackClock) -> Option<Duration> {
     let mut durations = clock.blocks(Move::default()).map(|block| block.duration);
     let first = durations.next().filter(|nanos| *nanos > 0)?;
@@ -277,7 +342,8 @@ fn constant_frame_duration(clock: &TrackClock) -> Option<Duration> {
 /// The entry of `track` as the output takes it: what `entry` holds, under
 /// the track_ID as its number, with the track's name and its enabled flag,
 /// and with a DefaultDuration for audio of one frame length. PCM states
-/// none: its blocks are cut from its chunks. mkvmerge takes the name from
+/// none: its blocks are cut from its chunks. Nor does TrueHD, whose samples
+/// can hold several access units. mkvmerge takes the name from
 /// the `trak`'s `udta/name`, without the white space around it, and the
 /// flag from `tkhd` (`r_qtmp4.cpp:984-999, 1674, 2173`)
 fn track_entry(
@@ -287,8 +353,9 @@ fn track_entry(
 ) -> Result<TrackEntry, MuxError> {
     let data = entry.track_entry_data(entry.track_id.into());
     let mut output = TrackEntry::from_source(&data)?;
-    let of_frames =
-        matches!(entry.media, MediaFacts::Audio(_)) && entry.packing == Packing::Samples;
+    let of_frames = matches!(entry.media, MediaFacts::Audio(_))
+        && entry.packing == Packing::Samples
+        && entry.codec_id != TRUEHD;
     if of_frames {
         output.set_default_duration(constant_frame_duration(clock));
     }
@@ -330,6 +397,10 @@ impl Mp4Track<'_, '_, '_> {
     /// track's end. A block that the encoder delay puts before 0 is read
     /// and left out here
     pub(super) fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
+        if let Some(unit) = self.held.units.front() {
+            return Ok(Some(Duration::from_nanos(unit.time.max(0).cast_unsigned())));
+        }
+
         loop {
             let next = self.blocks.next_time().filter(|_| !self.cut_short);
             match next {
@@ -347,13 +418,20 @@ impl Mp4Track<'_, '_, '_> {
     }
 
     /// The track's next packet. `None` at the track's end, which is where
-    /// the file ends when it ends inside a block of the track
+    /// the file ends when it ends inside a block of the track. A TrueHD
+    /// sample of whole access units is handed out a unit to a packet. One
+    /// of other bytes is one packet, key as the tables say
     pub(super) fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
-        if self.next_time()?.is_none() {
+        if self.held.units.is_empty() && self.next_time()?.is_none() {
             return Ok(None);
         }
 
+        if !self.held.units.is_empty() {
+            return Ok(self.held.next_packet());
+        }
+
         match self.blocks.next() {
+            Ok(Some(frame)) if self.truehd && self.held.hold(&frame) => Ok(self.held.next_packet()),
             Ok(Some(frame)) => {
                 let time = Duration::from_nanos(frame.time.max(0).cast_unsigned());
                 let mut packet = Packet::new(time, frame.data);

@@ -1,11 +1,11 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use muxkit::AddedAttachment;
 
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
-use super::mkvmerge_mislabels::has_scratch_file;
 use super::transform::Rewritten;
 use super::{
     Step, adts, bare_h264, bare_hevc, ivf, mux_bakes, mux_encodes, piped, piped_rewritten_text,
@@ -18,10 +18,10 @@ use crate::extract::{Route, files_written, route};
 use crate::languages::LanguageTag;
 use crate::mux::{BAKED_TRACK_NUMBER, Baking, Mux, MuxedTrack, Source};
 use crate::plan::PlanContext;
-use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind, UnreadByMkvmerge};
+use crate::probe::{LeftOut, MediaInfo, Mp4Answer, Mp4Refusal, TrackCommon, TrackKind};
 use crate::spec::{
     Destination, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSync, attachment_name, kept_values,
+    TrackSelection, TrackSync, attachment_name, kept_values,
 };
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
@@ -66,18 +66,14 @@ pub(super) fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Opt
 /// its entry, and an MP4 file's by its track_ID, which the probe gives as
 /// the number too.
 ///
-/// Of an MP4 file it takes a track that remuxkit's MP4 reader serves, that
-/// has a block and whose tables agree. The plan and verify expect of two
-/// kinds of track what mkvmerge makes of them. Such a track keeps its job
-/// on mkvmerge. A track mkvmerge leaves out is warned of and not looked
-/// for. A track mkvmerge would mislabel is read from a scratch file, where
-/// the extraction writes one of its codec (`has_scratch_file`). QuickTime
-/// text keeps no job on mkvmerge. The muxer writes the text that mkvmerge
-/// leaves out.
+/// Of an MP4 file it takes a track that remuxkit's MP4 reader serves, and
+/// whose tables agree. It writes the track under the reader's own entry.
+/// The output leaves out a track the reader gives no block of
+/// (`left_out_of_the_output`). Validate refuses a kept track it does not
+/// take, unless the output leaves the track out.
 ///
 /// Of a file that ffmpeg's pipe carries it takes each track of a codec the
 /// pipe was tested with
-// TODO: take each track the reader serves, once no MP4 job needs mkvmerge
 pub(super) fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
     if number_in_its_file(probe, common).is_none() || !read_by_the_muxer(probe) {
         return false;
@@ -89,19 +85,55 @@ pub(super) fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bo
         return true;
     }
 
-    let of_fragmented = common.fragmented.and_then(|track| track.codec_id);
-    let codec_id = common.codec_id.as_deref().or(of_fragmented);
     common.reader_facts().is_some_and(|facts| {
-        let left_out = (facts.unread_by_mkvmerge)
-            .is_some_and(|unread| unread != UnreadByMkvmerge::QuickTimeText);
-        let relabelled =
-            facts.mkvmerge_mislabel.is_some() && codec_id.is_some_and(has_scratch_file);
-        facts.extraction == Mp4Answer::Served
-            && facts.first_block_nanos.is_some()
-            && facts.table_mismatch.is_none()
-            && !left_out
-            && !relabelled
+        facts.extraction == Mp4Answer::Served && facts.table_mismatch.is_none()
     })
+}
+
+/// Why the output of `spec` leaves out `track`, a track of the MP4 file of
+/// `probe` that it keeps as the file has it (`Mp4Facts::left_out_of_a_remux`).
+/// The job warns of such a track, and verify does not look for it. `None`
+/// for a track the output writes. `None` too for an encoded track and for
+/// a derived one. Validate refuses an encode of a track that the mux cannot
+/// feed
+pub(crate) fn left_out_of_the_output(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    track: TrackRef,
+) -> Option<LeftOut> {
+    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+    if encoded || track.is_derived() || !spec.new_file_keeps(track) || !probe.container.is_mp4() {
+        return None;
+    }
+
+    let (_, common) = probe.track(track.id)?;
+
+    common.reader_facts()?.left_out_of_a_remux()
+}
+
+/// Why the remux of `spec` refuses `track`, a track of the MP4 file of
+/// `probe` that it keeps. A track kept as its file has it is refused where
+/// the muxer does not write it and the output does not leave it out
+/// (`Mp4Facts::remux_refusal`). A track the job encodes is refused where
+/// the mux cannot feed it to its encode (`Mp4Facts::encode_refusal`). A
+/// derived track is fed its base track. `None` for a track the remux
+/// writes or leaves out
+pub(crate) fn mp4_remux_refusal(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    track: TrackRef,
+) -> Option<Mp4Refusal> {
+    if !spec.new_file_keeps(track) || !probe.container.is_mp4() {
+        return None;
+    }
+
+    let facts = probe.track(track.id)?.1.reader_facts()?;
+    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+
+    match encoded || track.is_derived() {
+        true => facts.encode_refusal(),
+        false => facts.remux_refusal(),
+    }
 }
 
 /// Whether the mux of `spec` converts the frames of `track` as a stage of
@@ -146,25 +178,62 @@ pub(crate) fn reads_metadata_out_as_it_writes(
     extracted && as_it_is && failing_where_cut && spec.new_file_keeps(track) && muxes(spec, probes)
 }
 
-/// Whether remuxkit's own muxer writes the output of `spec`. It does for a
-/// new Matroska or WebM file whose every kept track is a Matroska or an
-/// MP4 file's own, a bare ADTS file's, a bare H.264 or HEVC stream's or an
-/// IVF file's, or one of a file that ffmpeg's pipe carries, the input's or
-/// an extra's, as the file has it, with its times corrected, or with its
-/// frames converted (`converts`). It does with an encoded track where it
-/// runs the job's encodes (`mux_encodes::runs_encodes`), and with a baked
-/// one there, whose stream it reads (`mux_bakes`). Any other encoded track
-/// and a track of a file of another kind keep the route they have
-pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
-    let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
-        return false;
-    };
+/// The first thing that keeps a job from remuxkit's muxer
+/// (`not_for_the_muxer`). It is written as what the job keeps or runs:
+/// `track A0`
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum NotForTheMuxer {
+    /// The job writes no new file
+    NoNewFile,
+    /// The job's input, which none of the muxer's readers reads. The input
+    /// gives the output its title, its chapters and its attachments
+    Input { path: PathBuf },
+    /// A kept track that the muxer does not take from its file
+    Track { track: TrackRef },
+    /// A kept track whose transform the mux does not make
+    TrackChange { track: TrackRef },
+    /// The encode of a track, which the mux does not feed
+    Encode { track: TrackRef },
+    /// GPU encodes of two encoders. The mux runs every encode of a job in
+    /// one step, which opens one GPU encoder
+    TwoGpuEncoders,
+}
+
+impl fmt::Display for NotForTheMuxer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotForTheMuxer::NoNewFile => write!(f, "a job that writes no new file"),
+            NotForTheMuxer::Input { path } => write!(f, "`{}`", path.display()),
+            NotForTheMuxer::Track { track } => write!(f, "track {track}"),
+            NotForTheMuxer::TrackChange { track } => write!(f, "the change of track {track}"),
+            NotForTheMuxer::Encode { track } => write!(f, "the encode of track {track}"),
+            NotForTheMuxer::TwoGpuEncoders => write!(f, "GPU encodes of two encoders"),
+        }
+    }
+}
+
+/// The first thing that keeps the output of `spec` from remuxkit's own
+/// muxer. `None` where the muxer writes the output (`muxes`).
+///
+/// The muxer writes a new Matroska or WebM file whose every kept track is
+/// a Matroska or an MP4 file's own, a bare ADTS file's, a bare H.264 or
+/// HEVC stream's or an IVF file's, or one of a file that ffmpeg's pipe
+/// carries, the input's or an extra's, as the file has it, with its times
+/// corrected, or with its frames converted (`converts`). It writes an
+/// encoded track where it runs the job's encodes (`mux_encodes`), and a
+/// baked one there, whose stream it reads (`mux_bakes`). A kept track that
+/// the output leaves out does not count (`left_out_of_the_output`)
+pub(crate) fn not_for_the_muxer(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<NotForTheMuxer> {
+    if !matches!(spec.destination, Destination::NewFile { .. }) {
+        return Some(NotForTheMuxer::NoNewFile);
+    }
     // the input gives the output's title, chapters and attachments
-    if !read_by_the_muxer(input) {
-        return false;
+    if !probes.first().is_some_and(read_by_the_muxer) {
+        let path = spec.input.clone();
+        return Some(NotForTheMuxer::Input { path });
     }
 
-    let numbered = |track: TrackRef| {
+    let taken = |track: TrackRef| {
         let probe = probes.get(track.source);
         let common = probe.and_then(|probe| Some((probe, probe.track(track.id)?.1)));
         !track.is_derived()
@@ -175,13 +244,27 @@ pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let made_by_the_mux = |track: TrackRef| {
         spec.transform(track).is_none_or(only_synced) || converts(spec, probes, track)
     };
-    let runs_encodes = mux_encodes::runs_encodes(spec, probes);
-    let muxed = |track: TrackRef| match spec.transform(track).and_then(Intents::encode) {
-        Some(_) => runs_encodes,
-        None => numbered(track) && made_by_the_mux(track),
+    let encode_not_run = mux_encodes::encode_not_run(spec, probes);
+    let written = |track: &TrackRef| {
+        let probe = probes.get(track.source);
+        probe.is_none_or(|probe| left_out_of_the_output(spec, probe, *track).is_none())
+    };
+    let not_for_it = |track: TrackRef| match spec.transform(track).and_then(Intents::encode) {
+        Some(_) => encode_not_run.clone(),
+        None if !taken(track) => Some(NotForTheMuxer::Track { track }),
+        None if !made_by_the_mux(track) => Some(NotForTheMuxer::TrackChange { track }),
+        None => None,
     };
 
-    spec.tracks.iter().all(|t| muxed(t.track_ref()))
+    let kept = spec.tracks.iter().map(TrackSelection::track_ref);
+
+    kept.filter(written).find_map(not_for_it)
+}
+
+/// Whether remuxkit's own muxer writes the output of `spec`: nothing keeps
+/// the job from it (`not_for_the_muxer`)
+pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
+    not_for_the_muxer(spec, probes).is_none()
 }
 
 /// The most bytes of a file's packets the plan expects the mux to hold for
@@ -412,6 +495,9 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         let Some((kind, common)) = probe.track(selection.id) else {
             continue;
         };
+        if left_out_of_the_output(spec, probe, track).is_some() {
+            continue;
+        }
         let encoded = encoded_from(track);
         let baked = baked_from(track);
         let place = match (encoded, baked) {
@@ -471,12 +557,13 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
                 entry.flags.insert(flag.into(), wanted);
             }
         }
-        // an encode or a bake of an MP4 file's track states the language
-        // the probe gives the track, as mkvmerge's route wrote it and verify
-        // expects it. The MP4 reader's entry has none for a Macintosh
-        // language code
+        // an MP4 file's track whose entry states no language states the
+        // language the probe gives the track, which the plan shows and
+        // verify expects. The MP4 reader's entry has none for a Macintosh
+        // language code. So does an encode or a bake of the track
         let remade = encoded.is_some() || baked.is_some();
-        if remade && probe.container.is_mp4() && entry.language.is_none() {
+        let unstated = common.reader_facts().is_none_or(|f| !f.language_stated);
+        if (remade || unstated) && probe.container.is_mp4() && entry.language.is_none() {
             let own = (flagged.language_ietf.as_deref()).or(flagged.language.as_deref());
             let tag = own.and_then(|own| LanguageTag::parse(own).ok());
             entry.language = tag.map(|tag| (&tag).into());
@@ -673,7 +760,7 @@ mod tests {
     use crate::mp4::SampleCountMismatch;
     use crate::ops::compile;
     use crate::ops::graph::anchor;
-    use crate::probe::{MkvmergeMislabel, Mp4Facts, Mp4Refusal, UnreadByMkvmerge};
+    use crate::probe::{Mp4Facts, Uncarried};
     use crate::spec::{
         AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit, Intents,
         TrackSelection, TrackSync, TrackTransform, VideoIntents,
@@ -1133,8 +1220,7 @@ mod tests {
     }
 
     /// The probe of an MP4 file of a video and two audio tracks, each
-    /// under its track_ID as its number. remuxkit's MP4 reader serves each,
-    /// and mkvmerge reads and writes each right
+    /// under its track_ID as its number. remuxkit's MP4 reader serves each
     fn mp4_film() -> MediaInfo {
         let mut probe = info(vec![video(0), audio(1), audio(2)]);
         probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
@@ -1148,29 +1234,37 @@ mod tests {
         probe
     }
 
-    /// The muxer takes the tracks of an MP4 file that remuxkit's MP4 reader
-    /// serves, as the input's or as an extra's. A file the reader does not
-    /// read keeps mkvmerge, and so does a track the reader does not serve,
-    /// one without a block, one whose tables disagree, one that mkvmerge
-    /// leaves out, and one that mkvmerge would mislabel and is read from a
-    /// scratch file: the plan and verify still expect of each what mkvmerge
-    /// makes of it. The second track is TrueHD, which mkvmerge would pass
-    /// through
+    /// The muxer takes each track of an MP4 file that remuxkit's MP4 reader
+    /// serves, whatever its codec, as the input's or as an extra's. It does
+    /// not take a file the reader does not read, a track the reader does not
+    /// serve, or one whose tables disagree. Validate refuses such a job. The
+    /// output leaves out a track the reader serves no block of, and a track
+    /// of a kind it does not carry, and the muxer writes the rest
     #[test]
     fn the_muxer_takes_the_tracks_of_an_mp4_that_its_reader_serves() {
-        let mut film = mp4_film();
-        film.tracks[1].common_mut().unwrap().codec_id = Some("A_TRUEHD".to_owned());
-        let taken = |probe: &MediaInfo| {
-            let spec = RemuxSpec::keeping_all(probe, "in.mp4", "out.mkv");
-            muxes(&spec, std::slice::from_ref(probe))
-        };
-        assert!(taken(&film));
-
+        let film = mp4_film();
+        let spec = RemuxSpec::keeping_all(&film, "in.mp4", "out.mkv");
+        let taken = |probe: &MediaInfo| muxes(&spec, std::slice::from_ref(probe));
         let with_facts = |change: &dyn Fn(&mut Mp4Facts)| {
             let mut probe = film.clone();
             change(probe.tracks[1].common_mut().unwrap().mp4.as_mut().unwrap());
             probe
         };
+        for codec_id in [
+            "A_TRUEHD",
+            "A_PCM/INT/LIT",
+            "A_PCM/FLOAT/IEEE",
+            "V_MPEG4/ISO/AVC",
+            "V_AV1",
+            "V_MJPEG",
+            "A_MS/ACM",
+            "S_TEXT/UTF8",
+        ] {
+            let mut probe = film.clone();
+            probe.tracks[1].common_mut().unwrap().codec_id = Some(codec_id.to_owned());
+            assert!(taken(&probe), "{codec_id}");
+        }
+
         let refused = Mp4Answer::Refused(Mp4Refusal::NoTrack);
         let disagreeing = SampleCountMismatch {
             sized: 3,
@@ -1178,43 +1272,42 @@ mod tests {
             chunked: 3,
         };
         type Change<'c> = &'c dyn Fn(&mut Mp4Facts);
-        let kept_by_mkvmerge: [(&str, Change); 5] = [
+        let not_taken: [(&str, Change); 2] = [
             ("the reader refuses it", &|facts| facts.extraction = refused),
-            ("it has no block", &|facts| facts.first_block_nanos = None),
             ("its tables disagree", &|facts| {
                 facts.table_mismatch = Some(disagreeing)
             }),
-            ("mkvmerge leaves it out", &|facts| {
-                facts.unread_by_mkvmerge = Some(UnreadByMkvmerge::WebVtt);
-            }),
-            ("mkvmerge would mislabel it", &|facts| {
-                facts.mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeAudio);
-            }),
         ];
-        for (why, change) in kept_by_mkvmerge {
+        for (why, change) in not_taken {
             assert!(!taken(&with_facts(change)), "{why}");
         }
-        // the track dropped, the job is the muxer's again
-        let mut dropped = RemuxSpec::keeping_all(&film, "in.mp4", "out.mkv");
-        dropped.tracks.remove(1);
-        let mislabelled = with_facts(&|facts| {
-            facts.mkvmerge_mislabel = Some(MkvmergeMislabel::QuickTimeAudio);
-        });
-        assert!(muxes(&dropped, std::slice::from_ref(&mislabelled)));
 
-        // MJPEG and A-law have no scratch file, and mkvmerge would pass
-        // them through. mkvmerge would leave QuickTime text out
-        for (codec_id, unread, mislabel) in [
-            ("V_MJPEG", None, Some(MkvmergeMislabel::QuickTimeVideo)),
-            ("A_MS/ACM", None, Some(MkvmergeMislabel::QuickTimeAudio)),
-            ("S_TEXT/UTF8", Some(UnreadByMkvmerge::QuickTimeText), None),
-        ] {
-            let mut probe = with_facts(&|facts| {
-                facts.unread_by_mkvmerge = unread;
-                facts.mkvmerge_mislabel = mislabel;
-            });
-            probe.tracks[1].common_mut().unwrap().codec_id = Some(codec_id.to_owned());
-            assert!(taken(&probe), "{codec_id}");
+        type LeftOutBy<'c> = (&'c str, Change<'c>, LeftOut);
+        let webvtt = Uncarried::WebVtt;
+        let left_out: [LeftOutBy; 2] = [
+            (
+                "it has no block",
+                &|facts| facts.first_block_nanos = None,
+                LeftOut::NoSamples,
+            ),
+            (
+                "it is WebVTT",
+                &|facts| {
+                    facts.extraction = refused;
+                    facts.uncarried = Some(webvtt);
+                },
+                LeftOut::Uncarried(webvtt),
+            ),
+        ];
+        for (why, change, reason) in left_out {
+            let probe = with_facts(change);
+            assert!(taken(&probe), "{why}");
+            let left_out = left_out_of_the_output(&spec, &probe, TrackRef::input(1));
+            assert_eq!(left_out, Some(reason), "{why}");
+            let numbers: Vec<u64> = (tracks(&spec, &plan_context(&probe)).iter())
+                .map(|track| track.number)
+                .collect();
+            assert_eq!(numbers, [1, 3], "{why}");
         }
 
         let mut unread = film.clone();
@@ -1288,7 +1381,8 @@ mod tests {
         // a track the reader does not serve keeps the job from the muxer
         let mut refused = film.clone();
         let facts = &mut refused.tracks[1].common_mut().unwrap().fragmented;
-        facts.as_mut().unwrap().facts.first_block_nanos = None;
+        let encrypted = Mp4Refusal::Track(crate::mp4::Refusal::Encrypted);
+        facts.as_mut().unwrap().facts.extraction = Mp4Answer::Refused(encrypted);
         assert!(!muxes(&spec, std::slice::from_ref(&refused)));
 
         // the file as the probe gave it before the reader read fragments:

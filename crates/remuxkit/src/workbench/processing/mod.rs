@@ -2139,14 +2139,15 @@ mod tests {
         mp4_probe_of(dolby_vision_7(0), facts)
     }
 
-    /// An MP4 file holding `video`, of which remuxkit's MP4 reader says
-    /// `facts`
+    /// An MP4 file holding `video` under the track_ID 1, of which
+    /// remuxkit's MP4 reader says `facts`
     fn mp4_probe_of(video: Track, facts: Mp4Facts) -> MediaInfo {
         let mut probe = info(vec![video]);
         probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!()
         };
+        video.common.number = Some(1);
         video.common.mp4 = Some(facts);
         probe
     }

@@ -8,7 +8,7 @@ use std::path::Path;
 use super::mp4_tracks::{read_tracks_from, stream_track_id, track_name};
 use super::{
     DvProfile, Enhancement, FfprobeValue, HdrFormat, MediaInfo, Mp4Answer, Mp4Facts, Mp4Feature,
-    Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackHeader, TrackKind,
+    Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackHeader, Uncarried,
 };
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{
@@ -25,8 +25,8 @@ use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::av1::{DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, rpu_obu};
 use crate::testing::{
     self, Mp4Edit, Mp4File, Mp4Sample, Mp4Track, esds, ffmpeg_to_file, hevc_frame, hvcc, mp4_box,
-    mp4_full_box, plan_context, probed, rpu_nal, sound_entry, timed_text_entry, timed_text_sample,
-    visual_entry, x265_encode,
+    mp4_full_box, plan_context, probed, rpu_nal, sample_entry, sound_entry, timed_text_entry,
+    timed_text_sample, visual_entry, x265_encode,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -340,21 +340,20 @@ fn a_track_whose_tables_disagree_takes_the_samples_they_agree_on() {
     assert_eq!((counts.sized, counts.timed, counts.chunked), (3, 2, 3));
 }
 
+/// A remux writes no track whose tables disagree. A job that keeps one is
+/// refused before it starts, and names the track and the counts
 #[test]
-fn a_kept_track_whose_tables_disagree_is_warned_of() {
+fn a_kept_track_whose_tables_disagree_refuses_the_job() {
     let info = probed_built_file();
     let spec = RemuxSpec::keeping_all(&info, "in.mp4", "out.mkv");
 
-    let found: Vec<Warning> = (warnings(&spec, &plan_context(&info)).into_iter())
-        .filter(|w| matches!(w, Warning::Mp4TablesDisagree { .. }))
-        .collect();
+    let errors = spec.validate(&plan_context(&info)).unwrap_err();
     let counts = facts(numbered(&info, 6)).table_mismatch.unwrap();
-    let disagree = Warning::Mp4TablesDisagree {
+    let refused = SpecError::Mp4TrackRefused {
         track: TrackRef::input(4),
-        kind: TrackKind::Audio,
-        counts,
+        refusal: Mp4Refusal::TablesDisagree(counts),
     };
-    assert_eq!(found, [disagree]);
+    assert!(errors.contains(&refused), "{errors:?}");
 }
 
 /// ffmpeg's encode keeps the samples past a track's durations, each with
@@ -732,4 +731,25 @@ fn a_streams_id_is_its_track_id_in_hexadecimal() {
     assert_eq!(stream_track_id(Some(&stream("1"))), None);
     assert_eq!(stream_track_id(Some(&Vec::new())), None);
     assert_eq!(stream_track_id(None), None);
+}
+
+/// A track under ISO's handler of subtitles, `subt`, whose sample entry the
+/// reader has no row for is subtitles of that entry: here CEA-608 captions,
+/// which ffprobe lists as subtitles. A remux leaves it out, and its words
+/// say what it is
+#[test]
+fn a_subt_track_of_an_entry_of_no_row_is_subtitles_of_that_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cues = vec![Mp4Sample::new(b"cue", 40), Mp4Sample::new(b"cue", 40)];
+    let text = Mp4Track::new(2, b"subt", sample_entry(b"c608", &[], &[]), 1000, cues);
+    let info = probed_mp4(dir.path(), vec![hevc_track(&[IDR]), text]);
+
+    let text_facts = facts(numbered(&info, 2));
+    let entry = Uncarried::SubtitleEntry(FourCc(*b"c608"));
+    assert_eq!(text_facts.uncarried, Some(entry));
+    let left_out = text_facts.left_out_of_a_remux().expect("left out");
+    assert_eq!(
+        left_out.to_string(),
+        "is subtitles of a c608 sample entry, which remuxkit does not carry into Matroska"
+    );
 }

@@ -38,108 +38,79 @@ pub struct Mp4Facts {
     /// reader takes the least of them
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table_mismatch: Option<SampleCountMismatch>,
-    /// What the track holds that mkvmerge does not read. mkvmerge leaves
-    /// such a track out of its output. `None` for a track mkvmerge reads
+    /// What the track is, where it is of a kind that remuxkit does not
+    /// carry into a Matroska file. `None` for a track of sound or video,
+    /// and for a track whose extraction the reader serves
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unread_by_mkvmerge: Option<UnreadByMkvmerge>,
-    /// How mkvmerge would write the track under a wrong CodecID or byte
-    /// order. A remux takes such a track from a scratch file the reader
-    /// writes. A track whose sizes are in `stz2` has the mislabel of its
-    /// sample entry. `None` for a track mkvmerge writes right
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mkvmerge_mislabel: Option<MkvmergeMislabel>,
+    pub uncarried: Option<Uncarried>,
     /// Whether the track's `tkhd` marks it enabled. mkvmerge writes the
     /// mark as the track's enabled flag (`r_qtmp4.cpp:1674`, `2173`)
     pub enabled: bool,
+    /// Whether the reader's entry of the track states a language: an ISO
+    /// 639-2 code in `mdhd`. A Macintosh language code states none that
+    /// Matroska reads
+    #[serde(skip)]
+    pub language_stated: bool,
 }
 
-/// How mkvmerge writes an MP4 track under a CodecID or a byte order its
-/// samples do not have
+/// What an MP4 track is, where remuxkit does not carry it into a Matroska
+/// file. Such a track is neither sound nor video, and the reader has no
+/// row for its sample entry
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MkvmergeMislabel {
-    /// mkvmerge passes the samples through as `A_QUICKTIME`, a CodecID
-    /// players do not decode
-    QuickTimeAudio,
-    /// mkvmerge passes the frames through as `V_QUICKTIME`, a CodecID
-    /// players do not decode
-    QuickTimeVideo,
-    /// mkvmerge writes big-endian samples as little-endian PCM, without
-    /// swapping them
-    UnswappedBigEndian,
-    /// mkvmerge writes signed 8-bit samples as they are, as 8-bit PCM.
-    /// Matroska's 8-bit PCM is unsigned
-    SignedAsUnsigned,
+pub enum Uncarried {
+    WebVtt,
+    Ttml,
+    /// Subtitles of a sample entry of this type, under a handler of
+    /// subtitles
+    SubtitleEntry(FourCc),
+    /// A track of a handler of this type
+    Handler(FourCc),
 }
 
-impl MkvmergeMislabel {
-    /// The CodecID of mkvmerge's passthrough of the track. `None` for
-    /// samples mkvmerge writes as PCM
-    pub fn passthrough_codec_id(self) -> Option<&'static str> {
-        match self {
-            MkvmergeMislabel::QuickTimeAudio => Some("A_QUICKTIME"),
-            MkvmergeMislabel::QuickTimeVideo => Some("V_QUICKTIME"),
-            MkvmergeMislabel::UnswappedBigEndian | MkvmergeMislabel::SignedAsUnsigned => None,
-        }
-    }
-}
-
-impl fmt::Display for MkvmergeMislabel {
+impl fmt::Display for Uncarried {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (self.passthrough_codec_id(), self) {
-            (Some(codec_id), _) => write!(f, "{codec_id}"),
-            (None, MkvmergeMislabel::SignedAsUnsigned) => {
-                write!(f, "unsigned PCM of signed 8-bit samples")
-            }
-            (None, _) => write!(f, "little-endian PCM of big-endian samples"),
+        match self {
+            Uncarried::WebVtt => write!(f, "WebVTT"),
+            Uncarried::Ttml => write!(f, "TTML"),
+            Uncarried::SubtitleEntry(entry) => write!(f, "subtitles of a {entry} sample entry"),
+            Uncarried::Handler(handler) => write!(f, "a track of a {handler} handler"),
         }
     }
 }
 
-/// A mislabel is written as its text
-impl serde::Serialize for MkvmergeMislabel {
+/// The kind of track is written as its text
+impl serde::Serialize for Uncarried {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
     }
 }
 
-/// What an MP4 track holds that mkvmerge does not read. mkvmerge reads
-/// tracks of sound and of video. Under a `text`, `subp` or `sbtl` handler
-/// it reads `tx3g` and VobSub subtitles alone (`r_qtmp4.cpp:637-645`,
-/// `3862-3870`). It reads no track of another handler
+/// Why a remux into a new Matroska file leaves out an MP4 track that it
+/// keeps as the file has it. The job warns of such a track
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnreadByMkvmerge {
-    QuickTimeText,
-    WebVtt,
-    Ttml,
-    /// Subtitles of a sample entry of this type
-    SubtitleEntry(FourCc),
-    /// A track of a handler of this type
-    Handler(FourCc),
-    /// A track whose sample sizes are in `stz2`. mkvmerge reads the sizes
-    /// of `stsz` alone, and no sample of such a track
-    /// (`r_qtmp4.cpp:1280-1305`)
-    CompactSampleSizes,
+pub enum LeftOut {
+    Uncarried(Uncarried),
+    /// The reader gives no block of the track: the track has no samples,
+    /// or its edit list keeps none of them
+    NoSamples,
 }
 
-impl fmt::Display for UnreadByMkvmerge {
+impl fmt::Display for LeftOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnreadByMkvmerge::QuickTimeText => write!(f, "QuickTime text"),
-            UnreadByMkvmerge::WebVtt => write!(f, "WebVTT"),
-            UnreadByMkvmerge::Ttml => write!(f, "TTML"),
-            UnreadByMkvmerge::SubtitleEntry(entry) => {
-                write!(f, "subtitles of a {entry} sample entry")
+            LeftOut::Uncarried(uncarried) => {
+                write!(
+                    f,
+                    "is {uncarried}, which remuxkit does not carry into Matroska"
+                )
             }
-            UnreadByMkvmerge::Handler(handler) => write!(f, "a track of a {handler} handler"),
-            UnreadByMkvmerge::CompactSampleSizes => {
-                write!(f, "a track of compact sample sizes (stz2)")
-            }
+            LeftOut::NoSamples => write!(f, "has no samples to write"),
         }
     }
 }
 
-/// What the track holds is written as its text
-impl serde::Serialize for UnreadByMkvmerge {
+/// The reason is written as its words
+impl serde::Serialize for LeftOut {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
     }
@@ -222,6 +193,12 @@ pub enum Mp4Refusal {
     /// units of the enhancement layer
     #[error("the track's first access unit holds no enhancement layer of profile 7")]
     NoEnhancementLayer,
+    /// A remux writes no track whose tables disagree on its sample count
+    #[error("the track's sample tables disagree: {0}")]
+    TablesDisagree(SampleCountMismatch),
+    /// The reader gives no block of a track that the job encodes
+    #[error("the track has no samples to encode")]
+    NoSamples,
 }
 
 /// A refusal is written as its text
@@ -246,9 +223,9 @@ impl Mp4Facts {
             carry: refused,
             bake: refused,
             table_mismatch: None,
-            unread_by_mkvmerge: None,
-            mkvmerge_mislabel: None,
+            uncarried: None,
             enabled: true,
+            language_stated: false,
         }
     }
 
@@ -259,6 +236,51 @@ impl Mp4Facts {
             Mp4Feature::Pass => self.pass,
             Mp4Feature::Carry => self.carry,
             Mp4Feature::Bake => self.bake,
+        }
+    }
+
+    /// Why a remux into a new Matroska file leaves out the track, where the
+    /// job keeps the track as its file has it. `None` for a track the remux
+    /// writes, and for one whose remux is refused (`remux_refusal`)
+    pub fn left_out_of_a_remux(&self) -> Option<LeftOut> {
+        match self.extraction {
+            Mp4Answer::Refused(_) => self.uncarried.map(LeftOut::Uncarried),
+            Mp4Answer::Served => self
+                .first_block_nanos
+                .is_none()
+                .then_some(LeftOut::NoSamples),
+        }
+    }
+
+    /// Why a remux into a new Matroska file refuses the track, where the job
+    /// keeps the track as its file has it. The muxer writes a track from the
+    /// entry and the blocks of the reader, so it refuses a track whose
+    /// extraction the reader refuses. It refuses a track whose tables
+    /// disagree too. `None` for a track the remux writes, and for one it
+    /// leaves out (`left_out_of_a_remux`)
+    pub fn remux_refusal(&self) -> Option<Mp4Refusal> {
+        if self.left_out_of_a_remux().is_some() {
+            return None;
+        }
+
+        match (self.extraction, self.table_mismatch) {
+            (Mp4Answer::Refused(refusal), _) => Some(refusal),
+            (Mp4Answer::Served, Some(counts)) => Some(Mp4Refusal::TablesDisagree(counts)),
+            (Mp4Answer::Served, None) => None,
+        }
+    }
+
+    /// Why a remux into a new Matroska file refuses the track, where the job
+    /// encodes it. The mux feeds the encode the reader's blocks, so no track
+    /// is left out. `None` for a track whose encode the mux feeds
+    pub fn encode_refusal(&self) -> Option<Mp4Refusal> {
+        match (self.extraction, self.table_mismatch) {
+            (Mp4Answer::Refused(refusal), _) => Some(refusal),
+            (Mp4Answer::Served, _) if self.first_block_nanos.is_none() => {
+                Some(Mp4Refusal::NoSamples)
+            }
+            (Mp4Answer::Served, Some(counts)) => Some(Mp4Refusal::TablesDisagree(counts)),
+            (Mp4Answer::Served, None) => None,
         }
     }
 }

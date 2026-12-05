@@ -8,8 +8,7 @@ use super::framings_tests::{avc_pps, avc_sps, idr_slice, p_slice};
 use super::subtitle_framings_tests::spu;
 use super::test_streams::{self as streams, Case};
 use super::{
-    AttachmentExtraction, ExtractError, SourceContainer, SourceExtraction, TrackExtraction,
-    TrackFile, extract,
+    AttachmentExtraction, ExtractError, SourceContainer, SourceExtraction, TrackExtraction, extract,
 };
 use crate::mp4::{MatroskaEntry, Movie};
 use crate::testing::{
@@ -37,7 +36,6 @@ fn extraction(
         number: *number,
         label: number.to_string(),
         path: path.clone(),
-        file: TrackFile::OfCodec,
     });
     let attachments = covers.iter().map(|(place, path)| AttachmentExtraction {
         place: *place,
@@ -322,7 +320,6 @@ fn a_quicktime_text_track_extracts_to_srt_and_one_it_cannot_read_fails_by_its_la
         number: 1,
         label: "0:2".to_owned(),
         path: srt.clone(),
-        file: TrackFile::OfCodec,
     }];
     let extraction = SourceExtraction {
         tracks: tracks.to_vec(),
