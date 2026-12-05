@@ -16,7 +16,8 @@ use super::super::{CHUNK, Failure, Progress, StreamFormat};
 use super::{
     Carry, Carrying, Mp4SourceClock, SourceTimeCount, clock_text, failed, require_mkvmerge_readable,
 };
-use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
+use crate::backends::mkvmerge::nearest_millis;
+use crate::fel::frame_times::write_frame_times;
 use crate::mp4::nanos_of_nearest_tick;
 use crate::spec::VideoCodec;
 
@@ -142,7 +143,7 @@ pub(crate) fn carry(
     }
 
     if let Some(path) = &carry.timestamps {
-        write_timestamps(path, &carried.times, carry.frame_duration)?;
+        write_frame_times(path, &carried.times, carry.frame_duration)?;
     }
 
     progress.at(source_len + encoded_len);

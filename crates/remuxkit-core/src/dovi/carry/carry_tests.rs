@@ -2,13 +2,13 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use muxkit::MappingEdits;
 use tempfile::TempDir;
 
+use super::super::StreamFormat;
 use super::super::obu_tests::{av1c, hidden, sequence_header, shown, unit};
 use super::super::rpu::{Edits, rpu_info};
 use super::super::source::Source;
-use super::super::{Conversion, StreamFormat, convert};
+use super::real_source_tests::{extract_metadata, write_real_source};
 use super::*;
 use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
@@ -23,20 +23,19 @@ use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::static_hdr10::{ContentLightLevel, StaticHdr10};
 use crate::testing::av1::{hdr10plus_obu, matroska_av1_timed, obu_of_rpu_nal};
 use crate::testing::{
-    self, annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json,
-    hdr10plus_sei, hevc_source, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals,
-    rpu_nal, run_encode, run_mkvmerge, video,
+    self, annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_sei, hevc_source,
+    matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode,
+    run_mkvmerge, video,
 };
-use crate::tools::ToolProgram;
 
 pub(super) const AUD: Nal = &[0x46, 0x01, 0x50];
 pub(super) const VPS: Nal = &[0x40, 0x01, 0x0C];
 pub(super) const SPS: Nal = &[0x42, 0x01, 0x01];
 pub(super) const PPS: Nal = &[0x44, 0x01, 0xC0];
 pub(super) const IDR: Nal = &[0x26, 0x01, 0xAF];
-const CRA: Nal = &[0x2A, 0x01, 0xAF];
+pub(super) const CRA: Nal = &[0x2A, 0x01, 0xAF];
 pub(super) const TRAIL: Nal = &[0x02, 0x01, 0xD0];
-const RASL: Nal = &[0x10, 0x01, 0xD0];
+pub(super) const RASL: Nal = &[0x10, 0x01, 0xD0];
 
 /// An SEI prefix NAL of one user data message of two bytes
 const USER_DATA_SEI: Nal = &[0x4E, 0x01, 0x05, 0x02, 0xAB, 0xCD, 0x80];
@@ -115,19 +114,19 @@ pub(crate) fn plain_carry(dir: &TempDir) -> Carry {
 
 /// Writes the source and the encoded file of `carry`. Each block is
 /// its time in milliseconds and its NAL units
-fn write_files(carry: &Carry, source: &[(i16, Unit)], encoded: &[(i16, Unit)]) {
+pub(super) fn write_files(carry: &Carry, source: &[(i16, Unit)], encoded: &[(i16, Unit)]) {
     let sets = [VPS, SPS, PPS];
     fs::write(&carry.source, matroska_hevc_timed(&sets, source)).unwrap();
     let (encoded_file, _) = carry.encoded.as_ref().unwrap();
     fs::write(encoded_file, matroska_hevc_timed(&sets, encoded)).unwrap();
 }
 
-fn run(carry: &Carry) -> Result<Vec<String>, Failure> {
+pub(super) fn run(carry: &Carry) -> Result<Vec<String>, Failure> {
     super::carry(carry, &mut |_| {}, &AtomicBool::new(false))
 }
 
 /// The reason `carry` fails
-fn failure(carry: &Carry) -> String {
+pub(super) fn failure(carry: &Carry) -> String {
     match run(carry) {
         Err(Failure::Stream(reason)) => reason,
         other => panic!("expected a stream failure, got: {other:?}"),
@@ -157,7 +156,7 @@ fn units_in(file: &Path) -> Vec<Vec<NalBuf>> {
 }
 
 /// The top and bottom L5 offsets of the RPU that ends each written unit
-fn written_offsets(carry: &Carry) -> Vec<(u16, u16)> {
+pub(super) fn written_offsets(carry: &Carry) -> Vec<(u16, u16)> {
     let units = written_units(carry);
     let last_nals = units.iter().map(|unit| unit.last().unwrap());
 
@@ -859,82 +858,6 @@ pub(super) fn ultrafast_hevc() -> VideoEncode {
         fel: None,
         parallelism: None,
     }
-}
-
-/// A pass over the HEVC track of the Matroska file `input`, which
-/// writes nothing
-fn reading_pass(input: PathBuf) -> Conversion {
-    Conversion {
-        input,
-        format: StreamFormat::Matroska,
-        track: None,
-        moved_nanos: 0,
-        name: "video #0".to_owned(),
-        output: None,
-        output_format: StreamFormat::Raw,
-        mappings: MappingEdits::default(),
-        frame_rate: None,
-        picture: None,
-        muxed_ivf: None,
-        timestamps: None,
-        extraction: None,
-        dolby_vision: None,
-        hdr10plus: None,
-        rpu_in: None,
-        hdr10plus_in: None,
-        rpu_out: None,
-        hdr10plus_out: None,
-        generate: None,
-        injects: false,
-    }
-}
-
-/// Writes the RPUs and the HDR10+ metadata of the Matroska file `input`
-/// of `dir` into `dir`, as `<name>.rpu.bin` and `<name>.json`
-pub(crate) fn extract_metadata(dir: &Path, input: &str, name: &str) {
-    let conversion = Conversion {
-        rpu_out: Some(dir.join(format!("{name}.rpu.bin"))),
-        hdr10plus_out: Some(dir.join(format!("{name}.json"))),
-        ..reading_pass(dir.join(input))
-    };
-    convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-}
-
-/// Writes `source.mkv` into `dir` with ffmpeg and mkvmerge. Its 48
-/// frames have B-frames, and each holds an RPU and an HDR10+ message of
-/// its own. `picture_filters` run on the picture before it is encoded.
-/// The metadata is also written as `source.rpu.bin` and `source.json`
-pub(crate) fn write_real_source(
-    ffmpeg: &ToolProgram,
-    mkvmerge: &Path,
-    dir: &Path,
-    picture_filters: &[&str],
-) {
-    let at = |name: &str| dir.join(name);
-    let text = |name: &str| at(name).to_string_lossy().into_owned();
-
-    hevc_source(ffmpeg, picture_filters, &["-f", "hevc"], &at("plain.hevc"));
-    run_mkvmerge(
-        mkvmerge,
-        &["-q", "-o", &text("plain.mkv"), &text("plain.hevc")],
-    );
-    let rpus: Vec<NalBuf> = (0..48).map(|frame| rpu(frame, 0)).collect();
-    let entries: Vec<Nal> = rpus.iter().map(|rpu| &rpu[2..]).collect();
-    fs::write(at("in.rpu.bin"), annex_b(&entries)).unwrap();
-    let frames: Vec<String> = (0..48).map(hdr10plus_frame).collect();
-    fs::write(at("in.json"), hdr10plus_json(&frames)).unwrap();
-    let inject = Conversion {
-        output: Some(at("source.hevc")),
-        rpu_in: Some(at("in.rpu.bin")),
-        hdr10plus_in: Some(at("in.json")),
-        ..reading_pass(at("plain.mkv"))
-    };
-    convert(&inject, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-    run_mkvmerge(
-        mkvmerge,
-        &["-q", "-o", &text("source.mkv"), &text("source.hevc")],
-    );
-    extract_metadata(dir, "source.mkv", "source");
 }
 
 /// Runs with mkvmerge in tools/. A source of 48 frames with B-frames holds

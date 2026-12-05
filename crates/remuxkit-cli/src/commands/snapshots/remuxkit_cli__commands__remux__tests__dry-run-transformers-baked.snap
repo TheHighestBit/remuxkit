@@ -8,8 +8,6 @@ Changes:
 
 Steps:
   1. bake
-  2. remux
-  3. convert
-  4. remux
+  2. encode
 
 Estimate: 35.1 MiB → ?

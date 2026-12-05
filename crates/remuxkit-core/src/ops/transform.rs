@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use muxkit::{BlockAdditionMapping, MappingEdits};
 
-use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
+use super::bake::{Baked, FrameTimesReader, MUXED_TRACK_NUMBER, StreamTarget, written_level6};
 use super::graph::{Graph, Node};
 use super::mkvmerge_mislabels::{
     RelabelledTrack, clear_names_mkvmerge_would_borrow, disabled_in_scratch, left_out_by_mkvmerge,
@@ -685,10 +685,12 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
         dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
     let measures = measures_hdr10plus || generates_from_measurement;
     // a bake measures the picture it encodes, in its own pass
-    let bake = (encode.filter(|&encode| bakes_fel(encode, video, container))).map(|encode| {
+    let baked = encode.filter(|&encode| bakes_fel(encode, video, container));
+    let bake_moved_nanos =
+        baked.map(|_| bake_move_nanos(spec, &context.sources, track.source, &video.common));
+    let bake = baked.zip(bake_moved_nanos).map(|(encode, moved_nanos)| {
         let written_level6 = set.and_then(written_level6);
         let measured = measures.then(|| measured_picture(video));
-        let moved_nanos = bake_move_nanos(spec, probe, track.source, &video.common);
         Baked::new(
             video,
             container,
@@ -739,7 +741,9 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
     let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => {
             let files = &context.files;
-            let mp4 = mp4_source_clock(video, container, moved_nanos);
+            // the carry of a bake reads the track at the bake's move
+            let carried_moved_nanos = bake_moved_nanos.unwrap_or(moved_nanos);
+            let mp4 = mp4_source_clock(video, container, carried_moved_nanos);
             let carry = Pass::carry(set, encode, video, gpu_stream_patch, files, into_webm, mp4);
             vec![carry]
         }
@@ -854,8 +858,8 @@ pub(crate) fn converts_mp4_video(spec: &RemuxSpec, probe: &MediaInfo, track: Tra
 
 /// Whether the output of `spec` takes `track`, a video track of the MP4
 /// file `probe` describes, from the stream its bake writes. The bake reads
-/// the track at the times remuxkit's MP4 reader gives it, moved, where
-/// mkvmerge would put its own copy of the track (`bake_move_nanos`)
+/// the track at the times remuxkit's MP4 reader gives it, moved as the
+/// output moves the file's kept tracks (`bake_move_nanos`)
 pub(crate) fn bakes_mp4_video(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
     let encode = spec.transform(track).and_then(Intents::video_encode);
     let video = probe.video(track.id);
@@ -956,13 +960,19 @@ impl Chain {
     ) -> Option<Converted> {
         let mut made_before = self.made_before(graph, source, format, number);
         let mut muxed_bake = None;
+        let for_mkvmerge = |path, is_extraction| StreamTarget {
+            path,
+            is_extraction,
+            times_reader: FrameTimesReader::Mkvmerge,
+        };
         match &self.bake {
             Some(bake) if self.passes.is_empty() => {
                 let baked_format = bake.stream_format();
                 let stream = self.stream_output(graph, kept, baked_format)?;
                 // a bare stream goes to the extraction
                 let extracted = self.extraction.is_some();
-                let baked = bake.add(graph, source, number, self.name(), stream, extracted);
+                let target = for_mkvmerge(stream, extracted);
+                let baked = bake.add(graph, source, number, self.name(), target);
                 return kept.then_some(Converted {
                     track: self.track,
                     stream: baked.stream,
@@ -972,7 +982,8 @@ impl Chain {
             }
             Some(bake) => {
                 let stream = graph.scratch_path(bake.stream_format().extension());
-                let baked = bake.add(graph, source, number, self.name(), stream, false);
+                let target = for_mkvmerge(stream, false);
+                let baked = bake.add(graph, source, number, self.name(), target);
                 muxed_bake = Some(baked.muxed(graph));
                 made_before.measured = baked.hdr10plus;
             }
@@ -1195,7 +1206,7 @@ impl Chain {
     }
 
     /// How a message names the chain's track: `video #0`
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!("video #{}", self.track)
     }
 

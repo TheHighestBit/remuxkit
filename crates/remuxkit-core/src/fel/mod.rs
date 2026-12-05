@@ -1,6 +1,9 @@
 pub(crate) mod bake;
 #[cfg(test)]
 pub(crate) mod compose_track_tests;
+pub(crate) mod frame_times;
+#[cfg(test)]
+mod frame_times_tests;
 mod layers;
 mod mapping;
 mod residual;

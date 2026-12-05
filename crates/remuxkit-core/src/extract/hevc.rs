@@ -12,7 +12,8 @@ use super::DecodedFrame;
 use super::golomb::read_ue;
 use crate::dovi::{Nal, NalBuf, Record, START_CODE, length_prefixed_units, nal_type};
 
-/// The start code in front of a unit but the first and the parameter sets
+/// The start code in front of a unit inside an access unit that is no
+/// parameter set
 const SHORT_START_CODE: [u8; 3] = [0, 0, 1];
 
 /// The slice type of an intra slice
@@ -98,7 +99,6 @@ pub(super) struct HevcWriter<W> {
     /// The next picture opens a keyframe block
     next_is_key: bool,
     keyframe_seen: bool,
-    started: bool,
 }
 
 impl<W: Write> HevcWriter<W> {
@@ -115,7 +115,6 @@ impl<W: Write> HevcWriter<W> {
             picture_is_key: false,
             next_is_key: false,
             keyframe_seen: false,
-            started: false,
         };
         for set in &record.parameter_sets {
             writer.note_parameter_set(set);
@@ -287,35 +286,35 @@ impl<W: Write> HevcWriter<W> {
 
         let carries_sets =
             (leading.iter()).any(|nal| matches!(nal_type(nal), Some(NAL_VPS | NAL_SPS | NAL_PPS)));
+        let mut sets = Vec::new();
         if key && !carries_sets {
-            let sets: Vec<NalBuf> = (self.vps.nals())
-                .chain(self.sps.nals())
-                .chain(self.pps.nals())
-                .cloned()
-                .collect();
+            sets.extend(
+                (self.vps.nals())
+                    .chain(self.sps.nals())
+                    .chain(self.pps.nals())
+                    .cloned(),
+            );
             let seis = std::mem::take(&mut self.record_seis);
-            let new_seis = seis.iter().filter(|sei| !leading.contains(sei));
-            for nal in sets.iter().chain(new_seis) {
-                self.write(nal)?;
-            }
+            sets.extend(seis.into_iter().filter(|sei| !leading.contains(sei)));
         }
 
-        for nal in leading.iter().chain(&picture) {
-            self.write(nal)?;
+        let units = sets.iter().chain(&leading).chain(&picture);
+        for (index, nal) in units.enumerate() {
+            self.write(nal, index == 0)?;
         }
 
         Ok(())
     }
 
-    fn write(&mut self, nal: Nal) -> io::Result<()> {
+    /// Writes `nal` behind its start code. The first unit of an access unit
+    /// and a parameter set take the long code (H.265 B.2.2)
+    fn write(&mut self, nal: Nal, opens_access_unit: bool) -> io::Result<()> {
         let parameter_set = matches!(nal_type(nal), Some(NAL_VPS | NAL_SPS | NAL_PPS));
-        if !self.started || parameter_set {
+        if opens_access_unit || parameter_set {
             self.out.write_all(&START_CODE)?;
         } else {
             self.out.write_all(&SHORT_START_CODE)?;
         }
-
-        self.started = true;
 
         self.out.write_all(nal)
     }
@@ -348,7 +347,7 @@ fn skip_profile_tier_level(r: &mut BsIoSliceReader, sub_layers: u32) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extract::test_streams::{HEVC_IDR, HEVC_PPS, HEVC_SPS, HEVC_VPS};
+    use crate::extract::test_streams::{HEVC_IDR, HEVC_PPS, HEVC_SPS, HEVC_TRAIL, HEVC_VPS};
     use crate::testing::{hevc_frame, hvcc};
 
     /// What a writer from an hvcC of the test stream's sets writes of
@@ -391,6 +390,32 @@ mod tests {
         let second: &[u8] = &[0x28, 0x01, 0x20, 0x80, 0x12];
         let out = written(&[(true, &[HEVC_IDR, second])]);
         assert_eq!(out, after_the_sets(&[HEVC_IDR, second]));
+    }
+
+    /// Each access unit opens with a start code of four bytes, whatever
+    /// unit opens it. Every other unit but a parameter set takes three
+    /// (H.265 B.2.2)
+    #[test]
+    fn each_access_unit_opens_with_a_start_code_of_four_bytes() {
+        let delimiter: &[u8] = &[0x46, 0x01, 0x50];
+        let suffix_sei: &[u8] = &[0x50, 0x01, 0x05, 0x02, 0xAA, 0xBB, 0x80];
+        let out = written(&[
+            (true, &[HEVC_IDR]),
+            (false, &[HEVC_TRAIL]),
+            (false, &[delimiter, HEVC_TRAIL, suffix_sei]),
+        ]);
+
+        let mut expected = after_the_sets(&[HEVC_IDR]);
+        for (code, nal) in [
+            (&START_CODE[..], HEVC_TRAIL),
+            (&START_CODE[..], delimiter),
+            (&SHORT_START_CODE[..], HEVC_TRAIL),
+            (&SHORT_START_CODE[..], suffix_sei),
+        ] {
+            expected.extend(code);
+            expected.extend(nal);
+        }
+        assert_eq!(out, expected);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::testing;
 
 /// The read of an encode that `returned` gives by hand, whose output
 /// keeps the encode's track 1 as its track 2
-fn read_by_hand(dir: &Path) -> (EncodedRead, mpsc::Sender<Returned>) {
+fn read_by_hand(dir: &Path) -> (EncodedRead<'static>, mpsc::Sender<Returned>) {
     let input = dir.join("in.mkv");
     let run = EncodeRun {
         label: "audio #1".to_owned(),

@@ -192,12 +192,11 @@ fn take_more_of_an_encode(
     let Reading::Encoded(read) = &mut readers[place].file else {
         return Ok(());
     };
-    if !read.feeds_on() {
+    let Some(fed) = read.fed_reader.filter(|_| read.feeds_on()) else {
         read.wait_for_returned()?;
         return Ok(());
-    }
+    };
 
-    let fed = read.fed_reader;
     let reader = &mut readers[fed];
     let source = reader.source;
     let (file, lanes, feeds) = (&mut reader.file, &mut reader.lanes, &mut reader.feeds);

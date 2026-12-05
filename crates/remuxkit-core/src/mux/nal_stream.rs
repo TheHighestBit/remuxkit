@@ -6,6 +6,7 @@ use muxkit::{Packet, TrackEntry};
 use super::MuxError;
 use super::annex_b::{AnnexBUnits, UnitEnd};
 use super::frame_run::{FrameRun, Picture};
+use super::listed_times::ListedTimes;
 use super::one_track::OneTrackFile;
 use crate::dovi::Nal;
 use crate::watched::{Watch, Watched};
@@ -53,7 +54,8 @@ pub(super) struct Described {
 /// is the stream at index 0. Each access unit goes out as one block, in the
 /// order the frames are decoded in. Frame `k` in the order they are shown
 /// in lies at `k` times the spacing, from 0. The frames left out count
-/// among them.
+/// among them. A stream with a times file has frame `k` at the file's
+/// time `k` instead, and each frame lasts until the next one listed.
 ///
 /// The stream is read forward once. A run of frames from one keyframe to
 /// the next is held until the keyframe that ends it is read. A run of more
@@ -71,6 +73,8 @@ pub(super) struct NalStreamTrack<'w, 'a, R> {
     left_out_at_start: u64,
     /// Whether a unit was left out where the stream ends inside it
     cut_short: bool,
+    /// The times of the frames, where a times file lists them
+    times: Option<ListedTimes>,
     warnings: Vec<String>,
 }
 
@@ -101,6 +105,7 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
             ended: false,
             left_out_at_start: 0,
             cut_short: false,
+            times: None,
             warnings: Vec::new(),
         };
         track.read_a_run()?;
@@ -129,6 +134,18 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
         track.spacing = described.spacing;
 
         Ok(track)
+    }
+
+    /// The reader, its frames at the times that `times` lists. The last
+    /// frame listed lasts the track's DefaultDuration
+    pub(super) fn timed_by(self, times: ListedTimes) -> Self {
+        let frame = self.entry.default_duration();
+        let frame_nanos = frame.and_then(|frame| u64::try_from(frame.as_nanos()).ok());
+
+        NalStreamTrack {
+            times: Some(times.lasting(frame_nanos)),
+            ..self
+        }
     }
 
     /// Reads units until a run of frames is read whole, or the stream ends
@@ -248,18 +265,27 @@ impl<R: AccessUnitRules> OneTrackFile for NalStreamTrack<'_, '_, R> {
         self.cut_short
     }
 
+    /// A stream with a times file fails at its end where the file lists
+    /// another count of frames, those left out among them
     fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
         self.read_a_run()?;
         let Some(frame) = self.run.next_frame() else {
+            if let Some(times) = &self.times {
+                times.check_the_count(self.run.places())?;
+            }
+
             return Ok(None);
         };
-        let nanos = frame.shown.checked_mul(self.spacing).ok_or_else(|| {
-            MuxError::Failed(format!(
-                "the stream's frame {} in the order shown lies past the latest time a block \
-                 holds",
-                frame.shown
-            ))
-        })?;
+        let nanos = match &self.times {
+            Some(times) => times.time_of(frame.shown)?,
+            None => frame.shown.checked_mul(self.spacing).ok_or_else(|| {
+                MuxError::Failed(format!(
+                    "the stream's frame {} in the order shown lies past the latest time a block \
+                     holds",
+                    frame.shown
+                ))
+            })?,
+        };
 
         Ok(Some(Duration::from_nanos(nanos)))
     }
@@ -276,6 +302,9 @@ impl<R: AccessUnitRules> OneTrackFile for NalStreamTrack<'_, '_, R> {
         let mut packet = Packet::new(time, frame.bytes);
         packet.keyframe = frame.keyframe;
         packet.discardable = frame.discardable;
+        if let Some(times) = &self.times {
+            packet.duration = times.lasts(frame.shown).map(Duration::from_nanos);
+        }
 
         Ok(Some(packet))
     }

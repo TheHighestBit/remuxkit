@@ -7,9 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub(crate) use inputs::{font_media_type, listed_attachments, mp4_cover_name, reads};
-pub(crate) use timestamps::{
-    nearest_millis, nearest_signed, nearest_signed_millis, write_timestamps,
-};
+pub(crate) use timestamps::{nearest_millis, nearest_signed, nearest_signed_millis};
 
 use super::mkvtoolnix;
 use super::{Job, command};

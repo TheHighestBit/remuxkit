@@ -5,7 +5,7 @@ use muxkit::{BlockTimes, Packet, TrackEntry};
 
 use super::MuxError;
 use super::conversion::failed;
-use crate::dovi::retime_ivf_frames;
+use crate::dovi::{Failure, retime_ivf_frames};
 use crate::extract::{ExtractError, TrackExtraction, TrackFile, TrackWriter};
 
 /// The CodecID of an AV1 track
@@ -35,6 +35,8 @@ pub(super) struct Tap {
 /// an encode extracted alone is
 struct Fitted {
     path: PathBuf,
+    /// How a message names the track, after the word track
+    label: String,
     /// The frame rate the fed track declares, a numerator and a denominator
     declared: Option<(u32, u32)>,
     /// The time of each frame written, in nanoseconds
@@ -80,6 +82,7 @@ impl Tap {
         if entry.child(muxkit::id::CODEC_ID) == Some(AV1_CODEC_ID) {
             tap.fitted = Some(Fitted {
                 path: path.to_owned(),
+                label: label.to_owned(),
                 declared,
                 times: Vec::new(),
             });
@@ -102,7 +105,8 @@ impl Tap {
     }
 
     /// Ends the file. Returns its warnings: those of an IVF file whose
-    /// frames leave steps of its rate empty too
+    /// frames leave steps of its rate empty too. A failure to fit the IVF
+    /// file's rate names the track
     pub(super) fn finish(self) -> Result<Vec<String>, MuxError> {
         let mut warnings = self.writer.finish()?;
         let Some(fitted) = self.fitted else {
@@ -114,8 +118,13 @@ impl Tap {
             .write(true)
             .open(&fitted.path)?;
         let empty = retime_ivf_frames(&mut file, fitted.declared, &fitted.times);
+        let named = |failure| match failure {
+            Failure::Stream(reason) => Failure::Stream(format!("track {}: {reason}", fitted.label)),
+            failure => failure,
+        };
         warnings.extend(
             empty
+                .map_err(named)
                 .map_err(failed)?
                 .map(|empty| empty.warning(&fitted.path)),
         );

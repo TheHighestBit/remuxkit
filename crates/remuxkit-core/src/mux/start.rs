@@ -164,7 +164,7 @@ pub(super) fn start<'a, 'w, 'p>(
         for (number, reason) in file.refused_encodings() {
             // ffmpeg is fed the frames as the reader gives them
             if let Some((_, encode)) = fed.iter().find(|(fed, _)| *fed == number) {
-                let label = job.encoding(*encode).map_or("", |e| e.run.label.as_str());
+                let label = job.label_of_made(*encode);
                 return Err(MuxError::Failed(format!(
                     "{label} is stored with a compression that remuxkit does not undo, so it cannot be \
                      encoded"
@@ -215,6 +215,48 @@ pub(super) fn start<'a, 'w, 'p>(
         let gone = || MuxError::Failed(format!("the source no longer has track {}", track.label));
         let place = readers.iter().position(of_track).ok_or_else(gone)?;
         let lane = readers[place].lanes.lane_of(track.sync);
+        // the entry of a bake's track is known, and the head holds it. A
+        // picture is not stretched (`TrackSync::can_stretch`)
+        let ahead = match &readers[place].file {
+            Reading::Encoded(read) => read.entry_ahead_of_the_head(track_place).cloned(),
+            _ => None,
+        };
+        if let Some(entry) = ahead {
+            let number = head.add_track(entry.clone());
+            let number = number.map_err(|error| of_entry(track, error))?;
+            if head.track_uid(number) != Some(track.uid) {
+                return Err(MuxError::Failed(format!(
+                    "track {} does not have the TrackUID it had when the job was planned",
+                    track.label
+                )));
+            }
+
+            let ivf_rate = job.baking(track.source).and_then(|baking| baking.ivf_rate);
+            let tap = match &track.tap {
+                Some(path) => Some(Tap::open_encoded(path, &track.label, &entry, ivf_rate)?),
+                None => None,
+            };
+            if let Reading::Encoded(read) = &mut readers[place].file {
+                read.number_track(track_place, number.get());
+            }
+
+            tracks.push(Kept {
+                planned: track,
+                reader: place,
+                lane,
+                synced: track.sync.map(SyncedPackets::new),
+                written: Written {
+                    number,
+                    label: track.label.clone(),
+                    unmapped_t35: false,
+                    entry,
+                    given: Given::default(),
+                    tap,
+                },
+            });
+            continue;
+        }
+
         // the entry of an encode's track comes with ffmpeg's, into the room
         // the head keeps for it
         let fed = match &readers[place].file {
@@ -222,8 +264,10 @@ pub(super) fn start<'a, 'w, 'p>(
                 let number = job
                     .encoding(track.source)
                     .map(|encoding| encoding.fed_number);
+                let fed_file = |fed: usize| &readers[fed].file;
+                let fed_file = read.fed_reader.map(fed_file);
                 let entry =
-                    number.and_then(|number| fed_entry(&readers[read.fed_reader].file, number));
+                    (number.zip(fed_file)).and_then(|(number, file)| fed_entry(file, number));
                 Some(entry.map(|(entry, _)| entry).ok_or_else(gone)?)
             }
             _ => None,

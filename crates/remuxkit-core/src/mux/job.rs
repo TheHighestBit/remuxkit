@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use muxkit::{AddedAttachment, EntryEdits};
 
 use super::encode::Encoding;
-use super::{BareHevc, IvfFile, Remuxing};
+use super::{Baking, BareHevc, IvfFile, Remuxing};
 use crate::backends::ffmpeg::fed_encode::EncodeFailure;
 use crate::dovi::Conversion;
 use crate::spec::{Edit, TrackSync};
@@ -28,6 +28,9 @@ pub(crate) enum Source {
     Ivf(IvfFile),
     /// ffmpeg's encode of a track of an earlier source, on a pipe
     Encoded(Box<Encoding>),
+    /// A bake's encode of a track of an earlier source, which a step ahead
+    /// of the mux wrote to a file
+    Baked(Box<Baking>),
 }
 
 impl Source {
@@ -41,6 +44,7 @@ impl Source {
             Source::BareHevc(stream) => &stream.path,
             Source::Ivf(ivf) => &ivf.path,
             Source::Encoded(encoding) => &encoding.fed_path,
+            Source::Baked(baking) => baking.stream.path(),
         }
     }
 
@@ -57,7 +61,8 @@ impl Source {
             | Source::BareH264(_)
             | Source::BareHevc(_)
             | Source::Ivf(_)
-            | Source::Encoded(_) => None,
+            | Source::Encoded(_)
+            | Source::Baked(_) => None,
         }
     }
 
@@ -66,7 +71,11 @@ impl Source {
     pub(super) fn holds_one_track(&self) -> bool {
         match self {
             Source::Adts(_) | Source::BareH264(_) | Source::BareHevc(_) | Source::Ivf(_) => true,
-            Source::Matroska(_) | Source::Mp4(_) | Source::Remuxed(_) | Source::Encoded(_) => false,
+            Source::Matroska(_)
+            | Source::Mp4(_)
+            | Source::Remuxed(_)
+            | Source::Encoded(_)
+            | Source::Baked(_) => false,
         }
     }
 }
@@ -140,14 +149,75 @@ impl Mux {
         (0..self.sources.len()).any(|source| self.encoding(source).is_some())
     }
 
-    /// Whether `track` is read from the file at `source`, as it is or
-    /// through an encode its file feeds
-    pub(super) fn takes_from(&self, track: &MuxedTrack, source: usize) -> bool {
-        let fed = self
-            .encoding(track.source)
-            .map(|encoding| encoding.fed_source);
+    /// The bake whose stream is the source at `source`, where it is one
+    pub(super) fn baking(&self, source: usize) -> Option<&Baking> {
+        match self.sources.get(source) {
+            Some(Source::Baked(baking)) => Some(baking),
+            _ => None,
+        }
+    }
 
-        track.source == source || fed == Some(source)
+    /// The track that the encode or the bake at `source` is made of: its
+    /// file, by its place among the job's sources, and its number there
+    pub(super) fn made_of(&self, source: usize) -> Option<(usize, u64)> {
+        match self.sources.get(source) {
+            Some(Source::Encoded(encoding)) => Some((encoding.fed_source, encoding.fed_number)),
+            Some(Source::Baked(baking)) => Some((baking.fed_source, baking.fed_number)),
+            _ => None,
+        }
+    }
+
+    /// `made_of` where the mux reads that track: the track an encode is
+    /// fed, or the track whose metadata a bake's carry takes. A bake
+    /// without a carry has its track left unread
+    pub(super) fn fed_of(&self, source: usize) -> Option<(usize, u64)> {
+        match self.sources.get(source) {
+            Some(Source::Baked(baking)) if baking.carry.is_none() => None,
+            _ => self.made_of(source),
+        }
+    }
+
+    /// The numbers of the tracks of file `source` whose starts the move of
+    /// an MP4 file counts, as the plain remux of the output's tracks counts
+    /// them. They are each track the output keeps of the file, each track
+    /// the file feeds to an encode that the output keeps, and each track a
+    /// bake read. A track fed to an encode that is only extracted counts in
+    /// no move
+    pub(crate) fn numbers_in_the_move(&self, source: usize) -> Vec<u64> {
+        let kept = (self.tracks.iter())
+            .filter(|track| track.source == source)
+            .map(|track| track.number);
+        let kept_made = |made: usize| {
+            let kept = self.tracks.iter().any(|track| track.source == made);
+            kept || self.baking(made).is_some()
+        };
+        let made = (0..self.sources.len()).filter_map(|made| {
+            let (made_of, number) = self.made_of(made)?;
+            (made_of == source && kept_made(made)).then_some(number)
+        });
+        let mut numbers: Vec<u64> = kept.chain(made).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+
+        numbers
+    }
+
+    /// How a message names the track that the encode or the bake at
+    /// `source` is made of: `video #0`. Empty for any other source
+    pub(super) fn label_of_made(&self, source: usize) -> &str {
+        match self.sources.get(source) {
+            Some(Source::Encoded(encoding)) => &encoding.run.label,
+            Some(Source::Baked(baking)) => &baking.label,
+            _ => "",
+        }
+    }
+
+    /// Whether `track` is read from the file at `source`, as it is or
+    /// through an encode or a bake of a track of that file
+    pub(super) fn takes_from(&self, track: &MuxedTrack, source: usize) -> bool {
+        let made_of = self.made_of(track.source).map(|(made_of, _)| made_of);
+
+        track.source == source || made_of == Some(source)
     }
 
     /// The conversions of the tracks whose frames the mux changes
@@ -167,9 +237,61 @@ impl Mux {
             | Source::Adts(_)
             | Source::BareH264(_)
             | Source::BareHevc(_)
-            | Source::Ivf(_) => None,
+            | Source::Ivf(_)
+            | Source::Baked(_) => None,
         })
     }
+
+    /// The bakes whose streams the mux reads, in the order of their sources
+    pub(crate) fn bakings(&self) -> impl Iterator<Item = &Baking> {
+        self.sources.iter().filter_map(|source| match source {
+            Source::Baked(baking) => Some(&**baking),
+            Source::Matroska(_)
+            | Source::Mp4(_)
+            | Source::Remuxed(_)
+            | Source::Adts(_)
+            | Source::BareH264(_)
+            | Source::BareHevc(_)
+            | Source::Ivf(_)
+            | Source::Encoded(_) => None,
+        })
+    }
+
+    /// What the mux does beside the remux. A mux that converts a track is
+    /// that track's pass. A pass that only reads the metadata out of a
+    /// track converts nothing. A mux that encodes and converts nothing is
+    /// the encode, as the copy is. So is a mux that carries onto a baked
+    /// track or patches its frames
+    pub(crate) fn work(&self) -> MuxWork {
+        if self.converted().next().is_some() {
+            let carries = self.encodings().filter_map(|e| e.carry.as_ref());
+            let baked = self.bakings().filter_map(|b| b.carry.as_ref());
+            let converted = self.converted().map(|c| c.injects);
+            let carried = carries.chain(baked).map(|c| c.injects);
+            return MuxWork::Pass {
+                injects: converted.chain(carried).all(|injects| injects),
+            };
+        }
+
+        let rewrites_a_bake = (self.bakings())
+            .any(|baking| baking.carry.is_some() || baking.gpu_stream_patch.is_some());
+        match self.encodings().next().is_some() || rewrites_a_bake {
+            true => MuxWork::Encode,
+            false => MuxWork::Remux,
+        }
+    }
+}
+
+/// What a mux does beside the remux, which titles its step
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuxWork {
+    /// A pass over the frames' metadata. It `injects` where every track it
+    /// passes over only takes metadata it lacks
+    Pass {
+        injects: bool,
+    },
+    Encode,
+    Remux,
 }
 
 /// A track that the output keeps
@@ -227,6 +349,10 @@ pub(crate) enum MuxError {
     Io(io::Error),
     #[error("{0}")]
     Failed(String),
+    /// A times file that does not read, or that lists another count of
+    /// frames than its stream holds
+    #[error("{0}")]
+    FrameTimes(String),
     #[error("{}", .0.errors.join(": "))]
     Encode(EncodeFailure),
     /// Why the carry or the patch of an encode's frames cannot go on

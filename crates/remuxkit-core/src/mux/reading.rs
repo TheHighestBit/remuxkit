@@ -118,8 +118,9 @@ pub(super) enum Reading<'w, 'a, 'm> {
     Piped(Box<PipedFile<'w, 'a>>),
     /// A file of one track, whose number is 0
     OneTrack(Box<dyn OneTrackFile + 'w>),
-    /// ffmpeg's encode of a track of another reader
-    Encoded(Box<EncodedRead>),
+    /// ffmpeg's encode of a track of another reader, or the stream a bake
+    /// wrote of one
+    Encoded(Box<EncodedRead<'w>>),
 }
 
 impl<'w, 'a> Reading<'w, 'a, '_> {
@@ -157,7 +158,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             Reading::Mp4(track) => track.file_length(),
             Reading::Piped(file) => file.file_length(),
             Reading::OneTrack(file) => file.file_length(),
-            Reading::Encoded(_) => 0,
+            Reading::Encoded(read) => read.file_length(),
         }
     }
 
@@ -305,12 +306,12 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
 }
 
 /// The reader of the track at `place` among the tracks of `job`: its file,
-/// and which read of the file. An encode's tracks are read by the one read
-/// of its stream
+/// and which read of the file. The tracks of an encode and of a bake are
+/// read by the one read of its stream
 pub(super) fn reader_of(job: &Mux, place: usize) -> (usize, ReadBy) {
     let track = &job.tracks[place];
     let read_by = match track.sync.filter(|_| track.alone) {
-        _ if job.encoding(track.source).is_some() => ReadBy::TheFile,
+        _ if job.made_of(track.source).is_some() => ReadBy::TheFile,
         _ if job.webm || job.reads_mp4(track.source) => ReadBy::Track(place),
         Some(sync) => ReadBy::Sync(sync),
         None => ReadBy::TheFile,
@@ -319,13 +320,12 @@ pub(super) fn reader_of(job: &Mux, place: usize) -> (usize, ReadBy) {
     (track.source, read_by)
 }
 
-/// The reader of the track that the encode at `source` among the sources of
-/// `job` is fed: its file, and which read of the file. A track of an MP4
-/// file, and any track of a WebM job, has a reader of its own. Any other is
-/// read by the one read of its file
+/// The reader of the track that the encode or the bake at `source` among
+/// the sources of `job` is fed (`Mux::fed_of`): its file, and which read of
+/// the file. A track of an MP4 file, and any track of a WebM job, has a
+/// reader of its own. Any other is read by the one read of its file
 pub(super) fn fed_reader_of(job: &Mux, source: usize) -> Option<(usize, ReadBy)> {
-    let encoding = job.encoding(source)?;
-    let fed = encoding.fed_source;
+    let (fed, _) = job.fed_of(source)?;
     let read_by = match job.webm || job.reads_mp4(fed) {
         true => ReadBy::Fed(source),
         false => ReadBy::TheFile,
@@ -335,12 +335,12 @@ pub(super) fn fed_reader_of(job: &Mux, source: usize) -> Option<(usize, ReadBy)>
 }
 
 /// The numbers of the fed tracks that the reader of `read_by` of the file at
-/// `source` reads, each with the source of its encode
+/// `source` reads, each with the source of its encode or its bake
 pub(super) fn fed_by(job: &Mux, source: usize, read_by: ReadBy) -> Vec<(u64, usize)> {
     let encodes = (0..job.sources.len()).filter_map(|encode| {
-        let fed = job.encoding(encode)?;
+        let (_, fed_number) = job.fed_of(encode)?;
         let reader = fed_reader_of(job, encode)?;
-        (reader == (source, read_by)).then_some((fed.fed_number, encode))
+        (reader == (source, read_by)).then_some((fed_number, encode))
     });
 
     encodes.collect()

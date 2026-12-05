@@ -8,14 +8,15 @@ use super::graph::{Graph, Node};
 use super::mkvmerge_mislabels::has_scratch_file;
 use super::transform::Rewritten;
 use super::{
-    Step, adts, bare_h264, bare_hevc, ivf, mux_encodes, piped, piped_rewritten_text, rewrite,
+    Step, adts, bare_h264, bare_hevc, ivf, mux_bakes, mux_encodes, piped, piped_rewritten_text,
+    rewrite,
 };
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::dovi::Conversion;
 use crate::extract::{Route, files_written, route};
 use crate::languages::LanguageTag;
-use crate::mux::{Mux, MuxedTrack, Source};
+use crate::mux::{BAKED_TRACK_NUMBER, Baking, Mux, MuxedTrack, Source};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind, UnreadByMkvmerge};
 use crate::spec::{
@@ -151,8 +152,9 @@ pub(crate) fn reads_metadata_out_as_it_writes(
 /// IVF file's, or one of a file that ffmpeg's pipe carries, the input's or
 /// an extra's, as the file has it, with its times corrected, or with its
 /// frames converted (`converts`). It does with an encoded track where it
-/// runs the job's encodes (`mux_encodes::runs_encodes`). Any other encoded
-/// track and a track of a file of another kind keep the route they have
+/// runs the job's encodes (`mux_encodes::runs_encodes`), and with a baked
+/// one there, whose stream it reads (`mux_bakes`). Any other encoded track
+/// and a track of a file of another kind keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
@@ -298,7 +300,8 @@ fn sync_of(spec: &RemuxSpec, track: TrackRef) -> Option<TrackSync> {
 /// frames it converts, or whose picture it encodes, where remuxkit writes
 /// the file of its codec. The file then holds the times and the frames the
 /// output has. ffmpeg writes the file of a sound encode beside the stream
-/// it encodes for the mux. An extraction of any other track is a read of
+/// it encodes for the mux. A bake whose frames the mux does not change
+/// writes the file itself. An extraction of any other track is a read of
 /// its source, whose bytes are the same either way. Empty where the muxer
 /// does not write the output
 pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, PathBuf)> {
@@ -311,9 +314,13 @@ pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, P
             return None;
         };
         let kept = spec.tracks.iter().any(|t| t.track_ref() == *track);
-        let (_, common) = probes.get(track.source)?.track(track.id)?;
+        let probe = probes.get(track.source)?;
+        let (_, common) = probe.track(track.id)?;
         let in_process = output_codec_id(spec, *track, common).and_then(route);
         let made_by_the_mux = match spec.transform(*track).and_then(Intents::encode) {
+            Some(Encode::Video(_)) if mux_bakes::bakes(spec, probes, *track) => {
+                mux_bakes::bake_rewritten(spec, probe, *track)
+            }
             Some(Encode::Video(_)) => true,
             Some(Encode::Audio(_)) => false,
             None => sync_of(spec, *track).is_some() || converts(spec, probes, *track),
@@ -349,12 +356,15 @@ fn draw_uid(taken: &dyn Fn(u64) -> bool) -> u64 {
 /// An encoded track is read from the source of its encode, after the
 /// files, by its place in the encode's stream (`fed_tracks`). One that
 /// takes its fed track's place keeps that track's UID, as the copy keeps
-/// it. A derived track gets one drawn
+/// it. A derived track gets one drawn. A baked track is read from the
+/// stream of its bake, after the encodes (`mux_bakes::baked_tracks`), and
+/// keeps its track's UID
 fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
     let probes = &context.sources;
     let mut entries = rewrite::entry_edits(&changes(spec, context));
     let tapped = tapped(spec, probes);
     let fed = mux_encodes::fed_tracks(spec, probes);
+    let baked_tracks = mux_bakes::baked_tracks(spec, probes);
     let files = spec.sources().count();
     // the source of the encode of `track`, by its place among the sources
     // of the mux
@@ -363,6 +373,10 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         let at = fed.iter().position(|fed| *fed == track.base());
 
         at.filter(|_| encoded).map(|at| files + at)
+    };
+    let baked_from = |track: TrackRef| {
+        let at = baked_tracks.iter().position(|baked| *baked == track);
+        at.map(|at| files + fed.len() + at)
     };
     // a drawn UID is no track's of any source, kept or not: a tag or a
     // chapter of a source names its tracks by theirs
@@ -399,9 +413,11 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
             continue;
         };
         let encoded = encoded_from(track);
-        let place = match encoded {
-            Some(source) => Some((source, mux_encodes::place_in_its_encode(spec, track))),
-            None => number_in_its_file(probe, common).map(|number| (track.source, number)),
+        let baked = baked_from(track);
+        let place = match (encoded, baked) {
+            (Some(source), _) => Some((source, mux_encodes::place_in_its_encode(spec, track))),
+            (None, Some(source)) => Some((source, BAKED_TRACK_NUMBER)),
+            (None, None) => number_in_its_file(probe, common).map(|number| (track.source, number)),
         };
         let Some((source, number)) = place else {
             continue;
@@ -455,10 +471,12 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
                 entry.flags.insert(flag.into(), wanted);
             }
         }
-        // an encode of an MP4 file's track states the language the probe
-        // gives the track, as mkvmerge's route wrote it and verify expects
-        // it. The MP4 reader's entry has none for a Macintosh language code
-        if encoded.is_some() && probe.container.is_mp4() && entry.language.is_none() {
+        // an encode or a bake of an MP4 file's track states the language
+        // the probe gives the track, as mkvmerge's route wrote it and verify
+        // expects it. The MP4 reader's entry has none for a Macintosh
+        // language code
+        let remade = encoded.is_some() || baked.is_some();
+        if remade && probe.container.is_mp4() && entry.language.is_none() {
             let own = (flagged.language_ietf.as_deref()).or(flagged.language.as_deref());
             let tag = own.and_then(|own| LanguageTag::parse(own).ok());
             entry.language = tag.map(|tag| (&tag).into());
@@ -494,13 +512,15 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
 /// converts (`converts`), or reads metadata out of
 /// (`reads_metadata_out_as_it_writes`). `rewritten` holds the carry or the
 /// GPU encode's patch of each video track whose encode the mux runs and
-/// that has one
+/// that has one. `baked` holds the bake of each track whose bake's stream
+/// the mux reads (`mux_bakes::baked_tracks`)
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
     context: &PlanContext,
     converted: Vec<(TrackRef, Conversion)>,
     rewritten: Vec<(TrackRef, Rewritten)>,
+    baked: Vec<(TrackRef, Baking)>,
     output: &Path,
 ) {
     let fed = mux_encodes::fed_tracks(spec, &context.sources);
@@ -520,10 +540,11 @@ pub(crate) fn add(
         }
     }
     // the input, and each extra a kept track is read from or a track is fed
-    // to an encode from
+    // to an encode from. A bake's track is read for its carry and its move
     let read = |source: &usize| {
         let kept = tracks.iter().any(|t| t.source == *source);
-        *source == 0 || kept || fed.iter().any(|t| t.source == *source)
+        let of_a_bake = baked.iter().any(|(t, _)| t.source == *source);
+        *source == 0 || kept || of_a_bake || fed.iter().any(|t| t.source == *source)
     };
     let sources = spec
         .sources()
@@ -551,6 +572,10 @@ pub(crate) fn add(
         reads.extend(taken.into_iter().flatten().cloned());
         writes.extend(made.into_iter().flatten().cloned());
     }
+    // the stream and the times each bake wrote, and its carry's files
+    let (of_bakes, made_of_bakes) = mux_bakes::files_of_bakes(&baked);
+    reads.extend(of_bakes);
+    writes.extend(made_of_bakes);
 
     let by_ffmpeg = mux_encodes::extracted_by_ffmpeg(spec, &fed);
     writes.extend(by_ffmpeg.map(Path::to_owned));
@@ -600,6 +625,7 @@ pub(crate) fn add(
     }
     let encodings = mux_encodes::encodings(spec, context, &fed, &rewritten);
     sources.extend(encodings.into_iter().map(|e| Source::Encoded(Box::new(e))));
+    sources.extend(mux_bakes::baked_sources(spec, &context.sources, baked));
     let mux = Mux {
         sources,
         output: output.to_owned(),
@@ -621,8 +647,8 @@ pub(crate) fn add(
 
 /// The TrackUID the plan gives a track of the output whose UID the source
 /// does not show, by the track's place in the output, where a mux is among
-/// `steps`. That is a drawn UID, and the UID of an encoded track. Verify
-/// expects each
+/// `steps`. That is a drawn UID, and the UID of an encoded or a baked
+/// track. Verify expects each
 pub(crate) fn planned_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec<(usize, u64)> {
     let mux = steps.find_map(|step| match step {
         Step::Mux(mux) => Some(mux),
@@ -631,10 +657,12 @@ pub(crate) fn planned_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec
     let Some(mux) = mux else {
         return Vec::new();
     };
-    let encoded =
-        |track: &MuxedTrack| matches!(mux.sources.get(track.source), Some(Source::Encoded(_)));
+    let remade = |track: &MuxedTrack| {
+        let source = mux.sources.get(track.source);
+        matches!(source, Some(Source::Encoded(_) | Source::Baked(_)))
+    };
     let planned = mux.tracks.iter().enumerate();
-    let planned = planned.filter(|(_, track)| track.drawn() || encoded(track));
+    let planned = planned.filter(|(_, track)| track.drawn() || remade(track));
 
     planned.map(|(place, track)| (place, track.uid)).collect()
 }

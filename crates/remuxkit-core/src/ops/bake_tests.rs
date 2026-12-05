@@ -1,45 +1,85 @@
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use super::bake::baked_hdr10;
 use super::graph::{self, Graph};
-use super::tests::{
-    assert_hdr10plus_then_rpu_on_each_frame, paths, render, run_clean, whole_job_tools,
-};
-use super::video_encode_check::AV1_FLOOR_STEP;
+use super::tests::{paths, render};
 use super::{Step, compile, remux};
-use crate::dovi::{Av1c, IvfReader, StreamFormat};
-use crate::fel::compose_track_tests::{DualLayerSource, FRAMES};
+use crate::dovi::StreamFormat;
+use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
-use crate::plan::PlanContext;
+use crate::mux::{BakedStream, Baking, Mux};
 use crate::probe::{
-    self, Av1InBand, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, Level6,
-    MediaInfo, Rational, RpuInfo, Track, TrackHeader, VideoTrack,
+    Av1InBand, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, Level6,
+    MediaInfo, Rational, Track, TrackHeader, VideoTrack,
 };
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, PeakSource, Preset,
-    RemuxSpec, RpuSource, SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode,
-    VideoIntents, X265Preset, bakes_fel, read_hdr_metadata_files,
+    Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, PeakSource,
+    RemuxSpec, RpuSource, SpecError, TrackRef, TrackTransform, VideoCodec, VideoIntents,
 };
+use crate::static_hdr10::StaticHdr10;
 use crate::static_hdr10::tests::P3_D65;
-use crate::static_hdr10::{AV1_CHROMATICITY_STEPS_PER_UNIT, StaticHdr10};
-use crate::testing::av1::matroska_av1_codec_private;
 use crate::testing::{
-    audio, brighter_fel, hdr10plus_frame, hdr10plus_json, hdr10plus_json_averages, matroska_info,
-    nvenc_encode, plan_context, run_mkvmerge, run_tool, svt_av1_encode, x265_encode,
+    audio, brighter_fel, matroska_info, nvenc_encode, plan_context, svt_av1_encode, x265_encode,
 };
-use crate::tools::{ToolProgram, Tools};
 
-const VIDEO: TrackRef = TrackRef::input(0);
+pub(super) const VIDEO: TrackRef = TrackRef::input(0);
 
 /// The steps of a job that bakes the film's video and carries its
-/// metadata, in the order they run
-pub(super) const BAKED_AND_CARRIED: [&str; 4] = [
+/// metadata, in the order they run. The mux reads the bake's stream and
+/// carries the metadata into it
+pub(super) const BAKED_AND_CARRIED: [&str; 2] =
+    ["bake (ffmpeg)", "encode (remuxkit, dolby_vision)"];
+
+/// The steps of a job that keeps the film's baked video beside a track the
+/// muxer does not take, in the order they run. mkvmerge muxes the bake's
+/// stream for the carry, and writes the output
+pub(super) const BAKED_AND_CARRIED_BY_MKVMERGE: [&str; 4] = [
     "bake (ffmpeg)",
     "remux (mkvmerge)",
     "convert (dolby_vision)",
     "remux (mkvmerge)",
 ];
+
+/// The mux among the steps of `graph`
+pub(super) fn the_mux(graph: &Graph) -> &Mux {
+    let mut order = graph.order().unwrap().into_iter();
+    let mux = order.find_map(|ix| match &graph[ix].step {
+        Step::Mux(mux) => Some(mux),
+        _ => None,
+    });
+
+    mux.unwrap_or_else(|| panic!("a mux among {:?}", steps(graph)))
+}
+
+/// The one bake whose stream the mux of `graph` reads
+pub(super) fn the_baking(graph: &Graph) -> &Baking {
+    let bakings: Vec<&Baking> = the_mux(graph).bakings().collect();
+    let [baking] = bakings[..] else {
+        panic!("one bake read by the mux, got {}", bakings.len());
+    };
+
+    baking
+}
+
+/// The bake among the steps of `graph`
+pub(super) fn the_bake(graph: &Graph) -> &Bake {
+    let mut order = graph.order().unwrap().into_iter();
+    let bake = order.find_map(|ix| match &graph[ix].step {
+        Step::Bake(bake) => Some(bake),
+        _ => None,
+    });
+
+    bake.unwrap_or_else(|| panic!("a bake among {:?}", steps(graph)))
+}
+
+/// The film of `film` with its audio track's entry left without a number,
+/// which keeps a job that keeps it from the muxer
+pub(super) fn beside_an_unnumbered_track(film: &MediaInfo) -> MediaInfo {
+    let mut unnumbered = film.clone();
+    unnumbered.tracks[1].common_mut().unwrap().number = None;
+
+    unnumbered
+}
 
 /// A Matroska film of 1000 frames: `testing::brighter_fel` as a 3840 by
 /// 2160 PQ picture with P3 primaries, and an audio track. Its video's
@@ -160,19 +200,55 @@ fn a_baked_tracks_hdr10_is_the_l6_of_its_fel_with_the_sources_primaries() {
     assert_eq!(baked_hdr10(&source, None).mastering_primaries, Some(P3_D65));
 }
 
+/// The mux reads the bake's stream with the file of its times, which the
+/// bake writes to the nanosecond. It carries the track's metadata into the
+/// baked frames as into an encode's. Beside a track the muxer does not
+/// take, mkvmerge muxes the bake's stream at times on grids of frames, the
+/// carry reads that, and mkvmerge writes the output
 #[test]
 fn a_baked_track_is_muxed_with_its_times_and_carried_like_an_encode() {
     let probe = film();
     let graph = compiled(&baking(&probe, DvTarget::Profile81, None), &probe);
-    let steps = steps(&graph);
-    assert_eq!(steps, BAKED_AND_CARRIED, "no ffmpeg encodes the track");
+    let steps_of_the_mux = steps(&graph);
+    assert_eq!(
+        steps_of_the_mux, BAKED_AND_CARRIED,
+        "no ffmpeg encodes the track"
+    );
     let order = graph.order().unwrap();
-    let [bake, mux, carry, output_remux] = [0, 1, 2, 3].map(|at| &graph[order[at]]);
+    let [bake, mux] = [0, 1].map(|at| &graph[order[at]]);
 
     let (baked, baked_times) = ("out.mkv.remuxkit-tmp.0.hevc", "out.mkv.remuxkit-tmp.0.txt");
+    assert_eq!(bake.reads, paths(&["in.mkv"]));
+    assert_eq!(bake.writes, paths(&[baked, baked_times]));
+    assert_eq!(mux.reads, paths(&["in.mkv", baked, baked_times]));
+    assert_eq!(mux.writes, paths(&["out.mkv"]));
+
+    let bake = the_bake(&graph);
+    assert_eq!((bake.track, bake.size), (Some(1), (3840, 2160)));
+    assert_eq!(bake.frame_duration, None, "times to the nanosecond");
+    assert_eq!(bake.hdr10plus_measurement, None);
+    let read_by_the_mux = the_baking(&graph);
+    let BakedStream::Hevc(stream) = &read_by_the_mux.stream else {
+        panic!("a bare HEVC stream");
+    };
+    assert_eq!(stream.path, PathBuf::from(baked));
+    assert_eq!(stream.times, Some(PathBuf::from(baked_times)));
+    let carry = read_by_the_mux.carry.as_ref().expect("a carry");
+    assert_eq!(
+        (carry.source.as_path(), carry.track),
+        (Path::new("in.mkv"), 1)
+    );
+    assert_eq!(carry.encoded, None, "the mux reads the bake's stream");
+    assert!(carry.baked);
+    insta::assert_snapshot!("baked", render(&graph));
+
+    let unnumbered = beside_an_unnumbered_track(&probe);
+    let graph = compiled(&baking(&unnumbered, DvTarget::Profile81, None), &unnumbered);
+    assert_eq!(steps(&graph), BAKED_AND_CARRIED_BY_MKVMERGE);
+    let order = graph.order().unwrap();
+    let [bake, mux, carry, output_remux] = [0, 1, 2, 3].map(|at| &graph[order[at]]);
     let muxed = "out.mkv.remuxkit-tmp.1.mkv";
     let (stream, times) = ("out.mkv.remuxkit-tmp.2.hevc", "out.mkv.remuxkit-tmp.2.txt");
-    assert_eq!(bake.reads, paths(&["in.mkv"]));
     assert_eq!(bake.writes, paths(&[baked, baked_times]));
     assert_eq!(mux.reads, paths(&[baked, baked_times]));
     assert_eq!(mux.writes, paths(&[muxed]));
@@ -180,19 +256,14 @@ fn a_baked_track_is_muxed_with_its_times_and_carried_like_an_encode() {
     assert_eq!(carry.writes, paths(&[stream, times]));
     assert_eq!(output_remux.reads, paths(&["in.mkv", stream, times]));
 
-    let Step::Bake(bake) = &bake.step else {
-        panic!("a bake");
-    };
-    assert_eq!((bake.track, bake.size), (Some(1), (3840, 2160)));
-    assert_eq!(bake.frame_duration, Some(41_708_333));
-    assert_eq!(bake.hdr10plus_measurement, None);
+    assert_eq!(the_bake(&graph).frame_duration, Some(41_708_333));
     let Step::Carry(carry) = &carry.step else {
         panic!("a carry");
     };
     assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
     assert_eq!(carry.file_start, 0, "the bake's times are the source's");
     assert!(carry.baked);
-    insta::assert_snapshot!("baked", render(&graph));
+    insta::assert_snapshot!("baked-by-mkvmerge", render(&graph));
 }
 
 #[test]
@@ -208,19 +279,15 @@ fn a_bake_measures_the_hdr10plus_that_its_carry_writes() {
     let order = graph.order().unwrap();
 
     let json = PathBuf::from("out.mkv.remuxkit-tmp.0.json");
-    let bake = &graph[order[0]];
-    assert!(bake.writes.contains(&json));
-    let Step::Bake(bake) = &bake.step else {
-        panic!("a bake");
-    };
-    let measured = bake.hdr10plus_measurement.as_ref().unwrap();
+    assert!(graph[order[0]].writes.contains(&json));
+    let measured = the_bake(&graph).hdr10plus_measurement.as_ref().unwrap();
     assert_eq!(
         (&measured.files.json, &measured.files.level1),
         (&json, &None)
     );
-    let Step::Carry(carry) = &graph[order[2]].step else {
-        panic!("a carry");
-    };
+    // the mux reads the JSON once the bake has written it
+    assert!(graph[order[1]].reads.contains(&json));
+    let carry = the_baking(&graph).carry.as_ref().expect("a carry");
     assert_eq!(carry.hdr10plus_in, Some(json));
 }
 
@@ -228,7 +295,7 @@ fn a_bake_measures_the_hdr10plus_that_its_carry_writes() {
 fn a_bake_that_carries_nothing_is_the_tracks_stream() {
     let probe = film();
     let graph = compiled(&baking(&probe, DvTarget::Removed, None), &probe);
-    assert_eq!(steps(&graph), ["bake (ffmpeg)", "remux (mkvmerge)"]);
+    assert_eq!(steps(&graph), ["bake (ffmpeg)", "remux (remuxkit)"]);
     let order = graph.order().unwrap();
 
     let (baked, baked_times) = ("out.mkv.remuxkit-tmp.0.hevc", "out.mkv.remuxkit-tmp.0.txt");
@@ -237,6 +304,8 @@ fn a_bake_that_carries_nothing_is_the_tracks_stream() {
         graph[order[1]].reads,
         paths(&["in.mkv", baked, baked_times])
     );
+    let baking = the_baking(&graph);
+    assert_eq!((&baking.carry, baking.gpu_stream_patch), (&None, None));
     insta::assert_snapshot!("baked-alone", render(&graph));
 }
 
@@ -253,10 +322,34 @@ pub(super) fn baked_static_hdr10(probe: &MediaInfo) -> StaticHdr10 {
     StaticHdr10::from(baked_hdr10(probe.video(0).unwrap(), None))
 }
 
+/// The mux writes the static values of the bake into the frames of a GPU's
+/// bake that carries nothing. mkvmerge's route writes them in a pass of
+/// their own
 #[test]
-fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_a_pass() {
+fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_the_mux() {
     let probe = film();
     let graph = compiled(&baking_on_nvenc(&probe, DvTarget::Removed), &probe);
+    assert_eq!(steps(&graph), ["bake (ffmpeg)", "encode (remuxkit)"]);
+
+    let bake = the_bake(&graph);
+    assert_eq!(bake.encoder, nvenc_encode().codec_encoder());
+    // NVENC's siting and colour go through hevc_metadata
+    let patch = GpuStreamPatch {
+        static_hdr10: Some(baked_static_hdr10(&probe)),
+        sps_colour: None,
+    };
+    let baking = the_baking(&graph);
+    assert_eq!(
+        (&baking.carry, baking.gpu_stream_patch),
+        (&None, Some(patch))
+    );
+    insta::assert_snapshot!("baked-on-gpu-alone", render(&graph));
+
+    let unnumbered = beside_an_unnumbered_track(&probe);
+    let graph = compiled(
+        &baking_on_nvenc(&unnumbered, DvTarget::Removed),
+        &unnumbered,
+    );
     let expected = [
         "bake (ffmpeg)",
         "remux (mkvmerge)",
@@ -265,23 +358,12 @@ fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_a_pass() {
     ];
     assert_eq!(steps(&graph), expected);
     let order = graph.order().unwrap();
-
-    let Step::Bake(bake) = &graph[order[0]].step else {
-        panic!("a bake");
-    };
-    assert_eq!(bake.encoder, nvenc_encode().codec_encoder());
     let Step::PatchGpuStream(pass) = &graph[order[2]].step else {
         panic!("the pass of the patch");
     };
     let muxed = PathBuf::from("out.mkv.remuxkit-tmp.1.mkv");
     assert_eq!(pass.encoded, (muxed, 1));
-    // NVENC's siting and colour go through hevc_metadata
-    let patch = GpuStreamPatch {
-        static_hdr10: Some(baked_static_hdr10(&probe)),
-        sps_colour: None,
-    };
     assert_eq!(pass.patch, patch);
-    insta::assert_snapshot!("baked-on-gpu-alone", render(&graph));
 }
 
 #[test]
@@ -289,11 +371,8 @@ fn a_gpu_bakes_carry_writes_the_static_values_of_the_bake() {
     let probe = film();
     let graph = compiled(&baking_on_nvenc(&probe, DvTarget::Profile81), &probe);
     assert_eq!(steps(&graph), BAKED_AND_CARRIED);
-    let order = graph.order().unwrap();
 
-    let Step::Carry(carry) = &graph[order[2]].step else {
-        panic!("a carry");
-    };
+    let carry = the_baking(&graph).carry.as_ref().expect("a carry");
     let patch = carry.gpu_stream_patch.expect("a GPU bake's carry patches");
     assert_eq!(patch.static_hdr10, Some(baked_static_hdr10(&probe)));
     // the source's own values are not the bake's
@@ -341,31 +420,33 @@ pub(super) fn rated_film() -> MediaInfo {
     film
 }
 
+/// The bake into AV1 writes IVF, which the mux reads at the bake's times
+/// and carries into, with a record of 10.1. Beside a track the muxer does
+/// not take, the carry writes a Matroska copy of mkvmerge's mux of the IVF
 #[test]
-fn a_bake_into_av1_writes_ivf_and_its_carry_a_matroska_copy_with_a_10_1_record() {
+fn a_bake_into_av1_writes_ivf_which_the_mux_carries_into_with_a_10_1_record() {
     let probe = film();
     let spec = baking_into_av1(&probe, DvTarget::Profile81);
     assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
     let graph = compiled(&spec, &probe);
     assert_eq!(steps(&graph), BAKED_AND_CARRIED);
     let order = graph.order().unwrap();
-    let [bake, mux, carry, output_remux] = [0, 1, 2, 3].map(|at| &graph[order[at]]);
+    let [bake, mux] = [0, 1].map(|at| &graph[order[at]]);
 
     let (baked, baked_times) = ("out.mkv.remuxkit-tmp.0.ivf", "out.mkv.remuxkit-tmp.0.txt");
-    let muxed = "out.mkv.remuxkit-tmp.1.mkv";
-    let (copy, times) = ("out.mkv.remuxkit-tmp.2.mkv", "out.mkv.remuxkit-tmp.2.txt");
     assert_eq!(bake.writes, paths(&[baked, baked_times]));
-    assert_eq!(mux.reads, paths(&[baked, baked_times]));
-    assert_eq!(carry.reads, paths(&["in.mkv", muxed]));
-    assert_eq!(carry.writes, paths(&[copy, times]));
-    assert_eq!(output_remux.reads, paths(&["in.mkv", copy, times]));
+    assert_eq!(mux.reads, paths(&["in.mkv", baked, baked_times]));
+    let ivf = the_bake(&graph).ivf.clone().expect("an IVF file");
+    assert_eq!((ivf.path, ivf.is_extraction), (PathBuf::from(baked), false));
 
-    let Step::Carry(carry) = &carry.step else {
-        panic!("a carry");
+    let baking = the_baking(&graph);
+    let BakedStream::Av1(stream) = &baking.stream else {
+        panic!("an IVF file");
     };
+    assert_eq!(stream.path, PathBuf::from(baked));
+    assert_eq!(stream.times, Some(PathBuf::from(baked_times)));
+    let carry = baking.carry.as_ref().expect("a carry");
     assert_eq!(carry.codec, VideoCodec::Av1);
-    assert_eq!(carry.output_format, StreamFormat::Matroska);
-    assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
     assert!(carry.baked);
     // 10.1 at level 6: the baked RPUs are 8.1, on a PQ picture
     let [record] = &carry.mappings[..] else {
@@ -373,6 +454,26 @@ fn a_bake_into_av1_writes_ivf_and_its_carry_a_matroska_copy_with_a_10_1_record()
     };
     assert_eq!(record.extra_data[..5], [0x01, 0x00, 0x14, 0x35, 0x10]);
     insta::assert_snapshot!("baked-into-av1", render(&graph));
+
+    let unnumbered = beside_an_unnumbered_track(&probe);
+    let graph = compiled(
+        &baking_into_av1(&unnumbered, DvTarget::Profile81),
+        &unnumbered,
+    );
+    assert_eq!(steps(&graph), BAKED_AND_CARRIED_BY_MKVMERGE);
+    let order = graph.order().unwrap();
+    let [mux, carry, output_remux] = [1, 2, 3].map(|at| &graph[order[at]]);
+    let muxed = "out.mkv.remuxkit-tmp.1.mkv";
+    let (copy, times) = ("out.mkv.remuxkit-tmp.2.mkv", "out.mkv.remuxkit-tmp.2.txt");
+    assert_eq!(mux.reads, paths(&[baked, baked_times]));
+    assert_eq!(carry.reads, paths(&["in.mkv", muxed]));
+    assert_eq!(carry.writes, paths(&[copy, times]));
+    assert_eq!(output_remux.reads, paths(&["in.mkv", copy, times]));
+    let Step::Carry(carry) = &carry.step else {
+        panic!("a carry");
+    };
+    assert_eq!(carry.output_format, StreamFormat::Matroska);
+    assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
 }
 
 #[test]
@@ -398,32 +499,30 @@ fn an_extracted_bake_into_av1_is_written_as_ivf_by_its_carry() {
     assert_eq!(carry.timestamps, None, "only mkvmerge reads the times");
     insta::assert_snapshot!("baked-into-av1-extracted", render(&graph));
 
-    // kept as well, the track is taken from the carry's Matroska copy, and
-    // the carry writes the IVF file beside it
+    // kept as well, the tap of the kept track writes the IVF file from the
+    // carried frames, in the frame rate the track declares
     let mut spec = baking_into_av1(&probe, DvTarget::Profile81);
     spec.extracts = vec![Extraction::track(VIDEO, "baked.ivf")];
     let graph = compiled(&spec, &probe);
-    let expected = [
-        "bake (ffmpeg)",
-        "remux (mkvmerge)",
-        "convert (dolby_vision)",
-        "remux (mkvmerge)",
-    ];
-    assert_eq!(steps(&graph), expected);
+    assert_eq!(steps(&graph), BAKED_AND_CARRIED);
     let order = graph.order().unwrap();
-    let (copy, times) = ("out.mkv.remuxkit-tmp.2.mkv", "out.mkv.remuxkit-tmp.2.txt");
-    assert_eq!(graph[order[2]].writes, paths(&[copy, times, "baked.ivf"]));
+    assert_eq!(graph[order[1]].writes, paths(&["out.mkv", "baked.ivf"]));
+    let ivf = the_bake(&graph).ivf.clone().expect("an IVF file");
+    assert_eq!(ivf.path, PathBuf::from("out.mkv.remuxkit-tmp.0.ivf"));
+    let mux = the_mux(&graph);
+    assert_eq!(mux.tracks[0].tap, Some(PathBuf::from("baked.ivf")));
+    assert_eq!(the_baking(&graph).ivf_rate, Some((24000, 1001)));
 }
 
 #[test]
 fn a_bake_into_av1_that_carries_nothing_is_the_tracks_ivf() {
     let probe = rated_film();
     let graph = compiled(&baking_into_av1(&probe, DvTarget::Removed), &probe);
-    assert_eq!(steps(&graph), ["bake (ffmpeg)", "remux (mkvmerge)"]);
+    assert_eq!(steps(&graph), ["bake (ffmpeg)", "remux (remuxkit)"]);
     let order = graph.order().unwrap();
 
-    // mkvmerge muxes the IVF file. SVT-AV1 writes no dynamic metadata
-    // into it
+    // the mux reads the IVF file at the bake's times. SVT-AV1 writes no
+    // dynamic metadata into it
     let (baked, baked_times) = ("out.mkv.remuxkit-tmp.0.ivf", "out.mkv.remuxkit-tmp.0.txt");
     assert_eq!(graph[order[0]].writes, paths(&[baked, baked_times]));
     assert_eq!(
@@ -489,18 +588,18 @@ fn a_bake_takes_its_hdr10_from_the_l6_the_spec_writes() {
     let hdr10 = "L(20000000,1):max-cll=1900,600";
     assert!(x265_params.ends_with(hdr10), "{x265_params}");
 
-    // mkvmerge is given the written L6 for the header
-    let Step::Remux { args } = &graph[order[3]].step else {
-        panic!("a remux");
-    };
-    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into()).collect();
-    let max_content_light = ["--max-content-light", "0:1900"];
-    assert!(args.windows(2).any(|w| w == max_content_light), "{args:?}");
+    // the mux is given the written L6 for the header
+    let static_hdr10 = the_baking(&graph).static_hdr10;
+    assert_eq!(
+        (static_hdr10.max_cll, static_hdr10.max_fall),
+        (Some(1900), Some(600))
+    );
+    assert_eq!(static_hdr10.max_luminance, Some(2000.0));
 }
 
 /// `film` as its bake writes it: profile 8.1 with one layer and an
-/// unmapped RPU, its HDR10 metadata the L6 of its FEL. mkvmerge gives
-/// it a UID of its own and works out its DefaultDuration
+/// unmapped RPU, its HDR10 metadata the L6 of its FEL. The output keeps its
+/// track's UID
 pub(super) fn baked_film() -> MediaInfo {
     let mut baked = film();
     let hdr10_of_l6 = Hdr10Info {
@@ -511,7 +610,6 @@ pub(super) fn baked_film() -> MediaInfo {
         mastering_primaries: Some(P3_D65),
     };
     edit_video(&mut baked, |video| {
-        video.common.uid = Some(999);
         video.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
         video.dovi = Some(DoviInfo {
             profile: 8,
@@ -552,20 +650,13 @@ fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
     let probe = film();
     let spec = baking(&probe, DvTarget::Profile81, None);
 
-    // mkvmerge is given the L6 values for the header
+    // the mux is given the L6 values for the header
     let graph = compiled(&spec, &probe);
-    let order = graph.order().unwrap();
-    let Step::Remux { args } = &graph[order[3]].step else {
-        panic!("a remux");
-    };
-    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into()).collect();
-    let header = [
-        ["--max-content-light", "0:5183"],
-        ["--max-luminance", "0:4000"],
-    ];
-    for pair in header {
-        assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
-    }
+    let static_hdr10 = the_baking(&graph).static_hdr10;
+    assert_eq!(
+        (static_hdr10.max_cll, static_hdr10.max_luminance),
+        (Some(5183), Some(4000.0))
+    );
 
     let done = baked_film();
     assert_eq!(verified(&spec, &probe, &done), Vec::<String>::new());
@@ -685,234 +776,4 @@ fn a_bake_into_av1_writes_an_l6_floor_of_0_as_a_floor_of_0_nits() {
     let in_the_stream = "track 0 mastering display in the stream: expected R(0.68, 0.32) \
                          G(0.265, 0.69) B(0.15, 0.06) WP(0.3127, 0.329) 0 to 4000 nits, got (none)";
     assert!(bare.iter().any(|line| line == in_the_stream), "{bare:?}");
-}
-
-/// Runs with MKVToolNix in tools/. The synthetic profile 7
-/// source is baked through a whole job, its RPUs written at 8.1. The
-/// output passes the job's verify, and its RPU maps by the identity
-#[tokio::test]
-async fn a_bake_runs_through_a_whole_job() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
-    let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
-    let probe = probe::probe_with(&tools, &source).await.unwrap();
-    let output = dir.path().join("baked.mkv");
-    let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
-    spec.transforms = vec![TrackTransform {
-        track: VIDEO,
-        intents: Intents::Video(VideoIntents {
-            encode: Some(VideoEncode {
-                preset: Some(Preset::X265(X265Preset::UltraFast)),
-                fel: Some(FelUse::Composed),
-                ..x265_encode()
-            }),
-            dolby_vision: Some(DolbyVision {
-                target: DvTarget::Profile81,
-                ..DolbyVision::default()
-            }),
-            hdr10plus: None,
-        }),
-    }];
-    spec.validate(&plan_context(&probe)).unwrap();
-    run_clean(&tools, &spec).await;
-
-    let baked = probe::probe_with(&tools, &output).await.unwrap();
-    assert_rpus_at_8_1(&baked, "an x265 bake");
-}
-
-/// Runs with MKVToolNix in tools/. The synthetic profile 7
-/// source, with static HDR10 values below its FEL's L6, is encoded to AV1.
-/// The encode bakes the FEL by default. Three jobs run, and each verifies
-/// clean. The first keeps and extracts the track, and its bake measures
-/// HDR10+. The second extracts the track alone, with HDR10+ from a JSON
-/// whose frames differ. A frame carried out of order would show there. The
-/// third has nothing to carry, so the bake writes the extracted file
-/// itself. Every frame of the first two jobs' outputs holds its HDR10+,
-/// then an RPU at 8.1. The Matroska output's record says 10.1. The third
-/// job's IVF file counts its frames at 23.976 fps. Each output's first
-/// frame holds the bake's static values
-#[tokio::test]
-async fn a_bake_into_av1_runs_through_a_whole_job_kept_and_extracted() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
-    let rewritten = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
-    let source = with_static_hdr10(&tools.mkvmerge, &rewritten);
-    let probe = probe::probe_with(&tools, &source).await.unwrap();
-    let video = probe.video(0).unwrap();
-    let encode = VideoEncode {
-        quality: 50,
-        preset: Some(Preset::SvtAv1(12)),
-        ..svt_av1_encode()
-    };
-    let by_default = bakes_fel(encode, video, &probe.container);
-    assert!(by_default, "the FEL brightens the picture");
-    let baked_as = |target, hdr10plus| {
-        Intents::Video(VideoIntents {
-            encode: Some(encode),
-            dolby_vision: Some(DolbyVision {
-                target,
-                ..DolbyVision::default()
-            }),
-            hdr10plus,
-        })
-    };
-    let files = |name: &str| dir.path().join(name);
-    let (output, ivf) = (files("baked.mkv"), files("baked.ivf"));
-    let measured_json = files("baked.json");
-    let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
-    spec.transforms = vec![TrackTransform {
-        track: VIDEO,
-        intents: baked_as(DvTarget::Profile81, Some(Hdr10Plus::Measured)),
-    }];
-    spec.extracts = vec![
-        Extraction::track(VIDEO, &ivf),
-        Extraction::hdr10plus(VIDEO, &measured_json),
-    ];
-    spec.validate(&plan_context(&probe)).unwrap();
-    run_clean(&tools, &spec).await;
-
-    let (alone, json) = (files("alone.ivf"), files("ordered.json"));
-    let ordered: Vec<u32> = (0..FRAMES as u32).map(|frame| 400 + frame).collect();
-    let frames: Vec<String> = ordered.iter().copied().map(hdr10plus_frame).collect();
-    fs::write(&json, hdr10plus_json(&frames)).unwrap();
-    spec.destination = Destination::Untouched;
-    spec.transforms[0].intents = baked_as(DvTarget::Profile81, Some(Hdr10Plus::File(json)));
-    spec.extracts = vec![Extraction::track(VIDEO, &alone)];
-    let context = PlanContext {
-        files: read_hdr_metadata_files(&spec),
-        ..plan_context(&probe)
-    };
-    spec.validate(&context).unwrap();
-    run_clean(&tools, &spec).await;
-
-    let plain = files("plain.ivf");
-    spec.transforms[0].intents = baked_as(DvTarget::Removed, None);
-    spec.extracts = vec![Extraction::track(VIDEO, &plain)];
-    spec.validate(&plan_context(&probe)).unwrap();
-    run_clean(&tools, &spec).await;
-
-    let baked = probe::probe_with(&tools, &output).await.unwrap();
-    let record = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 1 });
-    assert_eq!(baked.video(0).unwrap().hdr, record);
-    // mkvmerge took the av1C from the first unit of the bake's IVF file.
-    // SVT-AV1 writes no dynamic metadata into a bake
-    let av1c = matroska_av1_codec_private(&output);
-    let held = Av1c::read(&av1c).unwrap().holds_dynamic_metadata();
-    assert_eq!(held, Ok(false), "no T.35 OBU in the av1C");
-
-    let measured = hdr10plus_json_averages(&measured_json);
-    assert_eq!(measured.len(), FRAMES);
-    for (file, averages) in [(&output, &measured), (&ivf, &measured), (&alone, &ordered)] {
-        assert_hdr10plus_then_rpu_on_each_frame(file, averages, |frame, rpu| {
-            assert_rpu_at_8_1(rpu, &format!("frame {frame} of {file:?}"));
-        });
-    }
-
-    // ffmpeg counted the frames in steps of the probe's rate, which the
-    // source's times in whole milliseconds put off 23.976 fps. The bake
-    // gave them their own times
-    let mut plain_frames = IvfReader::new(File::open(&plain).unwrap()).unwrap();
-    let header = plain_frames.header();
-    assert_eq!((header.rate, header.scale), (24000, 1001));
-    let mut frame_times = Vec::new();
-    while let Some(frame) = plain_frames.next_frame().unwrap() {
-        frame_times.push(frame.time);
-    }
-    assert_eq!(frame_times, (0..FRAMES as u64).collect::<Vec<u64>>());
-
-    let baked_values = baked_hdr10(video, None);
-    for file in [&output, &ivf, &alone, &plain] {
-        assert_static_values_of_bake(&tools, file, baked_values).await;
-    }
-}
-
-/// `source` muxed again by mkvmerge into `hdr10.mkv` beside it, with
-/// static HDR10 values in its header. Returns the new file's path. The
-/// mastering display has P3's primaries and runs from 0.005 to 1000 nits.
-/// MaxCLL is 1000 and MaxFALL 400. The synthetic source's L6 says 4000
-/// nits, so its FEL brightens the picture. mkvmerge keeps every NAL unit
-pub(super) fn with_static_hdr10(mkvmerge: &Path, source: &Path) -> PathBuf {
-    let output = source.with_file_name("hdr10.mkv");
-    let (from, to) = (source.to_str().unwrap(), output.to_str().unwrap());
-    let primaries = "0:0.68,0.32,0.265,0.69,0.15,0.06";
-    let header = [
-        ["--chromaticity-coordinates", primaries],
-        ["--white-colour-coordinates", "0:0.3127,0.329"],
-        ["--max-luminance", "0:1000"],
-        ["--min-luminance", "0:0.005"],
-        ["--max-content-light", "0:1000"],
-        ["--max-frame-light", "0:400"],
-    ];
-    let args = [&["-q", "-o", to][..], header.as_flattened(), &[from]].concat();
-    run_mkvmerge(mkvmerge, &args);
-
-    output
-}
-
-/// One step of a mastering display's chromaticity coordinate in AV1
-const AV1_CHROMATICITY_STEP: f64 = 1.0 / AV1_CHROMATICITY_STEPS_PER_UNIT;
-
-/// Asserts that the first frame of the AV1 track of `file` holds `hdr10`,
-/// the static values of its bake, as AV1 stores them. The light levels
-/// and the peak are exact. The floor and each chromaticity may be one of
-/// AV1's steps off
-async fn assert_static_values_of_bake(tools: &Tools, file: &Path, hdr10: Hdr10Info) {
-    let written = probe::probe_with(tools, file).await.unwrap();
-    let first_frame = (written.video(0).and_then(|video| video.bitstream.as_ref()))
-        .and_then(|bitstream| bitstream.hdr10)
-        .expect("the first frame's static values");
-    assert_eq!(
-        (first_frame.max_cll, first_frame.max_fall),
-        (hdr10.max_cll, hdr10.max_fall)
-    );
-    assert_eq!(first_frame.max_luminance, hdr10.max_luminance);
-    let floors = first_frame.min_luminance.zip(hdr10.min_luminance);
-    let floor_within_a_step =
-        floors.is_some_and(|(written, baked)| (written - baked).abs() <= AV1_FLOOR_STEP);
-    assert!(floor_within_a_step, "{file:?}: {first_frame:?}");
-    let primaries = (first_frame.mastering_primaries).zip(hdr10.mastering_primaries);
-    let (written, baked) = primaries.expect("a mastering display's primaries");
-    let within_a_step =
-        |(written, baked): (f64, f64)| (written - baked).abs() <= AV1_CHROMATICITY_STEP;
-    let mut coordinates = written.coordinates().zip(baked.coordinates());
-    assert!(coordinates.all(within_a_step), "{file:?}: {first_frame:?}");
-}
-
-/// Writes `written` again as `source.mkv` beside it, and returns its
-/// path. mkvmerge reads no track of the hand-written file. ffmpeg copies
-/// every packet as it was
-pub(super) fn rewritten_for_mkvmerge(ffmpeg: &ToolProgram, written: &DualLayerSource) -> PathBuf {
-    let source = written.path.with_file_name("source.mkv");
-    let (from, to) = (written.path.to_str().unwrap(), source.to_str().unwrap());
-    run_tool(
-        ffmpeg,
-        &["-v", "error", "-i", from, "-map", "0", "-c", "copy", to],
-    );
-
-    source
-}
-
-/// Asserts that the RPUs of the video of `baked` are profile 8, with one
-/// layer and an identity mapping. `case` names the bake in a failure
-pub(super) fn assert_rpus_at_8_1(baked: &MediaInfo, case: &str) {
-    let rpu = baked.video(0).and_then(|video| video.rpu).unwrap();
-    assert_rpu_at_8_1(rpu, case);
-}
-
-/// Asserts that `rpu` is profile 8, with one layer and an identity
-/// mapping. `case` names it in a failure
-fn assert_rpu_at_8_1(rpu: RpuInfo, case: &str) {
-    assert_eq!(
-        (rpu.profile, rpu.enhancement, rpu.mapped, rpu.el_units),
-        (8, None, false, false),
-        "{case}"
-    );
 }

@@ -10,10 +10,10 @@ use std::time::Duration;
 use muxkit::{Packet, PacketBuf, PacketFeed, TrackEntry};
 
 use super::encoded::{carry_failed, with_short_clusters};
-use super::reading::{Reader, Reading, reader_of};
+use super::reading::{ReadBy, Reader, Reading, reader_of};
 use super::{Mux, MuxError};
 use crate::backends::ffmpeg::fed_encode::{EncodeRun, FedEncode, StepCoders, run_on_coders};
-use crate::dovi::{Failure, SplicedCarry};
+use crate::dovi::{Carry, Failure, SplicedCarry};
 use crate::tools::ToolProgram;
 use crate::watched::Watch;
 
@@ -52,6 +52,8 @@ pub(super) struct FedState {
     /// The failure of the carry with a fed frame. The encode's reader
     /// gives it
     pub(super) carry_failed: Option<Failure>,
+    /// Whether the fed track has ended
+    pub(super) ended: bool,
 }
 
 impl FedState {
@@ -63,6 +65,15 @@ impl FedState {
     ) -> FedState {
         FedState {
             feed: Some(feed),
+            ..FedState::without_ffmpeg(carry)
+        }
+    }
+
+    /// The state of a track fed to `carry` alone, which carries its
+    /// metadata into a stream on disk
+    pub(super) fn without_ffmpeg(carry: Option<SplicedCarry<PacketBuf>>) -> FedState {
+        FedState {
+            feed: None,
             stopped: false,
             fed: 0,
             first_fed: None,
@@ -70,6 +81,7 @@ impl FedState {
             waiting_since_fed: 0,
             carry,
             carry_failed: None,
+            ended: false,
         }
     }
 
@@ -112,6 +124,7 @@ impl FedState {
     /// Ends the feed. ffmpeg then writes the frames it held, ends its
     /// stream and exits. The carry learns that the fed track has ended
     pub(super) fn end(&mut self) {
+        self.ended = true;
         if let Some(feed) = self.feed.take() {
             let flushed: io::Result<BufWriter<ChildStdin>> = feed.finish();
             // a stdin that is dropped is closed
@@ -232,26 +245,17 @@ pub(super) fn start_encodes(
         let Some(encoding) = job.encoding(readers[at].source) else {
             continue;
         };
-        let fed = read.fed_reader;
+        let gone = || {
+            MuxError::Failed(format!(
+                "the source no longer has track {}",
+                encoding.run.label
+            ))
+        };
+        let fed = read.fed_reader.ok_or_else(gone)?;
         let (fed_source, fed_read_by) = (readers[fed].source, readers[fed].read_by);
-        let (entry, scale) =
-            fed_entry(&readers[fed].file, encoding.fed_number).ok_or_else(|| {
-                MuxError::Failed(format!(
-                    "the source no longer has track {}",
-                    encoding.run.label
-                ))
-            })?;
-        // the carry learns how the source frames are split
+        let (entry, scale) = fed_entry(&readers[fed].file, encoding.fed_number).ok_or_else(gone)?;
         let carry = match &encoding.carry {
-            Some(carry) => {
-                let mut spliced = SplicedCarry::begin(carry).map_err(carry_failed)?;
-                if let Some(codec_private) = entry.codec_private() {
-                    spliced
-                        .source_codec_private(codec_private)
-                        .map_err(carry_failed)?;
-                }
-                Some(spliced)
-            }
+            Some(carry) => Some(begun_carry(carry, &entry)?),
             None => None,
         };
 
@@ -278,11 +282,7 @@ pub(super) fn start_encodes(
         let feed = PacketFeed::new(stdin, &entry, crate::APP, scale)?;
 
         let state = Rc::new(RefCell::new(FedState::new(feed, carry)));
-        let kept = (job.tracks.iter().enumerate()).any(|(place, track)| {
-            reader_of(job, place) == (fed_source, fed_read_by)
-                && track.source == fed_source
-                && track.number == encoding.fed_number
-        });
+        let kept = kept_as_read(job, (fed_source, fed_read_by), encoding.fed_number);
         let label = encoding.run.label.clone();
         let fed_number = encoding.fed_number;
         readers[fed]
@@ -294,6 +294,30 @@ pub(super) fn start_encodes(
     }
 
     Ok(())
+}
+
+/// `carry` begun for a source track whose entry is `fed`. The carry learns
+/// how the source frames are split
+pub(super) fn begun_carry(
+    carry: &Carry,
+    fed: &TrackEntry,
+) -> Result<SplicedCarry<PacketBuf>, MuxError> {
+    let mut spliced = SplicedCarry::begin(carry).map_err(carry_failed)?;
+    if let Some(codec_private) = fed.codec_private() {
+        spliced
+            .source_codec_private(codec_private)
+            .map_err(carry_failed)?;
+    }
+
+    Ok(spliced)
+}
+
+/// Whether the output keeps track `number` of the read `read` of a file as
+/// that read gives it
+pub(super) fn kept_as_read(job: &Mux, read: (usize, ReadBy), number: u64) -> bool {
+    (job.tracks.iter().enumerate()).any(|(place, track)| {
+        reader_of(job, place) == read && track.source == read.0 && track.number == number
+    })
 }
 
 /// The entry of track `number` of `file`, and the ticks its feed counts in.

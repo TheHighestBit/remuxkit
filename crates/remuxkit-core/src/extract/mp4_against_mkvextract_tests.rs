@@ -3,7 +3,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use super::test_streams::ogg_pages;
+use super::test_streams::{ogg_pages, with_a_zero_byte_ahead_of_each_access_unit};
 use super::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile, extract};
 use crate::dovi::write_real_source;
 use crate::fel::compose_track_tests::DualLayerSource;
@@ -19,6 +19,10 @@ use crate::testing::{
 enum Difference {
     /// None: the two files are the same bytes
     Same,
+    /// mkvextract writes no zero byte ahead of an HEVC access unit's start
+    /// code, which H.265 B.2.2 asks for. The units and their order are
+    /// mkvextract's
+    ZeroByteAheadOfAccessUnits,
     /// The reader keeps `tx3g` italics as `<i>` and `</i>`, which mkvmerge
     /// drops. The cues and their times are mkvmerge's, but for the end of
     /// the last cue. mkvmerge gives the last sample the average duration of
@@ -155,6 +159,15 @@ fn assert_extracted_as_mkvextract(
             ours.len(),
             theirs.len()
         ),
+        Difference::ZeroByteAheadOfAccessUnits => {
+            let theirs = with_a_zero_byte_ahead_of_each_access_unit(&theirs);
+            assert!(
+                ours == theirs,
+                "{at}: {} bytes against mkvextract's {} with the zero bytes",
+                ours.len(),
+                theirs.len()
+            );
+        }
         Difference::Italics => {
             let plain = String::from_utf8_lossy(&ours)
                 .replace("<i>", "")
@@ -207,7 +220,8 @@ fn video_in_mp4_is_extracted_as_mkvextract_extracts_it() {
         "-frames:v",
         "48",
     ];
-    let cases: [(&str, &[&str], &str); 3] = [
+    let hevc = Difference::ZeroByteAheadOfAccessUnits;
+    let cases: [(&str, &[&str], &str, Difference); 3] = [
         (
             "hevc.mp4",
             &[
@@ -219,21 +233,24 @@ fn video_in_mp4_is_extracted_as_mkvextract_extracts_it() {
                 "log-level=error:keyint=12:min-keyint=12:bframes=3",
             ],
             "hevc",
+            hevc,
         ),
         (
             "av1.mp4",
             &["-c:v", "libsvtav1", "-preset", "12", "-g", "12"],
             "ivf",
+            Difference::Same,
         ),
         (
             "mpeg2.mp4",
             &["-c:v", "mpeg2video", "-g", "6", "-bf", "2"],
             "mpg",
+            Difference::Same,
         ),
     ];
-    for (name, codec, ext) in cases {
+    for (name, codec, ext, difference) in cases {
         let input = ffmpeg_to_file(dir.path(), name, &[&picture[..], codec].concat());
-        assert_extracted_as_mkvextract(&tools, &input, 0, ext, Difference::Same);
+        assert_extracted_as_mkvextract(&tools, &input, 0, ext, difference);
     }
 
     // Dolby Vision profile 8, its record a `dvvC`, and profile 7 with its
@@ -243,11 +260,11 @@ fn video_in_mp4_is_extracted_as_mkvextract_extracts_it() {
     let source = dir.path().join("source.mkv").to_string_lossy().into_owned();
     let args = ["-i", &source, "-c", "copy", "-strict", "unofficial"];
     let input = ffmpeg_to_file(dir.path(), "p8.mp4", &args);
-    assert_extracted_as_mkvextract(&tools, &input, 0, "hevc", Difference::Same);
+    assert_extracted_as_mkvextract(&tools, &input, 0, "hevc", hevc);
     let layered = DualLayerSource::write(&ffmpeg, dir.path());
     let layered = layered.path.to_string_lossy().into_owned();
     let input = ffmpeg_to_file(dir.path(), "p7.mp4", &["-i", &layered, "-c", "copy"]);
-    assert_extracted_as_mkvextract(&tools, &input, 0, "hevc", Difference::Same);
+    assert_extracted_as_mkvextract(&tools, &input, 0, "hevc", hevc);
 }
 
 #[test]

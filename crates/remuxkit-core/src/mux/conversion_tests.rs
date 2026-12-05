@@ -466,6 +466,7 @@ fn a_converted_bare_hevc_stream_keeps_the_times_of_its_framer() {
     job.sources = vec![Source::BareHevc(BareHevc {
         path: path.clone(),
         dolby_vision_records: BTreeMap::from([(7, record)]),
+        times: None,
     })];
 
     run(&job).unwrap();
@@ -506,6 +507,7 @@ fn a_converted_ivf_file_keeps_the_times_of_its_reader() {
         path: source.ivf.clone(),
         frame_rate: Some(AV1_PATTERN_RATE),
         mappings: vec![added_record()],
+        times: None,
     })];
     job.tracks = vec![MuxedTrack {
         number: 0,

@@ -761,6 +761,24 @@ fn moov_at_the_end(file: &[u8]) -> usize {
     file.len() - moov.len()
 }
 
+/// The MP4 `file`, its `moov` last, with the `tkhd` of its track at
+/// `place`, from 0, stating a picture `width` pixels wide. The width and
+/// the height end the box, each a 16.16 fixed-point number (ISO/IEC
+/// 14496-12, 8.3.2)
+pub fn with_track_width(file: &[u8], place: usize, width: u32) -> Vec<u8> {
+    let moov_at = moov_at_the_end(file);
+    let moov = with_nth_child(&file[moov_at..], b"trak", place, |trak| {
+        with_child(trak, b"tkhd", |tkhd| {
+            let mut tkhd = tkhd.to_vec();
+            let at = tkhd.len() - 8;
+            tkhd[at..at + 4].copy_from_slice(&(width << 16).to_be_bytes());
+            tkhd
+        })
+    });
+
+    [&file[..moov_at], &moov].concat()
+}
+
 /// The MP4 `file`, its `moov` last, with each composition offset of its
 /// first track lowered by the first one and by the first sample's duration.
 /// Its `ctts` becomes version 1, whose offsets are signed. The track's first

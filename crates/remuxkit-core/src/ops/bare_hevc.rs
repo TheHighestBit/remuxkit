@@ -69,5 +69,6 @@ pub(super) fn bare_hevc(probe: &MediaInfo, path: &Path) -> BareHevc {
     BareHevc {
         path: path.to_owned(),
         dolby_vision_records: records.unwrap_or_default(),
+        times: None,
     }
 }

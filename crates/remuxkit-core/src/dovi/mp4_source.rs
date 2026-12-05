@@ -12,7 +12,7 @@ use super::obu::av1c_without_dynamic_metadata;
 use super::source::{Av1Source, Demuxed, PickedFrame, Source};
 use super::writer::{UnitTime, UnitWriter};
 use super::{CHUNK, Conversion, Failure, Nal, TemporalUnit};
-use crate::backends::mkvmerge::write_timestamps;
+use crate::fel::frame_times::write_frame_times;
 use crate::mp4::{
     EnhancementLayerSets, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
     Mp4Error, Track, TrackBlocks, TrackClock, lengthened_to_start_at_0,
@@ -367,7 +367,7 @@ pub(super) fn mp4<W: UnitWriter>(
     };
 
     if let Some(path) = timestamps {
-        write_timestamps(path, &shown_times, frame_duration)?;
+        write_frame_times(path, &shown_times, frame_duration)?;
     }
 
     Ok(passed)

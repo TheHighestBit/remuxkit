@@ -7,7 +7,7 @@ use super::super::obu_static_hdr10_tests::assert_static_hdr10_in_key_units;
 use super::super::obu_tests::{av1c, delimiter, hidden, sequence_header, shown, unit};
 use super::carry_tests::{ENCODERS_LIGHT_LEVEL, gpu_stream_pass, times_in};
 use super::*;
-use crate::backends::mkvmerge::write_timestamps;
+use crate::fel::frame_times::write_frame_times;
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::av1::{
     DYNAMIC_HDR_AV1_FRAMES, DecodedStaticHdr10, IVF_HEADER, dav1d_static_hdr10, matroska_av1_timed,
@@ -87,7 +87,7 @@ fn the_static_values_go_into_a_muxed_av1_encode_written_as_ivf() {
         .map(|frame| frame * 1_001_000_000_000 / 24_000)
         .collect();
     let frame_duration = Some(41_708_333);
-    write_timestamps(&at("bake.txt"), &times, frame_duration).unwrap();
+    write_frame_times(&at("bake.txt"), &times, frame_duration).unwrap();
     let timestamps = format!("0:{}", text("bake.txt"));
     let plain = plain.to_string_lossy();
     let muxing = [

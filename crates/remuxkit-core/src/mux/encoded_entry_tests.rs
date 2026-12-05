@@ -321,6 +321,37 @@ fn an_mp4_files_picture_is_shown_at_the_aspect_the_plan_gives_it() {
     assert_eq!(written, Element::Master(id::VIDEO, shown).data());
 }
 
+/// A picture shown at the shape of its own pixels states no display size,
+/// as ffmpeg's encode of square pixels states none. A picture of 128 by 64
+/// scaled to 64 by 32 is shown at 2:1, and one cropped to 128 by 48 at 8:3.
+/// A shape other than the pixels' is stated as an aspect ratio
+#[test]
+fn a_picture_shown_at_its_pixels_shape_states_no_display_size() {
+    let size = |width, height| {
+        vec![
+            Element::uint(id::PIXEL_WIDTH, width),
+            Element::uint(id::PIXEL_HEIGHT, height),
+        ]
+    };
+    for ((width, height), shown) in [((64, 32), (2, 1)), ((128, 48), (8, 3))] {
+        let written = video_master_shown_at(size(128, 64), size(width, height), shown);
+        let pixels = Element::Master(id::VIDEO, size(width, height));
+        assert_eq!(written, pixels.data(), "{width} by {height}");
+    }
+
+    let written = video_master_shown_at(size(128, 64), size(64, 32), (5, 2));
+    let wider = [
+        size(64, 32),
+        vec![
+            Element::uint(id::DISPLAY_WIDTH, 5),
+            Element::uint(id::DISPLAY_HEIGHT, 2),
+            Element::uint(id::DISPLAY_UNIT, 3),
+        ],
+    ]
+    .concat();
+    assert_eq!(written, Element::Master(id::VIDEO, wider).data());
+}
+
 /// The room the head keeps beside ffmpeg's own fields holds what the entry
 /// takes besides them. Each case makes one kind of field longer than the 8
 /// KiB the head keeps for ffmpeg's entry of a picture: the fed track's
@@ -481,6 +512,30 @@ fn a_container_crop_is_left_out() {
     let encoded = vec![
         Element::uint(id::PIXEL_WIDTH, 1920),
         Element::uint(id::PIXEL_HEIGHT, 800),
+    ];
+
+    assert_eq!(
+        video_master(fed, encoded.clone()),
+        Element::Master(id::VIDEO, encoded).data()
+    );
+}
+
+/// A fed track that crops its picture lends no display size, though the
+/// encode's picture has the fed track's pixel size. The fed display size
+/// is the size of the cropped picture
+#[test]
+fn a_fed_track_that_crops_lends_no_display_size() {
+    let fed = vec![
+        Element::uint(id::PIXEL_WIDTH, 1920),
+        Element::uint(id::PIXEL_HEIGHT, 1080),
+        Element::uint(id::PIXEL_CROP_TOP, 140),
+        Element::uint(id::PIXEL_CROP_BOTTOM, 140),
+        Element::uint(id::DISPLAY_WIDTH, 1920),
+        Element::uint(id::DISPLAY_HEIGHT, 800),
+    ];
+    let encoded = vec![
+        Element::uint(id::PIXEL_WIDTH, 1920),
+        Element::uint(id::PIXEL_HEIGHT, 1080),
     ];
 
     assert_eq!(

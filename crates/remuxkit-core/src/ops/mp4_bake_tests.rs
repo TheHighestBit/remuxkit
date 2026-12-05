@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use super::Step;
+use super::bake_job_tests::assert_rpus_at_8_1;
 use super::bake_tests::{
-    BAKED_AND_CARRIED, assert_rpus_at_8_1, baked_film, compiled, edit_video, edit_video_intents,
-    film, steps, verified,
+    BAKED_AND_CARRIED, baked_film, compiled, edit_video, edit_video_intents, film, steps,
+    the_baking, verified,
 };
 use super::encode::frames_ffmpeg_reads;
 use super::mp4_carry_tests::{AUDIO, PRIMING_NANOS, carries, losses, picked_steps};
@@ -16,6 +17,7 @@ use crate::dovi::{Carry, Mp4SourceClock, StreamFormat};
 use crate::fel::bake::Bake;
 use crate::fel::compose_track_tests::{DualLayerSource, ElParameterSets, FRAMES};
 use crate::mp4::CarryEditRefusal;
+use crate::mux::BakedStream;
 use crate::probe::{
     self, BitstreamInfo, ContainerCrop, Enhancement, MediaInfo, Mp4Answer, Mp4Refusal, Rational,
     TrackKind,
@@ -32,7 +34,7 @@ use crate::warnings::{DynamicMetadata, MetadataLossCause, Warning, warnings};
 /// track_ID is 1 and its AAC's 2. remuxkit's MP4 reader serves the video
 /// for every feature and starts it at `video_start` nanoseconds after its
 /// edit. It starts the AAC at `audio_start`
-fn film_in_mp4(video_start: i64, audio_start: i64) -> MediaInfo {
+pub(super) fn film_in_mp4(video_start: i64, audio_start: i64) -> MediaInfo {
     let mut probe = mp4_of(film().tracks, &[video_start, audio_start]);
     for track in &mut probe.tracks {
         // an MP4 track has no UID
@@ -54,7 +56,11 @@ fn film_in_mp4(video_start: i64, audio_start: i64) -> MediaInfo {
 /// The film of `probe` kept whole from `in.mp4` into `out.mkv`. Its video
 /// is encoded with x265, which bakes its FEL by default. Its Dolby Vision
 /// is written as `target` and its HDR10+ as `hdr10plus` says
-fn baking_mp4(probe: &MediaInfo, target: DvTarget, hdr10plus: Option<Hdr10Plus>) -> RemuxSpec {
+pub(super) fn baking_mp4(
+    probe: &MediaInfo,
+    target: DvTarget,
+    hdr10plus: Option<Hdr10Plus>,
+) -> RemuxSpec {
     let mut spec = RemuxSpec::keeping_all(probe, "in.mp4", "out.mkv");
     spec.transforms = vec![TrackTransform {
         track: VIDEO,
@@ -71,13 +77,22 @@ fn baking_mp4(probe: &MediaInfo, target: DvTarget, hdr10plus: Option<Hdr10Plus>)
     spec
 }
 
-/// The bake and the carry of the job of `spec` on `probe`
+/// The bake and the carry of the job of `spec` on `probe`. The carry is a
+/// step of its own, or the mux's
 fn bake_and_carry(spec: &RemuxSpec, probe: &MediaInfo) -> (Bake, Carry) {
     let bakes = picked_steps(spec, probe, |step| match step {
         Step::Bake(bake) => Some((**bake).clone()),
         _ => None,
     });
-    let carried = carries(spec, probe);
+    let in_the_mux = picked_steps(spec, probe, |step| match step {
+        Step::Mux(mux) => Some(
+            mux.bakings()
+                .filter_map(|b| b.carry.clone())
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    });
+    let carried = [carries(spec, probe), in_the_mux.concat()].concat();
 
     match (&bakes[..], &carried[..]) {
         ([bake], [carry]) => (bake.clone(), carry.clone()),
@@ -98,11 +113,12 @@ fn offered_fel_use(probe: &MediaInfo) -> Option<FelUse> {
         .expect("an encode is offered")
 }
 
-/// The bake reads the MP4's video by its track_ID, moved as mkvmerge moves
-/// the file's kept tracks. The carry reads the track at that move, and
-/// pairs the source's frames with the bake's at the times the bake gave
-/// them, not by ffprobe's start. A video the job's move leaves before 0,
-/// whose bake is extracted alone, is read from 0 by both
+/// The bake reads the MP4's video by its track_ID, moved as the output
+/// moves the file's kept tracks. The carry reads the track at that move,
+/// and pairs the source's frames with the bake's at the times the bake gave
+/// them, not by ffprobe's start. The mux reads the bake's stream at those
+/// times. A video the job's move leaves before 0, whose bake is extracted
+/// alone, is read from 0 by the bake and its carry
 #[test]
 fn an_mp4_video_is_baked_at_the_jobs_move_and_carried_at_the_bakes_times() {
     // the AAC's priming starts it first
@@ -117,7 +133,7 @@ fn an_mp4_video_is_baked_at_the_jobs_move_and_carried_at_the_bakes_times() {
         (Some("in.mp4"), StreamFormat::Mp4, Some(1))
     );
     assert_eq!(bake.moved_nanos, PRIMING_NANOS);
-    assert_eq!(bake.frame_duration, Some(41_708_333));
+    assert_eq!(bake.frame_duration, None, "times to the nanosecond");
     let clock = Mp4SourceClock {
         moved_nanos: PRIMING_NANOS,
         ffprobe_start_micros: 0,
@@ -125,18 +141,19 @@ fn an_mp4_video_is_baked_at_the_jobs_move_and_carried_at_the_bakes_times() {
     assert_eq!(carry.mp4, Some(clock));
     assert_eq!(carry.file_start, 0, "the bake's times are the source's");
     assert!(carry.baked);
-    // mkvmerge reads the carried stream at its times in the video's place
-    let times = carry.timestamps.clone().expect("a times file for mkvmerge");
-    let order = graph.order().unwrap();
-    let Step::Remux { args } = &graph[order[3]].step else {
-        panic!("the output's remux");
+    // the mux reads the baked stream at its times in the video's place
+    let baking = the_baking(&graph);
+    let BakedStream::Hevc(stream) = &baking.stream else {
+        panic!("a bare HEVC stream");
     };
-    let args: Vec<String> = (args.iter())
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    assert_eq!(stream.times.as_ref(), Some(&bake.timestamps));
     assert_eq!(
-        values(&args, "--timestamps"),
-        [format!("0:{}", times.display())]
+        (
+            baking.fed_source,
+            baking.fed_number,
+            baking.fed_path.to_str()
+        ),
+        (0, 1, Some("in.mp4"))
     );
 
     // the job keeps the AAC alone, whose move leaves the video 83 ms before
@@ -366,9 +383,11 @@ fn verify_expects_the_bake_of_an_mp4_video_at_the_readers_times() {
 /// ffprobe's starts, 0 for both tracks here. They hide the frames a cut
 /// keeps ahead of its edit, which the reader starts half a second before
 /// 0. The move starts them at 0, as mkvmerge's move does. The bake writes
-/// them from 0. The AAC beside the bake takes the same move: its copy by a
-/// sync, since mkvmerge reads it alone, and its encode by its offset. The
-/// plan says the baked track is placed by ffprobe's starts
+/// them from 0. The muxer does not take a track the reader keeps no block
+/// of, so mkvmerge writes the job. The AAC beside the bake takes the same
+/// move: its copy by a sync, since mkvmerge reads it alone, and its encode
+/// by its offset. The plan says the baked track is placed by ffprobe's
+/// starts
 #[test]
 fn the_tracks_beside_a_bake_moved_by_ffprobes_starts_move_with_its_cut() {
     let mut cut = film_in_mp4(-490_000_000, 0);
@@ -377,7 +396,11 @@ fn the_tracks_beside_a_bake_moved_by_ffprobes_starts_move_with_its_cut() {
         let common = track.common_mut().unwrap();
         common.start_secs = Some(0.0);
         if common.index == 1 {
-            common.mp4.as_mut().unwrap().timed = false;
+            // the reader keeps no block of a track it does not time
+            let facts = common.mp4.as_mut().unwrap();
+            facts.timed = false;
+            (facts.start_nanos, facts.first_block_nanos) = (None, None);
+            facts.end_nanos = None;
         }
     }
     let spec = baking_mp4(&cut, DvTarget::Profile81, None);

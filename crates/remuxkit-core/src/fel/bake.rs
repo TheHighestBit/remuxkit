@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
+use super::frame_times::write_frame_times;
 use super::{ComposedTrack, compose_track};
 use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
     HardwareDecoding, Log, StepEncoder, fed_command, leading_frames_warning, read_log_blocking,
     step_encoder,
 };
-use crate::backends::mkvmerge;
 use crate::dovi::{Failure, StreamFormat, ivf_frame_rate, retime_ivf_frames};
 use crate::hdr10plus_measure::{
     FrameMeasurement, GpuMeasuring, MeasuredFiles, MeasuredPicture, write_measured_scenes,
@@ -41,8 +41,8 @@ pub(crate) struct Bake {
     /// `None` is the file's first HEVC video track
     pub(crate) track: Option<u64>,
     /// The nanoseconds added to the times of an MP4 track's blocks after its
-    /// edit list. It is the job's move of the file's tracks, so the baked
-    /// frames lie where mkvmerge puts its own copy of the track. It is
+    /// edit list. It is the output's move of the file's kept tracks, so the
+    /// baked frames lie where the output puts a copy of the track. It is
     /// longer when that move leaves a block before 0. The carry of the
     /// bake's RPUs reads the track at this move too. 0 for a Matroska track
     pub(crate) moved_nanos: i64,
@@ -54,10 +54,13 @@ pub(crate) struct Bake {
     /// the composed frames on stdin and writes a bare stream. A measured
     /// bake's encode also writes the dithered picture's frames on stdout
     pub(crate) encode_args: Vec<OsString>,
-    /// The file of the encoded frames' times the bake writes, for mkvmerge
+    /// The file of the encoded frames' times the bake writes
     pub(crate) timestamps: PathBuf,
-    /// The nanoseconds one frame of the track lasts. `None` when the track
-    /// declares no frame rate
+    /// The nanoseconds one frame of the track lasts. The file of the times
+    /// holds them on grids of such frames, from which mkvmerge takes the
+    /// track's DefaultDuration. `None` writes each time to the nanosecond,
+    /// as the mux reads it. `None` too when the track declares no frame
+    /// rate
     pub(crate) frame_duration: Option<u64>,
     /// The IVF file of an encode into AV1. `None` for an encode into HEVC
     pub(crate) ivf: Option<BakedIvf>,
@@ -86,8 +89,9 @@ impl BakedIvf {
     /// Whether the bake gives the file's frames the times `times`, in
     /// nanoseconds. An extraction takes them, and the bake fails when they
     /// fit no frame rate. A scratch file whose times fit no frame rate keeps
-    /// the times ffmpeg counted. mkvmerge reads the times of a scratch
-    /// file's frames from the bake's timestamps file, not from the IVF file
+    /// the times ffmpeg counted. The mux and mkvmerge read the times of a
+    /// scratch file's frames from the bake's timestamps file, not from the
+    /// IVF file
     fn takes_the_times(&self, times: &[u64]) -> bool {
         self.is_extraction || ivf_frame_rate(self.declared_rate, times).is_ok()
     }
@@ -289,7 +293,7 @@ fn bake_track(
         (gpu.fell_back)();
     }
 
-    mkvmerge::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
+    write_frame_times(&bake.timestamps, &times, bake.frame_duration)?;
     let mut empty_steps_warning = None;
     if let Some(ivf) = &bake.ivf
         && ivf.takes_the_times(&times)

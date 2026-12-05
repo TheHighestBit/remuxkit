@@ -10,12 +10,15 @@ use muxkit::{BlockAdditionMapping, EntryEdits, FlacTotals, Frames, Packet, Packe
 use super::encode::Encoding;
 use super::encoded_entry::{EncodedTrackPlan, bytes_beside_the_encode, encoded_entry};
 use super::feed::FedState;
+use super::one_track::OneTrackFile;
 use super::sync::synced_nanos;
 use super::{Mux, MuxError};
 use crate::backends::ffmpeg::fed_encode::{FedEncode, Returned};
 use crate::dovi::Failure;
 use crate::dovi::SplicedGpuStreamPatch;
 use crate::spec::TrackSync;
+
+mod baked_stream;
 
 /// The CodecID of a FLAC track
 const FLAC_CODEC_ID: &[u8] = b"A_FLAC";
@@ -46,22 +49,43 @@ struct EncodedOutput {
     flac: Option<FlacTotals>,
 }
 
-/// The read of the stream ffmpeg writes of one encode. A thread reads the
-/// stream as ffmpeg writes it, and the read takes what the thread found
-/// without waiting for more, or waits where the mux has nothing else to
-/// write.
+/// Where the packets of an `EncodedRead` come from
+enum Returning<'w> {
+    /// The stream ffmpeg writes of an encode. A thread reads it off the pipe
+    Pipe {
+        process: Option<FedEncode>,
+        returned: Option<Receiver<Returned>>,
+    },
+    /// The stream a bake wrote to a file ahead of the mux, read as the mux
+    /// goes
+    Stream {
+        file: Box<dyn OneTrackFile + 'w>,
+        /// The move of the times of the file the bake read, as its reader
+        /// moves them
+        moved: Duration,
+        /// The packet read next, which waits for its source frame
+        ahead: Option<PacketBuf>,
+    },
+}
+
+/// The read of the stream ffmpeg writes of one encode, or of the stream a
+/// bake wrote. A thread reads ffmpeg's stream as ffmpeg writes it, and the
+/// read takes what the thread found without waiting for more, or waits
+/// where the mux has nothing else to write. A bake's stream is read here
+/// as far as the mux has read the bake's source frames.
 ///
 /// The encoded packets go out in the order ffmpeg writes them, each at its
 /// own time. A carried frame takes the time of its source frame. The entry
 /// of each track comes ahead of its first packet, and the mux writes it
-/// into the room the head kept for it
-pub(super) struct EncodedRead {
+/// into the room the head kept for it. The entry of a bake's track is known
+/// ahead of the head, and the head holds it
+pub(super) struct EncodedRead<'w> {
     /// How a message names the fed track: `video #0`
     label: String,
-    /// The reader of the fed track, by its place among the readers
-    pub(super) fed_reader: usize,
-    process: Option<FedEncode>,
-    returned: Option<Receiver<Returned>>,
+    /// The reader of the fed track, by its place among the readers. `None`
+    /// for a bake whose source track is not read
+    pub(super) fed_reader: Option<usize>,
+    returning: Returning<'w>,
     state: Option<Rc<RefCell<FedState>>>,
     /// The fed track's entry, as its reader gives it, once the encode runs
     fed_entry: Option<TrackEntry>,
@@ -89,36 +113,44 @@ pub(super) struct EncodedRead {
     let_go: bool,
 }
 
-impl EncodedRead {
+/// The tracks of the output that the encode or the bake at `source` among
+/// the sources of `job` writes. `derived` are those kept beside the fed
+/// track, by their numbers in the stream
+fn outputs_of(job: &Mux, source: usize, derived: &[u64]) -> Vec<EncodedOutput> {
+    (job.tracks.iter().enumerate())
+        .filter(|(_, track)| track.source == source)
+        .map(|(place, track)| EncodedOutput {
+            in_stream: track.number,
+            place,
+            number: 0,
+            uid: track.uid,
+            derived: derived.contains(&track.number),
+            edits: track.entry.clone(),
+            sync: track.sync,
+            entry: None,
+            flac: None,
+        })
+        .collect()
+}
+
+impl<'w> EncodedRead<'w> {
     /// The read of the encode of `encoding`, which is the source at
     /// `source` among the sources of `job`. Its fed track is read by the
     /// reader at `fed_reader`. Nothing runs until `start`
     pub(super) fn new(job: &Mux, source: usize, encoding: &Encoding, fed_reader: usize) -> Self {
-        let outputs = (job.tracks.iter().enumerate())
-            .filter(|(_, track)| track.source == source)
-            .map(|(place, track)| EncodedOutput {
-                in_stream: track.number,
-                place,
-                number: 0,
-                uid: track.uid,
-                derived: encoding.derived.contains(&track.number),
-                edits: track.entry.clone(),
-                sync: track.sync,
-                entry: None,
-                flac: None,
-            })
-            .collect();
         let mappings = (encoding.carry.as_ref()).map_or_else(Vec::new, |c| c.mappings.clone());
         let patch = encoding.gpu_stream_patch.zip(encoding.run.encoder);
 
         EncodedRead {
             label: encoding.run.label.clone(),
-            fed_reader,
-            process: None,
-            returned: None,
+            fed_reader: Some(fed_reader),
+            returning: Returning::Pipe {
+                process: None,
+                returned: None,
+            },
             state: None,
             fed_entry: None,
-            outputs,
+            outputs: outputs_of(job, source, &encoding.derived),
             mappings,
             shown_aspect: encoding.shown_aspect,
             patch: patch.map(|(patch, encoder)| SplicedGpuStreamPatch::new(patch, encoder.codec)),
@@ -129,6 +161,14 @@ impl EncodedRead {
             returned_count: 0,
             ended: false,
             let_go: false,
+        }
+    }
+
+    /// The bytes of a bake's stream. An encode's stream is no file
+    pub(super) fn file_length(&self) -> u64 {
+        match &self.returning {
+            Returning::Pipe { .. } => 0,
+            Returning::Stream { file, .. } => file.file_length(),
         }
     }
 
@@ -177,8 +217,10 @@ impl EncodedRead {
         state: Rc<RefCell<FedState>>,
         fed_entry: TrackEntry,
     ) {
-        self.process = Some(process);
-        self.returned = Some(returned);
+        self.returning = Returning::Pipe {
+            process: Some(process),
+            returned: Some(returned),
+        };
         self.state = Some(state);
         self.fed_entry = Some(fed_entry);
     }
@@ -187,17 +229,29 @@ impl EncodedRead {
     /// ffmpeg and no feed. `fed_entry` is the fed track's entry
     #[cfg(test)]
     pub(super) fn read_by_hand(&mut self, returned: Receiver<Returned>, fed_entry: TrackEntry) {
-        self.returned = Some(returned);
+        self.returning = Returning::Pipe {
+            process: None,
+            returned: Some(returned),
+        };
         self.fed_entry = Some(fed_entry);
     }
 
-    /// Takes what the thread has read of the stream, without waiting
+    /// Takes what the thread has read of ffmpeg's stream, without waiting.
+    /// Reads a bake's stream as far as its carry takes it
     pub(super) fn take_returned(&mut self) -> Result<(), MuxError> {
         while !self.ended {
-            let Some(returned) = &self.returned else {
-                return Ok(());
+            let returned = match &mut self.returning {
+                Returning::Pipe {
+                    returned: Some(returned),
+                    ..
+                } => returned.try_recv(),
+                Returning::Pipe { returned: None, .. } => return Ok(()),
+                Returning::Stream { .. } => match self.read_stream()? {
+                    true => continue,
+                    false => break,
+                },
             };
-            match returned.try_recv() {
+            match returned {
                 Ok(item) => self.take(item)?,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.end_stream()?,
@@ -207,16 +261,21 @@ impl EncodedRead {
         self.take_carried()
     }
 
-    /// Waits for the thread to read the next part of the stream, and takes
-    /// it
+    /// Waits for the thread to read the next part of ffmpeg's stream, and
+    /// takes it. A bake's stream is read as far as its carry takes it
     pub(super) fn wait_for_returned(&mut self) -> Result<(), MuxError> {
         if self.ended {
             return Ok(());
         }
-        let Some(returned) = &self.returned else {
-            return self.end_stream();
+        let returned = match &self.returning {
+            Returning::Pipe {
+                returned: Some(returned),
+                ..
+            } => returned.recv(),
+            Returning::Pipe { returned: None, .. } => return self.end_stream(),
+            Returning::Stream { .. } => return self.take_returned(),
         };
-        match returned.recv() {
+        match returned {
             Ok(item) => self.take(item)?,
             Err(_) => self.end_stream()?,
         }
@@ -231,7 +290,12 @@ impl EncodedRead {
             Returned::Failed(error) => {
                 // ffmpeg reads its feed to its end before it exits
                 self.close_feed();
-                let failure = self.process.as_mut().and_then(FedEncode::stream_failed);
+                let failure = match &mut self.returning {
+                    Returning::Pipe { process, .. } => {
+                        process.as_mut().and_then(FedEncode::stream_failed)
+                    }
+                    Returning::Stream { .. } => None,
+                };
                 match failure {
                     Some(failure) => Err(MuxError::Encode(failure)),
                     None => Err(MuxError::Failed(format!(
@@ -324,7 +388,7 @@ impl EncodedRead {
 
         let mut state = self.state.as_ref().map(|state| state.borrow_mut());
         if let Some(carry) = state.as_mut().and_then(|state| state.carry.as_mut()) {
-            let frame = given.frames.iter().flatten().copied().collect();
+            let frame = given.frames.iter().collect::<Vec<_>>().concat();
             let time = u64::try_from(given.time.as_nanos()).unwrap_or(u64::MAX);
             carry.returned_frame(time, frame, packet);
             return Ok(());
@@ -380,10 +444,11 @@ impl EncodedRead {
         Ok(())
     }
 
-    /// Notes that ffmpeg's stream has ended. A stream that ends while its
-    /// feed is open, or one whose ffmpeg stopped reading its feed, means
-    /// that ffmpeg stopped early. A stream without a kept track fails by
-    /// ffmpeg's exit, where ffmpeg failed. A FLAC track takes its totals
+    /// Notes that ffmpeg's stream, or a bake's, has ended. A stream that
+    /// ends while its feed is open, or one whose ffmpeg stopped reading its
+    /// feed, means that ffmpeg stopped early. A stream without a kept track
+    /// fails by ffmpeg's exit, where ffmpeg failed. A FLAC track takes its
+    /// totals. A bake's stream may end ahead of its source track
     fn end_stream(&mut self) -> Result<(), MuxError> {
         self.ended = true;
         let fed_on = self.state.as_ref().is_some_and(|state| {
@@ -395,7 +460,11 @@ impl EncodedRead {
         if fed_on || missing.is_some() {
             self.close_feed();
         }
-        if let Some(process) = &mut self.process {
+        if let Returning::Pipe {
+            process: Some(process),
+            ..
+        } = &mut self.returning
+        {
             if fed_on {
                 return Err(MuxError::Encode(process.stopped_early()));
             }
@@ -465,10 +534,15 @@ impl EncodedRead {
         Some((number, self.given.as_packet()))
     }
 
-    /// Whether ffmpeg's stream has ended and every packet of it has gone
-    /// out
+    /// Whether the stream has ended and every packet of it has gone out. A
+    /// bake's stream may end while the carry holds frames
     pub(super) fn is_done(&self) -> bool {
-        self.ended && self.ready.is_empty()
+        let carrying = (self.state.as_ref()).is_some_and(|state| {
+            let carry = &state.borrow().carry;
+            carry.as_ref().is_some_and(|carry| carry.holds_a_frame())
+        });
+
+        self.ended && self.ready.is_empty() && !carrying
     }
 
     /// The time no packet the encode gives later lies before, while none
@@ -494,19 +568,42 @@ impl EncodedRead {
         self.let_go = waiting > most;
     }
 
-    /// Whether the feed of the encode is open
+    /// Whether the feed of the encode is open. A bake's carry is fed until
+    /// the track the bake read ends
     pub(super) fn feeds_on(&self) -> bool {
-        (self.state.as_ref()).is_some_and(|state| state.borrow().feed.is_some())
+        let Some(state) = &self.state else {
+            return false;
+        };
+        let state = state.borrow();
+
+        match &self.returning {
+            Returning::Pipe { .. } => state.feed.is_some(),
+            Returning::Stream { .. } => !state.ended,
+        }
     }
 
     /// Waits for ffmpeg to exit. Returns the warnings of the encode: the
     /// leading frames a video encode left out, or the carry's, and those of
-    /// ffmpeg's log
+    /// ffmpeg's log. A bake's are its carry's and its stream reader's
     pub(super) fn finish(&mut self) -> Result<Vec<String>, MuxError> {
-        let Some(process) = self.process.take() else {
+        let taken = |state: &Option<Rc<RefCell<FedState>>>| {
+            (state.as_ref()).and_then(|state| state.borrow_mut().carry.take())
+        };
+        let process = match &mut self.returning {
+            Returning::Pipe { process, .. } => process.take(),
+            Returning::Stream { file, .. } => {
+                let mut warnings = file.take_warnings();
+                if let Some(carry) = taken(&self.state) {
+                    warnings.extend(carry.finish().map_err(carry_failed)?);
+                }
+
+                return Ok(warnings);
+            }
+        };
+        let Some(process) = process else {
             return Ok(Vec::new());
         };
-        let carry = (self.state.as_ref()).and_then(|state| state.borrow_mut().carry.take());
+        let carry = taken(&self.state);
         let fed = (self.state.as_ref()).map_or(0, |state| state.borrow().fed);
         let missing = match &carry {
             Some(_) => None,

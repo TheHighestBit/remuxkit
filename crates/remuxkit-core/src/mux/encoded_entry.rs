@@ -3,6 +3,7 @@ use muxkit::id::{self, Id};
 use muxkit::{BlockAdditionMapping, EntryEdits, TrackEntry, TrackFlag};
 
 use super::MuxError;
+use crate::probe::Hdr10Info;
 use crate::spec::Edit;
 
 /// The CodecID of a FLAC track
@@ -202,9 +203,11 @@ pub(super) fn bytes_beside_the_encode(
 /// size is the fed track's where ffmpeg's pixel size is the fed track's and
 /// the fed track crops nothing. The fed track's display size must also
 /// show the picture at `shown_aspect`, where the plan gives one. Otherwise
-/// the display size is `shown_aspect`, as an aspect ratio. Without one it
-/// is ffmpeg's. Every other field is the fed track's, so the output keeps
-/// the fed track's colour fields
+/// the display size is `shown_aspect`, as an aspect ratio. A `shown_aspect`
+/// that is the shape of ffmpeg's pixel size needs no display size, and
+/// none is written. Without a `shown_aspect` the display size is ffmpeg's.
+/// Every other field is the fed track's, so the output keeps the fed
+/// track's colour fields
 fn write_encoded_video(
     out: &mut Vec<u8>,
     encoded: &[u8],
@@ -222,7 +225,8 @@ fn write_encoded_video(
     for field in fed.iter().filter(|f| PIXEL_CROP.contains(&f.header.id)) {
         cropped |= read_uint(field.data)? > 0;
     }
-    let kept_size = !cropped && pixel_size(&encoded)? == pixel_size(&fed)?;
+    let encoded_size = pixel_size(&encoded)?;
+    let kept_size = !cropped && encoded_size == pixel_size(&fed)?;
     let fed_shows = |(width, height): (u64, u64)| {
         let wanted = width as f64 / height.max(1) as f64;
         let fed = aspect_of(&fed)?;
@@ -232,6 +236,13 @@ fn write_encoded_video(
     let fed_display = match shown_aspect {
         Some(aspect) => kept_size && fed_shows(aspect)?,
         None => kept_size,
+    };
+    let shape_of_the_pixels = |(width, height): (u64, u64)| match encoded_size {
+        (Some(pixel_width), Some(pixel_height)) => {
+            u128::from(width) * u128::from(pixel_height)
+                == u128::from(height) * u128::from(pixel_width)
+        }
+        _ => false,
     };
 
     let mut data = Vec::new();
@@ -243,6 +254,7 @@ fn write_encoded_video(
     copy_fields(&encoded, &PIXEL_SIZE);
     match (fed_display, shown_aspect) {
         (true, _) => copy_fields(&fed, &DISPLAY_SIZE),
+        (false, Some(aspect)) if shape_of_the_pixels(aspect) => {}
         (false, Some((width, height))) => {
             write_uint(&mut data, id::DISPLAY_WIDTH, width);
             write_uint(&mut data, id::DISPLAY_HEIGHT, height);
@@ -262,6 +274,72 @@ fn write_encoded_video(
     write_element(out, id::VIDEO, &data);
 
     Ok(())
+}
+
+/// `entry` with the static HDR10 values `values` in the fields of its
+/// Colour master that state them: MaxCLL, MaxFALL, and the LuminanceMax and
+/// LuminanceMin of its MasteringMetadata. A field that `values` leaves out
+/// goes. A field the entry does not state stays out, and so does a master
+/// that is not there. A luminance is a float of 4 bytes, as Matroska stores
+/// it
+pub(super) fn with_static_hdr10(
+    entry: &TrackEntry,
+    values: Hdr10Info,
+) -> Result<TrackEntry, MuxError> {
+    let mut data = Vec::new();
+    for field in children(entry.data())? {
+        if field.header.id != id::VIDEO {
+            data.extend_from_slice(field.bytes);
+            continue;
+        }
+
+        rebuild(&mut data, field.header, field.data, |out, video| {
+            if video.header.id != id::COLOUR {
+                out.extend_from_slice(video.bytes);
+                return Ok(());
+            }
+
+            rebuild(out, video.header, video.data, |out, colour| {
+                match colour.header.id {
+                    id::MAX_CLL => write_light(out, id::MAX_CLL, values.max_cll),
+                    id::MAX_FALL => write_light(out, id::MAX_FALL, values.max_fall),
+                    id::MASTERING_METADATA => {
+                        rebuild(out, colour.header, colour.data, |out, mastering| {
+                            match mastering.header.id {
+                                id::LUMINANCE_MAX => {
+                                    write_luminance(out, id::LUMINANCE_MAX, values.max_luminance);
+                                }
+                                id::LUMINANCE_MIN => {
+                                    write_luminance(out, id::LUMINANCE_MIN, values.min_luminance);
+                                }
+                                _ => out.extend_from_slice(mastering.bytes),
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    _ => out.extend_from_slice(colour.bytes),
+                }
+                Ok(())
+            })
+        })?;
+    }
+
+    Ok(TrackEntry::from_source(&data)?)
+}
+
+/// Writes the light level `id` of `nits`, where it is known
+fn write_light(out: &mut Vec<u8>, id: Id, nits: Option<u32>) {
+    if let Some(nits) = nits {
+        write_uint(out, id, nits.into());
+    }
+}
+
+/// Writes the luminance `id` of `nits` as a float of 4 bytes, where it is
+/// known
+fn write_luminance(out: &mut Vec<u8>, id: Id, nits: Option<f64>) {
+    if let Some(nits) = nits {
+        write_element(out, id, &(nits as f32).to_be_bytes());
+    }
 }
 
 /// The aspect the fields of a Video master show the picture at: the

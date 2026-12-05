@@ -210,6 +210,17 @@ impl<B> SplicedCarry<B> {
         self.carrying.end_source()
     }
 
+    /// Whether a frame at `time` nanoseconds can be given to
+    /// `returned_frame`: its source frame has come, or the source has ended
+    pub(crate) fn has_source_frame_at(&self, time: u64) -> bool {
+        self.carrying.has_source_frame_at(nearest_millis(time))
+    }
+
+    /// Whether a returned frame waits for the metadata of its source frame
+    pub(crate) fn holds_a_frame(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// Takes `frame`, which the encode returned at `time` nanoseconds.
     /// `block` comes back with the frame once it is carried
     pub(crate) fn returned_frame(&mut self, time: u64, frame: FrameBuf, block: B) {

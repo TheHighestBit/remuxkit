@@ -33,6 +33,59 @@ pub(super) const HEVC_TRAIL: &[u8] = &[
     0x02, 0x01, 0xD0, 0x09, 0x7E, 0x11, 0x18, 0xEC, 0xB7, 0x1F, 0x93, 0xE3,
 ];
 
+/// The units of the Annex B stream `stream`, each with the start code
+/// ahead of it. A zero byte ahead of a code of three bytes belongs to the
+/// code
+pub(super) fn annex_b_units(stream: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut codes = Vec::new();
+    let mut at = 0;
+    while let Some(found) = stream[at..].windows(3).position(|bytes| bytes == [0, 0, 1]) {
+        let found = at + found;
+        let start = match found > 0 && stream[found - 1] == 0 {
+            true => found - 1,
+            false => found,
+        };
+        codes.push((start, found + 3));
+        at = found + 3;
+    }
+
+    let ends = (codes.iter().skip(1).map(|&(start, _)| start)).chain([stream.len()]);
+    (codes.iter().zip(ends))
+        .map(|(&(start, unit), end)| (&stream[start..unit], &stream[unit..end]))
+        .collect()
+}
+
+/// The HEVC stream `stream` with a zero byte added ahead of the start code
+/// of each unit that opens an access unit, where its code has three bytes
+/// (H.265 B.2.2). A unit opens one where it is the first after a picture's
+/// slices of an AUD, a parameter set, a prefix SEI, a unit of types 41 to
+/// 44 or 48 to 55, or a slice that opens its picture (H.265 7.4.2.4.4).
+/// The stream's first unit opens one
+pub(super) fn with_a_zero_byte_ahead_of_each_access_unit(stream: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stream.len());
+    let mut after_a_slice = true;
+    for (code, unit) in annex_b_units(stream) {
+        let kind = (unit[0] >> 1) & 0x3F;
+        let slice = kind < 32;
+        let opens = match slice {
+            true => unit.get(2).is_some_and(|byte| byte & 0x80 != 0),
+            false => matches!(kind, 32..=35 | 39 | 41..=44 | 48..=55),
+        };
+        if after_a_slice && opens {
+            after_a_slice = false;
+            if code.len() == 3 {
+                out.push(0);
+            }
+        }
+
+        after_a_slice |= slice;
+        out.extend_from_slice(code);
+        out.extend_from_slice(unit);
+    }
+
+    out
+}
+
 /// An Ogg page without its serial number, sequence number and checksum
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OggPage {
@@ -223,7 +276,9 @@ fn golden_files(name: &str) -> Vec<String> {
 }
 
 /// Asserts that each file extracted from `cases` is its golden. A golden
-/// of text, recorded on Windows, ends its lines in LF on other platforms
+/// of text, recorded on Windows, ends its lines in LF on other platforms.
+/// mkvextract writes no zero byte ahead of an HEVC access unit, which
+/// H.265 B.2.2 asks for, and remuxkit writes
 pub(super) fn assert_cases_match_goldens(cases: &[Case]) {
     let dir = tempfile::tempdir().unwrap();
     for case in cases {
@@ -237,6 +292,9 @@ pub(super) fn assert_cases_match_goldens(cases: &[Case]) {
                 golden = String::from_utf8_lossy(&golden)
                     .replace("\r\n", "\n")
                     .into_bytes();
+            }
+            if file.ends_with(".hevc") {
+                golden = with_a_zero_byte_ahead_of_each_access_unit(&golden);
             }
 
             let ours = std::fs::read(dir.path().join(&file)).unwrap();

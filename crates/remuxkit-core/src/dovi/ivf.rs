@@ -12,7 +12,8 @@ use super::{
     CHUNK, Failure, Nal, Progress, TemporalUnit, TemporalUnitBuf, clock_text, frame_rate_fraction,
     plural,
 };
-use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
+use crate::backends::mkvmerge::nearest_millis;
+use crate::fel::frame_times::write_frame_times;
 use crate::ops::STAGING_SUFFIX;
 use crate::probe::VideoTrack;
 
@@ -456,7 +457,7 @@ pub(super) fn write_ivf_timestamps(
 
     let frame_duration = frame_rate
         .and_then(|(num, den)| (1_000_000_000 * u64::from(den)).checked_div(u64::from(num)));
-    write_timestamps(path, &nanos, frame_duration)?;
+    write_frame_times(path, &nanos, frame_duration)?;
 
     Ok(nanos.len())
 }

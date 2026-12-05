@@ -386,6 +386,7 @@ fn bare_stream_job(path: &Path) -> Mux {
     job.sources = vec![Source::BareHevc(BareHevc {
         path: path.to_owned(),
         dolby_vision_records: BTreeMap::from([(8, record)]),
+        times: None,
     })];
 
     job

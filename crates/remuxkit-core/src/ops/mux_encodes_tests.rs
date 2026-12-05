@@ -18,9 +18,9 @@ use crate::mux::{Encoding, Mux, Source};
 use crate::plan::{PlanContext, StepKind};
 use crate::probe::{MediaInfo, Mp4Answer, Track, TrackEncoding};
 use crate::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction, FelUse,
-    Intents, PictureCrop, Rational, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoCodec,
-    VideoEncode, VideoIntents,
+    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction, Intents,
+    PictureCrop, Rational, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
+    VideoIntents,
 };
 use crate::testing::{
     amf_encode, audio, dolby_vision_7, hdr10, info, matroska_info, mp4_extraction_facts,
@@ -653,8 +653,8 @@ fn adts_file() -> MediaInfo {
 }
 
 /// What writes the output of each job that keeps its route: a job with a
-/// fed track of an ADTS file, a bake, a kept track the muxer does not
-/// take, encoded or not, GPU encodes that ask for two encoders, and a
+/// fed track of an ADTS file, a kept track the muxer does not take,
+/// encoded or not, GPU encodes that ask for two encoders, and a
 /// converted track of a file ffmpeg's pipe carries beside an encode.
 /// mkvmerge writes each. A job in place has no mux. Beside a job the mux
 /// writes, a picture encode that is only extracted keeps its own step, an
@@ -668,16 +668,6 @@ fn the_jobs_whose_encodes_keep_their_route() {
     let mut of_adts = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
     of_adts.add_extra("extra.aac".into(), &adts).unwrap();
     of_adts.transforms = vec![sound_encode(TrackRef::new(1, 0), AudioCodec::Flac, None)];
-
-    let mut baked = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-    let composed = VideoEncode {
-        fel: Some(FelUse::Composed),
-        ..x265_encode()
-    };
-    baked.transforms = vec![
-        picture_encode(VIDEO, composed),
-        sound_encode(FIRST_AUDIO, AudioCodec::Flac, None),
-    ];
 
     let mut unnumbered = probe.clone();
     unnumbered.tracks[3].common_mut().unwrap().number = None;
@@ -724,9 +714,8 @@ fn the_jobs_whose_encodes_keep_their_route() {
     mp4_extracted.transforms = vec![picture_encode(of_the_extra, x265_encode())];
     mp4_extracted.extracts = vec![Extraction::track(of_the_extra, "extra.hevc")];
 
-    let cases: [(&str, RemuxSpec, Vec<MediaInfo>); 8] = [
+    let cases: [(&str, RemuxSpec, Vec<MediaInfo>); 7] = [
         ("an ADTS file's track", of_adts, vec![probe.clone(), adts]),
-        ("a bake", baked, vec![probe.clone()]),
         (
             "a track the muxer does not take",
             of_unnumbered,

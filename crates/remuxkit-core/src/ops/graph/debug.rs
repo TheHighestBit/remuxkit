@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 
 use muxkit::copy::CopyEdits;
 use muxkit::{
@@ -13,7 +14,7 @@ use crate::extract::SourceContainer;
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
-use crate::mux::{Mux, Source};
+use crate::mux::{BakedStream, Baking, Mux, Source};
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, TrackRef, VideoCodec};
@@ -76,6 +77,10 @@ impl fmt::Display for Node {
                         carry_fields(f, carry)?;
                         field(f, "mappings", carry.mappings.iter().map(added_mapping_line))?;
                     }
+                }
+
+                for baking in mux.bakings() {
+                    baking_fields(f, baking)?;
                 }
 
                 Ok(())
@@ -302,6 +307,47 @@ fn bake_fields(f: &mut fmt::Formatter<'_>, node: &Node, bake: &Bake) -> fmt::Res
     }
 }
 
+/// What the mux reads of a bake, and what it writes into the baked frames
+fn baking_fields(f: &mut fmt::Formatter<'_>, baking: &Baking) -> fmt::Result {
+    let file = file_prefix(baking.fed_source);
+    field(f, "baked", [format!("track {file}{}", baking.fed_number)])?;
+    let (kind, times) = match &baking.stream {
+        BakedStream::Hevc(stream) => ("HEVC", &stream.times),
+        BakedStream::Av1(ivf) => ("IVF", &ivf.times),
+    };
+    let named = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let stream = format!("{kind} {}", named(baking.stream.path()));
+    let times = times
+        .as_deref()
+        .map(|times| format!("times {}", named(times)));
+    field(f, "stream", [Some(stream), times].into_iter().flatten())?;
+    let hdr10 = &baking.static_hdr10;
+    let display = (hdr10.min_luminance.zip(hdr10.max_luminance))
+        .map(|(min, max)| format!("mastering display {min} to {max} cd/m²"));
+    let light = (hdr10.max_cll.zip(hdr10.max_fall))
+        .map(|(max_cll, max_fall)| format!("MaxCLL {max_cll}, MaxFALL {max_fall}"));
+    field(f, "static", [display, light].into_iter().flatten())?;
+    if let Some(patch) = &baking.gpu_stream_patch {
+        field(f, "patch", gpu_stream_patch_lines(patch))?;
+    }
+    if let Some((rate, scale)) = baking.ivf_rate {
+        field(f, "ivf rate", [format!("{rate}/{scale}")])?;
+    }
+
+    match &baking.carry {
+        Some(carry) => {
+            carry_fields(f, carry)?;
+            field(f, "mappings", carry.mappings.iter().map(added_mapping_line))
+        }
+        None => Ok(()),
+    }
+}
+
 fn gpu_stream_pass_fields(f: &mut fmt::Formatter<'_>, pass: &GpuStreamPass) -> fmt::Result {
     field(f, "encode", [format!("track {}", pass.encoded.1)])?;
     if let Some(duration) = pass.frame_duration {
@@ -444,10 +490,13 @@ pub(in crate::ops) fn engine(step: &Step) -> &'static str {
 }
 
 /// The engine of `mux`: remuxkit, with dolby_vision where a track's frames
-/// are converted or carried, and ffmpeg where a track is encoded
+/// are converted or carried, and ffmpeg where a track is encoded. The carry
+/// into a bake's stream is dolby_vision's. A bake names no ffmpeg here,
+/// since it encodes in a step of its own
 fn mux_engine(mux: &Mux) -> &'static str {
     let converts = mux.tracks.iter().any(|track| track.conversion.is_some());
-    let carries = mux.encodings().any(|encoding| encoding.carry.is_some());
+    let carries = mux.encodings().any(|encoding| encoding.carry.is_some())
+        || mux.bakings().any(|baking| baking.carry.is_some());
     let encodes = mux.encodings().next().is_some();
 
     match (converts || carries, encodes) {
@@ -471,13 +520,14 @@ fn file_prefix(source: usize) -> String {
     }
 }
 
-/// What a mux writes, a line each: `tracks 1 3~ A:2 2>1` by the
+/// What a mux writes, a line each: `tracks 1 3~ A:2 2>1 1>baked` by the
 /// TrackNumbers in the output's order, with `~` after a track whose UID is
-/// drawn, `A:` ahead of a track of the first extra, and `2>1` for the
-/// first track of the encode of track 2. Then come `title "Film"`, `no
-/// chapters`, `track 3: forced on, sync +250 ms, also to "sub.srt"` by the
-/// output's order, and `attachments: add "cover.png", keep 2`. A synced
-/// track that a reader of its own reads says `read by itself`
+/// drawn, `A:` ahead of a track of the first extra, `2>1` for the first
+/// track of the encode of track 2, and `1>baked` for the bake of track 1.
+/// Then come `title "Film"`, `no chapters`, `track 3: forced on, sync +250
+/// ms, also to "sub.srt"` by the output's order, and `attachments: add
+/// "cover.png", keep 2`. A synced track that a reader of its own reads says
+/// `read by itself`
 pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
     let numbers = mux.tracks.iter().map(|track| {
         let drawn = if track.drawn() { "~" } else { "" };
@@ -485,6 +535,10 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
             Some(Source::Encoded(encoding)) => {
                 let file = file_prefix(encoding.fed_source);
                 format!("{file}{}>{}{drawn}", encoding.fed_number, track.number)
+            }
+            Some(Source::Baked(baking)) => {
+                let file = file_prefix(baking.fed_source);
+                format!("{file}{}>baked{drawn}", baking.fed_number)
             }
             _ => format!("{}{}{drawn}", file_prefix(track.source), track.number),
         }

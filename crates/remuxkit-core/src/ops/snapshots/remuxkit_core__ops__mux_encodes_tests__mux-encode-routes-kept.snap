@@ -3,7 +3,6 @@ source: crates/remuxkit-core/src/ops/mux_encodes_tests.rs
 expression: out
 ---
 an ADTS file's track: encode (ffmpeg), remux (mkvmerge)
-a bake: encode (ffmpeg), bake (ffmpeg), remux (mkvmerge), convert (dolby_vision), remux (mkvmerge)
 a track the muxer does not take: encode (ffmpeg), remux (mkvmerge)
 an encoded track the muxer does not take: encode (ffmpeg), remux (mkvmerge)
 two GPU encoders: encode (ffmpeg), encode (ffmpeg), convert (dolby_vision), write colour (remuxkit), remux (mkvmerge)

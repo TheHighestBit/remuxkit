@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::Step;
 use super::av1_carry_tests::{extracted_metadata, fast_encode};
 use super::bake::baked_hdr10;
-use super::bake_tests::{assert_rpus_at_8_1, rewritten_for_mkvmerge, with_static_hdr10};
+use super::bake_job_tests::{assert_rpus_at_8_1, rewritten_for_mkvmerge, with_static_hdr10};
 use super::tests::{TestCtx, av1_source_with_tone, dolby_vision_source_with_tone, flac_tone};
 use super::video_encode_tests::{
     assert_carried_synthetic_metadata, assert_record_8_1, assert_record_10_1, with_the_audio_synced,

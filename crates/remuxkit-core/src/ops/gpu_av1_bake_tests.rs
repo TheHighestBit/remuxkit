@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use super::Step;
 use super::bake_tests::{
-    BAKED_AND_CARRIED, baked_film, baked_static_hdr10, baking, compiled, edit_video,
-    edit_video_intents, film, rated_film, steps, verified,
+    BAKED_AND_CARRIED, baked_film, baked_static_hdr10, baking, beside_an_unnumbered_track,
+    compiled, edit_video, edit_video_intents, film, rated_film, steps, the_bake, the_baking,
+    the_mux, verified,
 };
 use super::tests::{paths, render};
 use crate::dovi::StreamFormat;
@@ -50,18 +51,11 @@ fn a_bake_into_av1_on_a_gpu_carries_the_static_values_of_the_bake() {
     assert_valid_where_offered(&spec, &plan_context(&probe));
     let graph = compiled(&spec, &probe);
     assert_eq!(steps(&graph), BAKED_AND_CARRIED);
-    let order = graph.order().unwrap();
 
-    let Step::Bake(bake) = &graph[order[0]].step else {
-        panic!("a bake");
-    };
-    assert_eq!(bake.encoder, qsv_av1_encode().codec_encoder());
-    // the carry writes the values into the key units of its Matroska copy
-    let Step::Carry(carry) = &graph[order[2]].step else {
-        panic!("a carry");
-    };
+    assert_eq!(the_bake(&graph).encoder, qsv_av1_encode().codec_encoder());
+    // the mux's carry writes the values into the key units
+    let carry = the_baking(&graph).carry.as_ref().expect("a carry");
     assert_eq!(carry.codec, VideoCodec::Av1);
-    assert_eq!(carry.output_format, StreamFormat::Matroska);
     assert!(carry.baked);
     assert_eq!(carry.gpu_stream_patch, Some(baked_patch(&probe)));
     // the source's own values are not the bake's
@@ -94,34 +88,39 @@ fn an_extracted_bake_into_av1_on_a_gpu_carries_the_static_values_into_ivf() {
     assert_eq!(carry.gpu_stream_patch, Some(baked_patch(&probe)));
     insta::assert_snapshot!("baked-into-av1-on-qsv-extracted", render(&graph));
 
-    // kept as well, the carry writes the values into its Matroska copy, and
-    // the IVF file beside it
+    // kept as well, the mux's carry writes the values into the kept track,
+    // and the track's tap writes the IVF file
     let mut spec = baking_on_qsv_av1(&probe, DvTarget::Profile81);
     spec.extracts = vec![Extraction::track(VIDEO, "baked.ivf")];
     let graph = compiled(&spec, &probe);
-    let expected = [
-        "bake (ffmpeg)",
-        "remux (mkvmerge)",
-        "convert (dolby_vision)",
-        "remux (mkvmerge)",
-    ];
-    assert_eq!(steps(&graph), expected);
-    let order = graph.order().unwrap();
-    let Step::Carry(carry) = &graph[order[2]].step else {
-        panic!("a carry");
-    };
-    assert_eq!(carry.output_format, StreamFormat::Matroska);
-    assert_eq!(carry.extraction.as_deref(), Some(Path::new("baked.ivf")));
+    assert_eq!(steps(&graph), BAKED_AND_CARRIED);
+    let carry = the_baking(&graph).carry.as_ref().expect("a carry");
     assert_eq!(carry.gpu_stream_patch, Some(baked_patch(&probe)));
+    let tap = the_mux(&graph).tracks[0].tap.as_deref();
+    assert_eq!(tap, Some(Path::new("baked.ivf")));
     insta::assert_snapshot!("baked-into-av1-on-qsv-kept-and-extracted", render(&graph));
 }
 
+/// The mux writes the static values of the bake into the frames of a GPU's
+/// AV1 bake that carries nothing. Beside a track the muxer does not take,
+/// a pass of their own writes them
 #[test]
-fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_a_pass() {
+fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_the_mux() {
     let probe = rated_film();
     let spec = baking_on_qsv_av1(&probe, DvTarget::Removed);
     assert_valid_where_offered(&spec, &plan_context(&probe));
     let graph = compiled(&spec, &probe);
+    assert_eq!(steps(&graph), ["bake (ffmpeg)", "encode (remuxkit)"]);
+    let baking = the_baking(&graph);
+    let patched = (&baking.carry, baking.gpu_stream_patch);
+    assert_eq!(patched, (&None, Some(baked_patch(&probe))));
+    insta::assert_snapshot!("baked-into-av1-on-qsv-alone", render(&graph));
+
+    let unnumbered = beside_an_unnumbered_track(&probe);
+    let graph = compiled(
+        &baking_on_qsv_av1(&unnumbered, DvTarget::Removed),
+        &unnumbered,
+    );
     let expected = [
         "bake (ffmpeg)",
         "remux (mkvmerge)",
@@ -144,7 +143,6 @@ fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_a_p
     let (written, times) = ("out.mkv.remuxkit-tmp.2.ivf", "out.mkv.remuxkit-tmp.2.txt");
     assert_eq!(graph[order[2]].writes, paths(&[written, times]));
     assert_eq!(graph[order[3]].reads, paths(&["in.mkv", written, times]));
-    insta::assert_snapshot!("baked-into-av1-on-qsv-alone", render(&graph));
 
     // extracted alone, the pass writes the extraction
     let mut spec = baking_on_qsv_av1(&probe, DvTarget::Removed);

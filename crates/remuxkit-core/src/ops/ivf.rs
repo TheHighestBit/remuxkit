@@ -45,5 +45,6 @@ pub(super) fn ivf_file(probe: &MediaInfo, context: &PlanContext, path: &Path) ->
         path: path.to_owned(),
         frame_rate: video.and_then(frame_rate_fraction),
         mappings: recorded.map(|edits| edits.add).unwrap_or_default(),
+        times: None,
     }
 }

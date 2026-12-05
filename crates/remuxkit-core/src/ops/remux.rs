@@ -166,9 +166,10 @@ pub(crate) fn verify(
         // a converted or an encoded track is new to mkvmerge, so its UID
         // is new too where mkvmerge writes the output. remuxkit's muxer
         // keeps a converted track's UID, or draws one, which `planned`
-        // holds. It holds an encoded track's UID too. The lowering resolved
-        // its edits from the source track, or from the baseline of a derived
-        // track. The output is expected to hold those resolved values
+        // holds. It holds an encoded or a baked track's UID too. The
+        // lowering resolved its edits from the source track, or from the
+        // baseline of a derived track. The output is expected to hold those
+        // resolved values
         let probe = probes.get(selected.source);
         let intents = spec
             .transform(selected.track_ref())
@@ -380,7 +381,7 @@ pub(crate) fn verify(
             let baked = video_encode
                 .is_some_and(|encode| bakes_fel(encode, source, &source_probe.container));
             let moved_secs = match baked || fed_by_the_reader {
-                true => baked_video_moved_secs(spec, source_probe, selected.source, common),
+                true => baked_video_moved_secs(spec, probes, selected.source, common),
                 false => encoded_video_moved_secs(spec, source_probe, selected.source, common),
             };
             let mut short = video_encode

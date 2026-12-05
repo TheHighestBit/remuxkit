@@ -12,7 +12,8 @@ use super::super::{CHUNK, Failure, Progress};
 use super::{
     FrameMetadata, UnitPatch, encoded_frame_failure, require_mkvmerge_readable, write_unit,
 };
-use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
+use crate::backends::mkvmerge::nearest_millis;
+use crate::fel::frame_times::write_frame_times;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::spec::VideoCodec;
 
@@ -99,7 +100,7 @@ fn patch_hevc_stream(
 
     if let Some(path) = &pass.timestamps {
         times.sort_unstable();
-        write_timestamps(path, &times, pass.frame_duration)?;
+        write_frame_times(path, &times, pass.frame_duration)?;
     }
 
     progress.at(encoded.len());
@@ -147,7 +148,7 @@ fn patch_av1_stream(
     let (_, empty) = ivf.finish()?;
     if let Some(path) = &pass.timestamps {
         times.sort_unstable();
-        write_timestamps(path, &times, pass.frame_duration)?;
+        write_frame_times(path, &times, pass.frame_duration)?;
     }
 
     progress.at(encoded_len);

@@ -1,8 +1,12 @@
 #[cfg(test)]
 mod av1_patch_tests;
 #[cfg(test)]
+mod baked_frames_tests;
+#[cfg(test)]
 pub(super) mod carry_tests;
 mod gpu_stream_pass;
+#[cfg(test)]
+pub(super) mod real_source_tests;
 mod scratch;
 mod spliced;
 #[cfg(test)]
@@ -371,7 +375,8 @@ pub(crate) struct Carrying {
     /// track that may have none
     requires_rpus: bool,
     /// Whether the encoded frames are a bake's. The bake has already
-    /// warned of the frames it left out before the first keyframe
+    /// warned of the frames it left out before the first keyframe. A
+    /// failure names the bake
     baked: bool,
     /// What is written into the encoded frames of a GPU encode of HEVC
     unit_patch: Option<UnitPatch>,
@@ -508,6 +513,17 @@ impl Carrying {
         source_decoded.is_none_or(|decoded| self.kept.contains_key(decoded))
     }
 
+    /// Whether the source frame at `time` milliseconds has come and waits
+    /// for its encoded frame. True too once the source has ended. An encode
+    /// returns a frame only after its source frame. A stream on disk is
+    /// read ahead of its source frames
+    pub(crate) fn has_source_frame_at(&self, time: u64) -> bool {
+        let at_its_time = self.unreturned.get(&self.before_muxer_moved(time));
+        let waiting = at_its_time.is_some_and(|decoded| !decoded.is_empty());
+
+        waiting || matches!(self.source, SourcePass::Ended(_))
+    }
+
     /// `time`, an encoded frame's in milliseconds, before ffmpeg's muxer
     /// moved it
     fn before_muxer_moved(&self, time: u64) -> i64 {
@@ -560,10 +576,16 @@ impl Carrying {
     fn take_source_metadata(&mut self, time: u64) -> Result<TakenMetadata, Failure> {
         let at_its_time = self.unreturned.get_mut(&self.before_muxer_moved(time));
         let Some(source_decoded) = at_its_time.and_then(VecDeque::pop_front) else {
-            return Err(Failure::Stream(format!(
-                "the encode returned a frame at {} that the source does not have",
-                clock_text(time)
-            )));
+            let at = clock_text(time);
+            return Err(Failure::Stream(match self.baked {
+                true => format!(
+                    "the bake of {} holds a frame at {at} that the source does not have",
+                    self.name
+                ),
+                false => {
+                    format!("the encode returned a frame at {at} that the source does not have")
+                }
+            }));
         };
         let Some(metadata) = self.kept.remove(&source_decoded) else {
             return Err(Failure::Stream(format!(
@@ -627,10 +649,10 @@ impl Carrying {
             unreachable!("the source has ended");
         };
         let Some(first_returned) = first_returned else {
-            return Err(Failure::Stream(format!(
-                "the encode returned no frame of {}",
-                self.name
-            )));
+            return Err(Failure::Stream(match self.baked {
+                true => format!("the bake of {} holds no frame", self.name),
+                false => format!("the encode returned no frame of {}", self.name),
+            }));
         };
 
         let (mut leading, mut left_out) = (0, 0);
@@ -642,11 +664,11 @@ impl Carrying {
         }
 
         if left_out > 0 {
-            return Err(Failure::Stream(format!(
-                "the encode left out {} of {}",
-                plural(left_out, ("frame", "frames")),
-                self.name
-            )));
+            let frames = plural(left_out, ("frame", "frames"));
+            return Err(Failure::Stream(match self.baked {
+                true => format!("the bake of {} leaves out {frames}", self.name),
+                false => format!("the encode left out {frames} of {}", self.name),
+            }));
         }
 
         require_rpus(self.requires_rpus, &summary)?;

@@ -15,9 +15,10 @@ use super::super::obu_tests::{
     av1c, hidden, obu, reduced_sequence_header, rpu_t35, sequence_header, shown, t35_obu, unit,
 };
 use super::carry_tests::{
-    AUD, ENCODERS_LIGHT_LEVEL, IDR, PPS, SPS, TRAIL, VPS, block_times, extract_metadata,
-    first_track, plain_carry, rpu, ultrafast_hevc, write_real_source,
+    AUD, ENCODERS_LIGHT_LEVEL, IDR, PPS, SPS, TRAIL, VPS, block_times, first_track, plain_carry,
+    rpu, ultrafast_hevc,
 };
+use super::real_source_tests::{extract_metadata, write_real_source};
 use super::spliced::CarriedFrame;
 use super::*;
 use crate::backends::ffmpeg::{

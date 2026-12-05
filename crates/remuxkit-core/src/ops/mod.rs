@@ -12,6 +12,10 @@ mod av1_measure_tests;
 mod av1_source_tests;
 pub(crate) mod bake;
 #[cfg(test)]
+mod bake_carry_files_tests;
+#[cfg(test)]
+mod bake_job_tests;
+#[cfg(test)]
 mod bake_tests;
 mod bare_h264;
 #[cfg(test)]
@@ -51,6 +55,8 @@ mod mp4_encode_entry_tests;
 #[cfg(test)]
 mod mp4_extract_tests;
 #[cfg(test)]
+mod mp4_move_tests;
+#[cfg(test)]
 mod mp4_pass_against_mkvmerge_tests;
 #[cfg(test)]
 mod mp4_pass_tests;
@@ -60,6 +66,9 @@ mod mp4_video_inputs_tests;
 pub(crate) mod mux;
 #[cfg(test)]
 mod mux_against_copy_tests;
+mod mux_bakes;
+#[cfg(test)]
+mod mux_bakes_tests;
 #[cfg(test)]
 mod mux_conversion_frames_tests;
 #[cfg(test)]
@@ -137,7 +146,7 @@ use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
 use crate::measure_child;
-use crate::mux as muxer;
+use crate::mux::{self as muxer, MuxWork};
 use crate::plan::{PlanContext, StepInfo, StepKind};
 use crate::raw_frames;
 use crate::spec::{CodecEncoder, Destination, RemuxSpec, TrackRef, VideoCodec};
@@ -203,7 +212,9 @@ pub(crate) enum Step {
         videos: Vec<(TrackRef, ffmpeg::DecodedStream)>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
-    /// picture, outside the copy
+    /// picture, outside the mux and the copy. It writes a bare stream and
+    /// the file of its frames' times. The mux reads both, where it writes
+    /// the output
     Bake(Box<fel::bake::Bake>),
     /// The carry of one encoded track, outside the mux and the copy
     Carry(Box<dovi::Carry>),
@@ -219,7 +230,8 @@ pub(crate) enum Step {
     /// Writes the new container with remuxkit's own muxer, which may convert
     /// the frames of a track on their way. It runs the encodes of the tracks
     /// it feeds to ffmpeg. It resolves their decoder and encoders when it
-    /// starts, as the copy does
+    /// starts, as the copy does. It reads the stream a bake wrote, and
+    /// carries the Dolby Vision and HDR10+ of the baked track into it
     Mux(Box<muxer::Mux>),
     /// Edits the source in place
     EditInPlace(Box<edit_in_place::InPlaceEdit>),
@@ -313,6 +325,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     let mut rewritten = Vec::new();
     let mut converted_by_the_mux = Vec::new();
     let mut rewritten_by_the_mux = Vec::new();
+    let mut baked_for_the_mux = Vec::new();
     for c in &chains {
         let Some(probe) = probes.get(c.track.source) else {
             continue;
@@ -344,6 +357,12 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             rewritten_by_the_mux.push((c.track, c.rewritten(&mut graph, source, number)));
             continue;
         }
+        // the mux reads the stream of a kept bake, which the bake's step
+        // writes ahead of it
+        if let Some(baking) = mux_bakes::baking(&mut graph, spec, context, c) {
+            baked_for_the_mux.push((c.track, baking));
+            continue;
+        }
         let read_out = mux::reads_metadata_out_as_it_writes(spec, probes, c.track);
         if (muxing && kept) || read_out {
             let conversion = c.conversion_in_the_output(&mut graph, source, format, number);
@@ -371,7 +390,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     match &spec.destination {
         Destination::NewFile { path } if muxing => {
             let (converted, rewritten) = (converted_by_the_mux, rewritten_by_the_mux);
-            mux::add(&mut graph, spec, context, converted, rewritten, path);
+            let baked = baked_for_the_mux;
+            mux::add(&mut graph, spec, context, converted, rewritten, baked, path);
         }
         Destination::NewFile { path } if copying => {
             rewrite::add(&mut graph, spec, context, rewritten, path);
@@ -486,20 +506,15 @@ impl Step {
             Step::MeasureHdr10Plus(_) => ("measure", "measuring", StepKind::Transform),
             Step::Bake(_) => ("bake", "baking", StepKind::Transform),
             Step::Encode { .. } => ("encode", "encoding", StepKind::Transform),
-            // a mux that converts a track is that track's pass. A pass that
-            // only reads the metadata out of a track converts nothing. A mux
-            // that encodes and converts nothing is the encode, as the copy is
-            Step::Mux(mux) if mux.converted().next().is_some() => {
-                let carries = mux.encodings().filter_map(|e| e.carry.as_ref());
-                let converted = mux.converted().map(|c| c.injects);
-                let (title, verb) =
-                    pass_title(converted.chain(carries.map(|c| c.injects)).all(|i| i));
-                (title, verb, StepKind::Transform)
-            }
-            Step::Mux(mux) if mux.encodings().next().is_some() => {
-                ("encode", "encoding", StepKind::Transform)
-            }
-            Step::Remux { .. } | Step::Mux(_) => ("remux", "remuxing", StepKind::Remux),
+            Step::Mux(mux) => match mux.work() {
+                MuxWork::Pass { injects } => {
+                    let (title, verb) = pass_title(injects);
+                    (title, verb, StepKind::Transform)
+                }
+                MuxWork::Encode => ("encode", "encoding", StepKind::Transform),
+                MuxWork::Remux => ("remux", "remuxing", StepKind::Remux),
+            },
+            Step::Remux { .. } => ("remux", "remuxing", StepKind::Remux),
             Step::EditInPlace(_) => ("edit", "editing", StepKind::EditInPlace),
             #[cfg(test)]
             Step::Script { .. } => ("script", "running", StepKind::Remux),
@@ -1226,6 +1241,30 @@ mod tests {
                             line.push_str(&format!(" · IVF at {rate}/{scale}"));
                         }
                         if let Some(carry) = &e.carry {
+                            line.push_str(&format!(" · carry {}", carry_line(carry)));
+                        }
+                    }
+                    for b in mux.bakings() {
+                        let file = match b.fed_source {
+                            0 => String::new(),
+                            source => format!("{}:", TrackRef::source_label(source)),
+                        };
+                        let times = match &b.stream {
+                            muxer::BakedStream::Hevc(stream) => stream.times.as_ref(),
+                            muxer::BakedStream::Av1(ivf) => ivf.times.as_ref(),
+                        };
+                        let (stream, fed) = (b.stream.path().display(), b.fed_number);
+                        let times =
+                            times.map_or_else(|| "(none)".to_owned(), |t| t.display().to_string());
+                        line.push_str(&format!(" · baked {file}{fed}: {stream} times {times}"));
+                        if let Some(patch) = &b.gpu_stream_patch {
+                            let values = gpu_stream_patch_lines(patch).join(", ");
+                            line.push_str(&format!(" · {values}"));
+                        }
+                        if let Some((rate, scale)) = b.ivf_rate {
+                            line.push_str(&format!(" · IVF at {rate}/{scale}"));
+                        }
+                        if let Some(carry) = &b.carry {
                             line.push_str(&format!(" · carry {}", carry_line(carry)));
                         }
                     }

@@ -32,11 +32,31 @@ pub(crate) struct Baked {
     measured: Option<MeasuredPicture>,
 }
 
+/// What reads the file of a bake's frame times
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameTimesReader {
+    /// remuxkit's muxer. The file holds each time to the nanosecond
+    Mux,
+    /// mkvmerge, which takes the track's DefaultDuration from times on grids
+    /// of the track's frames. A bake whose times nothing reads writes them
+    /// so too
+    // TODO: goes with mkvmerge at step 14
+    Mkvmerge,
+}
+
+/// Where a bake writes its stream, and what reads the file of its times
+pub(crate) struct StreamTarget {
+    pub(crate) path: PathBuf,
+    /// Whether `path` is the track's own extraction, not scratch
+    pub(crate) is_extraction: bool,
+    pub(crate) times_reader: FrameTimesReader,
+}
+
 /// The files a bake writes
 pub(crate) struct BakeOutput {
     /// The bare stream of the encode, in `Baked::stream_format`
     pub(crate) stream: PathBuf,
-    /// The file of the stream's frame times, for mkvmerge
+    /// The file of the stream's frame times
     pub(crate) timestamps: PathBuf,
     /// The HDR10+ JSON measured on the baked picture. `None` when the bake
     /// measures none
@@ -83,18 +103,20 @@ impl Baked {
 
     /// Adds the bake of the track numbered `number` in `source` to `graph`.
     /// `name` is how a message names the track. The encode goes to
-    /// `stream`. `stream_is_extraction` says whether that is the track's own
-    /// extraction, not scratch. The file of its times and any HDR10+ JSON go
-    /// to scratch
+    /// `target`. The file of its times and any HDR10+ JSON go to scratch
     pub(crate) fn add(
         &self,
         graph: &mut Graph,
         source: &Path,
         number: Option<u64>,
         name: String,
-        stream: PathBuf,
-        stream_is_extraction: bool,
+        target: StreamTarget,
     ) -> BakeOutput {
+        let StreamTarget {
+            path: stream,
+            is_extraction,
+            times_reader,
+        } = target;
         let timestamps = graph.scratch_path("txt");
         let measurement = self.measured.map(|picture| BakeMeasurement {
             picture,
@@ -109,8 +131,12 @@ impl Baked {
         let ivf = (self.stream_format() == StreamFormat::Ivf).then(|| BakedIvf {
             path: stream.clone(),
             declared_rate: dovi::frame_rate_fraction(&self.video),
-            is_extraction: stream_is_extraction,
+            is_extraction,
         });
+        let frame_duration = match times_reader {
+            FrameTimesReader::Mux => None,
+            FrameTimesReader::Mkvmerge => dovi::frame_nanos(&self.video),
+        };
         let bake = Bake {
             input: source.to_owned(),
             format: self.source_format,
@@ -120,7 +146,7 @@ impl Baked {
             size: (self.video.width as usize, self.video.height as usize),
             encode_args: bake_args(self.encode, &self.video, hdr10, measures, &stream),
             timestamps: timestamps.clone(),
-            frame_duration: dovi::frame_nanos(&self.video),
+            frame_duration,
             ivf,
             hdr10plus_measurement: measurement,
             encoder: self.encode.codec_encoder(),

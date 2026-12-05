@@ -1,8 +1,7 @@
-//! An IVF file of AV1, written by the muxer: each frame of the file a block
-//! at the time its frame header states, the blocks as mkvmerge's AV1 parser
-//! makes them, and the entry today's route writes. The OBUs follow the AV1
-//! bitstream specification. The av1C is the one of AV1-ISOBMFF 2.3.3,
-//! worked out by hand from the sequence header's fields
+//! An IVF file of AV1, written by the muxer: each frame of the file a
+//! block, as mkvmerge's AV1 parser makes it, and a file that does not read
+//! whole. The OBUs follow the AV1 bitstream specification. The fixtures
+//! here serve the other tests of IVF files too
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,7 +30,7 @@ const PADDING: u8 = 15;
 
 /// The first byte of a frame header that shows a key frame:
 /// `show_existing_frame` 0, `frame_type` 0, `show_frame` 1 (AV1 5.9.2)
-const SHOWN_KEY: u8 = 0b0001_0000;
+pub(super) const SHOWN_KEY: u8 = 0b0001_0000;
 
 /// A shown inter frame: `frame_type` 1
 const SHOWN_INTER: u8 = 0b0011_0000;
@@ -46,36 +45,36 @@ const SHOWN_INTRA_ONLY: u8 = 0b0101_0000;
 const SHOW_EXISTING: u8 = 0b1000_0000;
 
 /// 23.976 fps
-const FILM: (u32, u32) = (24000, 1001);
+pub(super) const FILM: (u32, u32) = (24000, 1001);
 
 /// One frame of 23.976 fps lasts 1001/24000 s, cut to a nanosecond
-const FILM_FRAME_NANOS: u64 = 41_708_333;
+pub(super) const FILM_FRAME_NANOS: u64 = 41_708_333;
 
 /// The size of the IVF files' pictures
-const PICTURE: (u16, u16) = (640, 360);
+pub(super) const PICTURE: (u16, u16) = (640, 360);
 
 /// The fields of a sequence header a test sets (AV1 5.5)
 #[derive(Debug, Clone, Copy)]
-struct Fields {
-    profile: u8,
-    reduced_still_picture_header: bool,
-    operating_point_idc: u16,
-    level: u8,
-    high_tier: bool,
-    max_frame_size: (u32, u32),
-    high_bitdepth: bool,
-    twelve_bit: bool,
-    mono_chrome: bool,
-    colour: [u8; 3],
-    full_range: bool,
+pub(super) struct Fields {
+    pub(super) profile: u8,
+    pub(super) reduced_still_picture_header: bool,
+    pub(super) operating_point_idc: u16,
+    pub(super) level: u8,
+    pub(super) high_tier: bool,
+    pub(super) max_frame_size: (u32, u32),
+    pub(super) high_bitdepth: bool,
+    pub(super) twelve_bit: bool,
+    pub(super) mono_chrome: bool,
+    pub(super) colour: [u8; 3],
+    pub(super) full_range: bool,
     /// Stated by a 12-bit stream of profile 2 alone
-    subsampling: (bool, bool),
-    sample_position: u8,
+    pub(super) subsampling: (bool, bool),
+    pub(super) sample_position: u8,
 }
 
 /// A UHD stream of profile 0 at level 5.1 of the high tier, 10-bit 4:2:0 in
 /// BT.2020 and PQ, with top-left chroma
-const UHD_PQ: Fields = Fields {
+pub(super) const UHD_PQ: Fields = Fields {
     profile: 0,
     reduced_still_picture_header: false,
     operating_point_idc: 0,
@@ -92,7 +91,7 @@ const UHD_PQ: Fields = Fields {
 };
 
 /// `UHD_PQ` at the picture of the IVF files
-const SMALL: Fields = Fields {
+pub(super) const SMALL: Fields = Fields {
     max_frame_size: (PICTURE.0 as u32, PICTURE.1 as u32),
     ..UHD_PQ
 };
@@ -114,17 +113,17 @@ fn layered_obu(obu_type: u8, temporal_id: u8, spatial_id: u8, payload: &[u8]) ->
     obu
 }
 
-fn delimiter() -> ObuBuf {
+pub(super) fn delimiter() -> ObuBuf {
     obu(TEMPORAL_DELIMITER, &[])
 }
 
 /// A frame OBU whose header starts with `first`
-fn frame(first: u8) -> ObuBuf {
+pub(super) fn frame(first: u8) -> ObuBuf {
     obu(FRAME, &[first, 0xAA, 0xBB])
 }
 
 /// The sequence header OBU of `fields`
-fn sequence_header(fields: Fields) -> ObuBuf {
+pub(super) fn sequence_header(fields: Fields) -> ObuBuf {
     let mut w = BitstreamIoWriter::with_capacity(32);
     let mut put = |bits: u32, value: u64| w.write_var(bits, value).unwrap();
     put(3, fields.profile.into());
@@ -208,31 +207,35 @@ fn sequence_header(fields: Fields) -> ObuBuf {
 
 /// A metadata OBU of a content light level of 1000 and 400 nits (AV1
 /// 5.8.3)
-fn light_level() -> ObuBuf {
+pub(super) fn light_level() -> ObuBuf {
     obu(METADATA, &[1, 0x03, 0xE8, 0x01, 0x90, 0x80])
 }
 
 /// A metadata OBU of an ITU-T T.35 payload that starts with `start`
-fn t35(start: &[u8]) -> ObuBuf {
+pub(super) fn t35(start: &[u8]) -> ObuBuf {
     obu(METADATA, &[&[4][..], start, &[0x01, 0x80]].concat())
 }
 
 /// The T.35 start of a Dolby Vision RPU: the country code of the United
 /// States, Dolby's provider code and the start of its EMDF container
-const RPU_START: [u8; 10] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00, 0x37, 0xCD, 0x08];
+pub(super) const RPU_START: [u8; 10] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00, 0x37, 0xCD, 0x08];
 
 /// The T.35 start of HDR10+ at application version 1: the country code of
 /// the United States, Samsung's provider code and oriented code, the
 /// application identifier 4 and its version
-const HDR10PLUS_START: [u8; 7] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01];
+pub(super) const HDR10PLUS_START: [u8; 7] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01];
 
-fn unit(obus: &[ObuBuf]) -> TemporalUnitBuf {
+pub(super) fn unit(obus: &[ObuBuf]) -> TemporalUnitBuf {
     obus.concat()
 }
 
 /// The bytes of an IVF file of AV1 with a header of `rate` and `size`, and
 /// each of `frames` at its time in steps of that rate
-fn ivf(size: (u16, u16), rate: (u32, u32), frames: &[(u64, TemporalUnitBuf)]) -> Vec<u8> {
+pub(super) fn ivf(
+    size: (u16, u16),
+    rate: (u32, u32),
+    frames: &[(u64, TemporalUnitBuf)],
+) -> Vec<u8> {
     let count = frames.len() as u32;
     let mut file = ivf_file_header(b"AV01", size, rate, count).to_vec();
     for (time, unit) in frames {
@@ -246,7 +249,7 @@ fn ivf(size: (u16, u16), rate: (u32, u32), frames: &[(u64, TemporalUnitBuf)]) ->
 
 /// The mux of the IVF file `path` into `out.mkv` beside it. The probe read
 /// `frame_rate` of the track
-fn ivf_job(
+pub(super) fn ivf_job(
     path: PathBuf,
     frame_rate: Option<(u32, u32)>,
     mappings: &[BlockAdditionMapping],
@@ -258,6 +261,7 @@ fn ivf_job(
             path,
             frame_rate,
             mappings: mappings.to_vec(),
+            times: None,
         })],
         output,
         webm: false,
@@ -282,7 +286,7 @@ fn ivf_job(
 }
 
 /// The job of `bytes`, written as `in.ivf` in `dir`, at 23.976 fps
-fn job_of(dir: &Path, bytes: &[u8]) -> Mux {
+pub(super) fn job_of(dir: &Path, bytes: &[u8]) -> Mux {
     let path = dir.join("in.ivf");
     std::fs::write(&path, bytes).unwrap();
 
@@ -316,7 +320,7 @@ fn blocks(job: &Mux) -> Vec<Written> {
 }
 
 /// The output's one entry
-fn entry(job: &Mux) -> TrackEntry {
+pub(super) fn entry(job: &Mux) -> TrackEntry {
     let file = output(job);
     let [entry] = file.tracks() else {
         panic!("{} tracks", file.tracks().len());
@@ -326,7 +330,7 @@ fn entry(job: &Mux) -> TrackEntry {
 }
 
 /// The unsigned `field` of the entry's Video master
-fn video_uint(entry: &TrackEntry, field: id::Id) -> Option<u64> {
+pub(super) fn video_uint(entry: &TrackEntry, field: id::Id) -> Option<u64> {
     let video = children(entry.child(id::VIDEO).unwrap()).unwrap();
     let found = video.iter().find(|child| child.header.id == field)?;
 
@@ -682,42 +686,14 @@ fn a_file_that_does_not_read_as_ivf_of_av1_fails_by_name() {
     );
 }
 
-/// A frame at the time of the frame ahead of it fails by name, as a frame
-/// before it does. The times are compared in nanoseconds, before each is
-/// set to its millisecond. So frames 0.4 ms apart go on, though both lie
-/// in the millisecond at 0
-#[test]
-fn a_frame_at_the_time_of_the_frame_ahead_of_it_fails_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let message = timed_failure(dir.path(), FILM, Some(FILM), &[0, 1, 1, 2]);
-    assert_eq!(
-        message,
-        "frame 3 of the IVF file lies at or before the time of the frame ahead of it, and \
-         each frame of a track lies later than the frame ahead of it"
-    );
-
-    // steps of 0.1 ms
-    let close = timed(dir.path(), (10000, 1), Some(FILM), &[0, 4, 423]);
-    let millis: Vec<u64> = close.iter().map(|(time, _)| *time).collect();
-    assert_eq!(millis, [0, 0, 42]);
-}
-
-/// A frame whose time does not fit 64 bits of nanoseconds fails, and the
-/// message says so. A step of 2^32 - 1 s puts step 5 past 2^64 ns. Only a
-/// header of rate 0 names no frame rate
-#[test]
-fn a_frame_whose_time_does_not_fit_fails_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let message = timed_failure(dir.path(), (1, u32::MAX), None, &[0, 5]);
-    assert_eq!(
-        message,
-        "the time of frame 2 of the IVF file does not fit 64 bits of nanoseconds"
-    );
-}
-
 /// The job of key frames at `steps` of a header of `rate`, for a track
 /// whose frame rate the probe read as `frame_rate`
-fn timed_job(dir: &Path, rate: (u32, u32), frame_rate: Option<(u32, u32)>, steps: &[u64]) -> Mux {
+pub(super) fn timed_job(
+    dir: &Path,
+    rate: (u32, u32),
+    frame_rate: Option<(u32, u32)>,
+    steps: &[u64],
+) -> Mux {
     let key = unit(&[delimiter(), sequence_header(SMALL), frame(SHOWN_KEY)]);
     let frames: Vec<(u64, TemporalUnitBuf)> = steps.iter().map(|&s| (s, key.clone())).collect();
     let path = dir.join("timed.ivf");
@@ -727,7 +703,7 @@ fn timed_job(dir: &Path, rate: (u32, u32), frame_rate: Option<(u32, u32)>, steps
 }
 
 /// The failure of the job of `timed_job`
-fn timed_failure(
+pub(super) fn timed_failure(
     dir: &Path,
     rate: (u32, u32),
     frame_rate: Option<(u32, u32)>,
@@ -742,7 +718,7 @@ fn timed_failure(
 /// The times of `steps` of a header of `rate`, for a track whose frame
 /// rate the probe read as `frame_rate`: each block's time, and its
 /// BlockDuration where it has one. Each frame is a key frame
-fn timed(
+pub(super) fn timed(
     dir: &Path,
     rate: (u32, u32),
     frame_rate: Option<(u32, u32)>,
@@ -755,284 +731,6 @@ fn timed(
     (blocks(&job).into_iter())
         .map(|block| (millis(block.time), block.duration.map(millis)))
         .collect()
-}
-
-/// A frame's time counts the steps of the header's rate, from 0 (IVF's
-/// frame header). Where the header names the track's frame rate, a step
-/// lasts whole nanoseconds, as mkvmerge numbers such a file's frames: frame
-/// 12 of 23.976 fps lies at 500.499996 ms, and so in the 500th. The output
-/// counts in milliseconds, each time at its nearest (mkvmerge writes a
-/// track of pictures so). The track's DefaultDuration is one frame of its
-/// rate, cut to a nanosecond
-#[test]
-fn a_frame_lies_at_its_steps_of_the_headers_rate() {
-    let dir = tempfile::tempdir().unwrap();
-    let film: Vec<u64> = (0..14).collect();
-    let written = timed(dir.path(), FILM, Some(FILM), &film);
-    let millis: Vec<u64> = written.iter().map(|(time, _)| *time).collect();
-    assert_eq!(
-        millis,
-        [
-            0, 42, 83, 125, 167, 209, 250, 292, 334, 375, 417, 459, 500, 542
-        ]
-    );
-    assert!(written.iter().all(|(_, duration)| duration.is_none()));
-    let job = ivf_job(dir.path().join("timed.ivf"), Some(FILM), &[]);
-    let lasts = entry(&job).default_duration();
-    assert_eq!(lasts, Some(Duration::from_nanos(FILM_FRAME_NANOS)));
-    // the Segment ends with the last frame: 542 ms and a frame
-    let ends = output(&job).info().duration.unwrap();
-    assert_eq!(ends, Duration::from_millis(584));
-    // the second frame of two lies at its millisecond, 42, and so ends
-    // at 83.708 ms. mkvmerge counts so (`src/merge/cluster_helper.cpp:521`)
-    timed(dir.path(), FILM, Some(FILM), &[0, 1]);
-    let ends = output(&job).info().duration.unwrap();
-    assert_eq!(ends, Duration::from_millis(84));
-
-    // a header that counts milliseconds holds the frames' own milliseconds,
-    // 41 and 42 apart, and each lasts one frame of 23.976 fps
-    let in_millis = timed(dir.path(), (1000, 1), Some(FILM), &[0, 42, 83, 125, 167]);
-    assert_eq!(
-        in_millis,
-        [(0, None), (42, None), (83, None), (125, None), (167, None)]
-    );
-    let lasts = entry(&job).default_duration();
-    assert_eq!(lasts, Some(Duration::from_nanos(FILM_FRAME_NANOS)));
-
-    // a time base of 1/24000 s, whose steps are counted exactly: frame 12
-    // of 23.976 fps is tick 12012, at 500.5 ms
-    let film_ticks: Vec<u64> = (0..13).map(|frame| frame * 1001).collect();
-    let in_ticks = timed(dir.path(), (24000, 1), Some(FILM), &film_ticks);
-    assert_eq!(in_ticks[12], (501, None));
-
-    // a time base of 1/90000 s, whose steps are counted exactly: 3754 steps
-    // are 41.711 ms, and 7507 are 83.411 ms
-    let ticks = timed(dir.path(), (90000, 1), Some(FILM), &[0, 3754, 7507]);
-    assert_eq!(ticks, [(0, None), (42, None), (83, None)]);
-}
-
-/// The first frame lies where the file has it, and is not moved to 0. A
-/// step without a frame makes the frame before it last two frames, which
-/// its BlockDuration states (83.4 ms in whole milliseconds). Frames on no
-/// rate last until the next frame, where that lies a millisecond or more
-/// from a whole number of frames
-#[test]
-fn a_frame_lasts_until_the_next_frame_where_that_is_no_one_frame_on() {
-    let dir = tempfile::tempdir().unwrap();
-    // step 5 lies at 208.541665 ms
-    let late = timed(dir.path(), FILM, Some(FILM), &[5, 6, 7]);
-    assert_eq!(late, [(209, None), (250, None), (292, None)]);
-
-    let empty_step = timed(dir.path(), FILM, Some(FILM), &[0, 1, 3, 4]);
-    assert_eq!(
-        empty_step,
-        [(0, None), (42, Some(83)), (125, None), (167, None)]
-    );
-
-    // 45, 36 and 42.5 ms apart. 42.5 ms lies 0.79 ms from a frame of
-    // 41.708 ms
-    let uneven = timed(dir.path(), (2000, 1), Some(FILM), &[0, 90, 162, 247]);
-    assert_eq!(
-        uneven,
-        [(0, Some(45)), (45, Some(36)), (81, None), (124, None)]
-    );
-    // 0.6 ms apart, a millisecond in the output's ticks
-    let close = timed(dir.path(), (10000, 1), Some(FILM), &[0, 6, 423]);
-    assert_eq!(close[0], (0, Some(1)));
-}
-
-/// Without a frame rate from the probe, a frame lasts a step of the header,
-/// where that lasts a millisecond or more, as mkvmerge reads an IVF file
-/// (`src/input/r_ivf.cpp:81-83`). A header that names no rate fails, by
-/// the words of today's route
-#[test]
-fn without_a_frame_rate_a_frame_lasts_a_step_of_the_header() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = unit(&[delimiter(), sequence_header(SMALL), frame(SHOWN_KEY)]);
-    let lasting = |rate: (u32, u32)| {
-        let path = dir.path().join("in.ivf");
-        std::fs::write(&path, ivf(PICTURE, rate, &[(0, key.clone())])).unwrap();
-        let job = ivf_job(path, None, &[]);
-        run(&job).map(|_| entry(&job).default_duration())
-    };
-
-    assert_eq!(lasting((25, 1)).unwrap(), Some(Duration::from_millis(40)));
-    assert_eq!(lasting((1000, 1)).unwrap(), Some(Duration::from_millis(1)));
-    assert_eq!(lasting((90000, 1)).unwrap(), None);
-    let Err(MuxError::Failed(reason)) = lasting((0, 1)) else {
-        panic!("a header of no rate");
-    };
-    assert_eq!(reason, "the IVF file's header names no frame rate");
-}
-
-/// A header that names the probe's frame rate puts the frames a step
-/// apart, and such frames go on. The job fails by name where the first 16
-/// frames, or every frame of a shorter file, lie the same count of steps
-/// apart, 2 or more. Such a header names a multiple of the frames' rate. A
-/// DefaultDuration of one step of it would last a fraction of a frame. A
-/// file with a gap among its first frames goes on. So does a file whose
-/// header names another rate than the probe's, one without a frame rate
-/// from the probe, and a file of one frame
-#[test]
-fn a_header_that_names_a_multiple_of_the_frames_rate_fails_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let doubled = (48000, 1001);
-    let every_other: Vec<u64> = (0..20).map(|frame| frame * 2).collect();
-    assert_eq!(
-        timed_failure(dir.path(), doubled, Some(doubled), &every_other),
-        "the IVF file's header names a frame rate of 48000/1001, and its frames lie 2 steps \
-         of that rate apart"
-    );
-    // 16 frames 2 steps apart, then a frame a step on
-    let sixteen_then_one = [&every_other[..16], &[31]].concat();
-    let message = timed_failure(dir.path(), doubled, Some(doubled), &sixteen_then_one);
-    assert!(
-        message.ends_with("lie 2 steps of that rate apart"),
-        "{message}"
-    );
-    // 25 fps under a header of 75 steps a second
-    assert_eq!(
-        timed_failure(dir.path(), (75, 1), Some((75, 1)), &[0, 3, 6]),
-        "the IVF file's header names a frame rate of 75/1, and its frames lie 3 steps of \
-         that rate apart"
-    );
-
-    let goes_on = |rate, frame_rate, steps: &[u64]| {
-        let job = timed_job(dir.path(), rate, frame_rate, steps);
-        run(&job).map(|_| ()).map_err(|error| format!("{error:?}"))
-    };
-    let film: Vec<u64> = (0..20).collect();
-    assert_eq!(goes_on(FILM, Some(FILM), &film), Ok(()));
-    // 15 frames 2 steps apart, then a frame a step on
-    let fifteen_then_one = [&every_other[..15], &[29]].concat();
-    assert_eq!(goes_on(doubled, Some(doubled), &fifteen_then_one), Ok(()));
-    assert_eq!(goes_on(doubled, Some(doubled), &[0, 2, 4, 6, 7]), Ok(()));
-    // 25 fps in milliseconds
-    let pal_millis: Vec<u64> = (0..20).map(|frame| frame * 40).collect();
-    assert_eq!(goes_on((1000, 1), Some((25, 1)), &pal_millis), Ok(()));
-    assert_eq!(goes_on(doubled, None, &every_other), Ok(()));
-    assert_eq!(goes_on(doubled, Some(doubled), &[4]), Ok(()));
-}
-
-/// The av1C of AV1-ISOBMFF 2.3.3: its marker and version, then the
-/// sequence header's `seq_profile`, `seq_level_idx[0]`, `seq_tier[0]`,
-/// `high_bitdepth`, `twelve_bit`, `mono_chrome`, `subsampling_x`,
-/// `subsampling_y` and `chroma_sample_position`, then a byte of no
-/// presentation delay. Its config OBUs are the sequence header and the
-/// metadata ahead of the first frame, each as the stream holds them, as
-/// mkvmerge makes the av1C (`src/common/av1.cpp:506-513, 553-597`). The
-/// RPU and the HDR10+ among them go, as the pass of today's route takes
-/// them out
-#[test]
-fn the_av1c_holds_the_sequence_headers_fields_and_the_metadata_ahead_of_the_first_frame() {
-    let dir = tempfile::tempdir().unwrap();
-    // the header's size in a leb128 of 2 bytes
-    let header = sequence_header(UHD_PQ);
-    let padded_header = [&[header[0], header[1] | 0x80, 0x00][..], &header[2..]].concat();
-    let first = unit(&[
-        delimiter(),
-        padded_header.clone(),
-        light_level(),
-        t35(&HDR10PLUS_START),
-        t35(&RPU_START),
-        t35(&[0xB5, 0x00, 0x31]),
-        frame(SHOWN_KEY),
-        light_level(),
-    ]);
-    let job = job_of(dir.path(), &ivf(PICTURE, FILM, &[(0, first)]));
-    run(&job).unwrap();
-
-    // profile 0 and level 13: 000 01101. The high tier, 10 bits, 4:2:0 and
-    // top-left chroma: 1 1 0 0 1 1 10
-    let fields = [0x81, 0x0D, 0b1100_1110, 0x00];
-    let config = [padded_header, light_level(), t35(&[0xB5, 0x00, 0x31])].concat();
-    let expected = [&fields[..], &config].concat();
-    assert_eq!(entry(&job).codec_private(), Some(&expected[..]));
-
-    let av1c_fields = |fields: Fields| {
-        let first = unit(&[delimiter(), sequence_header(fields), frame(SHOWN_KEY)]);
-        let job = job_of(dir.path(), &ivf(PICTURE, FILM, &[(0, first)]));
-        run(&job).unwrap();
-        entry(&job).codec_private().unwrap()[..4].to_vec()
-    };
-    // profile 1 is 4:4:4, at level 4.0 of the main tier, 8 bits
-    let high = Fields {
-        profile: 1,
-        level: 8,
-        high_tier: false,
-        high_bitdepth: false,
-        ..UHD_PQ
-    };
-    assert_eq!(av1c_fields(high), [0x81, 0x28, 0x00, 0x00]);
-    // profile 2 at 12 bits, 4:2:2: 0 1 1 0 1 0 00
-    let professional = Fields {
-        profile: 2,
-        level: 5,
-        twelve_bit: true,
-        subsampling: (true, false),
-        ..UHD_PQ
-    };
-    assert_eq!(av1c_fields(professional), [0x81, 0x45, 0x68, 0x00]);
-    // a stream without chroma counts as 4:2:0 of an unknown siting
-    let mono = Fields {
-        level: 4,
-        high_bitdepth: false,
-        mono_chrome: true,
-        ..UHD_PQ
-    };
-    assert_eq!(av1c_fields(mono), [0x81, 0x04, 0x1C, 0x00]);
-}
-
-/// The entry today's route writes of an IVF file: track 1 of type video,
-/// `V_AV1`, the language `und` in both forms, the DefaultDuration of the
-/// track's frame rate, and the header's picture
-/// (`src/input/r_ivf.cpp:79-84`). The display is the picture's size, not
-/// the sequence header's largest frame. A header of no size has the largest
-/// frame for its picture and its display. The plan's mappings come last,
-/// and the plan gives the UID
-#[test]
-fn the_entry_is_the_one_todays_route_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let first = unit(&[delimiter(), sequence_header(UHD_PQ), frame(SHOWN_KEY)]);
-    let record = BlockAdditionMapping {
-        id_value: None,
-        name: Some("Dolby Vision configuration".to_owned()),
-        id_type: u64::from(u32::from_be_bytes(*b"dvvC")),
-        extra_data: [&[1, 0, 0x14, 0x35, 0x10][..], &[0; 19]].concat(),
-    };
-    let path = dir.path().join("in.ivf");
-    std::fs::write(&path, ivf((1920, 1080), FILM, &[(0, first.clone())])).unwrap();
-    let job = ivf_job(path.clone(), Some(FILM), std::slice::from_ref(&record));
-    run(&job).unwrap();
-
-    let written = entry(&job);
-    assert_eq!(written.uid(), Some(500));
-    assert_eq!(written.number(), Some(1));
-    assert_eq!(written.child(id::TRACK_TYPE), Some(&[1][..]));
-    assert_eq!(written.child(id::CODEC_ID), Some(&b"V_AV1"[..]));
-    assert_eq!(written.child(id::LANGUAGE), Some(&b"und"[..]));
-    assert_eq!(written.child(id::LANGUAGE_BCP47), Some(&b"und"[..]));
-    let lasts = Duration::from_nanos(FILM_FRAME_NANOS);
-    assert_eq!(written.default_duration(), Some(lasts));
-    let picture = [
-        id::PIXEL_WIDTH,
-        id::PIXEL_HEIGHT,
-        id::DISPLAY_WIDTH,
-        id::DISPLAY_HEIGHT,
-    ];
-    let sides = picture.map(|field| video_uint(&written, field));
-    assert_eq!(sides, [1920, 1080, 1920, 1080].map(Some));
-    let mapping = children(written.child(id::BLOCK_ADDITION_MAPPING).unwrap()).unwrap();
-    let field = |field: id::Id| mapping.iter().find(|child| child.header.id == field);
-    let id_type = field(id::BLOCK_ADD_ID_TYPE).map(|f| read_uint(f.data).unwrap());
-    assert_eq!(id_type, Some(record.id_type));
-    let extra_data = field(id::BLOCK_ADD_ID_EXTRA_DATA).map(|f| f.data);
-    assert_eq!(extra_data, Some(&record.extra_data[..]));
-
-    std::fs::write(&path, ivf((0, 0), FILM, &[(0, first)])).unwrap();
-    run(&job).unwrap();
-    let sides = picture.map(|field| video_uint(&entry(&job), field));
-    assert_eq!(sides, [3840, 2160, 3840, 2160].map(Some));
 }
 
 /// The frames of `file`, as the bundle's ffmpeg decodes them with

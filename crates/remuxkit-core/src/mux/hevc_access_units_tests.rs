@@ -51,6 +51,7 @@ pub(super) fn bare_hevc_job(path: PathBuf, most_held_bytes: u64) -> Mux {
         sources: vec![Source::BareHevc(BareHevc {
             path,
             dolby_vision_records: BTreeMap::new(),
+            times: None,
         })],
         output,
         webm: false,

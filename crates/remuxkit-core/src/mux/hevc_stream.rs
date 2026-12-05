@@ -8,6 +8,7 @@ use super::MuxError;
 use super::hevc_access_units::HevcAccessUnits;
 use super::hevc_record::{configuration_record, enhancement_layer_mapping, entry_data};
 use super::hevc_syntax::SpsFacts;
+use super::listed_times::ListedTimes;
 use super::nal_stream::{Described, NalStreamTrack};
 use crate::watched::Watch;
 
@@ -23,12 +24,15 @@ pub(crate) struct BareHevc {
     /// of, by the profile. The track takes the one of the profile of the
     /// stream's first RPU that reads
     pub(crate) dolby_vision_records: BTreeMap<u8, BlockAdditionMapping>,
-    // TODO: the file of the frames' times, for a stream that a bake wrote
+    /// The times file of the stream's frames. `None` times each frame by
+    /// its place in the order the frames are shown
+    pub(crate) times: Option<PathBuf>,
 }
 
 /// The reader of the bare HEVC stream `stream`, whose file is `file`,
 /// `file_length` bytes long, which `watch` hears. It holds
-/// `most_held_bytes` of the stream at the most
+/// `most_held_bytes` of the stream at the most. The stream's times file is
+/// read whole ahead of the stream
 pub(super) fn open_bare_hevc<'w, 'a>(
     file: File,
     file_length: u64,
@@ -36,10 +40,15 @@ pub(super) fn open_bare_hevc<'w, 'a>(
     most_held_bytes: u64,
     stream: &BareHevc,
 ) -> Result<NalStreamTrack<'w, 'a, HevcAccessUnits>, MuxError> {
+    let times = stream.times.as_deref().map(ListedTimes::read).transpose()?;
     let rules = HevcAccessUnits::default();
     let described = |rules: &HevcAccessUnits| described(rules, stream);
+    let track = NalStreamTrack::open(file, file_length, watch, most_held_bytes, rules, described)?;
 
-    NalStreamTrack::open(file, file_length, watch, most_held_bytes, rules, described)
+    Ok(match times {
+        Some(times) => track.timed_by(times),
+        None => track,
+    })
 }
 
 /// The entry and the spacing of the frames of `stream`, of what `rules`

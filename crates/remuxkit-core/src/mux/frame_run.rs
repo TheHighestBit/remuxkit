@@ -104,6 +104,12 @@ impl FrameRun {
         self.left_out
     }
 
+    /// The frames of the runs read whole, those left out among them. Once
+    /// the stream has ended, they are the stream's frames
+    pub(super) fn places(&self) -> u64 {
+        self.shown_before + self.giving_places
+    }
+
     /// Starts a unit at the end of the bytes, behind room for its length.
     /// Returns where the unit starts, and the bytes to append the unit's to.
     /// The bytes of a run given whole go first

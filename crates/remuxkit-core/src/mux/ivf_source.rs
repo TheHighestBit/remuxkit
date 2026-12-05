@@ -7,6 +7,7 @@ use muxkit::ebml::{write_element, write_uint};
 use muxkit::{BlockAdditionMapping, Packet, TrackEntry, id};
 
 use super::MuxError;
+use super::listed_times::{ListedTimes, whole_frames_or_apart};
 use super::one_track::OneTrackFile;
 use crate::backends::mkvmerge::nearest_millis;
 use crate::dovi::{
@@ -36,12 +37,6 @@ const MILLISECOND: u64 = 1_000_000;
 /// DefaultDuration (`src/input/r_ivf.cpp:81-83`)
 const SHORTEST_HEADER_STEP: u64 = 1_000_000;
 
-/// How far a frame's distance from the next frame may lie from a whole
-/// number of frames, and still last those frames. Today's route moves the
-/// frames' times onto one grid of frames, as far as each time stays in its
-/// millisecond (`write_timestamps`)
-const FRAME_SLACK_NANOS: u64 = 1_000_000;
-
 /// How many of a file's first frames show how many steps of the header lie
 /// between two frames
 const FRAMES_THAT_SHOW_THE_STEP: usize = 16;
@@ -64,7 +59,9 @@ pub(crate) struct IvfFile {
     /// The BlockAdditionMappings of the track's entry: the Dolby Vision
     /// record of the RPUs its frames hold
     pub(crate) mappings: Vec<BlockAdditionMapping>,
-    // TODO: the times file a bake writes beside its stream
+    /// The times file of the file's frames. `None` times each frame by its
+    /// steps of the header's rate
+    pub(crate) times: Option<PathBuf>,
 }
 
 /// How the times of an IVF file's frames become nanoseconds, and how long a
@@ -121,20 +118,10 @@ impl FrameClock {
     }
 
     /// How long a frame at `from` nanoseconds lasts, the next frame lying
-    /// at `to`. A whole number of frames, where the distance lies less than
-    /// `FRAME_SLACK_NANOS` from one, and the distance otherwise
+    /// at `to`: in whole frames where that lies within a millisecond of a
+    /// count of them (`whole_frames_or_apart`)
     fn lasts(&self, from: u64, to: u64) -> u64 {
-        let apart = to.saturating_sub(from);
-        let Some(frame) = self.frame_nanos.filter(|frame| *frame > 0) else {
-            return apart;
-        };
-        let frames = (apart + frame / 2) / frame;
-        let on_frames = frames * frame;
-
-        match frames > 0 && on_frames.abs_diff(apart) < FRAME_SLACK_NANOS {
-            true => on_frames,
-            false => apart,
-        }
+        whole_frames_or_apart(to.saturating_sub(from), self.frame_nanos)
     }
 }
 
@@ -149,6 +136,8 @@ struct InForce {
 /// A unit as a block holds it
 #[derive(Debug, Default)]
 struct Block {
+    /// Its frame's place among the file's frames, from 0
+    place: u64,
     /// In nanoseconds
     time: u64,
     bytes: TemporalUnitBuf,
@@ -166,10 +155,16 @@ struct Block {
 /// force in front (`src/common/av1.cpp:457-487, 605-616`).
 ///
 /// The file is read forward, a frame ahead of the block given. A file cut
-/// inside a frame ends the track at the frame before, with a warning
+/// inside a frame ends the track at the frame before, with a warning.
+///
+/// A file with a times file has its `k`-th frame at the times file's time
+/// `k`, and each frame lasts until the next one listed. The file's own
+/// times and rate then time nothing
 pub(super) struct IvfTrack<'w, 'a> {
     reader: IvfReader<BufReader<Watched<'w, 'a>>>,
     clock: FrameClock,
+    /// The times of the frames, where a times file lists them
+    times: Option<ListedTimes>,
     entry: TrackEntry,
     in_force: Option<InForce>,
     /// The block `next_packet` gives next. `None` at the file's end
@@ -193,28 +188,32 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
     /// with what `ivf` knows of its track. It reads the first frame, whose
     /// sequence header and metadata give the entry.
     ///
-    /// Fails for a file that is not IVF or not AV1, for one whose header
-    /// names no frame rate, for one without a whole frame, and for one whose
-    /// first frame holds no sequence header
+    /// Fails for a file that is not IVF or not AV1, for one without a
+    /// whole frame, and for one whose first frame holds no sequence header.
+    /// Fails for one whose header names no frame rate, where no times file
+    /// times its frames. The times file is read whole ahead of the frames
     pub(super) fn open(
         file: File,
         file_length: u64,
         ivf: &IvfFile,
         watch: &'w Watch<'a>,
     ) -> Result<IvfTrack<'w, 'a>, MuxError> {
+        let times = ivf.times.as_deref().map(ListedTimes::read).transpose()?;
         let read = BufReader::with_capacity(READ_BYTES, Watched::new(file, watch));
         let reader = IvfReader::new(read).map_err(failed)?;
-        if reader.header().rate == 0 {
+        if reader.header().rate == 0 && times.is_none() {
             return Err(MuxError::Failed(
                 "the IVF file's header names no frame rate".to_owned(),
             ));
         }
 
         let clock = FrameClock::new(reader.header(), ivf.frame_rate);
-        let first_steps = clock.names_the_frame_rate.then(Vec::new);
+        let first_steps = (clock.names_the_frame_rate && times.is_none()).then(Vec::new);
+        let times = times.map(|times| times.lasting(clock.frame_nanos()));
         let mut track = IvfTrack {
             reader,
             clock,
+            times,
             entry: TrackEntry::from_source(&[])?,
             in_force: None,
             next: None,
@@ -269,6 +268,10 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         let Some((steps, unit)) = self.read_frame()? else {
             // a file of fewer frames than `FRAMES_THAT_SHOW_THE_STEP`
             self.refuse_a_multiple_of_the_frames_rate()?;
+            if let Some(times) = &self.times {
+                times.check_the_count(self.frames)?;
+            }
+
             return Ok(None);
         };
 
@@ -276,8 +279,9 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
     }
 
     /// The block of `unit`, the frame read last, at `steps` of the header's
-    /// rate, made in `room`. Fails on a frame whose time does not fit 64
-    /// bits of nanoseconds. Fails on a frame at or before the time of the
+    /// rate or at its time in the times file, made in `room`. Fails on a
+    /// frame whose time does not fit 64 bits of nanoseconds, and on one past
+    /// the last time listed. Fails on a frame at or before the time of the
     /// frame ahead of it. Fails as `refuse_a_multiple_of_the_frames_rate`
     /// does once the first frames are read
     fn block_of(
@@ -287,11 +291,16 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         mut room: TemporalUnitBuf,
     ) -> Result<Block, MuxError> {
         let frame = self.frames;
-        let time = self.clock.nanos(steps).ok_or_else(|| {
-            MuxError::Failed(format!(
-                "the time of frame {frame} of the IVF file does not fit 64 bits of nanoseconds"
-            ))
-        })?;
+        let place = frame.saturating_sub(1);
+        let time = match &self.times {
+            Some(times) => times.time_of(place)?,
+            None => self.clock.nanos(steps).ok_or_else(|| {
+                MuxError::Failed(format!(
+                    "the time of frame {frame} of the IVF file does not fit 64 bits of \
+                     nanoseconds"
+                ))
+            })?,
+        };
         if self.latest.is_some_and(|ahead| time <= ahead) {
             return Err(MuxError::Failed(format!(
                 "frame {frame} of the IVF file lies at or before the time of the frame ahead \
@@ -312,6 +321,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             .map_err(|why| MuxError::Failed(format!("frame {frame} of the IVF file {why}")))?;
 
         Ok(Block {
+            place,
             time,
             bytes: room,
             keyframe,
@@ -337,6 +347,15 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             "the IVF file's header names a frame rate of {rate}/{scale}, and its frames lie \
              {apart} steps of that rate apart"
         )))
+    }
+
+    /// The time the output gives `block`: its time in the times file, or
+    /// its time at its nearest millisecond (`at_its_millisecond`)
+    fn time_of(&self, block: &Block) -> Duration {
+        match self.times {
+            Some(_) => Duration::from_nanos(block.time),
+            None => at_its_millisecond(block.time),
+        }
     }
 }
 
@@ -373,14 +392,12 @@ impl OneTrackFile for IvfTrack<'_, '_> {
     }
 
     fn next_time(&mut self) -> Result<Option<Duration>, MuxError> {
-        Ok(self
-            .next
-            .as_ref()
-            .map(|block| at_its_millisecond(block.time)))
+        Ok(self.next.as_ref().map(|block| self.time_of(block)))
     }
 
     /// The next block. It lasts until the block after it, which is read
-    /// first. The last lasts the track's DefaultDuration
+    /// first. The last lasts the track's DefaultDuration. With a times file
+    /// it lasts until the next frame listed
     fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
         let Some(next) = self.next.take() else {
             return Ok(None);
@@ -389,8 +406,11 @@ impl OneTrackFile for IvfTrack<'_, '_> {
         self.next = self.read_block(room)?;
 
         let given = &self.given;
-        let lasts = (self.next.as_ref()).map(|after| self.clock.lasts(given.time, after.time));
-        let mut packet = Packet::new(at_its_millisecond(given.time), &given.bytes);
+        let lasts = match &self.times {
+            Some(times) => times.lasts(given.place),
+            None => (self.next.as_ref()).map(|after| self.clock.lasts(given.time, after.time)),
+        };
+        let mut packet = Packet::new(self.time_of(given), &given.bytes);
         packet.keyframe = given.keyframe;
         packet.duration = lasts.map(Duration::from_nanos);
 
