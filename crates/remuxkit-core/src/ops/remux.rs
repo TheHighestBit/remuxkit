@@ -1318,8 +1318,9 @@ mod tests {
         assert_eq!(fields(&spec, rate(1000, 1)), ["frame rate"]);
         assert_eq!(stale_fields(&spec), ["av1C"]);
 
-        // mkvmerge takes the frames of a VP9 track of IVF at their times, and
-        // gives the track the header's rate. No pass writes it
+        // the frame rate of a VP9 track of IVF is not checked. mkvmerge gave
+        // such a track the header's rate
+        // TODO: check it as an AV1 track's is. The muxer writes the probe's
         let mut vp9 = info(vec![video(0)]);
         let Track::Video(v) = &mut vp9.tracks[0] else {
             unreachable!("track 0 is the video")

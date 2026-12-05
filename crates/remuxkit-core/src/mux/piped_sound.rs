@@ -241,7 +241,7 @@ pub(super) fn rate_of(entry: &TrackEntry) -> Option<u64> {
 
 /// The least and the most samples of a block and the rate that the
 /// STREAMINFO of a FLAC track's CodecPrivate `private` states
-fn flac_stream_info(private: &[u8]) -> Option<(u64, u64, u64)> {
+pub(super) fn flac_stream_info(private: &[u8]) -> Option<(u64, u64, u64)> {
     // the block header after the marker: the last flag and 7 bits of type.
     // A STREAMINFO is type 0
     let is_stream_info = private.starts_with(FLAC_MARKER) && *private.get(4)? & 0x7F == 0;
@@ -251,6 +251,17 @@ fn flac_stream_info(private: &[u8]) -> Option<(u64, u64, u64)> {
     let rate = u32::from_be_bytes(*private.get(FLAC_RATE_AT..)?.first_chunk()?) >> 12;
 
     is_stream_info.then_some((least.into(), most.into(), rate.into()))
+}
+
+/// The bits a sample that the STREAMINFO of a FLAC track's CodecPrivate
+/// `private` states. They take 5 bits after the rate and the channels, as
+/// the count less 1: the last bit of the STREAMINFO's byte 12 and the top 4
+/// of its byte 13 (the FLAC format, STREAMINFO)
+fn flac_stream_bits(private: &[u8]) -> Option<u32> {
+    let info = private.get(FLAC_BLOCK_SIZES_AT..)?;
+    let less_1 = u32::from(*info.get(12)? & 1) << 4 | u32::from(*info.get(13)? >> 4);
+
+    Some(less_1 + 1)
 }
 
 /// The frame length an ALACSpecificConfig in an ALAC track's CodecPrivate
@@ -530,7 +541,9 @@ impl SoundClocks {
             {
                 entry.set_child(id::CODEC_PRIVATE, Some(&private));
             }
-            end_tags.push(flac_file.then(|| FlacEndTags::of_file(path)).flatten());
+            let stream_bits = entry.codec_private().and_then(flac_stream_bits);
+            let tags = flac_file.then(|| FlacEndTags::of_file(path, stream_bits.unwrap_or(0)));
+            end_tags.push(tags.flatten());
             // ffmpeg times the frames of a FLAC file whose STREAMINFO states a
             // rate of 0 in ticks of 90 kHz. Frames of 104 ms lie 51 ms apart
             // in its stream [measured]
@@ -666,6 +679,39 @@ impl SoundClocks {
         Ok(true)
     }
 
+    /// Leaves out the next packet of `stream`, ffmpeg's stream, where it is
+    /// the last packet of a FLAC file and its frame does not read
+    /// (`FlacEndTags::leaves_out_the_last_packet`). Gives whether it left
+    /// the packet out. A packet that is left out is gone before its time is
+    /// given
+    pub(super) fn left_out_as_an_unread_last_frame<R: Read>(
+        &mut self,
+        stream: &mut JoinedStream<R>,
+    ) -> Result<bool, muxkit::Error> {
+        let number = stream.next_track()?;
+        let Some(place) = number.and_then(|number| usize::try_from(number.checked_sub(1)?).ok())
+        else {
+            return Ok(false);
+        };
+        let Some(Some(tags)) = self.end_tags.get_mut(place) else {
+            return Ok(false);
+        };
+        let frames = stream.next_frames()?;
+        let Some(frame) = frames.and_then(|frames| frames.only()) else {
+            return Ok(false);
+        };
+        if !tags.leaves_out_the_last_packet(frame) {
+            return Ok(false);
+        }
+
+        stream.next_packet()?;
+        if let Some(Clock::Counted { written, .. }) = self.clocks.get_mut(place) {
+            *written += 1;
+        }
+
+        Ok(true)
+    }
+
     /// Cuts `packet`, the next packet of the pipe's track at `place`, to the
     /// whole frames in it, where the track's codec is one whose frames are
     /// read. The bytes that are no frame are counted as left out. Each
@@ -750,21 +796,21 @@ impl SoundClocks {
     /// Takes `packet`, the next packet of the pipe's track at `place`, into
     /// what the track holds (`holds`). The output has the packet at `time`.
     /// `restated` says that the output states the track's DefaultDuration
-    /// in place of ffmpeg's. The track's label is `label`
+    /// in place of ffmpeg's
     pub(super) fn take(
         &mut self,
         place: usize,
         time: Duration,
         packet: &Packet<'_>,
-        (restated, label): (bool, &str),
-    ) -> Result<(), MuxError> {
+        restated: bool,
+    ) {
         let mut packet = *packet;
         packet.time = time;
         let start = self.starts.get(place).and_then(Option::as_ref);
         if !start.is_some_and(HeldStart::holds) {
-            self.time_pcm(place, time, label)?;
+            self.time_pcm(place, time);
             self.take_pcm(place, &packet);
-            return Ok(());
+            return;
         }
 
         self.cut_to_whole_frames(place, &mut packet);
@@ -774,27 +820,15 @@ impl SoundClocks {
         if let Some(Some(start)) = self.starts.get_mut(place) {
             start.take(&packet);
         }
-
-        Ok(())
     }
 
     /// Takes `time` as where the output has the next packet of the pipe's
-    /// track at `place`, PCM (`PcmBlocks::time_next`). The track's label
-    /// is `label`. Fails where the packet starts more than 1.5 ms before the
-    /// end of the PCM before it
-    fn time_pcm(&mut self, place: usize, time: Duration, label: &str) -> Result<(), MuxError> {
-        let Some(Clock::Blocked(blocks)) = self.clocks.get_mut(place) else {
-            return Ok(());
-        };
-
-        blocks.time_next(time).map_err(|off| {
-            MuxError::Failed(format!(
-                "the PCM of track {label} at {:.3} s lies {:.3} ms off the end of the PCM before \
-                 it, and the muxer writes no PCM over other PCM",
-                time.as_secs_f64(),
-                off.as_secs_f64() * 1000.0
-            ))
-        })
+    /// track at `place`, PCM (`PcmBlocks::time_next`). The samples of the
+    /// packet that lie over the PCM before it are left out
+    fn time_pcm(&mut self, place: usize, time: Duration) {
+        if let Some(Clock::Blocked(blocks)) = self.clocks.get_mut(place) {
+            blocks.time_next(time);
+        }
     }
 
     /// Gives the PCM that a track of PCM holds as a short block next, where
@@ -860,7 +894,10 @@ impl SoundClocks {
     }
 
     /// A warning for each track of the pipe that bytes were left out of,
-    /// which hold no whole frame. `labels` names the tracks as the job's
+    /// which hold no whole frame, and for each track of PCM whose packets
+    /// lay over the PCM before them. A warning too for each FLAC file whose
+    /// last frame was cut where its tags state another length
+    /// (`FlacEndTags::cut_off`). `labels` names the tracks as the job's
     /// messages name them
     pub(super) fn take_warnings(&mut self, labels: &[String]) -> Vec<String> {
         let tracks = labels
@@ -877,7 +914,26 @@ impl SoundClocks {
         });
         let starts = labels.iter().zip(&mut self.starts);
         let dropped = starts.filter_map(|(label, start)| start.as_mut()?.take_warning(label));
+        let clocks = labels.iter().zip(&mut self.clocks);
+        let overlaps = clocks.filter_map(|(label, clock)| {
+            let Clock::Blocked(blocks) = clock else {
+                return None;
+            };
+            let overlaps = blocks.take_overlaps()?;
+            let packets = match overlaps.packets {
+                1 => "1 packet".to_owned(),
+                count => format!("{count} packets"),
+            };
+            Some(format!(
+                "track {label}: {packets} of PCM lay over the PCM before, the first at {:.3} s. \
+                 The samples that lay over it are left out, {:.3} s in all",
+                overlaps.first.as_secs_f64(),
+                overlaps.left_out.as_secs_f64()
+            ))
+        });
+        let tagged = labels.iter().zip(&mut self.end_tags);
+        let tags_cut = tagged.filter_map(|(label, tags)| tags.as_mut()?.take_warning(label));
 
-        warnings.chain(dropped).collect()
+        (warnings.chain(dropped).chain(overlaps).chain(tags_cut)).collect()
     }
 }

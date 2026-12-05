@@ -11,6 +11,9 @@ const END_TAGGED_FORMATS: [&str; 2] = ["flac", "wv"];
 /// The format, as ffprobe names it, of WavPack
 const WAVPACK_FORMAT: &str = "wv";
 
+/// The format, as ffprobe names it, of FLAC
+const FLAC_FORMAT: &str = "flac";
+
 /// The bytes of an ID3v1 tag, which are the last of a file
 const ID3V1_BYTES: usize = 128;
 
@@ -201,6 +204,24 @@ pub(super) async fn read_end_tag_bytes(input: &Path, container: &ContainerInfo) 
     let tags = tokio::task::spawn_blocking(move || end_tags_of_file(&input)).await;
 
     tags.ok()?.map(|tags| tags.bytes)
+}
+
+/// Whether the STREAMINFO of the file `input` states a sample rate of 0,
+/// where `container` says it is a FLAC file. ffmpeg times the frames of such
+/// a file in ticks of 90 kHz, as if each frame's samples were ticks
+/// [measured]. `false` for a file of another kind, and for a file whose
+/// header does not read.
+///
+/// Must be called from within a tokio runtime
+pub(super) async fn read_flac_rate_unstated(input: &Path, container: &ContainerInfo) -> bool {
+    if container.format.as_deref() != Some(FLAC_FORMAT) {
+        return false;
+    }
+
+    let input = input.to_owned();
+    let rate = tokio::task::spawn_blocking(move || crate::mux::flac_stated_rate_of_file(&input));
+
+    rate.await.ok().flatten() == Some(0)
 }
 
 /// The name of the correction file of the WavPack file `input`, as

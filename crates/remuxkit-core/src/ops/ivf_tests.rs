@@ -1,17 +1,17 @@
-//! Which jobs with an IVF file of AV1 remuxkit's muxer writes, reading the
-//! file itself, and which keep today's route: mkvmerge's mux of the file
-//! into scratch Matroska, a pass, and mkvmerge's remux. The muxer takes a
-//! job that keeps the file's track as it is, beside a sync of another
-//! track, or converted by a pass. A job that encodes the track keeps
-//! today's route
+//! Which jobs with an IVF file of AV1, VP8 or VP9 remuxkit's muxer writes,
+//! reading the file itself, and which keep today's route: mkvmerge's mux of
+//! the file into scratch Matroska, a pass, and mkvmerge's remux. The muxer
+//! takes a job that keeps the file's track as it is, beside a sync of
+//! another track, or converted by a pass. A job that encodes the track
+//! keeps today's route
 
 use std::path::{Path, PathBuf};
 
 use super::graph::anchor;
 use super::{Step, compile};
-use crate::mux::Source;
+use crate::mux::{Source, VpxCodec, VpxIvfFile};
 use crate::plan::PlanContext;
-use crate::probe::{CodedHeaders, MediaInfo, Track};
+use crate::probe::{CodedHeaders, HdrFormat, MediaInfo, Track};
 use crate::spec::{
     ActiveArea, AudioIntents, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, RemuxSpec,
     RpuSource, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoIntents,
@@ -205,8 +205,7 @@ fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
 
 /// The track's entry is made of the sequence header of the file's first
 /// frame. A file whose first frame holds none, as the probe reads it,
-/// keeps today's route. So does an IVF file of VP9, which mkvmerge muxes
-/// alone
+/// keeps today's route
 #[test]
 fn an_ivf_file_the_reader_does_not_read_keeps_mkvmerge() {
     let mut headless = ivf_probe();
@@ -225,11 +224,99 @@ fn an_ivf_file_the_reader_does_not_read_keeps_mkvmerge() {
         Kind::Mkvmerge,
     ];
     assert_eq!(steps, route);
+}
 
-    let mut vp9 = ivf_probe();
-    vp9.tracks[0].common_mut().unwrap().codec = "vp9".to_owned();
-    let steps = steps_of(&plain(&vp9, "out.mkv"), std::slice::from_ref(&vp9));
-    assert_eq!(steps, [Kind::Mkvmerge]);
+/// The reader fails on a file whose header names no frame rate, on one
+/// that holds no whole frame, on a frame that does not follow the frame
+/// ahead of it, and on a frame whose time does not fit 64 bits of
+/// nanoseconds. It fails on a file of VP8 or VP9 whose header states
+/// a side of 0 and that holds no key frame that states a size. The probe
+/// tells of each, and the job does not reach the reader. A file of AV1
+/// keeps today's route, and so does one of VP9, which mkvmerge muxes alone
+#[test]
+fn an_ivf_file_the_reader_fails_on_does_not_reach_the_reader() {
+    // `probe` as the probe reads a file of `case`
+    let refused = |mut probe: MediaInfo, case: &str| {
+        match case {
+            "untimed" => probe.container.ivf_frames_timed = false,
+            "out of order" => probe.container.ivf_frame_out_of_order = Some(3),
+            "time too large" => probe.container.ivf_frame_time_too_large = Some(3),
+            _ => probe.container.ivf_size_unstated = true,
+        }
+        probe
+    };
+    for case in ["untimed", "out of order", "time too large", "no size"] {
+        let vp9 = refused(vpx_probe("vp9"), case);
+        let steps = steps_of(&plain(&vp9, "out.mkv"), std::slice::from_ref(&vp9));
+        assert_eq!(steps, [Kind::Mkvmerge], "{case}");
+    }
+
+    let av1_route = [
+        Kind::Mkvmerge,
+        Kind::Pass {
+            writes_a_stream: true,
+        },
+        Kind::Mkvmerge,
+    ];
+    for case in ["untimed", "out of order", "time too large"] {
+        let av1 = refused(ivf_probe(), case);
+        let steps = steps_of(&plain(&av1, "out.mkv"), std::slice::from_ref(&av1));
+        assert_eq!(steps, av1_route, "{case}");
+    }
+}
+
+/// The probe of an IVF file of `codec`, `vp8` or `vp9`, as ffprobe names
+/// it: a track of 23.976 fps without Dolby Vision
+fn vpx_probe(codec: &str) -> MediaInfo {
+    let mut probe = ivf_probe();
+    if let Track::Video(video) = &mut probe.tracks[0] {
+        video.common.codec = codec.to_owned();
+        (video.rpu, video.coded, video.hdr) = (None, None, HdrFormat::Sdr);
+    }
+
+    probe
+}
+
+/// A plain remux of an IVF file of VP8 or VP9, into Matroska or WebM, is one
+/// step: the muxer reads the file at the track's frame rate. So is a job
+/// with the file as an extra beside a Matroska file, and one with a sync of
+/// an extra's audio track
+#[test]
+fn a_job_of_an_ivf_file_of_vp8_or_vp9_is_one_step_of_the_muxer() {
+    for (name, codec) in [("vp8", VpxCodec::Vp8), ("vp9", VpxCodec::Vp9)] {
+        let probe = vpx_probe(name);
+        let read = |path: &str| {
+            Source::VpxIvf(VpxIvfFile {
+                path: path.into(),
+                codec,
+                frame_rate: Some((24000, 1001)),
+            })
+        };
+        for output in ["out.mkv", "out.webm"] {
+            let steps = steps_of(&plain(&probe, output), std::slice::from_ref(&probe));
+            assert_eq!(steps, [Kind::Mux(vec![read("in.ivf")])], "{name} {output}");
+        }
+
+        let matroska = matroska_info(vec![audio(0)]);
+        let mut ivf_extra = RemuxSpec::keeping_all(&matroska, "in.mkv", "out.mkv");
+        ivf_extra.extras.push("extra.ivf".into());
+        ivf_extra
+            .tracks
+            .push(TrackSelection::keeping_from(1, &probe.tracks[0]).unwrap());
+        ivf_extra.transforms.push(synced(TrackRef::input(0)));
+        let steps = steps_of(&ivf_extra, &[matroska.clone(), probe.clone()]);
+        let read_both = vec![Source::Matroska("in.mkv".into()), read("extra.ivf")];
+        assert_eq!(steps, [Kind::Mux(read_both)], "{name}");
+
+        let mut audio_extra = plain(&probe, "out.mkv");
+        audio_extra.extras.push("extra.mka".into());
+        let kept = TrackSelection::keeping_from(1, &matroska.tracks[0]).unwrap();
+        audio_extra.tracks.push(kept);
+        audio_extra.transforms.push(synced(TrackRef::new(1, 0)));
+        let steps = steps_of(&audio_extra, &[probe, matroska]);
+        let read_both = vec![read("in.ivf"), Source::Matroska("extra.mka".into())];
+        assert_eq!(steps, [Kind::Mux(read_both)], "{name}");
+    }
 }
 
 /// The sync of an audio track `track`, 40 ms later

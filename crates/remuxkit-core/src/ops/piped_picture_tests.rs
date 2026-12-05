@@ -12,7 +12,7 @@ use super::{Step, compile};
 use crate::backends::ffmpeg::{PipedInput, PipedStream, matroska_pipe_args};
 use crate::mux::{AviPicture, Mux, Remuxing, Source};
 use crate::plan::PlanContext;
-use crate::probe::{FfprobeValue, MediaInfo, Track};
+use crate::probe::{AviH264Start, AviStreamFacts, FfprobeValue, MediaInfo, Track};
 use crate::spec::RemuxSpec;
 use crate::testing::{audio, info, plan_context, subtitle, video};
 
@@ -53,8 +53,36 @@ fn film_at(
     film.container.format = Some(format.to_owned());
     film.container.start_secs = Some(starts[0].min(starts[1]) as f64 / 90_000.0);
     film.container.duration_secs = Some(60.0);
+    if format == "avi" {
+        film.container.avi_streams = Some(avi_header(picture));
+    }
 
     film
+}
+
+/// What the probe reads of the header of an AVI file of a picture of
+/// `picture`, which ffprobe names so, and of sound: a picture at a frame
+/// rate whose format is a BITMAPINFOHEADER, and sound. H.264 starts with an
+/// SPS of picture order count type 0 and a frame
+fn avi_header(picture: &str) -> Vec<AviStreamFacts> {
+    let h264 = AviH264Start {
+        pic_order_cnt_type: Some(0),
+        first_picture_a_field: false,
+    };
+    let picture = AviStreamFacts {
+        picture: true,
+        frame_rate: true,
+        format_bytes: 40,
+        h264: (picture == "h264").then_some(h264),
+    };
+    let sound = AviStreamFacts {
+        picture: false,
+        frame_rate: true,
+        format_bytes: 18,
+        h264: None,
+    };
+
+    vec![picture, sound]
 }
 
 /// `film_at`, with both tracks starting at 0

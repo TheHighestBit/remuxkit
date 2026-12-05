@@ -287,7 +287,7 @@ pub(crate) fn empty_steps(steps: impl IntoIterator<Item = u64>) -> u64 {
         return 0;
     }
 
-    (last - first + 1).saturating_sub(frames)
+    (last - first).saturating_add(1).saturating_sub(frames)
 }
 
 /// The most steps that `frames` frames may leave empty under a rate that is
@@ -654,7 +654,7 @@ pub(super) fn write_ivf_timestamps(
 pub(crate) struct IvfFrame {
     /// In steps of `scale / rate` seconds
     pub(crate) time: u64,
-    /// As the file holds it, with its temporal delimiter
+    /// As the file holds it. A unit of AV1 has its temporal delimiter
     pub(crate) unit: TemporalUnitBuf,
 }
 
@@ -669,7 +669,8 @@ impl IvfFrame {
     }
 }
 
-/// Reads the frames of an AV1 IVF file in order
+/// Reads the frames of an IVF file in order. `new` reads a file of AV1
+/// alone
 pub(crate) struct IvfReader<R> {
     read: R,
     header: IvfHeader,
@@ -691,7 +692,7 @@ impl<R: Read> IvfReader<R> {
 
     /// A reader of `read` that has read the file header, and the fourcc of
     /// the file's codec. Fails on a file that is not IVF
-    fn of_any_codec(mut read: R) -> Result<(IvfReader<R>, [u8; 4]), Failure> {
+    pub(crate) fn of_any_codec(mut read: R) -> Result<(IvfReader<R>, [u8; 4]), Failure> {
         let mut bytes = [0; FILE_HEADER_LEN];
         read.read_exact(&mut bytes)
             .map_err(|error| eof_as_stream_failure(error, "the IVF file ends inside its header"))?;
@@ -803,9 +804,9 @@ pub(crate) fn ivf_frame_times(path: &Path) -> Result<(IvfHeader, Vec<u64>), Fail
     // a frame's header alone is read, so a small buffer serves
     let reader = IvfReader::new(BufReader::with_capacity(FRAME_HEADER_LEN, file))?;
 
-    match times_of_whole_frames(reader, len)? {
-        WholeFrameTimes { cut: true, .. } => Err(cut_frame()),
-        WholeFrameTimes { header, times, .. } => Ok((header, times)),
+    match frames_held_whole(reader, len)? {
+        WholeFrames { cut: true, .. } => Err(cut_frame()),
+        WholeFrames { header, frames, .. } => Ok((header, times_of(&frames))),
     }
 }
 
@@ -815,51 +816,75 @@ pub(crate) fn ivf_frame_times(path: &Path) -> Result<(IvfHeader, Vec<u64>), Fail
 /// both out of its mux of the file. The frames' units are passed over, not
 /// read. Fails on a file that is not IVF
 pub(crate) fn whole_ivf_frame_times(path: &Path) -> Result<(IvfHeader, Vec<u64>), Failure> {
+    let (header, frames) = whole_ivf_frames(path)?;
+
+    Ok((header, times_of(&frames)))
+}
+
+/// The file header of the IVF file `path`, of any codec, and the place and
+/// the time of each frame it holds whole (`whole_ivf_frame_times`)
+pub(crate) fn whole_ivf_frames(path: &Path) -> Result<(IvfHeader, Vec<IvfFramePlace>), Failure> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     // a frame's header alone is read, so a small buffer serves
     let (reader, _) = IvfReader::of_any_codec(BufReader::with_capacity(FRAME_HEADER_LEN, file))?;
-    let WholeFrameTimes { header, times, .. } = times_of_whole_frames(reader, len)?;
+    let WholeFrames { header, frames, .. } = frames_held_whole(reader, len)?;
 
-    Ok((header, times))
+    Ok((header, frames))
 }
 
-/// The frames an IVF file holds whole, as `times_of_whole_frames` reads them
-struct WholeFrameTimes {
+/// Where a frame's unit lies in an IVF file, and the frame's time
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IvfFramePlace {
+    /// In steps of `scale / rate` seconds
+    pub(crate) time: u64,
+    /// The bytes of the file ahead of the unit
+    pub(crate) at: u64,
+    /// The unit's bytes
+    pub(crate) size: usize,
+}
+
+/// The time of each of `frames`
+fn times_of(frames: &[IvfFramePlace]) -> Vec<u64> {
+    frames.iter().map(|frame| frame.time).collect()
+}
+
+/// The frames an IVF file holds whole, as `frames_held_whole` reads them
+struct WholeFrames {
     header: IvfHeader,
-    /// In steps of the header's rate
-    times: Vec<u64>,
-    /// Whether the file ends inside a frame, whose time is left out
+    frames: Vec<IvfFramePlace>,
+    /// Whether the file ends inside a frame, which is left out
     cut: bool,
 }
 
-/// The time of each frame that `reader` holds whole, in a file of `len`
-/// bytes. A frame of 0 bytes has no unit, and is left out. A frame's header
-/// that does not fit before the end, or a unit that runs past it, is a cut
-/// frame. The frames' units are passed over, not read
-fn times_of_whole_frames<R: Read + Seek>(
+/// Each frame that `reader` holds whole, in a file of `len` bytes. A frame
+/// of 0 bytes has no unit, and is left out. A frame's header that does not
+/// fit before the end, or a unit that runs past it, is a cut frame. The
+/// frames' units are passed over, not read
+fn frames_held_whole<R: Read + Seek>(
     mut reader: IvfReader<R>,
     len: u64,
-) -> Result<WholeFrameTimes, Failure> {
-    let mut times = Vec::new();
+) -> Result<WholeFrames, Failure> {
+    let mut frames = Vec::new();
     let cut = loop {
         let left = len.saturating_sub(reader.bytes_read());
         if left < FRAME_HEADER_LEN as u64 {
             break left > 0;
         }
 
+        let at = reader.bytes_read() + FRAME_HEADER_LEN as u64;
         match reader.pass_over_next_frame()? {
             // a unit passed over may run past the end
             Some(_) if reader.bytes_read() > len => break true,
             Some((0, _)) => {}
-            Some((_, time)) => times.push(time),
+            Some((size, time)) => frames.push(IvfFramePlace { time, at, size }),
             None => break false,
         }
     };
 
-    Ok(WholeFrameTimes {
+    Ok(WholeFrames {
         header: reader.header(),
-        times,
+        frames,
         cut,
     })
 }
@@ -1564,6 +1589,7 @@ mod tests {
         assert_eq!(empty_steps([24, 25, 26]), 0);
         assert_eq!(empty_steps([26, 24, 30]), 4);
         assert_eq!(empty_steps([3, 3, 4]), 0);
+        assert_eq!(empty_steps([0, u64::MAX]), u64::MAX - 2);
         let most = [9, 10, 19, 20, 300].map(most_empty_steps_at_a_frame_rate);
         assert_eq!(most, [0, 1, 1, 2, 30]);
         assert!(dense_on_steps(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 10]));

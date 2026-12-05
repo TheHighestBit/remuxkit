@@ -266,54 +266,91 @@ fn a_flac_frame_whose_last_bytes_read_as_a_tag_keeps_them() {
     }
 }
 
-/// A file whose tags state more bytes or fewer than they take, and one
-/// that ends with two ID3v1 tags, fail by name. Neither the last packet
-/// without the stated bytes nor the packet whole is a frame whose CRC
-/// holds. The tags would stay on the last block, or a part of the frame
-/// would be cut off. The failure names the kind of tag
+/// A file whose tags state more bytes or fewer than they take, one that
+/// ends with two ID3v1 tags, and one whose APE footer states more bytes than
+/// the last frame and the tag take. Neither the last packet without the
+/// stated bytes nor the packet whole is a frame whose CRC holds. The last
+/// block ends where the last frame's subframes end, and its CRC holds
+/// there. The blocks are the frames of the file without the tags, as
+/// mkvmerge writes them [measured, mkvmerge v100]. The job warns once of
+/// the bytes it cut off, which the warning counts
 #[test]
-fn a_flac_file_whose_tags_do_not_end_at_a_frames_end_fails_by_name() {
+fn a_flac_file_whose_tags_state_another_length_is_cut_where_its_last_frame_ends() {
     let dir = tempfile::tempdir().unwrap();
     let plain = encoded_tone(dir.path(), "plain.flac", 44_100, &["-c:a", "flac"], "flac");
-    let file = std::fs::read(plain).unwrap();
+    let file = std::fs::read(&plain).unwrap();
+    let expected = packets_of(&plain);
+    let mut stating_20_000 = ape(false);
+    // the footer's size, after its preamble and its version
+    let at = stating_20_000.len() - 32 + 12;
+    stating_20_000[at..at + 4].copy_from_slice(&20_000u32.to_le_bytes());
     let cases = [
-        ("more", ape_stating(60), "an APE tag"),
-        ("fewer", ape_stating(-20), "an APE tag"),
-        ("twice", [id3v1(), id3v1()].concat(), "an ID3v1 tag"),
+        ("more", ape_stating(60)),
+        ("fewer", ape_stating(-20)),
+        ("twice", [id3v1(), id3v1()].concat()),
+        ("20000", stating_20_000),
     ];
 
-    for (name, tags, kind) in cases {
+    for (name, tags) in cases {
         let path = dir.path().join(format!("{name}.flac"));
         std::fs::write(&path, [&file[..], &tags].concat()).unwrap();
         let job = sound_alone_job(path, None);
 
-        match run(&job) {
-            Err(MuxError::Failed(reason)) => assert!(reason.contains(kind), "{name}: {reason}"),
-            other => panic!("{name}: {other:?}"),
-        }
+        let warnings = run(&job).unwrap();
+
+        assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+        let cut = format!("{} bytes are left out", tags.len());
+        assert!(warnings[0].contains(&cut), "{name}: {warnings:?}");
+        let (_, _, packets) = written(&job);
+        let given: Vec<Given> = (packets.into_iter())
+            .map(|packet| {
+                let lasts = packet.duration.map(|lasts| lasts.as_nanos());
+                (packet.time.as_nanos(), lasts, packet.bytes)
+            })
+            .collect();
+        assert!(given == expected, "{name}");
     }
 }
 
-/// A FLAC file whose APE footer states more bytes than the file's last
-/// frame and the tag take fails by name. No packet of ffmpeg's stream ends
-/// with tags of that length, so the tag would stay in the last block
+/// A file whose last frame is damaged, its CRC wrong, and that ends with a
+/// tag. Neither the stated length, nor the packet whole, nor the end of the
+/// frame's subframes leaves a frame whose CRC holds. The last frame does not
+/// read, and the track goes out without it, with one warning: the blocks,
+/// their times and their durations are those of the file of the frames
+/// ahead of it. So it goes for an ID3v1 tag, and for an APE tag. mkvmerge
+/// leaves such a frame out too [measured, mkvmerge v100]
 #[test]
-fn a_flac_file_whose_tag_states_more_bytes_than_the_last_packet_holds_fails() {
+fn a_flac_file_whose_last_frame_does_not_hold_its_crc_goes_out_without_it() {
     let dir = tempfile::tempdir().unwrap();
-    let plain = encoded_tone(dir.path(), "plain.flac", 44_100, &["-c:a", "flac"], "flac");
-    let mut tag = ape(false);
-    // the footer's size, after its preamble and its version
-    let at = tag.len() - 32 + 12;
-    tag[at..at + 4].copy_from_slice(&20_000u32.to_le_bytes());
-    let path = dir.path().join("in.flac");
-    std::fs::write(&path, [std::fs::read(plain).unwrap(), tag].concat()).unwrap();
-    let job = sound_alone_job(path, None);
+    let ahead = [
+        verbatim_frame(0, &samples_of(0)),
+        verbatim_frame(1, &samples_of(1)),
+    ];
+    let without = dir.path().join("without.flac");
+    std::fs::write(&without, flac_file(&ahead)).unwrap();
+    let expected = packets_of(&without);
+    assert_eq!(expected.len(), 2);
+    let mut last = verbatim_frame(2, &samples_of(2));
+    let crc_at = last.len() - 2;
+    last[crc_at] ^= 0xFF;
+    let frames = [ahead[0].clone(), ahead[1].clone(), last];
 
-    match run(&job) {
-        Err(MuxError::Failed(reason)) => {
-            assert!(reason.contains("20000 bytes"), "{reason}");
-        }
-        other => panic!("{other:?}"),
+    for (name, tags) in [("id3v1", id3v1()), ("ape", ape(true))] {
+        let path = dir.path().join(format!("{name}.flac"));
+        std::fs::write(&path, [flac_file(&frames), tags].concat()).unwrap();
+        let job = sound_alone_job(path, None);
+
+        let warnings = run(&job).unwrap();
+
+        assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+        let (_, _, packets) = written(&job);
+        let given: Vec<Given> = (packets.into_iter())
+            .map(|packet| {
+                let lasts = packet.duration.map(|lasts| lasts.as_nanos());
+                (packet.time.as_nanos(), lasts, packet.bytes)
+            })
+            .collect();
+        assert!(given == expected, "{name}");
     }
 }
 
@@ -336,7 +373,7 @@ fn the_tags_come_off_the_last_packet_and_the_read_fails_without_it() {
     std::fs::write(&path, [&first[..], &second, &tags].concat()).unwrap();
     let last = [&second[..], &tags].concat();
 
-    let mut read = FlacEndTags::of_file(&path).unwrap();
+    let mut read = FlacEndTags::of_file(&path, 16).unwrap();
     let mut ahead = packet_of(&first);
     read.cut_off(&mut ahead).unwrap();
     assert_eq!(ahead.frames.only(), Some(&first[..]));
@@ -348,7 +385,7 @@ fn the_tags_come_off_the_last_packet_and_the_read_fails_without_it() {
     let mut after = packet_of(&first);
     assert!(matches!(read.cut_off(&mut after), Err(MuxError::Failed(_))));
 
-    let mut read = FlacEndTags::of_file(&path).unwrap();
+    let mut read = FlacEndTags::of_file(&path, 16).unwrap();
     let mut alone = packet_of(&tags);
     assert!(matches!(read.cut_off(&mut alone), Err(MuxError::Failed(_))));
 }

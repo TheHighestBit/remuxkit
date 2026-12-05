@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use muxkit::{AddedAttachment, EntryEdits};
 
 use super::encode::Encoding;
-use super::{Baking, BareHevc, IvfFile, Remuxing};
+use super::{Baking, BareHevc, IvfFile, Remuxing, VpxIvfFile};
 use crate::backends::ffmpeg::fed_encode::EncodeFailure;
 use crate::dovi::Conversion;
 use crate::spec::{Edit, TrackSync};
@@ -26,6 +26,8 @@ pub(crate) enum Source {
     BareHevc(BareHevc),
     /// An IVF file of AV1, which remuxkit's IVF reader reads
     Ivf(IvfFile),
+    /// An IVF file of VP8 or VP9, which remuxkit's IVF reader reads
+    VpxIvf(VpxIvfFile),
     /// ffmpeg's encode of a track of an earlier source, on a pipe
     Encoded(Box<Encoding>),
     /// A bake's encode of a track of an earlier source, which a step ahead
@@ -43,6 +45,7 @@ impl Source {
             Source::Remuxed(remuxing) => &remuxing.path,
             Source::BareHevc(stream) => &stream.path,
             Source::Ivf(ivf) => &ivf.path,
+            Source::VpxIvf(vpx) => &vpx.path,
             Source::Encoded(encoding) => &encoding.fed_path,
             Source::Baked(baking) => baking.stream.path(),
         }
@@ -61,6 +64,7 @@ impl Source {
             | Source::BareH264(_)
             | Source::BareHevc(_)
             | Source::Ivf(_)
+            | Source::VpxIvf(_)
             | Source::Encoded(_)
             | Source::Baked(_) => None,
         }
@@ -70,7 +74,11 @@ impl Source {
     /// remuxkit's own reads
     pub(super) fn holds_one_track(&self) -> bool {
         match self {
-            Source::Adts(_) | Source::BareH264(_) | Source::BareHevc(_) | Source::Ivf(_) => true,
+            Source::Adts(_)
+            | Source::BareH264(_)
+            | Source::BareHevc(_)
+            | Source::Ivf(_)
+            | Source::VpxIvf(_) => true,
             Source::Matroska(_)
             | Source::Mp4(_)
             | Source::Remuxed(_)
@@ -238,6 +246,7 @@ impl Mux {
             | Source::BareH264(_)
             | Source::BareHevc(_)
             | Source::Ivf(_)
+            | Source::VpxIvf(_)
             | Source::Baked(_) => None,
         })
     }
@@ -253,6 +262,7 @@ impl Mux {
             | Source::BareH264(_)
             | Source::BareHevc(_)
             | Source::Ivf(_)
+            | Source::VpxIvf(_)
             | Source::Encoded(_) => None,
         })
     }

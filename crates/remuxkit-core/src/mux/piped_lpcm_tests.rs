@@ -12,7 +12,7 @@ use muxkit::{TrackEntry, id};
 
 use super::piped_tests::{AC3_FRAME, AC3_FRAME_TICKS, ac3_frames, of_track, packets, piped_job};
 use super::tests::{output, run};
-use super::{Mux, MuxError, Source};
+use super::{Mux, Source};
 use crate::testing::{
     BlurayLpcmLayout, LPCM_3_0, LPCM_5_1, LPCM_7_1, LPCM_MONO, LPCM_STEREO, TS_AC3, TS_LPCM,
     TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TS_VC1, TS_VIDEO_STREAM, TsStream, TsUnit,
@@ -265,20 +265,84 @@ fn a_gap_in_bluray_lpcm_ends_the_block_before_it_short_and_counts_anew() {
     }
 }
 
-/// PCM that starts more than 1.5 ms before the end of the PCM before it
-/// fails the job by name. mkvmerge counts anew from it, and writes blocks
-/// over blocks [measured]
-#[test]
-fn bluray_lpcm_that_overlaps_the_pcm_before_it_fails_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let job = lpcm_off_its_count(dir.path(), 16, |n| if n >= 100 { -180 } else { 0 });
+/// The PCM of the output of `job`, the blocks of its first track end to end
+fn pcm_of(job: &Mux) -> Vec<u8> {
+    let blocks = of_track(job, 1).into_iter();
 
-    match run(&job) {
-        Err(MuxError::Failed(reason)) => {
-            assert!(reason.contains("no PCM over other PCM"), "{reason}");
-        }
-        other => panic!("{other:?}"),
+    blocks.flat_map(|(_, bytes)| bytes).collect()
+}
+
+/// The PCM of 16 bits of the 48,000 samples of `lpcm_off_its_count`, but
+/// `left_out` samples from sample `at`
+fn pcm_without(at: usize, left_out: usize) -> Vec<u8> {
+    let after = at + left_out;
+
+    [
+        pcm_written(16, (0, at)),
+        pcm_written(16, (after, 48_000 - after)),
+    ]
+    .concat()
+}
+
+/// PCM that starts more than 1.5 ms before the end of the PCM before it
+/// lies over that PCM. The samples of a packet that lie over it are left
+/// out, and the rest of the packet goes on where it belongs. Each later
+/// packet lies at its own time. A packet that lies whole over the PCM before
+/// it is left out whole. The job warns once, with the count of such packets,
+/// the time of the first, and how long the samples left out last. mkvmerge
+/// counts anew from such a packet, and writes blocks over blocks [measured,
+/// mkvmerge v100].
+///
+/// The packets of 240 samples lie 5 ms apart from 100 ms. From packet 100
+/// on they lie 2 ms early, so packet 100 at 598 ms lies 96 samples over
+/// packet 99, and each later packet follows the one before. From packet 1
+/// on they lie 3 ms early, so packet 1 at 102 ms lies 144 samples over
+/// packet 0. Either way the samples go on by their count in blocks of 40
+/// ms from 100 ms, the last one short
+#[test]
+fn bluray_lpcm_that_overlaps_the_pcm_before_it_is_written_without_what_overlaps() {
+    let cases: [(i64, usize, usize, &str, &str); 2] = [
+        (-180, 100, 96, "0.598 s", "0.002 s in all"),
+        (-270, 1, 144, "0.102 s", "0.003 s in all"),
+    ];
+    for (off, from, left_out, first, length) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let job = lpcm_off_its_count(dir.path(), 16, |n| if n >= from { off } else { 0 });
+
+        let warnings = run(&job).unwrap();
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("1 packet"), "{warnings:?}");
+        assert!(warnings[0].contains(first), "{warnings:?}");
+        assert!(warnings[0].ends_with(length), "{warnings:?}");
+        let pcm = pcm_of(&job);
+        assert!(pcm == pcm_without(from * PACKET_SAMPLES, left_out), "{off}");
+        let times: Vec<Duration> = of_track(&job, 1).iter().map(|(time, _)| *time).collect();
+        let counted: Vec<Duration> = (0..25)
+            .map(|n| Duration::from_millis(100 + 40 * n))
+            .collect();
+        assert_eq!(times, counted, "{off}");
     }
+}
+
+/// From packet 100 on the packets lie 7 ms early: more than one packet of 5
+/// ms. Packet 100 lies whole over packet 99, and is left out. Packet 101
+/// lies 96 samples over packet 99, and its other 144 go on. ffmpeg raises
+/// the time of packet 100 to that of packet 99, as a packet's decode time
+/// does not fall in its stream [measured]. The job warns of the two
+/// packets, and of the 336 samples left out: 7 ms
+#[test]
+fn bluray_lpcm_that_overlaps_by_more_than_a_packet_leaves_out_whole_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = lpcm_off_its_count(dir.path(), 16, |n| if n >= 100 { -630 } else { 0 });
+
+    let warnings = run(&job).unwrap();
+
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("2 packets"), "{warnings:?}");
+    assert!(warnings[0].ends_with("0.007 s in all"), "{warnings:?}");
+    let pcm = pcm_of(&job);
+    assert!(pcm == pcm_without(100 * PACKET_SAMPLES, PACKET_SAMPLES + 96));
 }
 
 /// The ticks of 90 kHz of a frame at 25 frames a second

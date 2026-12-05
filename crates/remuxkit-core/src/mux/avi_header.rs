@@ -8,7 +8,17 @@ use std::path::Path;
 const MOST_HEADER_BYTES: u32 = 16 << 20;
 
 /// The bytes of a chunk's code and size
-const CHUNK_HEAD_BYTES: usize = 8;
+pub(super) const CHUNK_HEAD_BYTES: usize = 8;
+
+/// The most chunks ahead of an AVI file's header list that the read passes
+/// over. A file holds a `JUNK` chunk or a few lists there, or none. The read
+/// of the frames' list for their first pictures stops at as many
+const MOST_CHUNKS_AHEAD: u32 = 256;
+
+/// The most bytes of chunks ahead of an AVI file's header list that the
+/// read passes over. The read of the frames' list for their first pictures
+/// stops at as many
+const MOST_BYTES_AHEAD: u64 = 16 << 20;
 
 /// Where a stream header's dwScale lies, ahead of dwRate. fccType,
 /// fccHandler, dwFlags, wPriority, wLanguage and dwInitialFrames come
@@ -103,9 +113,11 @@ fn stream_of(list: &[u8], frame_period: u32) -> Result<Option<AviStream>, String
 /// whose form's head was read. It is the first list of its type among the
 /// form's chunks. Chunks ahead of it, as `JUNK`, are passed over, as
 /// ffmpeg reads them. Fails at the list of the frames, `movi`, and at the
-/// file's end
+/// file's end. Fails too past `MOST_CHUNKS_AHEAD` chunks ahead of it, and
+/// past `MOST_BYTES_AHEAD` bytes of them
 fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
-    loop {
+    let mut bytes_ahead = 0u64;
+    for _ in 0..=MOST_CHUNKS_AHEAD {
         let mut head = [0; CHUNK_HEAD_BYTES];
         file.read_exact(&mut head)
             .map_err(|_| "it holds no header list")?;
@@ -131,10 +143,22 @@ fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
             }
         }
 
+        bytes_ahead += CHUNK_HEAD_BYTES as u64 + u64::from(size) + u64::from(size % 2);
+        if bytes_ahead > MOST_BYTES_AHEAD {
+            return Err(format!(
+                "it holds more than {} MiB of chunks ahead of its header list",
+                MOST_BYTES_AHEAD >> 20
+            ));
+        }
+
         let skipped = i64::try_from(skipped).unwrap_or(i64::MAX);
         file.seek(SeekFrom::Current(skipped))
             .map_err(|error| error.to_string())?;
     }
+
+    Err(format!(
+        "it holds more than {MOST_CHUNKS_AHEAD} chunks ahead of its header list"
+    ))
 }
 
 /// The streams of the AVI file at `path`, in the order of its header list
@@ -142,7 +166,13 @@ fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
 /// file's head does not read so
 pub(super) fn avi_streams(path: &Path) -> Result<Vec<AviStream>, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut file = BufReader::new(file);
+
+    avi_streams_of(&mut BufReader::new(file))
+}
+
+/// The streams of the AVI file read from `file` from its start, as
+/// `avi_streams` gives them. The read stops at the header list's end
+pub(super) fn avi_streams_of(file: &mut (impl Read + Seek)) -> Result<Vec<AviStream>, String> {
     let mut form = [0; 12];
     file.read_exact(&mut form)
         .map_err(|_| "it is cut short ahead of its header list")?;
@@ -150,7 +180,7 @@ pub(super) fn avi_streams(path: &Path) -> Result<Vec<AviStream>, String> {
         return Err("it is no RIFF form of AVI".to_owned());
     }
 
-    let list = header_list(&mut file)?;
+    let list = header_list(file)?;
     let chunks = chunks_of(&list);
     // the main header's first field is dwMicroSecPerFrame
     let main = chunks.iter().find(|chunk| &chunk.code == b"avih");

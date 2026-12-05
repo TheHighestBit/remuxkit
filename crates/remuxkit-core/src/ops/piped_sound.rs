@@ -55,6 +55,19 @@ pub(super) fn frames_countable(probe: &MediaInfo, common: &TrackCommon) -> bool 
     !FRAME_LENGTH_IN_THE_HEADER.contains(&codec) || audio.first_frame.is_some()
 }
 
+/// Whether `common`, a track of the file of `probe`, is a sound track whose
+/// sample rate ffprobe gives as 0. ffmpeg's Matroska muxer refuses such a
+/// track before its first packet: "sample rate not set" [measured, ffmpeg
+/// n8.1]. ffprobe gives a program stream's sound that starts past the part
+/// of the file ffmpeg reads to find the tracks so, and a transport stream's
+/// sound of no packet [measured]
+pub(super) fn rate_unknown(probe: &MediaInfo, common: &TrackCommon) -> bool {
+    match sound_track(probe, common) {
+        Some(Track::Audio(audio)) => audio.sample_rate == Some(0),
+        _ => false,
+    }
+}
+
 /// Whether the probe read the start of `common`, a track of the file of
 /// `probe`, and found no whole frame of its codec there, where the read of
 /// ffmpeg's stream does not take such a start.

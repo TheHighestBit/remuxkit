@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::piped_sound::FLAC_MARKER;
+use super::piped_sound::{FLAC_MARKER, flac_stream_info};
 
 /// The types of FLAC metadata block that mkvmerge leaves out of a FLAC
 /// track's CodecPrivate: PADDING and PICTURE (`src/input/r_flac.cpp`)
@@ -67,6 +67,15 @@ pub(super) fn flac_codec_private_of_file(path: &Path) -> Option<Vec<u8>> {
 
     // the first block is the STREAMINFO
     (private.get(FLAC_MARKER.len()) == Some(&0)).then_some(private)
+}
+
+/// The sample rate that the STREAMINFO of the FLAC file at `path` states,
+/// read as the mux reads the file's header (`flac_codec_private_of_file`).
+/// `None` for a file whose header does not read
+pub(crate) fn flac_stated_rate_of_file(path: &Path) -> Option<u64> {
+    let private = flac_codec_private_of_file(path)?;
+
+    flac_stream_info(&private).map(|(_, _, rate)| rate)
 }
 
 /// The file at `path`, opened, and read up to the end of the ID3v2 tag it

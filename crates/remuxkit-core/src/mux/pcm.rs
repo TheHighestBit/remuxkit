@@ -49,6 +49,27 @@ pub(super) struct PcmBlocks {
     timed: bool,
     /// Whether the PCM held goes out as a short block (`end_held_behind`)
     ended_short: bool,
+    /// The bytes of the PCM taken next that lie over the PCM taken before.
+    /// They are left out
+    overlapping_bytes: usize,
+    /// The packets of PCM that lay over the PCM taken before them, and the
+    /// time of the first. Each is told once (`take_overlaps`)
+    overlaps: Option<(u64, Duration)>,
+    /// The bytes of PCM that `take` left out since the overlaps were last
+    /// told
+    bytes_left_out: u64,
+}
+
+/// The PCM that lay over the PCM taken before it, as `PcmBlocks::take_overlaps`
+/// tells it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Overlaps {
+    /// The packets that lay over the PCM before them
+    pub(super) packets: u64,
+    /// The time of the first of them
+    pub(super) first: Duration,
+    /// How long the samples left out of them last, in all
+    pub(super) left_out: Duration,
 }
 
 impl PcmBlocks {
@@ -67,6 +88,9 @@ impl PcmBlocks {
             given_bytes: 0,
             timed: false,
             ended_short: false,
+            overlapping_bytes: 0,
+            overlaps: None,
+            bytes_left_out: 0,
         })
     }
 
@@ -104,31 +128,57 @@ impl PcmBlocks {
     /// `time`, cut down to a whole one, and starts each block from them
     /// (`src/output/p_pcm.cpp`).
     ///
-    /// Other PCM goes on with the count. `Err` holds how far off it lies,
-    /// where that is more than `COUNTED_ON_WITHIN` from the end of the PCM
-    /// before it. Such PCM overlaps the PCM before it, or follows a gap with
-    /// PCM held (`end_before_a_gap`)
-    pub(super) fn time_next(&mut self, time: Duration) -> Result<(), Duration> {
+    /// Other PCM goes on with the count. So does PCM that follows a gap
+    /// while PCM is held. The read ends the PCM held ahead of a gap first
+    /// (`end_before_a_gap`).
+    ///
+    /// PCM that starts more than `COUNTED_ON_WITHIN` before the end of the
+    /// PCM taken before it lies over that PCM. The samples that lie over it
+    /// are left out of what `take` takes next, to the nearest whole sample.
+    /// The rest of it goes on with the count, where it belongs. PCM that
+    /// lies whole over the PCM before it is left out whole. mkvmerge counts
+    /// anew from such PCM, and writes blocks over the blocks before them
+    /// [measured, mkvmerge v100]
+    pub(super) fn time_next(&mut self, time: Duration) {
         let held = ((self.held.len() - self.given_bytes) / self.sample_bytes) as u64;
         let ends = Duration::from_nanos(self.nanos(self.given + held));
         let off = time.abs_diff(ends);
         let first = !self.timed;
         self.timed = true;
+        self.overlapping_bytes = 0;
         let within = match first {
             true => COUNTED_FROM_0_WITHIN,
             false => COUNTED_ON_WITHIN,
         };
-        if off <= within {
-            return Ok(());
+        if off <= within || (!first && held > 0 && time > ends) {
+            return;
         }
-        if !first && (time < ends || held > 0) {
-            return Err(off);
+        if !first && time < ends {
+            let nanos = u128::from(NANOS_PER_SECOND);
+            let samples = (off.as_nanos() * u128::from(self.rate) + nanos / 2) / nanos;
+            let samples = usize::try_from(samples).unwrap_or(usize::MAX);
+            self.overlapping_bytes = samples.saturating_mul(self.sample_bytes);
+            let (packets, _) = self.overlaps.get_or_insert((0, time));
+            *packets += 1;
+            return;
         }
 
         let nanos = u128::from(NANOS_PER_SECOND);
         self.given = (time.as_nanos() * u128::from(self.rate) / nanos) as u64;
+    }
 
-        Ok(())
+    /// The packets of PCM that lay over the PCM before them since the last
+    /// call, the time of the first, and how long the samples that `take`
+    /// left out of them last. `None` where none did
+    pub(super) fn take_overlaps(&mut self) -> Option<Overlaps> {
+        let (packets, first) = self.overlaps.take()?;
+        let samples = std::mem::take(&mut self.bytes_left_out) / self.sample_bytes as u64;
+
+        Some(Overlaps {
+            packets,
+            first,
+            left_out: Duration::from_nanos(self.nanos(samples)),
+        })
     }
 
     /// `samples` of each channel in nanoseconds, cut down to a whole one
@@ -141,11 +191,15 @@ impl PcmBlocks {
         self.nanos(self.block_samples)
     }
 
-    /// Takes `pcm`, which follows what came before
+    /// Takes `pcm`, which follows what came before. Its bytes that lie over
+    /// the PCM taken before are left out (`time_next`)
     pub(super) fn take(&mut self, pcm: &[u8]) {
         self.held.drain(..self.given_bytes);
         self.given_bytes = 0;
-        self.held.extend_from_slice(pcm);
+        let left_out = self.overlapping_bytes.min(pcm.len());
+        self.overlapping_bytes -= left_out;
+        self.bytes_left_out += left_out as u64;
+        self.held.extend_from_slice(&pcm[left_out..]);
     }
 
     /// The bytes of the next block: a whole block, or at `the_end` what is

@@ -26,11 +26,63 @@ const AVI_PICTURES: [(&str, AviPicture); 3] = [
     ("h264", AviPicture::H264),
 ];
 
+/// The bytes of a BITMAPINFOHEADER. The entry of Video for Windows is made
+/// of the stream format that starts with one
+const BITMAPINFOHEADER_BYTES: u32 = 40;
+
+/// The pic_order_cnt_type of H.264 that remuxkit's framer does not read
+const ORDER_COUNT_TYPE_1: u8 = 1;
+
 /// Whether `probe` is the probe of an AVI file
 fn is_avi(probe: &MediaInfo) -> bool {
     let names = probe.container.format.as_deref().unwrap_or_default();
 
     names.split(',').any(|name| name == AVI)
+}
+
+/// Whether the read takes `common`, a track of the file of `probe`, by what
+/// the probe read of the file's header list and of the track's first
+/// chunks. Only a picture of an AVI file whose codec `AVI_PICTURES` names
+/// is held to it.
+///
+/// The read takes a picture that the header states as a picture, with a
+/// frame rate. It makes the entry of Video for Windows and of DivX 3 of the
+/// stream format, which holds a BITMAPINFOHEADER at the least. remuxkit's
+/// framer reads no SPS of picture order count type 1, and no picture coded
+/// as a field. So the read takes no H.264 whose first SPS is of type 1, or
+/// whose first picture is a field. An SPS that allows fields is no bar,
+/// where the pictures are frames
+pub(super) fn avi_picture_read(probe: &MediaInfo, common: &TrackCommon) -> bool {
+    let of_codec = AVI_PICTURES
+        .iter()
+        .find(|(codec, _)| *codec == common.codec);
+    let video = matches!(
+        probe.track(common.index.into()),
+        Some((TrackKind::Video, _))
+    );
+    let Some((_, picture)) = of_codec.filter(|_| video && is_avi(probe)) else {
+        return true;
+    };
+    let streams = probe.container.avi_streams.as_deref();
+    let index = usize::try_from(common.index).ok();
+    let Some(stream) = streams
+        .zip(index)
+        .and_then(|(streams, index)| streams.get(index))
+    else {
+        return false;
+    };
+    if !stream.picture || !stream.frame_rate {
+        return false;
+    }
+
+    match picture {
+        AviPicture::VideoForWindows | AviPicture::DivX3 => {
+            stream.format_bytes >= BITMAPINFOHEADER_BYTES
+        }
+        AviPicture::H264 => stream.h264.is_none_or(|h264| {
+            h264.pic_order_cnt_type != Some(ORDER_COUNT_TYPE_1) && !h264.first_picture_a_field
+        }),
+    }
 }
 
 /// The picture streams that `spec` keeps of file `source`, an AVI file

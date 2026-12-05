@@ -33,7 +33,11 @@ mod gpu_encode_tests;
 pub(crate) mod graph;
 mod ivf;
 #[cfg(test)]
+mod ivf_order_tests;
+#[cfg(test)]
 mod ivf_tests;
+#[cfg(test)]
+mod ivf_vpx_job_tests;
 mod mkvmerge_move;
 #[cfg(test)]
 mod mkvmerge_move_tests;
@@ -93,6 +97,8 @@ mod piped_dovi;
 mod piped_dovi_tests;
 #[cfg(test)]
 mod piped_encodes_tests;
+#[cfg(test)]
+mod piped_foretold_tests;
 #[cfg(test)]
 mod piped_kinds_tests;
 #[cfg(test)]

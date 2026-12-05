@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::colour_names::sample_position_name;
@@ -8,10 +8,12 @@ use super::{
     some_values,
 };
 use crate::dovi::{
-    Av1TrackStart, Av1c, IvfReader, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, ObuMetadata,
-    TemporalUnit, TypedMetadata, av1_unit_rpu, dense_on_steps, frame_rate_with_fewest_empty_steps,
-    is_scalable_unit, obus, read_av1_track_start, sequence_facts, whole_ivf_frame_times,
+    Av1TrackStart, Av1c, IvfFramePlace, IvfHeader, IvfReader, METADATA_TYPE_HDR_CLL,
+    METADATA_TYPE_HDR_MDCV, ObuMetadata, TemporalUnit, TypedMetadata, av1_unit_rpu, dense_on_steps,
+    frame_rate_with_fewest_empty_steps, is_scalable_unit, obus, read_av1_track_start,
+    sequence_facts,
 };
+use crate::mux::{VpxCodec, ivf_frame_follows, ivf_frame_nanos};
 use crate::static_hdr10::{
     AV1_CHROMATICITY_STEPS_PER_UNIT, AV1_FLOOR_STEPS_PER_NIT, AV1_PEAK_STEPS_PER_NIT,
 };
@@ -200,9 +202,145 @@ fn mastering_display(metadata: ObuMetadata) -> Option<(MasteringPrimaries, f64, 
     ))
 }
 
-/// The frame rate and the length of the track of the IVF file `input`, by
-/// its frames' times. `probed` is the frame rate ffprobe reads. It stays
-/// where the frames lie one per step of the header's rate
+/// The frame rate and the length of the track of the IVF file `input`
+/// (`frame_rate_and_length`). `None` for a file that cannot be read too
+#[cfg(test)]
+pub(crate) fn ivf_frame_rate_and_length(
+    input: &Path,
+    probed: Option<Rational>,
+) -> Option<(Option<Rational>, f64)> {
+    let (header, steps) = crate::dovi::whole_ivf_frame_times(input).ok()?;
+
+    frame_rate_and_length(header, &steps, probed)
+}
+
+/// `frame_rate_and_length` of the IVF file `input` of VP8, by the frames
+/// that show a picture alone. libvpx times a frame that shows none, an
+/// alternate reference frame, one tick after the frame ahead of it
+/// [measured: libvpx under 1/1000 and 1/90000]. That tick lies off the
+/// steps of the frames' rate under a time base. Each frame is read whole
+pub(crate) fn vp8_frame_rate_and_length(
+    input: &Path,
+    probed: Option<Rational>,
+) -> Option<(Option<Rational>, f64)> {
+    let file = File::open(input).ok()?;
+    let (mut reader, _) = IvfReader::of_any_codec(BufReader::new(file)).ok()?;
+    let mut steps = Vec::new();
+    // a last frame that the file ends inside does not count
+    while let Ok(Some(frame)) = reader.next_frame() {
+        if VpxCodec::Vp8.frame_header(&frame.unit).shown {
+            steps.push(frame.time);
+        }
+    }
+
+    frame_rate_and_length(reader.header(), &steps, probed)
+}
+
+/// The first frame of the IVF file `input`, counted from 1, on which
+/// remuxkit's IVF reader fails for its time: one that does not follow the
+/// frame ahead of it (`mux::ivf_frame_follows`). `frames` are the frames
+/// the file holds whole, under `header`. The reader times them by the
+/// track's frame rate `frame_rate` (`mux::ivf_frame_nanos`).
+///
+/// Every frame of AV1 shows a picture. A frame of `vpx` at the time of the
+/// frame ahead of it is read, and so is that frame, for whether each shows
+/// one. `None` where every frame follows the frame ahead of it. `None` too
+/// where a frame's time does not fit 64 bits, which
+/// `ivf_frame_time_too_large` finds, and where a frame cannot be read
+pub(crate) fn ivf_frame_out_of_order(
+    input: &Path,
+    vpx: Option<VpxCodec>,
+    header: IvfHeader,
+    frames: &[IvfFramePlace],
+    frame_rate: Option<(u32, u32)>,
+) -> Option<u64> {
+    let mut file = None;
+    let mut shows_a_picture = |frame: &IvfFramePlace| match vpx {
+        None => Some(true),
+        Some(codec) => {
+            let file = match &mut file {
+                Some(file) => file,
+                None => file.insert(File::open(input).ok()?),
+            };
+            let bytes = frame_bytes(file, frame).ok()?;
+            Some(codec.frame_header(&bytes).shown)
+        }
+    };
+    let mut ahead: Option<(u64, &IvfFramePlace)> = None;
+    for (place, frame) in (1..).zip(frames) {
+        let time = ivf_frame_nanos(header, frame_rate, frame.time)?;
+        if let Some((ahead_time, ahead_frame)) = ahead {
+            let follows = match time == ahead_time {
+                true => {
+                    let shown = shows_a_picture(frame)?;
+                    ivf_frame_follows(time, shown, ahead_time, shows_a_picture(ahead_frame)?)
+                }
+                false => ivf_frame_follows(time, true, ahead_time, true),
+            };
+            if !follows {
+                return Some(place);
+            }
+        }
+
+        ahead = Some((time, frame));
+    }
+
+    None
+}
+
+/// The first frame of an IVF file under `header`, counted from 1, whose
+/// time does not fit 64 bits of nanoseconds. remuxkit's IVF reader fails on
+/// such a frame. `frames` are the frames the file holds whole. The reader
+/// times them by the track's frame rate `frame_rate`
+/// (`mux::ivf_frame_nanos`). `None` where every time fits, and where the
+/// header names no rate
+pub(crate) fn ivf_frame_time_too_large(
+    header: IvfHeader,
+    frames: &[IvfFramePlace],
+    frame_rate: Option<(u32, u32)>,
+) -> Option<u64> {
+    if header.rate == 0 {
+        return None;
+    }
+
+    let fits = |frame: &IvfFramePlace| ivf_frame_nanos(header, frame_rate, frame.time).is_some();
+    let ahead = frames.iter().position(|frame| !fits(frame))?;
+
+    Some(ahead as u64 + 1)
+}
+
+/// Whether the IVF file `input` of `codec` states no picture size that
+/// remuxkit's IVF reader takes for certain: its header states a side of 0,
+/// and `first`, the first frame it holds whole, is no key frame that states
+/// a size. The reader takes the size of the first key frame of the file,
+/// which may lie later
+pub(crate) fn vpx_ivf_size_unstated(
+    input: &Path,
+    codec: VpxCodec,
+    header: IvfHeader,
+    first: Option<&IvfFramePlace>,
+) -> bool {
+    if header.width > 0 && header.height > 0 {
+        return false;
+    }
+
+    let first = first.and_then(|frame| frame_bytes(&mut File::open(input).ok()?, frame).ok());
+
+    first.is_none_or(|bytes| codec.frame_header(&bytes).stream.is_none())
+}
+
+/// The bytes of `frame`, a frame of the IVF file `file`
+fn frame_bytes(file: &mut File, frame: &IvfFramePlace) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; frame.size];
+    file.seek(SeekFrom::Start(frame.at))?;
+    file.read_exact(&mut bytes)?;
+
+    Ok(bytes)
+}
+
+/// The frame rate and the length of a track of frames at `steps` of the
+/// rate of `header`, an IVF file's. `probed` is the frame rate ffprobe
+/// reads. It stays where the frames lie one per step of the header's rate
 /// (`dense_on_steps`). Frames that leave more steps empty may lie under a
 /// time base, such as the 1000/1 of ffmpeg's IVF of a Matroska track.
 /// ffprobe reads the header's rate as such a file's frame rate, or a rate
@@ -216,16 +354,14 @@ fn mastering_display(metadata: ObuMetadata) -> Option<(MasteringPrimaries, f64, 
 /// The length runs from the earliest frame to the latest, and one frame
 /// more. A frame lasts a frame of the track's rate, else a step of the
 /// header's rate. The times count steps of the header's rate whatever the
-/// codec. A last frame that the file ends inside does not count. `None` for
-/// a file that cannot be read, for one without frames, and for a header
-/// that names no rate
-pub(crate) fn ivf_frame_rate_and_length(
-    input: &Path,
+/// codec. `None` without frames, and for a header that names no rate
+pub(crate) fn frame_rate_and_length(
+    header: IvfHeader,
+    steps: &[u64],
     probed: Option<Rational>,
 ) -> Option<(Option<Rational>, f64)> {
-    let (header, steps) = whole_ivf_frame_times(input).ok()?;
     let (earliest, latest) = (*steps.iter().min()?, *steps.iter().max()?);
-    let frame_rate = match dense_on_steps(&steps) {
+    let frame_rate = match dense_on_steps(steps) {
         true => probed,
         false => {
             let nanos: Option<Vec<u64>> = (steps.iter())
@@ -265,6 +401,7 @@ fn big_endian<const BYTES: usize, const N: usize>(data: &[u8]) -> Option<[u32; N
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dovi::whole_ivf_frames;
     use crate::dovi::{
         IvfHeader, ObuBuf, TemporalUnitBuf, av1c, delimiter, rpu_info, scalable_shown, shown,
         static_hdr10_obus, unit,
@@ -274,6 +411,10 @@ mod tests {
     use crate::static_hdr10::tests::{P3_1000, P3_1000_HDR10};
     use crate::testing::av1::{IVF_HEADER, hdr10plus_obu, matroska_av1, rpu_obu, write_ivf_at};
     use crate::testing::rpu_nal;
+    use crate::testing::{
+        VP9_8_BIT_420, vp8_inter_frame, vp8_key_frame, vp9_inter_frame, vp9_key_frame,
+        vp9_superframe, vpx_ivf,
+    };
 
     /// The metadata OBU of `P3_1000`, as av1_qsv and SVT-AV1 write it
     fn p3_1000() -> ObuBuf {
@@ -518,5 +659,158 @@ mod tests {
         };
         let film = read(doubled, &[0, 2, 4, 6], fps(48000, 1001));
         assert_eq!(near(film, 4.0 * 1001.0 / 24000.0), fps(24000, 1001));
+    }
+
+    /// libvpx times a VP8 frame that shows no picture, an alternate
+    /// reference frame, one tick after the frame ahead of it [measured:
+    /// libvpx under 1/1000]. Such a frame lies off the steps of the rate of
+    /// the frames that show one, and the frames together fit no rate. The
+    /// frames that show a picture give the frame rate and the length
+    #[test]
+    fn the_frame_rate_of_vp8_is_the_one_of_its_frames_that_show_a_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let frames = [
+            (0, vp8_key_frame((64, 48))),
+            (1, vp8_inter_frame(false)),
+            (40, vp8_inter_frame(true)),
+            (80, vp8_inter_frame(true)),
+            (120, vp8_inter_frame(true)),
+        ];
+        std::fs::write(&path, vpx_ivf(b"VP80", (64, 48), (1000, 1), &frames)).unwrap();
+
+        let (every_frame, _) = ivf_frame_rate_and_length(&path, fps(1000, 1)).unwrap();
+        assert_eq!(every_frame, None);
+        let (shown, secs) = vp8_frame_rate_and_length(&path, fps(1000, 1)).unwrap();
+        assert_eq!(shown, fps(25, 1));
+        assert!((secs - 0.16).abs() < 1e-9, "{secs} s");
+    }
+
+    /// The first frame, counted from 1, of the IVF file `path`, written of
+    /// `frames` under a header of `rate`, on which remuxkit's IVF reader
+    /// fails for its time. The file is of `vpx`, else of AV1. The track's
+    /// frame rate is 24 fps
+    fn first_out_of_order(
+        path: &Path,
+        vpx: Option<VpxCodec>,
+        rate: (u32, u32),
+        frames: &[(u64, Vec<u8>)],
+    ) -> Option<u64> {
+        let fourcc = match vpx {
+            Some(VpxCodec::Vp8) => b"VP80",
+            Some(VpxCodec::Vp9) => b"VP90",
+            None => b"AV01",
+        };
+        std::fs::write(path, vpx_ivf(fourcc, (64, 48), rate, frames)).unwrap();
+        let (header, places) = whole_ivf_frames(path).unwrap();
+
+        ivf_frame_out_of_order(path, vpx, header, &places, Some((24, 1)))
+    }
+
+    /// The probe finds the first frame on which remuxkit's IVF reader fails
+    /// for its time, as the reader times the frames: one before the time of
+    /// the frame ahead of it, or at that time. Every frame of AV1 shows a
+    /// picture. Under a header of more than 10^9 steps a second, the reader
+    /// counts steps 1 and 2 as 1 ns each, and so as one time
+    #[test]
+    fn the_first_frame_of_av1_that_does_not_follow_the_frame_ahead_of_it_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let at = |steps: &[u64]| -> Vec<(u64, Vec<u8>)> {
+            steps.iter().map(|&step| (step, frame())).collect()
+        };
+
+        assert_eq!(
+            first_out_of_order(&path, None, (24, 1), &at(&[0, 1, 2, 3])),
+            None
+        );
+        let tie = first_out_of_order(&path, None, (24, 1), &at(&[0, 1, 1, 2]));
+        assert_eq!(tie, Some(3));
+        let back = first_out_of_order(&path, None, (24, 1), &at(&[0, 2, 1, 3]));
+        assert_eq!(back, Some(3));
+        let half_nanos = (2_000_000_000, 1);
+        let one_nanosecond = first_out_of_order(&path, None, half_nanos, &at(&[0, 1, 2]));
+        assert_eq!(one_nanosecond, Some(3));
+    }
+
+    /// The probe finds the first frame whose time does not fit 64 bits of
+    /// nanoseconds, on which remuxkit's IVF reader fails. 2^40 steps of a
+    /// 30th of a second are 1,161 years, and 64 bits of nanoseconds hold 584
+    #[test]
+    fn the_first_frame_at_a_time_too_large_for_the_reader_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let far = 1 << 40;
+        let frames: Vec<(u64, Vec<u8>)> = ([0, 1, far, far + 1].iter())
+            .map(|&step| (step, frame()))
+            .collect();
+        std::fs::write(&path, vpx_ivf(b"AV01", (64, 48), (30, 1), &frames)).unwrap();
+        let (header, places) = whole_ivf_frames(&path).unwrap();
+        let rate = Some((30, 1));
+
+        assert_eq!(ivf_frame_time_too_large(header, &places, rate), Some(3));
+        assert_eq!(ivf_frame_time_too_large(header, &places[..2], rate), None);
+    }
+
+    /// Two frames of VP8 or VP9 at one time pass where one of them shows no
+    /// picture, as the reader takes them. A VP9 superframe shows one where
+    /// a frame of it does. A frame before the time of the frame ahead of it
+    /// is found whatever it shows
+    #[test]
+    fn a_frame_of_vp8_or_vp9_that_shows_no_picture_may_share_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let vp8 = Some(VpxCodec::Vp8);
+        let (key, hidden, shown) = (
+            vp8_key_frame((64, 48)),
+            vp8_inter_frame(false),
+            vp8_inter_frame(true),
+        );
+        let ivf = |frames: &[(u64, Vec<u8>)]| first_out_of_order(&path, vp8, (30, 1), frames);
+
+        let hidden_ahead = [
+            (0, key.clone()),
+            (1, hidden.clone()),
+            (1, shown.clone()),
+            (2, shown.clone()),
+        ];
+        assert_eq!(ivf(&hidden_ahead), None);
+        let hidden_after = [(0, key.clone()), (1, shown.clone()), (1, hidden.clone())];
+        assert_eq!(ivf(&hidden_after), None);
+        let both_shown = [(0, key.clone()), (1, shown.clone()), (1, shown.clone())];
+        assert_eq!(ivf(&both_shown), Some(3));
+        let back = [(0, key), (2, hidden), (1, shown)];
+        assert_eq!(ivf(&back), Some(3));
+
+        let vp9 = Some(VpxCodec::Vp9);
+        let key = vp9_key_frame(VP9_8_BIT_420, (64, 48));
+        let superframe = vp9_superframe(&[vp9_inter_frame(0, false), vp9_inter_frame(0, true)]);
+        let shown = vp9_inter_frame(0, true);
+        let frames = [(0, key.clone()), (1, superframe), (1, shown.clone())];
+        assert_eq!(first_out_of_order(&path, vp9, (30, 1), &frames), Some(3));
+        let frames = [(0, key), (1, vp9_inter_frame(0, false)), (1, shown)];
+        assert_eq!(first_out_of_order(&path, vp9, (30, 1), &frames), None);
+    }
+
+    /// A file of VP8 or VP9 states no size that the reader takes for
+    /// certain where its header states a side of 0 and its first frame is
+    /// no key frame that states one. A key frame later in the file does not
+    /// count
+    #[test]
+    fn a_header_of_no_size_needs_a_first_frame_that_states_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let unstated = |size: (u16, u16), frames: &[(u64, Vec<u8>)]| {
+            std::fs::write(&path, vpx_ivf(b"VP80", size, (30, 1), frames)).unwrap();
+            let (header, places) = whole_ivf_frames(&path).unwrap();
+            vpx_ivf_size_unstated(&path, VpxCodec::Vp8, header, places.first())
+        };
+        let (key, inter) = (vp8_key_frame((64, 48)), vp8_inter_frame(true));
+
+        assert!(!unstated((0, 0), &[(0, key.clone()), (1, inter.clone())]));
+        assert!(!unstated((64, 48), &[(0, inter.clone()), (1, key.clone())]));
+        assert!(unstated((0, 48), &[(0, inter.clone()), (1, key)]));
+        assert!(unstated((64, 0), &[(0, inter)]));
+        assert!(unstated((0, 0), &[]));
     }
 }

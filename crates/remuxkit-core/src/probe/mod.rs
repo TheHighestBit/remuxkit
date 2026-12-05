@@ -1,5 +1,6 @@
 mod audio_facts;
 mod av1;
+mod avi_head;
 mod coded_headers;
 pub(crate) mod colour_names;
 mod convert;
@@ -66,6 +67,7 @@ pub(crate) use mp4_covers::mp4_cover_images;
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
+use avi_head::read_avi_head;
 pub(crate) use convert::pix_fmt_bit_depth;
 use first_packets::read_first_packets;
 use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
@@ -74,7 +76,9 @@ pub(crate) use ogg_comments::{Comment, comments_of_header};
 pub(crate) use ogg_pages::first_packets_of_file;
 use ogg_pages::read_ogg_facts;
 pub(crate) use sound_file_extras::end_tags_of_file;
-use sound_file_extras::{has_correction_file, read_end_tag, read_end_tag_bytes};
+use sound_file_extras::{
+    has_correction_file, read_end_tag, read_end_tag_bytes, read_flac_rate_unstated,
+};
 use text_encoding::read_text_facts;
 pub(crate) use text_encoding::subtitle_text_of;
 pub(crate) use text_for_ffmpeg::text_for_ffmpeg;
@@ -85,8 +89,9 @@ use muxkit::Identity;
 use serde::Deserialize;
 
 use crate::backends::{ffmpeg, ffprobe, mkvmerge};
-use crate::dovi::{self, HevcStart, StreamFormat};
+use crate::dovi::{self, HevcStart, StreamFormat, frame_rate_fraction, whole_ivf_frames};
 use crate::error::{Error, ProbeError};
+use crate::mux::VpxCodec;
 use crate::spec::{PictureCrop, VideoCodec};
 use crate::tools::Tools;
 
@@ -225,7 +230,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     // `read_track_starts` does not read
     attach_track_starts(&mut info.tracks, mp4_starts);
     if info.container.is_ivf() {
-        set_ivf_frame_rate_and_length_from_frame_times(input, &mut info).await;
+        set_ivf_facts_from_its_frames(input, &mut info).await;
     }
     let text = read_text_facts(input, &info.container).await;
     info.container.text_encoding = text.encoding;
@@ -236,6 +241,8 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     info.container.correction_file = has_correction_file(input, &info.container).await;
     audio_facts::read_bare_truehd_start(&mut info, input).await;
     info.container.h264_first_sps = read_h264_first_sps(input, &info.container).await;
+    info.container.avi_streams = read_avi_head(input, &info).await;
+    info.container.flac_rate_unstated = read_flac_rate_unstated(input, &info.container).await;
     // the planner takes an Ogg file of one track alone
     if info.tracks.len() == 1 {
         info.container.ogg = read_ogg_facts(input, &info.container).await;
@@ -250,21 +257,42 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
 /// times give, and the bit rate its size has over that length. ffprobe
 /// counts the frames in steps of the header's rate, which need not be the
 /// frames' own: ffmpeg's IVF of a Matroska track has a header of 1000/1
-/// (`av1::ivf_frame_rate_and_length`). A file that cannot be read keeps
-/// ffprobe's values
-async fn set_ivf_frame_rate_and_length_from_frame_times(input: &Path, info: &mut MediaInfo) {
-    let probed = (info.tracks.iter())
-        .find_map(|track| match track {
-            Track::Video(video) => Some(video.frame_rate),
-            _ => None,
-        })
-        .flatten();
-    let input = input.to_owned();
-    let read = tokio::task::spawn_blocking(move || av1::ivf_frame_rate_and_length(&input, probed));
-    let Ok(Some((frame_rate, secs))) = read.await else {
+/// (`av1::frame_rate_and_length`). A file of VP8 whose frames' times give
+/// no frame rate gets the one of its frames that show a picture
+/// (`av1::vp8_frame_rate_and_length`). A file whose frames' times do not
+/// read keeps ffprobe's values. `ContainerInfo::ivf_frames_timed` says
+/// whether they read.
+///
+/// The read of the frames tells on which frame remuxkit's IVF reader fails
+/// for its time, at the frame rate given here
+/// (`ContainerInfo::ivf_frame_out_of_order`,
+/// `ContainerInfo::ivf_frame_time_too_large`). It tells too whether a file
+/// of VP8 or VP9 states no picture size that the reader takes for certain
+/// (`ContainerInfo::ivf_size_unstated`)
+async fn set_ivf_facts_from_its_frames(input: &Path, info: &mut MediaInfo) {
+    let video = info.tracks.iter().find_map(|track| match track {
+        Track::Video(video) => Some(video),
+        _ => None,
+    });
+    let probed = video.and_then(|video| video.frame_rate);
+    let vpx = video.and_then(|video| VpxCodec::of(&video.common.codec));
+    let path = input.to_owned();
+    let read = tokio::task::spawn_blocking(move || {
+        let (header, frames) = whole_ivf_frames(&path).ok()?;
+        let steps: Vec<u64> = frames.iter().map(|frame| frame.time).collect();
+        let read = av1::frame_rate_and_length(header, &steps, probed)?;
+        let shown = (vpx == Some(VpxCodec::Vp8) && read.0.is_none())
+            .then(|| av1::vp8_frame_rate_and_length(&path, probed))
+            .flatten()
+            .filter(|(frame_rate, _)| frame_rate.is_some());
+
+        Some((header, frames, shown.unwrap_or(read)))
+    });
+    let Ok(Some((header, frames, (frame_rate, secs)))) = read.await else {
         return;
     };
 
+    info.container.ivf_frames_timed = true;
     let bit_rate =
         (info.container.size_bytes).map(|size| (size as f64 * 8.0 / secs).round() as u64);
     info.container.duration_secs = Some(secs);
@@ -274,6 +302,27 @@ async fn set_ivf_frame_rate_and_length_from_frame_times(input: &Path, info: &mut
             video.frame_rate = frame_rate;
             video.common.duration_secs = Some(secs);
         }
+    }
+
+    // the plan gives the reader the track's frame rate as this fraction
+    let video = info.tracks.iter().find_map(|track| match track {
+        Track::Video(video) => Some(video),
+        _ => None,
+    });
+    let frame_rate = video.and_then(|video| frame_rate_fraction(video));
+    let path = input.to_owned();
+    let read = tokio::task::spawn_blocking(move || {
+        let out_of_order = av1::ivf_frame_out_of_order(&path, vpx, header, &frames, frame_rate);
+        let too_large = av1::ivf_frame_time_too_large(header, &frames, frame_rate);
+        let unstated = vpx
+            .is_some_and(|codec| av1::vpx_ivf_size_unstated(&path, codec, header, frames.first()));
+
+        (out_of_order, too_large, unstated)
+    });
+    if let Ok((out_of_order, too_large, unstated)) = read.await {
+        info.container.ivf_frame_out_of_order = out_of_order;
+        info.container.ivf_frame_time_too_large = too_large;
+        info.container.ivf_size_unstated = unstated;
     }
 }
 

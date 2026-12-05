@@ -52,7 +52,7 @@ pub(super) struct AviH264 {
 /// it, which stood ahead of the next start code [measured]. Such a byte is
 /// no part of the set (H.264, B.1.2), and mkvmerge's record holds none. A
 /// set's last byte holds its stop bit, and so is never 0
-fn units_of_record(record: &[u8]) -> Option<(usize, Vec<&[u8]>)> {
+pub(super) fn units_of_record(record: &[u8]) -> Option<(usize, Vec<&[u8]>)> {
     let length_bytes = usize::from(*record.get(4)? & 0x03) + 1;
     let mut units = Vec::new();
     let mut at = 5;

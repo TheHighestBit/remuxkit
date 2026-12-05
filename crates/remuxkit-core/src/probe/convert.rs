@@ -34,6 +34,11 @@ impl From<RawFormat> for ContainerInfo {
             correction_file: false,
             // from the probe's own read of a bare H.264 stream, set later
             h264_first_sps: None,
+            // from the probe's own read of an AVI file's head, set later
+            avi_streams: None,
+            // from the probe's own read of a FLAC file's STREAMINFO, set
+            // later
+            flac_rate_unstated: false,
             // from the streams, set later
             attached_pictures: false,
             // from the probe's own read of an Ogg file, set later
@@ -41,6 +46,11 @@ impl From<RawFormat> for ContainerInfo {
             // from the probe's own read of a bare MPEG-1 or MPEG-2 video
             // stream, set later
             mpeg_video_starts_at_an_i_picture: false,
+            // from the probe's own read of an IVF file's frames, set later
+            ivf_frames_timed: false,
+            ivf_frame_out_of_order: None,
+            ivf_frame_time_too_large: None,
+            ivf_size_unstated: false,
         }
     }
 }

@@ -60,9 +60,9 @@ pub(crate) use generate::{Generate, ShotPeakSource};
 #[cfg(test)]
 pub(crate) use ivf::IvfWriter;
 pub(crate) use ivf::{
-    FfmpegIvf, IvfHeader, IvfRate, IvfReader, IvfTiming, dense_on_steps, empty_steps,
-    frame_rate_with_fewest_empty_steps, ivf_file_header, ivf_frame_times,
-    most_empty_steps_at_a_frame_rate, retime_ivf_frames, whole_ivf_frame_times,
+    FfmpegIvf, IvfFramePlace, IvfHeader, IvfRate, IvfReader, IvfTiming, dense_on_steps,
+    empty_steps, frame_rate_with_fewest_empty_steps, ivf_file_header, ivf_frame_times,
+    most_empty_steps_at_a_frame_rate, retime_ivf_frames, whole_ivf_frame_times, whole_ivf_frames,
 };
 use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
 pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};

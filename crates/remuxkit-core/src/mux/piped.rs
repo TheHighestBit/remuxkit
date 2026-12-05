@@ -467,7 +467,8 @@ impl<'w, 'a> PipedFile<'w, 'a> {
     /// Reads on to the next packet the output takes. A file of subtitles
     /// has that packet read ahead, since a rule of its kind may leave a
     /// packet out. At the stream's end it waits for ffmpeg, whose failure
-    /// fails the read
+    /// fails the read. A failure that ffmpeg's log tells before then fails
+    /// the read at the next packet (`Ffmpeg::fail_where_heard`)
     fn settle(&mut self) -> Result<(), MuxError> {
         while !self.ended {
             if self
@@ -478,6 +479,10 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 break;
             }
 
+            self.ffmpeg.fail_where_heard(ReadOfStream {
+                at_the_end: false,
+                subtitle_did_not_rise: self.subtitle_times.did_not_rise,
+            })?;
             self.stream.place_next(&mut self.ffmpeg, &self.labels)?;
             let time = match self.stream.next_time() {
                 Ok(time) => time,
@@ -556,6 +561,15 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             if moved.is_some() {
                 // a packet of sound that holds no whole frame is left out
                 match self.sound.left_out_without_a_frame(&mut self.stream, moved) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+                // so is a FLAC file's last packet whose frame does not read
+                match self
+                    .sound
+                    .left_out_as_an_unread_last_frame(&mut self.stream)
+                {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => return Err(self.ffmpeg.stopped(error)),
@@ -743,10 +757,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             match self.stream.next_packet() {
                 Ok(Some((_, packet))) => {
                     let time = self.decode_times.moved(place, packet.time, moved_nanos);
-                    let label = self.labels.get(place).map_or("", String::as_str);
                     let restated = self.restated.get(place) == Some(&true);
                     let time = time.unwrap_or_default();
-                    self.sound.take(place, time, &packet, (restated, label))?;
+                    self.sound.take(place, time, &packet, restated);
                 }
                 Ok(None) => {}
                 Err(error) => return Err(self.ffmpeg.stopped(error)),

@@ -347,6 +347,16 @@ pub struct ContainerInfo {
     /// no SPS that reads
     #[serde(skip_serializing_if = "Option::is_none")]
     pub h264_first_sps: Option<H264FirstSps>,
+    /// What the header list of an AVI file states of each of its streams,
+    /// in the order ffmpeg numbers them. `None` for a file of another kind,
+    /// and for an AVI file whose header list does not read
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avi_streams: Option<Vec<AviStreamFacts>>,
+    /// Whether the STREAMINFO of a FLAC file states a sample rate of 0.
+    /// ffprobe gives such a file the rate of its frames' headers. `false`
+    /// for a file of another kind
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flac_rate_unstated: bool,
     /// Whether ffprobe lists a picture of the file as a stream of the
     /// attached_pic disposition: a cover in an Ogg file's comments or in a
     /// file's tags. The probe lists no track of it
@@ -361,6 +371,31 @@ pub struct ContainerInfo {
     /// and for a file of another kind
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mpeg_video_starts_at_an_i_picture: bool,
+    /// Whether the probe read the times of an IVF file's frames: the
+    /// header names a frame rate, and the file holds a whole frame
+    /// (`av1::frame_rate_and_length`). remuxkit's IVF reader fails on a
+    /// file without either. `false` for a file of another kind
+    #[serde(skip)]
+    pub ivf_frames_timed: bool,
+    /// The first frame of an IVF file, counted from 1, on which remuxkit's
+    /// IVF reader fails for its time: one before the time of the frame
+    /// ahead of it, or at that time where both show a picture
+    /// (`av1::ivf_frame_out_of_order`). `None` for a file whose frames
+    /// follow one another, and for a file of another kind
+    #[serde(skip)]
+    pub ivf_frame_out_of_order: Option<u64>,
+    /// The first frame of an IVF file, counted from 1, whose time does not
+    /// fit 64 bits of nanoseconds (`av1::ivf_frame_time_too_large`).
+    /// remuxkit's IVF reader fails on it. `None` for a file whose every
+    /// time fits, and for a file of another kind
+    #[serde(skip)]
+    pub ivf_frame_time_too_large: Option<u64>,
+    /// Whether an IVF file of VP8 or VP9 states no picture size that
+    /// remuxkit's IVF reader takes for certain: its header states a side of
+    /// 0, and its first frame is no key frame that states a size
+    /// (`av1::vpx_ivf_size_unstated`). `false` for a file of another kind
+    #[serde(skip)]
+    pub ivf_size_unstated: bool,
 }
 
 /// What the probe read of an Ogg file's pages and comments
@@ -392,6 +427,35 @@ pub struct H264FirstSps {
     pub pic_order_cnt_type: u8,
     /// frame_mbs_only_flag: each picture of the stream is a frame
     pub frames_alone: bool,
+}
+
+/// What the header list of an AVI file states of one of its streams
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AviStreamFacts {
+    /// Whether the stream's header states a picture: its fccType is `vids`
+    pub picture: bool,
+    /// Whether the stream's header states a frame rate, or the main header
+    /// a frame period that times a stream that states none
+    pub frame_rate: bool,
+    /// The bytes of the stream's format chunk, `strf`. A picture's holds a
+    /// BITMAPINFOHEADER of 40 bytes, and the codec's own header may follow
+    pub format_bytes: u32,
+    /// What the stream's H.264 says up to its first picture, where ffprobe
+    /// names its codec H.264. `None` for a stream of another codec
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h264: Option<AviH264Start>,
+}
+
+/// What an AVI file's H.264 says up to its first picture: in the codec's
+/// header that its stream format holds, and in the stream's first chunks
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct AviH264Start {
+    /// pic_order_cnt_type of the stream's first SPS: 0, 1 or 2. `None`
+    /// where no SPS ahead of the first picture reads
+    pub pic_order_cnt_type: Option<u8>,
+    /// Whether the stream's first picture is coded as a field: the
+    /// field_pic_flag of its first slice. `false` where no slice was read
+    pub first_picture_a_field: bool,
 }
 
 /// A tag at the end of a file of sound

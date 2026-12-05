@@ -17,7 +17,7 @@ const VIDEO_FOR_WINDOWS: &[u8] = b"V_MS/VFW/FOURCC";
 /// The bytes of a BITMAPINFOHEADER, which biSize states. mkvmerge states
 /// 40 in the CodecPrivate it makes of a stream format whose biSize counts
 /// the codec's header behind it too [measured, mkvmerge v100]
-const BITMAPINFOHEADER_BYTES: u32 = 40;
+pub(super) const BITMAPINFOHEADER_BYTES: u32 = 40;
 
 /// The nanoseconds of a second
 const NANOS_PER_SECOND: u128 = 1_000_000_000;

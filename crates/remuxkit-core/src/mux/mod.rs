@@ -15,6 +15,9 @@ mod avi_header;
 #[cfg(test)]
 mod avi_header_tests;
 mod avi_pictures;
+mod avi_start;
+#[cfg(test)]
+mod avi_start_tests;
 mod baked;
 #[cfg(test)]
 mod baked_av1_tests;
@@ -63,6 +66,9 @@ mod flac_end_tags_tests;
 mod flac_frame_numbers;
 #[cfg(test)]
 mod flac_frame_numbers_tests;
+mod flac_frame_walk;
+#[cfg(test)]
+mod flac_frame_walk_tests;
 mod frame_run;
 #[cfg(test)]
 mod frame_run_tests;
@@ -106,6 +112,8 @@ mod ivf_source_entry_tests;
 mod ivf_source_tests;
 #[cfg(test)]
 mod ivf_source_times_tests;
+#[cfg(test)]
+mod ivf_source_vpx_tests;
 mod job;
 mod listed_times;
 mod merge;
@@ -242,6 +250,9 @@ mod vobsub_tests;
 mod vorbis_times;
 #[cfg(test)]
 mod vorbis_times_tests;
+mod vpx_frame_headers;
+#[cfg(test)]
+mod vpx_frame_headers_tests;
 #[cfg(test)]
 mod webm_tests;
 mod windows_1252;
@@ -262,6 +273,7 @@ use muxkit::{MatroskaFile, Muxer};
 pub(crate) use self::adts::adts_frame_bytes;
 use self::adts_source::AdtsTrack;
 pub(crate) use self::avi_pictures::AviPicture;
+pub(crate) use self::avi_start::read_avi_streams;
 use self::baked::{begin_bakes, of_baked_stream, open_baked_stream, start_bakes};
 pub(crate) use self::baking::{BAKED_TRACK_NUMBER, BakedStream, Baking};
 use self::conversion::ConversionStage;
@@ -273,8 +285,8 @@ pub(crate) use self::h264_stream::read_first_sps;
 pub(crate) use self::h264_syntax::record_sample_aspect_ratio;
 use self::hevc_stream::open_bare_hevc;
 pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
-pub(crate) use self::ivf_source::IvfFile;
 use self::ivf_source::IvfTrack;
+pub(crate) use self::ivf_source::{IvfFile, VpxIvfFile, ivf_frame_follows, ivf_frame_nanos};
 pub(crate) use self::job::{Mux, MuxError, MuxWork, MuxedTrack, Source};
 use self::merge::merge;
 #[cfg(test)]
@@ -293,6 +305,7 @@ use self::queue::Lanes;
 use self::reading::{Given, ReadBy, Reader, Reading, fed_by, fed_reader_of, reader_of};
 use self::remuxing::AskedOfPipe;
 pub(crate) use self::remuxing::{MovedFrom, ReadAlone, Remuxing};
+pub(crate) use self::sound_file_headers::flac_stated_rate_of_file;
 pub(crate) use self::ssa::{first_field_in_ffmpegs_order, starts_a_named_section};
 pub(crate) use self::ssa_event_order::{
     ScriptLine, UnorderedScript, ssa_events_reordered, ssa_script_in_ffmpegs_order,
@@ -300,6 +313,7 @@ pub(crate) use self::ssa_event_order::{
 };
 use self::start::{Start, start};
 pub(crate) use self::utf16::utf8_of_utf16;
+pub(crate) use self::vpx_frame_headers::VpxCodec;
 use self::written::{T35_BLOCK_ADD_ID, Written};
 use crate::backends::ffmpeg::fed_encode::{StepCoders, resolve_coders};
 use crate::dovi::job_outcome;
@@ -761,6 +775,11 @@ fn written(
                 }
                 Some(Source::Ivf(ivf)) => {
                     let opened = IvfTrack::open(file, file_len, ivf, &watch);
+                    let opened = opened.map_err(|error| of_source(job, source, error))?;
+                    Reading::OneTrack(Box::new(opened))
+                }
+                Some(Source::VpxIvf(vpx)) => {
+                    let opened = IvfTrack::open_vpx(file, file_len, vpx, &watch);
                     let opened = opened.map_err(|error| of_source(job, source, error))?;
                     Reading::OneTrack(Box::new(opened))
                 }

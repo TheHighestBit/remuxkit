@@ -115,6 +115,49 @@ fn a_header_list_of_more_than_16_mib_fails_by_name() {
     );
 }
 
+/// The read passes over 256 chunks ahead of the header list at the most,
+/// and 16 MiB of them. Three `JUNK` chunks ahead of it are passed over, and
+/// so are 256. 257 fail by name, and so does a chunk that states 16 MiB and
+/// 2 bytes
+#[test]
+fn the_chunks_ahead_of_the_header_list_are_passed_over_up_to_a_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = list(
+        b"strl",
+        &[stream_header(b"vids", 1, 25), chunk(b"strf", &[0; 40])],
+    );
+    let header_list = list(b"hdrl", &[chunk(b"avih", &[0; 56]), picture]);
+    let with_junk_ahead = |junk: usize| {
+        let mut form = b"AVI ".to_vec();
+        for _ in 0..junk {
+            form.extend(chunk(b"JUNK", &[0; 2]));
+        }
+        form.extend(header_list.clone());
+        form.extend(list(b"movi", &[]));
+        let path = dir.path().join(format!("{junk}.avi"));
+        std::fs::write(&path, chunk(b"RIFF", &form)).unwrap();
+
+        avi_streams(&path)
+    };
+
+    for junk in [3, 256] {
+        assert_eq!(with_junk_ahead(junk).map(|streams| streams.len()), Ok(1));
+    }
+    assert_eq!(
+        with_junk_ahead(257),
+        Err("it holds more than 256 chunks ahead of its header list".to_owned())
+    );
+
+    let mut form = b"AVI JUNK".to_vec();
+    form.extend(((16 << 20) + 2u32).to_le_bytes());
+    let path = dir.path().join("large.avi");
+    std::fs::write(&path, chunk(b"RIFF", &form)).unwrap();
+    assert_eq!(
+        avi_streams(&path),
+        Err("it holds more than 16 MiB of chunks ahead of its header list".to_owned())
+    );
+}
+
 /// A RIFF form of another type than `AVI ` is no AVI file
 #[test]
 fn a_riff_form_of_another_type_is_no_avi() {

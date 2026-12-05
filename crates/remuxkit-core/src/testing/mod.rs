@@ -14,6 +14,7 @@ mod mpeg_video;
 mod ogg_pages;
 mod vc1;
 mod vobsub;
+mod vpx;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -84,6 +85,10 @@ pub use muxkit::testing::{
 pub use ogg_pages::{BEGINS_A_STREAM, ENDS_A_STREAM, ogg_page, ogg_page_laced, ogg_pages_of};
 pub use vc1::{Vc1Picture, vc1_entry_point, vc1_frame, vc1_sequence_header};
 pub use vobsub::{VobSubCue, sub_picture_unit, vobsub_pair};
+pub use vpx::{
+    VP9_8_BIT_420, Vp9Format, vp8_inter_frame, vp8_key_frame, vp9_existing_frame_shown,
+    vp9_inter_frame, vp9_key_frame, vp9_superframe, vpx_ivf,
+};
 
 /// The bundle's helper as ffmpeg
 pub fn ffmpeg() -> ToolProgram {
@@ -718,6 +723,7 @@ pub fn green_mile_in_ivf() -> MediaInfo {
     probed.hdr = HdrFormat::DolbyVision(DvProfile::Other(10));
     let mut ivf = info(vec![video]);
     ivf.container.format = Some("ivf".to_owned());
+    ivf.container.ivf_frames_timed = true;
 
     ivf
 }

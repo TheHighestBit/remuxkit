@@ -1,12 +1,12 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use super::piped_avi::{avi_filters, avi_pictures};
+use super::piped_avi::{avi_filters, avi_picture_read, avi_pictures};
 use super::piped_dovi::{needs_a_record_not_made, records_made_of_rpus};
 use super::piped_lpcm::{lpcm_encoders, lpcm_without_an_encoder};
 use super::piped_ogg::ogg_file_carried;
 use super::piped_sound::{
-    first_packets_dropped, frames_countable, sound_of, starts_without_a_frame,
+    first_packets_dropped, frames_countable, rate_unknown, sound_of, starts_without_a_frame,
 };
 use super::piped_subtitles::piped_subtitles;
 use crate::mux::{EXTENDED_STREAMS, MovedFrom, PipedClock, ReadAlone, Remuxing};
@@ -194,6 +194,10 @@ const KINDS: &[PipedKind] = &[
 /// the file's last frame [measured]. The read cuts off only tags whose
 /// length the probe read (`ContainerInfo::end_tag_bytes`).
 ///
+/// Nor is a FLAC file whose STREAMINFO states a sample rate of 0
+/// (`ContainerInfo::flac_rate_unstated`). ffmpeg's times of its frames do
+/// not follow its samples [measured].
+///
 /// Nor is a bare TrueHD file with AC-3 frames among its units
 /// (`ContainerInfo::truehd_with_ac3`). ffmpeg's parser loses most of its
 /// units [measured]. mkvmerge writes the AC-3 frames as a track of their
@@ -251,6 +255,10 @@ fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
         return None;
     }
 
+    if kind.format == "flac" && container.flac_rate_unstated {
+        return None;
+    }
+
     // TODO: TrueHD with AC-3 frames among its units, once the read writes
     // them as a track of their own
     if kind.format == "truehd" && container.truehd_with_ac3 {
@@ -278,8 +286,28 @@ pub(super) fn carries_file(probe: &MediaInfo) -> bool {
     kind_of(probe).is_some()
 }
 
+/// Whether `common`, a track of the file of `probe`, is a picture whose
+/// width or height ffprobe gives as 0. ffmpeg's Matroska muxer refuses such
+/// a track before its first packet: "dimensions not set" [measured, ffmpeg
+/// n8.1, on a transport stream whose program table changes]
+fn size_unknown(probe: &MediaInfo, common: &TrackCommon) -> bool {
+    let of_no_size = |track: &Track| match track {
+        Track::Video(video) => {
+            video.common.index == common.index && (video.width == 0 || video.height == 0)
+        }
+        _ => false,
+    };
+
+    probe.tracks.iter().any(of_no_size)
+}
+
 /// Whether ffmpeg's pipe carries `common`, a track of the file of `probe`,
-/// into the muxer
+/// into the muxer.
+///
+/// It carries no sound whose sample rate the probe does not know
+/// (`rate_unknown`), and no picture whose size it does not know
+/// (`size_unknown`). Nor does it carry a picture of an AVI file that the
+/// read does not take (`avi_picture_read`)
 pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
     let codec = common.codec.as_str();
     let starts_from_0 = common.start_secs.is_none_or(|start| start >= 0.0);
@@ -293,6 +321,9 @@ pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
         && countable
         && !starts_without_a_frame(probe, common)
         && !lpcm_without_an_encoder(common)
+        && !rate_unknown(probe, common)
+        && !size_unknown(probe, common)
+        && avi_picture_read(probe, common)
 }
 
 /// `ticks` of `num`/`den` seconds each in whole milliseconds, to the

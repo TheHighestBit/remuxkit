@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Read};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -23,6 +24,12 @@ const CHANGED_TIMES: &str = "Non-monotonic DTS";
 /// ffmpeg raises the time a picture is shown at only where that time is
 /// earlier than the decode time of the packet before it
 const OF_A_SUBTITLE_STREAM: &str = "[sost#";
+
+/// How the context of a line of ffmpeg's log starts that is of a sound
+/// stream it writes, and what names an encoder of PCM in it:
+/// `[aost#0:1/pcm_s16le @ ...]`
+const OF_A_SOUND_STREAM: &str = "[aost#";
+const PCM_ENCODER: &str = "/pcm_";
 
 /// What ffmpeg's log says where a read of the source fails midway. ffmpeg
 /// ends the stream there and exits with 0 (`fftools/ffmpeg_demux.c`)
@@ -105,12 +112,27 @@ pub(super) struct ReadOfStream {
     pub(super) subtitle_did_not_rise: bool,
 }
 
+/// Whether `line` of ffmpeg's log is of a sound stream that ffmpeg encodes
+/// as PCM. ffmpeg raises the decode time of a packet of PCM that lies
+/// before the packet ahead of it, and says it changed it. The read times
+/// PCM by its count of samples, and leaves out each packet that lies whole
+/// over the PCM before it (`PcmBlocks::time_next`). Such a packet lies
+/// whole over it at its own time too, where it is as long as the packet
+/// whose time it took. A Blu-ray's LPCM comes in packets of one length
+fn of_pcm_encoded(line: &str) -> bool {
+    let context = line.trim_start().split(' ').next().unwrap_or_default();
+
+    context.starts_with(OF_A_SOUND_STREAM) && context.contains(PCM_ENCODER)
+}
+
 impl PipeLog {
     /// Takes one line of the log
     pub(super) fn read(&mut self, line: &str) {
-        match line.trim_start().starts_with(OF_A_SUBTITLE_STREAM) {
-            true => keep_first(&mut self.changed_subtitle_time, line, CHANGED_TIMES),
-            false => keep_first(&mut self.changed_times, line, CHANGED_TIMES),
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(OF_A_SUBTITLE_STREAM) {
+            keep_first(&mut self.changed_subtitle_time, line, CHANGED_TIMES);
+        } else if !of_pcm_encoded(trimmed) {
+            keep_first(&mut self.changed_times, line, CHANGED_TIMES);
         }
         keep_first(&mut self.demux_error, line, DEMUX_ERROR);
         keep_first(&mut self.moved_at_a_step, line, MOVED_AT_A_STEP);
@@ -125,14 +147,47 @@ impl PipeLog {
         self.log.read(line);
     }
 
+    /// Whether the log holds a line that fails the run, or that fails it
+    /// with what the read of its stream meets (`failure_heard`)
+    fn may_fail(&self) -> bool {
+        self.demux_error.is_some()
+            || self.moved_at_a_step.is_some()
+            || self.changed_times.is_some()
+            || self.changed_subtitle_time.is_some()
+    }
+
+    /// The failure that the log holds so far, where the read of the stream
+    /// met what `read` says. The run fails where its read of the source
+    /// failed midway, and where it moved the times after a step of the
+    /// file's clock. It fails where it changed a time of sound or picture.
+    /// It fails where it changed a time of subtitles and a subtitle's time
+    /// did not rise. Each leaves the output's times broken, or cuts it
+    /// short
+    pub(super) fn failure_heard(&self, read: ReadOfStream) -> Option<MuxError> {
+        if let Some(line) = &self.demux_error {
+            let reason = format!("ffmpeg could not read all of the source: {line}");
+            return Some(MuxError::Failed(reason));
+        }
+
+        if let Some(line) = &self.moved_at_a_step {
+            let reason = format!("the source's times step, and ffmpeg moved what follows: {line}");
+            return Some(MuxError::Failed(reason));
+        }
+
+        let subtitle_time =
+            (self.changed_subtitle_time.as_ref()).filter(|_| read.subtitle_did_not_rise);
+        let line = self.changed_times.as_ref().or(subtitle_time)?;
+
+        Some(MuxError::Failed(format!(
+            "ffmpeg changed a time of the source as it read it: {line}"
+        )))
+    }
+
     /// How the run ended that exited with `code`, whose stream read as
     /// `read` says.
     ///
-    /// It fails for a run that failed, for one whose read of the source
-    /// failed midway, and for one that moved the times after a step of the
-    /// file's clock. It fails for a run that changed a time of sound or
-    /// picture. It fails for a run that changed a time of subtitles, where
-    /// a subtitle's time did not rise.
+    /// It fails for a run that failed, and for the failures its log holds
+    /// (`failure_heard`).
     ///
     /// A run that stopped near the file's end at a packet without a time
     /// read all the file gives: `true`, and the job warns of it
@@ -143,24 +198,26 @@ impl PipeLog {
             return Err(failed(&self.log));
         }
 
-        if let Some(line) = &self.demux_error {
-            let reason = format!("ffmpeg could not read all of the source: {line}");
-            return Err(MuxError::Failed(reason));
-        }
-
-        if let Some(line) = &self.moved_at_a_step {
-            let reason = format!("the source's times step, and ffmpeg moved what follows: {line}");
-            return Err(MuxError::Failed(reason));
-        }
-
-        let subtitle_time =
-            (self.changed_subtitle_time.as_ref()).filter(|_| read.subtitle_did_not_rise);
-        match self.changed_times.as_ref().or(subtitle_time) {
-            Some(line) => Err(MuxError::Failed(format!(
-                "ffmpeg changed a time of the source as it read it: {line}"
-            ))),
+        match self.failure_heard(read) {
+            Some(failure) => Err(failure),
             None => Ok(code != Some(0)),
         }
+    }
+}
+
+/// The log of an ffmpeg, as far as the thread that reads it came
+#[derive(Default)]
+struct HeardLog {
+    log: Mutex<PipeLog>,
+    /// Whether a line came that may fail the run (`PipeLog::may_fail`). The
+    /// read of ffmpeg's stream looks at the log only once one did
+    may_fail: AtomicBool,
+}
+
+impl HeardLog {
+    /// The log, also after a thread panicked with the lock held
+    fn log(&self) -> MutexGuard<'_, PipeLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -173,16 +230,19 @@ fn keep_first(kept: &mut Option<String>, line: &str, says: &str) {
     }
 }
 
-fn read_log(stderr: ChildStderr) -> PipeLog {
-    let mut read = PipeLog::default();
+/// Reads ffmpeg's log from `stderr` into `heard`, line by line, to its end
+fn read_log(stderr: ChildStderr, heard: &HeardLog) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        read.read(&String::from_utf8_lossy(&line));
+        let mut log = heard.log();
+        log.read(&String::from_utf8_lossy(&line));
+        if log.may_fail() {
+            heard.may_fail.store(true, Ordering::Release);
+        }
+        drop(log);
         line.clear();
     }
-
-    read
 }
 
 /// What writes the source to ffmpeg's stdin, on a thread of its own. It
@@ -210,7 +270,9 @@ struct FeedThread {
 pub(super) struct Ffmpeg {
     /// A cancel kills it from another thread
     child: Arc<Mutex<Child>>,
-    log: Option<JoinHandle<PipeLog>>,
+    /// The thread that reads its log into `heard`
+    log: Option<JoinHandle<()>>,
+    heard: Arc<HeardLog>,
     feed: Option<FeedThread>,
     /// Each stream of the input that ffmpeg maps, by its index, as the job's
     /// messages name its track
@@ -240,7 +302,11 @@ impl Ffmpeg {
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         let stdin = child.stdin.take();
-        let log = thread::spawn(move || read_log(stderr));
+        let heard = Arc::new(HeardLog::default());
+        let log = {
+            let heard = Arc::clone(&heard);
+            thread::spawn(move || read_log(stderr, &heard))
+        };
         let feed = feed.zip(stdin).map(|(feed, stdin)| {
             let (tell, ended) = mpsc::channel();
             let thread = thread::spawn(move || {
@@ -253,6 +319,7 @@ impl Ffmpeg {
         let ffmpeg = Ffmpeg {
             child,
             log: Some(log),
+            heard,
             feed,
             labels,
         };
@@ -273,11 +340,30 @@ impl Ffmpeg {
     /// met. A source that could not be read fails the run first: ffmpeg's
     /// stdin ended there
     pub(super) fn finish(&mut self, stream: ReadOfStream) -> Result<bool, MuxError> {
-        let read = self.log.take().and_then(|log| log.join().ok());
+        let read = self.log.take().map(JoinHandle::join);
         let code = self.child().wait().ok().and_then(|status| status.code());
         self.end_the_feed()?;
 
-        read.map_or(Ok(false), |read| read.outcome(code, stream))
+        match read {
+            Some(Ok(())) => self.heard.log().outcome(code, stream),
+            _ => Ok(false),
+        }
+    }
+
+    /// Fails where ffmpeg's log so far holds a failure of the run, with
+    /// what the read of its stream met so far, `stream`
+    /// (`PipeLog::failure_heard`). So the job fails once ffmpeg says it
+    /// changed a time, and not at the read's end. The drop of the read
+    /// kills ffmpeg
+    pub(super) fn fail_where_heard(&self, stream: ReadOfStream) -> Result<(), MuxError> {
+        if !self.heard.may_fail.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        match self.heard.log().failure_heard(stream) {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
     }
 
     /// Waits up to `FEED_ENDS_WITHIN` for the thread that writes ffmpeg's
@@ -312,12 +398,13 @@ impl Ffmpeg {
 
         // ffmpeg may wait on a pipe that nothing reads any more
         let _ = self.child().kill();
-        let read = self.log.take().and_then(|log| log.join().ok());
+        let joined = self.log.take().map(JoinHandle::join);
         let _ = self.child().wait();
         if let Err(unread) = self.end_the_feed() {
             return unread;
         }
 
+        let read = matches!(joined, Some(Ok(()))).then(|| self.heard.log());
         let unfound = read.as_ref().and_then(|read| read.unfound_stream);
         let mut labels = self.labels.iter();
         let unfound = unfound.and_then(|stream| labels.find(|(of, _)| *of == stream));

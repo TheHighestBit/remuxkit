@@ -14,8 +14,10 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::Tools;
 
+/// The containers of video that a reader of the muxer takes. A folder
+/// dropped on the window opens its files of these
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
+    "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "flv",
 ];
 
 /// What the attachments `+` dialog offers: cover art and the fonts
@@ -32,18 +34,17 @@ fn has_extension(path: &Path, any_of: &[&str]) -> bool {
         .is_some_and(|e| any_of.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
-/// Bare streams of the class
+/// Bare streams of the class that a reader of the muxer takes
 fn streams(kind: TrackKind) -> &'static [&'static str] {
     match kind {
         TrackKind::Video => &[
-            "h264", "264", "avc", "h265", "265", "hevc", "av1", "obu", "ivf", "vc1", "m2v", "mpg",
-            "mpeg",
+            "h264", "264", "avc", "h265", "265", "hevc", "av1", "ivf", "m2v", "mpg", "mpeg",
         ],
         TrackKind::Audio => &[
-            "ac3", "eac3", "ec3", "dts", "dtshd", "thd", "truehd", "mlp", "aac", "flac", "opus",
-            "ogg", "mp3", "mp2", "wav", "m4a", "mka",
+            "ac3", "eac3", "ec3", "dts", "thd", "truehd", "mlp", "aac", "flac", "opus", "ogg",
+            "mp3", "mp2", "wav", "m4a", "mka",
         ],
-        TrackKind::Subtitle => &["srt", "ass", "ssa", "vtt", "sup", "idx", "usf", "mks"],
+        TrackKind::Subtitle => &["srt", "ass", "ssa", "sup", "idx", "mks"],
     }
 }
 
@@ -664,6 +665,21 @@ mod tests {
         let audio = extensions(TrackKind::Audio);
         assert!(audio.contains(&"ac3") && audio.contains(&"mkv"));
         assert!(!audio.contains(&"srt"), "a class dialog stays on its class");
+    }
+
+    /// No dialog offers a kind of file that no reader of the muxer takes:
+    /// ASF, a bare AV1 stream of OBUs, a bare VC-1 stream, the DTS-HD
+    /// container, WebVTT and USF. A folder dropped on the window opens none
+    /// of them
+    #[test]
+    fn the_dialogs_offer_no_kind_that_no_reader_takes() {
+        let kinds = [TrackKind::Video, TrackKind::Audio, TrackKind::Subtitle];
+        let mut offered = media_extensions();
+        offered.extend(kinds.into_iter().flat_map(extensions));
+        for refused in ["wmv", "obu", "vc1", "dtshd", "vtt", "usf"] {
+            assert!(!offered.contains(&refused), "{refused}");
+        }
+        assert!(!is_video(Path::new("a.wmv")));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::spec::{
 /// Whether one of the muxer's readers reads the file of `probe`: a
 /// Matroska file, an MP4 file that remuxkit's MP4 reader reads, flat or
 /// fragmented, a bare ADTS file, a bare H.264 or HEVC stream, an IVF file
-/// of AV1, or a file of a kind that ffmpeg's pipe carries
+/// of AV1, VP8 or VP9, or a file of a kind that ffmpeg's pipe carries
 fn read_by_the_muxer(probe: &MediaInfo) -> bool {
     let container = &probe.container;
     let by_a_reader =
@@ -691,7 +691,7 @@ pub(crate) fn add(
         Some(probe) if bare_hevc::reads_file(probe) => {
             Source::BareHevc(bare_hevc::bare_hevc(probe, path))
         }
-        Some(probe) if ivf::reads_file(probe) => Source::Ivf(ivf::ivf_file(probe, context, path)),
+        Some(probe) if ivf::reads_file(probe) => ivf::ivf_source(probe, context, path),
         _ => Source::Matroska(path.to_owned()),
     };
     let mut sources: Vec<Source> = spec.sources().enumerate().map(kind_of).collect();

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use muxkit::{BlockAdditionMapping, Packet, TrackEntry, id};
 use super::MuxError;
 use super::listed_times::{ListedTimes, whole_frames_or_apart};
 use super::one_track::OneTrackFile;
+use super::vpx_frame_headers::{KeyFrameFacts, VpxCodec, vp9_codec_private};
 use crate::backends::mkvmerge::nearest_millis;
 use crate::dovi::{
     AV1C_MARKER_AND_VERSION, Failure, IvfHeader, IvfReader, OBU_FRAME, OBU_FRAME_HEADER,
@@ -55,6 +56,27 @@ pub(crate) struct IvfFile {
     /// The times file of the file's frames. `None` times each frame by its
     /// steps of the header's rate
     pub(crate) times: Option<PathBuf>,
+}
+
+/// An IVF file of VP8 or VP9 that remuxkit's IVF reader reads, with what
+/// the plan knows of its track
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VpxIvfFile {
+    pub(crate) path: PathBuf,
+    pub(crate) codec: VpxCodec,
+    /// The track's frame rate, a numerator and a denominator, as the probe
+    /// reads it. The track's DefaultDuration is one frame of it. `None` for
+    /// frames at no steady frame rate
+    pub(crate) frame_rate: Option<(u32, u32)>,
+}
+
+/// The codec of an IVF file's frames, and what the read keeps of the
+/// stream
+#[derive(Debug)]
+enum FrameCodec {
+    /// AV1, with the sequence header in force
+    Av1(Option<InForce>),
+    Vpx(VpxCodec),
 }
 
 /// How the times of an IVF file's frames become nanoseconds, and how long a
@@ -128,17 +150,22 @@ struct Block {
     time: u64,
     bytes: TemporalUnitBuf,
     keyframe: bool,
+    /// Whether the frame shows a picture. Every unit of AV1 counts as one
+    /// that does
+    shown: bool,
 }
 
-/// An IVF file of AV1, as a reader of the mux: its one track, which is the
-/// stream at index 0. Each frame of the file goes out as a block at the
-/// time its frame header states, in the file's order.
+/// An IVF file of AV1, VP8 or VP9, as a reader of the mux: its one track,
+/// which is the stream at index 0. Each frame of the file goes out as a
+/// block at the time its frame header states, in the file's order.
 ///
-/// The blocks are what mkvmerge's parser makes of the units. A unit loses
-/// its temporal delimiter, its padding, its redundant frame headers and
-/// the OBUs outside the first operating point. Each OBU's size takes the
-/// fewest bytes. A keyframe without a sequence header gets the one in
+/// The blocks of AV1 are what mkvmerge's parser makes of the units. A unit
+/// loses its temporal delimiter, its padding, its redundant frame headers
+/// and the OBUs outside the first operating point. Each OBU's size takes
+/// the fewest bytes. A keyframe without a sequence header gets the one in
 /// force in front (`src/common/av1.cpp:457-487, 605-616`).
+///
+/// A block of VP8 or VP9 holds its frame as the file has it.
 ///
 /// The file is read forward, a frame ahead of the block given. A file cut
 /// inside a frame ends the track at the frame before, with a warning.
@@ -152,13 +179,14 @@ pub(super) struct IvfTrack<'w, 'a> {
     /// The times of the frames, where a times file lists them
     times: Option<ListedTimes>,
     entry: TrackEntry,
-    in_force: Option<InForce>,
+    codec: FrameCodec,
     /// The block `next_packet` gives next. `None` at the file's end
     next: Option<Block>,
     /// The block given last. The packet borrows its bytes
     given: Block,
-    /// The time of the block made last, in nanoseconds
-    latest: Option<u64>,
+    /// The time of the block made last, in nanoseconds, and whether its
+    /// frame shows a picture
+    latest: Option<(u64, bool)>,
     /// The frames read
     frames: u64,
     file_length: u64,
@@ -168,7 +196,9 @@ pub(super) struct IvfTrack<'w, 'a> {
 impl<'w, 'a> IvfTrack<'w, 'a> {
     /// The reader of `file`, `file_length` bytes long, which `watch` hears,
     /// with what `ivf` knows of its track. It reads the first frame, whose
-    /// sequence header and metadata give the entry.
+    /// sequence header and metadata give the entry. The picture is the
+    /// header's size, as mkvmerge takes it. A side the header states as 0
+    /// is the sequence header's largest frame's.
     ///
     /// Fails for a file that is not IVF or not AV1, for one without a
     /// whole frame, and for one whose first frame holds no sequence header.
@@ -191,27 +221,22 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
 
         let clock = FrameClock::new(reader.header(), ivf.frame_rate);
         let times = times.map(|times| times.lasting(clock.frame_nanos()));
-        let mut track = IvfTrack {
-            reader,
-            clock,
-            times,
-            entry: TrackEntry::from_source(&[])?,
-            in_force: None,
-            next: None,
-            given: Block::default(),
-            latest: None,
-            frames: 0,
-            file_length,
-            warnings: Vec::new(),
-        };
+        let mut track = IvfTrack::new(reader, clock, FrameCodec::Av1(None), file_length)?;
+        track.times = times;
 
-        let Some((steps, unit)) = track.read_frame()? else {
-            return Err(MuxError::Failed(
-                "the IVF file holds no whole frame".to_owned(),
-            ));
-        };
+        let (steps, unit) = track.read_first_frame()?;
         let (av1c, facts) = av1c_of_first_unit(&unit).map_err(MuxError::Failed)?;
-        let data = entry_data(track.clock.header, &facts, &av1c, track.clock.frame_nanos());
+        let header = track.clock.header;
+        let (largest_width, largest_height) = facts.max_frame_size;
+        let stated = |side: u16, largest: u32| match side {
+            0 => largest,
+            side => u32::from(side),
+        };
+        let size = (
+            stated(header.width, largest_width),
+            stated(header.height, largest_height),
+        );
+        let data = entry_data(b"V_AV1", Some(&av1c), size, track.clock.frame_nanos());
         let mut entry = TrackEntry::from_source(&data)?;
         for mapping in &ivf.mappings {
             entry.add_mapping(mapping);
@@ -221,6 +246,103 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         track.next = Some(track.block_of(steps, &unit, Vec::new())?);
 
         Ok(track)
+    }
+
+    /// The reader of `file`, an IVF file of VP8 or VP9 `file_length` bytes
+    /// long, which `watch` hears, with what `vpx` knows of its track.
+    ///
+    /// The entry is the one mkvmerge writes [measured: mkvmerge v100]. Its
+    /// picture is the header's size. A side the header states as 0 is the
+    /// first key frame's. A track of VP9 gets the CodecPrivate of its first
+    /// key frame, wherever that lies in the file (`first_key_frame`). A
+    /// file without a key frame gives no CodecPrivate.
+    ///
+    /// Fails for a file that is not IVF of the codec, for one without a
+    /// whole frame, and for one whose header names no frame rate. Fails
+    /// for one whose header states a side of 0 and that holds no key frame
+    /// that states the picture's size
+    pub(super) fn open_vpx(
+        mut file: File,
+        file_length: u64,
+        vpx: &VpxIvfFile,
+        watch: &'w Watch<'a>,
+    ) -> Result<IvfTrack<'w, 'a>, MuxError> {
+        let first_key = first_key_frame(&file, vpx.codec, watch)?;
+        file.seek(SeekFrom::Start(0))?;
+        let read = BufReader::with_capacity(READ_BYTES, Watched::new(file, watch));
+        let (reader, fourcc) = IvfReader::of_any_codec(read).map_err(failed)?;
+        if fourcc != vpx.codec.fourcc() {
+            let codec = vpx.codec.name();
+            return Err(MuxError::Failed(format!("the file is not {codec} in IVF")));
+        }
+        if reader.header().rate == 0 {
+            return Err(MuxError::Failed(
+                "the IVF file's header names no frame rate".to_owned(),
+            ));
+        }
+
+        let clock = FrameClock::new(reader.header(), vpx.frame_rate);
+        let mut track = IvfTrack::new(reader, clock, FrameCodec::Vpx(vpx.codec), file_length)?;
+        let (steps, frame) = track.read_first_frame()?;
+        let header = track.clock.header;
+        let key_size = first_key.map(|facts| facts.size);
+        let stated = |side: u16, of_key: Option<u32>| match side {
+            0 => of_key,
+            side => Some(u32::from(side)),
+        };
+        let (Some(width), Some(height)) = (
+            stated(header.width, key_size.map(|(width, _)| width)),
+            stated(header.height, key_size.map(|(_, height)| height)),
+        ) else {
+            return Err(MuxError::Failed(
+                "the IVF file's header states no picture size, and no key frame of the file \
+                 states one"
+                    .to_owned(),
+            ));
+        };
+        let codec_private = first_key.and_then(|facts| facts.vp9).map(vp9_codec_private);
+        let data = entry_data(
+            vpx.codec.codec_id(),
+            codec_private.as_deref(),
+            (width, height),
+            track.clock.frame_nanos(),
+        );
+
+        track.entry = TrackEntry::from_source(&data)?;
+        track.next = Some(track.block_of(steps, &frame, Vec::new())?);
+
+        Ok(track)
+    }
+
+    /// The reader of the frames of `reader`, which the clock `clock` times
+    /// and which are of `codec`, in a file `file_length` bytes long. Its
+    /// entry is empty
+    fn new(
+        reader: IvfReader<BufReader<Watched<'w, 'a>>>,
+        clock: FrameClock,
+        codec: FrameCodec,
+        file_length: u64,
+    ) -> Result<IvfTrack<'w, 'a>, MuxError> {
+        Ok(IvfTrack {
+            reader,
+            clock,
+            times: None,
+            entry: TrackEntry::from_source(&[])?,
+            codec,
+            next: None,
+            given: Block::default(),
+            latest: None,
+            frames: 0,
+            file_length,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// The first frame the file holds whole: its time in the header's steps
+    /// and its bytes. Fails where the file holds none
+    fn read_first_frame(&mut self) -> Result<(u64, TemporalUnitBuf), MuxError> {
+        self.read_frame()?
+            .ok_or_else(|| MuxError::Failed("the IVF file holds no whole frame".to_owned()))
     }
 
     /// The next frame the file holds whole: its time in the header's steps
@@ -259,8 +381,8 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
     /// The block of `unit`, the frame read last, at `steps` of the header's
     /// rate or at its time in the times file, made in `room`. Fails on a
     /// frame whose time does not fit 64 bits of nanoseconds, and on one past
-    /// the last time listed. Fails on a frame at or before the time of the
-    /// frame ahead of it
+    /// the last time listed. Fails on a frame that does not follow the frame
+    /// ahead of it (`ivf_frame_follows`)
     fn block_of(
         &mut self,
         steps: u64,
@@ -278,24 +400,38 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
                 ))
             })?,
         };
-        if self.latest.is_some_and(|ahead| time <= ahead) {
+        let vpx_header = match self.codec {
+            FrameCodec::Av1(_) => None,
+            FrameCodec::Vpx(codec) => Some(codec.frame_header(unit)),
+        };
+        let shown = vpx_header.is_none_or(|header| header.shown);
+        if let Some((ahead, ahead_shown)) = self.latest
+            && !ivf_frame_follows(time, shown, ahead, ahead_shown)
+        {
             return Err(MuxError::Failed(format!(
                 "frame {frame} of the IVF file lies at or before the time of the frame ahead \
                  of it, and each frame of a track lies later than the frame ahead of it"
             )));
         }
 
-        self.latest = Some(time);
+        self.latest = Some((time, shown));
 
         room.clear();
-        let keyframe = block_of_unit(unit, &mut self.in_force, &mut room)
-            .map_err(|why| MuxError::Failed(format!("frame {frame} of the IVF file {why}")))?;
+        let keyframe = match &mut self.codec {
+            FrameCodec::Av1(in_force) => block_of_unit(unit, in_force, &mut room)
+                .map_err(|why| MuxError::Failed(format!("frame {frame} of the IVF file {why}")))?,
+            FrameCodec::Vpx(_) => {
+                room.extend_from_slice(unit);
+                vpx_header.is_some_and(|header| header.keyframe)
+            }
+        };
 
         Ok(Block {
             place,
             time,
             bytes: room,
             keyframe,
+            shown,
         })
     }
 
@@ -334,7 +470,14 @@ impl OneTrackFile for IvfTrack<'_, '_> {
 
     /// The next block. It lasts until the block after it, which is read
     /// first. The last lasts the track's DefaultDuration. With a times file
-    /// it lasts until the next frame listed
+    /// it lasts until the next frame listed.
+    ///
+    /// A block of a frame that shows no picture states no duration, and
+    /// nor does the block ahead of it. Each lasts the DefaultDuration, as
+    /// every block of mkvmerge's file of VP8 does [measured: mkvmerge v100].
+    /// libvpx times a VP8 frame that shows none one tick after the frame
+    /// ahead of it. By the time to the next block, that frame ahead would
+    /// last one tick
     fn next_packet(&mut self) -> Result<Option<Packet<'_>>, MuxError> {
         let Some(next) = self.next.take() else {
             return Ok(None);
@@ -345,7 +488,9 @@ impl OneTrackFile for IvfTrack<'_, '_> {
         let given = &self.given;
         let lasts = match &self.times {
             Some(times) => times.lasts(given.place),
-            None => (self.next.as_ref()).map(|after| self.clock.lasts(given.time, after.time)),
+            None => (self.next.as_ref())
+                .filter(|after| given.shown && after.shown)
+                .map(|after| self.clock.lasts(given.time, after.time)),
         };
         let mut packet = Packet::new(self.time_of(given), &given.bytes);
         packet.keyframe = given.keyframe;
@@ -353,6 +498,31 @@ impl OneTrackFile for IvfTrack<'_, '_> {
 
         Ok(Some(packet))
     }
+}
+
+/// The time remuxkit's IVF reader gives a frame at `steps` of the rate of
+/// `header`, in nanoseconds, where the probe reads the track's frame rate
+/// as `frame_rate` (`FrameClock::nanos`). `None` where the time does not
+/// fit 64 bits, and where the header names no rate
+pub(crate) fn ivf_frame_nanos(
+    header: IvfHeader,
+    frame_rate: Option<(u32, u32)>,
+    steps: u64,
+) -> Option<u64> {
+    FrameClock::new(header, frame_rate).nanos(steps)
+}
+
+/// Whether remuxkit's IVF reader takes a frame at `time` nanoseconds after
+/// the frame ahead of it, at `ahead`. Each frame lies later than the frame
+/// ahead of it. Two frames may lie at one time where one of them shows no
+/// picture. `shown` and `ahead_shown` say whether each shows one.
+///
+/// libvpx times a VP8 frame that shows none one tick after the frame ahead
+/// of it. Under a header of one tick a frame, that is the time of the frame
+/// after it. mkvmerge writes both blocks at that time, and the file decodes
+/// whole [measured: mkvmerge v100]
+pub(crate) fn ivf_frame_follows(time: u64, shown: bool, ahead: u64, ahead_shown: bool) -> bool {
+    time > ahead || (time == ahead && !(shown && ahead_shown))
 }
 
 /// The time `nanos` at its nearest millisecond, where today's route writes
@@ -369,6 +539,35 @@ fn failed(failure: Failure) -> MuxError {
         Failure::Cancelled => MuxError::Cancelled,
         Failure::Io(error) => error.into(),
         Failure::Stream(reason) => MuxError::Failed(reason),
+    }
+}
+
+/// What the first key frame of `file`, an IVF file of `codec`, states of
+/// its stream. The file is read from its start through a handle of its
+/// own, up to that frame, and `watch` hears the read. mkvmerge makes a VP9
+/// track's CodecPrivate of the first key frame, where frames that are
+/// none come first [measured: mkvmerge v100]. `None` where no frame the
+/// file holds whole is a key frame whose header reads
+fn first_key_frame(
+    file: &File,
+    codec: VpxCodec,
+    watch: &Watch,
+) -> Result<Option<KeyFrameFacts>, MuxError> {
+    let read = Watched::new(file.try_clone()?, watch);
+    // the mux's own read of the frames tells how far it has come
+    read.tell_nothing();
+    let (mut reader, _) = IvfReader::of_any_codec(BufReader::new(read)).map_err(failed)?;
+    loop {
+        match reader.next_frame() {
+            Ok(Some(frame)) => {
+                if let Some(facts) = codec.frame_header(&frame.unit).stream {
+                    return Ok(Some(facts));
+                }
+            }
+            // the frames the file holds whole are read
+            Ok(None) | Err(Failure::Stream(_)) => return Ok(None),
+            Err(failure) => return Err(failed(failure)),
+        }
     }
 }
 
@@ -576,43 +775,35 @@ fn av1c_fields(facts: &SequenceFacts) -> [u8; 4] {
     ]
 }
 
-/// The data of the TrackEntry of the track of an IVF file of `header`,
-/// whose sequence header codes `facts`, as today's route writes it: the
-/// number 1, the type, the language, the codec, `av1c`, the DefaultDuration
-/// `frame_nanos`, and the Video master. The plan gives the track its UID.
+/// The data of the TrackEntry of the track of an IVF file, as today's route
+/// writes it: the number 1, the type, the language, `codec_id`,
+/// `codec_private`, the DefaultDuration `frame_nanos`, and the Video master
+/// of a picture of `size`. The plan gives the track its UID.
 ///
-/// The picture's size is the header's, as mkvmerge takes it. A header of
-/// no size has the sequence header's largest frame. The display size is
-/// the picture's size. mkvmerge sets it so before its AV1 packetizer reads
-/// the sequence header (`src/merge/generic_packetizer.cpp:1138-1160`). The
-/// packetizer keeps a display size already set (`src/output/p_av1.cpp:56-59`)
+/// The display size is the picture's size. mkvmerge sets it so before its
+/// AV1 packetizer reads the sequence header
+/// (`src/merge/generic_packetizer.cpp:1138-1160`). The packetizer keeps a
+/// display size already set (`src/output/p_av1.cpp:56-59`)
 fn entry_data(
-    header: IvfHeader,
-    facts: &SequenceFacts,
-    av1c: &[u8],
+    codec_id: &[u8],
+    codec_private: Option<&[u8]>,
+    (width, height): (u32, u32),
     frame_nanos: Option<u64>,
 ) -> Vec<u8> {
-    let (largest_width, largest_height) = facts.max_frame_size;
-    let stated = |side: u16, largest: u32| match side {
-        0 => u64::from(largest),
-        side => u64::from(side),
-    };
-    let (width, height) = (
-        stated(header.width, largest_width),
-        stated(header.height, largest_height),
-    );
     let mut video = Vec::new();
-    write_uint(&mut video, id::PIXEL_WIDTH, width);
-    write_uint(&mut video, id::PIXEL_HEIGHT, height);
-    write_uint(&mut video, id::DISPLAY_WIDTH, width);
-    write_uint(&mut video, id::DISPLAY_HEIGHT, height);
+    write_uint(&mut video, id::PIXEL_WIDTH, width.into());
+    write_uint(&mut video, id::PIXEL_HEIGHT, height.into());
+    write_uint(&mut video, id::DISPLAY_WIDTH, width.into());
+    write_uint(&mut video, id::DISPLAY_HEIGHT, height.into());
 
     let mut data = Vec::new();
     write_uint(&mut data, id::TRACK_NUMBER, 1);
     write_uint(&mut data, id::TRACK_TYPE, VIDEO);
     write_element(&mut data, id::LANGUAGE, UNDETERMINED);
-    write_element(&mut data, id::CODEC_ID, b"V_AV1");
-    write_element(&mut data, id::CODEC_PRIVATE, av1c);
+    write_element(&mut data, id::CODEC_ID, codec_id);
+    if let Some(codec_private) = codec_private {
+        write_element(&mut data, id::CODEC_PRIVATE, codec_private);
+    }
     if let Some(frame_nanos) = frame_nanos {
         write_uint(&mut data, id::DEFAULT_DURATION, frame_nanos);
     }
