@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::MuxError;
 use super::ivf_source_tests::{
     FILM, FILM_FRAME_NANOS, PICTURE, SHOWN_KEY, SMALL, delimiter, entry, frame, ivf, ivf_job,
-    sequence_header, timed, timed_failure, timed_job, unit,
+    sequence_header, timed, timed_failure, unit,
 };
 use super::tests::{output, run};
 
@@ -128,12 +128,14 @@ fn a_frame_lasts_until_the_next_frame_where_that_is_no_one_frame_on() {
     assert_eq!(close[0], (0, Some(1)));
 }
 
-/// Without a frame rate from the probe, a frame lasts a step of the header,
-/// where that lasts a millisecond or more, as mkvmerge reads an IVF file
-/// (`src/input/r_ivf.cpp:81-83`). A header that names no rate fails, by
-/// the words of today's route
+/// Without a frame rate from the probe, the track has no DefaultDuration,
+/// whatever the step of its header. The probe reads none for frames at no
+/// steady frame rate, which lie under a header that holds a time base. A
+/// step of such a header is no frame. Each frame lies at its own time, the
+/// steps counted exactly, and states no BlockDuration. A header that names
+/// no rate fails, by the words of today's route
 #[test]
-fn without_a_frame_rate_a_frame_lasts_a_step_of_the_header() {
+fn without_a_frame_rate_the_track_has_no_default_duration() {
     let dir = tempfile::tempdir().unwrap();
     let key = unit(&[delimiter(), sequence_header(SMALL), frame(SHOWN_KEY)]);
     let lasting = |rate: (u32, u32)| {
@@ -143,60 +145,43 @@ fn without_a_frame_rate_a_frame_lasts_a_step_of_the_header() {
         run(&job).map(|_| entry(&job).default_duration())
     };
 
-    assert_eq!(lasting((25, 1)).unwrap(), Some(Duration::from_millis(40)));
-    assert_eq!(lasting((1000, 1)).unwrap(), Some(Duration::from_millis(1)));
-    assert_eq!(lasting((90000, 1)).unwrap(), None);
+    for rate in [(25, 1), (1000, 1), (90000, 1), (1_000_000_000, 1)] {
+        assert_eq!(lasting(rate).unwrap(), None, "{rate:?}");
+    }
     let Err(MuxError::Failed(reason)) = lasting((0, 1)) else {
         panic!("a header of no rate");
     };
     assert_eq!(reason, "the IVF file's header names no frame rate");
+
+    // 40 ms apart, then 33.4 ms, under a millisecond and under a nanosecond
+    let own_times = [(0, None), (40, None), (80, None), (113, None), (147, None)];
+    let in_millis = timed(dir.path(), (1000, 1), None, &[0, 40, 80, 113, 147]);
+    assert_eq!(in_millis, own_times);
+    let nanos = [0, 40_000_000, 80_000_000, 113_366_667, 146_733_333];
+    let in_nanos = timed(dir.path(), (1_000_000_000, 1), None, &nanos);
+    assert_eq!(in_nanos, own_times);
+    // an hour of ticks of 1/90000 s. A step of 11111 whole nanoseconds would
+    // put the hour 36 ms early
+    let an_hour = timed(dir.path(), (90000, 1), None, &[0, 324_000_000]);
+    assert_eq!(an_hour, [(0, None), (3_600_000, None)]);
 }
 
-/// A header that names the probe's frame rate puts the frames a step
-/// apart, and such frames go on. The job fails by name where the first 16
-/// frames, or every frame of a shorter file, lie the same count of steps
-/// apart, 2 or more. Such a header names a multiple of the frames' rate. A
-/// DefaultDuration of one step of it would last a fraction of a frame. A
-/// file with a gap among its first frames goes on. So does a file whose
-/// header names another rate than the probe's, one without a frame rate
-/// from the probe, and a file of one frame
+/// Frames that lie two or more steps apart under a header that names the
+/// probe's frame rate go on, each at its steps. The probe reads the rate
+/// on whose steps every frame lies with the fewest left empty
+/// (`probe::av1`). So frames left out, two steps apart, are frames of the
+/// rate left out, and each frame ahead of a gap lasts until the next
 #[test]
-fn a_header_that_names_a_multiple_of_the_frames_rate_fails_by_name() {
+fn frames_steps_apart_under_a_header_that_names_the_probes_rate_go_on() {
     let dir = tempfile::tempdir().unwrap();
     let doubled = (48000, 1001);
-    let every_other: Vec<u64> = (0..20).map(|frame| frame * 2).collect();
+    // a step of 47.952 fps lasts 20854166 ns, and two 41708332 ns
+    let every_other = timed(dir.path(), doubled, Some(doubled), &[0, 2, 4, 6]);
     assert_eq!(
-        timed_failure(dir.path(), doubled, Some(doubled), &every_other),
-        "the IVF file's header names a frame rate of 48000/1001, and its frames lie 2 steps \
-         of that rate apart"
-    );
-    // 16 frames 2 steps apart, then a frame a step on
-    let sixteen_then_one = [&every_other[..16], &[31]].concat();
-    let message = timed_failure(dir.path(), doubled, Some(doubled), &sixteen_then_one);
-    assert!(
-        message.ends_with("lie 2 steps of that rate apart"),
-        "{message}"
+        every_other,
+        [(0, Some(42)), (42, Some(42)), (83, Some(42)), (125, None)]
     );
     // 25 fps under a header of 75 steps a second
-    assert_eq!(
-        timed_failure(dir.path(), (75, 1), Some((75, 1)), &[0, 3, 6]),
-        "the IVF file's header names a frame rate of 75/1, and its frames lie 3 steps of \
-         that rate apart"
-    );
-
-    let goes_on = |rate, frame_rate, steps: &[u64]| {
-        let job = timed_job(dir.path(), rate, frame_rate, steps);
-        run(&job).map(|_| ()).map_err(|error| format!("{error:?}"))
-    };
-    let film: Vec<u64> = (0..20).collect();
-    assert_eq!(goes_on(FILM, Some(FILM), &film), Ok(()));
-    // 15 frames 2 steps apart, then a frame a step on
-    let fifteen_then_one = [&every_other[..15], &[29]].concat();
-    assert_eq!(goes_on(doubled, Some(doubled), &fifteen_then_one), Ok(()));
-    assert_eq!(goes_on(doubled, Some(doubled), &[0, 2, 4, 6, 7]), Ok(()));
-    // 25 fps in milliseconds
-    let pal_millis: Vec<u64> = (0..20).map(|frame| frame * 40).collect();
-    assert_eq!(goes_on((1000, 1), Some((25, 1)), &pal_millis), Ok(()));
-    assert_eq!(goes_on(doubled, None, &every_other), Ok(()));
-    assert_eq!(goes_on(doubled, Some(doubled), &[4]), Ok(()));
+    let pal = timed(dir.path(), (75, 1), Some((75, 1)), &[0, 3, 6]);
+    assert_eq!(pal, [(0, Some(40)), (40, Some(40)), (80, None)]);
 }

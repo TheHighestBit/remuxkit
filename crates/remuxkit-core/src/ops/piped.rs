@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use super::piped_avi::{avi_filters, avi_picture_carried, avi_pictures};
+use super::piped_avi::{avi_filters, avi_pictures};
 use super::piped_dovi::{needs_a_record_not_made, records_made_of_rpus};
 use super::piped_lpcm::{lpcm_encoders, lpcm_without_an_encoder};
 use super::piped_ogg::ogg_file_carried;
@@ -149,7 +149,7 @@ const KINDS: &[PipedKind] = &[
     // An AVI file gives each frame the place of its chunk. The read keeps
     // that place as the frame's time, as mkvmerge does (`piped_avi`)
     // TODO: MPEG-2 and MP2, each once a test carries it
-    PipedKind::moved("avi", &["ac3", "mp3", "mpeg4", "h264"]),
+    PipedKind::moved("avi", &["ac3", "mp3", "mpeg4", "msmpeg4v3", "h264"]),
     // TODO: VP6, of which no file was at hand
     PipedKind::moved("flv", &["h264", "aac", "mp3", "flv1"]),
     // The read times a bare stream's frames by their headers. ffmpeg's
@@ -304,7 +304,6 @@ pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
         && countable
         && !starts_without_a_frame(probe, common)
         && !lpcm_without_an_encoder(common)
-        && avi_picture_carried(probe, common)
 }
 
 /// `ticks` of `num`/`den` seconds each in whole milliseconds, to the

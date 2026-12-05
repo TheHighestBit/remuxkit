@@ -369,11 +369,11 @@ pub(super) fn fed_encodings(
             tracks.push(kept_tracks);
         }
 
+        let mut ivfs = Vec::new();
         for (path, track, made) in extracted {
-            outputs.push(EncodeOutput::Extraction {
-                path,
-                track: reading_the_feed(*made),
-            });
+            let made = reading_the_feed(*made);
+            ivfs.extend(made.ffmpeg_ivf(path));
+            outputs.push(EncodeOutput::Extraction { path, track: made });
             tracks.push(vec![*track]);
         }
 
@@ -389,6 +389,7 @@ pub(super) fn fed_encodings(
                 .map(|&(_, patch)| patch),
             encoder,
             decoded,
+            ivfs,
         });
     }
 

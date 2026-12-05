@@ -210,6 +210,9 @@ pub(crate) enum Step {
         /// decodes. A warning names a track once its hardware decoder failed
         /// to start
         videos: Vec<(TrackRef, ffmpeg::DecodedStream)>,
+        /// The AV1 files of their own that the run writes. Their frames
+        /// take the rate of their times once ffmpeg has exited
+        ivfs: Vec<dovi::FfmpegIvf>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
     /// picture, outside the mux and the copy. It writes a bare stream and
@@ -723,6 +726,7 @@ impl Step {
                 tracks,
                 counted,
                 encoders,
+                ivfs,
                 ..
             } => {
                 let gpu_encoder =
@@ -733,7 +737,13 @@ impl Step {
                     Some(resolved) => resolved.with_vulkan_quality_level(args),
                     None => args.clone(),
                 };
-                ffmpeg::spawn(tools, &coders.args(), &args, *duration, *counted, log)
+                let run = ffmpeg::spawn(tools, &coders.args(), &args, *duration, *counted, log)?;
+                if ivfs.is_empty() {
+                    return Ok(run);
+                }
+
+                let ivfs = ivfs.clone();
+                Ok(run.then(move || encode::retime_ffmpeg_ivfs(&ivfs)))
             }
             Step::Bake(bake) => {
                 let (bake, ffmpeg) = (bake.clone(), tools.ffmpeg.clone());

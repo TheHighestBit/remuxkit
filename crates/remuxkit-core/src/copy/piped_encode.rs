@@ -9,7 +9,7 @@ use muxkit::{Encoded, EncodedBlock, EncodedStream, FeedPart};
 
 use super::{Encoding, Failure};
 use crate::backends::ffmpeg::fed_encode::{FedEncode, RunOnCoders};
-use crate::dovi::{self, SplicedCarry, SplicedGpuStreamPatch};
+use crate::dovi::{self, FfmpegIvf, SplicedCarry, SplicedGpuStreamPatch};
 use crate::raw_frames::lock_child;
 use crate::tools::ToolProgram;
 
@@ -35,6 +35,8 @@ pub(super) struct PipedEncode {
     stream_ended: bool,
     /// The ffmpeg fed the track, and the one that rewraps its stream
     process: FedEncode,
+    /// The AV1 files of their own that ffmpeg writes
+    ivfs: Vec<FfmpegIvf>,
 }
 
 /// What writes into the frames an encode returns
@@ -101,6 +103,7 @@ impl PipedEncode {
             returned,
             stream_ended: false,
             process,
+            ivfs: encoding.ivfs.clone(),
         })
     }
 
@@ -181,8 +184,9 @@ impl PipedEncode {
 
     /// Ends the feed, gives `copier` the rest of the encoded stream and
     /// waits for ffmpeg to exit, and for the ffmpeg that rewraps its
-    /// stream. Returns the warnings of the run. An exit code other than 0
-    /// fails
+    /// stream. The frames of each AV1 file of its own that ffmpeg wrote
+    /// then take the rate of their times (`FfmpegIvf::retime`). Returns the
+    /// warnings of the run. An exit code other than 0 fails
     pub(super) fn finish(mut self, copier: &mut Copier) -> Result<Vec<String>, Failure> {
         self.end_feed()?;
         while !self.stream_ended {
@@ -195,6 +199,9 @@ impl PipedEncode {
         let (fed, returned) = (self.fed_block_count, self.returned_block_count);
         let missing_blocks = self.process.missing_blocks_warning(fed, returned);
         let mut warnings = self.process.finish()?;
+        for ivf in &self.ivfs {
+            warnings.extend(ivf.retime()?);
+        }
 
         // a carry gives the leading-frames warning itself, from the
         // frames' times

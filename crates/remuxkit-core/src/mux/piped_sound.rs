@@ -3,13 +3,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use muxkit::ebml::{children, read_float, read_uint, write_uint};
-use muxkit::{Frames, MatroskaStream, Packet, TrackEntry, id};
+use muxkit::{Frames, Packet, TrackEntry, id};
 
 use super::MuxError;
 use super::flac_end_tags::FlacEndTags;
 use super::pcm::PcmBlocks;
 use super::piped_cut_start::{HeldStart, PipedStart};
 use super::piped_entry::last_by_the_restated_default;
+use super::piped_joined::JoinedStream;
 use super::sound_file_headers::{flac_codec_private_of_file, tta_samples_of_file};
 use super::sound_frames::{FramedCodec, FramesInPacket, frames_in_packet};
 use crate::probe::FirstFrame;
@@ -633,7 +634,7 @@ impl SoundClocks {
     /// packet that is left out is gone before its time is given
     pub(super) fn left_out_without_a_frame<R: Read>(
         &mut self,
-        stream: &mut MatroskaStream<R>,
+        stream: &mut JoinedStream<R>,
         time: Option<Duration>,
     ) -> Result<bool, muxkit::Error> {
         let number = stream.next_track()?;

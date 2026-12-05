@@ -62,7 +62,7 @@ pub use mp4_boxes::{
 };
 pub use mp4_edit_shapes::{Mp4EditShapes, beside_primed_aac};
 pub use mp4_entries::{
-    alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
+    alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pasp, pcmc, timed_text_entry,
     timed_text_sample, wave,
 };
 pub use mpeg_ps::{DVD_AC3, DVD_DTS, PS_PRIVATE_STREAM_1, PsStream, mpeg_ps};

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use muxkit::copy::{Copier, CopyEdits};
 use muxkit::{BlockAdditionMapping, CodecPrivateEdit, KeptTrack, MappingEdits, OutputTrack};
 
-use super::super::ivf::{EmptySteps, IvfHeader, IvfWriter, ivf_frame_rate, ivf_side};
+use super::super::ivf::{IvfHeader, IvfRate, IvfTiming, IvfWriter, ivf_side};
 use super::super::matroska::with_parameter_sets;
 use super::super::mp4_source::{BlocksBeforeZero, Mp4Movie};
 use super::super::obu::SequenceHeader;
@@ -104,7 +104,7 @@ pub(crate) fn carry(
                 Some(path) => Some((path.as_path(), ivf_header(carry, &carrying.source_times)?)),
                 None => None,
             };
-            let (mut warnings, empty) = copy_av1_matroska(
+            let (mut warnings, timing) = copy_av1_matroska(
                 &mut carrying,
                 scratch,
                 output,
@@ -113,13 +113,13 @@ pub(crate) fn carry(
                 &cancelled,
                 &mut scratch_bytes_read,
             )?;
-            let extracted = carry.extraction.as_deref().zip(empty);
-            warnings.extend(extracted.map(|(path, empty)| empty.warning(path)));
+            let extracted = carry.extraction.as_deref().zip(timing);
+            warnings.extend(extracted.and_then(|(path, timing)| timing.warning(path)));
             (None, warnings)
         }
         (VideoCodec::Av1, StreamFormat::Ivf) => {
             let header = ivf_header(carry, &carrying.source_times)?;
-            let empty = write_av1_ivf(
+            let timing = write_av1_ivf(
                 &mut carrying,
                 scratch,
                 output,
@@ -127,8 +127,7 @@ pub(crate) fn carry(
                 &cancelled,
                 &mut scratch_bytes_read,
             )?;
-            let warning = empty.map(|empty| empty.warning(output));
-            (None, warning.into_iter().collect())
+            (None, timing.warning(output).into_iter().collect())
         }
         (codec, format) => {
             return Err(Failure::Stream(format!(
@@ -282,20 +281,20 @@ fn write_hevc_stream(
 /// that track alone. Its frames take the metadata `carrying` holds, and
 /// its entry takes `mappings`. Each block keeps ffmpeg's time. The track's
 /// UID is read from the file, since ffmpeg draws it as it writes. The
-/// frames also go to the IVF file of `extraction`, under its header, as
-/// `write_av1_ivf` writes them. `cancelled` is asked once per cluster.
-/// `scratch_bytes_read` is told how many bytes of the scratch file are
-/// read. Returns the copy's warnings, and the steps the IVF file's frames
-/// leave empty
+/// frames also go to the IVF file of `extraction`, under its header and
+/// the rate it holds, as `write_av1_ivf` writes them. `cancelled` is asked
+/// once per cluster. `scratch_bytes_read` is told how many bytes of the
+/// scratch file are read. Returns the copy's warnings, and what the job
+/// warns of in the IVF file's frame times
 fn copy_av1_matroska(
     carrying: &mut Carrying,
     encoded: ScratchTrack,
     output: &Path,
-    extraction: Option<(&Path, IvfHeader)>,
+    extraction: Option<(&Path, (IvfHeader, IvfRate))>,
     mappings: &[BlockAdditionMapping],
     cancelled: &dyn Fn() -> Result<(), Failure>,
     scratch_bytes_read: &mut dyn FnMut(u64),
-) -> Result<(Vec<String>, Option<EmptySteps>), Failure> {
+) -> Result<(Vec<String>, Option<IvfTiming>), Failure> {
     let source = Av1Source::open(encoded.path, Some(encoded.number))?;
     let mut sequence = SequenceHeader::in_encoded_av1c(source.av1c()).map_err(Failure::Stream)?;
     let kept = KeptTrack {
@@ -316,9 +315,9 @@ fn copy_av1_matroska(
     };
 
     let mut ivf = match extraction {
-        Some((path, header)) => {
+        Some((path, (header, rate))) => {
             let out = BufWriter::with_capacity(CHUNK, File::create(path)?);
-            Some((IvfWriter::new(out, header)?, header))
+            Some((IvfWriter::new(out, header)?, header, rate))
         }
         None => None,
     };
@@ -333,7 +332,7 @@ fn copy_av1_matroska(
             let time = nearest_millis(block.timestamp * tick);
             let (unit, source_time) =
                 carrying.encoded_av1_unit(time, block.frame, &mut sequence)?;
-            if let Some((ivf, header)) = &mut ivf {
+            if let Some((ivf, header, _)) = &mut ivf {
                 let frame_number =
                     ivf_frame_number(header, earliest_source_time, source_time, time)?;
                 ivf.write_frame(frame_number, &unit)?;
@@ -346,32 +345,33 @@ fn copy_av1_matroska(
         scratch_bytes_read(copier.input_position());
     }
 
-    let empty = match ivf {
-        Some((ivf, header)) => {
+    let timing = match ivf {
+        Some((ivf, _, rate)) => {
             ivf.finish()?.flush()?;
-            EmptySteps::of(header.rate, header.scale, &frame_numbers)
+            Some(rate.timing(&frame_numbers))
         }
         None => None,
     };
 
-    Ok((copier.finish()?, empty))
+    Ok((copier.finish()?, timing))
 }
 
 /// Writes the AV1 track `encoded` with the metadata `carrying` holds as
-/// IVF to `output`, under `header`. `ivf_header` gave the header a rate
-/// whose steps every source frame lies on, counted from the earliest. A
-/// frame's time is its source frame's, in those steps from 0. The
-/// extraction counts the time of a Matroska frame so too. `cancelled` is asked once
-/// per frame. `scratch_bytes_read` is told how many bytes of the scratch
-/// file are read. Returns the steps the frames leave empty
+/// IVF to `output`, under `header`. `ivf_header` gave the header `rate`: a
+/// frame rate whose steps every source frame lies on, counted from the
+/// earliest, or a time base. A frame's time is its source frame's, in
+/// those steps from 0. The extraction counts the time of a Matroska frame
+/// so too. `cancelled` is asked once per frame. `scratch_bytes_read` is
+/// told how many bytes of the scratch file are read. Returns what the job
+/// warns of in the frames' times
 fn write_av1_ivf(
     carrying: &mut Carrying,
     encoded: ScratchTrack,
     output: &Path,
-    header: IvfHeader,
+    (header, rate): (IvfHeader, IvfRate),
     cancelled: &dyn Fn() -> Result<(), Failure>,
     scratch_bytes_read: &mut dyn FnMut(u64),
-) -> Result<Option<EmptySteps>, Failure> {
+) -> Result<IvfTiming, Failure> {
     let mut source = Av1Source::open(encoded.path, Some(encoded.number))?;
     let mut sequence = SequenceHeader::in_encoded_av1c(source.av1c()).map_err(Failure::Stream)?;
     let out = BufWriter::with_capacity(CHUNK, File::create(output)?);
@@ -392,7 +392,7 @@ fn write_av1_ivf(
 
     ivf.finish()?.flush()?;
 
-    Ok(EmptySteps::of(header.rate, header.scale, &frame_numbers))
+    Ok(rate.timing(&frame_numbers))
 }
 
 /// The time in an IVF file under `header` of the encoded frame at `time`
@@ -415,18 +415,20 @@ fn ivf_frame_number(
         })
 }
 
-/// The IVF header of the encode of `carry`: the encoded picture's size,
-/// and a frame rate whose steps the source frames at `source_times`
-/// nanoseconds lie on. The track's own rate is taken when it fits. Fails
-/// when no rate fits, as for a variable frame rate
-fn ivf_header(carry: &Carry, source_times: &[u64]) -> Result<IvfHeader, Failure> {
-    let (rate, scale) = ivf_frame_rate(carry.frame_rate, source_times)?;
+/// The IVF header of the encode of `carry`, and the rate it holds. The
+/// header holds the encoded picture's size, and the rate of the source
+/// frames at `source_times` nanoseconds (`IvfRate`). The track's own frame
+/// rate is tried first. Fails on a picture the header cannot hold
+fn ivf_header(carry: &Carry, source_times: &[u64]) -> Result<(IvfHeader, IvfRate), Failure> {
+    let ivf_rate = IvfRate::of(carry.frame_rate, source_times);
+    let (rate, scale) = ivf_rate.rate_and_scale();
     let (width, height) = carry.picture.encoded;
-
-    Ok(IvfHeader {
+    let header = IvfHeader {
         width: ivf_side(width.into())?,
         height: ivf_side(height.into())?,
         rate,
         scale,
-    })
+    };
+
+    Ok((header, ivf_rate))
 }

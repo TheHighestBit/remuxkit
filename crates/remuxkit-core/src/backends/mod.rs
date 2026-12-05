@@ -20,6 +20,75 @@ pub(crate) struct Job {
     pub(crate) handle: JobHandle,
 }
 
+impl Job {
+    /// The job, with `then` run off the async threads once it has ended in
+    /// success. `then` gives the job's further warnings, or fails it. A
+    /// cancel of the job reaches the job it was made of
+    pub(crate) fn then<F>(self, then: F) -> Job
+    where
+        F: FnOnce() -> Result<Vec<String>, JobError> + Send + 'static,
+    {
+        enum Next {
+            Done(Result<JobOutcome, JobError>),
+            Event(Option<JobEvent>),
+            Cancel,
+        }
+
+        let Job {
+            mut events,
+            mut handle,
+        } = self;
+        let (forward, forwarded) = mpsc::channel(256);
+        let cancel = Arc::new(Notify::new());
+        let heard = Arc::clone(&cancel);
+        let first_cancel = Arc::clone(&handle.cancel);
+        let (done, outcome) = oneshot::channel();
+        tokio::spawn(async move {
+            let ended = loop {
+                let next = tokio::select! {
+                    ended = handle.finished() => Next::Done(ended),
+                    event = events.recv() => Next::Event(event),
+                    _ = heard.notified() => Next::Cancel,
+                };
+                match next {
+                    Next::Done(ended) => break ended,
+                    Next::Event(Some(event)) => {
+                        let _ = forward.send(event).await;
+                    }
+                    Next::Event(None) => break handle.finished().await,
+                    Next::Cancel => first_cancel.notify_one(),
+                }
+            };
+            while let Ok(event) = events.try_recv() {
+                let _ = forward.send(event).await;
+            }
+
+            let outcome = match ended {
+                Ok(ended) => match tokio::task::spawn_blocking(then).await {
+                    Ok(Ok(warnings)) if warnings.is_empty() => Ok(ended),
+                    Ok(Ok(warnings)) => {
+                        for warning in warnings {
+                            let _ = forward.send(JobEvent::Warning(warning)).await;
+                        }
+                        Ok(JobOutcome::SuccessWithWarnings)
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(JobError::Io(std::io::Error::other(
+                        "the work after the job panicked",
+                    ))),
+                },
+                failed => failed,
+            };
+            let _ = done.send(outcome);
+        });
+
+        Job {
+            events: forwarded,
+            handle: JobHandle { cancel, outcome },
+        }
+    }
+}
+
 /// Control side of a running job
 pub(crate) struct JobHandle {
     pub(crate) cancel: Arc<Notify>,
@@ -301,6 +370,60 @@ mod tests {
         cmd.args(args);
         let out = output_within(std::time::Duration::from_millis(200), &mut cmd).await;
         assert!(out.is_err(), "a stalled child must not be awaited forever");
+    }
+
+    /// The events of a job and its outcome, once it has ended
+    async fn ended(job: Job) -> (Vec<JobEvent>, Result<JobOutcome, JobError>) {
+        let Job { mut events, handle } = job;
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            seen.push(event);
+        }
+
+        (seen, handle.wait().await)
+    }
+
+    /// The work after a job runs once the job has succeeded. Its warnings
+    /// follow the job's events, and the job succeeds with warnings. Its
+    /// failure fails the job. It does not run after a job that failed
+    #[tokio::test]
+    async fn the_work_after_a_job_runs_once_the_job_has_succeeded() {
+        let warned = |sink: &crate::local::Sink| {
+            sink.warning("the job's own".to_owned());
+            Ok(JobOutcome::SuccessWithWarnings)
+        };
+        let after = || Ok(vec!["after the job".to_owned()]);
+        let (events, outcome) = ended(crate::local::spawn(warned).then(after)).await;
+        let warnings: Vec<String> = (events.into_iter())
+            .filter_map(|event| match event {
+                JobEvent::Warning(warning) => Some(warning),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings, ["the job's own", "after the job"]);
+        assert!(matches!(outcome, Ok(JobOutcome::SuccessWithWarnings)));
+
+        let clean = |_: &crate::local::Sink| Ok(JobOutcome::Success);
+        let (_, outcome) = ended(crate::local::spawn(clean).then(|| Ok(Vec::new()))).await;
+        assert!(matches!(outcome, Ok(JobOutcome::Success)));
+        let failing = || {
+            Err(JobError::Encode {
+                errors: vec!["the file".to_owned()],
+            })
+        };
+        let (_, outcome) = ended(crate::local::spawn(clean).then(failing)).await;
+        assert!(matches!(outcome, Err(JobError::Encode { .. })));
+
+        let failed = |_: &crate::local::Sink| Err(JobError::Cancelled);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_after = std::sync::Arc::clone(&ran);
+        let after = move || {
+            ran_after.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(Vec::new())
+        };
+        let (_, outcome) = ended(crate::local::spawn(failed).then(after)).await;
+        assert!(matches!(outcome, Err(JobError::Cancelled)));
+        assert!(!ran.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[cfg(target_os = "linux")]

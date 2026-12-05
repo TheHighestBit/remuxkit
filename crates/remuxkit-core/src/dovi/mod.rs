@@ -60,9 +60,9 @@ pub(crate) use generate::{Generate, ShotPeakSource};
 #[cfg(test)]
 pub(crate) use ivf::IvfWriter;
 pub(crate) use ivf::{
-    EmptySteps, IvfHeader, IvfReader, constant_frame_rate, empty_steps, ivf_file_header,
-    ivf_frame_rate, ivf_frame_times, most_empty_steps_at_a_frame_rate, retime_ivf_frames,
-    whole_ivf_frame_times,
+    FfmpegIvf, IvfHeader, IvfRate, IvfReader, IvfTiming, dense_on_steps, empty_steps,
+    frame_rate_with_fewest_empty_steps, ivf_file_header, ivf_frame_times,
+    most_empty_steps_at_a_frame_rate, retime_ivf_frames, whole_ivf_frame_times,
 };
 use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
 pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};
@@ -269,7 +269,7 @@ impl<'a> Progress<'a> {
 /// `cancel` is read once per chunk, and once per cluster in a Matroska
 /// copy. Returns what the pass counted, and the warnings of the files it
 /// writes: the Matroska copy's, and the warning of an IVF file whose frames
-/// leave steps empty
+/// leave steps empty or lie at no steady frame rate
 pub(crate) fn convert(
     conversion: &Conversion,
     progress: &mut dyn FnMut(f32),
@@ -293,9 +293,8 @@ pub(crate) fn convert(
         (Some(path), StreamFormat::Ivf) => {
             let pass = conversion.pass(ivf_output(conversion, path)?, injection);
             let (summary, out) = pass_over_track(conversion, pass, progress, cancel)?;
-            let (_, empty) = out.finish()?;
-            let warning = empty.map(|empty| empty.warning(path));
-            (summary, warning.into_iter().collect())
+            let (_, timing) = out.finish()?;
+            (summary, timing.warning(path).into_iter().collect())
         }
         (Some(path), StreamFormat::Matroska) => {
             copy_for_the_remux(conversion, injection, path, progress, cancel)?
@@ -316,7 +315,7 @@ pub(crate) fn convert(
 /// another number of frames than that file. The track's own extraction is
 /// written out of the copy once the copy is written. Returns what the pass
 /// counted, the copy's warnings, and the warning of an extraction whose
-/// frames leave steps empty
+/// frames leave steps empty or lie at no steady frame rate
 fn copy_for_the_remux(
     conversion: &Conversion,
     injection: Option<inject::Injection>,
@@ -349,8 +348,8 @@ fn copy_for_the_remux(
 
     if let Some(extraction) = &conversion.extraction {
         let mut extracting = |share: f32| progress(copy_share + share * (1.0 - copy_share));
-        let empty = write_copy_as_ivf(conversion, path, extraction, &mut extracting, cancel)?;
-        warnings.extend(empty.map(|empty| empty.warning(extraction)));
+        let timing = write_copy_as_ivf(conversion, path, extraction, &mut extracting, cancel)?;
+        warnings.extend(timing.warning(extraction));
     }
 
     Ok((summary, warnings))
@@ -360,7 +359,7 @@ fn copy_for_the_remux(
 /// keep the times and the file header of an IVF input, or of the IVF file
 /// that mkvmerge muxed the input from. The frames of another Matroska track,
 /// and of an MP4 track, take their blocks' times. The header takes the
-/// picture size the probe reads, and a rate those times lie on
+/// picture size the probe reads, and the rate of those times (`IvfRate`)
 fn ivf_output(conversion: &Conversion, path: &Path) -> Result<IvfUnitWriter<File>, Failure> {
     let input = &conversion.input;
     let ivf_input = match conversion.format {
@@ -390,15 +389,15 @@ fn ivf_output(conversion: &Conversion, path: &Path) -> Result<IvfUnitWriter<File
 /// `conversion` wrote, to the IVF file `path`. The file is the one the pass
 /// writes of the track extracted alone. A frame keeps the time of its frame
 /// in the IVF file that mkvmerge muxed the input from. Without one, a frame
-/// takes its block's time. Returns the steps the frames leave empty.
-/// `cancel` is read once per frame
+/// takes its block's time. Returns what the job warns of in the frames'
+/// times. `cancel` is read once per frame
 fn write_copy_as_ivf(
     conversion: &Conversion,
     copy: &Path,
     path: &Path,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
-) -> Result<Option<EmptySteps>, Failure> {
+) -> Result<IvfTiming, Failure> {
     let ivf_times = match &conversion.muxed_ivf {
         Some(muxed) => Some(whole_ivf_frame_times(&muxed.ivf)?.1),
         None => None,
@@ -437,10 +436,10 @@ fn write_copy_as_ivf(
         )));
     }
 
-    let (_, empty) = out.finish()?;
+    let (_, timing) = out.finish()?;
     progress.at(copied.len());
 
-    Ok(empty)
+    Ok(timing)
 }
 
 /// Runs `pass` over the track `conversion` reads, as its format stores it.

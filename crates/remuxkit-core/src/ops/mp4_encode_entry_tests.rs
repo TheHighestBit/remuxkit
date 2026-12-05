@@ -81,10 +81,10 @@ async fn an_encode_of_a_quicktime_tracks_sound_states_the_language_the_probe_rea
 
 /// Runs with MKVToolNix in tools/. A QuickTime file's picture of 320 by
 /// 240 is shown at 16:9 by its `pasp`. ffmpeg writes its `tkhd` at the
-/// pixel size for HEVC. The MP4 reader's entry then holds no display size,
-/// and ffmpeg's encode of the fed picture sees none. The
-/// encode is shown at 16:9 all the same, an aspect ratio, as mkvmerge's
-/// route wrote it, and the job verifies clean
+/// pixel size for HEVC. The MP4 reader's entry then holds the display size
+/// the `pasp` gives, 426.67, so 427, by 240. The encode keeps that size,
+/// which shows the picture at 16:9 to within a pixel, and the job verifies
+/// clean
 #[tokio::test]
 async fn an_encode_of_a_quicktime_picture_is_shown_at_the_aspect_of_its_pasp() {
     let Some(tools) = whole_job_tools() else {
@@ -137,7 +137,7 @@ async fn an_encode_of_a_quicktime_picture_is_shown_at_the_aspect_of_its_pasp() {
         field(id::DISPLAY_HEIGHT),
         field(id::DISPLAY_UNIT),
     );
-    assert_eq!(shown, (Some(16), Some(9), Some(3)));
+    assert_eq!(shown, (Some(427), Some(240), None));
 }
 
 /// Runs with MKVToolNix in tools/. ffmpeg's MP4 file of two sounds

@@ -210,7 +210,7 @@ fn is_an_i_vop(vop: &[u8]) -> bool {
 /// The mux of `streams` of the AVI file at `path`, whose stream 0 is a
 /// picture of `picture`, read as the plan reads it: ffmpeg takes each
 /// chunk's place as its packet's time
-fn avi_job(path: std::path::PathBuf, streams: &[u64], picture: AviPicture) -> Mux {
+pub(super) fn avi_job(path: std::path::PathBuf, streams: &[u64], picture: AviPicture) -> Mux {
     let mut job = piped_job(path, 0, streams);
     let Source::Remuxed(remuxing) = &mut job.sources[0] else {
         unreachable!();
@@ -225,7 +225,10 @@ fn avi_job(path: std::path::PathBuf, streams: &[u64], picture: AviPicture) -> Mu
 /// Each block of track `number` of the output: its time, its duration,
 /// whether it is a keyframe, and its bytes. A block that states no duration
 /// lasts the track's DefaultDuration
-fn blocks_of(job: &Mux, number: u64) -> Vec<(Duration, Option<Duration>, bool, Vec<u8>)> {
+pub(super) fn blocks_of(
+    job: &Mux,
+    number: u64,
+) -> Vec<(Duration, Option<Duration>, bool, Vec<u8>)> {
     let mut file = output(job);
     let mut blocks = Vec::new();
     while let Some((of, packet)) = file.next_packet().unwrap() {

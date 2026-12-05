@@ -876,20 +876,28 @@ fn ivf_of_ivf_check(name: &str, written: &Path, input: &Path) -> Vec<Divergence>
 /// The IVF file `written`, which a pass or a bake wrote of an AV1 encode.
 /// Its header's rate is its frames' own (`empty_steps_check`)
 fn encoded_ivf_check(name: &str, written: &Path) -> Vec<Divergence> {
-    let Ok((_, times)) = dovi::ivf_frame_times(written) else {
+    let Ok((header, times)) = dovi::ivf_frame_times(written) else {
         return vec![unreadable_ivf(name)];
     };
 
-    empty_steps_check(name, &times).into_iter().collect()
+    empty_steps_check(name, header, &times)
+        .into_iter()
+        .collect()
 }
 
-/// The disagreement of the IVF file `name` whose frames at `times`, in
-/// steps of its header's rate, leave more steps empty than
+/// The disagreement of the IVF file `name` of `header` whose frames at
+/// `times`, in steps of the header's rate, leave more steps empty than
 /// `dovi::most_empty_steps_at_a_frame_rate` allows. The rate is then finer
 /// than the frames' own. mkvmerge numbers the frames of IVF one per step,
 /// and would play such a file too fast. Fewer empty steps are frames the
-/// track lacks, and the job warns of them
-fn empty_steps_check(name: &str, times: &[u64]) -> Option<Divergence> {
+/// track lacks, and the job warns of them. A header that holds a time base
+/// is written for frames at no steady frame rate, and the job warns of
+/// those. Its steps are not the frames' own
+fn empty_steps_check(name: &str, header: IvfHeader, times: &[u64]) -> Option<Divergence> {
+    if header.holds_a_time_base() {
+        return None;
+    }
+
     let (empty, most) = (
         dovi::empty_steps(times.iter().copied()),
         dovi::most_empty_steps_at_a_frame_rate(times.len()),
@@ -904,9 +912,9 @@ fn empty_steps_check(name: &str, times: &[u64]) -> Option<Divergence> {
 /// The IVF file `written`, which a pass wrote of `source`, a video track of
 /// a Matroska file, against its source. It names the track's picture size,
 /// and holds as many frames as the track does. Its header's rate is its
-/// frames' own (`empty_steps_check`). Its first frame lies
-/// within a frame of the track's start, and its frames last as long as the
-/// track
+/// frames' own (`empty_steps_check`). Its first frame lies within a frame
+/// of the track's start, and within a millisecond under a time base. Its
+/// frames last as long as the track
 fn ivf_of_matroska_check(name: &str, written: &Path, source: &VideoTrack) -> Vec<Divergence> {
     let Ok((header, times)) = dovi::ivf_frame_times(written) else {
         return vec![unreadable_ivf(name)];
@@ -928,7 +936,7 @@ fn ivf_of_matroska_check(name: &str, written: &Path, source: &VideoTrack) -> Vec
         out.push(diverged("frames", expected, actual));
     }
 
-    out.extend(empty_steps_check(name, &times));
+    out.extend(empty_steps_check(name, header, &times));
 
     let (first, last) = (times.iter().min(), times.iter().max());
     let Some(((first, last), step_secs)) = first.zip(last).zip(header.secs(1)) else {
@@ -936,8 +944,15 @@ fn ivf_of_matroska_check(name: &str, written: &Path, source: &VideoTrack) -> Vec
     };
     let secs = |secs: f64| format!("{secs:.3} s");
     let start = *first as f64 * step_secs;
+    // the first frame under a time base keeps its own time. It is held to
+    // a millisecond, since a step of a nanosecond is finer than the start
+    // the probe reads
+    let start_slack = match header.holds_a_time_base() {
+        true => 0.001,
+        false => step_secs,
+    };
     if let Some(expected) = source.common.start_secs
-        && (start - expected).abs() > step_secs
+        && (start - expected).abs() > start_slack
     {
         out.push(diverged("start", secs(expected), secs(start)));
     }
@@ -2027,6 +2042,39 @@ mod tests {
         );
         let missing = dir.path().join("missing.ivf");
         assert_eq!(of_encode(&missing), ["extracted out.ivf IVF"]);
+
+        // frames at no steady frame rate, each at its own time under a time
+        // base: a millisecond, or a nanosecond. They leave most of its steps
+        // empty, and the job warns of them. Under a time base the start is
+        // held to a millisecond
+        let at = |base: u32| IvfHeader {
+            rate: base,
+            scale: 1,
+            ..uhd
+        };
+        source.common.frames = Some(3);
+        (source.common.start_secs, source.common.duration_secs) = (Some(0.0), Some(0.12));
+        let in_millis = write("millis.ivf", at(1000), &[0, 40, 73]);
+        let in_nanos = write("nanos.ivf", at(1_000_000_000), &[0, 40_000_000, 73_366_667]);
+        for own_times in [&in_millis, &in_nanos] {
+            assert!(of_encode(own_times).is_empty(), "{own_times:?}");
+            let checked = fields(ivf_of_matroska_check("out.ivf", own_times, &source));
+            assert!(checked.is_empty(), "{own_times:?}: {checked:?}");
+        }
+        source.common.start_secs = Some(0.0011);
+        let checked = fields(ivf_of_matroska_check("out.ivf", &in_nanos, &source));
+        assert_eq!(checked, ["extracted out.ivf start"]);
+        // the same frames under a header of 1000 frames a second that is no
+        // time base
+        let thousand = write(
+            "thousand.ivf",
+            IvfHeader {
+                scale: 2,
+                ..at(2000)
+            },
+            &[0, 40, 73],
+        );
+        assert_eq!(of_encode(&thousand), ["extracted out.ivf empty steps"]);
     }
 
     #[test]

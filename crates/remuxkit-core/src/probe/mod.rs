@@ -123,7 +123,8 @@ const UNFINISHED_READ: &str = "the read did not finish";
 /// - A Blu-ray LPCM track that ffmpeg does not decode is read for the bits
 ///   of its samples, and a DTS track of a program stream for the bytes
 ///   ahead of its first frame (`read_first_packets`).
-/// - An IVF file's frame times give its length and its bit rate.
+/// - An IVF file's frame times give its length and its bit rate. They give
+///   its frame rate where its header holds a time base.
 /// - A file of text subtitles is read for how its text is encoded, and a
 ///   script for the order of its events' fields. Both are read for what
 ///   ffmpeg's reader reads unlike mkvmerge's.
@@ -220,7 +221,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     // `read_track_starts` does not read
     attach_track_starts(&mut info.tracks, mp4_starts);
     if info.container.is_ivf() {
-        set_ivf_length_from_frame_times(input, &mut info).await;
+        set_ivf_frame_rate_and_length_from_frame_times(input, &mut info).await;
     }
     let text = read_text_facts(input, &info.container).await;
     info.container.text_encoding = text.encoding;
@@ -242,21 +243,22 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     Ok(info)
 }
 
-/// Gives the IVF file `input` the length its frames' times give, and the bit
-/// rate its size has over that length. ffprobe counts the frames in steps of
-/// the header's rate, which need not be the frames' own: ffmpeg's IVF of a
-/// Matroska track has a header of 1000/1. A file that cannot be read keeps
+/// Gives the IVF file `input` the frame rate and the length its frames'
+/// times give, and the bit rate its size has over that length. ffprobe
+/// counts the frames in steps of the header's rate, which need not be the
+/// frames' own: ffmpeg's IVF of a Matroska track has a header of 1000/1
+/// (`av1::ivf_frame_rate_and_length`). A file that cannot be read keeps
 /// ffprobe's values
-async fn set_ivf_length_from_frame_times(input: &Path, info: &mut MediaInfo) {
-    let frame_rate = (info.tracks.iter())
+async fn set_ivf_frame_rate_and_length_from_frame_times(input: &Path, info: &mut MediaInfo) {
+    let probed = (info.tracks.iter())
         .find_map(|track| match track {
             Track::Video(video) => Some(video.frame_rate),
             _ => None,
         })
         .flatten();
     let input = input.to_owned();
-    let read = tokio::task::spawn_blocking(move || av1::ivf_duration_secs(&input, frame_rate));
-    let Ok(Some(secs)) = read.await else {
+    let read = tokio::task::spawn_blocking(move || av1::ivf_frame_rate_and_length(&input, probed));
+    let Ok(Some((frame_rate, secs))) = read.await else {
         return;
     };
 
@@ -266,6 +268,7 @@ async fn set_ivf_length_from_frame_times(input: &Path, info: &mut MediaInfo) {
     info.container.bit_rate = bit_rate.or(info.container.bit_rate);
     for track in &mut info.tracks {
         if let Track::Video(video) = track {
+            video.frame_rate = frame_rate;
             video.common.duration_secs = Some(secs);
         }
     }

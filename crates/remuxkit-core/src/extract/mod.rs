@@ -462,16 +462,29 @@ pub(crate) struct TrackWriter {
     writing: Writing,
 }
 
+/// What the frames of the IVF file of a `TrackWriter` count their times in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IvfSteps {
+    /// The steps of the track's frame rate, as an extraction of the track
+    /// counts them
+    OfTheTrack,
+    /// The steps of the rate given, a numerator and a denominator: the rate
+    /// of the IVF file the track is read from
+    Of((u32, u32)),
+    /// The steps the caller gives the frames once the file is written. The
+    /// file is written at the rate given till then, where there is one
+    GivenByTheCaller(Option<(u32, u32)>),
+}
+
 impl TrackWriter {
     /// Makes the file of `request`, a track whose entry is `entry`. The
-    /// entry is the one that fits the packets `write` is given. An IVF file
-    /// is written at `ivf_rate` frames a second, a numerator and a
-    /// denominator, where it is given: the rate of the IVF file the track
-    /// is read from. Fails for a codec with no file format
+    /// entry is the one that fits the packets `write` is given. An IVF
+    /// file's frames count their times in `ivf_steps`. Fails for a codec with
+    /// no file format
     pub(crate) fn create(
         request: &TrackExtraction,
         entry: &TrackEntry,
-        ivf_rate: Option<(u32, u32)>,
+        ivf_steps: IvfSteps,
     ) -> Result<TrackWriter, ExtractError> {
         let refused = |reason| ExtractError::Track {
             track: request.label.clone(),
@@ -480,8 +493,14 @@ impl TrackWriter {
         let track = SourceTrack::from_entry(entry.data())?;
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
         let mut checked = check_track(request, entry.data(), &track, decoder, &mut Vec::new())?;
-        if let (Framing::Ivf(header), Some(rate)) = (&mut checked.framing, ivf_rate) {
-            *header = header.at_rate(rate);
+        if let Framing::Ivf(header, _) = &mut checked.framing {
+            *header = match ivf_steps {
+                IvfSteps::OfTheTrack => *header,
+                IvfSteps::Of(rate) => header.at_rate(rate),
+                IvfSteps::GivenByTheCaller(rate) => rate
+                    .map_or(*header, |rate| header.at_rate(rate))
+                    .retimed_by_the_caller(),
+            };
         }
 
         Ok(TrackWriter {

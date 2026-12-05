@@ -30,7 +30,7 @@ pub(crate) struct GpuStreamPass {
     pub(crate) output: PathBuf,
     /// Whether `output` is the track's own extraction, a file the job
     /// leaves. Scratch for the remux is not. An IVF extraction warns of the
-    /// steps its frames leave empty
+    /// steps its frames leave empty, and of frames at no steady frame rate
     pub(crate) output_is_extraction: bool,
     /// The codec of the encoded frames
     pub(crate) codec: VideoCodec,
@@ -110,9 +110,10 @@ fn patch_hevc_stream(
 
 /// `patch_gpu_stream` of an AV1 encode. Each unit takes the static HDR10
 /// values of the pass's patch. The IVF header takes the picture's size
-/// from the scratch file. Its rate is one whose steps the frames lie on. A
-/// frame's time counts those steps from 0, as in the bake's own IVF file.
-/// Returns the warning of an extraction whose frames leave steps empty
+/// from the scratch file. Its rate is the rate of the frames' times
+/// (`IvfRate`). A frame's time counts its steps from 0, as in the bake's
+/// own IVF file. Returns the warning of an extraction whose frames leave
+/// steps empty or lie at no steady frame rate
 fn patch_av1_stream(
     pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
@@ -145,15 +146,16 @@ fn patch_av1_stream(
         progress.at(source.bytes_read());
     }
 
-    let (_, empty) = ivf.finish()?;
+    let (_, timing) = ivf.finish()?;
     if let Some(path) = &pass.timestamps {
         times.sort_unstable();
         write_frame_times(path, &times, pass.frame_duration)?;
     }
 
     progress.at(encoded_len);
-    let extracted = empty.filter(|_| pass.output_is_extraction);
-    let warning = extracted.map(|empty| empty.warning(&pass.output));
+    let warning = (pass.output_is_extraction)
+        .then(|| timing.warning(&pass.output))
+        .flatten();
 
     Ok(warning.into_iter().collect())
 }

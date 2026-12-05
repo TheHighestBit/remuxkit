@@ -142,14 +142,16 @@ fn each_frame_lies_at_its_listed_time_whatever_the_files_own_times_and_rate() {
     let (_, without) = read_packets(&ivf_file(&path, None));
     assert!(matches!(without, Some(MuxError::Failed(_))), "{without:?}");
 
-    // a header of the track's rate whose frames lie two steps apart, which
-    // fails without a times file. The listed times lie off whole
-    // milliseconds, and each frame takes its own to the nanosecond
+    // a header of the track's rate whose frames lie two steps apart.
+    // Without a times file the second frame lies at two steps of 41708333
+    // ns, so at 83 ms. The listed times lie off whole milliseconds, and each
+    // frame takes its own to the nanosecond
     let film: Vec<u64> = (0..48).map(|k| k * FRAME).collect();
     let two_steps = ivf(&units, AV1_PATTERN_RATE, |at| 2 * at as u64);
     let (path, times) = written(dir.path(), &two_steps, &film);
-    let (_, without) = read_packets(&ivf_file(&path, None));
-    assert!(matches!(without, Some(MuxError::Failed(_))), "{without:?}");
+    let (without, failure) = read_packets(&ivf_file(&path, None));
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(without[1].time, Duration::from_millis(83));
     let (given, failure) = read_packets(&ivf_file(&path, Some(&times)));
     assert!(failure.is_none(), "{failure:?}");
     let at: Vec<Duration> = given.iter().map(|packet| packet.time).collect();

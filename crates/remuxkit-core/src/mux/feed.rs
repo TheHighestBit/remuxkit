@@ -245,12 +245,7 @@ pub(super) fn start_encodes(
         let Some(encoding) = job.encoding(readers[at].source) else {
             continue;
         };
-        let gone = || {
-            MuxError::Failed(format!(
-                "the source no longer has track {}",
-                encoding.run.label
-            ))
-        };
+        let gone = || MuxError::Failed(format!("the source no longer has {}", encoding.run.label));
         let fed = read.fed_reader.ok_or_else(gone)?;
         let (fed_source, fed_read_by) = (readers[fed].source, readers[fed].read_by);
         let (entry, scale) = fed_entry(&readers[fed].file, encoding.fed_number).ok_or_else(gone)?;

@@ -1,8 +1,8 @@
 //! The guards on the clock of a file that ffmpeg reads. A program stream
-//! whose clock steps ahead is held against the times the test wrote into a
-//! copy of a program stream. A step of more than half the period of a
-//! clock of 33 bits fails a file whose times libavformat wraps, and no
-//! other
+//! whose clock steps ahead by a second or less is held against the times
+//! the test wrote into a copy of a program stream. A step of more than
+//! half the period of a clock of 33 bits fails a transport stream, and no
+//! file on another clock
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use muxkit::ebml::write_uint;
 use muxkit::{TrackEntry, id};
 
-use super::piped_clock::StepsAhead;
+use super::piped_clock::ClockJumps;
 use super::piped_picture_tests::fixture_in;
 use super::piped_tests::{AC3_FRAME, ac3_frames, ac3_stream, of_track, packets, piped_job};
 use super::tests::run;
@@ -22,7 +22,7 @@ const TICKS_PER_SECOND: u64 = 90_000;
 
 /// The 33 bits of a time, from the five bytes that hold them with their
 /// markers (ISO/IEC 13818-1, 2.4.3.7)
-fn time_of(bytes: &[u8]) -> u64 {
+pub(super) fn time_of(bytes: &[u8]) -> u64 {
     let high = u64::from((bytes[0] >> 1) & 0x07);
     let middle = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]) >> 1);
     let low = u64::from(u16::from_be_bytes([bytes[3], bytes[4]]) >> 1);
@@ -32,7 +32,7 @@ fn time_of(bytes: &[u8]) -> u64 {
 
 /// Writes `time` into the five bytes that hold a time, with the four bits
 /// ahead of it and the markers kept
-fn write_time(bytes: &mut [u8], time: u64) {
+pub(super) fn write_time(bytes: &mut [u8], time: u64) {
     bytes[0] = bytes[0] & 0xF1 | (((time >> 30) & 0x07) as u8) << 1;
     let middle = ((time >> 15) & 0x7FFF) as u16;
     let low = (time & 0x7FFF) as u16;
@@ -74,22 +74,15 @@ pub(super) fn later(vob: &[u8], ticks: u64) -> Vec<u8> {
     moved
 }
 
-/// The fixture's program stream of a second of MPEG-2, AC-3 and MP2 moved
-/// `first` later, then a copy of the fixture moved `copy` later, written as
-/// `in.vob` in `dir`
-pub(super) fn joined_program_stream(dir: &Path, first: Duration, copy: Duration) -> PathBuf {
+/// The fixture's program stream of a second of MPEG-2, AC-3 and MP2, and a
+/// copy of it that starts `step` later, written as `in.vob` in `dir`
+fn stepping_program_stream(dir: &Path, step: Duration) -> PathBuf {
     let vob = std::fs::read(fixture_in(dir, "program-stream.vob")).unwrap();
-    let ticks = |later: Duration| later.as_millis() as u64 * TICKS_PER_SECOND / 1000;
+    let ticks = step.as_millis() as u64 * TICKS_PER_SECOND / 1000;
     let path = dir.join("in.vob");
-    let joined = [later(&vob, ticks(first)), later(&vob, ticks(copy))].concat();
-    std::fs::write(&path, joined).unwrap();
+    std::fs::write(&path, [vob.clone(), later(&vob, ticks)].concat()).unwrap();
 
     path
-}
-
-/// The fixture's program stream, and a copy of it that starts `step` later
-fn stepping_program_stream(dir: &Path, step: Duration) -> PathBuf {
-    joined_program_stream(dir, Duration::ZERO, step)
 }
 
 /// The mux of each track of the program stream at `path`, read as the
@@ -103,23 +96,6 @@ fn program_stream_job(path: PathBuf) -> Mux {
     remuxing.clock = PipedClock::ProgramStream;
 
     job
-}
-
-/// The fixture lasts a second, and the copy of it starts 4 s after it does.
-/// Each track then steps about 3 s ahead. The fixture's sound ends more than
-/// a frame of its picture before the picture does, so the tracks' steps
-/// differ by more than a frame, and the step is not closed
-#[test]
-fn a_program_stream_whose_tracks_step_ahead_by_lengths_a_frame_apart_fails_by_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = stepping_program_stream(dir.path(), Duration::from_secs(4));
-
-    match run(&program_stream_job(path)) {
-        Err(MuxError::Failed(reason)) => {
-            assert!(reason.contains("another track steps"), "{reason}");
-        }
-        other => panic!("{other:?}"),
-    }
 }
 
 /// The copy of the fixture starts 1.5 s after it does, and each track steps
@@ -202,21 +178,6 @@ fn a_transport_stream_whose_clock_steps_14_hours_ahead_fails() {
     }
 }
 
-/// A program stream's clock counts 33 bits of 90 kHz ticks too. The fixture
-/// moved 100 s later, then the fixture itself: the clock steps back 100 s.
-/// libavformat takes the step for a wrap, and gives what follows 2^33 ticks
-/// later
-#[test]
-fn a_program_stream_whose_clock_steps_back_fails_the_job() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = joined_program_stream(dir.path(), Duration::from_secs(100), Duration::ZERO);
-
-    match run(&program_stream_job(path)) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains("times step back"), "{reason}"),
-        other => panic!("{other:?}"),
-    }
-}
-
 /// mkvmerge keeps a step of a transport stream's clock ahead [measured].
 /// The frames after a step of 3 s go out at the stream's own times
 #[test]
@@ -252,7 +213,7 @@ fn entry_of(track_type: u64) -> TrackEntry {
 /// In a program stream, a packet of sound or picture more than a second
 /// after the latest packet of its track fails the read where the track
 /// states no frame length. One a second after it does not. A subtitle
-/// track is not held to a step, and nor is a track of a file on another
+/// track is not held to a jump, and nor is a track of a file on another
 /// clock
 #[test]
 fn a_program_streams_sound_or_picture_is_held_to_a_step_of_a_second() {
@@ -263,9 +224,9 @@ fn a_program_streams_sound_or_picture_is_held_to_a_step_of_a_second() {
         PipedClock::TransportStream,
         PipedClock::Own,
     ] {
-        let mut steps = StepsAhead::new(clock, &entries, 0);
+        let mut jumps = ClockJumps::new(clock, &entries, 0);
         for place in 0..entries.len() {
-            let mut record = |time| steps.record_packet_time(place, time, "x");
+            let mut record = |time| jumps.place_packet(place, time, "x");
             assert!(record(at(10)).is_ok());
             // a picture shown ahead of the one decoded before it
             assert!(record(at(9)).is_ok());

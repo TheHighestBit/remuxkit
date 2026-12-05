@@ -34,7 +34,8 @@ pub(super) enum Framing {
     MpegVideo {
         sequence_header: Option<Vec<u8>>,
     },
-    Ivf(IvfHeader),
+    /// IVF, written to the file it names
+    Ivf(IvfHeader, PathBuf),
     /// The CodecPrivate is the OpusHead
     Opus {
         head: Vec<u8>,
@@ -86,7 +87,7 @@ impl Framing {
             "V_MPEG1" | "V_MPEG2" => Framing::MpegVideo {
                 sequence_header: codec_private.as_deref().map(<[u8]>::to_vec),
             },
-            "V_VP8" | "V_VP9" | "V_AV1" => Framing::Ivf(IvfHeader::of(track)),
+            "V_VP8" | "V_VP9" | "V_AV1" => Framing::Ivf(IvfHeader::of(track), path.to_owned()),
             "A_OPUS" => match required()? {
                 head if head.starts_with(b"OpusHead") => Framing::Opus {
                     head: head.to_vec(),
@@ -161,7 +162,7 @@ impl<W: Write + Seek> Writer<W> {
             Framing::MpegVideo { sequence_header } => {
                 Writer::MpegVideo(MpegVideoWriter::new(out, sequence_header))
             }
-            Framing::Ivf(header) => Writer::Ivf(IvfWriter::new(out, header)?),
+            Framing::Ivf(header, path) => Writer::Ivf(IvfWriter::new(out, header, &path)?),
             Framing::Opus { head } => Writer::Ogg(OggWriter::opus(out, &head, number, label)?),
             Framing::Vorbis(headers) => {
                 Writer::Ogg(OggWriter::vorbis(out, headers, number, label)?)
@@ -238,7 +239,11 @@ impl<W: Write + Seek> Writer<W> {
             Writer::Adts(writer) => writer.out,
             Writer::Wav(writer) => writer.finish()?,
             Writer::MpegVideo(writer) => writer.out,
-            Writer::Ivf(writer) => writer.finish()?,
+            Writer::Ivf(writer) => {
+                let (out, warning) = writer.finish()?;
+                warnings.extend(warning);
+                out
+            }
             Writer::Ogg(writer) => writer.finish()?,
             Writer::Caf(writer) => writer.finish()?,
             Writer::Avc(writer) => {

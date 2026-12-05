@@ -7,7 +7,9 @@ use super::mkvmerge_move::{
 };
 use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
+use crate::dovi::{Failure, FfmpegIvf};
 use crate::extract::{SourceContainer, SourceExtraction, TrackExtraction, TrackFile};
+use crate::job::JobError;
 use crate::probe::{ContainerInfo, MediaInfo, Mp4Answer, Mp4Feature, TrackCommon};
 use crate::spec::{
     Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection, bakes_fel,
@@ -250,6 +252,9 @@ pub(crate) fn add(
             counted,
             encoders: video_encoders.collect(),
             videos: videos.collect(),
+            ivfs: (written_by_ffmpeg.iter())
+                .filter_map(|(path, _, made)| made.ffmpeg_ivf(path))
+                .collect(),
         },
         reads: vec![input.to_owned()],
         writes: scratch_paths.chain(files).collect(),
@@ -295,6 +300,28 @@ pub(crate) fn add(
     }
 
     scratches
+}
+
+/// Gives the frames of each of `ivfs` the rate of their times, once the run
+/// that wrote them has exited (`FfmpegIvf::retime`). Returns the files'
+/// warnings. A failure names the file
+pub(super) fn retime_ffmpeg_ivfs(ivfs: &[FfmpegIvf]) -> Result<Vec<String>, JobError> {
+    let mut warnings = Vec::new();
+    for ivf in ivfs {
+        match ivf.retime() {
+            Ok(warning) => warnings.extend(warning),
+            Err(Failure::Cancelled) => return Err(JobError::Cancelled),
+            Err(Failure::Io(error)) => return Err(JobError::EncodeIo(error)),
+            Err(Failure::Stream(reason)) => {
+                let name = ivf.path.file_name().unwrap_or_default().to_string_lossy();
+                return Err(JobError::Encode {
+                    errors: vec![format!("{name}: {reason}")],
+                });
+            }
+        }
+    }
+
+    Ok(warnings)
 }
 
 /// The frames of `source`, a track of a file in `container`, that ffmpeg's

@@ -135,6 +135,8 @@ mod pcm;
 mod pcm_tests;
 mod piped;
 #[cfg(test)]
+mod piped_avi_divx3_tests;
+#[cfg(test)]
 mod piped_avi_h264_tests;
 #[cfg(test)]
 mod piped_avi_tests;
@@ -161,6 +163,11 @@ mod piped_ffmpeg_tests;
 mod piped_flv_tests;
 #[cfg(test)]
 mod piped_head_tests;
+mod piped_joined;
+#[cfg(test)]
+mod piped_joined_tests;
+#[cfg(test)]
+mod piped_jumps_tests;
 #[cfg(test)]
 mod piped_lpcm_tests;
 mod piped_ogg;
@@ -181,8 +188,6 @@ mod piped_sound_ahead_tests;
 mod piped_sound_tests;
 #[cfg(test)]
 mod piped_sound_ticks_tests;
-#[cfg(test)]
-mod piped_steps_tests;
 #[cfg(test)]
 mod piped_subtitle_tests;
 mod piped_subtitles;

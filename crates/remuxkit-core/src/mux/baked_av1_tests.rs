@@ -1,6 +1,6 @@
 //! A bake into AV1 on a GPU, whose frames the mux patches with the static
 //! HDR10 values: the patch made for AV1, the rate of the track's file, and
-//! the failure of a file that no rate fits
+//! the time base of a file that no rate fits
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,9 @@ use std::path::{Path, PathBuf};
 use super::baked_tests::{baked, baking, in_nanos, times_file};
 use super::encoded_tests::{job, picture_and_sound};
 use super::tests::run;
-use super::{BakedStream, Baking, IvfFile, Mux, MuxWork, MuxedTrack, Source};
-use crate::backends::ffmpeg::fed_encode::StepCoders;
+use super::{BakedStream, Baking, IvfFile, Mux, MuxedTrack, Source};
 use crate::dovi::IvfReader;
 use crate::gpu_stream::tests::P3_1000_PATCH;
-use crate::job::JobError;
-use crate::local;
 use crate::static_hdr10::tests::P3_1000_PROBED;
 use crate::testing::av1::plain_av1_ivf;
 use crate::testing::{self, AV1_PATTERN_FRAMES, probed};
@@ -94,12 +91,12 @@ fn a_patched_av1_bake_and_its_file_hold_the_static_values_at_the_bakes_rate() {
     }
 }
 
-/// A bake into AV1 on a GPU whose frames lie on no frame rate fails the
-/// mux once its file is written: an IVF file holds one frame per step of
-/// its rate. The message names the track. The mux only patches the bake's
-/// frames, so it is the step titled encode, and so is its failure
+/// A bake into AV1 on a GPU whose frames lie on no frame rate has its file
+/// written with a time base of a millisecond, each frame at its own time
+/// in the output. The job warns of the file from the first frame off 25
+/// fps on
 #[test]
-fn a_patched_av1_bake_whose_file_fits_no_rate_fails_the_encode_by_its_track() {
+fn a_patched_av1_bake_whose_file_fits_no_rate_is_written_in_milliseconds_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let input = picture_and_sound(dir.path(), 2, 2, 0);
@@ -110,27 +107,22 @@ fn a_patched_av1_bake_whose_file_fits_no_rate_fails_the_encode_by_its_track() {
         .collect();
     let times = times_file(dir.path(), "baked.txt", &in_nanos(&listed));
     let bake = patched_av1(&input, &ivf, times, (25, 1));
-    let job = tapped_job(dir.path(), &input, bake, &at("tapped.ivf"));
-    assert_eq!(job.work(), MuxWork::Encode);
+    let tapped = at("tapped.ivf");
+    let job = tapped_job(dir.path(), &input, bake, &tapped);
 
-    let ffmpeg = testing::ffmpeg();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let outcome = runtime.block_on(async move {
-        let coders = StepCoders::default();
-        let mut running = local::spawn(move |sink| super::run_on(&job, &ffmpeg, &coders, sink));
-        while running.events.recv().await.is_some() {}
-        running.handle.wait().await
-    });
-
-    let Err(failed @ JobError::Encode { .. }) = outcome else {
-        panic!("the encode fails: {outcome:?}");
-    };
     assert_eq!(
-        failed.to_string(),
-        "the encode failed: track 0: the frame at 0:00:00.177 fits no frame rate, and an IVF \
-         file holds one frame per step of its rate"
+        run(&job).unwrap(),
+        [
+            "the frames of tapped.ivf lie at no steady frame rate from 0:00:00.177 on: the file \
+             holds each frame's own time, which a mkvmerge mux of it does not read"
+        ]
     );
+    let mut reader = IvfReader::new(File::open(&tapped).unwrap()).unwrap();
+    let header = reader.header();
+    assert_eq!((header.rate, header.scale), (1000, 1));
+    let mut millis = Vec::new();
+    while let Some(frame) = reader.next_frame().unwrap() {
+        millis.push(frame.time);
+    }
+    assert_eq!(millis, listed);
 }

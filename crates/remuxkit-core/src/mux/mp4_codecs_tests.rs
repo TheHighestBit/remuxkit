@@ -315,8 +315,9 @@ fn mpeg4_part_2_with_b_frames_lies_where_its_tables_and_its_edit_put_it() {
 /// language of `mdhd` in both forms, the name of `udta/name` without the
 /// white space around it, FlagEnabled 0 where `tkhd` does not mark the
 /// track enabled, the display size `tkhd` states, and a Projection of the
-/// turn its matrix gives (`r_qtmp4.cpp:984-999, 1674, 2173, 2966-2979`). A
-/// `pasp` states no display size, as mkvmerge does not read it
+/// turn its matrix gives (`r_qtmp4.cpp:984-999, 1674, 2173, 2966-2979`).
+/// Where `tkhd` states no size, a `pasp` of 2:1 widens the 64 by 48 pixels
+/// to a display size of 128 by 48. mkvmerge does not read `pasp`
 #[test]
 fn an_mjpeg_entry_holds_what_the_reader_takes_of_the_boxes_beside_its_sample_entry() {
     let dir = tempfile::tempdir().unwrap();
@@ -362,7 +363,8 @@ fn an_mjpeg_entry_holds_what_the_reader_takes_of_the_boxes_beside_its_sample_ent
     let job = self::job(input, &[1]);
     assert_eq!(run(&job).unwrap(), Vec::<String>::new());
     let entry = entry_of(&job, 1);
-    assert_eq!(number_in(&entry, id::VIDEO, id::DISPLAY_WIDTH), None);
+    assert_eq!(number_in(&entry, id::VIDEO, id::DISPLAY_WIDTH), Some(128));
+    assert_eq!(number_in(&entry, id::VIDEO, id::DISPLAY_HEIGHT), Some(48));
 }
 
 /// ProRes 422 Proxy (`apco`). The frame of a sample leaves out the size and

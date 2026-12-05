@@ -8,7 +8,7 @@ use std::time::Duration;
 use muxkit::id;
 
 use super::piped_tests::piped_job;
-use super::tests::{blocks, output, pictures, run};
+use super::tests::{Block, blocks, output, pictures, run};
 use super::{AviPicture, Mux, MuxError, PipedClock, Source};
 use crate::dovi::NalBuf;
 use crate::testing::{
@@ -253,6 +253,61 @@ fn an_avis_h264_with_b_pictures_takes_its_runs_places_in_the_order_shown() {
         ahead.unwrap().1 = Some(slots(count));
     }
     assert_eq!(shown, expected);
+}
+
+/// What the mux of an AVI's H.264 writes
+#[derive(Debug, PartialEq)]
+struct WrittenH264 {
+    codec_id: Option<Vec<u8>>,
+    codec_private: Option<Vec<u8>>,
+    default_duration: Option<Duration>,
+    blocks: Vec<Block>,
+    /// Each block's time, and the duration it states
+    lasts: Vec<(Duration, Option<Duration>)>,
+}
+
+/// What the mux of an AVI of `units`, the access units of an H.264 stream,
+/// under the code `code` writes. An empty chunk stands behind the sixth
+/// unit
+fn written_under(units: &[Vec<u8>], code: [u8; 4]) -> WrittenH264 {
+    let dir = tempfile::tempdir().unwrap();
+    let job = h264_job(h264_avi(dir.path(), units, code, &[5]));
+
+    assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+
+    let mut file = output(&job);
+    let entry = file.tracks()[0].clone();
+    let mut lasts = Vec::new();
+    while let Some((_, packet)) = file.next_packet().unwrap() {
+        lasts.push((packet.time, packet.duration));
+    }
+
+    WrittenH264 {
+        codec_id: entry.child(id::CODEC_ID).map(<[u8]>::to_vec),
+        codec_private: entry.codec_private().map(<[u8]>::to_vec),
+        default_duration: entry.default_duration(),
+        blocks: blocks(&job),
+        lasts,
+    }
+}
+
+/// ffmpeg reads an AVI's picture as H.264 under each code its table names
+/// for H.264, `DAVC`, `Q264`, `SMV2` and `VSSH` among them
+/// (`libavformat/riff.c`). The read takes it under such a code as under
+/// `H264`: the output holds the same entry, and the same blocks at the same
+/// times with the same key flags, without B pictures and with them.
+/// mkvmerge writes such a picture as Video for Windows
+#[test]
+fn an_avis_h264_under_another_code_goes_out_as_under_h264() {
+    let stills = access_units(&bare_stream("no-b-pictures.h264"));
+    for units in [stills, pyramid()] {
+        let under_h264 = written_under(&units, *b"H264");
+        assert_eq!(under_h264.blocks.len(), units.len());
+        for code in [*b"DAVC", *b"Q264", *b"SMV2", *b"VSSH"] {
+            let code_text = String::from_utf8_lossy(&code).into_owned();
+            assert!(written_under(&units, code) == under_h264, "{code_text}");
+        }
+    }
 }
 
 /// mkvmerge reads an AVI's H.264 as H.264 under a code that starts with

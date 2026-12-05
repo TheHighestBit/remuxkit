@@ -33,14 +33,6 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 const MILLISECOND: u64 = 1_000_000;
 
-/// The shortest step of an IVF header that mkvmerge takes for a frame's
-/// DefaultDuration (`src/input/r_ivf.cpp:81-83`)
-const SHORTEST_HEADER_STEP: u64 = 1_000_000;
-
-/// How many of a file's first frames show how many steps of the header lie
-/// between two frames
-const FRAMES_THAT_SHOW_THE_STEP: usize = 16;
-
 /// The TrackType of video (RFC 9559, 5.1.4.1.3)
 const VIDEO: u64 = 1;
 
@@ -54,7 +46,8 @@ const UNDETERMINED: &[u8] = b"und";
 pub(crate) struct IvfFile {
     pub(crate) path: PathBuf,
     /// The track's frame rate, a numerator and a denominator, as the probe
-    /// reads it. The track's DefaultDuration is one frame of it
+    /// reads it. The track's DefaultDuration is one frame of it. `None` for
+    /// frames at no steady frame rate under a header that holds a time base
     pub(crate) frame_rate: Option<(u32, u32)>,
     /// The BlockAdditionMappings of the track's entry: the Dolby Vision
     /// record of the RPUs its frames hold
@@ -69,13 +62,8 @@ pub(crate) struct IvfFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrameClock {
     header: IvfHeader,
-    /// Whether a step of the header lasts whole nanoseconds. Today's route
-    /// counts the steps so where the frames fill them, as mkvmerge numbers
-    /// such a file's frames in whole nanoseconds of a frame. Here the
-    /// header's naming the track's frame rate says so, ahead of the frames
-    whole_steps: bool,
-    /// Whether the header names the frame rate the probe read. The frames
-    /// then lie a step apart
+    /// Whether the header names the frame rate the probe read. Its steps
+    /// are then the frames' own
     names_the_frame_rate: bool,
     /// The track's DefaultDuration
     frame_nanos: Option<u64>,
@@ -83,24 +71,19 @@ struct FrameClock {
 
 impl FrameClock {
     /// The clock of a file of `header` whose track has `frame_rate`. A
-    /// frame lasts one frame of that rate. Without one, a frame lasts a
-    /// step of the header, where the step lasts a millisecond or more
+    /// frame lasts one frame of that rate. A track without one has no
+    /// DefaultDuration. The probe reads none for frames at no steady frame
+    /// rate, and a step of their header's time base is no frame
     fn new(header: IvfHeader, frame_rate: Option<(u32, u32)>) -> FrameClock {
         let (rate, scale) = (u64::from(header.rate), u64::from(header.scale));
-        let header_step = (rate > 0).then(|| NANOS_PER_SECOND * scale / rate);
-        let frame_nanos = match frame_rate {
-            Some((num, den)) if num > 0 => Some(NANOS_PER_SECOND * u64::from(den) / u64::from(num)),
-            Some(_) => None,
-            None => header_step.filter(|step| *step >= SHORTEST_HEADER_STEP),
-        };
+        let frame_nanos = (frame_rate.filter(|(num, _)| *num > 0))
+            .map(|(num, den)| NANOS_PER_SECOND * u64::from(den) / u64::from(num));
         let names_the_rate =
             |(num, den): (u32, u32)| rate * u64::from(den) == scale * u64::from(num);
-        let names_the_frame_rate = frame_rate.is_some_and(names_the_rate);
 
         FrameClock {
             header,
-            whole_steps: frame_rate.is_none() || names_the_frame_rate,
-            names_the_frame_rate,
+            names_the_frame_rate: frame_rate.is_some_and(names_the_rate),
             frame_nanos,
         }
     }
@@ -112,9 +95,12 @@ impl FrameClock {
 
     /// The time of a frame at `steps` of the header's rate, in nanoseconds
     /// from 0. `None` where the time does not fit 64 bits, and where the
-    /// header names no rate
+    /// header names no rate. Where the header names the track's frame rate,
+    /// a step lasts whole nanoseconds, as mkvmerge numbers such a file's
+    /// frames in whole nanoseconds of a frame. Under any other header the
+    /// steps are counted exactly
     fn nanos(&self, steps: u64) -> Option<u64> {
-        self.header.nanos(steps, self.whole_steps)
+        self.header.nanos(steps, self.names_the_frame_rate)
     }
 
     /// How long a frame at `from` nanoseconds lasts, the next frame lying
@@ -173,10 +159,6 @@ pub(super) struct IvfTrack<'w, 'a> {
     given: Block,
     /// The time of the block made last, in nanoseconds
     latest: Option<u64>,
-    /// The steps of the first frames, where the header names the track's
-    /// frame rate. `None` once `FRAMES_THAT_SHOW_THE_STEP` frames are read,
-    /// and where the header names another rate
-    first_steps: Option<Vec<u64>>,
     /// The frames read
     frames: u64,
     file_length: u64,
@@ -208,7 +190,6 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         }
 
         let clock = FrameClock::new(reader.header(), ivf.frame_rate);
-        let first_steps = (clock.names_the_frame_rate && times.is_none()).then(Vec::new);
         let times = times.map(|times| times.lasting(clock.frame_nanos()));
         let mut track = IvfTrack {
             reader,
@@ -219,7 +200,6 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             next: None,
             given: Block::default(),
             latest: None,
-            first_steps,
             frames: 0,
             file_length,
             warnings: Vec::new(),
@@ -266,8 +246,6 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
     /// The next block, made in `room`. `None` at the file's end
     fn read_block(&mut self, room: TemporalUnitBuf) -> Result<Option<Block>, MuxError> {
         let Some((steps, unit)) = self.read_frame()? else {
-            // a file of fewer frames than `FRAMES_THAT_SHOW_THE_STEP`
-            self.refuse_a_multiple_of_the_frames_rate()?;
             if let Some(times) = &self.times {
                 times.check_the_count(self.frames)?;
             }
@@ -282,8 +260,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
     /// rate or at its time in the times file, made in `room`. Fails on a
     /// frame whose time does not fit 64 bits of nanoseconds, and on one past
     /// the last time listed. Fails on a frame at or before the time of the
-    /// frame ahead of it. Fails as `refuse_a_multiple_of_the_frames_rate`
-    /// does once the first frames are read
+    /// frame ahead of it
     fn block_of(
         &mut self,
         steps: u64,
@@ -309,12 +286,6 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         }
 
         self.latest = Some(time);
-        if let Some(first_steps) = &mut self.first_steps {
-            first_steps.push(steps);
-            if first_steps.len() == FRAMES_THAT_SHOW_THE_STEP {
-                self.refuse_a_multiple_of_the_frames_rate()?;
-            }
-        }
 
         room.clear();
         let keyframe = block_of_unit(unit, &mut self.in_force, &mut room)
@@ -328,27 +299,6 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         })
     }
 
-    /// Fails where the first frames lie the same count of steps apart, 2 or
-    /// more, under a header that names the track's frame rate. Such a
-    /// header names a multiple of the frames' rate. The probe reads the
-    /// track's frame rate from the header. The track's DefaultDuration
-    /// would then last a fraction of a frame. The first frames are watched
-    /// no longer after the call
-    fn refuse_a_multiple_of_the_frames_rate(&mut self) -> Result<(), MuxError> {
-        let Some(first_steps) = self.first_steps.take() else {
-            return Ok(());
-        };
-        let Some(apart) = steps_apart(&first_steps).filter(|apart| *apart >= 2) else {
-            return Ok(());
-        };
-        let IvfHeader { rate, scale, .. } = self.clock.header;
-
-        Err(MuxError::Failed(format!(
-            "the IVF file's header names a frame rate of {rate}/{scale}, and its frames lie \
-             {apart} steps of that rate apart"
-        )))
-    }
-
     /// The time the output gives `block`: its time in the times file, or
     /// its time at its nearest millisecond (`at_its_millisecond`)
     fn time_of(&self, block: &Block) -> Duration {
@@ -357,19 +307,6 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             None => at_its_millisecond(block.time),
         }
     }
-}
-
-/// How many steps apart the frames at `steps` lie, where every frame lies
-/// that many steps after the frame ahead of it. `None` for fewer than two
-/// frames
-fn steps_apart(steps: &[u64]) -> Option<u64> {
-    let [first, second, ..] = steps else {
-        return None;
-    };
-    let apart = second.checked_sub(*first)?;
-    let alike = (steps.windows(2)).all(|pair| pair[1].checked_sub(pair[0]) == Some(apart));
-
-    alike.then_some(apart)
 }
 
 impl OneTrackFile for IvfTrack<'_, '_> {

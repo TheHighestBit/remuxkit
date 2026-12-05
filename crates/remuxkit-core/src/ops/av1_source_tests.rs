@@ -36,6 +36,7 @@ fn x265_encode_of_av1(index: u64) -> Step {
         counted: None,
         encoders: vec![x265_encode().codec_encoder()],
         videos: vec![(VIDEO, av1_stream(index))],
+        ivfs: Vec::new(),
     }
 }
 

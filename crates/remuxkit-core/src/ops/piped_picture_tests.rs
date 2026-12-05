@@ -141,15 +141,31 @@ fn an_avis_mpeg4_goes_to_the_muxer_with_b_pictures_and_without() {
     untold.tracks[0] = printed(video(0), "mpeg4", 0, None);
     assert!(taken(&untold, &[0, 1]), "ffprobe printed no count");
 
-    // DivX 3 waits for the owner. ffmpeg's Matroska muxer writes VC-1 and
-    // WMV3 at their decode times. MPEG-2 has no test
-    for picture in ["msmpeg4v3", "vc1", "wmv3", "mpeg2video"] {
+    // ffmpeg's Matroska muxer writes VC-1 and WMV3 at their decode times.
+    // MPEG-2 has no test
+    for picture in ["vc1", "wmv3", "mpeg2video"] {
         assert!(
             !taken(&film("avi", picture, "ac3", 0), &[0, 1]),
             "{picture}"
         );
     }
     assert!(!taken(&film("avi", "mpeg4", "pcm_s16le", 0), &[0, 1]));
+}
+
+/// mkvmerge writes an AVI's DivX 3 as Video for Windows, each chunk at its
+/// place (`src/input/r_avi.cpp`). Such a picture goes to the muxer with its
+/// AC-3 or MP3, timed at its chunks' places, and the read writes it as
+/// Video for Windows
+#[test]
+fn an_avis_divx3_goes_to_the_muxer_as_video_for_windows() {
+    for sound in ["ac3", "mp3"] {
+        let avi = film("avi", "msmpeg4v3", sound, 0);
+        assert!(taken(&avi, &[0, 1]), "{sound}");
+        let remuxing = remuxing(&keeping(&avi, &[0, 1]), &avi);
+        assert_eq!(remuxing.filters, [(0, "setts=pts=DTS")], "{sound}");
+        assert_eq!(remuxing.avi_pictures, [(0, AviPicture::DivX3)], "{sound}");
+    }
+    assert!(!taken(&film("avi", "msmpeg4v3", "pcm_s16le", 0), &[0, 1]));
 }
 
 /// `film`, whose picture ffprobe prints under the four-character code
@@ -164,33 +180,22 @@ fn coded(mut film: MediaInfo, code: &str) -> MediaInfo {
     film
 }
 
-/// mkvmerge reads an AVI's H.264 as H.264 under a code that starts with
-/// `avc`, `h264` or `x264`, in any case (`src/common/avc/util.cpp`), and
-/// times it by the order its frames are shown in. Such a picture goes to
-/// the muxer, timed at its chunks' places, B pictures and all. Under
-/// another code mkvmerge writes it as Video for Windows, which ffmpeg's
-/// Matroska muxer does not write, and the file keeps mkvmerge
+/// An AVI's H.264 goes to the muxer under every code ffprobe reads as
+/// H.264, timed at its chunks' places, B pictures and all, and the read
+/// takes it as H.264. mkvmerge reads it as H.264 under a code that starts
+/// with `avc`, `h264` or `x264` alone (`src/common/avc/util.cpp`), and
+/// writes it under another code as Video for Windows
 #[test]
-fn an_avis_h264_goes_to_the_muxer_under_a_code_mkvmerge_reads_as_h264() {
-    for code in ["H264", "h264", "X264", "avc1", "AVC1"] {
-        let avi = coded(film("avi", "h264", "mp3", 2), code);
+fn an_avis_h264_goes_to_the_muxer_as_h264_under_every_code() {
+    let coded_films = ["H264", "h264", "X264", "avc1", "AVC1", "SMV2", "DAVC", ""]
+        .map(|code| (code, coded(film("avi", "h264", "mp3", 2), code)));
+    let untold = ("no code printed", film("avi", "h264", "mp3", 0));
+    for (code, avi) in coded_films.into_iter().chain([untold]) {
         assert!(taken(&avi, &[0, 1]), "{code}");
         let remuxing = remuxing(&keeping(&avi, &[0, 1]), &avi);
         assert_eq!(remuxing.filters, [(0, "setts=pts=DTS")], "{code}");
         assert_eq!(remuxing.avi_pictures, [(0, AviPicture::H264)], "{code}");
     }
-    for code in ["SMV2", "DAVC", ""] {
-        let avi = coded(film("avi", "h264", "mp3", 0), code);
-        assert!(!taken(&avi, &[0, 1]), "{code}");
-        assert!(taken(&avi, &[1]), "{code}: its sound alone");
-    }
-    assert!(
-        !taken(&film("avi", "h264", "mp3", 0), &[0, 1]),
-        "no code printed"
-    );
-    // the codes of a transport stream's H.264 say nothing of its route
-    let ts = coded(film("mpegts", "h264", "ac3", 2), "SMV2");
-    assert!(taken(&ts, &[0, 1]));
 }
 
 /// ffmpeg's AVI reader gives each packet of a picture the place of its

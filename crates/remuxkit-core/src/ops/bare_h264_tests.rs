@@ -127,7 +127,7 @@ fn a_stream_the_framer_does_not_take_keeps_its_route() {
     assert!(!taken(&fields));
     assert!(!taken(&bare(None)));
     let mut in_another_file = bare(Some(FRAMED));
-    in_another_file.container.format = Some("avi".to_owned());
+    in_another_file.container.format = Some("asf".to_owned());
     assert!(!taken(&in_another_file));
 }
 

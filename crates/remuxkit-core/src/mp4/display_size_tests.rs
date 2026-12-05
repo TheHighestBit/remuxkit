@@ -7,7 +7,8 @@ use muxkit::{MatroskaFile, ebml, id};
 use super::entry::{MatroskaEntry, MediaFacts};
 use super::movie::Movie;
 use crate::testing::{
-    self, H264Sps, Mp4File, Mp4Sample, Mp4Track, h264_pps, mp4_box, run_mkvmerge, visual_entry,
+    self, H264Sps, Mp4File, Mp4Sample, Mp4Track, h264_pps, mp4_box, pasp, run_mkvmerge,
+    visual_entry,
 };
 
 /// An H.264 configuration record of `sets`, each with a PPS of its own
@@ -142,4 +143,127 @@ fn an_h264_record_shows_the_picture_at_the_size_mkvmerge_gives_it() {
     assert_eq!(shown[0], Some((2560, 1080)));
     assert_eq!(shown[1], Some((1920, 1440)));
     assert_eq!(shown[9..], [Some((2560, 1080)), Some((2400, 1080))]);
+}
+
+/// The display size the MP4 reader's entry states of a picture of the
+/// sample entry `entry`, in a track whose `tkhd` states the size `tkhd`.
+/// 0 by 0 is none
+fn shown_by_entry(entry: Vec<u8>, tkhd: (u16, u16)) -> Option<(u32, u32)> {
+    let samples = vec![Mp4Sample::new(&[0; 8], 1001); 2];
+    let mut track = Mp4Track::new(1, b"vide", entry, 24000, samples);
+    (track.width, track.height) = tkhd;
+
+    read_display_size(&Mp4File::new(vec![track]).bytes())
+}
+
+/// Sample entries of 320 by 240 pixels whose stream states no shape, each
+/// with `boxes` behind its codec's own: MJPEG, HEVC, VP9, ProRes, and H.264
+/// of an SPS without an aspect ratio
+fn entries_of_no_stated_shape(boxes: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let behind = |own: Vec<u8>| [vec![own], boxes.to_vec()].concat();
+    let hevc = behind(mp4_box(b"hvcC", &[1; 23]));
+    let h264 = behind(mp4_box(b"avcC", &avcc(&[sps(0, None)])));
+
+    vec![
+        visual_entry(b"jpeg", 320, 240, boxes),
+        visual_entry(b"hvc1", 320, 240, &hevc),
+        visual_entry(b"vp09", 320, 240, boxes),
+        visual_entry(b"apcn", 320, 240, boxes),
+        visual_entry(b"avc1", 320, 240, &h264),
+    ]
+}
+
+/// A picture whose `tkhd` and stream state no shape is shown at the shape
+/// its `pasp` states, for every codec. A `tkhd` of the pixels' size states
+/// no shape. A `pasp` wider than square widens the picture, and a narrower
+/// one heightens it, each to the nearest pixel. 320 by 240 pixels of 4:3
+/// show at 426.67, so 427, by 240. Of 40:33 they show at 387.88, so 388, by
+/// 240. Of 3:4 they show at 320 by 320
+#[test]
+fn a_picture_whose_tkhd_and_stream_state_no_shape_takes_the_shape_of_its_pasp() {
+    for (spacings, shown) in [
+        ((4, 3), (427, 240)),
+        ((40, 33), (388, 240)),
+        ((3, 4), (320, 320)),
+    ] {
+        for tkhd in [(0, 0), (320, 240)] {
+            for entry in entries_of_no_stated_shape(&[pasp(spacings.0, spacings.1)]) {
+                let fourcc = String::from_utf8_lossy(&entry[4..8]).into_owned();
+                let size = shown_by_entry(entry, tkhd);
+                assert_eq!(size, Some(shown), "{fourcc} {spacings:?} {tkhd:?}");
+            }
+        }
+    }
+}
+
+/// A `pasp` of equal spacings states square pixels, and one with a 0 in it
+/// states no shape. Beside a stream that states no shape, the picture
+/// shows at its pixels' size
+#[test]
+fn a_pasp_of_equal_spacings_or_with_a_0_leaves_the_pixels_square() {
+    for spacings in [(1, 1), (3, 3), (0, 1), (4, 0), (0, 0)] {
+        for entry in entries_of_no_stated_shape(&[pasp(spacings.0, spacings.1)]) {
+            let fourcc = String::from_utf8_lossy(&entry[4..8]).into_owned();
+            let size = shown_by_entry(entry, (0, 0));
+            assert_eq!(size, None, "{fourcc} {spacings:?}");
+        }
+    }
+}
+
+/// A `pasp` whose shape puts a side of the picture past 32 bits gives no
+/// display size. 320 by 240 pixels of 4294967295:1 would show 1374389534400
+/// pixels wide, and of 1:4294967295 as many high
+#[test]
+fn a_pasp_whose_size_passes_32_bits_gives_no_display_size() {
+    for spacings in [(u32::MAX, 1), (1, u32::MAX)] {
+        for entry in entries_of_no_stated_shape(&[pasp(spacings.0, spacings.1)]) {
+            let fourcc = String::from_utf8_lossy(&entry[4..8]).into_owned();
+            let size = shown_by_entry(entry, (0, 0));
+            assert_eq!(size, None, "{fourcc} {spacings:?}");
+        }
+    }
+}
+
+/// A `tkhd` of another size than the pixels' states the shape. A `pasp`
+/// beside it changes nothing
+#[test]
+fn a_tkhd_that_states_a_shape_comes_before_a_pasp() {
+    for entry in entries_of_no_stated_shape(&[pasp(3, 4)]) {
+        let fourcc = String::from_utf8_lossy(&entry[4..8]).into_owned();
+        assert_eq!(
+            shown_by_entry(entry, (400, 240)),
+            Some((400, 240)),
+            "{fourcc}"
+        );
+    }
+}
+
+/// A `pasp` overrides the shape the codec's own structures state
+/// (ISO/IEC 14496-12, 12.1.4). Beside an H.264 SPS of 4:3 or of square
+/// pixels, a `pasp` of 3:4 shows 320 by 240 pixels at 320 by 320. A `pasp`
+/// of 1:1 beside an SPS of 4:3 shows them square. A `pasp` with a 0 in it
+/// states no shape, and the SPS's 4:3 shows them at 426.67, so 427, by 240
+#[test]
+fn a_pasp_comes_before_the_shape_an_h264_sps_states() {
+    let entry = |idc: u8, spacings: Option<(u32, u32)>| {
+        let record = avcc(&[sps(0, Some((idc, (0, 0))))]);
+        let mut boxes = vec![mp4_box(b"avcC", &record)];
+        boxes.extend(spacings.map(|(across, down)| pasp(across, down)));
+        visual_entry(b"avc1", 320, 240, &boxes)
+    };
+    // aspect_ratio_idc 14 is 4:3, and 1 is square (H.264, table E-1)
+    let (four_by_three, square) = (14, 1);
+
+    let shown = |idc, spacings| shown_by_entry(entry(idc, spacings), (0, 0));
+    assert_eq!(shown(four_by_three, Some((3, 4))), Some((320, 320)));
+    assert_eq!(shown(square, Some((3, 4))), Some((320, 320)));
+    assert_eq!(shown(four_by_three, Some((1, 1))), None);
+    for zero in [(0, 1), (4, 0)] {
+        assert_eq!(
+            shown(four_by_three, Some(zero)),
+            Some((427, 240)),
+            "{zero:?}"
+        );
+    }
+    assert_eq!(shown(four_by_three, None), Some((427, 240)));
 }

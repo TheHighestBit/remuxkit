@@ -98,9 +98,9 @@ pub(crate) struct VideoFacts {
     /// From `colr`
     pub(crate) colour: Option<Colour>,
     pub(crate) pose: Option<ProjectionPose>,
-    /// From `tkhd` (`display_size`), else from the pixel aspect ratio of
-    /// the video object layer of MPEG-4 part 2 or of an H.264 SPS
-    /// (`pixel_aspect_size`)
+    /// From `tkhd` (`display_size`), else from the pixel aspect ratio
+    /// `pasp` states, else from the one of the video object layer of
+    /// MPEG-4 part 2 or of an H.264 SPS (`pixel_aspect_size`)
     pub(crate) display_size: Option<(u32, u32)>,
     /// The duration of the most common `stts` delta, in nanoseconds. The
     /// IVF writer and the feed take it as the frame rate
@@ -245,7 +245,8 @@ impl MatroskaEntry {
                     height: visual.height,
                     colour: colr_colour(entry),
                     pose: projection_pose(&track.header.matrix, &movie.matrix),
-                    display_size: display_size(track).or_else(|| pixel_aspect_size(&codec, visual)),
+                    display_size: display_size(track)
+                        .or_else(|| pixel_aspect_size(&codec, entry, visual)),
                     frame_duration: frame_duration.map(|nanos| nanos as u64),
                     field_order: mjpeg_field_order(&codec, entry),
                 };
@@ -835,33 +836,60 @@ fn bits_a_second_of(track: &Track) -> u64 {
     }
 }
 
-/// The display size of a picture of `visual` from the pixel aspect ratio
-/// its CodecPrivate states, as mkvmerge takes it. It is the ratio of the
-/// video object layer of MPEG-4 part 2 (`p_mpeg4_p2.cpp`), and of an SPS of
-/// an H.264 record (`p_avc.cpp`). mkvmerge reads no ratio of an HEVC
-/// record, as its read of an SPS there finds no VPS. A ratio wider than
-/// square widens the picture, and a narrower one heightens it, each to the
-/// nearest pixel. `None` for another codec, without a ratio, and for a size
-/// that is the picture's own
-fn pixel_aspect_size(codec: &Codec, visual: &VisualFields) -> Option<(u32, u32)> {
+/// The pixel aspect ratio a picture's CodecPrivate states, as mkvmerge
+/// takes it. It is the ratio of the video object layer of MPEG-4 part 2
+/// (`p_mpeg4_p2.cpp`), and of an SPS of an H.264 record (`p_avc.cpp`).
+/// mkvmerge reads no ratio of an HEVC record, as its read of an SPS there
+/// finds no VPS. `None` for another codec, and without a ratio
+fn stream_pixel_aspect(codec: &Codec) -> Option<(u32, u32)> {
     let info = codec.codec_private.as_deref()?;
-    let (aspect_width, aspect_height) = match codec.codec_id {
+
+    match codec.codec_id {
         "V_MPEG4/ISO/ASP" => {
-            mpeg4_visual_pixel_aspect(info).map(|(across, down)| (across.into(), down.into()))?
+            mpeg4_visual_pixel_aspect(info).map(|(across, down)| (across.into(), down.into()))
         }
-        "V_MPEG4/ISO/AVC" => record_sample_aspect_ratio(info)?,
-        _ => return None,
-    };
+        "V_MPEG4/ISO/AVC" => record_sample_aspect_ratio(info),
+        _ => None,
+    }
+}
+
+/// The pixel aspect ratio the `pasp` of the sample entry `entry` states:
+/// its hSpacing over its vSpacing (ISO/IEC 14496-12, 12.1.4). One of equal
+/// spacings states square pixels. mkvmerge reads no `pasp`. `None` without
+/// a `pasp`, and for one with a 0 in it, which states no shape
+fn pasp_pixel_aspect(entry: &SampleEntry) -> Option<(u32, u32)> {
+    let pasp = entry.child(b"pasp")?;
+    let across = u32::from_be_bytes(*pasp.first_chunk()?);
+    let down = u32::from_be_bytes(*pasp.get(4..)?.first_chunk()?);
+
+    (across != 0 && down != 0).then_some((across, down))
+}
+
+/// The display size of a picture of `visual` from the pixel aspect ratio
+/// the `pasp` of its sample entry `entry` states (`pasp_pixel_aspect`), a
+/// square one too. A `pasp` overrides the ratio the codec's own structures
+/// state (ISO/IEC 14496-12, 12.1.4). Without one, the ratio is the one the
+/// picture's CodecPrivate states (`stream_pixel_aspect`). A ratio wider
+/// than square widens the picture, and a narrower one heightens it, each to
+/// the nearest pixel. `None` without a ratio, for a size that is the
+/// picture's own, and for a size past 32 bits
+fn pixel_aspect_size(
+    codec: &Codec,
+    entry: &SampleEntry,
+    visual: &VisualFields,
+) -> Option<(u32, u32)> {
+    let ratio = pasp_pixel_aspect(entry).or_else(|| stream_pixel_aspect(codec));
+    let (aspect_width, aspect_height) = ratio?;
     let (width, height) = (u64::from(visual.width), u64::from(visual.height));
     let (aspect_width, aspect_height) = (u64::from(aspect_width), u64::from(aspect_height));
     let nearest = |numerator: u64, denominator: u64| {
-        ((2 * numerator + denominator) / (2 * denominator)) as u32
+        u32::try_from((2 * numerator + denominator) / (2 * denominator)).ok()
     };
     let size = match aspect_width.cmp(&aspect_height) {
         std::cmp::Ordering::Greater => {
-            (nearest(width * aspect_width, aspect_height), height as u32)
+            (nearest(width * aspect_width, aspect_height)?, height as u32)
         }
-        _ => (width as u32, nearest(height * aspect_height, aspect_width)),
+        _ => (width as u32, nearest(height * aspect_height, aspect_width)?),
     };
 
     (size != (width as u32, height as u32) && size.0 != 0 && size.1 != 0).then_some(size)

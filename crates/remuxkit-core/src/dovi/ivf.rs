@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::convert::{Pass, Summary};
@@ -8,14 +8,10 @@ use super::obu::{
     SequenceHeader, TEMPORAL_DELIMITER, starts_with_temporal_delimiter, with_size_fields,
 };
 use super::writer::{UnitTime, UnitWriter};
-use super::{
-    CHUNK, Failure, Nal, Progress, TemporalUnit, TemporalUnitBuf, clock_text, frame_rate_fraction,
-    plural,
-};
+use super::{CHUNK, Failure, Nal, Progress, TemporalUnit, TemporalUnitBuf, clock_text, plural};
 use crate::backends::mkvmerge::nearest_millis;
 use crate::fel::frame_times::write_frame_times;
 use crate::ops::STAGING_SUFFIX;
-use crate::probe::VideoTrack;
 
 const SIGNATURE: &[u8; 4] = b"DKIF";
 
@@ -42,6 +38,19 @@ const MOST_FRAME_CAPACITY: usize = 1 << 20;
 /// counts from another frame's
 const STEP_SLACK_NANOS: u128 = 1_000_000;
 
+/// The time base of an IVF header whose frames' times are whole
+/// milliseconds, as a rate and a scale
+const MILLISECOND_TIME_BASE: (u32, u32) = (1000, 1);
+
+/// The time base of an IVF header whose frames' times are not all whole
+/// milliseconds, as a rate and a scale
+const NANOSECOND_TIME_BASE: (u32, u32) = (1_000_000_000, 1);
+
+/// The fewest steps a second of a rate that is a time base, and no frame
+/// rate. ffprobe reads the rate of an IVF header that holds a time base as
+/// the file's frame rate [measured: 1000/1, 1000000000/1]
+const SLOWEST_TIME_BASE: u64 = 1000;
+
 /// The frame rates of film and TV, as numerators and denominators. A
 /// track's frames are counted in one of them when the track's own rate
 /// does not fit their times
@@ -59,7 +68,9 @@ const COMMON_FRAME_RATES: [(u32, u32); 9] = [
 
 /// What the header of an AV1 IVF file says of its track. A frame's time
 /// counts steps of `scale / rate` seconds. remuxkit writes there a frame
-/// rate the track's frames lie on, at one frame per step
+/// rate the track's frames lie on, at one frame per step. Frames that lie
+/// at no steady frame rate get a time base of a millisecond or a
+/// nanosecond instead (`IvfRate`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IvfHeader {
     pub(crate) width: u16,
@@ -112,6 +123,15 @@ impl IvfHeader {
         let size = (self.width, self.height);
         ivf_file_header(AV1_FOURCC, size, (self.rate, self.scale), 0).to_vec()
     }
+
+    /// Whether the header holds one of the time bases that remuxkit writes
+    /// for frames at no steady frame rate. Each frame's time is exact in it,
+    /// and the frames leave most of its steps empty
+    pub(crate) fn holds_a_time_base(&self) -> bool {
+        let rate = (self.rate, self.scale);
+
+        rate == MILLISECOND_TIME_BASE || rate == NANOSECOND_TIME_BASE
+    }
 }
 
 /// The bytes of an IVF file header of version 0. `size` is the picture's
@@ -159,83 +179,100 @@ fn frame_steps(rate: u32, scale: u32, earliest: u64, time: u64) -> Option<u64> {
     u64::try_from(nearest_step(earliest) + steps_since_earliest).ok()
 }
 
-/// The frame rate of `video` as a numerator and a denominator, when its
-/// frames can be counted in it before they are read. The rate is a common
-/// one. Another may be a DefaultDuration rounded to the millisecond, and the
-/// frames would drift off its steps. The frames fill its steps over the
-/// track's length, as `most_empty_steps_at_a_frame_rate` asks. A variable
-/// frame rate's frames do not. A track without a frame count or a length
-/// declares a DefaultDuration of one frame of the rate instead. `None`
-/// otherwise
-pub(crate) fn constant_frame_rate(video: &VideoTrack) -> Option<(u32, u32)> {
-    let (rate, scale) =
-        frame_rate_fraction(video).filter(|rate| COMMON_FRAME_RATES.contains(rate))?;
-    let constant = match (video.common.frames, video.common.duration_secs) {
-        (Some(frames), Some(length)) => {
-            let steps = (length * f64::from(rate) / f64::from(scale)).round() as u64;
-
-            steps.abs_diff(frames) <= most_empty_steps_at_a_frame_rate(frames as usize)
-        }
-        _ => {
-            let declared = video.header.as_ref()?.default_duration?;
-            let frame_nanos = u64::from(scale) * 1_000_000_000 / u64::from(rate);
-
-            u128::from(frame_nanos.abs_diff(declared)) <= STEP_SLACK_NANOS
-        }
-    };
-
-    constant.then_some((rate, scale))
+/// The frame rates tried for the frames of a track that declares
+/// `declared`. The declared rate goes first. The common frame rates follow
+/// it, since a declared rate may be rounded: a DefaultDuration in whole
+/// milliseconds declares 500/21 for 23.976 fps. A declared rate may also be
+/// a multiple of the frames' own
+fn frame_rates_tried(declared: Option<(u32, u32)>) -> impl Iterator<Item = (u32, u32)> {
+    declared.into_iter().chain(COMMON_FRAME_RATES)
 }
 
-/// The rate and the scale of an IVF header for frames at `times`
+/// The first of `frame_rates_tried` whose steps hold the frames at `times`
 /// nanoseconds. Each time lies on a step, counted from the earliest time.
 /// The frames leave at most one step empty for each ten frames
 /// (`most_empty_steps_at_a_frame_rate`). So a rate finer than the frames'
-/// own does not fit. `declared` is the track's own frame rate, and is tried
-/// first. The common frame rates follow it, since a declared rate may be
-/// rounded: a DefaultDuration in whole milliseconds declares 500/21 for
-/// 23.976 fps. A declared rate may also be a multiple of the frames' own.
-/// `Err` holds the first frame that the first rate tried does not count,
-/// when no rate fits
-fn fitting_frame_rate(declared: Option<(u32, u32)>, times: &[u64]) -> Result<(u32, u32), u64> {
+/// own does not fit. `None` when no rate fits, as for a variable frame
+/// rate
+fn fitting_frame_rate(declared: Option<(u32, u32)>, times: &[u64]) -> Option<(u32, u32)> {
     let earliest = times.iter().min().copied().unwrap_or_default();
-    let mut uncounted_by_the_first_tried = None;
-    for (rate, scale) in declared.into_iter().chain(COMMON_FRAME_RATES) {
-        match first_uncounted_frame(rate, scale, earliest, times) {
-            None => return Ok((rate, scale)),
-            Some(time) => {
-                uncounted_by_the_first_tried.get_or_insert(time);
-            }
-        }
-    }
 
-    Err(uncounted_by_the_first_tried.unwrap_or(earliest))
+    frame_rates_tried(declared)
+        .find(|&(rate, scale)| steps_hold_the_frames(rate, scale, earliest, times))
 }
 
-/// The first of the frames at `times` nanoseconds that steps of `scale /
-/// rate` seconds, counted from `earliest`, do not hold one frame per step.
-/// That is the first frame off the steps. Where every frame lies on a step,
-/// and the frames leave more steps empty than
-/// `most_empty_steps_at_a_frame_rate` allows, it is the first frame after an
-/// empty step. `None` when the steps hold every frame
-fn first_uncounted_frame(rate: u32, scale: u32, earliest: u64, times: &[u64]) -> Option<u64> {
-    let mut stepped = Vec::with_capacity(times.len());
-    for &time in times {
-        match frame_steps(rate, scale, earliest, time) {
-            Some(steps) => stepped.push((steps, time)),
-            None => return Some(time),
+/// The frame rate on whose steps the frames at `times` nanoseconds lie,
+/// each on a step of its own, with the fewest steps left empty. The rates
+/// are `frame_rates_tried`, and the one tried first goes first among rates
+/// that leave as many empty. A rate finer than the frames' own leaves more
+/// steps empty, and loses to it. A `declared` rate of `SLOWEST_TIME_BASE`
+/// steps a second or more is a time base, and is not tried. `None` where no
+/// rate's steps hold every frame, as for a variable frame rate
+pub(crate) fn frame_rate_with_fewest_empty_steps(
+    declared: Option<(u32, u32)>,
+    times: &[u64],
+) -> Option<(u32, u32)> {
+    let mut in_order = times.to_vec();
+    in_order.sort_unstable();
+    let earliest = in_order.first().copied().unwrap_or_default();
+    let frame_rate =
+        |&(rate, scale): &(u32, u32)| u64::from(rate) < SLOWEST_TIME_BASE * u64::from(scale);
+    let empty_steps_at = |(rate, scale)| {
+        let steps: Option<Vec<u64>> = (in_order.iter())
+            .map(|&time| frame_steps(rate, scale, earliest, time))
+            .collect();
+        let steps = steps?;
+        let each_on_its_own = steps.windows(2).all(|pair| pair[1] > pair[0]);
+
+        each_on_its_own.then(|| (empty_steps(steps), (rate, scale)))
+    };
+
+    frame_rates_tried(declared.filter(frame_rate))
+        .filter_map(empty_steps_at)
+        .min_by_key(|&(empty, _)| empty)
+        .map(|(_, rate)| rate)
+}
+
+/// Whether steps of `scale / rate` seconds, counted from `earliest`, hold
+/// the frames at `times` nanoseconds. Each frame lies on a step, and the
+/// frames leave no more steps empty than `most_empty_steps_at_a_frame_rate`
+/// allows
+fn steps_hold_the_frames(rate: u32, scale: u32, earliest: u64, times: &[u64]) -> bool {
+    let steps: Option<Vec<u64>> = (times.iter())
+        .map(|&time| frame_steps(rate, scale, earliest, time))
+        .collect();
+
+    steps.is_some_and(|steps| dense_on_steps(&steps))
+}
+
+/// The time in nanoseconds from which the frames at `times` lie at no
+/// steady frame rate. A rate of `frame_rates_tried` holds the frames
+/// steady from the earliest, in the order of their times, while each lies
+/// one step after the frame ahead of it. The time is that of the first
+/// frame past the longest such run
+fn unsteady_from(declared: Option<(u32, u32)>, times: &[u64]) -> u64 {
+    let mut in_order = times.to_vec();
+    in_order.sort_unstable();
+    let earliest = in_order.first().copied().unwrap_or_default();
+    let latest = in_order.last().copied().unwrap_or_default();
+    let first_unsteady = |(rate, scale)| {
+        let mut ahead: Option<u64> = None;
+        for &time in &in_order {
+            let steps = frame_steps(rate, scale, earliest, time);
+            let steady = steps.is_some_and(|steps| ahead.is_none_or(|ahead| steps == ahead + 1));
+            if !steady {
+                return time;
+            }
+
+            ahead = steps;
         }
-    }
 
-    let empty = empty_steps(stepped.iter().map(|&(steps, _)| steps));
-    if empty <= most_empty_steps_at_a_frame_rate(stepped.len()) {
-        return None;
-    }
+        latest
+    };
 
-    stepped.sort_unstable();
-    (stepped.windows(2))
-        .find(|pair| pair[1].0 > pair[0].0 + 1)
-        .map(|pair| pair[1].1)
+    (frame_rates_tried(declared).map(first_unsteady))
+        .max()
+        .unwrap_or(earliest)
 }
 
 /// How many steps the frames at `steps` leave empty, from the earliest
@@ -286,7 +323,7 @@ pub(crate) struct EmptySteps {
 impl EmptySteps {
     /// The empty steps of frames at `steps`, in steps of `scale / rate`
     /// seconds. `None` when they leave no step empty
-    pub(crate) fn of(rate: u32, scale: u32, steps: &[u64]) -> Option<EmptySteps> {
+    fn of(rate: u32, scale: u32, steps: &[u64]) -> Option<EmptySteps> {
         let count = empty_steps(steps.iter().copied());
         if count == 0 || rate == 0 {
             return None;
@@ -310,7 +347,7 @@ impl EmptySteps {
     /// empty. It names the file as the job leaves it, the first empty
     /// step's time, and how early a mkvmerge mux of the file puts its last
     /// frames
-    pub(crate) fn warning(&self, ivf: &Path) -> String {
+    fn warning(&self, ivf: &Path) -> String {
         let (rate, scale) = (u128::from(self.rate), u128::from(self.scale));
         let millis = |steps: u64| (u128::from(steps) * scale * 1000 + rate / 2) / rate;
         let first = u64::try_from(millis(self.first)).unwrap_or(u64::MAX);
@@ -337,36 +374,150 @@ fn file_name_once_written(path: &Path) -> String {
     }
 }
 
-/// `fitting_frame_rate` for frames at `times` nanoseconds of a track that
-/// declares `declared`. Fails when no rate fits, as for a variable frame
-/// rate. The failure names the first frame the first rate tried does not
-/// count
-pub(crate) fn ivf_frame_rate(
-    declared: Option<(u32, u32)>,
-    times: &[u64],
-) -> Result<(u32, u32), Failure> {
-    fitting_frame_rate(declared, times).map_err(|uncounted| {
-        Failure::Stream(format!(
-            "the frame at {} fits no frame rate, and an IVF file holds one frame per step of its rate",
-            clock_text(nearest_millis(uncounted))
-        ))
-    })
+/// What the header of an IVF file that remuxkit writes counts its frames'
+/// times in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IvfRate {
+    /// A frame rate whose steps hold one frame each, as a numerator and a
+    /// denominator
+    FrameRate((u32, u32)),
+    /// A time base, as a rate and a scale. Each frame's time is exact in
+    /// it. The frames lie at no steady frame rate from `unsteady_from`
+    /// nanoseconds on
+    TimeBase {
+        base: (u32, u32),
+        unsteady_from: u64,
+    },
+}
+
+impl IvfRate {
+    /// The rate of frames at `times` nanoseconds of a track that declares
+    /// `declared`. A frame rate whose steps hold the frames comes first
+    /// (`fitting_frame_rate`). Then comes one on whose steps every frame
+    /// lies, as a frame rate with frames left out has them
+    /// (`frame_rate_with_fewest_empty_steps`). Frames that no frame rate
+    /// holds get a time base. It is a millisecond where every time is a
+    /// whole millisecond, and a nanosecond otherwise
+    pub(crate) fn of(declared: Option<(u32, u32)>, times: &[u64]) -> IvfRate {
+        let frame_rate = fitting_frame_rate(declared, times)
+            .or_else(|| frame_rate_with_fewest_empty_steps(declared, times));
+        if let Some(rate) = frame_rate {
+            return IvfRate::FrameRate(rate);
+        }
+
+        let whole_millis = times.iter().all(|time| time % 1_000_000 == 0);
+        let base = match whole_millis {
+            true => MILLISECOND_TIME_BASE,
+            false => NANOSECOND_TIME_BASE,
+        };
+
+        IvfRate::TimeBase {
+            base,
+            unsteady_from: unsteady_from(declared, times),
+        }
+    }
+
+    /// The header's rate and scale
+    pub(crate) fn rate_and_scale(self) -> (u32, u32) {
+        match self {
+            IvfRate::FrameRate(rate) | IvfRate::TimeBase { base: rate, .. } => rate,
+        }
+    }
+
+    /// The time of the frame at `time` nanoseconds, in steps of the rate
+    /// from 0. The earliest of the frames whose times gave the rate lies at
+    /// `earliest`. Under a frame rate it takes its nearest step, and a later
+    /// time counts whole steps from it. Under a time base each time is exact
+    pub(crate) fn steps(self, earliest: u64, time: u64) -> u64 {
+        let (rate, scale) = self.rate_and_scale();
+
+        // every time lies on a step of the rate
+        frame_steps(rate, scale, earliest, time).unwrap_or_default()
+    }
+
+    /// What a job warns of in a file of this rate whose frames lie at
+    /// `steps` of it
+    pub(crate) fn timing(self, steps: &[u64]) -> IvfTiming {
+        match self {
+            IvfRate::FrameRate((rate, scale)) => match EmptySteps::of(rate, scale, steps) {
+                Some(empty) => IvfTiming::EmptySteps(empty),
+                None => IvfTiming::Regular,
+            },
+            IvfRate::TimeBase { unsteady_from, .. } => IvfTiming::OwnTimes { unsteady_from },
+        }
+    }
+}
+
+/// How the frames of an IVF file that a job writes are timed, as the job
+/// warns of it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IvfTiming {
+    /// Nothing to warn of
+    Regular,
+    /// The frames lie on the steps of the header's frame rate, and leave
+    /// some empty
+    EmptySteps(EmptySteps),
+    /// The frames lie at no steady frame rate from `unsteady_from`
+    /// nanoseconds on. The header holds a time base, and each frame its own
+    /// time
+    OwnTimes { unsteady_from: u64 },
+}
+
+impl IvfTiming {
+    /// The warning of the AV1 IVF file `ivf` whose frames are so timed. It
+    /// names the file as the job leaves it. mkvmerge numbers the frames of
+    /// such a file one per step of its header [measured, mkvmerge v100: 1 ms
+    /// apart under 1000/1]. `None` where nothing is warned of
+    pub(crate) fn warning(&self, ivf: &Path) -> Option<String> {
+        match self {
+            IvfTiming::Regular => None,
+            IvfTiming::EmptySteps(empty) => Some(empty.warning(ivf)),
+            IvfTiming::OwnTimes { unsteady_from } => Some(format!(
+                "{}, which a mkvmerge mux of it does not read",
+                own_times_warning(ivf, *unsteady_from)
+            )),
+        }
+    }
+
+    /// The warning of the IVF file `ivf` of VP8 or VP9 whose frames are so
+    /// timed. It names the file as the job leaves it. mkvmerge reads the
+    /// time of each frame of such a file [measured, mkvmerge v100], so steps
+    /// left empty move no frame. `None` where nothing is warned of
+    pub(crate) fn warning_of_vp8_or_vp9(&self, ivf: &Path) -> Option<String> {
+        match self {
+            IvfTiming::Regular | IvfTiming::EmptySteps(_) => None,
+            IvfTiming::OwnTimes { unsteady_from } => Some(own_times_warning(ivf, *unsteady_from)),
+        }
+    }
+}
+
+/// The warning of the IVF file `ivf`, whose frames lie at no steady frame
+/// rate from `unsteady_from` nanoseconds on
+fn own_times_warning(ivf: &Path, unsteady_from: u64) -> String {
+    format!(
+        "the frames of {} lie at no steady frame rate from {} on: the file holds each frame's own \
+         time",
+        file_name_once_written(ivf),
+        clock_text(nearest_millis(unsteady_from))
+    )
 }
 
 /// Gives the frames of the AV1 IVF file `file` the times `times`, in
 /// nanoseconds, one per frame in the file's order. The file is rewritten
-/// in place. Its header takes the rate `ivf_frame_rate` finds for a track
-/// that declares `declared`. A frame's time is in the rate's steps from 0.
-/// The earliest of `times` takes its nearest step. A later time counts
-/// whole steps from it, so a step without a frame stays empty. Returns the
-/// steps the frames leave empty. Fails on a file that is not AV1 IVF, when
-/// no rate fits, and when the file holds another number of frames
+/// in place. Its header takes the rate `IvfRate::of` gives a track that
+/// declares `declared`. A frame's time is in the rate's steps from 0.
+/// Under a frame rate, the earliest of `times` takes its nearest step. A
+/// later time counts whole steps from it, so a step without a frame stays
+/// empty. Under a time base, each time is exact. Returns what the job warns
+/// of. Fails on a file that is not AV1 IVF, and when the file holds another
+/// number of frames
 pub(crate) fn retime_ivf_frames<F: Read + Write + Seek>(
     file: &mut F,
     declared: Option<(u32, u32)>,
     times: &[u64],
-) -> Result<Option<EmptySteps>, Failure> {
-    let (rate, scale) = ivf_frame_rate(declared, times)?;
+) -> Result<IvfTiming, Failure> {
+    let ivf_rate = IvfRate::of(declared, times);
+    let (rate, scale) = ivf_rate.rate_and_scale();
     file.rewind()?;
     // fails on a file that is not AV1 IVF
     IvfReader::new(&mut *file)?;
@@ -383,8 +534,7 @@ pub(crate) fn retime_ivf_frames<F: Read + Write + Seek>(
             let fewer = format!("the IVF file holds {frame} frames of {}", times.len());
             eof_as_stream_failure(error, &fewer)
         })?;
-        // every time lies on a step of the rate
-        let steps = frame_steps(rate, scale, earliest, time).unwrap_or_default();
+        let steps = ivf_rate.steps(earliest, time);
         file.write_all(&steps.to_le_bytes())?;
         file.seek(SeekFrom::Current(i64::from(u32::from_le_bytes(size))))?;
         written.push(steps);
@@ -396,7 +546,44 @@ pub(crate) fn retime_ivf_frames<F: Read + Write + Seek>(
         return Err(Failure::Stream(more));
     }
 
-    Ok(EmptySteps::of(rate, scale, &written))
+    Ok(ivf_rate.timing(&written))
+}
+
+/// An AV1 IVF file that ffmpeg writes of an encode. ffmpeg keeps the time
+/// base of its input there, and each frame at the time of the frame it is
+/// made of
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FfmpegIvf {
+    pub(crate) path: PathBuf,
+    /// The frame rate the encoded track declares, a numerator and a
+    /// denominator
+    pub(crate) declared: Option<(u32, u32)>,
+}
+
+impl FfmpegIvf {
+    /// Gives the file's frames the rate of their times once ffmpeg has
+    /// written it (`retime_ivf_frames`), with the declared rate tried
+    /// first. Returns the file's warning. A file whose times do not fit 64
+    /// bits of nanoseconds is left as ffmpeg wrote it. Fails on a file that
+    /// is not AV1 IVF
+    pub(crate) fn retime(&self) -> Result<Option<String>, Failure> {
+        let file = File::open(&self.path)?;
+        // a frame's header alone is read, so a small buffer serves
+        let mut reader = IvfReader::new(BufReader::with_capacity(FRAME_HEADER_LEN, file))?;
+        let header = reader.header();
+        let mut nanos = Vec::new();
+        while let Some((_, steps)) = reader.pass_over_next_frame()? {
+            let Some(time) = header.nanos(steps, false) else {
+                return Ok(None);
+            };
+            nanos.push(time);
+        }
+
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let timing = retime_ivf_frames(&mut file, self.declared, &nanos)?;
+
+        Ok(timing.warning(&self.path))
+    }
 }
 
 /// A width or a height of `pixels`, as an IVF header holds it. Fails when
@@ -748,9 +935,9 @@ enum IvfFrameTimes {
     /// Each frame keeps the time of its frame of an IVF input. The file
     /// keeps that input's header, whose rate the times count in
     Kept,
-    /// Each frame takes the time of its Matroska block. The header takes a
-    /// rate whose steps those times lie on, once every frame is written.
-    /// The track declares `declared`. `nanos` holds the times so far
+    /// Each frame takes the time of its Matroska block. The header takes the
+    /// rate of those times (`IvfRate`), once every frame is written. The
+    /// track declares `declared`. `nanos` holds the times so far
     Fitted {
         declared: Option<(u32, u32)>,
         nanos: Vec<u64>,
@@ -793,21 +980,20 @@ impl<W: Read + Write + Seek> IvfUnitWriter<W> {
     }
 
     /// The file, with its frame count written, and the rate and each frame's
-    /// time where the frames take their Matroska blocks' times. Also the
-    /// steps those frames leave empty. The frames of an IVF input keep its
-    /// header and times, and none are reported. Fails when no rate fits
-    /// those times
-    pub(crate) fn finish(self) -> Result<(W, Option<EmptySteps>), Failure> {
+    /// time where the frames take their Matroska blocks' times. Also what
+    /// the job warns of in those times. The frames of an IVF input keep its
+    /// header and times, and nothing is warned of
+    pub(crate) fn finish(self) -> Result<(W, IvfTiming), Failure> {
         let out = self.ivf.finish()?;
         let mut out = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        let empty = match &self.times {
+        let timing = match &self.times {
             IvfFrameTimes::Fitted { declared, nanos } => {
                 retime_ivf_frames(&mut out, *declared, nanos)?
             }
-            IvfFrameTimes::Kept => None,
+            IvfFrameTimes::Kept => IvfTiming::Regular,
         };
 
-        Ok((out, empty))
+        Ok((out, timing))
     }
 }
 
@@ -1125,8 +1311,8 @@ mod tests {
         writer.time_next_unit(UnitTime::IvfSteps(4));
         writer.temporal_unit(0, &BLOCK).unwrap();
 
-        let (file, empty) = writer.finish().unwrap();
-        assert_eq!(empty, None);
+        let (file, timing) = writer.finish().unwrap();
+        assert_eq!(timing, IvfTiming::Regular);
         let (header, frames) = read(&file.into_inner()).unwrap();
         assert_eq!(header, UHD_23_976);
         let times: Vec<u64> = frames.iter().map(|frame| frame.time).collect();
@@ -1270,46 +1456,106 @@ mod tests {
         let film: Vec<u64> = millis((0..300).map(|i| 1000 + (i * 1001 + 12) / 24).collect());
         assert_eq!(
             fitting_frame_rate(Some((500, 21)), &film),
-            Ok((24000, 1001))
+            Some((24000, 1001))
         );
-        assert_eq!(fitting_frame_rate(None, &film), Ok((24000, 1001)));
+        assert_eq!(fitting_frame_rate(None, &film), Some((24000, 1001)));
 
         // the declared rate goes first while it fits. Frames 42 ms apart lie
         // within a millisecond of the steps of 24 fps and of 23.976 fps
         let near_both = millis(vec![0, 42, 83, 125, 167]);
-        assert_eq!(fitting_frame_rate(Some((24, 1)), &near_both), Ok((24, 1)));
-        assert_eq!(fitting_frame_rate(None, &near_both), Ok((24000, 1001)));
+        assert_eq!(fitting_frame_rate(Some((24, 1)), &near_both), Some((24, 1)));
+        assert_eq!(fitting_frame_rate(None, &near_both), Some((24000, 1001)));
 
         // a declared rate twice the frames' own leaves every other step
         // empty, and does not fit
         let pal: Vec<u64> = millis((0..300).map(|i| i * 40).collect());
-        assert_eq!(fitting_frame_rate(Some((50, 1)), &pal), Ok((25, 1)));
+        assert_eq!(fitting_frame_rate(Some((50, 1)), &pal), Some((25, 1)));
         let double = Some((48000, 1001));
-        assert_eq!(fitting_frame_rate(double, &film), Ok((24000, 1001)));
+        assert_eq!(fitting_frame_rate(double, &film), Some((24000, 1001)));
+        assert_eq!(
+            IvfRate::of(Some((50, 1)), &pal),
+            IvfRate::FrameRate((25, 1))
+        );
 
         // frames left out keep the rate up to one for each ten frames kept:
-        // 27 of 300
+        // 27 of 300. With the sixth frame left out too, no rate fits. Every
+        // frame still lies on a step of 25 fps, whose steps the header takes
         let mut sparse = pal.clone();
         for frame in (1..=27).rev() {
             sparse.remove(frame * 10);
         }
-        assert_eq!(fitting_frame_rate(Some((25, 1)), &sparse), Ok((25, 1)));
+        assert_eq!(fitting_frame_rate(Some((25, 1)), &sparse), Some((25, 1)));
         sparse.remove(5);
-        let after_the_first_gap = sparse[5];
-        let fitted = fitting_frame_rate(Some((25, 1)), &sparse);
-        assert_eq!(fitted, Err(after_the_first_gap));
+        assert_eq!(fitting_frame_rate(Some((25, 1)), &sparse), None);
+        assert_eq!(
+            IvfRate::of(Some((25, 1)), &sparse),
+            IvfRate::FrameRate((25, 1))
+        );
 
-        // a frame between two steps of every rate
+        // a frame between two steps of every rate. The frames lie at 25 fps
+        // up to it
         let mut uneven = pal;
         uneven[100] += 13_000_000;
-        assert_eq!(fitting_frame_rate(Some((25, 1)), &uneven), Err(uneven[100]));
+        assert_eq!(fitting_frame_rate(Some((25, 1)), &uneven), None);
+        let in_millis = IvfRate::TimeBase {
+            base: (1000, 1),
+            unsteady_from: uneven[100],
+        };
+        assert_eq!(IvfRate::of(Some((25, 1)), &uneven), in_millis);
 
         // frames 50 ms and 33 ms apart in turn lie three and two steps of
-        // 59.94 fps apart, and fit no rate
+        // 59.94 fps apart, and fit no rate. Every frame lies on a step of
+        // 59.94 fps, whose steps the header takes
         let steps = |i: u64| i / 2 * 5 + i % 2 * 3;
         let variable: Vec<u64> = millis((0..300).map(|i| (steps(i) * 1001 + 30) / 60).collect());
         let declared = Some((30000, 1001));
-        assert_eq!(fitting_frame_rate(declared, &variable), Err(variable[1]));
+        assert_eq!(fitting_frame_rate(declared, &variable), None);
+        assert_eq!(
+            IvfRate::of(declared, &variable),
+            IvfRate::FrameRate((60000, 1001))
+        );
+    }
+
+    /// The rate on whose steps every frame lies, each on a step of its own,
+    /// with the fewest left empty. A rate twice the frames' own holds them
+    /// too, with more empty, and loses. A declared rate of a time base is
+    /// not tried. No rate holds a frame 3 ms off its step, nor two frames
+    /// at one step
+    #[test]
+    fn the_frame_rate_of_frames_left_out_is_the_one_whose_steps_hold_every_frame() {
+        let millis = |times: &[u64]| times.iter().map(|ms| ms * 1_000_000).collect::<Vec<_>>();
+        // 25 fps, with frames 10, 11, 20, 30, 31, 32 and 40 of 50 left out
+        let left_out = [10, 11, 20, 30, 31, 32, 40];
+        let kept: Vec<u64> = (0..50)
+            .filter(|frame| !left_out.contains(frame))
+            .map(|frame| frame * 40)
+            .collect();
+        let pal = millis(&kept);
+        for declared in [Some((25, 1)), Some((50, 1)), Some((1000, 1)), None] {
+            let rate = frame_rate_with_fewest_empty_steps(declared, &pal);
+            assert_eq!(rate, Some((25, 1)), "{declared:?}");
+        }
+        assert_eq!(
+            IvfRate::of(Some((25, 1)), &pal),
+            IvfRate::FrameRate((25, 1))
+        );
+
+        // 40 ms apart, then 33 and 34. Each lies on a step of 1000/1 alone
+        let variable = millis(&[0, 40, 80, 113, 147, 180]);
+        assert_eq!(
+            frame_rate_with_fewest_empty_steps(Some((1000, 1)), &variable),
+            None
+        );
+        let one_off = millis(&[0, 40, 83, 120, 160]);
+        assert_eq!(
+            frame_rate_with_fewest_empty_steps(Some((25, 1)), &one_off),
+            None
+        );
+        let at_one_step = millis(&[0, 40, 40, 80]);
+        assert_eq!(
+            frame_rate_with_fewest_empty_steps(Some((25, 1)), &at_one_step),
+            None
+        );
     }
 
     #[test]
@@ -1355,7 +1601,7 @@ mod tests {
             writer.write_frame(time, &BLOCK).unwrap();
         }
         let mut file = writer.finish().unwrap();
-        let empty = retime_ivf_frames(&mut file, None, &times).unwrap();
+        let timing = retime_ivf_frames(&mut file, None, &times).unwrap();
 
         // the step left empty stays so
         let (header, frames) = read(file.get_ref()).unwrap();
@@ -1374,7 +1620,7 @@ mod tests {
             rate: 24000,
             scale: 1001,
         };
-        assert_eq!(empty, Some(one_empty));
+        assert_eq!(timing, IvfTiming::EmptySteps(one_empty));
 
         // a file of another number of frames
         let is_stream_failure = |result| matches!(result, Err(Failure::Stream(_)));
@@ -1383,6 +1629,135 @@ mod tests {
         let next = times[times.len() - 1] + 41_708_333;
         let more = [&times[..], &[next]].concat();
         assert!(is_stream_failure(retime_ivf_frames(&mut file, None, &more)));
+    }
+
+    /// An IVF file of `frames` frames under a header of 25 fps, numbered from
+    /// 0, as an encode writes it before its frames are retimed
+    fn counted_at_25_fps(frames: u64) -> Cursor<Vec<u8>> {
+        let pal = IvfHeader {
+            rate: 25,
+            scale: 1,
+            ..UHD_23_976
+        };
+        let mut writer = IvfWriter::new(Cursor::new(Vec::new()), pal).unwrap();
+        for frame in 0..frames {
+            writer.write_frame(frame, &BLOCK).unwrap();
+        }
+
+        writer.finish().unwrap()
+    }
+
+    /// Frames that fit no frame rate keep their own times under a time base
+    /// in the header: a millisecond where every time is a whole
+    /// millisecond, and a nanosecond otherwise. The job warns of them from
+    /// the first frame that leaves a steady rate. Frames that fit a rate are
+    /// counted in it, as before
+    #[test]
+    fn frames_retimed_in_place_that_fit_no_rate_keep_their_own_times_under_a_time_base() {
+        let retimed = |times: &[u64]| {
+            let mut file = counted_at_25_fps(times.len() as u64);
+            let timing = retime_ivf_frames(&mut file, Some((25, 1)), times).unwrap();
+            let (header, frames) = read(file.get_ref()).unwrap();
+            let steps: Vec<u64> = frames.iter().map(|frame| frame.time).collect();
+            ((header.rate, header.scale), steps, timing)
+        };
+        let warning =
+            |timing: IvfTiming| timing.warning(Path::new("dir/out.ivf")).unwrap_or_default();
+
+        // 40 ms apart, then 33 and 34 in turn, then one 500 ms on. 25 fps
+        // holds the frames up to 200 ms, and 233 ms lies between its steps
+        let millis = [0, 40, 80, 120, 160, 200, 233, 267, 300, 334, 834];
+        let nanos: Vec<u64> = millis.iter().map(|ms| ms * 1_000_000).collect();
+        let (rate, steps, timing) = retimed(&nanos);
+        assert_eq!(rate, (1000, 1));
+        assert_eq!(steps, millis);
+        assert_eq!(
+            timing,
+            IvfTiming::OwnTimes {
+                unsteady_from: 233_000_000
+            }
+        );
+        assert_eq!(
+            warning(timing),
+            "the frames of out.ivf lie at no steady frame rate from 0:00:00.233 on: the file \
+             holds each frame's own time, which a mkvmerge mux of it does not read"
+        );
+
+        // 40 ms apart, then 1001/30 ms apart, then one 500 ms on
+        let nanos = [
+            0,
+            40_000_000,
+            80_000_000,
+            113_366_667,
+            146_733_333,
+            646_733_333,
+        ];
+        let (rate, steps, timing) = retimed(&nanos);
+        assert_eq!(rate, (1_000_000_000, 1));
+        assert_eq!(steps, nanos);
+        assert_eq!(
+            timing,
+            IvfTiming::OwnTimes {
+                unsteady_from: 113_366_667
+            }
+        );
+        assert!(warning(timing).contains("from 0:00:00.113 on"));
+
+        // 25 fps, the fourth of twelve frames left out
+        let pal: Vec<u64> = (0..12)
+            .filter(|&frame| frame != 3)
+            .map(|frame| frame * 40_000_000)
+            .collect();
+        let (rate, steps, timing) = retimed(&pal);
+        assert_eq!(rate, (25, 1));
+        assert_eq!(steps, [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            warning(timing),
+            "out.ivf lacks 1 frame, the first at 0:00:00.120: a mkvmerge mux of it puts its last \
+             frames 40 ms early"
+        );
+        let (_, _, timing) = retimed(&pal[..3]);
+        assert_eq!(timing, IvfTiming::Regular);
+        assert_eq!(timing.warning(Path::new("out.ivf")), None);
+    }
+
+    /// An IVF file that ffmpeg writes keeps the time base of its input, and
+    /// each frame's time in it. Its frames then take the rate of their
+    /// times: 23.976 fps of a Matroska input's milliseconds, and a time base
+    /// of a nanosecond for frames 3003 ticks of 1/90000 s apart, with the
+    /// warning
+    #[test]
+    fn an_ivf_file_that_ffmpeg_writes_takes_the_rate_of_its_frames_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.ivf");
+        let retimed = |rate: u32, steps: &[u64], declared| {
+            let header = IvfHeader {
+                rate,
+                scale: 1,
+                ..UHD_23_976
+            };
+            write_ivf_file(&path, header, steps.iter().copied());
+            let ivf = FfmpegIvf {
+                path: path.clone(),
+                declared,
+            };
+            let warning = ivf.retime().unwrap();
+            let (header, steps) = ivf_frame_times(&path).unwrap();
+            ((header.rate, header.scale), steps, warning)
+        };
+
+        let film = [0, 42, 83, 125, 167];
+        assert_eq!(
+            retimed(1000, &film, Some((24000, 1001))),
+            ((24000, 1001), vec![0, 1, 2, 3, 4], None)
+        );
+
+        // 40 ms apart, then 3003 ticks
+        let ticks = [0, 3600, 7200, 10203, 13206];
+        let (rate, steps, warning) = retimed(90000, &ticks, Some((25, 1)));
+        assert_eq!(rate, (1_000_000_000, 1));
+        assert_eq!(steps, [0, 40_000_000, 80_000_000, 113_366_667, 146_733_333]);
+        assert!(warning.unwrap().contains("from 0:00:00.113 on"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::mux::AviPicture;
-use crate::probe::{FfprobeValue, MediaInfo, TrackCommon, TrackKind, member};
+use crate::probe::{MediaInfo, TrackCommon, TrackKind};
 use crate::spec::RemuxSpec;
 
 /// ffprobe's name of an AVI file
@@ -12,48 +12,25 @@ const AVI: &str = "avi";
 /// an AVI with B pictures lie up to four frames off mkvmerge's [measured]
 const TIME_OF_THE_CHUNKS_PLACE: &str = "setts=pts=DTS";
 
-/// ffprobe's name of H.264
-const H264: &str = "h264";
-
 /// How the read takes an AVI's picture, by ffprobe's name of its codec.
-/// mkvmerge writes MPEG-4 part 2 as Video for Windows, and H.264 as H.264
-/// (`src/input/r_avi.cpp`)
-// TODO: DivX 3 (`msmpeg4v3`) as Video for Windows, once the owner takes it
-const AVI_PICTURES: [(&str, AviPicture); 2] = [
+/// mkvmerge writes MPEG-4 part 2 and DivX 3 as Video for Windows
+/// (`src/input/r_avi.cpp`). A frame of either is a keyframe where its
+/// picture is an I picture, whatever the file's index flags. mkvmerge flags
+/// the frames of DivX 3 that the index flags. The read takes H.264 under
+/// every code as H.264. mkvmerge does so under a code that starts with
+/// `avc`, `h264` or `x264` alone, and writes H.264 under another code as
+/// Video for Windows (`is_avc_fourcc`, `src/common/avc/util.cpp`)
+const AVI_PICTURES: [(&str, AviPicture); 3] = [
     ("mpeg4", AviPicture::VideoForWindows),
-    (H264, AviPicture::H264),
+    ("msmpeg4v3", AviPicture::DivX3),
+    ("h264", AviPicture::H264),
 ];
-
-/// The starts of the four-character codes under which mkvmerge reads an
-/// AVI's H.264 as H.264, in any case (`is_avc_fourcc`,
-/// `src/common/avc/util.cpp`). mkvmerge writes H.264 under another code as
-/// Video for Windows. ffmpeg's Matroska muxer writes no such track
-const H264_CODES: [&str; 3] = ["avc", "h264", "x264"];
 
 /// Whether `probe` is the probe of an AVI file
 fn is_avi(probe: &MediaInfo) -> bool {
     let names = probe.container.format.as_deref().unwrap_or_default();
 
     names.split(',').any(|name| name == AVI)
-}
-
-/// Whether the rules of an AVI's pictures let ffmpeg's pipe carry `common`,
-/// a track of the file of `probe`. An AVI's H.264 is carried under a code
-/// that mkvmerge reads as H.264 alone, as ffprobe prints the code. Every
-/// other track is
-pub(super) fn avi_picture_carried(probe: &MediaInfo, common: &TrackCommon) -> bool {
-    if !is_avi(probe) || common.codec != H264 {
-        return true;
-    }
-
-    let printed = common.ffprobe.as_deref();
-    let code = printed.and_then(|printed| match member(printed, "codec_tag_string")? {
-        FfprobeValue::Scalar(value) => value.as_str(),
-        FfprobeValue::Array(_) | FfprobeValue::Object(_) => None,
-    });
-    let code = code.unwrap_or_default().to_ascii_lowercase();
-
-    H264_CODES.iter().any(|start| code.starts_with(start))
 }
 
 /// The picture streams that `spec` keeps of file `source`, an AVI file

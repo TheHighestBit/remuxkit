@@ -54,6 +54,7 @@ fn nvenc_step(output: &Path) -> Step {
                 codec: VideoCodec::Hevc,
             },
         )],
+        ivfs: Vec::new(),
     }
 }
 

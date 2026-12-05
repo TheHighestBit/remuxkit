@@ -6,7 +6,7 @@ use muxkit::{BlockTimes, Packet, TrackEntry};
 use super::MuxError;
 use super::conversion::failed;
 use crate::dovi::{Failure, retime_ivf_frames};
-use crate::extract::{ExtractError, TrackExtraction, TrackFile, TrackWriter};
+use crate::extract::{ExtractError, IvfSteps, TrackExtraction, TrackFile, TrackWriter};
 
 /// The CodecID of an AV1 track
 const AV1_CODEC_ID: &[u8] = b"V_AV1";
@@ -32,7 +32,8 @@ pub(super) struct Tap {
 
 /// The IVF file of an AV1 encode, whose rate and frame times are fitted to
 /// the frames' times at its end (`retime_ivf_frames`), as the IVF file of
-/// an encode extracted alone is
+/// an encode extracted alone is. Frames at no steady frame rate keep their
+/// own times under a time base
 struct Fitted {
     path: PathBuf,
     /// How a message names the track, after the word track
@@ -55,6 +56,18 @@ impl Tap {
         entry: &TrackEntry,
         ivf_rate: Option<(u32, u32)>,
     ) -> Result<Tap, MuxError> {
+        let ivf_steps = ivf_rate.map_or(IvfSteps::OfTheTrack, IvfSteps::Of);
+
+        Tap::writing(path, label, entry, ivf_steps)
+    }
+
+    /// `open` with an IVF file whose frames count their times in `ivf_steps`
+    fn writing(
+        path: &Path,
+        label: &str,
+        entry: &TrackEntry,
+        ivf_steps: IvfSteps,
+    ) -> Result<Tap, MuxError> {
         let request = TrackExtraction {
             number: entry.number().unwrap_or_default(),
             label: label.to_owned(),
@@ -63,23 +76,27 @@ impl Tap {
         };
 
         Ok(Tap {
-            writer: TrackWriter::create(&request, entry, ivf_rate)?,
+            writer: TrackWriter::create(&request, entry, ivf_steps)?,
             fitted: None,
         })
     }
 
     /// `open` for the track an encode writes. An AV1 track's IVF file takes
-    /// the rate and the frame times that fit its frames' times at its end.
-    /// The fed track declares the frame rate `declared`, which is tried
-    /// first
+    /// the rate of its frames' times at its end (`IvfRate`). The fed track
+    /// declares the frame rate `declared`, which is tried first
     pub(super) fn open_encoded(
         path: &Path,
         label: &str,
         entry: &TrackEntry,
         declared: Option<(u32, u32)>,
     ) -> Result<Tap, MuxError> {
-        let mut tap = Tap::open(path, label, entry, declared)?;
-        if entry.child(muxkit::id::CODEC_ID) == Some(AV1_CODEC_ID) {
+        let av1 = entry.child(muxkit::id::CODEC_ID) == Some(AV1_CODEC_ID);
+        let ivf_steps = match av1 {
+            true => IvfSteps::GivenByTheCaller(declared),
+            false => declared.map_or(IvfSteps::OfTheTrack, IvfSteps::Of),
+        };
+        let mut tap = Tap::writing(path, label, entry, ivf_steps)?;
+        if av1 {
             tap.fitted = Some(Fitted {
                 path: path.to_owned(),
                 label: label.to_owned(),
@@ -105,8 +122,8 @@ impl Tap {
     }
 
     /// Ends the file. Returns its warnings: those of an IVF file whose
-    /// frames leave steps of its rate empty too. A failure to fit the IVF
-    /// file's rate names the track
+    /// frames leave steps of its rate empty or lie at no steady frame rate
+    /// too. A failure to retime the IVF file's frames names the track
     pub(super) fn finish(self) -> Result<Vec<String>, MuxError> {
         let mut warnings = self.writer.finish()?;
         let Some(fitted) = self.fitted else {
@@ -117,17 +134,13 @@ impl Tap {
             .read(true)
             .write(true)
             .open(&fitted.path)?;
-        let empty = retime_ivf_frames(&mut file, fitted.declared, &fitted.times);
+        let timing = retime_ivf_frames(&mut file, fitted.declared, &fitted.times);
         let named = |failure| match failure {
             Failure::Stream(reason) => Failure::Stream(format!("track {}: {reason}", fitted.label)),
             failure => failure,
         };
-        warnings.extend(
-            empty
-                .map_err(named)
-                .map_err(failed)?
-                .map(|empty| empty.warning(&fitted.path)),
-        );
+        let timing = timing.map_err(named).map_err(failed)?;
+        warnings.extend(timing.warning(&fitted.path));
 
         Ok(warnings)
     }

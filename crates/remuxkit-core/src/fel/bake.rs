@@ -15,7 +15,7 @@ use crate::backends::ffmpeg::{
     HardwareDecoding, Log, StepEncoder, fed_command, leading_frames_warning, read_log_blocking,
     step_encoder,
 };
-use crate::dovi::{Failure, StreamFormat, ivf_frame_rate, retime_ivf_frames};
+use crate::dovi::{Failure, IvfRate, StreamFormat, retime_ivf_frames};
 use crate::hdr10plus_measure::{
     FrameMeasurement, GpuMeasuring, MeasuredFiles, MeasuredPicture, write_measured_scenes,
 };
@@ -81,19 +81,25 @@ pub(crate) struct BakedIvf {
     pub(crate) declared_rate: Option<(u32, u32)>,
     /// Whether the file is the track's own extraction, a file the job
     /// leaves. Scratch for a carry or for the remux is not. An extraction
-    /// warns of the steps its frames leave empty
+    /// warns of the steps its frames leave empty, and of frames at no steady
+    /// frame rate
     pub(crate) is_extraction: bool,
 }
 
 impl BakedIvf {
     /// Whether the bake gives the file's frames the times `times`, in
-    /// nanoseconds. An extraction takes them, and the bake fails when they
-    /// fit no frame rate. A scratch file whose times fit no frame rate keeps
-    /// the times ffmpeg counted. The mux and mkvmerge read the times of a
-    /// scratch file's frames from the bake's timestamps file, not from the
-    /// IVF file
+    /// nanoseconds. An extraction takes them. Its header holds a time base
+    /// where they fit no frame rate (`IvfRate`). A scratch file whose times
+    /// fit no frame rate keeps the times ffmpeg counted. The mux and
+    /// mkvmerge read the times of a scratch file's frames from the bake's
+    /// timestamps file, not from the IVF file
     fn takes_the_times(&self, times: &[u64]) -> bool {
-        self.is_extraction || ivf_frame_rate(self.declared_rate, times).is_ok()
+        let fits_a_frame_rate = matches!(
+            IvfRate::of(self.declared_rate, times),
+            IvfRate::FrameRate(_)
+        );
+
+        self.is_extraction || fits_a_frame_rate
     }
 }
 
@@ -294,14 +300,20 @@ fn bake_track(
     }
 
     write_frame_times(&bake.timestamps, &times, bake.frame_duration)?;
-    let mut empty_steps_warning = None;
+    let mut ivf_warning = None;
     if let Some(ivf) = &bake.ivf
         && ivf.takes_the_times(&times)
     {
         let mut file = OpenOptions::new().read(true).write(true).open(&ivf.path)?;
-        let empty = retime_ivf_frames(&mut file, ivf.declared_rate, &times)?;
-        let extracted = empty.filter(|_| ivf.is_extraction);
-        empty_steps_warning = extracted.map(|empty| empty.warning(&ivf.path));
+        let timing = retime_ivf_frames(&mut file, ivf.declared_rate, &times).map_err(
+            |failure| match failure {
+                Failure::Stream(reason) => Failure::Stream(format!("{}: {reason}", bake.name)),
+                failure => failure,
+            },
+        )?;
+        if ivf.is_extraction {
+            ivf_warning = timing.warning(&ivf.path);
+        }
     }
 
     let leading =
@@ -310,7 +322,7 @@ fn bake_track(
         .chain(log.warnings())
         .chain(gpu_fallback)
         .chain(leading)
-        .chain(empty_steps_warning)
+        .chain(ivf_warning)
         .collect();
 
     Ok(DecodedWork {
@@ -409,6 +421,7 @@ mod tests {
 
     use super::*;
     use crate::backends::ffmpeg::bake::bake_args;
+    use crate::dovi::{IvfReader, IvfWriter, shown};
     use crate::fel::compose_track_tests::{
         BL_SIZE, DualLayerSource, ElParameterSets, FRAMES, NANOS_PER_MILLI,
     };
@@ -417,6 +430,7 @@ mod tests {
     use crate::raw_frames::frame_len;
     use crate::spec::{Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
     use crate::static_hdr10::tests::P3_1000_HDR10;
+    use crate::testing::av1::IVF_HEADER;
     use crate::testing::{self, run_tool};
 
     /// The colour of the synthetic source, as ffmpeg's options name it
@@ -526,6 +540,9 @@ mod tests {
         }
     }
 
+    /// A scratch IVF file whose times fit no frame rate keeps the times
+    /// ffmpeg counted. The bake's extraction takes them, each frame's own
+    /// under a time base of a nanosecond
     #[test]
     fn a_scratch_ivf_whose_times_fit_no_frame_rate_keeps_the_times_ffmpeg_counted() {
         let ivf = |is_extraction| BakedIvf {
@@ -542,10 +559,23 @@ mod tests {
 
         assert!(ivf(false).takes_the_times(&film));
         assert!(!ivf(false).takes_the_times(&joined));
-        // an extraction takes them, and its retiming fails
         assert!(ivf(true).takes_the_times(&joined));
-        let mut no_file = std::io::Cursor::new(Vec::new());
-        assert!(retime_ivf_frames(&mut no_file, Some((24000, 1001)), &joined).is_err());
+
+        let mut writer = IvfWriter::new(std::io::Cursor::new(Vec::new()), IVF_HEADER).unwrap();
+        for frame in 0..joined.len() as u64 {
+            writer.write_frame(frame, &shown()).unwrap();
+        }
+        let mut file = writer.finish().unwrap();
+        retime_ivf_frames(&mut file, Some((24000, 1001)), &joined).unwrap();
+        file.set_position(0);
+        let mut reader = IvfReader::new(file).unwrap();
+        let header = reader.header();
+        assert_eq!((header.rate, header.scale), (1_000_000_000, 1));
+        let mut times = Vec::new();
+        while let Some(frame) = reader.next_frame().unwrap() {
+            times.push(frame.time);
+        }
+        assert_eq!(times, joined);
     }
 
     #[test]

@@ -34,6 +34,11 @@ pub(crate) enum AviPicture {
     /// place of its chunk. A frame is a keyframe where its first VOP is an
     /// I-VOP that is coded (`VopTimes`)
     VideoForWindows,
+    /// DivX 3 as a track of Video for Windows, as mkvmerge writes it. A
+    /// frame is a keyframe where its picture is an I picture
+    /// (`is_a_divx3_i_picture`), whatever the file's index flags. mkvmerge
+    /// flags the frames the index flags
+    DivX3,
     /// H.264, each frame at a time of its run's chunks by the order the
     /// frames are shown in (`AviH264`)
     H264,
@@ -63,8 +68,8 @@ struct AviTrack {
     rate: u32,
     /// The read of H.264. `None` for a track of Video for Windows
     h264: Option<AviH264>,
-    /// The times of the VOPs of a track of Video for Windows, which tell its
-    /// keyframes. `None` for H.264
+    /// The times of the VOPs of a track of MPEG-4 part 2, which tell its
+    /// keyframes. `None` for H.264 and DivX 3
     vops: Option<VopTimes>,
     /// The frame of Video for Windows read last, whose length waits for the
     /// next frame
@@ -123,6 +128,13 @@ fn frames_joined(packet: &Packet<'_>) -> Vec<u8> {
     }
 
     joined
+}
+
+/// Whether `frame`, a frame of DivX 3, holds an I picture. The first two
+/// bits of the frame are its picture's type, 0 for an I picture and 1 for
+/// a P picture (`libavcodec/msmpeg4dec.c`)
+fn is_a_divx3_i_picture(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|first| first >> 6 == 0)
 }
 
 /// `slots` frames of dwScale ÷ dwRate seconds, to the nearest nanosecond,
@@ -199,6 +211,10 @@ impl AviTrack {
                 let codec_header = stream.format.get(BITMAPINFOHEADER_BYTES as usize..);
                 (None, Some(VopTimes::new(codec_header.unwrap_or_default())))
             }
+            AviPicture::DivX3 => {
+                as_video_for_windows(entry, stream)?;
+                (None, None)
+            }
             AviPicture::H264 => (Some(AviH264::new(entry, stream.scale, stream.rate)?), None),
         };
 
@@ -237,11 +253,14 @@ impl AviTrack {
             last.lasts = lasts_between(last.time, time, self.scale, self.rate);
             self.ready.push_back(last);
         }
-        let keyframe = self.vops.as_mut().map(|vops| vops.is_keyframe(bytes));
+        let keyframe = match &mut self.vops {
+            Some(vops) => vops.is_keyframe(bytes),
+            None => is_a_divx3_i_picture(bytes),
+        };
         self.last = Some(HeldFrame {
             bytes: bytes.to_vec(),
             time,
-            keyframe: keyframe.unwrap_or(packet.keyframe),
+            keyframe,
             discardable: false,
             lasts: None,
         });
@@ -283,14 +302,14 @@ impl AviTrack {
 
 impl Remuxing {
     /// Whether ffmpeg's stream copy of the stream at index `stream` keeps
-    /// the frames ahead of its first keyframe. An AVI's MPEG-4 part 2 keeps
-    /// them at the places of their chunks, as mkvmerge does [measured,
-    /// mkvmerge v100]. Its key flags are the read's (`VopTimes`). An AVI's
+    /// the frames ahead of its first keyframe. An AVI's MPEG-4 part 2 and
+    /// DivX 3 keep them at the places of their chunks, as mkvmerge does
+    /// [measured, mkvmerge v100]. Their key flags are the read's. An AVI's
     /// H.264 starts at its first keyframe, as mkvmerge's does
     pub(super) fn keeps_frames_ahead_of_a_keyframe(&self, stream: u64) -> bool {
-        let picture = (stream, AviPicture::VideoForWindows);
+        let mut pictures = [AviPicture::VideoForWindows, AviPicture::DivX3].into_iter();
 
-        self.avi_pictures.contains(&picture)
+        pictures.any(|picture| self.avi_pictures.contains(&(stream, picture)))
     }
 }
 

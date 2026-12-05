@@ -61,7 +61,8 @@ pub(crate) struct Baking {
     pub(crate) ivf_rate: Option<(u32, u32)>,
     /// The aspect the baked picture is shown at, a width over a height. The
     /// bake's frames reach its encoder without a pixel aspect, so its
-    /// stream shows square pixels. An MP4 reader's entry holds no `pasp`.
-    /// `None` where the picture's own pixels give its shape
+    /// stream shows square pixels. An MP4 reader's entry takes the shape of
+    /// `pasp` only where `tkhd` states none. `None` where the picture's own
+    /// pixels give its shape
     pub(crate) shown_aspect: Option<(u64, u64)>,
 }

@@ -6,10 +6,11 @@ use muxkit::{Chapters, MatroskaStream, Packet, SegmentInfo, Tags, TrackEntry, Wa
 
 use super::MuxError;
 use super::held_pictures::HeldPictures;
-use super::piped_clock::{PipedClock, StepsAhead};
+use super::piped_clock::{ClockJumps, HALF_A_CLOCK_PERIOD, PipedClock};
 use super::piped_decode_times::DecodeTimes;
 use super::piped_entry::{self, as_the_output_takes_it};
 use super::piped_ffmpeg::{Ffmpeg, FfmpegOutput, Heard, ReadOfStream};
+use super::piped_joined::JoinedStream;
 use super::piped_ogg::OggTrack;
 use super::piped_record::with_made_record;
 use super::piped_scratch::{
@@ -22,14 +23,6 @@ use super::remuxing::{AskedOfPipe, Remuxing};
 use crate::backends::ffmpeg::{PipedStream, matroska_file_args, matroska_pipe_args};
 use crate::tools::ToolProgram;
 use crate::watched::Watch;
-
-/// Half the period of a transport stream's clock: 2^32 ticks of 90 kHz.
-/// libavformat adds 2^33 ticks to each time that lies more than 60 s below
-/// the file's first time (`libavformat/demux.c`, `wrap_timestamp`). That
-/// is right for a clock that wrapped, and wrong for one that stepped back.
-/// A step ahead by more than half the period is a step back by less than
-/// half
-const HALF_A_CLOCK_PERIOD: Duration = Duration::from_nanos((1 << 32) * 1_000_000_000 / 90_000);
 
 /// How near a file's end a packet without a time ends the file's tracks.
 /// A file that is cut inside a frame ends with such a packet. A second
@@ -61,7 +54,7 @@ fn stepped_back(latest: Duration, next: Duration) -> MuxError {
 /// A packet the move puts before 0 is left out, but of a track at decode
 /// times (`DecodeTimes`)
 pub(super) struct PipedFile<'w, 'a> {
-    stream: MatroskaStream<Heard<'w, 'a>>,
+    stream: JoinedStream<Heard<'w, 'a>>,
     ffmpeg: Ffmpeg,
     /// The index, in the file, of each track of the pipe. The pipe numbers
     /// its tracks from 1 in this order
@@ -102,7 +95,6 @@ pub(super) struct PipedFile<'w, 'a> {
     /// How each track of the pipe times its packets
     sound: SoundClocks,
     clock: PipedClock,
-    steps: StepsAhead,
     decode_times: DecodeTimes,
     pictures: HeldPictures,
     /// The read of an Ogg file's one track
@@ -296,11 +288,12 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 written.and_then(TrackEntry::default_duration) != entry.default_duration()
             })
             .collect();
-        let steps = StepsAhead::new(remuxing.clock, &entries, remuxing.moved_nanos);
         let decode_times = DecodeTimes::new(&entries);
         let labels: Vec<&str> = asked.iter().map(|asked| asked.label).collect();
         // after `decode_times`, which takes ffmpeg's CodecIDs
         let pictures = HeldPictures::new(&mut entries, &streams, &labels, remuxing, file_length)?;
+        let jumps = ClockJumps::new(remuxing.clock, &entries, remuxing.moved_nanos);
+        let stream = JoinedStream::new(stream, jumps);
 
         Ok(PipedFile {
             stream,
@@ -329,7 +322,6 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             watch,
             sound,
             clock: remuxing.clock,
-            steps,
             decode_times,
             pictures,
             ogg,
@@ -339,9 +331,12 @@ impl<'w, 'a> PipedFile<'w, 'a> {
     }
 
     /// Holds the frames that wait for their times, of a track timed by its
-    /// headers, to `most_held_bytes` at the most. The read fails past it
+    /// headers, to `most_held_bytes` at the most. The read fails past it.
+    /// The packets held after a jump of the file's clock are held to as many
+    /// bytes (`JoinedStream::hold_at_most`)
     pub(super) fn hold_at_most(&mut self, most_held_bytes: u64) {
         self.pictures.hold_at_most(most_held_bytes);
+        self.stream.hold_at_most(most_held_bytes);
     }
 
     /// The entry of the stream at index `stream` of the file
@@ -399,14 +394,6 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         u64::try_from(moved).ok().map(Duration::from_nanos)
     }
 
-    /// The nanoseconds each time of the pipe's track at `place` is moved by.
-    /// It is the file's move, less each step of the clock that the track
-    /// showed (`StepsAhead`)
-    fn moved_nanos_of(&self, place: usize) -> i64 {
-        self.moved_nanos
-            .saturating_sub(self.steps.closed_nanos(place))
-    }
-
     /// Reads on to the next packet the output takes. A file of subtitles
     /// has that packet read ahead, since a rule of its kind may leave a
     /// packet out. At the stream's end it waits for ffmpeg, whose failure
@@ -421,6 +408,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 break;
             }
 
+            self.stream.place_next(&mut self.ffmpeg, &self.labels)?;
             let time = match self.stream.next_time() {
                 Ok(time) => time,
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
@@ -474,12 +462,8 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             }
 
             let place = self.next_place()?;
-            let label = self.labels.get(place).map_or("", String::as_str);
-            self.steps.record_packet_time(place, time, label)?;
             self.latest = Some(self.latest.map_or(time, |latest| latest.max(time)));
-            let moved = self
-                .decode_times
-                .moved(place, time, self.moved_nanos_of(place));
+            let moved = self.decode_times.moved(place, time, self.moved_nanos);
             if moved.is_some() {
                 // a packet of sound that holds no whole frame is left out
                 match self.sound.left_out_without_a_frame(&mut self.stream, moved) {
@@ -539,7 +523,8 @@ impl<'w, 'a> PipedFile<'w, 'a> {
     fn cut_short_tail(&self) -> Option<Duration> {
         let ends = self.ends?;
         let length = ends.saturating_sub(self.starts);
-        let left = ends.saturating_sub(self.latest.unwrap_or(self.starts));
+        let latest = self.stream.latest_read().unwrap_or(self.starts);
+        let left = ends.saturating_sub(latest);
         let short = left <= CUT_SHORT_TAIL && left <= length / CUT_SHORT_TAIL_SHARE;
 
         short.then_some(left)
@@ -572,7 +557,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             Err(error) => return Err(self.ffmpeg.stopped(error)),
         };
         let place = self.next_place()?;
-        let moved_nanos = self.moved_nanos_of(place);
+        let moved_nanos = self.moved_nanos;
         let time = time.and_then(|time| self.decode_times.moved(place, time, moved_nanos));
 
         time.map(|time| self.sound.time_of(place, time)).transpose()
@@ -629,7 +614,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 Ok(time) => time,
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
             };
-            let moved_nanos = self.moved_nanos_of(place);
+            let moved_nanos = self.moved_nanos;
             if let Some(time) =
                 time.and_then(|time| self.decode_times.moved(place, time, moved_nanos))
                 && self.sound.end_held_behind(place, time)
@@ -666,7 +651,6 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 continue;
             }
 
-            let moved_nanos = self.moved_nanos_of(place);
             match self.stream.next_packet() {
                 Ok(Some((_, packet))) => {
                     let time = self.decode_times.moved(place, packet.time, moved_nanos);
@@ -780,7 +764,6 @@ impl<'w, 'a> PipedFile<'w, 'a> {
 
         // `settle` left out each packet the move puts before 0, but of a
         // track at decode times, which goes out at 0
-        let moved_nanos = moved_nanos.saturating_sub(self.steps.closed_nanos(place));
         let nanos = packet.time.as_nanos() as i128 + i128::from(moved_nanos);
         packet.time = Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
         self.sound.count(place, &mut packet)?;
@@ -810,7 +793,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             ));
         }
         warnings.extend(self.sound.take_warnings(&self.labels));
-        warnings.extend(self.steps.take_warnings());
+        warnings.extend(self.stream.take_jump_warnings(&self.labels));
         warnings.extend(self.pictures.take_warnings(&self.labels));
 
         warnings

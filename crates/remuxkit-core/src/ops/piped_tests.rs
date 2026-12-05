@@ -205,7 +205,7 @@ fn a_file_or_a_track_the_pipe_was_not_tested_with_keeps_the_route_it_has() {
 
     // a kind of file the table does not have
     let mut other = film.clone();
-    other.container.format = Some("avi".to_owned());
+    other.container.format = Some("asf".to_owned());
     assert!(!taken(&other, &[0, 1]));
 }
 

@@ -9,8 +9,8 @@ use super::{
 };
 use crate::dovi::{
     Av1TrackStart, Av1c, IvfReader, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, ObuMetadata,
-    TemporalUnit, TypedMetadata, av1_unit_rpu, is_scalable_unit, obus, read_av1_track_start,
-    sequence_facts, whole_ivf_frame_times,
+    TemporalUnit, TypedMetadata, av1_unit_rpu, dense_on_steps, frame_rate_with_fewest_empty_steps,
+    is_scalable_unit, obus, read_av1_track_start, sequence_facts, whole_ivf_frame_times,
 };
 use crate::static_hdr10::{
     AV1_CHROMATICITY_STEPS_PER_UNIT, AV1_FLOOR_STEPS_PER_NIT, AV1_PEAK_STEPS_PER_NIT,
@@ -200,21 +200,52 @@ fn mastering_display(metadata: ObuMetadata) -> Option<(MasteringPrimaries, f64, 
     ))
 }
 
-/// How long the IVF file `input` runs by its frames' times: from its
-/// earliest frame to its latest, and one frame more. A frame lasts a frame
-/// of `frame_rate`, the track's, else a step of the header's rate. The times
-/// count steps of the header's rate whatever the codec. A last frame that
-/// the file ends inside does not count. `None` for a file that cannot be
-/// read, for one without frames, and for a header that names no rate
-pub(crate) fn ivf_duration_secs(input: &Path, frame_rate: Option<Rational>) -> Option<f64> {
+/// The frame rate and the length of the track of the IVF file `input`, by
+/// its frames' times. `probed` is the frame rate ffprobe reads. It stays
+/// where the frames lie one per step of the header's rate
+/// (`dense_on_steps`). Frames that leave more steps empty may lie under a
+/// time base, such as the 1000/1 of ffmpeg's IVF of a Matroska track.
+/// ffprobe reads the header's rate as such a file's frame rate, or a rate
+/// it guesses from the first frames [measured: 1000/1, 1000000000/1,
+/// 301/12]. Frames may also be left out of a frame rate's steps. The
+/// track's frame rate is then the one on whose steps every frame lies with
+/// the fewest left empty (`frame_rate_with_fewest_empty_steps`), with
+/// `probed` tried first. It is `None` where no rate's steps hold every
+/// frame, as for a variable frame rate.
+///
+/// The length runs from the earliest frame to the latest, and one frame
+/// more. A frame lasts a frame of the track's rate, else a step of the
+/// header's rate. The times count steps of the header's rate whatever the
+/// codec. A last frame that the file ends inside does not count. `None` for
+/// a file that cannot be read, for one without frames, and for a header
+/// that names no rate
+pub(crate) fn ivf_frame_rate_and_length(
+    input: &Path,
+    probed: Option<Rational>,
+) -> Option<(Option<Rational>, f64)> {
     let (header, steps) = whole_ivf_frame_times(input).ok()?;
     let (earliest, latest) = (*steps.iter().min()?, *steps.iter().max()?);
+    let frame_rate = match dense_on_steps(&steps) {
+        true => probed,
+        false => {
+            let nanos: Option<Vec<u64>> = (steps.iter())
+                .map(|&steps| header.nanos(steps, false))
+                .collect();
+            let declared = probed.and_then(|rate| {
+                Some((u32::try_from(rate.num).ok()?, u32::try_from(rate.den).ok()?))
+            });
+            frame_rate_with_fewest_empty_steps(declared, &nanos?).map(|(num, den)| Rational {
+                num: num.into(),
+                den: den.into(),
+            })
+        }
+    };
     let fps = frame_rate
         .and_then(Rational::to_f64)
         .filter(|fps| *fps > 0.0);
     let frame_secs = fps.map(|fps| 1.0 / fps).or(header.secs(1))?;
 
-    Some(header.secs(latest - earliest)? + frame_secs)
+    Some((frame_rate, header.secs(latest - earliest)? + frame_secs))
 }
 
 /// The first `N` big-endian numbers of `BYTES` bytes each in `data`.
@@ -398,38 +429,94 @@ mod tests {
         assert_eq!(read_ivf_track_start(&path), TrackStart::default());
     }
 
+    /// `num/den` frames a second
+    fn fps(num: i64, den: i64) -> Option<Rational> {
+        Some(Rational { num, den })
+    }
+
+    /// An IVF header of `rate` steps a second
+    fn header_of(rate: u32) -> IvfHeader {
+        IvfHeader {
+            rate,
+            scale: 1,
+            ..IVF_HEADER
+        }
+    }
+
     #[test]
     fn an_ivf_file_lasts_as_long_as_its_frames_times_say_whatever_its_headers_rate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("in.ivf");
         let units = vec![frame(); 4];
-        let fps = Some(Rational {
-            num: 24000,
-            den: 1001,
-        });
+        let film = fps(24000, 1001);
         let frame_secs = 1001.0 / 24000.0;
-        let lasts = |frame_rate| ivf_duration_secs(&path, frame_rate).unwrap();
+        let lasts = |frame_rate| ivf_frame_rate_and_length(&path, frame_rate).unwrap().1;
 
         // four frames at 23.976 fps, counted in its steps
         write_ivf_at(&path, IVF_HEADER, &units, &[0, 1, 2, 3]);
-        assert!((lasts(fps) - 4.0 * frame_secs).abs() < 1e-9);
-        // the same frames counted in milliseconds, the third left out. The
-        // header's frame count would give 3 ms
-        let millis = IvfHeader {
-            rate: 1000,
-            scale: 1,
-            ..IVF_HEADER
-        };
-        write_ivf_at(&path, millis, &units[..3], &[0, 42, 125]);
-        assert!((lasts(fps) - (0.125 + frame_secs)).abs() < 1e-9);
-        // without a frame rate, the last frame lasts a step of the header's
-        assert!((lasts(None) - 0.126).abs() < 1e-9);
+        assert!((lasts(film) - 4.0 * frame_secs).abs() < 1e-9);
+        // the same frames counted in milliseconds. The header's frame count
+        // would give 4 ms
+        write_ivf_at(&path, header_of(1000), &units, &[0, 42, 83, 125]);
+        assert!((lasts(film) - (0.125 + frame_secs)).abs() < 1e-9);
 
         // the times count steps whatever the codec. A last frame the file
         // ends inside does not count
         let mut vp9 = std::fs::read(&path).unwrap();
         vp9[8..12].copy_from_slice(b"VP90");
         std::fs::write(&path, &vp9[..vp9.len() - 1]).unwrap();
-        assert!((lasts(fps) - (0.042 + frame_secs)).abs() < 1e-9);
+        assert!((lasts(film) - (0.083 + frame_secs)).abs() < 1e-9);
+    }
+
+    /// A header whose steps hold one frame each keeps the frame rate ffprobe
+    /// reads. Frames that leave more steps of the header empty may lie
+    /// under a time base. ffprobe reads the header's rate as their frame
+    /// rate, or guesses one from the first frames. They may also be frames
+    /// left out of a frame rate. The track's frame rate is then the one on
+    /// whose steps every frame lies, and none where no rate's steps hold
+    /// every frame. The last frame of a track without one lasts a step of
+    /// the header
+    #[test]
+    fn the_frame_rate_of_an_ivf_file_under_a_time_base_is_the_one_of_its_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let units = vec![frame(); 4];
+        let read = |header, steps: &[u64], probed| {
+            write_ivf_at(&path, header, &units, steps);
+            ivf_frame_rate_and_length(&path, probed).unwrap()
+        };
+        let near = |(rate, secs): (Option<Rational>, f64), expected: f64| {
+            assert!((secs - expected).abs() < 1e-9, "{secs} s, not {expected}");
+            rate
+        };
+
+        // 25 fps under a header of a millisecond, which ffprobe reads
+        let pal = read(header_of(1000), &[0, 40, 80, 120], fps(1000, 1));
+        assert_eq!(near(pal, 0.16), fps(25, 1));
+        // 40 ms apart, then 33.4 ms, under a header of a nanosecond, and a
+        // frame rate that ffprobe guesses
+        let nanos = [0, 40_000_000, 80_000_000, 113_366_667];
+        let variable = read(header_of(1_000_000_000), &nanos, fps(301, 12));
+        assert_eq!(near(variable, 0.113_366_668), None);
+        // the frames fill the header's steps
+        let film = read(IVF_HEADER, &[0, 1, 2, 3], fps(24000, 1001));
+        assert_eq!(near(film, 4.0 * 1001.0 / 24000.0), fps(24000, 1001));
+        // 25 fps with a frame left out, under its own header and under a
+        // millisecond's
+        let left_out = read(header_of(25), &[0, 1, 3, 4], fps(25, 1));
+        assert_eq!(near(left_out, 0.2), fps(25, 1));
+        let left_out = read(header_of(1000), &[0, 40, 120, 160], fps(1000, 1));
+        assert_eq!(near(left_out, 0.2), fps(25, 1));
+        // a frame 3 ms off its step of 25 fps
+        let one_off = read(header_of(1000), &[0, 40, 83, 120], fps(1000, 1));
+        assert_eq!(near(one_off, 0.121), None);
+        // a header at twice the frames' rate, which ffprobe reads
+        let doubled = IvfHeader {
+            rate: 48000,
+            scale: 1001,
+            ..IVF_HEADER
+        };
+        let film = read(doubled, &[0, 2, 4, 6], fps(48000, 1001));
+        assert_eq!(near(film, 4.0 * 1001.0 / 24000.0), fps(24000, 1001));
     }
 }

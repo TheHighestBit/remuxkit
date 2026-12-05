@@ -42,6 +42,13 @@ pub fn colr(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Vec
     mp4_box(b"colr", &body)
 }
 
+/// A `pasp` of a pixel `h_spacing` wide for each `v_spacing` high
+pub fn pasp(h_spacing: u32, v_spacing: u32) -> Vec<u8> {
+    let spacings = [h_spacing.to_be_bytes(), v_spacing.to_be_bytes()];
+
+    mp4_box(b"pasp", &spacings.concat())
+}
+
 /// A Dolby Vision configuration record box of `kind`, `dvcC`, `dvvC` or
 /// `dvwC`, version 1.0, with the RPU and the BL. `el` adds the EL flag
 pub fn dolby_vision_box(

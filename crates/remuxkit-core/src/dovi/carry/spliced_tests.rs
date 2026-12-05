@@ -574,6 +574,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
                 index: 0,
                 codec: VideoCodec::Hevc,
             }),
+            ivfs: Vec::new(),
         }],
         edits: CopyEdits {
             tracks: vec![OutputTrack::Spliced(spliced)],

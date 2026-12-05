@@ -17,7 +17,7 @@ use crate::backends::ffmpeg::fed_encode::{
     EncodeFailure, EncodeRun, resolve_coders, run_on_coders,
 };
 use crate::backends::ffmpeg::{DecodedStream, HardwareDecoding, StepEncoder};
-use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
+use crate::dovi::{self, Carry, Conversion, Conversions, FfmpegIvf, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -90,6 +90,9 @@ pub(crate) struct Encoding {
     /// The fed track's stream, which a video encode decodes. `None` for an
     /// audio track
     pub(crate) decoded: Option<DecodedStream>,
+    /// The AV1 files of their own that ffmpeg writes. Their frames take the
+    /// rate of their times once ffmpeg has exited
+    pub(crate) ivfs: Vec<FfmpegIvf>,
 }
 
 impl Encoding {
@@ -606,6 +609,7 @@ mod tests {
             gpu_stream_patch: None,
             encoder: None,
             decoded: None,
+            ivfs: Vec::new(),
         }
     }
 
@@ -900,6 +904,7 @@ mod tests {
                 index: 0,
                 codec: VideoCodec::Hevc,
             }),
+            ivfs: Vec::new(),
         };
         let job = job(
             &input,
@@ -981,6 +986,7 @@ mod tests {
             gpu_stream_patch: None,
             encoder: None,
             decoded: None,
+            ivfs: Vec::new(),
         };
         let job = job(
             &input,
@@ -1048,6 +1054,7 @@ mod tests {
             gpu_stream_patch: None,
             encoder: None,
             decoded: None,
+            ivfs: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("copy.mkv");
