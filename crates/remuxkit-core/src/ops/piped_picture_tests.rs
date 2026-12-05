@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::graph::{anchor, mux_lines};
 use super::mux::muxes;
 use super::{Step, compile};
-use crate::backends::ffmpeg::{PipedStream, matroska_pipe_args};
+use crate::backends::ffmpeg::{PipedInput, PipedStream, matroska_pipe_args};
 use crate::mux::{AviPicture, Mux, Remuxing, Source};
 use crate::plan::PlanContext;
 use crate::probe::{FfprobeValue, MediaInfo, Track};
@@ -236,7 +236,8 @@ fn ahead_of_the_input(spec: &RemuxSpec, film: &MediaInfo) -> Vec<String> {
         filter: None,
         keeps_frames_ahead_of_a_keyframe: false,
     }];
-    let args = matroska_pipe_args(Path::new("in"), &remuxing.input_options, &streams);
+    let file = PipedInput::File(Path::new("in"));
+    let args = matroska_pipe_args(file, &remuxing.input_options, &streams);
     let input = args.iter().position(|arg| arg == "-i").unwrap();
 
     (args[..input].iter())

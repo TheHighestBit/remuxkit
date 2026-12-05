@@ -25,6 +25,10 @@ pub(crate) struct Remuxing {
     pub(crate) filters: Vec<(u64, &'static str)>,
     /// The nanoseconds each time of the file is moved by
     pub(crate) moved_nanos: i64,
+    /// The starts of the tracks that `moved_nanos` is taken from. The
+    /// earliest of them is moved to 0. The read of a program stream moves
+    /// them by the times written ahead of its clock
+    pub(crate) moved_from: Vec<MovedFrom>,
     /// Where the file starts, in nanoseconds of its own times. ffmpeg's
     /// stream keeps the file's times
     pub(crate) starts_nanos: u64,
@@ -58,6 +62,22 @@ pub(crate) struct Remuxing {
     /// them, as the probe counted them (`OggFacts::packets`). `None` for a
     /// file of another kind, and for one whose pages end no packet
     pub(crate) ogg_packets: Option<NonZeroU64>,
+}
+
+/// The start of a track that the move of a piped file is taken from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedFrom {
+    /// ffmpeg's name of the track's stream in a program stream: the `id`
+    /// ffprobe prints. `None` where ffprobe prints none
+    pub(crate) stream_id: Option<u32>,
+    /// Where ffmpeg's read of the file as it is has the track's first
+    /// packet, in whole milliseconds
+    pub(crate) start_millis: i64,
+    /// Where the clock of a program stream has the track's first packet, in
+    /// whole milliseconds. `start_millis` lies a period of the clock later
+    /// where libavformat took the packet's time so. `None` where ffprobe
+    /// printed no ticks of 90 kHz
+    pub(crate) start_millis_of_the_clock: Option<i64>,
 }
 
 /// A kept track of a piped file, as the reader of it is asked for it

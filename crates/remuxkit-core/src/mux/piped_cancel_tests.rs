@@ -1,5 +1,5 @@
-//! A cancel of a mux whose ffmpeg writes nothing for long: ffmpeg is
-//! killed, and the job ends at once
+//! A cancel of a mux whose ffmpeg writes nothing for long, or reads nothing
+//! for long: ffmpeg is killed, and the job ends at once
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::piped_joined_tests::cells;
 use super::piped_tests::{ac3_frames, ac3_stream, piped_job};
-use super::{Mux, MuxError, Source, mux};
+use super::{Mux, MuxError, PipedClock, Source, mux};
 use crate::testing::{self, TS_TICKS_PER_SECOND, mpeg_ts};
 
 /// How long after the mux starts the test cancels it. ffmpeg has started
@@ -74,6 +75,30 @@ fn a_cancel_while_ffmpeg_writes_nothing_ends_the_mux_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = second_track_far_off(dir.path());
     let job = read_as_it_plays(piped_job(path, -10_000_000_000, &[1]));
+
+    let (ended, took) = cancelled_midway(job);
+
+    assert!(matches!(ended, Err(MuxError::Cancelled)), "{ended:?}");
+    assert!(took < ENDS_WITHIN, "{took:?}");
+}
+
+/// remuxkit writes a program stream to ffmpeg's stdin from a thread of its
+/// own. An ffmpeg that reads its input no faster than it plays stops
+/// reading 800 s of it, and the write waits. The cancel kills ffmpeg, the
+/// write fails, and the mux ends at once
+#[test]
+fn a_cancel_while_ffmpeg_stops_reading_a_program_stream_ends_the_mux_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts: Vec<(u64, u64)> = (0..400).map(|nth| (2000 * nth, 2000 * nth)).collect();
+    let path = cells(dir.path(), &parts);
+    let mut job = piped_job(path, 0, &[0, 1, 2]);
+    let Source::Remuxed(remuxing) = &mut job.sources[0] else {
+        unreachable!();
+    };
+    remuxing.input_options = ["-fflags", "+genpts", "-readrate", "1"]
+        .map(str::to_owned)
+        .to_vec();
+    remuxing.clock = PipedClock::ProgramStream;
 
     let (ended, took) = cancelled_midway(job);
 

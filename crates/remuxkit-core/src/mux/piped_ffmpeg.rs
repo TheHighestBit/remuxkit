@@ -1,9 +1,11 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Read};
-use std::process::{Child, ChildStderr, ChildStdout, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use super::MuxError;
 use crate::backends::blocking_spawn_child;
@@ -34,6 +36,13 @@ const MOVED_AT_A_STEP: &str = "timestamp discontinuity";
 /// What ffmpeg's Matroska muxer says of a packet without a time. ffmpeg
 /// ends its run there
 const UNTIMED_PACKET: &str = "Can't write packet with unknown timestamp";
+
+/// How the line of ffmpeg's log starts and ends that names a mapped stream
+/// that ffmpeg did not find in the input. Between the two stand the input's
+/// number and the stream's index. ffmpeg finds no stream that starts past
+/// what it reads of a program stream on its stdin to find the streams
+/// [measured, ffmpeg n8.1]
+const UNFOUND_MAP: [&str; 2] = ["Failed to set value '0:", "' for option 'map'"];
 
 /// What ffmpeg's stream is read from
 pub(super) enum FfmpegOutput {
@@ -81,6 +90,8 @@ pub(super) struct PipeLog {
     /// The first line that says ffmpeg moved the times after a step of the
     /// file's clock
     moved_at_a_step: Option<String>,
+    /// The index of a stream that ffmpeg was asked to map and did not find
+    unfound_stream: Option<u64>,
 }
 
 /// What the read of ffmpeg's stream met, which its log does not say
@@ -103,6 +114,14 @@ impl PipeLog {
         }
         keep_first(&mut self.demux_error, line, DEMUX_ERROR);
         keep_first(&mut self.moved_at_a_step, line, MOVED_AT_A_STEP);
+        let [ahead, behind] = UNFOUND_MAP;
+        let unfound = line
+            .split_once(ahead)
+            .and_then(|(_, rest)| rest.split_once(behind));
+        if let Some((stream, _)) = unfound.filter(|_| self.unfound_stream.is_none()) {
+            self.unfound_stream = stream.parse().ok();
+        }
+
         self.log.read(line);
     }
 
@@ -166,36 +185,76 @@ fn read_log(stderr: ChildStderr) -> PipeLog {
     read
 }
 
-/// The ffmpeg of a pipe, with the thread that reads its log. A message
-/// of it does not name the file: the mux names an extra in each message
-/// of its read
+/// What writes the source to ffmpeg's stdin, on a thread of its own. It
+/// closes the stdin at the source's end. It fails with a worded reason
+/// where the source cannot be read. It ends without a failure where ffmpeg
+/// stops reading
+pub(super) type Feed = Box<dyn FnOnce(ChildStdin) -> Result<(), String> + Send>;
+
+/// How long the end of a read waits for the thread that writes ffmpeg's
+/// stdin. ffmpeg has ended by then, and the thread ends at its next write.
+/// A read of the source that stalls, as one of a network share that
+/// stopped answering, holds the thread longer. The read goes on without it
+const FEED_ENDS_WITHIN: Duration = Duration::from_secs(1);
+
+/// The thread that writes ffmpeg's stdin. It tells how it ended on `ended`
+struct FeedThread {
+    thread: JoinHandle<()>,
+    ended: Receiver<Result<(), String>>,
+}
+
+/// The ffmpeg of a pipe, with the thread that reads its log, and the thread
+/// that writes its stdin where it reads the source there. A message of it
+/// does not name the file: the mux names an extra in each message of its
+/// read
 pub(super) struct Ffmpeg {
     /// A cancel kills it from another thread
     child: Arc<Mutex<Child>>,
     log: Option<JoinHandle<PipeLog>>,
+    feed: Option<FeedThread>,
+    /// Each stream of the input that ffmpeg maps, by its index, as the job's
+    /// messages name its track
+    labels: Vec<(u64, String)>,
 }
 
 impl Ffmpeg {
-    /// Starts `ffmpeg` with `args`. Gives the ffmpeg started and its
-    /// stdout. A cancel kills the ffmpeg started
+    /// Starts `ffmpeg` with `args`, which map the input's streams that
+    /// `labels` name. Gives the ffmpeg started and its stdout. Where `feed`
+    /// is given, it writes ffmpeg's stdin. A cancel kills the ffmpeg
+    /// started, and a write to its stdin then fails
     pub(super) fn start(
         ffmpeg: &ToolProgram,
         args: &[OsString],
+        feed: Option<Feed>,
+        labels: Vec<(u64, String)>,
         watch: &Watch<'_>,
     ) -> Result<(Ffmpeg, ChildStdout), MuxError> {
         let mut command = piped_command(ffmpeg, &[], args);
-        command.stdin(Stdio::null());
+        if feed.is_none() {
+            command.stdin(Stdio::null());
+        }
+
         let mut child = blocking_spawn_child(&mut command).map_err(|error| {
             MuxError::Failed(format!("ffmpeg did not start to read the source: {error}"))
         })?;
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
+        let stdin = child.stdin.take();
         let log = thread::spawn(move || read_log(stderr));
+        let feed = feed.zip(stdin).map(|(feed, stdin)| {
+            let (tell, ended) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                let _ = tell.send(feed(stdin));
+            });
+            FeedThread { thread, ended }
+        });
         let child = Arc::new(Mutex::new(child));
         watch.kill_at_cancel(&child);
         let ffmpeg = Ffmpeg {
             child,
             log: Some(log),
+            feed,
+            labels,
         };
         // a cancel ahead of the kill's watch kills no ffmpeg. The drop of
         // `ffmpeg` kills this one
@@ -211,16 +270,40 @@ impl Ffmpeg {
 
     /// Waits for ffmpeg, which has closed its stdout, and gives how its run
     /// ended (`PipeLog::outcome`). `stream` is what the read of its stream
-    /// met
+    /// met. A source that could not be read fails the run first: ffmpeg's
+    /// stdin ended there
     pub(super) fn finish(&mut self, stream: ReadOfStream) -> Result<bool, MuxError> {
         let read = self.log.take().and_then(|log| log.join().ok());
         let code = self.child().wait().ok().and_then(|status| status.code());
+        self.end_the_feed()?;
 
         read.map_or(Ok(false), |read| read.outcome(code, stream))
     }
 
-    /// The failure of a read of the pipe that `error` stopped. ffmpeg's
-    /// own errors say more than a stream that ends early does
+    /// Waits up to `FEED_ENDS_WITHIN` for the thread that writes ffmpeg's
+    /// stdin. ffmpeg has ended, so a write fails. Fails with the thread's
+    /// reason. A thread that has not ended by then is left to end alone
+    fn end_the_feed(&mut self) -> Result<(), MuxError> {
+        let Some(feed) = self.feed.take() else {
+            return Ok(());
+        };
+
+        match feed.ended.recv_timeout(FEED_ENDS_WITHIN) {
+            Ok(fed) => {
+                let _ = feed.thread.join();
+                fed.map_err(MuxError::Failed)
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => Err(MuxError::Failed(
+                "the write of the source to ffmpeg stopped".to_owned(),
+            )),
+        }
+    }
+
+    /// The failure of a read of the pipe that `error` stopped. A source
+    /// that could not be read says more than ffmpeg's errors do. ffmpeg's
+    /// own errors say more than a stream that ends early does. A track whose
+    /// stream ffmpeg did not find is named
     pub(super) fn stopped(&mut self, error: muxkit::Error) -> MuxError {
         let error = MuxError::from(error);
         if matches!(error, MuxError::Cancelled) {
@@ -231,6 +314,20 @@ impl Ffmpeg {
         let _ = self.child().kill();
         let read = self.log.take().and_then(|log| log.join().ok());
         let _ = self.child().wait();
+        if let Err(unread) = self.end_the_feed() {
+            return unread;
+        }
+
+        let unfound = read.as_ref().and_then(|read| read.unfound_stream);
+        let mut labels = self.labels.iter();
+        let unfound = unfound.and_then(|stream| labels.find(|(of, _)| *of == stream));
+        if let Some((_, label)) = unfound {
+            return MuxError::Failed(format!(
+                "ffmpeg did not read the source: it found no track {label} in the part of the \
+                 source it reads to find the tracks. The track starts later in the source"
+            ));
+        }
+
         match read {
             Some(read) if read.log.error_count > 0 => failed(&read.log),
             _ => match error {
@@ -259,5 +356,8 @@ impl Drop for Ffmpeg {
         let mut child = self.child();
         let _ = child.kill();
         let _ = child.wait();
+        drop(child);
+        // a write to the stdin of the ffmpeg killed fails
+        let _ = self.end_the_feed();
     }
 }

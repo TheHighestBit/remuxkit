@@ -4,6 +4,7 @@ use muxkit::ebml::read_uint;
 use muxkit::{TrackEntry, id};
 
 use super::MuxError;
+use super::piped_steps_back::StepBack;
 
 /// The longest step ahead of a program stream's clock that the read keeps.
 /// A packet of sound or picture more than this past the latest time of
@@ -26,6 +27,14 @@ pub(super) const HELD_PAST_A_JUMP: Duration = Duration::from_secs(2);
 /// The period of a transport stream's or a program stream's clock: 2^33
 /// ticks of 90 kHz
 const CLOCK_PERIOD: Duration = Duration::from_nanos((1 << 33) * 1_000_000_000 / 90_000);
+
+/// The ticks of a second of a program stream's clock
+const TICKS_PER_SECOND: u128 = 90_000;
+
+/// How many of a file's jumps the job is told of one by one. A DVD title of
+/// several camera angles or story branches stores them in turns of a
+/// second or so. Read in a row, its clock steps back at every turn
+const JUMPS_TOLD_ONE_BY_ONE: usize = 8;
 
 /// Half the period of a transport stream's or a program stream's clock.
 /// libavformat adds 2^33 ticks to each time that lies more than 60 s below
@@ -53,7 +62,9 @@ pub(crate) enum PipedClock {
     /// A transport stream's clock of 33 bits, whose times libavformat wraps
     TransportStream,
     /// A program stream's clock of 33 bits, whose times libavformat wraps.
-    /// A jump of its clock is closed (`ClockJumps`)
+    /// remuxkit writes the file to ffmpeg's stdin, with each step back of
+    /// its clock written ahead (`StepsWrittenAhead`). A jump of its clock is
+    /// closed (`ClockJumps`)
     ProgramStream,
     /// An Ogg file's granule positions. ffmpeg times the packets of a page
     /// from the granule position of the page before it
@@ -171,13 +182,19 @@ enum Told {
 /// A jump's first packet lies more than a second past the latest time of
 /// every track of sound or picture that has started. A packet more than a
 /// second past the latest of its own track alone is a gap in that track
-/// while another runs on. It opens no jump and keeps its time. libavformat
-/// moves a time that lies more than 60 s below the file's first time a
-/// period of the clock later (`wrap_timestamp`, `libavformat/demux.c`). So a
-/// step back to there comes through ffmpeg's stream as a step ahead of the
-/// period less the step back, on every track at one place. ffmpeg's stream
-/// copy changes the times after a shorter step back ("Non-monotonic DTS"),
-/// and the job fails.
+/// while another runs on. It opens no jump and keeps its time.
+///
+/// remuxkit writes a program stream's step back on ahead on ffmpeg's stdin
+/// (`StepsWrittenAhead`). It comes through ffmpeg's stream as a jump ahead,
+/// on every track at one place. The job is told of it as the step back the
+/// file has. A step back that the walk does not count reaches ffmpeg.
+/// libavformat moves a time that lies more than 60 s below the file's first
+/// time a period of the clock later (`wrap_timestamp`,
+/// `libavformat/demux.c`). So a step back to there comes through ffmpeg's
+/// stream as a step ahead of the period less the step back, on every track
+/// at one place. It is closed as a jump, and told as a step back. ffmpeg's
+/// stream copy changes the times after a shorter step back ("Non-monotonic
+/// DTS"), and the job fails.
 ///
 /// A track's first packet after the jump is its next packet that lies
 /// nearer the jump's first packet than the latest time ahead of the jump,
@@ -219,6 +236,10 @@ pub(super) struct ClockJumps {
     /// The nanoseconds each time of the pipe is moved by, ahead of a jump
     moved_nanos: i64,
     told: Vec<Told>,
+    /// How many jumps the job was told of one by one
+    told_one_by_one: usize,
+    /// The first jump the job is not told of one by one
+    first_counted: Option<usize>,
 }
 
 impl ClockJumps {
@@ -247,6 +268,8 @@ impl ClockJumps {
             jumps: Vec::new(),
             moved_nanos,
             told: Vec::new(),
+            told_one_by_one: 0,
+            first_counted: None,
         }
     }
 
@@ -588,59 +611,163 @@ impl ClockJumps {
         (nanos + i128::from(self.moved_nanos)) as f64 / 1e9
     }
 
-    /// A warning for each jump that was closed, and for each track that
-    /// came past the bound. `labels` names the tracks as the job's messages
-    /// name them
-    pub(super) fn take_warnings(&mut self, labels: &[String]) -> Vec<String> {
-        let label = |place: usize| labels.get(place).map_or("", String::as_str);
+    /// A warning for each of the file's first 8 jumps that were closed, and
+    /// for each track that came past the bound at one of them. One more
+    /// warning counts the jumps after those. `labels` names the tracks as
+    /// the job's messages name them. `steps_back` are the steps back of the
+    /// file's clock that were written ahead
+    pub(super) fn take_warnings(
+        &mut self,
+        labels: &[String],
+        steps_back: &[StepBack],
+    ) -> Vec<String> {
         let told = std::mem::take(&mut self.told);
+        let mut counted = 0;
+        let mut warnings = Vec::new();
+        for told in &told {
+            let jump = match *told {
+                Told::Closed { jump }
+                | Told::LatePause { jump, .. }
+                | Told::LateStraightOn { jump, .. } => jump,
+            };
+            if matches!(told, Told::Closed { .. }) {
+                match self.told_one_by_one < JUMPS_TOLD_ONE_BY_ONE {
+                    true => self.told_one_by_one += 1,
+                    false => {
+                        self.first_counted.get_or_insert(jump);
+                    }
+                }
+            }
 
-        (told.iter())
-            .map(|told| match *told {
-                Told::Closed { jump } => self.closed_jump(jump, labels),
-                Told::LatePause { place, jump, pause } => format!(
-                    "track {} has no packet within {} s after the jump at {:.3} s. Track {} \
-                     pauses {:.3} s at the join",
+            if self.first_counted.is_some_and(|first| jump >= first) {
+                counted += usize::from(matches!(told, Told::Closed { .. }));
+                continue;
+            }
+
+            warnings.push(self.word(told, labels, steps_back));
+        }
+
+        if counted > 0 {
+            let times = match counted {
+                1 => "1 more time".to_owned(),
+                counted => format!("{counted} more times"),
+            };
+            warnings.push(format!(
+                "the source's times jump ahead or step back {times}, and the output closes each \
+                 jump. A DVD title with several camera angles or story branches is stored so. \
+                 Its parts are written one after another"
+            ));
+        }
+
+        warnings
+    }
+
+    /// The warning of `told`
+    fn word(&self, told: &Told, labels: &[String], steps_back: &[StepBack]) -> String {
+        let label = |place: usize| labels.get(place).map_or("", String::as_str);
+
+        match *told {
+            Told::Closed { jump } => self.closed_jump(jump, labels, steps_back),
+            Told::LatePause { place, jump, pause } => format!(
+                "track {} has no packet within {} s after the jump at {:.3} s. Track {} \
+                 pauses {:.3} s at the join",
+                label(place),
+                HELD_PAST_A_JUMP.as_secs(),
+                self.output_at(jump),
+                label(place),
+                pause.as_secs_f64()
+            ),
+            Told::LateStraightOn {
+                place,
+                jump,
+                own,
+                passed,
+            } => {
+                let length = self.jumps[jump].length.unwrap_or_default();
+                let later = (passed + length).saturating_sub(own);
+                format!(
+                    "track {}'s packets after the jump at {:.3} s would lie before its own \
+                     end. Track {} goes straight on at the join. From there it lies {:.3} s \
+                     later against the other tracks than the source's times put it",
                     label(place),
-                    HELD_PAST_A_JUMP.as_secs(),
                     self.output_at(jump),
                     label(place),
-                    pause.as_secs_f64()
-                ),
-                Told::LateStraightOn {
-                    place,
-                    jump,
-                    own,
-                    passed,
-                } => {
-                    let length = self.jumps[jump].length.unwrap_or_default();
-                    let later = (passed + length).saturating_sub(own);
-                    format!(
-                        "track {}'s packets after the jump at {:.3} s would lie before its own \
-                         end. Track {} goes straight on at the join. From there it lies {:.3} s \
-                         later against the other tracks than the source's times put it",
-                        label(place),
-                        self.output_at(jump),
-                        label(place),
-                        later.as_secs_f64()
-                    )
-                }
+                    later.as_secs_f64()
+                )
+            }
+        }
+    }
+
+    /// Where ffmpeg's stream has the time `ticks` of the clock, near jump
+    /// `jump`. ffmpeg's stream rounds each time to the nearest millisecond,
+    /// and has a time as the clock has it or a period later
+    /// (`wrap_timestamp`, `libavformat/demux.c`)
+    fn in_the_stream_near(&self, ticks: u64, jump: usize) -> Duration {
+        let millis = (2 * u128::from(ticks) * 1000 + TICKS_PER_SECOND) / (2 * TICKS_PER_SECOND);
+        let time = Duration::from_millis(millis as u64);
+        let wrapped = time + CLOCK_PERIOD;
+        let at = self.jumps[jump].at;
+
+        match wrapped.abs_diff(at) < time.abs_diff(at) {
+            true => wrapped,
+            false => time,
+        }
+    }
+
+    /// How long the span of `step` in ffmpeg's stream, from the latest time
+    /// ahead of it to the earliest time after it, meets the span of jump
+    /// `jump`. `None` where they do not meet
+    fn meeting(&self, step: &StepBack, jump: usize) -> Option<Duration> {
+        let latest = self.in_the_stream_near(step.latest, jump);
+        let resumes = self.in_the_stream_near(step.resumes, jump);
+        let from = latest.max(self.jumps[jump].before);
+        let to = resumes.min(self.jumps[jump].at);
+
+        to.checked_sub(from).filter(|meets| !meets.is_zero())
+    }
+
+    /// How far ffmpeg's stream was moved ahead within jump `jump` by
+    /// `steps_back`, the steps back written ahead. A step lies within the
+    /// one jump it meets most, and within the first of two it meets alike
+    fn written_ahead_within(&self, jump: usize, steps_back: &[StepBack]) -> Duration {
+        let within = steps_back.iter().filter(|step| {
+            let Some(here) = self.meeting(step, jump) else {
+                return false;
+            };
+            let mut others = (0..self.jumps.len()).filter(|other| *other != jump);
+            others.all(|other| match self.meeting(step, other) {
+                Some(there) => there < here || (there == here && other > jump),
+                None => true,
             })
-            .collect()
+        });
+
+        within
+            .map(|step| {
+                let nanos = u128::from(step.added) * 1_000_000_000 / TICKS_PER_SECOND;
+                Duration::from_nanos(nanos as u64)
+            })
+            .sum()
     }
 
     /// The warning of jump `jump`, which was closed: where it is, how far,
-    /// and how long each track pauses there
-    fn closed_jump(&self, jump: usize, labels: &[String]) -> String {
+    /// and how long each track pauses there.
+    ///
+    /// A jump that steps back written ahead made is told as the step back
+    /// the file has: the time they moved ffmpeg's stream ahead, less the
+    /// jump's length. So is a jump of more than half the clock's period,
+    /// which libavformat made a period later
+    fn closed_jump(&self, jump: usize, labels: &[String], steps_back: &[StepBack]) -> String {
         let at = self.output_at(jump);
+        let mut moved_ahead = self.written_ahead_within(jump, steps_back);
         let jump = &self.jumps[jump];
         let length = jump.length.unwrap_or_default();
-        let how = match length > HALF_A_CLOCK_PERIOD {
-            true => format!(
-                "step back {:.3} s",
-                CLOCK_PERIOD.saturating_sub(length).as_secs_f64()
-            ),
-            false => format!("jump {:.3} s ahead", length.as_secs_f64()),
+        if length > HALF_A_CLOCK_PERIOD {
+            moved_ahead += CLOCK_PERIOD;
+        }
+
+        let how = match length.checked_sub(moved_ahead) {
+            Some(ahead) => format!("jump {:.3} s ahead", ahead.as_secs_f64()),
+            None => format!("step back {:.3} s", (moved_ahead - length).as_secs_f64()),
         };
         let pauses: Vec<String> = (jump.firsts.iter().zip(labels))
             .filter_map(|(first, label)| {

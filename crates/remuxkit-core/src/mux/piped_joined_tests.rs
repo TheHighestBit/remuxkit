@@ -111,6 +111,100 @@ fn at(millis: u64) -> impl Fn(u8) -> Option<u64> {
     move |_| Some(ticks(ms(millis)))
 }
 
+/// The base of 33 bits of the SCR in the six bytes of `field` (ISO/IEC
+/// 13818-1, 2.5.3.4)
+fn scr_of(field: &[u8]) -> u64 {
+    let byte = |at: usize| u64::from(field[at]);
+
+    (byte(0) >> 3 & 0x07) << 30
+        | (byte(0) & 0x03) << 28
+        | byte(1) << 20
+        | (byte(2) >> 3) << 15
+        | (byte(2) & 0x03) << 13
+        | byte(3) << 5
+        | byte(4) >> 3
+}
+
+/// Writes `scr` into the six bytes of `field`, with its markers and its
+/// extension kept
+fn write_scr(field: &mut [u8], scr: u64) {
+    field[0] = field[0] & 0xC4 | ((scr >> 27) & 0x38) as u8 | ((scr >> 28) & 0x03) as u8;
+    field[1] = (scr >> 20) as u8;
+    field[2] = field[2] & 0x04 | ((scr >> 12) & 0xF8) as u8 | ((scr >> 13) & 0x03) as u8;
+    field[3] = (scr >> 5) as u8;
+    field[4] = field[4] & 0x07 | ((scr << 3) & 0xF8) as u8;
+}
+
+/// `vob`, an MPEG-2 program stream, with the SCR of each pack header
+/// `millis` later. The SCR lies in a pack header's bytes 4 to 9 (ISO/IEC
+/// 13818-1, 2.5.3.3)
+fn scr_later(mut vob: Vec<u8>, millis: u64) -> Vec<u8> {
+    let mut at = 0;
+    while at + 4 <= vob.len() {
+        let length = match vob[at + 3] {
+            0xBA => {
+                let field = &mut vob[at + 4..at + 10];
+                write_scr(field, scr_of(field) + ticks(ms(millis)));
+                14 + usize::from(vob[at + 13] & 0x07)
+            }
+            0xB9 => 4,
+            _ => 6 + usize::from(u16::from_be_bytes([vob[at + 4], vob[at + 5]])),
+        };
+        at += length;
+    }
+
+    vob
+}
+
+/// The fixture's program stream of a second, joined of `cells`, written as
+/// `in.vob` in `dir`. A cell is the fixture with the times of its PES
+/// packets and the SCRs of its pack headers later by the milliseconds given.
+/// A DVD's cell moves both by one
+pub(super) fn cells(dir: &Path, cells: &[(u64, u64)]) -> PathBuf {
+    let vob = std::fs::read(fixture_in(dir, "program-stream.vob")).unwrap();
+    let joined: Vec<u8> = (cells.iter())
+        .flat_map(|(times, scr)| scr_later(copied(&vob, &at(*times)), *scr))
+        .collect();
+    let path = dir.join("in.vob");
+    std::fs::write(&path, joined).unwrap();
+
+    path
+}
+
+/// The longest span of `blocks`, the blocks of each track, whose frames
+/// last as `FIXTURE_FRAMES` says: from the first block to the end of the
+/// last one
+fn longest_span(blocks: &[&[Duration]]) -> Duration {
+    let spans = blocks.iter().zip(FIXTURE_FRAMES).map(|(blocks, frame)| {
+        let (first, end) = span(blocks, frame);
+        end - first
+    });
+
+    spans.max().unwrap()
+}
+
+/// Holds the output of `job`, a program stream of two parts whose clock
+/// steps back `step` from the first part's start to the second's. The step
+/// is written ahead, and closed as a jump: the track that ends last goes
+/// straight on, and each other track pauses for its own step less the
+/// length. So each track's second part lies at its first part's times,
+/// later by the longest span of a track. The job is told of the step back
+/// the file has: `step`, and that span
+fn assert_closed_step_back(job: &Mux, warnings: &[String], step: Duration) {
+    let tracks = times_of(job, 3);
+    let parts = cut_into(&tracks, 2);
+    let before: Vec<&[Duration]> = parts.iter().map(|parts| parts[0]).collect();
+    let longest = longest_span(&before);
+    for (track, parts) in parts.iter().enumerate() {
+        assert_copied(track, (parts[0], parts[1]), longest, Duration::ZERO);
+        assert_rises(&tracks[track], track == 0);
+    }
+
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let said = format!("step back {:.3} s", (step + longest).as_secs_f64());
+    assert!(warnings[0].contains(&said), "{said}: {warnings:?}");
+}
+
 /// The mux of `streams` of the program stream at `path`, read as the plan
 /// reads a program stream, at its own times
 fn program_stream_job(path: PathBuf, streams: &[u64]) -> Mux {
@@ -272,14 +366,43 @@ fn a_jump_closed_by_the_picture_pauses_the_sound() {
 }
 
 /// The fixture 30 s into the clock, then a copy of it 4 s into the clock.
-/// The copy's times lie 26 s below the file's first time, and libavformat
-/// does not move them. ffmpeg's stream copy changes each time of the copy
-/// that lies before the time ahead of it ("Non-monotonic DTS"). The job
-/// fails at the end of ffmpeg's read
+/// Each pack header is kept, so the SCR steps back at the copy's first
+/// pack. Each stream's decode time steps back after it
 #[test]
-fn a_step_back_of_26_s_fails_the_job() {
+fn a_step_back_of_26_s_is_written_ahead_and_closed() {
     let dir = tempfile::tempdir().unwrap();
     let path = joined(dir.path(), &[&at(30_000), &at(4000)]);
+    let job = program_stream_job(path, &[0, 1, 2]);
+
+    let warnings = run(&job).unwrap();
+
+    assert_closed_step_back(&job, &warnings, ms(26_000));
+}
+
+/// The fixture 20 s into the clock, then a cell whose clock starts anew 3
+/// s into the clock: its SCRs, PTSs and DTSs all lie 17 s below the first
+/// cell's
+#[test]
+fn a_dvd_cell_whose_clock_starts_anew_is_written_ahead_and_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cells(dir.path(), &[(20_000, 20_000), (3000, 3000)]);
+    let job = program_stream_job(path, &[0, 1, 2]);
+
+    let warnings = run(&job).unwrap();
+
+    assert_closed_step_back(&job, &warnings, ms(17_000));
+}
+
+/// The fixture 30 s into the clock, then a copy whose times lie 4 s into
+/// the clock while its SCRs run on from the first part's. A step back of
+/// the times beside an SCR that runs on is not written ahead. ffmpeg's
+/// stream copy changes each time of the copy that lies before the time
+/// ahead of it ("Non-monotonic DTS"). The job fails at the end of ffmpeg's
+/// read
+#[test]
+fn a_step_back_of_the_times_beside_an_scr_that_runs_on_fails_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cells(dir.path(), &[(30_000, 30_000), (4000, 31_300)]);
 
     match run(&program_stream_job(path, &[0, 1, 2])) {
         Err(MuxError::Failed(reason)) => {
@@ -289,8 +412,9 @@ fn a_step_back_of_26_s_fails_the_job() {
     }
 }
 
-/// The fixture 100 s into the clock, then a copy of it 4 s into the clock.
-/// The copy's times lie 96 s below the file's first time, more than 60 s.
+/// The fixture 100 s into the clock, then a copy whose times lie 4 s into
+/// the clock while its SCRs run on, so the step back reaches ffmpeg. The
+/// copy's times lie 96 s below the file's first time, more than 60 s.
 /// libavformat moves them a period of the clock later, 2^33 ticks. The jump
 /// in ffmpeg's stream is the period less the step back. The period is
 /// 95,443,717.689 ms, and ffmpeg's stream rounds each time to the
@@ -300,7 +424,7 @@ fn a_step_back_of_26_s_fails_the_job() {
 fn a_step_back_of_96_s_is_closed_as_a_jump() {
     let (first, copy) = (ms(100_000), ms(4000));
     let dir = tempfile::tempdir().unwrap();
-    let path = joined(dir.path(), &[&at(100_000), &at(4000)]);
+    let path = cells(dir.path(), &[(100_000, 100_000), (4000, 101_300)]);
     let job = program_stream_job(path, &[0, 1, 2]);
     let period = Duration::from_nanos((1 << 33) * 1_000_000_000 / 90_000);
 
@@ -318,6 +442,47 @@ fn a_step_back_of_96_s_is_closed_as_a_jump() {
 
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("step back"), "{warnings:?}");
+}
+
+/// The fixture's first two packs: its first picture and a frame of AC-3
+fn first_picture(dir: &Path) -> Vec<u8> {
+    let vob = std::fs::read(fixture_in(dir, "program-stream.vob")).unwrap();
+    // each pack of the fixture is 2,048 bytes long
+    assert_eq!(vob[2048..2052], [0, 0, 1, 0xBA]);
+    assert_eq!(vob[4096..4100], [0, 0, 1, 0xBA]);
+
+    vob[..4096].to_vec()
+}
+
+/// The fixture 20 s into the clock, then two cells of its first picture
+/// alone, 3 s into the clock. The clock steps back at each cell, and the
+/// picture of the second cell lies at the time of the first. Each is
+/// written: the picture has the fixture's blocks and one for each cell,
+/// each at a time of its own, rising in the order they are shown. The job
+/// is told of two steps back
+#[test]
+fn cells_of_one_picture_each_are_written_one_after_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let vob = std::fs::read(fixture_in(dir.path(), "program-stream.vob")).unwrap();
+    let one = first_picture(dir.path());
+    let cell = |bytes: &[u8], millis: u64| scr_later(copied(bytes, &at(millis)), millis);
+    let alone = dir.path().join("alone.vob");
+    std::fs::write(&alone, cell(&vob, 20_000)).unwrap();
+    let alone = program_stream_job(alone, &[0, 1]);
+    run(&alone).unwrap();
+    let pictures_alone = times_of(&alone, 1)[0].len();
+    let joined = [cell(&vob, 20_000), cell(&one, 3000), cell(&one, 3000)].concat();
+    let path = dir.path().join("in.vob");
+    std::fs::write(&path, joined).unwrap();
+    let job = program_stream_job(path, &[0, 1]);
+
+    let warnings = run(&job).unwrap();
+
+    let tracks = times_of(&job, 2);
+    assert_eq!(tracks[0].len(), pictures_alone + 2);
+    assert_rises(&tracks[0], true);
+    let steps = warnings.iter().filter(|said| said.contains("step back"));
+    assert_eq!(steps.count(), 2, "{warnings:?}");
 }
 
 /// The fixture, and copies of it 6 s and 20 s later. Each jump closes by

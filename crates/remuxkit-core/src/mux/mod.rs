@@ -156,6 +156,8 @@ mod piped_decode_times_tests;
 mod piped_entry;
 #[cfg(test)]
 mod piped_entry_tests;
+#[cfg(test)]
+mod piped_feed_tests;
 mod piped_ffmpeg;
 #[cfg(test)]
 mod piped_ffmpeg_tests;
@@ -188,6 +190,9 @@ mod piped_sound_ahead_tests;
 mod piped_sound_tests;
 #[cfg(test)]
 mod piped_sound_ticks_tests;
+mod piped_steps_back;
+#[cfg(test)]
+mod piped_steps_back_tests;
 #[cfg(test)]
 mod piped_subtitle_tests;
 mod piped_subtitles;
@@ -279,12 +284,13 @@ pub(crate) use self::piped_clock::PipedClock;
 pub(crate) use self::piped_cut_start::PipedStart;
 use self::piped_scratch::scratch_of_read;
 pub(crate) use self::piped_sound::PipedSound;
+pub(crate) use self::piped_steps_back::EXTENDED_STREAMS;
 pub(crate) use self::piped_subtitles::PipedSubtitles;
 pub(crate) use self::piped_text_copy::TextCopy;
 use self::queue::Lanes;
 use self::reading::{Given, ReadBy, Reader, Reading, fed_by, fed_reader_of, reader_of};
 use self::remuxing::AskedOfPipe;
-pub(crate) use self::remuxing::Remuxing;
+pub(crate) use self::remuxing::{MovedFrom, Remuxing};
 pub(crate) use self::ssa::starts_a_named_section;
 pub(crate) use self::ssa_event_order::{
     ssa_event_outside_the_events, ssa_events_reordered, ssa_script_in_ffmpegs_order,

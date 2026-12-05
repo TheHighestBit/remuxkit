@@ -111,6 +111,8 @@ mod piped_sound;
 #[cfg(test)]
 mod piped_sound_tests;
 #[cfg(test)]
+mod piped_steps_back_tests;
+#[cfg(test)]
 mod piped_streams_tests;
 #[cfg(test)]
 mod piped_subtitle_tests;

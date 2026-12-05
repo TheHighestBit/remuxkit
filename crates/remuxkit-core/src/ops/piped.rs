@@ -10,12 +10,18 @@ use super::piped_sound::{
     first_packets_dropped, frames_countable, sound_of, starts_without_a_frame,
 };
 use super::piped_subtitles::piped_subtitles;
-use crate::mux::{PipedClock, Remuxing};
+use crate::mux::{EXTENDED_STREAMS, MovedFrom, PipedClock, Remuxing};
 use crate::probe::{EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member};
 use crate::spec::RemuxSpec;
 
 /// The nanoseconds of a millisecond
 const NANOS_PER_MILLISECOND: i64 = 1_000_000;
+
+/// The ticks of a second of a program stream's clock
+const PROGRAM_STREAM_TICKS_PER_SECOND: i64 = 90_000;
+
+/// The ticks of a period of a program stream's clock of 33 bits
+const PROGRAM_STREAM_CLOCK_PERIOD: i64 = 1 << 33;
 
 /// The nanoseconds of a second
 const NANOS_PER_SECOND: f64 = 1e9;
@@ -321,6 +327,22 @@ fn millis_of_ticks(ticks: i64, num: i64, den: i64) -> Option<i64> {
     i64::try_from(nearest * scaled.signum()).ok()
 }
 
+/// The start ffprobe gives `common` in the ticks of its time base, with
+/// the seconds of a tick as a fraction: the ticks, the numerator and the
+/// denominator. `None` where ffprobe printed no ticks
+fn start_ticks(common: &TrackCommon) -> Option<(i64, i64, i64)> {
+    let printed = common.ffprobe.as_deref();
+    let scalar = |key: &str| match member(printed?, key)? {
+        FfprobeValue::Scalar(value) => Some(value),
+        FfprobeValue::Array(_) | FfprobeValue::Object(_) => None,
+    };
+    let ticks = scalar("start_pts").and_then(serde_json::Value::as_i64)?;
+    let time_base = scalar("time_base").and_then(serde_json::Value::as_str)?;
+    let (num, den) = time_base.split_once('/')?;
+
+    Some((ticks, num.parse().ok()?, den.parse().ok()?))
+}
+
 /// Where ffmpeg's stream has the first packet of `common`, in whole
 /// milliseconds.
 ///
@@ -332,36 +354,56 @@ fn millis_of_ticks(ticks: i64, num: i64, den: i64) -> Option<i64> {
 /// Where ffprobe printed no ticks, the start in seconds is cut to a
 /// millisecond, which is never past where the packet lies
 fn start_millis(common: &TrackCommon) -> Option<i64> {
-    let printed = common.ffprobe.as_deref();
-    let scalar = |key: &str| match member(printed?, key)? {
-        FfprobeValue::Scalar(value) => Some(value),
-        FfprobeValue::Array(_) | FfprobeValue::Object(_) => None,
-    };
-    let ticks = scalar("start_pts").and_then(serde_json::Value::as_i64);
-    let time_base = scalar("time_base").and_then(serde_json::Value::as_str);
-    let fraction = time_base.and_then(|text| text.split_once('/'));
-    let fraction = fraction.and_then(|(num, den)| Some((num.parse().ok()?, den.parse().ok()?)));
-    let exact = ticks
-        .zip(fraction)
-        .and_then(|(ticks, (num, den))| millis_of_ticks(ticks, num, den));
+    let exact = start_ticks(common).and_then(|(ticks, num, den)| millis_of_ticks(ticks, num, den));
 
     exact.or_else(|| common.start_secs.map(|secs| (secs * 1000.0).floor() as i64))
 }
 
-/// The move of the tracks `spec` keeps of file `source`, in nanoseconds.
-/// `probe` is the probe of the file, which ffmpeg's pipe carries.
+/// Where the clock of a program stream has the first packet of `common`,
+/// in whole milliseconds. The clock has 33 bits of 90 kHz. libavformat
+/// takes a time that lies more than 60 s below the file's first time a
+/// period of the clock later (`wrap_timestamp`, `libavformat/demux.c`),
+/// and ffprobe prints the track's start so. `None` where ffprobe printed
+/// no ticks of 90 kHz
+fn start_millis_of_the_clock(common: &TrackCommon) -> Option<i64> {
+    let (ticks, num, den) = start_ticks(common)?;
+    if (num, den) != (1, PROGRAM_STREAM_TICKS_PER_SECOND) {
+        return None;
+    }
+
+    millis_of_ticks(ticks.rem_euclid(PROGRAM_STREAM_CLOCK_PERIOD), num, den)
+}
+
+/// ffmpeg's name of the stream of `common`, a track of a program stream:
+/// the `id` ffprobe prints. ffmpeg names a stream of the extended ids by its
+/// extension. The walk of the stream's clock names them all one way
+/// (`EXTENDED_STREAMS`)
+fn stream_id(common: &TrackCommon) -> Option<u32> {
+    let printed = common.ffprobe.as_deref();
+    let id = match member(printed?, "id")? {
+        FfprobeValue::Scalar(value) => value.as_str()?,
+        FfprobeValue::Array(_) | FfprobeValue::Object(_) => return None,
+    };
+    let id = u32::from_str_radix(id.strip_prefix("0x")?, 16).ok()?;
+
+    match id >> 8 {
+        0xFD => Some(EXTENDED_STREAMS),
+        _ => Some(id),
+    }
+}
+
+/// The starts of the tracks that the move of the tracks `spec` keeps of
+/// file `source` is taken from. `probe` is the probe of the file, which
+/// ffmpeg's pipe carries.
 ///
 /// A file of sound or picture starts where the earliest of its kept tracks
 /// of them does. A job that keeps none of them starts where the earliest
 /// of all of them does, so that a subtitle stays where the picture has it.
 /// A file without either keeps its times, as a SUP file does. A file of a
-/// kind that keeps its times is not moved.
-///
-/// The move is a whole number of milliseconds. ffmpeg's stream counts in
-/// them, and a finer move would round each time again
-pub(super) fn moved_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
+/// kind that keeps its times is not moved
+fn moved_from(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> Vec<MovedFrom> {
     if kind_of(probe).is_some_and(|kind| kind.keeps_its_times) {
-        return 0;
+        return Vec::new();
     }
 
     let timed = |kind: TrackKind| matches!(kind, TrackKind::Video | TrackKind::Audio);
@@ -369,13 +411,37 @@ pub(super) fn moved_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) ->
         let mut tracks = spec.tracks.iter().filter(|track| track.source == source);
         tracks.any(|track| track.id == u64::from(common.index))
     };
-    let starts = |only_kept: bool| {
+    let starts = |only_kept: bool| -> Vec<MovedFrom> {
         let tracks = probe.selectable().filter(|(kind, _)| timed(*kind));
         let tracks = tracks.filter(move |(_, common)| !only_kept || kept(common));
+        let starts = tracks.filter_map(|(_, common)| {
+            let start_millis = start_millis(common)?;
+            Some(MovedFrom {
+                stream_id: stream_id(common),
+                start_millis,
+                start_millis_of_the_clock: start_millis_of_the_clock(common),
+            })
+        });
 
-        tracks.filter_map(|(_, common)| start_millis(common)).min()
+        starts.collect()
     };
-    let earliest = starts(true).or_else(|| starts(false)).unwrap_or(0);
+    let kept = starts(true);
+
+    match kept.is_empty() {
+        true => starts(false),
+        false => kept,
+    }
+}
+
+/// The move of the tracks `spec` keeps of file `source`, in nanoseconds:
+/// the earliest start of the tracks it is taken from (`moved_from`) to 0.
+/// `probe` is the probe of the file, which ffmpeg's pipe carries.
+///
+/// The move is a whole number of milliseconds. ffmpeg's stream counts in
+/// them, and a finer move would round each time again
+pub(super) fn moved_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
+    let starts = moved_from(spec, probe, source).into_iter();
+    let earliest = starts.map(|from| from.start_millis).min().unwrap_or(0);
 
     earliest.saturating_mul(-NANOS_PER_MILLISECOND)
 }
@@ -404,6 +470,7 @@ pub(super) fn remuxing(
             .chain(first_packets_dropped(spec, probe, source))
             .collect(),
         moved_nanos: moved_nanos(spec, probe, source),
+        moved_from: moved_from(spec, probe, source),
         starts_nanos: nanos(starts),
         ends_nanos: lasts.map(|lasts| nanos(starts + lasts)),
         sound: sound_of(spec, probe, source, counted),

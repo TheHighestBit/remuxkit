@@ -10,6 +10,7 @@ use muxkit::ebml::write_uint;
 use muxkit::{TrackEntry, id};
 
 use super::piped_clock::{ClockJumps, HELD_PAST_A_JUMP, MovedBack};
+use super::piped_steps_back::StepBack;
 use super::{MuxError, PipedClock};
 
 /// `millis` milliseconds
@@ -135,7 +136,7 @@ fn a_sound_dropout_beside_a_picture_that_runs_on_keeps_its_file_times() {
         assert_eq!(each_lands(&jumps, track), as_the_file_has_them(track));
     }
     assert_eq!(jumps.open_jump_at(), None);
-    assert_eq!(jumps.take_warnings(&labels()), Vec::<String>::new());
+    assert_eq!(jumps.take_warnings(&labels(), &[]), Vec::<String>::new());
 }
 
 /// A still picture every 3 s, beside sound that runs on. Each still lies at
@@ -155,7 +156,7 @@ fn stills_3_s_apart_beside_sound_that_runs_on_keep_their_file_times() {
         each_lands(&jumps, &placed[1]),
         as_the_file_has_them(&placed[1])
     );
-    assert_eq!(jumps.take_warnings(&labels()), Vec::<String>::new());
+    assert_eq!(jumps.take_warnings(&labels(), &[]), Vec::<String>::new());
 }
 
 /// The sound drops out for 1.5 s from 2,016 ms, and comes back at 3,500 ms.
@@ -184,7 +185,7 @@ fn a_jump_right_after_a_gap_in_one_track_closes_and_the_gap_stays() {
     assert_eq!(lands(&jumps, 3500, sound[63].1), ms(3500));
     assert_eq!(lands(&jumps, 15_000, sound[110].1), ms(5004));
     assert_eq!(lands(&jumps, 15_000, placed[0][125].1), ms(5004));
-    let warnings = jumps.take_warnings(&labels());
+    let warnings = jumps.take_warnings(&labels(), &[]);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("jump 9.996 s ahead"), "{warnings:?}");
 }
@@ -298,7 +299,7 @@ fn the_track_that_ends_last_closes_a_jump_and_the_others_pause_at_the_join() {
     assert_eq!(lands(&jumps, 6080, picture[2]), ms(4208));
     assert_eq!(lands(&jumps, 6000, ac3[0]), ms(4128));
     assert_eq!(lands(&jumps, 6024, mp2[1]), ms(4152));
-    let warnings = jumps.take_warnings(&labels());
+    let warnings = jumps.take_warnings(&labels(), &[]);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     for said in [
         "jump 1.872 s ahead at 4.128 s",
@@ -327,7 +328,7 @@ fn a_picture_longer_than_its_sound_closes_the_jump_and_the_sound_pauses() {
 
     assert_eq!(lands(&jumps, 7000, picture[0]), ms(1040));
     assert_eq!(lands(&jumps, 7000, sound[0]), ms(1040));
-    let warnings = jumps.take_warnings(&labels());
+    let warnings = jumps.take_warnings(&labels(), &[]);
     assert!(
         warnings[0].contains("Track 1 pauses 0.016 s"),
         "{warnings:?}"
@@ -373,7 +374,7 @@ fn two_jumps_each_close_by_their_own_length() {
         assert_eq!(lands(&jumps, part, sound[0]), ms(1024 * nth as u64));
     }
 
-    assert_eq!(jumps.take_warnings(&labels()).len(), 2);
+    assert_eq!(jumps.take_warnings(&labels(), &[]).len(), 2);
 }
 
 /// The MPEG audio ends at 500 ms, before the jump, and has no packet after
@@ -526,7 +527,7 @@ fn a_track_past_the_bound_pauses_or_goes_straight_on_from_its_own_end() {
             lands(&jumps, 11_532, sound[1]),
         ];
 
-        (sound, jumps.take_warnings(&labels()))
+        (sound, jumps.take_warnings(&labels(), &[]))
     };
 
     let (sound, warnings) = late(1024);
@@ -563,6 +564,62 @@ fn a_picture_shown_ahead_of_the_first_decoded_after_a_jump_gives_its_own_step() 
     assert_eq!(lands(&jumps, 6000, sound[0]), ms(1000));
 }
 
+/// The ticks of 90 kHz of `millis` milliseconds
+fn ticks(millis: u64) -> u64 {
+    millis * 90
+}
+
+/// A part of AC-3 ends at 101,024 ms. The file's clock then steps back 30 s,
+/// to 71,024 ms. The walk wrote it on ahead: the part after the step starts
+/// 10 s after the latest time ahead of it, at 110,992 ms. It added 100,992
+/// less 71,024 ms, and 10 s. The jump in ffmpeg's stream is closed as any
+/// jump is: by 9,968 ms. The job is told of the step back the file has: the
+/// ticks added less that length. A later jump of 7,952 ms that no step made
+/// is told as a jump ahead
+#[test]
+fn a_jump_that_a_step_back_written_ahead_made_is_told_as_the_step_back() {
+    let entries = [entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    let written_ahead = [StepBack {
+        latest: ticks(100_992),
+        resumes: ticks(110_992),
+        added: ticks(39_968),
+    }];
+    record(&mut jumps, 0, (100_000, 32, 32)).unwrap();
+
+    let after = record(&mut jumps, 0, (110_992, 32, 32)).unwrap();
+    let later = record(&mut jumps, 0, (119_968, 32, 1)).unwrap();
+    jumps.close_open_jump();
+
+    assert_eq!(lands(&jumps, 110_992, after[0]), ms(101_024));
+    assert_eq!(lands(&jumps, 119_968, later[0]), ms(102_048));
+    let warnings = jumps.take_warnings(&labels(), &written_ahead);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("step back 30.000 s"), "{warnings:?}");
+    assert!(warnings[1].contains("jump 7.952 s ahead"), "{warnings:?}");
+}
+
+/// Parts of AC-3 a second long start every 10 s: 19 jumps. The job is told
+/// of the first 8 one by one, and of the other 11 in one more warning
+#[test]
+fn the_job_is_told_of_the_first_8_jumps_one_by_one_and_of_the_rest_by_their_count() {
+    let entries = [entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    for part in 0..20 {
+        record(&mut jumps, 0, (part * 10_000, 32, 32)).unwrap();
+    }
+
+    jumps.close_open_jump();
+
+    let warnings = jumps.take_warnings(&labels(), &[]);
+    assert_eq!(warnings.len(), 9, "{warnings:?}");
+    for told in &warnings[..8] {
+        assert!(told.contains("jump 8.976 s ahead"), "{warnings:?}");
+    }
+
+    assert!(warnings[8].contains("11 more times"), "{warnings:?}");
+}
+
 /// A step back of 30 s comes through ffmpeg's stream as a step ahead of a
 /// clock's period, 2^33 ticks of 90 kHz, less 30 s. Each track's own step
 /// is that, less its last frame. The job is told of a step back
@@ -578,12 +635,136 @@ fn a_step_back_of_the_clock_closes_as_a_jump_and_is_told_as_a_step_back() {
     jumps.close_open_jump();
 
     assert_eq!(lands(&jumps, period + 71_024, after[0]), ms(101_024));
-    let warnings = jumps.take_warnings(&labels());
+    let warnings = jumps.take_warnings(&labels(), &[]);
     assert!(warnings[0].contains("step back 30.000 s"), "{warnings:?}");
     assert!(
         warnings[0].contains("Each track goes straight on"),
         "{warnings:?}"
     );
+}
+
+/// The step written ahead of the first test lies a period of the clock
+/// later in ffmpeg's stream, where libavformat took the times past its
+/// wrap. It is told as the step back it is
+#[test]
+fn a_step_written_ahead_a_period_later_in_ffmpegs_stream_is_told_as_the_step_back() {
+    let entries = [entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    let written_ahead = [StepBack {
+        latest: ticks(100_992),
+        resumes: ticks(110_992),
+        added: ticks(39_968),
+    }];
+    // 2^33 ticks of 90 kHz in milliseconds, to the nearest
+    let period = 95_443_718;
+    record(&mut jumps, 0, (period + 100_000, 32, 32)).unwrap();
+
+    record(&mut jumps, 0, (period + 110_992, 32, 32)).unwrap();
+    jumps.close_open_jump();
+
+    let warnings = jumps.take_warnings(&labels(), &written_ahead);
+    assert!(warnings[0].contains("step back 30.000 s"), "{warnings:?}");
+}
+
+/// Parts of AC-3 a second long start every 10 s: 9 jumps. The job is told
+/// of the first 8 one by one, and of the ninth in one more warning
+#[test]
+fn a_ninth_jump_is_counted_as_one_more_time() {
+    let entries = [entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    for part in 0..10 {
+        record(&mut jumps, 0, (part * 10_000, 32, 32)).unwrap();
+    }
+
+    jumps.close_open_jump();
+
+    let warnings = jumps.take_warnings(&labels(), &[]);
+    assert_eq!(warnings.len(), 9, "{warnings:?}");
+    assert!(warnings[8].contains(" 1 more time,"), "{warnings:?}");
+}
+
+/// 20 parts of picture and sound, each a second long, every 10 s: 19 jumps.
+/// In the 13th part the sound starts 500 ms after the picture, once the
+/// jump is closed, and pauses at that jump. The counting line counts the 11
+/// jumps past the 8th, and not the pause
+#[test]
+fn the_counting_line_counts_the_jumps_and_not_the_pauses_at_them() {
+    let entries = [entry_of(1, Some(ms(40))), entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    for part in 0..20 {
+        let start = part * 10_000;
+        record(&mut jumps, 0, (start, 40, 25)).unwrap();
+        let sound_from = match part {
+            12 => {
+                jumps.close_open_jump();
+                start + 500
+            }
+            _ => start,
+        };
+        record(&mut jumps, 1, (sound_from, 32, 32)).unwrap();
+    }
+
+    jumps.close_open_jump();
+
+    let warnings = jumps.take_warnings(&labels(), &[]);
+    assert_eq!(warnings.len(), 9, "{warnings:?}");
+    assert!(warnings[8].contains(" 11 more times,"), "{warnings:?}");
+}
+
+/// A part ends at 1,024 ms. The clock jumps ahead to a part at 20,000 ms,
+/// which ends at 21,024 ms. The clock then steps back, written ahead to
+/// 30,992 ms. The step lies within the second jump alone. The first is told
+/// as the jump ahead it is: 20,000 less 1,024 ms
+#[test]
+fn a_step_written_ahead_is_told_at_the_jump_it_lies_within_and_not_at_an_earlier_one() {
+    let entries = [entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    let written_ahead = [StepBack {
+        latest: ticks(20_992),
+        resumes: ticks(30_992),
+        added: ticks(29_968),
+    }];
+    for start in [0, 20_000, 30_992] {
+        record(&mut jumps, 0, (start, 32, 32)).unwrap();
+    }
+
+    jumps.close_open_jump();
+
+    let warnings = jumps.take_warnings(&labels(), &written_ahead);
+    assert!(warnings[0].contains("jump 18.976 s ahead"), "{warnings:?}");
+    // 29,968 ms written ahead, less the length 30,992 less 21,024 ms
+    assert!(warnings[1].contains("step back 20.000 s"), "{warnings:?}");
+}
+
+/// Each step written ahead is told at one jump: the one its span meets
+/// most. The first step's span runs 120 ms into the second jump's. The
+/// second jump is told by the second step alone: 9,988 ms written ahead,
+/// less the length 21,000 less 11,512 ms
+#[test]
+fn each_step_written_ahead_is_told_at_the_one_jump_it_meets_most() {
+    let entries = [entry_of(2, Some(ms(32)))];
+    let mut jumps = program_stream(&entries);
+    let written_ahead = [
+        StepBack {
+            latest: ticks(992),
+            resumes: ticks(11_600),
+            added: ticks(10_500),
+        },
+        StepBack {
+            latest: ticks(11_480),
+            resumes: ticks(21_000),
+            added: ticks(9988),
+        },
+    ];
+    record(&mut jumps, 0, (0, 32, 32)).unwrap();
+    record(&mut jumps, 0, (11_000, 32, 16)).unwrap();
+    record(&mut jumps, 0, (21_000, 32, 4)).unwrap();
+    jumps.close_open_jump();
+
+    let warnings = jumps.take_warnings(&labels(), &written_ahead);
+    // 10,500 ms written ahead, less the length 11,000 less 1,024 ms
+    assert!(warnings[0].contains("step back 0.524 s"), "{warnings:?}");
+    assert!(warnings[1].contains("step back 0.500 s"), "{warnings:?}");
 }
 
 /// A gap of a second or less is kept as the file states it
@@ -598,7 +779,7 @@ fn a_gap_of_a_second_or_less_is_no_jump() {
 
     assert_eq!(after, [MovedBack::By(Duration::ZERO)]);
     assert_eq!(jumps.open_jump_at(), None);
-    assert_eq!(jumps.take_warnings(&labels()), Vec::<String>::new());
+    assert_eq!(jumps.take_warnings(&labels(), &[]), Vec::<String>::new());
 }
 
 /// A jump cannot be closed on a track whose frame length is not known
@@ -643,7 +824,7 @@ fn a_picture_of_the_old_part_after_the_jumps_first_packet_keeps_its_time() {
     assert_eq!(lands(&jumps, 6000, sound[0]), ms(4096));
     assert_eq!(lands(&jumps, 6000, opener), ms(4096));
     assert_eq!(lands(&jumps, 6040, picture[0]), ms(4136));
-    let warnings = jumps.take_warnings(&labels());
+    let warnings = jumps.take_warnings(&labels(), &[]);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     for said in ["jump 1.904 s ahead", "Track 0 pauses 0.136 s"] {
         assert!(warnings[0].contains(said), "{said}: {warnings:?}");
@@ -674,7 +855,7 @@ fn a_track_silent_between_two_jumps_that_comes_first_after_the_second_opens_it()
     assert_eq!(lands(&jumps, 9968, second[124]), ms(7968));
     assert_eq!(lands(&jumps, 12_000, picture[0]), ms(8000));
     assert_eq!(lands(&jumps, 12_000, sound[0]), ms(8000));
-    let warnings = jumps.take_warnings(&labels());
+    let warnings = jumps.take_warnings(&labels(), &[]);
     assert!(
         warnings[1].contains("Track 0 pauses 4.000 s"),
         "{warnings:?}"
@@ -731,7 +912,7 @@ fn a_jump_of_no_length_is_not_told() {
 
     assert_eq!(lands(&jumps, 6000, picture), ms(6000));
     assert_eq!(lands(&jumps, 3520, sound[78]), ms(3520));
-    assert_eq!(jumps.take_warnings(&labels()), Vec::<String>::new());
+    assert_eq!(jumps.take_warnings(&labels(), &[]), Vec::<String>::new());
 }
 
 /// The picture's frames end at 1,000 ms. The sound's first frame comes at

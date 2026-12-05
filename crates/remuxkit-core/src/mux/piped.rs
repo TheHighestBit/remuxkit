@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use muxkit::ebml::read_uint;
@@ -9,7 +10,7 @@ use super::held_pictures::HeldPictures;
 use super::piped_clock::{ClockJumps, HALF_A_CLOCK_PERIOD, PipedClock};
 use super::piped_decode_times::DecodeTimes;
 use super::piped_entry::{self, as_the_output_takes_it};
-use super::piped_ffmpeg::{Ffmpeg, FfmpegOutput, Heard, ReadOfStream};
+use super::piped_ffmpeg::{Feed, Ffmpeg, FfmpegOutput, Heard, ReadOfStream};
 use super::piped_joined::JoinedStream;
 use super::piped_ogg::OggTrack;
 use super::piped_record::with_made_record;
@@ -17,10 +18,11 @@ use super::piped_scratch::{
     ScratchFile, aac_entry_as_mkvmerge_writes_it, follow_the_write, without_kept_room,
 };
 use super::piped_sound::SoundClocks;
+use super::piped_steps_back::{WrittenAhead, feed_with_steps_written_ahead};
 use super::piped_subtitles::SubtitlesAhead;
 use super::piped_text_copy::{WrittenTextCopy, write_text_copy};
-use super::remuxing::{AskedOfPipe, Remuxing};
-use crate::backends::ffmpeg::{PipedStream, matroska_file_args, matroska_pipe_args};
+use super::remuxing::{AskedOfPipe, MovedFrom, Remuxing};
+use crate::backends::ffmpeg::{PipedInput, PipedStream, matroska_file_args, matroska_pipe_args};
 use crate::tools::ToolProgram;
 use crate::watched::Watch;
 
@@ -37,9 +39,48 @@ const CUT_SHORT_TAIL_SHARE: u32 = 20;
 /// The TrackType of subtitles (RFC 9559, 5.1.4.1.3)
 const SUBTITLES: u64 = 17;
 
+/// The ticks of a millisecond of a program stream's clock
+const TICKS_PER_MILLISECOND: u64 = 90;
+
+/// The nanoseconds of a millisecond
+const NANOS_PER_MILLISECOND: i64 = 1_000_000;
+
+/// The move of the file of `remuxing`, in nanoseconds, where `written` was
+/// written ahead of its clock. A track's start in ffmpeg's stream is its
+/// start in the file, plus the ticks added to its stream's times from its
+/// first timed packet on. The earliest start is moved to 0. Where nothing
+/// was added it is the move the plan gave.
+///
+/// The probe has a start that lies more than 60 s below the file's first
+/// time a period of the clock later, as libavformat takes it. A time that
+/// was added to lies past every time ahead of it, and ffmpeg's stream has
+/// it as the clock has it. So such a track starts where the clock has its
+/// first packet, plus the ticks added
+fn moved_past_the_steps(remuxing: &Remuxing, written: &WrittenAhead) -> i64 {
+    let start_millis = |from: &MovedFrom| {
+        let added = from.stream_id.map_or(0, |id| written.added_at_first_of(id));
+        let in_the_file = match added {
+            0 => from.start_millis,
+            _ => (from.start_millis_of_the_clock).unwrap_or(from.start_millis),
+        };
+
+        in_the_file + (added / TICKS_PER_MILLISECOND) as i64
+    };
+    let starts = remuxing.moved_from.iter().map(start_millis);
+
+    match starts.min() {
+        Some(earliest) => earliest.saturating_mul(-NANOS_PER_MILLISECOND),
+        None => remuxing.moved_nanos,
+    }
+}
+
 /// The failure of a read whose next time, `next`, lies more than half the
-/// period of a transport stream's clock after `latest`, the latest before
-/// it
+/// period of the clock after `latest`, the latest before it. libavformat
+/// gives what follows a step back of a transport stream's or a program
+/// stream's clock a period later, where the step lies more than 60 s below
+/// the file's first time (`wrap_timestamp`, `libavformat/demux.c`). The read
+/// closes such a step of a program stream's sound and picture as a jump
+/// (`ClockJumps`)
 fn stepped_back(latest: Duration, next: Duration) -> MuxError {
     MuxError::Failed(format!(
         "the source's times step back after {:.3} s, and ffmpeg's stream puts what follows {:.0} s \
@@ -99,6 +140,9 @@ pub(super) struct PipedFile<'w, 'a> {
     pictures: HeldPictures,
     /// The read of an Ogg file's one track
     ogg: Option<OggTrack>,
+    /// What was written ahead of a program stream's clock on ffmpeg's
+    /// stdin. The read closes each step back written as a jump
+    clock_written_ahead: Arc<Mutex<WrittenAhead>>,
     /// The copy of the text that ffmpeg read, which is removed with the
     /// read. It follows the stream and ffmpeg, so ffmpeg lets go of it
     /// first
@@ -194,12 +238,30 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let read = text_copy
             .as_ref()
             .map_or(&*remuxing.path, WrittenTextCopy::path);
-        let (path, options) = (read, &remuxing.input_options);
-        let args = match &scratch {
-            Some(scratch) => matroska_file_args(path, options, &streams, scratch.path()),
-            None => matroska_pipe_args(path, options, &streams),
+        // remuxkit writes a program stream to ffmpeg's stdin, with its clock
+        // written on ahead past each step back
+        let clock_written_ahead = Arc::new(Mutex::new(WrittenAhead::default()));
+        let (input, feed) = match remuxing.clock {
+            PipedClock::ProgramStream => {
+                let file = File::open(read)
+                    .map_err(|error| format!("the source could not be read: {error}"))
+                    .map_err(MuxError::Failed)?;
+                let written = Arc::clone(&clock_written_ahead);
+                let feed: Feed =
+                    Box::new(move |stdin| feed_with_steps_written_ahead(file, stdin, &written));
+                (PipedInput::ProgramStreamOnStdin, Some(feed))
+            }
+            _ => (PipedInput::File(read), None),
         };
-        let (mut ffmpeg, stdout) = Ffmpeg::start(ffmpeg, &args, watch)?;
+        let options = &remuxing.input_options;
+        let args = match &scratch {
+            Some(scratch) => matroska_file_args(input, options, &streams, scratch.path()),
+            None => matroska_pipe_args(input, options, &streams),
+        };
+        let labels = (asked.iter())
+            .map(|asked| (asked.stream, asked.label.to_owned()))
+            .collect();
+        let (mut ffmpeg, stdout) = Ffmpeg::start(ffmpeg, &args, feed, labels, watch)?;
 
         let starts = Duration::from_nanos(remuxing.starts_nanos);
         let ends = remuxing.ends_nanos.map(Duration::from_nanos);
@@ -223,6 +285,12 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let stream = match MatroskaStream::open(pipe) {
             Ok(stream) => stream,
             Err(error) => return Err(ffmpeg.stopped(error)),
+        };
+        // ffmpeg writes its stream's head once it has read a packet of each
+        // stream it maps, so the times written ahead of each are known
+        let moved_nanos = {
+            let written = (clock_written_ahead.lock()).unwrap_or_else(PoisonError::into_inner);
+            moved_past_the_steps(remuxing, &written)
         };
         let mut entries = Vec::with_capacity(asked.len());
         let mut uids = Vec::with_capacity(asked.len());
@@ -292,7 +360,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let labels: Vec<&str> = asked.iter().map(|asked| asked.label).collect();
         // after `decode_times`, which takes ffmpeg's CodecIDs
         let pictures = HeldPictures::new(&mut entries, &streams, &labels, remuxing, file_length)?;
-        let jumps = ClockJumps::new(remuxing.clock, &entries, remuxing.moved_nanos);
+        let jumps = ClockJumps::new(remuxing.clock, &entries, moved_nanos);
         let stream = JoinedStream::new(stream, jumps);
 
         Ok(PipedFile {
@@ -309,7 +377,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             },
             subtitles,
             uids,
-            moved_nanos: remuxing.moved_nanos,
+            moved_nanos,
             left_out: vec![0; asked.len()],
             ended: false,
             ended_untimed: None,
@@ -325,6 +393,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             decode_times,
             pictures,
             ogg,
+            clock_written_ahead,
             _text_copy: text_copy,
             _scratch: scratch,
         })
@@ -793,7 +862,10 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             ));
         }
         warnings.extend(self.sound.take_warnings(&self.labels));
-        warnings.extend(self.stream.take_jump_warnings(&self.labels));
+        let written = (self.clock_written_ahead.lock()).unwrap_or_else(PoisonError::into_inner);
+        let jumps = self.stream.take_jump_warnings(&self.labels, &written.steps);
+        drop(written);
+        warnings.extend(jumps);
         warnings.extend(self.pictures.take_warnings(&self.labels));
 
         warnings

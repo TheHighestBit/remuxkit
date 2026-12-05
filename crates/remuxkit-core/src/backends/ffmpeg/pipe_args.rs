@@ -19,6 +19,17 @@ pub(crate) struct PipedStream {
     pub(crate) keeps_frames_ahead_of_a_keyframe: bool,
 }
 
+/// What ffmpeg reads
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipedInput<'p> {
+    /// The file at the path
+    File(&'p Path),
+    /// A program stream that remuxkit writes to ffmpeg's stdin. ffmpeg is
+    /// told its format. ffmpeg's guess at it from the bytes gave the same
+    /// stream on each of 58 program streams [measured, ffmpeg n8.1]
+    ProgramStreamOnStdin,
+}
+
 /// The arguments that write `streams` of `input` as one Matroska stream on
 /// ffmpeg's stdout. The stream's tracks are numbered from 1 in the order
 /// of `streams`. `input_options` stand ahead of the input.
@@ -37,13 +48,19 @@ pub(crate) struct PipedStream {
 ///
 /// `-fflags +bitexact` leaves out the tag that names ffmpeg's muxer
 pub(crate) fn matroska_pipe_args(
-    input: &Path,
+    input: PipedInput<'_>,
     input_options: &[String],
     streams: &[PipedStream],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-copyts".into()];
     args.extend(input_options.iter().map(OsString::from));
-    args.extend(["-i".into(), file(input)]);
+    match input {
+        PipedInput::File(path) => args.extend(["-i".into(), file(path)]),
+        PipedInput::ProgramStreamOnStdin => {
+            args.extend(["-f", "mpeg", "-i", "pipe:0"].map(OsString::from));
+        }
+    }
+
     for piped in streams {
         args.extend(["-map".into(), format!("0:{}", piped.stream).into()]);
     }
@@ -78,7 +95,7 @@ pub(crate) fn matroska_pipe_args(
 /// `matroska_pipe_args`, with the stream written to the file `output` in
 /// place of stdout. ffmpeg then writes its progress on stdout
 pub(crate) fn matroska_file_args(
-    input: &Path,
+    input: PipedInput<'_>,
     input_options: &[String],
     streams: &[PipedStream],
     output: &Path,
@@ -122,7 +139,8 @@ mod tests {
             },
         ];
         let options = ["-fflags".to_owned(), "+genpts".to_owned()];
-        let args = text(&matroska_pipe_args(Path::new("a.avi"), &options, &streams));
+        let input = PipedInput::File(Path::new("a.avi"));
+        let args = text(&matroska_pipe_args(input, &options, &streams));
 
         let input = args.iter().position(|arg| arg == "-i").unwrap();
         assert_eq!(args[..input], ["-copyts", "-fflags", "+genpts"]);
@@ -157,7 +175,8 @@ mod tests {
                 keeps_frames_ahead_of_a_keyframe: true,
             },
         ];
-        let args = text(&matroska_pipe_args(Path::new("a.avi"), &[], &streams));
+        let input = PipedInput::File(Path::new("a.avi"));
+        let args = text(&matroska_pipe_args(input, &[], &streams));
 
         let filter = args.iter().position(|arg| arg == "-bsf:1").unwrap();
         assert_eq!(args[filter + 1], "setts=pts=DTS");

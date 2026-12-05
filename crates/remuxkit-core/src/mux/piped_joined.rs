@@ -7,6 +7,7 @@ use muxkit::{Chapters, Frames, MatroskaStream, Packet, PacketBuf, SegmentInfo, T
 use super::MuxError;
 use super::piped_clock::{ClockJumps, HELD_PAST_A_JUMP, MovedBack};
 use super::piped_ffmpeg::Ffmpeg;
+use super::piped_steps_back::StepBack;
 
 /// The most bytes the packets held across a jump take ahead of
 /// `JoinedStream::hold_at_most`
@@ -90,9 +91,14 @@ impl<R: Read> JoinedStream<R> {
     }
 
     /// A warning for each jump that was closed. `labels` names the pipe's
-    /// tracks as the job's messages name them
-    pub(super) fn take_jump_warnings(&mut self, labels: &[String]) -> Vec<String> {
-        self.jumps.take_warnings(labels)
+    /// tracks as the job's messages name them. `steps_back` are the steps
+    /// back of the file's clock written ahead on ffmpeg's stdin
+    pub(super) fn take_jump_warnings(
+        &mut self,
+        labels: &[String],
+        steps_back: &[StepBack],
+    ) -> Vec<String> {
+        self.jumps.take_warnings(labels, steps_back)
     }
 
     /// The latest time of a packet read of the stream, as ffmpeg's stream
