@@ -1,17 +1,11 @@
 use std::fs::File;
-use std::num::NonZeroU64;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use muxkit::ebml::read_uint;
-use muxkit::{
-    BlockAdditionMapping, Chapters, MatroskaStream, Packet, SegmentInfo, Tags, TrackEntry, Warning,
-    id,
-};
+use muxkit::{Chapters, MatroskaStream, Packet, SegmentInfo, Tags, TrackEntry, Warning, id};
 
 use super::MuxError;
-use super::b_pictures::BPicturesRefused;
-use super::mpeg_video_times::PicturesTimedByHeaders;
+use super::held_pictures::HeldPictures;
 use super::piped_clock::{PipedClock, StepsAhead};
 use super::piped_decode_times::DecodeTimes;
 use super::piped_entry::{self, as_the_output_takes_it};
@@ -21,9 +15,10 @@ use super::piped_record::with_made_record;
 use super::piped_scratch::{
     ScratchFile, aac_entry_as_mkvmerge_writes_it, follow_the_write, without_kept_room,
 };
-use super::piped_sound::{PipedSound, SoundClocks};
-use super::piped_subtitles::{PipedSubtitles, SubtitlesAhead};
-use super::piped_text_copy::{TextCopy, WrittenTextCopy, write_text_copy};
+use super::piped_sound::SoundClocks;
+use super::piped_subtitles::SubtitlesAhead;
+use super::piped_text_copy::{WrittenTextCopy, write_text_copy};
+use super::remuxing::{AskedOfPipe, Remuxing};
 use crate::backends::ffmpeg::{PipedStream, matroska_file_args, matroska_pipe_args};
 use crate::tools::ToolProgram;
 use crate::watched::Watch;
@@ -48,62 +43,6 @@ const CUT_SHORT_TAIL_SHARE: u32 = 20;
 
 /// The TrackType of subtitles (RFC 9559, 5.1.4.1.3)
 const SUBTITLES: u64 = 17;
-
-/// A file that neither of remuxkit's readers reads. ffmpeg reads it and
-/// writes its kept tracks as a Matroska stream on a pipe
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Remuxing {
-    pub(crate) path: PathBuf,
-    /// ffmpeg's options for the read of the file
-    pub(crate) input_options: Vec<String>,
-    /// The codec ffmpeg writes a stream of the file in, by the stream's
-    /// index. A stream without one is written as the file has it
-    pub(crate) codecs: Vec<(u64, &'static str)>,
-    /// The nanoseconds each time of the file is moved by
-    pub(crate) moved_nanos: i64,
-    /// Where the file starts, in nanoseconds of its own times. ffmpeg's
-    /// stream keeps the file's times
-    pub(crate) starts_nanos: u64,
-    /// Where the file ends, in nanoseconds of its own times. `None` where
-    /// its length is not known. Its read tells how far it has come by it
-    pub(crate) ends_nanos: Option<u64>,
-    /// What the plan knows of each kept sound stream of the file
-    pub(crate) sound: Vec<PipedSound>,
-    /// The kind of a file of subtitles, whose packets the output takes as
-    /// mkvmerge writes them. `None` for a file of another kind
-    pub(crate) subtitles: Option<PipedSubtitles>,
-    /// The scratch Matroska file that ffmpeg writes the read's tracks to,
-    /// where the pipe cannot carry them. ffmpeg's Matroska muxer writes
-    /// AAC in ADTS only to an output it can seek back in
-    pub(crate) scratch: Option<PathBuf>,
-    /// The Dolby Vision record made of the first RPU of a stream whose
-    /// RPUs the file declares no record of, by the stream's index
-    pub(crate) dolby_vision: Vec<(u64, BlockAdditionMapping)>,
-    /// The clock of the file's times
-    pub(crate) clock: PipedClock,
-    /// The streams that the pipe carries only because each of their frames
-    /// is shown in the order it is decoded in. A B picture in one of them
-    /// fails the read
-    pub(crate) in_decode_order: Vec<u64>,
-    /// The copy of a text subtitle file that ffmpeg reads in place of the
-    /// file. `None` where ffmpeg reads the file itself
-    pub(crate) text_copy: Option<TextCopy>,
-    /// Whether the file is a bare MPEG-1 or MPEG-2 video stream. The read
-    /// times its frames by their headers (`PicturesTimedByHeaders`)
-    pub(crate) bare_mpeg_video: bool,
-    /// The packets that end in an Ogg file's pages, its header packets among
-    /// them, as the probe counted them (`OggFacts::packets`). `None` for a
-    /// file of another kind, and for one whose pages end no packet
-    pub(crate) ogg_packets: Option<NonZeroU64>,
-}
-
-/// A kept track of a piped file, as the reader of it is asked for it
-pub(super) struct AskedOfPipe<'j> {
-    /// The stream's index in the file
-    pub(super) stream: u64,
-    /// The track as the job's messages name it
-    pub(super) label: &'j str,
-}
 
 /// The failure of a read whose next time, `next`, lies more than half the
 /// period of a transport stream's clock after `latest`, the latest before
@@ -164,9 +103,8 @@ pub(super) struct PipedFile<'w, 'a> {
     sound: SoundClocks,
     clock: PipedClock,
     steps: StepsAhead,
-    b_pictures: BPicturesRefused,
     decode_times: DecodeTimes,
-    pictures: PicturesTimedByHeaders,
+    pictures: HeldPictures,
     /// The read of an Ogg file's one track
     ogg: Option<OggTrack>,
     /// The copy of the text that ffmpeg read, which is removed with the
@@ -243,16 +181,17 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         file_length: u64,
         watch: &'w Watch<'a>,
     ) -> Result<PipedFile<'w, 'a>, MuxError> {
-        let codec_of = |stream: u64| {
-            let mut codecs = remuxing.codecs.iter();
-            codecs
-                .find(|(of, _)| *of == stream)
-                .map(|(_, codec)| *codec)
+        let of_stream = |named: &[(u64, &'static str)], stream: u64| {
+            let mut named = named.iter();
+            named.find(|(of, _)| *of == stream).map(|(_, name)| *name)
         };
         let streams: Vec<PipedStream> = (asked.iter())
             .map(|asked| PipedStream {
                 stream: asked.stream,
-                codec: codec_of(asked.stream),
+                codec: of_stream(&remuxing.codecs, asked.stream),
+                filter: of_stream(&remuxing.filters, asked.stream),
+                keeps_frames_ahead_of_a_keyframe: remuxing
+                    .keeps_frames_ahead_of_a_keyframe(asked.stream),
             })
             .collect();
         let scratch = remuxing.scratch.as_deref().map(ScratchFile::new);
@@ -358,17 +297,10 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             })
             .collect();
         let steps = StepsAhead::new(remuxing.clock, &entries, remuxing.moved_nanos);
-        let b_pictures = BPicturesRefused::new(&entries, &streams, &remuxing.in_decode_order)?;
         let decode_times = DecodeTimes::new(&entries);
         let labels: Vec<&str> = asked.iter().map(|asked| asked.label).collect();
-        let bare_mpeg_video = remuxing.bare_mpeg_video;
-        let pictures = PicturesTimedByHeaders::new(
-            &mut entries,
-            &labels,
-            bare_mpeg_video,
-            &remuxing.path,
-            file_length,
-        )?;
+        // after `decode_times`, which takes ffmpeg's CodecIDs
+        let pictures = HeldPictures::new(&mut entries, &streams, &labels, remuxing, file_length)?;
 
         Ok(PipedFile {
             stream,
@@ -398,7 +330,6 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             sound,
             clock: remuxing.clock,
             steps,
-            b_pictures,
             decode_times,
             pictures,
             ogg,
@@ -551,7 +482,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 .moved(place, time, self.moved_nanos_of(place));
             if moved.is_some() {
                 // a packet of sound that holds no whole frame is left out
-                match self.sound.left_out_without_a_frame(&mut self.stream) {
+                match self.sound.left_out_without_a_frame(&mut self.stream, moved) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => return Err(self.ffmpeg.stopped(error)),
@@ -623,6 +554,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         if let Some((_, time)) = self.pictures.next_frame() {
             return Ok(Some(time));
         }
+        if let Some((place, time)) = self.pictures.next_other() {
+            return self.sound.time_of(place, time).map(Some);
+        }
         if let Some((_, time)) = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead) {
             return Ok(self.moved(time));
         }
@@ -661,9 +595,17 @@ impl<'w, 'a> PipedFile<'w, 'a> {
     /// come in several packets of the stream. A packet may hold several
     /// blocks.
     ///
+    /// Where the next packet is one of a sound track's first frames whose
+    /// times ffmpeg's stream does not have right, reads on until their times
+    /// are known (`HeldStart`).
+    ///
     /// Where the next packet is of a track timed by its headers, reads on
     /// until the time of the track's next frame is known. An I or P frame's
-    /// time comes with the next I or P frame
+    /// time comes with the next I or P frame.
+    ///
+    /// While a run of an AVI's H.264 waits for its next keyframe, the
+    /// packets of the other tracks wait with it, and go out among its frames
+    /// by their times (`AviPictures`)
     fn settle_blocks(&mut self) -> Result<(), MuxError> {
         loop {
             self.settle()?;
@@ -674,13 +616,15 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             if self.ended || ahead.is_some() || self.sound.next_block(false).is_some() {
                 return Ok(());
             }
-            if self.pictures.next_frame().is_some() {
+            if self.pictures.next_frame().is_some() || self.pictures.next_other().is_some() {
                 return Ok(());
             }
 
             let place = self.next_place()?;
             // a track of PCM that ends before the file does gives its last
-            // block once the stream's next packet lies a second past it
+            // block once the stream's next packet lies a second past it, and
+            // its block ahead of a gap in it before that packet. A track's
+            // first frames held go out 2 s past them
             let time = match self.stream.next_time() {
                 Ok(time) => time,
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
@@ -688,21 +632,38 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             let moved_nanos = self.moved_nanos_of(place);
             if let Some(time) =
                 time.and_then(|time| self.decode_times.moved(place, time, moved_nanos))
+                && self.sound.end_held_behind(place, time)
             {
-                self.sound.end_pcm_held_behind(time);
+                continue;
             }
-            // a picture timed by its headers waits for the frames after it
+            // a picture timed by its headers waits for the frames after it,
+            // and an AVI's picture for the frame after it
             if self.pictures.times(place) {
                 let label = self.labels.get(place).map_or("", String::as_str);
                 match self.stream.next_packet() {
-                    Ok(Some((_, packet))) => self.pictures.take(place, &packet, label)?,
+                    Ok(Some((_, packet))) => {
+                        let at = self.decode_times.moved(place, packet.time, moved_nanos);
+                        self.pictures.take(place, &packet, at, label)?;
+                    }
                     Ok(None) => {}
                     Err(error) => return Err(self.ffmpeg.stopped(error)),
                 }
                 continue;
             }
-            if !self.sound.cuts_blocks(place) {
+            if !self.sound.holds(place) && !self.pictures.holds_a_run() {
                 return Ok(());
+            }
+            if !self.sound.holds(place) {
+                match self.stream.next_packet() {
+                    Ok(Some((number, packet))) => {
+                        let at = self.decode_times.moved(place, packet.time, moved_nanos);
+                        let at = at.unwrap_or_default();
+                        self.pictures.hold_other(place, number, &packet, at)?;
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+                continue;
             }
 
             let moved_nanos = self.moved_nanos_of(place);
@@ -710,9 +671,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 Ok(Some((_, packet))) => {
                     let time = self.decode_times.moved(place, packet.time, moved_nanos);
                     let label = self.labels.get(place).map_or("", String::as_str);
-                    self.sound
-                        .time_pcm(place, time.unwrap_or_default(), label)?;
-                    self.sound.take_pcm(place, &packet);
+                    let restated = self.restated.get(place) == Some(&true);
+                    let time = time.unwrap_or_default();
+                    self.sound.take(place, time, &packet, (restated, label))?;
                 }
                 Ok(None) => {}
                 Err(error) => return Err(self.ffmpeg.stopped(error)),
@@ -727,6 +688,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             return Ok(self.streams.get(place).copied());
         }
         if let Some((place, _)) = self.pictures.next_frame() {
+            return Ok(self.streams.get(place).copied());
+        }
+        if let Some((place, _)) = self.pictures.next_other() {
             return Ok(self.streams.get(place).copied());
         }
         if let Some((number, _)) = self.subtitles.as_ref().and_then(SubtitlesAhead::ahead) {
@@ -778,7 +742,10 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             let frame = self.pictures.give_frame(place);
             return Ok(stream.zip(frame));
         }
-        let ahead = self.subtitles.as_mut().and_then(SubtitlesAhead::take);
+        let ahead = match self.subtitles.as_mut().and_then(SubtitlesAhead::take) {
+            Some(ahead) => Some(ahead),
+            None => self.pictures.take_other(),
+        };
         if ahead.is_none() && self.ended {
             return Ok(None);
         }
@@ -801,7 +768,6 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         };
         self.subtitle_times.record_packet_time(place, packet.time);
         let label = self.labels.get(place).map_or("", String::as_str);
-        self.b_pictures.count(place, &packet, label)?;
         self.decode_times
             .record_packet_time(place, packet.time, label)?;
         if self.restated.get(place) == Some(&true) {

@@ -12,11 +12,12 @@ use std::time::Duration;
 use muxkit::ebml::write_uint;
 use muxkit::{TrackEntry, id};
 
-use super::piped::{AskedOfPipe, PipedFile};
+use super::piped::PipedFile;
 use super::piped_clock::StepsAhead;
 use super::piped_clock_tests::later;
 use super::piped_picture_tests::fixture_in;
 use super::piped_tests::{packets, piped_job};
+use super::remuxing::AskedOfPipe;
 use super::tests::run;
 use super::{Mux, MuxError, PipedClock, Source};
 use crate::testing;

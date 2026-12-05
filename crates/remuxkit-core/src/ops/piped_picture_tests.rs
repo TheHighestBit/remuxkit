@@ -10,7 +10,7 @@ use super::graph::{anchor, mux_lines};
 use super::mux::muxes;
 use super::{Step, compile};
 use crate::backends::ffmpeg::{PipedStream, matroska_pipe_args};
-use crate::mux::{Mux, Remuxing, Source};
+use crate::mux::{AviPicture, Mux, Remuxing, Source};
 use crate::plan::PlanContext;
 use crate::probe::{FfprobeValue, MediaInfo, Track};
 use crate::spec::RemuxSpec;
@@ -94,7 +94,7 @@ fn planned(spec: &RemuxSpec, film: &MediaInfo) -> Mux {
 /// What ffmpeg's pipe of the input of `spec` over `film` takes
 fn remuxing(spec: &RemuxSpec, film: &MediaInfo) -> Remuxing {
     match planned(spec, film).sources.remove(0) {
-        Source::Remuxed(remuxing) => remuxing,
+        Source::Remuxed(remuxing) => *remuxing,
         other => panic!("{other:?}"),
     }
 }
@@ -126,28 +126,24 @@ fn a_program_stream_or_an_flv_goes_to_the_muxer_with_the_codecs_tested() {
     assert!(taken(&film("flv", "vp6f", "mp3", 0), &[1]), "VP6 dropped");
 }
 
-/// An AVI file times each frame at the place it is decoded at, and the
-/// pipe carries its picture only where no frame is shown out of that
-/// order. ffprobe says so with a count of 0 frames held back. Its sound
-/// goes to the muxer with a picture that is carried, or by itself
+/// An AVI's MPEG-4 part 2 goes to the muxer whether the decoder holds frames
+/// back or not, and its AC-3 or MP3 with it or by itself. mkvmerge writes
+/// such a picture, B pictures and all, at the place of each chunk. A
+/// picture or a sound of another codec keeps mkvmerge
 #[test]
-fn an_avis_picture_goes_to_the_muxer_only_where_its_frames_are_shown_as_decoded() {
-    for picture in ["mpeg4", "h264"] {
-        assert!(taken(&film("avi", picture, "ac3", 0), &[0, 1]), "{picture}");
-        assert!(taken(&film("avi", picture, "mp3", 0), &[0, 1]), "{picture}");
-        assert!(
-            !taken(&film("avi", picture, "ac3", 1), &[0, 1]),
-            "{picture}"
-        );
-        assert!(taken(&film("avi", picture, "ac3", 1), &[1]), "{picture}");
+fn an_avis_mpeg4_goes_to_the_muxer_with_b_pictures_and_without() {
+    for held_back in [0, 1, 2] {
+        assert!(taken(&film("avi", "mpeg4", "ac3", held_back), &[0, 1]));
+        assert!(taken(&film("avi", "mpeg4", "mp3", held_back), &[0, 1]));
+        assert!(taken(&film("avi", "mpeg4", "ac3", held_back), &[1]));
     }
     let mut untold = film("avi", "mpeg4", "ac3", 0);
     untold.tracks[0] = printed(video(0), "mpeg4", 0, None);
-    assert!(!taken(&untold, &[0, 1]), "ffprobe printed no count");
+    assert!(taken(&untold, &[0, 1]), "ffprobe printed no count");
 
-    // ffmpeg's Matroska muxer writes VC-1 and WMV3 as Video for Windows
-    // tracks, at their decode times. The other two have no test
-    for picture in ["vc1", "wmv3", "msmpeg4v3", "mpeg2video"] {
+    // DivX 3 waits for the owner. ffmpeg's Matroska muxer writes VC-1 and
+    // WMV3 at their decode times. MPEG-2 has no test
+    for picture in ["msmpeg4v3", "vc1", "wmv3", "mpeg2video"] {
         assert!(
             !taken(&film("avi", picture, "ac3", 0), &[0, 1]),
             "{picture}"
@@ -156,31 +152,72 @@ fn an_avis_picture_goes_to_the_muxer_only_where_its_frames_are_shown_as_decoded(
     assert!(!taken(&film("avi", "mpeg4", "pcm_s16le", 0), &[0, 1]));
 }
 
-/// ffprobe tells that an AVI's frames are shown in the order they are
-/// decoded in by the first headers of its picture alone. A file joined of
-/// two parts can have B pictures in its second part. The read of the pipe
-/// looks at each packet of a picture carried only for that order. A
-/// picture of a kind carried whatever its order, and the sound, are not
-/// looked at
+/// `film`, whose picture ffprobe prints under the four-character code
+/// `code`
+fn coded(mut film: MediaInfo, code: &str) -> MediaInfo {
+    let common = film.tracks[0].common_mut().unwrap();
+    let mut members = common.ffprobe.as_deref().cloned().unwrap_or_default();
+    let code = FfprobeValue::Scalar(code.into());
+    members.push(("codec_tag_string".to_owned(), code));
+    common.ffprobe = Some(Arc::new(members));
+
+    film
+}
+
+/// mkvmerge reads an AVI's H.264 as H.264 under a code that starts with
+/// `avc`, `h264` or `x264`, in any case (`src/common/avc/util.cpp`), and
+/// times it by the order its frames are shown in. Such a picture goes to
+/// the muxer, timed at its chunks' places, B pictures and all. Under
+/// another code mkvmerge writes it as Video for Windows, which ffmpeg's
+/// Matroska muxer does not write, and the file keeps mkvmerge
 #[test]
-fn the_read_looks_for_b_pictures_in_a_picture_carried_for_its_order_alone() {
-    let streams =
-        |film: &MediaInfo, tracks: &[usize]| remuxing(&keeping(film, tracks), film).in_decode_order;
-    for picture in ["mpeg4", "h264"] {
-        let avi = film("avi", picture, "ac3", 0);
-        assert_eq!(streams(&avi, &[0, 1]), [0], "{picture}");
-        assert_eq!(streams(&avi, &[0]), [0], "{picture}");
-        assert_eq!(streams(&avi, &[1]), Vec::<u64>::new(), "{picture}");
+fn an_avis_h264_goes_to_the_muxer_under_a_code_mkvmerge_reads_as_h264() {
+    for code in ["H264", "h264", "X264", "avc1", "AVC1"] {
+        let avi = coded(film("avi", "h264", "mp3", 2), code);
+        assert!(taken(&avi, &[0, 1]), "{code}");
+        let remuxing = remuxing(&keeping(&avi, &[0, 1]), &avi);
+        assert_eq!(remuxing.filters, [(0, "setts=pts=DTS")], "{code}");
+        assert_eq!(remuxing.avi_pictures, [(0, AviPicture::H264)], "{code}");
     }
-    // the plan's debug text says so
-    let avi = film("avi", "h264", "ac3", 0);
+    for code in ["SMV2", "DAVC", ""] {
+        let avi = coded(film("avi", "h264", "mp3", 0), code);
+        assert!(!taken(&avi, &[0, 1]), "{code}");
+        assert!(taken(&avi, &[1]), "{code}: its sound alone");
+    }
+    assert!(
+        !taken(&film("avi", "h264", "mp3", 0), &[0, 1]),
+        "no code printed"
+    );
+    // the codes of a transport stream's H.264 say nothing of its route
+    let ts = coded(film("mpegts", "h264", "ac3", 2), "SMV2");
+    assert!(taken(&ts, &[0, 1]));
+}
+
+/// ffmpeg's AVI reader gives each packet of a picture the place of its
+/// chunk as its decode time, and no time it is shown at (`setts`, ffmpeg's
+/// manual). The plan has ffmpeg take that place as the time of each
+/// packet of a kept MPEG-4 picture, and the read write the picture as
+/// Video for Windows. The sound takes neither, nor a file of another kind.
+/// The plan's debug text names the filter
+#[test]
+fn an_avis_kept_mpeg4_is_timed_at_its_chunks_places_as_video_for_windows() {
+    let avi = film("avi", "mpeg4", "ac3", 2);
+    let both = remuxing(&keeping(&avi, &[0, 1]), &avi);
+    assert_eq!(both.filters, [(0, "setts=pts=DTS")]);
+    assert_eq!(both.avi_pictures, [(0, AviPicture::VideoForWindows)]);
+    let sound = remuxing(&keeping(&avi, &[1]), &avi);
+    assert_eq!(sound.filters, []);
+    assert_eq!(sound.avi_pictures, []);
+
     let lines = mux_lines(&planned(&keeping(&avi, &[0, 1]), &avi));
-    let line = "the input read by ffmpeg, failed at a B picture of stream 0";
+    let line = "the input read by ffmpeg, stream 0 through setts=pts=DTS";
     assert!(lines.iter().any(|of_mux| of_mux == line), "{lines:?}");
 
     for (format, picture, sound) in [("flv", "h264", "aac"), ("mpegts", "h264", "ac3")] {
         let film = film(format, picture, sound, 0);
-        assert_eq!(streams(&film, &[0, 1]), Vec::<u64>::new(), "{format}");
+        let other = remuxing(&keeping(&film, &[0, 1]), &film);
+        assert_eq!(other.filters, [], "{format}");
+        assert_eq!(other.avi_pictures, [], "{format}");
     }
 }
 
@@ -191,6 +228,8 @@ fn ahead_of_the_input(spec: &RemuxSpec, film: &MediaInfo) -> Vec<String> {
     let streams = [PipedStream {
         stream: 0,
         codec: None,
+        filter: None,
+        keeps_frames_ahead_of_a_keyframe: false,
     }];
     let args = matroska_pipe_args(Path::new("in"), &remuxing.input_options, &streams);
     let input = args.iter().position(|arg| arg == "-i").unwrap();
@@ -203,8 +242,8 @@ fn ahead_of_the_input(spec: &RemuxSpec, film: &MediaInfo) -> Vec<String> {
 /// ffmpeg gives a program stream's frames whose PES packets state no time
 /// the times the frames after them give, where it reads with `+genpts`.
 /// Without it, its Matroska muxer stops at the first such frame [measured,
-/// ffmpeg n8.1]. The other kinds state a time for each frame the pipe
-/// carries, and take no option
+/// ffmpeg n8.1]. The other kinds take no option. An AVI's picture takes
+/// the place of its chunk as its time through a filter of its stream
 #[test]
 fn a_program_stream_is_read_with_genpts_and_the_other_kinds_with_no_option() {
     let program_stream = film("mpeg", "mpeg2video", "ac3", 1);

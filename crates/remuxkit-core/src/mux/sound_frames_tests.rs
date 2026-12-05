@@ -346,11 +346,19 @@ fn a_truehd_unit_lasts_its_stated_words_and_a_reading_starts_at_a_major_sync() {
 fn a_dts_frame_lasts_its_stated_size_and_a_packet_holds_a_core_and_its_extensions() {
     for fsize in [95, 1005, 16_383] {
         let core = dts_core(fsize);
-        assert_one_frame(FramedCodec::Dts, &core, &format!("FSIZE {fsize}"));
+        assert_one_frame(
+            FramedCodec::Dts { cored: false },
+            &core,
+            &format!("FSIZE {fsize}"),
+        );
     }
     for (wide, fsize) in [(false, 2999), (true, 69_999)] {
         let extension = dts_extension_substream(wide, fsize);
-        assert_one_frame(FramedCodec::Dts, &extension, &format!("{wide} {fsize}"));
+        assert_one_frame(
+            FramedCodec::Dts { cored: false },
+            &extension,
+            &format!("{wide} {fsize}"),
+        );
     }
 
     // a core of 1006 bytes, 2 bytes to the boundary, and the extension
@@ -358,15 +366,49 @@ fn a_dts_frame_lasts_its_stated_size_and_a_packet_holds_a_core_and_its_extension
     let extension = dts_extension_substream(false, 2999);
     let packet = [&core[..], &[0, 0], &extension].concat();
     assert_eq!(
-        frames_in_packet(FramedCodec::Dts, &packet),
+        frames_in_packet(FramedCodec::Dts { cored: false }, &packet),
         FramesInPacket::Whole
     );
     let core = dts_core(1007);
     let packet = [core, extension].concat();
     assert_eq!(
-        frames_in_packet(FramedCodec::Dts, &packet),
+        frames_in_packet(FramedCodec::Dts { cored: false }, &packet),
         FramesInPacket::Whole
     );
+}
+
+/// Of a DTS track whose frames hold a core, extension substreams alone
+/// are no frame, behind bytes that are no frame too. A core with its
+/// extension substream is whole frames, and so are two such frames. A core
+/// behind bytes that are no frame keeps its extension substream. Of a track
+/// whose frames are extension substreams alone, one is a frame
+#[test]
+fn an_extension_substream_alone_is_no_frame_of_dts_whose_frames_hold_a_core() {
+    let cored = FramedCodec::Dts { cored: true };
+    let core = dts_core(1007);
+    let extension = dts_extension_substream(false, 2999);
+    let frame = [&core[..], &extension].concat();
+    let cases = [
+        (extension.clone(), FramesInPacket::NoFrame),
+        (extension.repeat(2), FramesInPacket::NoFrame),
+        (
+            [no_frame(40), extension.clone()].concat(),
+            FramesInPacket::NoFrame,
+        ),
+        (frame.clone(), FramesInPacket::Whole),
+        ([&extension[..], &frame].concat(), FramesInPacket::Whole),
+        (frame.repeat(2), FramesInPacket::Whole),
+        (
+            [no_frame(40), frame.clone()].concat(),
+            FramesInPacket::Part(40..40 + frame.len()),
+        ),
+    ];
+
+    for (n, (packet, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(frames_in_packet(cored, &packet), expected, "case {n}");
+    }
+    let uncored = FramedCodec::Dts { cored: false };
+    assert_eq!(frames_in_packet(uncored, &extension), FramesInPacket::Whole);
 }
 
 /// A core of 14 bits in each 16, and a little-endian core of 16 or of 14
@@ -380,11 +422,11 @@ fn a_dts_core_of_14_bits_or_little_endian_is_not_read() {
     ] {
         let frame = padded(&sync, 1006);
         assert_eq!(
-            frames_in_packet(FramedCodec::Dts, &frame),
+            frames_in_packet(FramedCodec::Dts { cored: false }, &frame),
             FramesInPacket::NotRead
         );
         let behind_bytes = [no_frame(40), frame].concat();
-        let read = frames_in_packet(FramedCodec::Dts, &behind_bytes);
+        let read = frames_in_packet(FramedCodec::Dts { cored: false }, &behind_bytes);
         assert_eq!(read, FramesInPacket::NotRead);
     }
 }
@@ -442,7 +484,7 @@ fn bytes_ahead_of_after_and_without_a_whole_frame_are_no_frame() {
     assert_eq!(read, FramesInPacket::Part(303..495));
     let tag = [&b"TAG"[..], &[0; 125]].concat();
     let tagged = [dts_core(1005), tag].concat();
-    let read = frames_in_packet(FramedCodec::Dts, &tagged);
+    let read = frames_in_packet(FramedCodec::Dts { cored: false }, &tagged);
     assert_eq!(read, FramesInPacket::Part(0..1006));
 }
 

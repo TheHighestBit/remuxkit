@@ -1,11 +1,14 @@
 #[cfg(test)]
 pub(crate) mod av1;
 mod av1_test_pattern;
+mod avi;
+mod bluray_lpcm;
 mod h264_units;
 mod matroska_hevc;
 mod mp4_boxes;
 mod mp4_edit_shapes;
 mod mp4_entries;
+mod mpeg_ps;
 mod mpeg_ts;
 mod mpeg_video;
 mod ogg_pages;
@@ -37,6 +40,10 @@ pub use av1_test_pattern::{
     AV1_PATTERN_FRAMES, AV1_PATTERN_RATE, AV1_PATTERN_SIZE, SVT_STATIC_HDR10_PARAMS,
     encode_av1_test_pattern, lossless_hevc_twin,
 };
+pub use avi::{AviChunk, AviHead, AviStream, avi, avi_with, bitmap_info_header, riff_chunk};
+pub use bluray_lpcm::{
+    BlurayLpcmLayout, LPCM_3_0, LPCM_5_1, LPCM_7_1, LPCM_MONO, LPCM_STEREO, bluray_lpcm_payload,
+};
 pub use h264_units::{
     H264_ACCESS_UNIT_DELIMITER, H264_B_SLICE, H264_END_OF_SEQUENCE, H264_END_OF_STREAM,
     H264_FILLER_DATA, H264_I_SLICE, H264_IDR_SLICE, H264_NON_IDR_SLICE, H264_P_SLICE, H264_PPS,
@@ -58,6 +65,7 @@ pub use mp4_entries::{
     alac_box, colr, dfla, dolby_vision_box, dops, enda, esds, pcmc, timed_text_entry,
     timed_text_sample, wave,
 };
+pub use mpeg_ps::{DVD_AC3, DVD_DTS, PS_PRIVATE_STREAM_1, PsStream, mpeg_ps};
 pub use mpeg_ts::{
     TS_AC3, TS_HEVC, TS_PGS, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TS_VIDEO_STREAM, TsStream,
     TsUnit, hdmv_mpeg_ts, mpeg_ts,
@@ -791,6 +799,7 @@ pub fn audio(index: u32) -> Track {
         dialnorm: None,
         first_frame: None,
         starts_with_a_frame: None,
+        bytes_ahead_of_a_frame: None,
     })
 }
 

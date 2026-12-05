@@ -77,8 +77,11 @@ mod patch_gpu_stream;
 mod piped;
 #[cfg(test)]
 mod piped_aac_tests;
+mod piped_avi;
 #[cfg(test)]
 mod piped_bare_picture_tests;
+#[cfg(test)]
+mod piped_cut_start_tests;
 mod piped_dovi;
 #[cfg(test)]
 mod piped_dovi_tests;
@@ -90,7 +93,6 @@ mod piped_lpcm;
 mod piped_ogg;
 #[cfg(test)]
 mod piped_ogg_tests;
-mod piped_picture;
 #[cfg(test)]
 mod piped_picture_tests;
 mod piped_rewritten_text;

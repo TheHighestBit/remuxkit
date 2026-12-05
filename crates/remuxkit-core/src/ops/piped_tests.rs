@@ -288,6 +288,23 @@ fn the_plans_debug_text_names_each_file_ffmpeg_reads_and_its_move() {
     );
 }
 
+/// The plan's debug text names the bitstream filter of a stream that
+/// ffmpeg reads, by the stream's index in its file
+#[test]
+fn the_plans_debug_text_names_each_streams_filter() {
+    let film = ts_film();
+    let mut job = planned(&keeping(&film, &[0, 1, 2]), std::slice::from_ref(&film));
+    let Source::Remuxed(remuxing) = &mut job.sources[0] else {
+        panic!("{:?}", job.sources[0]);
+    };
+    remuxing.filters = vec![(0, "setts=pts=DTS")];
+
+    let lines = mux_lines(&job);
+
+    let read = "the input read by ffmpeg, moved by -600000 ms, stream 0 through setts=pts=DTS";
+    assert!(lines.iter().any(|line| line == read), "{lines:?}");
+}
+
 #[test]
 fn an_enhancement_layer_in_a_track_of_its_own_keeps_its_file_off_the_pipe() {
     let mut disc = info(vec![

@@ -118,7 +118,7 @@ fn section_packet(pid: u16, table_id: u8, id: u16, body: &[u8]) -> Vec<u8> {
 }
 
 /// A PES packet of `unit` (ISO/IEC 13818-1, 2.4.3.6)
-fn pes(stream_id: u8, unit: &TsUnit) -> Vec<u8> {
+pub(super) fn pes(stream_id: u8, unit: &TsUnit) -> Vec<u8> {
     // `PTS_DTS_flags`, and each time with the four bits ahead of it
     let (flags, times) = match (unit.pts, unit.dts) {
         (Some(pts), Some(dts)) => (0b11, vec![(0b0011, pts), (0b0001, dts)]),

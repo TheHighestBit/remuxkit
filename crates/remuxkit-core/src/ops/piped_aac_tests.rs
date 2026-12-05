@@ -10,7 +10,7 @@ use muxkit::TrackFlag as EntryFlag;
 use super::graph::{anchor, mux_lines};
 use super::mux::muxes;
 use super::{Step, compile};
-use crate::mux::{Mux, Source};
+use crate::mux::{Mux, PipedStart, Source};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Track};
 use crate::spec::{
@@ -220,4 +220,45 @@ fn a_transport_stream_whose_aac_is_in_latm_keeps_mkvmerge() {
     let spec = RemuxSpec::keeping_all(&film, "in.ts", "out.mkv");
 
     assert!(!muxes(&spec, std::slice::from_ref(&film)));
+}
+
+/// A transport stream whose AAC starts inside an ADTS frame goes through
+/// the scratch file, with a filter that drops that stream's first packet.
+/// ffmpeg's Matroska muxer reads the configuration from the first packet,
+/// which holds no whole frame there, and fails [measured]. The mux learns
+/// that the packet is dropped, and that ffmpeg's stream has the frames
+/// after it a frame late [measured]. AAC that starts with a frame takes no
+/// filter
+#[test]
+fn a_transport_streams_aac_that_starts_inside_a_frame_drops_its_first_packet() {
+    for (starts_with_a_frame, dropped) in [(Some(false), true), (Some(true), false), (None, false)]
+    {
+        let mut film = ts_with_aac();
+        let Track::Audio(sound) = &mut film.tracks[1] else {
+            unreachable!();
+        };
+        sound.starts_with_a_frame = starts_with_a_frame;
+        let spec = RemuxSpec::keeping_all(&film, "in.ts", "out.mkv");
+        assert!(muxes(&spec, std::slice::from_ref(&film)));
+
+        let mux = planned(&spec, std::slice::from_ref(&film));
+
+        let Source::Remuxed(remuxing) = &mux.sources[0] else {
+            panic!("{:?}", mux.sources[0]);
+        };
+        assert!(remuxing.scratch.is_some());
+        let filters: &[(u64, &str)] = match dropped {
+            true => &[(1, r"noise=drop=eq(n\,0)")],
+            false => &[],
+        };
+        assert_eq!(remuxing.filters, filters, "{starts_with_a_frame:?}");
+        let start = match dropped {
+            true => PipedStart::InsideAFrame {
+                first_packet_dropped: true,
+            },
+            false => PipedStart::AsTheFile,
+        };
+        let aac = remuxing.sound.iter().find(|sound| sound.stream == 1);
+        assert_eq!(aac.map(|sound| sound.start), Some(start));
+    }
 }

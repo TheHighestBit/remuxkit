@@ -1,6 +1,10 @@
 use std::ops::Range;
 
-use crate::probe::{ac3_syncframe_bytes, dts_frame_bytes, starts_with_a_major_sync};
+use crate::probe::{FirstFrame, ac3_syncframe_bytes, dts_frame_bytes, starts_with_a_major_sync};
+
+/// The sync word of a DTS core of 16 bits in each 16, big-endian (ETSI TS
+/// 102 114)
+const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
 
 /// The sync words of the forms of a DTS core that are not read: the form of
 /// 14 bits in each 16, big-endian, and the 16-bit and the 14-bit forms
@@ -69,13 +73,22 @@ pub(super) enum FramedCodec {
     },
     TrueHd,
     Mlp,
-    Dts,
+    /// DTS. `cored` says that each frame of the track holds a core. A
+    /// packet of an extension substream alone then holds no frame
+    Dts {
+        cored: bool,
+    },
 }
 
 impl FramedCodec {
-    /// The codec of the CodecID `codec_id`. `None` for a codec whose frames
-    /// are not read
-    pub(super) fn of_codec_id(codec_id: &[u8]) -> Option<FramedCodec> {
+    /// The codec of a track of the CodecID `codec_id`, whose first frame's
+    /// header the probe read as `first_frame`. A DTS track whose first
+    /// frames held a core has a header of it. `None` for a codec whose
+    /// frames are not read
+    pub(super) fn of_track(
+        codec_id: &[u8],
+        first_frame: Option<FirstFrame>,
+    ) -> Option<FramedCodec> {
         match codec_id {
             b"A_AC3" => Some(FramedCodec::Ac3),
             b"A_EAC3" => Some(FramedCodec::Eac3),
@@ -84,7 +97,9 @@ impl FramedCodec {
             b"A_MPEG/L3" => Some(FramedCodec::MpegAudio { layer: 3 }),
             b"A_TRUEHD" => Some(FramedCodec::TrueHd),
             b"A_MLP" => Some(FramedCodec::Mlp),
-            b"A_DTS" => Some(FramedCodec::Dts),
+            b"A_DTS" => Some(FramedCodec::Dts {
+                cored: first_frame.is_some(),
+            }),
             _ => None,
         }
     }
@@ -99,7 +114,7 @@ impl FramedCodec {
             FramedCodec::MpegAudio { .. } => "MP3",
             FramedCodec::TrueHd => "TrueHD",
             FramedCodec::Mlp => "MLP",
-            FramedCodec::Dts => "DTS",
+            FramedCodec::Dts { .. } => "DTS",
         }
     }
 }
@@ -127,6 +142,42 @@ enum Start {
     Nothing,
 }
 
+/// Where the whole frames of `packet`, a packet of `codec`, lie
+/// (`whole_frames_in_packet`).
+///
+/// Of a DTS track whose frames hold a core, whole frames without a core
+/// are no frame. ffmpeg's stream of a Blu-ray file cut at a packet of the
+/// stream starts with an extension substream alone [measured]. ffmpeg's
+/// decoder refuses such a packet: "Residual encoded channels are present
+/// without core" [measured]. mkvmerge writes it as a block [measured]
+pub(super) fn frames_in_packet(codec: FramedCodec, packet: &[u8]) -> FramesInPacket {
+    let found = whole_frames_in_packet(codec, packet);
+    let frames = match &found {
+        FramesInPacket::Whole => packet,
+        FramesInPacket::Part(frames) => &packet[frames.clone()],
+        FramesInPacket::NoFrame | FramesInPacket::NotRead => return found,
+    };
+
+    match codec == (FramedCodec::Dts { cored: true }) && !holds_a_dts_core(frames) {
+        true => FramesInPacket::NoFrame,
+        false => found,
+    }
+}
+
+/// Whether one of the DTS frames that lie end to end in `frames` is a core
+fn holds_a_dts_core(frames: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(bytes) = dts_frame_bytes(&frames[at..]).filter(|bytes| *bytes > 0) {
+        if frames[at..].starts_with(&DTS_CORE_SYNC) {
+            return true;
+        }
+
+        at = (at + bytes).min(frames.len());
+    }
+
+    false
+}
+
 /// Where the whole frames of `packet`, a packet of `codec`, lie.
 ///
 /// A packet that starts with a whole frame keeps the frames that follow it
@@ -138,7 +189,7 @@ enum Start {
 /// syncword in bytes that are no frame starts a reading too. A TrueHD or
 /// MLP access unit states its length and no sync word. A reading of TrueHD
 /// or MLP starts only at a unit that has a major sync
-pub(super) fn frames_in_packet(codec: FramedCodec, packet: &[u8]) -> FramesInPacket {
+fn whole_frames_in_packet(codec: FramedCodec, packet: &[u8]) -> FramesInPacket {
     let first_frames_end = match frame_at(codec, packet) {
         Start::NotRead => return FramesInPacket::NotRead,
         Start::Frame(_) => end_of_whole_frames(codec, packet, 0),
@@ -211,7 +262,7 @@ fn frame_at(codec: FramedCodec, bytes: &[u8]) -> Start {
         FramedCodec::Ac3 | FramedCodec::Eac3 => ac3_syncframe_bytes(bytes),
         FramedCodec::MpegAudio { layer } => return mpeg_audio_frame_at(bytes, layer),
         FramedCodec::TrueHd | FramedCodec::Mlp => access_unit_bytes(bytes),
-        FramedCodec::Dts => {
+        FramedCodec::Dts { .. } => {
             let not_read = |sync: &[u8; 4]| bytes.starts_with(sync);
             if DTS_CORES_NOT_READ.iter().any(not_read) {
                 return Start::NotRead;

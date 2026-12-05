@@ -11,6 +11,12 @@ pub(crate) struct PipedStream {
     /// The codec ffmpeg writes it in. `None` for the stream as the file
     /// has it
     pub(crate) codec: Option<&'static str>,
+    /// The bitstream filter ffmpeg puts each of its packets through. `None`
+    /// for none
+    pub(crate) filter: Option<&'static str>,
+    /// Whether ffmpeg's stream copy keeps the frames ahead of the stream's
+    /// first keyframe (`-copyinkf`). Without it they are left out
+    pub(crate) keeps_frames_ahead_of_a_keyframe: bool,
 }
 
 /// The arguments that write `streams` of `input` as one Matroska stream on
@@ -22,6 +28,9 @@ pub(crate) struct PipedStream {
 ///
 /// Each stream is mapped by its index. `-map 0` would take a stream of
 /// data too, and one fails the Matroska muxer.
+///
+/// A stream's codec, its bitstream filter and `-copyinkf` name it by its
+/// place among the mapped streams.
 ///
 /// ffmpeg's Matroska muxer moves every track later once a time lies before
 /// 0. `-avoid_negative_ts disabled` keeps it from that.
@@ -43,6 +52,12 @@ pub(crate) fn matroska_pipe_args(
     for (place, piped) in streams.iter().enumerate() {
         if let Some(codec) = piped.codec {
             args.extend([format!("-c:{place}").into(), codec.into()]);
+        }
+        if let Some(filter) = piped.filter {
+            args.extend([format!("-bsf:{place}").into(), filter.into()]);
+        }
+        if piped.keeps_frames_ahead_of_a_keyframe {
+            args.push(format!("-copyinkf:{place}").into());
         }
     }
 
@@ -96,10 +111,14 @@ mod tests {
             PipedStream {
                 stream: 4,
                 codec: None,
+                filter: None,
+                keeps_frames_ahead_of_a_keyframe: false,
             },
             PipedStream {
                 stream: 1,
                 codec: Some("srt"),
+                filter: None,
+                keeps_frames_ahead_of_a_keyframe: false,
             },
         ];
         let options = ["-fflags".to_owned(), "+genpts".to_owned()];
@@ -117,5 +136,37 @@ mod tests {
         let copy = args.iter().position(|arg| arg == "-c").unwrap();
         assert_eq!(args[copy..copy + 4], ["-c", "copy", "-c:1", "srt"]);
         assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+    }
+
+    /// ffmpeg's `-bsf` and `-copyinkf` are output options, and name an output
+    /// stream by its place among the mapped ones (ffmpeg's manual, "Stream
+    /// specifiers")
+    #[test]
+    fn a_filter_names_its_mapped_stream_and_stands_with_the_outputs_options() {
+        let streams = [
+            PipedStream {
+                stream: 2,
+                codec: None,
+                filter: None,
+                keeps_frames_ahead_of_a_keyframe: false,
+            },
+            PipedStream {
+                stream: 0,
+                codec: None,
+                filter: Some("setts=pts=DTS"),
+                keeps_frames_ahead_of_a_keyframe: true,
+            },
+        ];
+        let args = text(&matroska_pipe_args(Path::new("a.avi"), &[], &streams));
+
+        let filter = args.iter().position(|arg| arg == "-bsf:1").unwrap();
+        assert_eq!(args[filter + 1], "setts=pts=DTS");
+        assert!(filter > args.iter().position(|arg| arg == "-i").unwrap());
+        assert_eq!(args.iter().filter(|arg| arg.starts_with("-bsf")).count(), 1);
+        let kept: Vec<&String> = args
+            .iter()
+            .filter(|arg| arg.starts_with("-copyinkf"))
+            .collect();
+        assert_eq!(kept, ["-copyinkf:1"]);
     }
 }

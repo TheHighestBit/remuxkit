@@ -2163,11 +2163,12 @@ async fn a_subrip_file_in_windows_1252_is_written_by_the_muxer_in_utf8_and_verif
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An AVI file goes through ffmpeg's pipe into remuxkit's muxer. Its
-/// picture has no B frames, so each frame is shown at the place its chunk
-/// has among the picture's: two seconds at 25 frames a second
+/// An AVI file with B pictures goes through ffmpeg's pipe into remuxkit's
+/// muxer. Its picture of MPEG-4 part 2 is a track of Video for Windows,
+/// each frame at the place its chunk has among the picture's, as mkvmerge
+/// writes it: two seconds at 25 frames a second
 #[tokio::test]
-async fn an_avi_file_is_written_by_the_muxer_and_verifies() {
+async fn an_avi_file_with_b_pictures_is_written_by_the_muxer_and_verifies() {
     use std::time::Duration;
 
     use muxkit::MatroskaFile;
@@ -2183,7 +2184,7 @@ async fn an_avi_file_is_written_by_the_muxer_and_verifies() {
         &dir,
         "in.avi",
         &[
-            "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", tone, "-c:v", "mpeg4", "-bf", "0",
+            "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", tone, "-c:v", "mpeg4", "-bf", "2",
             "-c:a", "ac3", "-f", "avi",
         ],
     );
@@ -2213,6 +2214,10 @@ async fn an_avi_file_is_written_by_the_muxer_and_verifies() {
     let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
     let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
     assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let codec_id = written.tracks()[0]
+        .child(muxkit::id::CODEC_ID)
+        .map(<[u8]>::to_vec);
+    assert_eq!(codec_id.as_deref(), Some(&b"V_MS/VFW/FOURCC"[..]));
     let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
     while let Some((number, packet)) = written.next_packet().unwrap() {
         times[(number - 1) as usize].push(packet.time);
@@ -2406,13 +2411,14 @@ async fn bytes_of_an_ac3_file_that_hold_no_frame_are_left_out_as_mkvmerge_leaves
 }
 
 /// An AVI file of three seconds of H.264 without B frames joined to a
-/// second with them. ffprobe tells the picture's order by its first
-/// headers, which have no B frames, and the plan gives the file to
-/// remuxkit's muxer. The read fails by name at the first B picture, which
-/// `trace_headers` finds in the 78th packet (`tests/fixtures/README.md`)
+/// second with them goes through ffmpeg's pipe into remuxkit's muxer, and
+/// verifies. Its 100 frames each take the place of a chunk, by the order
+/// they are shown in: 40 ms apart from 0 when sorted by time
 #[tokio::test]
-async fn an_avi_with_b_frames_after_frames_without_them_fails_by_name() {
-    use remuxkit_core::job::JobError;
+async fn an_avi_with_b_frames_after_frames_without_them_is_written_by_the_muxer() {
+    use std::time::Duration;
+
+    use muxkit::MatroskaFile;
 
     let Some(tools) = available().await else {
         return;
@@ -2424,22 +2430,36 @@ async fn an_avi_with_b_frames_after_frames_without_them_fails_by_name() {
     std::fs::copy(fixture, &input).unwrap();
     let info = probe::probe_with(&tools, &input).await.unwrap();
     assert_eq!(info.container.format.as_deref(), Some("avi"));
-    let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.mkv"));
+    let output = dir.join("out.mkv");
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
 
-    let mut running = job::run(&tools, &spec);
-    let mut events = Vec::new();
-    while let Some(event) = running.events.recv().await {
-        events.push(event);
-    }
+    let report = job::run(&tools, &spec).wait().await.unwrap();
 
-    assert_eq!(steps_announced(&events), [0], "the muxer's step");
-    match running.wait().await {
-        Err(Error::Job(JobError::Mux { errors })) => {
-            let named = |error: &String| error.contains("packet 78") && error.contains("B picture");
-            assert!(errors.iter().any(named), "{errors:?}");
-        }
-        other => panic!("{other:?}"),
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+    let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
+    let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
+    assert!(muxing_app.starts_with("muxkit "), "{muxing_app}");
+    let mut times = Vec::new();
+    while let Some((_, packet)) = written.next_packet().unwrap() {
+        times.push(packet.time);
     }
+    let decoded_order = times.windows(2).any(|pair| pair[1] < pair[0]);
+    assert!(
+        decoded_order,
+        "the B pictures go out ahead of the frames shown before them"
+    );
+    times.sort();
+    let frames: Vec<Duration> = (0..100).map(|n| Duration::from_millis(40 * n)).collect();
+    assert_eq!(times, frames);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

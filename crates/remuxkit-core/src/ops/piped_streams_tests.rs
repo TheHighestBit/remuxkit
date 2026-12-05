@@ -61,7 +61,7 @@ fn remuxing(file: &MediaInfo) -> Remuxing {
     });
 
     match mux.expect("the muxer writes the output").sources.remove(0) {
-        Source::Remuxed(remuxing) => remuxing,
+        Source::Remuxed(remuxing) => *remuxing,
         other => panic!("{other:?}"),
     }
 }
@@ -79,12 +79,12 @@ fn a_transport_stream_with_vc1_goes_to_the_muxer() {
     assert_eq!(remuxing(&film).codecs, Vec::new());
 }
 
-/// ffmpeg's decoder of a Blu-ray's LPCM gives 16 bits as `s16`, and 20 or
-/// 24 bits as `s32` (`libavcodec/pcm-bluray.c`). The pipe writes 16 bits
-/// with the `pcm_s16le` encoder, and copies every other stream. The bundle
-/// has no encoder of 24 bits, so such a track keeps mkvmerge
+/// ffmpeg's decoder of a Blu-ray's LPCM gives 16 bits as `s16`, and 24 bits
+/// as `s32` (`libavcodec/pcm-bluray.c`). The pipe writes 16 bits with the
+/// `pcm_s16le` encoder and 24 bits with `pcm_s24le`, and copies every other
+/// stream. A track whose sample format ffprobe did not read keeps mkvmerge
 #[test]
-fn bluray_lpcm_of_16_bits_goes_to_the_muxer_as_pcm_and_of_24_bits_keeps_mkvmerge() {
+fn bluray_lpcm_of_16_or_24_bits_goes_to_the_muxer_as_pcm_of_its_bits() {
     let film = |sample_format: &str| {
         transport_stream(vec![
             printed(video(0), "h264", &[]),
@@ -93,16 +93,12 @@ fn bluray_lpcm_of_16_bits_goes_to_the_muxer_as_pcm_and_of_24_bits_keeps_mkvmerge
         ])
     };
 
-    let sixteen = film("s16");
-    assert!(muxes(
-        &keeping_all(&sixteen),
-        std::slice::from_ref(&sixteen)
-    ));
-    assert_eq!(remuxing(&sixteen).codecs, [(1, "pcm_s16le")]);
+    for (sample_format, encoder) in [("s16", "pcm_s16le"), ("s32", "pcm_s24le")] {
+        let file = film(sample_format);
+        assert!(muxes(&keeping_all(&file), std::slice::from_ref(&file)));
+        assert_eq!(remuxing(&file).codecs, [(1, encoder)]);
+    }
 
-    let twenty_four = film("s32");
-    assert!(!muxes(
-        &keeping_all(&twenty_four),
-        std::slice::from_ref(&twenty_four)
-    ));
+    let unread = film("unknown");
+    assert!(!muxes(&keeping_all(&unread), std::slice::from_ref(&unread)));
 }

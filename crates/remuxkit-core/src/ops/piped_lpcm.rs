@@ -7,10 +7,9 @@ const BLURAY_LPCM: &str = "pcm_bluray";
 
 /// The encoder that writes a Blu-ray's LPCM as PCM, by the sample format
 /// its decoder gives, as ffprobe names it. The decoder gives 16 bits as
-/// `s16`, and 20 or 24 bits as `s32` (`libavcodec/pcm-bluray.c`)
-// TODO: ("s32", "pcm_s24le") for 20 and 24 bits, once the bundle has the
-// encoder (question 31)
-const ENCODERS: [(&str, &str); 1] = [("s16", "pcm_s16le")];
+/// `s16`, and 24 bits as `s32` in their top 24 bits. It decodes no LPCM of
+/// 20 bits (`libavcodec/pcm-bluray.c`)
+const ENCODERS: [(&str, &str); 2] = [("s16", "pcm_s16le"), ("s32", "pcm_s24le")];
 
 /// The encoder that writes `common`, a Blu-ray's LPCM, as PCM. `None` for a
 /// track of another codec, and for LPCM of a sample format that no encoder

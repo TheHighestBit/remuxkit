@@ -1410,6 +1410,11 @@ pub struct AudioTrack {
     /// whole frame of its codec. `None` where it read none
     #[serde(skip)]
     pub starts_with_a_frame: Option<bool>,
+    /// The bytes ahead of the track's first frame in the file, which
+    /// ffmpeg's parser drops. Read for DTS of a program stream alone.
+    /// `None` where the probe read none
+    #[serde(skip)]
+    pub bytes_ahead_of_a_frame: Option<u64>,
 }
 
 /// What the header of an audio track's first frame says of its frames

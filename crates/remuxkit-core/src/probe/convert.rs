@@ -449,6 +449,7 @@ impl From<RawStream> for Track {
                 dialnorm: None,          // from the first frames, attached later
                 first_frame: None,       // from the first frames, attached later
                 starts_with_a_frame: None, // from the first frames, attached later
+                bytes_ahead_of_a_frame: None, // from the first packets, read later
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {

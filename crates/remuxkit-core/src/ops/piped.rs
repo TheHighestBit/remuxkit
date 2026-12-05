@@ -1,12 +1,14 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 
+use super::piped_avi::{avi_filters, avi_picture_carried, avi_pictures};
 use super::piped_dovi::{needs_a_record_not_made, records_made_of_rpus};
 use super::piped_lpcm::{lpcm_encoders, lpcm_without_an_encoder};
 use super::piped_ogg::ogg_file_carried;
-use super::piped_picture::{carried_in_decode_order, shown_in_decode_order};
 use super::piped_rewritten_text::ssa_events_cannot_be_put_in_ffmpegs_order;
-use super::piped_sound::{frames_countable, sound_of, starts_without_a_frame};
+use super::piped_sound::{
+    first_packets_dropped, frames_countable, sound_of, starts_without_a_frame,
+};
 use super::piped_subtitles::piped_subtitles;
 use crate::mux::{PipedClock, Remuxing};
 use crate::probe::{EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member};
@@ -29,9 +31,6 @@ struct PipedKind {
     /// Each sound frame of such a file lies at its count of frames from 0,
     /// as mkvmerge times a file of sound alone
     keeps_its_times: bool,
-    /// The codecs of the picture tracks the pipe carries only where each
-    /// frame is shown in the order it is decoded in
-    codecs_in_decode_order: &'static [&'static str],
     /// ffmpeg's options for the read of the file
     input_options: &'static [&'static str],
     /// The clock of the file's times
@@ -49,7 +48,6 @@ impl PipedKind {
             format,
             codecs,
             keeps_its_times: false,
-            codecs_in_decode_order: &[],
             input_options: &[],
             clock: PipedClock::Own,
             bare_mpeg_video: false,
@@ -146,17 +144,12 @@ const KINDS: &[PipedKind] = &[
     PipedKind {
         input_options: &["-fflags", "+genpts"],
         clock: PipedClock::ProgramStream,
-        ..PipedKind::moved("mpeg", &["mpeg2video", "mpeg1video", "ac3", "mp2"])
+        ..PipedKind::moved("mpeg", &["mpeg2video", "mpeg1video", "ac3", "mp2", "dts"])
     },
-    // An AVI file gives each frame the time it is decoded at. With `+genpts`
-    // ffmpeg puts frames of a packed MPEG-4 bitstream 40 ms off, and gives
-    // H.264's frames their decode times. A picture whose frames are shown in
-    // the order they are decoded in needs no option
+    // An AVI file gives each frame the place of its chunk. The read keeps
+    // that place as the frame's time, as mkvmerge does (`piped_avi`)
     // TODO: MPEG-2 and MP2, each once a test carries it
-    PipedKind {
-        codecs_in_decode_order: &["mpeg4", "h264"],
-        ..PipedKind::moved("avi", &["ac3", "mp3"])
-    },
+    PipedKind::moved("avi", &["ac3", "mp3", "mpeg4", "h264"]),
     // TODO: VP6, of which no file was at hand
     PipedKind::moved("flv", &["h264", "aac", "mp3", "flv1"]),
     // The read times a bare stream's frames by their headers. ffmpeg's
@@ -301,10 +294,7 @@ pub(super) fn carries_file(probe: &MediaInfo) -> bool {
 pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
     let codec = common.codec.as_str();
     let starts_from_0 = common.start_secs.is_none_or(|start| start >= 0.0);
-    let carried = |kind: &PipedKind| {
-        let in_decode_order = kind.codecs_in_decode_order.contains(&codec);
-        kind.codecs.contains(&codec) || (in_decode_order && shown_in_decode_order(common))
-    };
+    let carried = |kind: &PipedKind| kind.codecs.contains(&codec);
     // each frame of a file that keeps its times lies at its count of frames
     let counted = kind_of(probe).is_some_and(|kind| kind.keeps_its_times);
     let countable = !counted || frames_countable(probe, common);
@@ -314,6 +304,7 @@ pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
         && countable
         && !starts_without_a_frame(probe, common)
         && !lpcm_without_an_encoder(common)
+        && avi_picture_carried(probe, common)
 }
 
 /// `ticks` of `num`/`den` seconds each in whole milliseconds, to the
@@ -404,14 +395,15 @@ pub(super) fn remuxing(
     let nanos = |secs: f64| (secs * NANOS_PER_SECOND) as u64;
     let counted = kind_of(probe).is_some_and(|kind| kind.keeps_its_times);
     let options = kind_of(probe).map_or(&[][..], |kind| kind.input_options);
-    let in_decode_order = kind_of(probe).map_or_else(Vec::new, |kind| {
-        carried_in_decode_order(spec, probe, source, kind.codecs_in_decode_order)
-    });
 
     Remuxing {
         path: path.to_owned(),
         input_options: options.iter().map(|option| (*option).to_owned()).collect(),
         codecs: lpcm_encoders(spec, probe, source),
+        filters: avi_filters(spec, probe, source)
+            .into_iter()
+            .chain(first_packets_dropped(spec, probe, source))
+            .collect(),
         moved_nanos: moved_nanos(spec, probe, source),
         starts_nanos: nanos(starts),
         ends_nanos: lasts.map(|lasts| nanos(starts + lasts)),
@@ -420,7 +412,7 @@ pub(super) fn remuxing(
         scratch: None,
         dolby_vision: records_made_of_rpus(spec, probe, source),
         clock: kind_of(probe).map_or(PipedClock::Own, |kind| kind.clock),
-        in_decode_order,
+        avi_pictures: avi_pictures(spec, probe, source),
         text_copy: None,
         bare_mpeg_video: kind_of(probe).is_some_and(|kind| kind.bare_mpeg_video),
         ogg_packets: container.ogg.and_then(|ogg| NonZeroU64::new(ogg.packets)),

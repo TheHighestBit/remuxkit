@@ -16,11 +16,12 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const COUNTED_FROM_0_WITHIN: Duration = Duration::from_millis(1);
 
 /// How far the time of later PCM may lie from the end of the PCM before it
-/// for the count of samples to go on. ffmpeg's stream has whole
-/// milliseconds, so a time lies up to half of one off the exact count. PCM
-/// further off may lie more than 1 ms off in the source. mkvmerge counts
-/// anew from such PCM (`src/output/p_pcm.cpp`)
-const COUNTED_ON_WITHIN: Duration = Duration::from_micros(500);
+/// for the count of samples to go on. mkvmerge counts on where the source's
+/// time lies 1 ms or less from its count, and counts anew from PCM further
+/// off (`src/output/p_pcm.cpp`) [measured]. ffmpeg's stream rounds a time
+/// to a whole millisecond, so a time 1 ms off in the source lies up to
+/// 1.5 ms off in it
+const COUNTED_ON_WITHIN: Duration = Duration::from_micros(1500);
 
 /// How far the pipe's next packet may lie past the end of the blocks a
 /// track of PCM has given, while the PCM the track holds waits for a whole
@@ -80,18 +81,33 @@ impl PcmBlocks {
         self.ended_short |= holds && time > ends + HELD_BEHIND_AT_MOST;
     }
 
+    /// Gives the PCM held as a short block next, where `time`, the time of
+    /// the track's next PCM, lies more than `COUNTED_ON_WITHIN` after the
+    /// end of the PCM held. That PCM then counts anew (`time_next`). Gives
+    /// whether the block ends so. mkvmerge ends the block before a gap so
+    /// [measured]
+    pub(super) fn end_before_a_gap(&mut self, time: Duration) -> bool {
+        let held = (self.held.len() - self.given_bytes) / self.sample_bytes;
+        let ends = Duration::from_nanos(self.nanos(self.given + held as u64));
+        let gap = self.timed && held > 0 && time > ends + COUNTED_ON_WITHIN;
+        self.ended_short |= gap;
+
+        gap
+    }
+
     /// Takes `time` as the start of the PCM that `take` takes next.
     ///
-    /// The track's first PCM starts the count of its samples at `time`,
-    /// where `time` lies more than 1 ms after 0. mkvmerge counts so. It
-    /// takes the samples of `time`, cut down to a whole one, and starts each
-    /// block from them (`src/output/p_pcm.cpp`).
+    /// PCM that comes where none is held starts the count of the track's
+    /// samples at `time` where `time` lies off the end of the blocks given:
+    /// by more than 1 ms for the track's first PCM, and after a gap by more
+    /// than `COUNTED_ON_WITHIN`. mkvmerge counts so. It takes the samples of
+    /// `time`, cut down to a whole one, and starts each block from them
+    /// (`src/output/p_pcm.cpp`).
     ///
-    /// Later PCM goes on with the count. `Err` holds how far off it lies,
-    /// where that is more than half a millisecond from the end of the PCM
-    /// before it (`COUNTED_ON_WITHIN`). mkvmerge counts anew from PCM more
-    /// than 1 ms off, and ends the block before it short
-    // TODO: count anew after a gap in PCM, as mkvmerge does
+    /// Other PCM goes on with the count. `Err` holds how far off it lies,
+    /// where that is more than `COUNTED_ON_WITHIN` from the end of the PCM
+    /// before it. Such PCM overlaps the PCM before it, or follows a gap with
+    /// PCM held (`end_before_a_gap`)
     pub(super) fn time_next(&mut self, time: Duration) -> Result<(), Duration> {
         let held = ((self.held.len() - self.given_bytes) / self.sample_bytes) as u64;
         let ends = Duration::from_nanos(self.nanos(self.given + held));
@@ -105,7 +121,7 @@ impl PcmBlocks {
         if off <= within {
             return Ok(());
         }
-        if !first {
+        if !first && (time < ends || held > 0) {
             return Err(off);
         }
 

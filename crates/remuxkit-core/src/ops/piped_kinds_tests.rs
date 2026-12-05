@@ -65,7 +65,7 @@ fn remuxing(file: &MediaInfo) -> Remuxing {
     });
 
     match mux.expect("the muxer writes the output").sources.remove(0) {
-        Source::Remuxed(remuxing) => remuxing,
+        Source::Remuxed(remuxing) => *remuxing,
         other => panic!("{other:?}"),
     }
 }

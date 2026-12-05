@@ -8,8 +8,9 @@ use std::time::Duration;
 use muxkit::ebml::{children, read_uint, write_element, write_uint};
 use muxkit::{BlockAdditionMapping, EntryEdits, TrackEntry, id};
 
-use super::piped::{AskedOfPipe, PipedFile};
+use super::piped::PipedFile;
 use super::piped_entry::as_the_output_takes_it;
+use super::remuxing::AskedOfPipe;
 use super::tests::{output, run};
 use super::{Mux, MuxError, MuxedTrack, PipedClock, Remuxing, Source, mux};
 use crate::spec::{Edit, TrackSync};
@@ -88,6 +89,7 @@ pub(super) fn piped_job(path: PathBuf, moved_nanos: i64, streams: &[u64]) -> Mux
         path,
         input_options: Vec::new(),
         codecs: Vec::new(),
+        filters: Vec::new(),
         moved_nanos,
         starts_nanos: 0,
         ends_nanos: None,
@@ -96,7 +98,7 @@ pub(super) fn piped_job(path: PathBuf, moved_nanos: i64, streams: &[u64]) -> Mux
         scratch: None,
         dolby_vision: Vec::new(),
         clock: PipedClock::TransportStream,
-        in_decode_order: Vec::new(),
+        avi_pictures: Vec::new(),
         text_copy: None,
         bare_mpeg_video: false,
         ogg_packets: None,
@@ -104,7 +106,7 @@ pub(super) fn piped_job(path: PathBuf, moved_nanos: i64, streams: &[u64]) -> Mux
     let tracks = streams.iter().enumerate();
 
     Mux {
-        sources: vec![Source::Remuxed(remuxing)],
+        sources: vec![Source::Remuxed(Box::new(remuxing))],
         output,
         webm: false,
         tracks: tracks
@@ -189,6 +191,31 @@ fn the_tracks_of_a_piped_file_go_out_at_the_files_times_under_the_move() {
     };
     assert_eq!(of_track(&job, 1), timed(Duration::ZERO));
     assert_eq!(of_track(&job, 2), timed(Duration::from_millis(100)));
+}
+
+/// A stream's bitstream filter takes that stream's packets alone on their
+/// way into the pipe. `setts` with `ts=TS+9000` puts each packet 9000
+/// ticks of the file's 90 kHz clock later (ffmpeg's manual, "setts")
+#[test]
+fn a_streams_filter_takes_its_packets_and_no_other_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, frames) = two_track_ts(dir.path());
+    let mut job = piped_job(path, -10_000_000_000, &[0, 1]);
+    let Source::Remuxed(remuxing) = &mut job.sources[0] else {
+        panic!("{:?}", job.sources[0]);
+    };
+    remuxing.filters = vec![(1, "setts=ts=TS+9000")];
+
+    assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+
+    let timed = |start: Duration| -> Vec<(Duration, Vec<u8>)> {
+        let frames = frames.iter().enumerate();
+        frames
+            .map(|(n, frame)| (start + AC3_FRAME * n as u32, frame.clone()))
+            .collect()
+    };
+    assert_eq!(of_track(&job, 1), timed(Duration::ZERO));
+    assert_eq!(of_track(&job, 2), timed(Duration::from_millis(200)));
 }
 
 #[test]
@@ -741,6 +768,7 @@ fn a_piped_read_names_the_stream_of_the_packet_it_gives_next() {
         path,
         input_options: Vec::new(),
         codecs: Vec::new(),
+        filters: Vec::new(),
         moved_nanos: 0,
         starts_nanos: 0,
         ends_nanos: None,
@@ -749,7 +777,7 @@ fn a_piped_read_names_the_stream_of_the_packet_it_gives_next() {
         scratch: None,
         dolby_vision: Vec::new(),
         clock: PipedClock::TransportStream,
-        in_decode_order: Vec::new(),
+        avi_pictures: Vec::new(),
         text_copy: None,
         bare_mpeg_video: false,
         ogg_packets: None,

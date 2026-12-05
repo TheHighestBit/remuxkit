@@ -13,6 +13,7 @@ use std::path::Path;
 use bitstream_io::{BigEndian, BitRead, BitReader};
 
 use super::types::{ExtendedSurround, FirstFrame, MediaInfo, SpatialAudio};
+use crate::mux::adts_frame_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudioFactsCodec {
@@ -21,6 +22,8 @@ pub(crate) enum AudioFactsCodec {
     TrueHd,
     Dts,
     WavPack,
+    /// AAC in ADTS, of which only the start is read
+    Aac,
 }
 
 impl AudioFactsCodec {
@@ -32,6 +35,7 @@ impl AudioFactsCodec {
             "truehd" => Some(AudioFactsCodec::TrueHd),
             "dts" => Some(AudioFactsCodec::Dts),
             "wavpack" => Some(AudioFactsCodec::WavPack),
+            "aac" => Some(AudioFactsCodec::Aac),
             _ => None,
         }
     }
@@ -44,6 +48,7 @@ impl AudioFactsCodec {
             AudioFactsCodec::TrueHd => "truehd",
             AudioFactsCodec::Dts => "dts",
             AudioFactsCodec::WavPack => "wavpack",
+            AudioFactsCodec::Aac => "aac",
         }
     }
 }
@@ -73,6 +78,11 @@ pub(crate) fn read_audio_facts(codec: AudioFactsCodec, frames: &[u8]) -> AudioFa
         AudioFactsCodec::TrueHd => truehd::read_truehd_facts(frames),
         AudioFactsCodec::Dts => dts::read_dts_facts(frames),
         AudioFactsCodec::WavPack => wavpack::read_wavpack_facts(frames),
+        AudioFactsCodec::Aac => AudioFacts {
+            starts_with_a_frame: adts_frame_bytes(frames)
+                .is_some_and(|bytes| bytes <= frames.len()),
+            ..AudioFacts::default()
+        },
     }
 }
 
@@ -423,6 +433,45 @@ mod tests {
         let cut = |codec, frames: &[u8]| read_audio_facts(codec, &frames[..100]);
         assert!(!cut(AudioFactsCodec::Ac3, AC3_STEREO).starts_with_a_frame);
         assert!(!cut(AudioFactsCodec::Dts, DTS_HD_MA).starts_with_a_frame);
+    }
+
+    /// An ADTS frame of `length` bytes: a header without a CRC that states
+    /// AAC LC at 48 kHz in stereo, then zeros (ISO/IEC 13818-7, 6.2)
+    fn adts_frame(length: usize) -> Vec<u8> {
+        let mut frame = vec![
+            0xFF,
+            0xF1,
+            0x4C,
+            0x80 | (length >> 11) as u8,
+            (length >> 3) as u8,
+            ((length & 7) << 5) as u8 | 0x1F,
+            0xFC,
+        ];
+        frame.resize(length, 0);
+
+        frame
+    }
+
+    /// AAC in ADTS starts with a whole frame where its bytes start with a
+    /// header whose frame they hold whole. They do not behind bytes that are
+    /// no frame, from a frame's second byte, nor where the first frame is
+    /// cut short
+    #[test]
+    fn says_whether_aac_in_adts_starts_with_a_whole_frame() {
+        let frames = [adts_frame(200), adts_frame(300)].concat();
+        let starts = |bytes: &[u8]| read_audio_facts(AudioFactsCodec::Aac, bytes);
+
+        assert_eq!(
+            starts(&frames),
+            AudioFacts {
+                starts_with_a_frame: true,
+                ..AudioFacts::default()
+            }
+        );
+        let ahead = [&b"no frame here, ".repeat(10)[..], &frames].concat();
+        assert!(!starts(&ahead).starts_with_a_frame);
+        assert!(!starts(&frames[1..]).starts_with_a_frame);
+        assert!(!starts(&frames[..150]).starts_with_a_frame);
     }
 
     /// A programme of a bed and objects, as an Atmos stream with a 5.1 bed

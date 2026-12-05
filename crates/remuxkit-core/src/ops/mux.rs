@@ -563,7 +563,7 @@ pub(crate) fn add(
 
     let kind_of = |(source, path): (usize, &Path)| match context.sources.get(source) {
         Some(probe) if piped::carries_file(probe) => {
-            Source::Remuxed(piped::remuxing(spec, probe, source, path))
+            Source::Remuxed(Box::new(piped::remuxing(spec, probe, source, path)))
         }
         Some(probe) if probe.container.is_mp4() => Source::Mp4(path.to_owned()),
         Some(probe) if adts::reads_file(probe) => Source::Adts(path.to_owned()),

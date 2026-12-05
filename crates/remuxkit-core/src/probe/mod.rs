@@ -10,6 +10,7 @@ pub mod display;
 #[cfg(test)]
 mod end_tag_bytes_tests;
 mod ffprobe_object;
+mod first_packets;
 mod level;
 mod matroska_identity;
 mod mkvmerge_codecs;
@@ -64,6 +65,7 @@ pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
+use first_packets::read_first_packets;
 use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
 use mpeg_video_start::read_mpeg_video_start;
 pub(crate) use ogg_comments::{Comment, comments_of_header};
@@ -113,10 +115,14 @@ const UNFINISHED_READ: &str = "the read did not finish";
 ///   video track has no frame to stop the read of the first frame at. That
 ///   read is stopped once ffprobe tells the tracks.
 /// - Then, beside each other: the first frames of each AC-3, E-AC-3,
-///   TrueHD and DTS track, the first frame of each further video track,
-///   and the start of each video track (`read_track_starts`). An MP4 video
-///   track whose first frame is not of the reader's first block is read
-///   once more there, without its edit list (`first_kept_frame`).
+///   TrueHD and DTS track and of a transport stream's AAC, the first frame
+///   of each further video track, and the start of each video track
+///   (`read_track_starts`). An MP4 video track whose first frame is not of
+///   the reader's first block is read once more there, without its edit
+///   list (`first_kept_frame`).
+/// - A Blu-ray LPCM track that ffmpeg does not decode is read for the bits
+///   of its samples, and a DTS track of a program stream for the bytes
+///   ahead of its first frame (`read_first_packets`).
 /// - An IVF file's frame times give its length and its bit rate.
 /// - A file of text subtitles is read for how its text is encoded, and a
 ///   script for the order of its events' fields. Both are read for what
@@ -174,7 +180,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     let writing_app = writing_app(container_read.as_ref());
     let mut info = parse(&metadata, writing_app).map_err(|e| e.at(input))?;
     let mp4_starts = attach_container_read(&mut info, container_read);
-    let audio_tracks = audio_fact_tracks(&info.tracks);
+    let audio_tracks = audio_fact_tracks(&info);
     let video_count = video_tracks(&info.tracks);
     // ffprobe reads a file without video to its end for a first frame. The
     // drop of its read kills it
@@ -208,6 +214,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
 
     let frames: Vec<Option<&[u8]>> = video_frames.iter().map(Option::as_deref).collect();
     enrich(&mut info, &frames, &audio_frames, &[]);
+    read_first_packets(tools, input, &mut info).await;
     attach_track_starts(&mut info.tracks, track_starts);
     // the container read holds an MP4 track's start, which
     // `read_track_starts` does not read
@@ -476,18 +483,23 @@ async fn read_entries_or_mp4(input: PathBuf) -> Option<ContainerRead> {
 /// tracks. A track is `None` when its codec has no facts to read. It is
 /// `None` too when ffprobe gives it no sample rate or no channels. ffmpeg's
 /// raw muxer refuses such a track before any packet, and the whole run
-/// fails with it
-fn audio_fact_tracks(tracks: &[Track]) -> Vec<Option<(u32, &'static str)>> {
-    let audios = tracks.iter().filter_map(|t| match t {
+/// fails with it.
+///
+/// The start of AAC is read in a transport stream alone. There ffmpeg's
+/// stream of AAC that starts inside a frame has a part of a frame first
+fn audio_fact_tracks(info: &MediaInfo) -> Vec<Option<(u32, &'static str)>> {
+    let audios = info.tracks.iter().filter_map(|t| match t {
         Track::Audio(a) => Some(a),
         _ => None,
     });
+    let transport_stream = info.container.format.as_deref() == Some("mpegts");
 
     (audios.map(|audio| {
         let codec = audio_facts::AudioFactsCodec::from_codec_name(&audio.common.codec)?;
         let known = |value: Option<u32>| value.is_some_and(|value| value > 0);
         let parameters = known(audio.sample_rate) && known(audio.channels);
-        parameters.then_some((audio.common.index, codec.codec_name()))
+        let read = codec != audio_facts::AudioFactsCodec::Aac || transport_stream;
+        (parameters && read).then_some((audio.common.index, codec.codec_name()))
     }))
     .collect()
 }

@@ -98,7 +98,7 @@ pub(super) fn field_lasts(tick_nanos: Option<u64>) -> u64 {
 }
 
 /// The DefaultDuration mkvmerge states for frames of `frame_nanos`
-fn default_duration(frame_nanos: u64) -> u64 {
+pub(super) fn default_duration(frame_nanos: u64) -> u64 {
     let nearest = (COMMON_FRAME_NANOS.into_iter())
         .min_by_key(|common| common.abs_diff(frame_nanos))
         .filter(|common| common.abs_diff(frame_nanos) < NEAR_NANOS);

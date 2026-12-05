@@ -24,6 +24,9 @@ encoder wrapped_avframe
 encoder rawvideo
 encoder pcm_f32le
 encoder pcm_s16le
+# a Blu-ray's LPCM of 24 bits, which ffmpeg's pipe decodes and writes as
+# PCM: ffmpeg's Matroska muxer has no CodecID for it
+encoder pcm_s24le
 encoder mpeg4
 encoder srt
 encoder png
@@ -83,6 +86,14 @@ decoder dvdsub
 decoder mov_text
 decoder png
 decoder mjpeg
+# an encode of an MP4's ProRes, DNxHD, H.263, AMR, A-law or mu-law track
+# decodes it. A remux of such a track needs no decoder
+decoder prores
+decoder dnxhd
+decoder h263
+decoder amrnb
+decoder pcm_alaw
+decoder pcm_mulaw
 
 filter zscale
 filter crop
@@ -179,6 +190,11 @@ bsf extract_extradata
 # the Matroska muxer inserts it for AAC in ADTS, which a transport stream
 # carries
 bsf aac_adtstoasc
+# times an AVI's picture by the place of its chunk, as mkvmerge times it
+bsf setts
+# drops the bytes ahead of the first whole frame of a transport stream's
+# AAC, from which the Matroska muxer would read the configuration
+bsf noise
 
 hwaccel cuda windows,linux
 hwaccel d3d11va windows

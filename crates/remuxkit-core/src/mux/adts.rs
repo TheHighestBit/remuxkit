@@ -113,6 +113,13 @@ impl AdtsHeader {
     }
 }
 
+/// The bytes of the ADTS frame that `bytes` start with, as its header
+/// states them. They may run past `bytes`. `None` where `bytes` start with
+/// no header (`AdtsHeader::parse`)
+pub(crate) fn adts_frame_bytes(bytes: &[u8]) -> Option<usize> {
+    AdtsHeader::parse(bytes).map(|header| header.frame_length)
+}
+
 /// What the read of an ADTS stream finds next in its bytes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Found {

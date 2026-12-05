@@ -1,8 +1,8 @@
-//! A Blu-ray's LPCM of 16 bits in a transport stream, which ffmpeg's pipe
-//! decodes and writes as PCM. The stream is written by hand, each sample of
-//! each channel a value of its own, and the output is held against the
-//! order of the channels, the blocks and the times mkvmerge writes
-//! [measured, mkvmerge v100]
+//! A Blu-ray's LPCM of 16 and of 24 bits in a transport stream, which
+//! ffmpeg's pipe decodes and writes as PCM. The stream is written by hand,
+//! each sample of each channel a value of its own, and the output is held
+//! against the order of the channels, the blocks and the times mkvmerge
+//! writes [measured, mkvmerge v100]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,8 +14,9 @@ use super::piped_tests::{AC3_FRAME, AC3_FRAME_TICKS, ac3_frames, of_track, packe
 use super::tests::{output, run};
 use super::{Mux, MuxError, Source};
 use crate::testing::{
-    TS_AC3, TS_LPCM, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TS_VC1, TS_VIDEO_STREAM, TsStream,
-    TsUnit, Vc1Picture, hdmv_mpeg_ts, vc1_entry_point, vc1_frame, vc1_sequence_header,
+    BlurayLpcmLayout, LPCM_3_0, LPCM_5_1, LPCM_7_1, LPCM_MONO, LPCM_STEREO, TS_AC3, TS_LPCM,
+    TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TS_VC1, TS_VIDEO_STREAM, TsStream, TsUnit,
+    Vc1Picture, bluray_lpcm_payload, hdmv_mpeg_ts, vc1_entry_point, vc1_frame, vc1_sequence_header,
 };
 
 /// The samples of each channel in a PES packet of a Blu-ray's LPCM: 5 ms
@@ -163,28 +164,121 @@ fn a_bluray_lpcm_track_of_16_bits_goes_out_as_pcm_in_blocks_of_40_ms_in_wav_orde
     assert!(of_track(&job, 2) == expected, "the AC-3 differs");
 }
 
-/// mkvmerge counts the samples of PCM anew at a packet that lies more than
-/// 1 ms from the end of the PCM before it (`src/output/p_pcm.cpp`). The
-/// muxer counts on, and so fails such a job by name: here 2 ms and 1.24 ms
-/// after the 100th packet. A packet 0.4 ms off is counted on, as mkvmerge
-/// counts it
-#[test]
-fn a_gap_of_more_than_1_ms_in_bluray_lpcm_fails_by_name() {
-    let start = 10 * TS_TICKS_PER_SECOND;
-    for ticks in [180, 112] {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, _) = lpcm_and_ac3(dir.path(), start, 100, ticks);
-        match run(&lpcm_job(path)) {
-            Err(MuxError::Failed(reason)) => {
-                assert!(reason.contains("no gap in PCM"), "{ticks} {reason}");
-            }
-            other => panic!("{ticks} {other:?}"),
-        }
-    }
+/// A second of a Blu-ray's 5.1 LPCM of `bits` a sample from 10.1 s, in PES
+/// packets of 240 samples. Packet `n` lies `off(n)` ticks of 90 kHz off its
+/// count of samples. Its mux moves the file 10 s earlier, and writes the
+/// LPCM as PCM of its bits
+fn lpcm_off_its_count(dir: &Path, bits: u8, off: impl Fn(usize) -> i64) -> Mux {
+    let start = 10 * TS_TICKS_PER_SECOND + 9000;
+    let value = |channel: usize, n: usize| match bits {
+        16 => i32::from(sample(channel, n)),
+        _ => sample_24(channel, n),
+    };
+    let units = (0..48_000 / PACKET_SAMPLES).map(|n| {
+        let pts = (start + n as u64 * PACKET_TICKS).saturating_add_signed(off(n));
+        let samples = (n * PACKET_SAMPLES, PACKET_SAMPLES);
+        TsUnit::at(pts, bluray_lpcm_payload(LPCM_5_1, bits, samples, value))
+    });
+    let lpcm = TsStream {
+        pid: 0x1100,
+        stream_type: TS_LPCM,
+        stream_id: TS_PRIVATE_STREAM_1,
+        language: None,
+        units: units.collect(),
+    };
+    let path = dir.join("in.m2ts");
+    std::fs::write(&path, hdmv_mpeg_ts(&[lpcm])).unwrap();
+    let mut job = piped_job(path, -10_000_000_000, &[0]);
+    let Source::Remuxed(remuxing) = &mut job.sources[0] else {
+        unreachable!();
+    };
+    let encoder = if bits == 16 { "pcm_s16le" } else { "pcm_s24le" };
+    remuxing.codecs = vec![(0, encoder)];
 
+    job
+}
+
+/// The PCM of `samples` of each channel from sample `from`, as the output
+/// holds it: little-endian, in a WAV file's order, of `bits` a sample
+fn pcm_written(bits: u8, (from, samples): (usize, usize)) -> Vec<u8> {
+    let in_wav_order = (from..from + samples).flat_map(|n| IN_WAV_ORDER.map(|at| (at, n)));
+    let bytes = |(at, n): (usize, usize)| match bits {
+        16 => sample(at, n).to_le_bytes().to_vec(),
+        _ => sample_24(at, n).to_le_bytes()[..3].to_vec(),
+    };
+
+    in_wav_order.flat_map(bytes).collect()
+}
+
+/// mkvmerge counts the samples of PCM on where a packet lies 1 ms or less
+/// from its count, and cuts no block there (`src/output/p_pcm.cpp`)
+/// [measured]. Packets 1 ms early, 1 ms late and 0.5 ms either way go on by
+/// the count, at 16 and at 24 bits: 25 blocks of 40 ms from 100 ms
+#[test]
+fn bluray_lpcm_up_to_1_ms_off_its_count_goes_on_by_its_count() {
+    let offs = [0, -90, 45, 90, -45, 0, 90];
+    for bits in [16, 24] {
+        let dir = tempfile::tempdir().unwrap();
+        let job = lpcm_off_its_count(dir.path(), bits, |n| offs[n % offs.len()]);
+
+        assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+
+        let blocks = of_track(&job, 1);
+        let times: Vec<Duration> = blocks.iter().map(|(time, _)| *time).collect();
+        let counted: Vec<Duration> = (0..25)
+            .map(|n| Duration::from_millis(100 + 40 * n))
+            .collect();
+        assert_eq!(times, counted, "{bits} bits");
+        let pcm: Vec<u8> = blocks.into_iter().flat_map(|(_, bytes)| bytes).collect();
+        assert!(pcm == pcm_written(bits, (0, 48_000)), "{bits} bits");
+    }
+}
+
+/// mkvmerge ends the block in the making short at a packet that lies more
+/// than 1 ms after its count, and counts the samples anew from that
+/// packet's time (`src/output/p_pcm.cpp`) [measured, mkvmerge v100]. Here
+/// the packets lie 100 ms later from packet 100 on, at 16 and at 24 bits.
+/// 12 blocks of 40 ms from 100 ms, a block of 20 ms at 580 ms, then 12
+/// blocks of 40 ms from 700 ms and a last one of 20 ms. Every sample goes
+/// out, in order
+#[test]
+fn a_gap_in_bluray_lpcm_ends_the_block_before_it_short_and_counts_anew() {
+    for bits in [16, 24] {
+        let dir = tempfile::tempdir().unwrap();
+        let job = lpcm_off_its_count(dir.path(), bits, |n| if n >= 100 { 9000 } else { 0 });
+
+        assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+
+        let blocks = of_track(&job, 1);
+        let part = |from: u64| {
+            let whole = (0..12).map(move |n| (Duration::from_millis(from + 40 * n), 1920));
+            whole.chain([(Duration::from_millis(from + 480), 960)])
+        };
+        let expected: Vec<(Duration, usize)> = part(100).chain(part(700)).collect();
+        let sample_bytes = CHANNELS * usize::from(bits / 8);
+        let written: Vec<(Duration, usize)> = (blocks.iter())
+            .map(|(time, bytes)| (*time, bytes.len() / sample_bytes))
+            .collect();
+        assert_eq!(written, expected, "{bits} bits");
+        let pcm: Vec<u8> = blocks.into_iter().flat_map(|(_, bytes)| bytes).collect();
+        assert!(pcm == pcm_written(bits, (0, 48_000)), "{bits} bits");
+    }
+}
+
+/// PCM that starts more than 1.5 ms before the end of the PCM before it
+/// fails the job by name. mkvmerge counts anew from it, and writes blocks
+/// over blocks [measured]
+#[test]
+fn bluray_lpcm_that_overlaps_the_pcm_before_it_fails_by_name() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, _) = lpcm_and_ac3(dir.path(), start, 100, 36);
-    assert!(run(&lpcm_job(path)).is_ok());
+    let job = lpcm_off_its_count(dir.path(), 16, |n| if n >= 100 { -180 } else { 0 });
+
+    match run(&job) {
+        Err(MuxError::Failed(reason)) => {
+            assert!(reason.contains("no PCM over other PCM"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The ticks of 90 kHz of a frame at 25 frames a second
@@ -286,4 +380,80 @@ fn the_last_block_of_lpcm_that_ends_before_the_file_goes_out_near_its_time() {
         (1, Duration::from_millis(2040)),
     ];
     assert_eq!(order[last - 1..=last + 1], around);
+}
+
+/// Each layout of a Blu-ray's LPCM that this test writes, with the place on
+/// the disc of each channel of the output. mkvmerge writes the channels in
+/// a WAV file's order, without the channel a disc adds to an odd count
+/// (`src/input/bluray_pcm_channel_layout_packet_converter.cpp`). ffmpeg's
+/// decoder gives them in that order too [measured]
+const IN_WAV_ORDER_BY_LAYOUT: [(BlurayLpcmLayout, &[usize]); 5] = [
+    (LPCM_MONO, &[0]),
+    (LPCM_STEREO, &[0, 1]),
+    (LPCM_3_0, &[0, 1, 2]),
+    (LPCM_5_1, &[0, 1, 2, 5, 3, 4]),
+    (LPCM_7_1, &[0, 1, 2, 7, 4, 5, 3, 6]),
+];
+
+/// The value of sample `n` of `channel` of 24 bits, in the disc's order.
+/// Each channel's values differ from every other's. Some are below 0
+fn sample_24(channel: usize, n: usize) -> i32 {
+    ((channel + 1) * 0x10_0000 + n % 0x1000) as i32 - 0x40_0000
+}
+
+/// mkvmerge writes a Blu-ray's LPCM of 24 bits as `A_PCM/INT/LIT` with a
+/// BitDepth of 24, in blocks of 40 ms, each sample little-endian in 3
+/// bytes, the channels in a WAV file's order and without the disc's added
+/// channel [measured]. So does the muxer, through `pcm_s24le`, for one,
+/// two, three, six and eight channels. A track of one channel states none,
+/// which is Matroska's default (RFC 9559, 5.1.4.1.29.3)
+#[test]
+fn bluray_lpcm_of_24_bits_goes_out_as_pcm_in_wav_order_for_each_layout() {
+    for (layout, in_wav_order) in IN_WAV_ORDER_BY_LAYOUT {
+        let dir = tempfile::tempdir().unwrap();
+        let packets = 48_000 / PACKET_SAMPLES;
+        let units = (0..packets).map(|n| {
+            let pts = 10 * TS_TICKS_PER_SECOND + n as u64 * PACKET_TICKS;
+            let samples = (n * PACKET_SAMPLES, PACKET_SAMPLES);
+            TsUnit::at(pts, bluray_lpcm_payload(layout, 24, samples, sample_24))
+        });
+        let lpcm = TsStream {
+            pid: 0x1100,
+            stream_type: TS_LPCM,
+            stream_id: TS_PRIVATE_STREAM_1,
+            language: None,
+            units: units.collect(),
+        };
+        let path = dir.path().join("in.m2ts");
+        std::fs::write(&path, hdmv_mpeg_ts(&[lpcm])).unwrap();
+        let mut job = piped_job(path, -10_000_000_000, &[0]);
+        let Source::Remuxed(remuxing) = &mut job.sources[0] else {
+            unreachable!();
+        };
+        remuxing.codecs = vec![(0, "pcm_s24le")];
+
+        assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+
+        let channels = layout.channels;
+        let out = output(&job);
+        let entry = &out.tracks()[0];
+        assert_eq!(entry.child(id::CODEC_ID), Some(&b"A_PCM/INT/LIT"[..]));
+        assert_eq!(of_audio(entry, id::BIT_DEPTH), Some(24.0));
+        let stated = (channels > 1).then_some(channels as f64);
+        assert_eq!(of_audio(entry, id::CHANNELS), stated, "{channels}");
+        assert_eq!(entry.default_duration(), Some(Duration::from_millis(40)));
+        let blocks = of_track(&job, 1);
+        assert_eq!(blocks.len(), 25, "{channels}");
+        for (n, (time, bytes)) in blocks.iter().enumerate() {
+            assert_eq!(*time, Duration::from_millis(40 * n as u64), "{channels}");
+            assert_eq!(bytes.len(), 1920 * channels * 3, "{channels}");
+        }
+        let pcm: Vec<u8> = blocks.into_iter().flat_map(|(_, bytes)| bytes).collect();
+        let in_wav_order =
+            (0..48_000).flat_map(|n| in_wav_order.iter().map(move |at| sample_24(*at, n)));
+        let expected: Vec<u8> = in_wav_order
+            .flat_map(|value| value.to_le_bytes()[..3].to_vec())
+            .collect();
+        assert!(pcm == expected, "the samples of {channels} channels differ");
+    }
 }

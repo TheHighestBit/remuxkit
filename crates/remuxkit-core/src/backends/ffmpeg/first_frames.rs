@@ -20,8 +20,9 @@ const INPUT_SECS: &str = "10";
 /// reading to the end of the file
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// ffmpeg's raw muxer of each of these codecs. Each but WavPack's bears
-/// ffprobe's name of the codec
+/// ffmpeg's raw muxer of each of these codecs. Each but WavPack's and AAC's
+/// bears ffprobe's name of the codec. The ADTS muxer writes the packets of
+/// AAC in ADTS as they are [measured]
 fn raw_muxer_of(codec: &str) -> Option<&'static str> {
     match codec {
         "ac3" => Some("ac3"),
@@ -29,6 +30,7 @@ fn raw_muxer_of(codec: &str) -> Option<&'static str> {
         "truehd" => Some("truehd"),
         "dts" => Some("dts"),
         "wavpack" => Some("wv"),
+        "aac" => Some("adts"),
         _ => None,
     }
 }

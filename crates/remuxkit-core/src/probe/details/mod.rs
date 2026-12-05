@@ -271,6 +271,7 @@ fn audio_sections(audio: &AudioTrack) -> Vec<Section> {
         dialnorm,
         first_frame: _,
         starts_with_a_frame: _,
+        bytes_ahead_of_a_frame: _,
     } = audio;
 
     let mut fields = Fields::default();

@@ -8,7 +8,7 @@ use std::path::Path;
 use super::graph::anchor;
 use super::mux::muxes;
 use super::{Step, compile};
-use crate::mux::{Mux, PipedSound, Source};
+use crate::mux::{Mux, PipedSound, PipedStart, Source};
 use crate::plan::PlanContext;
 use crate::probe::{self, FirstFrame, MediaInfo, Track};
 use crate::spec::{RemuxSpec, TrackSelection};
@@ -114,6 +114,8 @@ fn each_kind_of_sound_alone_goes_through_ffmpegs_pipe_and_keeps_its_times() {
             first_frame,
             counted: true,
             ffmpeg_ticks_a_second: raw.then_some(90_000),
+            start: PipedStart::AsTheFile,
+            bytes_dropped_ahead: 0,
         };
         assert_eq!(remuxing.sound, [sound], "{format} {codec}");
     }
@@ -204,24 +206,24 @@ fn a_transport_streams_sound_is_not_counted_and_takes_its_first_frame() {
         first_frame: frames_of(1536, 48_000),
         counted: false,
         ffmpeg_ticks_a_second: None,
+        start: PipedStart::AsTheFile,
+        bytes_dropped_ahead: 0,
     };
     assert_eq!(remuxing.sound, [sound]);
 }
 
 /// A kept sound track whose first packet the probe read, and which starts
-/// with no whole frame of its codec, keeps mkvmerge, in a file of each
-/// kind but a bare AC-3 or E-AC-3 file. ffmpeg's stream of such a track
-/// does not hold mkvmerge's frames. A track that starts with a frame, and
-/// one whose start the probe did not read, go through ffmpeg's pipe
+/// with no whole frame of its codec, keeps mkvmerge in a bare DTS, TrueHD,
+/// MLP or WavPack file. ffmpeg's stream of such a track does not hold
+/// mkvmerge's frames. A track that starts with a frame, and one whose start
+/// the probe did not read, go through ffmpeg's pipe
 #[test]
-fn a_sound_track_that_does_not_start_with_a_frame_keeps_mkvmerge() {
+fn a_bare_sound_file_that_does_not_start_with_a_frame_keeps_mkvmerge() {
     let cases = [
         ("dts", "dts", 48_000, frames_of(512, 48_000)),
         ("truehd", "truehd", 48_000, None),
         ("mlp", "mlp", 48_000, None),
         ("wv", "wavpack", 44_100, frames_of(4000, 44_100)),
-        ("mpegts", "ac3", 48_000, frames_of(1536, 48_000)),
-        ("mpeg", "ac3", 48_000, frames_of(1536, 48_000)),
     ];
 
     for (format, codec, rate, first_frame) in cases {
@@ -238,6 +240,105 @@ fn a_sound_track_that_does_not_start_with_a_frame_keeps_mkvmerge() {
 
             assert_eq!(piped, carried, "{format} {codec} {starts_with_a_frame:?}");
         }
+    }
+}
+
+/// A transport stream's or a program stream's sound track that starts
+/// inside a frame goes through ffmpeg's pipe. The mux learns that ffmpeg's
+/// stream has the first whole frames of AC-3 a frame late [measured]. It
+/// takes ffmpeg's times of E-AC-3, DTS and MPEG audio, which are the
+/// stream's [measured]. Every TrueHD track of a transport stream may have
+/// its first unit too early [measured]. A track that starts with a frame
+/// is timed as the file has it
+#[test]
+fn a_pes_streams_sound_that_starts_inside_a_frame_goes_through_ffmpegs_pipe() {
+    let inside = PipedStart::InsideAFrame {
+        first_packet_dropped: false,
+    };
+    let cases = [
+        ("mpegts", "ac3", frames_of(1536, 48_000), inside),
+        ("mpeg", "ac3", frames_of(1536, 48_000), inside),
+        (
+            "mpegts",
+            "eac3",
+            frames_of(1536, 48_000),
+            PipedStart::AsTheFile,
+        ),
+        (
+            "mpegts",
+            "dts",
+            frames_of(512, 48_000),
+            PipedStart::AsTheFile,
+        ),
+        ("mpeg", "dts", frames_of(512, 48_000), PipedStart::AsTheFile),
+        ("mpegts", "mp2", None, PipedStart::AsTheFile),
+        ("mpeg", "mp2", None, PipedStart::AsTheFile),
+        (
+            "mpegts",
+            "truehd",
+            None,
+            PipedStart::TrueHdOfATransportStream,
+        ),
+    ];
+
+    for (format, codec, first_frame, start) in cases {
+        for starts_with_a_frame in [Some(true), Some(false)] {
+            let mut file = sound_file(format, codec, 48_000, first_frame);
+            let Track::Audio(sound) = &mut file.tracks[0] else {
+                unreachable!();
+            };
+            sound.starts_with_a_frame = starts_with_a_frame;
+            let case = format!("{format} {codec} {starts_with_a_frame:?}");
+            assert!(on_the_pipe(&file), "{case}");
+
+            let spec = RemuxSpec::keeping_all(&file, "in", "out.mkv");
+            let Source::Remuxed(remuxing) = &planned(&spec, std::slice::from_ref(&file)).sources[0]
+            else {
+                panic!("{case}");
+            };
+            let inside_a_frame = starts_with_a_frame == Some(false);
+            let expected = match start {
+                PipedStart::InsideAFrame { .. } if !inside_a_frame => PipedStart::AsTheFile,
+                start => start,
+            };
+            assert_eq!(remuxing.sound[0].start, expected, "{case}");
+            assert_eq!(remuxing.filters, [], "{case}");
+        }
+    }
+}
+
+/// The read holds no first frame of a bare TrueHD or AC-3 file, also where
+/// the file starts without a frame. Each frame of such a file lies at its
+/// count of frames from 0
+#[test]
+fn a_bare_sound_files_first_frames_are_timed_as_the_file_has_them() {
+    for (format, starts_with_a_frame) in [("truehd", None), ("ac3", Some(false))] {
+        let mut file = sound_file(format, format, 48_000, None);
+        let Track::Audio(sound) = &mut file.tracks[0] else {
+            unreachable!();
+        };
+        sound.starts_with_a_frame = starts_with_a_frame;
+        let spec = RemuxSpec::keeping_all(&file, "in", "out.mka");
+
+        let mux = planned(&spec, std::slice::from_ref(&file));
+
+        let Source::Remuxed(remuxing) = &mux.sources[0] else {
+            panic!("{:?}", mux.sources[0]);
+        };
+        assert_eq!(remuxing.sound[0].start, PipedStart::AsTheFile, "{format}");
+    }
+}
+
+/// DTS joins the kinds of a program stream's sound, as a DVD carries it.
+/// MP3 in a program stream keeps mkvmerge, and so do AAC, E-AC-3 and LPCM
+#[test]
+fn a_program_streams_dts_goes_through_ffmpegs_pipe_and_its_mp3_keeps_mkvmerge() {
+    let dts = sound_file("mpeg", "dts", 48_000, frames_of(512, 48_000));
+    assert!(on_the_pipe(&dts));
+
+    for codec in ["mp3", "aac", "eac3", "pcm_dvd"] {
+        let file = sound_file("mpeg", codec, 48_000, frames_of(1536, 48_000));
+        assert!(!on_the_pipe(&file), "{codec}");
     }
 }
 

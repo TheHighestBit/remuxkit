@@ -41,21 +41,60 @@ fn pcm_whose_first_time_is_1_ms_or_less_is_counted_from_0() {
     assert_eq!(first_block_at(later), Some(Duration::from_nanos(1_000_000)));
 }
 
-/// PCM that follows within half a millisecond of where the PCM before it
-/// ends goes on with the count. ffmpeg's whole milliseconds put a time no
-/// further off. PCM further off is a gap, which is reported with how far
-/// off it lies
+/// PCM that follows within 1.5 ms of where the PCM before it ends goes on
+/// with the count. mkvmerge counts on within 1 ms of the source's time, and
+/// ffmpeg's whole milliseconds put such a time up to 1.5 ms off. PCM that
+/// starts more than 1.5 ms before that end overlaps the PCM before it, and
+/// is reported with how far off it lies, held or given
 #[test]
-fn later_pcm_more_than_half_a_millisecond_from_the_end_of_the_pcm_before_is_a_gap() {
+fn later_pcm_within_1_5_ms_counts_on_and_pcm_that_overlaps_further_is_refused() {
     let mut blocks = PcmBlocks::new(48_000, 4).unwrap();
     blocks.time_next(Duration::ZERO).unwrap();
     blocks.take(&[0; 480 * 4]);
     // 480 samples end at 10 ms
-    assert_eq!(blocks.time_next(Duration::from_micros(10_500)), Ok(()));
+    assert_eq!(blocks.time_next(Duration::from_micros(11_500)), Ok(()));
+    blocks.take(&[0; 1440 * 4]);
+    let counted_on = blocks.next_block(false).map(|block| block.time);
+    assert_eq!(counted_on, Some(Duration::ZERO));
+    // the block given ends at 40 ms
+    let off = blocks.time_next(Duration::from_micros(38_400));
+    assert_eq!(off, Err(Duration::from_micros(1600)));
     blocks.take(&[0; 480 * 4]);
 
-    let off = blocks.time_next(Duration::from_micros(20_600));
-    assert_eq!(off, Err(Duration::from_micros(600)));
+    // 2400 samples end at 50 ms
+    let off = blocks.time_next(Duration::from_micros(48_400));
+    assert_eq!(off, Err(Duration::from_micros(1600)));
+}
+
+/// PCM that follows more than 1.5 ms after the PCM held ends the block in
+/// the making short at its count. That PCM then starts the count anew at
+/// its time, cut down to a whole sample. mkvmerge writes a gap so
+/// [measured]. Here one block ends at 40 ms, and 480 samples wait until
+/// 50 ms. PCM after the gap is refused while the PCM before it is held
+#[test]
+fn pcm_after_a_gap_ends_the_block_before_it_short_and_counts_anew() {
+    let mut blocks = PcmBlocks::new(48_000, 4).unwrap();
+    blocks.time_next(Duration::ZERO).unwrap();
+    blocks.take(&[0; (1920 + 480) * 4]);
+    assert_eq!(
+        blocks.next_block(false).map(|block| block.time),
+        Some(Duration::ZERO)
+    );
+    let held = blocks.time_next(Duration::from_micros(51_501));
+    assert_eq!(held, Err(Duration::from_micros(1501)));
+
+    assert!(!blocks.end_before_a_gap(Duration::from_micros(51_500)));
+    assert!(blocks.next_block(false).is_none());
+    assert!(blocks.end_before_a_gap(Duration::from_micros(51_501)));
+    let short = blocks.next_block(false).unwrap();
+    assert_eq!(short.time, Duration::from_millis(40));
+    assert_eq!(short.frames.only().map(<[u8]>::len), Some(480 * 4));
+
+    // 100.3 ms is 4,814.4 samples, cut down to 4,814
+    assert_eq!(blocks.time_next(Duration::from_micros(100_300)), Ok(()));
+    blocks.take(&[0; 1920 * 4]);
+    let anew = blocks.next_block(false).map(|block| block.time);
+    assert_eq!(anew, Some(Duration::from_nanos(100_291_666)));
 }
 
 /// The PCM a track holds, short of a block, goes out as a short block once

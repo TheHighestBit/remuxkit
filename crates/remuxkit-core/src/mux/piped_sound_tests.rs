@@ -11,10 +11,11 @@ use std::time::Duration;
 use muxkit::ebml::{children, read_uint};
 use muxkit::{TrackEntry, id};
 
-use super::piped::{AskedOfPipe, PipedFile};
+use super::piped::PipedFile;
 use super::piped_tests::piped_job;
+use super::remuxing::AskedOfPipe;
 use super::tests::{film, job, kept, output, run};
-use super::{Mux, MuxError, MuxedTrack, PipedSound, Source};
+use super::{Mux, MuxError, MuxedTrack, PipedSound, PipedStart, Source};
 use crate::probe::FirstFrame;
 use crate::spec::TrackSync;
 use crate::testing::{self, TsStream, TsUnit, ffmpeg_to_file, hdmv_mpeg_ts, run_tool};
@@ -62,6 +63,8 @@ pub(super) fn sound_alone_job(path: PathBuf, first_frame: Option<FirstFrame>) ->
         first_frame,
         counted: true,
         ffmpeg_ticks_a_second: None,
+        start: PipedStart::AsTheFile,
+        bytes_dropped_ahead: 0,
     }];
 
     job
@@ -673,6 +676,8 @@ fn the_sound_of_a_transport_stream_states_the_default_duration_mkvmerge_states()
             first_frame,
             counted: false,
             ffmpeg_ticks_a_second: None,
+            start: PipedStart::AsTheFile,
+            bytes_dropped_ahead: 0,
         })
         .to_vec();
 

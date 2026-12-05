@@ -104,6 +104,11 @@ pub enum SpecError {
     #[error("mkvmerge cannot read `{}`", path.display())]
     NotForMkvmerge { path: PathBuf },
 
+    /// ffmpeg decodes no LPCM of 20 bits a sample. mkvmerge writes such a
+    /// track as noise [measured]
+    #[error("track {track} is Blu-ray LPCM of 20 bits, which ffmpeg does not decode")]
+    BlurayLpcmOf20Bits { track: TrackRef },
+
     #[error("the output path is the input path")]
     OutputIsInput,
 
@@ -857,6 +862,12 @@ impl RemuxSpec {
                 errors.push(SpecError::DolbyVisionInWebm { track });
             }
 
+            // ffmpeg decodes no such track, and mkvmerge writes noise of it
+            let audio = probes.get(track.source).and_then(|p| p.audio(track.id));
+            if !track.is_derived() && audio.is_some_and(bluray_lpcm_of_20_bits) {
+                errors.push(SpecError::BlurayLpcmOf20Bits { track });
+            }
+
             match known.get(&track.base()) {
                 None => errors.push(SpecError::UnknownTrack { track }),
                 Some((kind, ..)) if *kind != t.kind => errors.push(SpecError::KindMismatch {
@@ -1475,6 +1486,12 @@ fn names_a_folder(path: &Path) -> bool {
 /// job's final rename from replacing it. Only Windows refuses
 fn read_only(path: &Path) -> bool {
     cfg!(windows) && std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
+}
+
+/// Whether `audio` is a Blu-ray's LPCM of 20 bits a sample, as the probe
+/// read its first packet's header
+fn bluray_lpcm_of_20_bits(audio: &AudioTrack) -> bool {
+    audio.common.codec == "pcm_bluray" && audio.bit_depth == Some(20)
 }
 
 /// What is wrong with each derived track `spec` names. A derived track is
@@ -3972,6 +3989,61 @@ mod tests {
             ]),
             "once for the selection and once for the transform"
         );
+    }
+
+    /// ffmpeg decodes no Blu-ray LPCM of 20 bits, and mkvmerge writes noise
+    /// of it [measured]. A job that keeps such a track is refused by the
+    /// track's name. LPCM of 16 or 24 bits, and a job that leaves the track
+    /// out, are not
+    #[test]
+    fn bluray_lpcm_of_20_bits_is_refused_by_name() {
+        let film = |bits: Option<u8>| {
+            let mut probe = info(vec![video(0), audio(1, None)]);
+            probe.container.format = Some("mpegts".to_owned());
+            let Track::Audio(lpcm) = &mut probe.tracks[1] else {
+                unreachable!()
+            };
+            lpcm.common.codec = "pcm_bluray".to_owned();
+            lpcm.bit_depth = bits;
+            probe
+        };
+
+        let twenty = film(Some(20));
+        let refused = SpecError::BlurayLpcmOf20Bits {
+            track: TrackRef::input(1),
+        };
+        let mut s = RemuxSpec::keeping_all(&twenty, "in.m2ts", "out.mkv");
+        assert_eq!(
+            s.validate(&plan_context(&twenty)),
+            Err(vec![refused.clone()])
+        );
+        assert_eq!(
+            refused.to_string(),
+            "track 1 is Blu-ray LPCM of 20 bits, which ffmpeg does not decode"
+        );
+        s.tracks.retain(|track| track.id != 1);
+        assert_eq!(s.validate(&plan_context(&twenty)), Ok(()));
+
+        // the track is refused once beside an encode of it, which its file
+        // refuses
+        let (s, derived) = with_derived(&twenty);
+        let errors = s.validate(&plan_context(&twenty)).unwrap_err();
+        let of_lpcm = |error: &&SpecError| matches!(error, SpecError::BlurayLpcmOf20Bits { .. });
+        assert_eq!(
+            errors.iter().filter(of_lpcm).collect::<Vec<_>>(),
+            [&refused]
+        );
+        let container = SpecError::EncodeContainer {
+            track: derived,
+            format: "MPEG-TS",
+        };
+        assert!(errors.contains(&container), "{errors:?}");
+
+        for bits in [Some(16), Some(24), None] {
+            let file = film(bits);
+            let s = RemuxSpec::keeping_all(&file, "in.m2ts", "out.mkv");
+            assert_eq!(s.validate(&plan_context(&file)), Ok(()), "{bits:?}");
+        }
     }
 
     #[test]

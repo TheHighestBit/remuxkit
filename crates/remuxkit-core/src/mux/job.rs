@@ -17,7 +17,7 @@ pub(crate) enum Source {
     /// An MP4 file that remuxkit's MP4 reader reads
     Mp4(PathBuf),
     /// A file of another kind, which ffmpeg writes as Matroska on a pipe
-    Remuxed(Remuxing),
+    Remuxed(Box<Remuxing>),
     /// A bare ADTS file of AAC, which remuxkit's ADTS reader reads
     Adts(PathBuf),
     /// A bare H.264 stream, which remuxkit's framer reads
@@ -50,7 +50,7 @@ impl Source {
 
     pub(super) fn remuxing(&self) -> Option<&Remuxing> {
         match self {
-            Source::Remuxed(remuxing) => Some(remuxing),
+            Source::Remuxed(remuxing) => Some(remuxing.as_ref()),
             Source::Matroska(_)
             | Source::Mp4(_)
             | Source::Adts(_)

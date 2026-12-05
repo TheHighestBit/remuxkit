@@ -10,9 +10,11 @@ mod annex_b;
 #[cfg(test)]
 mod annex_b_tests;
 mod attachments;
-mod b_pictures;
+mod avi_h264;
+mod avi_header;
 #[cfg(test)]
-mod b_pictures_tests;
+mod avi_header_tests;
+mod avi_pictures;
 mod bare_entry;
 mod conversion;
 #[cfg(test)]
@@ -70,6 +72,7 @@ mod h264_stream_tests;
 mod h264_syntax;
 #[cfg(test)]
 mod h264_syntax_tests;
+mod held_pictures;
 mod hevc_access_units;
 #[cfg(test)]
 mod hevc_access_units_tests;
@@ -94,6 +97,9 @@ mod mp4_codec_shapes_tests;
 mod mp4_codecs_tests;
 #[cfg(test)]
 mod mp4_tests;
+mod mpeg4_vop;
+#[cfg(test)]
+mod mpeg4_vop_tests;
 mod mpeg_video_headers;
 #[cfg(test)]
 mod mpeg_video_headers_tests;
@@ -110,6 +116,8 @@ mod pcm;
 mod pcm_tests;
 mod piped;
 #[cfg(test)]
+mod piped_avi_h264_tests;
+#[cfg(test)]
 mod piped_avi_tests;
 #[cfg(test)]
 mod piped_bare_picture_tests;
@@ -118,6 +126,9 @@ mod piped_cancel_tests;
 mod piped_clock;
 #[cfg(test)]
 mod piped_clock_tests;
+mod piped_cut_start;
+#[cfg(test)]
+mod piped_cut_start_tests;
 mod piped_decode_times;
 #[cfg(test)]
 mod piped_decode_times_tests;
@@ -167,8 +178,10 @@ mod piped_times_tests;
 mod piped_wav_tests;
 mod queue;
 mod reading;
+mod remuxing;
 #[cfg(test)]
 mod several_sources_tests;
+mod sound_file_headers;
 mod sound_frames;
 #[cfg(test)]
 mod sound_frames_tests;
@@ -215,7 +228,9 @@ use std::time::Duration;
 
 use muxkit::{BlockAdditionMapping, MatroskaFile, Muxer, Packet, TrackEntry, TrackNumber};
 
+pub(crate) use self::adts::adts_frame_bytes;
 use self::adts_source::AdtsTrack;
+pub(crate) use self::avi_pictures::AviPicture;
 use self::conversion::ConversionStage;
 pub(crate) use self::encode::Encoding;
 use self::encoded::EncodedRead;
@@ -231,15 +246,17 @@ pub(crate) use self::job::{Mux, MuxError, MuxedTrack, Source};
 use self::merge::merge;
 use self::mp4::{Asked, Mp4Track};
 pub(crate) use self::mpeg_video_headers::starts_at_an_i_picture;
-pub(crate) use self::piped::Remuxing;
-use self::piped::{AskedOfPipe, PipedFile};
+use self::piped::PipedFile;
 pub(crate) use self::piped_clock::PipedClock;
+pub(crate) use self::piped_cut_start::PipedStart;
 use self::piped_scratch::scratch_of_read;
 pub(crate) use self::piped_sound::PipedSound;
 pub(crate) use self::piped_subtitles::PipedSubtitles;
 pub(crate) use self::piped_text_copy::TextCopy;
 use self::queue::Lanes;
 use self::reading::{Given, ReadBy, Reader, Reading, fed_by, fed_reader_of, reader_of};
+use self::remuxing::AskedOfPipe;
+pub(crate) use self::remuxing::Remuxing;
 pub(crate) use self::ssa::starts_a_named_section;
 pub(crate) use self::ssa_event_order::{
     ssa_event_outside_the_events, ssa_events_reordered, ssa_script_in_ffmpegs_order,

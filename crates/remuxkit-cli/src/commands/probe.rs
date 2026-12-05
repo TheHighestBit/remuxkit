@@ -415,6 +415,7 @@ mod tests {
             dialnorm: None,
             first_frame: None,
             starts_with_a_frame: None,
+            bytes_ahead_of_a_frame: None,
         });
 
         assert_eq!(
@@ -436,6 +437,7 @@ mod tests {
             dialnorm: None,
             first_frame: None,
             starts_with_a_frame: None,
+            bytes_ahead_of_a_frame: None,
         })
     }
 
