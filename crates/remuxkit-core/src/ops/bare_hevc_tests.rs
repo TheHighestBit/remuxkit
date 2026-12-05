@@ -233,11 +233,10 @@ fn a_converted_streams_record_counts_its_level_as_the_kept_streams_does() {
 }
 
 /// A stream whose first RPU names a profile of which the framer writes no
-/// record keeps mkvmerge, converted or not, and so does a job that encodes
-/// the stream. A file of another codec does too. The mux converts the
-/// stream's Dolby Vision as it writes it
+/// record keeps mkvmerge, converted or not. A file of another codec does
+/// too. The mux converts the stream's Dolby Vision as it writes it
 #[test]
-fn a_stream_of_another_profile_and_an_encoded_one_keep_their_route() {
+fn a_stream_of_another_profile_keeps_its_route() {
     let taken = |stream: &MediaInfo, transforms: Vec<TrackTransform>| {
         let mut spec = RemuxSpec::keeping_all(stream, "in.hevc", "out.mkv");
         spec.transforms = transforms;
@@ -261,15 +260,6 @@ fn a_stream_of_another_profile_and_an_encoded_one_keep_their_route() {
     };
     assert!(taken(&p8, vec![to_81.clone()]));
     assert!(!taken(&p4, vec![to_81]));
-    let encoded = TrackTransform {
-        track: TrackRef::input(0),
-        intents: Intents::Video(VideoIntents {
-            dolby_vision: None,
-            hdr10plus: None,
-            encode: Some(crate::testing::x265_encode()),
-        }),
-    };
-    assert!(!taken(&p8, vec![encoded]));
 
     let mut h264 = bare(video(0));
     if let Track::Video(video) = &mut h264.tracks[0] {

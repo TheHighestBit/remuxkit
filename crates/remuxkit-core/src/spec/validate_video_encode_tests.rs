@@ -1540,6 +1540,8 @@ fn a_gpu_encode_takes_limited_range_4_2_0_up_to_8192_wide() {
     );
 }
 
+/// The video encodes of one file take one GPU encoder of one codec. A
+/// CPU encode beside a GPU encode takes none
 #[test]
 fn the_video_encodes_of_one_file_take_one_gpu_encoder_of_one_codec() {
     let mut probe = pq();
@@ -1555,25 +1557,76 @@ fn the_video_encodes_of_one_file_take_one_gpu_encoder_of_one_codec() {
             .err()
             .unwrap_or_default()
     };
-    let mixed = SpecError::EncodeEncodersMixed {
-        tracks: vec![VIDEO, second],
+    let mixed = |first: (VideoEncoder, VideoCodec), other: (VideoEncoder, VideoCodec)| {
+        SpecError::EncodeEncodersMixed {
+            encodes: vec![(VIDEO, first.0, first.1), (second, other.0, other.1)],
+        }
     };
+    let (hevc, av1) = (VideoCodec::Hevc, VideoCodec::Av1);
 
-    assert_eq!(both(nvenc(22), vulkan(16)), from_ref(&mixed));
+    let nvenc_and_vulkan = mixed((VideoEncoder::Nvenc, hevc), (VideoEncoder::Vulkan, hevc));
+    assert_eq!(both(nvenc(22), vulkan(16)), from_ref(&nvenc_and_vulkan));
     assert_eq!(both(nvenc(22), nvenc(22)), []);
     assert_eq!(both(nvenc(22), x265(18)), []);
-    assert_eq!(both(svt_av1(25), qsv(VideoCodec::Hevc, 20)), []);
+    assert_eq!(both(svt_av1(25), qsv(hevc, 20)), []);
     // one encoder of two codecs. Quick Sync's AV1 is offered on Windows
     // alone, and is refused too elsewhere
-    let two_codecs = both(qsv(VideoCodec::Hevc, 20), qsv(VideoCodec::Av1, 18));
+    let two_codecs = both(qsv(hevc, 20), qsv(av1, 18));
+    let of_two_codecs = mixed((VideoEncoder::Qsv, hevc), (VideoEncoder::Qsv, av1));
     if cfg!(windows) {
-        assert_eq!(two_codecs, from_ref(&mixed));
+        assert_eq!(two_codecs, from_ref(&of_two_codecs));
     } else {
-        assert!(two_codecs.contains(&mixed), "{two_codecs:?}");
+        assert!(two_codecs.contains(&of_two_codecs), "{two_codecs:?}");
     }
     assert_eq!(
-        mixed.to_string(),
-        "tracks 0, 2: one file's GPU encodes take one encoder and one codec"
+        of_two_codecs.to_string(),
+        "track 0 to HEVC on Quick Sync and track 2 to AV1 on Quick Sync: a job's GPU encodes take \
+         one encoder and one codec"
+    );
+}
+
+/// remuxkit's muxer runs every encode of a job in one step, which opens
+/// one GPU encoder for one codec. So the GPU encodes of the tracks of two
+/// files take one encoder of one codec too. The refusal names each GPU
+/// encode. A CPU encode beside a GPU encode of another file takes none
+#[test]
+fn the_video_encodes_of_two_files_take_one_gpu_encoder_of_one_codec() {
+    let input = pq();
+    let extra = pq();
+    let of_extra = TrackRef::new(1, 0);
+    let context = PlanContext {
+        sources: vec![input.clone(), extra.clone()],
+        ..plan_context(&input)
+    };
+    let both = |first: VideoEncode, other: VideoEncode| {
+        let mut spec = keeping(&input, encoded(first));
+        spec.add_extra("second.mkv".into(), &extra).unwrap();
+        spec.transforms.push(TrackTransform {
+            track: of_extra,
+            intents: Intents::Video(encoded(other)),
+        });
+        spec.validate(&context).err().unwrap_or_default()
+    };
+    let hevc = VideoCodec::Hevc;
+    let mixed = |other: VideoEncoder| SpecError::EncodeEncodersMixed {
+        encodes: vec![(VIDEO, VideoEncoder::Nvenc, hevc), (of_extra, other, hevc)],
+    };
+    let amf = VideoEncode {
+        encoder: VideoEncoder::Amf,
+        quality: 20,
+        preset: None,
+        ..x265(18)
+    };
+
+    assert_eq!(both(nvenc(22), qsv(hevc, 20)), [mixed(VideoEncoder::Qsv)]);
+    assert_eq!(both(nvenc(22), amf), [mixed(VideoEncoder::Amf)]);
+    assert_eq!(both(nvenc(22), nvenc(24)), []);
+    assert_eq!(both(nvenc(22), x265(18)), []);
+    assert_eq!(both(x265(18), amf), []);
+    assert_eq!(
+        mixed(VideoEncoder::Amf).to_string(),
+        "track 0 to HEVC on NVENC and track A0 to HEVC on AMF: a job's GPU encodes take one \
+         encoder and one codec"
     );
 }
 

@@ -23,7 +23,7 @@ use crate::spec::{
     VideoIntents,
 };
 use crate::testing::{
-    amf_encode, audio, dolby_vision_7, hdr10, info, matroska_info, mp4_extraction_facts,
+    audio, dolby_vision_7, hdr10, info, matroska_info, mp4_extraction_facts, number_as_mkvmerge,
     nvenc_encode, plan_context, qsv_av1_encode, subtitle, svt_av1_encode, video, x265_encode,
 };
 use crate::warnings::{Warning, warnings};
@@ -652,22 +652,266 @@ fn adts_file() -> MediaInfo {
     probe
 }
 
+/// A file of `format` whose tracks are of `codecs`, as ffprobe names them,
+/// each starting at the seconds `starts` gives it. The first is a picture
+/// where `codecs` has more than one, and the rest are sound
+fn file_of(format: &str, codecs: &[&str], starts: &[f64]) -> MediaInfo {
+    let pictured = codecs.len() > 1;
+    let tracks = (0..codecs.len()).map(|index| match index {
+        0 if pictured => video(0),
+        index => audio(index as u32),
+    });
+    let mut probe = info(tracks.collect());
+    probe.container.format = Some(format.to_owned());
+    let of_tracks = probe.tracks.iter_mut().zip(codecs.iter().zip(starts));
+    for (track, (codec, start)) in of_tracks {
+        let common = track.common_mut().unwrap();
+        (common.codec, common.start_secs) = ((*codec).to_owned(), Some(*start));
+    }
+
+    probe
+}
+
+/// The mux feeds the encode of a track of each kind of file that its
+/// readers read, as the reader of the file reads it: a bare ADTS file's
+/// track, and a track of a file that ffmpeg's pipe carries, such as a
+/// transport stream's, a program stream's and a bare AC-3 file's. So it
+/// does for the file as the input and as an extra. The job is one step of
+/// the mux, which writes the output, and no step is mkvmerge's
+#[test]
+fn the_mux_feeds_the_encode_of_a_track_of_each_file_its_readers_read() {
+    let matroska = film();
+    let cases = [
+        ("an ADTS file", adts_file(), 0),
+        (
+            "a transport stream",
+            file_of("mpegts", &["hevc", "ac3"], &[10.0, 10.0]),
+            1,
+        ),
+        (
+            "a program stream",
+            file_of("mpeg", &["mpeg2video", "ac3"], &[0.5, 0.5]),
+            1,
+        ),
+        ("a bare AC-3 file", file_of("ac3", &["ac3"], &[0.0]), 0),
+    ];
+    for (case, probe, id) in cases {
+        let as_input = {
+            let mut spec = RemuxSpec::keeping_all(&probe, "in", "out.mkv");
+            spec.transforms = vec![sound_encode(TrackRef::input(id), AudioCodec::Flac, None)];
+            spec
+        };
+        let as_extra = {
+            let mut spec = RemuxSpec::keeping_all(&matroska, "in.mkv", "out.mkv");
+            spec.add_extra("extra".into(), &probe).unwrap();
+            let of_extra = TrackRef::new(1, id);
+            spec.transforms = vec![sound_encode(of_extra, AudioCodec::Flac, None)];
+            spec
+        };
+        let jobs = [
+            (as_input, vec![probe.clone()], 0),
+            (as_extra, vec![matroska.clone(), probe.clone()], 1),
+        ];
+        for (spec, probes, source) in jobs {
+            let graph = compiled(&spec, &context_of(&probes));
+            let labels = labels(&graph);
+            assert_eq!(labels, ["encode (remuxkit, ffmpeg)"], "{case}");
+            let fed: Vec<(usize, u64)> = (the_mux(&graph).encodings())
+                .map(|encoding| (encoding.fed_source, encoding.fed_number))
+                .collect();
+            assert_eq!(fed, [(source, id)], "{case}");
+        }
+    }
+}
+
+/// What a plan says of its mux, by shape: its steps, each kept track's
+/// label, whether it is read from an encode, its sync and its tap, and the
+/// arguments of each encode's ffmpeg. The number a track is read by is the
+/// TrackNumber of a Matroska file's track and the index of a piped file's
+fn shape(graph: &Graph) -> (Vec<String>, Vec<String>, Vec<Vec<String>>) {
+    let mux = the_mux(graph);
+    let tracks = mux.tracks.iter().map(|track| {
+        let encoded = matches!(mux.sources[track.source], Source::Encoded(_));
+        format!(
+            "{} encoded {encoded} {:?} {:?}",
+            track.label, track.sync, track.tap
+        )
+    });
+    let args = mux.encodings().map(|encoding| {
+        let args = encoding.run.args.iter();
+        args.map(|arg| arg.to_string_lossy().into_owned()).collect()
+    });
+
+    (labels(graph), tracks.collect(), args.collect())
+}
+
+/// The mux runs the encode of a transport stream's sound as it runs a
+/// Matroska file's: beside a sync either way, kept and extracted, only
+/// extracted, into a WebM file, beside the encode of another track, as an
+/// extra's beside a Matroska input, and beside the encode of a track of
+/// that input. Each plan is the one
+/// of the Matroska twin of the file, a file of the same tracks at the same
+/// starts
+#[test]
+fn the_routes_of_a_transport_streams_encode_are_a_matroska_files() {
+    let ts = file_of("mpegts", &["hevc", "ac3", "ac3"], &[0.0, 0.0, 0.0]);
+    let mut twin = ts.clone();
+    twin.container.format = Some("matroska,webm".to_owned());
+    number_as_mkvmerge(&mut twin);
+    let film = film();
+    let sound = TrackRef::input(2);
+    let synced = |shift_ms| {
+        let mut encode = sound_encode(sound, AudioCodec::Flac, None);
+        encode.intents = encode.intents.with_sync(shifted(shift_ms));
+        encode
+    };
+    let flac = sound_encode(sound, AudioCodec::Flac, None);
+    type Route = (&'static str, fn(&mut RemuxSpec), Vec<TrackTransform>);
+    let routes: [Route; 6] = [
+        ("250 ms later", |_| {}, vec![synced(250)]),
+        ("250 ms earlier", |_| {}, vec![synced(-250)]),
+        (
+            "kept and extracted",
+            |spec| spec.extracts = vec![Extraction::track(TrackRef::input(2), "in.flac")],
+            vec![flac.clone()],
+        ),
+        (
+            "only extracted",
+            |spec| {
+                spec.select_tracks(&[VIDEO, FIRST_AUDIO]).unwrap();
+                spec.extracts = vec![Extraction::track(TrackRef::input(2), "in.flac")];
+            },
+            vec![flac.clone()],
+        ),
+        (
+            "into WebM",
+            |spec| {
+                spec.destination = Destination::new_file("out.webm");
+                spec.select_tracks(&[TrackRef::input(2)]).unwrap();
+            },
+            vec![sound_encode(sound, AudioCodec::Opus, Some(256))],
+        ),
+        (
+            "beside the encode of another track",
+            |_| {},
+            vec![flac, sound_encode(FIRST_AUDIO, AudioCodec::Flac, None)],
+        ),
+    ];
+    for (case, edit, transforms) in routes {
+        let plan = |probe: &MediaInfo| {
+            let mut spec = RemuxSpec::keeping_all(probe, "in", "out.mkv");
+            edit(&mut spec);
+            spec.transforms = transforms.clone();
+            shape(&compiled(&spec, &plan_context(probe)))
+        };
+        assert_eq!(plan(&ts), plan(&twin), "{case}");
+    }
+
+    // the file as an extra beside a Matroska input, and its encode beside
+    // the input's
+    let of_extra = TrackRef::new(1, 2);
+    for (case, also) in [
+        ("an extra's", None),
+        ("beside the input's", Some(FIRST_AUDIO)),
+    ] {
+        let plan = |extra: &MediaInfo| {
+            let mut spec = RemuxSpec::keeping_all(&film, "in.mkv", "out.mkv");
+            spec.add_extra("extra".into(), extra).unwrap();
+            spec.transforms = vec![sound_encode(of_extra, AudioCodec::Flac, None)];
+            let input = also.map(|track| sound_encode(track, AudioCodec::Ac3, Some(640)));
+            spec.transforms.extend(input);
+            shape(&compiled(
+                &spec,
+                &context_of(&[film.clone(), extra.clone()]),
+            ))
+        };
+        assert_eq!(plan(&ts), plan(&twin), "{case}");
+    }
+}
+
+/// The read of a transport stream moves the file so that its earliest kept
+/// track starts at 0, and the feed of an encode keeps the read's times. The
+/// file of an encode's extraction starts at 0. So ffmpeg moves that file
+/// back by what its track starts after the earliest kept track
+#[test]
+fn the_extraction_of_a_fed_encode_starts_at_0_after_the_move_of_the_kept_tracks() {
+    let ts = file_of("mpegts", &["hevc", "ac3", "ac3"], &[10.0, 10.0, 10.5]);
+    let second = TrackRef::input(2);
+    let mut spec = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
+    spec.transforms = vec![sound_encode(second, AudioCodec::Flac, None)];
+    spec.extracts = vec![Extraction::track(second, "in.flac")];
+
+    let graph = compiled(&spec, &plan_context(&ts));
+    let encodings: Vec<&Encoding> = the_mux(&graph).encodings().collect();
+    let [encoding] = &encodings[..] else {
+        panic!("one encode: {encodings:?}");
+    };
+    let args: Vec<_> = (encoding.run.args.iter())
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    let moved_back = (args.iter())
+        .position(|arg| arg == "-output_ts_offset")
+        .map(|at| &*args[at + 1]);
+    assert_eq!(moved_back, Some("-0.5"), "{args:?}");
+}
+
+/// The read of a transport stream moves the file so that its earliest kept
+/// track starts at 0, and leaves out what lies ahead of that. A sound track
+/// that starts earlier and that the output keeps no track of, whose encode
+/// is only extracted, is read by a reader of its own. That read starts the
+/// track at 0, so that the extraction holds each of its frames. A track the
+/// output keeps, as it is or encoded, is read with its file
+#[test]
+fn an_unkept_track_of_a_piped_file_whose_encode_is_only_extracted_is_read_alone() {
+    let ts = file_of("mpegts", &["hevc", "ac3", "ac3"], &[10.0, 10.0, 9.9]);
+    let second = TrackRef::input(2);
+    let mut spec = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
+    spec.select_tracks(&[VIDEO, FIRST_AUDIO]).unwrap();
+    spec.transforms = vec![sound_encode(second, AudioCodec::Flac, None)];
+    spec.extracts = vec![Extraction::track(second, "in.flac")];
+    let moved_of = |spec: &RemuxSpec| {
+        let graph = compiled(spec, &plan_context(&ts));
+        let mux = the_mux(&graph);
+        let Source::Remuxed(remuxing) = &mux.sources[0] else {
+            panic!("{:?}", mux.sources);
+        };
+        let encodings: Vec<&Encoding> = mux.encodings().collect();
+        let [encoding] = &encodings[..] else {
+            panic!("one encode: {encodings:?}");
+        };
+        let alone = encoding.read_alone.as_ref().map(|alone| alone.moved_nanos);
+        let streams: Vec<u64> = remuxing.sound.iter().map(|sound| sound.stream).collect();
+
+        (remuxing.moved_nanos, alone, streams)
+    };
+
+    assert_eq!(
+        moved_of(&spec),
+        (-10_000_000_000, Some(-9_900_000_000), vec![1, 2])
+    );
+
+    let mut kept = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
+    kept.transforms = vec![sound_encode(second, AudioCodec::Flac, None)];
+    assert_eq!(moved_of(&kept), (-9_900_000_000, None, vec![1, 2]));
+
+    let derived = second.nth_derived(1);
+    let mut beside = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
+    beside.keep_derived(derived, from_ref(&ts)).unwrap();
+    beside.transforms = vec![sound_encode(derived, AudioCodec::Flac, None)];
+    beside.extracts = vec![Extraction::track(derived, "in.flac")];
+    assert_eq!(moved_of(&beside), (-9_900_000_000, None, vec![1, 2]));
+}
+
 /// What writes the output of each job that keeps its route: a job with a
-/// fed track of an ADTS file, a kept track the muxer does not take,
-/// encoded or not, GPU encodes that ask for two encoders, and a
-/// converted track of a file ffmpeg's pipe carries beside an encode.
-/// mkvmerge writes each. A job in place has no mux. Beside a job the mux
-/// writes, a picture encode that is only extracted keeps its own step, an
-/// MP4 track's as a Matroska track's
+/// kept track the muxer does not take, encoded or not, and a converted
+/// track of a file ffmpeg's pipe carries beside an encode. mkvmerge writes
+/// each. A job in place has no mux. Beside a job the mux writes, a picture
+/// encode that is only extracted keeps its own step, an MP4 track's as a
+/// Matroska track's
 #[test]
 fn the_jobs_whose_encodes_keep_their_route() {
     let probe = film();
     let mp4 = mp4_film();
-
-    let adts = adts_file();
-    let mut of_adts = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-    of_adts.add_extra("extra.aac".into(), &adts).unwrap();
-    of_adts.transforms = vec![sound_encode(TrackRef::new(1, 0), AudioCodec::Flac, None)];
 
     let mut unnumbered = probe.clone();
     unnumbered.tracks[3].common_mut().unwrap().number = None;
@@ -678,16 +922,6 @@ fn the_jobs_whose_encodes_keep_their_route() {
     unnumbered_audio.tracks[1].common_mut().unwrap().number = None;
     let mut of_unnumbered_audio = RemuxSpec::keeping_all(&unnumbered_audio, "in.mkv", "out.mkv");
     of_unnumbered_audio.transforms = vec![sound_encode(FIRST_AUDIO, AudioCodec::Flac, None)];
-
-    let second_film = matroska_info(vec![video(0)]);
-    let mut two_gpus = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-    two_gpus
-        .add_extra("second.mkv".into(), &second_film)
-        .unwrap();
-    two_gpus.transforms = vec![
-        picture_encode(VIDEO, nvenc_encode()),
-        picture_encode(TrackRef::new(1, 0), amf_encode()),
-    ];
 
     let mut transport_stream = info(vec![dolby_vision_7(0), audio(1)]);
     transport_stream.container.format = Some("mpegts".to_owned());
@@ -714,8 +948,7 @@ fn the_jobs_whose_encodes_keep_their_route() {
     mp4_extracted.transforms = vec![picture_encode(of_the_extra, x265_encode())];
     mp4_extracted.extracts = vec![Extraction::track(of_the_extra, "extra.hevc")];
 
-    let cases: [(&str, RemuxSpec, Vec<MediaInfo>); 7] = [
-        ("an ADTS file's track", of_adts, vec![probe.clone(), adts]),
+    let cases: [(&str, RemuxSpec, Vec<MediaInfo>); 5] = [
         (
             "a track the muxer does not take",
             of_unnumbered,
@@ -725,11 +958,6 @@ fn the_jobs_whose_encodes_keep_their_route() {
             "an encoded track the muxer does not take",
             of_unnumbered_audio,
             vec![unnumbered_audio],
-        ),
-        (
-            "two GPU encoders",
-            two_gpus,
-            vec![probe.clone(), second_film],
         ),
         (
             "a converted piped track",
@@ -808,7 +1036,7 @@ fn verify_expects_the_uid_the_plan_gives_each_encoded_track() {
     let steps: Vec<&Step> = (graph.order().unwrap().into_iter())
         .map(|ix| &graph[ix].step)
         .collect();
-    let planned = mux::planned_uids(steps.iter().copied());
+    let planned = mux::planned_uids(steps.iter().copied(), Path::new("out.mkv"));
     let drawn = the_mux(&graph).tracks[2].uid;
     assert_eq!(planned, [(0, 101), (2, drawn)]);
 
@@ -864,6 +1092,41 @@ fn a_derived_track_is_no_default_track_unless_the_job_makes_it_one() {
     assert_eq!(flags_of(&spec), [(muxkit::TrackFlag::Default, true)]);
     spec.tracks[at].default = Some(false);
     assert_eq!(flags_of(&spec), []);
+}
+
+/// A transport stream says of none of its tracks whether it is a default
+/// one, and its plain remux makes each a default track. So is the encode
+/// that takes a track's place. A derived track's encode is no default
+/// track, as for a Matroska file's track. Where the job makes it one, the
+/// plan sets the flag
+#[test]
+fn an_encode_of_a_transport_streams_track_is_a_default_track_and_a_derived_one_is_not() {
+    let ts = file_of("mpegts", &["hevc", "ac3"], &[0.0, 0.0]);
+    let derived = FIRST_AUDIO.nth_derived(1);
+    let mut spec = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
+    spec.keep_derived(derived, from_ref(&ts)).unwrap();
+    spec.transforms = vec![
+        sound_encode(FIRST_AUDIO, AudioCodec::Flac, None),
+        sound_encode(derived, AudioCodec::Ac3, Some(640)),
+    ];
+    let flags_of = |spec: &RemuxSpec, label: &str| {
+        let graph = compiled(spec, &plan_context(&ts));
+        let mux = the_mux(&graph);
+        let track = mux.tracks.iter().find(|t| t.label == label).unwrap();
+        let flags = track.entry.flags.iter().map(|(flag, on)| (*flag, *on));
+        flags.collect::<Vec<_>>()
+    };
+    assert_eq!(flags_of(&spec, "1"), []);
+    assert_eq!(
+        flags_of(&spec, "1.1"),
+        [(muxkit::TrackFlag::Default, false)]
+    );
+
+    let at = (spec.tracks.iter())
+        .position(|t| t.track_ref() == derived)
+        .unwrap();
+    spec.tracks[at].default = Some(true);
+    assert_eq!(flags_of(&spec, "1.1"), [(muxkit::TrackFlag::Default, true)]);
 }
 
 /// The output of a job the mux writes holds the encode of an encoded track,

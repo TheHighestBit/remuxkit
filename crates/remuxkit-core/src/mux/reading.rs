@@ -323,10 +323,13 @@ pub(super) fn reader_of(job: &Mux, place: usize) -> (usize, ReadBy) {
 /// The reader of the track that the encode or the bake at `source` among
 /// the sources of `job` is fed (`Mux::fed_of`): its file, and which read of
 /// the file. A track of an MP4 file, and any track of a WebM job, has a
-/// reader of its own. Any other is read by the one read of its file
+/// reader of its own. So has a track that ffmpeg's pipe reads alone for its
+/// encode (`Encoding::read_alone`). Any other is read by the one read of
+/// its file
 pub(super) fn fed_reader_of(job: &Mux, source: usize) -> Option<(usize, ReadBy)> {
     let (fed, _) = job.fed_of(source)?;
-    let read_by = match job.webm || job.reads_mp4(fed) {
+    let alone = job.encoding(source).is_some_and(|e| e.read_alone.is_some());
+    let read_by = match job.webm || job.reads_mp4(fed) || alone {
         true => ReadBy::Fed(source),
         false => ReadBy::TheFile,
     };

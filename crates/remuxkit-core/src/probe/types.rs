@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::{CodedHeaders, FfprobeObject, Mp4Answer, Mp4Facts, Mp4Refusal, VideoLevel};
+use super::{
+    CodedHeaders, FfprobeObject, IrregularTextLine, Mp4Answer, Mp4Facts, Mp4Refusal, VideoLevel,
+};
 
 /// Represents one stream element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -312,21 +314,16 @@ pub struct ContainerInfo {
     /// kind
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_encoding: Option<TextEncoding>,
-    /// Whether a `Format:` line of an SSA or ASS script's events names
-    /// fields in an order that ffmpeg does not read them in
-    /// (`ssa_events_reordered`)
+    /// Whether ffmpeg reads a copy of a SubRip file or an SSA or ASS script
+    /// in place of the file, which remuxkit's muxer writes
+    /// (`text_for_ffmpeg`)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub ssa_events_reordered: bool,
-    /// Whether remuxkit's muxer can put a reordered script's events into the
-    /// order ffmpeg reads them in, so that ffmpeg reads each field mkvmerge
-    /// reads (`ssa_script_in_ffmpegs_order`)
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub ssa_events_rewritable: bool,
-    /// What the probe found in a SubRip file or a script that ffmpeg's reader
-    /// reads unlike mkvmerge's. `None` for a text read alike, and for a file
-    /// of another kind
+    pub text_read_from_a_copy: bool,
+    /// The first line the probe found in a SubRip file or a script that
+    /// ffmpeg's reader reads unlike mkvmerge's. `None` for a text read
+    /// alike, and for a file of another kind
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_read_unlike_mkvmerge: Option<TextReadUnlikeMkvmerge>,
+    pub irregular_text_line: Option<IrregularTextLine>,
     /// The tag a FLAC or WavPack file ends with. `None` for a file that
     /// ends with no tag, and for a file of another kind
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -418,41 +415,6 @@ pub enum TextEncoding {
     /// Neither UTF-16 behind its byte order mark nor valid UTF-8. remuxkit
     /// reads such a text as Windows-1252
     Windows1252,
-}
-
-/// A thing in a SubRip file or a script that ffmpeg's reader reads unlike
-/// mkvmerge's [measured]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum TextReadUnlikeMkvmerge {
-    /// A NUL (U+0000). ffmpeg's reader of SubRip stops at it, and its reader
-    /// of scripts ends a line at it. mkvmerge reads on to the file's end
-    Nul,
-    /// A carriage return of a script that no line feed follows. ffmpeg's
-    /// reader of scripts ends a line at a line feed alone. mkvmerge ends one
-    /// at a carriage return too
-    LoneCarriageReturn,
-    /// A line of a SubRip file that one reader takes for a timing line and
-    /// the other does not, or takes for other times
-    /// (`timing_lines_read_otherwise`). So is the timing line of a cue that
-    /// ends before it starts. mkvmerge leaves the cue out, and ffmpeg keeps
-    /// it until the next cue
-    SubripTimingLine,
-    /// A line of a script that starts with `Dialogue:` in any case, and not
-    /// with `Dialogue: `. mkvmerge reads `Dialogue: ` in any case as an
-    /// event. ffmpeg reads `Dialogue:` in this case, with blanks or none
-    /// after it
-    DialogueLineForm,
-    /// A line of a script that mkvmerge takes for the start of a section,
-    /// and the muxer's reads of a script do not (`starts_a_named_section`)
-    SectionLine,
-    /// An event of a script outside its `[Events]` section, or ahead of
-    /// every `Format:` line of it. ffmpeg reads an event anywhere
-    EventOutsideTheEvents,
-    /// An event of a script whose times ffmpeg and mkvmerge do not read
-    /// alike (`has_an_event_whose_times_read_otherwise`). mkvmerge leaves out
-    /// an event that starts before 0 or ends before it starts, and ffmpeg
-    /// keeps it
-    EventTimes,
 }
 
 impl ContainerInfo {

@@ -11,6 +11,7 @@ pub mod display;
 mod end_tag_bytes_tests;
 mod ffprobe_object;
 mod first_packets;
+mod irregular_text_line;
 mod level;
 mod matroska_identity;
 mod mp4_answers;
@@ -43,6 +44,9 @@ mod text_copy_facts_tests;
 mod text_encoding;
 #[cfg(test)]
 mod text_encoding_tests;
+mod text_for_ffmpeg;
+#[cfg(test)]
+mod text_for_ffmpeg_tests;
 mod types;
 
 pub(crate) use audio_facts::{
@@ -52,6 +56,9 @@ pub use coded_headers::CodedHeaders;
 pub(crate) use coded_headers::some_values;
 pub(crate) use ffprobe_object::member;
 pub use ffprobe_object::{FfprobeMembers, FfprobeObject, FfprobeValue};
+pub use irregular_text_line::{
+    IrregularLine, IrregularTextLine, SubtitleText, WhyNothingIsWritten,
+};
 pub(crate) use level::CodedLevel;
 pub use level::{Tier, VideoLevel};
 pub use mp4_answers::{LeftOut, Mp4Answer, Mp4Facts, Mp4Feature, Mp4Refusal, Uncarried};
@@ -69,6 +76,8 @@ use ogg_pages::read_ogg_facts;
 pub(crate) use sound_file_extras::end_tags_of_file;
 use sound_file_extras::{has_correction_file, read_end_tag, read_end_tag_bytes};
 use text_encoding::read_text_facts;
+pub(crate) use text_encoding::subtitle_text_of;
+pub(crate) use text_for_ffmpeg::text_for_ffmpeg;
 
 use std::path::{Path, PathBuf};
 
@@ -121,8 +130,8 @@ const UNFINISHED_READ: &str = "the read did not finish";
 /// - An IVF file's frame times give its length and its bit rate. They give
 ///   its frame rate where its header holds a time base.
 /// - A file of text subtitles is read for how its text is encoded, and a
-///   script for the order of its events' fields. Both are read for what
-///   ffmpeg's reader reads unlike mkvmerge's.
+///   script for the order of its events' fields. Both are read for the
+///   first line that ffmpeg's reader reads unlike mkvmerge's.
 /// - A FLAC or WavPack file is read for the tag it ends with. A WavPack
 ///   file's correction file is looked for beside it.
 /// - A bare TrueHD or MLP file is read for whether it starts with an access
@@ -220,9 +229,8 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     }
     let text = read_text_facts(input, &info.container).await;
     info.container.text_encoding = text.encoding;
-    info.container.ssa_events_reordered = text.ssa_events_reordered;
-    info.container.ssa_events_rewritable = text.ssa_events_rewritable;
-    info.container.text_read_unlike_mkvmerge = text.read_unlike_mkvmerge;
+    info.container.text_read_from_a_copy = text.read_from_a_copy;
+    info.container.irregular_text_line = text.irregular_line;
     info.container.end_tag = read_end_tag(input, &info.container).await;
     info.container.end_tag_bytes = read_end_tag_bytes(input, &info.container).await;
     info.container.correction_file = has_correction_file(input, &info.container).await;

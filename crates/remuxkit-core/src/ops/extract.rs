@@ -683,8 +683,10 @@ pub(crate) async fn verify(
                 into_webm: spec.keeps_in_webm(track),
             })
         });
+        let fed = (probe.and_then(|p| p.audio(track.id)))
+            .map(|source| super::as_fed_to_its_encode(spec, probes, track, source));
         let encoded = (intents.and_then(Intents::audio_encode))
-            .zip(probe.and_then(|p| p.audio(track.id)))
+            .zip(fed.as_deref())
             .map(|(encode, source)| Made::Encoded(encode, source));
         divergences.extend(track_check(
             &name,

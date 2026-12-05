@@ -81,7 +81,8 @@ pub(super) fn ssa_codec_id(header: &[u8]) -> &'static str {
 /// mkvmerge reads an empty line after the script's last line end. ffmpeg's
 /// header ends with that line end where the script's last line is not an
 /// event. The header of a script that ends with an event takes the empty
-/// line too. mkvmerge leaves it out where that event has no line end
+/// line too. mkvmerge leaves it out where that event has no line end, and
+/// where it ends with a CR alone [measured]
 pub(super) fn ssa_header_as_mkvmerge_writes_it(header: &[u8]) -> Vec<u8> {
     let mut written = Vec::with_capacity(header.len() + header.len() / 16);
     let mut left_out = false;
@@ -152,7 +153,7 @@ pub(crate) fn first_event_field(header: &[u8]) -> Result<FirstEventField, String
 /// `Format:` line after its colon, where ffmpeg reads the fields in that
 /// order: ASS's, or SSA's with Marked first. `None` for another order. The
 /// blanks around a name and its case are not read
-pub(super) fn first_field_in_ffmpegs_order(names: &[u8]) -> Option<FirstEventField> {
+pub(crate) fn first_field_in_ffmpegs_order(names: &[u8]) -> Option<FirstEventField> {
     let names = String::from_utf8_lossy(names);
     let names: Vec<&str> = names
         .split(',')
@@ -202,9 +203,13 @@ fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     (text.split(|byte| *byte == b'\n')).map(without_line_end)
 }
 
-/// `line` without the CR of its CR LF
+/// `line` without the CRs ahead of its LF. mkvmerge ends a line at a run of
+/// CRs and an LF, where the script's first line end holds an LF
+/// (`mm_text_io_c::getline`)
 fn without_line_end(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
+    let crs = line.iter().rev().take_while(|byte| **byte == b'\r').count();
+
+    &line[..line.len() - crs]
 }
 
 /// Whether `line` starts with `start`, in any case

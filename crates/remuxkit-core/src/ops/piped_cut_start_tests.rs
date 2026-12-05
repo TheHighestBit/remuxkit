@@ -24,24 +24,24 @@ use crate::testing::{
 
 /// The ticks of 90 kHz of the stream's clock at which the tests' streams
 /// start
-const START: u64 = 10 * TS_TICKS_PER_SECOND;
+pub(super) const START: u64 = 10 * TS_TICKS_PER_SECOND;
 
 /// The ticks of 90 kHz of a frame of AC-3 at 48 kHz: 1536 samples
-const AC3_FRAME_TICKS: u64 = 2880;
+pub(super) const AC3_FRAME_TICKS: u64 = 2880;
 
 /// The ticks of 90 kHz of a frame of AAC at 48 kHz: 1024 samples
-const AAC_FRAME_TICKS: u64 = 1920;
+pub(super) const AAC_FRAME_TICKS: u64 = 1920;
 
 /// The ticks of 90 kHz of a DTS frame of 512 samples at 48 kHz
-const DTS_FRAME_TICKS: u64 = 960;
+pub(super) const DTS_FRAME_TICKS: u64 = 960;
 
 /// The ticks of 90 kHz of a PES packet of a Blu-ray's LPCM of 240 samples
 /// at 48 kHz, as a disc holds it
-const LPCM_PACKET_TICKS: u64 = 450;
+pub(super) const LPCM_PACKET_TICKS: u64 = 450;
 
 /// `stream_type` of DTS in a program registered as `HDMV`, as ffmpeg reads
 /// it (`libavformat/mpegts.c`)
-const TS_DTS: u8 = 0x82;
+pub(super) const TS_DTS: u8 = 0x82;
 
 /// ffmpeg's stream counts in whole milliseconds
 const PIPE_ROUNDS_BY: Duration = Duration::from_millis(1);
@@ -49,7 +49,7 @@ const PIPE_ROUNDS_BY: Duration = Duration::from_millis(1);
 /// The frames of a second of a stereo tone that the bundle's ffmpeg
 /// encodes with `codec_args` and writes with its muxer `format`. Each frame
 /// is as long as `bytes_of` reads from its start
-fn encoded_frames(
+pub(super) fn encoded_frames(
     dir: &Path,
     codec_args: &[&str],
     format: &str,
@@ -76,13 +76,13 @@ fn encoded_frames(
 
 /// The bytes of an AC-3 frame at 192 kb/s and 48 kHz (ATSC A/52, table
 /// 5.18)
-fn ac3_frame_bytes(_: &[u8]) -> usize {
+pub(super) fn ac3_frame_bytes(_: &[u8]) -> usize {
     768
 }
 
 /// The bytes of the ADTS frame `frame` starts with, as its header states
 /// them (ISO/IEC 13818-7, 6.2)
-fn adts_frame_bytes(frame: &[u8]) -> usize {
+pub(super) fn adts_frame_bytes(frame: &[u8]) -> usize {
     usize::from(frame[3] & 0x03) << 11 | usize::from(frame[4]) << 3 | usize::from(frame[5] >> 5)
 }
 
@@ -97,7 +97,11 @@ fn dts_core_bytes(frame: &[u8]) -> usize {
 /// `chunk` bytes of the frames end to end. Frame `n` starts at `START` + n
 /// × `frame_ticks`. A packet states the time of the first frame that starts
 /// in it, and no time where none does
-fn cut_into_pes(frames: &[Vec<u8>], frame_ticks: u64, (cut, chunk): (usize, usize)) -> Vec<TsUnit> {
+pub(super) fn cut_into_pes(
+    frames: &[Vec<u8>],
+    frame_ticks: u64,
+    (cut, chunk): (usize, usize),
+) -> Vec<TsUnit> {
     let mut starts = Vec::with_capacity(frames.len());
     let mut at = 0;
     for frame in frames {
@@ -126,7 +130,7 @@ fn cut_into_pes(frames: &[Vec<u8>], frame_ticks: u64, (cut, chunk): (usize, usiz
 
 /// Each frame of `frames` in a PES packet of its own, at its count of
 /// `frame_ticks` from `START`
-fn whole_frames(frames: &[Vec<u8>], frame_ticks: u64) -> Vec<TsUnit> {
+pub(super) fn whole_frames(frames: &[Vec<u8>], frame_ticks: u64) -> Vec<TsUnit> {
     let timed = frames.iter().enumerate();
 
     timed
@@ -412,7 +416,7 @@ fn a_program_streams_dts_and_ac3_that_starts_inside_a_frame_go_out_at_their_own_
 
 /// The frames of the DTS fixture `tone.dts`: a core of 512 samples at 48
 /// kHz each (`tests/fixtures/README.md`)
-fn dts_frames() -> Vec<Vec<u8>> {
+pub(super) fn dts_frames() -> Vec<Vec<u8>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-sound/tone.dts");
     let dts = std::fs::read(fixture).unwrap();
     let mut frames = Vec::new();

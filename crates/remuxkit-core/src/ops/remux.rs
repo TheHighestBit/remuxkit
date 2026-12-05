@@ -178,8 +178,15 @@ pub(crate) fn verify(
             .or(encoded.map(|(_, source)| &source.common));
         let resolved = remade.zip(probe).map(|(source, probe)| {
             let mut selection = selected.clone();
+            let unset = selection.default.is_none();
             let kept = kept_values(selected.track_ref(), source);
             transform::resolve(&mut selection, &kept, &probe.container);
+            // the muxer writes a track of a file that says of no track
+            // whether it is a default one as a default track. The encode
+            // that takes such a track's place is one too
+            if muxed && unset && mux::default_unless_set(probe, selected.track_ref()) {
+                selection.default = Some(true);
+            }
             selection
         });
         let selected = resolved.as_ref().unwrap_or(selected);
@@ -428,7 +435,8 @@ pub(crate) fn verify(
                 shift_secs: sync_secs + moved_secs,
                 video_starts,
             };
-            let short = audio_encode_check::check(&encode, source, audio, Some(&placement));
+            let source = super::as_fed_to_its_encode(spec, probes, selected.track_ref(), source);
+            let short = audio_encode_check::check(&encode, &source, audio, Some(&placement));
             out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),
                 ..d

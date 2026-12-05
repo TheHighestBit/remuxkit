@@ -1,6 +1,5 @@
 use crate::mux::{PipedSound, PipedStart};
 use crate::probe::{MediaInfo, Track, TrackCommon};
-use crate::spec::RemuxSpec;
 
 /// The codecs whose frame length the header of each frame states, by
 /// ffprobe's names. The probe reads the first frame's header
@@ -122,18 +121,14 @@ fn start_of(probe: &MediaInfo, common: &TrackCommon) -> PipedStart {
     }
 }
 
-/// The filter of each AAC stream that `spec` keeps of file `source` and
-/// that starts inside an ADTS frame, by the stream's index. The filter
-/// drops the stream's first packet, which holds the part of a frame
-/// (`first_packet_dropped`). `probe` is the file's probe
-pub(super) fn first_packets_dropped(
-    spec: &RemuxSpec,
-    probe: &MediaInfo,
-    source: usize,
-) -> Vec<(u64, &'static str)> {
-    let kept = spec.tracks.iter().filter(|track| track.source == source);
-    let dropped = kept.filter_map(|track| {
-        let (_, common) = probe.track(track.id)?;
+/// The filter of each AAC stream of `read` that starts inside an ADTS
+/// frame, by the stream's index. `read` holds the indexes of the streams
+/// that ffmpeg's pipe reads of the file of `probe`. The filter drops the
+/// stream's first packet, which holds the part of a frame
+/// (`first_packet_dropped`)
+pub(super) fn first_packets_dropped(probe: &MediaInfo, read: &[u64]) -> Vec<(u64, &'static str)> {
+    let dropped = read.iter().filter_map(|id| {
+        let (_, common) = probe.track(*id)?;
         let dropped = first_packet_dropped(probe, common);
         dropped.then_some((u64::from(common.index), DROPS_THE_FIRST_PACKET))
     });
@@ -141,20 +136,15 @@ pub(super) fn first_packets_dropped(
     dropped.collect()
 }
 
-/// What the read of `source` by ffmpeg's pipe needs to know of each sound
-/// track of the file that `spec` keeps. `probe` is the file's probe.
-/// `counted` says that each frame lies at its count of frames from 0
-pub(super) fn sound_of(
-    spec: &RemuxSpec,
-    probe: &MediaInfo,
-    source: usize,
-    counted: bool,
-) -> Vec<PipedSound> {
+/// What the read of a file by ffmpeg's pipe needs to know of each sound
+/// stream of `read`. `read` holds the indexes of the streams that the pipe
+/// reads of the file of `probe`. `counted` says that each frame lies at its
+/// count of frames from 0
+pub(super) fn sound_of(probe: &MediaInfo, read: &[u64], counted: bool) -> Vec<PipedSound> {
     let format = probe.container.format.as_deref().unwrap_or_default();
     let ticked = counted && TIMED_IN_90_KHZ.contains(&format);
-    let kept = spec.tracks.iter().filter(|track| track.source == source);
-    let sound = kept.filter_map(|track| {
-        let (_, common) = probe.track(track.id)?;
+    let sound = read.iter().filter_map(|id| {
+        let (_, common) = probe.track(*id)?;
         let Track::Audio(audio) = sound_track(probe, common)? else {
             return None;
         };

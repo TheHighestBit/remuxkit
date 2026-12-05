@@ -72,7 +72,7 @@ mod mux_conversion_frames_tests;
 mod mux_conversion_tests;
 mod mux_encodes;
 pub use mux_encodes::probe_as_the_job_reads;
-pub(crate) use mux_encodes::{as_the_mux_feeds, fed_by_the_mux};
+pub(crate) use mux_encodes::{as_fed_to_its_encode, as_the_mux_feeds, fed_by_the_mux};
 #[cfg(test)]
 mod mux_encodes_tests;
 #[cfg(test)]
@@ -92,6 +92,8 @@ mod piped_dovi;
 #[cfg(test)]
 mod piped_dovi_tests;
 #[cfg(test)]
+mod piped_encodes_tests;
+#[cfg(test)]
 mod piped_kinds_tests;
 #[cfg(test)]
 mod piped_left_sound_tests;
@@ -104,6 +106,8 @@ mod piped_picture_tests;
 mod piped_rewritten_text;
 #[cfg(test)]
 mod piped_rewritten_text_tests;
+#[cfg(test)]
+mod piped_script_read_tests;
 mod piped_sound;
 #[cfg(test)]
 mod piped_sound_tests;

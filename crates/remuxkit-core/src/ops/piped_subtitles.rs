@@ -1,7 +1,7 @@
 use super::mux::muxes;
 use crate::mux::PipedSubtitles;
-use crate::probe::{MediaInfo, TextEncoding};
-use crate::spec::{RemuxSpec, TrackSelection};
+use crate::probe::{IrregularTextLine, MediaInfo, TextEncoding};
+use crate::spec::{RemuxSpec, TrackRef, TrackSelection};
 use crate::warnings::Warning;
 
 /// The kind of the file of `probe`, where it is a file of subtitles whose
@@ -39,5 +39,44 @@ pub(crate) fn texts_read_as_windows_1252(spec: &RemuxSpec, probes: &[MediaInfo])
 
     (tracks.filter(|track| !track.is_derived() && read_as_windows_1252(track.source)))
         .map(|track| Warning::TextReadAsWindows1252 { track })
+        .collect()
+}
+
+/// Each kept track whose file has a line that ffmpeg's reader reads unlike
+/// mkvmerge's, with that line, where remuxkit's muxer writes the output.
+/// mkvmerge reads such a file its own way where it writes the output
+pub(crate) fn irregular_text_lines(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+) -> Vec<(TrackRef, IrregularTextLine)> {
+    if !muxes(spec, probes) {
+        return Vec::new();
+    }
+
+    let line_of = |source: usize| probes.get(source)?.container.irregular_text_line;
+    let tracks = spec.tracks.iter().map(TrackSelection::track_ref);
+    let tracks = tracks.filter(|track| !track.is_derived());
+
+    tracks
+        .filter_map(|track| Some((track, line_of(track.source)?)))
+        .collect()
+}
+
+/// A warning of each kept track whose file has a line that ffmpeg's reader
+/// reads unlike mkvmerge's, where the muxer writes the track as ffmpeg reads
+/// it. A line that breaks the track refuses the job instead
+/// (`IrregularLine::breaks_the_track`)
+pub(crate) fn texts_with_an_irregular_line(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let lines = irregular_text_lines(spec, probes).into_iter();
+    let written = lines.filter(|(_, line)| !line.kind.breaks_the_track());
+
+    written
+        .map(|(track, line)| {
+            let path = spec.source_path(track.source);
+            let name = path.and_then(|path| path.file_name());
+            let file = name.map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+
+            Warning::IrregularTextLine { track, file, line }
+        })
         .collect()
 }

@@ -46,6 +46,24 @@ fn read_as_one_track(probe: &MediaInfo) -> bool {
         || ivf::reads_file(probe)
 }
 
+/// Whether the file of `probe` says of none of its tracks whether it is a
+/// default track: a file of a kind that ffmpeg's pipe carries, a bare ADTS
+/// file, a bare H.264 or HEVC stream, or an IVF file
+fn says_of_no_track(probe: &MediaInfo) -> bool {
+    piped::carries_file(probe) || read_as_one_track(probe)
+}
+
+/// Whether the muxer writes `track`, a kept track of the file of `probe`,
+/// as a default track where the job leaves its flag as it is, though the
+/// probe does not say it is one. A track of a file that says of none of its
+/// tracks whether it is one is a default track, as mkvmerge writes it
+/// (`says_of_no_track`). So is the encode that takes such a track's place.
+/// A derived track takes the flags of its baseline, which is no default
+/// track
+pub(crate) fn default_unless_set(probe: &MediaInfo, track: TrackRef) -> bool {
+    !track.is_derived() && says_of_no_track(probe)
+}
+
 /// The number the muxer takes `common` by, a track of the file of `probe`,
 /// which one of its readers reads: the TrackNumber of a Matroska file's
 /// entry, the track_ID of an MP4 file's track, and the stream's index in a
@@ -194,9 +212,6 @@ pub enum NotForTheMuxer {
     TrackChange { track: TrackRef },
     /// The encode of a track, which the mux does not feed
     Encode { track: TrackRef },
-    /// GPU encodes of two encoders. The mux runs every encode of a job in
-    /// one step, which opens one GPU encoder
-    TwoGpuEncoders,
 }
 
 impl fmt::Display for NotForTheMuxer {
@@ -207,7 +222,6 @@ impl fmt::Display for NotForTheMuxer {
             NotForTheMuxer::Track { track } => write!(f, "track {track}"),
             NotForTheMuxer::TrackChange { track } => write!(f, "the change of track {track}"),
             NotForTheMuxer::Encode { track } => write!(f, "the encode of track {track}"),
-            NotForTheMuxer::TwoGpuEncoders => write!(f, "GPU encodes of two encoders"),
         }
     }
 }
@@ -275,7 +289,7 @@ const HELD_BUDGET: u64 = 256 << 20;
 /// The most bytes of one file's packets the mux holds before it fails:
 /// four times what the plan expects, which leaves a file's busiest scenes
 /// room over its average
-const MOST_HELD_BYTES: u64 = 4 * HELD_BUDGET;
+pub(super) const MOST_HELD_BYTES: u64 = 4 * HELD_BUDGET;
 
 /// The bytes a second of a track whose rate nothing tells: a UHD Blu-ray's
 /// at its most
@@ -533,21 +547,15 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         // the entry the MP4 reader makes of a track states no flag, so
         // each of the track's reads as its default there: a default track
         // that is nothing else. So does the entry of a track of ffmpeg's
-        // pipe. Such a track is a default track unless the spec says
-        // otherwise, as mkvmerge writes it: none of the pipe's kinds of
-        // file says which of its tracks is one
-        let piped = piped::carries_file(probe);
-        // the entry of a bare ADTS file's track states no flag either, and
-        // the file says of no track that it is a default one. A bare H.264
-        // or HEVC stream's entry states no flag, and its file says nothing
-        // of its track. Nor does an IVF file
-        let unflagged = piped || read_as_one_track(probe);
-        let states_no_flag = probe.container.is_mp4() || unflagged;
+        // pipe, of a bare ADTS file, of a bare H.264 or HEVC stream and of
+        // an IVF file
+        let states_no_flag = probe.container.is_mp4() || says_of_no_track(probe);
         // the entry of a derived track's encode has the flags of its
         // baseline: no default track, and the rest of its fed track's
         let flagged = kept_values(track, common);
         for flag in TrackFlag::ALL {
-            let own = flag.of(&flagged) || (unflagged && flag == TrackFlag::Default);
+            let unset_default = flag == TrackFlag::Default && default_unless_set(probe, track);
+            let own = flag.of(&flagged) || unset_default;
             let wanted = selection.flag(flag).unwrap_or(own);
             let in_its_entry = match states_no_flag {
                 true => flag == TrackFlag::Default,
@@ -675,7 +683,7 @@ pub(crate) fn add(
 
     let kind_of = |(source, path): (usize, &Path)| match context.sources.get(source) {
         Some(probe) if piped::carries_file(probe) => {
-            Source::Remuxed(Box::new(piped::remuxing(spec, probe, source, path)))
+            Source::Remuxed(Box::new(piped::remuxing(spec, probe, source, path, &fed)))
         }
         Some(probe) if probe.container.is_mp4() => Source::Mp4(path.to_owned()),
         Some(probe) if adts::reads_file(probe) => Source::Adts(path.to_owned()),
@@ -687,12 +695,13 @@ pub(crate) fn add(
         _ => Source::Matroska(path.to_owned()),
     };
     let mut sources: Vec<Source> = spec.sources().enumerate().map(kind_of).collect();
-    // the scratch file ffmpeg writes a transport stream's kept AAC into,
-    // which the mux writes and removes
+    // the scratch file ffmpeg writes a transport stream's kept or fed AAC
+    // into, which the mux writes and removes
     for (source, file) in sources.iter_mut().enumerate() {
         let probe = context.sources.get(source);
+        let read = piped::read_of_file(spec, source, &fed);
         if let (Source::Remuxed(remuxing), Some(probe)) = (file, probe)
-            && adts::written_through_scratch(spec, probe, source)
+            && adts::written_through_scratch(probe, &read)
         {
             let scratch = graph.scratch_path(&format!("{source}.mkv"));
             writes.push(scratch.clone());
@@ -733,12 +742,16 @@ pub(crate) fn add(
 }
 
 /// The TrackUID the plan gives a track of the output whose UID the source
-/// does not show, by the track's place in the output, where a mux is among
-/// `steps`. That is a drawn UID, and the UID of an encoded or a baked
-/// track. Verify expects each
-pub(crate) fn planned_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec<(usize, u64)> {
+/// does not show, by the track's place in the output, where a mux among
+/// `steps` writes the output `output`. That is a drawn UID, and the UID of
+/// an encoded or a baked track. Verify expects each. A mux of another file
+/// writes a bake's stream into scratch
+pub(crate) fn planned_uids<'a>(
+    mut steps: impl Iterator<Item = &'a Step>,
+    output: &Path,
+) -> Vec<(usize, u64)> {
     let mux = steps.find_map(|step| match step {
-        Step::Mux(mux) => Some(mux),
+        Step::Mux(mux) if mux.output == output => Some(mux),
         _ => None,
     });
     let Some(mux) = mux else {
@@ -1573,7 +1586,7 @@ mod tests {
         let [Step::Mux(mux)] = &steps[..] else {
             panic!("a plain remux is one step of the muxer");
         };
-        let drawn = planned_uids(steps.iter().copied());
+        let drawn = planned_uids(steps.iter().copied(), Path::new("out.mkv"));
         assert_eq!(drawn, [(1, mux.tracks[1].uid)]);
         let verified =
             |output: &MediaInfo| crate::ops::remux::verify(&spec, &context, output, &drawn);

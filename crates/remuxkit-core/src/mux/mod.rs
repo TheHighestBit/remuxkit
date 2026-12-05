@@ -292,10 +292,11 @@ pub(crate) use self::piped_text_copy::TextCopy;
 use self::queue::Lanes;
 use self::reading::{Given, ReadBy, Reader, Reading, fed_by, fed_reader_of, reader_of};
 use self::remuxing::AskedOfPipe;
-pub(crate) use self::remuxing::{MovedFrom, Remuxing};
-pub(crate) use self::ssa::starts_a_named_section;
+pub(crate) use self::remuxing::{MovedFrom, ReadAlone, Remuxing};
+pub(crate) use self::ssa::{first_field_in_ffmpegs_order, starts_a_named_section};
 pub(crate) use self::ssa_event_order::{
-    ssa_event_outside_the_events, ssa_events_reordered, ssa_script_in_ffmpegs_order,
+    ScriptLine, UnorderedScript, ssa_events_reordered, ssa_script_in_ffmpegs_order,
+    ssa_script_lines,
 };
 use self::start::{Start, start};
 pub(crate) use self::utf16::utf8_of_utf16;
@@ -696,7 +697,14 @@ fn written(
                     })
                     .collect();
                 for (number, encode) in fed_by(job, source, read_by) {
-                    let label = job.encoding(encode).map_or("", |e| e.run.label.as_str());
+                    // a message names a fed stream as it names the track
+                    // that its encode writes
+                    let written = job.tracks.iter().find(|track| track.source == encode);
+                    let label = match (written, job.encoding(encode)) {
+                        (Some(track), _) => track.label.as_str(),
+                        (None, Some(encoding)) => encoding.run.label.as_str(),
+                        (None, None) => "",
+                    };
                     if !asked.iter().any(|asked| asked.stream == number) {
                         asked.push(AskedOfPipe {
                             stream: number,
@@ -712,9 +720,20 @@ fn written(
                 let scratch =
                     (remuxing.scratch.as_deref()).map(|scratch| scratch_of_read(scratch, nth));
                 let text_copy = (remuxing.text_copy.as_ref()).map(|copy| copy.of_read(nth));
+                // a read of a fed track alone takes the move of that track
+                let alone = match read_by {
+                    ReadBy::Fed(encode) => job.encoding(encode).and_then(|e| e.read_alone.clone()),
+                    ReadBy::TheFile | ReadBy::Sync(_) | ReadBy::Track(_) => None,
+                };
+                let (moved_nanos, moved_from) = match alone {
+                    Some(alone) => (alone.moved_nanos, alone.moved_from),
+                    None => (remuxing.moved_nanos, remuxing.moved_from.clone()),
+                };
                 let remuxing = &Remuxing {
                     scratch,
                     text_copy,
+                    moved_nanos,
+                    moved_from,
                     ..remuxing.clone()
                 };
                 let opened = PipedFile::open(on.ffmpeg, remuxing, &asked, file_len, &watch);

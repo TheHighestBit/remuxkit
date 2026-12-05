@@ -4,20 +4,23 @@ use std::path::Path;
 
 use super::encode::Encodes;
 use super::mux::{NotForTheMuxer, muxes, taken_from_its_file};
-use super::mux_bakes::bakes;
+use super::piped;
 use super::rewrite::fed_encodings;
 use super::transform::Rewritten;
 use crate::backends::ffmpeg::EncodedTrack;
 use crate::dovi::frame_rate_fraction;
 use crate::extract::divisor::gcd;
 use crate::gpu_stream::GpuStreamPatch;
-use crate::mux::Encoding;
+use crate::mux::{Encoding, ReadAlone};
 use crate::plan::PlanContext;
-use crate::probe::{MediaInfo, Mp4Answer, Mp4Refusal, Track, VideoTrack};
+use crate::probe::{AudioTrack, MediaInfo, Mp4Answer, Mp4Refusal, Track, VideoTrack};
 use crate::spec::{
-    CodecEncoder, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection,
-    TrackTransform, VideoCodec, VideoEncode,
+    ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, TrackTransform,
+    VideoCodec, VideoEncode,
 };
+
+/// The nanoseconds of a second
+const NANOS_PER_SECOND: f64 = 1e9;
 
 /// Whether remuxkit's muxer runs the encodes of `spec`, where it writes
 /// the output (`encode_not_run`)
@@ -34,11 +37,12 @@ pub(super) fn runs_encodes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
 /// sound encode that is only extracted. A picture encode that is only
 /// extracted runs as a step of its own.
 ///
-/// It feeds a track of a Matroska or an MP4 file that the muxer takes from
-/// its file (`taken_from_its_file`). A fed track of any other file keeps
-/// every encode of its job on the route it has. So do GPU encodes that ask
-/// for two encoders, since the mux runs every encode of the job in one
-/// step. A bake encodes in a step of its own, and the mux reads its stream
+/// It feeds a track that the muxer takes from its file
+/// (`taken_from_its_file`), of every file one of its readers reads. A fed
+/// track it does not take keeps every encode of its job on the route it
+/// has. The mux runs every encode of the job in one step, which opens one
+/// GPU encoder. Validate refuses GPU encodes of two encoders in one job. A
+/// bake encodes in a step of its own, and the mux reads its stream
 /// (`mux_bakes`). The mux reads the track of a kept bake too, for the
 /// bake's carry and its move. So the track's file counts as a fed track's
 pub(super) fn encode_not_run(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<NotForTheMuxer> {
@@ -54,7 +58,7 @@ pub(super) fn encode_not_run(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<N
         }
     }
 
-    (!one_gpu_encoder(spec, probes)).then_some(NotForTheMuxer::TwoGpuEncoders)
+    None
 }
 
 /// Whether `spec` extracts `track` as a file of its own
@@ -65,10 +69,10 @@ fn extracted(spec: &RemuxSpec, track: TrackRef) -> bool {
 }
 
 /// Whether the mux can feed `track` to an encode, as the reader of its
-/// file reads it. It can feed a track of a Matroska or an MP4 file that the
-/// muxer takes from the file. The muxer takes a Matroska file's track by
-/// its TrackNumber, and an MP4 file's by its track_ID. `probes` holds the
-/// probe of each source
+/// file reads it: a track that the muxer takes from its file. The muxer
+/// takes a Matroska file's track by its TrackNumber, an MP4 file's by its
+/// track_ID, and a track of a file of any other kind by its stream's
+/// index. `probes` holds the probe of each source
 fn fed_from_its_file(probes: &[MediaInfo], track: TrackRef) -> bool {
     let Some(probe) = probes.get(track.source) else {
         return false;
@@ -76,26 +80,8 @@ fn fed_from_its_file(probes: &[MediaInfo], track: TrackRef) -> bool {
     let Some((_, common)) = probe.track(track.id) else {
         return false;
     };
-    let container = &probe.container;
-    let read = container.is_matroska() || container.is_mp4();
 
-    read && taken_from_its_file(probe, common)
-}
-
-/// Whether the GPU encodes of the kept video tracks of `spec` ask for one
-/// encoder of one codec. The mux runs them in one step. The step opens one
-/// GPU encoder, tried for one codec. A bake's encoder has ended when the
-/// mux starts, so a bake asks for none. `probes` holds the probe of each
-/// source
-fn one_gpu_encoder(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
-    let kept = spec
-        .transforms
-        .iter()
-        .filter(|t| spec.new_file_keeps(t.track) && !bakes(spec, probes, t.track));
-    let encoders = kept.filter_map(|t| Some(t.intents.video_encode()?.codec_encoder()));
-    let on_gpu: Vec<CodecEncoder> = encoders.filter(|encoder| encoder.on_gpu()).collect();
-
-    on_gpu.windows(2).all(|pair| pair[0] == pair[1])
+    taken_from_its_file(probe, common)
 }
 
 /// The tracks the mux of `spec` feeds an encode, by file and then by id.
@@ -125,6 +111,30 @@ pub(crate) fn fed_tracks(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<TrackRef
 /// base track. `probes` holds the probe of each source
 pub(crate) fn fed_by_the_mux(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> bool {
     fed_tracks(spec, probes).contains(&track.base())
+}
+
+/// `source`, the probe's sound track `track` of a job of `spec`, as the mux
+/// feeds it to its encode. Verify checks the encode against it. The read of
+/// a program stream closes each jump of the file's clock
+/// (`piped::closes_clock_jumps`), and the probe gives each track of such a
+/// file the file's span. So a track that the mux feeds from such a file has
+/// no length the probe knows. Any other track is as the probe has it.
+/// `probes` holds the probe of each source
+pub(crate) fn as_fed_to_its_encode<'a>(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    track: TrackRef,
+    source: &'a AudioTrack,
+) -> Cow<'a, AudioTrack> {
+    let spans_jumps = (probes.get(track.source)).is_some_and(piped::closes_clock_jumps);
+    if !spans_jumps || !fed_by_the_mux(spec, probes, track) {
+        return Cow::Borrowed(source);
+    }
+
+    let mut fed = source.clone();
+    fed.common.duration_secs = None;
+
+    Cow::Owned(fed)
 }
 
 /// `context` as the mux of `spec` reads its sources. The mux feeds an MP4
@@ -248,7 +258,8 @@ pub(super) fn encodings(
         else {
             continue;
         };
-        let encodes = run_by_the_mux(spec, probe, source);
+        let fed_from = with_fed_starts(spec, probe, source, fed);
+        let encodes = run_by_the_mux(spec, &fed_from, source);
         let of_source = || {
             rewritten
                 .iter()
@@ -261,7 +272,7 @@ pub(super) fn encodings(
             })
             .collect();
 
-        for ffmpeg in fed_encodings(&encodes, probe, source, &patch_by_track) {
+        for ffmpeg in fed_encodings(&encodes, &fed_from, source, &patch_by_track) {
             let carry = of_source().find_map(|(track, made)| match made {
                 Rewritten::Carry(carry) if *track == ffmpeg.track => Some((**carry).clone()),
                 Rewritten::Carry(_)
@@ -285,11 +296,59 @@ pub(super) fn encodings(
                 run: ffmpeg.encode_run(),
                 ivf_rate: ivf_rate(spec, probe, ffmpeg.track),
                 shown_aspect: shown_aspect(spec, probe, ffmpeg.track),
+                read_alone: read_alone(spec, probe, ffmpeg.track),
             });
         }
     }
 
     encodings
+}
+
+/// The move of a read of `fed` alone, a track of the file of `probe` that
+/// the mux of `spec` feeds an encode (`piped::read_alone`). The read of a
+/// file that ffmpeg's pipe carries leaves out what lies ahead of its kept
+/// tracks. A track the output keeps no track of may start there. `None`
+/// for a track the read of its file feeds
+fn read_alone(spec: &RemuxSpec, probe: &MediaInfo, fed: TrackRef) -> Option<ReadAlone> {
+    let of_fed = |kept: &TrackSelection| kept.track_ref().base() == fed;
+    let unkept = !spec.tracks.iter().any(of_fed);
+
+    (unkept && piped::carries_file(probe))
+        .then(|| piped::read_alone(probe, fed.id))
+        .flatten()
+}
+
+/// `probe`, the probe of file `source`, with each track of `fed` of the
+/// file started where the mux feeds its first packet. `fed` holds the
+/// tracks the mux of `spec` feeds an encode. ffmpeg starts the file of an
+/// encode's extraction at 0 from that start. The read of a file that
+/// ffmpeg's pipe carries moves the file's times, by the move of the kept
+/// tracks or by that of a track read alone. The probe of any other file
+/// stays as it is
+fn with_fed_starts<'p>(
+    spec: &RemuxSpec,
+    probe: &'p MediaInfo,
+    source: usize,
+    fed: &[TrackRef],
+) -> Cow<'p, MediaInfo> {
+    if !piped::carries_file(probe) {
+        return Cow::Borrowed(probe);
+    }
+
+    let file_moved = piped::file_moved_nanos(spec, probe, source);
+    let mut moved = probe.clone();
+    for track in fed.iter().filter(|track| track.source == source) {
+        let alone = read_alone(spec, probe, *track);
+        let nanos = alone.map_or(file_moved, |alone| alone.moved_nanos);
+        let of_track = moved.tracks.iter_mut().filter_map(Track::common_mut);
+        for common in of_track.filter(|common| u64::from(common.index) == track.id) {
+            if let Some(start) = &mut common.start_secs {
+                *start += nanos as f64 / NANOS_PER_SECOND;
+            }
+        }
+    }
+
+    Cow::Owned(moved)
 }
 
 /// The frame rate that `track`, a track of the file of `probe`, declares,

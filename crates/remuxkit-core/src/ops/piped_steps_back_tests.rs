@@ -34,7 +34,7 @@ const PIPE_ROUNDS_BY: Duration = Duration::from_millis(1);
 
 /// The checked-in program stream of a second of MPEG-2, AC-3 and MP2. Its
 /// packs are MPEG-2's, and its PES headers too
-fn fixture() -> Vec<u8> {
+pub(super) fn fixture() -> Vec<u8> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-pictures");
 
     std::fs::read(fixtures.join("program-stream.vob")).unwrap()
@@ -80,7 +80,7 @@ fn scr_later(scr: &mut [u8], ticks: u64) {
 /// bits of its 14th byte (2.5.3.3). A PES header's second flags byte starts
 /// with PTS_DTS_flags, and the PTS and the DTS follow its length byte
 /// (2.4.3.7)
-fn cell(vob: &[u8], millis: u64, picture_alone: bool) -> Vec<u8> {
+pub(super) fn cell(vob: &[u8], millis: u64, picture_alone: bool) -> Vec<u8> {
     let ticks = millis * TICKS_PER_MILLISECOND;
     let mut out = vob.to_vec();
     let mut at = 0;

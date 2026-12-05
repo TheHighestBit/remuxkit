@@ -1,8 +1,8 @@
 use super::transform::is_interlaced;
 use super::video_encode::chroma_halved;
 use super::{
-    DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec,
-    VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, encode_carries_own_rpus,
+    CodecEncoder, DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef,
+    VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, encode_carries_own_rpus,
     encode_rules_out, encodes_video_of, has_bakeable_layers, has_mel, implied_dolby_vision, is_pq,
     is_wide_gamut, mp4_bake_refusal,
 };
@@ -239,30 +239,24 @@ fn bake_blockers(
     errors
 }
 
-/// An error for each file whose video encodes in `spec` ask for two
-/// different GPU encoders, or one GPU encoder of two codecs. A step's
-/// trial runs once, of one encoder and one codec. A CPU encode beside a
-/// GPU encoder is allowed
-pub(super) fn mixed_gpu_encoders(spec: &RemuxSpec) -> Vec<SpecError> {
-    let gpu_encodes = |source: usize| {
-        let transforms = spec
-            .transforms
-            .iter()
-            .filter(move |t| t.track.source == source);
-        transforms.filter_map(|t| {
-            let encoder = t.intents.video()?.encode?.codec_encoder();
-            encoder.on_gpu().then_some((t.track, encoder))
-        })
-    };
+/// The error of a job whose video encodes in `spec` ask for two different
+/// GPU encoders, or one GPU encoder of two codecs, whichever files their
+/// tracks are of. remuxkit's muxer runs every encode of a job in one step,
+/// and a step's trial runs once, of one encoder and one codec. A CPU
+/// encode beside a GPU encoder is allowed
+pub(super) fn mixed_gpu_encoders(spec: &RemuxSpec) -> Option<SpecError> {
+    let gpu_encodes = spec.transforms.iter().filter_map(|t| {
+        let encoder = t.intents.video()?.encode?.codec_encoder();
+        encoder.on_gpu().then_some((t.track, encoder))
+    });
+    let mut encodes: Vec<(TrackRef, CodecEncoder)> = gpu_encodes.collect();
+    encodes.sort_by_key(|(track, _)| *track);
+    let first = encodes.first()?.1;
+    let mixed = encodes.iter().any(|&(_, encoder)| encoder != first);
 
-    (0..spec.sources().count())
-        .filter_map(|source| {
-            let encodes: Vec<_> = gpu_encodes(source).collect();
-            let first = encodes.first()?.1;
-            let mixed = encodes.iter().any(|&(_, encoder)| encoder != first);
-            mixed.then(|| SpecError::EncodeEncodersMixed {
-                tracks: encodes.iter().map(|&(track, _)| track).collect(),
-            })
-        })
-        .collect()
+    mixed.then(|| SpecError::EncodeEncodersMixed {
+        encodes: (encodes.into_iter())
+            .map(|(track, encoder)| (track, encoder.encoder, encoder.codec))
+            .collect(),
+    })
 }

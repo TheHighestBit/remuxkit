@@ -72,8 +72,8 @@ pub(crate) struct CodecEncoder {
 impl CodecEncoder {
     /// The encoder of the step's `encoders` that the step opens a GPU for.
     /// It is the step's GPU encoder, else its first encoder.
-    /// Validate allows one GPU encoder, of one codec, among one file's
-    /// video encodes. `None` for a step without an encoder
+    /// Validate allows one GPU encoder, of one codec, among a job's video
+    /// encodes. `None` for a step without an encoder
     pub(crate) fn of_step(
         encoders: impl IntoIterator<Item = CodecEncoder>,
     ) -> Option<CodecEncoder> {

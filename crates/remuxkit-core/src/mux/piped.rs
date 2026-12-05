@@ -93,7 +93,8 @@ fn stepped_back(latest: Duration, next: Duration) -> MuxError {
 /// The read of a file through ffmpeg's pipe: the tracks the reader was
 /// asked for, in the pipe's order, at the times the file's move gives them.
 /// A packet the move puts before 0 is left out, but of a track at decode
-/// times (`DecodeTimes`)
+/// times (`DecodeTimes`). A subtitle that ffmpeg's stream has before 0 is
+/// left out
 pub(super) struct PipedFile<'w, 'a> {
     stream: JoinedStream<Heard<'w, 'a>>,
     ffmpeg: Ffmpeg,
@@ -491,6 +492,11 @@ impl<'w, 'a> PipedFile<'w, 'a> {
                 !ogg.as_mut()
                     .is_some_and(|ogg| ogg.takes_a_start_before_0(met))
             });
+            // a subtitle before 0 is left out, as a SubRip cue or a script's
+            // event that starts there
+            let before_0 = |met: &Warning| matches!(met, Warning::BeforeStart { .. });
+            let subtitle_before_0 = self.subtitles.is_some() && warnings.iter().any(before_0);
+            warnings.retain(|met| !(subtitle_before_0 && before_0(met)));
             if let Some(met) = warnings.first() {
                 let reason = match met {
                     Warning::BeforeStart { by, .. } => {
@@ -531,6 +537,20 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             }
 
             let place = self.next_place()?;
+            // the stream gives the subtitle before 0 at 0
+            if subtitle_before_0 {
+                match self.stream.next_packet() {
+                    Ok(Some(_)) => {
+                        if let Some(left_out) = self.left_out.get_mut(place) {
+                            *left_out += 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(self.ffmpeg.stopped(error)),
+                }
+                continue;
+            }
+
             self.latest = Some(self.latest.map_or(time, |latest| latest.max(time)));
             let moved = self.decode_times.moved(place, time, self.moved_nanos);
             if moved.is_some() {

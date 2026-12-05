@@ -1,5 +1,4 @@
 use crate::probe::{FfprobeValue, MediaInfo, TrackCommon, member};
-use crate::spec::RemuxSpec;
 
 /// ffprobe's name of a Blu-ray's LPCM. ffmpeg's Matroska muxer has no
 /// CodecID for it, so ffmpeg's pipe decodes it and writes PCM
@@ -37,17 +36,12 @@ pub(super) fn lpcm_without_an_encoder(common: &TrackCommon) -> bool {
     common.codec == BLURAY_LPCM && pcm_encoder(common).is_none()
 }
 
-/// The encoder of each Blu-ray LPCM stream that `spec` keeps of file
-/// `source`, by the stream's index. `probe` is the file's probe. Every
-/// other stream is copied
-pub(super) fn lpcm_encoders(
-    spec: &RemuxSpec,
-    probe: &MediaInfo,
-    source: usize,
-) -> Vec<(u64, &'static str)> {
-    let kept = spec.tracks.iter().filter(|track| track.source == source);
-    let encoders = kept.filter_map(|track| {
-        let (_, common) = probe.track(track.id)?;
+/// The encoder of each Blu-ray LPCM stream of `read`, by the stream's
+/// index. `read` holds the indexes of the streams that ffmpeg's pipe reads
+/// of the file of `probe`. Every other stream is copied
+pub(super) fn lpcm_encoders(probe: &MediaInfo, read: &[u64]) -> Vec<(u64, &'static str)> {
+    let encoders = read.iter().filter_map(|id| {
+        let (_, common) = probe.track(*id)?;
         Some((u64::from(common.index), pcm_encoder(common)?))
     });
 

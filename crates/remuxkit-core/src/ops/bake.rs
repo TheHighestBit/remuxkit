@@ -1,19 +1,28 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use muxkit::EntryEdits;
 
 use super::Step;
 use super::graph::{Graph, Node};
+use super::mux::MOST_HELD_BYTES;
 use crate::backends::ffmpeg::bake::bake_args;
 use crate::backends::mkvmerge;
 use crate::dovi::{self, StreamFormat};
 use crate::fel::bake::{Bake, BakeMeasurement, BakedIvf};
 use crate::hdr10plus_measure::{MeasuredFiles, MeasuredPicture};
+use crate::mux::{BareHevc, IvfFile, Mux, MuxedTrack, Source};
 use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
-use crate::spec::{VideoCodec, VideoEncode, VideoIntents};
+use crate::spec::{Edit, VideoCodec, VideoEncode, VideoIntents};
 use crate::static_hdr10::StaticHdr10;
 
 /// The Matroska number of the track that `BakeOutput::muxed` writes, its
 /// file's only track
 pub(crate) const MUXED_TRACK_NUMBER: u64 = 1;
+
+/// The TrackUID that remuxkit's muxer gives the track `BakeOutput::muxed`
+/// writes. Nothing reads that track by its UID
+const MUXED_TRACK_UID: u64 = 1;
 
 /// What a chain's bake needs of its track
 pub(crate) struct Baked {
@@ -38,8 +47,7 @@ pub(crate) enum FrameTimesReader {
     /// remuxkit's muxer. The file holds each time to the nanosecond
     Mux,
     /// mkvmerge, which takes the track's DefaultDuration from times on grids
-    /// of the track's frames. A bake whose times nothing reads writes them
-    /// so too
+    /// of the track's frames
     // TODO: goes with mkvmerge at step 14
     Mkvmerge,
 }
@@ -61,6 +69,9 @@ pub(crate) struct BakeOutput {
     /// The HDR10+ JSON measured on the baked picture. `None` when the bake
     /// measures none
     pub(crate) hdr10plus: Option<PathBuf>,
+    /// The stream as remuxkit's muxer reads it, at the times of its file.
+    /// `None` where mkvmerge reads the stream
+    read_by_the_muxer: Option<Source>,
 }
 
 impl Baked {
@@ -128,10 +139,30 @@ impl Baked {
         let hdr10 = StaticHdr10::from(self.hdr10());
         let measures = measurement.is_some();
         let hdr10plus = measurement.as_ref().map(|m| m.files.json.clone());
+        let declared_rate = dovi::frame_rate_fraction(&self.video);
         let ivf = (self.stream_format() == StreamFormat::Ivf).then(|| BakedIvf {
             path: stream.clone(),
-            declared_rate: dovi::frame_rate_fraction(&self.video),
+            declared_rate,
             is_extraction,
+        });
+        let read_by_the_muxer = (times_reader == FrameTimesReader::Mux).then(|| {
+            let (path, times) = (stream.clone(), Some(timestamps.clone()));
+            match self.stream_format() {
+                StreamFormat::Ivf => Source::Ivf(IvfFile {
+                    path,
+                    frame_rate: declared_rate,
+                    mappings: Vec::new(),
+                    times,
+                }),
+                // the bake writes no RPU
+                StreamFormat::Raw | StreamFormat::Matroska | StreamFormat::Mp4 => {
+                    Source::BareHevc(BareHevc {
+                        path,
+                        dolby_vision_records: BTreeMap::new(),
+                        times,
+                    })
+                }
+            }
         });
         let frame_duration = match times_reader {
             FrameTimesReader::Mux => None,
@@ -165,6 +196,7 @@ impl Baked {
             stream,
             timestamps,
             hdr10plus,
+            read_by_the_muxer,
         }
     }
 }
@@ -173,19 +205,56 @@ impl BakeOutput {
     /// Adds the step that muxes the baked stream into a scratch Matroska
     /// file, with the frames at their times, and returns that file. The
     /// carry reads it, since it matches the encoded frames to the source
-    /// frames by time
-    pub(crate) fn muxed(&self, graph: &mut Graph) -> PathBuf {
+    /// frames by time. The file's one track is numbered
+    /// `MUXED_TRACK_NUMBER`. remuxkit's muxer writes the file where the bake
+    /// wrote its times for it, and mkvmerge otherwise. `label` is how a
+    /// message of the muxer names the baked track
+    pub(crate) fn muxed(&self, graph: &mut Graph, label: String) -> PathBuf {
         let path = graph.scratch_path("mkv");
-        graph.add(Node {
-            step: Step::Remux {
+        let step = match &self.read_by_the_muxer {
+            Some(source) => Step::Mux(Box::new(one_track_mux(source.clone(), &path, label))),
+            None => Step::Remux {
                 args: mkvmerge::timed_stream_args(&self.stream, &self.timestamps, &path),
             },
+        };
+        graph.add(Node {
+            step,
             reads: vec![self.stream.clone(), self.timestamps.clone()],
             writes: vec![path.clone()],
             rewrites: None,
         });
 
         path
+    }
+}
+
+/// The mux of `source`, a file of one track, into the Matroska file
+/// `output`. `label` is how a message names the track
+fn one_track_mux(source: Source, output: &Path, label: String) -> Mux {
+    let track = MuxedTrack {
+        source: 0,
+        // the mux takes the track of a file of one track by the number 0
+        number: 0,
+        label,
+        uid: MUXED_TRACK_UID,
+        named: None,
+        entry: EntryEdits::default(),
+        sync: None,
+        alone: false,
+        tap: None,
+        conversion: None,
+    };
+
+    Mux {
+        sources: vec![source],
+        output: output.to_owned(),
+        webm: false,
+        tracks: vec![track],
+        title: Edit::Keep,
+        keep_chapters: false,
+        attached: Vec::new(),
+        kept_attachments: Vec::new(),
+        most_held_bytes: MOST_HELD_BYTES,
     }
 }
 

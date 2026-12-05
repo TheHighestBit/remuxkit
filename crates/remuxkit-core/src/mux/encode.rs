@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use super::remuxing::ReadAlone;
 use crate::backends::ffmpeg::fed_encode::EncodeRun;
 use crate::dovi::Carry;
 use crate::gpu_stream::GpuStreamPatch;
@@ -42,4 +43,11 @@ pub(crate) struct Encoding {
     /// the stream's. It takes no display matrix, whose shape the probe
     /// gives the pixels. `None` for every other encode
     pub(crate) shown_aspect: Option<(u64, u64)>,
+    /// The move of a read of the fed track by a reader of its own, where
+    /// the fed track is of a file that ffmpeg's pipe reads and the encode
+    /// is only extracted. The read of the whole file moves its kept tracks
+    /// to 0, and leaves out what lies ahead of them. This read starts the
+    /// fed track at 0, so that the extraction holds each of its frames.
+    /// `None` for every other encode
+    pub(crate) read_alone: Option<ReadAlone>,
 }

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use super::ssa::{
     EVENTS, FIELDS_AFTER_THE_FIRST, FirstEventField, KEPT_SECTIONS, LEFT_OUT_SECTIONS,
     first_event_field, first_field_in_ffmpegs_order, starts_with,
@@ -41,6 +43,52 @@ pub(crate) struct ScriptInFfmpegsOrder {
     /// end, in their order. `script` has a line in ffmpeg's order in the
     /// place of each
     pub(crate) format_lines: Vec<Vec<u8>>,
+}
+
+/// The line of a script that keeps its events from ffmpeg's order, by the
+/// offset of the line's start in the script
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnorderedScript {
+    /// A `Format:` line of `[Events]`, and why ffmpeg cannot be given its
+    /// order of fields
+    FormatLine { at: usize, reason: String },
+    /// An event ahead of every `Format:` line of `[Events]`
+    EventAheadOfTheFormatLine { at: usize },
+}
+
+impl UnorderedScript {
+    pub(crate) fn at(&self) -> usize {
+        match self {
+            UnorderedScript::FormatLine { at, .. }
+            | UnorderedScript::EventAheadOfTheFormatLine { at } => *at,
+        }
+    }
+}
+
+impl fmt::Display for UnorderedScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnorderedScript::FormatLine { reason, .. } => f.write_str(reason),
+            UnorderedScript::EventAheadOfTheFormatLine { .. } => {
+                f.write_str("the script has an event ahead of the Format line of its events")
+            }
+        }
+    }
+}
+
+/// A line of a script, where mkvmerge reads its events by the muxer's reads
+/// of its sections (`Sections`)
+pub(crate) struct ScriptLine<'s> {
+    /// The offset of the line's start in the script
+    pub(crate) at: usize,
+    /// The line without its line end
+    pub(crate) line: &'s [u8],
+    /// Whether the line lies in `[Events]`, after a `Format:` line of it
+    pub(crate) in_the_events: bool,
+    /// Whether mkvmerge reads the line as an event: one that starts with
+    /// `Dialogue: ` in any case, in `[Events]`, after a `Format:` line of it.
+    /// The copy in ffmpeg's order rewrites each such line
+    pub(crate) event: bool,
 }
 
 /// What a line of a script is to mkvmerge's reader of `[Events]`
@@ -128,7 +176,7 @@ impl EventFields<'_> {
     }
 
     /// Fails where ffmpeg would not read the layer and the times that
-    /// mkvmerge reads.
+    /// mkvmerge reads. The failure gives the reason.
     ///
     /// mkvmerge leaves out every event of a line that names no Start or no
     /// End. ffmpeg reads the layer and the times as the first three fields.
@@ -154,8 +202,11 @@ impl EventFields<'_> {
     /// `Dialogue:` line with mkvmerge's fields in ASS's order. The speaker's
     /// name is read from `Actor` where `by_actor` says so.
     ///
-    /// Fails for a layer that ffmpeg would not write as it is
-    fn event_in_ffmpegs_order(&self, event: &[u8], by_actor: bool) -> Result<Vec<u8>, String> {
+    /// The layer is kept as the script has it. ffmpeg reads the field as a
+    /// number (`atoi`), and writes the number in decimal: `5` of `05`
+    /// (`read_dialogue`, `libavformat/assdec.c`). mkvmerge writes the field
+    /// as it is [measured]
+    fn event_in_ffmpegs_order(&self, event: &[u8], by_actor: bool) -> Vec<u8> {
         let values: Vec<&[u8]> = event
             .splitn(self.names.len(), |byte| *byte == b',')
             .collect();
@@ -169,12 +220,6 @@ impl EventFields<'_> {
             Some(_) => value(LAYER),
             None => NO_LAYER,
         };
-        if !ffmpeg_writes_the_layer_as_it_is(first) {
-            return Err(format!(
-                "ffmpeg writes the layer `{}` of an event of the script as another number",
-                String::from_utf8_lossy(first)
-            ));
-        }
 
         let speaker = if by_actor { ACTOR } else { NAME };
         let mut written = [DIALOGUE, first].concat();
@@ -187,20 +232,8 @@ impl EventFields<'_> {
             written.extend_from_slice(field);
         }
 
-        Ok(written)
+        written
     }
-}
-
-/// Whether ffmpeg writes `layer`, the first field of an event, as it is.
-/// ffmpeg reads the field as a number (`atoi`), and writes the number in
-/// decimal (`read_dialogue`, `libavformat/assdec.c`). mkvmerge writes the
-/// field as it is [measured]
-fn ffmpeg_writes_the_layer_as_it_is(layer: &[u8]) -> bool {
-    let number = std::str::from_utf8(layer)
-        .ok()
-        .and_then(|text| text.parse::<i32>().ok());
-
-    number.is_some_and(|number| number.to_string().as_bytes() == layer)
 }
 
 /// The line that names the fields of events in the order ffmpeg reads them
@@ -232,29 +265,39 @@ fn format_line_in_ffmpegs_order(first: FirstEventField) -> Vec<u8> {
 ///
 /// Fails for a script where ffmpeg would not read the layer and the times
 /// that mkvmerge reads, and for a script whose `Format:` lines differ in
-/// naming a layer. Fails for a layer that ffmpeg would write as another
-/// number, `05` as `5`. Fails for an event ahead of every `Format:` line,
-/// which fails mkvmerge's read of the script
-pub(crate) fn ssa_script_in_ffmpegs_order(script: &[u8]) -> Result<ScriptInFfmpegsOrder, String> {
+/// naming a layer. Fails for an event ahead of every `Format:` line, which
+/// fails mkvmerge's read of the script
+pub(crate) fn ssa_script_in_ffmpegs_order(
+    script: &[u8],
+) -> Result<ScriptInFfmpegsOrder, UnorderedScript> {
     let mut written = Vec::with_capacity(script.len() + script.len() / 8);
     let mut format_lines = Vec::new();
     let mut sections = Sections::default();
     let mut fields: Option<EventFields> = None;
     let mut by_actor = false;
+    let mut at = 0;
     for (line, end) in lines_and_ends(script) {
+        let line_at = at;
+        at += line.len() + end.len();
         match sections.read(line) {
             LineOfEvents::Format => {
                 let named = EventFields {
                     line,
                     names: names_of(line),
                 };
-                named.ffmpeg_reads_the_layer_and_the_times()?;
+                let unordered = |reason: String| UnorderedScript::FormatLine {
+                    at: line_at,
+                    reason,
+                };
+                named
+                    .ffmpeg_reads_the_layer_and_the_times()
+                    .map_err(unordered)?;
                 let has_a_layer = named.place(LAYER).is_some();
                 if let Some(before) = &fields
                     && before.place(LAYER).is_some() != has_a_layer
                 {
                     let reason = "the script's Format lines differ in naming a layer";
-                    return Err(reason.to_owned());
+                    return Err(unordered(reason.to_owned()));
                 }
 
                 by_actor |= (named.names.iter()).any(|name| name.eq_ignore_ascii_case(ACTOR));
@@ -268,11 +311,10 @@ pub(crate) fn ssa_script_in_ffmpegs_order(script: &[u8]) -> Result<ScriptInFfmpe
             }
             LineOfEvents::Dialogue => {
                 let Some(named) = &fields else {
-                    let reason = "the script has an event ahead of the Format line of its events";
-                    return Err(reason.to_owned());
+                    return Err(UnorderedScript::EventAheadOfTheFormatLine { at: line_at });
                 };
                 let event = &line[DIALOGUE.len()..];
-                written.extend_from_slice(&named.event_in_ffmpegs_order(event, by_actor)?);
+                written.extend_from_slice(&named.event_in_ffmpegs_order(event, by_actor));
             }
             LineOfEvents::Other => written.extend_from_slice(line),
         }
@@ -308,24 +350,29 @@ pub(crate) fn ssa_events_reordered(script: &[u8]) -> bool {
     })
 }
 
-/// Whether a line of `script` that starts with `Dialogue: ` lies outside the
-/// script's `[Events]` section, or ahead of every `Format:` line of it, as
-/// the muxer reads the script's sections (`Sections`).
+/// Each line of `script`, where mkvmerge reads its events by the muxer's
+/// reads of its sections (`Sections`).
 ///
-/// ffmpeg reads such a line as an event wherever it lies. mkvmerge reads the
-/// events of `[Events]` alone, and fails on an event ahead of every
-/// `Format:` line of `[Events]`
-pub(crate) fn ssa_event_outside_the_events(script: &[u8]) -> bool {
+/// mkvmerge reads the events of `[Events]` alone, and fails on an event
+/// ahead of every `Format:` line of `[Events]`. An event under a `Format:`
+/// line of an earlier `[Events]` section is read by that line
+pub(crate) fn ssa_script_lines(script: &[u8]) -> impl Iterator<Item = ScriptLine<'_>> {
     let mut sections = Sections::default();
     let mut format_read = false;
-    let mut lines = lines_and_ends(script).map(|(line, _)| line);
+    let mut at = 0;
 
-    lines.any(|line| {
+    lines_and_ends(script).map(move |(line, end)| {
         let read = sections.read(line);
         format_read |= read == LineOfEvents::Format;
-        let event = read == LineOfEvents::Dialogue && format_read;
+        let line_at = at;
+        at += line.len() + end.len();
 
-        line.starts_with(DIALOGUE) && !event
+        ScriptLine {
+            at: line_at,
+            line,
+            in_the_events: sections.in_events && format_read,
+            event: read == LineOfEvents::Dialogue && format_read,
+        }
     })
 }
 

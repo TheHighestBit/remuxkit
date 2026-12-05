@@ -5,14 +5,13 @@ use super::piped_avi::{avi_filters, avi_pictures};
 use super::piped_dovi::{needs_a_record_not_made, records_made_of_rpus};
 use super::piped_lpcm::{lpcm_encoders, lpcm_without_an_encoder};
 use super::piped_ogg::ogg_file_carried;
-use super::piped_rewritten_text::ssa_events_cannot_be_put_in_ffmpegs_order;
 use super::piped_sound::{
     first_packets_dropped, frames_countable, sound_of, starts_without_a_frame,
 };
 use super::piped_subtitles::piped_subtitles;
-use crate::mux::{EXTENDED_STREAMS, MovedFrom, PipedClock, Remuxing};
+use crate::mux::{EXTENDED_STREAMS, MovedFrom, PipedClock, ReadAlone, Remuxing};
 use crate::probe::{EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member};
-use crate::spec::RemuxSpec;
+use crate::spec::{RemuxSpec, TrackRef};
 
 /// The nanoseconds of a millisecond
 const NANOS_PER_MILLISECOND: i64 = 1_000_000;
@@ -183,13 +182,6 @@ const KINDS: &[PipedKind] = &[
 /// RPU, and the plan makes one of profile 5 or 8 so too
 /// (`records_made_of_rpus`).
 ///
-/// Nor is an SSA or ASS script whose events cannot be put into the order
-/// ffmpeg reads them in (`ssa_events_cannot_be_put_in_ffmpegs_order`).
-///
-/// Nor is a SubRip file or a script in which the probe found a thing that
-/// ffmpeg's reader reads unlike mkvmerge's
-/// (`ContainerInfo::text_read_unlike_mkvmerge`).
-///
 /// Nor is a WavPack file with a correction file beside it. mkvmerge writes
 /// each block of the correction file as a BlockAddition of the block it
 /// corrects. ffmpeg's stream holds the file alone.
@@ -237,15 +229,6 @@ fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
         _ => false,
     };
     if probe.tracks.iter().any(rpus_without_a_record) {
-        return None;
-    }
-
-    if ssa_events_cannot_be_put_in_ffmpegs_order(probe) {
-        return None;
-    }
-
-    // TODO: text that ffmpeg's reader reads unlike mkvmerge's, once remuxkit reads the text itself
-    if container.text_read_unlike_mkvmerge.is_some() {
         return None;
     }
 
@@ -392,28 +375,25 @@ fn stream_id(common: &TrackCommon) -> Option<u32> {
     }
 }
 
-/// The starts of the tracks that the move of the tracks `spec` keeps of
-/// file `source` is taken from. `probe` is the probe of the file, which
-/// ffmpeg's pipe carries.
+/// The starts of the tracks that the move of a read of a file is taken
+/// from. `probe` is the probe of the file, which ffmpeg's pipe carries.
+/// `counted` holds the indexes of the tracks whose starts the move counts.
 ///
-/// A file of sound or picture starts where the earliest of its kept tracks
-/// of them does. A job that keeps none of them starts where the earliest
-/// of all of them does, so that a subtitle stays where the picture has it.
-/// A file without either keeps its times, as a SUP file does. A file of a
-/// kind that keeps its times is not moved
-fn moved_from(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> Vec<MovedFrom> {
+/// A file of sound or picture starts where the earliest of its counted
+/// tracks of them does. A read that counts none of them starts where the
+/// earliest of all of them does, so that a subtitle stays where the picture
+/// has it. A file without either keeps its times, as a SUP file does. A
+/// file of a kind that keeps its times is not moved
+fn moved_from(probe: &MediaInfo, counted: &[u64]) -> Vec<MovedFrom> {
     if kind_of(probe).is_some_and(|kind| kind.keeps_its_times) {
         return Vec::new();
     }
 
     let timed = |kind: TrackKind| matches!(kind, TrackKind::Video | TrackKind::Audio);
-    let kept = |common: &TrackCommon| {
-        let mut tracks = spec.tracks.iter().filter(|track| track.source == source);
-        tracks.any(|track| track.id == u64::from(common.index))
-    };
-    let starts = |only_kept: bool| -> Vec<MovedFrom> {
+    let is_counted = |common: &TrackCommon| counted.contains(&u64::from(common.index));
+    let starts = |only_counted: bool| -> Vec<MovedFrom> {
         let tracks = probe.selectable().filter(|(kind, _)| timed(*kind));
-        let tracks = tracks.filter(move |(_, common)| !only_kept || kept(common));
+        let tracks = tracks.filter(move |(_, common)| !only_counted || is_counted(common));
         let starts = tracks.filter_map(|(_, common)| {
             let start_millis = start_millis(common)?;
             Some(MovedFrom {
@@ -425,34 +405,94 @@ fn moved_from(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> Vec<MovedFr
 
         starts.collect()
     };
-    let kept = starts(true);
+    let of_counted = starts(true);
 
-    match kept.is_empty() {
+    match of_counted.is_empty() {
         true => starts(false),
-        false => kept,
+        false => of_counted,
     }
 }
 
-/// The move of the tracks `spec` keeps of file `source`, in nanoseconds:
-/// the earliest start of the tracks it is taken from (`moved_from`) to 0.
-/// `probe` is the probe of the file, which ffmpeg's pipe carries.
+/// The indexes of the tracks of file `source` that `spec` keeps. A track
+/// and the tracks derived from it have one index
+fn kept_of_file(spec: &RemuxSpec, source: usize) -> Vec<u64> {
+    let kept = spec.tracks.iter().filter(|track| track.source == source);
+
+    kept.map(|track| track.id).collect()
+}
+
+/// The move of a read of a file, in nanoseconds: the earliest start of
+/// `moved_from` to 0.
 ///
 /// The move is a whole number of milliseconds. ffmpeg's stream counts in
 /// them, and a finer move would round each time again
-pub(super) fn moved_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
-    let starts = moved_from(spec, probe, source).into_iter();
-    let earliest = starts.map(|from| from.start_millis).min().unwrap_or(0);
+fn moved_nanos(moved_from: &[MovedFrom]) -> i64 {
+    let starts = moved_from.iter().map(|from| from.start_millis);
 
-    earliest.saturating_mul(-NANOS_PER_MILLISECOND)
+    starts
+        .min()
+        .unwrap_or(0)
+        .saturating_mul(-NANOS_PER_MILLISECOND)
+}
+
+/// Whether the read of the file of `probe` closes each jump of the file's
+/// clock: a program stream's (`ClockJumps`). The probe gives each track of
+/// such a file the file's own span, which the output does not keep
+pub(crate) fn closes_clock_jumps(probe: &MediaInfo) -> bool {
+    kind_of(probe).is_some_and(|kind| kind.clock == PipedClock::ProgramStream)
+}
+
+/// The indexes of the streams of file `source` that ffmpeg's pipe reads for
+/// the job of `spec`. They are the tracks the output keeps, in its order,
+/// then each track of `fed` that the output does not keep. `fed` holds the
+/// tracks the mux feeds an encode. A track and the tracks derived from it
+/// are one stream
+pub(super) fn read_of_file(spec: &RemuxSpec, source: usize, fed: &[TrackRef]) -> Vec<u64> {
+    let fed = fed.iter().filter(|track| track.source == source);
+    let mut read = Vec::new();
+    for id in kept_of_file(spec, source)
+        .into_iter()
+        .chain(fed.map(|track| track.id))
+    {
+        if !read.contains(&id) {
+            read.push(id);
+        }
+    }
+
+    read
+}
+
+/// The move of the read of file `source` in a job of `spec`, in
+/// nanoseconds: the move of the tracks the job keeps of it. `probe` is the
+/// probe of the file, which ffmpeg's pipe carries
+pub(super) fn file_moved_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
+    moved_nanos(&moved_from(probe, &kept_of_file(spec, source)))
+}
+
+/// The move of a read of `fed` alone, a track of the file of `probe` that
+/// the mux feeds an encode that is only extracted. The read starts the
+/// track at 0, as the remux of the track alone starts it. `None` for a
+/// file of a kind that keeps its times, which no read moves
+pub(super) fn read_alone(probe: &MediaInfo, fed: u64) -> Option<ReadAlone> {
+    let moved_from = moved_from(probe, &[fed]);
+    let moved = kind_of(probe).is_some_and(|kind| !kind.keeps_its_times);
+
+    moved.then(|| ReadAlone {
+        moved_nanos: moved_nanos(&moved_from),
+        moved_from,
+    })
 }
 
 /// What ffmpeg's pipe of the file at `path` takes for the tracks `spec`
-/// keeps of it. The file is `source` of the job, and `probe` its probe
+/// keeps of it, and for the tracks of `fed` of it. `fed` holds the tracks
+/// the mux feeds an encode. The file is `source` of the job, and `probe` its
+/// probe. The move counts the kept tracks alone
 pub(super) fn remuxing(
     spec: &RemuxSpec,
     probe: &MediaInfo,
     source: usize,
     path: &Path,
+    fed: &[TrackRef],
 ) -> Remuxing {
     let container = &probe.container;
     let starts = container.start_secs.unwrap_or(0.0).max(0.0);
@@ -460,20 +500,22 @@ pub(super) fn remuxing(
     let nanos = |secs: f64| (secs * NANOS_PER_SECOND) as u64;
     let counted = kind_of(probe).is_some_and(|kind| kind.keeps_its_times);
     let options = kind_of(probe).map_or(&[][..], |kind| kind.input_options);
+    let read = read_of_file(spec, source, fed);
+    let moved_from = moved_from(probe, &kept_of_file(spec, source));
 
     Remuxing {
         path: path.to_owned(),
         input_options: options.iter().map(|option| (*option).to_owned()).collect(),
-        codecs: lpcm_encoders(spec, probe, source),
+        codecs: lpcm_encoders(probe, &read),
         filters: avi_filters(spec, probe, source)
             .into_iter()
-            .chain(first_packets_dropped(spec, probe, source))
+            .chain(first_packets_dropped(probe, &read))
             .collect(),
-        moved_nanos: moved_nanos(spec, probe, source),
-        moved_from: moved_from(spec, probe, source),
+        moved_nanos: moved_nanos(&moved_from),
+        moved_from,
         starts_nanos: nanos(starts),
         ends_nanos: lasts.map(|lasts| nanos(starts + lasts)),
-        sound: sound_of(spec, probe, source, counted),
+        sound: sound_of(probe, &read, counted),
         subtitles: piped_subtitles(probe),
         scratch: None,
         dolby_vision: records_made_of_rpus(spec, probe, source),

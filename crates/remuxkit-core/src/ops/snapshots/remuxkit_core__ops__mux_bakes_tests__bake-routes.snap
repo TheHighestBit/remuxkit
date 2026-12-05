@@ -20,9 +20,10 @@ MP4, no Dolby Vision: bake (ffmpeg), remux (remuxkit) · times to the nanosecond
 MP4 at 8.1: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond
 beside a track the muxer does not take: bake (ffmpeg), remux (mkvmerge), convert (dolby_vision), remux (mkvmerge) · times on frame grids
 beside an encode the muxer does not take: encode (ffmpeg), bake (ffmpeg), remux (mkvmerge), convert (dolby_vision), remux (mkvmerge) · times on frame grids
-only extracted: bake (ffmpeg), remux (mkvmerge), convert (dolby_vision) · times on frame grids
-only extracted, beside a remux: bake (ffmpeg), remux (mkvmerge), convert (dolby_vision), remux (remuxkit) · times on frame grids
-in place: bake (ffmpeg), remux (mkvmerge), convert (dolby_vision), edit (remuxkit) · times on frame grids
+beside an encode of an ADTS file's track: bake (ffmpeg), encode (remuxkit, dolby_vision, ffmpeg) · times to the nanosecond
+only extracted: bake (ffmpeg), remux (remuxkit), convert (dolby_vision) · times to the nanosecond
+only extracted, beside a remux: bake (ffmpeg), remux (remuxkit), convert (dolby_vision), remux (remuxkit) · times to the nanosecond
+in place: bake (ffmpeg), remux (remuxkit), convert (dolby_vision), edit (remuxkit) · times to the nanosecond
 a fragmented MP4: refused: track 0 bakes its FEL, whose layers cannot be read: remuxkit's MP4 reader reads a fragmented file for a remux alone; track 0: its Dolby Vision and HDR10+ cannot be changed: remuxkit's MP4 reader reads a fragmented file for a remux alone
 a bare stream: refused: track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file; track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska or an MP4 file
 a transport stream: refused: track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file; track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska or an MP4 file; track 0: Dolby Vision and HDR10+ are changed only in a Matroska file, a bare HEVC stream, an IVF file or an MP4 file

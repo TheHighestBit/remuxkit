@@ -75,7 +75,7 @@ fn an_extracted_bake_into_av1_on_a_gpu_carries_the_static_values_into_ivf() {
     let graph = compiled(&spec, &probe);
     let expected = [
         "bake (ffmpeg)",
-        "remux (mkvmerge)",
+        "remux (remuxkit)",
         "convert (dolby_vision)",
     ];
     assert_eq!(steps(&graph), expected);
@@ -144,14 +144,15 @@ fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_the
     assert_eq!(graph[order[2]].writes, paths(&[written, times]));
     assert_eq!(graph[order[3]].reads, paths(&["in.mkv", written, times]));
 
-    // extracted alone, the pass writes the extraction
+    // extracted alone, the pass writes the extraction. remuxkit's muxer
+    // writes the bake's stream into the Matroska file the pass reads
     let mut spec = baking_on_qsv_av1(&probe, DvTarget::Removed);
     spec.destination = Destination::Untouched;
     spec.extracts = vec![Extraction::track(VIDEO, "baked.ivf")];
     let graph = compiled(&spec, &probe);
     let expected = [
         "bake (ffmpeg)",
-        "remux (mkvmerge)",
+        "remux (remuxkit)",
         "write hdr10 (remuxkit)",
     ];
     assert_eq!(steps(&graph), expected);

@@ -9,13 +9,13 @@ use crate::ops::extract::{
     extraction_refusal, moved_by_ffprobe_starts, mp4_extraction_delay_nanos,
 };
 use crate::ops::mux;
-use crate::ops::piped_subtitles::texts_read_as_windows_1252;
+use crate::ops::piped_subtitles::{texts_read_as_windows_1252, texts_with_an_irregular_line};
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{
-    ContainerInfo, DvProfile, HdrFormat, LeftOut, MediaInfo, Mp4Refusal, SpatialAudio,
-    TrackEncoding, TrackKind, VideoTrack,
+    ContainerInfo, DvProfile, HdrFormat, IrregularTextLine, LeftOut, MediaInfo, Mp4Refusal,
+    SpatialAudio, TrackEncoding, TrackKind, VideoTrack,
 };
 use crate::spec::{
     AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, RemuxSpec,
@@ -136,6 +136,16 @@ pub enum Warning {
     /// UTF-16 behind its byte order mark nor valid UTF-8. remuxkit's muxer
     /// reads it as Windows-1252
     TextReadAsWindows1252 { track: TrackRef },
+    /// A kept track of a SubRip file or a script with a line that ffmpeg's
+    /// reader reads unlike mkvmerge's. remuxkit's muxer writes the track as
+    /// ffmpeg reads it. ffmpeg reads some such files in a copy that leaves
+    /// out or changes the line (`text_for_ffmpeg`). `file` is the name of
+    /// the track's file, and `line` the first such line
+    IrregularTextLine {
+        track: TrackRef,
+        file: String,
+        line: IrregularTextLine,
+    },
 }
 
 /// Why an encode leaves a track's dynamic HDR metadata behind
@@ -202,7 +212,8 @@ impl Warning {
             | Warning::Mp4ExtractionRefused { track, .. }
             | Warning::Mp4ExtractionMovedByFfprobe { track, .. }
             | Warning::Mp4ExtractionDelayed { track, .. }
-            | Warning::TextReadAsWindows1252 { track } => Some(*track),
+            | Warning::TextReadAsWindows1252 { track }
+            | Warning::IrregularTextLine { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
             }
@@ -227,6 +238,7 @@ impl Warning {
             | Warning::Mp4ExtractionMovedByFfprobe { .. }
             | Warning::Mp4ExtractionDelayed { .. }
             | Warning::TextReadAsWindows1252 { .. }
+            | Warning::IrregularTextLine { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
@@ -338,6 +350,7 @@ impl Warning {
             Warning::TextReadAsWindows1252 { .. } => {
                 "is not UTF-8 text: read as Windows-1252".to_owned()
             }
+            Warning::IrregularTextLine { line, .. } => line.to_string(),
         }
     }
 }
@@ -372,6 +385,14 @@ impl fmt::Display for Warning {
             Warning::TextReadAsWindows1252 { track } => {
                 write!(f, "{} #{track} {}", TrackKind::Subtitle, self.detail())
             }
+            Warning::IrregularTextLine { track, file, .. } => {
+                write!(
+                    f,
+                    "{} #{track} · {file} {}",
+                    TrackKind::Subtitle,
+                    self.detail()
+                )
+            }
         }
     }
 }
@@ -397,6 +418,7 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
         out.extend(tracks_kept_encoded(spec, probes));
         out.extend(mp4_tracks_left_out(spec, probes));
         out.extend(texts_read_as_windows_1252(spec, probes));
+        out.extend(texts_with_an_irregular_line(spec, probes));
     }
 
     out

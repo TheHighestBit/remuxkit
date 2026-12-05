@@ -1,5 +1,4 @@
 use crate::probe::{MediaInfo, TrackKind};
-use crate::spec::RemuxSpec;
 
 /// The name ffprobe gives a bare file of AAC in ADTS. LATM is `loas`
 const FORMAT: &str = "aac";
@@ -21,19 +20,19 @@ pub(super) fn reads_file(probe: &MediaInfo) -> bool {
     named && track.common().is_some_and(|common| common.codec == CODEC)
 }
 
-/// Whether ffmpeg writes the tracks `spec` keeps of `source`, the file of
-/// `probe`, to a scratch file for the muxer. It does for a transport stream
-/// with a kept track of AAC in ADTS. ffmpeg's Matroska muxer takes the
-/// track's configuration from its first packet, and writes it into the
-/// file's head once it has it. On a pipe that head is gone
-pub(super) fn written_through_scratch(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> bool {
+/// Whether ffmpeg writes the streams `read` of the file of `probe` to a
+/// scratch file for the muxer. `read` holds the indexes of the streams that
+/// ffmpeg's pipe reads of the file. ffmpeg does for a transport stream with
+/// a read stream of AAC in ADTS. ffmpeg's Matroska muxer takes the track's
+/// configuration from its first packet, and writes it into the file's head
+/// once it has it. On a pipe that head is gone
+pub(super) fn written_through_scratch(probe: &MediaInfo, read: &[u64]) -> bool {
     let names = probe.container.format.as_deref().unwrap_or_default();
     let transport_stream = names.split(',').any(|name| name == TRANSPORT_STREAM);
-    let kept = spec.tracks.iter().filter(|track| track.source == source);
-    let of_adts = |id: u64| {
-        let track = probe.track(id);
+    let of_adts = |id: &u64| {
+        let track = probe.track(*id);
         track.is_some_and(|(kind, common)| kind == TrackKind::Audio && common.codec == CODEC)
     };
 
-    transport_stream && kept.map(|track| track.id).any(of_adts)
+    transport_stream && read.iter().any(of_adts)
 }

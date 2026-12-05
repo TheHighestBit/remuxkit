@@ -2,18 +2,19 @@ use std::path::{Path, PathBuf};
 
 use super::bake::baked_hdr10;
 use super::graph::{self, Graph};
+use super::mux::planned_uids;
 use super::tests::{paths, render};
 use super::{Step, compile, remux};
 use crate::dovi::StreamFormat;
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
-use crate::mux::{BakedStream, Baking, Mux};
+use crate::mux::{BakedStream, Baking, Mux, Source};
 use crate::probe::{
     Av1InBand, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, Level6,
     MediaInfo, Rational, Track, TrackHeader, VideoTrack,
 };
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, PeakSource,
+    Destination, DolbyVision, DvTarget, Edit, Extraction, FelUse, Hdr10Plus, Intents, PeakSource,
     RemuxSpec, RpuSource, SpecError, TrackRef, TrackTransform, VideoCodec, VideoIntents,
 };
 use crate::static_hdr10::StaticHdr10;
@@ -486,7 +487,7 @@ fn an_extracted_bake_into_av1_is_written_as_ivf_by_its_carry() {
     let graph = compiled(&spec, &probe);
     let expected = [
         "bake (ffmpeg)",
-        "remux (mkvmerge)",
+        "remux (remuxkit)",
         "convert (dolby_vision)",
     ];
     assert_eq!(steps(&graph), expected);
@@ -512,6 +513,131 @@ fn an_extracted_bake_into_av1_is_written_as_ivf_by_its_carry() {
     let mux = the_mux(&graph);
     assert_eq!(mux.tracks[0].tap, Some(PathBuf::from("baked.ivf")));
     assert_eq!(the_baking(&graph).ivf_rate, Some((24000, 1001)));
+}
+
+/// The muxer's step of `graph` that writes `output`
+fn mux_writing<'g>(graph: &'g Graph, output: &str) -> &'g Mux {
+    let mut order = graph.order().unwrap().into_iter();
+    let mux = order.find_map(|ix| match &graph[ix].step {
+        Step::Mux(mux) if mux.output == Path::new(output) => Some(mux),
+        _ => None,
+    });
+
+    mux.unwrap_or_else(|| panic!("a mux of {output} among {:?}", steps(graph)))
+}
+
+/// A bake that the output does not keep, whose frames a carry changes, is
+/// muxed into a scratch Matroska file by remuxkit's muxer. The bake writes
+/// its frames' times to the nanosecond. The mux reads the bake's stream
+/// with that times file as its one source, and writes the stream's track
+/// alone. The carry reads that track, numbered 1, where the bake's times
+/// are the source's own. No mkvmerge runs
+#[test]
+fn a_bake_the_output_does_not_keep_is_muxed_into_scratch_by_remuxkit() {
+    let probe = film();
+    let mut spec = baking(&probe, DvTarget::Profile81, None);
+    spec.destination = Destination::Untouched;
+    spec.extracts = vec![Extraction::track(VIDEO, "baked.hevc")];
+    let graph = compiled(&spec, &probe);
+    let expected = [
+        "bake (ffmpeg)",
+        "remux (remuxkit)",
+        "convert (dolby_vision)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    assert_eq!(
+        the_bake(&graph).frame_duration,
+        None,
+        "times to the nanosecond"
+    );
+
+    let order = graph.order().unwrap();
+    let [bake, mux, carry] = [0, 1, 2].map(|at| &graph[order[at]]);
+    let (stream, times) = (
+        "baked.hevc.remuxkit-tmp.0.hevc",
+        "baked.hevc.remuxkit-tmp.0.txt",
+    );
+    let muxed = "baked.hevc.remuxkit-tmp.1.mkv";
+    assert_eq!(bake.writes, paths(&[stream, times]));
+    assert_eq!(mux.reads, paths(&[stream, times]));
+    assert_eq!(mux.writes, paths(&[muxed]));
+    assert_eq!(carry.reads, paths(&["in.mkv", muxed]));
+    assert_eq!(carry.writes, paths(&["baked.hevc"]));
+
+    let scratch = mux_writing(&graph, muxed);
+    let [Source::BareHevc(read)] = &scratch.sources[..] else {
+        panic!("the bake's stream alone: {:?}", scratch.sources);
+    };
+    assert_eq!(read.path, PathBuf::from(stream));
+    assert_eq!(read.times, Some(PathBuf::from(times)));
+    assert!(
+        read.dolby_vision_records.is_empty(),
+        "the bake writes no RPU"
+    );
+    let [track] = &scratch.tracks[..] else {
+        panic!("one track");
+    };
+    let read_as = (track.source, track.number, &track.tap, &track.conversion);
+    assert_eq!(read_as, (0, 0, &None, &None));
+    assert!(!scratch.webm);
+    let Step::Carry(carry) = &carry.step else {
+        panic!("a carry");
+    };
+    assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
+    assert_eq!(carry.file_start, 0);
+    assert!(carry.baked);
+}
+
+/// The muxer reads the IVF file of a bake into AV1 at the bake's times, and
+/// at the frame rate the track declares. It writes the scratch file of a
+/// bake only extracted beside a remux, ahead of the mux of the output. The
+/// UIDs that verify expects are those of the output's mux. A job in place
+/// expects none of the scratch file's
+#[test]
+fn the_scratch_file_of_a_bake_is_no_output_of_the_job() {
+    let mut probe = rated_film();
+    probe.tracks[1].common_mut().unwrap().uid = None;
+    let mut spec = baking_into_av1(&probe, DvTarget::Profile81);
+    spec.select_tracks(&[TrackRef::input(1)]).unwrap();
+    spec.extracts = vec![Extraction::track(VIDEO, "baked.ivf")];
+    let graph = compiled(&spec, &probe);
+    let expected = [
+        "bake (ffmpeg)",
+        "remux (remuxkit)",
+        "convert (dolby_vision)",
+        "remux (remuxkit)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let (stream, times) = ("out.mkv.remuxkit-tmp.0.ivf", "out.mkv.remuxkit-tmp.0.txt");
+    let scratch = mux_writing(&graph, "out.mkv.remuxkit-tmp.1.mkv");
+    let [Source::Ivf(read)] = &scratch.sources[..] else {
+        panic!("the bake's IVF file alone: {:?}", scratch.sources);
+    };
+    assert_eq!(read.path, PathBuf::from(stream));
+    assert_eq!(read.times, Some(PathBuf::from(times)));
+    assert_eq!(read.frame_rate, Some((24000, 1001)));
+    assert!(read.mappings.is_empty());
+
+    let order = graph.order().unwrap();
+    let steps_run = order.iter().map(|&ix| &graph[ix].step);
+    let drawn = mux_writing(&graph, "out.mkv").tracks[0].uid;
+    assert_eq!(planned_uids(steps_run, Path::new("out.mkv")), [(0, drawn)]);
+
+    let mut spec = baking_into_av1(&probe, DvTarget::Profile81);
+    spec.destination = Destination::InPlace;
+    spec.title = Edit::Set("Film".to_owned());
+    spec.extracts = vec![Extraction::track(VIDEO, "baked.ivf")];
+    let graph = compiled(&spec, &probe);
+    let expected = [
+        "bake (ffmpeg)",
+        "remux (remuxkit)",
+        "convert (dolby_vision)",
+        "edit (remuxkit)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let order = graph.order().unwrap();
+    let steps = order.iter().map(|&ix| &graph[ix].step);
+    assert_eq!(planned_uids(steps, Path::new("in.mkv")), []);
 }
 
 #[test]

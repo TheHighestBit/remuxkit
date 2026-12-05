@@ -2,7 +2,8 @@
 //! SubRip file or a script in UTF-16, and a script whose events name their
 //! fields in another order. Each block and each entry is what mkvmerge v100
 //! writes of the file [measured]. The copy lies among the job's scratch
-//! files and is gone after the read
+//! files and is gone after the read. The read writes the copy as the probe
+//! reads the file (`text_for_ffmpeg`)
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use super::piped_cancel_tests::{cancelled_midway, read_as_it_plays};
 use super::piped_tests::piped_job;
 use super::tests::{output, run};
 use super::{Mux, MuxError, PipedSubtitles, Source, TextCopy};
+use crate::probe::SubtitleText;
 
 /// A block of the output: its time, how long it lasts and its text
 type Block = (Duration, Option<Duration>, String);
@@ -81,12 +83,8 @@ const SCRIPT: PipedSubtitles = PipedSubtitles::Ssa {
     windows_1252: false,
 };
 
-fn copy_at(path: PathBuf, from_utf16: bool, ssa_events_reordered: bool) -> TextCopy {
-    TextCopy {
-        path,
-        from_utf16,
-        ssa_events_reordered,
-    }
+fn copy_at(path: PathBuf, of: SubtitleText) -> TextCopy {
+    TextCopy { path, of }
 }
 
 /// A SubRip file with coordinates on a time line, and characters beyond
@@ -104,7 +102,7 @@ fn a_subrip_file_in_utf16_goes_out_as_mkvmerge_writes_it() {
     let dir = tempfile::tempdir().unwrap();
     for big_endian in [false, true] {
         let path = written(dir.path(), "in.srt", &utf16(CUES, big_endian));
-        let copy = copy_at(dir.path().join("copy.srt"), true, false);
+        let copy = copy_at(dir.path().join("copy.srt"), SubtitleText::SubRip);
         let job = copied_job(path, SUBRIP, copy);
 
         assert_eq!(run(&job).unwrap(), Vec::<String>::new());
@@ -142,7 +140,7 @@ fn a_surrogate_without_its_pair_goes_out_as_the_replacement_character() {
     let job = copied_job(
         path,
         SUBRIP,
-        copy_at(dir.path().join("copy.srt"), true, false),
+        copy_at(dir.path().join("copy.srt"), SubtitleText::SubRip),
     );
 
     run(&job).unwrap();
@@ -163,7 +161,7 @@ fn a_character_beyond_the_bmp_of_a_subrip_file_in_utf16_goes_out_whole() {
         let job = copied_job(
             path,
             SUBRIP,
-            copy_at(dir.path().join("copy.srt"), true, false),
+            copy_at(dir.path().join("copy.srt"), SubtitleText::SubRip),
         );
 
         run(&job).unwrap();
@@ -196,7 +194,7 @@ fn a_character_beyond_the_bmp_of_a_script_in_utf16_goes_out_whole() {
         let job = copied_job(
             path,
             SCRIPT,
-            copy_at(dir.path().join("copy.ass"), true, false),
+            copy_at(dir.path().join("copy.ass"), SubtitleText::Script),
         );
 
         run(&job).unwrap();
@@ -276,7 +274,7 @@ fn a_script_whose_events_name_another_order_goes_out_as_mkvmerge_writes_it() {
     let job = copied_job(
         path,
         SCRIPT,
-        copy_at(dir.path().join("copy.ass"), false, true),
+        copy_at(dir.path().join("copy.ass"), SubtitleText::Script),
     );
 
     assert_eq!(run(&job).unwrap(), Vec::<String>::new());
@@ -302,14 +300,14 @@ fn a_script_in_windows_1252_or_in_utf16_whose_events_name_another_order_goes_out
         .collect();
     let in_windows_1252 = PipedSubtitles::Ssa { windows_1252: true };
     let files = [
-        ("in1252.ass", windows_1252, false, in_windows_1252),
-        ("le.ass", utf16(&script, false), true, SCRIPT),
-        ("be.ass", utf16(&script, true), true, SCRIPT),
+        ("in1252.ass", windows_1252, in_windows_1252),
+        ("le.ass", utf16(&script, false), SCRIPT),
+        ("be.ass", utf16(&script, true), SCRIPT),
     ];
 
-    for (name, bytes, from_utf16, subtitles) in files {
+    for (name, bytes, subtitles) in files {
         let path = written(dir.path(), name, &bytes);
-        let copy = copy_at(dir.path().join("copy.ass"), from_utf16, true);
+        let copy = copy_at(dir.path().join("copy.ass"), SubtitleText::Script);
         let job = copied_job(path, subtitles, copy);
 
         run(&job).unwrap();
@@ -334,7 +332,7 @@ fn a_script_without_a_layer_goes_out_with_empty_layers() {
     let job = copied_job(
         path,
         SCRIPT,
-        copy_at(dir.path().join("copy.ass"), false, true),
+        copy_at(dir.path().join("copy.ass"), SubtitleText::Script),
     );
 
     run(&job).unwrap();
@@ -371,7 +369,7 @@ fn a_script_in_utf16_with_a_surrogate_without_its_pair_goes_out_as_mkvmerge_writ
     let job = copied_job(
         path,
         SCRIPT,
-        copy_at(dir.path().join("copy.ass"), true, false),
+        copy_at(dir.path().join("copy.ass"), SubtitleText::Script),
     );
 
     run(&job).unwrap();
@@ -382,26 +380,25 @@ fn a_script_in_utf16_with_a_surrogate_without_its_pair_goes_out_as_mkvmerge_writ
     );
 }
 
-/// A copy that keeps a script's order fails the read at the guard on the
-/// order of the events, after ffmpeg read the copy. A text without a mark
-/// of UTF-16 fails the read ahead of ffmpeg. Neither read leaves a copy
+/// A file that is not as the plan read it fails the read ahead of ffmpeg,
+/// where no copy can be made of it: here, a script that holds no event
+/// any more. The read leaves no copy
 #[test]
 fn the_copy_is_gone_after_a_failed_read() {
     let dir = tempfile::tempdir().unwrap();
-    let script = [HEAD, SWAPPED, "\r\n", SWAPPED_EVENTS].concat();
-    let path = written(dir.path(), "in.ass", &utf16(&script, false));
+    let path = written(dir.path(), "in.ass", HEAD.as_bytes());
     let copy = dir.path().join("copy.ass");
-    let job = copied_job(path, SCRIPT, copy_at(copy.clone(), true, false));
+    let job = copied_job(path, SCRIPT, copy_at(copy.clone(), SubtitleText::Script));
 
     match run(&job) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains(SWAPPED), "{reason}"),
+        Err(MuxError::Failed(reason)) => {
+            assert!(
+                reason.contains("nothing of it would be written"),
+                "{reason}"
+            );
+        }
         other => panic!("{other:?}"),
     }
-    assert!(!copy.exists());
-
-    let path = written(dir.path(), "plain.srt", CUES.as_bytes());
-    let job = copied_job(path, SUBRIP, copy_at(copy.clone(), true, false));
-    assert!(matches!(run(&job), Err(MuxError::Failed(_))));
     assert!(!copy.exists());
 }
 
@@ -414,7 +411,11 @@ fn the_copy_is_gone_after_a_cancel() {
                 2\r\n00:00:40,000 --> 00:00:41,000\r\nTwo\r\n";
     let path = written(dir.path(), "in.srt", &utf16(cues, false));
     let copy = dir.path().join("copy.srt");
-    let job = read_as_it_plays(copied_job(path, SUBRIP, copy_at(copy.clone(), true, false)));
+    let job = read_as_it_plays(copied_job(
+        path,
+        SUBRIP,
+        copy_at(copy.clone(), SubtitleText::SubRip),
+    ));
 
     let (ended, _) = cancelled_midway(job);
 
@@ -429,8 +430,7 @@ fn the_copy_is_gone_after_a_cancel() {
 fn a_second_read_of_a_file_writes_a_copy_of_its_own() {
     let planned = copy_at(
         PathBuf::from("dir/out.mkv.remuxkit-tmp.0.0.ass"),
-        true,
-        true,
+        SubtitleText::Script,
     );
 
     let first = planned.of_read(0);
@@ -440,8 +440,5 @@ fn a_second_read_of_a_file_writes_a_copy_of_its_own() {
     assert_ne!(second.path, planned.path);
     assert_eq!(second.path.parent(), planned.path.parent());
     assert_eq!(second.path.extension(), planned.path.extension());
-    assert_eq!(
-        (second.from_utf16, second.ssa_events_reordered),
-        (true, true)
-    );
+    assert_eq!(second.of, SubtitleText::Script);
 }

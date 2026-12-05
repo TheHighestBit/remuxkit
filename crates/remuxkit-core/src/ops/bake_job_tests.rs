@@ -3,6 +3,8 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_VPS};
+
 use super::bake::baked_hdr10;
 use super::bake_tests::VIDEO;
 use super::tests::{assert_hdr10plus_then_rpu_on_each_frame, run_clean, whole_job_tools};
@@ -10,19 +12,20 @@ use super::video_encode_check::AV1_FLOOR_STEP;
 use crate::dovi::{Av1c, IvfReader};
 use crate::fel::compose_track_tests::{DualLayerSource, ElParameterSets, FRAMES};
 use crate::plan::PlanContext;
-use crate::probe::{self, DvProfile, Hdr10Info, HdrFormat, MediaInfo, RpuInfo};
+use crate::probe::{self, DvProfile, Hdr10Info, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo};
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, PictureCrop,
-    Preset, RemuxSpec, ScaleToFit, TrackTransform, VideoEncode, VideoIntents, X265Preset,
+    Destination, DolbyVision, DvTarget, Edit, Extraction, FelUse, Hdr10Plus, Intents, PictureCrop,
+    Preset, RemuxSpec, ScaleToFit, TrackRef, TrackTransform, VideoEncode, VideoIntents, X265Preset,
     bakes_fel, read_hdr_metadata_files,
 };
 use crate::static_hdr10::AV1_CHROMATICITY_STEPS_PER_UNIT;
 use crate::testing::av1::matroska_av1_codec_private;
 use crate::testing::{
-    ffmpeg_to_file, hdr10plus_frame, hdr10plus_json, hdr10plus_json_averages, plan_context,
-    run_mkvmerge, run_tool, svt_av1_encode, with_track_width, x265_encode,
+    Nal, NalBuf, Unit, dev_tools, ffmpeg_to_file, hdr10plus_frame, hdr10plus_json,
+    hdr10plus_json_averages, matroska_hevc_with_timestamp_scale, plan_context, run_mkvmerge,
+    run_tool, svt_av1_encode, with_track_width, x265_encode,
 };
-use crate::tools::{ToolProgram, Tools};
+use crate::tools::{DecodeOn, ToolProgram, Tools};
 use muxkit::{MatroskaFile, id};
 
 /// Runs with MKVToolNix in tools/. The synthetic profile 7
@@ -170,6 +173,161 @@ async fn a_bake_into_av1_runs_through_a_whole_job_kept_and_extracted() {
     for file in [&output, &ivf, &alone, &plain] {
         assert_static_values_of_bake(&tools, file, baked_values).await;
     }
+}
+
+/// The tools of a whole job on the synthetic source, which decodes on the
+/// CPU. A hardware decoder takes no picture as small as the source's
+fn tools_decoding_on_the_cpu() -> Tools {
+    Tools {
+        decode_on: DecodeOn::Cpu,
+        ..dev_tools()
+    }
+}
+
+/// The intents of a bake of the synthetic source's video into x265's HEVC,
+/// its RPUs written at 8.1 and its HDR10+ as `hdr10plus` says
+fn baked_at_8_1(hdr10plus: Option<Hdr10Plus>) -> TrackTransform {
+    TrackTransform {
+        track: VIDEO,
+        intents: Intents::Video(VideoIntents {
+            encode: Some(VideoEncode {
+                preset: Some(Preset::X265(X265Preset::UltraFast)),
+                fel: Some(FelUse::Composed),
+                ..x265_encode()
+            }),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus,
+        }),
+    }
+}
+
+/// Asserts that the RPU file `rpus` holds `frames` RPUs, the first at
+/// profile 8 with one layer and an identity mapping
+fn assert_rpu_file_at_8_1(rpus: &Path, frames: usize) {
+    let Ok(HdrMetadataFile::Rpu { count, first }) = crate::dovi::rpu_file(rpus) else {
+        panic!("{rpus:?} is no RPU file");
+    };
+    assert_eq!(count, frames as u64, "{rpus:?}");
+    assert_rpu_at_8_1(first, &format!("{rpus:?}"));
+}
+
+/// The synthetic profile 7 source is baked into HEVC at 8.1 in three jobs
+/// whose output does not keep the bake. The first only extracts the track,
+/// with the HDR10+ the bake measures. The second extracts it beside a remux
+/// of the source's sound. The third retitles the source in place. Each job
+/// extracts the track and its RPUs, and verifies clean. Each RPU file holds
+/// an RPU for each frame of the source, at profile 8 with one layer and an
+/// identity mapping. So does the first frame of each extracted stream. The
+/// HDR10+ JSON holds an entry for each frame
+#[tokio::test]
+async fn a_bake_the_output_does_not_keep_carries_an_rpu_into_each_frame() {
+    let tools = tools_decoding_on_the_cpu();
+    let dir = tempfile::tempdir().unwrap();
+    let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
+    let source = written.path.to_string_lossy().into_owned();
+    let sound = ["-f", "lavfi", "-i", "sine=frequency=440:duration=1"];
+    let copied = ["-map", "0", "-map", "1", "-c:v", "copy", "-c:a", "flac"];
+    let args = [&["-i", &source][..], &sound, &copied].concat();
+    let with_sound = ffmpeg_to_file(dir.path(), "with-sound.mkv", &args);
+    let probe = probe::probe_with(&tools, &with_sound).await.unwrap();
+    let files = |name: &str| dir.path().join(name);
+
+    let mut only_extracted = RemuxSpec::keeping_all(&probe, &with_sound, files("unused.mkv"));
+    only_extracted.destination = Destination::Untouched;
+    only_extracted.transforms = vec![baked_at_8_1(Some(Hdr10Plus::Measured))];
+    let json = files("only.json");
+    only_extracted.extracts = vec![Extraction::hdr10plus(VIDEO, &json)];
+    let mut beside_a_remux = RemuxSpec::keeping_all(&probe, &with_sound, files("sound.mkv"));
+    beside_a_remux.select_tracks(&[TrackRef::input(1)]).unwrap();
+    beside_a_remux.transforms = vec![baked_at_8_1(None)];
+    let edited = files("edited.mkv");
+    fs::copy(&with_sound, &edited).unwrap();
+    let mut in_place = RemuxSpec::keeping_all(&probe, &edited, &edited);
+    in_place.destination = Destination::InPlace;
+    in_place.title = Edit::Set("Retitled".to_owned());
+    in_place.transforms = vec![baked_at_8_1(None)];
+
+    for (name, mut spec) in [
+        ("only", only_extracted),
+        ("beside", beside_a_remux),
+        ("in-place", in_place),
+    ] {
+        let (stream, rpus) = (
+            files(&format!("{name}.hevc")),
+            files(&format!("{name}.bin")),
+        );
+        spec.extracts.extend([
+            Extraction::track(VIDEO, &stream),
+            Extraction::rpu(VIDEO, &rpus),
+        ]);
+        spec.validate(&plan_context(&probe)).unwrap();
+        run_clean(&tools, &spec).await;
+
+        assert_rpu_file_at_8_1(&rpus, FRAMES);
+        let extracted = probe::probe_with(&tools, &stream).await.unwrap();
+        assert_rpus_at_8_1(&extracted, name);
+    }
+
+    assert_eq!(hdr10plus_json_averages(&json).len(), FRAMES);
+    let retitled = probe::probe_with(&tools, &edited).await.unwrap();
+    assert_eq!(retitled.container.title.as_deref(), Some("Retitled"));
+}
+
+/// The ticks of 0.1 ms at which the frames of the source of
+/// `a_bake_of_a_variable_frame_rate_carries_an_rpu_into_each_frame` are
+/// shown, in display order. The gaps lie on no grid of frames, and a gap of
+/// 41.7 ms is no whole millisecond
+const VARIABLE_FRAME_TICKS: [i16; FRAMES] = [
+    0, 417, 834, 1334, 1584, 2001, 2418, 3168, 3418, 3835, 4252, 4669,
+];
+
+/// The synthetic profile 7 source written again at a TimestampScale of
+/// 0.1 ms, its frames shown at `VARIABLE_FRAME_TICKS`. Its video is baked
+/// into HEVC at 8.1 and only extracted, with its RPUs. The job verifies
+/// clean. The RPU file holds an RPU for each frame
+#[tokio::test]
+async fn a_bake_of_a_variable_frame_rate_carries_an_rpu_into_each_frame() {
+    let tools = tools_decoding_on_the_cpu();
+    let dir = tempfile::tempdir().unwrap();
+    let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
+    let blocks = written.blocks();
+    let mut shown: Vec<u64> = blocks.iter().map(|(time, _)| *time).collect();
+    shown.sort_unstable();
+    let is_parameter_set = |nal: &&NalBuf| matches!(nal[0] >> 1, NAL_VPS | NAL_SPS | NAL_PPS);
+    let parameter_sets: Vec<Nal> = (blocks[0].1.iter())
+        .filter(is_parameter_set)
+        .map(Vec::as_slice)
+        .collect();
+    let units: Vec<Vec<Nal>> = (blocks.iter())
+        .map(|(_, nals)| nals.iter().map(Vec::as_slice).collect())
+        .collect();
+    let timed: Vec<(i16, Unit)> = (blocks.iter().zip(&units))
+        .map(|((time, _), nals)| {
+            let place = shown.binary_search(time).unwrap();
+            (VARIABLE_FRAME_TICKS[place], nals.as_slice())
+        })
+        .collect();
+    let source = dir.path().join("variable.mkv");
+    let tenth_of_a_millisecond = 100_000;
+    let file = matroska_hevc_with_timestamp_scale(&parameter_sets, tenth_of_a_millisecond, &timed);
+    fs::write(&source, file).unwrap();
+
+    let probe = probe::probe_with(&tools, &source).await.unwrap();
+    let (stream, rpus) = (dir.path().join("baked.hevc"), dir.path().join("baked.bin"));
+    let mut spec = RemuxSpec::keeping_all(&probe, &source, dir.path().join("unused.mkv"));
+    spec.destination = Destination::Untouched;
+    spec.transforms = vec![baked_at_8_1(None)];
+    spec.extracts = vec![
+        Extraction::track(VIDEO, &stream),
+        Extraction::rpu(VIDEO, &rpus),
+    ];
+    spec.validate(&plan_context(&probe)).unwrap();
+    run_clean(&tools, &spec).await;
+
+    assert_rpu_file_at_8_1(&rpus, FRAMES);
 }
 
 /// Runs with MKVToolNix in tools/. ffmpeg copies the synthetic profile 7

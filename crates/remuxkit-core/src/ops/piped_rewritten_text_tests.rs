@@ -1,6 +1,6 @@
-//! Which text subtitle files ffmpeg reads through a copy of their text,
-//! which go to the muxer so, and which keep mkvmerge, by the probe alone.
-//! The copy is named among the job's scratch files, and the mux writes it
+//! Which text subtitle files ffmpeg reads through a copy of their text, by
+//! the probe alone. The copy is named among the job's scratch files, and
+//! the mux writes it
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use super::mux::muxes;
 use super::{Step, compile};
 use crate::mux::{Mux, PipedSubtitles, Source, TextCopy};
 use crate::plan::PlanContext;
-use crate::probe::{self, MediaInfo, TextEncoding};
+use crate::probe::{self, MediaInfo, SubtitleText, TextEncoding};
 use crate::spec::{RemuxSpec, TrackSelection};
 use crate::testing::{audio, dev_tools, info, matroska_info, plan_context, subtitle, video};
 
@@ -36,11 +36,9 @@ fn script(text: Option<TextEncoding>) -> MediaInfo {
     text_file("ass", "ass", text)
 }
 
-/// `file`, whose script's events the probe read as reordered, and as ones
-/// the muxer can put into ffmpeg's order where `rewritable` says so
-fn reordered(mut file: MediaInfo, rewritable: bool) -> MediaInfo {
-    file.container.ssa_events_reordered = true;
-    file.container.ssa_events_rewritable = rewritable;
+/// `file`, whose text the probe read as one that ffmpeg reads in a copy
+fn read_from_a_copy(mut file: MediaInfo) -> MediaInfo {
+    file.container.text_read_from_a_copy = true;
 
     file
 }
@@ -82,40 +80,45 @@ fn copy_of(file: &MediaInfo) -> (Option<TextCopy>, Option<PipedSubtitles>) {
     }
 }
 
-/// Whether the copy is UTF-8 of a text in UTF-16, and whether it puts a
-/// script's events into ffmpeg's order
-fn rewrites(copy: Option<TextCopy>) -> Option<(bool, bool)> {
-    copy.map(|copy| (copy.from_utf16, copy.ssa_events_reordered))
+/// What the copy is of, where the plan names one
+fn copied(copy: Option<TextCopy>) -> Option<SubtitleText> {
+    copy.map(|copy| copy.of)
 }
 
-/// ffmpeg's reader of SubRip cuts each character that starts a line of a
-/// file in UTF-16 to its first byte (`ff_text_peek_r8`,
-/// `libavformat/subtitles.c`). ffmpeg reads a copy in UTF-8
+/// A SubRip file and a script that the probe read as ones ffmpeg reads in
+/// a copy go to the muxer through the copy
 #[test]
-fn a_subrip_file_in_utf16_goes_to_the_muxer_through_a_copy_in_utf8() {
-    let file = subrip(Some(TextEncoding::Utf16));
-    assert!(on_the_pipe(&file));
+fn a_text_read_from_a_copy_goes_to_the_muxer_through_the_copy() {
+    for (file, of) in [
+        (subrip(None), SubtitleText::SubRip),
+        (script(None), SubtitleText::Script),
+    ] {
+        let file = read_from_a_copy(file);
+        assert!(on_the_pipe(&file));
 
-    let (copy, subtitles) = copy_of(&file);
-    assert_eq!(rewrites(copy), Some((true, false)));
-    // the copy is UTF-8, which the read takes as it is
+        assert_eq!(copied(copy_of(&file).0), Some(of));
+    }
+}
+
+/// The copy of a text in UTF-16 is UTF-8, which the read takes as it is.
+/// The copy of a text in Windows-1252 keeps it, and the read takes it as
+/// Windows-1252 after the pipe
+#[test]
+fn the_copy_is_read_after_the_pipe_in_its_own_encoding() {
+    let utf16 = read_from_a_copy(subrip(Some(TextEncoding::Utf16)));
+    let (copy, subtitles) = copy_of(&utf16);
+    assert_eq!(copied(copy), Some(SubtitleText::SubRip));
     assert_eq!(
         subtitles,
         Some(PipedSubtitles::SubRip {
             windows_1252: false
         })
     );
-}
 
-/// ffmpeg's reader of scripts ends a line of UTF-16 at a surrogate without
-/// its pair, and reads a byte after the last whole unit as a character
-/// [measured]. ffmpeg reads a copy in UTF-8
-#[test]
-fn a_script_in_utf16_goes_to_the_muxer_through_a_copy_in_utf8() {
-    let file = script(Some(TextEncoding::Utf16));
-    assert!(on_the_pipe(&file));
-
-    assert_eq!(rewrites(copy_of(&file).0), Some((true, false)));
+    let windows_1252 = read_from_a_copy(script(Some(TextEncoding::Windows1252)));
+    let (copy, subtitles) = copy_of(&windows_1252);
+    assert_eq!(copied(copy), Some(SubtitleText::Script));
+    assert_eq!(subtitles, Some(PipedSubtitles::Ssa { windows_1252: true }));
 }
 
 /// A character beyond the Basic Multilingual Plane is a surrogate pair in
@@ -130,9 +133,12 @@ async fn a_text_in_utf16_with_a_character_beyond_the_bmp_goes_to_the_muxer() {
     let script = "[Script Info]\r\nTitle: \u{1F600}\r\nScriptType: v4.00+\r\n\r\n[Events]\r\n\
                   Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n\
                   Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,\u{1F600}\r\n";
-    let files = [("in.srt", cue, "srt"), ("in.ass", script, "ass")];
+    let files = [
+        ("in.srt", cue, "srt", SubtitleText::SubRip),
+        ("in.ass", script, "ass", SubtitleText::Script),
+    ];
 
-    for (name, text, format) in files {
+    for (name, text, format, of) in files {
         for big_endian in [false, true] {
             let units = text.encode_utf16().flat_map(|unit| match big_endian {
                 true => unit.to_be_bytes(),
@@ -150,58 +156,20 @@ async fn a_text_in_utf16_with_a_character_beyond_the_bmp_goes_to_the_muxer() {
             assert_eq!(file.container.text_encoding, Some(TextEncoding::Utf16));
 
             assert!(on_the_pipe(&file), "{name}");
-            assert_eq!(rewrites(copy_of(&file).0), Some((true, false)), "{name}");
+            assert_eq!(copied(copy_of(&file).0), Some(of), "{name}");
         }
     }
 }
 
-/// mkvmerge reads the fields of a script's events by its `Format:` lines,
-/// and ffmpeg by their place. ffmpeg reads a copy with each event's fields
-/// in its order. A script in Windows-1252 is copied as it is, and read as
-/// Windows-1252 after the pipe. A script in UTF-16 is copied in UTF-8
+/// A text that the probe read as one ffmpeg reads as it is has no copy, in
+/// each encoding
 #[test]
-fn a_script_whose_events_name_another_order_goes_to_the_muxer_through_a_copy_in_ffmpegs_order() {
-    let file = reordered(script(None), true);
-    assert!(on_the_pipe(&file));
-    assert_eq!(rewrites(copy_of(&file).0), Some((false, true)));
-
-    let file = reordered(script(Some(TextEncoding::Windows1252)), true);
-    assert!(on_the_pipe(&file));
-    let (copy, subtitles) = copy_of(&file);
-    assert_eq!(rewrites(copy), Some((false, true)));
-    assert_eq!(subtitles, Some(PipedSubtitles::Ssa { windows_1252: true }));
-
-    let file = reordered(script(Some(TextEncoding::Utf16)), true);
-    assert!(on_the_pipe(&file));
-    assert_eq!(rewrites(copy_of(&file).0), Some((true, true)));
-}
-
-/// A script whose events cannot be put into ffmpeg's order keeps mkvmerge:
-/// one whose `Format:` line names no times, or names them after the text
-/// (`ssa_script_in_ffmpegs_order`)
-#[test]
-fn a_script_whose_events_cannot_be_put_into_ffmpegs_order_keeps_mkvmerge() {
-    assert!(!on_the_pipe(&reordered(script(None), false)));
-    assert!(!on_the_pipe(&reordered(
-        script(Some(TextEncoding::Utf16)),
-        false
-    )));
-}
-
-/// A text in UTF-8 or in Windows-1252 and a script in ffmpeg's order are
-/// read by ffmpeg as they are, as before. The probe reads no order of a
-/// SubRip file's events
-#[test]
-fn a_text_that_ffmpeg_reads_as_mkvmerge_does_has_no_copy() {
+fn a_text_that_ffmpeg_reads_as_it_is_has_no_copy() {
     for text in [None, Some(TextEncoding::Windows1252)] {
         assert!(on_the_pipe(&subrip(text)));
         assert_eq!(copy_of(&subrip(text)).0, None);
         assert_eq!(copy_of(&script(text)).0, None);
     }
-
-    let mut file = subrip(None);
-    file.container.ssa_events_reordered = true;
-    assert_eq!(copy_of(&file).0, None);
 }
 
 /// The copy of an extra's text lies among the job's scratch files, as one
@@ -210,7 +178,7 @@ fn a_text_that_ffmpeg_reads_as_mkvmerge_does_has_no_copy() {
 #[test]
 fn the_copy_is_a_scratch_file_that_the_mux_writes() {
     let film = matroska_info(vec![video(0), audio(1)]);
-    let extra = subrip(Some(TextEncoding::Utf16));
+    let extra = read_from_a_copy(subrip(Some(TextEncoding::Utf16)));
     let mut spec = RemuxSpec::keeping_all(&film, "in.mkv", "out.mkv");
     spec.extras.push("extra.srt".into());
     spec.tracks

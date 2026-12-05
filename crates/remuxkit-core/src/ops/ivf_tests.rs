@@ -16,7 +16,7 @@ use crate::spec::{
     ActiveArea, AudioIntents, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, RemuxSpec,
     RpuSource, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoIntents,
 };
-use crate::testing::{audio, green_mile_in_ivf, matroska_info, plan_context, svt_av1_encode};
+use crate::testing::{audio, green_mile_in_ivf, matroska_info, plan_context};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -134,8 +134,7 @@ fn a_plain_remux_of_an_ivf_file_is_one_step_of_the_muxer() {
 /// The mux reads the file and converts its track's frames as it writes
 /// them, whatever the pass changes: the RPUs, the HDR10+, or both
 /// dropped. The steps that make a metadata file for the pass come ahead of
-/// it. A job with an encode of the file is mkvmerge's: mkvmerge muxes the
-/// file into scratch Matroska, and mkvmerge writes the output
+/// it
 #[test]
 fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
     let probe = ivf_probe();
@@ -202,14 +201,6 @@ fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
         };
         assert!(!steps.contains(&writes_a_stream), "{case}: {steps:?}");
     }
-
-    let encoded = VideoIntents {
-        encode: Some(svt_av1_encode()),
-        ..VideoIntents::default()
-    };
-    let steps = steps_of(&with_intents(&spec, encoded), std::slice::from_ref(&probe));
-    assert_eq!(steps.last(), Some(&Kind::Mkvmerge), "{steps:?}");
-    assert!(!steps.iter().any(|step| matches!(step, Kind::Mux(_))));
 }
 
 /// The track's entry is made of the sequence header of the file's first

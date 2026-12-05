@@ -21,11 +21,12 @@ use crate::backends::mkvmerge;
 use crate::changes::{Change, changes};
 use crate::dovi;
 use crate::languages::{LanguageTag, TagError};
+use crate::ops::piped_subtitles::irregular_text_lines;
 use crate::ops::{self, NewFileWriter, NotForTheMuxer};
 use crate::plan::PlanContext;
 use crate::probe::{
-    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, LeftOut, MediaInfo,
-    Mp4Answer, Mp4Feature, Mp4Refusal, RpuInfo, TrackCommon, TrackKind, VideoTrack,
+    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, IrregularTextLine, LeftOut,
+    MediaInfo, Mp4Answer, Mp4Feature, Mp4Refusal, RpuInfo, TrackCommon, TrackKind, VideoTrack,
     pix_fmt_bit_depth,
 };
 
@@ -136,6 +137,18 @@ pub enum SpecError {
     Mp4BesideMkvmerge {
         path: PathBuf,
         beside: NotForTheMuxer,
+    },
+
+    /// A SubRip file or a script of a kept track, with a line that would
+    /// break the track that remuxkit's muxer writes of it
+    /// (`IrregularLine::breaks_the_track`). `line` is the first such line
+    #[error(
+        "`{}` {line}. Repair it in a subtitle editor, or leave it out of the job",
+        path.display()
+    )]
+    BrokenSubtitleText {
+        path: PathBuf,
+        line: IrregularTextLine,
     },
 
     /// ffmpeg decodes no LPCM of 20 bits a sample. mkvmerge writes such a
@@ -472,13 +485,17 @@ pub enum SpecError {
         codec: VideoCodec,
     },
 
-    /// The video encodes of one file run in one step. The step opens one
-    /// GPU device, tried for one codec
+    /// The video encodes of a job run in one step, whichever files their
+    /// tracks are of. The step opens one GPU device, tried for one codec.
+    /// `encodes` holds each GPU encode of the job, with its encoder and its
+    /// codec
     #[error(
-        "tracks {}: one file's GPU encodes take one encoder and one codec",
-        tracks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        "{}: a job's GPU encodes take one encoder and one codec",
+        gpu_encodes_words(encodes)
     )]
-    EncodeEncodersMixed { tracks: Vec<TrackRef> },
+    EncodeEncodersMixed {
+        encodes: Vec<(TrackRef, VideoEncoder, VideoCodec)>,
+    },
 
     /// ffmpeg would round an odd offset without a warning
     #[error("track {track}: each crop offset must be an even number")]
@@ -803,6 +820,7 @@ impl RemuxSpec {
                 }
                 errors.extend(mp4_remux_refusals(self, probes));
                 errors.extend(mp4_files_beside_mkvmerge(self, probes));
+                errors.extend(broken_subtitle_texts(self, probes));
                 errors.extend(nothing_left_to_write(self, probes));
 
                 let staging = ops::remux::staging_path(path);
@@ -1411,7 +1429,8 @@ impl RemuxSpec {
                         && let Some(audio) = probe.audio(track.id)
                     {
                         let container = &probe.container;
-                        let blockers = audio_encode_blockers(track, encode, audio, container);
+                        let fed = ops::fed_by_the_mux(self, probes, track);
+                        let blockers = audio_encode_blockers(track, encode, audio, container, fed);
                         errors.extend(blockers);
                     }
                 }
@@ -1569,6 +1588,19 @@ fn left_out_words(left_out: &[(TrackRef, LeftOut)]) -> String {
     words.join("; ")
 }
 
+/// `track 0 to HEVC on NVENC and track A0 to HEVC on AMF`
+fn gpu_encodes_words(encodes: &[(TrackRef, VideoEncoder, VideoCodec)]) -> String {
+    let mut words: Vec<String> = (encodes.iter())
+        .map(|(track, encoder, codec)| format!("track {track} to {codec} on {}", encoder.label()))
+        .collect();
+    let last = words.pop().unwrap_or_default();
+
+    match words.is_empty() {
+        true => last,
+        false => format!("{} and {last}", words.join(", ")),
+    }
+}
+
 /// The refusal of each MP4 file that a job of `spec` reads, where mkvmerge
 /// would write the job. `probes` holds the probe of each source.
 ///
@@ -1596,9 +1628,7 @@ fn mp4_files_beside_mkvmerge(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Spec
         NotForTheMuxer::Track { track } | NotForTheMuxer::Encode { track } => {
             unread(track.source) || refused(*track)
         }
-        NotForTheMuxer::NoNewFile
-        | NotForTheMuxer::TrackChange { .. }
-        | NotForTheMuxer::TwoGpuEncoders => false,
+        NotForTheMuxer::NoNewFile | NotForTheMuxer::TrackChange { .. } => false,
     };
     if named_by_a_refusal {
         return Vec::new();
@@ -1617,6 +1647,26 @@ fn mp4_files_beside_mkvmerge(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Spec
         .map(|path| SpecError::Mp4BesideMkvmerge {
             path: path.to_owned(),
             beside: beside.clone(),
+        })
+        .collect()
+}
+
+/// The refusal of each SubRip file or script of a kept track, where the
+/// file has a line that would break the track remuxkit's muxer writes of it
+/// (`IrregularLine::breaks_the_track`). Each file is refused once
+fn broken_subtitle_texts(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
+    let mut sources: Vec<(usize, IrregularTextLine)> = (irregular_text_lines(spec, probes))
+        .into_iter()
+        .filter(|(_, line)| line.kind.breaks_the_track())
+        .map(|(track, line)| (track.source, line))
+        .collect();
+    sources.sort_by_key(|(source, _)| *source);
+    sources.dedup_by_key(|(source, _)| *source);
+
+    (sources.into_iter())
+        .filter_map(|(source, line)| {
+            let path = spec.source_path(source)?.to_owned();
+            Some(SpecError::BrokenSubtitleText { path, line })
         })
         .collect()
 }
@@ -1676,12 +1726,14 @@ fn derived_blockers(
 }
 
 /// What stops `encode` of the audio `track`, by what the probe says of
-/// the track and its container
+/// the track and its container. `fed` says whether remuxkit's muxer feeds
+/// the track to the encode as the reader of its file reads it
 fn audio_encode_blockers(
     track: TrackRef,
     encode: AudioEncode,
     audio: &AudioTrack,
     container: &ContainerInfo,
+    fed: bool,
 ) -> Vec<SpecError> {
     let AudioEncode {
         codec,
@@ -1690,7 +1742,9 @@ fn audio_encode_blockers(
     } = encode;
     let mut errors = Vec::new();
 
-    if let Some(format) = mpeg_stream(container) {
+    // ffmpeg's own read of an MPEG stream times its sound unlike the
+    // remux. The mux feeds the frames and the times of the plain remux
+    if let Some(format) = mpeg_stream(container).filter(|_| !fed) {
         errors.push(SpecError::EncodeContainer { track, format });
     }
     // a downmix to as many channels moves them to another layout
@@ -4196,12 +4250,30 @@ mod tests {
         }
     }
 
+    /// ffmpeg's own read of an MPEG-TS or an MPEG-PS file times its sound
+    /// unlike the remux. An encode of such a file's track is refused where
+    /// remuxkit's muxer does not feed it the track: here a kept SubRip
+    /// track, which ffmpeg's pipe does not carry of such a file, keeps the
+    /// job from the muxer. Without that track the mux feeds the sound, as
+    /// the remux reads it
     #[test]
-    fn an_encode_from_an_mpeg_stream_is_refused() {
+    fn an_encode_from_an_mpeg_stream_is_refused_where_the_mux_does_not_feed_it() {
         let audio = TrackRef::input(1);
-        let from = |format: &'static str| {
-            let edit =
-                move |probe: &mut MediaInfo| probe.container.format = Some(format.to_owned());
+        let from = |format: &'static str, subtitles: bool| {
+            let edit = move |probe: &mut MediaInfo| {
+                probe.container.format = Some(format.to_owned());
+                let picture = match format {
+                    "mpeg" => "mpeg2video",
+                    _ => "hevc",
+                };
+                let codecs = [picture, "ac3", "subrip"];
+                for (track, codec) in probe.tracks.iter_mut().zip(codecs) {
+                    track.common_mut().unwrap().codec = codec.to_owned();
+                }
+                if !subtitles {
+                    probe.tracks.truncate(2);
+                }
+            };
             encode_errors(edit, encode(AudioCodec::Flac, None, None))
         };
 
@@ -4209,11 +4281,16 @@ mod tests {
             track: audio,
             format,
         };
-        assert_eq!(from("mpegts"), [refused("MPEG-TS")]);
-        assert_eq!(from("mpeg"), [refused("MPEG-PS")]);
+        assert_eq!(from("mpegts", true), [refused("MPEG-TS")]);
+        assert_eq!(from("mpeg", true), [refused("MPEG-PS")]);
+        assert_eq!(from("mpegts", false), []);
+        assert_eq!(from("mpeg", false), []);
         let from_mp4 = encode_errors(read_as_mp4, encode(AudioCodec::Flac, None, None));
         assert!(from_mp4.is_empty(), "{from_mp4:?}");
-        assert!(from("ac3").is_empty(), "a bare stream is read as it is");
+        assert!(
+            from("ac3", true).is_empty(),
+            "a bare stream is read as it is"
+        );
         assert_eq!(
             refused("MPEG-TS").to_string(),
             "track 1 cannot be encoded: its source is an MPEG-TS file"

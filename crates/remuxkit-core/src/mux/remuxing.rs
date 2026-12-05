@@ -35,7 +35,8 @@ pub(crate) struct Remuxing {
     /// Where the file ends, in nanoseconds of its own times. `None` where
     /// its length is not known. Its read tells how far it has come by it
     pub(crate) ends_nanos: Option<u64>,
-    /// What the plan knows of each kept sound stream of the file
+    /// What the plan knows of each sound stream of the file that is kept or
+    /// fed to an encode
     pub(crate) sound: Vec<PipedSound>,
     /// The kind of a file of subtitles, whose packets the output takes as
     /// mkvmerge writes them. `None` for a file of another kind
@@ -78,6 +79,16 @@ pub(crate) struct MovedFrom {
     /// where libavformat took the packet's time so. `None` where ffprobe
     /// printed no ticks of 90 kHz
     pub(crate) start_millis_of_the_clock: Option<i64>,
+}
+
+/// The move of a read of a piped file that reads the fed track of an encode
+/// alone (`Encoding::read_alone`). It takes the place of the file's move
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadAlone {
+    /// The nanoseconds each time of the file is moved by
+    pub(crate) moved_nanos: i64,
+    /// The start of the fed track, which `moved_nanos` is taken from
+    pub(crate) moved_from: Vec<MovedFrom>,
 }
 
 /// A kept track of a piped file, as the reader of it is asked for it

@@ -2,10 +2,8 @@
 source: crates/remuxkit-core/src/ops/mux_encodes_tests.rs
 expression: out
 ---
-an ADTS file's track: encode (ffmpeg), remux (mkvmerge)
 a track the muxer does not take: encode (ffmpeg), remux (mkvmerge)
 an encoded track the muxer does not take: encode (ffmpeg), remux (mkvmerge)
-two GPU encoders: encode (ffmpeg), encode (ffmpeg), convert (dolby_vision), write colour (remuxkit), remux (mkvmerge)
 a converted piped track: encode (ffmpeg), convert (dolby_vision), remux (mkvmerge)
 in place: encode (ffmpeg), edit (remuxkit)
 an MP4 picture only extracted: encode (ffmpeg), remux (remuxkit)

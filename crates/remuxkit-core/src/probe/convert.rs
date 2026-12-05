@@ -25,9 +25,8 @@ impl From<RawFormat> for ContainerInfo {
             // from the probe's own read of a file of text subtitles, set
             // later
             text_encoding: None,
-            ssa_events_reordered: false,
-            ssa_events_rewritable: false,
-            text_read_unlike_mkvmerge: None,
+            text_read_from_a_copy: false,
+            irregular_text_line: None,
             // from the probe's own read of a file of sound, set later
             end_tag: None,
             end_tag_bytes: None,

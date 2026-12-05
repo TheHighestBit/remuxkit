@@ -941,10 +941,17 @@ impl Chain {
     ) -> Option<Converted> {
         let mut made_before = self.made_before(graph, source, format, number);
         let mut muxed_bake = None;
-        let for_mkvmerge = |path, is_extraction| StreamTarget {
+        // a bake that the output keeps comes here on mkvmerge's route.
+        // mkvmerge reads its times. remuxkit's muxer reads the times of a
+        // bake that the output does not keep
+        let times_reader = match kept {
+            true => FrameTimesReader::Mkvmerge,
+            false => FrameTimesReader::Mux,
+        };
+        let target = |path, is_extraction| StreamTarget {
             path,
             is_extraction,
-            times_reader: FrameTimesReader::Mkvmerge,
+            times_reader,
         };
         match &self.bake {
             Some(bake) if self.passes.is_empty() => {
@@ -952,7 +959,7 @@ impl Chain {
                 let stream = self.stream_output(graph, kept, baked_format)?;
                 // a bare stream goes to the extraction
                 let extracted = self.extraction.is_some();
-                let target = for_mkvmerge(stream, extracted);
+                let target = target(stream, extracted);
                 let baked = bake.add(graph, source, number, self.name(), target);
                 return kept.then_some(Converted {
                     track: self.track,
@@ -963,9 +970,8 @@ impl Chain {
             }
             Some(bake) => {
                 let stream = graph.scratch_path(bake.stream_format().extension());
-                let target = for_mkvmerge(stream, false);
-                let baked = bake.add(graph, source, number, self.name(), target);
-                muxed_bake = Some(baked.muxed(graph));
+                let baked = bake.add(graph, source, number, self.name(), target(stream, false));
+                muxed_bake = Some(baked.muxed(graph, self.track.to_string()));
                 made_before.measured = baked.hdr10plus;
             }
             None => {}

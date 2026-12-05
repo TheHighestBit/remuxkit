@@ -9,7 +9,7 @@ use super::mux::muxes;
 use super::{Step, compile};
 use crate::mux::{Mux, PipedClock, Remuxing, Source};
 use crate::plan::PlanContext;
-use crate::probe::{EndTag, FirstFrame, MediaInfo, Track};
+use crate::probe::{EndTag, FirstFrame, IrregularLine, IrregularTextLine, MediaInfo, Track};
 use crate::spec::RemuxSpec;
 use crate::testing::{audio, info, plan_context, subtitle, video};
 
@@ -165,12 +165,17 @@ fn a_flac_file_that_ends_with_a_tag_or_a_wavpack_file_that_ends_with_id3v1_keeps
 
 /// ffmpeg reads a script's events in ASS's order or SSA's. mkvmerge reads
 /// them by the script's Format line. A script whose events the muxer cannot
-/// put into ffmpeg's order keeps mkvmerge
+/// put into ffmpeg's order goes to the muxer too. The probe names its line,
+/// which refuses the job before it starts
+/// (`IrregularLine::FormatLineFfmpegCannotRead`)
 #[test]
-fn a_script_whose_events_cannot_be_put_into_ffmpegs_order_keeps_mkvmerge() {
+fn a_script_whose_events_cannot_be_put_into_ffmpegs_order_goes_to_the_muxer() {
     let mut script = file_of("ass", subtitle(0), "ass", None);
     assert!(on_the_pipe(&script));
 
-    script.container.ssa_events_reordered = true;
-    assert!(!on_the_pipe(&script));
+    script.container.irregular_text_line = Some(IrregularTextLine {
+        number: 9,
+        kind: IrregularLine::FormatLineFfmpegCannotRead,
+    });
+    assert!(on_the_pipe(&script));
 }

@@ -1,7 +1,8 @@
 //! The plans of jobs that bake a track. The mux reads the stream of a kept
 //! bake as a source of its own, in a job it writes. A bake beside a track
-//! or an encode the muxer does not take keeps mkvmerge's route, and so do
-//! a bake only extracted and a job in place
+//! or an encode the muxer does not take keeps mkvmerge's route. The muxer
+//! writes the stream of a bake that the output does not keep into scratch,
+//! for the pass that changes the bake's frames
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -139,13 +140,15 @@ fn route(spec: &RemuxSpec, probes: &[MediaInfo]) -> String {
 /// The route of each shape of a job that bakes the film's video. The mux
 /// writes a job that keeps the bake: in HEVC or AV1, on the CPU or a GPU,
 /// with a carry or without one, with HDR10+ measured or from a JSON, beside
-/// sound encodes, a sync and a derived track, kept and extracted, out of
-/// Matroska and MP4. The bake runs first and writes the times of its frames
-/// to the nanosecond. mkvmerge still writes a bake beside a track or an
-/// encode that the muxer does not take, with the times of the bake on
-/// grids of frames, from which it takes the track's DefaultDuration. A bake
-/// only extracted and a job in place keep their routes. A fragmented MP4, a
-/// bare stream and a transport stream stay refused
+/// sound encodes of a Matroska and of an ADTS file, a sync and a derived
+/// track, kept and extracted, out of Matroska and MP4. The bake runs first
+/// and writes the times of its frames to the nanosecond. mkvmerge still
+/// writes a bake beside a track or an encode that the muxer does not take,
+/// with the times of the bake on grids of frames, from which it takes the
+/// track's DefaultDuration. The carry of a bake only extracted, beside a
+/// remux or in a job in place reads the bake's stream out of a scratch file
+/// of remuxkit's muxer. That bake writes its times to the nanosecond. A
+/// fragmented MP4, a bare stream and a transport stream stay refused
 #[test]
 fn the_route_of_each_shape_of_a_bake_job() {
     let film = film();
@@ -188,6 +191,12 @@ fn the_route_of_each_shape_of_a_bake_job() {
         spec
     };
     let unnumbered = beside_an_unnumbered_track(&film);
+    let beside_an_unnumbered_encode = {
+        let mut spec = baking(&unnumbered, DvTarget::Profile81, None);
+        spec.transforms
+            .push(sound_encode(AUDIO, AudioCodec::Flac, None));
+        spec
+    };
     let only_extracted = {
         let mut spec = baking(&film, DvTarget::Profile81, None);
         spec.destination = Destination::Untouched;
@@ -330,6 +339,11 @@ fn the_route_of_each_shape_of_a_bake_job() {
         ),
         (
             "beside an encode the muxer does not take",
+            beside_an_unnumbered_encode,
+            one(&unnumbered),
+        ),
+        (
+            "beside an encode of an ADTS file's track",
             beside_adts,
             vec![film.clone(), adts],
         ),
@@ -721,11 +735,14 @@ fn verify_expects_a_baked_track_under_its_tracks_uid_with_remuxkits_record() {
     assert!(!record_by_remuxkit(&spec, from_ref(&unnumbered), VIDEO));
 }
 
-/// The UIDs the plan of `graph` gives the output's tracks
+/// The UIDs the plan of `graph` gives the tracks of its output, `out.mkv`
 fn planned_of(graph: &Graph) -> Vec<(usize, u64)> {
     let order = graph.order().unwrap();
 
-    mux::planned_uids(order.iter().map(|&ix| &graph[ix].step))
+    mux::planned_uids(
+        order.iter().map(|&ix| &graph[ix].step),
+        Path::new("out.mkv"),
+    )
 }
 
 /// A bake's encoder reads raw frames, which say nothing of the shape of

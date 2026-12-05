@@ -47,6 +47,10 @@ pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity
             })
             .collect();
         common.block_additions = entry.max_block_addition_id.is_some_and(|max| max != 0);
+        // ffprobe shows the FlagTextDescriptions of a subtitle track alone
+        if let Some(set) = entry.flags.text_descriptions {
+            common.text_descriptions = set;
+        }
         if let Track::Video(video) = track {
             video.header = Some(track_header(entry));
         }
@@ -391,5 +395,59 @@ mod tests {
             })
             .collect();
         assert_eq!(taken, [(Some(1), Some("en")), (Some(4), Some("de"))]);
+    }
+
+    /// A track of any kind may hold a FlagTextDescriptions (RFC 9559,
+    /// 5.1.4.1.9). ffprobe shows the flag of a subtitle track alone
+    #[test]
+    fn a_sound_track_takes_the_text_descriptions_flag_of_its_entry() {
+        let text = |id, value: &str| Element::Data(id, value.as_bytes().to_vec());
+        let pcm = |number, flag: Option<u64>| {
+            let sound = vec![
+                Element::Data(id::SAMPLING_FREQUENCY, 48_000f64.to_be_bytes().to_vec()),
+                Element::uint(id::CHANNELS, 1),
+                Element::uint(id::BIT_DEPTH, 16),
+            ];
+            let mut rest = vec![
+                Element::uint(id::TRACK_TYPE, 2),
+                text(id::CODEC_ID, "A_PCM/INT/LIT"),
+                Element::Master(id::AUDIO, sound),
+            ];
+            rest.extend(flag.map(|set| Element::uint(id::FLAG_TEXT_DESCRIPTIONS, set)));
+            track_entry(number, 100 + number, rest)
+        };
+        let info = Element::Master(
+            id::INFO,
+            vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)],
+        );
+        let tracks = vec![pcm(1, Some(1)), pcm(2, Some(0)), pcm(3, None)];
+        let blocks = (1..=3).map(|track| simple_block(track, 0, &[0; 96]));
+        let segment = vec![
+            info,
+            Element::Master(id::TRACKS, tracks),
+            cluster(0, blocks.collect()),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.mka");
+        std::fs::write(&path, matroska(segment)).unwrap();
+
+        let file = path.to_string_lossy();
+        let args = [
+            "-v",
+            "error",
+            "-show_entries",
+            "stream_disposition=descriptions",
+            "-of",
+            "csv=p=0",
+            &file,
+        ];
+        let (shown, _) = run_tool(&testing::ffprobe(), &args);
+        assert_eq!(shown.lines().collect::<Vec<_>>(), ["0", "0", "0"]);
+
+        let probe = probed(&path);
+        let flagged: Vec<bool> = (probe.tracks.iter())
+            .map(|track| track.common().unwrap().text_descriptions)
+            .collect();
+        assert_eq!(flagged, [true, false, false]);
     }
 }

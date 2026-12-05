@@ -1,9 +1,10 @@
 //! What the probe says of the text of a file of text subtitles: UTF-16
-//! behind its byte order mark, valid UTF-8, or neither, and whether a
-//! script's events are in the order ffmpeg reads them in
+//! behind its byte order mark, valid UTF-8, or neither, and whether ffmpeg
+//! reads a copy of a script whose events are in another order than the one
+//! it reads them in
 
 use super::text_encoding::{TextFacts, read_text_facts, text_encoding_of};
-use super::{ContainerInfo, TextEncoding};
+use super::{ContainerInfo, IrregularLine, TextEncoding};
 
 /// A cue with "Grüße – €" in it, in UTF-8
 const CUE: &str = "1\n00:00:01,000 --> 00:00:02,000\nGr\u{FC}\u{DF}e \u{2013} \u{20AC}\n";
@@ -99,9 +100,10 @@ async fn facts_of_script(text: &[u8]) -> TextFacts {
 
 /// ffmpeg reads the fields of every script's events in ASS's order, or in
 /// SSA's with Marked first. mkvmerge reads them by the script's `Format:`
-/// line. A script whose line names another order is reordered
+/// line. ffmpeg reads a copy of a script whose line names another order.
+/// A script whose line puts the times after the text has no such copy
 #[tokio::test]
-async fn a_script_whose_format_line_names_another_order_of_fields_is_reordered() {
+async fn a_script_whose_format_line_names_another_order_of_fields_is_read_from_a_copy() {
     let ass = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
     let ssa = "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
     let text_first =
@@ -112,34 +114,35 @@ async fn a_script_whose_format_line_names_another_order_of_fields_is_reordered()
         let read = facts_of_script(script(format).as_bytes()).await;
         assert_eq!(read, TextFacts::default(), "{format}");
     }
-    for format in [text_first, fewer] {
-        let read = facts_of_script(script(format).as_bytes()).await;
-        assert!(read.ssa_events_reordered, "{format}");
-    }
+    let read = facts_of_script(script(fewer).as_bytes()).await;
+    assert!(read.read_from_a_copy);
+    assert_eq!(read.irregular_line, None);
+
+    let read = facts_of_script(script(text_first).as_bytes()).await;
+    assert!(!read.read_from_a_copy);
+    let found = read.irregular_line.map(|line| (line.number, line.kind));
+    assert_eq!(found, Some((9, IrregularLine::FormatLineFfmpegCannotRead)));
 }
 
 /// The probe reads the line of a script in UTF-16, as ffmpeg reads the
 /// script, and of one in Windows-1252
 #[tokio::test]
 async fn the_order_of_a_scripts_fields_is_read_in_each_encoding_of_its_text() {
-    let text_first =
-        "Format: Text, Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect";
-    let little = [&[0xFF, 0xFE][..], &utf16(&script(text_first), false)].concat();
-    let big = [&[0xFE, 0xFF][..], &utf16(&script(text_first), true)].concat();
+    let fewer = "Format: Layer, Start, End, Style, Text";
+    let little = [&[0xFF, 0xFE][..], &utf16(&script(fewer), false)].concat();
+    let big = [&[0xFE, 0xFF][..], &utf16(&script(fewer), true)].concat();
     for text in [little, big] {
         let read = facts_of_script(&text).await;
         assert_eq!(read.encoding, Some(TextEncoding::Utf16));
-        assert!(read.ssa_events_reordered);
+        assert!(read.read_from_a_copy);
     }
 
     // each character of the script is one of Latin-1, which Windows-1252
     // writes as its code point
-    let windows_1252: Vec<u8> = (script(text_first).chars())
-        .map(|c| c as u32 as u8)
-        .collect();
+    let windows_1252: Vec<u8> = (script(fewer).chars()).map(|c| c as u32 as u8).collect();
     let read = facts_of_script(&windows_1252).await;
     assert_eq!(read.encoding, Some(TextEncoding::Windows1252));
-    assert!(read.ssa_events_reordered);
+    assert!(read.read_from_a_copy);
 }
 
 /// The events of a SubRip file have no Format line to name an order

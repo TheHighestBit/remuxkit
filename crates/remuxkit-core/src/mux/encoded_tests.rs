@@ -183,6 +183,7 @@ pub(super) fn encoding(
         gpu_stream_patch: None,
         ivf_rate: None,
         shown_aspect: None,
+        read_alone: None,
         run,
     }))
 }

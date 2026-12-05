@@ -8,8 +8,8 @@
 //! out by hand from these rules
 
 use super::ssa_event_order::{
-    ScriptInFfmpegsOrder, ssa_events_reordered, ssa_script_in_ffmpegs_order,
-    with_the_scripts_format_lines,
+    ScriptInFfmpegsOrder, UnorderedScript, ssa_events_reordered, ssa_script_in_ffmpegs_order,
+    ssa_script_lines, with_the_scripts_format_lines,
 };
 
 /// Every line of a script ahead of the `Format:` line of its events. The
@@ -251,7 +251,8 @@ fn only_a_section_mkvmerge_knows_ends_the_events() {
 /// lies at one place for both only where it lies ahead of the text and is
 /// not the last field. A text with a comma moves every field after it.
 /// mkvmerge leaves out each event of a line that names no Start or no End
-/// [measured], and fails on an event ahead of every `Format:` line
+/// [measured], and fails on an event ahead of every `Format:` line. The
+/// failure names the line by its offset
 #[test]
 fn a_script_whose_layer_or_times_ffmpeg_would_not_read_fails() {
     for format in [
@@ -265,33 +266,48 @@ fn a_script_whose_layer_or_times_ffmpeg_would_not_read_fails() {
     ] {
         let script = format!("[Events]\r\n{format}\r\nDialogue: 0,0:00:01.00,0:00:02.00,x\r\n");
         let failure = ssa_script_in_ffmpegs_order(script.as_bytes()).unwrap_err();
-        assert!(failure.contains(format), "{failure}");
+        assert!(
+            matches!(failure, UnorderedScript::FormatLine { at: 10, .. }),
+            "{failure:?}"
+        );
+        assert!(failure.to_string().contains(format), "{failure}");
     }
 
     let ahead = "[Events]\r\nDialogue: 0,0:00:01.00,0:00:02.00,x\r\nFormat: Start, End, Layer\r\n";
-    assert!(ssa_script_in_ffmpegs_order(ahead.as_bytes()).is_err());
+    let failure = ssa_script_in_ffmpegs_order(ahead.as_bytes()).unwrap_err();
+    assert_eq!(
+        failure,
+        UnorderedScript::EventAheadOfTheFormatLine { at: 10 }
+    );
     // `Format:` without its space is no `Format:` line to mkvmerge
     let tight = "[Events]\r\nFormat:Start,End,Text\r\nDialogue: 0:00:01.00,0:00:02.00,x\r\n";
     assert!(ssa_script_in_ffmpegs_order(tight.as_bytes()).is_err());
 }
 
-/// ffmpeg reads the layer as a number and writes it in decimal
-/// (`read_dialogue`, `libavformat/assdec.c`). mkvmerge writes the field as
-/// it is: `05` where ffmpeg writes `5` [measured]. ffmpeg reads no event
-/// whose first field is empty
+/// The copy keeps each layer as the script has it. ffmpeg reads the layer
+/// as a number and writes it in decimal (`read_dialogue`,
+/// `libavformat/assdec.c`): `5` where mkvmerge writes `05` [measured].
+/// ffmpeg reads no event whose first field is empty
 #[test]
-fn a_script_whose_layer_ffmpeg_would_write_as_another_number_fails() {
+fn the_copy_keeps_each_layer_as_the_script_has_it() {
     let format = "Format: Start, End, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
     let with_layer = |layer: &str| {
         let event = format!("Dialogue: 0:00:01.00,0:00:02.00,{layer},Default,,0,0,0,,Hi\r\n");
         ["[Events]\r\n", format, "\r\n", &event].concat()
     };
 
-    for layer in ["05", "", " 5", "+5", "5x", "Marked=0", "2147483648"] {
-        let failure = ssa_script_in_ffmpegs_order(with_layer(layer).as_bytes()).unwrap_err();
-        assert!(failure.contains(&format!("`{layer}`")), "{failure}");
-    }
-    for layer in ["0", "12", "-1"] {
+    for layer in [
+        "0",
+        "12",
+        "-1",
+        "05",
+        "",
+        " 5",
+        "+5",
+        "5x",
+        "Marked=0",
+        "2147483648",
+    ] {
         let (copy, _) = in_ffmpegs_order(&with_layer(layer));
         let event = format!("\r\nDialogue: {layer},0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\r\n");
         assert!(copy.ends_with(&event), "{copy:?}");
@@ -299,16 +315,80 @@ fn a_script_whose_layer_ffmpeg_would_write_as_another_number_fails() {
 }
 
 /// The muxer reads the first field of every event as the layer or as
-/// `Marked`, by one line (`first_event_field`)
+/// `Marked`, by one line (`first_event_field`). The failure names the line
+/// that differs
 #[test]
 fn a_script_whose_format_lines_differ_in_naming_a_layer_fails() {
-    let script = concat!(
+    let first =
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n";
+    let script = [
         "[Events]\r\n",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        first,
         "Format: Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+    ]
+    .concat();
+
+    let failure = ssa_script_in_ffmpegs_order(script.as_bytes()).unwrap_err();
+    let second = "[Events]\r\n".len() + first.len();
+    assert!(matches!(failure, UnorderedScript::FormatLine { at, .. } if at == second));
+}
+
+/// mkvmerge reads the events of `[Events]` after its `Format:` line, each a
+/// line that starts with `Dialogue: ` in any case. A section it does not
+/// know does not end `[Events]`. Each line is named by its offset
+#[test]
+fn each_line_of_a_script_says_whether_mkvmerge_reads_it_as_an_event() {
+    let script = concat!(
+        "[Script Info]\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,info\n",
+        "[Events]\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,ahead\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        "dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,lower\n",
+        "Dialogue:\t0,0:00:01.00,0:00:02.00,,,0,0,0,,tab\n",
+        "[Other]\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,other\n",
+        "[Fonts]\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,fonts\n",
     );
 
-    assert!(ssa_script_in_ffmpegs_order(script.as_bytes()).is_err());
+    let lines: Vec<(usize, bool, bool)> = ssa_script_lines(script.as_bytes())
+        .map(|line| (line.at, line.in_the_events, line.event))
+        .collect();
+
+    let at = |text: &str| script.find(text).unwrap();
+    assert_eq!(
+        lines,
+        [
+            (0, false, false),
+            (
+                at("Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,info"),
+                false,
+                false
+            ),
+            (at("[Events]"), false, false),
+            (
+                at("Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,ahead"),
+                false,
+                false
+            ),
+            (at("Format:"), true, false),
+            (at("dialogue:"), true, true),
+            (at("Dialogue:\t"), true, false),
+            (at("[Other]"), true, false),
+            (
+                at("Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,other"),
+                true,
+                true
+            ),
+            (at("[Fonts]"), false, false),
+            (
+                at("Dialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,fonts"),
+                false,
+                false
+            ),
+        ]
+    );
 }
 
 /// ffmpeg reads the fields of every event in ASS's order, or in SSA's with

@@ -1,18 +1,9 @@
 use std::path::Path;
 
-use super::ssa_event_lines::{
-    has_a_dialogue_line_of_another_form, has_a_lone_carriage_return,
-    has_a_section_line_mkvmerge_reads_alone, has_an_event_whose_times_read_otherwise,
-};
-use super::subrip_timing_lines::timing_lines_read_otherwise;
-use super::{ContainerInfo, TextEncoding, TextReadUnlikeMkvmerge};
-use crate::mux::{
-    ssa_event_outside_the_events, ssa_events_reordered, ssa_script_in_ffmpegs_order, utf8_of_utf16,
-};
-
-/// The formats, as ffprobe names them, of the files of text subtitles whose
-/// encoding the probe reads: SubRip, and SSA and ASS
-const TEXT_SUBTITLE_FORMATS: [&str; 2] = ["srt", "ass"];
+use super::ssa_event_lines::irregular_script_line;
+use super::subrip_timing_lines::irregular_subrip_line;
+use super::text_for_ffmpeg::{line_of, text_for_ffmpeg};
+use super::{ContainerInfo, IrregularTextLine, SubtitleText, TextEncoding};
 
 /// The format, as ffprobe names it, of SubRip files
 const SUBRIP_FORMAT: &str = "srt";
@@ -23,20 +14,14 @@ const SSA_FORMAT: &str = "ass";
 /// The byte order marks of UTF-16, little-endian and big-endian
 const UTF16_MARKS: [[u8; 2]; 2] = [[0xFF, 0xFE], [0xFE, 0xFF]];
 
-/// The byte order mark of UTF-8. ffmpeg and mkvmerge read the text after it
-const UTF8_MARK: &[u8] = b"\xEF\xBB\xBF";
-
 /// What the probe reads of the text of a file of text subtitles
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct TextFacts {
     pub(super) encoding: Option<TextEncoding>,
-    /// Whether the file is a script whose events are in an order that
-    /// ffmpeg does not read them in
-    pub(super) ssa_events_reordered: bool,
-    /// Whether the muxer can put the events of such a script into the
-    /// order ffmpeg reads them in
-    pub(super) ssa_events_rewritable: bool,
-    pub(super) read_unlike_mkvmerge: Option<TextReadUnlikeMkvmerge>,
+    /// Whether ffmpeg reads a copy of the text in place of the file
+    /// (`text_for_ffmpeg`)
+    pub(super) read_from_a_copy: bool,
+    pub(super) irregular_line: Option<IrregularTextLine>,
 }
 
 /// How the text of `text`, a file of text subtitles, is encoded. `None`
@@ -55,77 +40,54 @@ pub(super) fn text_encoding_of(text: &[u8]) -> Option<TextEncoding> {
         .then_some(TextEncoding::Windows1252)
 }
 
+/// What `format`, as ffprobe names a format, is of text subtitles. `None`
+/// for a format of another kind
+pub(crate) fn subtitle_text_of(format: &str) -> Option<SubtitleText> {
+    match format {
+        SUBRIP_FORMAT => Some(SubtitleText::SubRip),
+        SSA_FORMAT => Some(SubtitleText::Script),
+        _ => None,
+    }
+}
+
 /// What the probe reads of the text of the file `input`, where `container`
 /// says it is a file of text subtitles (`TextFacts`). Nothing for a file of
 /// another kind, and for a file that cannot be read.
 ///
-/// A text in UTF-16 is read as mkvmerge reads it (`utf8_of_utf16`).
+/// The irregular line is the first that breaks the track, or the first
+/// that the copy which ffmpeg reads changes, or the first other that
+/// ffmpeg reads unlike mkvmerge.
 ///
 /// Must be called from within a tokio runtime
 pub(super) async fn read_text_facts(input: &Path, container: &ContainerInfo) -> TextFacts {
-    let Some(format) = container.format.as_deref() else {
+    let Some(of) = container.format.as_deref().and_then(subtitle_text_of) else {
         return TextFacts::default();
     };
-    if !TEXT_SUBTITLE_FORMATS.contains(&format) {
-        return TextFacts::default();
-    }
-
-    let Ok(text) = tokio::fs::read(input).await else {
+    let Ok(file) = tokio::fs::read(input).await else {
         return TextFacts::default();
     };
-    let encoding = text_encoding_of(&text);
-    let decoded = match encoding {
-        Some(TextEncoding::Utf16) => utf8_of_utf16(&text),
-        Some(TextEncoding::Windows1252) | None => None,
+    let encoding = text_encoding_of(&file);
+    let read = match text_for_ffmpeg(&file, of) {
+        Ok(read) => read,
+        Err(line) => {
+            return TextFacts {
+                encoding,
+                read_from_a_copy: false,
+                irregular_line: Some(line),
+            };
+        }
     };
-    let read = decoded.as_deref().unwrap_or(&text);
-    let script = (format == SSA_FORMAT).then_some(read);
-    let reordered = script.is_some_and(ssa_events_reordered);
-    let in_ffmpegs_order = (script.filter(|_| reordered)).map(ssa_script_in_ffmpegs_order);
-    let rewritten = in_ffmpegs_order
-        .as_ref()
-        .and_then(|copy| copy.as_ref().ok());
-    let read_by_ffmpeg = rewritten.map_or(read, |copy| copy.script.as_slice());
+    let irregular_line = read.changed.or_else(|| {
+        let (at, kind) = match of {
+            SubtitleText::SubRip => irregular_subrip_line(&read.text)?,
+            SubtitleText::Script => irregular_script_line(&read.text)?,
+        };
+        Some(line_of(&read.text, at, kind))
+    });
 
     TextFacts {
         encoding,
-        ssa_events_reordered: reordered,
-        ssa_events_rewritable: rewritten.is_some(),
-        read_unlike_mkvmerge: text_read_unlike_mkvmerge(format, read, read_by_ffmpeg),
-    }
-}
-
-/// What the probe finds in `text`, the text of a file of `format`, that
-/// ffmpeg's reader reads unlike mkvmerge's. `in_ffmpegs_order` is the text
-/// that ffmpeg reads: a reordered script's copy, or `text` itself. Both are
-/// UTF-8 or Windows-1252
-fn text_read_unlike_mkvmerge(
-    format: &str,
-    text: &[u8],
-    in_ffmpegs_order: &[u8],
-) -> Option<TextReadUnlikeMkvmerge> {
-    let text = text.strip_prefix(UTF8_MARK).unwrap_or(text);
-    let in_ffmpegs_order = (in_ffmpegs_order.strip_prefix(UTF8_MARK)).unwrap_or(in_ffmpegs_order);
-    if text.contains(&0) {
-        return Some(TextReadUnlikeMkvmerge::Nul);
-    }
-
-    if format == SUBRIP_FORMAT {
-        return timing_lines_read_otherwise(text)
-            .then_some(TextReadUnlikeMkvmerge::SubripTimingLine);
-    }
-
-    if has_a_lone_carriage_return(text) {
-        Some(TextReadUnlikeMkvmerge::LoneCarriageReturn)
-    } else if has_a_dialogue_line_of_another_form(text) {
-        Some(TextReadUnlikeMkvmerge::DialogueLineForm)
-    } else if ssa_event_outside_the_events(text) {
-        Some(TextReadUnlikeMkvmerge::EventOutsideTheEvents)
-    } else if has_a_section_line_mkvmerge_reads_alone(text) {
-        Some(TextReadUnlikeMkvmerge::SectionLine)
-    } else if has_an_event_whose_times_read_otherwise(in_ffmpegs_order) {
-        Some(TextReadUnlikeMkvmerge::EventTimes)
-    } else {
-        None
+        read_from_a_copy: read.copied,
+        irregular_line,
     }
 }

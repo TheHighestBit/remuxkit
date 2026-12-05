@@ -504,7 +504,7 @@ async fn drive(
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => {
             let steps = || order.iter().map(|&ix| &graph[ix].step);
-            let planned = ops::mux::planned_uids(steps());
+            let planned = ops::mux::planned_uids(steps(), staged.target());
             let mut container = ops::remux::verify(spec, &context, &output, &planned);
             container.extend(ops::positions::verify(steps(), spec.target(), cancel).await);
             container.append(&mut divergences);

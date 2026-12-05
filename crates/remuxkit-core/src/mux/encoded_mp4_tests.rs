@@ -224,6 +224,7 @@ pub(super) fn encoded_job(
         gpu_stream_patch: None,
         ivf_rate: None,
         shown_aspect: None,
+        read_alone: None,
         run,
     };
     let plain = plain_job(file, number, output);

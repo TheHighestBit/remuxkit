@@ -2,8 +2,8 @@
 //! place: whether a reordered script's events can be put into the order
 //! ffmpeg reads them in
 
-use super::ContainerInfo;
 use super::text_encoding::{TextFacts, read_text_facts};
+use super::{ContainerInfo, IrregularLine, IrregularTextLine};
 
 /// `text` in UTF-16 behind its byte order mark, in the byte order
 /// `big_endian` names
@@ -50,14 +50,18 @@ fn script(format: &str) -> String {
 async fn the_probe_reads_whether_a_reordered_scripts_events_can_be_put_into_ffmpegs_order() {
     let swapped = "Format: Layer, Start, End, Name, Style, MarginL, MarginR, MarginV, Effect, Text";
     let read = facts_of("ass", script(swapped).as_bytes()).await;
-    assert!(read.ssa_events_reordered);
-    assert!(read.ssa_events_rewritable);
+    assert!(read.read_from_a_copy);
+    assert_eq!(read.irregular_line, None);
 
     let times_after_the_text =
         "Format: Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text, Start, End";
     let read = facts_of("ass", script(times_after_the_text).as_bytes()).await;
-    assert!(read.ssa_events_reordered);
-    assert!(!read.ssa_events_rewritable);
+    assert!(!read.read_from_a_copy);
+    let cannot_read = IrregularTextLine {
+        number: 5,
+        kind: IrregularLine::FormatLineFfmpegCannotRead,
+    };
+    assert_eq!(read.irregular_line, Some(cannot_read));
 
     let ass = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
     assert_eq!(
@@ -84,7 +88,7 @@ async fn the_probe_reads_each_format_line_of_a_script_in_each_encoding() {
         utf16(&two, true),
     ] {
         let read = facts_of("ass", &text).await;
-        assert!(read.ssa_events_reordered);
-        assert!(read.ssa_events_rewritable);
+        assert!(read.read_from_a_copy);
+        assert_eq!(read.irregular_line, None);
     }
 }
