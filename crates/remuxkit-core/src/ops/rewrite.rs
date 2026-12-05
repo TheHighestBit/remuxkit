@@ -26,11 +26,12 @@ use crate::spec::{
     VideoCodec, VideoIntents, attachment_name, bakes_fel,
 };
 
-/// Whether the Matroska copy writes the output of `spec`, in place of the
-/// scratch files and mkvmerge. `probes` holds one probe per source. It
-/// does for a new Matroska file of the input's tracks, when a track is
+/// Whether the Matroska copy can write the output of `spec`, in place of
+/// the scratch files and mkvmerge. `probes` holds one probe per source. It
+/// can for a new Matroska file of the input's tracks, when a track is
 /// encoded. The copy then also converts each kept track that a pass
-/// converts
+/// converts. The plan asks it of a job that remuxkit's muxer does not
+/// write (`mux::muxes`)
 pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { path }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
@@ -218,7 +219,7 @@ pub(crate) fn add(
         .map(|(path, ..)| path.to_path_buf());
     writes.extend(extractions);
 
-    let ffmpegs = fed_encodings(&encodes, input, &patch_by_track);
+    let ffmpegs = fed_encodings(&encodes, input, 0, &patch_by_track);
     let rewrite = Rewrite {
         input: spec.input.clone(),
         output: output.to_owned(),
@@ -317,15 +318,18 @@ fn attachment_edits(spec: &RemuxSpec, input: &MediaInfo) -> Option<AttachmentEdi
     })
 }
 
-/// The ffmpegs that make `encodes` inside the copy of `input`. Each input
-/// track with an encode is fed to an ffmpeg of its own. That ffmpeg writes
-/// the track's kept encodes to its stdout as one stream. A second ffmpeg
+/// The ffmpegs that make `encodes`, the encodes of tracks of file `source`,
+/// fed by the copy or the mux. `probe` is the probe of the file. Each track
+/// with an encode is fed to an ffmpeg of its own. That ffmpeg writes the
+/// track's kept encodes to its stdout as one stream. A second ffmpeg
 /// rewraps that stream into Matroska where an encoder writes its header
 /// late. The first ffmpeg writes each encoded extraction of the track to a
-/// file
-fn fed_encodings(
+/// file. `patch_by_track` holds the patch of a GPU encode by the number of
+/// its track in the file
+pub(super) fn fed_encodings(
     encodes: &Encodes,
-    input: &MediaInfo,
+    probe: &MediaInfo,
+    source: usize,
     patch_by_track: &[(u64, GpuStreamPatch)],
 ) -> Vec<Encoding> {
     let kept_ids = encodes.kept.iter().map(|(track, _)| track.id);
@@ -334,10 +338,11 @@ fn fed_encodings(
 
     let mut ffmpegs = Vec::new();
     for id in fed {
-        let Some((kind, common)) = input.track(id) else {
+        let Some((kind, common)) = probe.track(id) else {
             continue;
         };
-        let Some(number) = common.number else {
+        // a fragmented MP4 file's track by its track_ID
+        let Some(number) = super::mux::number_in_its_file(probe, common) else {
             continue;
         };
         let kept = encodes.kept.iter().filter(|(track, _)| track.id == id);
@@ -374,7 +379,7 @@ fn fed_encodings(
 
         ffmpegs.push(Encoding {
             fed: number,
-            track: TrackRef::input(id),
+            track: TrackRef::new(source, id),
             kind,
             args: encode_args(&EncodeInput::Feed, &outputs),
             tracks,

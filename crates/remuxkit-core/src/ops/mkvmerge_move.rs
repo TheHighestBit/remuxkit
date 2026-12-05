@@ -435,6 +435,25 @@ pub(crate) fn encoded_video_moved_secs(
     secs_of_nanos(mkvmerge_move_nanos(spec, probe, source).saturating_add(shift))
 }
 
+/// How far the output of `spec` moves the encode of `common`, a track of
+/// file `source` that the mux feeds its encode, from the times ffprobe
+/// gives the track, in seconds. `probe` is the probe of the file. The mux
+/// feeds the frames the reader of the file gives, at their times, so the
+/// encode starts where the plain remux of the track starts
+/// (`copy_start_secs`). 0 where the probe gives the track no start
+pub(crate) fn fed_moved_secs(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    source: usize,
+    common: &TrackCommon,
+) -> f64 {
+    let copied = copy_start_secs(spec, probe, source, common);
+
+    copied
+        .zip(common.start_secs)
+        .map_or(0.0, |(copied, start)| copied - start)
+}
+
 /// How far the output of `spec` moves the bake of `common`, a video track
 /// of file `source`, from the times remuxkit's MP4 reader gives the track,
 /// in seconds. `probe` is the probe of the file. It is `bake_move_nanos`.

@@ -1,16 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use muxkit::OutputTrack;
-
 use super::tests::{
     assert_hdr10plus_then_rpu_on_each_frame, dolby_vision_source_with_tone, paths, render,
     run_clean, whole_job_tools,
 };
 use super::video_encode_check::AV1_FLOOR_STEP;
 use super::{Step, compile, graph, remux, transform};
-use crate::copy::{Encoding, Rewrite};
 use crate::dovi::{Av1c, StreamFormat, frame_rate_fraction, ivf_frame_times};
 use crate::gpu_stream::tests::{P3_1000_PATCH, TOPLEFT};
+use crate::mux::{Encoding, Mux};
 use crate::ops::graph::Graph;
 use crate::probe::{
     self, Av1InBand, BitstreamInfo, ContainerCrop, ContainerInfo, DoviInfo, DvProfile, Hdr10Info,
@@ -159,9 +157,10 @@ pub(super) fn encoding(probe: &MediaInfo, encode: VideoEncode) -> RemuxSpec {
     )
 }
 
-/// `spec` with its audio, track 1, moved by 40 ms. The copy moves no
-/// track's times, so the job goes through mkvmerge
-pub(super) fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
+/// `spec` with its audio, track 1, moved by 40 ms. The mux makes the sync.
+/// The job goes through mkvmerge where the audio's entry has no
+/// TrackNumber (`kept_by_mkvmerge`)
+pub(super) fn with_the_audio_synced(mut spec: RemuxSpec) -> RemuxSpec {
     let shift = Some(TrackSync {
         shift_ms: 40,
         stretch: None,
@@ -175,6 +174,16 @@ pub(super) fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
     }
 
     spec
+}
+
+/// `probe` with the entry of its audio, track 1, without a TrackNumber.
+/// remuxkit's muxer takes a Matroska file's track by its TrackNumber, so a
+/// job that keeps the audio goes through mkvmerge
+pub(super) fn kept_by_mkvmerge(probe: &MediaInfo) -> MediaInfo {
+    let mut probe = probe.clone();
+    probe.tracks[1].common_mut().unwrap().number = None;
+
+    probe
 }
 
 /// The film's audio, track 1, encoded to FLAC
@@ -196,17 +205,27 @@ fn compiled(spec: &RemuxSpec, probe: &MediaInfo) -> Graph {
     compile(spec, &plan_context(probe), graph::anchor(spec))
 }
 
-/// The copy that is the only step of `graph`
-pub(super) fn the_copy(graph: &Graph) -> &Rewrite {
+/// The mux that is the only step of `graph`
+pub(super) fn the_mux(graph: &Graph) -> &Mux {
     let order = graph.order().unwrap();
     let [only] = order[..] else {
         panic!("one step, got {:?}", steps(graph));
     };
-    let Step::Rewrite(rewrite) = &graph[only].step else {
-        panic!("a copy, got {:?}", steps(graph));
+    let Step::Mux(mux) = &graph[only].step else {
+        panic!("a mux, got {:?}", steps(graph));
     };
 
-    rewrite
+    mux
+}
+
+/// The one encode that the mux of `graph` runs
+pub(super) fn the_encode(graph: &Graph) -> &Encoding {
+    let mut encodings = the_mux(graph).encodings();
+    let (Some(encoding), None) = (encodings.next(), encodings.next()) else {
+        panic!("one encode, got {:?}", steps(graph));
+    };
+
+    encoding
 }
 
 /// The title and the engine of each step, in the order they run
@@ -228,8 +247,8 @@ fn verified(spec: &RemuxSpec, probe: &MediaInfo, output: &MediaInfo) -> Vec<Stri
 #[test]
 fn a_kept_encode_without_a_carry_is_taken_from_the_scratch_file() {
     let probe = plain_film();
-    let spec = through_mkvmerge(encoding(&probe, svt_av1_encode()));
-    let graph = compiled(&spec, &probe);
+    let spec = with_the_audio_synced(encoding(&probe, svt_av1_encode()));
+    let graph = compiled(&spec, &kept_by_mkvmerge(&probe));
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
     let order = graph.order().unwrap();
     let (encode, remux) = (&graph[order[0]], &graph[order[1]]);
@@ -257,7 +276,10 @@ fn a_kept_encode_without_a_carry_is_taken_from_the_scratch_file() {
 #[test]
 fn a_kept_encode_with_a_carry_is_taken_from_the_carried_stream() {
     let probe = film();
-    let graph = compiled(&through_mkvmerge(encoding(&probe, x265_encode())), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, x265_encode())),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "convert (dolby_vision)",
@@ -302,7 +324,7 @@ fn a_kept_av1_encode_with_a_carry_is_taken_from_a_matroska_copy_of_its_encode() 
     for (encode, snapshot) in encodes {
         let mut spec = encoding(&probe, encode);
         spec.transforms.push(flac_audio());
-        let graph = compiled(&through_mkvmerge(spec), &probe);
+        let graph = compiled(&with_the_audio_synced(spec), &kept_by_mkvmerge(&probe));
         let expected = [
             "encode (ffmpeg)",
             "convert (dolby_vision)",
@@ -356,7 +378,10 @@ fn a_carry_knows_what_the_encode_and_the_container_cut_off_the_picture() {
         }),
         ..x265_encode()
     };
-    let graph = compiled(&through_mkvmerge(encoding(&probe, cropped)), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, cropped)),
+        &kept_by_mkvmerge(&probe),
+    );
     let order = graph.order().unwrap();
     let Step::Carry(carry) = &graph[order[1]].step else {
         panic!("a carry");
@@ -376,18 +401,10 @@ fn an_av1_encode_into_webm_carries_the_hdr10plus_and_leaves_the_tracks_own_rpus_
     spec.destination = Destination::new_file("out.webm");
     spec.select_tracks(&[VIDEO]).unwrap();
     let graph = compiled(&spec, &probe);
-    let expected = [
-        "encode (ffmpeg)",
-        "convert (dolby_vision)",
-        "remux (mkvmerge)",
-    ];
-    assert_eq!(steps(&graph), expected);
+    assert_eq!(steps(&graph), ["encode (remuxkit, dolby_vision, ffmpeg)"]);
 
-    // mkvmerge writes no record into WebM, so no RPU goes in either
-    let order = graph.order().unwrap();
-    let Step::Carry(carry) = &graph[order[1]].step else {
-        panic!("a carry");
-    };
+    // a WebM file holds no record, so no RPU goes in either
+    let carry = the_encode(&graph).carry.as_ref().expect("a carry");
     let target = carry.dolby_vision.as_ref().map(|dv| dv.target);
     assert_eq!((target, &carry.hdr10plus), (Some(DvTarget::Removed), &None));
     assert!(carry.mappings.is_empty());
@@ -400,7 +417,7 @@ fn a_kept_and_extracted_encode_is_made_once() {
     // scratch file
     let mut spec = encoding(&plain, svt_av1_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "in.ivf")];
-    let graph = compiled(&spec, &plain);
+    let graph = compiled(&spec, &kept_by_mkvmerge(&plain));
     let expected = ["encode (ffmpeg)", "extract (remuxkit)", "remux (mkvmerge)"];
     assert_eq!(steps(&graph), expected);
     let order = graph.order().unwrap();
@@ -410,7 +427,7 @@ fn a_kept_and_extracted_encode_is_made_once() {
 
     // an AV1 carry writes a Matroska copy of the encode, which mkvmerge
     // takes the track from. The carry writes the extraction beside it
-    let probe = film();
+    let probe = kept_by_mkvmerge(&film());
     let mut spec = encoding(&probe, svt_av1_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "in.ivf")];
     let graph = compiled(&spec, &probe);
@@ -506,12 +523,14 @@ fn an_extracted_encode_of_an_untouched_container_needs_no_remux() {
     insta::assert_snapshot!("video-extracted-only-with-carry", render(&graph));
 }
 
+/// In a job mkvmerge keeps, the encodes of a source's video and audio are
+/// one ffmpeg run of the source
 #[test]
-fn the_video_and_the_audio_of_one_source_share_its_run() {
+fn the_video_and_the_audio_of_one_source_share_its_run_in_a_job_mkvmerge_keeps() {
     let probe = plain_film();
     let mut spec = encoding(&probe, svt_av1_encode());
     spec.transforms.push(flac_audio());
-    let graph = compiled(&through_mkvmerge(spec), &probe);
+    let graph = compiled(&with_the_audio_synced(spec), &kept_by_mkvmerge(&probe));
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
     let order = graph.order().unwrap();
     let Step::Encode { tracks, .. } = &graph[order[0]].step else {
@@ -538,7 +557,10 @@ fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
         }),
         ..VideoIntents::default()
     };
-    let graph = compiled(&through_mkvmerge(keeping(&probe, measured.clone())), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(keeping(&probe, measured.clone())),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "measure (ffmpeg)",
@@ -558,19 +580,28 @@ fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
     };
     assert_eq!(carry.hdr10plus_in, Some(measurement.files.json.clone()));
 
-    // the copy measures the same picture, and its carry reads the JSON
+    // the mux's encode measures the same picture, and its carry reads the
+    // JSON
     let graph = compiled(&keeping(&probe, measured), &probe);
-    assert_eq!(steps(&graph), ["measure (ffmpeg)", "encode (ffmpeg)"]);
+    let expected = [
+        "measure (ffmpeg)",
+        "encode (remuxkit, dolby_vision, ffmpeg)",
+    ];
+    assert_eq!(steps(&graph), expected);
     let order = graph.order().unwrap();
     let Step::MeasureHdr10Plus(measurement) = &graph[order[0]].step else {
         panic!("a measurement");
     };
     assert_eq!(measurement.filters, filters);
     assert!(graph[order[1]].reads.contains(&measurement.files.json));
-    let Step::Rewrite(copy) = &graph[order[1]].step else {
-        panic!("a copy");
+    let Step::Mux(mux) = &graph[order[1]].step else {
+        panic!("a mux");
     };
-    let [carry] = &copy.carries[..] else {
+    let [carry] = &mux
+        .encodings()
+        .filter_map(|e| e.carry.as_ref())
+        .collect::<Vec<_>>()[..]
+    else {
         panic!("one carry");
     };
     assert_eq!(carry.hdr10plus_in, Some(measurement.files.json.clone()));
@@ -591,7 +622,10 @@ fn an_encode_takes_the_rpus_generated_before_it() {
         encode: Some(x265_encode()),
         ..VideoIntents::default()
     };
-    let graph = compiled(&through_mkvmerge(keeping(&probe, generated)), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(keeping(&probe, generated)),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "generate (dolby_vision)",
@@ -608,8 +642,10 @@ fn an_encode_takes_the_rpus_generated_before_it() {
     insta::assert_snapshot!("video-beside-generated-rpus", render(&graph));
 }
 
+/// In a job mkvmerge keeps, an encode of a picture without dynamic
+/// metadata is ffmpeg's run alone, with no pass beside it
 #[test]
-fn an_encode_that_carries_nothing_has_no_chain() {
+fn an_encode_that_carries_nothing_has_no_chain_in_a_job_mkvmerge_keeps() {
     let mut probe = film();
     edit_video(&mut probe, |video| {
         video.rpu = None;
@@ -617,14 +653,20 @@ fn an_encode_that_carries_nothing_has_no_chain() {
     });
 
     // a picture without dynamic metadata, encoded to HEVC
-    let graph = compiled(&through_mkvmerge(encoding(&probe, x265_encode())), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, x265_encode())),
+        &kept_by_mkvmerge(&probe),
+    );
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
 }
 
 #[test]
 fn a_gpu_encode_that_carries_nothing_dynamic_gets_its_static_values_from_a_pass_of_its_own() {
     let probe = static_film();
-    let graph = compiled(&through_mkvmerge(encoding(&probe, nvenc_encode())), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, nvenc_encode())),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "write hdr10 (remuxkit)",
@@ -652,7 +694,10 @@ fn a_gpu_encode_that_carries_nothing_dynamic_gets_its_static_values_from_a_pass_
     insta::assert_snapshot!("video-kept-static-hdr10", render(&graph));
 
     // x265 writes them itself
-    let graph = compiled(&through_mkvmerge(encoding(&probe, x265_encode())), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, x265_encode())),
+        &kept_by_mkvmerge(&probe),
+    );
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
 }
 
@@ -660,7 +705,10 @@ fn a_gpu_encode_that_carries_nothing_dynamic_gets_its_static_values_from_a_pass_
 fn a_gpu_encode_carries_its_static_values_beside_its_dynamic_metadata() {
     let mut probe = film();
     edit_video(&mut probe, with_static_values);
-    let graph = compiled(&through_mkvmerge(encoding(&probe, nvenc_encode())), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, nvenc_encode())),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "convert (dolby_vision)",
@@ -674,30 +722,21 @@ fn a_gpu_encode_carries_its_static_values_beside_its_dynamic_metadata() {
     assert_eq!(carry.gpu_stream_patch, Some(P3_1000_PATCH));
 
     let graph = compiled(&encoding(&probe, nvenc_encode()), &probe);
-    let [carry] = &the_copy(&graph).carries[..] else {
-        panic!("one carry");
-    };
+    let carry = the_encode(&graph).carry.as_ref().expect("a carry");
     assert_eq!(carry.gpu_stream_patch, Some(P3_1000_PATCH));
 }
 
 #[test]
-fn the_copy_writes_the_static_values_of_a_gpu_encode_that_carries_nothing_dynamic() {
+fn the_mux_writes_the_static_values_of_a_gpu_encode_that_carries_nothing_dynamic() {
     let probe = static_film();
     let graph = compiled(&encoding(&probe, nvenc_encode()), &probe);
-    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+    assert_eq!(steps(&graph), ["encode (remuxkit, ffmpeg)"]);
 
     // no carry, so the encode keeps its own times and gets no mapping
-    let copy = the_copy(&graph);
-    assert!(copy.carries.is_empty() && copy.edits.carried.is_empty());
-    let [encoding] = &copy.encodes[..] else {
-        panic!("one encode");
-    };
+    let encoding = the_encode(&graph);
+    assert_eq!(encoding.carry, None);
     assert_eq!(encoding.gpu_stream_patch, Some(P3_1000_PATCH));
-    let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
-        panic!("the video is spliced");
-    };
-    assert!(video.mappings.is_empty());
-    insta::assert_snapshot!("copy-video-static-hdr10", render(&graph));
+    insta::assert_snapshot!("mux-video-static-hdr10", render(&graph));
 }
 
 #[test]
@@ -710,13 +749,13 @@ fn the_static_values_of_nvencs_av1_are_written_on_both_routes() {
     };
 
     let graph = compiled(&encoding(&probe, nvenc_av1), &probe);
-    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
-    assert_eq!(
-        the_copy(&graph).encodes[0].gpu_stream_patch,
-        Some(P3_1000_PATCH)
-    );
+    assert_eq!(steps(&graph), ["encode (remuxkit, ffmpeg)"]);
+    assert_eq!(the_encode(&graph).gpu_stream_patch, Some(P3_1000_PATCH));
 
-    let graph = compiled(&through_mkvmerge(encoding(&probe, nvenc_av1)), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, nvenc_av1)),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "write hdr10 (remuxkit)",
@@ -733,8 +772,8 @@ fn an_ivf_stream_takes_the_shape_of_its_pixels_on_mkvmerges_command_line() {
     });
     let (width, height) = probe.video(0).unwrap().shown_size();
     let display_size = |encode| {
-        let spec = through_mkvmerge(encoding(&probe, encode));
-        let args = last_remux_args(&compiled(&spec, &probe));
+        let spec = with_the_audio_synced(encoding(&probe, encode));
+        let args = last_remux_args(&compiled(&spec, &kept_by_mkvmerge(&probe)));
         let at = args.iter().position(|arg| arg == "--display-dimensions");
 
         at.map(|at| args[at + 1].clone())
@@ -767,13 +806,9 @@ fn a_gpu_encode_with_its_dynamic_metadata_dropped_writes_its_static_values_alone
     let graph = compiled(&keeping(&probe, dropped), &probe);
 
     // no RPU is written back, and the output declares no Dolby Vision
-    let copy = the_copy(&graph);
-    assert!(copy.carries.is_empty());
-    assert_eq!(copy.encodes[0].gpu_stream_patch, Some(P3_1000_PATCH));
-    let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
-        panic!("the video is spliced");
-    };
-    assert!(video.mappings.is_empty());
+    let encoding = the_encode(&graph);
+    assert_eq!(encoding.carry, None);
+    assert_eq!(encoding.gpu_stream_patch, Some(P3_1000_PATCH));
 }
 
 #[test]
@@ -796,8 +831,8 @@ fn an_mp4_or_an_avc_source_gets_its_static_values_from_the_pass() {
         video.common.codec = "h264".to_owned();
         video.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
     });
-    let from_avc = through_mkvmerge(encoding(&avc, nvenc_encode()));
-    assert_eq!(steps_of(&avc, from_avc), expected);
+    let from_avc = with_the_audio_synced(encoding(&avc, nvenc_encode()));
+    assert_eq!(steps_of(&kept_by_mkvmerge(&avc), from_avc), expected);
 }
 
 #[test]
@@ -808,7 +843,10 @@ fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
         with_topleft_bt2020(video);
     });
     let amf = amf_encode();
-    let graph = compiled(&through_mkvmerge(encoding(&probe, amf)), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, amf)),
+        &kept_by_mkvmerge(&probe),
+    );
     let expected = [
         "encode (ffmpeg)",
         "write colour (remuxkit)",
@@ -824,7 +862,10 @@ fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
 
     // with static values the step is titled write hdr10
     edit_video(&mut probe, with_static_values);
-    let graph = compiled(&through_mkvmerge(encoding(&probe, amf)), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(encoding(&probe, amf)),
+        &kept_by_mkvmerge(&probe),
+    );
     assert_eq!(steps(&graph)[1], "write hdr10 (remuxkit)");
 }
 
@@ -832,8 +873,8 @@ fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
 fn a_quick_sync_av1_encode_writes_its_siting_and_static_values_without_a_pass() {
     let mut probe = static_film();
     edit_video(&mut probe, with_topleft_bt2020);
-    let spec = through_mkvmerge(encoding(&probe, qsv_av1_encode()));
-    let graph = compiled(&spec, &probe);
+    let spec = with_the_audio_synced(encoding(&probe, qsv_av1_encode()));
+    let graph = compiled(&spec, &kept_by_mkvmerge(&probe));
 
     // av1_metadata writes the siting, and av1_qsv the static values of the
     // frames, so no pass writes into the stream
@@ -842,94 +883,79 @@ fn a_quick_sync_av1_encode_writes_its_siting_and_static_values_without_a_pass() 
 }
 
 #[test]
-fn the_copy_takes_a_kept_video_encode() {
+fn the_mux_takes_a_kept_video_encode() {
     let probe = static_film();
     let graph = compiled(&encoding(&probe, svt_av1_encode()), &probe);
-    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+    assert_eq!(steps(&graph), ["encode (remuxkit, ffmpeg)"]);
 
-    // the picture has no dynamic metadata, so the copy carries none
-    let copy = the_copy(&graph);
-    assert!(copy.carries.is_empty() && copy.conversions.is_empty());
-    assert!(copy.edits.carried.is_empty());
-    let fed: Vec<_> = (copy.encodes.iter())
-        .map(|encoding| (encoding.fed, encoding.name()))
-        .collect();
-    assert_eq!(fed, [(1, "video #0".to_owned())]);
-    insta::assert_snapshot!("copy-video", render(&graph));
+    // the picture has no dynamic metadata, so the mux carries none
+    let mux = the_mux(&graph);
+    assert!(mux.converted().next().is_none());
+    let encoding = the_encode(&graph);
+    assert_eq!(encoding.carry, None);
+    assert_eq!(
+        (encoding.fed_number, encoding.run.label.as_str()),
+        (1, "video #0")
+    );
+    insta::assert_snapshot!("mux-video", render(&graph));
 }
 
 #[test]
-fn the_copy_rewraps_quick_syncs_av1_into_matroska_with_a_second_ffmpeg() {
+fn the_mux_rewraps_quick_syncs_av1_into_matroska_with_a_second_ffmpeg() {
     let probe = plain_film();
     let graph = compiled(&encoding(&probe, qsv_av1_encode()), &probe);
-    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+    assert_eq!(steps(&graph), ["encode (remuxkit, ffmpeg)"]);
 
     // the snapshot shows the encode's NUT and the rewrap's arguments
-    let copy = the_copy(&graph);
-    let [encode] = &copy.encodes[..] else {
-        panic!("one encode");
-    };
-    assert!(encode.rewrap.is_some());
-    insta::assert_snapshot!("copy-video-av1-qsv", render(&graph));
+    assert!(the_encode(&graph).run.rewrap.is_some());
+    insta::assert_snapshot!("mux-video-av1-qsv", render(&graph));
 
-    // the copy writes each other encode as Matroska itself
+    // the encode writes each other encoder's Matroska itself
     let graph = compiled(&encoding(&probe, svt_av1_encode()), &probe);
-    assert_eq!(the_copy(&graph).encodes[0].rewrap, None);
+    assert_eq!(the_encode(&graph).run.rewrap, None);
 }
 
 #[test]
-fn the_copy_carries_the_metadata_of_a_kept_encode() {
+fn the_mux_carries_the_metadata_of_a_kept_encode() {
     let probe = film();
     let graph = compiled(&encoding(&probe, x265_encode()), &probe);
-    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+    assert_eq!(steps(&graph), ["encode (remuxkit, dolby_vision, ffmpeg)"]);
 
-    // the copy hands the carry the frames, so the carry names no file
-    let copy = the_copy(&graph);
-    let [carry] = &copy.carries[..] else {
-        panic!("one carry");
-    };
+    // the mux hands the carry the frames, so the carry names no file
+    let carry = the_encode(&graph).carry.as_ref().expect("a carry");
     assert_eq!((carry.track, carry.name.as_str()), (1, "video #0"));
     let files = (&carry.encoded, &carry.output, &carry.timestamps);
     assert_eq!(files, (&None, &None, &None));
-    assert_eq!(copy.edits.carried, [1]);
 
-    // the entry of the spliced track gets the Dolby Vision record of the
+    // the entry of the encoded track gets the Dolby Vision record of the
     // RPUs the carry writes
-    let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
-        panic!("the video is spliced");
-    };
-    assert_eq!(video.mappings.len(), 1);
-    insta::assert_snapshot!("copy-video-with-carry", render(&graph));
+    assert_eq!(carry.mappings.len(), 1);
+    insta::assert_snapshot!("mux-video-with-carry", render(&graph));
 }
 
 #[test]
-fn the_copy_carries_the_metadata_of_a_kept_av1_encode_with_a_record_of_profile_10() {
+fn the_mux_carries_the_metadata_of_a_kept_av1_encode_with_a_record_of_profile_10() {
     let probe = film();
-    // the carry splices the frames the second ffmpeg returns of Quick Sync's
-    // AV1, as it splices SVT-AV1's
+    // the carry takes the frames the second ffmpeg returns of Quick Sync's
+    // AV1, as it takes SVT-AV1's
     let encodes = [
         (svt_av1_encode(), None),
-        (qsv_av1_encode(), Some("copy-video-av1-qsv-with-carry")),
+        (qsv_av1_encode(), Some("mux-video-av1-qsv-with-carry")),
     ];
     for (encode, snapshot) in encodes {
         let case = encode.encoder.label();
         let graph = compiled(&encoding(&probe, encode), &probe);
-        assert_eq!(steps(&graph), ["encode (ffmpeg)"], "{case}");
+        let expected = ["encode (remuxkit, dolby_vision, ffmpeg)"];
+        assert_eq!(steps(&graph), expected, "{case}");
 
-        let copy = the_copy(&graph);
-        let ([encoding], [carry]) = (&copy.encodes[..], &copy.carries[..]) else {
-            panic!("one encode and one carry");
-        };
+        let encoding = the_encode(&graph);
+        let carry = encoding.carry.as_ref().expect("a carry");
         let rewrapped = encode.encoder == VideoEncoder::Qsv;
-        assert_eq!(encoding.rewrap.is_some(), rewrapped, "{case}");
+        assert_eq!(encoding.run.rewrap.is_some(), rewrapped, "{case}");
         assert_eq!(carry.codec, VideoCodec::Av1);
         assert_eq!((&carry.dolby_vision, &carry.hdr10plus), (&None, &None));
-        assert_eq!(copy.edits.carried, [1]);
 
-        let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
-            panic!("the video is spliced");
-        };
-        let [record] = &video.mappings[..] else {
+        let [record] = &carry.mappings[..] else {
             panic!("one mapping");
         };
         assert_eq!(record.id_type, u64::from(u32::from_be_bytes(*b"dvvC")));
@@ -950,9 +976,7 @@ fn an_av1_encode_carries_the_tracks_own_hdr10plus_only_from_its_first_frame() {
     });
     let carried = |encode: VideoEncode| {
         let graph = compiled(&encoding(&probe, encode), &probe);
-        let [carry] = &the_copy(&graph).carries[..] else {
-            panic!("one carry");
-        };
+        let carry = the_encode(&graph).carry.as_ref().expect("a carry");
         carry.hdr10plus.clone()
     };
 
@@ -988,12 +1012,12 @@ fn film_mastered_by_level6() -> MediaInfo {
     probe
 }
 
-/// The value `graph`'s video encode gives `option`, in the copy or in a run
+/// The value `graph`'s video encode gives `option`, in the mux or in a run
 /// of its own
 fn encode_option(graph: &Graph, option: &str) -> Option<String> {
     let order = graph.order().unwrap();
     let args = order.iter().find_map(|&node| match &graph[node].step {
-        Step::Rewrite(rewrite) => Some(&rewrite.encodes.first()?.args),
+        Step::Mux(mux) => Some(&mux.encodings().next()?.run.args),
         Step::Encode { args, .. } => Some(args),
         _ => None,
     })?;
@@ -1046,8 +1070,11 @@ fn an_av1_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none()
     let mastered_params = encoder_params(&svt_av1_of_mastered, &mastered, "-svtav1-params:v:0");
     assert_eq!(mastered_params, None);
 
-    // mkvmerge's route passes the header on as it is, as the copy keeps it
-    let graph = compiled(&through_mkvmerge(svt_av1.clone()), &probe);
+    // mkvmerge's route passes the header on as it is, as the mux keeps it
+    let graph = compiled(
+        &with_the_audio_synced(svt_av1.clone()),
+        &kept_by_mkvmerge(&probe),
+    );
     let order = graph.order().unwrap();
     let Step::Remux { args } = &graph[order[order.len() - 1]].step else {
         panic!("a remux last");
@@ -1097,9 +1124,7 @@ fn an_av1_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none()
     let deleted = "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,\
                    sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL";
     assert!(filters.contains(deleted), "{filters}");
-    let [carry] = &the_copy(&graph).carries[..] else {
-        panic!("one carry");
-    };
+    let carry = the_encode(&graph).carry.as_ref().expect("a carry");
     let from_level6 = Hdr10Info {
         min_luminance: Some(0.0001),
         max_luminance: Some(1000.0),
@@ -1109,7 +1134,10 @@ fn an_av1_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none()
     assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(from_level6)));
     insta::assert_snapshot!("video-kept-av1-qsv-level6", render(&graph));
     // through mkvmerge too
-    let graph = compiled(&through_mkvmerge(qsv_av1.clone()), &probe);
+    let graph = compiled(
+        &with_the_audio_synced(qsv_av1.clone()),
+        &kept_by_mkvmerge(&probe),
+    );
     let order = graph.order().unwrap();
     let Step::Carry(carry) = &graph[order[1]].step else {
         panic!("a carry");
@@ -1158,8 +1186,8 @@ fn mkvmerge_passes_on_the_light_level_a_pass_writes_into_a_gpus_av1() {
         (header.max_content_light, header.max_frame_light) = (None, None);
     });
     let remuxed = |probe: &MediaInfo, encode| {
-        let spec = through_mkvmerge(encoding(probe, encode));
-        last_remux_args(&compiled(&spec, probe))
+        let spec = with_the_audio_synced(encoding(probe, encode));
+        last_remux_args(&compiled(&spec, &kept_by_mkvmerge(probe)))
     };
     let passes = |args: &[String], [max_cll, max_fall]: [&str; 2]| {
         let pairs = [
@@ -1259,9 +1287,7 @@ fn an_x265_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none(
     let nvenc = encoding(&probe, nvenc_encode());
     let graph = compiled(&nvenc, &probe);
     assert_eq!(encode_option(&graph, "-x265-params:v:0"), None);
-    let [carry] = &the_copy(&graph).carries[..] else {
-        panic!("one carry");
-    };
+    let carry = the_encode(&graph).carry.as_ref().expect("a carry");
     let patch = carry.gpu_stream_patch.expect("the carry writes the values");
     assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(from_level6)));
 
@@ -1289,34 +1315,35 @@ fn an_x265_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none(
 }
 
 #[test]
-fn the_copy_runs_an_ffmpeg_for_each_encoded_track() {
+fn the_mux_runs_an_ffmpeg_for_each_encoded_track() {
     let probe = film();
     let mut spec = encoding(&probe, x265_encode());
     spec.transforms.push(flac_audio());
     let graph = compiled(&spec, &probe);
-    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
-    let names: Vec<String> = (the_copy(&graph).encodes.iter())
-        .map(Encoding::name)
+    assert_eq!(steps(&graph), ["encode (remuxkit, dolby_vision, ffmpeg)"]);
+    let names: Vec<&str> = (the_mux(&graph).encodings())
+        .map(|encoding| encoding.run.label.as_str())
         .collect();
     assert_eq!(names, ["video #0", "audio #1"]);
-    insta::assert_snapshot!("copy-video-and-audio", render(&graph));
+    insta::assert_snapshot!("mux-video-and-audio", render(&graph));
 }
 
 #[test]
-fn a_video_encode_the_copy_does_not_take_goes_through_mkvmerge() {
+fn a_video_encode_goes_to_the_mux_unless_its_track_is_an_mp4_files() {
     let probe = film();
     let last_step = |spec: &RemuxSpec| steps(&compiled(spec, &probe)).pop().unwrap();
+    let encoded_by_the_mux = "encode (remuxkit, dolby_vision, ffmpeg)";
 
-    // the copy's ffmpeg writes no bare stream beside its Matroska stream
+    // the tap of the kept track writes its file
     let mut extracted = encoding(&probe, svt_av1_encode());
     extracted.extracts = vec![Extraction::track(VIDEO, "in.ivf")];
-    assert_eq!(last_step(&extracted), "remux (mkvmerge)");
+    assert_eq!(last_step(&extracted), encoded_by_the_mux);
 
-    // the copy moves no track's times
-    let synced = through_mkvmerge(encoding(&probe, svt_av1_encode()));
-    assert_eq!(last_step(&synced), "remux (mkvmerge)");
+    // the mux moves a track's times
+    let synced = with_the_audio_synced(encoding(&probe, svt_av1_encode()));
+    assert_eq!(last_step(&synced), encoded_by_the_mux);
 
-    // the copy reads Matroska alone
+    // the mux feeds an MP4 file's track to no encode
     let mut mp4 = probe.clone();
     mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
     let mut from_mp4 = encoding(&mp4, svt_av1_encode());
@@ -1501,7 +1528,7 @@ fn an_ivf_of_an_av1_encode_is_verified_by_its_first_rpu_and_its_hdr10plus() {
 }
 
 #[test]
-fn an_av1_encode_in_the_copy_is_verified_to_hold_a_record_of_10_and_its_rpus_own_profile() {
+fn an_av1_encode_in_the_mux_is_verified_to_hold_a_record_of_10_and_its_rpus_own_profile() {
     let probe = film();
     let spec = encoding(&probe, svt_av1_encode());
     let mut av1 = probe.clone();
@@ -1616,7 +1643,7 @@ pub(super) fn assert_record_10_1(written: &MediaInfo, file: &Path, case: &str) {
 }
 
 /// Runs with MKVToolNix in tools/. The synthetic Dolby
-/// Vision source is encoded to AV1 through a whole job, inside the copy.
+/// Vision source is encoded to AV1 through a whole job, inside the mux.
 /// Each frame of the output holds its source frame's metadata. The record
 /// says 10.1, and the job verifies clean
 #[tokio::test]
@@ -1638,12 +1665,11 @@ async fn an_av1_encode_carries_dolby_vision_and_hdr10plus_through_a_whole_job() 
 }
 
 /// Runs with MKVToolNix in tools/. The synthetic Dolby
-/// Vision source is encoded to AV1. A sync on the tone sends the job
-/// through mkvmerge. mkvmerge takes the encode from a Matroska copy with
-/// the carried frames, which keeps ffmpeg's av1C and adds the record. The
-/// job verifies clean
+/// Vision source is encoded to AV1 beside its tone, which a sync moves.
+/// The mux makes the sync, carries the metadata into the encode's frames
+/// and writes the record. The job verifies clean
 #[tokio::test]
-async fn a_kept_av1_encode_through_mkvmerge_carries_dolby_vision_and_hdr10plus() {
+async fn a_kept_av1_encode_with_the_audio_synced_carries_dolby_vision_and_hdr10plus() {
     let Some(tools) = whole_job_tools() else {
         return;
     };
@@ -1652,7 +1678,7 @@ async fn a_kept_av1_encode_through_mkvmerge_carries_dolby_vision_and_hdr10plus()
     let (source, probe) = dynamic_hdr_source(&tools, dir.path()).await;
     let output = dir.path().join("av1.mkv");
     let encoding = fast_av1_encoding(&source, &probe, Destination::new_file(&output));
-    let spec = through_mkvmerge(encoding);
+    let spec = with_the_audio_synced(encoding);
     spec.validate(&plan_context(&probe)).unwrap();
     run_clean(&tools, &spec).await;
 
@@ -1688,8 +1714,8 @@ async fn an_extracted_av1_encode_carries_dolby_vision_and_hdr10plus_into_ivf() {
 }
 
 /// Runs with MKVToolNix in tools/. The synthetic Dolby
-/// Vision source is encoded to AV1, kept and extracted. mkvmerge takes the
-/// track from the carry's Matroska copy, and the carry writes the IVF file
+/// Vision source is encoded to AV1, kept and extracted. The mux carries
+/// the metadata into the kept encode, and its tap writes the IVF file
 /// beside it. Both hold the carried metadata, and the job verifies clean
 #[tokio::test]
 async fn a_kept_and_extracted_av1_encode_carries_dolby_vision_and_hdr10plus_into_both() {
@@ -1803,8 +1829,8 @@ fn an_mp4_encode_is_not_counted_by_the_probes_frames() {
     let mut mp4 = matroska.clone();
     mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
     let encoded = |probe: &MediaInfo| {
-        let spec = through_mkvmerge(encoding(probe, x265_encode()));
-        let graph = compiled(&spec, probe);
+        let spec = with_the_audio_synced(encoding(probe, x265_encode()));
+        let graph = compiled(&spec, &kept_by_mkvmerge(probe));
         let order = graph.order().unwrap();
         let Step::Encode { counted, .. } = graph[order[0]].step else {
             panic!("an encode first");

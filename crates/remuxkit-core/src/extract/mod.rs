@@ -1,7 +1,7 @@
 mod aac;
 mod avc;
 mod caf;
-mod divisor;
+pub(crate) mod divisor;
 mod framing;
 #[cfg(test)]
 mod framings_tests;

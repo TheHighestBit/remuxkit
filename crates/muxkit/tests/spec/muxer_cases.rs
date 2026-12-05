@@ -205,7 +205,7 @@ fn the_room_kept_for_a_late_entry_and_for_what_finish_adds_is_there() {
     options.room = 0;
     let mut head = Head::new(options);
     let first = head.add_track(audio(12)).unwrap();
-    let late = head.reserve_track(400).unwrap();
+    let late = head.reserve_track(400, None, false).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
 
     let name = Element::Data(NAME, vec![b'n'; 370]);
@@ -894,7 +894,7 @@ fn an_element_of_version_5_in_a_nested_chapter_makes_the_file_version_5() {
 fn a_video_track_whose_entry_comes_late_is_a_video_track_from_then_on() {
     let mut head = Head::new(options());
     let sound = head.add_track(audio(12)).unwrap();
-    let late = head.reserve_track(300).unwrap();
+    let late = head.reserve_track(300, None, false).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
     muxer.write(sound, &key(0, b"a")).unwrap();
     let default = Element::uint(DEFAULT_DURATION, 40_000_000);

@@ -377,9 +377,8 @@ fn run_each_route(
 /// measures it out of Matroska and out of IVF to the HDR10+ JSON of its
 /// HEVC twin, the same frames coded without loss. It measures it into the
 /// mux, the mux beside a synced tone, an encode to HEVC and one to AV1,
-/// and into IVF.
-/// Each job verifies clean. Each output's frames carry the measured HDR10+,
-/// which reads back as the JSON measured alone
+/// and into IVF. Each job verifies clean. Each output's frames carry the
+/// measured HDR10+, which reads back as the JSON measured alone
 #[test]
 fn a_measurement_of_an_av1_track_goes_into_each_route() {
     let Some(tools) = dev_tool_options() else {
@@ -419,8 +418,8 @@ fn a_measurement_of_an_av1_track_goes_into_each_route() {
 /// The CLI generates RPUs from a measurement of the synthetic AV1 track
 /// into the mux, the mux beside a synced tone, an encode to HEVC and one
 /// to AV1, and into IVF. Each job verifies clean, which checks the record
-/// and the RPUs' profile. Each output's frames carry an RPU, and its RPUs read back as
-/// those generated from the HEVC twin
+/// and the RPUs' profile. Each output's frames carry an RPU, and its RPUs
+/// read back as those generated from the HEVC twin
 #[test]
 fn rpus_generated_from_a_measurement_of_an_av1_track_go_into_each_route() {
     let Some(tools) = dev_tool_options() else {

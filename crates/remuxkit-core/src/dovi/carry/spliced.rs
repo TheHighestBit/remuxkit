@@ -93,10 +93,10 @@ struct WaitingFrame<B> {
     block: B,
 }
 
-/// The carry of one track inside a Matroska copy. The copy gives it each
-/// frame the track's encode is fed, and each frame the encode returns. It
-/// gives back each returned frame with the metadata and the time of its
-/// source frame.
+/// The carry of one track inside the mux or a Matroska copy. Either gives
+/// it each frame the track's encode is fed, and each frame the encode
+/// returns. It gives back each returned frame with the metadata and the
+/// time of its source frame.
 ///
 /// A pass that writes a metadata file into HEVC source frames knows a
 /// frame's metadata once the next keyframe has come. A frame the encode

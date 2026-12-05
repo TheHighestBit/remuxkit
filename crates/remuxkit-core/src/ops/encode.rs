@@ -107,6 +107,19 @@ impl<'a> Encodes<'a> {
 
         Encodes { kept, extracted }
     }
+
+    /// The encodes of the tracks that are not in `fed`, the tracks the mux
+    /// feeds an encode. A derived track's encode is fed its source track
+    fn not_fed(self, fed: &[TrackRef]) -> Encodes<'a> {
+        let unfed = |track: &TrackRef| !fed.contains(&track.base());
+
+        Encodes {
+            kept: self.kept.into_iter().filter(|(t, _)| unfed(t)).collect(),
+            extracted: (self.extracted.into_iter())
+                .filter(|(_, t, _)| unfed(t))
+                .collect(),
+        }
+    }
 }
 
 /// Adds the encode run of mkvmerge file `source` to `graph`. One ffmpeg
@@ -125,7 +138,8 @@ impl<'a> Encodes<'a> {
 /// the extraction reads. The extraction writes a kept video track that no
 /// pass reads out of the scratch file. ffmpeg writes the extraction of any
 /// other video track. `carried` holds the tracks of `read_by_a_pass` whose
-/// carry counts their frames
+/// carry counts their frames. `fed` holds the tracks the mux feeds an
+/// encode, whose encodes the mux runs itself
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
@@ -133,11 +147,12 @@ pub(crate) fn add(
     source: usize,
     read_by_a_pass: &[TrackRef],
     carried: &[TrackRef],
+    fed: &[TrackRef],
 ) -> Vec<Scratch> {
     let (Some(probe), Some(input)) = (probes.get(source), spec.source_path(source)) else {
         return Vec::new();
     };
-    let Encodes { kept, extracted } = Encodes::of(spec, probe, source);
+    let Encodes { kept, extracted } = Encodes::of(spec, probe, source).not_fed(fed);
     if kept.is_empty() && extracted.is_empty() {
         return Vec::new();
     }
@@ -342,8 +357,9 @@ mod tests {
     }
 
     /// A Matroska film that starts 977 ms in: a profile 7 video, a TrueHD
-    /// 7.1, an AC-3 5.1 with a dialnorm, and a subtitle. The subtitle has
-    /// no UID, so the copy leaves the film to mkvmerge
+    /// 7.1, an AC-3 5.1 with a dialnorm, and a subtitle. The subtitle's
+    /// entry has neither a TrackNumber nor a UID. remuxkit's muxer takes no
+    /// track without a TrackNumber, so the film goes through mkvmerge
     fn film() -> MediaInfo {
         let truehd = sound(1, "truehd", 8, "7.1", 5400.0);
         let mut ac3 = sound(2, "ac3", 6, "5.1(side)", 5399.5);
@@ -352,7 +368,8 @@ mod tests {
         }
         let mut film = matroska_info(vec![dolby_vision_7(0), truehd, ac3, subtitle(3)]);
         film.container.start_secs = Some(0.977);
-        film.tracks[3].common_mut().unwrap().uid = None;
+        let subtitle = film.tracks[3].common_mut().unwrap();
+        (subtitle.number, subtitle.uid) = (None, None);
 
         film
     }
@@ -400,14 +417,17 @@ mod tests {
     }
 
     /// An MP4 track's name is its `udta/name`, which mkvmerge gives its
-    /// copy. ffmpeg writes no name into an encode
+    /// copy. ffmpeg writes no name into an encode. The track has no
+    /// track_ID here, so the muxer does not take it and the job is
+    /// mkvmerge's
     #[test]
     fn an_encoded_mp4_track_is_named_as_mkvmerge_names_its_copy() {
         let dir = tempfile::tempdir().unwrap();
         let sine = ["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "aac"];
         let titled = ["-metadata:s:a:0", "title=Commentary"];
         let path = ffmpeg_to_file(dir.path(), "in.mp4", &[&sine[..], &titled].concat());
-        let probe = crate::testing::probed(&path);
+        let mut probe = crate::testing::probed(&path);
+        probe.tracks[0].common_mut().unwrap().number = None;
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
         spec.transforms = vec![encoding(TrackRef::input(0), AudioCodec::Flac, None)];
 

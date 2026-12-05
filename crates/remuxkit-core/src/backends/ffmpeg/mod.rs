@@ -2,6 +2,9 @@ pub(crate) mod bake;
 mod crop_detect;
 mod encode_args;
 mod extract_args;
+pub(crate) mod fed_encode;
+#[cfg(test)]
+mod fed_encode_tests;
 #[cfg(test)]
 mod ffmpeg_tests;
 mod first_frames;
@@ -33,9 +36,10 @@ pub(crate) use extract_args::{CopiedStream, extraction_args};
 pub(crate) use first_frames::first_audio_frames;
 pub(crate) use hardware::{
     DecodedStream, GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER,
-    StepEncoder, decoder_pick_codec, device_setup_failed, hardware_decoder, platform_decoder_name,
-    platform_gpu_encoders, step_decoder, step_encoder, step_encoders, stream_decoder_args,
-    survey_devices, unlisted_decode_gpu, unlisted_gpu, vulkan_decoder_name, wanted_gpu_name,
+    StepDecoder, StepEncoder, decoder_pick_codec, device_setup_failed, hardware_decoder,
+    platform_decoder_name, platform_gpu_encoders, step_decoder, step_encoder, step_encoders,
+    stream_decoder_args, survey_devices, unlisted_decode_gpu, unlisted_gpu, vulkan_decoder_name,
+    wanted_gpu_name,
 };
 #[cfg(test)]
 pub(crate) use hardware::{HardwareApi, av1_decoder_through};
@@ -95,8 +99,9 @@ const P010_ON_STDOUT: [&str; 9] = [
     "pipe:1",
 ];
 
-/// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
-/// runs without them, since its stdout carries the encoded stream
+/// After [`GLOBAL`], the progress blocks on stdout. The ffmpeg of an
+/// encode that the mux or the copy feeds runs without them, since its
+/// stdout carries the encoded stream
 const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 
 /// The most pictures a decoder holds back to put them in display order.
@@ -251,7 +256,7 @@ pub(crate) fn fed_command(
 /// ffmpeg with `args` after the global ones and `coder_args`, and with
 /// its stdin, stdout and stderr on pipes. `coder_args` pick the run's
 /// decoder and open the GPU it encodes on. It prints no progress. It is a
-/// std command, since the copy spawns it from a blocking thread
+/// std command, since the mux and the copy spawn it from a blocking thread
 pub(crate) fn piped_command(
     ffmpeg: &ToolProgram,
     coder_args: &[OsString],

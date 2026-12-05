@@ -13,9 +13,10 @@ use muxkit::copy::{Copier, CopyEdits};
 
 use piped_encode::{Killer, PipedEncode};
 
-use crate::backends::ffmpeg::{
-    DecodedStream, HardwareDecoding, StepEncoder, step_decoder, step_encoders, stream_decoder_args,
+use crate::backends::ffmpeg::fed_encode::{
+    EncodeFailure, EncodeRun, resolve_coders, run_on_coders,
 };
+use crate::backends::ffmpeg::{DecodedStream, HardwareDecoding, StepEncoder};
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
@@ -96,6 +97,19 @@ impl Encoding {
     pub(crate) fn name(&self) -> String {
         format!("{} #{}", self.kind, self.track)
     }
+
+    /// The run of the ffmpeg fed the track
+    pub(crate) fn encode_run(&self) -> EncodeRun {
+        EncodeRun {
+            label: self.name(),
+            kind: self.kind,
+            args: self.args.clone(),
+            log_tracks: self.tracks.clone(),
+            rewrap: self.rewrap.clone(),
+            encoder: self.encoder,
+            decoded: self.decoded,
+        }
+    }
 }
 
 /// Why a copy stopped short
@@ -126,6 +140,15 @@ impl From<muxkit::Error> for Failure {
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Failure {
         Failure::Pass(error.into())
+    }
+}
+
+impl From<EncodeFailure> for Failure {
+    fn from(failure: EncodeFailure) -> Failure {
+        Failure::Encode {
+            code: failure.code,
+            errors: failure.errors,
+        }
     }
 }
 
@@ -167,38 +190,8 @@ pub(crate) fn rewrite(
     let encodes = (job.encodes.iter())
         .map(|encoding| {
             let carry = carries.remove(&encoding.fed);
-            let decoder_args = match encoding.decoded {
-                Some(stream) => stream_decoder_args(decoder, &[stream]),
-                None => Vec::new(),
-            };
-            let named_video = (encoding.decoded).map(|stream| (encoding.name(), stream));
-            let fallback = decoder.and_then(|decoder| decoder.fallback(named_video));
-            let on_gpu = (encoding.encoder).is_some_and(CodecEncoder::on_gpu);
-            let Some(encoder) = encoder.filter(|_| on_gpu) else {
-                return PipedEncode::spawn(
-                    ffmpeg,
-                    &decoder_args,
-                    encoding,
-                    carry,
-                    fallback,
-                    &left_hardware,
-                );
-            };
-
-            let with_level = Encoding {
-                args: encoder.with_vulkan_quality_level(&encoding.args),
-                ..encoding.clone()
-            };
-            let coder_args = [decoder_args, encoder.device_args.clone()].concat();
-
-            PipedEncode::spawn(
-                ffmpeg,
-                &coder_args,
-                &with_level,
-                carry,
-                fallback,
-                &left_hardware,
-            )
+            let started = run_on_coders(encoding.encode_run(), decoder, encoder);
+            PipedEncode::spawn(ffmpeg, started, encoding, carry, &left_hardware)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let killers: Vec<Killer> = encodes.iter().map(PipedEncode::killer).collect();
@@ -245,30 +238,15 @@ pub(crate) fn rewrite(
 }
 
 /// `rewrite` as a job's work. A copy that encodes video resolves its
-/// decoder and its encoders first. The decoder is the one
-/// `Tools::decode_on` picks for the codecs of the fed video tracks. A GPU
-/// encoder runs on the GPU `Tools::encode_gpus` names for it. The job is
-/// sent the decoder's name and every encoder's. Validate allows one GPU
-/// encoder per file. Every GPU encode of the copy runs on the encoder's
-/// GPU
+/// decoder and its encoders first, as `resolve_coders` does for the codecs
+/// of the fed video tracks
 pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcome, JobError> {
     let ffmpeg = &tools.ffmpeg;
     let encoders: Vec<CodecEncoder> = (job.encodes.iter())
         .filter_map(|encoding| encoding.encoder)
         .collect();
-    let (decoder, resolved) = match CodecEncoder::of_step(encoders.iter().copied()) {
-        Some(opened) => {
-            let codecs = job.decoded_codecs();
-            let decoder = step_decoder(ffmpeg, &tools.decode_on, &codecs, sink.cancel())?;
-            let gpus = &tools.encode_gpus;
-            let resolved = step_encoders(ffmpeg, gpus, opened, &encoders, sink.cancel())?;
-            sink.decoder(decoder.name.clone());
-            sink.encoder(resolved.name.clone());
-            (Some(decoder), Some(resolved))
-        }
-        None => (None, None),
-    };
-    let hardware = (decoder.as_ref()).and_then(|decoder| decoder.hardware.as_ref());
+    let coders = resolve_coders(tools, &encoders, &job.decoded_codecs(), sink)?;
+    let hardware = (coders.decoder.as_ref()).and_then(|decoder| decoder.hardware.as_ref());
     // the copy tells of a fallback after each cluster. The job hears of it
     // once
     let fallback_named = AtomicBool::new(false);
@@ -285,7 +263,7 @@ pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcom
     });
 
     let progress = &mut |p| sink.progress(p);
-    let encoder = resolved.as_ref();
+    let encoder = coders.encoder.as_ref();
     match rewrite(job, ffmpeg, hardware, encoder, progress, sink.cancel()) {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
         Err(Failure::Pass(failure)) if job.conversions.is_empty() => {

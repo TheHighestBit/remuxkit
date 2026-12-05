@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::tests::{TestCtx, av1_source_with_tone, whole_job_tools};
-use super::video_encode_tests::through_mkvmerge;
+use super::video_encode_tests::with_the_audio_synced;
 use super::{Step, check_decode_gpu, compile, graph};
 use crate::backends::ffmpeg::DecodedStream;
 use crate::error::Error;
@@ -98,13 +98,17 @@ fn fast_hevc_encoding(probe: &MediaInfo, source: &Path, output: &Path) -> RemuxS
 }
 
 /// The decode of each video stream that `spec`'s plan from `probe` encodes:
-/// the copy's encodes of the fed tracks, or the encode steps' videos
+/// the mux's or the copy's encodes of the fed tracks, or the encode steps'
+/// videos
 fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
     let graph = compile(spec, &plan_context(probe), graph::anchor(spec));
     let order = graph.order().unwrap();
 
     (order.iter())
         .flat_map(|&node| match &graph[node].step {
+            Step::Mux(mux) => (mux.encodings())
+                .filter_map(|encoding| encoding.run.decoded)
+                .collect(),
             Step::Rewrite(rewrite) => (rewrite.encodes.iter())
                 .filter_map(|encoding| encoding.decoded)
                 .collect(),
@@ -114,12 +118,12 @@ fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
         .collect()
 }
 
-/// Runs with MKVToolNix in tools/. A synthetic AV1 source is
-/// encoded to HEVC on the CPU, through the copy and through mkvmerge's
-/// route. The plan decodes its stream as AV1, which dav1d decodes. The job
-/// names the CPU, and verifies clean
+/// Runs with MKVToolNix in tools/. A synthetic AV1 source is encoded to
+/// HEVC on the CPU, beside its sound as it is and synced, which the mux
+/// writes alike. The plan decodes its stream as AV1, which dav1d decodes.
+/// The job names the CPU, and verifies clean
 #[tokio::test]
-async fn an_av1_source_is_decoded_on_the_cpu_and_encoded_through_both_routes() {
+async fn an_av1_source_is_decoded_on_the_cpu_and_encoded_beside_its_sound_synced_or_not() {
     let Some(tools) = whole_job_tools() else {
         return;
     };
@@ -127,10 +131,14 @@ async fn an_av1_source_is_decoded_on_the_cpu_and_encoded_through_both_routes() {
     let dir = tempfile::tempdir().unwrap();
     let source = av1_source_with_tone(&tools, dir.path(), SOURCE_SIZE);
     let probe = probe::probe_with(&tools, &source).await.unwrap();
-    for (route, synced) in [("copy", false), ("mkvmerge", true)] {
+    for (route, synced) in [("plain", false), ("synced", true)] {
         let output = dir.path().join(format!("{route}.mkv"));
         let spec = fast_hevc_encoding(&probe, &source, &output);
-        let spec = if synced { through_mkvmerge(spec) } else { spec };
+        let spec = if synced {
+            with_the_audio_synced(spec)
+        } else {
+            spec
+        };
         spec.validate(&plan_context(&probe)).unwrap();
         assert_eq!(planned_decodes(&spec, &probe), [av1_stream(0)], "{route}");
 

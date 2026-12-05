@@ -840,6 +840,7 @@ pub fn dolby_vision_change(
 /// Calculates the differences between the sources and the resulting
 /// file
 pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
+    let context = &*crate::ops::as_the_mux_feeds(spec, context);
     let probes = &context.sources;
     let mut out = Vec::new();
     let input = &probes[0];

@@ -1,0 +1,15 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: out
+---
+a job the copy can write: convert (remuxkit, dolby_vision, ffmpeg)
+a WebM output: convert (remuxkit, dolby_vision, ffmpeg)
+an MP4 input: encode (ffmpeg), convert (dolby_vision), remux (mkvmerge)
+a track of an extra: encode (ffmpeg), convert (dolby_vision), remux (mkvmerge)
+a track without a UID: convert (remuxkit, dolby_vision, ffmpeg)
+two tracks with one UID: convert (remuxkit, dolby_vision, ffmpeg)
+a synced audio track: convert (remuxkit, dolby_vision, ffmpeg)
+the converted track dropped, its RPUs extracted: extract (dolby_vision), encode (remuxkit, ffmpeg)
+the converted track extracted: convert (remuxkit, dolby_vision, ffmpeg)
+an encoded track, synced: convert (remuxkit, dolby_vision, ffmpeg)
+a track of an extra encoded into a file: encode (ffmpeg), encode (ffmpeg), convert (dolby_vision), remux (mkvmerge)

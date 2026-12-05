@@ -9,7 +9,7 @@ use super::bake::baked_hdr10;
 use super::bake_tests::{assert_rpus_at_8_1, rewritten_for_mkvmerge, with_static_hdr10};
 use super::tests::{TestCtx, av1_source_with_tone, dolby_vision_source_with_tone, flac_tone};
 use super::video_encode_tests::{
-    assert_carried_synthetic_metadata, assert_record_8_1, assert_record_10_1, through_mkvmerge,
+    assert_carried_synthetic_metadata, assert_record_8_1, assert_record_10_1, with_the_audio_synced,
 };
 use crate::backends::ffmpeg::{DecodedStream, step_decoder};
 use crate::dovi::{assert_static_hdr10_in_key_units, static_hdr10_obus};
@@ -271,15 +271,14 @@ fn assert_ran_clean_on(encoder: VideoEncoder, events: &[JobEvent], report: &JobR
     );
 }
 
-/// Runs on a GPU. `REMUXKIT_GPU_ENCODERS` names the encoders this
-/// machine has, such as `nvenc,vulkan,amf`. The synthetic Dolby Vision
-/// source is encoded on each, through the copy and through mkvmerge's
-/// route. A synced audio track takes the job to mkvmerge's route. The job
-/// names the GPU encoder, and the output passes its verify with its RPUs
-/// and HDR10+ carried
+/// Runs on a GPU. `REMUXKIT_GPU_ENCODERS` names the encoders this machine
+/// has, such as `nvenc,vulkan,amf`. The synthetic Dolby Vision source is
+/// encoded on each, beside its sound as it is and synced, which the mux
+/// writes alike. The job names the GPU encoder, and the output passes its
+/// verify with its RPUs and HDR10+ carried
 #[test]
 #[ignore = "needs a GPU"]
-fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_through_both_routes() {
+fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_beside_its_sound_synced_or_not() {
     let encoders = gpu_encoders();
     let _gpu = gpu_lock();
     let tools = dev_tools();
@@ -291,12 +290,16 @@ fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_through_both_routes(
         .unwrap();
 
     for encoder in encoders {
-        for (route, synced) in [("copy", false), ("mkvmerge", true)] {
-            let case = format!("{encoder:?} through {route}");
+        for (route, synced) in [("plain", false), ("synced", true)] {
+            let case = format!("{encoder:?} {route}");
             let output = dir.path().join(format!("{encoder:?}-{route}.mkv"));
             let encode = encode_on(encoder, VideoCodec::Hevc);
             let spec = encoding(&probe, &source, &output, encode);
-            let spec = if synced { through_mkvmerge(spec) } else { spec };
+            let spec = if synced {
+                with_the_audio_synced(spec)
+            } else {
+                spec
+            };
 
             let (events, report) = run_job(&runtime, &tools, &spec, &case);
             assert_ran_clean_on(encoder, &events, &report, &case);
@@ -305,10 +308,10 @@ fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_through_both_routes(
 }
 
 /// Runs on a GPU. `REMUXKIT_GPU_ENCODERS` names the encoders this machine
-/// has. An AV1 source is encoded to HEVC on each, through the copy and
-/// through mkvmerge's route. It decodes on what the pick gives AV1, a GPU
-/// where `REMUXKIT_GPU_AV1_DECODERS` names an API. The job names that
-/// decoder and the GPU encoder, and verifies clean
+/// has. An AV1 source is encoded to HEVC on each, beside its sound as it is
+/// and synced, which the mux writes alike. It decodes on what the pick
+/// gives AV1, a GPU where `REMUXKIT_GPU_AV1_DECODERS` names an API. The job
+/// names that decoder and the GPU encoder, and verifies clean
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_an_av1_source_is_decoded_on_the_gpu_and_encoded_on_each_gpu_encoder() {
@@ -328,14 +331,18 @@ fn gpu_an_av1_source_is_decoded_on_the_gpu_and_encoded_on_each_gpu_encoder() {
     assert!(!decodes_av1 || picked.hardware.is_some(), "{picked:?}");
 
     for encoder in encoders {
-        for (route, synced) in [("copy", false), ("mkvmerge", true)] {
-            let case = format!("an AV1 source on {encoder:?} through {route}");
+        for (route, synced) in [("plain", false), ("synced", true)] {
+            let case = format!("an AV1 source on {encoder:?} {route}");
             let output = dir
                 .path()
                 .join(format!("{encoder:?}-av1-source-{route}.mkv"));
             let encode = encode_on(encoder, VideoCodec::Hevc);
             let spec = encoding(&probe, &source, &output, encode);
-            let spec = if synced { through_mkvmerge(spec) } else { spec };
+            let spec = if synced {
+                with_the_audio_synced(spec)
+            } else {
+                spec
+            };
 
             let (events, report) = run_job(&runtime, &tools, &spec, &case);
             assert_ran_clean_on(encoder, &events, &report, &case);
@@ -398,14 +405,15 @@ fn gpu_a_profile_7_source_is_baked_on_each_gpu_encoder() {
 /// Runs on a GPU. `REMUXKIT_GPU_AV1_ENCODERS` names the encoders whose AV1
 /// this machine has, such as `qsv`. The synthetic Dolby Vision source,
 /// tagged PQ with BT.2020 primaries and matrix, is encoded to AV1 on each,
-/// through the copy and through mkvmerge's route. On the copy's route
-/// Quick Sync's AV1 is rewrapped by a second ffmpeg first. The job names
-/// the GPU encoder and verifies clean. Each frame holds its source frame's
-/// RPU and HDR10+, HDR10+ first. The record says 10.1, over RPUs of profile
-/// 8. The av1C holds neither
+/// beside its sound as it is and synced, which the mux writes alike. Quick
+/// Sync's AV1 is rewrapped by a second ffmpeg first, as in the copy. The
+/// job names the GPU encoder and verifies clean. Each frame holds its
+/// source frame's RPU and HDR10+, HDR10+ first. The record says 10.1, over
+/// RPUs of profile 8. The av1C holds neither
 #[test]
 #[ignore = "needs a GPU"]
-fn gpu_a_dolby_vision_source_is_encoded_to_av1_on_each_gpu_encoder_through_both_routes() {
+fn gpu_a_dolby_vision_source_is_encoded_to_av1_on_each_gpu_encoder_beside_its_sound_synced_or_not()
+{
     let encoders = gpu_av1_encoders();
     if encoders.is_empty() {
         eprintln!("REMUXKIT_GPU_AV1_ENCODERS names no encoder, so nothing is encoded");
@@ -422,12 +430,16 @@ fn gpu_a_dolby_vision_source_is_encoded_to_av1_on_each_gpu_encoder_through_both_
         .unwrap();
 
     for encoder in encoders {
-        for (route, synced) in [("copy", false), ("mkvmerge", true)] {
-            let case = format!("{encoder:?} into AV1 through {route}");
+        for (route, synced) in [("plain", false), ("synced", true)] {
+            let case = format!("{encoder:?} into AV1 {route}");
             let output = dir.path().join(format!("{encoder:?}-av1-{route}.mkv"));
             let encode = encode_on(encoder, VideoCodec::Av1);
             let spec = encoding(&probe, &source, &output, encode);
-            let spec = if synced { through_mkvmerge(spec) } else { spec };
+            let spec = if synced {
+                with_the_audio_synced(spec)
+            } else {
+                spec
+            };
 
             let (events, report) = run_job(&runtime, &tools, &spec, &case);
             assert_ran_clean_on(encoder, &events, &report, &case);
@@ -532,14 +544,13 @@ fn gpu_a_profile_7_source_is_baked_into_av1_on_each_gpu_encoder() {
 
 /// Runs on a GPU. `REMUXKIT_GPU_AV1_ENCODERS` names the encoders whose AV1
 /// this machine has, such as `qsv`. The synthetic HDR10 source is encoded
-/// to AV1 on each, through the copy and through mkvmerge's route, once
-/// with its static values in its frames and once in its Matroska header
-/// alone. A synced audio track takes the job to mkvmerge's route. The job
-/// names the GPU encoder. Only NVENC's stream takes a pass, which writes
-/// its static values. The output passes its verify, which reads the siting
-/// and the static values in the AV1 stream. The stream holds the source's
-/// display, its light level and its top-left siting. It holds no dynamic
-/// metadata the encoder made up
+/// to AV1 on each, beside its sound as it is and synced, which the mux
+/// writes alike, once with its static values in its frames and once in its
+/// Matroska header alone. The job names the GPU encoder. Only NVENC's
+/// stream takes a pass, which writes its static values. The output passes
+/// its verify, which reads the siting and the static values in the AV1
+/// stream. The stream holds the source's display, its light level and its
+/// top-left siting. It holds no dynamic metadata the encoder made up
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
@@ -567,23 +578,25 @@ fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
             .unwrap();
 
         for &encoder in &encoders {
-            for (route, synced) in [("copy", false), ("mkvmerge", true)] {
-                let case = format!("{encoder:?} through {route}, the values in the {values}");
+            for (route, synced) in [("plain", false), ("synced", true)] {
+                let case = format!("{encoder:?} {route}, the values in the {values}");
                 let output = source_dir.join(format!("{encoder:?}-{route}.mkv"));
                 let encode = encode_on(encoder, VideoCodec::Av1);
                 let spec = encoding(&probe, &source, &output, encode);
-                let spec = if synced { through_mkvmerge(spec) } else { spec };
+                let spec = if synced {
+                    with_the_audio_synced(spec)
+                } else {
+                    spec
+                };
 
                 let (events, report) = run_job(&runtime, &tools, &spec, &case);
                 assert_ran_clean_on(encoder, &events, &report, &case);
-                // the encode, and mkvmerge on its route. There NVENC's pass
-                // is a step of its own. The copy runs it inside its one step
+                // the mux runs NVENC's pass inside its one step, as the
+                // copy did
                 let steps = (events.iter())
                     .filter(|event| matches!(event, JobEvent::Step(_)))
                     .count();
-                let pass = usize::from(synced && encoder == VideoEncoder::Nvenc);
-                let expected = if synced { 2 + pass } else { 1 };
-                assert_eq!(steps, expected, "{case}: {events:?}");
+                assert_eq!(steps, 1, "{case}: {events:?}");
 
                 let encoded = runtime
                     .block_on(probe::probe_with(&tools, &output))
@@ -626,19 +639,19 @@ fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
     }
 }
 
-/// Runs on a GPU. The AV1 source is SVT-AV1's encode of the synthetic
-/// Dolby Vision source, tagged PQ with BT.2020 primaries and matrix, with
-/// its metadata carried. It is encoded to HEVC on each encoder
+/// Runs on a GPU. The AV1 source is SVT-AV1's encode of the synthetic Dolby
+/// Vision source, tagged PQ with BT.2020 primaries and matrix, with its
+/// metadata carried. It is encoded to HEVC on each encoder
 /// `REMUXKIT_GPU_ENCODERS` names, and to AV1 on each one
-/// `REMUXKIT_GPU_AV1_ENCODERS` names, through the copy and through
-/// mkvmerge's route. It decodes on what the pick gives AV1, a GPU where
-/// `REMUXKIT_GPU_AV1_DECODERS` names an API. Each job names that decoder and
-/// the GPU encoder, and verifies clean. Each output's RPUs and HDR10+
-/// extract to the source's files byte for byte. The record follows the
-/// output's codec
+/// `REMUXKIT_GPU_AV1_ENCODERS` names, beside its sound as it is and synced,
+/// which the mux writes alike. It decodes on what the pick gives AV1, a GPU
+/// where `REMUXKIT_GPU_AV1_DECODERS` names an API. Each job names that
+/// decoder and the GPU encoder, and verifies clean. Each output's RPUs and
+/// HDR10+ extract to the source's files byte for byte. The record follows
+/// the output's codec
 #[test]
 #[ignore = "needs a GPU"]
-fn gpu_an_av1_source_carries_its_metadata_on_each_gpu_encoder_through_both_routes() {
+fn gpu_an_av1_source_carries_its_metadata_on_each_gpu_encoder_beside_its_sound_synced_or_not() {
     let into_hevc = gpu_encoders().into_iter().map(|e| (e, VideoCodec::Hevc));
     let into_av1 = gpu_av1_encoders().into_iter().map(|e| (e, VideoCodec::Av1));
     let encodes: Vec<_> = into_hevc.chain(into_av1).collect();
@@ -664,11 +677,15 @@ fn gpu_an_av1_source_carries_its_metadata_on_each_gpu_encoder_through_both_route
     assert!(!decodes_av1 || picked.hardware.is_some(), "{picked:?}");
 
     for (encoder, codec) in encodes {
-        for (route, synced) in [("copy", false), ("mkvmerge", true)] {
+        for (route, synced) in [("plain", false), ("synced", true)] {
             let case = format!("{encoder:?}-{codec}-{route}");
             let output = dir.path().join(format!("{case}.mkv"));
             let spec = encoding(&probe, &source, &output, encode_on(encoder, codec));
-            let spec = if synced { through_mkvmerge(spec) } else { spec };
+            let spec = if synced {
+                with_the_audio_synced(spec)
+            } else {
+                spec
+            };
 
             let (events, report) = run_job(&runtime, &tools, &spec, &case);
             assert_ran_clean_on(encoder, &events, &report, &case);

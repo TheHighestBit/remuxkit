@@ -942,7 +942,7 @@ fn tracks_are_numbered_in_their_order_and_no_two_share_a_uid() {
 fn an_entry_that_comes_late_takes_the_room_kept_for_it() {
     let mut head = Head::new(options());
     let first = head.add_track(audio(12)).unwrap();
-    let late = head.reserve_track(200).unwrap();
+    let late = head.reserve_track(200, None, false).unwrap();
     let uid = head.track_uid(late).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
     muxer.write(first, &key(0, b"a")).unwrap();
@@ -979,6 +979,134 @@ fn an_entry_that_comes_late_takes_the_room_kept_for_it() {
         [(40, vec![b"v".to_vec()])]
     );
     assert_eq!(cue_times(&document, late), [40]);
+}
+
+/// A track kept for a picture whose entry comes late is the first video
+/// track where no earlier track is one. A cluster starts at each of its
+/// keyframes, and not at another video track's. Audio gets no cue point of
+/// its own, from the first packet on, ahead of the picture's entry. Each
+/// video track's keyframe gets a cue point (RFC 9559 23.1, as mkvmerge
+/// writes them)
+#[test]
+fn a_track_kept_for_a_picture_decides_the_clusters_ahead_of_its_entry() {
+    let mut head = Head::new(options());
+    let audio = head.add_track(audio(12)).unwrap();
+    let picture = head.reserve_track(200, None, true).unwrap();
+    let other = head.add_track(video(14)).unwrap();
+    let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
+    for millis in [0, 500, 1000] {
+        muxer.write(audio, &key(millis, b"a")).unwrap();
+    }
+    muxer.write(other, &key(1000, b"o1")).unwrap();
+    muxer.replace_entry(picture, video(13)).unwrap();
+    muxer.write(picture, &key(1000, b"k1")).unwrap();
+    muxer.write(other, &key(1040, b"o2")).unwrap();
+    muxer.write(picture, &key(1040, b"k2")).unwrap();
+    muxer.write(audio, &key(1040, b"a")).unwrap();
+    let finished = muxer.finish().unwrap();
+    let file = finished.output.into_inner();
+
+    let document = valid_and_seekable(&file);
+    let blocks = document.blocks();
+    let firsts: Vec<&[u8]> = (document.segment.all("Cluster"))
+        .map(|cluster| document.segment_position(cluster))
+        .map(|at| {
+            let first = blocks.iter().find(|block| block.cluster == at);
+            first.unwrap().payload.as_slice()
+        })
+        .collect();
+    assert_eq!(firsts, [&b"a"[..], b"k2"]);
+    assert_eq!(cue_times(&document, audio), Vec::<u64>::new());
+    assert_eq!(cue_times(&document, picture), [1000, 1040]);
+    assert_eq!(cue_times(&document, other), [1000, 1040]);
+}
+
+/// A track kept for a picture takes no entry of another kind
+#[test]
+fn a_track_kept_for_a_picture_refuses_an_entry_of_sound() {
+    let mut head = Head::new(options());
+    let picture = head.reserve_track(200, None, true).unwrap();
+    let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
+
+    assert!(muxer.replace_entry(picture, audio(12)).is_err());
+    muxer.replace_entry(picture, video(13)).unwrap();
+    muxer.write(picture, &key(0, b"k")).unwrap();
+    let finished = muxer.finish().unwrap();
+    valid_and_seekable(&finished.output.into_inner());
+}
+
+/// A track whose entry comes late keeps the UID the head was given for it,
+/// as a copy keeps a track's UID (RFC 9559 8). A Tag can name the track by
+/// it before the entry comes, and the file then has the track the Tag
+/// names (RFC 9559 5.1.8.1.1.3). The entry that comes takes that UID,
+/// whatever UID it states. An entry that the file writes in as many bytes
+/// as the room asked for fits. A UID of 0, or one an earlier track has, is
+/// drawn anew, as `add_track` draws one
+#[test]
+fn a_reserved_track_keeps_the_uid_it_was_given() {
+    let kept = 0x0123_4567_89AB_CDEF;
+    let mut head = Head::new(options());
+    head.add_track(audio(12)).unwrap();
+    let taken = head.reserve_track(300, Some(12), false).unwrap();
+    let zero = head.reserve_track(300, Some(0), false).unwrap();
+    let late = head.reserve_track(300, Some(kept), false).unwrap();
+    let drawn = [taken, zero].map(|track| head.track_uid(track).unwrap());
+    assert!(!drawn.contains(&12) && !drawn.contains(&0), "{drawn:?}");
+    assert_ne!(drawn[0], drawn[1]);
+    assert_eq!(head.track_uid(late), Some(kept));
+    let after = head.add_track(audio(kept)).unwrap();
+    assert_ne!(
+        head.track_uid(after),
+        Some(kept),
+        "a UID a reserved track has"
+    );
+
+    let mut options = options();
+    options.room = 0;
+    let mut head = Head::new(options);
+    let first = head.add_track(audio(12)).unwrap();
+    let late = head.reserve_track(400, Some(kept), false).unwrap();
+    let of_late = tag(
+        vec![Element::uint(TAG_TRACK_UID, kept)],
+        &[("COMMENT", "of the late track")],
+    );
+    head.add_tags(&muxkit::Tags::from_source(&of_late.bytes()).unwrap());
+    let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
+    muxer.write(first, &key(0, b"a")).unwrap();
+
+    // a name that makes the entry, as the file writes it, 400 bytes long
+    let named = |uid, length| {
+        entry_of(
+            2,
+            "A_AC3",
+            uid,
+            vec![Element::Data(NAME, vec![b'n'; length])],
+        )
+    };
+    let length = (300..400)
+        .find(|length| named(kept, *length).data().len() == 400)
+        .unwrap();
+    muxer.replace_entry(late, named(16, length)).unwrap();
+    muxer.write(late, &key(40, b"l")).unwrap();
+    let file = muxer.finish().unwrap().output.into_inner();
+    let document = valid_and_seekable(&file);
+    let entries: Vec<&oracle::Node> = document
+        .first("Tracks")
+        .unwrap()
+        .all("TrackEntry")
+        .collect();
+    assert_eq!(entries[1].uint_of("TrackUID", &file), Some(kept));
+    assert_eq!(entries[1].text_of("Name", &file).unwrap().len(), length);
+    let comment = (document.first("Tags").unwrap().all("Tag")).find(|tag| {
+        let simple = tag.child("SimpleTag").unwrap();
+        simple.text_of("TagName", &file).as_deref() == Some("COMMENT")
+    });
+    let targets = comment.unwrap().child("Targets").unwrap();
+    assert_eq!(targets.uint_of("TagTrackUID", &file), Some(kept));
+    assert_eq!(
+        frames_of(&document.blocks(), late),
+        [(40, vec![b"l".to_vec()])]
+    );
 }
 
 /// A packet of a track the head did not add is refused, and so is a time
@@ -1268,7 +1396,7 @@ fn a_file_without_a_track_entry_has_no_tracks_element() {
     assert_eq!(finished.tracks, []);
 
     let mut head = Head::new(options());
-    let late = head.reserve_track(300).unwrap();
+    let late = head.reserve_track(300, None, false).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
     muxer.replace_entry(late, audio(12)).unwrap();
     muxer.write(late, &key(0, b"a")).unwrap();

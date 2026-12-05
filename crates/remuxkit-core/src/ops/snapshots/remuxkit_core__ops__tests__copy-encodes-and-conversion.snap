@@ -1,5 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/mod.rs
-expression: render(&graph)
----
-convert (dolby_vision, ffmpeg): in.mkv -> out.mkv · tracks 1* 2 2:1+ 3:1 4 · in.mkv Matroska track Some(1) -> (none) Some(Profile81) None · fed 2: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 ac3 -b:a:0 640k -map_metadata -1 -map_chapters -1 -f matroska pipe:1 · fed 3: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f matroska pipe:1

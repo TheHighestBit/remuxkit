@@ -1,0 +1,5 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: rendered(&spec)
+---
+convert (remuxkit, dolby_vision, ffmpeg): in.mkv -> out.mkv · tracks 4 1 2>1 · title "Film" · no chapters · track 2: in.mkv Matroska track Some(1) -> (none) Some(Profile81) None · mappings remove dvcC, dvvC, dvwC, hvcE, add dvvC 01 00 10 05 20, max block addition id 1 · fed 2: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f matroska pipe:1

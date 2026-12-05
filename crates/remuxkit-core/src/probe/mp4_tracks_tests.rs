@@ -556,7 +556,9 @@ fn an_encode_of_an_mp4_of_rpus_without_a_record_carries_its_dolby_vision() {
 
 /// An RPU of profile 5 makes an IPT picture, which shows in wrong colours
 /// once an encode drops the RPUs. The carry keeps them across the encode.
-/// Where the reader does not serve the carry, the encode drops them
+/// Where the reader does not serve the carry, an encode of a job mkvmerge
+/// writes drops them. The mux feeds the encode as the reader reads it, and
+/// carries them
 #[test]
 fn an_encode_of_a_profile_5_mp4_without_a_record_is_warned_of_where_the_carry_is_refused() {
     let config = GenerateConfig::default();
@@ -579,6 +581,9 @@ fn an_encode_of_a_profile_5_mp4_without_a_record_is_warned_of_where_the_carry_is
     let refusal = Mp4Refusal::CarryEdit(CarryEditRefusal::EmptyEdit);
     let facts = info.tracks[0].common_mut().unwrap().mp4.as_mut().unwrap();
     facts.carry = Mp4Answer::Refused(refusal);
+    assert!(!warnings(&spec, &plan_context(&info)).contains(&lost));
+    // without a track_ID the track is not the muxer's
+    info.tracks[0].common_mut().unwrap().number = None;
     assert!(warnings(&spec, &plan_context(&info)).contains(&lost));
 }
 

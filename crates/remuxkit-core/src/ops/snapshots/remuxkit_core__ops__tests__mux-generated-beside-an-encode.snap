@@ -1,0 +1,6 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: render(&graph)
+---
+generate (dolby_vision): in.mkv Matroska track Some(1) -> (none) None None · generated out.mkv.remuxkit-tmp.0.rpu.bin
+inject (remuxkit, dolby_vision, ffmpeg): in.mkv -> out.mkv · tracks 1 2>1 3 4 · track 1: in.mkv Matroska track Some(1) -> (none) Some(Keep) None · rpu in out.mkv.remuxkit-tmp.0.rpu.bin · rpu out in.rpu.bin · mappings remove dvcC, dvvC, dvwC, hvcE, add dvvC 01 00 10 05 20, max block addition id 1 · fed 2: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f matroska pipe:1

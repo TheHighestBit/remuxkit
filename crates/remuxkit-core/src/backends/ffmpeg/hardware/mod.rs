@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) use decode::{
     DecodedStream, GpuIdentity, HARDWARE_AV1_DECODER, HardwareDecoder, HardwareDecoding,
-    SOFTWARE_DECODER, decoder_pick_codec, device_setup_failed, hardware_decoder,
+    SOFTWARE_DECODER, StepDecoder, decoder_pick_codec, device_setup_failed, hardware_decoder,
     platform_decoder_name, step_decoder, stream_decoder_args, unlisted_decode_gpu,
     vulkan_decoder_name, wanted_gpu_name,
 };

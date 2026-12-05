@@ -26,23 +26,23 @@ enum Lacing {
 
 /// One block to write
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Block<'a> {
-    pub(super) track: u64,
+pub(crate) struct Block<'a> {
+    pub(crate) track: u64,
     /// Ticks from the cluster's Timestamp
-    pub(super) timecode: i16,
-    pub(super) packet: &'a Packet<'a>,
+    pub(crate) timecode: i16,
+    pub(crate) packet: &'a Packet<'a>,
     /// The BlockDuration to write, in ticks
-    pub(super) duration: Option<u64>,
+    pub(crate) duration: Option<u64>,
     /// Each ReferenceBlock to write, in ticks
-    pub(super) references: &'a [i64],
+    pub(crate) references: &'a [i64],
     /// The BlockAddIDs whose BlockMores are left out
-    pub(super) left_out: &'a [u64],
+    pub(crate) left_out: &'a [u64],
 }
 
 /// Where a block's parts lie in the bytes it was written to, and what it
 /// held
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Written {
+pub(crate) struct Written {
     /// Where its two bytes of timecode lie
     pub(super) timecode_at: usize,
     /// Where its CodecState element starts
@@ -67,7 +67,7 @@ impl Block<'_> {
 
     /// Whether the block needs a BlockGroup. A block of frames and flags
     /// alone is a SimpleBlock
-    fn grouped(&self) -> bool {
+    pub(crate) fn grouped(&self) -> bool {
         let packet = self.packet;
 
         self.duration.is_some()
@@ -89,7 +89,7 @@ impl Block<'_> {
     /// Writes the block at the end of `out`: a SimpleBlock, or a
     /// BlockGroup when it has more than frames and flags. Every size is
     /// known before a byte is written, so each byte is written once
-    pub(super) fn write(&self, out: &mut Vec<u8>) -> Result<Written, Error> {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<Written, Error> {
         let packet = self.packet;
         let (lacing, lace_head) = lacing_of(&packet.frames)?;
         let frames: usize = packet.frames.iter().map(<[u8]>::len).sum();

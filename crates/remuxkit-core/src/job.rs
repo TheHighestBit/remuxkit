@@ -504,8 +504,8 @@ async fn drive(
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => {
             let steps = || order.iter().map(|&ix| &graph[ix].step);
-            let drawn = ops::mux::drawn_uids(steps());
-            let mut container = ops::remux::verify(spec, &context, &output, &drawn);
+            let planned = ops::mux::planned_uids(steps());
+            let mut container = ops::remux::verify(spec, &context, &output, &planned);
             container.extend(ops::positions::verify(steps(), spec.target(), cancel).await);
             container.append(&mut divergences);
             (verdict(container), Some(output))
@@ -722,14 +722,13 @@ mod tests {
         };
         // the driver prunes the extra nothing reads, and compiles against
         // the staging name. The mux that converts the track is one step,
-        // into Matroska and into WebM. So is the copy, which converts the
-        // track beside an encoded and extracted track. Into WebM that job
-        // keeps mkvmerge's route: ffmpeg's step, the pass and mkvmerge's
+        // into Matroska and into WebM, beside an encoded and extracted track
+        // too
         let cases = [
             ("out.mkv", false, 1),
             ("out.webm", false, 1),
             ("out.mkv", true, 1),
-            ("out.webm", true, 3),
+            ("out.webm", true, 1),
         ];
         for (output, encoded, steps) in cases {
             let case = format!("{output}, encoded: {encoded}");

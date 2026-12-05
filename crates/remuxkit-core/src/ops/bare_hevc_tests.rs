@@ -309,10 +309,10 @@ fn a_bare_stream_beside_a_matroska_input_whose_sound_is_synced_goes_to_the_muxer
 }
 
 /// A bare stream as the input, with an audio track of a Matroska file
-/// beside it, goes to the muxer whole. An encode of the audio keeps the
-/// job's route
+/// beside it, goes to the muxer whole. So does an encode of the audio, which
+/// the mux feeds from the Matroska file
 #[test]
-fn a_bare_stream_with_an_extras_audio_goes_to_the_muxer_unless_the_audio_is_encoded() {
+fn a_bare_stream_with_an_extras_audio_goes_to_the_muxer_encoded_or_not() {
     let stream = bare(timed(video(0)));
     let dub = matroska_info(vec![audio(0)]);
     let mut spec = RemuxSpec::keeping_all(&stream, "in.hevc", "out.mkv");
@@ -333,5 +333,5 @@ fn a_bare_stream_with_an_extras_audio_goes_to_the_muxer_unless_the_audio_is_enco
             }),
         }),
     });
-    assert!(!muxes(&spec, &probes));
+    assert!(muxes(&spec, &probes));
 }

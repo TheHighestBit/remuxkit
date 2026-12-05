@@ -1,7 +1,11 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use muxkit::MatroskaFile;
+
+use super::mkvmerge_move_tests::video_edit_from_media_start;
 use super::mp4_pass_tests::VIDEO;
 use super::tests::{run_clean, whole_job_tools};
 use super::video_encode_tests::{
@@ -12,7 +16,7 @@ use crate::mp4::{CarryEditRefusal, EditList, Movie};
 use crate::probe::{self, HdrFormat, MediaInfo, Mp4Answer, Mp4Refusal};
 use crate::spec::{
     Destination, Extraction, Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoEncode,
-    VideoIntents, X265Preset, has_hdr10plus,
+    VideoIntents, X265Preset,
 };
 use crate::testing::av1::DynamicHdrAv1Source;
 use crate::testing::{
@@ -49,12 +53,15 @@ fn copied_into_mp4(dir: &Path, name: &str, source: &Path) -> PathBuf {
 }
 
 /// The shapes of an MP4 video's edit list on which ffmpeg's encode times
-/// were pinned (`Mp4EditShapes`), and a video without an edit list whose
-/// offsets put a frame before 0. They are written into `dir` of the
-/// Matroska file `source`. The carry takes five of them
+/// were pinned (`Mp4EditShapes`), a video without an edit list whose
+/// offsets put a frame before 0, and one whose edit starts the media before
+/// its first shown frame. They are written into `dir` of the Matroska file
+/// `source`. The reader refuses the carry of five of them to an encode that
+/// reads the file itself
 fn edit_shapes(dir: &Path, source: &Path) -> Vec<EditShape> {
     // ffmpeg's default: the video's edit starts at its first shown frame
     let video = copied_into_mp4(dir, "video.mp4", source);
+    let from_media_start = video_edit_from_media_start(dir, &video);
     let shapes = Mp4EditShapes::write(dir, &video, &COPIED, 2, "0.5");
     let early = dir.join("early.mp4");
     let no_edits = fs::read(&shapes.no_edits).unwrap();
@@ -77,6 +84,11 @@ fn edit_shapes(dir: &Path, source: &Path) -> Vec<EditShape> {
             "one edit from the first frame",
             shapes.from_first_frame,
             None,
+        ),
+        shape(
+            "one edit from the media's start, before the first shown frame",
+            from_media_start,
+            Some(CarryEditRefusal::MovedStart),
         ),
         shape(
             "one edit from the first frame, beside primed AAC",
@@ -159,6 +171,22 @@ async fn extracted_metadata_of(
     [fs::read(rpus).unwrap(), fs::read(json).unwrap()]
 }
 
+/// The time of each block of the first video track of the Matroska file
+/// `file`, in the order of the times
+fn video_times(file: &Path) -> Vec<Duration> {
+    let mut read = MatroskaFile::open(File::open(file).unwrap()).unwrap();
+    let video = read.tracks()[0].number().unwrap();
+    let mut times = Vec::new();
+    while let Some((track, packet)) = read.next_packet().unwrap() {
+        if track == video {
+            times.push(packet.time);
+        }
+    }
+    times.sort_unstable();
+
+    times
+}
+
 /// The causes of the warnings of `spec` on `probe` that the video loses its
 /// dynamic metadata
 fn loss_causes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<MetadataLossCause> {
@@ -171,14 +199,15 @@ fn loss_causes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<MetadataLossCause> {
     causes.collect()
 }
 
-/// Runs with mkvmerge in tools/. The linked ffmpeg's encode of each shape
-/// of MP4 runs as the plan runs it. Where the reader serves the carry,
-/// every encoded frame takes its source frame's RPU and HDR10+: the RPUs
-/// and the HDR10+ read out of the output are the source's, byte for byte,
-/// frame by frame. Where it does not, the encode drops them with the
-/// warning that names the reason. Every job verifies clean
+/// Runs with mkvmerge in tools/. The encode of each shape of MP4 runs as
+/// the plan runs it: the mux feeds the video to its encode as remuxkit's
+/// MP4 reader reads it, so the carry's refusals of an edit list's shape do
+/// not stand. The encode holds the frames of the plain remux of the video,
+/// at their times, and every encoded frame takes its source frame's RPU
+/// and HDR10+: those read out of the output are the plain remux's, byte for
+/// byte. No warning speaks of a loss, and every job verifies clean
 #[tokio::test]
-async fn an_mp4_encode_carries_the_metadata_of_each_shape_the_carry_takes() {
+async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_each_shape() {
     let Some(tools) = whole_job_tools() else {
         return;
     };
@@ -230,32 +259,27 @@ async fn an_mp4_encode_carries_the_metadata_of_each_shape_the_carry_takes() {
         let output = dir.path().join(format!("encoded-{n}.mkv"));
         let spec = encoding(&probe, &shape.file, &output, fast_x265());
         spec.validate(&plan_context(&probe)).unwrap();
-        let causes = loss_causes(&spec, &probe);
+        assert_eq!(loss_causes(&spec, &probe), [], "{name}");
         run_clean(&tools, &spec).await;
         let written = probe::probe_with(&tools, &output).await.unwrap();
         let written_video = written.video(0).unwrap();
+        assert!(
+            matches!(written_video.hdr, HdrFormat::DolbyVision(_)),
+            "{name}"
+        );
 
-        match shape.refusal {
-            None => {
-                assert_eq!(causes, [], "{name}");
-                assert!(
-                    matches!(written_video.hdr, HdrFormat::DolbyVision(_)),
-                    "{name}"
-                );
-                let carried_name = format!("carried-{n}");
-                let carried = extracted_metadata(&tools, &output, dir.path(), &carried_name).await;
-                assert!(carried == sources, "{name}: the source's metadata");
-            }
-            Some(refusal) => {
-                let refused = MetadataLossCause::Mp4CarryRefused(Mp4Refusal::CarryEdit(refusal));
-                assert_eq!(causes, [refused], "{name}");
-                assert!(
-                    !matches!(written_video.hdr, HdrFormat::DolbyVision(_)),
-                    "{name}"
-                );
-                assert!(!has_hdr10plus(written_video), "{name}");
-            }
-        }
+        let plain = dir.path().join(format!("plain-{n}.mkv"));
+        run_clean(&tools, &RemuxSpec::keeping_all(&probe, &shape.file, &plain)).await;
+        assert_eq!(
+            video_times(&output),
+            video_times(&plain),
+            "{name}: the frames"
+        );
+        let carried =
+            extracted_metadata(&tools, &output, dir.path(), &format!("carried-{n}")).await;
+        let copied = extracted_metadata(&tools, &plain, dir.path(), &format!("plain-{n}")).await;
+        assert!(carried == copied, "{name}: the plain remux's metadata");
+        assert!(copied == sources, "{name}: the source's metadata");
     }
 
     // an AV1 encode carries them too, written as profile 10.1

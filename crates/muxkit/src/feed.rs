@@ -1,19 +1,26 @@
 use std::fs::File;
 use std::io::{self, BufReader, Write};
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use super::block::write_block;
 use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
 use super::layout::{Layout, read_placed};
+use super::muxer::{Block, signed_ticks, ticks};
 use super::track_start::{MOST_TRACKS_BYTES, track_entry};
-use super::{Error, Frame, FrameBuf};
+use super::{Error, Frame, FrameBuf, Packet, TrackEntry};
 
 /// The number a fed track has in its feed
 const FED_TRACK_NUMBER: u64 = 1;
 
 /// The flag of a SimpleBlock that holds a keyframe
 const KEYFRAME: u8 = 0x80;
+
+/// The bytes a feed's buffer keeps ahead of a packet's block, for the
+/// Cluster's header and its Timestamp: an ID of four bytes and a size of
+/// up to eight, then an ID, a size and up to eight bytes of value
+const CLUSTER_HEAD_ROOM: usize = 4 + 8 + 1 + 1 + 8;
 
 /// The next bytes of the feed of one encode
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +184,156 @@ impl<W: Write> OneTrackMatroska<W> {
     }
 
     /// The file, flushed
+    pub fn finish(mut self) -> io::Result<W> {
+        self.out.flush()?;
+
+        Ok(self.out)
+    }
+}
+
+/// A Matroska stream of one track, written packet by packet, as an encode
+/// reads it on its stdin. Each packet goes in a cluster of its own
+pub struct PacketFeed<W: Write> {
+    out: W,
+    /// The nanoseconds one tick of the stream lasts
+    timestamp_scale: u64,
+    /// The track's DefaultDuration, in nanoseconds
+    default_duration: Option<u64>,
+    /// The time of the packet written before, in ticks
+    before: Option<u64>,
+    /// Room for the cluster's header and its Timestamp, then the block
+    bytes: Vec<u8>,
+    /// The cluster's Timestamp, then its header, while they are written
+    head: Vec<u8>,
+    /// The ReferenceBlocks of the block, in ticks
+    references: Vec<i64>,
+}
+
+impl<W: Write> PacketFeed<W> {
+    /// The feed of the track of `entry`, written to `out`, with `app` as
+    /// its MuxingApp and its WritingApp. Its start is written at once. Its
+    /// ticks last `timestamp_scale` nanoseconds. ffmpeg times the frames of
+    /// sound by the ticks of its input, so a feed at its source's ticks
+    /// gives the times ffmpeg gives that source.
+    ///
+    /// The entry is kept whole, ContentEncodings included. Its TrackNumber
+    /// becomes 1. A TrackTimestampScale goes, since a packet's time counts
+    /// in the Segment's ticks
+    pub fn new(
+        mut out: W,
+        entry: &TrackEntry,
+        app: &str,
+        timestamp_scale: NonZeroU64,
+    ) -> Result<PacketFeed<W>, Error> {
+        let mut entry = entry.clone();
+        // an entry without a TrackNumber gets the one its blocks name
+        entry.set_child(id::TRACK_NUMBER, Some(&FED_TRACK_NUMBER.to_be_bytes()[7..]));
+        entry.set_child(id::TRACK_TIMESTAMP_SCALE, None);
+        let mut start = Vec::new();
+        write_start(
+            &mut start,
+            &info_data(timestamp_scale.get(), app),
+            entry.data(),
+        )?;
+        out.write_all(&start)?;
+        let default_duration = entry.default_duration();
+
+        Ok(PacketFeed {
+            out,
+            timestamp_scale: timestamp_scale.get(),
+            default_duration: default_duration.and_then(|lasts| lasts.as_nanos().try_into().ok()),
+            before: None,
+            bytes: Vec::new(),
+            head: Vec::new(),
+            references: Vec::new(),
+        })
+    }
+
+    /// Writes `packet` in a cluster of its own. The cluster's Timestamp is
+    /// the packet's time, and the block lies at 0 from it. Each time and
+    /// each duration is rounded to the nearest tick.
+    ///
+    /// A BlockDuration is written where the packet keeps its duration, and
+    /// where the duration is not what the entry's DefaultDuration says of
+    /// the packet's frames. A block that is no keyframe and needs a
+    /// BlockGroup gets a ReferenceBlock to the packet written before it,
+    /// when the packet names none. A ReferenceBlock that rounds to 0 ticks
+    /// becomes 1 or -1, by its sign, and -1 where it is 0.
+    ///
+    /// Fails for a time of 2^63 ticks or more. A reader counts a time in a
+    /// signed 64 bits. Fails for a lace of more frames than one holds
+    pub fn packet(&mut self, packet: &Packet<'_>) -> io::Result<()> {
+        let scale = self.timestamp_scale;
+        let past_the_ticks = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a time past what a feed's ticks hold",
+            )
+        };
+        let time = ticks(packet.time.as_nanos(), scale);
+        let time = time.filter(|time| i64::try_from(*time).is_ok());
+        let time = time.ok_or_else(past_the_ticks)?;
+        let frames = packet.frames.count() as u64;
+        let by_default = (self.default_duration).and_then(|default| default.checked_mul(frames));
+        let stated = (packet.duration).map(|lasts| lasts.as_nanos().try_into().unwrap_or(u64::MAX));
+        let differs = by_default.is_some_and(|by_default| stated != Some(by_default));
+        let duration = stated.filter(|_| packet.keep_duration || differs);
+        let duration = duration.and_then(|nanos| ticks(u128::from(nanos), scale));
+
+        // one of 0 reads as no reference to some readers
+        self.references.clear();
+        for &nanos in packet.references {
+            let reference = signed_ticks(nanos, scale).ok_or_else(past_the_ticks)?;
+            self.references.push(match reference {
+                0 if nanos > 0 => 1,
+                0 => -1,
+                reference => reference,
+            });
+        }
+        let mut block = Block {
+            track: FED_TRACK_NUMBER,
+            timecode: 0,
+            packet,
+            duration,
+            references: &[],
+            left_out: &[],
+        };
+        // a group that names no reference reads as a keyframe
+        if self.references.is_empty() && block.grouped() && !packet.keyframe {
+            let before = (self.before)
+                .and_then(|before| i64::try_from(i128::from(before) - i128::from(time)).ok());
+            self.references
+                .push(before.filter(|by| *by != 0).unwrap_or(-1));
+        }
+        block.references = &self.references;
+
+        self.bytes.clear();
+        self.bytes.resize(CLUSTER_HEAD_ROOM, 0);
+        block.write(&mut self.bytes)?;
+
+        // the Timestamp, then the header, whose size counts it
+        self.head.clear();
+        write_uint(&mut self.head, id::TIMESTAMP, time);
+        let timestamp_length = self.head.len();
+        let data_length = timestamp_length + self.bytes.len() - CLUSTER_HEAD_ROOM;
+        Header::new(id::CLUSTER, data_length as u64).write(&mut self.head);
+        let (timestamp, header) = self.head.split_at(timestamp_length);
+        let start = CLUSTER_HEAD_ROOM - self.head.len();
+        self.bytes[start..start + header.len()].copy_from_slice(header);
+        self.bytes[start + header.len()..CLUSTER_HEAD_ROOM].copy_from_slice(timestamp);
+        self.out.write_all(&self.bytes[start..])?;
+        self.before = Some(time);
+
+        Ok(())
+    }
+
+    /// Passes the packets written so far on to the output's reader, where
+    /// the output holds them in a buffer
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+
+    /// The stream's output, flushed
     pub fn finish(mut self) -> io::Result<W> {
         self.out.flush()?;
 

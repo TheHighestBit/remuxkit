@@ -2086,14 +2086,14 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_renders_a_gpu_encode_with_static_values_on_mkvmerges_route() {
+    fn dry_run_renders_a_gpu_encode_with_static_values_beside_a_sync() {
         let info = fixture("green-mile");
         let video = TrackRef::input(0);
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
         opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
         opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:none").unwrap()];
-        // a synced track takes the job to mkvmerge's route
+        // a synced track beside the encode
         opts.sync = vec![(TrackRef::input(1), shift(40))];
 
         let spec = build_spec(
@@ -2110,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_renders_a_gpu_av1_encode_with_static_values_on_mkvmerges_route() {
+    fn dry_run_renders_a_gpu_av1_encode_with_static_values_beside_a_sync() {
         let info = fixture("green-mile");
         let video = TrackRef::input(0);
         let mut opts = remux_opts();
@@ -2121,7 +2121,7 @@ mod tests {
         };
         opts.encode.encode = vec![(video, Encode::Video(av1))];
         opts.encode.encoder = vec![(video, VideoEncoder::Qsv)];
-        // a synced track takes the job to mkvmerge's route
+        // a synced track beside the encode
         opts.sync = vec![(TrackRef::input(1), shift(40))];
 
         let spec = build_spec(

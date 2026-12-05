@@ -9,6 +9,7 @@ use remuxkit_core::ops::extract::{
     attachment_path, derived_path, extension, extraction_refusal, metadata_path, output_codec_id,
     shared_folder,
 };
+use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
@@ -190,9 +191,9 @@ pub fn update(
             state.flags_open = (state.flags_open != Some(track)).then_some(track);
         }
         Message::VideoEdit(track, edit) => {
-            let Some(probe) = sources.get(track.source).filter(|_| order.contains(&track)) else {
+            if sources.get(track.source).is_none() || !order.contains(&track) {
                 return Task::none();
-            };
+            }
             let current = spec.transform(track);
             let dv_of = |intents: Option<&Intents>| {
                 intents.and_then(Intents::video)?.dolby_vision.clone()
@@ -205,10 +206,14 @@ pub fn update(
                 dv_parked_for_webm.retain(|(t, _)| *t != track);
             }
 
+            let reads = |video: &VideoIntents| {
+                let intents = Intents::Video(video.clone());
+                probe_as_the_job_reads(spec, context, track, Some(&intents))
+            };
             let mut intents = processing::edited(
                 current,
                 track,
-                probe,
+                &reads,
                 files,
                 edit.clone(),
                 starts_on,
@@ -254,7 +259,8 @@ pub fn update(
             // the metadata from changing, and their extraction pills go with
             // them. The output then carries no RPUs or HDR10+ to extract
             let set = spec.transform(track).and_then(Intents::video);
-            if !metadata_changes_allowed(probe, track, set) {
+            let read = probe_as_the_job_reads(spec, context, track, spec.transform(track));
+            if !read.is_some_and(|probe| metadata_changes_allowed(&probe, track, set)) {
                 drop_extraction(spec, ExtractRef::Rpu(track));
                 drop_extraction(spec, ExtractRef::Hdr10Plus(track));
             }
@@ -659,13 +665,20 @@ pub fn match_dolby_vision_to_webm(edits: &mut Edits, context: &PlanContext) -> b
     for track in tracks {
         let into_webm = kept_in_webm.contains(&track);
         let moved = into_webm != edits.kept_in_webm.contains(&track);
-        let Some(probe) = context.sources.get(track.source).filter(|_| moved) else {
+        if !moved {
             continue;
-        };
+        }
         let mut video = match edits.spec.transform(track) {
             Some(Intents::Video(video)) => video.clone(),
             Some(_) => continue,
             None => VideoIntents::default(),
+        };
+        // a change of the Dolby Vision set leaves the job's read of the
+        // file as it is
+        let intents = Intents::Video(video.clone());
+        let read = probe_as_the_job_reads(&edits.spec, context, track, Some(&intents));
+        let Some(probe) = read.as_deref() else {
+            continue;
         };
 
         let before = video.clone();
@@ -748,8 +761,10 @@ fn bring_parked_dolby_vision_back(
 }
 
 /// Whether `set`, the video intents of `track` of `probe`, lets the
-/// track's metadata change (`encode_allows_metadata_changes`). `false` for
-/// a track the probe has no video of, for which the pane shows no section
+/// track's metadata change (`encode_allows_metadata_changes`). `probe` is
+/// the track's file as the job reads it (`probe_as_the_job_reads`). `false`
+/// for a track the probe has no video of, for which the pane shows no
+/// section
 fn metadata_changes_allowed(
     probe: &MediaInfo,
     track: TrackRef,
@@ -3208,6 +3223,55 @@ mod tests {
         b
     }
 
+    /// `track`, a video, in an MP4 file whose reader serves the track for
+    /// the pass. The reader refuses its carry to an encode that reads the
+    /// file itself, for a cut. The muxer takes the track by its track_ID
+    /// where `numbered`
+    fn cut_in_mp4(mut track: Track, numbered: bool) -> Bench {
+        let Track::Video(video) = &mut track else {
+            unreachable!("a video track")
+        };
+        video.common.mp4 = Some(testing::mp4_cut_facts());
+        video.common.number = numbered.then_some(1);
+        let mut b = Bench::new(vec![info(vec![track])]);
+        b.context.sources[0].container.format = Some(MP4.to_owned());
+        b
+    }
+
+    /// The mux feeds an MP4 video to its encode as remuxkit's reader reads
+    /// it, so a cut lets the metadata change across the encode, as validate
+    /// answers. The encode that starts drops the profile 7 video's
+    /// enhancement layer, so it takes a set of profile 8.1. The RPU and
+    /// HDR10+ extractions stay beside it. In a job mkvmerge keeps, the carry
+    /// stays refused. The encode then takes no set, and the extractions go
+    /// with the pane's sections
+    #[test]
+    fn the_metadata_extractions_stay_beside_an_encode_the_mux_feeds() {
+        for (numbered, kept) in [(true, 2), (false, 0)] {
+            let mut video = testing::dolby_vision_7(0);
+            if let Track::Video(video) = &mut video {
+                video.bitstream = Some(BitstreamInfo {
+                    dv_rpu: true,
+                    hdr10plus: true,
+                    hdr10plus_version: Some(1),
+                    ..BitstreamInfo::default()
+                });
+            }
+            let mut b = cut_in_mp4(video, numbered);
+            b.send(Message::ExtractRpu(input(0)));
+            b.send(Message::ExtractHdr10Plus(input(0)));
+            assert_eq!(b.edits.spec.extracts.len(), 2, "{numbered}");
+
+            b.send(Message::VideoEdit(input(0), VideoEdit::Encode(true)));
+            b.refresh();
+            assert_eq!(b.edits.spec.extracts.len(), kept, "{numbered}");
+            let target = dolby_vision_set(&b).map(|dv| dv.target);
+            let expected = numbered.then_some(DvTarget::Profile81);
+            assert_eq!(target, expected, "{numbered}");
+            assert_eq!(b.edits.spec.validate(&b.context), Ok(()), "{numbered}");
+        }
+    }
+
     /// The RPU and HDR10+ extractions go with the pane's sections, whose
     /// pills set them, when an encode the carry refuses keeps the metadata
     /// from changing. The output carries none of either
@@ -3259,6 +3323,34 @@ mod tests {
         b.refresh();
         pick(&mut b, "out.mkv");
         assert_eq!(dolby_vision_set(&b), None);
+        assert!(b.edits.dv_parked_for_webm.is_empty());
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+    }
+
+    /// A Dolby Vision set parked by a WebM output comes back once the output
+    /// is Matroska again, beside an encode of an MP4 cut that the mux feeds.
+    /// The metadata changes across that encode, as validate answers
+    #[test]
+    fn a_parked_dolby_vision_set_comes_back_beside_an_encode_the_mux_feeds() {
+        let av1 = testing::green_mile_in_av1().tracks[0].clone();
+        let mut b = cut_in_mp4(av1, true);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        let pick = |b: &mut Bench, path: &str| {
+            b.edits.spec.destination = Destination::new_file(path);
+            b.refresh();
+        };
+        b.send(video_edit(VideoEdit::DolbyVision(true)));
+        b.send(video_edit(VideoEdit::Level6(true)));
+        b.refresh();
+        let own = dolby_vision_set(&b).expect("the switch is on");
+        pick(&mut b, "out.webm");
+        assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own)]);
+
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        b.refresh();
+        pick(&mut b, "out.mkv");
+        assert!(dolby_vision_set(&b).is_some());
         assert!(b.edits.dv_parked_for_webm.is_empty());
         assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
     }

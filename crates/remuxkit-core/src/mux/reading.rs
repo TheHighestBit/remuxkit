@@ -6,6 +6,8 @@ use std::time::Duration;
 use muxkit::{MatroskaFile, Packet};
 
 use super::conversion::ConversionStage;
+use super::encoded::EncodedRead;
+use super::feed::Feeds;
 use super::mp4::Mp4Track;
 use super::one_track::OneTrackFile;
 use super::piped::PipedFile;
@@ -67,6 +69,9 @@ pub(super) enum ReadBy {
     /// A reader of the one track, which is named by its place among the
     /// output's tracks
     Track(usize),
+    /// A reader of the fed track alone of the encode that is the source at
+    /// this place among the job's sources
+    Fed(usize),
 }
 
 /// One read of a file. A file is read once for the tracks that go out in
@@ -100,6 +105,8 @@ pub(super) struct Reader<'w, 'a, 'm> {
     /// The passes of its converted tracks, and the packets that wait for
     /// their frames
     pub(super) stage: ConversionStage,
+    /// The encodes its tracks are fed to
+    pub(super) feeds: Feeds,
     /// What the output takes of it next. `None` at its end
     pub(super) turn: Option<Turn>,
 }
@@ -111,27 +118,35 @@ pub(super) enum Reading<'w, 'a, 'm> {
     Piped(Box<PipedFile<'w, 'a>>),
     /// A file of one track, whose number is 0
     OneTrack(Box<dyn OneTrackFile + 'w>),
+    /// ffmpeg's encode of a track of another reader
+    Encoded(Box<EncodedRead>),
 }
 
 impl<'w, 'a> Reading<'w, 'a, '_> {
     pub(super) fn matroska(&self) -> Option<&MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_ref()),
-            Reading::Mp4(_) | Reading::Piped(_) | Reading::OneTrack(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) | Reading::OneTrack(_) | Reading::Encoded(_) => {
+                None
+            }
         }
     }
 
     pub(super) fn matroska_mut(&mut self) -> Option<&mut MatroskaFile<Watched<'w, 'a>>> {
         match self {
             Reading::Matroska(file) => Some(file.as_mut()),
-            Reading::Mp4(_) | Reading::Piped(_) | Reading::OneTrack(_) => None,
+            Reading::Mp4(_) | Reading::Piped(_) | Reading::OneTrack(_) | Reading::Encoded(_) => {
+                None
+            }
         }
     }
 
     pub(super) fn piped(&self) -> Option<&PipedFile<'w, 'a>> {
         match self {
             Reading::Piped(file) => Some(file.as_ref()),
-            Reading::Matroska(_) | Reading::Mp4(_) | Reading::OneTrack(_) => None,
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::OneTrack(_) | Reading::Encoded(_) => {
+                None
+            }
         }
     }
 
@@ -142,6 +157,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
             Reading::Mp4(track) => track.file_length(),
             Reading::Piped(file) => file.file_length(),
             Reading::OneTrack(file) => file.file_length(),
+            Reading::Encoded(_) => 0,
         }
     }
 
@@ -178,6 +194,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let time = file.next_time();
                 time.map_err(|error| of_source(job, source, error))
             }
+            Reading::Encoded(read) => Ok(read.next_time()),
         }
     }
 
@@ -197,6 +214,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 number.map_err(|error| of_source(job, source, error))
             }
             Reading::OneTrack(_) => Ok(self.next_time(job, source)?.map(|_| 0)),
+            Reading::Encoded(read) => Ok(read.next_track()),
         }
     }
 
@@ -226,6 +244,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let next = next.map_err(|error| of_source(job, source, error))?;
                 Ok(next.map(|packet| (0, packet)))
             }
+            Reading::Encoded(read) => Ok(read.next_packet()),
         }
     }
 
@@ -259,6 +278,7 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
                 let left_out = file.left_a_frame_out_past_its_start();
                 (file.take_warnings(), left_out)
             }
+            Reading::Encoded(_) => (Vec::new(), false),
         }
     }
 
@@ -267,7 +287,9 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
     pub(super) fn ivf_rate(&self) -> Option<(u32, u32)> {
         match self {
             Reading::OneTrack(file) => file.ivf_rate(),
-            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Piped(_) => None,
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Piped(_) | Reading::Encoded(_) => {
+                None
+            }
         }
     }
 
@@ -277,20 +299,49 @@ impl<'w, 'a> Reading<'w, 'a, '_> {
     pub(super) fn frames_left_out_at_its_start(&self) -> u64 {
         match self {
             Reading::OneTrack(file) => file.frames_left_out_at_its_start(),
-            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Piped(_) => 0,
+            Reading::Matroska(_) | Reading::Mp4(_) | Reading::Piped(_) | Reading::Encoded(_) => 0,
         }
     }
 }
 
 /// The reader of the track at `place` among the tracks of `job`: its file,
-/// and which read of the file
+/// and which read of the file. An encode's tracks are read by the one read
+/// of its stream
 pub(super) fn reader_of(job: &Mux, place: usize) -> (usize, ReadBy) {
     let track = &job.tracks[place];
     let read_by = match track.sync.filter(|_| track.alone) {
+        _ if job.encoding(track.source).is_some() => ReadBy::TheFile,
         _ if job.webm || job.reads_mp4(track.source) => ReadBy::Track(place),
         Some(sync) => ReadBy::Sync(sync),
         None => ReadBy::TheFile,
     };
 
     (track.source, read_by)
+}
+
+/// The reader of the track that the encode at `source` among the sources of
+/// `job` is fed: its file, and which read of the file. A track of an MP4
+/// file, and any track of a WebM job, has a reader of its own. Any other is
+/// read by the one read of its file
+pub(super) fn fed_reader_of(job: &Mux, source: usize) -> Option<(usize, ReadBy)> {
+    let encoding = job.encoding(source)?;
+    let fed = encoding.fed_source;
+    let read_by = match job.webm || job.reads_mp4(fed) {
+        true => ReadBy::Fed(source),
+        false => ReadBy::TheFile,
+    };
+
+    Some((fed, read_by))
+}
+
+/// The numbers of the fed tracks that the reader of `read_by` of the file at
+/// `source` reads, each with the source of its encode
+pub(super) fn fed_by(job: &Mux, source: usize, read_by: ReadBy) -> Vec<(u64, usize)> {
+    let encodes = (0..job.sources.len()).filter_map(|encode| {
+        let fed = job.encoding(encode)?;
+        let reader = fed_reader_of(job, encode)?;
+        (reader == (source, read_by)).then_some((fed.fed_number, encode))
+    });
+
+    encodes.collect()
 }

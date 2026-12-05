@@ -5,7 +5,8 @@ use super::mkvmerge_mislabels::{
     relabelled_codec_id, relabelled_video_check,
 };
 use super::mkvmerge_move::{
-    baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, mkvmerge_move_secs,
+    baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, fed_moved_secs,
+    mkvmerge_move_secs, reader_start_and_length_secs,
 };
 use super::source_of_encode::source_of_encode;
 use super::{
@@ -33,28 +34,32 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 
 /// Whether remuxkit writes the Dolby Vision record of `track`, a converted
 /// or encoded track that the output of `spec` keeps: the copy writes every
-/// kept track's, and the mux a track's it converts. Each writes the record
-/// of `dovi::mapping_edits`, whose compatibility id is the colour's.
-/// mkvmerge writes the record of any other
+/// kept track's, and the mux a track's it converts or encodes. Each writes
+/// the record of `dovi::mapping_edits`, whose compatibility id is the
+/// colour's. mkvmerge writes the record of any other
 pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> bool {
-    let by_the_mux = mux::muxes(spec, probes) && mux::converts(spec, probes, track);
+    let muxed = mux::muxes(spec, probes);
+    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+    let by_the_mux = muxed && (encoded || mux::converts(spec, probes, track));
 
-    rewrite::copies(spec, probes) || by_the_mux
+    (!muxed && rewrite::copies(spec, probes)) || by_the_mux
 }
 
 /// Check a probe of the produced output against the spec that produced
 /// it: track count, order, kinds, every explicitly requested edit, and the
 /// attachment set item by item. `context` is what the job read before it
 /// ran. A kept track that mkvmerge leaves out of a file it writes is not
-/// looked for (`left_out_by_mkvmerge`). `drawn` holds the TrackUID that
-/// the plan of remuxkit's muxer drew for a track, by the track's place in
-/// the output (`mux::drawn_uids`): that track is expected under it
+/// looked for (`left_out_by_mkvmerge`). `planned` holds the TrackUID that
+/// the plan of remuxkit's muxer drew for a track or gave an encoded one, by
+/// the track's place in the output (`mux::planned_uids`): that track is
+/// expected under it
 pub(crate) fn verify(
     spec: &RemuxSpec,
     context: &PlanContext,
     output: &MediaInfo,
-    drawn: &[(usize, u64)],
+    planned: &[(usize, u64)],
 ) -> Vec<Divergence> {
+    let context = &*super::as_the_mux_feeds(spec, context);
     let PlanContext {
         sources: probes,
         files,
@@ -160,10 +165,10 @@ pub(crate) fn verify(
 
         // a converted or an encoded track is new to mkvmerge, so its UID
         // is new too where mkvmerge writes the output. remuxkit's muxer
-        // keeps a converted track's UID, or draws one, which `drawn`
-        // holds. The lowering resolved its edits from the source track, or
-        // from the baseline of a derived track. The output is expected to
-        // hold those resolved values
+        // keeps a converted track's UID, or draws one, which `planned`
+        // holds. It holds an encoded track's UID too. The lowering resolved
+        // its edits from the source track, or from the baseline of a derived
+        // track. The output is expected to hold those resolved values
         let probe = probes.get(selected.source);
         let intents = spec
             .transform(selected.track_ref())
@@ -184,11 +189,11 @@ pub(crate) fn verify(
         let selected = resolved.as_ref().unwrap_or(selected);
 
         // a track keeps its UID. A UID of 0 is none (RFC 9559,
-        // 5.1.4.1.2), and no output has it. Where the muxer's plan drew
+        // 5.1.4.1.2), and no output has it. Where the muxer's plan gave
         // one, the output has that one
-        let planned = drawn.iter().find(|(place, _)| *place == position);
-        let unmet = match planned {
-            Some((_, drawn)) => (common.uid != Some(*drawn)).then_some(*drawn),
+        let planned_uid = planned.iter().find(|(place, _)| *place == position);
+        let unmet = match planned_uid {
+            Some((_, planned)) => (common.uid != Some(*planned)).then_some(*planned),
             None => {
                 let own = selected.uid.filter(|uid| *uid != 0 && remade.is_none());
                 own.filter(|own| common.uid.is_some_and(|written| written != *own))
@@ -335,8 +340,24 @@ pub(crate) fn verify(
         {
             let into_webm = spec.keeps_in_webm(selected.track_ref());
             let record_by_remuxkit = record_by_remuxkit(spec, probes, selected.track_ref());
-            let encoded_from =
+            let mut encoded_from =
                 source_of_encode(intents, source, &source_probe.container, into_webm);
+            // the mux feeds an MP4 track's blocks at the times remuxkit's
+            // reader gives them, as a bake reads them. The encode states
+            // the frame duration of the reader's entry, as the plain remux
+            // does, which the probe does not give
+            let fed = super::fed_by_the_mux(spec, probes, selected.track_ref());
+            let fed_by_the_reader = fed && source_probe.container.is_mp4();
+            if fed_by_the_reader {
+                let container = &source_probe.container;
+                if let Some((start, length)) =
+                    reader_start_and_length_secs(&source.common, container)
+                {
+                    let common = &mut encoded_from.to_mut().common;
+                    (common.start_secs, common.duration_secs) = (Some(start), Some(length));
+                }
+                encoded_from.to_mut().frame_rate = None;
+            }
             // each header element the lowering passed on must be back.
             // The lowering does not pass on an encoded track's
             // DefaultDuration. `video_encode_check::check` checks its
@@ -353,12 +374,12 @@ pub(crate) fn verify(
                 unchecked,
             ));
 
-            // a bake reads the track at remuxkit's MP4 reader's times.
-            // ffmpeg's encode reads it at its own
+            // a bake reads the track at remuxkit's MP4 reader's times, and
+            // so does the mux. ffmpeg's encode of a file reads it at its own
             let common = &source.common;
             let baked = video_encode
                 .is_some_and(|encode| bakes_fel(encode, source, &source_probe.container));
-            let moved_secs = match baked {
+            let moved_secs = match baked || fed_by_the_reader {
                 true => baked_video_moved_secs(spec, source_probe, selected.source, common),
                 false => encoded_video_moved_secs(spec, source_probe, selected.source, common),
             };
@@ -452,7 +473,11 @@ pub(crate) fn verify(
         {
             let sync = intents.and_then(Intents::sync);
             let sync_secs = sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0);
-            let moved_secs = probe.map_or(0.0, |p| mkvmerge_move_secs(spec, p, selected.source));
+            let fed = super::fed_by_the_mux(spec, probes, selected.track_ref());
+            let moved_secs = probe.map_or(0.0, |p| match fed {
+                true => fed_moved_secs(spec, p, selected.source, &source.common),
+                false => mkvmerge_move_secs(spec, p, selected.source),
+            });
             let placement = audio_encode_check::Placement {
                 shift_secs: sync_secs + moved_secs,
                 video_starts,

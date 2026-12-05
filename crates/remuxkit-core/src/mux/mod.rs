@@ -29,6 +29,22 @@ mod conversion_left_out_tests;
 mod conversion_read_out_tests;
 #[cfg(test)]
 mod conversion_tests;
+mod encode;
+mod encoded;
+mod encoded_entry;
+#[cfg(test)]
+mod encoded_entry_tests;
+#[cfg(test)]
+mod encoded_flac_tests;
+#[cfg(test)]
+mod encoded_mp4_tests;
+#[cfg(test)]
+mod encoded_read_tests;
+#[cfg(test)]
+mod encoded_tests;
+#[cfg(test)]
+mod encoded_wait_tests;
+mod feed;
 mod flac_end_tags;
 #[cfg(test)]
 mod flac_end_tags_tests;
@@ -70,6 +86,7 @@ mod ivf_source;
 #[cfg(test)]
 mod ivf_source_tests;
 mod job;
+mod merge;
 mod mp4;
 #[cfg(test)]
 mod mp4_codec_shapes_tests;
@@ -191,13 +208,18 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use muxkit::{BlockAdditionMapping, MatroskaFile, Muxer, Packet, TrackEntry, TrackNumber};
 
 use self::adts_source::AdtsTrack;
 use self::conversion::ConversionStage;
+pub(crate) use self::encode::Encoding;
+use self::encoded::EncodedRead;
+use self::feed::{Feeds, start_encodes};
 use self::h264_stream::open_bare_h264;
 pub(crate) use self::h264_stream::read_first_sps;
 use self::hevc_stream::open_bare_hevc;
@@ -205,6 +227,7 @@ pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
 pub(crate) use self::ivf_source::IvfFile;
 use self::ivf_source::IvfTrack;
 pub(crate) use self::job::{Mux, MuxError, MuxedTrack, Source};
+use self::merge::merge;
 use self::mp4::{Asked, Mp4Track};
 pub(crate) use self::mpeg_video_headers::starts_at_an_i_picture;
 pub(crate) use self::piped::Remuxing;
@@ -214,20 +237,23 @@ use self::piped_scratch::scratch_of_read;
 pub(crate) use self::piped_sound::PipedSound;
 pub(crate) use self::piped_subtitles::PipedSubtitles;
 pub(crate) use self::piped_text_copy::TextCopy;
-use self::queue::{Lanes, Turn};
-use self::reading::{Given, ReadBy, Reader, Reading, reader_of};
+use self::queue::Lanes;
+use self::reading::{Given, ReadBy, Reader, Reading, fed_by, fed_reader_of, reader_of};
 pub(crate) use self::ssa::starts_a_named_section;
 pub(crate) use self::ssa_event_order::{
     ssa_event_outside_the_events, ssa_events_reordered, ssa_script_in_ffmpegs_order,
 };
-use self::start::{Kept, Start, start};
+use self::start::{Start, start};
+use self::sync::stretched_nanos;
 use self::tap::Tap;
 pub(crate) use self::utf16::utf8_of_utf16;
+use crate::backends::ffmpeg::fed_encode::{StepCoders, resolve_coders};
 use crate::dovi::job_outcome;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::mp4::Movie;
-use crate::tools::ToolProgram;
+use crate::spec::{CodecEncoder, VideoCodec};
+use crate::tools::{ToolProgram, Tools};
 use crate::watched::{KilledAtCancel, Watch, Watched};
 
 /// The write buffer of the output
@@ -294,6 +320,40 @@ impl Written {
 
         Ok(())
     }
+
+    /// Writes `entry`, which an encode gives `planned` late, into the room
+    /// the head kept for it. A stretch lengthens what its frames last. The
+    /// track's own file opens with its first entry, its frames timed by
+    /// `ivf_rate` where it is an IVF file
+    fn take_entry<W: io::Write + Seek>(
+        &mut self,
+        muxer: &mut Muxer<W>,
+        planned: &MuxedTrack,
+        mut entry: TrackEntry,
+        ivf_rate: Option<(u32, u32)>,
+    ) -> Result<(), MuxError> {
+        if let Some(sync) = planned.sync.filter(|sync| sync.stretch.is_some())
+            && let Some(default) = entry.default_duration()
+        {
+            let nanos = i128::try_from(default.as_nanos()).unwrap_or(i128::MAX);
+            let stretched = u64::try_from(stretched_nanos(sync, nanos)).ok();
+            entry.set_default_duration(stretched.map(Duration::from_nanos));
+        }
+        muxer
+            .replace_entry(self.number, entry.clone())
+            .map_err(|error| match error {
+                muxkit::Error::Format(why) => {
+                    MuxError::Failed(format!("track {}: {why}", self.label))
+                }
+                other => other.into(),
+            })?;
+        if let (None, Some(path)) = (&self.tap, &planned.tap) {
+            self.tap = Some(Tap::open_encoded(path, &planned.label, &entry, ivf_rate)?);
+        }
+        self.entry = entry;
+
+        Ok(())
+    }
 }
 
 /// The job's input, which gives the output its title, its chapters, its
@@ -323,6 +383,9 @@ fn in_extra(error: MuxError, path: &Path) -> MuxError {
             MuxError::Io(io::Error::new(error.kind(), format!("{name}: {error}")))
         }
         MuxError::Failed(reason) => MuxError::Failed(format!("{name}: {reason}")),
+        // the failure names the encode's track
+        MuxError::Encode(failure) => MuxError::Encode(failure),
+        MuxError::Carry(reason) => MuxError::Carry(format!("{name}: {reason}")),
     }
 }
 
@@ -360,7 +423,16 @@ fn of_packet(job: &Mux, source: usize, error: muxkit::Error) -> MuxError {
 /// at one time, the one of the earlier track goes first
 fn read_by(job: &Mux) -> Vec<(usize, ReadBy)> {
     let mut readers: Vec<(usize, ReadBy)> = Vec::new();
-    for reader in (0..job.tracks.len()).map(|place| reader_of(job, place)) {
+    // an encode is read whether the output keeps a track of it or not, and
+    // so is the track it is fed
+    let encodes = (0..job.sources.len()).filter(|source| job.encoding(*source).is_some());
+    let encodes: Vec<usize> = encodes.collect();
+    let of_tracks = (0..job.tracks.len()).map(|place| reader_of(job, place));
+    let of_encodes = encodes.iter().map(|source| (*source, ReadBy::TheFile));
+    let fed = encodes
+        .iter()
+        .filter_map(|source| fed_reader_of(job, *source));
+    for reader in of_tracks.chain(of_encodes).chain(fed) {
         if !readers.contains(&reader) {
             readers.push(reader);
         }
@@ -372,19 +444,47 @@ fn read_by(job: &Mux) -> Vec<(usize, ReadBy)> {
     readers
 }
 
+/// `mux_on_coders` with no coders resolved: an encode of video decodes on
+/// the CPU, and encodes on the CPU
+#[cfg(test)]
+pub(crate) fn mux(
+    job: &Mux,
+    ffmpeg: &ToolProgram,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, MuxError> {
+    let left_hardware = Arc::new(AtomicBool::new(false));
+
+    mux_on_coders(
+        job,
+        ffmpeg,
+        &StepCoders::default(),
+        &left_hardware,
+        progress,
+        cancel,
+    )
+}
+
 /// Writes the output of `job`. Blocks until the file is written. Each read
 /// of a source hears `cancel`, and tells `progress` the share of the
 /// sources read. Returns the warnings of what the readers met in the
 /// sources and went on from, such as an end that is cut off, and those of
-/// the tracks' conversions.
+/// the tracks' conversions and encodes.
+///
+/// The encodes decode and encode on `coders`, the coders resolved for the
+/// job. An encode of video decodes on the CPU where they name no hardware
+/// decoder. ffmpeg's log sets `left_hardware` once a hardware decoder
+/// failed to start.
 ///
 /// A frame a reader cannot give, such as one of a zlib track that does
 /// not inflate, fails the mux, and the message names the track. Leaving
 /// the frame out would lose it without a word that anyone reads, and
 /// mkvmerge wrote the file as far as that frame. The track can be dropped
-pub(crate) fn mux(
+pub(crate) fn mux_on_coders(
     job: &Mux,
     ffmpeg: &ToolProgram,
+    coders: &StepCoders,
+    left_hardware: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, MuxError> {
@@ -401,18 +501,37 @@ pub(crate) fn mux(
     //
     // The read of a source that ffmpeg reads waits on ffmpeg, which may
     // write nothing for long. A thread of its own kills ffmpeg at a cancel
+    //
+    // An encode is not run again: a job with one looks at each file ahead
+    // of its packets, and reads each file cluster by cluster.
+    //
+    // A write to the stdin of an encode's ffmpeg waits for ffmpeg, and so
+    // does a wait for what it gives back. The thread kills each ffmpeg of
+    // an encode too
     let children = KilledAtCancel::default();
     let (muxing, mux_ended) = mpsc::channel::<()>();
     let children = &children;
-    thread::scope(|scope| {
-        if job.sources.iter().any(|source| source.remuxing().is_some()) {
+    let encodes = job.encodes();
+    let muxed = thread::scope(|scope| {
+        if encodes || job.sources.iter().any(|source| source.remuxing().is_some()) {
             scope.spawn(move || children.kill_at_cancel(cancel, &mux_ended));
         }
         // dropped when the mux ends, also by a panic. That ends the watcher
         let _muxing = muxing;
-        let mut how = How::default();
+        let mut how = How {
+            looked: encodes,
+            walked: match encodes {
+                true => (0..job.sources.len()).collect(),
+                false => Vec::new(),
+            },
+        };
         for _ in 0..job.sources.len() + 2 {
-            match written(job, ffmpeg, children, progress, cancel, &how)? {
+            let on = Coders {
+                ffmpeg,
+                coders,
+                left_hardware,
+            };
+            match written(job, &on, children, progress, cancel, &how)? {
                 Ended::Whole(warnings) => return Ok(warnings),
                 Ended::AtABlockBefore0 => how.looked = true,
                 Ended::AtACuePointAstray(source) => how.walked.push(source),
@@ -422,6 +541,12 @@ pub(crate) fn mux(
         Err(MuxError::Failed(
             "a source reads another way each time it is read".to_owned(),
         ))
+    });
+
+    // the kill of an ffmpeg at a cancel fails the read of its pipe
+    muxed.map_err(|error| match cancel.load(Relaxed) {
+        true => MuxError::Cancelled,
+        false => error,
     })
 }
 
@@ -448,13 +573,21 @@ enum Ended {
     AtACuePointAstray(usize),
 }
 
+/// The ffmpeg of a job, and the coders its encodes run on
+struct Coders<'c> {
+    ffmpeg: &'c ToolProgram,
+    coders: &'c StepCoders,
+    /// Set once a hardware decoder failed to start
+    left_hardware: &'c Arc<AtomicBool>,
+}
+
 /// Writes the output of `job` in one pass over its sources, which reads
-/// them as `how` says. `ffmpeg` reads the sources that neither of
-/// remuxkit's readers reads. A cancel kills each ffmpeg that `children`
-/// holds
+/// them as `how` says. The ffmpeg of `on` reads the sources that neither
+/// of remuxkit's readers reads, and makes each encode on its coders. A
+/// cancel kills each ffmpeg that `children` holds
 fn written(
     job: &Mux,
-    ffmpeg: &ToolProgram,
+    on: &Coders<'_>,
     children: &KilledAtCancel,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
@@ -464,6 +597,11 @@ fn written(
     let mut files = Vec::with_capacity(read_by.len());
     let mut len = 0u64;
     for (source, _) in &read_by {
+        // an encode's stream is read off a pipe
+        if job.encoding(*source).is_some() {
+            files.push(None);
+            continue;
+        }
         let opened = (job.path_of(*source))
             .ok_or_else(|| io::Error::other("a track names a source the job does not have"))
             .and_then(File::open)
@@ -478,7 +616,7 @@ fn written(
         {
             len = len.saturating_add(file_len);
         }
-        files.push((file, file_len));
+        files.push(Some((file, file_len)));
     }
     // the `moov` of each MP4 source, which its tracks' readers read by.
     // The input's is read whether a track of it is kept or not
@@ -499,33 +637,69 @@ fn written(
     }
 
     let watch = Watch::new(cancel, len, progress).killing(children);
-    // the readers of each MP4 source's kept tracks, by the tracks' places
-    // in the output
-    let mut of_mp4: Vec<Option<Mp4Track>> = job.tracks.iter().map(|_| None).collect();
+    // the readers of each MP4 source's kept tracks, and of its fed tracks,
+    // each by the read it is
+    let mut of_mp4: Vec<(ReadBy, Mp4Track)> = Vec::new();
     for (source, movie) in movies.iter().enumerate() {
         let Some((movie, path)) = movie.as_ref().zip(job.path_of(source)) else {
             continue;
         };
         let kept = job.tracks.iter().enumerate();
-        let kept: Vec<(usize, &MuxedTrack)> = kept.filter(|(_, t)| t.source == source).collect();
-        let asked: Vec<Asked> = (kept.iter())
-            .map(|(_, track)| Asked {
-                number: track.number,
-                label: &track.label,
+        let kept = kept.filter(|(_, t)| t.source == source);
+        let mut asked: Vec<(ReadBy, Asked)> = kept
+            .map(|(place, track)| {
+                let asked = Asked {
+                    number: track.number,
+                    label: &track.label,
+                };
+                (ReadBy::Track(place), asked)
             })
             .collect();
+        for encode in 0..job.sources.len() {
+            let Some(encoding) = job.encoding(encode) else {
+                continue;
+            };
+            if fed_reader_of(job, encode) == Some((source, ReadBy::Fed(encode))) {
+                let fed = Asked {
+                    number: encoding.fed_number,
+                    label: &encoding.run.label,
+                };
+                asked.push((ReadBy::Fed(encode), fed));
+            }
+        }
+        let (reads, asked): (Vec<ReadBy>, Vec<Asked>) = asked.into_iter().unzip();
         let tracks = mp4::tracks_of(movie, path, &asked, &watch);
         let tracks = tracks.map_err(|error| of_source(job, source, error))?;
-        for ((place, _), track) in kept.into_iter().zip(tracks) {
-            of_mp4[place] = Some(track);
-        }
+        of_mp4.extend(reads.into_iter().zip(tracks));
     }
 
     // each reader buffers its own reads
+    let read_by_place = read_by.clone();
     let mut readers = Vec::with_capacity(files.len());
-    for ((file, file_len), (source, read_by)) in files.into_iter().zip(read_by) {
+    for (file, (source, read_by)) in files.into_iter().zip(read_by) {
+        if let Some(encoding) = job.encoding(source) {
+            let fed = fed_reader_of(job, source);
+            let fed = read_by_place.iter().position(|read| Some(*read) == fed);
+            let fed = fed.ok_or_else(|| MuxError::Failed("an encode has no fed track".into()))?;
+            let read = EncodedRead::new(job, source, encoding, fed);
+            readers.push(Reader {
+                file: Reading::Encoded(Box::new(read)),
+                source,
+                read_by,
+                by_cues: false,
+                lanes: Lanes::new(job.most_held_bytes),
+                stage: ConversionStage::default(),
+                feeds: Feeds::default(),
+                turn: None,
+            });
+            continue;
+        }
+        let (file, file_len) = file.ok_or_else(|| io::Error::other("a source has no file"))?;
         let of_track = match read_by {
-            ReadBy::Track(place) => of_mp4.get_mut(place).and_then(Option::take),
+            ReadBy::Track(_) | ReadBy::Fed(_) => {
+                let at = of_mp4.iter().position(|(read, _)| *read == read_by);
+                at.map(|at| of_mp4.swap_remove(at).1)
+            }
             ReadBy::TheFile | ReadBy::Sync(_) => None,
         };
         let reading = match (of_track, job.remuxing(source)) {
@@ -533,12 +707,21 @@ fn written(
             (None, Some(remuxing)) => {
                 let own = (job.tracks.iter().enumerate())
                     .filter(|(place, _)| reader_of(job, *place) == (source, read_by));
-                let asked: Vec<AskedOfPipe> = own
+                let mut asked: Vec<AskedOfPipe> = own
                     .map(|(_, track)| AskedOfPipe {
                         stream: track.number,
                         label: &track.label,
                     })
                     .collect();
+                for (number, encode) in fed_by(job, source, read_by) {
+                    let label = job.encoding(encode).map_or("", |e| e.run.label.as_str());
+                    if !asked.iter().any(|asked| asked.stream == number) {
+                        asked.push(AskedOfPipe {
+                            stream: number,
+                            label,
+                        });
+                    }
+                }
                 // each read of the file writes a scratch file of its own
                 let nth = readers
                     .iter()
@@ -552,7 +735,7 @@ fn written(
                     text_copy,
                     ..remuxing.clone()
                 };
-                let opened = PipedFile::open(ffmpeg, remuxing, &asked, file_len, &watch);
+                let opened = PipedFile::open(on.ffmpeg, remuxing, &asked, file_len, &watch);
                 let mut opened = opened.map_err(|error| of_source(job, source, error))?;
                 opened.hold_at_most(job.most_held_bytes);
                 Reading::Piped(Box::new(opened))
@@ -594,6 +777,7 @@ fn written(
             by_cues: false,
             lanes: Lanes::new(job.most_held_bytes),
             stage: ConversionStage::default(),
+            feeds: Feeds::default(),
             turn: None,
         });
     }
@@ -654,6 +838,15 @@ fn written(
         watch.reads_in_all(read_through);
     }
 
+    start_encodes(
+        job,
+        on.ffmpeg,
+        on.coders,
+        on.left_hardware,
+        &watch,
+        &mut readers,
+    )?;
+
     let output = BufWriter::with_capacity(WRITE_BUFFER, File::create(&job.output)?);
     let mut muxer = Muxer::start(output, head)?;
     watch.telling.set(true);
@@ -672,6 +865,10 @@ fn written(
     }
 
     for reader in &mut readers {
+        reader.feeds.end();
+        if let Reading::Encoded(read) = &mut reader.file {
+            warnings.extend(read.finish()?);
+        }
         warnings.extend(reader.stage.finish(job, reader.source)?);
         let mut met = reader.stage.take_reader_warnings();
         met.extend(reader.file.take_warnings());
@@ -718,141 +915,71 @@ fn written(
     Ok(Ended::Whole(warnings))
 }
 
-/// Writes the packets of `tracks` that `readers` give into `muxer`, in the
-/// order of their times. `false` once a reader meets a block before 0 that
-/// it did not look for
-fn merge<W: io::Write + Seek>(
-    job: &Mux,
-    readers: &mut [Reader<'_, '_, '_>],
-    tracks: &mut [Kept<'_>],
-    muxer: &mut Muxer<W>,
-) -> Result<bool, MuxError> {
-    for (place, reader) in readers.iter_mut().enumerate() {
-        reader.turn = turn_of(job, place, reader, tracks)?;
-    }
-    loop {
-        // the reader whose turn comes first. One file is written in its
-        // own order, and several are merged by time
-        let mut first: Option<(usize, i128)> = None;
-        for (place, reader) in readers.iter().enumerate() {
-            if let Some(turn) = &reader.turn
-                && first.is_none_or(|(_, earliest)| turn.time() < earliest)
-            {
-                first = Some((place, turn.time()));
-            }
-        }
-        let Some((place, _)) = first else {
-            break;
-        };
+/// `mux` as a step of a job. A job with an encode resolves its decoder and
+/// its encoders first, as the copy does (`resolve_coders`). The job is told
+/// their names
+pub(crate) fn run(job: &Mux, tools: &Tools, sink: &Sink) -> Result<JobOutcome, JobError> {
+    let encoders: Vec<CodecEncoder> = (job.encodings())
+        .filter_map(|encoding| encoding.run.encoder)
+        .collect();
+    let decoded: Vec<VideoCodec> = (job.encodings())
+        .filter_map(|encoding| Some(encoding.run.decoded?.codec))
+        .collect();
+    let coders = resolve_coders(tools, &encoders, &decoded, sink)?;
 
-        let Reader {
-            file,
-            source,
-            lanes,
-            stage,
-            turn,
-            ..
-        } = &mut readers[place];
-        let source = *source;
-        match turn.take() {
-            Some(Turn::Queued { lane, .. }) => {
-                if let Some(held) = lanes.take(lane) {
-                    let track = &mut tracks[held.track];
-                    track.written.write(muxer, &held.packet.as_packet())?;
-                    lanes.give_back(held.packet);
-                }
-            }
-            // the packet goes out as it is read, or waits in its lane for
-            // a lane that holds nothing yet
-            Some(read @ (Turn::Read { .. } | Turn::Hold { .. })) => {
-                let next = stage.next_packet(file, lanes, job, source)?;
-                // a file has few tracks, and a list of them is searched
-                // faster than a map is
-                let number = next.as_ref().map(|(number, _)| *number);
-                let of_reader =
-                    |track: &Kept| track.reader == place && Some(track.planned.number) == number;
-                let index = tracks.iter().position(of_reader);
-                if let (Some((_, packet)), Some(index)) = (next, index) {
-                    let Kept {
-                        planned,
-                        lane,
-                        synced,
-                        written,
-                        ..
-                    } = &mut tracks[index];
-                    let label = &planned.label;
-                    let named = |why: String| MuxError::Failed(format!("track {label}: {why}"));
-                    // a packet a sync puts before 0 is left out
-                    let placed = match synced {
-                        Some(synced) => synced.packet(&packet).map_err(named)?,
-                        None => Some(packet),
-                    };
-                    // a lace that a sync cuts at 0 starts with its first
-                    // frame that is kept, later than the turn it was read
-                    // on. It waits in its lane for the turn of that time
-                    let lands_after = |packet: &Packet<'_>, turn: i128| {
-                        i128::try_from(packet.time.as_nanos()).is_ok_and(|lands| lands > turn)
-                    };
-                    let waits = match (&placed, read) {
-                        (Some(_), Turn::Hold { .. }) => true,
-                        (Some(packet), Turn::Read { time }) => lands_after(packet, time),
-                        _ => false,
-                    };
-                    match placed {
-                        Some(packet) if waits => {
-                            let held = lanes.hold(*lane, index, &packet);
-                            held.map_err(|why| of_source(job, source, MuxError::Failed(why)))?;
-                        }
-                        Some(packet) => written.write(muxer, &packet)?,
-                        None => {}
-                    }
-                }
-            }
-            None => {}
-        }
-        let reader = &mut readers[place];
-        if reader.file.met_a_block_before_0() {
-            return Ok(false);
-        }
-        reader.turn = turn_of(job, place, reader, tracks)?;
-    }
-
-    // the block may be a dropped track's, behind the last packet given
-    Ok(!readers.iter().any(|r| r.file.met_a_block_before_0()))
+    run_on(job, &tools.ffmpeg, &coders, sink)
 }
 
-/// What the output takes next of `reader`, the reader at `place`: its next
-/// packet, a packet one of its lanes holds, or nothing until more of it is
-/// read. `None` at its end
-fn turn_of(
+/// `run` on `coders`, the coders resolved for the job. The job hears once
+/// that ffmpeg left a hardware decoder for its software one, as soon as
+/// the mux tells its progress after it
+fn run_on(
     job: &Mux,
-    place: usize,
-    reader: &mut Reader<'_, '_, '_>,
-    tracks: &[Kept],
-) -> Result<Option<Turn>, MuxError> {
-    let source = reader.source;
-    let time = reader.stage.next_time(&mut reader.file, job, source)?;
-    let number = reader.stage.next_track(&mut reader.file, job, source)?;
-    let next = time.zip(number).map(|(time, number)| {
-        let of_reader = |track: &&Kept| track.reader == place && track.planned.number == number;
-        let lane = tracks.iter().find(of_reader).map_or(0, |track| track.lane);
-        (lane, time)
-    });
-
-    Ok(reader.lanes.turn(next))
-}
-
-/// `mux` as a step of a job
-pub(crate) fn run(job: &Mux, ffmpeg: &ToolProgram, sink: &Sink) -> Result<JobOutcome, JobError> {
-    match mux(
+    ffmpeg: &ToolProgram,
+    coders: &StepCoders,
+    sink: &Sink,
+) -> Result<JobOutcome, JobError> {
+    let hardware = (coders.decoder.as_ref()).and_then(|decoder| decoder.hardware.as_ref());
+    let left_hardware = Arc::new(AtomicBool::new(false));
+    let fallback_named = AtomicBool::new(false);
+    let fell_back = || {
+        if let Some(hardware) = hardware
+            && left_hardware.load(Relaxed)
+            && !fallback_named.swap(true, Relaxed)
+        {
+            sink.decoder(hardware.fallback_name());
+        }
+    };
+    let mut progress = |share| {
+        sink.progress(share);
+        fell_back();
+    };
+    let muxed = mux_on_coders(
         job,
         ffmpeg,
-        &mut |share| sink.progress(share),
+        coders,
+        &left_hardware,
+        &mut progress,
         sink.cancel(),
-    ) {
+    );
+    // every ffmpeg has exited, and its log has been read
+    fell_back();
+
+    match muxed {
         Ok(warnings) => Ok(job_outcome(warnings, sink)),
         Err(MuxError::Cancelled) => Err(JobError::Cancelled),
         Err(MuxError::Io(error)) => Err(JobError::MuxIo(error)),
+        Err(MuxError::Encode(failure)) => Err(JobError::Failed {
+            code: failure.code,
+            errors: failure.errors,
+        }),
+        // as the copy's carry fails its encode
+        Err(MuxError::Carry(reason)) => {
+            sink.error(reason.clone());
+            Err(JobError::Encode {
+                errors: vec![reason],
+            })
+        }
         Err(error) => {
             let message = error.to_string();
             sink.error(message.clone());

@@ -143,14 +143,15 @@ fn measured_picture(video: &VideoTrack) -> MeasuredPicture {
     }
 }
 
-/// What the Matroska copy makes of a kept track's chain
+/// What the Matroska copy or the mux makes of a kept track's chain
 pub(crate) enum Rewritten {
     /// The copy converts the track's frames as it copies them
     Conversion(Box<Conversion>),
-    /// The copy carries the track's metadata across the track's encode
+    /// The mux or the copy carries the track's metadata across the track's
+    /// encode
     Carry(Box<Carry>),
-    /// The copy writes a patch into the frames of the track's GPU encode.
-    /// The encode carries nothing dynamic
+    /// The mux or the copy writes a patch into the frames of the track's
+    /// GPU encode. The encode carries nothing dynamic
     GpuStreamPatch {
         /// The track's number in the input
         track: u64,
@@ -190,7 +191,7 @@ pub(crate) enum Pass {
     },
     /// The pass that writes into the encoded frames the RPUs and the
     /// HDR10+ metadata the output carries. The encode itself is not a
-    /// pass: the source's encode run or the copy makes it
+    /// pass: the source's encode run, the mux or the copy makes it
     Carry {
         dolby_vision: Option<DolbyVision>,
         hdr10plus: Option<Hdr10Plus>,
@@ -432,9 +433,9 @@ impl Pass {
     ///
     /// `name` is how a message names the track. `made_before` holds the
     /// metadata files that the steps before the passes write. The carry
-    /// reads no encode, writes no file, writes its frames into the copy's
-    /// Matroska output, and is not marked as injecting. The caller sets
-    /// those fields
+    /// reads no encode, writes no file, writes its frames into the Matroska
+    /// output of the mux or the copy, and is not marked as injecting. The
+    /// caller sets those fields
     fn carry_of(
         &self,
         name: String,

@@ -3,13 +3,15 @@ use std::path::{Path, PathBuf};
 
 use muxkit::{AddedAttachment, EntryEdits};
 
+use super::encode::Encoding;
 use super::{BareHevc, IvfFile, Remuxing};
+use crate::backends::ffmpeg::fed_encode::EncodeFailure;
 use crate::dovi::Conversion;
 use crate::spec::{Edit, TrackSync};
 use crate::watched::heard_a_cancel;
 
 /// A file that the tracks of a mux are read from, by what reads it
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Source {
     Matroska(PathBuf),
     /// An MP4 file that remuxkit's MP4 reader reads
@@ -24,6 +26,8 @@ pub(crate) enum Source {
     BareHevc(BareHevc),
     /// An IVF file of AV1, which remuxkit's IVF reader reads
     Ivf(IvfFile),
+    /// ffmpeg's encode of a track of an earlier source, on a pipe
+    Encoded(Box<Encoding>),
 }
 
 impl Source {
@@ -36,6 +40,7 @@ impl Source {
             Source::Remuxed(remuxing) => &remuxing.path,
             Source::BareHevc(stream) => &stream.path,
             Source::Ivf(ivf) => &ivf.path,
+            Source::Encoded(encoding) => &encoding.fed_path,
         }
     }
 
@@ -51,7 +56,8 @@ impl Source {
             | Source::Adts(_)
             | Source::BareH264(_)
             | Source::BareHevc(_)
-            | Source::Ivf(_) => None,
+            | Source::Ivf(_)
+            | Source::Encoded(_) => None,
         }
     }
 
@@ -60,7 +66,7 @@ impl Source {
     pub(super) fn holds_one_track(&self) -> bool {
         match self {
             Source::Adts(_) | Source::BareH264(_) | Source::BareHevc(_) | Source::Ivf(_) => true,
-            Source::Matroska(_) | Source::Mp4(_) | Source::Remuxed(_) => false,
+            Source::Matroska(_) | Source::Mp4(_) | Source::Remuxed(_) | Source::Encoded(_) => false,
         }
     }
 }
@@ -68,7 +74,8 @@ impl Source {
 /// A new Matroska or WebM file of tracks of Matroska and MP4 files and of
 /// files ffmpeg reads, each as its file has it or with its times corrected.
 /// A track's frames may go through a conversion on their way
-/// (`MuxedTrack::conversion`)
+/// (`MuxedTrack::conversion`). An encoded track is ffmpeg's encode of a
+/// track the mux reads and feeds to it (`Source::Encoded`)
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mux {
     /// The files the tracks are read from: the input, then the job's
@@ -120,11 +127,48 @@ impl Mux {
         (self.sources.get(source)).is_some_and(Source::holds_one_track)
     }
 
+    /// The encode that is the source at `source`, where it is one
+    pub(super) fn encoding(&self, source: usize) -> Option<&Encoding> {
+        match self.sources.get(source) {
+            Some(Source::Encoded(encoding)) => Some(encoding),
+            _ => None,
+        }
+    }
+
+    /// Whether the mux runs an encode
+    pub(super) fn encodes(&self) -> bool {
+        (0..self.sources.len()).any(|source| self.encoding(source).is_some())
+    }
+
+    /// Whether `track` is read from the file at `source`, as it is or
+    /// through an encode its file feeds
+    pub(super) fn takes_from(&self, track: &MuxedTrack, source: usize) -> bool {
+        let fed = self
+            .encoding(track.source)
+            .map(|encoding| encoding.fed_source);
+
+        track.source == source || fed == Some(source)
+    }
+
     /// The conversions of the tracks whose frames the mux changes
     pub(crate) fn converted(&self) -> impl Iterator<Item = &Conversion> {
         let conversions = self.tracks.iter().filter_map(|t| t.conversion.as_ref());
 
         conversions.filter(|conversion| conversion.changes_frames())
+    }
+
+    /// The encodes the mux runs, in the order of their sources
+    pub(crate) fn encodings(&self) -> impl Iterator<Item = &Encoding> {
+        self.sources.iter().filter_map(|source| match source {
+            Source::Encoded(encoding) => Some(&**encoding),
+            Source::Matroska(_)
+            | Source::Mp4(_)
+            | Source::Remuxed(_)
+            | Source::Adts(_)
+            | Source::BareH264(_)
+            | Source::BareHevc(_)
+            | Source::Ivf(_) => None,
+        })
     }
 }
 
@@ -183,6 +227,11 @@ pub(crate) enum MuxError {
     Io(io::Error),
     #[error("{0}")]
     Failed(String),
+    #[error("{}", .0.errors.join(": "))]
+    Encode(EncodeFailure),
+    /// Why the carry or the patch of an encode's frames cannot go on
+    #[error("{0}")]
+    Carry(String),
 }
 
 impl From<io::Error> for MuxError {

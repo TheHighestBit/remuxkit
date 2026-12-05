@@ -425,6 +425,7 @@ impl fmt::Display for Warning {
 
 /// All the warnings a spec produces
 pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
+    let context = &*crate::ops::as_the_mux_feeds(spec, context);
     let probes = &context.sources;
     let mut out = duration_gaps(spec, probes);
     out.extend(encode_losses(spec, probes));
@@ -453,22 +454,31 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
 /// The kept tracks that remuxkit's muxer writes as they are stored, since
 /// its reader does not undo their encoding. It warns of the muxer's files
 /// alone. What mkvmerge makes of such a track in the files it still writes
-/// is its own: v100 leaves a bzlib track out
+/// is its own: v100 leaves a bzlib track out. The output holds the encode
+/// of an encoded track
 fn tracks_kept_encoded(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     if !mux::muxes(spec, probes) {
         return Vec::new();
     }
 
-    let kept = spec.tracks.iter().filter_map(|selection| {
-        let (kind, common) = probes.get(selection.source)?.track(selection.id)?;
-        let unread = |e: &TrackEncoding| unread_encoding(e.kind, e.algorithm);
+    let as_stored = |selection: &&TrackSelection| {
+        let intents = spec.transform(selection.track_ref());
+        intents.and_then(Intents::encode).is_none()
+    };
+    let kept = spec
+        .tracks
+        .iter()
+        .filter(as_stored)
+        .filter_map(|selection| {
+            let (kind, common) = probes.get(selection.source)?.track(selection.id)?;
+            let unread = |e: &TrackEncoding| unread_encoding(e.kind, e.algorithm);
 
-        Some(Warning::KeptEncoded {
-            track: selection.track_ref(),
-            kind,
-            encoding: common.content_encodings.iter().find_map(unread)?,
-        })
-    });
+            Some(Warning::KeptEncoded {
+                track: selection.track_ref(),
+                kind,
+                encoding: common.content_encodings.iter().find_map(unread)?,
+            })
+        });
 
     kept.collect()
 }
@@ -1276,8 +1286,8 @@ mod tests {
         let encoded = |codec| encoded_to(codec).intents.video().unwrap().clone();
         let losses_of_encode =
             |probe: &MediaInfo, codec| losses_of(probe, encoded(codec), "out.mkv");
-        // an extracted encode runs through mkvmerge
-        let losses_through_mkvmerge = |probe: &MediaInfo, codec| {
+        // a kept encode that is also extracted
+        let losses_kept_and_extracted = |probe: &MediaInfo, codec| {
             let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
             spec.transforms = vec![encoded_to(codec)];
             spec.extracts = vec![Extraction::track(TrackRef::input(0), "in.ivf")];
@@ -1294,7 +1304,7 @@ mod tests {
             track
         };
 
-        // the pass carries both into either codec, on either route. It
+        // the pass carries both into either codec, extracted or not. It
         // carries HDR10+ out of an AV1 track too
         let all = matroska_info(vec![with_hdr10plus_at(1, dolby_vision_7(0))]);
         let mut av1 = matroska_info(vec![with_hdr10plus_at(1, hdr10(0))]);
@@ -1304,7 +1314,7 @@ mod tests {
         for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
             for source in [&all, &av1] {
                 assert_eq!(losses_of_encode(source, codec), [], "{codec}");
-                assert_eq!(losses_through_mkvmerge(source, codec), [], "{codec}");
+                assert_eq!(losses_kept_and_extracted(source, codec), [], "{codec}");
             }
         }
 
@@ -1343,7 +1353,10 @@ mod tests {
         let plus = matroska_info(vec![with_hdr10plus_at(1, hdr10(0))]);
 
         // the pass reads them out of an MP4 track that remuxkit's MP4 reader
-        // serves for the carry. The warning names the reader's refusal
+        // serves for the carry. The warning names the reader's refusal, in a
+        // job mkvmerge writes: here the track has no track_ID, and the muxer
+        // does not take it. The mux feeds the reader's frames to the encode,
+        // and the refusal does not stand in its job
         let mut mp4 = plus;
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let with_carry = |carry| {
@@ -1357,7 +1370,10 @@ mod tests {
         let served = with_carry(Mp4Answer::Served);
         assert_eq!(losses_of_encode(&served, VideoCodec::Hevc), []);
         let refusal = Mp4Refusal::CarryEdit(CarryEditRefusal::EmptyEdit);
-        let refused = with_carry(Mp4Answer::Refused(refusal));
+        let fed = with_carry(Mp4Answer::Refused(refusal));
+        assert_eq!(losses_of_encode(&fed, VideoCodec::Hevc), []);
+        let mut refused = fed;
+        refused.tracks[0].common_mut().unwrap().number = None;
         let refused_loss = loss(
             false,
             false,

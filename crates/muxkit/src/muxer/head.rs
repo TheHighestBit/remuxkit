@@ -154,6 +154,8 @@ pub(super) struct Added {
     pub(super) uid: u64,
     /// The bytes kept in Tracks for an entry that comes later
     pub(super) room: u64,
+    /// Whether the entry that comes later is a picture's
+    pub(super) picture: bool,
     /// The BlockAddIDs whose BlockMores the muxer leaves out
     pub(super) left_out: Vec<u64>,
 }
@@ -192,15 +194,13 @@ impl Head {
             webm::fit_entry(&mut entry)?;
         }
         let number = self.tracks.len() as u64 + 1;
-        let uid = match entry.uid() {
-            Some(uid) if uid != 0 && !self.has_track_uid(uid) => uid,
-            _ => self.new_uid(Head::has_track_uid)?,
-        };
+        let uid = self.kept_or_new_track_uid(entry.uid())?;
         number_entry(&mut entry, number, uid);
         self.tracks.push(Added {
             entry: Some(entry),
             uid,
             room: 0,
+            picture: false,
             left_out: Vec::new(),
         });
 
@@ -214,14 +214,27 @@ impl Head {
     }
 
     /// Keeps `room` bytes in Tracks for a track whose entry is not known
-    /// yet, and draws its UID. `Muxer::replace_entry` gives the entry,
-    /// before the track's first packet
-    pub fn reserve_track(&mut self, room: u64) -> Result<TrackNumber, Error> {
-        let uid = self.new_uid(Head::has_track_uid)?;
+    /// yet. Its UID is `uid`, or drawn when that is `None`, 0, or an
+    /// earlier track's. The tags and the chapters can name the track by it
+    /// before the entry comes. `Muxer::replace_entry` gives the entry,
+    /// before the track's first packet.
+    ///
+    /// A track reserved as a `picture` is a video track from the start. It
+    /// is the first video track where no earlier track is one, and so it
+    /// decides the clusters and the cue points ahead of its entry. Its
+    /// entry has to be a video track's
+    pub fn reserve_track(
+        &mut self,
+        room: u64,
+        uid: Option<u64>,
+        picture: bool,
+    ) -> Result<TrackNumber, Error> {
+        let uid = self.kept_or_new_track_uid(uid)?;
         self.tracks.push(Added {
             entry: None,
             uid,
             room,
+            picture,
             left_out: Vec::new(),
         });
 
@@ -275,6 +288,14 @@ impl Head {
         self.attachments.push(attachment);
 
         Ok(uid)
+    }
+
+    /// `uid`, or one drawn when it is `None`, 0, or an earlier track's
+    fn kept_or_new_track_uid(&self, uid: Option<u64>) -> Result<u64, Error> {
+        match uid {
+            Some(uid) if uid != 0 && !self.has_track_uid(uid) => Ok(uid),
+            _ => self.new_uid(Head::has_track_uid),
+        }
     }
 
     fn has_track_uid(&self, uid: u64) -> bool {

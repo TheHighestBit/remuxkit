@@ -145,9 +145,8 @@ fn refused(probe: &MediaInfo, set: VideoIntents) -> Vec<SpecError> {
     checked.err().unwrap_or_default()
 }
 
-/// `spec` with the audio, track 1, moved by 40 ms. The copy moves no
-/// track's times, so the job runs through mkvmerge
-fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
+/// `spec` with the audio, track 1, moved by 40 ms
+fn beside_a_sync(mut spec: RemuxSpec) -> RemuxSpec {
     let shift = Some(TrackSync {
         shift_ms: 40,
         stretch: None,
@@ -160,9 +159,9 @@ fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
     spec
 }
 
-/// `refused` with the job through mkvmerge
-fn refused_through_mkvmerge(probe: &MediaInfo, set: VideoIntents) -> Vec<SpecError> {
-    let spec = through_mkvmerge(keeping(probe, set));
+/// `refused` with the audio moved by 40 ms
+fn refused_beside_a_sync(probe: &MediaInfo, set: VideoIntents) -> Vec<SpecError> {
+    let spec = beside_a_sync(keeping(probe, set));
 
     spec.validate(&plan_context(probe))
         .err()
@@ -656,8 +655,8 @@ fn an_hevc_encode_of_a_profile_7_track_needs_a_target_without_the_layer() {
     };
     let to_mel = encoded_to(svt_av1(25), DvTarget::Mel);
     assert_eq!(refused(&p7, to_mel), [into_av1.clone(), no_mel]);
-    let through_mkvmerge = refused_through_mkvmerge(&p7, encoded(svt_av1(25)));
-    assert_eq!(through_mkvmerge, from_ref(&into_av1));
+    let beside_a_sync = refused_beside_a_sync(&p7, encoded(svt_av1(25)));
+    assert_eq!(beside_a_sync, from_ref(&into_av1));
 
     // nothing is carried out of an MP4 track the reader does not serve for
     // the carry, and no RPU into a WebM file, so no RPU is left to name the
@@ -956,11 +955,11 @@ fn an_encode_does_not_drop_rpus_the_probe_could_not_read() {
 }
 
 #[test]
-fn an_av1_encode_takes_dolby_vision_and_hdr10plus_on_either_route() {
+fn an_av1_encode_takes_dolby_vision_and_hdr10plus_beside_a_sync_or_not() {
     let p7 = profile_7();
     let to_81 = encoded_to(svt_av1(25), DvTarget::Profile81);
     assert_eq!(refused(&p7, to_81.clone()), []);
-    assert_eq!(refused_through_mkvmerge(&p7, to_81), []);
+    assert_eq!(refused_beside_a_sync(&p7, to_81), []);
     // a PQ picture of BT.2020 primaries and matrix, which takes HDR10+
     let wide = matroska(hdr10(0), |video| {
         video.color.primaries = Some("bt2020".to_owned());
@@ -970,9 +969,9 @@ fn an_av1_encode_takes_dolby_vision_and_hdr10plus_on_either_route() {
         hdr10plus: Some(Hdr10Plus::Measured),
         ..encoded(svt_av1(25))
     };
-    assert_eq!(refused_through_mkvmerge(&wide, measured), []);
+    assert_eq!(refused_beside_a_sync(&wide, measured), []);
     let removed = encoded_to(svt_av1(25), DvTarget::Removed);
-    assert_eq!(refused_through_mkvmerge(&p7, removed), []);
+    assert_eq!(refused_beside_a_sync(&p7, removed), []);
 }
 
 #[test]
@@ -1010,8 +1009,8 @@ fn hdr10plus_goes_into_av1_only_on_a_pq_picture_with_bt2020_primaries_and_matrix
         ..encoded(svt_av1(25))
     };
     assert_eq!(refused(&narrow, dropped), []);
-    let through_mkvmerge = refused_through_mkvmerge(&narrow, encoded(svt_av1(25)));
-    assert_eq!(through_mkvmerge, from_ref(&error));
+    let beside_a_sync = refused_beside_a_sync(&narrow, encoded(svt_av1(25)));
+    assert_eq!(beside_a_sync, from_ref(&error));
 }
 
 #[test]
@@ -1314,7 +1313,7 @@ fn an_encode_has_rpus_and_hdr10plus_to_extract_on_either_route() {
             Extraction::hdr10plus(VIDEO, "in.json"),
         ];
         if synced {
-            spec = through_mkvmerge(spec);
+            spec = beside_a_sync(spec);
         }
 
         spec.validate(&plan_context(&source))
@@ -1602,7 +1601,7 @@ fn a_gpu_encode_of_av1_carries_the_metadata_and_bakes_a_fel() {
     let p7 = profile_7();
     let to_81 = encoded_to(qsv_av1, DvTarget::Profile81);
     assert_eq!(refused_here(refused(&p7, to_81.clone())), []);
-    assert_eq!(refused_here(refused_through_mkvmerge(&p7, to_81)), []);
+    assert_eq!(refused_here(refused_beside_a_sync(&p7, to_81)), []);
     let wide = matroska(hdr10(0), |video| {
         video.color.primaries = Some("bt2020".to_owned());
         video.color.matrix = Some("bt2020nc".to_owned());

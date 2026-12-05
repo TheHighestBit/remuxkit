@@ -411,7 +411,7 @@ fn a_webm_file_holds_the_codecs_webm_has_and_no_other() {
     }
 
     let mut head = Head::new(options());
-    let late = head.reserve_track(256).unwrap();
+    let late = head.reserve_track(256, None, false).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
     let refused = muxer.replace_entry(late, entry_of(2, "A_AC3", 12, Vec::new()));
     assert!(refused.unwrap_err().to_string().contains("A_AC3"));

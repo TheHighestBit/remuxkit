@@ -13,6 +13,8 @@ mod muxer_cases;
 mod muxer_rules;
 #[path = "spec/oracle.rs"]
 mod oracle;
+#[path = "spec/packet_feed.rs"]
+mod packet_feed;
 #[path = "spec/reader.rs"]
 mod reader;
 #[path = "spec/reader_cases.rs"]

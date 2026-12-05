@@ -2,7 +2,7 @@ use super::mp4_pass_tests::{
     VIDEO, converting, measurable_mp4, measured, mp4_of, remux_args, values, video_mut,
 };
 use super::tests::render;
-use super::video_encode_tests::flac_audio;
+use super::video_encode_tests::{flac_audio, kept_by_mkvmerge};
 use super::{Step, compile, graph};
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{Carry, Mp4SourceClock, StreamFormat};
@@ -27,11 +27,13 @@ pub(super) const PRIMING_NANOS: i64 = 21_333_333;
 
 /// An MP4 file of a profile 8.1 video with HDR10+ in its frames, served for
 /// every feature but the bake, beside an AAC track. The reader starts them
-/// at `video_start` and at `audio_start` nanoseconds
+/// at `video_start` and at `audio_start` nanoseconds. The AAC has no
+/// track_ID, so the muxer does not take it, and a job that keeps it is
+/// mkvmerge's: the carry runs as a step of its own there
 fn p81_beside_audio(video_start: i64, audio_start: i64) -> MediaInfo {
     let p81 = DvProfile::P8 { compat_id: 1 };
     let tracks = vec![wide_pq_dolby_vision(0, p81, 8, None), audio(1)];
-    let mut probe = mp4_of(tracks, &[video_start, audio_start]);
+    let mut probe = kept_by_mkvmerge(&mp4_of(tracks, &[video_start, audio_start]));
     let video = video_mut(&mut probe);
     video.pix_fmt = Some("yuv420p10le".to_owned());
     video.bitstream = Some(BitstreamInfo {
@@ -142,22 +144,23 @@ fn an_mp4_video_encode_carries_its_rpus_and_its_hdr10plus() {
 }
 
 /// B-frames without an edit list start the video after 0, and ffprobe
-/// starts the file there. The video alone moves back by its start
+/// starts the file there. The video alone is the mux's, which feeds it to
+/// its encode as the reader reads it, and carries its metadata in the same
+/// step. No carry of its own reads a scratch file, and no clock pairs
+/// ffmpeg's frames with the reader's
 #[test]
-fn an_mp4_video_of_b_frames_without_an_edit_list_is_carried_from_its_start() {
+fn an_mp4_video_of_b_frames_without_an_edit_list_is_carried_by_the_mux() {
     let mut b_frames = p81_beside_audio(83_416_666, 0);
     b_frames.tracks.truncate(1);
     b_frames.container.start_secs = Some(0.083417);
     let spec = converting(&b_frames, encoded());
-    let [carry] = &carries(&spec, &b_frames)[..] else {
-        panic!("one carry");
-    };
-    let clock = Mp4SourceClock {
-        moved_nanos: -83_416_666,
-        ffprobe_start_micros: 83_417,
-    };
-    assert_eq!(carry.mp4, Some(clock));
-    assert_eq!(carry.file_start, 0, "334 ns, at whole microseconds");
+    assert_eq!(spec.validate(&plan_context(&b_frames)), Ok(()));
+    assert_eq!(carries(&spec, &b_frames), []);
+    let carried = picked_steps(&spec, &b_frames, |step| match step {
+        Step::Mux(mux) => Some(mux.encodings().filter(|e| e.carry.is_some()).count()),
+        _ => None,
+    });
+    assert_eq!(carried, [1]);
 }
 
 /// An AV1 encode of a Dolby Vision MP4 writes the RPUs as profile 10.1
@@ -257,9 +260,10 @@ fn an_extracted_encode_the_carry_reads_is_warned_of_its_delay() {
     assert_eq!(delayed, [video_delayed]);
 }
 
-/// The encode of a Dolby Vision MP4 whose edit list ffmpeg would not keep
-/// times as the reader does is today's encode. Its metadata is left behind,
-/// and the warning names the reader's refusal. A Dolby Vision intent beside
+/// In a job mkvmerge keeps, ffmpeg's encode reads an MP4 file itself. Where
+/// the edit list of a Dolby Vision video would not keep the reader's times
+/// in that read, the encode leaves the metadata behind, and the warning
+/// names the reader's refusal. A Dolby Vision intent beside
 /// the encode is refused with the reader's reason
 #[test]
 fn an_mp4_video_encode_the_reader_does_not_serve_for_the_carry_drops_its_metadata() {
@@ -350,7 +354,7 @@ fn an_mp4_video_encode_the_reader_does_not_serve_for_the_carry_drops_its_metadat
 /// ffmpeg's encode reads every frame of an MP4 track that the reader serves
 /// for the carry. Its progress counts them. It leaves out the frames
 /// outside other edit lists, so a track the reader does not serve counts
-/// none
+/// none. The jobs are mkvmerge's, whose encodes ffmpeg reads the file for
 #[test]
 fn the_encode_of_an_mp4_track_counts_its_frames_where_the_carry_takes_its_edits() {
     let counted = |probe: &MediaInfo| {
@@ -362,7 +366,7 @@ fn the_encode_of_an_mp4_track_counts_its_frames_where_the_carry_takes_its_edits(
         found.into_iter().next().expect("an encode")
     };
     // a PQ picture without dynamic metadata has nothing to carry
-    let mut probe = mp4_of(vec![hdr10(0), audio(1)], &[0, 0]);
+    let mut probe = kept_by_mkvmerge(&mp4_of(vec![hdr10(0), audio(1)], &[0, 0]));
     video_mut(&mut probe).common.frames = Some(72);
     assert_eq!(counted(&probe), Some((VIDEO, 72)));
 
@@ -373,10 +377,13 @@ fn the_encode_of_an_mp4_track_counts_its_frames_where_the_carry_takes_its_edits(
 
 /// The measure of an MP4 encode reads the picture ffmpeg encodes. ffmpeg's
 /// encode takes the container's crop of an MP4 off, and the feed holds
-/// none, so the measure takes it off first
+/// none, so the measure takes it off first. The job is mkvmerge's, whose
+/// encode ffmpeg reads the file for
 #[test]
 fn the_measure_of_an_mp4_encode_takes_the_containers_crop_off() {
     let mut probe = measurable_mp4();
+    // without a track_ID the video is not the muxer's
+    probe.tracks[0].common_mut().unwrap().number = None;
     video_mut(&mut probe).cropping = Some(ContainerCrop {
         left: 0,
         right: 0,

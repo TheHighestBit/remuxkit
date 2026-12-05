@@ -5,13 +5,11 @@ use std::time::Duration;
 use muxkit::ebml::{children, uint_child, write_element};
 use muxkit::{Additions, FrameBuf, Frames, Packet, PacketBuf, TrackEntry, id};
 
-use super::queue::Lanes;
+use super::feed::Feeds;
+use super::queue::{Lanes, Spare};
 use super::{Mux, MuxError, MuxedTrack, Reading, of_source};
 use crate::dovi::{Conversion, Converting, Failure, copied_av1c};
 use crate::spec::VideoCodec;
-
-/// The spare buffers the stage keeps for the packets that wait
-const SPARE_BUFFERS: usize = 64;
 
 /// The BlockAddID and the BlockAddIDType of ITU-T T.35 metadata, HDR10+
 /// for one. A WebM file's entries state no mapping of it
@@ -53,7 +51,10 @@ pub(super) struct ConversionStage {
     /// keeps, where the conversion removes others, and where each lies
     kept_additions: Vec<u8>,
     kept_ranges: Vec<(u64, Range<usize>)>,
-    spare: Vec<PacketBuf>,
+    /// The buffers of packets that went out, for the next packets to wait
+    /// in. A buffer goes to a packet of about its size: one that held a
+    /// picture's frame and then a sound's would keep the frame's room
+    spare: Spare,
     /// Whether every pass has ended
     ended: bool,
     /// Whether a pass writes metadata files into the frames or out of them
@@ -217,11 +218,13 @@ impl ConversionStage {
 
     /// The next packet of the read, with its track's number in its file. A
     /// converted packet has the frame its pass gave back. The packets that
-    /// wait count against the bound of `lanes`
+    /// wait count against the bound of `lanes`. A packet of a track that
+    /// `feeds` feeds to an encode is fed as it is read
     pub(super) fn next_packet<'r>(
         &'r mut self,
         file: &'r mut Reading<'_, '_, '_>,
         lanes: &mut Lanes,
+        feeds: &mut Feeds,
         job: &Mux,
         source: usize,
     ) -> Result<Option<(u64, Packet<'r>)>, MuxError> {
@@ -232,9 +235,15 @@ impl ConversionStage {
             self.check_the_read(file)
                 .map_err(|error| of_source(job, source, error))?;
             match number.and_then(|number| self.place_of(number)) {
-                None => return file.next_packet(job, source),
+                None => {
+                    let next = file.next_packet(job, source)?;
+                    if let Some((number, packet)) = &next {
+                        feeds.feed(*number, packet, false);
+                    }
+                    return Ok(next);
+                }
                 Some(place) if !self.tracks[place].holds_frames => {
-                    let converted = self.converted_at_once(place, file, job, source);
+                    let converted = self.converted_at_once(place, file, feeds, job, source);
                     return converted.map_err(|error| of_source(job, source, error));
                 }
                 Some(_) => {}
@@ -252,7 +261,7 @@ impl ConversionStage {
                 };
             }
 
-            let read = self.read_ahead(file, lanes, job, source);
+            let read = self.read_ahead(file, lanes, feeds, job, source);
             read.map_err(|error| of_source(job, source, error))?;
         }
 
@@ -267,12 +276,14 @@ impl ConversionStage {
         &'r mut self,
         place: usize,
         file: &'r mut Reading<'_, '_, '_>,
+        feeds: &mut Feeds,
         job: &Mux,
         source: usize,
     ) -> Result<Option<(u64, Packet<'r>)>, MuxError> {
         let Some((number, packet)) = file.next_packet(job, source)? else {
             return Ok(None);
         };
+        feeds.feed(number, &packet, false);
         let track = &mut self.tracks[place];
         track.give(&packet)?;
         let decoded = track.given - 1;
@@ -314,25 +325,52 @@ impl ConversionStage {
         Ok(Some((number, converted)))
     }
 
+    /// Reads the next packet of `file`, the read of `source`, ahead of the
+    /// output, for an encode that waits for more of its feed. The packet is
+    /// fed where `feeds` feeds its track. `false` at the read's end, once
+    /// every packet is read
+    pub(super) fn read_one_ahead(
+        &mut self,
+        file: &mut Reading<'_, '_, '_>,
+        lanes: &mut Lanes,
+        feeds: &mut Feeds,
+        job: &Mux,
+        source: usize,
+    ) -> Result<bool, MuxError> {
+        if self.ended {
+            return Ok(false);
+        }
+        let read = self.read_ahead(file, lanes, feeds, job, source);
+
+        read.map_err(|error| of_source(job, source, error))
+    }
+
     /// Reads the next packet of `file`, the read of `source`, into the
     /// packets that wait. A converted packet's frame goes to its pass, and
-    /// the frames the pass gives back go to their packets. At the file's
-    /// end every pass ends, and gives back the frames it held
+    /// the frames the pass gives back go to their packets. A packet that
+    /// `feeds` feeds is fed. One the output does not keep then waits for
+    /// nothing. At the file's end every pass ends, and gives back the frames
+    /// it held. `false` there
     fn read_ahead(
         &mut self,
         file: &mut Reading<'_, '_, '_>,
         lanes: &mut Lanes,
+        feeds: &mut Feeds,
         job: &Mux,
         source: usize,
-    ) -> Result<(), MuxError> {
+    ) -> Result<bool, MuxError> {
         let Some((number, packet)) = file.next_packet(job, source)? else {
             self.check_the_read(file)?;
-            return self.end_passes();
+            self.end_passes()?;
+            return Ok(false);
         };
+        feeds.feed(number, &packet, true);
+        if feeds.only_feeds(number) {
+            return Ok(true);
+        }
         let counted = data_bytes(&packet);
         let converted = self.place_of(number);
-        let mut held = self.spare.pop().unwrap_or_default();
-        match converted {
+        let held = match converted {
             Some(place) => {
                 let removed = &self.tracks[place].removed_additions;
                 let mut without_frame = packet;
@@ -341,15 +379,24 @@ impl ConversionStage {
                 if keep_additions(&packet, removed, data, ranges) {
                     without_frame.additions = Additions::listed(data, ranges);
                 }
+                let bytes = data_bytes(&without_frame) as usize;
+                let mut held = self.spare.take(bytes).unwrap_or_default();
                 held.hold(&without_frame);
 
                 let track = &mut self.tracks[place];
                 track.give(&packet)?;
                 let placed = self.first_waiting + self.waiting.len() as u64;
                 track.awaited.push_back((track.given - 1, placed));
+
+                held
             }
-            None => held.hold(&packet),
-        }
+            None => {
+                let mut held = self.spare.take(counted as usize).unwrap_or_default();
+                held.hold(&packet);
+
+                held
+            }
+        };
         self.waiting.push_back(Waiting {
             number,
             packet: held,
@@ -358,16 +405,17 @@ impl ConversionStage {
             counted,
         });
         if !lanes.hold_outside(counted) {
-            return Err(self.held_too_much(lanes));
+            return Err(self.held_too_much(lanes, feeds));
         }
 
         // a frame given after a gap in the read is checked before the pass
         // gives any frame back
         self.check_the_read(file)?;
-        match converted {
-            Some(place) => self.take_frames_back(place),
-            None => Ok(()),
+        if let Some(place) = converted {
+            self.take_frames_back(place)?;
         }
+
+        Ok(true)
     }
 
     /// Takes what the read of `file` met so far. Fails where the read left
@@ -499,9 +547,7 @@ impl ConversionStage {
         self.first_waiting += 1;
         lanes.release_outside(head.counted);
         let gone = std::mem::replace(&mut self.given, head.packet);
-        if self.spare.len() < SPARE_BUFFERS {
-            self.spare.push(gone);
-        }
+        self.spare.keep(gone);
         if let Some(frame) = head.frame {
             self.given_frame = frame;
         }
@@ -516,11 +562,16 @@ impl ConversionStage {
 
     /// The failure of a read whose waiting packets and lanes hold more than
     /// the lanes' bound. It names the converted track whose frame the
-    /// oldest packet waits for
-    fn held_too_much(&self, lanes: &Lanes) -> MuxError {
+    /// oldest packet waits for, or else the encode the read feeds
+    fn held_too_much(&self, lanes: &Lanes, feeds: &Feeds) -> MuxError {
         let most = lanes.most_held_bytes() >> 20;
         let head = self.waiting.front().and_then(|head| head.converted);
         let waited_for = head.and_then(|place| self.tracks.get(place));
+        if let (None, Some(encode)) = (waited_for, feeds.first_label()) {
+            return MuxError::Failed(format!(
+                "more than {most} MiB of the source wait for the encode of {encode}"
+            ));
+        }
         let label = waited_for.map_or("", |track| track.label.as_str());
 
         MuxError::Failed(format!(
@@ -651,7 +702,7 @@ fn without_padding(codec_id: &[u8]) -> &[u8] {
 }
 
 /// `failure` of a pass
-fn failed(failure: Failure) -> MuxError {
+pub(super) fn failed(failure: Failure) -> MuxError {
     match failure {
         Failure::Cancelled => MuxError::Cancelled,
         Failure::Io(error) => error.into(),

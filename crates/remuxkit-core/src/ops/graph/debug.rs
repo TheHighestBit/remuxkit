@@ -53,6 +53,31 @@ impl fmt::Display for Node {
                     field(f, "mappings", mapping_lines(&conversion.mappings))?;
                 }
 
+                for encoding in mux.encodings() {
+                    let file = file_prefix(encoding.fed_source);
+                    field(
+                        f,
+                        "ffmpeg",
+                        [format!("fed track {file}{}", encoding.fed_number)],
+                    )?;
+                    let derived = encoding.derived.iter().map(|n| format!("track {n}"));
+                    field(f, "derived", derived)?;
+                    field(f, "args", self.encode_lines(&encoding.run.args))?;
+                    if let Some(rewrap) = &encoding.run.rewrap {
+                        field(f, "rewrap", self.encode_lines(rewrap))?;
+                    }
+                    if let Some(patch) = &encoding.gpu_stream_patch {
+                        field(f, "patch", gpu_stream_patch_lines(patch))?;
+                    }
+                    if let Some((rate, scale)) = encoding.ivf_rate {
+                        field(f, "ivf rate", [format!("{rate}/{scale}")])?;
+                    }
+                    if let Some(carry) = &encoding.carry {
+                        carry_fields(f, carry)?;
+                        field(f, "mappings", carry.mappings.iter().map(added_mapping_line))?;
+                    }
+                }
+
                 Ok(())
             }
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
@@ -401,12 +426,8 @@ pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
 /// mkvmerge and remuxkit's own muxer both remux
 pub(in crate::ops) fn engine(step: &Step) -> &'static str {
     match step {
-        Step::Mux(mux) if mux.tracks.iter().any(|track| track.conversion.is_some()) => {
-            "remuxkit, dolby_vision"
-        }
-        Step::Extract(_) | Step::Mux(_) | Step::EditInPlace(_) | Step::PatchGpuStream(_) => {
-            "remuxkit"
-        }
+        Step::Mux(mux) => mux_engine(mux),
+        Step::Extract(_) | Step::EditInPlace(_) | Step::PatchGpuStream(_) => "remuxkit",
         Step::ExtractThroughFfmpeg { .. }
         | Step::MeasureHdr10Plus(_)
         | Step::Bake(_)
@@ -422,25 +443,51 @@ pub(in crate::ops) fn engine(step: &Step) -> &'static str {
     }
 }
 
+/// The engine of `mux`: remuxkit, with dolby_vision where a track's frames
+/// are converted or carried, and ffmpeg where a track is encoded
+fn mux_engine(mux: &Mux) -> &'static str {
+    let converts = mux.tracks.iter().any(|track| track.conversion.is_some());
+    let carries = mux.encodings().any(|encoding| encoding.carry.is_some());
+    let encodes = mux.encodings().next().is_some();
+
+    match (converts || carries, encodes) {
+        (false, false) => "remuxkit",
+        (true, false) => "remuxkit, dolby_vision",
+        (false, true) => "remuxkit, ffmpeg",
+        (true, true) => "remuxkit, dolby_vision, ffmpeg",
+    }
+}
+
 /// `extract (ffmpeg)`: the step's title and its engine
 pub(in crate::ops) fn step_label(step: &Step) -> String {
     format!("{} ({})", step.info().title, engine(step))
 }
 
-/// What a mux writes, a line each: `tracks 1 3~ A:2` by the TrackNumbers
-/// in the output's order, with `~` after a track whose UID is drawn and
-/// `A:` ahead of a track of the first extra, then `title "Film"`, `no
+/// `A:` for a track of the first extra, and nothing for one of the input
+fn file_prefix(source: usize) -> String {
+    match source {
+        0 => String::new(),
+        source => format!("{}:", TrackRef::source_label(source)),
+    }
+}
+
+/// What a mux writes, a line each: `tracks 1 3~ A:2 2>1` by the
+/// TrackNumbers in the output's order, with `~` after a track whose UID is
+/// drawn, `A:` ahead of a track of the first extra, and `2>1` for the
+/// first track of the encode of track 2. Then come `title "Film"`, `no
 /// chapters`, `track 3: forced on, sync +250 ms, also to "sub.srt"` by the
 /// output's order, and `attachments: add "cover.png", keep 2`. A synced
 /// track that a reader of its own reads says `read by itself`
 pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
     let numbers = mux.tracks.iter().map(|track| {
-        let file = match track.source {
-            0 => String::new(),
-            source => format!("{}:", TrackRef::source_label(source)),
-        };
         let drawn = if track.drawn() { "~" } else { "" };
-        format!("{file}{}{drawn}", track.number)
+        match mux.sources.get(track.source) {
+            Some(Source::Encoded(encoding)) => {
+                let file = file_prefix(encoding.fed_source);
+                format!("{file}{}>{}{drawn}", encoding.fed_number, track.number)
+            }
+            _ => format!("{}{}{drawn}", file_prefix(track.source), track.number),
+        }
     });
     let numbers: Vec<String> = numbers.collect();
     let mut lines = vec![format!("tracks {}", numbers.join(" "))];

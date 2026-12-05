@@ -6,7 +6,7 @@ mod statistics;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
-use self::blocks::Block;
+pub(crate) use self::blocks::Block;
 use self::cues::{Cue, write_cues};
 use self::head::{
     Added, InfoFields, Kind, MILLISECOND, attached_file_start, default_duration, doc_type_version,
@@ -205,7 +205,7 @@ fn element_length(id: Id, data: &[u8]) -> u64 {
 }
 
 /// `nanos` in ticks of `scale` nanoseconds, rounded to the nearest
-fn ticks(nanos: u128, scale: u64) -> Option<u64> {
+pub(crate) fn ticks(nanos: u128, scale: u64) -> Option<u64> {
     // 64 bits hold 584 years, and their division is one instruction
     let small = u64::try_from(nanos).ok();
     if let Some(sum) = small.and_then(|nanos| nanos.checked_add(scale / 2)) {
@@ -219,7 +219,7 @@ fn ticks(nanos: u128, scale: u64) -> Option<u64> {
 
 /// A signed count of nanoseconds in ticks of `scale`, rounded to the
 /// nearest
-fn signed_ticks(nanos: i64, scale: u64) -> Option<i64> {
+pub(crate) fn signed_ticks(nanos: i64, scale: u64) -> Option<i64> {
     let size = ticks(u128::from(nanos.unsigned_abs()), scale)?;
     let size = i64::try_from(size).ok()?;
 
@@ -264,7 +264,11 @@ impl Track {
     fn of(added: Added) -> Track {
         let entry = added.entry.as_ref();
         Track {
-            kind: entry.map_or(Kind::Other, Kind::of),
+            kind: match entry {
+                Some(entry) => Kind::of(entry),
+                None if added.picture => Kind::Video,
+                None => Kind::Other,
+            },
             default_duration: entry.and_then(default_duration),
             entry: added.entry,
             uid: added.uid,
@@ -904,6 +908,13 @@ impl<W: Write + Seek> Muxer<W> {
         }
 
         let state = &mut self.tracks[index];
+        let reserved_picture = state.entry.is_none() && state.kind == Kind::Video;
+        if reserved_picture && Kind::of(&entry) != Kind::Video {
+            return Err(Error::Format(format!(
+                "track {} was kept for a picture, and its entry is no video track's",
+                track.get()
+            )));
+        }
         state.kind = Kind::of(&entry);
         state.default_duration = default_duration(&entry);
         state.entry = Some(entry);

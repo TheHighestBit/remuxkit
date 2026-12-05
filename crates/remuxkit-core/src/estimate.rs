@@ -5,7 +5,7 @@ use muxkit::encoding::unread_encoding;
 use crate::ops::mux;
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, TrackCommon};
-use crate::spec::{Destination, Encode, Intents, RemuxSpec, TrackRef};
+use crate::spec::{Destination, Encode, Intents, RemuxSpec, TrackRef, TrackSelection};
 
 /// Estimate of the output size
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -75,10 +75,15 @@ pub fn estimate(spec: &RemuxSpec, context: &PlanContext) -> Estimate {
 /// statistics count its frames as they are plain
 /// (`src/merge/packet.cpp:44-53`), and zlib stores a PGS track in a little
 /// over half of that [measured: 499 KB of 917 KB]. So the track grows by
-/// about half its size. A track of unknown size counts for nothing
+/// about half its size. A track of unknown size counts for nothing. An
+/// encoded track counts at the size of its encode (`encoded`)
 fn inflated<'a>(spec: &'a RemuxSpec, probes: &'a [MediaInfo]) -> impl Iterator<Item = u64> + 'a {
     let muxed = mux::muxes(spec, probes);
-    let kept = spec.tracks.iter().filter(move |_| muxed);
+    let encoded = |t: &TrackSelection| spec.transform(t.track_ref()).and_then(Intents::encode);
+    let kept = spec
+        .tracks
+        .iter()
+        .filter(move |t| muxed && encoded(t).is_none());
 
     kept.filter_map(move |selection| {
         let probe = probes.get(selection.source)?;

@@ -1660,8 +1660,7 @@ fn to_opus(track: TrackRef) -> TrackTransform {
     }
 }
 
-/// The English track moved by 40 ms. The copy moves no track's times, so
-/// a job with this transform goes through mkvmerge
+/// The English track moved by 40 ms, which the mux makes
 fn english_shifted() -> TrackTransform {
     let shift = TrackSync {
         shift_ms: 40,
@@ -1683,14 +1682,14 @@ fn audio_tracks(info: &probe::MediaInfo) -> Vec<(&str, Option<&str>)> {
 }
 
 #[tokio::test]
-async fn an_encoded_track_is_kept_and_extracted_on_both_routes() {
+async fn an_encoded_track_is_kept_and_extracted_beside_a_track_synced_or_not() {
     let Some(tools) = available().await else {
         return;
     };
 
-    // the copy runs ffmpeg itself. With a synced track, ffmpeg runs first
-    // and mkvmerge writes the container
-    let routes = [("copy", false, vec![0]), ("mkvmerge", true, vec![0, 1])];
+    // the mux feeds ffmpeg and writes the container in one step, and makes
+    // the sync of the other track there too
+    let routes = [("plain", false, vec![0]), ("synced", true, vec![0])];
     for (route, synced, steps) in routes {
         let dir = test_dir(&format!("encode-{route}"));
         // an English and a German AC-3
@@ -1767,14 +1766,14 @@ fn to_small_hevc(track: TrackRef) -> TrackTransform {
 }
 
 #[tokio::test]
-async fn an_encoded_video_track_is_kept_on_both_routes() {
+async fn an_encoded_video_track_is_kept_beside_a_track_synced_or_not() {
     let Some(tools) = available().await else {
         return;
     };
 
-    // the copy runs ffmpeg itself. With a synced track, ffmpeg runs first
-    // and mkvmerge writes the container
-    let routes = [("copy", false, vec![0]), ("mkvmerge", true, vec![0, 1])];
+    // the mux feeds ffmpeg and writes the container in one step, and makes
+    // the sync of the other track there too
+    let routes = [("plain", false, vec![0]), ("synced", true, vec![0])];
     for (route, synced, steps) in routes {
         let dir = test_dir(&format!("video-encode-{route}"));
         // 320 by 240 pixels of HEVC at 25 frames a second
@@ -1825,17 +1824,15 @@ async fn an_encoded_video_track_is_kept_on_both_routes() {
 }
 
 #[tokio::test]
-async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
+async fn a_derived_track_is_kept_beside_its_source_track_synced_or_not() {
     let Some(tools) = available().await else {
         return;
     };
 
-    // the copy names the track as it writes it. With a synced track,
-    // mkvmerge sets the name after ffmpeg has run
-    let routes: [(&str, bool, &[&str]); 2] = [
-        ("copy", false, &["encode"]),
-        ("mkvmerge", true, &["encode", "remux"]),
-    ];
+    // the mux names the track as it writes it, with the other track
+    // synced or not
+    let routes: [(&str, bool, &[&str]); 2] =
+        [("plain", false, &["encode"]), ("synced", true, &["encode"])];
     for (route, synced, expected_steps) in routes {
         let dir = test_dir(&format!("derived-{route}"));
         // an English and a German AC-3

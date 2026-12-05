@@ -314,7 +314,7 @@ fn a_base_layer_encode_runs_no_bake() {
     });
 
     let steps = steps(&compiled(&spec, &probe));
-    assert_eq!(steps[0], "encode (ffmpeg)");
+    assert_eq!(steps[0], "encode (remuxkit, dolby_vision, ffmpeg)");
     assert!(!steps.contains(&"bake (ffmpeg)".to_owned()));
 }
 

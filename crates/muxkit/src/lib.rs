@@ -46,7 +46,10 @@ pub use check::check;
 pub use check::{Checked, check_edited_positions, check_positions};
 pub use edit::{AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place};
 pub use entry::TrackEntry;
-pub use feed::{OneTrackMatroska, read_track_entry, write_feed_frame, write_feed_start};
+pub use feed::{
+    OneTrackMatroska, PacketFeed, read_track_entry, write_feed_frame, write_feed_start,
+};
+pub use flac::FlacTotals;
 pub use identify::identify;
 pub use identity::Identity;
 pub use muxer::{

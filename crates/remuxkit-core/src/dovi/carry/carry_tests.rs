@@ -78,7 +78,7 @@ fn top_and_bottom_offsets(nal: Nal) -> (u16, u16) {
 /// `carried.hevc` and `times.txt`. It converts no RPU, and the encode
 /// keeps the picture as it was. Its times file makes the stream
 /// mkvmerge's. A carry for mkvmerge fails on a stream of one frame
-pub(super) fn plain_carry(dir: &TempDir) -> Carry {
+pub(crate) fn plain_carry(dir: &TempDir) -> Carry {
     let at = |name: &str| dir.path().join(name);
     Carry {
         source: at("source.mkv"),
@@ -814,7 +814,7 @@ fn a_time_reads_as_a_clock() {
 
 /// The time of each block of the HEVC track of `file` in nanoseconds,
 /// the earliest first
-pub(super) fn block_times(file: &Path) -> Vec<u64> {
+pub(crate) fn block_times(file: &Path) -> Vec<u64> {
     let mut source = Source::open(file, None).unwrap();
     let tick = source.timestamp_scale();
     let mut times = Vec::new();
@@ -891,7 +891,7 @@ fn reading_pass(input: PathBuf) -> Conversion {
 
 /// Writes the RPUs and the HDR10+ metadata of the Matroska file `input`
 /// of `dir` into `dir`, as `<name>.rpu.bin` and `<name>.json`
-pub(super) fn extract_metadata(dir: &Path, input: &str, name: &str) {
+pub(crate) fn extract_metadata(dir: &Path, input: &str, name: &str) {
     let conversion = Conversion {
         rpu_out: Some(dir.join(format!("{name}.rpu.bin"))),
         hdr10plus_out: Some(dir.join(format!("{name}.json"))),

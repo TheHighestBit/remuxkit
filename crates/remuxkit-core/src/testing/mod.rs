@@ -853,6 +853,20 @@ pub fn mp4_pass_facts() -> Mp4Facts {
 }
 
 /// What remuxkit's MP4 reader says of an HEVC or AV1 video track it times
+/// from 0, and serves for its extraction and for the pass. The track's
+/// edit list starts the media after its first frame. So the reader refuses
+/// the carry to an encode that reads the file itself. The bake keeps
+/// `mp4_extraction_facts`'s refusal
+pub fn mp4_cut_facts() -> Mp4Facts {
+    let cut = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
+
+    Mp4Facts {
+        carry: Mp4Answer::Refused(cut),
+        ..mp4_pass_facts()
+    }
+}
+
+/// What remuxkit's MP4 reader says of an HEVC or AV1 video track it times
 /// from 0, and serves for its extraction, the pass and the carry. The bake
 /// keeps `mp4_extraction_facts`'s refusal
 pub fn mp4_carry_facts() -> Mp4Facts {

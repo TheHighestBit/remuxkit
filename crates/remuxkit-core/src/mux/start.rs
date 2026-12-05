@@ -5,20 +5,25 @@ use std::time::Duration;
 
 use muxkit::ebml::children;
 use muxkit::encoding::{ContentEncoding, unread_encoding};
-use muxkit::{DocType, Head, MatroskaFile, MuxerOptions, Tags, TimestampScale, id};
+use muxkit::{DocType, Head, MatroskaFile, MuxerOptions, Tags, TimestampScale, TrackEntry, id};
 
 use super::attachments::attachments;
+use super::feed::fed_entry;
 use super::mp4;
 use super::piped::PipedFile;
-use super::reading::{Given, ReadBy, Reader, Reading, reader_of};
+use super::reading::{Given, ReadBy, Reader, Reading, fed_by, reader_of};
 use super::sync::{SyncedPackets, stretched_nanos};
 use super::tap::Tap;
 use super::{How, Input, Mux, MuxError, MuxedTrack, T35_BLOCK_ADD_ID, Written, of_source};
 use crate::extract::subtitle_blocks_counted;
+use crate::probe::TrackKind;
 use crate::spec::Edit;
 
 /// The CodecID of a track of DVD subtitle pictures
 const VOBSUB_CODEC_ID: &[u8] = b"S_VOBSUB";
+
+/// The CodecID of an Opus track
+const OPUS_CODEC_ID: &[u8] = b"A_OPUS";
 
 /// A track the output keeps, as the mux of its packets needs it
 pub(super) struct Kept<'a> {
@@ -52,7 +57,10 @@ fn of_entry(track: &MuxedTrack, error: muxkit::Error) -> MuxError {
 /// What the tags, the chapters and the entries of `source` name its kept
 /// tracks by, each with the TrackUID the output gives that track
 fn named_tracks(job: &Mux, source: usize) -> Vec<(u64, u64)> {
-    let of_source = job.tracks.iter().filter(|track| track.source == source);
+    let of_source = job
+        .tracks
+        .iter()
+        .filter(|track| job.takes_from(track, source));
 
     of_source
         .filter_map(|track| Some((track.named?, track.uid)))
@@ -70,10 +78,15 @@ fn named_by(job: &Mux, reader: &Reader<'_, '_, '_>) -> Vec<(u64, u64)> {
     let of_source = job
         .tracks
         .iter()
-        .filter(|track| track.source == reader.source);
+        .filter(|track| job.takes_from(track, reader.source));
+    // an encode's track takes the place of the track it is fed
+    let in_its_file = |track: &MuxedTrack| match job.encoding(track.source) {
+        Some(encoding) => encoding.fed_number,
+        None => track.number,
+    };
 
     of_source
-        .filter_map(|track| Some((file.uid_in_stream(track.number)?, track.uid)))
+        .filter_map(|track| Some((file.uid_in_stream(in_its_file(track))?, track.uid)))
         .collect()
 }
 
@@ -104,7 +117,9 @@ pub(super) fn start<'a, 'w, 'p>(
                 // ffmpeg's stream counts in milliseconds, whatever the
                 // file counts in
                 Some(Reading::Piped(file)) => (file.info().title.clone(), None),
-                Some(Reading::Mp4(_) | Reading::OneTrack(_)) | None => return Err(no_input()),
+                Some(Reading::Mp4(_) | Reading::OneTrack(_) | Reading::Encoded(_)) | None => {
+                    return Err(no_input());
+                }
             }
         }
         Input::Unread => (None, None),
@@ -140,10 +155,21 @@ pub(super) fn start<'a, 'w, 'p>(
             .filter(|(place, _)| reader_of(job, *place) == read_by)
             .map(|(_, track)| track)
             .collect();
-        let numbers: Vec<u64> = own.iter().map(|track| track.number).collect();
+        let mut numbers: Vec<u64> = own.iter().map(|track| track.number).collect();
+        // a fed track is read whether the output keeps it or not
+        let fed = fed_by(job, read_by.0, read_by.1);
+        numbers.extend(fed.iter().map(|(number, _)| number));
         file.read_tracks(&numbers);
         let mut as_stored = Vec::new();
         for (number, reason) in file.refused_encodings() {
+            // ffmpeg is fed the frames as the reader gives them
+            if let Some((_, encode)) = fed.iter().find(|(fed, _)| *fed == number) {
+                let label = job.encoding(*encode).map_or("", |e| e.run.label.as_str());
+                return Err(MuxError::Failed(format!(
+                    "{label} is stored with a compression that remuxkit does not undo, so it cannot be \
+                     encoded"
+                )));
+            }
             let planned = own.iter().find(|t| t.number == number);
             let Some(track) = planned else {
                 continue;
@@ -183,11 +209,59 @@ pub(super) fn start<'a, 'w, 'p>(
     }
 
     let mut tracks = Vec::with_capacity(job.tracks.len());
-    for (place, track) in job.tracks.iter().enumerate() {
-        let of_track = |reader: &Reader| (reader.source, reader.read_by) == reader_of(job, place);
+    for (track_place, track) in job.tracks.iter().enumerate() {
+        let of_track =
+            |reader: &Reader| (reader.source, reader.read_by) == reader_of(job, track_place);
         let gone = || MuxError::Failed(format!("the source no longer has track {}", track.label));
         let place = readers.iter().position(of_track).ok_or_else(gone)?;
         let lane = readers[place].lanes.lane_of(track.sync);
+        // the entry of an encode's track comes with ffmpeg's, into the room
+        // the head keeps for it
+        let fed = match &readers[place].file {
+            Reading::Encoded(read) => {
+                let number = job
+                    .encoding(track.source)
+                    .map(|encoding| encoding.fed_number);
+                let entry =
+                    number.and_then(|number| fed_entry(&readers[read.fed_reader].file, number));
+                Some(entry.map(|(entry, _)| entry).ok_or_else(gone)?)
+            }
+            _ => None,
+        };
+        if let (Reading::Encoded(read), Some(fed)) = (&mut readers[place].file, fed) {
+            let picture = job.encoding(track.source).map(|encoding| encoding.run.kind);
+            let picture = picture == Some(TrackKind::Video);
+            let rooms = read.rooms(picture, &fed)?;
+            let room = rooms
+                .iter()
+                .find(|(at, _)| *at == track_place)
+                .map(|(_, room)| *room);
+            let room = room.unwrap_or_default();
+            let number = head.reserve_track(room, Some(track.uid), picture);
+            let number = number.map_err(|error| of_entry(track, error))?;
+            if head.track_uid(number) != Some(track.uid) {
+                return Err(MuxError::Failed(format!(
+                    "track {} does not have the TrackUID it had when the job was planned",
+                    track.label
+                )));
+            }
+            read.number_track(track_place, number.get());
+            tracks.push(Kept {
+                planned: track,
+                reader: place,
+                lane,
+                synced: track.sync.map(SyncedPackets::new),
+                written: Written {
+                    number,
+                    label: track.label.clone(),
+                    unmapped_t35: false,
+                    entry: TrackEntry::from_source(&[])?,
+                    given: Given::default(),
+                    tap: None,
+                },
+            });
+            continue;
+        }
         let reader = &readers[place];
         // a WebM file's entries do not say what the BlockMores of
         // BlockAddID 4 hold, and a reader of one does not ask
@@ -201,6 +275,7 @@ pub(super) fn start<'a, 'w, 'p>(
             Reading::Mp4(of_track) => of_track.entry().clone(),
             Reading::Piped(file) => file.entry(track.number).cloned().ok_or_else(gone)?,
             Reading::OneTrack(file) => file.entry().clone(),
+            Reading::Encoded(_) => return Err(gone()),
         };
         // a converted track's packets hold the frames of its pass, under
         // the entry the conversion makes
@@ -263,10 +338,11 @@ pub(super) fn start<'a, 'w, 'p>(
         }
         let unmapped_t35 = from_webm && !job.webm && !entry.maps_block_add_id(T35_BLOCK_ADD_ID);
         let codec_id = entry.child(id::CODEC_ID).unwrap_or_default();
-        let vobsub = codec_id.strip_suffix(b"\0").unwrap_or(codec_id) == VOBSUB_CODEC_ID;
-        let synced = track.sync.map(|sync| match vobsub {
-            true => SyncedPackets::of_vobsub(sync),
-            false => SyncedPackets::new(sync),
+        let codec_id = codec_id.strip_suffix(b"\0").unwrap_or(codec_id);
+        let synced = track.sync.map(|sync| match codec_id {
+            VOBSUB_CODEC_ID => SyncedPackets::of_vobsub(sync),
+            OPUS_CODEC_ID => SyncedPackets::of_opus(sync),
+            _ => SyncedPackets::new(sync),
         });
         tracks.push(Kept {
             planned: track,

@@ -58,7 +58,7 @@ fn attached_file(name: &str, media_type: &str, uid: u64, data: &[u8]) -> Element
 }
 
 /// ContentEncodings of one compression of `algorithm` over the frames
-fn compressed(algorithm: u64) -> Element {
+pub(super) fn compressed(algorithm: u64) -> Element {
     let encoding = vec![
         Element::uint(id::CONTENT_ENCODING_SCOPE, 1),
         Element::Master(

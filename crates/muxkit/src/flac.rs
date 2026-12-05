@@ -36,7 +36,7 @@ pub(super) fn is_flac(fields: &[Child]) -> bool {
 /// What the frames of a FLAC track add up to. An encoder that writes to a
 /// pipe cannot go back to put these into the STREAMINFO it wrote first
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct FlacTotals {
+pub struct FlacTotals {
     samples: u64,
     /// The shortest and the longest frame, in bytes
     frame_sizes: Option<(usize, usize)>,
@@ -45,7 +45,7 @@ pub(super) struct FlacTotals {
 impl FlacTotals {
     /// Counts `frame`, one FLAC frame as a block holds it. Returns how
     /// long the frame lasts when its header gives its sample rate
-    pub(super) fn add(&mut self, frame: &[u8]) -> Result<Option<Duration>, Error> {
+    pub fn add(&mut self, frame: &[u8]) -> Result<Option<Duration>, Error> {
         let samples = block_size(frame)
             .ok_or_else(|| Error::Format("a FLAC frame's header cannot be read".to_owned()))?;
         self.samples += u64::from(samples);
@@ -59,7 +59,7 @@ impl FlacTotals {
 
     /// `codec_private` with the totals in its STREAMINFO. The MD5 of the
     /// samples stays zero. A STREAMINFO reads a zero MD5 as unknown
-    pub(super) fn finished_codec_private(&self, codec_private: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn finished_codec_private(&self, codec_private: &[u8]) -> Result<Vec<u8>, Error> {
         let is_stream_info = codec_private.starts_with(STREAM_MARKER)
             && codec_private.len() >= STREAM_INFO_END
             && codec_private[STREAM_MARKER.len()] & 0x7F == 0;

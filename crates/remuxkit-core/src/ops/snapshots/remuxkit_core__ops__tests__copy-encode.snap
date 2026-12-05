@@ -1,5 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/mod.rs
-expression: render(&graph)
----
-encode (ffmpeg): in.mkv -> out.mkv · tracks 1 2:1 3 4 · fed 2: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f matroska pipe:1 -map 0:0 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f flac file:in.flac

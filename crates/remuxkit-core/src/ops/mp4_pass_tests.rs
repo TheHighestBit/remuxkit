@@ -1,13 +1,16 @@
 use std::path::Path;
+use std::slice::from_ref;
 
 use super::tests::render;
-use super::{Step, compile, graph, remux};
+use super::video_encode_tests::kept_by_mkvmerge;
+use super::{Step, compile, fed_by_the_mux, graph, probe_as_the_job_reads, remux};
+use crate::changes::changes;
 use crate::dovi::{Conversion, StreamFormat};
 use crate::job::Divergence;
 use crate::mp4::{CarryEditRefusal, SampleCountMismatch};
 use crate::probe::{
-    DvProfile, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer, Mp4Facts, Mp4Refusal,
-    ProjectionPose, Track, TrackHeader, TrackKind, VideoTrack,
+    DvProfile, FragmentedTrack, HdrFormat, MediaInfo, MkvmergeMislabel, Mp4Answer, Mp4Facts,
+    Mp4Refusal, ProjectionPose, Track, TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents,
@@ -17,7 +20,7 @@ use crate::testing::{
     as_av1_track, audio, dolby_vision_7, info, mp4_extraction_facts, plan_context, video,
     wide_pq_dolby_vision, x265_encode,
 };
-use crate::warnings::{Warning, warnings};
+use crate::warnings::{MetadataLossCause, Warning, warnings};
 
 const MP4_FORMAT: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
@@ -461,7 +464,9 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     assert_eq!(validated(&spec, &pq), Err(vec![refused]));
     assert_eq!(offered(&pq), None);
 
-    // the carry across an encode, refused by the reader
+    // the carry across an encode, refused by the reader in a job mkvmerge
+    // writes. The mux feeds the reader's frames to the encode, and the
+    // refusal does not stand in its job
     let encoded = VideoIntents {
         encode: Some(x265_encode()),
         ..to_target(DvTarget::Profile81)
@@ -471,12 +476,198 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     let cut = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
     facts.carry = Mp4Answer::Refused(cut);
     let spec = converting(&refused, encoded);
-    let errors = validated(&spec, &refused).unwrap_err();
+    let errors = validated(&spec, &kept_by_mkvmerge(&refused)).unwrap_err();
     let not_carried = SpecError::TransformMp4CarryRefused {
         track: VIDEO,
         refusal: cut,
     };
     assert!(errors.contains(&not_carried), "{errors:?}");
+    let errors = validated(&spec, &refused).err().unwrap_or_default();
+    assert!(!errors.contains(&not_carried), "{errors:?}");
+}
+
+/// `probe` as the probe gives a fragmented file: the reader's facts of
+/// each track apart, under its track_ID
+fn fragmented(probe: &MediaInfo) -> MediaInfo {
+    let mut probe = probe.clone();
+    probe.container.mp4_fragmented = true;
+    for track in &mut probe.tracks {
+        let common = track.common_mut().unwrap();
+        let track_id = common.number.take().unwrap() as u32;
+        let facts = common.mp4.take().unwrap();
+        common.fragmented = Some(FragmentedTrack {
+            track_id,
+            codec_id: None,
+            facts,
+        });
+    }
+
+    probe
+}
+
+/// `probe` with its audio, track 1, left to mkvmerge. The muxer takes no
+/// track without a TrackNumber or a fragmented file's track_ID
+fn audio_left_to_mkvmerge(probe: &MediaInfo) -> MediaInfo {
+    let mut probe = kept_by_mkvmerge(probe);
+    probe.tracks[1].common_mut().unwrap().fragmented = None;
+
+    probe
+}
+
+/// The carry's refusals of an MP4 track's edit list do not stand where the
+/// mux feeds the track to its encode: ffmpeg encodes the frames the reader
+/// gives, at the reader's times. Neither validate's refusal of a change
+/// across the encode, nor the warning of a plain encode's loss, nor the
+/// CHANGES lines of the loss, which are those of a track the reader serves.
+/// They stand where the mux does not feed the track: in a job mkvmerge
+/// keeps, and for a picture encode that is only extracted. The refusal of a
+/// fragmented file stands in each. The probe reads no RPU of such a file's
+/// track, which the carry would need
+#[test]
+fn the_carrys_refusals_of_an_edit_list_stand_only_where_the_mux_does_not_feed_the_track() {
+    let audio_track = TrackRef::input(1);
+    let carried_by = |carry: Mp4Answer| {
+        let p81 = DvProfile::P8 { compat_id: 1 };
+        let mut probe = mp4_of(
+            vec![wide_pq_dolby_vision(0, p81, 8, None), audio(1)],
+            &[0, 0],
+        );
+        video_mut(&mut probe).common.mp4.as_mut().unwrap().carry = carry;
+        probe
+    };
+    let served = carried_by(Mp4Answer::Served);
+    let lines = |spec: &RemuxSpec, probe: &MediaInfo| changes(spec, &plan_context(probe));
+    let errors = |spec: &RemuxSpec, probe: &MediaInfo| {
+        spec.validate(&plan_context(probe))
+            .err()
+            .unwrap_or_default()
+    };
+    let lost = |spec: &RemuxSpec, probe: &MediaInfo| {
+        let found = warnings(spec, &plan_context(probe)).into_iter();
+        let causes = found.filter_map(|warning| match warning {
+            Warning::DynamicMetadataLost { cause, .. } => Some(cause),
+            _ => None,
+        });
+        causes.collect::<Vec<_>>()
+    };
+    let cropped = VideoIntents {
+        encode: Some(x265_encode()),
+        dolby_vision: Some(DolbyVision {
+            active_area: Some(ActiveArea::Crop),
+            ..DolbyVision::default()
+        }),
+        ..VideoIntents::default()
+    };
+    let plain = VideoIntents {
+        encode: Some(x265_encode()),
+        ..VideoIntents::default()
+    };
+
+    let edits = [
+        CarryEditRefusal::EmptyEdit,
+        CarryEditRefusal::MovedStart,
+        CarryEditRefusal::TrimmedEnd,
+    ];
+    let mut cases: Vec<(Mp4Refusal, MediaInfo)> = (edits.into_iter())
+        .map(|edit| {
+            let refusal = Mp4Refusal::CarryEdit(edit);
+            (refusal, carried_by(Mp4Answer::Refused(refusal)))
+        })
+        .collect();
+    cases.push((Mp4Refusal::Fragmented, fragmented(&served)));
+    for (refusal, probe) in cases {
+        let stands_fed = refusal == Mp4Refusal::Fragmented;
+        let not_carried = SpecError::TransformMp4CarryRefused {
+            track: VIDEO,
+            refusal,
+        };
+        // a fragmented file's track is refused the pass first, for the
+        // same reason
+        let not_passed = SpecError::TransformMp4Refused {
+            track: VIDEO,
+            refusal,
+        };
+        let refused =
+            |errors: &[SpecError]| errors.contains(&not_carried) || errors.contains(&not_passed);
+        let warned = vec![MetadataLossCause::Mp4CarryRefused(refusal)];
+
+        // fed by the mux
+        let spec = converting(&probe, cropped.clone());
+        assert!(fed_by_the_mux(&spec, from_ref(&probe), VIDEO), "{refusal}");
+        let errors_fed = errors(&spec, &probe);
+        let refused_fed = refused(&errors_fed);
+        assert_eq!(refused_fed, stands_fed, "{refusal}: {errors_fed:?}");
+        let plain_job = converting(&probe, plain.clone());
+        let lost_fed = lost(&plain_job, &probe);
+        let expected = if stands_fed { &warned[..] } else { &[] };
+        assert_eq!(lost_fed, expected, "{refusal}");
+        let as_served = lines(&plain_job, &probe) == lines(&plain_job, &served);
+        assert_eq!(as_served, !stands_fed, "{refusal}");
+
+        // a job mkvmerge keeps
+        let kept = audio_left_to_mkvmerge(&probe);
+        assert!(!fed_by_the_mux(&spec, from_ref(&kept), VIDEO), "{refusal}");
+        assert!(refused(&errors(&spec, &kept)), "{refusal}");
+        assert_eq!(lost(&converting(&kept, plain.clone()), &kept), warned);
+        let kept_served = kept_by_mkvmerge(&served);
+        assert_ne!(lines(&plain_job, &kept), lines(&plain_job, &kept_served));
+
+        // a picture encode only extracted
+        let mut extracted = converting(&probe, cropped.clone());
+        extracted.select_tracks(&[audio_track]).unwrap();
+        extracted.extracts = vec![Extraction::track(VIDEO, "out.hevc")];
+        let fed = fed_by_the_mux(&extracted, from_ref(&probe), VIDEO);
+        assert!(!fed, "{refusal}");
+        let errors = errors(&extracted, &probe);
+        assert!(refused(&errors), "{refusal}: {errors:?}");
+    }
+}
+
+/// A front end asks the probe of an MP4 video as the job reads the file,
+/// so its carry's answer is the one validate gives the job. The video's
+/// edit list cuts its start. The mux feeds the video to an encode, so the
+/// cut is served for the carry, whether the encode is set in the job or
+/// only given. Without an encode, whether none is set or the one set is
+/// taken off, and in a job mkvmerge keeps, the probe's refusal stands. The
+/// audio beside it keeps its answers
+#[test]
+fn a_front_end_reads_an_mp4_video_as_the_job_reads_it() {
+    let cut = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
+    let p81 = DvProfile::P8 { compat_id: 1 };
+    let mut probe = mp4_of(
+        vec![wide_pq_dolby_vision(0, p81, 8, None), audio(1)],
+        &[0, 0],
+    );
+    video_mut(&mut probe).common.mp4.as_mut().unwrap().carry = Mp4Answer::Refused(cut);
+    let kept = kept_by_mkvmerge(&probe);
+    let encoded = VideoIntents {
+        encode: Some(x265_encode()),
+        ..VideoIntents::default()
+    };
+    let given = Intents::Video(encoded.clone());
+    let plain = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+    let encoding = converting(&probe, encoded);
+    let answers = |spec: &RemuxSpec, probe: &MediaInfo, intents: Option<&Intents>| {
+        let context = plan_context(probe);
+        let read = probe_as_the_job_reads(spec, &context, VIDEO, intents).unwrap();
+        let answer = |id: u64| read.track(id).and_then(|(_, common)| common.mp4);
+        (answer(0).map(|facts| facts.carry), answer(1))
+    };
+    let audio_facts = probe.tracks[1].common().unwrap().mp4;
+
+    let served = (Some(Mp4Answer::Served), audio_facts);
+    let refused = (Some(Mp4Answer::Refused(cut)), audio_facts);
+    assert_eq!(answers(&plain, &probe, Some(&given)), served);
+    assert_eq!(
+        answers(&encoding, &probe, encoding.transform(VIDEO)),
+        served
+    );
+    assert_eq!(answers(&plain, &probe, plain.transform(VIDEO)), refused);
+    assert_eq!(answers(&encoding, &probe, None), refused);
+    assert_eq!(
+        answers(&encoding, &kept, encoding.transform(VIDEO)),
+        refused
+    );
 }
 
 /// An MP4 file of a profile 8.1 video whose picture can be measured for

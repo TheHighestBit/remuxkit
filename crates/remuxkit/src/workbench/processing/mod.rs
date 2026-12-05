@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -9,6 +10,7 @@ use iced::widget::{
 };
 use iced::{Center, Fill, Right, Shrink};
 use remuxkit_core::changes::dolby_vision_change;
+use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
@@ -164,14 +166,16 @@ pub enum Luminance {
     Fall,
 }
 
-/// The track's intents with `edit` applied to `current`. `files` holds
+/// The track's intents with `edit` applied to `current`. `reads` gives
+/// the probe of the track's file as the job reads it once the track takes
+/// the video intents it is given (`probe_as_the_job_reads`). `files` holds
 /// what each picked file was read to hold. An encode switched on starts on
 /// `starts_on`. `into_webm` says whether the output is a WebM file that
 /// keeps the track
-pub(super) fn edited(
+pub(super) fn edited<'p>(
     current: Option<&Intents>,
     track: TrackRef,
-    probe: &MediaInfo,
+    reads: &dyn Fn(&VideoIntents) -> Option<Cow<'p, MediaInfo>>,
     files: &HdrMetadataFiles,
     edit: VideoEdit,
     starts_on: &EncodeOnPick,
@@ -181,6 +185,10 @@ pub(super) fn edited(
         .and_then(Intents::video)
         .cloned()
         .unwrap_or_default();
+    let Some(probe) = reads(&video) else {
+        return Intents::Video(video);
+    };
+    let probe = &*probe;
     let Some(probed) = probe.video(track.id) else {
         return Intents::Video(video);
     };
@@ -385,12 +393,15 @@ pub(super) fn edited(
     // a bake that starts on an MP4 track the carry refuses lets the
     // metadata change again. The Dolby Vision set then follows the encode
     // as it follows a new one
-    let allowed = encode_allows_metadata_changes(probed, Some(&video), &probe.container);
+    let edited = reads(&video);
+    let read = (edited.as_deref()).and_then(|probe| Some((probe.video(track.id)?, probe)));
+    let (probed_now, probe_now) = read.unwrap_or((probed, probe));
+    let allowed = encode_allows_metadata_changes(probed_now, Some(&video), &probe_now.container);
     let reopens_metadata = !allowed_before && allowed;
     match_dolby_vision_to_encode(
         &mut video,
-        probed,
-        &probe.container,
+        probed_now,
+        &probe_now.container,
         files,
         starts_encode || restarts_codec || reopens_metadata,
         into_webm,
@@ -796,6 +807,7 @@ pub fn processing<'a>(
         kept_in_webm: &edits.kept_in_webm,
         tracks: &tracks,
         sources,
+        context,
         files,
         crop_detections,
         encode_on,
@@ -1329,6 +1341,9 @@ struct SectionInputs<'a, 's> {
     /// The tracks in the pane's scope
     tracks: &'s [TrackRef],
     sources: &'s [MediaInfo],
+    /// The sources and the files, for the MP4 answers of a track as the
+    /// job reads its file (`probe_as_the_job_reads`)
+    context: &'s PlanContext,
     files: &'a HdrMetadataFiles,
     crop_detections: &'s HashMap<TrackRef, CropDetection>,
     /// The survey's devices and the GPU picked for each encoder. The encode
@@ -1351,6 +1366,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         kept_in_webm,
         tracks,
         sources,
+        context,
         files,
         crop_detections,
         encode_on,
@@ -1369,7 +1385,9 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
     Some(match offer {
         offer @ Offer::DolbyVision { .. } => {
             let track = track?;
-            let (probe, probed) = probed(track)?;
+            let read = probe_as_the_job_reads(spec, context, track, intents)?;
+            let probe = &*read;
+            let probed = probe.video(track.id)?;
             let into_webm = kept_in_webm.contains(&track);
             let takes_rpus = output_takes_written_rpus(probed, video, into_webm);
             let rpu_sources = rpu_sources(&offer, hdr10plus_present(track, probe), takes_rpus);
@@ -1407,15 +1425,16 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             measurable,
         } => {
             let track = track?;
-            let (probe, probed) = probed(track)?;
-            if !encode_allows_metadata_changes(probed, video, &probe.container) {
+            let read = probe_as_the_job_reads(spec, context, track, intents)?;
+            let probed = read.video(track.id)?;
+            if !encode_allows_metadata_changes(probed, video, &read.container) {
                 return None;
             }
 
             let facts = hdr10plus::Facts {
                 present,
                 measurable,
-                carried: carries_hdr10plus(probed, video, &probe.container),
+                carried: carries_hdr10plus(probed, video, &read.container),
             };
             let pill = metadata_pill(
                 focus,
@@ -1536,9 +1555,76 @@ mod tests {
     use remuxkit_core::spec::{Extraction, TrackTransform, VideoEncoder};
     use remuxkit_core::testing::{
         as_av1_track, brighter_fel, dolby_vision_7, green_mile_in_av1, green_mile_in_ivf, hdr10,
-        info, matroska_info, mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_pass_facts,
-        wide_pq_dolby_vision,
+        info, matroska_info, mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_cut_facts,
+        mp4_pass_facts, wide_pq_dolby_vision, x265_encode,
     };
+
+    /// The Dolby Vision and HDR10+ sections of an MP4 video beside its
+    /// encode show where the mux feeds the video to the encode. The video's
+    /// edit list cuts its start, which the carry refuses only to ffmpeg's
+    /// own read of the file, as validate answers. Where mkvmerge keeps the
+    /// job, the carry stays refused, and the pane leaves the sections out
+    #[test]
+    fn the_metadata_sections_show_beside_an_encode_the_mux_feeds() {
+        for numbered in [true, false] {
+            let p81 = DvProfile::P8 { compat_id: 1 };
+            let mut video = wide_pq_dolby_vision(0, p81, 8, None);
+            if let Track::Video(video) = &mut video {
+                video.common.mp4 = Some(mp4_cut_facts());
+                video.common.number = numbered.then_some(1);
+                video.bitstream = Some(BitstreamInfo {
+                    dv_rpu: true,
+                    hdr10plus: true,
+                    hdr10plus_version: Some(1),
+                    ..BitstreamInfo::default()
+                });
+            }
+            let mut probe = info(vec![video]);
+            probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+            let context = PlanContext {
+                sources: vec![probe],
+                ..PlanContext::default()
+            };
+            let probe = &context.sources[0];
+            let mut spec = RemuxSpec::keeping_all(probe, "in.mp4", "out.mkv");
+            let encode = Some(x265_encode());
+            spec.transforms = vec![TrackTransform {
+                track: track(),
+                intents: Intents::Video(VideoIntents {
+                    encode,
+                    ..VideoIntents::default()
+                }),
+            }];
+
+            let pane = Pane::new(Scope::Track(track()));
+            let gpus = std::collections::BTreeMap::new();
+            let (detections, focus) = (HashMap::new(), Focus::default());
+            let inputs = SectionInputs {
+                pane: &pane,
+                spec: &spec,
+                kept_in_webm: &[],
+                tracks: &[track()],
+                sources: &context.sources,
+                context: &context,
+                files: &context.files,
+                crop_detections: &detections,
+                encode_on: EncodeOnFacts {
+                    devices: None,
+                    encode_gpus: &gpus,
+                    starts_on: VideoEncoder::Cpu,
+                },
+                focus: &focus,
+            };
+            let metadata = |offer: &Offer| {
+                matches!(offer, Offer::DolbyVision { .. } | Offer::Hdr10Plus { .. })
+            };
+            let sections = offers(track(), probe).into_iter().filter(metadata);
+            let shown: Vec<bool> = sections
+                .map(|offer| widget(inputs, offer).is_some())
+                .collect();
+            assert_eq!(shown, [numbered, numbered], "{numbered}");
+        }
+    }
 
     /// A Matroska file holding the profile 7 FEL track
     fn probe() -> MediaInfo {
@@ -1570,7 +1656,7 @@ mod tests {
         match edited(
             current.as_ref(),
             track(),
-            probe,
+            &|_| Some(Cow::Borrowed(probe)),
             files,
             edit,
             &EncodeOnPick::CPU,
@@ -2492,7 +2578,8 @@ mod tests {
         let switched = |into_webm| {
             let on = VideoEdit::DolbyVision(true);
             let cpu = &EncodeOnPick::CPU;
-            match edited(None, track(), &probe, &none, on, cpu, into_webm) {
+            let reads = |_: &VideoIntents| Some(Cow::Borrowed(&probe));
+            match edited(None, track(), &reads, &none, on, cpu, into_webm) {
                 Intents::Video(video) => video,
                 other => panic!("a video track keeps its kind: {other:?}"),
             }

@@ -10,7 +10,7 @@ use super::mp4_carry_tests::{AUDIO, PRIMING_NANOS, carries, losses, picked_steps
 use super::mp4_pass_tests::{VIDEO, mp4_of, values};
 use super::source_of_encode::source_of_encode;
 use super::tests::{run_clean, whole_job_tools};
-use super::video_encode_tests::flac_audio;
+use super::video_encode_tests::{flac_audio, kept_by_mkvmerge};
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{Carry, Mp4SourceClock, StreamFormat};
 use crate::fel::bake::Bake;
@@ -22,8 +22,8 @@ use crate::probe::{
 };
 use crate::spec::{
     DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, Offer, Preset, RemuxSpec,
-    SpecError, TrackTransform, VideoEncode, VideoIntents, X265Preset, bake_measures_hdr10plus,
-    offers,
+    SpecError, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
+    bake_measures_hdr10plus, offers,
 };
 use crate::testing::{Mp4EditShapes, ffmpeg_to_file, plan_context, run_mkvmerge, x265_encode};
 use crate::warnings::{DynamicMetadata, MetadataLossCause, Warning, warnings};
@@ -226,7 +226,8 @@ fn an_mp4_mel_is_not_baked() {
     let spec = baking_mp4(&mel, DvTarget::Profile81, None);
     assert_eq!(spec.validate(&plan_context(&mel)), Ok(()));
     let steps = steps(&compiled(&spec, &mel));
-    assert_eq!(steps[0], "encode (ffmpeg)");
+    // the mux feeds the encode and carries the RPUs
+    assert_eq!(steps[0], "encode (remuxkit, dolby_vision, ffmpeg)");
     assert!(!steps.contains(&"bake (ffmpeg)".to_owned()), "{steps:?}");
 
     let mut composed = spec;
@@ -268,8 +269,11 @@ fn a_bake_asked_of_an_mp4_track_without_its_layers_names_the_readers_reason() {
 /// ffmpeg's encode would not keep the times of a track behind an empty
 /// edit, so the reader refuses it the carry. The bake reads the track
 /// through the reader, so its carry takes the track's RPUs, and verify
-/// counts the bake's frames. The encode of the base layer keeps today's
-/// drop
+/// counts the bake's frames. In a job mkvmerge writes, the encode of the
+/// base layer drops the metadata, as ffmpeg's own read of the file would
+/// not keep the reader's times. The mux feeds the base layer's encode as
+/// the reader reads it, which carries the RPUs of profile 7: they ask for a
+/// target, as out of Matroska
 #[test]
 fn the_bake_of_an_mp4_video_the_carry_refuses_carries_its_rpus() {
     let mut delayed = film_in_mp4(500_000_000, 0);
@@ -294,7 +298,8 @@ fn the_bake_of_an_mp4_video_the_carry_refuses_carries_its_rpus() {
         set.encode.as_mut().unwrap().fel = Some(FelUse::BaseLayer);
         set.dolby_vision = None;
     });
-    assert_eq!(base_layer.validate(&context), Ok(()));
+    let by_mkvmerge = kept_by_mkvmerge(&delayed);
+    assert_eq!(base_layer.validate(&plan_context(&by_mkvmerge)), Ok(()));
     let lost = Warning::DynamicMetadataLost {
         track: VIDEO,
         lost: DynamicMetadata {
@@ -304,7 +309,12 @@ fn the_bake_of_an_mp4_video_the_carry_refuses_carries_its_rpus() {
         },
         cause: MetadataLossCause::Mp4CarryRefused(refusal),
     };
-    assert_eq!(losses(&base_layer, &delayed), [lost]);
+    assert_eq!(losses(&base_layer, &by_mkvmerge), [lost]);
+    let refused = SpecError::EncodeDropsEnhancementLayer {
+        track: VIDEO,
+        codec: VideoCodec::Hevc,
+    };
+    assert_eq!(base_layer.validate(&context), Err(vec![refused]));
 }
 
 /// The bake writes every block of an MP4 video that remuxkit's reader

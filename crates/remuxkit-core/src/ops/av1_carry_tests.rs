@@ -14,7 +14,7 @@ use super::tests::{
 use super::video_encode_check::AV1_FLOOR_STEP;
 use super::video_encode_tests::{
     RECORD_10_1_AT_LEVEL_6, assert_record_8_1, assert_record_10_1, edit_video, encoding, film,
-    the_copy, through_mkvmerge,
+    kept_by_mkvmerge, the_encode, with_the_audio_synced,
 };
 use crate::dovi::{
     DynamicMetadata, MetadataEdit, NalBuf, SequenceHeader, StreamFormat, T35Buf, TemporalUnit,
@@ -59,7 +59,7 @@ fn film_in_av1() -> MediaInfo {
 }
 
 #[test]
-fn the_copy_carries_the_metadata_of_an_av1_track_into_either_codec() {
+fn the_mux_carries_the_metadata_of_an_av1_track_into_either_codec() {
     let probe = film_in_av1();
     // RPUs of profile 8 come out of HEVC under a record of 8.1, and out of
     // AV1 under one of 10.1
@@ -71,17 +71,15 @@ fn the_copy_carries_the_metadata_of_an_av1_track_into_either_codec() {
     for (encode, record) in encodes {
         let case = format!("{:?} into {}", encode.encoder, encode.codec);
         let graph = compiled(&encoding(&probe, encode), &probe);
-        let copy = the_copy(&graph);
-        let [carry] = &copy.carries[..] else {
-            panic!("{case}: one carry");
-        };
+        let encoded = the_encode(&graph);
+        let carry = encoded.carry.as_ref().expect("a carry");
         assert_eq!(carry.source_codec, VideoCodec::Av1, "{case}");
         assert_eq!(carry.codec, encode.codec, "{case}");
         let [mapping] = &carry.mappings[..] else {
             panic!("{case}: one mapping");
         };
         assert_eq!(mapping.extra_data[..5], record, "{case}");
-        let decoded = copy.encodes[0].decoded.map(|stream| stream.codec);
+        let decoded = encoded.run.decoded.map(|stream| stream.codec);
         assert_eq!(decoded, Some(VideoCodec::Av1), "{case}");
     }
 }
@@ -95,7 +93,8 @@ fn mkvmerge_takes_the_carry_of_an_av1_track_in_either_codec() {
         (qsv_av1_encode(), "av1-source-kept-av1-qsv-with-carry"),
     ];
     for (encode, snapshot) in encodes {
-        let graph = compiled(&through_mkvmerge(encoding(&probe, encode)), &probe);
+        let spec = with_the_audio_synced(encoding(&probe, encode));
+        let graph = compiled(&spec, &kept_by_mkvmerge(&probe));
         let expected = [
             "encode (ffmpeg)",
             "convert (dolby_vision)",
@@ -165,14 +164,14 @@ fn fast_encoding(codec: VideoCodec, set: VideoIntents) -> VideoIntents {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source,
-/// whose GOPs hide frames, is encoded to HEVC and to AV1, through the copy
-/// and through mkvmerge's route. Each job verifies clean. Each output's
-/// frames hold the source frames' RPUs and HDR10+, which extract to the
-/// source's files byte for byte. The record follows the output's codec.
-/// The source's mastering display and light level stay
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source, whose GOPs
+/// hide frames, is encoded to HEVC and to AV1, beside its sound as it is
+/// and synced, which the mux writes alike. Each job verifies clean. Each
+/// output's frames hold the source frames' RPUs and HDR10+, which extract
+/// to the source's files byte for byte. The record follows the output's
+/// codec. The source's mastering display and light level stay
 #[tokio::test]
-async fn an_av1_source_carries_its_metadata_into_either_codec_through_both_routes() {
+async fn an_av1_source_carries_its_metadata_into_either_codec_beside_its_sound_synced_or_not() {
     let Some(tools) = whole_job_tools() else {
         return;
     };
@@ -183,12 +182,16 @@ async fn an_av1_source_carries_its_metadata_into_either_codec_through_both_route
     let own = extracted_metadata(&tools, &source, &probe, dir.path(), "source").await;
 
     for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
-        for (route, synced) in [("copy", false), ("mkvmerge", true)] {
+        for (route, synced) in [("plain", false), ("synced", true)] {
             let case = format!("{codec}-{route}");
             let output = dir.path().join(format!("{case}.mkv"));
             let set = fast_encoding(codec, VideoIntents::default());
             let spec = converting_spec(&probe, &source, &output, set);
-            let spec = if synced { through_mkvmerge(spec) } else { spec };
+            let spec = if synced {
+                with_the_audio_synced(spec)
+            } else {
+                spec
+            };
             spec.validate(&plan_context(&probe)).unwrap();
             let written = run_into(&tools, &spec, &output).await;
 
@@ -353,11 +356,11 @@ async fn each_intent_of_the_carry_works_from_an_av1_source() {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source's
-/// HDR10+ starts on its third frame. The probe reads no HDR10+ off its first
-/// frame. Every shown frame of AV1 holds HDR10+ or none does, so an AV1
-/// encode writes none of it, through the copy and through mkvmerge's route.
-/// Each frame keeps its RPU, and each job verifies clean
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source's HDR10+ starts
+/// on its third frame. The probe reads no HDR10+ off its first frame. Every
+/// shown frame of AV1 holds HDR10+ or none does, so an AV1 encode writes
+/// none of it, beside its sound as it is and synced, which the mux writes
+/// alike. Each frame keeps its RPU, and each job verifies clean
 #[tokio::test]
 async fn an_av1_source_whose_hdr10plus_starts_late_writes_none_of_it_into_av1() {
     let Some(tools) = whole_job_tools() else {
@@ -387,11 +390,15 @@ async fn an_av1_source_whose_hdr10plus_starts_late_writes_none_of_it_into_av1() 
         .expect("its first frame");
     assert!(frame.dv_rpu && !frame.hdr10plus, "{frame:?}");
 
-    for (route, synced) in [("copy", false), ("mkvmerge", true)] {
+    for (route, synced) in [("plain", false), ("synced", true)] {
         let output = dir.path().join(format!("late-{route}.mkv"));
         let set = fast_encoding(VideoCodec::Av1, VideoIntents::default());
         let spec = converting_spec(&probe, &source, &output, set);
-        let spec = if synced { through_mkvmerge(spec) } else { spec };
+        let spec = if synced {
+            with_the_audio_synced(spec)
+        } else {
+            spec
+        };
         run_clean(&tools, &spec).await;
         assert_eq!(
             dav1d_frame_metadata(&output),
@@ -481,14 +488,15 @@ async fn an_av1_source_whose_hdr10plus_is_at_version_0_loses_it_to_a_plain_encod
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source
-/// takes an RPU file of RPUs past the 512 bytes that ffmpeg's AV1 decoders
-/// read. The carry reads the source's units back alone, so into HEVC each
-/// job verifies clean, through the copy and through mkvmerge's route. The
-/// RPU file read back out of each output is the one given. Into AV1 the
-/// job fails
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source takes an RPU
+/// file of RPUs past the 512 bytes that ffmpeg's AV1 decoders read. The
+/// carry reads the source's units back alone, so into HEVC each job
+/// verifies clean, beside its sound as it is and synced, which the mux
+/// writes alike. The RPU file read back out of each output is the one
+/// given. Into AV1 the job fails
 #[tokio::test]
-async fn rpus_past_512_bytes_go_from_an_av1_source_into_hevc_alone_through_both_routes() {
+async fn rpus_past_512_bytes_go_from_an_av1_source_into_hevc_alone_beside_its_sound_synced_or_not()
+{
     let Some(tools) = whole_job_tools() else {
         return;
     };
@@ -509,13 +517,17 @@ async fn rpus_past_512_bytes_go_from_an_av1_source_into_hevc_alone_through_both_
         ..VideoIntents::default()
     };
 
-    for (route, synced) in [("copy", false), ("mkvmerge", true)] {
+    for (route, synced) in [("plain", false), ("synced", true)] {
         let output = dir.path().join(format!("long-{route}.mkv"));
         let extracted = dir.path().join(format!("long-{route}.rpu.bin"));
         let set = fast_encoding(VideoCodec::Hevc, from_file.clone());
         let mut spec = converting_spec(&probe, &source, &output, set);
         spec.extracts = vec![Extraction::rpu(VIDEO, &extracted)];
-        let spec = if synced { through_mkvmerge(spec) } else { spec };
+        let spec = if synced {
+            with_the_audio_synced(spec)
+        } else {
+            spec
+        };
         run_clean(&tools, &spec).await;
         assert!(
             fs::read(&extracted).unwrap() == rpu_file_of(&long),

@@ -292,30 +292,38 @@ fn audio_to_flac(track: TrackRef) -> TrackTransform {
     }
 }
 
-/// A job the copy takes keeps the track's read of its own. So does a job
-/// mkvmerge writes: one whose sound is encoded into WebM
+/// A job with an encode is the mux's, which reads the metadata out of the
+/// track as it writes it. A job mkvmerge writes keeps the track's read of
+/// its own: one that encodes a track of an MP4 file
 #[test]
-fn a_job_the_copy_or_mkvmerge_writes_keeps_the_tracks_own_read() {
+fn a_job_mkvmerge_writes_keeps_the_tracks_own_read() {
     let probe = film();
     let probes = std::slice::from_ref(&probe);
 
-    let mut copied = extracting(&probe, "in.mkv", "out.mkv");
-    copied.transforms.push(audio_to_flac(TrackRef::input(1)));
-    assert!(!reads_metadata_out_as_it_writes(&copied, probes, VIDEO));
-    let steps = steps_of(&copied, probes);
-    assert_eq!(steps.last(), Some(&Kind::Copy), "{steps:?}");
-    assert!(steps.contains(&READ_OF_ITS_OWN), "{steps:?}");
+    let mut encoding = extracting(&probe, "in.mkv", "out.mkv");
+    encoding.transforms.push(audio_to_flac(TrackRef::input(1)));
+    assert!(reads_metadata_out_as_it_writes(&encoding, probes, VIDEO));
+    let read_out = Kind::Mux(vec![(0, StreamFormat::Matroska, Some(1), false)]);
+    assert_eq!(steps_of(&encoding, probes), [read_out]);
 
-    let mut by_mkvmerge = extracting(&probe, "in.mkv", "out.webm");
+    // an extra's MP4 track without a track_ID, which the muxer does not
+    // take
+    let mut mp4 = mp4_film();
+    mp4.tracks[1].common_mut().unwrap().number = None;
+    let with_mp4 = [probe.clone(), mp4.clone()];
+    let mut by_mkvmerge = extracting(&probe, "in.mkv", "out.mkv");
+    by_mkvmerge.extras.push(PathBuf::from("extra.mp4"));
+    let of_mp4 = TrackSelection::keeping_from(1, &mp4.tracks[1]).unwrap();
+    by_mkvmerge.tracks.push(of_mp4);
     by_mkvmerge
         .transforms
-        .push(audio_to_flac(TrackRef::input(1)));
+        .push(audio_to_flac(TrackRef::new(1, 1)));
     assert!(!reads_metadata_out_as_it_writes(
         &by_mkvmerge,
-        probes,
+        &with_mp4,
         VIDEO
     ));
-    let steps = steps_of(&by_mkvmerge, probes);
+    let steps = steps_of(&by_mkvmerge, &with_mp4);
     assert_eq!(steps.last(), Some(&Kind::Mkvmerge), "{steps:?}");
     assert!(steps.contains(&READ_OF_ITS_OWN), "{steps:?}");
 }
@@ -369,8 +377,8 @@ fn synced(track: TrackRef) -> TrackTransform {
 /// A job into a new Matroska file that converts one video track, encodes
 /// none, and extracts the metadata of a second video track kept as it is,
 /// is one step of the mux. The mux converts the one track and reads the
-/// metadata out of the other as it writes them. With an encode beside, the
-/// copy writes the job, and the second track keeps the read of its own
+/// metadata out of the other as it writes them. An encode beside is the
+/// mux's too, and changes none of it
 #[test]
 fn the_mux_reads_one_track_out_beside_the_conversion_of_another() {
     let probe = two_videos();
@@ -385,13 +393,11 @@ fn the_mux_reads_one_track_out_beside_the_conversion_of_another() {
         (0, StreamFormat::Matroska, Some(1), true),
         (1, StreamFormat::Matroska, Some(2), false),
     ]);
-    assert_eq!(steps_of(&spec, probes), [both]);
+    assert_eq!(steps_of(&spec, probes), std::slice::from_ref(&both));
 
     spec.transforms.push(audio_to_flac(TrackRef::input(2)));
-    assert!(!reads_metadata_out_as_it_writes(&spec, probes, second));
-    let steps = steps_of(&spec, probes);
-    assert_eq!(steps.last(), Some(&Kind::Copy), "{steps:?}");
-    assert!(steps.contains(&READ_OF_ITS_OWN), "{steps:?}");
+    assert!(reads_metadata_out_as_it_writes(&spec, probes, second));
+    assert_eq!(steps_of(&spec, probes), [both]);
 }
 
 /// `spec`'s one step: its title and its kind

@@ -7,7 +7,8 @@ use super::sync::synced_nanos;
 use crate::spec::TrackSync;
 
 /// The most bytes of room the spare buffers of one reader's lanes keep.
-/// The lanes take a buffer for each packet they come to hold and give one
+/// Those of the packets that wait in its conversion stage keep as much
+/// again. The lanes take a buffer for each packet they come to hold and give one
 /// back for each that goes out, so a few of a size are all that wait
 /// between two uses. A UHD film's frames are megabytes, and with a quarter
 /// of this room too few of them found a spare buffer: a mux that held two
@@ -17,12 +18,12 @@ const MOST_SPARE_BYTES: u64 = 32 << 20;
 /// Buffers of packets that went out, for the next packets to wait in.
 ///
 /// A buffer goes to a packet that fills at least half of its room, so the
-/// lanes take about the memory of what they hold. A buffer that once held
-/// a video frame and then held an audio frame would keep the video
-/// frame's room for it, and a track of many small packets would come to
-/// take as many times the largest frame of its file
+/// packets that wait take about the memory of what they hold. A buffer
+/// that once held a video frame and then held an audio frame would keep
+/// the video frame's room for it, and a track of many small packets would
+/// come to take as many times the largest frame of its file
 #[derive(Default)]
-struct Spare {
+pub(super) struct Spare {
     /// The buffers whose room is 2^n bytes or more and less than 2^(n+1),
     /// at `n`
     by_room: Vec<Vec<PacketBuf>>,
@@ -33,7 +34,7 @@ struct Spare {
 impl Spare {
     /// A buffer with room for the `bytes` bytes of a packet. `None` where
     /// no buffer of that room waits
-    fn take(&mut self, bytes: usize) -> Option<PacketBuf> {
+    pub(super) fn take(&mut self, bytes: usize) -> Option<PacketBuf> {
         let room = bytes.checked_next_power_of_two()?;
         let buffer = self.by_room.get_mut(room.ilog2() as usize)?.pop()?;
         self.bytes -= buffer.room() as u64;
@@ -43,7 +44,7 @@ impl Spare {
 
     /// Keeps `buffer` for a packet to come, while the spare buffers have
     /// room for less than their bound
-    fn keep(&mut self, buffer: PacketBuf) {
+    pub(super) fn keep(&mut self, buffer: PacketBuf) {
         let room = buffer.room();
         if room == 0 || self.bytes + room as u64 > MOST_SPARE_BYTES {
             return;
@@ -85,6 +86,9 @@ pub(super) enum Turn {
     /// ahead of every packet that is known, no earlier than `bound`. The
     /// reader's next packet goes into its lane, and the read goes on
     Hold { bound: i128 },
+    /// Nothing yet. The reader is an encode, and none of its packets is
+    /// back from ffmpeg. Its next packet comes no earlier than `bound`
+    Await { bound: i128 },
 }
 
 impl Turn {
@@ -92,7 +96,7 @@ impl Turn {
     pub(super) fn time(&self) -> i128 {
         match self {
             Turn::Read { time } | Turn::Queued { time, .. } => *time,
-            Turn::Hold { bound } => *bound,
+            Turn::Hold { bound } | Turn::Await { bound } => *bound,
         }
     }
 }
@@ -145,6 +149,15 @@ impl Lanes {
         });
 
         self.lanes.len() - 1
+    }
+
+    /// The earliest time at which the output has what a track of any lane
+    /// has at `time`. Without a lane it is `time`
+    pub(super) fn earliest_in_a_lane(&self, time: Duration) -> i128 {
+        let in_each = (0..self.lanes.len()).map(|lane| self.time_in(lane, time));
+        let nanos = i128::try_from(time.as_nanos()).unwrap_or(i128::MAX);
+
+        in_each.min().unwrap_or(nanos)
     }
 
     /// When the output has what a lane's track has at `time`

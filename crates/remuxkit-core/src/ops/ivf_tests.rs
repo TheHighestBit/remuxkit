@@ -21,7 +21,7 @@ use crate::testing::{audio, green_mile_in_ivf, matroska_info, plan_context, svt_
 const VIDEO: TrackRef = TrackRef::input(0);
 
 /// What a step of a plan is, as the steps of these jobs differ
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Kind {
     /// remuxkit's muxer, with the files it reads
     Mux(Vec<Source>),
@@ -134,8 +134,8 @@ fn a_plain_remux_of_an_ivf_file_is_one_step_of_the_muxer() {
 /// The mux reads the file and converts its track's frames as it writes
 /// them, whatever the pass changes: the RPUs, the HDR10+, or both
 /// dropped. The steps that make a metadata file for the pass come ahead of
-/// it. An encode keeps today's route: mkvmerge muxes the file into scratch
-/// Matroska, and mkvmerge writes the output
+/// it. A job with an encode of the file is mkvmerge's: mkvmerge muxes the
+/// file into scratch Matroska, and mkvmerge writes the output
 #[test]
 fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
     let probe = ivf_probe();

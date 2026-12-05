@@ -1,0 +1,7 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: render(&graph)
+---
+measure (ffmpeg): in.mkv Matroska track Some(1) -> out.mkv.remuxkit-tmp.0.json · L1 out out.mkv.remuxkit-tmp.0.level1.json
+generate (dolby_vision): out.mkv.remuxkit-tmp.0.json -> out.mkv.remuxkit-tmp.1.rpu.bin · L1 in out.mkv.remuxkit-tmp.0.level1.json
+inject (remuxkit, dolby_vision, ffmpeg): in.mkv -> out.mkv · tracks 1 2>1 3 4 · track 1: in.mkv Matroska track Some(1) -> (none) Some(Keep) Some(Measured) · rpu in out.mkv.remuxkit-tmp.1.rpu.bin · hdr10+ in out.mkv.remuxkit-tmp.0.json · hdr10+ out in.hdr10plus.json · mappings remove 4, dvcC, dvvC, dvwC, hvcE, add dvvC 01 00 10 05 20, max block addition id 1 · fed 2: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f matroska pipe:1

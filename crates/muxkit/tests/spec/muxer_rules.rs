@@ -276,7 +276,7 @@ fn an_entry_that_was_accepted_does_not_fail_the_file_at_its_end() {
     let mut options = options();
     options.room = 0;
     let mut head = Head::new(options);
-    let late = head.reserve_track(100).unwrap();
+    let late = head.reserve_track(100, None, false).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
 
     // the largest entry `replace_entry` takes
@@ -339,7 +339,7 @@ fn finish_has_the_room_its_own_additions_need() {
 fn a_track_without_an_entry_gets_no_statistics_tag() {
     let mut head = Head::new(options());
     let track = head.add_track(audio(12)).unwrap();
-    let _never = head.reserve_track(300).unwrap();
+    let _never = head.reserve_track(300, None, false).unwrap();
     let file = muxed(head, &[(track, key(0, b"a"))]);
     valid(&file);
 }
@@ -482,8 +482,8 @@ fn a_size_too_large_is_an_error_and_no_panic() {
     });
     let reserved = catch_unwind(|| {
         let mut head = Head::new(options());
-        head.reserve_track(u64::MAX).unwrap();
-        head.reserve_track(u64::MAX).unwrap();
+        head.reserve_track(u64::MAX, None, false).unwrap();
+        head.reserve_track(u64::MAX, None, false).unwrap();
         Muxer::start(Cursor::new(Vec::new()), head).is_err()
     });
     let roomy = catch_unwind(|| {
@@ -556,7 +556,7 @@ fn the_scale_by_the_tracks_counts_a_track_whose_entry_comes_late() {
     let mut head = Head::new(options);
     let rate = Element::Data(SAMPLING_FREQUENCY, 48_000f64.to_be_bytes().to_vec());
     let sound = entry_of(2, "A_AC3", 12, vec![Element::Master(AUDIO, vec![rate])]);
-    let late = head.reserve_track(8192).unwrap();
+    let late = head.reserve_track(8192, None, false).unwrap();
     let sound = head.add_track(sound).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
     muxer.write(sound, &key(0, b"a")).unwrap();
@@ -801,7 +801,7 @@ fn a_cue_point_after_a_codec_state_in_its_cluster_names_the_state() {
 fn a_refused_entry_is_not_taken() {
     let mut head = Head::new(options());
     let first = head.add_track(audio(12)).unwrap();
-    let late = head.reserve_track(200).unwrap();
+    let late = head.reserve_track(200, None, false).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
     muxer.write(first, &key(0, b"a")).unwrap();
     let name = Element::Data(NAME, vec![b'n'; 3000]);

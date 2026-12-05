@@ -3,9 +3,21 @@ use std::time::Duration;
 use muxkit::{Frames, Packet};
 
 use crate::extract::set_stop_delay;
+use crate::opus_packet::opus_packet_samples;
 use crate::spec::TrackSync;
 
 const NANOS_PER_MILLI: i128 = 1_000_000;
+
+/// The rate an Opus packet's samples count at (RFC 7845, 4)
+const OPUS_SAMPLES_A_SECOND: i128 = 48_000;
+
+/// The nanoseconds of the Opus packet `frame`, as its TOC byte states them
+/// (RFC 6716, 3.1). 0 for a packet that does not read
+fn opus_nanos(frame: &[u8]) -> i128 {
+    let samples = opus_packet_samples(frame).unwrap_or(0);
+
+    i128::from(samples) * 1_000_000_000 / OPUS_SAMPLES_A_SECOND
+}
 
 /// A length of `nanos` nanoseconds under the stretch of `sync`, cut to a
 /// whole nanosecond
@@ -46,6 +58,9 @@ pub(super) struct SyncedPackets {
     /// packets a stretch makes last longer or shorter. `None` for any
     /// other track, whose frames the sync leaves as they are
     picture: Option<Vec<u8>>,
+    /// Whether the track is Opus, whose frames each state how long they
+    /// last
+    opus: bool,
 }
 
 impl SyncedPackets {
@@ -54,6 +69,17 @@ impl SyncedPackets {
             sync,
             references: Vec::new(),
             picture: None,
+            opus: false,
+        }
+    }
+
+    /// The sync of an Opus track. A lace of Opus that states no length
+    /// lays its frames apart by the length each frame's TOC byte states.
+    /// mkvmerge times each Opus frame by it (`src/output/p_opus.cpp`)
+    pub(super) fn of_opus(sync: TrackSync) -> SyncedPackets {
+        SyncedPackets {
+            opus: true,
+            ..SyncedPackets::new(sync)
         }
     }
 
@@ -75,8 +101,9 @@ impl SyncedPackets {
     /// The frames of a lace lie one frame's length apart, where the packet
     /// states a length, and each is placed by itself. Those that land
     /// before 0 are left out, and the rest make a packet of their own at
-    /// the time of the first one kept. A lace without a length lands whole
-    /// where its packet does.
+    /// the time of the first one kept. The frames of an Opus lace without a
+    /// length lie apart by their own lengths, and are placed so too. Any
+    /// other lace without a length lands whole where its packet does.
     ///
     /// Fails for a time past what a file counts
     pub(super) fn packet<'a>(
@@ -89,8 +116,14 @@ impl SyncedPackets {
         let lasts = packet.duration.map(nanos_of);
         let of_a_frame = lasts.map_or(0, |lasts| lasts / (frames.max(1) as i128));
 
+        // how far the lace's frame `frame` lies from the lace's start
+        let opus_apart = self.opus && lasts.is_none();
+        let offset = |frame: usize| match opus_apart {
+            true => packet.frames.iter().take(frame).map(opus_nanos).sum(),
+            false => frame as i128 * of_a_frame,
+        };
         // the first frame that lands at 0 or later
-        let lands_at = |frame: usize| synced_nanos(sync, source_time + frame as i128 * of_a_frame);
+        let lands_at = |frame: usize| synced_nanos(sync, source_time + offset(frame));
         let Some(first) = (0..frames).find(|frame| lands_at(*frame) >= 0) else {
             return Ok(None);
         };
@@ -239,6 +272,34 @@ mod tests {
         let mut synced = SyncedPackets::new(shift(-100));
         let whole = synced.packet(&lace).unwrap().unwrap();
         assert_eq!((whole.time, whole.frames.count()), (ms(0), 4));
+    }
+
+    /// The frames of an Opus lace that states no length lie apart by the
+    /// length each frame's TOC byte states (RFC 6716, 3.1). Those that
+    /// land before 0 go, and the rest are a packet at the first kept
+    /// frame's time. Here each frame is one CELT frame of 20 ms
+    #[test]
+    fn an_opus_lace_without_a_length_crosses_0_frame_by_frame() {
+        // TOC configuration 19 is CELT of 20 ms, and code 0 one frame
+        let frame = [19 << 3, 0xAA];
+        let lace_data = [frame, frame, frame, frame].concat();
+        let ranges = [0..2, 2..4, 4..6, 6..8];
+        let mut lace = Packet::new(ms(100), b"");
+        lace.frames = Frames::laced(&lace_data, &ranges);
+
+        // the frames land at -50, -30, -10 and 10 ms
+        let mut synced = SyncedPackets::of_opus(shift(-150));
+        let kept = synced.packet(&lace).unwrap().unwrap();
+        assert_eq!((kept.time, kept.duration), (ms(10), None));
+        assert_eq!(kept.frames.count(), 1);
+
+        // they land at -10, 10, 30 and 50 ms
+        let mut synced = SyncedPackets::of_opus(shift(-110));
+        let kept = synced.packet(&lace).unwrap().unwrap();
+        assert_eq!((kept.time, kept.frames.count()), (ms(10), 3));
+
+        let mut synced = SyncedPackets::of_opus(shift(-200));
+        assert!(synced.packet(&lace).unwrap().is_none());
     }
 
     /// A ReferenceBlock counts from its packet's time. Under a shift alone

@@ -64,21 +64,23 @@ pub(crate) struct Carry {
     /// steps. `None` when the track declares none
     pub(crate) frame_rate: Option<(u32, u32)>,
     /// The scratch Matroska file that holds the encode, and the encoded
-    /// track's number there. `None` in the copy, which hands the frames over
+    /// track's number there. `None` in the mux and in the copy, which hand
+    /// the frames over
     pub(crate) encoded: Option<(PathBuf, u64)>,
     /// Where the encode put the source file's start, in nanoseconds, for a
     /// carry that reads a scratch file: the file's start, moved as
-    /// mkvmerge moves the file's tracks. It may be below 0. 0 in the copy,
-    /// whose feed keeps the source's times
+    /// mkvmerge moves the file's tracks. It may be below 0. 0 in the mux
+    /// and in the copy, whose feeds keep the source's times
     pub(crate) file_start: i64,
-    /// The stream written. `None` in the copy
+    /// The stream written. `None` in the mux and in the copy
     pub(crate) output: Option<PathBuf>,
-    /// How the carried frames are stored. In the copy they go into its
-    /// Matroska output. Outside it, a Matroska stream is a copy of the
-    /// encode's scratch file with the encoded track alone
+    /// How the carried frames are stored. In the mux and in the copy they
+    /// go into the Matroska output. Outside them, a Matroska stream is a
+    /// copy of the encode's scratch file with the encoded track alone
     pub(crate) output_format: StreamFormat,
     /// The file of the written frames' times, for mkvmerge. `None` in the
-    /// copy, and when mkvmerge does not read the stream written
+    /// mux and in the copy, and when mkvmerge does not read the stream
+    /// written
     pub(crate) timestamps: Option<PathBuf>,
     /// The encoded track's own extraction, written as IVF beside a Matroska
     /// copy of the encode. It is the IVF the carry writes of the track

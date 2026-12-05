@@ -433,8 +433,8 @@ pub enum SpecError {
         codec: VideoCodec,
     },
 
-    /// One ffmpeg run encodes every video track of a file. The run opens
-    /// one GPU device, tried for one codec
+    /// The video encodes of one file run in one step. The step opens one
+    /// GPU device, tried for one codec
     #[error(
         "tracks {}: one file's GPU encodes take one encoder and one codec",
         tracks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
@@ -484,7 +484,8 @@ pub enum SpecError {
     )]
     ExtractedAv1FrameRate { track: TrackRef },
 
-    /// mkvmerge writes WebM for the output's name, and refuses HEVC there
+    /// A WebM file holds no HEVC. remuxkit's muxer and mkvmerge each write
+    /// WebM for the output's name
     #[error("track {track} is encoded to HEVC, which a WebM file does not hold")]
     EncodeHevcInWebm { track: TrackRef },
 
@@ -704,6 +705,7 @@ impl RemuxSpec {
     /// Check the spec against its sources and metadata files, collecting
     /// every problem rather than stopping at the first
     pub fn validate(&self, context: &PlanContext) -> Result<(), Vec<SpecError>> {
+        let context = &*ops::as_the_mux_feeds(self, context);
         let PlanContext {
             sources: probes,
             files,
@@ -739,7 +741,7 @@ impl RemuxSpec {
                 }
 
                 // mkvmerge opens the input, and every file a kept track is
-                // copied from. An encoded track comes from ffmpeg's file
+                // copied from. An encoded track comes from ffmpeg
                 let copied = (self.tracks.iter()).filter(|t| {
                     (self.transform(t.track_ref()))
                         .and_then(Intents::encode)
@@ -1122,9 +1124,9 @@ impl RemuxSpec {
                             errors.push(SpecError::ExtractedAv1PixelShape { track });
                         }
 
-                        // the carry writes IVF for the track's extraction,
-                        // beside its Matroska copy when the container keeps
-                        // the track
+                        // the carried frames go into IVF for the track's
+                        // extraction. The carry writes it, or the mux's tap
+                        // of the kept track
                         let carried =
                             carries_rpu_or_hdr10plus(video, Some(set), container, into_webm);
                         let ivf_by_the_carry =
@@ -4925,8 +4927,7 @@ mod tests {
             }])
         );
 
-        // a sync sends the job through mkvmerge, which takes the track from
-        // the pass's Matroska copy
+        // the mux makes a sync beside the pass
         let mut synced = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         let sync = TrackSync {
             shift_ms: 40,

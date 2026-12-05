@@ -45,7 +45,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[cfg(test)]
-pub(crate) use carry::carry_tests::write_real_source;
+pub(crate) use carry::carry_tests::{
+    block_times, extract_metadata, plain_carry, write_real_source,
+};
 pub(crate) use carry::{Carry, GpuStreamPass, Mp4SourceClock, SplicedCarry, SplicedGpuStreamPatch};
 pub(crate) use conversion::{Conversion, MuxedIvf, StreamFormat};
 pub(crate) use converting::Converting;

@@ -6,17 +6,21 @@ use muxkit::AddedAttachment;
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
 use super::mkvmerge_mislabels::has_scratch_file;
-use super::{Step, adts, bare_h264, bare_hevc, ivf, piped, piped_rewritten_text, rewrite};
+use super::transform::Rewritten;
+use super::{
+    Step, adts, bare_h264, bare_hevc, ivf, mux_encodes, piped, piped_rewritten_text, rewrite,
+};
 use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::dovi::Conversion;
 use crate::extract::{Route, files_written, route};
+use crate::languages::LanguageTag;
 use crate::mux::{Mux, MuxedTrack, Source};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Mp4Answer, TrackCommon, TrackKind, UnreadByMkvmerge};
 use crate::spec::{
-    Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync,
-    attachment_name,
+    Destination, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
+    TrackSync, attachment_name, kept_values,
 };
 
 /// Whether one of the muxer's readers reads the file of `probe`: a
@@ -46,7 +50,7 @@ fn read_as_one_track(probe: &MediaInfo) -> bool {
 /// entry, the track_ID of an MP4 file's track, and the stream's index in a
 /// file that ffmpeg's pipe carries, in a bare ADTS file, in a bare H.264 or
 /// HEVC stream or in an IVF file
-fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
+pub(super) fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
     if piped::carries_file(probe) || read_as_one_track(probe) {
         return Some(common.index.into());
     }
@@ -73,7 +77,7 @@ fn number_in_its_file(probe: &MediaInfo, common: &TrackCommon) -> Option<u64> {
 /// Of a file that ffmpeg's pipe carries it takes each track of a codec the
 /// pipe was tested with
 // TODO: take each track the reader serves, once no MP4 job needs mkvmerge
-fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
+pub(super) fn taken_from_its_file(probe: &MediaInfo, common: &TrackCommon) -> bool {
     if number_in_its_file(probe, common).is_none() || !read_by_the_muxer(probe) {
         return false;
     }
@@ -146,18 +150,15 @@ pub(crate) fn reads_metadata_out_as_it_writes(
 /// MP4 file's own, a bare ADTS file's, a bare H.264 or HEVC stream's or an
 /// IVF file's, or one of a file that ffmpeg's pipe carries, the input's or
 /// an extra's, as the file has it, with its times corrected, or with its
-/// frames converted (`converts`). An encoded track and a track of a file of
-/// another kind keep the route they have. So does a job the copy takes
+/// frames converted (`converts`). It does with an encoded track where it
+/// runs the job's encodes (`mux_encodes::runs_encodes`). Any other encoded
+/// track and a track of a file of another kind keep the route they have
 pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let (Destination::NewFile { .. }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
     };
     // the input gives the output's title, chapters and attachments
     if !read_by_the_muxer(input) {
-        return false;
-    }
-    // the copy writes the file where it also encodes for it
-    if rewrite::copies(spec, probes) {
         return false;
     }
 
@@ -172,8 +173,13 @@ pub(crate) fn muxes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     let made_by_the_mux = |track: TrackRef| {
         spec.transform(track).is_none_or(only_synced) || converts(spec, probes, track)
     };
+    let runs_encodes = mux_encodes::runs_encodes(spec, probes);
+    let muxed = |track: TrackRef| match spec.transform(track).and_then(Intents::encode) {
+        Some(_) => runs_encodes,
+        None => numbered(track) && made_by_the_mux(track),
+    };
 
-    (spec.tracks.iter()).all(|t| numbered(t.track_ref()) && made_by_the_mux(t.track_ref()))
+    spec.tracks.iter().all(|t| muxed(t.track_ref()))
 }
 
 /// The most bytes of a file's packets the plan expects the mux to hold for
@@ -288,11 +294,13 @@ fn sync_of(spec: &RemuxSpec, track: TrackRef) -> Option<TrackSync> {
 }
 
 /// The tracks whose extraction the mux of `spec` writes itself, each with
-/// the path of its file: a kept track whose times the mux corrects or whose
-/// frames it converts, where remuxkit writes the file of its codec. The
-/// file then holds the times and the frames the output has. An extraction
-/// of any other track is a read of its source, whose bytes are the same
-/// either way. Empty where the muxer does not write the output
+/// the path of its file: a kept track whose times the mux corrects, whose
+/// frames it converts, or whose picture it encodes, where remuxkit writes
+/// the file of its codec. The file then holds the times and the frames the
+/// output has. ffmpeg writes the file of a sound encode beside the stream
+/// it encodes for the mux. An extraction of any other track is a read of
+/// its source, whose bytes are the same either way. Empty where the muxer
+/// does not write the output
 pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, PathBuf)> {
     if !muxes(spec, probes) {
         return Vec::new();
@@ -305,7 +313,11 @@ pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, P
         let kept = spec.tracks.iter().any(|t| t.track_ref() == *track);
         let (_, common) = probes.get(track.source)?.track(track.id)?;
         let in_process = output_codec_id(spec, *track, common).and_then(route);
-        let made_by_the_mux = sync_of(spec, *track).is_some() || converts(spec, probes, *track);
+        let made_by_the_mux = match spec.transform(*track).and_then(Intents::encode) {
+            Some(Encode::Video(_)) => true,
+            Some(Encode::Audio(_)) => false,
+            None => sync_of(spec, *track).is_some() || converts(spec, probes, *track),
+        };
         let written = kept && made_by_the_mux;
 
         (written && in_process == Some(Route::InProcess)).then(|| (*track, path.clone()))
@@ -332,11 +344,26 @@ fn draw_uid(taken: &dyn Fn(u64) -> bool) -> u64 {
 /// the output gives it. A track keeps its UID. One without a UID, or with
 /// the UID of an earlier track of the output, gets one drawn here, so that
 /// verify knows which to expect. So does an extra's track that has the UID
-/// of a track of the input the output drops
+/// of a track of the input the output drops.
+///
+/// An encoded track is read from the source of its encode, after the
+/// files, by its place in the encode's stream (`fed_tracks`). One that
+/// takes its fed track's place keeps that track's UID, as the copy keeps
+/// it. A derived track gets one drawn
 fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
     let probes = &context.sources;
     let mut entries = rewrite::entry_edits(&changes(spec, context));
     let tapped = tapped(spec, probes);
+    let fed = mux_encodes::fed_tracks(spec, probes);
+    let files = spec.sources().count();
+    // the source of the encode of `track`, by its place among the sources
+    // of the mux
+    let encoded_from = |track: TrackRef| {
+        let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+        let at = fed.iter().position(|fed| *fed == track.base());
+
+        at.filter(|_| encoded).map(|at| files + at)
+    };
     // a drawn UID is no track's of any source, kept or not: a tag or a
     // chapter of a source names its tracks by theirs
     let of_sources: HashSet<u64> = (probes.iter())
@@ -368,10 +395,15 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         let Some(probe) = probes.get(track.source) else {
             continue;
         };
-        let common = probe.track(selection.id);
-        let Some((kind, common, number)) =
-            common.and_then(|(kind, c)| Some((kind, c, number_in_its_file(probe, c)?)))
-        else {
+        let Some((kind, common)) = probe.track(selection.id) else {
+            continue;
+        };
+        let encoded = encoded_from(track);
+        let place = match encoded {
+            Some(source) => Some((source, mux_encodes::place_in_its_encode(spec, track))),
+            None => number_in_its_file(probe, common).map(|number| (track.source, number)),
+        };
+        let Some((source, number)) = place else {
             continue;
         };
         let of_untold_subtitles = || {
@@ -381,8 +413,9 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         rates.push(bytes_a_second(probe, common).or_else(of_untold_subtitles));
 
         // what a file names a track by is the UID of the first kept track
-        // that has it. A UID of 0 is none (RFC 9559, 5.1.4.1.2)
-        let named = common.uid.filter(|uid| *uid != 0);
+        // that has it. A UID of 0 is none (RFC 9559, 5.1.4.1.2). A derived
+        // track is none of its file's
+        let named = common.uid.filter(|uid| *uid != 0 && !track.is_derived());
         let named = named.filter(|uid| naming.insert((track.source, *uid)));
         let of_a_dropped_track = |uid: &u64| track.source > 0 && dropped_of_input.contains(uid);
         let own = named.filter(|uid| !given.contains(uid) && !of_a_dropped_track(uid));
@@ -408,19 +441,30 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
         // of its track. Nor does an IVF file
         let unflagged = piped || read_as_one_track(probe);
         let states_no_flag = probe.container.is_mp4() || unflagged;
+        // the entry of a derived track's encode has the flags of its
+        // baseline: no default track, and the rest of its fed track's
+        let flagged = kept_values(track, common);
         for flag in TrackFlag::ALL {
-            let own = flag.of(common) || (unflagged && flag == TrackFlag::Default);
+            let own = flag.of(&flagged) || (unflagged && flag == TrackFlag::Default);
             let wanted = selection.flag(flag).unwrap_or(own);
             let in_its_entry = match states_no_flag {
                 true => flag == TrackFlag::Default,
-                false => flag.of(common),
+                false => flag.of(&flagged),
             };
             if wanted != in_its_entry {
                 entry.flags.insert(flag.into(), wanted);
             }
         }
+        // an encode of an MP4 file's track states the language the probe
+        // gives the track, as mkvmerge's route wrote it and verify expects
+        // it. The MP4 reader's entry has none for a Macintosh language code
+        if encoded.is_some() && probe.container.is_mp4() && entry.language.is_none() {
+            let own = (flagged.language_ietf.as_deref()).or(flagged.language.as_deref());
+            let tag = own.and_then(|own| LanguageTag::parse(own).ok());
+            entry.language = tag.map(|tag| (&tag).into());
+        }
         tracks.push(MuxedTrack {
-            source: track.source,
+            source,
             number,
             label: track.to_string(),
             uid,
@@ -448,14 +492,18 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
 /// Adds to `graph` the mux of the sources of `spec` into `output`.
 /// `converted` holds the conversion of each kept track that the mux
 /// converts (`converts`), or reads metadata out of
-/// (`reads_metadata_out_as_it_writes`)
+/// (`reads_metadata_out_as_it_writes`). `rewritten` holds the carry or the
+/// GPU encode's patch of each video track whose encode the mux runs and
+/// that has one
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
     context: &PlanContext,
     converted: Vec<(TrackRef, Conversion)>,
+    rewritten: Vec<(TrackRef, Rewritten)>,
     output: &Path,
 ) {
+    let fed = mux_encodes::fed_tracks(spec, &context.sources);
     let mut tracks = tracks(spec, context);
     // each converted track by its number in its file
     for (track, conversion) in converted {
@@ -471,8 +519,12 @@ pub(crate) fn add(
             kept.conversion = Some(conversion);
         }
     }
-    // the input, and each extra a kept track is read from
-    let read = |source: &usize| *source == 0 || tracks.iter().any(|t| t.source == *source);
+    // the input, and each extra a kept track is read from or a track is fed
+    // to an encode from
+    let read = |source: &usize| {
+        let kept = tracks.iter().any(|t| t.source == *source);
+        *source == 0 || kept || fed.iter().any(|t| t.source == *source)
+    };
     let sources = spec
         .sources()
         .enumerate()
@@ -493,6 +545,15 @@ pub(crate) fn add(
         let made = [&conversion.rpu_out, &conversion.hdr10plus_out];
         writes.extend(made.into_iter().flatten().cloned());
     }
+    // the metadata files each carry writes into the encoded frames, and
+    // those it writes of them
+    for (taken, made) in rewritten.iter().map(|(_, made)| made.metadata_files()) {
+        reads.extend(taken.into_iter().flatten().cloned());
+        writes.extend(made.into_iter().flatten().cloned());
+    }
+
+    let by_ffmpeg = mux_encodes::extracted_by_ffmpeg(spec, &fed);
+    writes.extend(by_ffmpeg.map(Path::to_owned));
     for (track, path) in tapped(spec, &context.sources) {
         let probed = context.sources.get(track.source);
         let common = probed.and_then(|probe| probe.track(track.id));
@@ -537,6 +598,8 @@ pub(crate) fn add(
             remuxing.text_copy = Some(copy);
         }
     }
+    let encodings = mux_encodes::encodings(spec, context, &fed, &rewritten);
+    sources.extend(encodings.into_iter().map(|e| Source::Encoded(Box::new(e))));
     let mux = Mux {
         sources,
         output: output.to_owned(),
@@ -556,17 +619,24 @@ pub(crate) fn add(
     });
 }
 
-/// The TrackUID the plan drew for a track of the output, by the track's
-/// place in it, where a mux is among `steps`. Verify expects each
-pub(crate) fn drawn_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec<(usize, u64)> {
+/// The TrackUID the plan gives a track of the output whose UID the source
+/// does not show, by the track's place in the output, where a mux is among
+/// `steps`. That is a drawn UID, and the UID of an encoded track. Verify
+/// expects each
+pub(crate) fn planned_uids<'a>(mut steps: impl Iterator<Item = &'a Step>) -> Vec<(usize, u64)> {
     let mux = steps.find_map(|step| match step {
         Step::Mux(mux) => Some(mux),
         _ => None,
     });
-    let tracks = mux.iter().flat_map(|mux| mux.tracks.iter().enumerate());
-    let drawn = tracks.filter(|(_, track)| track.drawn());
+    let Some(mux) = mux else {
+        return Vec::new();
+    };
+    let encoded =
+        |track: &MuxedTrack| matches!(mux.sources.get(track.source), Some(Source::Encoded(_)));
+    let planned = mux.tracks.iter().enumerate();
+    let planned = planned.filter(|(_, track)| track.drawn() || encoded(track));
 
-    drawn.map(|(place, track)| (place, track.uid)).collect()
+    planned.map(|(place, track)| (place, track.uid)).collect()
 }
 
 #[cfg(test)]
@@ -619,8 +689,9 @@ mod tests {
     }
 
     /// The muxer writes a new Matroska file of the tracks of Matroska
-    /// files, as they are, with their times corrected, or with a video
-    /// track converted. Whatever else a job asks for keeps the route it has
+    /// files, as they are, with their times corrected, with a video track
+    /// converted, or encoded. Whatever else a job asks for keeps the route
+    /// it has
     #[test]
     fn the_muxer_takes_a_new_matroska_file_of_matroska_tracks_as_they_are_synced_or_converted() {
         let probe = film();
@@ -656,7 +727,7 @@ mod tests {
         assert!(taken(&sync, &probes), "a synced track");
         let converted = edited(&|s| s.transforms.push(to_profile_81(TrackRef::input(0))));
         assert!(taken(&converted, &probes), "a converted track");
-        // ffmpeg encodes the track, and mkvmerge places what it wrote
+        // ffmpeg encodes the track, and the mux syncs what it returns
         let synced_encode = edited(&|s| {
             let mut transform = synced(TrackRef::input(1));
             if let Intents::Audio(audio) = &mut transform.intents {
@@ -668,10 +739,7 @@ mod tests {
             }
             s.transforms.push(transform);
         });
-        assert!(
-            !taken(&synced_encode, &probes),
-            "a synced and encoded track"
-        );
+        assert!(taken(&synced_encode, &probes), "a synced and encoded track");
 
         let borrowing = |extra: &MediaInfo| {
             edited(&|s| {
@@ -1205,8 +1273,9 @@ mod tests {
         }
         assert!(!muxes(&spec, std::slice::from_ref(&before)));
 
-        // an encode keeps the job on mkvmerge. Its plan is the same with
-        // and without the reader's facts
+        // the mux feeds an encode of a fragmented file's track as the
+        // reader reads it. Without the reader's facts the job is
+        // mkvmerge's
         let mut encoded = spec.clone();
         encoded.transforms.push(TrackTransform {
             track: TrackRef::input(1),
@@ -1219,13 +1288,64 @@ mod tests {
                 }),
             }),
         });
-        assert!(!muxes(&encoded, std::slice::from_ref(&film)));
+        assert!(muxes(&encoded, std::slice::from_ref(&film)));
+        // by its track_ID, and every track of the mux names a source it has
+        let graph = compile(&encoded, &plan_context(&film), anchor(&encoded));
+        let mut steps = graph.order().unwrap().into_iter();
+        let mux = steps
+            .find_map(|ix| match &graph[ix].step {
+                Step::Mux(mux) => Some(mux.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let fed: Vec<(usize, u64)> = (mux.encodings())
+            .map(|encoding| (encoding.fed_source, encoding.fed_number))
+            .collect();
+        assert_eq!(fed, [(0, 2)]);
+        let sources = mux.sources.len();
+        assert!(mux.tracks.iter().all(|track| track.source < sources));
         // each step of the plan, with all it is given
         let planned = |probe: &MediaInfo| {
             compile(&encoded, &plan_context(probe), anchor(&encoded)).to_string()
         };
-        assert!(planned(&film).contains("mkvmerge"), "{}", planned(&film));
-        assert_eq!(planned(&film), planned(&before));
+        assert!(!planned(&film).contains("mkvmerge"), "{}", planned(&film));
+        assert!(
+            planned(&before).contains("mkvmerge"),
+            "{}",
+            planned(&before)
+        );
+    }
+
+    /// A fragmented MP4 file's video, of static values, encoded on a GPU:
+    /// the mux feeds it by its track_ID, and the encode takes the patch of
+    /// the static values the GPU's stream lacks
+    #[test]
+    fn the_gpu_encode_of_a_fragmented_mp4s_video_is_patched_by_the_mux() {
+        let mut film = fragmented_mp4_film();
+        if let crate::probe::Track::Video(video) = &mut film.tracks[0] {
+            video.hdr10 = Some(crate::static_hdr10::tests::P3_1000_PROBED);
+        }
+        let mut spec = RemuxSpec::keeping_all(&film, "in.mp4", "out.mkv");
+        spec.transforms = vec![TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                encode: Some(crate::testing::nvenc_encode()),
+                ..VideoIntents::default()
+            }),
+        }];
+
+        let graph = compile(&spec, &plan_context(&film), anchor(&spec));
+        let mut steps = graph.order().unwrap().into_iter();
+        let mux = steps
+            .find_map(|ix| match &graph[ix].step {
+                Step::Mux(mux) => Some(mux.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let fed: Vec<_> = (mux.encodings())
+            .map(|encoding| (encoding.fed_number, encoding.gpu_stream_patch.is_some()))
+            .collect();
+        assert_eq!(fed, [(1, true)]);
     }
 
     /// The entry remuxkit's MP4 reader makes of a track states no flag, so
@@ -1331,7 +1451,7 @@ mod tests {
         let [Step::Mux(mux)] = &steps[..] else {
             panic!("a plain remux is one step of the muxer");
         };
-        let drawn = drawn_uids(steps.iter().copied());
+        let drawn = planned_uids(steps.iter().copied());
         assert_eq!(drawn, [(1, mux.tracks[1].uid)]);
         let verified =
             |output: &MediaInfo| crate::ops::remux::verify(&spec, &context, output, &drawn);

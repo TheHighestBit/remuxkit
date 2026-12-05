@@ -113,14 +113,13 @@ fn assert_cropped_rpus(source: &DynamicHdrAv1Source, file: &Path) {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source
-/// beside a tone that is synced goes through mkvmerge. Its track's metadata
-/// changes as in the copy: the RPUs removed, an L5 edit, HDR10+ dropped.
-/// The pass writes a Matroska copy of the track, which mkvmerge takes. Each
-/// job verifies clean. The video's blocks keep their times, and the tone
-/// starts later
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source sits beside a
+/// tone that is synced. The mux converts the track's frames as it writes
+/// them, and makes the sync. The track's metadata changes as in the copy:
+/// the RPUs removed, an L5 edit, HDR10+ dropped. Each job verifies clean.
+/// The video's blocks keep their times, and the tone starts later
 #[tokio::test]
-async fn each_change_of_an_av1_track_on_mkvmerges_route_verifies_clean() {
+async fn each_change_of_an_av1_track_beside_a_synced_tone_verifies_clean() {
     let Some(tools) = whole_job_tools() else {
         return;
     };
@@ -128,7 +127,7 @@ async fn each_change_of_an_av1_track_on_mkvmerges_route_verifies_clean() {
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let input = muxed_with_tone(&tools, dir.path(), &source.matroska);
     let probe = probe::probe_with(&tools, &input).await.unwrap();
-    // the job on mkvmerge's route with `set`, into `<case>.mkv`
+    // the job with `set`, into `<case>.mkv`
     let run = async |case: &str, set: VideoIntents| {
         let output = dir.path().join(format!("{case}.mkv"));
         let mut spec = converting_spec(&probe, &input, &output, set);

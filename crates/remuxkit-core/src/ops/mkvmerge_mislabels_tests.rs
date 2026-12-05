@@ -92,9 +92,17 @@ fn encoding_the_audio(probe: &MediaInfo) -> RemuxSpec {
     encoding(probe, AUDIO)
 }
 
-/// The job of `keeping_all` with the audio track `track` encoded to FLAC.
-/// mkvmerge writes its output: remuxkit's muxer takes no job with an
-/// encode
+/// `probe` with its video, track 0, without a track_ID. remuxkit's muxer
+/// takes an MP4 file's track by its track_ID, so a job that keeps the
+/// video is mkvmerge's
+fn on_mkvmerges_route(probe: &MediaInfo) -> MediaInfo {
+    let mut probe = probe.clone();
+    probe.tracks[0].common_mut().unwrap().number = None;
+
+    probe
+}
+
+/// The job of `keeping_all` with the audio track `track` encoded to FLAC
 fn encoding(probe: &MediaInfo, track: TrackRef) -> RemuxSpec {
     let mut encoded = keeping_all(probe);
     let flac = AudioEncode {
@@ -294,7 +302,7 @@ fn a_track_mkvmerge_writes_right_is_copied_from_its_file() {
         assert_eq!(steps.len(), 1, "{codec_id}: {steps:?}");
         assert!(steps[0].starts_with("remux (remuxkit)"), "{codec_id}");
 
-        // the same audio twice, the first encoded: mkvmerge's job
+        // the same audio twice, the first encoded, in mkvmerge's job
         let two = mp4_of(
             vec![video(0), audio(1), audio(2)],
             &[0, 0, 0],
@@ -305,7 +313,7 @@ fn a_track_mkvmerge_writes_right_is_copied_from_its_file() {
         two.0.tracks[2].common_mut().unwrap().codec_id = Some(two.1.clone());
         let spec = encoding_the_audio(&two.0);
         // the copy of the MP4's own track, then the encode's scratch file
-        let args = remux_args(&spec, &two.0);
+        let args = remux_args(&spec, &on_mkvmerges_route(&two.0));
         assert_eq!(values(&args, "--audio-tracks"), ["2", "0"], "{codec_id}");
         let scratch = |arg: &&String| arg.ends_with(".wav") || arg.ends_with(".thd");
         assert_eq!(args.iter().filter(scratch).count(), 0, "{codec_id}");
@@ -463,21 +471,21 @@ fn a_disabled_mp4_track_read_from_a_scratch_file_stays_disabled() {
 
     let args = remux_args(&keeping_all(&probe), &probe);
     assert_eq!(values(&args, "--track-enabled-flag"), ["0:0"]);
-    let args = remux_args(&encoding_the_audio(&probe), &probe);
+    let args = remux_args(&encoding_the_audio(&probe), &on_mkvmerges_route(&probe));
     assert_eq!(values(&args, "--track-enabled-flag"), ["0:0"]);
 
     // mkvmerge's own copy is disabled already: here the video's, beside
     // the audio's encode
     let mut copied = late_audio("A_AC3", None);
     facts_mut(&mut copied, 0).enabled = false;
-    let args = remux_args(&encoding_the_audio(&copied), &copied);
+    let args = remux_args(&encoding_the_audio(&copied), &on_mkvmerges_route(&copied));
     assert_eq!(values(&args, "--track-enabled-flag"), Vec::<&str>::new());
 }
 
 /// mkvmerge would give an unnamed track the name of a named track of its
 /// MP4 input. An empty name keeps it unnamed. The video, read alone in an
 /// input of its own, has no name to borrow. The job encodes a third audio
-/// track, which makes it mkvmerge's
+/// track, and its video has no track_ID, which makes it mkvmerge's
 #[test]
 fn a_track_of_an_mp4_without_a_name_borrows_none() {
     let three_dubs = || {
@@ -490,11 +498,13 @@ fn a_track_of_an_mp4_without_a_name_borrows_none() {
     };
     let mut probe = three_dubs();
     probe.tracks[1].common_mut().unwrap().title = Some("Main".to_owned());
-    let args = remux_args(&encoding(&probe, TrackRef::input(3)), &probe);
+    let on_mkvmerges = on_mkvmerges_route(&probe);
+    let args = remux_args(&encoding(&probe, TrackRef::input(3)), &on_mkvmerges);
     assert_eq!(values(&args, "--track-name"), ["2:"]);
 
     let unnamed = three_dubs();
-    let args = remux_args(&encoding(&unnamed, TrackRef::input(3)), &unnamed);
+    let on_mkvmerges = on_mkvmerges_route(&unnamed);
+    let args = remux_args(&encoding(&unnamed, TrackRef::input(3)), &on_mkvmerges);
     assert_eq!(values(&args, "--track-name"), Vec::<&str>::new());
 }
 
