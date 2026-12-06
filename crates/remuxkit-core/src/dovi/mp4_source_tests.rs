@@ -156,7 +156,7 @@ fn an_mp4_tracks_blocks_come_at_their_moved_times_with_the_hvce_sets_in_their_el
 
     for track in [Some(1), None] {
         let mut source = (movie.hevc_source(track, moved, BlocksBeforeZero::MoveTrack)).unwrap();
-        assert_eq!((source.track_number(), source.timestamp_scale()), (1, 1));
+        assert_eq!(source.timestamp_scale(), 1);
         let (mut times, mut sets_at) = (Vec::new(), Vec::new());
         let mut frames = Vec::new();
         while let Some(block) = source.next().unwrap() {

@@ -23,10 +23,6 @@ pub(crate) trait UnitWriter {
     /// tells it before it hands the unit to the pass, which writes the unit
     /// at once. A writer that keeps no times ignores it
     fn time_next_unit(&mut self, _time: UnitTime) {}
-    /// Whether the input marks the AV1 temporal unit the pass writes next
-    /// as a keyframe. A driver tells it as it tells the unit's time. A
-    /// writer that marks no keyframes ignores it
-    fn key_next_unit(&mut self, _keyframe: bool) {}
     /// How long an RPU the pass writes into an AV1 unit may be. The units
     /// of a stream that a decoder reads take `Decodable`
     fn av1_rpu_size(&self) -> Av1RpuSize {

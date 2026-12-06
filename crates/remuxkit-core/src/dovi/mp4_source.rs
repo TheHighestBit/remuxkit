@@ -226,7 +226,6 @@ impl Mp4Movie {
         let enhancement_layer = hvce.map(EnhancementLayerSets::of_hvce).transpose()?;
 
         Ok(Source {
-            number: picked.track_id.into(),
             record,
             enhancement_layer: enhancement_layer.flatten(),
             given: 0,
@@ -243,7 +242,6 @@ impl Mp4Movie {
         };
 
         Ok(Av1Source {
-            number: picked.track_id.into(),
             av1c,
             picture_size,
             demuxed: Demuxed::Mp4(self.blocks(&picked)?),
@@ -284,7 +282,7 @@ impl Mp4Blocks<'_> {
         Ok(Some(PickedFrame {
             timestamp,
             data: frame.data,
-            keyframe: Some(frame.keyframe),
+            keyframe: frame.keyframe,
         }))
     }
 }

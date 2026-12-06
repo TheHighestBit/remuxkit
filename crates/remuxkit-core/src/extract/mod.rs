@@ -28,6 +28,8 @@ mod ssa;
 mod subtitle_framings_tests;
 #[cfg(test)]
 mod test_streams;
+#[cfg(test)]
+pub(crate) use test_streams::compressed;
 mod text;
 mod vobsub;
 mod wav;

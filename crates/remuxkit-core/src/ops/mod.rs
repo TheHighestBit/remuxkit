@@ -151,10 +151,11 @@ mod video_encode_check;
 #[cfg(test)]
 mod video_encode_tests;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{Notify, mpsc};
 
@@ -536,7 +537,9 @@ impl Step {
 
         if !self.interruptible() {
             while let Some(event) = events.recv().await {
-                let _ = ctx.events.send(event).await;
+                if let Some(event) = ctx.unless_warned(event) {
+                    let _ = ctx.events.send(event).await;
+                }
             }
 
             return handle.wait().await.map_err(Error::Job);
@@ -553,19 +556,26 @@ impl Step {
                 Next::Cancel => break,
                 Next::Done(outcome) => {
                     while let Ok(event) = events.try_recv() {
-                        let _ = ctx.events.send(event).await;
+                        if let Some(event) = ctx.unless_warned(event) {
+                            let _ = ctx.events.send(event).await;
+                        }
                     }
                     return outcome.map_err(Error::Job);
                 }
                 Next::Event(None) => return handle.wait().await.map_err(Error::Job),
-                // a send error means nobody is listening; the step still
-                // runs to its end
-                Next::Event(Some(event)) => tokio::select! {
-                    _ = ctx.events.send(event) => {}
-                    // the consumer stopped draining and the channel is
-                    // full: cancel must still get through
-                    _ = ctx.cancel.notified() => break,
-                },
+                Next::Event(Some(event)) => {
+                    let Some(event) = ctx.unless_warned(event) else {
+                        continue;
+                    };
+                    // a send error means nobody is listening; the step
+                    // still runs to its end
+                    tokio::select! {
+                        _ = ctx.events.send(event) => {}
+                        // the consumer stopped draining and the channel is
+                        // full: cancel must still get through
+                        _ = ctx.cancel.notified() => break,
+                    }
+                }
             }
         }
 
@@ -805,6 +815,23 @@ pub(crate) struct StepContext<'a> {
     pub(crate) tools: &'a Tools,
     pub(crate) events: &'a mpsc::Sender<JobEvent>,
     pub(crate) cancel: &'a Notify,
+    /// Each warning the job's steps have sent. Two passes of one job that
+    /// read one file meet the same damage
+    pub(crate) warned: Mutex<HashSet<String>>,
+}
+
+impl StepContext<'_> {
+    /// `event`, unless it is a warning that a step of the job sent already
+    fn unless_warned(&self, event: JobEvent) -> Option<JobEvent> {
+        if let JobEvent::Warning(warning) = &event {
+            let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+            if !warned.insert(warning.clone()) {
+                return None;
+            }
+        }
+
+        Some(event)
+    }
 }
 
 #[cfg(test)]
@@ -853,6 +880,7 @@ mod tests {
                 tools: &self.tools,
                 events: &self.events,
                 cancel: &self.cancel,
+                warned: Mutex::default(),
             }
         }
     }
@@ -1021,6 +1049,40 @@ mod tests {
             events,
             vec![JobEvent::Progress(0.5), JobEvent::Warning("boo".to_owned())]
         );
+    }
+
+    /// A job says each warning line once. Two steps of one job that read
+    /// one file meet the same damage, and the second does not say it again
+    #[tokio::test]
+    async fn a_warning_a_step_of_the_job_sent_is_not_sent_again() {
+        #[cfg(windows)]
+        let scripts = [
+            "echo #GUI#warning boo & echo #GUI#warning boo",
+            "echo #GUI#warning boo & echo #GUI#warning far",
+        ];
+        #[cfg(not(windows))]
+        let scripts = [
+            "echo '#GUI#warning boo'; echo '#GUI#warning boo'",
+            "echo '#GUI#warning boo'; echo '#GUI#warning far'",
+        ];
+
+        let (ctx, mut rx) = TestCtx::new();
+        let job = ctx.borrow();
+        for script in scripts {
+            let step = Step::Script {
+                script: script.to_owned(),
+            };
+            step.run(&job).await.unwrap();
+        }
+
+        drop(job);
+        drop(ctx);
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        let warning = |text: &str| JobEvent::Warning(text.to_owned());
+        assert_eq!(events, [warning("boo"), warning("far")]);
     }
 
     #[tokio::test]

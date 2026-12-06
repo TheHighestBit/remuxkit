@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use super::clusters::{Block, Clusters, Found, Input, MOST_HEADER_BYTES, Stop, Take};
 use super::head::{AttachedFile, Chapters, DocType, SegmentInfo, Tags, readable};
+use super::resync::next_cluster_start;
 use super::{Reading, Warning, block_tick};
-use crate::ebml::{Header, readable_children};
+use crate::ebml::readable_children;
 use crate::id::{self, Id};
 use crate::identify::{read_fields_of_each, tracks_elements};
 use crate::index::cued_blocks_of;
@@ -19,12 +20,6 @@ const READ_BUFFER: usize = 64 << 10;
 
 /// The largest EBML header, Chapters or Tags a read holds
 const MOST_HEAD_BYTES: u64 = 64 << 20;
-
-/// The bytes read at a time while looking for a cluster past damage
-const RESYNC_CHUNK: usize = 1 << 16;
-
-/// The bytes a Cluster's element starts with
-const CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 
 /// The bytes the first read asks for where the reader lands by a jump and
 /// may need little of what lies there. The buffer would ask for all it
@@ -89,7 +84,7 @@ impl<R: Read + Seek> Input for Seeking<R> {
         // do. On a film read for one audio track, 38 % of the buffers
         // filled at such a place were left after a block's head
         let held = self.0.buffer().len() as u64;
-        if count.saturating_sub(held) >= READ_BUFFER as u64 {
+        if count.saturating_sub(held) >= self.0.capacity() as u64 {
             self.0.get_mut().next_at_most = LANDING_READ;
         }
         let count = i64::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -206,18 +201,30 @@ impl<R: Read + Seek> MatroskaFile<R> {
     /// Reads the elements ahead of the clusters, and those the SeekHeads
     /// list behind them. No cluster is read. Where Info, Tracks, an entry,
     /// Chapters or Tags do not read whole, what reads of them is given,
-    /// with a warning.
+    /// with a warning. Bytes that are no element ahead of the first Cluster
+    /// are passed over, and a Segment's size that ends ahead of its
+    /// elements is taken as unknown, each with a warning
+    /// (`Layout::read_mending`).
     ///
     /// Fails for a file whose TimestampScale is 0 (RFC 9559, 5.1.2.9, rules
     /// it out) or does not read. Such a file is broken: every time counts
     /// by the scale
     pub fn open(input: R) -> Result<MatroskaFile<R>, Error> {
+        MatroskaFile::open_with_read_buffer(input, READ_BUFFER)
+    }
+
+    /// `open`, with a read buffer of `bytes`, and of 64 KiB at the least. A
+    /// read of the track that holds most of the file's bytes passes over
+    /// little. Through a buffer of a MiB it asks the disk for a MiB at a
+    /// time. A SATA disk gives a film of 69 GB 10 % faster so than in reads
+    /// of 64 KiB [measured]
+    pub fn open_with_read_buffer(input: R, bytes: usize) -> Result<MatroskaFile<R>, Error> {
         let input = Capped {
             input,
             next_at_most: usize::MAX,
         };
-        let mut input = BufReader::with_capacity(READ_BUFFER, input);
-        let layout = Layout::read(&mut input)?;
+        let mut input = BufReader::with_capacity(bytes.max(READ_BUFFER), input);
+        let (layout, mut warnings) = Layout::read_mending(&mut input)?;
         let len = input.seek(SeekFrom::End(0))?;
         let whole = |input: &mut BufReader<Capped<R>>, element: Placed, most: u64| {
             let too_large = || {
@@ -229,7 +236,6 @@ impl<R: Read + Seek> MatroskaFile<R> {
 
         // an element that does not read whole gives what reads of it, with
         // a warning. The file's blocks do not hang on it
-        let mut warnings = Vec::new();
         let mut left_out = |id: Id, at: u64, reason: String| {
             warnings.push(Warning::LeftOut { id, at, reason });
         };
@@ -791,9 +797,18 @@ impl<R: Read + Seek> MatroskaFile<R> {
     }
 
     /// Ends the read at the element that `stop` stopped, with a warning.
-    /// Damage goes on at the next cluster after it
+    /// Damage goes on at the next cluster after it. A size that is damaged
+    /// goes on at the element the walk holds, and leaves nothing out
     fn stopped(&mut self, stop: Stop) -> Result<(), Error> {
         let at = self.clusters.element_at();
+        if let (Stop::Damaged(reason), Some(held)) = (&stop, self.clusters.held_at()) {
+            self.warnings.push(Warning::DamagedSize {
+                at: held,
+                reason: reason.clone(),
+            });
+            return Ok(());
+        }
+
         let reason = match stop {
             Stop::Io(error) => return Err(Error::Io(error)),
             Stop::CutShort => None,
@@ -803,7 +818,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
         // an element that says it runs past the file's end is the cut-off
         // end of the file only when no cluster follows it. Where one does,
         // a damaged size said so
-        let resumed_at = self.next_cluster_start(at + 1)?;
+        let resumed_at = next_cluster_start(&mut self.clusters.input.0, at + 1)?;
         let reason = match (reason, resumed_at) {
             (Some(reason), _) => reason,
             (None, Some(_)) => "an element runs past the end of the file".to_owned(),
@@ -825,60 +840,4 @@ impl<R: Read + Seek> MatroskaFile<R> {
 
         Ok(())
     }
-
-    /// Looks for the first cluster that starts at `from` or after. A
-    /// cluster starts with its ID, a size that reads, and a Timestamp or
-    /// CRC-32 as its first child
-    fn next_cluster_start(&mut self, from: u64) -> Result<Option<u64>, Error> {
-        let input = &mut self.clusters.input.0;
-        input.seek(SeekFrom::Start(from))?;
-        let mut window = Vec::with_capacity(2 * RESYNC_CHUNK);
-        let mut window_at = from;
-        loop {
-            let read = (input.by_ref())
-                .take(RESYNC_CHUNK as u64)
-                .read_to_end(&mut window)?;
-            let at_end = read == 0;
-
-            let mut search = 0;
-            while let Some(found) =
-                (window[search..].windows(CLUSTER_ID.len())).position(|bytes| bytes == CLUSTER_ID)
-            {
-                let candidate = search + found;
-                // a cluster's header and its first child's need 2 * 12 bytes
-                if window.len() - candidate < 2 * MOST_HEADER_BYTES as usize && !at_end {
-                    break;
-                }
-
-                if starts_cluster(&window[candidate..]) {
-                    return Ok(Some(window_at + candidate as u64));
-                }
-
-                search = candidate + 1;
-            }
-
-            if at_end {
-                return Ok(None);
-            }
-
-            // keep what may hold the start of a cluster's header
-            let kept = window.len().saturating_sub(2 * MOST_HEADER_BYTES as usize);
-            window.drain(..kept);
-            window_at += kept as u64;
-        }
-    }
-}
-
-/// Whether `bytes` start with a Cluster's header and a Timestamp or a
-/// CRC-32 header after it
-fn starts_cluster(bytes: &[u8]) -> bool {
-    let Ok(header) = Header::parse(bytes) else {
-        return false;
-    };
-    let first_child = bytes
-        .get(header.len()..)
-        .and_then(|after| Header::parse(after).ok());
-
-    header.id == id::CLUSTER
-        && first_child.is_some_and(|child| matches!(child.id, id::TIMESTAMP | id::CRC_32))
 }

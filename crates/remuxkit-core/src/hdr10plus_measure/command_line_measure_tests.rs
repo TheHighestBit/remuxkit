@@ -49,6 +49,7 @@ pub(crate) fn measure_on_command_line(
     let warnings = (decoded.concealed.into_iter())
         .chain(gpu_fallback)
         .chain(leading)
+        .chain(decoded.read_warnings)
         .collect();
 
     Ok(DecodedWork {

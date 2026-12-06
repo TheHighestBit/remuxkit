@@ -28,7 +28,6 @@ hevc_parser = { version = "0.6.12", features = ["hevc_io"] }
 bitvec_helpers = { version = "4.0.2", default-features = false, features = ["bitstream-io"] }
 bitstream-io = "4.10"
 hdr10plus = { version = "2.1.5", features = ["hevc", "json"] }
-matroska-demuxer = "0.8.1"
 ogg = "0.9.2"
 lewton = { version = "0.10.2", default-features = false }
 anyhow = "1"
@@ -70,6 +69,9 @@ test-util = ["muxkit/test-util"]
 
 [dev-dependencies]
 insta = "1"
+# A second reader of the Matroska files the tests make and the jobs write,
+# which shares no code with muxkit
+matroska-demuxer = "0.8.1"
 remuxkit-core = { path = ".", features = ["test-util"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 

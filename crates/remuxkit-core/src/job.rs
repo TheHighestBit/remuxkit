@@ -426,6 +426,7 @@ async fn drive(
         tools,
         events,
         cancel,
+        warned: std::sync::Mutex::default(),
     };
 
     let mut outcome = JobOutcome::Success;

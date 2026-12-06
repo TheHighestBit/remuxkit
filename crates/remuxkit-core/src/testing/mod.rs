@@ -4,6 +4,7 @@ mod av1_test_pattern;
 mod avi;
 mod bluray_lpcm;
 mod h264_units;
+#[cfg(test)]
 mod matroska_edits;
 mod matroska_hevc;
 mod mp4_boxes;
@@ -55,6 +56,7 @@ pub use h264_units::{
     H264OrderCount, H264Slice, H264Sps, h264_pps, h264_pps_of_redundant_pictures, h264_sei,
     h264_unit,
 };
+#[cfg(test)]
 pub use matroska_edits::{
     float_element, pq_static_values, set_track_entry_fields, with_blocks_from,
     with_frames_on_their_rate, with_frames_xiph_laced,
@@ -617,6 +619,7 @@ pub fn open_gop_cut_at_cra(ffmpeg: &ToolProgram, to: &Path) {
 /// Matroska, which times its frames. The cut keeps the blocks from the
 /// CRA's on, in file order. Its RASL pictures keep their times, ahead of
 /// the CRA's
+#[cfg(test)]
 pub fn open_gop_cut_at_cra_in_matroska(ffmpeg: &ToolProgram, to: &Path) {
     let whole = to.with_extension("whole.mkv");
     hevc_source(
@@ -642,6 +645,7 @@ pub fn open_gop_cut_at_cra_in_matroska(ffmpeg: &ToolProgram, to: &Path) {
 
 /// The type of the first slice of `frame`, its NAL units each behind a
 /// length of four bytes. `None` without a slice
+#[cfg(test)]
 fn first_slice_type(frame: &[u8]) -> Option<u8> {
     let mut at = 0;
     while at + 4 < frame.len() {

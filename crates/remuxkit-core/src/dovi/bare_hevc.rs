@@ -282,6 +282,7 @@ mod tests {
                 unread_seis: 0,
                 repeated: Repeated::default(),
                 grown_under_decoder_model: 0,
+                read_warnings: Vec::new(),
             }
         );
         assert_eq!(nals(&out).len(), 8000, "the layer is gone");

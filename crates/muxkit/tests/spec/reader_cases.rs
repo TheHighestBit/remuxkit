@@ -1,10 +1,12 @@
 //! More cases of the readers, each a rule that a reader could break and
 //! still read the plain files of the other tests
 
-use std::io::Cursor;
+use std::cell::Cell;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::rc::Rc;
 use std::time::Duration;
 
-use muxkit::testing::{Element, block, ebml_header, matroska, tag, track_entry, zlib};
+use muxkit::testing::{Element, block, ebml_header, matroska, seek_head, tag, track_entry, zlib};
 use muxkit::{MatroskaFile, MatroskaStream, PacketBuf, Warning};
 
 const SEGMENT: u32 = 0x1853_8067;
@@ -300,6 +302,265 @@ fn the_read_goes_on_at_a_true_cluster_past_damage() {
         panic!("{warnings:?}");
     };
     assert_eq!(*resumed_at, Some(checked_at));
+}
+
+/// A Cluster holds no Cluster (RFC 9559, 5.1.3). One that starts inside a
+/// cluster says that the size of the cluster it starts in is damaged. The
+/// read goes on with it and warns that nothing is left out, whether the
+/// damaged size ends inside it or behind it. No block is lost
+#[test]
+fn a_cluster_that_starts_inside_a_cluster_of_a_damaged_size_is_read() {
+    let clusters = vec![
+        cluster(0, vec![frame(1, 0, b"first")]),
+        cluster(1000, vec![frame(1, 0, b"second")]),
+        cluster(2000, vec![frame(1, 0, b"third")]),
+    ];
+    let [first, second, third] = [0, 1, 2].map(|n| clusters[n].bytes().len());
+    let whole = file(tracks(), clusters);
+    let second_at = whole.len() - third - second;
+    let first_at = second_at - first;
+    assert_eq!(whole[first_at..first_at + 4], [0x1F, 0x43, 0xB6, 0x75]);
+
+    // the first cluster says it ends inside the second, then behind it
+    for more in [4, second] {
+        let mut damaged = whole.clone();
+        damaged[first_at + 4] += more as u8;
+
+        let (packets, warnings) = packets(&damaged);
+        let frames: Vec<&[u8]> = (packets.iter())
+            .map(|(_, packet)| packet.as_packet().frames.only().unwrap())
+            .collect();
+        assert_eq!(frames, [&b"first"[..], b"second", b"third"], "{more}");
+        let [Warning::DamagedSize { at, .. }] = &warnings[..] else {
+            panic!("{more}: {warnings:?}");
+        };
+        assert_eq!(*at, second_at as u64, "{more}");
+    }
+}
+
+/// `segment`, the data of a Segment, behind an EBML header and the
+/// Segment's ID and a size of eight bytes, which states `size`
+fn in_a_segment_of_size(segment: &[u8], size: u64) -> Vec<u8> {
+    let mut file = ebml_header("matroska", 4, 8).bytes();
+    file.extend([0x18, 0x53, 0x80, 0x67, 0x01]);
+    file.extend(&size.to_be_bytes()[1..]);
+    file.extend_from_slice(segment);
+    file
+}
+
+/// Where the Segment's data starts in a file of `in_a_segment_of_size`
+fn segment_data_at() -> u64 {
+    ebml_header("matroska", 4, 8).bytes().len() as u64 + 12
+}
+
+/// The frames of `packets`, each a packet of one frame
+fn frames_of(packets: &[(u64, PacketBuf)]) -> Vec<Vec<u8>> {
+    (packets.iter())
+        .map(|(_, packet)| packet.as_packet().frames.only().unwrap().to_vec())
+        .collect()
+}
+
+/// Two clusters of three frames, of the tracks of `tracks`
+fn two_clusters() -> Vec<Element> {
+    vec![
+        cluster(0, vec![frame(1, 0, b"a"), frame(2, 0, b"b")]),
+        cluster(1000, vec![frame(1, 0, b"c")]),
+    ]
+}
+
+/// Bytes that are no element ahead of Info, in a file without a SeekHead,
+/// are passed over to the next element of a Segment: Info here. The read
+/// warns, with where it went on, and gives every block. ffprobe 8 gives
+/// every packet of such a file [measured]
+#[test]
+fn bytes_that_are_no_element_ahead_of_info_are_passed_over_with_a_warning() {
+    let junk = vec![0x0A; 134];
+    let head = [info(Some(1_000_000)), tracks()];
+    let mut segment = junk.clone();
+    segment.extend(head.iter().chain(&two_clusters()).flat_map(Element::bytes));
+    let file = in_a_segment_of_size(&segment, segment.len() as u64);
+
+    let (packets, warnings) = packets(&file);
+    assert_eq!(frames_of(&packets), [b"a", b"b", b"c"]);
+    let junk_at = segment_data_at();
+    let info_at = junk_at + junk.len() as u64;
+    let [Warning::Damaged { at, resumed_at, .. }] = &warnings[..] else {
+        panic!("{warnings:?}");
+    };
+    assert_eq!((*at, *resumed_at), (junk_at, Some(info_at)));
+}
+
+/// Zeros between a SeekHead and Info, where a Void was, are passed over to
+/// Info. The tracks the SeekHead lists and the walk then meets are read
+/// once. ffprobe 8 gives every packet of such a file [measured]
+#[test]
+fn zeros_between_a_seek_head_and_info_are_passed_over_and_the_tracks_read_once() {
+    let zeros = vec![0; 40];
+    let listed = |info_at: u64, tracks_at: u64| seek_head(&[(INFO, info_at), (TRACKS, tracks_at)]);
+    let seek_head_len = listed(0, 0).bytes().len() as u64;
+    let info_at = seek_head_len + zeros.len() as u64;
+    let tracks_at = info_at + info(Some(1_000_000)).bytes().len() as u64;
+    let mut segment = listed(info_at, tracks_at).bytes();
+    segment.extend(&zeros);
+    let head = [info(Some(1_000_000)), tracks()];
+    segment.extend(head.iter().chain(&two_clusters()).flat_map(Element::bytes));
+    let file = in_a_segment_of_size(&segment, segment.len() as u64);
+
+    let reader = MatroskaFile::open(Cursor::new(&file[..])).unwrap();
+    assert_eq!(reader.tracks().len(), 2);
+    let (packets, warnings) = packets(&file);
+    assert_eq!(frames_of(&packets), [b"a", b"b", b"c"]);
+    let zeros_at = segment_data_at() + seek_head_len;
+    let [Warning::Damaged { at, resumed_at, .. }] = &warnings[..] else {
+        panic!("{warnings:?}");
+    };
+    let info_at = segment_data_at() + info_at;
+    assert_eq!((*at, *resumed_at), (zeros_at, Some(info_at)));
+}
+
+/// A block lies in a Cluster (RFC 9559, 5.1.3). A block right behind a
+/// cluster says that the cluster's size is too small. The read goes on in
+/// that cluster: the block counts from its Timestamp. It warns, and no
+/// block is lost. A stream is read so too
+#[test]
+fn a_block_behind_the_end_of_its_cluster_is_read_in_that_cluster() {
+    let last = frame(1, 40, b"late");
+    let clusters = vec![
+        cluster(
+            1000,
+            vec![frame(1, 0, b"a"), frame(2, 0, b"b"), last.clone()],
+        ),
+        cluster(2000, vec![frame(1, 0, b"c")]),
+    ];
+    let second_len = clusters[1].bytes().len();
+    let whole = file(tracks(), clusters);
+    let last_at = whole.len() - second_len - last.bytes().len();
+    let first_at = (whole[..last_at].windows(4))
+        .rposition(|bytes| bytes == [0x1F, 0x43, 0xB6, 0x75])
+        .unwrap();
+    // the first cluster's size ends where its last block starts
+    let mut damaged = whole.clone();
+    damaged[first_at + 4] -= last.bytes().len() as u8;
+
+    let (packets, warnings) = packets(&damaged);
+    assert_eq!(frames_of(&packets), [b"a" as &[u8], b"b", b"late", b"c"]);
+    let late = packets[2].1.as_packet().time;
+    assert_eq!(late, Duration::from_millis(1040));
+    let at = last_at as u64;
+    assert!(
+        matches!(&warnings[..], [Warning::DamagedSize { at: held, .. }] if *held == at),
+        "{warnings:?}"
+    );
+
+    let mut stream = MatroskaStream::open(&damaged[..]).unwrap();
+    let mut piped = Vec::new();
+    while let Some((_, packet)) = stream.next_packet().unwrap() {
+        piped.push(packet.frames.only().unwrap().to_vec());
+    }
+    assert_eq!(piped, [b"a" as &[u8], b"b", b"late", b"c"]);
+    let warnings = stream.take_warnings();
+    assert!(
+        matches!(&warnings[..], [Warning::DamagedSize { at: held, .. }] if *held == at),
+        "{warnings:?}"
+    );
+}
+
+/// A Segment's size of 0, with the Segment's elements behind it, is
+/// damaged. The read goes on to the file's end, warns, and gives every
+/// block. ffprobe 8 gives every packet of such a file [measured]
+#[test]
+fn a_segment_size_of_0_is_damaged_and_the_read_goes_to_the_files_end() {
+    let segment: Vec<u8> = [info(Some(1_000_000)), tracks()]
+        .iter()
+        .chain(&two_clusters())
+        .flat_map(Element::bytes)
+        .collect();
+    let file = in_a_segment_of_size(&segment, 0);
+
+    let (packets, warnings) = packets(&file);
+    assert_eq!(frames_of(&packets), [b"a", b"b", b"c"]);
+    let data_at = segment_data_at();
+    assert!(
+        matches!(&warnings[..], [Warning::DamagedSize { at, .. }] if *at == data_at),
+        "{warnings:?}"
+    );
+}
+
+/// A Segment's size that ends between two clusters, with the next one
+/// behind it, is damaged. The read goes on, warns, and gives every block.
+/// ffprobe 8 gives every packet of such a file [measured]
+#[test]
+fn a_segment_size_that_ends_between_two_clusters_is_damaged() {
+    let head: Vec<u8> = [info(Some(1_000_000)), tracks()]
+        .iter()
+        .chain(&two_clusters()[..1])
+        .flat_map(Element::bytes)
+        .collect();
+    let mut segment = head.clone();
+    segment.extend(two_clusters()[1].bytes());
+    let file = in_a_segment_of_size(&segment, head.len() as u64);
+
+    let (packets, warnings) = packets(&file);
+    assert_eq!(frames_of(&packets), [b"a", b"b", b"c"]);
+    let second_at = segment_data_at() + head.len() as u64;
+    assert!(
+        matches!(&warnings[..], [Warning::DamagedSize { at, .. }] if *at == second_at),
+        "{warnings:?}"
+    );
+}
+
+/// A Segment's size that ends inside a cluster, with another cluster
+/// behind it, is damaged. The cluster it ends in is read whole. The read
+/// goes on, warns, and gives every block
+#[test]
+fn a_segment_size_that_ends_inside_a_cluster_with_another_behind_it_is_damaged() {
+    let head: Vec<u8> = [info(Some(1_000_000)), tracks()]
+        .iter()
+        .chain(&two_clusters()[..1])
+        .flat_map(Element::bytes)
+        .collect();
+    let mut segment = head.clone();
+    segment.extend(two_clusters()[1].bytes());
+    // the size ends 3 bytes before the end of the first cluster
+    let file = in_a_segment_of_size(&segment, head.len() as u64 - 3);
+
+    let (packets, warnings) = packets(&file);
+    assert_eq!(frames_of(&packets), [b"a", b"b", b"c"]);
+    let second_at = segment_data_at() + head.len() as u64;
+    assert!(
+        matches!(&warnings[..], [Warning::DamagedSize { at, .. }] if *at == second_at),
+        "{warnings:?}"
+    );
+}
+
+/// A walk to the first Cluster that ends inside the head, at an element
+/// the file ends inside, warns that the file is cut short there. The read
+/// gives no block. A walk that comes to the Segment's end without a
+/// Cluster warns of nothing
+#[test]
+fn a_walk_that_ends_inside_the_head_warns_that_the_file_is_cut_short() {
+    let whole = file(tracks(), two_clusters());
+    let tracks_len = tracks().bytes().len();
+    let first_cluster_at = whole.len()
+        - two_clusters()
+            .iter()
+            .map(|c| c.bytes().len())
+            .sum::<usize>();
+    let tracks_at = (first_cluster_at - tracks_len) as u64;
+    // the file ends 5 bytes into its Tracks
+    let cut = &whole[..tracks_at as usize + 5];
+
+    let (read, warnings) = packets(cut);
+    assert!(read.is_empty());
+    assert!(
+        warnings.contains(&Warning::CutShort { at: tracks_at }),
+        "{warnings:?}"
+    );
+
+    let head_alone = file(tracks(), Vec::new());
+    let (read, warnings) = packets(&head_alone);
+    assert!(read.is_empty());
+    assert_eq!(warnings, []);
 }
 
 /// This crate's choices, which no test holds today: a BlockAdditional is
@@ -607,4 +868,49 @@ fn a_tracks_own_timestamp_scale_counts_in_its_blocks_times() {
         times.push(packet.time);
     }
     assert_eq!(times, [100, 200, 10, 1100].map(millis));
+}
+
+/// A read of the input that fails while the clusters are walked fails the
+/// next packet with its error. The reader does not take it for the end of
+/// the file
+#[test]
+fn a_read_that_fails_in_the_clusters_fails_the_next_packet() {
+    struct FailingFrom<R> {
+        inner: R,
+        fails: Rc<Cell<bool>>,
+    }
+
+    impl<R: Read> Read for FailingFrom<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            match self.fails.get() {
+                true => Err(io::Error::other("the disk is gone")),
+                false => self.inner.read(bytes),
+            }
+        }
+    }
+
+    impl<R: Seek> Seek for FailingFrom<R> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    // frames larger than any read buffer, so that each comes by a read
+    let large = vec![7u8; 1 << 20];
+    let clusters = vec![
+        cluster(0, vec![frame(1, 0, &large)]),
+        cluster(40, vec![frame(1, 0, &large)]),
+    ];
+    let file = file(tracks(), clusters);
+    let fails = Rc::new(Cell::new(false));
+    let input = FailingFrom {
+        inner: Cursor::new(&file[..]),
+        fails: Rc::clone(&fails),
+    };
+    let mut reader = MatroskaFile::open(input).unwrap();
+    assert!(reader.next_packet().unwrap().is_some());
+
+    fails.set(true);
+    let failed = reader.next_packet().map(|read| read.is_some()).unwrap_err();
+    assert!(matches!(failed, muxkit::Error::Io(_)), "{failed}");
 }

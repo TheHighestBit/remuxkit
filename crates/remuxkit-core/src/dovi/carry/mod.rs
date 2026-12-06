@@ -9,6 +9,8 @@ mod in_the_mux;
 #[cfg(test)]
 mod in_the_mux_tests;
 #[cfg(test)]
+mod read_warnings_tests;
+#[cfg(test)]
 pub(super) mod real_source_tests;
 mod scratch;
 

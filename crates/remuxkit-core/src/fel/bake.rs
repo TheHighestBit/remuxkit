@@ -317,6 +317,7 @@ fn bake_track(
         .chain(gpu_fallback)
         .chain(leading)
         .chain(ivf_warning)
+        .chain(composed.read_warnings)
         .collect();
 
     Ok(DecodedWork {
@@ -797,6 +798,7 @@ mod tests {
                 leading: 0,
                 concealed: Vec::new(),
                 software_fallback: false,
+                read_warnings: Vec::new(),
             })
         };
         let el_ended = || Err(DecodeFailure::Pass(stream("the EL ended")));

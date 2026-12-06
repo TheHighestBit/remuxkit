@@ -189,6 +189,40 @@ fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
     assert_eq!(written_units(&carry), expected);
 }
 
+/// `path` without its last two bytes, so that it ends inside its last block
+fn cut_inside_its_last_block(path: &Path) {
+    let whole = fs::read(path).unwrap();
+    fs::write(path, &whole[..whole.len() - 2]).unwrap();
+}
+
+/// A source that ends inside a block is read up to that block. The carry
+/// writes the frames the encode returned of it, and warns of the end of
+/// the source. matroska-demuxer failed the carry [measured]
+#[test]
+fn a_source_cut_inside_its_last_block_is_carried_up_to_it_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = plain_carry(&dir);
+    let rpus = [0, 40, 80].map(|time| rpu(time, 0));
+    write_files(
+        &carry,
+        &[
+            (0, &[AUD, IDR, &rpus[0]]),
+            (40, &[AUD, TRAIL, &rpus[1]]),
+            (80, &[AUD, TRAIL, &rpus[2]]),
+        ],
+        &[(0, &[AUD, IDR]), (40, &[AUD, TRAIL])],
+    );
+    cut_inside_its_last_block(&carry.source);
+
+    let warnings = run(&carry).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let expected: [Vec<Nal>; 2] = [
+        vec![AUD, VPS, SPS, PPS, IDR, &rpus[0]],
+        vec![AUD, TRAIL, &rpus[1]],
+    ];
+    assert_eq!(written_units(&carry), expected);
+}
+
 #[test]
 fn an_av1_source_is_read_unit_by_unit_outside_the_mux() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,6 +364,36 @@ fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
         vec![AUD, TRAIL],
         vec![AUD, TRAIL],
         vec![AUD, VPS, SPS, PPS, light_level, display, CRA],
+    ];
+    assert_eq!(units_in(&pass.output), expected);
+}
+
+/// An encode that ends inside a block is read up to that block. The pass
+/// writes the frames ahead of it, and warns of the end of the encode.
+/// matroska-demuxer failed the pass [measured]
+#[test]
+fn an_encode_cut_inside_its_last_block_is_patched_up_to_it_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass = gpu_stream_pass(&dir);
+    let encoded = [
+        (0, &[AUD, IDR][..]),
+        (40, &[AUD, TRAIL]),
+        (80, &[AUD, TRAIL]),
+    ];
+    fs::write(
+        &pass.encoded.0,
+        matroska_hevc_timed(&[VPS, SPS, PPS], &encoded),
+    )
+    .unwrap();
+    cut_inside_its_last_block(&pass.encoded.0);
+
+    let warnings = patch_gpu_stream(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let written = sei::static_hdr10_nals(P3_1000_HDR10);
+    let [light_level, display] = [&written[0][..], &written[1][..]];
+    let expected: [Vec<Nal>; 2] = [
+        vec![AUD, VPS, SPS, PPS, light_level, display, IDR],
+        vec![AUD, TRAIL],
     ];
     assert_eq!(units_in(&pass.output), expected);
 }

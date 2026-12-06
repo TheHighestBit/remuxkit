@@ -20,6 +20,8 @@ mod generate;
 mod inject;
 mod ivf;
 mod matroska;
+#[cfg(test)]
+mod matroska_blocks_tests;
 mod mp4_source;
 #[cfg(test)]
 mod mp4_source_tests;
@@ -67,6 +69,8 @@ pub(crate) use ivf::{
 };
 use ivf::{IvfUnitWriter, ivf_file, ivf_picture};
 pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};
+#[cfg(test)]
+pub(crate) use matroska_blocks_tests::{file_of, hevc_entry, trail};
 pub(crate) use mp4_source::{BlocksBeforeZero, Mp4Movie};
 pub(crate) use obu::{
     AV1C_MARKER_AND_VERSION, OBU_FRAME, OBU_FRAME_HEADER, OBU_METADATA, OBU_REDUNDANT_FRAME_HEADER,
@@ -414,7 +418,7 @@ pub(crate) fn job_outcome(warnings: Vec<String>, sink: &Sink) -> JobOutcome {
     JobOutcome::SuccessWithWarnings
 }
 
-/// A warning for each thing a pass counted
+/// A warning for each thing a pass counted, then those of its read
 fn summary_warnings(summary: &convert::Summary) -> Vec<String> {
     let counted = [
         (summary.duplicates, "duplicate RPUs dropped"),
@@ -431,7 +435,9 @@ fn summary_warnings(summary: &convert::Summary) -> Vec<String> {
         .filter(|(frames, _)| !frames.is_empty())
         .map(|(frames, what)| repeated_warning(frames, what));
 
-    counted.chain(repeated).collect()
+    let read = summary.read_warnings.iter().cloned();
+
+    counted.chain(repeated).chain(read).collect()
 }
 
 /// The warning of a pass that made AV1 units of the track `name` longer,

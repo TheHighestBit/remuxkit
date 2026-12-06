@@ -90,6 +90,8 @@ pub(crate) struct PictureCount {
     /// the decode anew in mid-stream. It is kept while its leading pictures
     /// may follow
     restart: Option<(u64, &'static str)>,
+    /// What the feed's read of a Matroska file met and went on from
+    pub(crate) read_warnings: Vec<String>,
 }
 
 impl PictureCount {

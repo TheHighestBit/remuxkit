@@ -1,6 +1,7 @@
 mod clusters;
 mod file;
 mod head;
+pub(crate) mod resync;
 mod stream;
 
 use std::fmt;
@@ -30,14 +31,18 @@ const MOST_KEPT_BYTES: usize = 16 << 20;
 pub enum Warning {
     /// The file ends inside the element at byte `at`. Its tracks end there
     CutShort { at: u64 },
-    /// The file is damaged at byte `at`, for `reason`. The read went on at
-    /// the cluster at byte `resumed_at`. Where no cluster follows, the
-    /// tracks end there
+    /// The file is damaged at byte `at`, for `reason`. The read passed over
+    /// the bytes from there, and blocks may be lost. It went on at byte
+    /// `resumed_at`, where a cluster or another element of the Segment
+    /// starts. Where it did not go on, the tracks end there
     Damaged {
         at: u64,
         reason: String,
         resumed_at: Option<u64>,
     },
+    /// The file states a size that is damaged, for `reason`. The read went
+    /// on at byte `at`, and no block is left out
+    DamagedSize { at: u64, reason: String },
     /// The element `id` at byte `at`, which the file holds beside its
     /// clusters, does not read whole, for `reason`. The reader gives what
     /// reads of it, and leaves the rest out
@@ -60,8 +65,7 @@ impl fmt::Display for Warning {
                 resumed_at: Some(next),
             } => write!(
                 f,
-                "the source is damaged at byte {at}: {reason}. The tracks go on at the cluster \
-                 at byte {next}"
+                "the source is damaged at byte {at}: {reason}. The read goes on at byte {next}"
             ),
             Warning::Damaged {
                 at,
@@ -69,8 +73,13 @@ impl fmt::Display for Warning {
                 resumed_at: None,
             } => write!(
                 f,
-                "the source is damaged at byte {at}: {reason}. No cluster follows, and the \
-                 tracks end there"
+                "the source is damaged at byte {at}: {reason}. Nothing behind it is read, and \
+                 the tracks end there"
+            ),
+            Warning::DamagedSize { at, reason } => write!(
+                f,
+                "the source states a size that is damaged: {reason}. The read goes on at byte \
+                 {at}, and nothing is left out"
             ),
             Warning::LeftOut { id, at, reason } => write!(
                 f,

@@ -1,6 +1,7 @@
 use std::io::{self, Read};
 use std::ops::Range;
 
+use super::resync::goes_on_at;
 use crate::block::{MAX_BLOCK_HEAD, block_head};
 use crate::ebml::{Header, children, read_child_header, read_int, read_uint, read_vint};
 use crate::read::{ends_cluster, too_large, unknown_size};
@@ -182,12 +183,19 @@ pub(super) struct Clusters<I> {
     /// The file's length in bytes. `u64::MAX` for a stream, whose end
     /// shows only when it is reached
     len: u64,
-    /// Where the Segment ends. `None` when its size is unknown
+    /// Where the Segment ends. `None` when its size is unknown, or once
+    /// an element behind its stated end showed that size damaged
     end: Option<u64>,
+    /// Where the Segment's stated size ends. `None` when it is unknown
+    stated_end: Option<u64>,
     cluster: Option<Cluster>,
-    /// The header that ended a cluster of unknown size, with where it
-    /// starts
+    /// A header read and held for the next step, with where it starts: one
+    /// that ended a cluster of unknown size, or one the walk goes on with
+    /// past a size that is damaged
     pending: Option<(Header, u64)>,
+    /// The Timestamp of the cluster whose size the walk came to the end of
+    /// last, while no other element followed it
+    behind_cluster: Option<Option<u64>>,
     /// Where the element starts that the walk reads
     element_at: u64,
     /// The Segment ended, or a second one started
@@ -204,8 +212,10 @@ impl<I: Input> Clusters<I> {
             at,
             len,
             end,
+            stated_end: end,
             cluster: None,
             pending: None,
+            behind_cluster: None,
             element_at: at,
             ended: false,
             held: Held::default(),
@@ -222,18 +232,31 @@ impl<I: Input> Clusters<I> {
         self.element_at
     }
 
+    /// Where the element starts that the walk holds to go on with. The walk
+    /// holds one after it stopped at a size that is damaged: a Cluster that
+    /// starts inside a cluster, a block behind the end of its cluster, or an
+    /// element behind the Segment's end
+    pub(super) fn held_at(&self) -> Option<u64> {
+        self.pending.as_ref().map(|(_, at)| *at)
+    }
+
     /// The walk starts with the Cluster of `header`, which its caller read
     /// at byte `at`, and whose data the input reads next
     pub(super) fn start_in(&mut self, header: Header, at: u64) {
         self.pending = Some((header, at));
     }
 
-    /// The walk goes on at byte `at`, where its caller has put the input
+    /// The walk goes on at byte `at`, where its caller has put the input.
+    /// Ahead of the Segment's stated end, that end holds again
     pub(super) fn restart_at(&mut self, at: u64) {
+        if self.stated_end.is_some_and(|end| at < end) {
+            self.end = self.stated_end;
+        }
         self.at = at;
         self.element_at = at;
         self.cluster = None;
         self.pending = None;
+        self.behind_cluster = None;
         self.ended = false;
     }
 
@@ -327,6 +350,7 @@ impl<I: Input> Clusters<I> {
     pub(super) fn end(&mut self) {
         self.cluster = None;
         self.pending = None;
+        self.behind_cluster = None;
         self.ended = true;
     }
 
@@ -352,9 +376,24 @@ impl<I: Input> Clusters<I> {
     /// Reads the next header of the Segment's level, and enters the cluster
     /// it starts or passes its element over
     fn between_clusters(&mut self) -> Result<Step, Stop> {
+        let behind_cluster = self.behind_cluster.take();
         let Some(header) = self.segment_header()? else {
             return Ok(Step::End);
         };
+
+        // a block lies in a Cluster (RFC 9559, 5.1.3). One right behind a
+        // cluster says that the cluster's size is too small. The walk goes
+        // on in that cluster, which then ends as one of unknown size does
+        let block = matches!(header.id, id::SIMPLE_BLOCK | id::BLOCK_GROUP);
+        if let (true, Some(timestamp)) = (block, behind_cluster) {
+            self.cluster = Some(Cluster {
+                timestamp,
+                left: None,
+            });
+            self.pending = Some((header, self.element_at));
+            let reason = "a block lies behind the end of its cluster";
+            return Err(Stop::Damaged(reason.to_owned()));
+        }
 
         match (header.id, header.size) {
             (id::CLUSTER, left) => {
@@ -384,11 +423,41 @@ impl<I: Input> Clusters<I> {
             return Ok(Some(header));
         }
 
-        if self.ended || self.end.is_some_and(|end| self.at >= end) {
+        if self.ended {
             return Ok(None);
+        }
+        if self.end.is_some_and(|end| self.at >= end) {
+            return self.header_behind_the_segment();
         }
 
         self.header()
+    }
+
+    /// The header at the Segment's stated end, where the file goes on. An
+    /// element there that a read goes on at (`goes_on_at`) says that the
+    /// Segment's size is damaged. The walk holds it, and goes on to the
+    /// file's end. Anything else ends the walk unread
+    fn header_behind_the_segment(&mut self) -> Result<Option<Header>, Stop> {
+        let at = self.at;
+        let behind = match at < self.len {
+            true => self.header(),
+            false => Ok(None),
+        };
+        match behind {
+            Ok(Some(header)) if goes_on_at(header.id) => {
+                self.end = None;
+                self.pending = Some((header, at));
+                let reason = "an element of the Segment lies behind the Segment's end";
+                return Err(Stop::Damaged(reason.to_owned()));
+            }
+            Err(Stop::Io(error)) => return Err(Stop::Io(error)),
+            _ => {}
+        }
+
+        self.at = at;
+        self.ended = true;
+
+        Ok(None)
     }
 
     /// The header the input reads next, which starts an element. `None` at
@@ -419,24 +488,47 @@ impl<I: Input> Clusters<I> {
         // a cluster of unknown size ends with its Segment too (RFC 8794,
         // 6.2)
         let segment_ended = self.end.is_some_and(|end| self.at >= end);
-        if cluster.left == Some(0) || (cluster.left.is_none() && segment_ended) {
+        if cluster.left == Some(0) {
+            self.cluster = None;
+            self.behind_cluster = Some(cluster.timestamp);
+            return Ok(Step::On);
+        }
+        if cluster.left.is_none() && segment_ended {
             self.cluster = None;
             return Ok(Step::On);
         }
 
-        let Some(field) = self.header()? else {
-            return match cluster.left {
-                Some(_) => Err(Stop::CutShort),
+        let field = match self.pending.take() {
+            Some((header, at)) => {
+                self.element_at = at;
+                header
+            }
+            None => match self.header()? {
+                Some(header) => header,
                 None => {
-                    self.cluster = None;
-                    Ok(Step::On)
+                    return match cluster.left {
+                        Some(_) => Err(Stop::CutShort),
+                        None => {
+                            self.cluster = None;
+                            Ok(Step::On)
+                        }
+                    };
                 }
-            };
+            },
         };
         if cluster.left.is_none() && ends_cluster(field.id) {
             self.pending = Some((field, self.element_at));
             self.cluster = None;
             return Ok(Step::On);
+        }
+        // a Cluster holds no Cluster (RFC 9559, 5.1.3). One that starts
+        // inside a cluster of a known size says that the size is damaged.
+        // The walk holds it, and goes on with it
+        if field.id == id::CLUSTER {
+            self.pending = Some((field, self.element_at));
+            self.cluster = None;
+            let reason = "a Cluster starts inside a cluster";
+            return Err(Stop::Damaged(reason.to_owned()));
         }
 
         let size = field.size.ok_or_else(|| unknown_size(field.id))?;

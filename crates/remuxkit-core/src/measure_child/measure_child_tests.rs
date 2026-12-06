@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use muxkit::ebml::Header;
 use muxkit::id;
 
 use super::child::run_child_work;
@@ -624,6 +625,32 @@ fn a_child_short_of_frames_fails_the_measurement() {
         }
         stopped => panic!("the short count passed: {stopped:?}"),
     }
+}
+
+/// A source that ends inside a block is measured up to that block, in a
+/// child as on the command line. The measurement warns of the end of the
+/// file. matroska-demuxer failed the measurement [measured]
+#[test]
+fn a_matroska_track_cut_inside_its_last_block_is_measured_up_to_it_with_a_warning() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mkv");
+    hevc_source(&ffmpeg, &[], &["-f", "matroska"], &input);
+    // ffmpeg writes the Cues behind the last cluster
+    let whole = fs::read(&input).unwrap();
+    let last_cluster = (whole.windows(4))
+        .rposition(|bytes| bytes == [0x1F, 0x43, 0xB6, 0x75])
+        .unwrap();
+    let header = Header::parse(&whole[last_cluster..]).unwrap();
+    let cluster_end = last_cluster + header.len() + header.size.unwrap() as usize;
+    fs::write(&input, &whole[..cluster_end - 2]).unwrap();
+
+    let hevc = VideoCodec::Hevc;
+    assert_measures_as_the_command_line(&input, StreamFormat::Matroska, hevc, &DecodeOn::Cpu);
+    let cut = measurement(&input, StreamFormat::Matroska, hevc, "cut");
+    let route = ChildRoute::first_attempt(None, &DecodeOn::Cpu);
+    let measured = measure_through_child(&cut, &route, &mut |_| {}).unwrap();
+    assert_eq!(measured.warnings.len(), 1, "{:?}", measured.warnings);
 }
 
 /// A child that sleeps until it is killed, and reads none of its feed

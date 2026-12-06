@@ -54,6 +54,8 @@ pub(crate) struct Summary {
     /// The AV1 units the pass made longer in a stream that signals a
     /// decoder model. The model counts the bytes they gained (AV1 E.2)
     pub(crate) grown_under_decoder_model: u64,
+    /// What the read of a Matroska file met and went on from
+    pub(crate) read_warnings: Vec<String>,
 }
 
 impl<W: UnitWriter> Pass<W> {
@@ -541,6 +543,7 @@ impl<W: UnitWriter> Pass<W> {
             unread_seis: self.unread_seis,
             repeated,
             grown_under_decoder_model: self.grown_under_decoder_model,
+            read_warnings: Vec::new(),
         };
         Ok((summary, self.out))
     }
@@ -611,6 +614,7 @@ mod tests {
                 unread_seis: 0,
                 repeated: Repeated::default(),
                 grown_under_decoder_model: 0,
+                read_warnings: Vec::new(),
             }
         );
         let written = super::super::rpu_info(nals(&out)[4]).unwrap();
@@ -680,6 +684,7 @@ mod tests {
                 unread_seis: 0,
                 repeated: Repeated::default(),
                 grown_under_decoder_model: 0,
+                read_warnings: Vec::new(),
             }
         );
     }

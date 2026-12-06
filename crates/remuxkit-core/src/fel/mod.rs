@@ -69,6 +69,10 @@ pub(crate) struct ComposedTrack {
     /// Whether a decode left the hardware decoder for ffmpeg's software
     /// decoder
     pub(crate) software_fallback: bool,
+    /// What the read of a Matroska source met and went on from. The read of
+    /// the BL's feed is the one that warns. The reader of the EL and the
+    /// RPUs reads the same track
+    pub(crate) read_warnings: Vec<String>,
 }
 
 /// Why the composer's loop stopped short
@@ -263,6 +267,7 @@ pub(crate) fn compose_track(
         leading: bl.leading,
         concealed: bl.concealed.into_iter().chain(el.concealed).collect(),
         software_fallback: bl.software_fallback || el.software_fallback,
+        read_warnings: bl.read_warnings,
     })
 }
 

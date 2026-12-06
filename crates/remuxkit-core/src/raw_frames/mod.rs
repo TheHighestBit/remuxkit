@@ -81,6 +81,8 @@ pub(crate) struct Decoded {
     pub(crate) concealed: Option<String>,
     /// Whether ffmpeg left the hardware decoder for its own software one
     pub(crate) software_fallback: bool,
+    /// What the feed's read of a Matroska file met and went on from
+    pub(crate) read_warnings: Vec<String>,
 }
 
 /// Why a decode stopped short
@@ -281,6 +283,7 @@ fn decode_fed(
         leading: count.leading,
         concealed: concealed.map(|warning| format!("{}: {warning}", source.name)),
         software_fallback: log.software_fallback,
+        read_warnings: count.read_warnings,
     })
 }
 
@@ -544,6 +547,7 @@ mod tests {
                 leading: 0,
                 concealed: None,
                 software_fallback: false,
+                read_warnings: Vec::new(),
             };
             assert_eq!(counted, all);
         }

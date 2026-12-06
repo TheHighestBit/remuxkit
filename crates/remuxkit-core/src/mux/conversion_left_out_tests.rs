@@ -419,6 +419,45 @@ fn a_pass_that_changes_frames_and_writes_files_out_fails_where_frames_are_left_o
     }
 }
 
+/// A Cluster that starts inside a cluster of a damaged size is read with
+/// every block, and the read says that it leaves nothing out. A pass that
+/// writes an RPU file out of the frames then writes every entry, as it
+/// does from the whole file, and the job warns of the size
+#[test]
+fn a_cluster_inside_a_cluster_of_a_damaged_size_leaves_no_entry_out_of_the_files_read_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let rpu = rpu_nal("transformers");
+    let film = p7_film_of(3, &|n| vec![hdr10plus_sei(100 + n as u32), rpu.clone()]);
+    let cluster_id = id::CLUSTER.to_be_bytes();
+    let first = film.windows(4).position(|w| w == cluster_id).unwrap();
+    // the first cluster's size reaches 4 bytes into the second cluster
+    let header = muxkit::ebml::Header::parse(&film[first..]).unwrap();
+    let grown = muxkit::ebml::Header {
+        size: header.size.map(|size| size + 4),
+        ..header
+    };
+    let mut resized = Vec::new();
+    grown.write(&mut resized);
+    let mut damaged = film.clone();
+    damaged[first..first + resized.len()].copy_from_slice(&resized);
+
+    let mut read_out = Vec::new();
+    for (n, file) in [&film, &damaged].into_iter().enumerate() {
+        let mut job = super::tests::job(dir.path(), file);
+        job.tracks = vec![kept(1, 201), kept(2, 202)];
+        let rpu_out = dir.path().join(format!("out-{n}.bin"));
+        let conversion = to_81_writing_out(job.input(), Some(rpu_out.clone()), None);
+        let warnings = run_converting(&job, &converted_at(0, conversion)).unwrap();
+        read_out.push((warnings, std::fs::read(&rpu_out).unwrap()));
+    }
+
+    let [(whole_warnings, whole), (warnings, entries)] = &read_out[..] else {
+        unreachable!("two jobs");
+    };
+    assert_eq!(entries, whole);
+    assert_eq!(warnings.len(), whole_warnings.len() + 1, "{warnings:?}");
+}
+
 /// A Matroska file of an AV1 track of `units` in two clusters, a frame a
 /// millisecond
 fn av1_film(av1c: &[u8], units: &[TemporalUnitBuf]) -> Vec<u8> {

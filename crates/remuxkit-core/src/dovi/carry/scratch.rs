@@ -63,14 +63,14 @@ pub(crate) fn carry(
     let mut progress = Progress::new(source_len + encoded_len, progress);
 
     let mut source_bytes_read = |bytes| progress.at(bytes);
-    match source {
+    let source_warnings = match source {
         PickedSource::Hevc(source) => {
-            read_hevc_source(&mut carrying, source, &cancelled, &mut source_bytes_read)?;
+            read_hevc_source(&mut carrying, source, &cancelled, &mut source_bytes_read)?
         }
         PickedSource::Av1(source) => {
-            read_av1_source(&mut carrying, source, &cancelled, &mut source_bytes_read)?;
+            read_av1_source(&mut carrying, source, &cancelled, &mut source_bytes_read)?
         }
-    }
+    };
 
     carrying.end_source()?;
 
@@ -79,20 +79,20 @@ pub(crate) fn carry(
         number: *encoded_track,
     };
     let mut scratch_bytes_read = |bytes| progress.at(source_len + bytes);
-    let written_warnings = match (carry.codec, carry.output_format) {
+    let (written_warnings, scratch_warnings) = match (carry.codec, carry.output_format) {
         (VideoCodec::Hevc, StreamFormat::Raw) => {
-            write_hevc_stream(
+            let scratch_warnings = write_hevc_stream(
                 &mut carrying,
                 scratch,
                 output,
                 &cancelled,
                 &mut scratch_bytes_read,
             )?;
-            Vec::new()
+            (Vec::new(), scratch_warnings)
         }
         (VideoCodec::Av1, StreamFormat::Ivf) => {
             let header = ivf_header(carry, &carrying.source_times)?;
-            let timing = write_av1_ivf(
+            let (timing, scratch_warnings) = write_av1_ivf(
                 &mut carrying,
                 scratch,
                 output,
@@ -100,7 +100,10 @@ pub(crate) fn carry(
                 &cancelled,
                 &mut scratch_bytes_read,
             )?;
-            timing.warning(output).into_iter().collect()
+            (
+                timing.warning(output).into_iter().collect(),
+                scratch_warnings,
+            )
         }
         (codec, format) => {
             return Err(Failure::Stream(format!(
@@ -110,8 +113,17 @@ pub(crate) fn carry(
     };
     let carried = carrying.finish()?;
     progress.at(source_len + encoded_len);
+    let scratch_warnings: Vec<String> = (scratch_warnings.into_iter())
+        .map(|warning| format!("the encode of {}: {warning}", carry.name))
+        .collect();
 
-    Ok([carried.warnings, written_warnings].concat())
+    Ok([
+        carried.warnings,
+        written_warnings,
+        source_warnings,
+        scratch_warnings,
+    ]
+    .concat())
 }
 
 /// How ffmpeg's encode counts the times of track `track` of `movie`, which
@@ -172,13 +184,14 @@ impl<'m> PickedSource<'m> {
 
 /// Gives `carrying` the frames of `source`, the HEVC source track of a
 /// carry, block by block. `cancelled` is asked once per frame.
-/// `source_bytes_read` is told how many bytes of the track's reads are done
+/// `source_bytes_read` is told how many bytes of the track's reads are done.
+/// Returns the warnings of the read
 fn read_hevc_source(
     carrying: &mut Carrying,
     mut source: Source<'_>,
     cancelled: &dyn Fn() -> Result<(), Failure>,
     source_bytes_read: &mut dyn FnMut(u64),
-) -> Result<(), Failure> {
+) -> Result<Vec<String>, Failure> {
     let tick = source.timestamp_scale();
     while let Some(block) = source.next()? {
         cancelled()?;
@@ -186,20 +199,20 @@ fn read_hevc_source(
         source_bytes_read(source.bytes_read());
     }
 
-    Ok(())
+    Ok(source.take_warnings())
 }
 
 /// Gives `carrying` the temporal units of `source`, the AV1 source track of
 /// a carry, block by block, each block one temporal unit. The sequence
 /// header in force starts as the one among the track's config OBUs.
 /// `cancelled` is asked once per frame. `source_bytes_read` is told how many
-/// bytes of the track's reads are done
+/// bytes of the track's reads are done. Returns the warnings of the read
 fn read_av1_source(
     carrying: &mut Carrying,
     mut source: Av1Source<'_>,
     cancelled: &dyn Fn() -> Result<(), Failure>,
     source_bytes_read: &mut dyn FnMut(u64),
-) -> Result<(), Failure> {
+) -> Result<Vec<String>, Failure> {
     let mut sequence = SequenceHeader::in_source_av1c(source.av1c()).map_err(Failure::Stream)?;
     let tick = source.timestamp_scale();
     while let Some(block) = source.next()? {
@@ -208,20 +221,20 @@ fn read_av1_source(
         source_bytes_read(source.bytes_read());
     }
 
-    Ok(())
+    Ok(source.take_warnings())
 }
 
 /// Writes the HEVC track `encoded` with the metadata `carrying` holds as a
 /// bare stream to `output`. `cancelled` is asked once per frame.
 /// `scratch_bytes_read` is told how many bytes of the scratch file are
-/// read
+/// read. Returns the warnings of the read
 fn write_hevc_stream(
     carrying: &mut Carrying,
     encoded: ScratchTrack,
     output: &Path,
     cancelled: &dyn Fn() -> Result<(), Failure>,
     scratch_bytes_read: &mut dyn FnMut(u64),
-) -> Result<(), Failure> {
+) -> Result<Vec<String>, Failure> {
     let mut source = Source::open(encoded.path, Some(encoded.number))?;
     let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(output)?));
     let tick = source.timestamp_scale();
@@ -238,7 +251,7 @@ fn write_hevc_stream(
 
     out.finish()?;
 
-    Ok(())
+    Ok(source.take_warnings())
 }
 
 /// Writes the AV1 track `encoded` with the metadata `carrying` holds as
@@ -248,7 +261,7 @@ fn write_hevc_stream(
 /// those steps from 0. The extraction counts the time of a Matroska frame
 /// so too. `cancelled` is asked once per frame. `scratch_bytes_read` is
 /// told how many bytes of the scratch file are read. Returns what the job
-/// warns of in the frames' times
+/// warns of in the frames' times, and the warnings of the read
 fn write_av1_ivf(
     carrying: &mut Carrying,
     encoded: ScratchTrack,
@@ -256,7 +269,7 @@ fn write_av1_ivf(
     (header, rate): (IvfHeader, IvfRate),
     cancelled: &dyn Fn() -> Result<(), Failure>,
     scratch_bytes_read: &mut dyn FnMut(u64),
-) -> Result<IvfTiming, Failure> {
+) -> Result<(IvfTiming, Vec<String>), Failure> {
     let mut source = Av1Source::open(encoded.path, Some(encoded.number))?;
     let mut sequence = SequenceHeader::in_encoded_av1c(source.av1c()).map_err(Failure::Stream)?;
     let out = BufWriter::with_capacity(CHUNK, File::create(output)?);
@@ -277,7 +290,7 @@ fn write_av1_ivf(
 
     ivf.finish()?.flush()?;
 
-    Ok(rate.timing(&frame_numbers))
+    Ok((rate.timing(&frame_numbers), source.take_warnings()))
 }
 
 /// The time in an IVF file under `header` of the encoded frame at `time`

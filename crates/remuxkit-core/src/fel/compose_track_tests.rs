@@ -4,7 +4,6 @@ use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::rpu_data_nlq::RpuDataNlq;
 use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_UNSPEC63, NAL_VPS};
 use muxkit::SourceTrack;
-use muxkit::read_track_entry;
 
 use super::mapping::tests::{fraction, identity, mapping, polynomial};
 use super::*;
@@ -157,7 +156,8 @@ impl DualLayerSource {
     /// profile 7. The EL's VPS, SPS and PPS go where `el_sets` says. An
     /// `hvcE` holds those of the first block
     pub(crate) fn write_mp4(&self, dir: &Path, name: &str, el_sets: ElParameterSets) -> PathBuf {
-        let entry = SourceTrack::from_entry(&read_track_entry(&self.path, 1).unwrap()).unwrap();
+        let file = muxkit::MatroskaFile::open(std::fs::File::open(&self.path).unwrap()).unwrap();
+        let entry = SourceTrack::from_entry(file.tracks()[0].data()).unwrap();
         let blocks = self.blocks();
         let mut decode_times: Vec<u64> = blocks.iter().map(|(time, _)| *time).collect();
         decode_times.sort_unstable();
@@ -335,6 +335,7 @@ fn a_dual_layer_track_composes_in_display_order() {
         leading: 0,
         concealed: Vec::new(),
         software_fallback: false,
+        read_warnings: Vec::new(),
     };
     assert_eq!(counted, expected_count);
 
@@ -345,6 +346,38 @@ fn a_dual_layer_track_composes_in_display_order() {
         assert_eq!(time, expected_time, "the time of frame {index}");
         assert!(frame == &expected, "frame {index}");
     }
+}
+
+/// A source that ends inside its last block composes the frames ahead of
+/// that block, and warns of the end of the file. matroska-demuxer failed
+/// the bake [measured]
+#[test]
+fn a_dual_layer_track_cut_inside_its_last_block_composes_the_frames_ahead_of_it() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = DualLayerSource::write(&ffmpeg, dir.path());
+    let whole = std::fs::read(&source.path).unwrap();
+    std::fs::write(&source.path, &whole[..whole.len() - 2]).unwrap();
+
+    let not_cancelled = AtomicBool::new(false);
+    let counted = compose_track(
+        &ffmpeg,
+        &source.track(),
+        0,
+        BL_SIZE,
+        None,
+        &not_cancelled,
+        &|_| {},
+        &mut |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(counted.frames, FRAMES as u64 - 1);
+    assert_eq!(
+        counted.read_warnings.len(),
+        1,
+        "{:?}",
+        counted.read_warnings
+    );
 }
 
 /// The track of `mp4`, an MP4 copy of a `DualLayerSource`, as a decode

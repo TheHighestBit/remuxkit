@@ -232,37 +232,48 @@ impl<R: Read> MatroskaStream<R> {
     }
 
     /// What the read met and went on from: a block before the stream's
-    /// start, which is read at 0
+    /// start, which is read at 0, and a size that is damaged, which leaves
+    /// nothing out
     pub fn take_warnings(&mut self) -> Vec<Warning> {
         std::mem::take(&mut self.reading.warnings)
     }
 
     /// Reads on until a packet is held to give. Nothing is held at the
-    /// end. A read that fails ends the stream: it has lost its place in
-    /// the bytes
+    /// end. A size that is damaged leaves nothing out: the walk holds the
+    /// element it goes on with, and the read warns. Any other read that
+    /// fails ends the stream: it has lost its place in the bytes
     fn fill(&mut self) -> Result<(), Error> {
-        if self.reading.current.is_some() || self.clusters.ended() {
-            return Ok(());
-        }
+        loop {
+            if self.reading.current.is_some() || self.clusters.ended() {
+                return Ok(());
+            }
 
-        let reading = &self.reading;
-        let read = match self.clusters.next(&mut |found| reading.take(found)) {
-            Ok(Some(block)) => self.reading.hold(block, &self.clusters.held),
-            Ok(None) => Ok(()),
-            Err(Stop::Io(error)) => Err(Error::Io(error)),
-            Err(Stop::CutShort) => Err(Error::Format(format!(
-                "the stream ends inside an element at byte {}",
-                self.clusters.element_at()
-            ))),
-            Err(Stop::Damaged(reason)) => Err(Error::Format(format!(
-                "the stream is damaged at byte {}: {reason}",
-                self.clusters.element_at()
-            ))),
-        };
-        if read.is_err() {
-            self.clusters.end();
-        }
+            let reading = &self.reading;
+            let read = match self.clusters.next(&mut |found| reading.take(found)) {
+                Ok(Some(block)) => self.reading.hold(block, &self.clusters.held),
+                Ok(None) => Ok(()),
+                Err(Stop::Io(error)) => Err(Error::Io(error)),
+                Err(Stop::CutShort) => Err(Error::Format(format!(
+                    "the stream ends inside an element at byte {}",
+                    self.clusters.element_at()
+                ))),
+                Err(Stop::Damaged(reason)) => match self.clusters.held_at() {
+                    Some(at) => {
+                        let warning = Warning::DamagedSize { at, reason };
+                        self.reading.warnings.push(warning);
+                        continue;
+                    }
+                    None => Err(Error::Format(format!(
+                        "the stream is damaged at byte {}: {reason}",
+                        self.clusters.element_at()
+                    ))),
+                },
+            };
+            if read.is_err() {
+                self.clusters.end();
+            }
 
-        read
+            return read;
+        }
     }
 }

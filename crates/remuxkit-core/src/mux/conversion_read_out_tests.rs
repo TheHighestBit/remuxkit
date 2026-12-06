@@ -556,10 +556,12 @@ fn the_files_read_out_of_a_bare_stream_hold_the_frames_the_output_keeps() {
 }
 
 /// A Matroska file cut short, and a bare stream cut inside its last
-/// frame's slice, leave a frame out. The read of its own fails on each of
-/// them, and so does the mux that reads the metadata out, by name
+/// frame's slice, leave a frame out. The mux that reads the metadata out
+/// fails on each of them, by name. The read of its own fails on the bare
+/// stream. It reads the Matroska file up to the cut, inside the sound block
+/// behind the last frame, and warns of it
 #[test]
-fn a_source_cut_short_fails_as_its_read_of_its_own_fails() {
+fn a_source_cut_short_fails_the_mux_that_reads_its_metadata_out() {
     let dir = tempfile::tempdir().unwrap();
     let whole = hevc_film();
     let mut cut_film = job(dir.path(), &whole[..whole.len() - 3]);
@@ -579,13 +581,20 @@ fn a_source_cut_short_fails_as_its_read_of_its_own_fails() {
     let cut_stream = bare_stream_job(&path);
     let bare = reading_out(&path, StreamFormat::Raw, None, dir.path(), Asked::Both);
 
+    let beside = writing_beside(&matroska);
+    let (summary, _) = dovi::convert(&beside, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        summary.read_warnings.len(),
+        1,
+        "{:?}",
+        summary.read_warnings
+    );
+    let (rpus, hdr10plus) = eight_frames_entries();
+    assert_entries(&beside, &rpus, &hdr10plus);
+    let alone = dovi::convert(&bare, &mut |_| {}, &AtomicBool::new(false));
+    assert!(alone.is_err(), "the read of a bare stream of its own fails");
+
     for (job, conversion) in [(&cut_film, matroska), (&cut_stream, bare)] {
-        let alone = dovi::convert(&conversion, &mut |_| {}, &AtomicBool::new(false));
-        assert!(
-            alone.is_err(),
-            "{:?}: the read of its own fails",
-            conversion.format
-        );
         match run_converting(job, &converted_at(0, conversion.clone())) {
             Err(MuxError::Failed(reason)) => {
                 assert!(reason.contains("cut short or damaged"), "{reason}");

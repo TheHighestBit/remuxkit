@@ -1,13 +1,9 @@
-use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::num::NonZeroU64;
-use std::path::Path;
 
 use super::ebml::{Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
-use super::layout::{Layout, read_placed};
 use super::muxer::{Block, signed_ticks, ticks};
-use super::track_start::{MOST_TRACKS_BYTES, track_entry};
 use super::{Error, Frame, Packet, TrackEntry};
 
 /// The number a fed track has in its feed
@@ -26,10 +22,10 @@ const CLUSTER_HEAD_ROOM: usize = 4 + 8 + 1 + 1 + 8;
 /// Segment of unknown size, Info and Tracks. Info has the source's
 /// `timestamp_scale`, and `app` as its MuxingApp and its WritingApp.
 ///
-/// `entry` is the data of the track's entry in the source. The feed keeps
-/// it whole, ContentEncodings included, so ffmpeg reads the track's blocks
-/// as it would read them in the source. Only its TrackNumber changes, to
-/// `FED_TRACK_NUMBER`
+/// `entry` is the data of the entry that fits the frames the feed is
+/// given. The feed keeps it whole, ContentEncodings included, so ffmpeg
+/// undoes the encodings the frames still hold. Only its TrackNumber
+/// changes, to `FED_TRACK_NUMBER`
 pub fn write_feed_start(
     out: &mut Vec<u8>,
     timestamp_scale: u64,
@@ -308,28 +304,11 @@ impl<W: Write> PacketFeed<W> {
     }
 }
 
-/// The data of the entry of track `number` in the Matroska file `path`.
-/// The entry is read from the file's first Tracks. A Tracks past the first
-/// Cluster, where an edit can move it, is read through the SeekHeads. Fails
-/// when the file has no Tracks, or one larger than `MOST_TRACKS_BYTES`
-pub fn read_track_entry(path: &Path, number: u64) -> Result<Vec<u8>, Error> {
-    let mut input = BufReader::new(File::open(path)?);
-    let layout = Layout::read(&mut input)?;
-    let tracks = match layout.first(id::TRACKS) {
-        Some(element) => read_placed(&mut input, element, MOST_TRACKS_BYTES)?,
-        None => None,
-    };
-    let tracks = tracks.ok_or_else(|| Error::Format("the file has no Tracks".to_owned()))?;
-
-    track_entry(&tracks, number)?
-        .ok_or_else(|| Error::Format(format!("the file has no track {number}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ebml::{children, uint_child};
-    use crate::testing::{Element, block, cluster, matroska, seek_head, simple_block, track_entry};
+    use crate::testing::{Element, block, cluster, track_entry};
 
     #[test]
     fn a_feed_starts_a_segment_of_unknown_size_for_one_track() {
@@ -368,53 +347,5 @@ mod tests {
         let first = cluster(1_234, vec![simple_block(keyframe, &[7, 8, 9])]);
         let second = cluster(1_276, vec![simple_block(other, &[10])]);
         assert_eq!(fed, [first.bytes(), second.bytes()].concat());
-    }
-
-    #[test]
-    fn a_tracks_entry_is_read_from_the_file_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.mkv");
-        let info = Element::Master(
-            id::INFO,
-            vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)],
-        );
-        let fields = vec![
-            Element::uint(id::TRACK_TYPE, 1),
-            Element::Data(id::CODEC_ID, b"V_MPEGH/ISO/HEVC".to_vec()),
-            Element::Data(id::CODEC_PRIVATE, vec![1; 23]),
-        ];
-        let tracks = Element::Master(id::TRACKS, vec![track_entry(1, 1, fields)]);
-        let clusters = cluster(0, vec![simple_block(1, 0, &[0x26, 0x01])]);
-        std::fs::write(&path, matroska(vec![info, tracks, clusters])).unwrap();
-
-        let entry = read_track_entry(&path, 1).unwrap();
-        let fields = children(&entry).unwrap();
-        assert_eq!(uint_child(&fields, id::TRACK_NUMBER).unwrap(), Some(1));
-        let codec = fields.iter().find(|field| field.header.id == id::CODEC_ID);
-        assert_eq!(
-            codec.map(|field| field.data),
-            Some(&b"V_MPEGH/ISO/HEVC"[..])
-        );
-
-        let missing = read_track_entry(&path, 2).unwrap_err().to_string();
-        assert!(missing.contains("no track 2"), "{missing}");
-    }
-
-    #[test]
-    fn a_tracks_moved_past_the_clusters_is_read_through_the_seek_head() {
-        let entry = track_entry(1, 101, Vec::new());
-        let tracks = Element::Master(id::TRACKS, vec![entry.clone()]);
-        let clusters = cluster(0, vec![simple_block(1, 0, &[1])]);
-        // `seek_head` writes each position in eight bytes, so its length
-        // does not hang on them
-        let seek_head_len = seek_head(&[(id::TRACKS, 0)]).bytes().len();
-        let tracks_at = (seek_head_len + clusters.bytes().len()) as u64;
-        let segment = vec![seek_head(&[(id::TRACKS, tracks_at)]), clusters, tracks];
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.mkv");
-        std::fs::write(&path, matroska(segment)).unwrap();
-
-        assert_eq!(read_track_entry(&path, 1).unwrap(), entry.data());
     }
 }

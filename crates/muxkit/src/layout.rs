@@ -10,6 +10,8 @@ use super::ebml::{Header, children};
 use super::id::{self, Id};
 use super::index::seek_entries;
 use super::read::{read_data, seek_to, segment_child, skip, unknown_size};
+use super::reader::Warning;
+use super::reader::resync::walk_to_first_cluster_mending;
 
 /// The largest SeekHead a read takes. One that lists every cluster of a
 /// long film is a few hundred KiB
@@ -116,19 +118,34 @@ impl Layout {
     /// Where the top-level elements of the Matroska file on `input` lie.
     /// Fails when the file is not Matroska or cannot be read
     pub(crate) fn read<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
-        Layout::read_from(input, true)
+        Layout::read_from(input, true, None)
     }
 
     /// `read` without the search of the file's end. It finds the elements
     /// ahead of the first Cluster and those the SeekHeads list
     pub(crate) fn read_listed<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
-        Layout::read_from(input, false)
+        Layout::read_from(input, false, None)
     }
 
-    /// `read`, with the search of the file's end when `search_tail`
+    /// `read`, for the reader of the clusters. Its walk to the first
+    /// Cluster mends the damage it can (`walk_to_first_cluster_mending`).
+    /// Returns the warnings of the walk
+    pub(crate) fn read_mending<R: Read + Seek>(
+        input: &mut BufReader<R>,
+    ) -> Result<(Layout, Vec<Warning>), Error> {
+        let mut warnings = Vec::new();
+        let layout = Layout::read_from(input, true, Some(&mut warnings))?;
+
+        Ok((layout, warnings))
+    }
+
+    /// `read`, with the search of the file's end when `search_tail`. The
+    /// walk to the first Cluster mends what it can where `mending` takes its
+    /// warnings
     fn read_from<R: Read + Seek>(
         input: &mut BufReader<R>,
         search_tail: bool,
+        mending: Option<&mut Vec<Warning>>,
     ) -> Result<Layout, Error> {
         let len = input.seek(SeekFrom::End(0))?;
         input.seek(SeekFrom::Start(0))?;
@@ -150,7 +167,10 @@ impl Layout {
             first_cluster: None,
             len,
         };
-        layout.walk_to_first_cluster(input)?;
+        match mending {
+            Some(warnings) => walk_to_first_cluster_mending(&mut layout, input, warnings)?,
+            None => layout.walk_to_first_cluster(input)?,
+        }
         if search_tail {
             let stepped = layout.step_past_clusters(input)?;
             // a SeekHead may leave out an element past the clusters
@@ -195,6 +215,11 @@ impl Layout {
         segment_end(self.segment, self.len).min(self.len)
     }
 
+    /// The file's length in bytes
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
     /// Notes the Segment's children from the start of its data up to its
     /// first Cluster, and follows each SeekHead among them. The walk stops
     /// at an element of unknown size, at one that cannot be read, and at the
@@ -234,7 +259,7 @@ impl Layout {
     /// `followed` holds the SeekHeads read so far. None is read twice. A
     /// listed Cluster is not read. A SeekHead that is malformed or too large
     /// is passed over. So is an entry that names no element of its ID
-    fn follow_seek_head<R: Read + Seek>(
+    pub(crate) fn follow_seek_head<R: Read + Seek>(
         &mut self,
         input: &mut BufReader<R>,
         at: u64,
@@ -449,7 +474,7 @@ impl Layout {
     }
 
     /// Adds `element` to the elements found, unless it is there
-    fn note(&mut self, element: Placed) {
+    pub(crate) fn note(&mut self, element: Placed) {
         if !self.found.contains(&element) {
             self.found.push(element);
         }

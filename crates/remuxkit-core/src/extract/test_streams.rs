@@ -171,7 +171,7 @@ pub(super) fn entry(number: u64, kind: u64, codec_id: &str, rest: Vec<Element>) 
 }
 
 /// ContentEncodings of one compression of `algorithm` over `scope`
-pub(super) fn compressed(scope: u64, algorithm: u64, settings: &[u8]) -> Element {
+pub(crate) fn compressed(scope: u64, algorithm: u64, settings: &[u8]) -> Element {
     let mut compression = vec![Element::uint(id::CONTENT_COMP_ALGO, algorithm)];
     if !settings.is_empty() {
         compression.push(Element::Data(id::CONTENT_COMP_SETTINGS, settings.to_vec()));

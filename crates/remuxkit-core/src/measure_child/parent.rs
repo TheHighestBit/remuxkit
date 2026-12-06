@@ -263,6 +263,7 @@ pub(super) fn finish_child(
         warnings: (concealed.into_iter())
             .chain(events.warnings)
             .chain(leading)
+            .chain(count.read_warnings)
             .collect(),
     })
 }

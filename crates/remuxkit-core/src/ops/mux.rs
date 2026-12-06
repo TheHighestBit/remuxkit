@@ -217,12 +217,14 @@ pub(crate) fn converts(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) 
 /// file or a bare HEVC stream. Its pass changes neither the frames nor the
 /// entry.
 ///
-/// The mux fails where the reader of such a file leaves a frame out, as a
-/// read of the track of its own fails. The MP4 reader and the IVF reader
-/// end a track at a frame the file ends inside, with a warning alone. So an
-/// extraction of a track of an MP4 or an IVF file is a read of its own. An
-/// extraction of a track that the output drops is a read of its own too.
-/// So is one of a track of a file that ffmpeg's pipe carries
+/// The mux fails where the reader of such a file leaves a frame out: the
+/// files it reads out would lack the entries of those frames. A read of a
+/// bare stream of its own fails there too. A read of a Matroska file of its
+/// own reads what the file gives, and warns. The MP4 reader and the IVF
+/// reader end a track at a frame the file ends inside, with a warning
+/// alone. So an extraction of a track of an MP4 or an IVF file is a read of
+/// its own. An extraction of a track that the output drops is a read of its
+/// own too. So is one of a track of a file that ffmpeg's pipe carries
 pub(crate) fn reads_metadata_out_as_it_writes(
     spec: &RemuxSpec,
     probes: &[MediaInfo],

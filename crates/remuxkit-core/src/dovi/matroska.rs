@@ -1,238 +1,220 @@
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SEI_PREFIX, NAL_SPS, NAL_VPS};
-use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
-use muxkit::{codec_id, codec_private, read_track_start};
+use muxkit::ebml::read_uint;
+use muxkit::{MatroskaFile, PacketBuf, TrackEntry, codec_id, codec_private, id, read_track_start};
 
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
 use super::obu::SequenceHeader;
-use super::source::{Av1Source, Source};
+use super::source::{Av1Source, PickedFrame, Source};
 use super::writer::{UnitTime, UnitWriter};
 use super::{Failure, Nal, NalBuf, Progress, TemporalUnitBuf, sps};
 use crate::gpu_stream::SpsColour;
 use crate::spec::VideoCodec;
-
-/// The read buffer under the demuxer. Most blocks fit in it, so the
-/// demuxer's seeks past a block and back stay within it
-const BUFFER: usize = 1 << 20;
 
 /// How far past a file's first block a read looks for a track's first
 /// block, in nanoseconds. A time, not a count of blocks: TrueHD alone has
 /// 1,200 a second
 const MOST_FIRST_BLOCK_LEAD_NANOS: u64 = 60_000_000_000;
 
-/// A buffered reader for the demuxer, which seeks at every block. It skips
-/// each element's data and seeks back to read it. It seeks to the end of
-/// the file and back for every frame. `BufReader::seek` empties the buffer
-/// every time.
-///
-/// Here a seek only records where the next read starts. That read moves
-/// within the buffer when the target lies in it. The end of the file is
-/// where it was when the file was opened
-struct Lazy<R> {
-    inner: BufReader<R>,
-    /// Where the demuxer is
-    position: u64,
-    /// Where `inner` is
-    buffered: u64,
-    len: u64,
-    /// `position` as of the last read, for the progress
-    shared: Arc<AtomicU64>,
-    /// The last read that failed
-    read_error: Arc<Mutex<Option<io::Error>>>,
+/// The TrackType of a video track (RFC 9559, 5.1.4.1.3)
+const VIDEO_TRACK_TYPE: u64 = 1;
+
+/// The reader's buffer. The video track holds most of a film's bytes, so
+/// its read passes over little, and asks the disk for a MiB at a time. A
+/// film of 69 GB on a SATA disk reads 10 % slower through the reader's own
+/// 64 KiB [measured]
+const READ_BUFFER: usize = 1 << 20;
+
+/// The blocks of one track of a Matroska file, in file order. The reader
+/// passes over the blocks of the other tracks
+pub(super) struct MatroskaBlocks {
+    file: MatroskaFile<File>,
+    /// The track's entry. It fits the frames the reader gives
+    entry: TrackEntry,
+    /// The nanoseconds one tick of the file lasts
+    timestamp_scale: u64,
+    /// How far the reader moves every time later
+    moved_by: Duration,
+    /// A laced block, and how many of its frames are given
+    lace: Option<(PacketBuf, usize)>,
 }
 
-impl<R: Read + Seek> Lazy<R> {
-    fn new(
-        inner: R,
-        len: u64,
-        shared: Arc<AtomicU64>,
-        read_error: Arc<Mutex<Option<io::Error>>>,
-    ) -> Lazy<R> {
-        Lazy {
-            inner: BufReader::with_capacity(BUFFER, inner),
-            position: 0,
-            buffered: 0,
-            len,
-            shared,
-            read_error,
+impl MatroskaBlocks {
+    /// The blocks of track `track` of the Matroska file `input`, or of its
+    /// first video track of `codec`. Fails unless the track is there and is
+    /// of `codec`
+    pub(super) fn open(
+        input: &Path,
+        track: Option<u64>,
+        codec: VideoCodec,
+    ) -> Result<MatroskaBlocks, Failure> {
+        let file = MatroskaFile::open_with_read_buffer(File::open(input)?, READ_BUFFER)?;
+        let number = picked_track(file.tracks(), track, codec)?;
+
+        MatroskaBlocks::of_track(file, number)
+    }
+
+    /// The blocks of the video track `track` of the Matroska file `input`,
+    /// or of its first video track of a codec the pass reads, with their
+    /// codec. Fails unless the track is there and is HEVC or AV1
+    pub(super) fn open_video(
+        input: &Path,
+        track: Option<u64>,
+    ) -> Result<(MatroskaBlocks, VideoCodec), Failure> {
+        let file = MatroskaFile::open_with_read_buffer(File::open(input)?, READ_BUFFER)?;
+        let (number, codec) = picked_video_track(file.tracks(), track)?;
+
+        Ok((MatroskaBlocks::of_track(file, number)?, codec))
+    }
+
+    /// The blocks of track `number` of `file`, which has given no packet
+    fn of_track(mut file: MatroskaFile<File>, number: u64) -> Result<MatroskaBlocks, Failure> {
+        file.read_tracks(&[number]);
+        // a track whose encodings the reader cannot undo is given as the
+        // file stores it. ffmpeg undoes some such encodings itself
+        if file.refused_encodings().iter().any(|(of, _)| *of == number) {
+            file.keep_encodings(&[number]);
         }
-    }
+        // the move looks at no cluster, and `stored_ticks` takes it off
+        let moved_by = file.move_by_the_most();
+        let entry = numbered_entry(file.tracks(), number)?.clone();
 
-    fn read_at_position(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.position != self.buffered {
-            // the wrapped difference is the signed distance, back or ahead
-            let distance = self.position.wrapping_sub(self.buffered) as i64;
-            self.inner.seek_relative(distance)?;
-            self.buffered = self.position;
-        }
-        let n = self.inner.read(buf)?;
-        self.position += n as u64;
-        self.buffered = self.position;
-        self.shared.store(self.position, Relaxed);
-
-        Ok(n)
-    }
-}
-
-impl<R: Read + Seek> Read for Lazy<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.read_at_position(buf);
-        // `read_exact` retries an interrupted read
-        if let Err(e) = &read
-            && e.kind() != io::ErrorKind::Interrupted
-        {
-            *self.read_error.lock().unwrap() = Some(io::Error::new(e.kind(), e.to_string()));
-        }
-
-        read
-    }
-}
-
-impl<R: Read + Seek> Seek for Lazy<R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(n) => self.len.checked_add_signed(n),
-            SeekFrom::Current(n) => self.position.checked_add_signed(n),
-        };
-        self.position = target.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid seek to a negative or overflowing position",
-            )
-        })?;
-
-        Ok(self.position)
-    }
-
-    fn stream_position(&mut self) -> io::Result<u64> {
-        Ok(self.position)
-    }
-}
-
-/// A Matroska file read block by block through `Lazy`
-pub(super) struct LazyDemuxer {
-    file: MatroskaFile<Lazy<File>>,
-    /// The file again, for its length when the demuxer fails
-    handle: File,
-    position: Arc<AtomicU64>,
-    read_error: Arc<Mutex<Option<io::Error>>>,
-    len: u64,
-    frame: Frame,
-}
-
-impl LazyDemuxer {
-    pub(super) fn open(input: &Path) -> Result<LazyDemuxer, Failure> {
-        let file = File::open(input)?;
-        let len = file.metadata()?.len();
-        let handle = file.try_clone()?;
-        let position = Arc::new(AtomicU64::new(0));
-        let read_error = Arc::default();
-        let reader = Lazy::new(file, len, Arc::clone(&position), Arc::clone(&read_error));
-        let file = MatroskaFile::open(reader).map_err(|e| demux(e, &handle, len))?;
-
-        Ok(LazyDemuxer {
+        Ok(MatroskaBlocks {
+            timestamp_scale: file.info().timestamp_scale,
             file,
-            handle,
-            position,
-            read_error,
-            len,
-            frame: Frame::default(),
+            entry,
+            moved_by,
+            lace: None,
         })
     }
 
-    /// The entry of track `track`, or of the first video track of `codec`.
-    /// Fails unless the track is there and is of `codec`
-    pub(super) fn picked_entry(
-        &self,
-        track: Option<u64>,
-        codec: VideoCodec,
-    ) -> Result<&TrackEntry, Failure> {
-        let entry = match track {
-            Some(number) => self.numbered_entry(number)?,
-            None => (self.file.tracks().iter())
-                .find(|t| is_video_of(t, codec))
-                .ok_or_else(|| Failure::Stream(format!("the file has no {codec} video track")))?,
-        };
-        if !is_video_of(entry, codec) {
-            return Err(Failure::Stream(format!(
-                "track {} is not {codec}",
-                entry.track_number()
-            )));
-        }
-
-        Ok(entry)
-    }
-
-    /// The number and the codec of track `track`, or of the first video
-    /// track of a codec the pass reads. Fails unless the track is there and
-    /// is HEVC or AV1
-    fn picked_video_track(&self, track: Option<u64>) -> Result<(u64, VideoCodec), Failure> {
-        let codec_of = |entry: &TrackEntry| {
-            (VideoCodec::ALL.into_iter()).find(|&codec| is_video_of(entry, codec))
-        };
-        let entry = match track {
-            Some(number) => self.numbered_entry(number)?,
-            None => (self.file.tracks().iter())
-                .find(|t| codec_of(t).is_some())
-                .ok_or_else(|| {
-                    Failure::Stream("the file has no HEVC or AV1 video track".to_owned())
-                })?,
-        };
-        let number = entry.track_number().get();
-        let codec = codec_of(entry)
-            .ok_or_else(|| Failure::Stream(format!("track {number} is neither HEVC nor AV1")))?;
-
-        Ok((number, codec))
-    }
-
-    /// The entry of track `number`. Fails unless the file has it
-    fn numbered_entry(&self, number: u64) -> Result<&TrackEntry, Failure> {
-        (self.file.tracks().iter())
-            .find(|t| t.track_number().get() == number)
-            .ok_or_else(|| Failure::Stream(format!("the file has no track {number}")))
+    /// The track's entry. Where the reader undoes the track's encodings,
+    /// the entry has no ContentEncodings and its CodecPrivate is decoded
+    pub(super) fn entry(&self) -> &TrackEntry {
+        &self.entry
     }
 
     /// The length of the file in bytes
     pub(super) fn len(&self) -> u64 {
-        self.len
+        self.file.len()
     }
 
-    /// How many bytes of the file have been read
+    /// How many bytes of the file the frames given so far reach
     pub(super) fn bytes_read(&self) -> u64 {
-        self.position.load(Relaxed)
+        self.file.position()
     }
 
     /// The nanoseconds one tick of a block's timestamp lasts
     pub(super) fn timestamp_scale(&self) -> u64 {
-        self.file.info().timestamp_scale().get()
+        self.timestamp_scale
     }
 
-    /// The next frame of track `number`. `None` at the end
-    pub(super) fn next_frame_of(&mut self, number: u64) -> Result<Option<&Frame>, Failure> {
-        loop {
-            let more = self
-                .file
-                .next_frame(&mut self.frame)
-                .map_err(|e| demux(e, &self.handle, self.len))?;
-            if !more {
-                // the demuxer ends at a failed read as it does at the end
-                return match self.read_error.lock().unwrap().take() {
-                    Some(error) => Err(Failure::Io(error)),
-                    None => Ok(None),
-                };
+    /// The next frame of the track. Each frame of a laced block comes on
+    /// its own, at the block's time. `None` at the end
+    pub(super) fn next(&mut self) -> Result<Option<PickedFrame<'_>>, Failure> {
+        let (moved_by, timestamp_scale) = (self.moved_by, self.timestamp_scale);
+        let lace_given = (self.lace.as_ref())
+            .is_none_or(|(held, given)| *given >= held.as_packet().frames.count());
+        if lace_given {
+            self.lace = None;
+            let Some((_, packet)) = self.file.next_packet()? else {
+                return Ok(None);
+            };
+            if let Some(frame) = packet.frames.only() {
+                return Ok(Some(PickedFrame {
+                    timestamp: stored_ticks(packet.time, moved_by, timestamp_scale),
+                    data: frame,
+                    keyframe: packet.keyframe,
+                }));
             }
-            if self.frame.track == number {
-                return Ok(Some(&self.frame));
-            }
+
+            self.lace = Some((packet.to_buf(), 0));
         }
+
+        let Some((held, given)) = &mut self.lace else {
+            return Ok(None);
+        };
+        let packet = held.as_packet();
+        let frame = packet.frames.iter().nth(*given);
+        *given += 1;
+
+        Ok(frame.map(|frame| PickedFrame {
+            timestamp: stored_ticks(packet.time, moved_by, timestamp_scale),
+            data: frame,
+            keyframe: packet.keyframe,
+        }))
     }
+
+    /// What the read met and went on from
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        let met = self.file.take_warnings();
+
+        met.iter().map(ToString::to_string).collect()
+    }
+}
+
+/// The ticks of the block the reader gives at `time`, as the file stores
+/// them. The reader moved every time later by `moved_by`. A tick lasts
+/// `timestamp_scale` nanoseconds. A block that lies before 0 is at 0
+fn stored_ticks(time: Duration, moved_by: Duration, timestamp_scale: u64) -> u64 {
+    let ticks = time.saturating_sub(moved_by).as_nanos() / u128::from(timestamp_scale);
+
+    u64::try_from(ticks).unwrap_or(u64::MAX)
+}
+
+/// The number of track `track` among `entries`, or of the first video track
+/// of `codec`. Fails unless the track is there and is of `codec`
+fn picked_track(
+    entries: &[TrackEntry],
+    track: Option<u64>,
+    codec: VideoCodec,
+) -> Result<u64, Failure> {
+    let (number, entry) = match track {
+        Some(number) => (number, numbered_entry(entries, number)?),
+        None => (entries.iter())
+            .filter(|entry| is_video_of(entry, codec))
+            .find_map(|entry| Some((entry.number()?, entry)))
+            .ok_or_else(|| Failure::Stream(format!("the file has no {codec} video track")))?,
+    };
+    if !is_video_of(entry, codec) {
+        return Err(Failure::Stream(format!("track {number} is not {codec}")));
+    }
+
+    Ok(number)
+}
+
+/// The number and the codec of track `track` among `entries`, or of the
+/// first video track of a codec the pass reads. Fails unless the track is
+/// there and is HEVC or AV1
+fn picked_video_track(
+    entries: &[TrackEntry],
+    track: Option<u64>,
+) -> Result<(u64, VideoCodec), Failure> {
+    let codec_of =
+        |entry: &TrackEntry| (VideoCodec::ALL.into_iter()).find(|&codec| is_video_of(entry, codec));
+    let (number, entry) = match track {
+        Some(number) => (number, numbered_entry(entries, number)?),
+        None => (entries.iter())
+            .filter(|entry| codec_of(entry).is_some())
+            .find_map(|entry| Some((entry.number()?, entry)))
+            .ok_or_else(|| Failure::Stream("the file has no HEVC or AV1 video track".to_owned()))?,
+    };
+    let codec = codec_of(entry)
+        .ok_or_else(|| Failure::Stream(format!("track {number} is neither HEVC nor AV1")))?;
+
+    Ok((number, codec))
+}
+
+/// The entry of track `number` among `entries`. Fails unless it is there
+fn numbered_entry(entries: &[TrackEntry], number: u64) -> Result<&TrackEntry, Failure> {
+    (entries.iter())
+        .find(|entry| entry.number() == Some(number))
+        .ok_or_else(|| Failure::Stream(format!("the file has no track {number}")))
 }
 
 /// The CodecPrivate and the first block of an AV1 track of a Matroska file
@@ -267,25 +249,12 @@ pub(super) fn no_codec_private() -> Failure {
     Failure::Stream("the track has no codec private data".to_owned())
 }
 
-fn is_video_of(track: &TrackEntry, codec: VideoCodec) -> bool {
-    track.track_type() == TrackType::Video && track.codec_id() == codec.codec_id()
-}
+fn is_video_of(entry: &TrackEntry, codec: VideoCodec) -> bool {
+    let track_type = entry.child(id::TRACK_TYPE).map(read_uint);
+    let codec_id = codec_id(entry.data());
 
-/// The failure for a demuxer error. The demuxer checks each element's size
-/// against `len`, the length at open. A file longer than that by now is
-/// likely still being written
-fn demux(error: DemuxError, file: &File, len: u64) -> Failure {
-    let grown = file.metadata().is_ok_and(|m| m.len() > len);
-    match error {
-        DemuxError::IoError(e) => Failure::Io(e),
-        other if grown => Failure::Stream(format!(
-            "the file grew while it was read and is likely still being written: {other}"
-        )),
-        other @ DemuxError::ElementSizeExceedsStream { .. } => {
-            Failure::Stream(format!("the file is cut short or damaged: {other}"))
-        }
-        other => Failure::Stream(other.to_string()),
-    }
+    matches!(track_type, Some(Ok(VIDEO_TRACK_TYPE)))
+        && matches!(codec_id, Ok(Some(id)) if id == codec.codec_id().as_bytes())
 }
 
 /// What the passes and the extraction need from the HEVC decoder
@@ -463,15 +432,14 @@ pub(crate) fn matroska<W: UnitWriter>(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<(Summary, W), Failure> {
-    let demuxer = LazyDemuxer::open(input)?;
-    let (number, codec) = demuxer.picked_video_track(track)?;
+    let (blocks, codec) = MatroskaBlocks::open_video(input, track)?;
     match codec {
         VideoCodec::Hevc => {
-            let source = Source::picked(demuxer, Some(number))?;
+            let source = Source::of_matroska(blocks)?;
             pass_over_hevc_track(source, pass, progress, cancel)
         }
         VideoCodec::Av1 => {
-            let source = Av1Source::picked(demuxer, Some(number))?;
+            let source = Av1Source::of_matroska(blocks)?;
             pass_over_av1_track(source, pass, progress, cancel)
         }
     }
@@ -512,14 +480,16 @@ pub(super) fn pass_over_hevc_track<W: UnitWriter>(
 
     pass.placed(timestamps.finish())?;
     progress.at(source.len());
+    let (mut summary, out) = pass.finish()?;
+    summary.read_warnings = source.take_warnings();
 
-    pass.finish()
+    Ok((summary, out))
 }
 
 /// One pass over the AV1 track of `source`. Each block is one temporal
 /// unit, and is its own display frame. The sequence header in force starts
 /// as the one among the track's config OBUs. The writer is told each
-/// block's time and its keyframe flag
+/// block's time
 pub(super) fn pass_over_av1_track<W: UnitWriter>(
     mut source: Av1Source<'_>,
     mut pass: Pass<W>,
@@ -538,7 +508,6 @@ pub(super) fn pass_over_av1_track<W: UnitWriter>(
 
         let time = UnitTime::MatroskaNanos(block.timestamp * tick);
         pass.writer().time_next_unit(time);
-        pass.writer().key_next_unit(block.keyframe);
         pass.temporal_unit(decoded, block.unit, &mut sequence)?;
 
         decoded += 1;
@@ -546,34 +515,20 @@ pub(super) fn pass_over_av1_track<W: UnitWriter>(
     }
 
     progress.at(source.len());
+    let (mut summary, out) = pass.finish()?;
+    summary.read_warnings = source.take_warnings();
 
-    pass.finish()
+    Ok((summary, out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dovi::Unit;
     use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
     use crate::gpu_stream::tests::TOPLEFT;
-    use crate::testing::matroska_hevc;
 
     const VPS: Nal = &[0x40, 0x01, 0x0C];
     const PPS: Nal = &[0x44, 0x01, 0xC0];
-
-    #[test]
-    fn the_track_is_the_one_named_and_must_be_hevc() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.mkv");
-        std::fs::write(&path, matroska_hevc(&[], &[&[&[0x26, 0x01]]])).unwrap();
-        assert_eq!(Source::open(&path, Some(1)).unwrap().number, 1);
-        assert_eq!(Source::open(&path, None).unwrap().number, 1);
-        let missing = Source::open(&path, Some(2)).map(|s| s.number);
-        assert!(
-            matches!(missing, Err(Failure::Stream(ref m)) if m.contains("no track 2")),
-            "got: {missing:?}"
-        );
-    }
 
     #[test]
     fn the_units_of_a_block_follow_their_lengths() {
@@ -641,146 +596,5 @@ mod tests {
             Source::open(&dir.path().join("none.mkv"), None),
             Err(Failure::Io(_))
         ));
-    }
-
-    /// A reader that counts the reads that reach it
-    struct Counting {
-        inner: io::Cursor<Vec<u8>>,
-        reads: usize,
-    }
-
-    impl Read for Counting {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.reads += 1;
-            self.inner.read(buf)
-        }
-    }
-
-    impl Seek for Counting {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            self.inner.seek(pos)
-        }
-    }
-
-    fn take(lazy: &mut Lazy<Counting>, count: usize) -> Vec<u8> {
-        let mut bytes = vec![0; count];
-        lazy.read_exact(&mut bytes).unwrap();
-        bytes
-    }
-
-    #[test]
-    fn a_seek_only_moves_where_the_next_read_starts() {
-        let bytes: Vec<u8> = (0..3 * BUFFER).map(|n| (n % 251) as u8).collect();
-        let len = bytes.len() as u64;
-        let counting = Counting {
-            inner: io::Cursor::new(bytes.clone()),
-            reads: 0,
-        };
-        let mut lazy = Lazy::new(counting, len, Arc::default(), Arc::default());
-        assert_eq!(take(&mut lazy, 10), bytes[..10]);
-        assert_eq!(lazy.inner.get_ref().reads, 1);
-
-        // past a block and back, to the end and back: all within the buffer
-        lazy.seek(SeekFrom::Start(5000)).unwrap();
-        lazy.seek(SeekFrom::Start(10)).unwrap();
-        assert_eq!(lazy.seek(SeekFrom::End(0)).unwrap(), len);
-        lazy.seek(SeekFrom::Start(4)).unwrap();
-        assert_eq!(lazy.stream_position().unwrap(), 4);
-        assert_eq!(take(&mut lazy, 6), bytes[4..10]);
-        assert_eq!(lazy.seek(SeekFrom::Current(-2)).unwrap(), 8);
-        assert_eq!(take(&mut lazy, 2), bytes[8..10]);
-        assert_eq!(lazy.inner.get_ref().reads, 1, "the buffer survived");
-        assert_eq!(lazy.shared.load(Relaxed), 10);
-
-        // a target outside the buffer is one real move
-        lazy.seek(SeekFrom::Start(2 * BUFFER as u64 + 7)).unwrap();
-        assert_eq!(take(&mut lazy, 3), bytes[2 * BUFFER + 7..2 * BUFFER + 10]);
-        assert_eq!(lazy.inner.get_ref().reads, 2);
-        lazy.seek(SeekFrom::End(-1)).unwrap();
-        assert_eq!(take(&mut lazy, 1), bytes[bytes.len() - 1..]);
-        assert_eq!(lazy.read(&mut [0; 4]).unwrap(), 0, "the end");
-
-        let before_start = lazy.seek(SeekFrom::Current(-(len as i64) - 1));
-        assert_eq!(
-            before_start.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        let before_start = lazy.seek(SeekFrom::End(-(len as i64) - 1));
-        assert_eq!(
-            before_start.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            lazy.stream_position().unwrap(),
-            len,
-            "a failed seek stays put"
-        );
-    }
-
-    /// A reader whose one read from `at` fails. A read across `at` stops
-    /// there
-    struct FailingOnce {
-        inner: io::Cursor<Vec<u8>>,
-        at: u64,
-        failed: bool,
-    }
-
-    impl Read for FailingOnce {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let from = self.inner.position();
-            if self.failed || from > self.at {
-                return self.inner.read(buf);
-            }
-            if from == self.at {
-                self.failed = true;
-                return Err(io::Error::other("the drive did not answer"));
-            }
-            let before = buf.len().min((self.at - from) as usize);
-            self.inner.read(&mut buf[..before])
-        }
-    }
-
-    impl Seek for FailingOnce {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            self.inner.seek(pos)
-        }
-    }
-
-    #[test]
-    fn the_demuxer_ends_at_a_failed_read_which_the_reader_keeps() {
-        let block: Unit = &[&[0x26, 0x01]];
-        let two = matroska_hevc(&[], &[block, block]);
-        // the cluster ends the file, so a file of one block ends where the
-        // second block starts
-        let second = matroska_hevc(&[], &[block]).len() as u64;
-        let demux = |at| {
-            let reader = FailingOnce {
-                inner: io::Cursor::new(two.clone()),
-                at,
-                failed: false,
-            };
-            let read_error = Arc::default();
-            let len = two.len() as u64;
-            let lazy = Lazy::new(reader, len, Arc::default(), Arc::clone(&read_error));
-            let mut file = MatroskaFile::open(lazy).unwrap();
-            let mut frame = Frame::default();
-            let mut blocks = 0;
-            while file.next_frame(&mut frame).unwrap() {
-                blocks += 1;
-            }
-            let read_error = read_error.lock().unwrap().take();
-            (blocks, read_error)
-        };
-
-        let (blocks, read_error) = demux(second);
-        assert_eq!(blocks, 1, "the failed read ended the demuxer");
-        assert_eq!(
-            read_error.map(|e| e.to_string()).as_deref(),
-            Some("the drive did not answer")
-        );
-
-        let (blocks, read_error) = demux(u64::MAX);
-        assert_eq!(blocks, 2);
-        assert!(read_error.is_none(), "the end is not a failed read");
     }
 }

@@ -45,20 +45,17 @@ pub(crate) fn patch_gpu_stream(
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, Failure> {
     match pass.codec {
-        VideoCodec::Hevc => {
-            patch_hevc_stream(pass, progress, cancel)?;
-            Ok(Vec::new())
-        }
+        VideoCodec::Hevc => patch_hevc_stream(pass, progress, cancel),
         VideoCodec::Av1 => patch_av1_stream(pass, progress, cancel),
     }
 }
 
-/// `patch_gpu_stream` of an HEVC encode
+/// `patch_gpu_stream` of an HEVC encode. Returns the warnings of the read
 fn patch_hevc_stream(
     pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
-) -> Result<(), Failure> {
+) -> Result<Vec<String>, Failure> {
     let (encoded, encoded_track) = &pass.encoded;
     let mut encoded = Source::open(encoded, Some(*encoded_track))?;
     let mut progress = Progress::new(encoded.len(), progress);
@@ -83,7 +80,7 @@ fn patch_hevc_stream(
     out.finish()?;
     progress.at(encoded.len());
 
-    Ok(())
+    Ok(of_the_encode(pass, encoded.take_warnings()))
 }
 
 /// `patch_gpu_stream` of an AV1 encode. Each unit takes the static HDR10
@@ -91,7 +88,7 @@ fn patch_hevc_stream(
 /// from the scratch file. Its rate is the rate of the frames' times
 /// (`IvfRate`). A frame's time counts its steps from 0, as in the bake's
 /// own IVF file. Returns the warning of an extraction whose frames leave
-/// steps empty or lie at no steady frame rate
+/// steps empty or lie at no steady frame rate, then those of the read
 fn patch_av1_stream(
     pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
@@ -126,6 +123,17 @@ fn patch_av1_stream(
 
     let (_, timing) = ivf.finish()?;
     progress.at(encoded_len);
+    let written = timing.warning(&pass.output).into_iter();
 
-    Ok(timing.warning(&pass.output).into_iter().collect())
+    Ok(written
+        .chain(of_the_encode(pass, source.take_warnings()))
+        .collect())
+}
+
+/// `warnings`, warnings of the read of the encode of `pass`, each naming
+/// the encode as the job's other texts do
+fn of_the_encode(pass: &GpuStreamPass, warnings: Vec<String>) -> Vec<String> {
+    let named = |warning| format!("the encode of {}: {warning}", pass.name);
+
+    warnings.into_iter().map(named).collect()
 }

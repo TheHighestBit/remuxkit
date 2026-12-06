@@ -1,8 +1,9 @@
 use std::path::Path;
 
-use muxkit::Frame;
+use muxkit::ebml::{first_child, read_uint};
+use muxkit::{Frame, id};
 
-use super::matroska::{LazyDemuxer, Record, no_codec_private, units};
+use super::matroska::{MatroskaBlocks, Record, no_codec_private, units};
 use super::mp4_source::Mp4Blocks;
 use super::{Failure, Nal, NalBuf, TemporalUnit};
 use crate::mp4::{EnhancementLayerSets, with_enhancement_layer_sets};
@@ -10,7 +11,8 @@ use crate::spec::VideoCodec;
 
 /// Where the blocks of a picked track come from
 pub(super) enum Demuxed<'m> {
-    Matroska(Box<LazyDemuxer>),
+    /// A track of a Matroska file, read by remuxkit's reader
+    Matroska(Box<MatroskaBlocks>),
     /// A track of an MP4 file, read by remuxkit's reader. The movie it
     /// reads is borrowed for `'m`
     Mp4(Mp4Blocks<'m>),
@@ -21,8 +23,9 @@ pub(super) struct PickedFrame<'a> {
     /// In ticks of the file's timestamp scale
     pub(super) timestamp: u64,
     pub(super) data: Frame<'a>,
-    /// `None` when the file states none
-    pub(super) keyframe: Option<bool>,
+    /// A SimpleBlock's flag, or whether a BlockGroup names no ReferenceBlock.
+    /// An MP4 sample's sync flag
+    pub(super) keyframe: bool,
 }
 
 impl Demuxed<'_> {
@@ -30,7 +33,7 @@ impl Demuxed<'_> {
     /// bytes of an MP4 track's blocks
     fn len(&self) -> u64 {
         match self {
-            Demuxed::Matroska(demuxer) => demuxer.len(),
+            Demuxed::Matroska(blocks) => blocks.len(),
             Demuxed::Mp4(blocks) => blocks.len(),
         }
     }
@@ -39,7 +42,7 @@ impl Demuxed<'_> {
     /// have been read
     fn bytes_read(&self) -> u64 {
         match self {
-            Demuxed::Matroska(demuxer) => demuxer.bytes_read(),
+            Demuxed::Matroska(blocks) => blocks.bytes_read(),
             Demuxed::Mp4(blocks) => blocks.bytes_read(),
         }
     }
@@ -48,24 +51,25 @@ impl Demuxed<'_> {
     /// track's times are whole nanoseconds
     fn timestamp_scale(&self) -> u64 {
         match self {
-            Demuxed::Matroska(demuxer) => demuxer.timestamp_scale(),
+            Demuxed::Matroska(blocks) => blocks.timestamp_scale(),
             Demuxed::Mp4(_) => 1,
         }
     }
 
-    /// The next frame of track `number`. `None` at the end. An MP4 track's
-    /// reader reads that track alone
-    fn next_frame_of(&mut self, number: u64) -> Result<Option<PickedFrame<'_>>, Failure> {
+    /// The next frame of the picked track. `None` at the end
+    fn next_frame(&mut self) -> Result<Option<PickedFrame<'_>>, Failure> {
         match self {
-            Demuxed::Matroska(demuxer) => {
-                let frame = demuxer.next_frame_of(number)?;
-                Ok(frame.map(|frame| PickedFrame {
-                    timestamp: frame.timestamp,
-                    data: &frame.data,
-                    keyframe: frame.is_keyframe,
-                }))
-            }
+            Demuxed::Matroska(blocks) => blocks.next(),
             Demuxed::Mp4(blocks) => blocks.next(),
+        }
+    }
+
+    /// What the read of a Matroska file met and went on from. An MP4
+    /// track's read meets nothing it goes on from
+    fn take_warnings(&mut self) -> Vec<String> {
+        match self {
+            Demuxed::Matroska(blocks) => blocks.take_warnings(),
+            Demuxed::Mp4(_) => Vec::new(),
         }
     }
 }
@@ -74,7 +78,6 @@ impl Demuxed<'_> {
 /// file whose movie `'m` borrows
 pub(crate) struct Source<'m> {
     pub(super) demuxed: Demuxed<'m>,
-    pub(super) number: u64,
     pub(super) record: Record,
     /// The enhancement layer's VPS, SPS and PPS from an MP4 track's
     /// `hvcE`. They go into the units of the layer
@@ -96,22 +99,28 @@ impl Source<'static> {
     /// The Matroska file `input` with track `track` picked, or its first
     /// HEVC video track
     pub(crate) fn open(input: &Path, track: Option<u64>) -> Result<Source<'static>, Failure> {
-        Source::picked(LazyDemuxer::open(input)?, track)
+        Source::of_matroska(MatroskaBlocks::open(input, track, VideoCodec::Hevc)?)
     }
 
-    /// The Matroska file `demuxer` reads, with track `track` picked, or its
-    /// first HEVC video track
-    pub(super) fn picked(
-        demuxer: LazyDemuxer,
+    /// `open`, with the data of the track's entry. The entry fits the
+    /// frames the reader gives. A feed of the frames goes under it
+    pub(crate) fn matroska_feed(
+        input: &Path,
         track: Option<u64>,
-    ) -> Result<Source<'static>, Failure> {
-        let entry = demuxer.picked_entry(track, VideoCodec::Hevc)?;
-        let number = entry.track_number().get();
-        let record = Record::parse(entry.codec_private().ok_or_else(no_codec_private)?)?;
+    ) -> Result<(Source<'static>, Vec<u8>), Failure> {
+        let blocks = MatroskaBlocks::open(input, track, VideoCodec::Hevc)?;
+        let entry = blocks.entry().data().to_vec();
+
+        Ok((Source::of_matroska(blocks)?, entry))
+    }
+
+    /// The HEVC track whose blocks `blocks` reads
+    pub(super) fn of_matroska(blocks: MatroskaBlocks) -> Result<Source<'static>, Failure> {
+        let codec_private = blocks.entry().codec_private();
+        let record = Record::parse(codec_private.ok_or_else(no_codec_private)?)?;
 
         Ok(Source {
-            demuxed: Demuxed::Matroska(Box::new(demuxer)),
-            number,
+            demuxed: Demuxed::Matroska(Box::new(blocks)),
             record,
             enhancement_layer: None,
             given: 0,
@@ -128,12 +137,6 @@ impl Source<'_> {
     /// How many bytes the reads of the track have gone through
     pub(crate) fn bytes_read(&self) -> u64 {
         self.demuxed.bytes_read()
-    }
-
-    /// The number of the picked track: a Matroska TrackNumber, or an MP4
-    /// track_ID
-    pub(crate) fn track_number(&self) -> u64 {
-        self.number
     }
 
     /// The nanoseconds one tick of a block's timestamp lasts
@@ -156,7 +159,7 @@ impl Source<'_> {
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Failure> {
         let length_size = self.record.length_size;
         let first = self.given == 0;
-        let Some(frame) = self.demuxed.next_frame_of(self.number)? else {
+        let Some(frame) = self.demuxed.next_frame()? else {
             return Ok(None);
         };
 
@@ -173,13 +176,17 @@ impl Source<'_> {
             frame: frame.data,
         }))
     }
+
+    /// What the read met and went on from
+    pub(crate) fn take_warnings(&mut self) -> Vec<String> {
+        self.demuxed.take_warnings()
+    }
 }
 
 /// An open file with its AV1 track picked: a Matroska file, or an MP4 file
 /// whose movie `'m` borrows
 pub(crate) struct Av1Source<'m> {
     pub(super) demuxed: Demuxed<'m>,
-    pub(super) number: u64,
     /// The track's av1C
     pub(super) av1c: Vec<u8>,
     /// The track's width and height in pixels. `None` when its entry has
@@ -191,8 +198,8 @@ pub(crate) struct Av1Source<'m> {
 pub(crate) struct Av1Block<'a> {
     pub(crate) timestamp: u64,
     pub(crate) unit: TemporalUnit<'a>,
-    /// The keyframe flag of a SimpleBlock, or an MP4 sample's sync flag. A
-    /// block in a BlockGroup states none, and is taken as no keyframe
+    /// The keyframe flag of a SimpleBlock, or whether a BlockGroup names no
+    /// ReferenceBlock. An MP4 sample's sync flag
     pub(crate) keyframe: bool,
 }
 
@@ -200,25 +207,43 @@ impl Av1Source<'static> {
     /// The Matroska file `input` with track `track` picked, or its first AV1
     /// video track. Fails unless the track is AV1 and has its av1C
     pub(crate) fn open(input: &Path, track: Option<u64>) -> Result<Av1Source<'static>, Failure> {
-        Av1Source::picked(LazyDemuxer::open(input)?, track)
+        Av1Source::of_matroska(MatroskaBlocks::open(input, track, VideoCodec::Av1)?)
     }
 
-    /// The Matroska file `demuxer` reads, with track `track` picked, or its
-    /// first AV1 video track. Fails unless the track is AV1 and has its
-    /// av1C
-    pub(super) fn picked(
-        demuxer: LazyDemuxer,
+    /// `open`, with the data of the track's entry. The entry fits the
+    /// frames the reader gives. A feed of the frames goes under it
+    pub(crate) fn matroska_feed(
+        input: &Path,
         track: Option<u64>,
-    ) -> Result<Av1Source<'static>, Failure> {
-        let entry = demuxer.picked_entry(track, VideoCodec::Av1)?;
-        let number = entry.track_number().get();
+    ) -> Result<(Av1Source<'static>, Vec<u8>), Failure> {
+        let blocks = MatroskaBlocks::open(input, track, VideoCodec::Av1)?;
+        let entry = blocks.entry().data().to_vec();
+
+        Ok((Av1Source::of_matroska(blocks)?, entry))
+    }
+
+    /// The AV1 track whose blocks `blocks` reads. Fails unless the track has
+    /// its av1C. A side the entry's Video leaves out is 0
+    pub(super) fn of_matroska(blocks: MatroskaBlocks) -> Result<Av1Source<'static>, Failure> {
+        let entry = blocks.entry();
         let av1c = entry.codec_private().ok_or_else(no_codec_private)?.to_vec();
-        let picture_size =
-            (entry.video()).map(|video| (video.pixel_width().get(), video.pixel_height().get()));
+        let side = |video: &[u8], id| -> Result<u64, Failure> {
+            let found = first_child(video, id)?;
+            Ok(found
+                .map(|side| read_uint(side.data))
+                .transpose()?
+                .unwrap_or(0))
+        };
+        let picture_size = match entry.child(id::VIDEO) {
+            Some(video) => Some((
+                side(video, id::PIXEL_WIDTH)?,
+                side(video, id::PIXEL_HEIGHT)?,
+            )),
+            None => None,
+        };
 
         Ok(Av1Source {
-            demuxed: Demuxed::Matroska(Box::new(demuxer)),
-            number,
+            demuxed: Demuxed::Matroska(Box::new(blocks)),
             av1c,
             picture_size,
         })
@@ -234,12 +259,6 @@ impl Av1Source<'_> {
     /// How many bytes the reads of the track have gone through
     pub(crate) fn bytes_read(&self) -> u64 {
         self.demuxed.bytes_read()
-    }
-
-    /// The number of the picked track: a Matroska TrackNumber, or an MP4
-    /// track_ID
-    pub(crate) fn track_number(&self) -> u64 {
-        self.number
     }
 
     /// The picked track's av1C
@@ -260,12 +279,17 @@ impl Av1Source<'_> {
 
     /// The next block of the track. `None` at the end
     pub(crate) fn next(&mut self) -> Result<Option<Av1Block<'_>>, Failure> {
-        let frame = self.demuxed.next_frame_of(self.number)?;
+        let frame = self.demuxed.next_frame()?;
 
         Ok(frame.map(|frame| Av1Block {
             timestamp: frame.timestamp,
             unit: frame.data,
-            keyframe: frame.keyframe.unwrap_or(false),
+            keyframe: frame.keyframe,
         }))
+    }
+
+    /// What the read met and went on from
+    pub(crate) fn take_warnings(&mut self) -> Vec<String> {
+        self.demuxed.take_warnings()
     }
 }
