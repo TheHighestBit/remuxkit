@@ -57,7 +57,7 @@ pub(super) struct ConversionStage {
     spare: Spare,
     /// Whether every pass has ended
     ended: bool,
-    /// Whether a pass writes metadata files into the frames or out of them
+    /// Whether a pass writes metadata files into the frames
     places_entries: bool,
     /// What the read met and went on from, taken from it while it is read
     met: Vec<String>,
@@ -144,7 +144,7 @@ impl ConversionStage {
         let codec_id = entry.child(id::CODEC_ID).map(without_padding);
         let injection = conversion.read_injection().map_err(failed)?;
         let injection = injection.map(|injection| injection.passing_over(left_out_ahead));
-        self.places_entries |= injection.is_some() || writes_files_out(conversion);
+        self.places_entries |= injection.is_some();
         let converting = Converting::begin(
             conversion,
             injection,
@@ -189,11 +189,8 @@ impl ConversionStage {
 
         let time = file.next_time(job, source)?;
         // an HEVC frame the read leaves out after a pass gave its frames
-        // back may be shown ahead of them. The files a pass writes out of
-        // the frames would lack the frames left out at the end
-        let checked =
-            |track: &ConvertedTrack| track.holds_frames || writes_files_out(&track.conversion);
-        if self.tracks.iter().any(checked) {
+        // back may be shown ahead of them
+        if self.tracks.iter().any(|track| track.holds_frames) {
             self.check_the_read(file)
                 .map_err(|error| of_source(job, source, error))?;
         }
@@ -420,9 +417,9 @@ impl ConversionStage {
     /// Takes what the read of `file` met so far. Fails where the read left
     /// frames out past the file's start while a pass writes metadata files
     /// into the frames: every frame after the gap would take the entry of
-    /// another frame. Fails too while a pass writes metadata files out of
-    /// the frames, whatever else it does: those files would lack the frames
-    /// left out
+    /// another frame. A pass that writes metadata files out of the frames
+    /// alone goes on there. Its files hold an entry for each frame the read
+    /// gives, and the job warns of what the read met
     fn check_the_read(&mut self, file: &mut Reading<'_, '_, '_>) -> Result<(), MuxError> {
         if !self.places_entries {
             return Ok(());
@@ -432,15 +429,6 @@ impl ConversionStage {
         self.met.extend(met);
         if !left_out {
             return Ok(());
-        }
-
-        let reading = (self.tracks.iter()).find(|track| writes_files_out(&track.conversion));
-        if let Some(track) = reading {
-            return Err(MuxError::Failed(format!(
-                "the source leaves frames out where it is cut short or damaged, and the metadata \
-                 files read out of track {} would lack their entries",
-                track.label
-            )));
         }
 
         let placing = |track: &&ConvertedTrack| {
@@ -671,15 +659,6 @@ fn keep_additions(
     }
 
     true
-}
-
-/// Whether the pass of `conversion` writes metadata files out of the
-/// frames: an RPU file or an HDR10+ JSON. A pass that changes no frame
-/// reads the frames for such files
-fn writes_files_out(conversion: &Conversion) -> bool {
-    let files = conversion.rpu_out.is_some() || conversion.hdr10plus_out.is_some();
-
-    files || !conversion.changes_frames()
 }
 
 /// The bytes of `packet`'s frames and BlockAdditionals

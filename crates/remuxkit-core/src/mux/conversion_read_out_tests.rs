@@ -19,7 +19,7 @@ use super::hevc_syntax_tests::{
     B_SLICE, CRA_NUT, I_SLICE, P_SLICE, RASL_N, TRAIL_N, TRAIL_R, slice,
 };
 use super::tests::{annex_b, job, kept, run};
-use super::{BareHevc, Mux, MuxError, Source};
+use super::{BareHevc, Mux, Source};
 use crate::dovi::{self, Conversion, Nal, NalBuf, RPU_NAL_HEADER, StreamFormat, TemporalUnitBuf};
 use crate::testing::av1::{
     DynamicHdrAv1Source, av1_units, matroska_av1, matroska_av1_codec_private, rpu_level1_average,
@@ -555,13 +555,15 @@ fn the_files_read_out_of_a_bare_stream_hold_the_frames_the_output_keeps() {
     assert_entries(&conversion, &rpus, &hdr10plus);
 }
 
-/// A Matroska file cut short, and a bare stream cut inside its last
-/// frame's slice, leave a frame out. The mux that reads the metadata out
-/// fails on each of them, by name. The read of its own fails on the bare
-/// stream. It reads the Matroska file up to the cut, inside the sound block
-/// behind the last frame, and warns of it
+/// A Matroska file cut inside the sound block behind its last frame, and a
+/// bare stream cut inside its last frame's slice, which leaves that frame
+/// out. The mux that reads the metadata out goes on past each, and warns of
+/// what the same job without the pass warns of. Its files hold an entry
+/// for each frame of the output. The read of its own writes the same files
+/// of the Matroska file, and warns of the cut too. It fails on the bare
+/// stream
 #[test]
-fn a_source_cut_short_fails_the_mux_that_reads_its_metadata_out() {
+fn a_source_cut_short_is_read_out_by_the_mux_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let whole = hevc_film();
     let mut cut_film = job(dir.path(), &whole[..whole.len() - 3]);
@@ -594,13 +596,22 @@ fn a_source_cut_short_fails_the_mux_that_reads_its_metadata_out() {
     let alone = dovi::convert(&bare, &mut |_| {}, &AtomicBool::new(false));
     assert!(alone.is_err(), "the read of a bare stream of its own fails");
 
-    for (job, conversion) in [(&cut_film, matroska), (&cut_stream, bare)] {
-        match run_converting(job, &converted_at(0, conversion.clone())) {
-            Err(MuxError::Failed(reason)) => {
-                assert!(reason.contains("cut short or damaged"), "{reason}");
-                assert!(reason.contains("track 0"), "{reason}");
-            }
-            other => panic!("{:?}: {other:?}", conversion.format),
+    let kept = 0..X265_FRAMES - 1;
+    let of_the_stream: (Vec<u16>, Vec<u32>) = (
+        kept.clone().map(level1_shown_at).collect(),
+        kept.map(average_shown_at).collect(),
+    );
+    let jobs = [
+        (&cut_film, matroska, (rpus, hdr10plus)),
+        (&cut_stream, bare, of_the_stream),
+    ];
+    for (job, conversion, (rpus, hdr10plus)) in jobs {
+        let without_the_pass = run(job).unwrap();
+        assert!(!without_the_pass.is_empty(), "{:?}", conversion.format);
+        let warnings = run_converting(job, &converted_at(0, conversion.clone())).unwrap();
+        for met in &without_the_pass {
+            assert!(warnings.contains(met), "{met} is not among {warnings:?}");
         }
+        assert_entries(&conversion, &rpus, &hdr10plus);
     }
 }

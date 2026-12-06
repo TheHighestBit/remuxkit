@@ -2,8 +2,9 @@
 //! that writes a metadata file into the frames gives each frame the
 //! file's entry of the frame's place in display order. The file counts
 //! every frame the source holds. A pass that writes a metadata file out of
-//! the frames fails where frames are left out. The entries a test expects
-//! are worked out by hand from the pictures' order counts
+//! the frames goes on where frames are left out, and its file holds the
+//! frames of the output. The entries a test expects are worked out by hand
+//! from the pictures' order counts
 
 use muxkit::id;
 
@@ -14,8 +15,9 @@ use crate::testing::av1::{
     rpu_level1_average, rpu_of_more_than_512_bytes, shown_frame_metadata,
 };
 use crate::testing::{
-    self, Element, block, cluster, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_frame,
-    matroska, reading_pass, rpu_file_of, rpu_nal, simple_block, track_entry,
+    self, Element, block, cluster, hdr10plus_frame, hdr10plus_json, hdr10plus_json_averages,
+    hdr10plus_sei, hevc_frame, matroska, nals, reading_pass, rpu_file_of, rpu_nal, simple_block,
+    track_entry,
 };
 
 use super::conversion_tests::{
@@ -366,12 +368,14 @@ fn to_81_writing_out(
     }
 }
 
-/// A Matroska file cut short, and one whose second cluster's ID is zeroed,
-/// leave frames out. A pass that changes the frames and writes an RPU file
-/// or an HDR10+ JSON out of them fails the job by name there, and writes no
-/// such file. The same pass over the whole file writes the file
+/// A Matroska file cut inside the sound block behind its last frame leaves
+/// no frame out. One whose second cluster's ID is zeroed leaves out the four
+/// frames of that cluster. A pass that changes the frames and writes an RPU
+/// file or an HDR10+ JSON out of them goes on past each. The job warns of
+/// what the read met. The file holds an entry for each frame of the output,
+/// in display order, as it does of the whole file
 #[test]
-fn a_pass_that_changes_frames_and_writes_files_out_fails_where_frames_are_left_out() {
+fn a_pass_that_changes_frames_and_writes_files_out_warns_where_frames_are_left_out() {
     let dir = tempfile::tempdir().unwrap();
     let rpu = rpu_nal("transformers");
     let film = p7_film_of(3, &|n| vec![hdr10plus_sei(100 + n as u32), rpu.clone()]);
@@ -385,36 +389,41 @@ fn a_pass_that_changes_frames_and_writes_files_out_fails_where_frames_are_left_o
     assert_eq!(clusters.count(), 3);
     let mut damaged = film.clone();
     damaged[second..second + 4].fill(0);
+    // the AverageRGBs of the frames of `groups` in display order: a
+    // group's frames are shown as 0, 2, 3, 1
+    let shown = |groups: &[u32]| -> Vec<u32> {
+        let averages = |group: &u32| [0, 2, 3, 1].map(|frame| 100 + group * 4 + frame);
+
+        groups.iter().flat_map(averages).collect()
+    };
+    let files = [
+        (&film, shown(&[0, 1, 2]), 0),
+        (&cut, shown(&[0, 1, 2]), 1),
+        (&damaged, shown(&[0, 2]), 1),
+    ];
     let files_out = [
         (Some(dir.path().join("out.bin")), None),
         (None, Some(dir.path().join("out.json"))),
     ];
 
     for (rpu_out, hdr10plus_out) in files_out {
-        let written_out = [&rpu_out, &hdr10plus_out].into_iter().flatten();
-        let written_out: Vec<std::path::PathBuf> = written_out.cloned().collect();
-        for file in [&cut, &damaged] {
+        for (file, averages, warned) in &files {
             let mut job = super::tests::job(dir.path(), file);
             job.tracks = vec![kept(1, 201), kept(2, 202)];
             let conversion = to_81_writing_out(job.input(), rpu_out.clone(), hdr10plus_out.clone());
-            match run_converting(&job, &converted_at(0, conversion)) {
-                Err(MuxError::Failed(reason)) => {
-                    assert!(reason.contains("cut short or damaged"), "{reason}");
-                    assert!(reason.contains("track 0"), "{reason}");
-                }
-                other => panic!("{other:?}"),
-            }
-            for path in &written_out {
-                assert!(!path.exists(), "{}", path.display());
-            }
-        }
+            let warnings = run_converting(&job, &converted_at(0, conversion)).unwrap();
+            assert_eq!(warnings.len(), *warned, "{warnings:?}");
 
-        let mut job = super::tests::job(dir.path(), &film);
-        job.tracks = vec![kept(1, 201), kept(2, 202)];
-        let conversion = to_81_writing_out(job.input(), rpu_out.clone(), hdr10plus_out.clone());
-        run_converting(&job, &converted_at(0, conversion)).unwrap();
-        for path in &written_out {
-            assert!(path.exists(), "{}", path.display());
+            let frames = written(&job.output).into_iter();
+            let frames = frames.filter(|packet| packet.track == 1).count();
+            assert_eq!(frames, averages.len());
+            if let Some(path) = &rpu_out {
+                let file = std::fs::read(path).unwrap();
+                assert_eq!(nals(&file).len(), frames, "{}", path.display());
+            }
+            if let Some(path) = &hdr10plus_out {
+                assert_eq!(&hdr10plus_json_averages(path), averages);
+            }
         }
     }
 }

@@ -217,14 +217,12 @@ pub(crate) fn converts(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) 
 /// file or a bare HEVC stream. Its pass changes neither the frames nor the
 /// entry.
 ///
-/// The mux fails where the reader of such a file leaves a frame out: the
-/// files it reads out would lack the entries of those frames. A read of a
-/// bare stream of its own fails there too. A read of a Matroska file of its
-/// own reads what the file gives, and warns. The MP4 reader and the IVF
-/// reader end a track at a frame the file ends inside, with a warning
-/// alone. So an extraction of a track of an MP4 or an IVF file is a read of
-/// its own. An extraction of a track that the output drops is a read of its
-/// own too. So is one of a track of a file that ffmpeg's pipe carries
+/// Where the reader of such a file leaves a frame out, the mux warns. The
+/// files it reads out hold an entry for each frame the output holds. A read
+/// of a Matroska file of its own does so too. A read of a bare stream of
+/// its own fails there. An extraction of a track of an MP4 or an IVF file
+/// is a read of its own. So is one of a track that the output drops, and
+/// one of a track of a file that ffmpeg's pipe carries
 pub(crate) fn reads_metadata_out_as_it_writes(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
@@ -234,10 +232,11 @@ pub(crate) fn reads_metadata_out_as_it_writes(
         |subject| matches!(subject, ExtractRef::Rpu(t) | ExtractRef::Hdr10Plus(t) if t == track);
     let extracted = spec.extracts.iter().any(|e| of_track(e.subject()));
     let as_it_is = spec.transform(track).is_none_or(Intents::is_empty);
-    let failing_where_cut = (probes.get(track.source))
+    let matroska_or_bare_hevc = (probes.get(track.source))
         .is_some_and(|probe| probe.container.is_matroska() || bare_hevc::reads_file(probe));
+    let kept_by_the_mux = spec.new_file_keeps(track) && muxes(spec, probes);
 
-    extracted && as_it_is && failing_where_cut && spec.new_file_keeps(track) && muxes(spec, probes)
+    extracted && as_it_is && matroska_or_bare_hevc && kept_by_the_mux
 }
 
 /// What keeps a job from remuxkit's muxer (`kept_from_the_muxer`)
