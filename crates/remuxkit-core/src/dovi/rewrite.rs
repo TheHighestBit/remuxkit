@@ -1,15 +1,9 @@
-use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-use muxkit::copy::{Copier, CopyEdits};
-use muxkit::{KeptTrack, OutputTrack};
+use muxkit::copy::Copier;
 
 use super::convert::Summary;
 use super::converting::Converting;
 use super::inject::Injection;
-use super::source::Av1Source;
-use super::{Conversion, Failure, Progress};
+use super::{Conversion, Failure};
 
 /// The conversions of a Matroska copy, one per converted track. The copy
 /// hands out the blocks of those tracks, and takes their new frames back
@@ -128,83 +122,15 @@ impl<'a> Conversions<'a> {
     }
 }
 
-/// Copies the AV1 track `conversion` reads into the Matroska file `output`,
-/// with that track alone, as its pass converts it. mkvmerge takes the track
-/// from the copy. `injection` holds the metadata files the pass writes.
-///
-/// The track's number and UID are read from the file. mkvmerge draws the
-/// UID of a scratch file it writes of an IVF input. The track's entry takes
-/// the conversion's mapping edits and its av1C edit. Each block keeps its
-/// time. The file's chapters are left out. `cancel` is read once per
-/// cluster. Returns what the pass counted, the copy's warnings, and how many
-/// blocks it copied
-pub(super) fn copy_converted_av1_track(
-    conversion: &Conversion,
-    injection: Option<Injection>,
-    output: &Path,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<(Summary, Vec<String>, u64), Failure> {
-    let input = &conversion.input;
-    let picked = Av1Source::open(input, conversion.track)?;
-    let (number, uid) = (picked.track_number(), picked.track_uid());
-
-    let mut conversions = Conversions {
-        tracks: vec![Track {
-            number,
-            conversion,
-            injection,
-            converting: None,
-            blocks: 0,
-        }],
-    };
-    let kept = KeptTrack {
-        number,
-        uid,
-        rewritten: true,
-        mappings: conversion.mappings.clone(),
-        codec_private: conversion.av1c_edit(),
-        ..Default::default()
-    };
-    let edits = CopyEdits {
-        tracks: vec![OutputTrack::Kept(kept)],
-        drop_chapters: true,
-        ..CopyEdits::default()
-    };
-
-    let len = fs::metadata(input)?.len();
-    let mut progress = Progress::new(len, progress);
-    let mut copier = Copier::open(input, output, edits, &crate::CALLER)?;
-    while copier.read_next_cluster()? {
-        if cancel.load(Relaxed) {
-            return Err(Failure::Cancelled);
-        }
-
-        conversions.convert_blocks(&mut copier)?;
-        progress.at(copier.input_position());
-    }
-
-    let blocks = conversions.tracks.iter().map(|track| track.blocks).sum();
-    let mut ended = conversions.end_passes(&mut copier)?;
-    let warnings = copier.finish()?;
-    progress.at(len);
-    // `end_passes` gives one entry for each of the conversions, which hold
-    // one track
-    let (_, summary) = ended.pop().expect("the copy converts one track");
-
-    Ok((summary, warnings, blocks))
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use std::fs::File;
-    use std::io::{BufReader, Read};
+    use std::io::BufReader;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use matroska_demuxer::MatroskaFile;
     use muxkit::copy::CopyEdits;
-    use muxkit::ebml::{Child, Header, children, uint_child};
     use muxkit::{CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
 
     use super::super::matroska::units;
@@ -290,9 +216,6 @@ pub(super) mod tests {
             mappings: MappingEdits::default(),
             frame_rate: None,
             picture: None,
-            muxed_ivf: None,
-            timestamps: None,
-            extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
@@ -445,54 +368,5 @@ pub(super) mod tests {
             "got: {stopped:?}"
         );
         assert_eq!(reports, 1);
-    }
-
-    /// A mapping's name, BlockAddIDType and BlockAddIDExtraData
-    pub(in crate::dovi) type Mapping = (Vec<u8>, u64, Vec<u8>);
-
-    /// Track `number`'s entry in `file`: its CodecPrivate and its mappings
-    pub(in crate::dovi) fn entry(file: &Path, number: u64) -> (Vec<u8>, Vec<Mapping>) {
-        let mut input = BufReader::new(File::open(file).unwrap());
-        let ebml = Header::read(&mut input).unwrap().unwrap();
-        input.seek_relative(ebml.size.unwrap() as i64).unwrap();
-        Header::read(&mut input).unwrap().expect("a Segment");
-        let tracks = loop {
-            let header = Header::read(&mut input).unwrap().expect("Tracks");
-            let size = header.size.unwrap();
-            if header.id == id::TRACKS {
-                let mut data = vec![0; size as usize];
-                input.read_exact(&mut data).unwrap();
-                break data;
-            }
-            input.seek_relative(size as i64).unwrap();
-        };
-
-        let data = |fields: &[Child], id| {
-            let field = fields.iter().find(|f| f.header.id == id);
-            field.map(|f| f.data.to_vec()).unwrap_or_default()
-        };
-        let entries = children(&tracks).unwrap().into_iter();
-        for entry in entries.filter(|e| e.header.id == id::TRACK_ENTRY) {
-            let fields = children(entry.data).unwrap();
-            if uint_child(&fields, id::TRACK_NUMBER).unwrap() != Some(number) {
-                continue;
-            }
-
-            let mut mappings = Vec::new();
-            for mapping in &fields {
-                if mapping.header.id != id::BLOCK_ADDITION_MAPPING {
-                    continue;
-                }
-                let mapping = children(mapping.data).unwrap();
-                let id_type = uint_child(&mapping, id::BLOCK_ADD_ID_TYPE).unwrap();
-                mappings.push((
-                    data(&mapping, id::BLOCK_ADD_ID_NAME),
-                    id_type.unwrap_or_default(),
-                    data(&mapping, id::BLOCK_ADD_ID_EXTRA_DATA),
-                ));
-            }
-            return (data(&fields, id::CODEC_PRIVATE), mappings);
-        }
-        panic!("{} has no track {number}", file.display());
     }
 }

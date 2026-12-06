@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::bake::{baked_hdr10, written_level6};
 use super::encode::frames_ffmpeg_reads;
-use super::mkvmerge_move::reader_start_and_length_secs;
+use super::output_move::reader_start_and_length_secs;
 use crate::backends::ffmpeg::{known_siting, whole_mastering_display};
 use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
 use crate::spec::{Intents, RpuSource, bakes_fel, carries_rpu};
@@ -60,8 +60,7 @@ fn described_source<'a>(
 
     match level6_static_values(intents, source, container, into_webm) {
         // the track header keeps the source's values. The mux and the copy
-        // keep the source's track entry, and mkvmerge's route passes the
-        // header on
+        // keep the source's track entry
         Some(hdr10) => {
             let mut encoded_from = source.clone();
             describe_static_values(&mut encoded_from, hdr10);

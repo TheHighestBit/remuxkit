@@ -17,7 +17,7 @@ use crate::dovi::{IvfHeader, IvfReader, NalBuf, T35Buf, ivf_frame_times, rpu_inf
 use crate::probe::{self, CodedHeaders, HdrFormat, MediaInfo, Track};
 use crate::spec::{
     AudioIntents, Destination, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, RemuxSpec,
-    TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+    TrackRef, TrackSync, TrackTransform, VideoIntents,
 };
 use crate::testing::av1::{
     DYNAMIC_HDR_AV1_FRAMES, DecodedFrameMetadata, DynamicHdrAv1Source, IVF_HEADER,
@@ -125,16 +125,14 @@ fn assert_cropped_rpus(source: &DynamicHdrAv1Source, file: &Path) {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source sits beside a
-/// tone that is synced. The mux converts the track's frames as it writes
-/// them, and makes the sync. The track's metadata changes as in the copy:
-/// the RPUs removed, an L5 edit, HDR10+ dropped. Each job verifies clean.
-/// The video's blocks keep their times, and the tone starts later
+/// The synthetic AV1 source sits beside a tone that is synced. The mux
+/// converts the track's frames as it writes them, and makes the sync. The
+/// track's metadata changes as in the copy: the RPUs removed, an L5 edit,
+/// HDR10+ dropped. Each job verifies clean. The video's blocks keep their
+/// times, and the tone starts later
 #[tokio::test]
 async fn each_change_of_an_av1_track_beside_a_synced_tone_verifies_clean() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let input = muxed_with_tone(&tools, dir.path(), &source.matroska);
@@ -180,17 +178,15 @@ async fn each_change_of_an_av1_track_beside_a_synced_tone_verifies_clean() {
     assert_eq!(written_metadata(&output), rpus_alone(&source));
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic source's Matroska file
-/// holds the first unit's RPU and HDR10+ in its av1C, as mkvmerge's mux of
-/// an IVF file does. Its track is kept and extracted with an L5 edit. The
-/// output's av1C keeps its other config OBUs alone. The pass writes the
-/// extraction out of its copy, as it writes the track extracted alone: the
-/// source's IVF file holds the same frames at the same times
+/// The synthetic source's Matroska file holds the first unit's RPU and
+/// HDR10+ in its av1C, as mkvmerge's mux of an IVF file does. Its track is
+/// kept and extracted with an L5 edit. The output's av1C keeps its other
+/// config OBUs alone. The pass writes the extraction out of its copy, as it
+/// writes the track extracted alone: the source's IVF file holds the same
+/// frames at the same times
 #[tokio::test]
 async fn a_kept_and_extracted_av1_track_loses_the_copy_of_its_metadata_in_its_av1c() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let muxed = with_metadata_in_av1c(&source, dir.path());
@@ -215,14 +211,11 @@ async fn a_kept_and_extracted_av1_track_loses_the_copy_of_its_metadata_in_its_av
     assert_cropped_rpus(&source, &extracted);
 }
 
-/// Runs with MKVToolNix in tools/. WebM keeps no Dolby Vision
-/// record, so an AV1 track goes into it with its RPUs removed. It keeps its
-/// HDR10+, or takes it from a JSON
+/// WebM keeps no Dolby Vision record, so an AV1 track goes into it with its
+/// RPUs removed. It keeps its HDR10+, or takes it from a JSON
 #[tokio::test]
 async fn an_av1_track_into_webm_loses_its_rpus_and_keeps_or_replaces_its_hdr10plus() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let (source, probe) = av1_source(&tools, dir.path()).await;
     let json = written_json(dir.path());
@@ -256,15 +249,13 @@ async fn an_av1_track_into_webm_loses_its_rpus_and_keeps_or_replaces_its_hdr10pl
     assert_eq!(dav1d_frame_metadata(&output), json_alone);
 }
 
-/// Runs with MKVToolNix in tools/. The pass writes IVF of an
-/// AV1 track it converts and extracts alone. Its header names the track's
-/// picture and a rate its frames lie on. Each frame keeps its time: the
-/// synthetic source's IVF file holds the same frames at the same times
+/// The pass writes IVF of an AV1 track it converts and extracts alone. Its
+/// header names the track's picture and a rate its frames lie on. Each
+/// frame keeps its time: the synthetic source's IVF file holds the same
+/// frames at the same times
 #[tokio::test]
 async fn an_av1_track_converted_and_extracted_alone_is_ivf_at_its_rate_and_times() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let (source, probe) = av1_source(&tools, dir.path()).await;
     let extracted = dir.path().join("out.ivf");
@@ -282,18 +273,16 @@ async fn an_av1_track_converted_and_extracted_alone_is_ivf_at_its_rate_and_times
     assert_cropped_rpus(&source, &extracted);
 }
 
-/// Runs with MKVToolNix in tools/. An IVF input is converted
-/// into IVF that keeps its file header and its frames' times, and libdav1d
-/// reads the JSON written into it. Muxed into Matroska, the track's av1C
-/// holds the first unit's sequence header and static values, and no
-/// metadata of its frames. Its record is the pass's, at the level the
-/// track's frame rate gives. Its DefaultDuration is that rate's, and its
-/// blocks keep the frames' times, as mkvmerge's own mux numbers them
+/// An IVF input is converted into IVF that keeps its file header and its
+/// frames' times, and libdav1d reads the JSON written into it. Muxed into
+/// Matroska, the track's av1C holds the first unit's sequence header and
+/// static values, and no metadata of its frames. Its record is the pass's,
+/// at the level the track's frame rate gives. Its DefaultDuration is that
+/// rate's, and its blocks keep the frames' times, as mkvmerge's own mux
+/// numbers them
 #[tokio::test]
 async fn an_ivf_input_is_converted_into_ivf_and_muxed_into_matroska() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let probe = probe::probe_with(&tools, &source.ivf).await.unwrap();
@@ -332,19 +321,16 @@ async fn an_ivf_input_is_converted_into_ivf_and_muxed_into_matroska() {
     assert_eq!(written_metadata(&output), rpus_alone(&source));
 }
 
-/// Runs with MKVToolNix in tools/. An IVF file whose header
-/// counts milliseconds holds the synthetic source's frames at 23.976 fps,
-/// with four frames left out before the last. mkvmerge would number its
-/// frames at the header's rate. Muxed into Matroska with HDR10+ dropped,
-/// and kept and extracted, the job verifies clean. The track's
-/// DefaultDuration and record are those of 23.976 fps. Its blocks lie at
-/// the frames' times, the gap kept. The extraction keeps the file's header
-/// and times
+/// An IVF file whose header counts milliseconds holds the synthetic
+/// source's frames at 23.976 fps, with four frames left out before the
+/// last. mkvmerge would number its frames at the header's rate. Muxed into
+/// Matroska with HDR10+ dropped, and kept and extracted, the job verifies
+/// clean. The track's DefaultDuration and record are those of 23.976 fps.
+/// Its blocks lie at the frames' times, the gap kept. The extraction keeps
+/// the file's header and times
 #[tokio::test]
 async fn an_ivf_input_muxed_into_matroska_keeps_its_frames_times_whatever_its_headers_rate() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let (input, header, millis) = ivf_in_millis(&source, dir.path());
@@ -390,19 +376,15 @@ fn ivf_in_millis(source: &DynamicHdrAv1Source, dir: &Path) -> (PathBuf, IvfHeade
     (input, header, millis)
 }
 
-/// Runs with MKVToolNix in tools/. remuxkit's muxer writes a
-/// plain remux of an IVF file. Into Matroska, the track's av1C keeps its
-/// sequence header and static values alone, as on mkvmerge's route. Its
-/// frames keep their RPUs and HDR10+, and lie at the frames' times. The
-/// track's DefaultDuration is that of 23.976 fps, whatever the header's
-/// rate. Each job verifies clean. The
-/// probe of an IVF file whose header counts milliseconds gives the length of
-/// its frames
+/// remuxkit's muxer writes a plain remux of an IVF file. Into Matroska, the
+/// track's av1C keeps its sequence header and static values alone. Its
+/// frames keep their RPUs and HDR10+, and lie at the
+/// frames' times. The track's DefaultDuration is that of 23.976 fps,
+/// whatever the header's rate. Each job verifies clean. The probe of an IVF
+/// file whose header counts milliseconds gives the length of its frames
 #[tokio::test]
 async fn a_plain_remux_of_an_ivf_file_keeps_its_frames_times_and_no_metadata_in_its_av1c() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let muxed = with_metadata_in_av1c(&source, dir.path());
@@ -443,16 +425,13 @@ async fn a_plain_remux_of_an_ivf_file_keeps_its_frames_times_and_no_metadata_in_
 
 /// The plan of `spec`, read from the files `probes` describes
 pub(super) fn plan_of(spec: &RemuxSpec, probes: &MediaInfo) -> String {
-    render(&compile(spec, &plan_context(probes), graph::anchor(spec)))
+    render(&compile(spec, &plan_context(probes), graph::anchor(spec)).unwrap())
 }
 
-/// mkvmerge's arguments of a change of an AV1 track on its route: with a
-/// sync, mkvmerge takes the track from the pass's Matroska copy, without
-/// its tags or a DefaultDuration that would count its blocks anew. An IVF
-/// input is muxed into Matroska at its frame rate before its pass, which
-/// writes the IVF file's frame times for the final mux. IVF into IVF is one
-/// pass. A GPU encode of an IVF input reads the file itself, and its patch
-/// reads the encode alone
+/// The plans of a change of an AV1 track that the copy does not write: with
+/// a sync, the mux converts the track as it writes it. The mux writes a
+/// plain remux of an IVF file where the probe read a sequence header in
+/// its first frame. IVF into IVF is one pass
 #[test]
 fn the_plans_of_av1_conversions_outside_the_copy() {
     let green = green_mile_in_av1();
@@ -462,10 +441,6 @@ fn the_plans_of_av1_conversions_outside_the_copy() {
 
     let ivf = green_mile_in_ivf();
     let (input, output) = (Path::new("in.ivf"), Path::new("out.mkv"));
-    let muxed = converting_spec(&ivf, input, output, hdr10plus_dropped());
-    insta::assert_snapshot!("ivf-muxed-and-converted", plan_of(&muxed, &ivf));
-    // remuxkit's muxer writes a plain remux of the file, where the probe read
-    // a sequence header in its first frame
     let mut read = ivf.clone();
     if let Track::Video(video) = &mut read.tracks[0] {
         video.coded = Some(CodedHeaders::default());
@@ -480,22 +455,4 @@ fn the_plans_of_av1_conversions_outside_the_copy() {
         intents: Intents::Video(level5()),
     }];
     insta::assert_snapshot!("ivf-converted-into-ivf", plan_of(&extracted, &ivf));
-
-    let nvenc = VideoEncoder::Nvenc;
-    let encode = VideoEncode {
-        codec: VideoCodec::Hevc,
-        encoder: nvenc,
-        quality: nvenc.quality_scale(VideoCodec::Hevc).start,
-        preset: nvenc.default_preset(VideoCodec::Hevc),
-        crop: None,
-        scale: None,
-        fel: None,
-        parallelism: None,
-    };
-    let encoded = VideoIntents {
-        encode: Some(encode),
-        ..VideoIntents::default()
-    };
-    let on_a_gpu = converting_spec(&ivf, input, output, encoded);
-    insta::assert_snapshot!("ivf-encoded-on-a-gpu", plan_of(&on_a_gpu, &ivf));
 }

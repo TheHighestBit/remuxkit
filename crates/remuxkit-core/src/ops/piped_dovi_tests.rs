@@ -122,7 +122,7 @@ fn planned(file: &MediaInfo) -> Option<Mux> {
         return None;
     }
 
-    let graph = compile(&spec, &plan_context(file), anchor(&spec));
+    let graph = compile(&spec, &plan_context(file), anchor(&spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),
@@ -319,7 +319,7 @@ fn a_transport_streams_hevc_gets_the_record_its_first_rpu_makes() {
     let probe = probed(&input);
     let output = dir.path().join("out.mkv");
     let spec = RemuxSpec::keeping_all(&probe, input, output.clone());
-    let graph = compile(&spec, &plan_context(&probe), anchor(&spec));
+    let graph = compile(&spec, &plan_context(&probe), anchor(&spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),

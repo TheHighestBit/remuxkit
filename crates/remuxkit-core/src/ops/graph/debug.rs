@@ -39,9 +39,7 @@ impl fmt::Display for Node {
                     .map(|a| format!("{} -> {}", a.place, a.path.display()));
                 field(f, "attachments", attachments)
             }
-            Step::ExtractThroughFfmpeg { args, .. } | Step::Remux { args } => {
-                field(f, "args", self.arg_lines(args))
-            }
+            Step::ExtractThroughFfmpeg { args, .. } => field(f, "args", self.arg_lines(args)),
             Step::EditInPlace(edit) => field(f, "edits", in_place_edit_lines(&edit.edits)),
             Step::Mux(mux) => {
                 field(f, "mux", mux_lines(mux))?;
@@ -242,33 +240,17 @@ fn conversion_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result 
 }
 
 /// How the pass of `c` stores the stream it writes, where that is not a
-/// bare HEVC stream. A Matroska copy's entry takes mapping edits, and an
-/// av1C edit. The track muxed from an IVF file takes its frames' times from
-/// it, and the track's IVF extraction is written out of the copy
+/// bare HEVC stream
 fn written_stream_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result {
     if c.output.is_none() {
         return Ok(());
     }
 
     match c.output_format {
-        StreamFormat::Raw => match &c.timestamps {
-            Some(times) => field(f, "times", [format!("to {}", times.display())]),
-            None => Ok(()),
-        },
+        StreamFormat::Raw => Ok(()),
         StreamFormat::Ivf => field(f, "written", ["IVF"]),
         StreamFormat::Mp4 => field(f, "written", ["MP4"]),
-        StreamFormat::Matroska => {
-            field(f, "written", ["Matroska, the track alone"])?;
-            entry_edit_fields(f, &c.mappings, c.av1c_edit())?;
-            if let Some(muxed) = &c.muxed_ivf {
-                field(f, "times", [format!("of {}", muxed.ivf.display())])?;
-            }
-
-            match &c.extraction {
-                Some(_) => field(f, "extraction", ["IVF, out of the copy"]),
-                None => Ok(()),
-            }
-        }
+        StreamFormat::Matroska => field(f, "written", ["Matroska"]),
     }
 }
 
@@ -297,10 +279,6 @@ fn bake_fields(f: &mut fmt::Formatter<'_>, node: &Node, bake: &Bake) -> fmt::Res
     }
 
     field(f, "encode", node.encode_lines(&bake.encode_args))?;
-    if let Some(duration) = bake.frame_duration {
-        field(f, "frame", [format!("{duration} ns")])?;
-    }
-
     match &bake.hdr10plus_measurement {
         Some(measured) => field(f, "measured", [picture_line(&measured.picture)]),
         None => Ok(()),
@@ -350,10 +328,6 @@ fn baking_fields(f: &mut fmt::Formatter<'_>, baking: &Baking) -> fmt::Result {
 
 fn gpu_stream_pass_fields(f: &mut fmt::Formatter<'_>, pass: &GpuStreamPass) -> fmt::Result {
     field(f, "encode", [format!("track {}", pass.encoded.1)])?;
-    if let Some(duration) = pass.frame_duration {
-        field(f, "frame", [format!("{duration} ns")])?;
-    }
-
     field(f, "patch", gpu_stream_patch_lines(&pass.patch))
 }
 
@@ -406,10 +380,6 @@ fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
         field(f, "encode", [format!("track {number}")])?;
     }
 
-    if carry.extraction.is_some() {
-        field(f, "extraction", ["IVF, beside the copy"])?;
-    }
-
     if let Some(patch) = &carry.gpu_stream_patch {
         field(f, "patch", gpu_stream_patch_lines(patch))?;
     }
@@ -427,10 +397,6 @@ fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
             format!("cut left {left}, right {right}, top {top}, bottom {bottom}"),
         ];
         field(f, "picture", lines)?;
-    }
-
-    if let Some(duration) = carry.frame_duration {
-        field(f, "frame", [format!("{duration} ns")])?;
     }
 
     if let Some(dolby_vision) = &carry.dolby_vision {
@@ -469,7 +435,7 @@ pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
 
 /// The tool or the library that does the work of `step`. A frontend names
 /// none: this tells a graph's steps apart where two do the same work, as
-/// mkvmerge and remuxkit's own muxer both remux
+/// the mux and a run of ffmpeg both encode
 pub(in crate::ops) fn engine(step: &Step) -> &'static str {
     match step {
         Step::Mux(mux) => mux_engine(mux),
@@ -483,7 +449,6 @@ pub(in crate::ops) fn engine(step: &Step) -> &'static str {
         // the planner gives the copy no job without an encode
         Step::Rewrite(_) => "dolby_vision, ffmpeg",
         Step::Convert(_) | Step::Carry(_) | Step::Generate { .. } => "dolby_vision",
-        Step::Remux { .. } => "mkvmerge",
         #[cfg(test)]
         Step::Script { .. } => "script",
     }

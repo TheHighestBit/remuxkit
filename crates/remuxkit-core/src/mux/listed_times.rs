@@ -4,9 +4,9 @@ use super::MuxError;
 use crate::fel::frame_times::read_frame_times;
 
 /// How far a frame's distance from the next frame may lie from a whole
-/// number of frames, and still last those frames. The writer of a times
-/// file moves the frames' times onto one grid of frames, as far as each
-/// time stays in its millisecond (`write_frame_times`)
+/// number of frames, and still last those frames. A times file in whole
+/// milliseconds rounds each frame's time to its millisecond. Two frames'
+/// distance then lies less than a millisecond off
 const FRAME_SLACK_NANOS: u64 = 1_000_000;
 
 /// The time of each frame of a stream, in the order the frames are shown,

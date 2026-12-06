@@ -195,7 +195,7 @@ impl TransformChange {
 }
 
 impl Change {
-    /// Whether realizing this change takes a full mkvmerge remux, or
+    /// Whether realizing this change takes a full remux, or
     /// whether an edit in place can apply it to the file
     pub fn needs_remux(&self) -> bool {
         match self {

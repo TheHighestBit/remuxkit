@@ -18,8 +18,7 @@ const ASS_STYLES: &[u8] = b"[V4+ Styles]";
 ///
 /// mkvmerge v100 attaches each font of a `[Fonts]` section that lies ahead
 /// of `[Events]`, and nothing of one that follows it [measured]. remuxkit's
-/// muxer attaches no font of a script. remuxkit's mkvmerge route attaches
-/// none either, since it passes `--no-attachments`
+/// muxer attaches no font of a script
 pub(super) const LEFT_OUT_SECTIONS: [&[u8]; 2] = [b"[Fonts]", b"[Graphics]"];
 
 /// How the sections start that mkvmerge keeps in the CodecPrivate, in any

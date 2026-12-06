@@ -54,7 +54,7 @@ fn planned(spec: &RemuxSpec, probes: &[MediaInfo]) -> Mux {
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),
@@ -78,7 +78,7 @@ fn subrip_ssa_ass_and_vobsub_files_go_to_the_muxer() {
         );
     }
 
-    // WebVTT is refused (question 7), and stays with mkvmerge here
+    // WebVTT is refused (question 7)
     assert!(!on_the_pipe(&subtitle_file(
         "webvtt", "webvtt", 1, 1.0, None
     )));

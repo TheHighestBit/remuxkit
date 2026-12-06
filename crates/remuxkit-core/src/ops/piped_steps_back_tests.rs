@@ -137,7 +137,7 @@ fn planned(probe: &MediaInfo, input: &Path, kept: Kept) -> Mux {
         sources: vec![probe.clone()],
         ..plan_context(probe)
     };
-    let graph = compile(&spec, &context, anchor(&spec));
+    let graph = compile(&spec, &context, anchor(&spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),

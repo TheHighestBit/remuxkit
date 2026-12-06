@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use super::mkvmerge_move::{
+use super::output_move::{
     baked_video_moved_secs, copy_start_secs, encoded_video_moved_secs, fed_moved_secs,
-    mkvmerge_move_secs, reader_start_and_length_secs,
+    kept_tracks_move_secs, reader_start_and_length_secs,
 };
 use super::source_of_encode::source_of_encode;
 use super::{
@@ -32,7 +32,8 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 /// or encoded track that the output of `spec` keeps: the copy writes every
 /// kept track's, and the mux a track's it converts or encodes. Each writes
 /// the record of `dovi::mapping_edits`, whose compatibility id is the
-/// colour's. mkvmerge writes the record of any other
+/// colour's. The mux keeps the record of any other track as its file has
+/// it
 pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> bool {
     let muxed = mux::muxes(spec, probes);
     let encoded = spec.transform(track).and_then(Intents::encode).is_some();
@@ -158,13 +159,11 @@ pub(crate) fn verify(
             continue; // the per-field checks would only cascade
         }
 
-        // a converted or an encoded track is new to mkvmerge, so its UID
-        // is new too where mkvmerge writes the output. remuxkit's muxer
-        // keeps a converted track's UID, or draws one, which `planned`
-        // holds. It holds an encoded or a baked track's UID too. The
-        // lowering resolved its edits from the source track, or from the
-        // baseline of a derived track. The output is expected to hold those
-        // resolved values
+        // remuxkit's muxer keeps a converted track's UID, or draws one,
+        // which `planned` holds. It holds an encoded or a baked track's UID
+        // too. The edits of such a track are resolved from the source
+        // track, or from the baseline of a derived track. The output is
+        // expected to hold those resolved values
         let probe = probes.get(selected.source);
         let intents = spec
             .transform(selected.track_ref())
@@ -214,10 +213,10 @@ pub(crate) fn verify(
         // them in its statistics, which a stale length tag does not
         // mislead. remuxkit's reader counts the blocks of an MP4 track
         // whose sample entry it reads, and the muxer writes each of them.
-        // mkvmerge drops a cut-off last frame and repacks PCM, so a frame or
-        // a short run of them may go. Without a count,
-        // the stored length is checked. A pass writes each block of an MP4
-        // video it converts, and those frames are counted as a copy's.
+        // The muxer ends a track at a frame that the source is cut off
+        // inside, so the check lets one frame go. It packs the PCM of an
+        // MP4 file anew, so PCM is checked by its length. Without a count,
+        // the stored length is checked.
         // remuxkit's muxer gives a pass each frame of a track it converts.
         // The pass gives one frame back for each it takes. Such a track is
         // counted as a copy, by its frames or by its length.
@@ -231,10 +230,6 @@ pub(crate) fn verify(
         let synced = intents.filter(|intents| (*intents).clone().with_sync(None).is_empty());
         let synced = synced.and_then(Intents::sync).filter(|_| written_anew);
         let moved_earlier_secs = synced.map_or(0.0, |sync| -sync.shift_ms.min(0) as f64 / 1000.0);
-        let converted_mp4 = converted.is_some()
-            && probe.is_some_and(|probe| {
-                transform::converts_mp4_video(spec, probe, selected.track_ref())
-            });
         let source = probe.and_then(|p| p.track(selected.id)).map(|(_, c)| c);
         let container = probe.map(|p| &p.container);
         let media = matches!(kind, TrackKind::Video | TrackKind::Audio);
@@ -245,7 +240,7 @@ pub(crate) fn verify(
             .and_then(|c| c.codec_id.as_deref())
             .is_some_and(|id| id.starts_with("A_PCM/"));
         let counted = (source.and_then(|c| c.frames)).zip(common.frames);
-        let every_frame = kept_whole || synced.is_some() || converted_mp4;
+        let every_frame = kept_whole || synced.is_some();
         match counted {
             Some((frames, actual)) if every_frame && media && (matroska || mp4_entry) && !pcm => {
                 let missing = frames.saturating_sub(actual);
@@ -407,8 +402,7 @@ pub(crate) fn verify(
         }
 
         // an AV1 track of an IVF file kept without an encode lies at its
-        // frames' times. remuxkit's muxer reads the file, or mkvmerge's mux
-        // and a pass write it
+        // frames' times. remuxkit's muxer reads the file
         if let Some(source_probe) = probe
             && transform::keeps_av1_of_ivf(spec, source_probe, selected.track_ref())
             && let Some(source) = source_probe.video(selected.id)
@@ -429,7 +423,7 @@ pub(crate) fn verify(
             let fed = super::fed_by_the_mux(spec, probes, selected.track_ref());
             let moved_secs = probe.map_or(0.0, |p| match fed {
                 true => fed_moved_secs(spec, p, selected.source, &source.common),
-                false => mkvmerge_move_secs(spec, p, selected.source),
+                false => kept_tracks_move_secs(spec, p, selected.source),
             });
             let placement = audio_encode_check::Placement {
                 shift_secs: sync_secs + moved_secs,
@@ -452,7 +446,7 @@ pub(crate) fn verify(
 }
 
 /// Every kept and added attachment present, every dropped one gone, and
-/// nothing else there. Compared using filename and size, not the mkvmerge-assigned id,
+/// nothing else there. Compared using filename and size, not the id,
 /// since we don't know it in advance for new attachments.
 /// What `written`, the header of the output's track at `position`, lacks
 /// of `expected`: each element of `expected` whose value it does not hold.
@@ -498,8 +492,8 @@ fn attachments(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<D
     for (path, name) in spec.attached_files() {
         let name = attachment_name(path, name);
         let size = std::fs::metadata(path).ok().map(|m| m.len());
-        // mkvmerge stores a file once when a kept attachment has its name
-        // and its bytes
+        // a file is stored once when a kept attachment has its name and
+        // its bytes
         let merged = || kept.iter().any(|a| same(identity(a), (Some(&name), size)));
         if !take(&mut present, (Some(&name), size)) && !merged() {
             out.push(missing("added attachment", (Some(&name), size)));
@@ -1334,8 +1328,8 @@ mod tests {
 
     #[test]
     fn a_converted_bare_streams_track_keeps_the_flags_mkvmerge_gives_it() {
-        // ffprobe gives a bare stream's track no flag, and mkvmerge gives it
-        // the default flag, as in a plain remux
+        // ffprobe gives a bare stream's track no flag, and a remux gives it
+        // the default flag, as mkvmerge does
         for format in ["hevc", "ivf"] {
             let mut source = info(vec![video(0)]);
             source.container.format = Some(format.to_owned());

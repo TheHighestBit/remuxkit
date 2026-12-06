@@ -118,7 +118,7 @@ fn last_unit(frame: &[u8]) -> Vec<u8> {
 fn written(dir: &Path, units: &[NalBuf], times: &[u64]) -> (PathBuf, PathBuf) {
     let (stream, file) = (dir.join("in.hevc"), dir.join("in.txt"));
     std::fs::write(&stream, annex_b(units)).unwrap();
-    write_frame_times(&file, times, None).unwrap();
+    write_frame_times(&file, times).unwrap();
 
     (stream, file)
 }

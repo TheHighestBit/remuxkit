@@ -1,23 +1,23 @@
 use std::path::Path;
 use std::slice::from_ref;
 
-use super::video_encode_tests::kept_by_mkvmerge;
+use super::video_encode_tests::kept_from_the_muxer;
 use super::{Step, compile, fed_by_the_mux, graph, probe_as_the_job_reads, remux};
 use crate::changes::changes;
-use crate::dovi::{Conversion, StreamFormat};
+use crate::dovi::StreamFormat;
 use crate::job::Divergence;
-use crate::mp4::{CarryEditRefusal, SampleCountMismatch};
+use crate::mp4::CarryEditRefusal;
 use crate::probe::{
-    DvProfile, FragmentedTrack, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, ProjectionPose, Track,
-    TrackHeader, VideoTrack,
+    DvProfile, FragmentedTrack, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, Track, TrackHeader,
+    VideoTrack,
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents,
     Offer, RemuxSpec, SpecError, TrackRef, TrackTransform, VideoIntents, offers,
 };
 use crate::testing::{
-    as_av1_track, audio, dolby_vision_7, info, mp4_extraction_facts, plan_context,
-    wide_pq_dolby_vision, x265_encode,
+    audio, dolby_vision_7, info, mp4_extraction_facts, plan_context, wide_pq_dolby_vision,
+    x265_encode,
 };
 use crate::warnings::{MetadataLossCause, Warning, warnings};
 
@@ -70,22 +70,6 @@ fn p7_beside_audio(video_start: i64, audio_start: i64) -> MediaInfo {
     )
 }
 
-/// `probe` with the sample tables of its track at `place` in disagreement.
-/// remuxkit's muxer does not take such a track (`ops::mux::muxes`), and
-/// validate refuses its job. The plan still gives such a job mkvmerge's
-/// route, which a test of these holds
-fn left_to_mkvmerge(mut probe: MediaInfo, place: usize) -> MediaInfo {
-    let common = probe.tracks[place].common_mut().unwrap();
-    let facts = common.mp4.as_mut().unwrap();
-    facts.table_mismatch = Some(SampleCountMismatch {
-        sized: 2,
-        timed: 1,
-        chunked: 2,
-    });
-
-    probe
-}
-
 /// The video of `probe`
 pub(super) fn video_mut(probe: &mut MediaInfo) -> &mut VideoTrack {
     match &mut probe.tracks[0] {
@@ -117,116 +101,6 @@ fn to_target(target: DvTarget) -> VideoIntents {
     }
 }
 
-/// The conversions of the job of `spec` on `probe`
-fn conversions(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Conversion> {
-    let graph = compile(spec, &plan_context(probe), graph::anchor(spec));
-    let order = graph.order().unwrap();
-    let converted = order.iter().filter_map(|&node| match &graph[node].step {
-        Step::Convert(conversion) => Some((**conversion).clone()),
-        _ => None,
-    });
-
-    converted.collect()
-}
-
-/// mkvmerge's arguments of the job of `spec` on `probe`
-pub(super) fn remux_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
-    let graph = compile(spec, &plan_context(probe), graph::anchor(spec));
-    let order = graph.order().unwrap();
-    let args = order.iter().find_map(|&node| match &graph[node].step {
-        Step::Remux { args } => Some(args),
-        _ => None,
-    });
-
-    (args.expect("a remux").iter())
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
-}
-
-/// The value of `option` in `args`, each time it is given
-pub(super) fn values<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
-    (args.windows(2))
-        .filter(|pair| pair[0] == option)
-        .map(|pair| pair[1].as_str())
-        .collect()
-}
-
-/// Where mkvmerge writes the output, the pass reads the MP4 track by its
-/// track_ID, moved as mkvmerge moves the file's kept tracks. It writes a
-/// bare stream and the times of its frames, which mkvmerge reads in the
-/// video's place. The MP4's own input keeps the move of a plain remux: a
-/// sync when the video was its earliest track
-#[test]
-fn a_converted_mp4_video_is_read_from_its_bare_stream_at_the_times_of_its_file() {
-    // the AAC's priming starts it first
-    let primed = left_to_mkvmerge(p7_beside_audio(0, -21_333_333), 1);
-    let spec = converting(&primed, to_target(DvTarget::Profile81));
-    let [conversion] = &conversions(&spec, &primed)[..] else {
-        panic!("one conversion");
-    };
-    assert_eq!(
-        (conversion.format, conversion.track, conversion.moved_nanos),
-        (StreamFormat::Mp4, Some(1), 21_333_333)
-    );
-    assert_eq!(conversion.output_format, StreamFormat::Raw);
-    let output = conversion.output.clone().unwrap();
-    let times = conversion.timestamps.clone().unwrap();
-
-    let args = remux_args(&spec, &primed);
-    let times_of = format!("0:{}", times.display());
-    assert_eq!(values(&args, "--timestamps"), [times_of.as_str()]);
-    assert!(args.contains(&output.display().to_string()));
-    assert_eq!(values(&args, "--sync"), Vec::<&str>::new());
-
-    // B-frames without an edit list start the video first
-    let b_frames = left_to_mkvmerge(p7_beside_audio(-83_416_666, 0), 1);
-    let spec = converting(&b_frames, to_target(DvTarget::Profile81));
-    let moved: Vec<i64> = (conversions(&spec, &b_frames).iter())
-        .map(|c| c.moved_nanos)
-        .collect();
-    assert_eq!(moved, [83_416_666]);
-    assert_eq!(values(&remux_args(&spec, &b_frames), "--sync"), ["1:83"]);
-}
-
-/// Where mkvmerge writes the output, a converted MP4 video keeps the turn
-/// of its `tkhd` as mkvmerge's pose, which a bare stream does not hold. An
-/// encode has no pose of its own
-#[test]
-fn a_turned_mp4_video_keeps_its_pose_on_its_converted_stream() {
-    let mut probe = left_to_mkvmerge(p7_beside_audio(0, 0), 1);
-    let spec = converting(&probe, to_target(DvTarget::Profile81));
-    let poses = |spec: &RemuxSpec, probe: &MediaInfo| {
-        let args = remux_args(spec, probe);
-        let yaw = values(&args, "--projection-pose-yaw").join(" ");
-        let roll = values(&args, "--projection-pose-roll").join(" ");
-        (yaw, roll)
-    };
-    assert_eq!(poses(&spec, &probe), (String::new(), String::new()));
-
-    video_mut(&mut probe).pose = Some(ProjectionPose {
-        yaw: 0.0,
-        roll: 90.0,
-    });
-    assert_eq!(poses(&spec, &probe), ("0:0".to_owned(), "0:90".to_owned()));
-    video_mut(&mut probe).pose = Some(ProjectionPose {
-        yaw: 180.0,
-        roll: -90.0,
-    });
-    assert_eq!(
-        poses(&spec, &probe),
-        ("0:180".to_owned(), "0:-90".to_owned())
-    );
-
-    let encoded = converting(
-        &probe,
-        VideoIntents {
-            encode: Some(x265_encode()),
-            ..VideoIntents::default()
-        },
-    );
-    assert_eq!(poses(&encoded, &probe), (String::new(), String::new()));
-}
-
 /// The colour of BT.2020 and PQ that an MP4 track's `colr` declares, and a
 /// display size of twice its height in width
 fn wide_pq(video: &mut VideoTrack) {
@@ -237,60 +111,6 @@ fn wide_pq(video: &mut VideoTrack) {
         ..TrackHeader::default()
     });
     video.display_size = Some((2160, 1080));
-}
-
-/// The colour and the display size of `args`, in mkvmerge's options of the
-/// track
-fn picture_options(args: &[String]) -> Vec<(&str, &str)> {
-    let options = [
-        "--colour-primaries",
-        "--colour-transfer-characteristics",
-        "--colour-matrix-coefficients",
-        "--display-dimensions",
-    ];
-
-    (options.into_iter())
-        .flat_map(|option| values(args, option).into_iter().map(move |v| (option, v)))
-        .collect()
-}
-
-/// Where mkvmerge writes the output, a converted MP4 video keeps the
-/// colour and the display size mkvmerge gives its copy of the track from
-/// `colr` and `tkhd`. Neither a bare stream nor a pass's Matroska file
-/// holds them as the MP4 does. An encode keeps the colour, and states its
-/// own pixels' shape
-#[test]
-fn a_converted_mp4_video_keeps_the_colour_and_the_display_size_of_its_track() {
-    let mut probe = left_to_mkvmerge(p7_beside_audio(0, 0), 1);
-    wide_pq(video_mut(&mut probe));
-    let spec = converting(&probe, to_target(DvTarget::Profile81));
-    let wide = [
-        ("--colour-primaries", "0:9"),
-        ("--colour-transfer-characteristics", "0:16"),
-        ("--colour-matrix-coefficients", "0:9"),
-        ("--display-dimensions", "0:2160x1080"),
-    ];
-    assert_eq!(picture_options(&remux_args(&spec, &probe)), wide);
-
-    let p10 = DvProfile::P10 { compat_id: 1 };
-    let mut av1 = wide_pq_dolby_vision(0, p10, 8, None);
-    let Track::Video(video) = &mut av1 else {
-        unreachable!()
-    };
-    as_av1_track(video);
-    wide_pq(video);
-    let av1 = left_to_mkvmerge(mp4_of(vec![av1, audio(1)], &[0, 0]), 1);
-    let spec = converting(&av1, to_target(DvTarget::Profile81));
-    assert_eq!(picture_options(&remux_args(&spec, &av1)), wide);
-
-    let encoded = converting(
-        &probe,
-        VideoIntents {
-            encode: Some(x265_encode()),
-            ..VideoIntents::default()
-        },
-    );
-    assert_eq!(picture_options(&remux_args(&encoded, &probe)), wide[..3]);
 }
 
 /// Verify expects the colour of a converted MP4 video's `colr` back
@@ -319,45 +139,6 @@ fn verify_expects_the_colour_of_a_converted_mp4_video() {
         diverged(0, "colour matrix coefficients", "9", "(none)"),
     ];
     assert_eq!(found(None), lost);
-}
-
-/// Where mkvmerge writes the output, the pass writes a converted AV1 track
-/// of an MP4 into a Matroska file of its own, which mkvmerge reads as a
-/// scratch Matroska file
-#[test]
-fn a_converted_av1_mp4_video_is_read_from_a_matroska_file_of_its_own() {
-    let p10 = DvProfile::P10 { compat_id: 1 };
-    let mut av1 = wide_pq_dolby_vision(0, p10, 8, None);
-    let Track::Video(video) = &mut av1 else {
-        unreachable!()
-    };
-    as_av1_track(video);
-    let probe = left_to_mkvmerge(mp4_of(vec![av1, audio(1)], &[0, 0]), 1);
-    let crop = VideoIntents {
-        dolby_vision: Some(DolbyVision {
-            active_area: Some(ActiveArea::Crop),
-            ..DolbyVision::default()
-        }),
-        ..VideoIntents::default()
-    };
-    let spec = converting(&probe, crop);
-
-    let [conversion] = &conversions(&spec, &probe)[..] else {
-        panic!("one conversion");
-    };
-    assert_eq!(
-        (conversion.format, conversion.output_format),
-        (StreamFormat::Mp4, StreamFormat::Matroska)
-    );
-    assert_eq!(conversion.timestamps, None);
-    let output = conversion.output.clone().unwrap();
-    let args = remux_args(&spec, &probe);
-    let at = args
-        .iter()
-        .position(|arg| *arg == output.display().to_string());
-    let before = &args[..at.expect("the scratch file is read")];
-    assert_eq!(before.last().map(String::as_str), Some("--no-track-tags"));
-    assert_eq!(values(&args, "--timestamps"), Vec::<&str>::new());
 }
 
 /// The validation and the offers ask the pass's answer of an MP4 track. The
@@ -430,8 +211,8 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     assert_eq!(validated(&spec, &pq), Err(vec![refused]));
     assert_eq!(offered(&pq), None);
 
-    // the carry across an encode, refused by the reader in a job mkvmerge
-    // writes. The mux feeds the reader's frames to the encode, and the
+    // the carry across an encode, refused by the reader in a job kept from
+    // the muxer. The mux feeds the reader's frames to the encode, and the
     // refusal does not stand in its job
     let encoded = VideoIntents {
         encode: Some(x265_encode()),
@@ -442,7 +223,7 @@ fn the_pass_answer_of_an_mp4_track_opens_its_gates() {
     let cut = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
     facts.carry = Mp4Answer::Refused(cut);
     let spec = converting(&refused, encoded);
-    let errors = validated(&spec, &kept_by_mkvmerge(&refused)).unwrap_err();
+    let errors = validated(&spec, &kept_from_the_muxer(&refused)).unwrap_err();
     let not_carried = SpecError::TransformMp4CarryRefused {
         track: VIDEO,
         refusal: cut,
@@ -471,10 +252,10 @@ fn fragmented(probe: &MediaInfo) -> MediaInfo {
     probe
 }
 
-/// `probe` with its audio, track 1, left to mkvmerge. The muxer takes no
+/// `probe` with its audio, track 1, kept from the muxer. The muxer takes no
 /// track without a TrackNumber or a fragmented file's track_ID
-fn audio_left_to_mkvmerge(probe: &MediaInfo) -> MediaInfo {
-    let mut probe = kept_by_mkvmerge(probe);
+fn audio_kept_from_the_muxer(probe: &MediaInfo) -> MediaInfo {
+    let mut probe = kept_from_the_muxer(probe);
     probe.tracks[1].common_mut().unwrap().fragmented = None;
 
     probe
@@ -485,8 +266,8 @@ fn audio_left_to_mkvmerge(probe: &MediaInfo) -> MediaInfo {
 /// gives, at the reader's times. Neither validate's refusal of a change
 /// across the encode, nor the warning of a plain encode's loss, nor the
 /// CHANGES lines of the loss, which are those of a track the reader serves.
-/// They stand where the mux does not feed the track: in a job mkvmerge
-/// keeps, and for a picture encode that is only extracted. The refusal of a
+/// They stand where the mux does not feed the track: in a job kept from the
+/// muxer, and for a picture encode that is only extracted. The refusal of a
 /// fragmented file stands in each. The probe reads no RPU of such a file's
 /// track, which the carry would need
 #[test]
@@ -570,12 +351,12 @@ fn the_carrys_refusals_of_an_edit_list_stand_only_where_the_mux_does_not_feed_th
         let as_served = lines(&plain_job, &probe) == lines(&plain_job, &served);
         assert_eq!(as_served, !stands_fed, "{refusal}");
 
-        // a job mkvmerge keeps
-        let kept = audio_left_to_mkvmerge(&probe);
+        // a job kept from the muxer
+        let kept = audio_kept_from_the_muxer(&probe);
         assert!(!fed_by_the_mux(&spec, from_ref(&kept), VIDEO), "{refusal}");
         assert!(refused(&errors(&spec, &kept)), "{refusal}");
         assert_eq!(lost(&converting(&kept, plain.clone()), &kept), warned);
-        let kept_served = kept_by_mkvmerge(&served);
+        let kept_served = kept_from_the_muxer(&served);
         assert_ne!(lines(&plain_job, &kept), lines(&plain_job, &kept_served));
 
         // a picture encode only extracted
@@ -594,8 +375,8 @@ fn the_carrys_refusals_of_an_edit_list_stand_only_where_the_mux_does_not_feed_th
 /// edit list cuts its start. The mux feeds the video to an encode, so the
 /// cut is served for the carry, whether the encode is set in the job or
 /// only given. Without an encode, whether none is set or the one set is
-/// taken off, and in a job mkvmerge keeps, the probe's refusal stands. The
-/// audio beside it keeps its answers
+/// taken off, and in a job kept from the muxer, the probe's refusal
+/// stands. The audio beside it keeps its answers
 #[test]
 fn a_front_end_reads_an_mp4_video_as_the_job_reads_it() {
     let cut = Mp4Refusal::CarryEdit(CarryEditRefusal::MovedStart);
@@ -605,7 +386,7 @@ fn a_front_end_reads_an_mp4_video_as_the_job_reads_it() {
         &[0, 0],
     );
     video_mut(&mut probe).common.mp4.as_mut().unwrap().carry = Mp4Answer::Refused(cut);
-    let kept = kept_by_mkvmerge(&probe);
+    let kept = kept_from_the_muxer(&probe);
     let encoded = VideoIntents {
         encode: Some(x265_encode()),
         ..VideoIntents::default()
@@ -661,7 +442,7 @@ pub(super) fn measured() -> VideoIntents {
 fn an_mp4_video_is_measured_out_of_its_file_by_its_track_id() {
     let probe = measurable_mp4();
     let spec = converting(&probe, measured());
-    let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+    let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec)).unwrap();
     let order = graph.order().unwrap();
     let &[measure, mux] = order.as_slice() else {
         panic!("two steps, got {}", order.len());
@@ -698,7 +479,8 @@ fn an_mp4_video_is_measured_out_of_its_file_by_its_track_id() {
         &extracting,
         &plan_context(&probe),
         graph::anchor(&extracting),
-    );
+    )
+    .unwrap();
     let order = graph.order().unwrap();
     let &[measure] = order.as_slice() else {
         panic!("the measurement alone, got {} steps", order.len());

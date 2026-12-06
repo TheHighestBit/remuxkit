@@ -1,7 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/av1_conversion_route_tests.rs
-expression: "plan_of(&muxed, &ivf)"
----
-remux (mkvmerge): --output out.mkv.remuxkit-tmp.0.mkv --default-duration 0:24000/1001p in.ivf
-convert (dolby_vision): out.mkv.remuxkit-tmp.0.mkv Matroska track None -> out.mkv.remuxkit-tmp.1.mkv None Some(Drop) · written Matroska · mappings remove 4, dvcC, dvvC, dvwC, hvcE, add dvvC 01 00 14 35 10, max block addition id 1 · times of in.ivf · times out.mkv.remuxkit-tmp.1.txt
-remux (mkvmerge): --output out.mkv --video-tracks 0 --no-audio --no-subtitles --no-chapters --no-attachments --no-global-tags --language 0:und --no-track-tags --timestamps 0:out.mkv.remuxkit-tmp.1.txt out.mkv.remuxkit-tmp.1.mkv --track-order 0:0

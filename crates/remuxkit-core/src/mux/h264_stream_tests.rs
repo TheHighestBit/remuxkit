@@ -1,7 +1,7 @@
 //! Bare H.264 streams through the muxer: streams that libx264 encodes,
 //! checked in with their commands, which the output must hold picture for
 //! picture, each frame at its count of frames, flagged and described as
-//! the old route writes them; the bound on what the reader holds; a time
+//! mkvmerge writes them; the bound on what the reader holds; a time
 //! that fits no block; pictures whose frames last another time than the
 //! first keyframe's; and damaged copies of the fixtures
 
@@ -30,10 +30,10 @@ fn fixture(dir: &Path, name: &str) -> PathBuf {
     copy
 }
 
-/// What the old route, mkvmerge v100, writes of a fixture [measured]: the
+/// What mkvmerge v100 writes of a fixture [measured]: the
 /// blocks it flags as keyframes and as discardable, by their places in
 /// the file, its DefaultDuration, and its CodecPrivate
-struct OldRoute {
+struct MkvmergesOutput {
     keyframes: &'static [usize],
     discardable: &'static [usize],
     default_duration: u64,
@@ -51,9 +51,14 @@ fn muxed(dir: &Path, name: &str) -> Mux {
 /// The output of `job` holds the pictures of the bare stream at `stream`,
 /// in the order shown, as the bundle's H.264 decoder decodes them. Sorted
 /// by time, frame `k` lies at `k` frames of `frame_nanos`, to the nearest
-/// millisecond. The blocks are flagged, and the entry is, as `old` says,
-/// with a frame of 64 by 48 pixels shown at that size
-fn assert_holds_the_streams_pictures(job: &Mux, stream: &Path, frame_nanos: u64, old: &OldRoute) {
+/// millisecond. The blocks are flagged, and the entry is, as `measured`
+/// says, with a frame of 64 by 48 pixels shown at that size
+fn assert_holds_the_streams_pictures(
+    job: &Mux,
+    stream: &Path,
+    frame_nanos: u64,
+    measured: &MkvmergesOutput,
+) {
     let blocks = blocks(job);
     let shown = pictures(stream);
     assert_eq!(shown.len(), blocks.len());
@@ -68,8 +73,8 @@ fn assert_holds_the_streams_pictures(job: &Mux, stream: &Path, frame_nanos: u64,
         let places = blocks.iter().enumerate().filter(|(_, block)| flag(block));
         places.map(|(place, _)| place).collect::<Vec<usize>>()
     };
-    assert_eq!(flagged(|block| block.keyframe), old.keyframes);
-    assert_eq!(flagged(|block| block.discardable), old.discardable);
+    assert_eq!(flagged(|block| block.keyframe), measured.keyframes);
+    assert_eq!(flagged(|block| block.discardable), measured.discardable);
 
     let file = output(job);
     let entry = &file.tracks()[0];
@@ -81,10 +86,10 @@ fn assert_holds_the_streams_pictures(job: &Mux, stream: &Path, frame_nanos: u64,
     ]
     .map(|field| video_field(entry, field));
     assert_eq!(sizes, [Some(64), Some(48), Some(64), Some(48)]);
-    let lasts = Duration::from_nanos(old.default_duration);
+    let lasts = Duration::from_nanos(measured.default_duration);
     assert_eq!(entry.default_duration(), Some(lasts));
     let record = hex(entry.codec_private().unwrap());
-    assert_eq!(record, old.record);
+    assert_eq!(record, measured.record);
 }
 
 /// `bytes` in hexadecimal digits
@@ -108,7 +113,7 @@ fn a_stream_with_a_pyramid_of_b_pictures_comes_out_picture_for_picture() {
     let dir = tempfile::tempdir().unwrap();
     let job = muxed(dir.path(), "b-pyramid.h264");
 
-    let old = OldRoute {
+    let measured = MkvmergesOutput {
         keyframes: &[0, 24],
         discardable: &[
             3, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 27, 28, 31, 34, 35, 38, 41, 42, 46, 47,
@@ -118,7 +123,7 @@ fn a_stream_with_a_pyramid_of_b_pictures_comes_out_picture_for_picture() {
     };
     assert_eq!(blocks(&job).len(), 48);
     let stream = dir.path().join("b-pyramid.h264");
-    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_23_976, &old);
+    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_23_976, &measured);
 }
 
 /// The keyframes after the first are I pictures that follow a recovery
@@ -128,7 +133,7 @@ fn a_stream_of_open_gops_comes_out_picture_for_picture() {
     let dir = tempfile::tempdir().unwrap();
     let job = muxed(dir.path(), "open-gop.h264");
 
-    let old = OldRoute {
+    let measured = MkvmergesOutput {
         keyframes: &[0, 9, 21, 36],
         discardable: &[
             3, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 24, 27, 28, 31, 34, 35, 38, 41, 42, 46, 47,
@@ -138,7 +143,7 @@ fn a_stream_of_open_gops_comes_out_picture_for_picture() {
     };
     assert_eq!(blocks(&job).len(), 48);
     let stream = dir.path().join("open-gop.h264");
-    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_23_976, &old);
+    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_23_976, &measured);
 }
 
 /// libx264 writes a count of type 2 where it writes no B pictures
@@ -147,7 +152,7 @@ fn a_stream_without_b_pictures_comes_out_picture_for_picture() {
     let dir = tempfile::tempdir().unwrap();
     let job = muxed(dir.path(), "no-b-pictures.h264");
 
-    let old = OldRoute {
+    let measured = MkvmergesOutput {
         keyframes: &[0, 25],
         discardable: &[],
         default_duration: 40_000_000,
@@ -155,7 +160,7 @@ fn a_stream_without_b_pictures_comes_out_picture_for_picture() {
     };
     assert_eq!(blocks(&job).len(), 50);
     let stream = dir.path().join("no-b-pictures.h264");
-    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_25, &old);
+    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_25, &measured);
 }
 
 /// The delimiters are left out, and the four slices of each picture are
@@ -165,7 +170,7 @@ fn a_stream_of_delimiters_and_four_slices_a_picture_comes_out_picture_for_pictur
     let dir = tempfile::tempdir().unwrap();
     let job = muxed(dir.path(), "delimiters-and-slices.h264");
 
-    let old = OldRoute {
+    let measured = MkvmergesOutput {
         keyframes: &[0, 25],
         discardable: &[3, 6, 9, 12, 15, 18, 21, 24, 28, 32, 35, 39, 42, 45, 48],
         default_duration: 40_000_000,
@@ -180,19 +185,19 @@ fn a_stream_of_delimiters_and_four_slices_a_picture_comes_out_picture_for_pictur
         assert!(block.units.iter().all(|unit| unit[0] & 0x1F != 9));
     }
     let stream = dir.path().join("delimiters-and-slices.h264");
-    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_25, &old);
+    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_25, &measured);
 }
 
 /// libx264 told the pictures are interlaced codes frames of pairs of
 /// macroblocks, which the framer reads as frames: each of the frame's
-/// height, at its count of frames. The plan keeps such a stream on
-/// mkvmerge, so the framer is held to the old route's output alone
+/// height, at its count of frames. The plan refuses such a stream, so the
+/// framer is held to mkvmerge's output alone
 #[test]
 fn an_interlaced_stream_of_frames_comes_out_picture_for_picture() {
     let dir = tempfile::tempdir().unwrap();
     let job = muxed(dir.path(), "mbaff.h264");
 
-    let old = OldRoute {
+    let measured = MkvmergesOutput {
         keyframes: &[0, 25],
         discardable: &[3, 6, 9, 12, 15, 18, 21, 24, 28, 32, 35, 39, 42, 45, 48],
         default_duration: 40_000_000,
@@ -200,7 +205,7 @@ fn an_interlaced_stream_of_frames_comes_out_picture_for_picture() {
     };
     assert_eq!(blocks(&job).len(), 50);
     let stream = dir.path().join("mbaff.h264");
-    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_25, &old);
+    assert_holds_the_streams_pictures(&job, &stream, FRAME_AT_25, &measured);
 }
 
 /// The reader holds a run of frames from one keyframe to the next until

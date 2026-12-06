@@ -214,26 +214,38 @@ pub(crate) fn ivf_frame_rate_and_length(
     frame_rate_and_length(header, &steps, probed)
 }
 
+/// The bytes of a VP8 file that one read takes for its frames' tags. A
+/// tag is a frame's first byte. A read this short stays in the part of the
+/// file that the read of the frame's header brought in
+const VP8_TAGS_READ: usize = 256;
+
 /// `frame_rate_and_length` of the IVF file `input` of VP8, by the frames
 /// that show a picture alone. libvpx times a frame that shows none, an
 /// alternate reference frame, one tick after the frame ahead of it
 /// [measured: libvpx under 1/1000 and 1/90000]. That tick lies off the
-/// steps of the frames' rate under a time base. Each frame is read whole
+/// steps of the frames' rate under a time base. `frames` are the frames
+/// the file holds whole, under `header`. Each frame's tag alone is read
 pub(crate) fn vp8_frame_rate_and_length(
     input: &Path,
+    header: IvfHeader,
+    frames: &[IvfFramePlace],
     probed: Option<Rational>,
 ) -> Option<(Option<Rational>, f64)> {
-    let file = File::open(input).ok()?;
-    let (mut reader, _) = IvfReader::of_any_codec(BufReader::new(file)).ok()?;
+    let mut file = BufReader::with_capacity(VP8_TAGS_READ, File::open(input).ok()?);
+    let mut at = 0;
     let mut steps = Vec::new();
-    // a last frame that the file ends inside does not count
-    while let Ok(Some(frame)) = reader.next_frame() {
-        if VpxCodec::Vp8.frame_header(&frame.unit).shown {
+    for frame in frames {
+        let ahead = frame.at.checked_sub(at)?;
+        file.seek_relative(i64::try_from(ahead).ok()?).ok()?;
+        let mut tag = [0; 1];
+        file.read_exact(&mut tag).ok()?;
+        at = frame.at + 1;
+        if VpxCodec::Vp8.frame_header(&tag).shown {
             steps.push(frame.time);
         }
     }
 
-    frame_rate_and_length(reader.header(), &steps, probed)
+    frame_rate_and_length(header, &steps, probed)
 }
 
 /// The first frame of the IVF file `input`, counted from 1, on which
@@ -244,9 +256,10 @@ pub(crate) fn vp8_frame_rate_and_length(
 ///
 /// Every frame of AV1 shows a picture. A frame of `vpx` at the time of the
 /// frame ahead of it is read, and so is that frame, for whether each shows
-/// one. `None` where every frame follows the frame ahead of it. `None` too
-/// where a frame's time does not fit 64 bits, which
-/// `ivf_frame_time_too_large` finds, and where a frame cannot be read
+/// one. Of a VP8 frame its tag alone is read. `None` where every frame
+/// follows the frame ahead of it. `None` too where a frame's time does not
+/// fit 64 bits, which `ivf_frame_time_too_large` finds, and where a frame
+/// cannot be read
 pub(crate) fn ivf_frame_out_of_order(
     input: &Path,
     vpx: Option<VpxCodec>,
@@ -262,7 +275,12 @@ pub(crate) fn ivf_frame_out_of_order(
                 Some(file) => file,
                 None => file.insert(File::open(input).ok()?),
             };
-            let bytes = frame_bytes(file, frame).ok()?;
+            // a VP9 packet's index of its frames lies at its end
+            let read = match codec {
+                VpxCodec::Vp8 => IvfFramePlace { size: 1, ..*frame },
+                VpxCodec::Vp9 => *frame,
+            };
+            let bytes = frame_bytes(file, &read).ok()?;
             Some(codec.frame_header(&bytes).shown)
         }
     };
@@ -681,7 +699,9 @@ mod tests {
 
         let (every_frame, _) = ivf_frame_rate_and_length(&path, fps(1000, 1)).unwrap();
         assert_eq!(every_frame, None);
-        let (shown, secs) = vp8_frame_rate_and_length(&path, fps(1000, 1)).unwrap();
+        let (header, places) = whole_ivf_frames(&path).unwrap();
+        let (shown, secs) =
+            vp8_frame_rate_and_length(&path, header, &places, fps(1000, 1)).unwrap();
         assert_eq!(shown, fps(25, 1));
         assert!((secs - 0.16).abs() < 1e-9, "{secs} s");
     }

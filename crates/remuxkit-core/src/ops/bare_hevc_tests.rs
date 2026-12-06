@@ -51,7 +51,7 @@ fn planned_steps(spec: &RemuxSpec, probes: &[MediaInfo]) -> (usize, Option<Mux>)
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let order = graph.order().unwrap();
     let mux = order.iter().find_map(|ix| match &graph[*ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),

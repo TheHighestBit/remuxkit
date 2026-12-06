@@ -13,6 +13,8 @@ mod mpeg_ps;
 mod mpeg_ts;
 mod mpeg_video;
 mod ogg_pages;
+#[cfg(test)]
+pub(crate) mod script_job;
 mod vc1;
 mod vobsub;
 mod vpx;
@@ -220,14 +222,11 @@ pub fn gpu_lock() -> MutexGuard<'static, ()> {
     GPU.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// ffmpeg and ffprobe from the bundle's helper, and the other tools in the
-/// repo's `tools/`. A tool that is not there has an empty path
+/// ffmpeg and ffprobe from the bundle's helper
 pub fn dev_tools() -> Tools {
-    let tool = |name| dev_tool(name).unwrap_or_default();
     Tools {
         ffprobe: ffprobe(),
         ffmpeg: ffmpeg(),
-        mkvmerge: tool("mkvmerge"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     }
@@ -520,12 +519,6 @@ pub fn tone_inputs(seconds: u32, rate: u32, layout: &str) -> Vec<String> {
     ["-f", "lavfi", "-i", &source, "-af", &to_layout]
         .map(str::to_owned)
         .to_vec()
-}
-
-/// Runs the mkvmerge at `mkvmerge` with `args` and asserts that it
-/// succeeds. Returns what it wrote to stdout and to stderr
-pub fn run_mkvmerge(mkvmerge: &Path, args: &[&str]) -> (String, String) {
-    checked_output(std::process::Command::new(mkvmerge), args)
 }
 
 /// What `cmd` with `args` wrote to stdout and to stderr. Asserts that it
@@ -1093,13 +1086,12 @@ pub fn mp4_bake_facts_behind_an_empty_edit() -> Mp4Facts {
     }
 }
 
-/// `info` of a Matroska file whose tracks have their numbers and UIDs, as
-/// mkvmerge reports them. The track at index `n` is number `n + 1` with
-/// UID `n + 101`
+/// `info` of a Matroska file whose tracks have their numbers and UIDs. The
+/// track at index `n` is number `n + 1` with UID `n + 101`
 pub fn matroska_info(tracks: Vec<Track>) -> MediaInfo {
     let mut info = info(tracks);
     info.container.format = Some("matroska,webm".to_owned());
-    number_as_mkvmerge(&mut info);
+    give_tracks_numbers_and_uids(&mut info);
 
     info
 }
@@ -1116,10 +1108,10 @@ pub fn numbered_matroska_info(tracks: Vec<Track>) -> MediaInfo {
     info
 }
 
-/// Gives each track of `info` its number and UID, as mkvmerge reports
-/// those of a Matroska file. The track at index `n` is number `n + 1` with
-/// UID `n + 101`
-pub fn number_as_mkvmerge(info: &mut MediaInfo) {
+/// Gives each track of `info` its number and UID, as the probe gives those
+/// of a Matroska file. The track at index `n` is number `n + 1` with UID
+/// `n + 101`
+pub fn give_tracks_numbers_and_uids(info: &mut MediaInfo) {
     for track in &mut info.tracks {
         if let Some(common) = track.common_mut() {
             common.number = Some(u64::from(common.index) + 1);
@@ -1228,9 +1220,6 @@ pub(crate) fn reading_pass(
         mappings: muxkit::MappingEdits::default(),
         frame_rate: None,
         picture: None,
-        muxed_ivf: None,
-        timestamps: None,
-        extraction: None,
         dolby_vision: None,
         hdr10plus: None,
         rpu_in: None,

@@ -284,7 +284,7 @@ fn converting(probe: &MediaInfo, input: &Path, output: &Path, intents: VideoInte
 /// plan's context is `probe`'s alone
 fn through_the_mux_and_the_copy(spec: &RemuxSpec, probe: &MediaInfo, copy: &Path) {
     let context = plan_context(probe);
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let order = graph.order().unwrap();
     let [only] = order[..] else {
         panic!("one step, got {}", order.len());

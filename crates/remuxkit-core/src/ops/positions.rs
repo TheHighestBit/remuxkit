@@ -97,7 +97,9 @@ mod tests {
             path: path.clone(),
             edits: InPlaceEdits::default(),
         }));
-        let remux = Step::Remux { args: Vec::new() };
+        let remux = Step::Script {
+            script: String::new(),
+        };
         let cancel = Notify::new();
 
         let diverged = verify([&edit].into_iter(), &path, &cancel).await;

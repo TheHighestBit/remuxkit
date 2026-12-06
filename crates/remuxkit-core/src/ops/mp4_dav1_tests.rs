@@ -106,9 +106,7 @@ fn as_dav1(mp4: &Path, path: &Path) {
 /// Dolby Vision. It holds the frames of the same track under `av01`
 #[tokio::test]
 async fn a_dolby_vision_av1_copy_of_a_dav1_entry_comes_out_av1() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let av01 = copied_into_mp4(dir.path(), "av01.mp4", &source.matroska);

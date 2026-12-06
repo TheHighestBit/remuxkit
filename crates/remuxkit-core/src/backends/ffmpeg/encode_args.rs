@@ -952,8 +952,8 @@ pub(crate) mod tests {
         let crop = "crop=w=iw-2-4:h=ih-140-140:x=2:y=140";
         assert_eq!(measure_filters(Some(encode), &source, &mp4), [crop]);
         assert!(measure_filters(Some(encode), &source, &matroska).is_empty());
-        // a measurement of the track itself reads the picture mkvmerge's copy
-        // of the MP4 shows, which holds no crop
+        // a measurement of the track itself reads the picture the output's
+        // copy of the MP4 shows, which holds no crop
         assert!(measure_filters(None, &source, &mp4).is_empty());
     }
 

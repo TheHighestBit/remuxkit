@@ -320,7 +320,8 @@ impl JobSteps {
 }
 
 /// Always produces a plan: an invalid spec still has changes worth showing
-/// beside its errors
+/// beside its errors. A job whose new file neither the muxer nor the copy
+/// writes has no steps. Validate refuses such a job
 pub fn plan(spec: &RemuxSpec, context: &PlanContext) -> Plan {
     let graph = compile(spec, context, anchor(spec));
     // Note that this will stat the output path
@@ -330,14 +331,20 @@ pub fn plan(spec: &RemuxSpec, context: &PlanContext) -> Plan {
     // the actual run fail later with a more useful error message.
     // An invalid spec makes them when a job writes a file it also reads,
     // and validate reports that
-    let order = graph.order().unwrap_or_else(|cycle| {
-        debug_assert!(!errors.is_empty(), "{cycle}");
-        graph.indices().collect()
-    });
+    let steps = match &graph {
+        Ok(graph) => {
+            let order = graph.order().unwrap_or_else(|cycle| {
+                debug_assert!(!errors.is_empty(), "{cycle}");
+                graph.indices().collect()
+            });
+            order.into_iter().map(|ix| graph[ix].step.info()).collect()
+        }
+        Err(_) => Vec::new(),
+    };
 
     Plan {
         changes: changes(spec, context),
-        steps: order.into_iter().map(|ix| graph[ix].step.info()).collect(),
+        steps,
         estimate: estimate(spec, context),
         errors,
         warnings: warnings(spec, context),
@@ -354,14 +361,13 @@ mod tests {
         DolbyVision, Extraction, Intents, PeakSource, RpuSource, TrackRef, TrackTransform,
         VideoIntents,
     };
-    use crate::testing::{hdr10, info, plan_context};
+    use crate::testing::{hdr10, info, matroska_info, plan_context};
 
     #[test]
     fn a_job_that_writes_a_file_it_reads_is_planned_with_the_clash() {
         // generate reads the picked JSON and the conversion extracts HDR10+
         // to it, so each step waits on the other
-        let mut probe = info(vec![hdr10(0)]);
-        probe.container.format = Some("matroska,webm".to_owned());
+        let probe = matroska_info(vec![hdr10(0)]);
         let track = TrackRef::input(0);
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.transforms.push(TrackTransform {
@@ -386,7 +392,7 @@ mod tests {
             path: "in.hdr10plus.json".into(),
         };
         assert!(planned.errors.contains(&clash), "got: {:?}", planned.errors);
-        assert_eq!(planned.steps.len(), 3, "every step is still listed");
+        assert_eq!(planned.steps.len(), 2, "every step is still listed");
     }
 
     #[test]

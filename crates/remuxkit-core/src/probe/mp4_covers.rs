@@ -1,9 +1,8 @@
 use std::path::Path;
 
-use mp4ameta::{ImgBuf, ReadConfig, Tag};
+use mp4ameta::{ImgBuf, ImgFmt, ReadConfig, Tag};
 
 use super::Attachment;
-use crate::backends::mkvmerge;
 
 /// The covers of the MP4 file `input`, its `covr` images, as attachments.
 /// Each takes the name mkvmerge gives it. The ids count from 1. `None` when
@@ -11,7 +10,7 @@ use crate::backends::mkvmerge;
 pub(crate) fn covers(input: &Path) -> Option<Vec<Attachment>> {
     let images = mp4_cover_images(input)?;
     let covers = images.into_iter().zip(1..).map(|(image, id)| {
-        let (name, media_type) = mkvmerge::mp4_cover_name(image.fmt);
+        let (name, media_type) = mp4_cover_name(image.fmt);
         Attachment {
             id,
             filename: Some(name.to_owned()),
@@ -23,6 +22,16 @@ pub(crate) fn covers(input: &Path) -> Option<Vec<Attachment>> {
     });
 
     Some(covers.collect())
+}
+
+/// The file name and the media type mkvmerge gives an MP4 file's cover of
+/// `format`
+pub(crate) fn mp4_cover_name(format: ImgFmt) -> (&'static str, &'static str) {
+    match format {
+        ImgFmt::Bmp => ("cover.bmp", "image/bmp"),
+        ImgFmt::Jpeg => ("cover.jpg", "image/jpeg"),
+        ImgFmt::Png => ("cover.png", "image/png"),
+    }
 }
 
 /// The `covr` images of the MP4 file `input` that hold bytes, in the order

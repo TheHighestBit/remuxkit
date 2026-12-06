@@ -580,13 +580,10 @@ fn the_metadata_of_a_carried_encode_is_the_sources_byte_for_byte() {
     let source = at("source.mkv");
     let probe = testing::probed(&source);
     let x265 = picture_run(&probe, 0, ultrafast());
-    let frame_duration = entry_of(&source, 1).default_duration();
     let carry = Carry {
         encoded: None,
         output: None,
         output_format: StreamFormat::Matroska,
-        timestamps: None,
-        frame_duration: frame_duration.map(|lasts| lasts.as_nanos() as u64),
         ..plain_carry(&dir)
     };
     let mut fed = encoding(0, 1, &source, x265);

@@ -61,7 +61,7 @@ fn planned(file: &MediaInfo) -> Mux {
         sources: vec![file.clone()],
         ..plan_context(file)
     };
-    let graph = compile(&spec, &context, anchor(&spec));
+    let graph = compile(&spec, &context, anchor(&spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),

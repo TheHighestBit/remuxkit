@@ -30,14 +30,6 @@ pub fn is_cover_name(filename: &str) -> bool {
     cover_slot(filename).is_some()
 }
 
-/// The MIME type a reserved cover name stands for.
-pub fn cover_mime(filename: &str) -> Option<&'static str> {
-    cover_slot(filename)?;
-    let ext = filename.rsplit_once('.')?.1;
-    let picture = PICTURES.iter().find(|(_, picture, _)| *picture == ext);
-    picture.map(|(.., mime)| *mime)
-}
-
 /// The bytes of the attachment `id`, its place from 1, of the Matroska file
 /// `source`. Fails for one of more than `most` bytes
 pub fn attached_file(source: &Path, id: u64, most: u64) -> io::Result<Vec<u8>> {
@@ -227,7 +219,6 @@ mod tests {
         ] {
             assert!(!is_cover_name(name), "{name}");
             assert_eq!(cover_slot(name), None);
-            assert_eq!(cover_mime(name), None);
         }
 
         assert_eq!(cover_slot("cover.jpg"), Some("cover"));
@@ -237,7 +228,5 @@ mod tests {
             "one slot, two formats"
         );
         assert_eq!(cover_slot("cover_land.png"), Some("cover_land"));
-        assert_eq!(cover_mime("cover.jpg"), Some("image/jpeg"));
-        assert_eq!(cover_mime("cover_land.png"), Some("image/png"));
     }
 }

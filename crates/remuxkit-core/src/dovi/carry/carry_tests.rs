@@ -8,14 +8,11 @@ use super::super::StreamFormat;
 use super::super::obu_tests::{av1c, hidden, sequence_header, shown, unit};
 use super::super::rpu::{Edits, rpu_info};
 use super::super::source::Source;
-use super::real_source_tests::{extract_metadata, write_real_source};
 use super::*;
-use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
 use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_COLOUR};
 use crate::mp4::nanos_of_nearest_tick;
-use crate::probe::Track;
 use crate::spec::{
     ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
@@ -23,9 +20,8 @@ use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::static_hdr10::{ContentLightLevel, StaticHdr10};
 use crate::testing::av1::{hdr10plus_obu, matroska_av1_timed, obu_of_rpu_nal};
 use crate::testing::{
-    self, annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_sei, hevc_source,
-    matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode,
-    run_mkvmerge, video,
+    self, annex_b, assert_decodes, dev_tools, hdr10plus_sei, hevc_source, matroska_hevc_timed,
+    matroska_hevc_with_timestamp_scale, nals, rpu_nal,
 };
 
 pub(super) const AUD: Nal = &[0x46, 0x01, 0x50];
@@ -74,9 +70,8 @@ fn top_and_bottom_offsets(nal: Nal) -> (u16, u16) {
 }
 
 /// A carry of `source.mkv` across `encoded.mkv` in `dir`. It writes
-/// `carried.hevc` and `times.txt`. It converts no RPU, and the encode
-/// keeps the picture as it was. Its times file makes the stream
-/// mkvmerge's. A carry for mkvmerge fails on a stream of one frame
+/// `carried.hevc`. It converts no RPU, and the encode keeps the picture as
+/// it was
 pub(crate) fn plain_carry(dir: &TempDir) -> Carry {
     let at = |name: &str| dir.path().join(name);
     Carry {
@@ -85,14 +80,11 @@ pub(crate) fn plain_carry(dir: &TempDir) -> Carry {
         mp4: None,
         source_codec: VideoCodec::Hevc,
         name: "video #0".to_owned(),
-        frame_duration: None,
         frame_rate: None,
         encoded: Some((at("encoded.mkv"), 1)),
         file_start: 0,
         output: Some(at("carried.hevc")),
         output_format: StreamFormat::Raw,
-        timestamps: Some(at("times.txt")),
-        extraction: None,
         dolby_vision: None,
         hdr10plus: None,
         codec: VideoCodec::Hevc,
@@ -163,20 +155,6 @@ pub(super) fn written_offsets(carry: &Carry) -> Vec<(u16, u16)> {
     last_nals.map(|rpu| top_and_bottom_offsets(rpu)).collect()
 }
 
-/// The lines of the timestamps file `carry` wrote, after its header
-fn written_times(carry: &Carry) -> Vec<String> {
-    times_in(carry.timestamps.as_ref().unwrap())
-}
-
-/// The lines of the timestamps file `file`, after its header
-pub(in crate::dovi) fn times_in(file: &Path) -> Vec<String> {
-    let text = fs::read_to_string(file).unwrap();
-    let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("# timestamp format v2"));
-
-    lines.map(str::to_owned).collect()
-}
-
 #[test]
 fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -211,7 +189,6 @@ fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
         vec![AUD, &seis[2], TRAIL, TRAIL, &rpus[2]],
     ];
     assert_eq!(written_units(&carry), expected);
-    assert_eq!(written_times(&carry), ["0", "40", "80", "120"]);
 }
 
 #[test]
@@ -255,7 +232,6 @@ fn an_av1_source_is_read_unit_by_unit_outside_the_copy() {
         vec![AUD, &seis[1], TRAIL, &rpus[1]],
     ];
     assert_eq!(written_units(&carry), expected);
-    assert_eq!(written_times(&carry), ["0", "40"]);
 }
 
 #[test]
@@ -316,17 +292,14 @@ fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_ir
 }
 
 /// The pass of the static values over the HEVC of `encoded.mkv` in `dir`.
-/// It writes `written.hevc` and `times.txt`
+/// It writes `written.hevc`
 pub(super) fn gpu_stream_pass(dir: &TempDir) -> GpuStreamPass {
     let at = |name: &str| dir.path().join(name);
     GpuStreamPass {
         encoded: (at("encoded.mkv"), 1),
         name: "video #0".to_owned(),
         output: at("written.hevc"),
-        output_is_extraction: false,
         codec: VideoCodec::Hevc,
-        timestamps: Some(at("times.txt")),
-        frame_duration: None,
         frame_rate: None,
         patch: P3_1000_PATCH,
     }
@@ -361,8 +334,6 @@ fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
         vec![AUD, VPS, SPS, PPS, light_level, display, CRA],
     ];
     assert_eq!(units_in(&pass.output), expected);
-    let times = times_in(pass.timestamps.as_ref().unwrap());
-    assert_eq!(times, ["0", "40", "80", "120"]);
 }
 
 #[test]
@@ -477,7 +448,6 @@ fn the_frames_before_the_first_keyframe_that_never_return_are_a_warning() {
         ]
     );
     assert_eq!(written_offsets(&carry), [(83, 0), (167, 0), (125, 0)]);
-    assert_eq!(written_times(&carry), ["83", "125", "167"]);
 
     // the RPU file holds one RPU per encoded frame, in display order
     let extracted = fs::read(carry.rpu_out.as_ref().unwrap()).unwrap();
@@ -560,8 +530,6 @@ fn a_source_with_finer_ticks_is_matched_in_milliseconds() {
 
     assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
     assert_eq!(written_offsets(&carry), [(0, 0), (2, 0), (1, 0), (3, 0)]);
-    // the frames keep the times of their source frames
-    assert_eq!(written_times(&carry), ["0", "41.7", "83.4", "125.1"]);
 }
 
 #[test]
@@ -839,12 +807,6 @@ pub(super) fn first_track(file: &Path) -> (u64, Option<u64>) {
     )
 }
 
-/// The DefaultDuration of the first track of the Matroska file `file`,
-/// in nanoseconds
-fn default_duration(file: &Path) -> Option<u64> {
-    first_track(file).1
-}
-
 /// An x265 encode at CRF 30 with the `ultrafast` preset. The picture is
 /// neither cropped nor scaled
 pub(super) fn ultrafast_hevc() -> VideoEncode {
@@ -858,63 +820,4 @@ pub(super) fn ultrafast_hevc() -> VideoEncode {
         fel: None,
         parallelism: None,
     }
-}
-
-/// Runs with mkvmerge in tools/. A source of 48 frames with B-frames holds
-/// an RPU and an HDR10+ message of its own in each frame. x265 encodes it,
-/// and the carry writes the metadata into the encode. The RPUs and the
-/// HDR10+ metadata read out of the carried stream are the source's, byte
-/// for byte. Each frame keeps its time, and the track its frame rate
-#[test]
-fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
-    let ffmpeg = testing::ffmpeg();
-    let Some(mkvmerge) = dev_tool("mkvmerge") else {
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let at = |name: &str| dir.path().join(name);
-    let text = |name: &str| at(name).to_string_lossy().into_owned();
-    let same =
-        |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-    write_real_source(&ffmpeg, dir.path(), &[]);
-
-    let Track::Video(probed) = video(0) else {
-        unreachable!()
-    };
-    let (source, scratch) = (at("source.mkv"), at("encoded.mkv"));
-    let outputs = [EncodeOutput::Scratch {
-        path: &scratch,
-        offset_micros: 0,
-        tracks: vec![EncodedTrack::Video {
-            stream: 0,
-            encode: ultrafast_hevc(),
-            source: &probed,
-            written_hdr10: None,
-            first_frame_shift_nanos: 0,
-        }],
-    }];
-    run_encode(&ffmpeg, &source, &outputs).unwrap();
-
-    let frame_duration = default_duration(&source);
-    assert_eq!(frame_duration, Some(41_708_333));
-    let carry = Carry {
-        frame_duration,
-        rpu_out: Some(at("carried.rpu.bin")),
-        hdr10plus_out: Some(at("carried.json")),
-        ..plain_carry(&dir)
-    };
-    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
-    assert!(same("carried.rpu.bin", "source.rpu.bin"));
-    assert!(same("carried.json", "source.json"));
-
-    // mkvmerge gives the carried stream the times of the timestamps file
-    let (carried, stream) = (text("carried.mkv"), text("carried.hevc"));
-    let times = format!("0:{}", text("times.txt"));
-    let args = ["-q", "-o", &carried, "--timestamps", &times, &stream];
-    run_mkvmerge(&mkvmerge, &args);
-    assert_eq!(block_times(&at("carried.mkv")), block_times(&source));
-    assert_eq!(default_duration(&at("carried.mkv")), frame_duration);
-    extract_metadata(dir.path(), "carried.mkv", "read-back");
-    assert!(same("read-back.rpu.bin", "source.rpu.bin"));
-    assert!(same("read-back.json", "source.json"));
 }

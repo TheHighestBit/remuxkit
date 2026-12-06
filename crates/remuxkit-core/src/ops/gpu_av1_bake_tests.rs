@@ -1,10 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::Step;
 use super::bake_tests::{
-    BAKED_AND_CARRIED, baked_film, baked_static_hdr10, baking, beside_an_unnumbered_track,
-    compiled, edit_video, edit_video_intents, film, rated_film, steps, the_bake, the_baking,
-    the_mux, verified,
+    BAKED_AND_CARRIED, baked_film, baked_static_hdr10, baking, compiled, edit_video,
+    edit_video_intents, film, rated_film, steps, the_bake, the_baking, the_mux, verified,
 };
 use super::tests::{paths, render};
 use crate::dovi::StreamFormat;
@@ -102,8 +101,7 @@ fn an_extracted_bake_into_av1_on_a_gpu_carries_the_static_values_into_ivf() {
 }
 
 /// The mux writes the static values of the bake into the frames of a GPU's
-/// AV1 bake that carries nothing. Beside a track the muxer does not take,
-/// a pass of their own writes them
+/// AV1 bake that carries nothing
 #[test]
 fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_the_mux() {
     let probe = rated_film();
@@ -115,34 +113,6 @@ fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_the
     let patched = (&baking.carry, baking.gpu_stream_patch);
     assert_eq!(patched, (&None, Some(baked_patch(&probe))));
     insta::assert_snapshot!("baked-into-av1-on-qsv-alone", render(&graph));
-
-    let unnumbered = beside_an_unnumbered_track(&probe);
-    let graph = compiled(
-        &baking_on_qsv_av1(&unnumbered, DvTarget::Removed),
-        &unnumbered,
-    );
-    let expected = [
-        "bake (ffmpeg)",
-        "remux (mkvmerge)",
-        "write hdr10 (remuxkit)",
-        "remux (mkvmerge)",
-    ];
-    assert_eq!(steps(&graph), expected);
-    let order = graph.order().unwrap();
-
-    // the pass reads the bake through mkvmerge's Matroska file, and writes
-    // IVF in the track's frame rate. mkvmerge muxes it at the frames' times
-    let Step::PatchGpuStream(pass) = &graph[order[2]].step else {
-        panic!("the pass of the patch");
-    };
-    let muxed = PathBuf::from("out.mkv.remuxkit-tmp.1.mkv");
-    assert_eq!(pass.encoded, (muxed, 1));
-    assert_eq!(pass.codec, VideoCodec::Av1);
-    assert_eq!(pass.frame_rate, Some((24000, 1001)));
-    assert_eq!(pass.patch, baked_patch(&probe));
-    let (written, times) = ("out.mkv.remuxkit-tmp.2.ivf", "out.mkv.remuxkit-tmp.2.txt");
-    assert_eq!(graph[order[2]].writes, paths(&[written, times]));
-    assert_eq!(graph[order[3]].reads, paths(&["in.mkv", written, times]));
 
     // extracted alone, the pass writes the extraction. remuxkit's muxer
     // writes the bake's stream into the Matroska file the pass reads
@@ -158,6 +128,13 @@ fn a_bake_into_av1_on_a_gpu_that_carries_nothing_gets_its_static_values_from_the
     assert_eq!(steps(&graph), expected);
     let order = graph.order().unwrap();
     assert_eq!(graph[order[2]].writes, paths(&["baked.ivf"]));
+    // the pass writes IVF in the track's frame rate
+    let Step::PatchGpuStream(pass) = &graph[order[2]].step else {
+        panic!("the pass of the patch");
+    };
+    assert_eq!(pass.codec, VideoCodec::Av1);
+    assert_eq!(pass.frame_rate, Some((24000, 1001)));
+    assert_eq!(pass.patch, baked_patch(&probe));
     insta::assert_snapshot!("baked-into-av1-on-qsv-alone-extracted", render(&graph));
 }
 

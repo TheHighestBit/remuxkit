@@ -42,7 +42,7 @@ mod writer;
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 pub(crate) use carry::carry_tests::{block_times, plain_carry};
@@ -51,7 +51,7 @@ pub(crate) use carry::real_source_tests::{
     extract_metadata, write_real_source, write_real_source_in_gops_of,
 };
 pub(crate) use carry::{Carry, GpuStreamPass, Mp4SourceClock, SplicedCarry, SplicedGpuStreamPatch};
-pub(crate) use conversion::{Conversion, MuxedIvf, StreamFormat};
+pub(crate) use conversion::{Conversion, StreamFormat};
 pub(crate) use converting::Converting;
 pub(crate) use display_order::{is_irap, nal_type};
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};
@@ -60,11 +60,11 @@ pub(crate) use generate::{Generate, ShotPeakSource};
 #[cfg(test)]
 pub(crate) use ivf::IvfWriter;
 pub(crate) use ivf::{
-    FfmpegIvf, IvfFramePlace, IvfHeader, IvfRate, IvfReader, IvfTiming, dense_on_steps,
-    empty_steps, frame_rate_with_fewest_empty_steps, ivf_file_header, ivf_frame_times,
+    FfmpegIvf, IvfFramePlace, IvfHeader, IvfRate, IvfReader, dense_on_steps, empty_steps,
+    frame_rate_with_fewest_empty_steps, ivf_file_header, ivf_frame_times,
     most_empty_steps_at_a_frame_rate, retime_ivf_frames, whole_ivf_frame_times, whole_ivf_frames,
 };
-use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
+use ivf::{IvfUnitWriter, ivf_file, ivf_picture};
 pub(crate) use matroska::{Av1TrackStart, Record, length_prefixed_units, read_av1_track_start};
 pub(crate) use mp4_source::{BlocksBeforeZero, Mp4Movie};
 pub(crate) use obu::{
@@ -91,7 +91,7 @@ pub(crate) use record::Record as ConfigurationRecord;
 pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
 };
-pub(crate) use record::{frame_nanos, frame_rate_fraction, record_as_mkvmerge_writes_it};
+pub(crate) use record::{frame_rate_fraction, record_as_mkvmerge_writes_it};
 pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;
@@ -106,7 +106,7 @@ pub(crate) use sps::{Transcriber, copy_profile_tier_level, frame_duration_nanos}
 #[cfg(test)]
 pub(crate) use t35::{Av1RpuSize, from_hdr10plus_sei, from_rpu_nal, to_rpu_nal};
 pub(crate) use writer::START_CODE;
-use writer::{AnnexBWriter, UnitSink, UnitTime, UnitWriter};
+use writer::{AnnexBWriter, UnitSink, UnitWriter};
 
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -266,10 +266,9 @@ impl<'a> Progress<'a> {
 }
 
 /// The pass `conversion` asks for. Blocks until the output is written.
-/// `cancel` is read once per chunk, and once per cluster in a Matroska
-/// copy. Returns what the pass counted, and the warnings of the files it
-/// writes: the Matroska copy's, and the warning of an IVF file whose frames
-/// leave steps empty or lie at no steady frame rate
+/// `cancel` is read once per chunk. Returns what the pass counted, and the
+/// warning of an IVF file it writes whose frames leave steps empty or lie
+/// at no steady frame rate
 pub(crate) fn convert(
     conversion: &Conversion,
     progress: &mut dyn FnMut(f32),
@@ -296,8 +295,8 @@ pub(crate) fn convert(
             let (_, timing) = out.finish()?;
             (summary, timing.warning(path).into_iter().collect())
         }
-        (Some(path), StreamFormat::Matroska) => {
-            copy_for_the_remux(conversion, injection, path, progress, cancel)?
+        (Some(_), StreamFormat::Matroska) => {
+            return Err(Failure::Stream("a pass writes no Matroska file".to_owned()));
         }
         (Some(_), StreamFormat::Mp4) => {
             return Err(Failure::Stream("a pass writes no MP4 file".to_owned()));
@@ -308,68 +307,14 @@ pub(crate) fn convert(
     Ok((summary, written_warnings))
 }
 
-/// Writes the Matroska copy `path` of the AV1 track that `conversion`
-/// converts, for the remux. An MP4 file's track is written as a Matroska
-/// file of its own. A track that mkvmerge muxed from an IVF file also gets
-/// the timestamps file of that file's frames. Fails when the copy holds
-/// another number of frames than that file. The track's own extraction is
-/// written out of the copy once the copy is written. Returns what the pass
-/// counted, the copy's warnings, and the warning of an extraction whose
-/// frames leave steps empty or lie at no steady frame rate
-fn copy_for_the_remux(
-    conversion: &Conversion,
-    injection: Option<inject::Injection>,
-    path: &Path,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<(convert::Summary, Vec<String>), Failure> {
-    // the extraction reads the copy back, about as long as the copy takes
-    let copy_share = match conversion.extraction {
-        Some(_) => 0.5,
-        None => 1.0,
-    };
-    let mut copying = |share: f32| progress(share * copy_share);
-    let copy = match conversion.format {
-        StreamFormat::Mp4 => mp4_source::write_converted_av1_matroska,
-        StreamFormat::Matroska | StreamFormat::Raw | StreamFormat::Ivf => {
-            rewrite::copy_converted_av1_track
-        }
-    };
-    let (summary, mut warnings, blocks) = copy(conversion, injection, path, &mut copying, cancel)?;
-
-    if let Some(muxed) = &conversion.muxed_ivf {
-        let times = write_ivf_timestamps(&muxed.ivf, &muxed.timestamps, conversion.frame_rate)?;
-        if times as u64 != blocks {
-            return Err(Failure::Stream(format!(
-                "the IVF file holds {times} frames, and mkvmerge's mux of it {blocks}: mkvmerge splits IVF at temporal delimiters, which the file's frames may lack"
-            )));
-        }
-    }
-
-    if let Some(extraction) = &conversion.extraction {
-        let mut extracting = |share: f32| progress(copy_share + share * (1.0 - copy_share));
-        let timing = write_copy_as_ivf(conversion, path, extraction, &mut extracting, cancel)?;
-        warnings.extend(timing.warning(extraction));
-    }
-
-    Ok((summary, warnings))
-}
-
 /// The writer of the IVF file `path` that `conversion` writes. Its frames
-/// keep the times and the file header of an IVF input, or of the IVF file
-/// that mkvmerge muxed the input from. The frames of another Matroska track,
-/// and of an MP4 track, take their blocks' times. The header takes the
-/// picture size the probe reads, and the rate of those times (`IvfRate`)
+/// keep the times and the file header of an IVF input. The frames of a
+/// Matroska track, and of an MP4 track, take their blocks' times. The
+/// header takes the picture size the probe reads, and the rate of those
+/// times (`IvfRate`)
 fn ivf_output(conversion: &Conversion, path: &Path) -> Result<IvfUnitWriter<File>, Failure> {
-    let input = &conversion.input;
-    let ivf_input = match conversion.format {
-        StreamFormat::Ivf => Some(input),
-        StreamFormat::Matroska | StreamFormat::Raw | StreamFormat::Mp4 => {
-            conversion.muxed_ivf.as_ref().map(|muxed| &muxed.ivf)
-        }
-    };
-    if let Some(ivf) = ivf_input {
-        let header = IvfReader::new(File::open(ivf)?)?.header();
+    if conversion.format == StreamFormat::Ivf {
+        let header = IvfReader::new(File::open(&conversion.input)?)?.header();
         return IvfUnitWriter::keeping_times(ivf_file(path)?, header);
     }
 
@@ -385,65 +330,7 @@ fn ivf_output(conversion: &Conversion, path: &Path) -> Result<IvfUnitWriter<File
     }
 }
 
-/// Writes the AV1 track of `copy`, the Matroska copy that the pass of
-/// `conversion` wrote, to the IVF file `path`. The file is the one the pass
-/// writes of the track extracted alone. A frame keeps the time of its frame
-/// in the IVF file that mkvmerge muxed the input from. Without one, a frame
-/// takes its block's time. Returns what the job warns of in the frames'
-/// times. `cancel` is read once per frame
-fn write_copy_as_ivf(
-    conversion: &Conversion,
-    copy: &Path,
-    path: &Path,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<IvfTiming, Failure> {
-    let ivf_times = match &conversion.muxed_ivf {
-        Some(muxed) => Some(whole_ivf_frame_times(&muxed.ivf)?.1),
-        None => None,
-    };
-    let mut out = ivf_output(conversion, path)?;
-    // the copy holds the track alone
-    let mut copied = Av1Source::open(copy, None)?;
-    let mut progress = Progress::new(copied.len(), progress);
-    let tick = copied.timestamp_scale();
-    let mut frames = 0;
-    while let Some(block) = copied.next()? {
-        if cancel.load(Relaxed) {
-            return Err(Failure::Cancelled);
-        }
-
-        let time = match &ivf_times {
-            Some(times) => UnitTime::IvfSteps(times.get(frames).copied().ok_or_else(|| {
-                Failure::Stream(format!(
-                    "the copy holds more frames than the {} of its IVF file",
-                    times.len()
-                ))
-            })?),
-            None => UnitTime::MatroskaNanos(block.timestamp * tick),
-        };
-        out.time_next_unit(time);
-        out.temporal_unit(frames as u64, block.unit)?;
-
-        frames += 1;
-        progress.at(copied.bytes_read());
-    }
-
-    if let Some(times) = ivf_times.filter(|times| times.len() != frames) {
-        return Err(Failure::Stream(format!(
-            "the copy holds {frames} frames of the {} of its IVF file",
-            times.len()
-        )));
-    }
-
-    let (_, timing) = out.finish()?;
-    progress.at(copied.len());
-
-    Ok(timing)
-}
-
-/// Runs `pass` over the track `conversion` reads, as its format stores it.
-/// The pass over an MP4 track writes the conversion's times file
+/// Runs `pass` over the track `conversion` reads, as its format stores it
 fn pass_over_track<W: UnitWriter>(
     conversion: &Conversion,
     pass: convert::Pass<W>,
@@ -459,8 +346,7 @@ fn pass_over_track<W: UnitWriter>(
         StreamFormat::Ivf => ivf::ivf(input, pass, progress, cancel),
         StreamFormat::Mp4 => {
             let (track, moved) = (conversion.track, conversion.moved_nanos);
-            let timestamps = conversion.timestamps.as_deref();
-            mp4_source::mp4(input, track, moved, timestamps, pass, progress, cancel)
+            mp4_source::mp4(input, track, moved, pass, progress, cancel)
         }
     }
 }
@@ -640,9 +526,6 @@ mod tests {
             mappings: MappingEdits::default(),
             frame_rate: None,
             picture: None,
-            muxed_ivf: None,
-            timestamps: None,
-            extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
@@ -710,9 +593,6 @@ mod tests {
             mappings: MappingEdits::default(),
             frame_rate: None,
             picture: None,
-            muxed_ivf: None,
-            timestamps: None,
-            extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
@@ -785,9 +665,6 @@ mod tests {
             mappings: MappingEdits::default(),
             frame_rate: None,
             picture: None,
-            muxed_ivf: None,
-            timestamps: None,
-            extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()

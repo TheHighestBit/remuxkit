@@ -9,13 +9,10 @@ use super::super::obu;
 use super::super::source::{Av1Source, Source};
 use super::super::writer::{AnnexBWriter, UnitTime, UnitWriter};
 use super::super::{CHUNK, Failure, Progress};
-use super::{
-    FrameMetadata, UnitPatch, encoded_frame_failure, require_mkvmerge_readable, write_unit,
-};
-use crate::backends::mkvmerge::nearest_millis;
-use crate::fel::frame_times::write_frame_times;
+use super::{FrameMetadata, UnitPatch, encoded_frame_failure, write_unit};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::spec::VideoCodec;
+use crate::time_rounding::nearest_millis;
 
 /// The pass that writes a patch into a GPU encode that carries nothing
 /// dynamic. It reads the encode alone, outside the copy
@@ -26,20 +23,12 @@ pub(crate) struct GpuStreamPass {
     pub(crate) encoded: (PathBuf, u64),
     /// How a message names the track: `video #0`
     pub(crate) name: String,
-    /// The bare stream written. HEVC is written in Annex B, and AV1 in IVF
+    /// The track's own extraction, a bare stream. HEVC is written in Annex
+    /// B, and AV1 in IVF. An IVF extraction warns of the steps its frames
+    /// leave empty, and of frames at no steady frame rate
     pub(crate) output: PathBuf,
-    /// Whether `output` is the track's own extraction, a file the job
-    /// leaves. Scratch for the remux is not. An IVF extraction warns of the
-    /// steps its frames leave empty, and of frames at no steady frame rate
-    pub(crate) output_is_extraction: bool,
     /// The codec of the encoded frames
     pub(crate) codec: VideoCodec,
-    /// The file of the written frames' times, for mkvmerge. `None` when
-    /// mkvmerge does not read the bare stream
-    pub(crate) timestamps: Option<PathBuf>,
-    /// The nanoseconds one frame of the track lasts. `None` when the track
-    /// declares no frame rate
-    pub(crate) frame_duration: Option<u64>,
     /// The track's frame rate, as a numerator and a denominator. An IVF
     /// output counts its frames' times in it when the frames lie on its
     /// steps. `None` when the track declares none
@@ -47,10 +36,9 @@ pub(crate) struct GpuStreamPass {
     pub(crate) patch: GpuStreamPatch,
 }
 
-/// Writes the encode of `pass` with its patch as a bare stream, and the
-/// file of its frames' times. HEVC is written in Annex B, and AV1 in IVF.
-/// Blocks until both are written. Returns the pass's warnings. `cancel` is
-/// read once per frame
+/// Writes the encode of `pass` with its patch as a bare stream. HEVC is
+/// written in Annex B, and AV1 in IVF. Blocks until the stream is written.
+/// Returns the pass's warnings. `cancel` is read once per frame
 pub(crate) fn patch_gpu_stream(
     pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
@@ -78,9 +66,7 @@ fn patch_hevc_stream(
     let no_metadata = FrameMetadata::default();
 
     let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(&pass.output)?));
-    let tick = encoded.timestamp_scale();
     let parameter_sets = encoded.parameter_sets().to_vec();
-    let mut times = Vec::new();
     let mut decoded = 0;
     while let Some(block) = encoded.next()? {
         if cancel.load(Relaxed) {
@@ -90,19 +76,11 @@ fn patch_hevc_stream(
         let nals = with_parameter_sets(block.nals, decoded == 0, &parameter_sets);
         write_unit(&mut out, decoded, &nals, &no_metadata, Some(&patch))?;
 
-        times.push(block.timestamp * tick);
         decoded += 1;
         progress.at(encoded.bytes_read());
     }
 
     out.finish()?;
-    require_mkvmerge_readable(decoded, pass.timestamps.is_some())?;
-
-    if let Some(path) = &pass.timestamps {
-        times.sort_unstable();
-        write_frame_times(path, &times, pass.frame_duration)?;
-    }
-
     progress.at(encoded.len());
 
     Ok(())
@@ -127,7 +105,7 @@ fn patch_av1_stream(
     let picture = ivf_picture(source.picture_size())?;
     let mut ivf = IvfUnitWriter::fitting_rate(ivf_file(&pass.output)?, picture, pass.frame_rate)?;
     let tick = source.timestamp_scale();
-    let mut times = Vec::new();
+    let mut decoded = 0;
     while let Some(block) = source.next()? {
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
@@ -141,21 +119,13 @@ fn patch_av1_stream(
             None => block.unit.to_vec(),
         };
         ivf.time_next_unit(UnitTime::MatroskaNanos(time));
-        ivf.temporal_unit(times.len() as u64, &unit)?;
-        times.push(time);
+        ivf.temporal_unit(decoded, &unit)?;
+        decoded += 1;
         progress.at(source.bytes_read());
     }
 
     let (_, timing) = ivf.finish()?;
-    if let Some(path) = &pass.timestamps {
-        times.sort_unstable();
-        write_frame_times(path, &times, pass.frame_duration)?;
-    }
-
     progress.at(encoded_len);
-    let warning = (pass.output_is_extraction)
-        .then(|| timing.warning(&pass.output))
-        .flatten();
 
-    Ok(warning.into_iter().collect())
+    Ok(timing.warning(&pass.output).into_iter().collect())
 }

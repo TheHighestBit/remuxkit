@@ -13,11 +13,10 @@ use super::{
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
     Rates, Rational, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, Takes, TrackRef, TrackSelection,
     TrackSync, TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu,
-    container_refuses_encode, default_layout, same_path,
+    container_refuses_encode, default_layout, same_path, wants_webm,
 };
 use muxkit::encoding::unread_encoding;
 
-use crate::backends::mkvmerge;
 use crate::changes::{Change, changes};
 use crate::dovi;
 use crate::languages::{LanguageTag, TagError};
@@ -535,8 +534,8 @@ pub enum SpecError {
     )]
     ExtractedAv1FrameRate { track: TrackRef },
 
-    /// A WebM file holds no HEVC. remuxkit's muxer and mkvmerge each write
-    /// WebM for the output's name
+    /// A WebM file holds no HEVC. remuxkit's muxer writes WebM for the
+    /// output's name
     #[error("track {track} is encoded to HEVC, which a WebM file does not hold")]
     EncodeHevcInWebm { track: TrackRef },
 
@@ -847,7 +846,8 @@ impl RemuxSpec {
                 });
             }
             // `EncodeHevcInWebm` checks a video encode
-            let webm = matches!(&self.destination, Destination::NewFile { path } if mkvmerge::wants_webm(path));
+            let webm =
+                matches!(&self.destination, Destination::NewFile { path } if wants_webm(path));
             let encoded = (self.transform(track)).is_some_and(|i| i.video_encode().is_some());
             // the reader names the codec of a fragmented MP4 file's track
             // apart (`TrackCommon::fragmented`)
@@ -1104,6 +1104,10 @@ impl RemuxSpec {
 
         errors.extend(mixed_gpu_encoders(self));
 
+        // what the mux feeds, and whether the refusals of a new file tell of
+        // the encodes it does not run, are the same for every track
+        let fed_tracks = std::cell::OnceCell::new();
+        let told_with_the_new_file = std::cell::OnceCell::new();
         let mut transformed = std::collections::HashSet::new();
         for t in &self.transforms {
             let track = t.track;
@@ -1407,9 +1411,15 @@ impl RemuxSpec {
                         // refused by what keeps it from the muxer, which
                         // names an encode that the mux does not run where
                         // the output keeps an encode
-                        let fed = ops::fed_by_the_mux(self, probes, track)
-                            || (new_file_unwritten(self, probes)
-                                && ops::new_file_refusals_tell_of_unfed_encodes(self, probes));
+                        let fed_tracks = fed_tracks.get_or_init(|| ops::fed_tracks(self, probes));
+                        let fed = fed_tracks.contains(&track.base())
+                            || *told_with_the_new_file.get_or_init(|| {
+                                let writer = ops::new_file_writer(self, probes);
+                                let refused = matches!(writer, Some(NewFileWriter::Refused(_)));
+
+                                refused
+                                    && ops::new_file_refusals_tell_of_unfed_encodes(self, probes)
+                            });
                         let blockers = audio_encode_blockers(track, encode, audio, container, fed);
                         errors.extend(blockers);
                     }
@@ -1453,14 +1463,6 @@ impl RemuxSpec {
             }
         }
 
-        // every job that validate passes is written by remuxkit's muxer or
-        // by the copy (`muxer_refusals`). A debug build checks it of each job
-        // it validates
-        debug_assert!(
-            !errors.is_empty() || !new_file_unwritten(self, probes),
-            "a job that validate passes reaches mkvmerge"
-        );
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1475,7 +1477,7 @@ impl RemuxSpec {
         in_place_blockers(self, context).is_empty()
     }
 
-    /// Every file the job reads: the mkvmerge sources, the metadata files
+    /// Every file the job reads: the sources, the metadata files
     /// and the files it attaches
     fn inputs(&self) -> impl Iterator<Item = &Path> {
         self.read_sources()
@@ -1511,37 +1513,37 @@ fn target_choices(
 /// A day. A longer shift moves a track away from any film
 const SYNC_SHIFT_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The CodecIDs of the tracks a WebM file holds, as remuxkit's muxer and
-/// mkvmerge write one
+/// The CodecIDs of the tracks a WebM file holds, as remuxkit's muxer
+/// writes one
 const WEBM_CODECS: &[&str] = &["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", "A_OPUS"];
 
 /// The codecs of `WEBM_CODECS` by the names ffprobe gives them
 const WEBM_CODEC_NAMES: &[&str] = &["vp8", "vp9", "av1", "vorbis", "opus"];
 
-/// Whether neither remuxkit's muxer nor the Matroska copy writes the new
-/// file of `spec`. `false` for a job that writes no new file. `probes`
-/// holds the probe of each source
-fn new_file_unwritten(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
-    let writer = ops::new_file_writer(spec, probes);
-
-    matches!(writer, Some(NewFileWriter::Mkvmerge(_)))
-}
-
 /// The refusals of a job of `spec` that writes a new file, which neither
-/// remuxkit's muxer nor the Matroska copy writes: each thing that keeps
-/// the job from the muxer (`ops::mux::kept_from_the_muxer`). `probes`
-/// holds the probe of each source. Validate refuses a job for what writes
-/// it here alone, so that no job it passes reaches mkvmerge.
+/// remuxkit's muxer nor the Matroska copy writes
+/// (`ops::new_file_writer`): each thing that keeps the job from the muxer
+/// (`ops::mux::kept_from_the_muxer`). `probes` holds the probe of each
+/// source. Validate refuses a job for what writes it here alone.
 ///
 /// A file and a track are named once. A kept track that the mux does not
 /// write as the spec asks is refused by an error of its own
 /// (`NotForTheMuxer::SpecRefused`)
 fn muxer_refusals(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
-    if !new_file_unwritten(spec, probes) {
+    let writer = ops::new_file_writer(spec, probes);
+    if !matches!(writer, Some(NewFileWriter::Refused(_))) {
         return Vec::new();
     }
 
-    let refusal_of = |not_for_the_muxer| match not_for_the_muxer {
+    (ops::mux::kept_from_the_muxer(spec, probes).into_iter())
+        .filter_map(muxer_refusal)
+        .collect()
+}
+
+/// The refusal of `not_for_the_muxer`, a thing that keeps a job from the
+/// muxer. `None` for what validate refuses by an error of its own
+pub(crate) fn muxer_refusal(not_for_the_muxer: NotForTheMuxer) -> Option<SpecError> {
+    match not_for_the_muxer {
         NotForTheMuxer::File { path, refusal } => Some(SpecError::FileRefused { path, refusal }),
         NotForTheMuxer::Track { track, refusal } => {
             Some(SpecError::TrackRefused { track, refusal })
@@ -1550,11 +1552,7 @@ fn muxer_refusals(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
             Some(SpecError::EncodeRefused { track, refusal })
         }
         NotForTheMuxer::NoNewFile | NotForTheMuxer::SpecRefused { .. } => None,
-    };
-
-    (ops::mux::kept_from_the_muxer(spec, probes).into_iter())
-        .filter_map(refusal_of)
-        .collect()
+    }
 }
 
 /// The refusal of a new file of `spec` whose every kept track the output
@@ -2253,8 +2251,8 @@ mod tests {
     // a test of another kind of file than Matroska sets its format
     use crate::testing::numbered_matroska_info as info;
     use crate::testing::{
-        as_av1_track, attachment, hdr10, number_as_mkvmerge, plan_context, read_as_mp4, subtitle,
-        video, x265_encode,
+        as_av1_track, attachment, give_tracks_numbers_and_uids, hdr10, plan_context, read_as_mp4,
+        subtitle, video, x265_encode,
     };
     use std::path::Path;
     use std::slice::from_ref;
@@ -3169,7 +3167,7 @@ mod tests {
         assert_eq!(
             spec.validate(&plan_context(&probe)),
             Ok(()),
-            "mkvmerge decodes"
+            "a remux keeps the track"
         );
         spec.transforms.push(to_dv81(video));
         assert_eq!(spec.validate(&plan_context(&probe)), encoded);
@@ -3904,8 +3902,8 @@ mod tests {
 
     #[test]
     fn a_sync_works_on_a_source_no_conversion_could_read() {
-        // mkvmerge syncs whatever it demuxes, so a borrowed SRT is fine
-        // where a Dolby Vision conversion would be refused
+        // the mux syncs whatever it reads, so a borrowed SRT is fine where
+        // a Dolby Vision conversion would be refused
         let probe = matroska();
         let mut srt = info(vec![subtitle(0)]);
         srt.container.format = Some("srt".to_owned());
@@ -4296,6 +4294,22 @@ mod tests {
         );
     }
 
+    /// The mux feeds a derived track's encode the track it is derived
+    /// from. So the encode of a track derived from a transport stream's
+    /// sound is refused no more than the sound's own encode
+    #[test]
+    fn a_derived_encode_from_an_mpeg_stream_is_fed_its_source_track() {
+        let mut probe = matroska();
+        probe.container.format = Some("mpegts".to_owned());
+        for (track, codec) in probe.tracks.iter_mut().zip(["hevc", "ac3"]) {
+            track.common_mut().unwrap().codec = codec.to_owned();
+        }
+        probe.tracks.truncate(2);
+
+        let (s, _) = with_derived(&probe);
+        assert_eq!(s.validate(&plan_context(&probe)), Ok(()));
+    }
+
     #[test]
     fn a_layout_the_encoder_would_move_needs_a_downmix() {
         let audio = TrackRef::input(1);
@@ -4478,7 +4492,7 @@ mod tests {
             unreachable!("track 0 is the video");
         };
         as_av1_track(video);
-        number_as_mkvmerge(&mut probe);
+        give_tracks_numbers_and_uids(&mut probe);
         probe
     }
 
@@ -5246,8 +5260,9 @@ mod tests {
             },
         ];
         assert_eq!(synced.validate(&plan_context(&probe)), Ok(()));
-        // mkvmerge leaves the record out of a WebM file, and keeps HDR10+. A
-        // copy keeps the RPUs in the frames, so a WebM file takes a removal
+        // remuxkit's muxer leaves the record out of a WebM file, and keeps
+        // HDR10+. A copy keeps the RPUs in the frames, so a WebM file takes
+        // a removal
         let mut webm = RemuxSpec::keeping_all(&probe, "in.mkv", "out.webm");
         webm.tracks.retain(|t| t.track_ref() == video);
         webm.transforms = vec![TrackTransform {

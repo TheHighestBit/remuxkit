@@ -3,22 +3,21 @@ use std::path::Path;
 
 use muxkit::MappingEdits;
 
-use super::Step;
 use super::av1_conversion_tests::{
     OFFSETS, av1_source, converting_spec, decoded_rpus_alone, run_into, video_of, written_metadata,
 };
-use super::bake_tests::{compiled, steps};
+use super::bake_tests::compiled;
 use super::tests::{
-    assert_hdr10plus_then_rpu_on_each_frame, muxed_with_tone, render, run_clean, whole_job_tools,
+    assert_hdr10plus_then_rpu_on_each_frame, muxed_with_tone, run_clean, whole_job_tools,
 };
 use super::video_encode_check::AV1_FLOOR_STEP;
 use super::video_encode_tests::{
     RECORD_10_1_AT_LEVEL_6, assert_record_8_1, assert_record_10_1, edit_video, encoding, film,
-    kept_by_mkvmerge, the_encode, with_the_audio_synced,
+    the_encode, with_the_audio_synced,
 };
 use crate::dovi::{
-    DynamicMetadata, MetadataEdit, NalBuf, SequenceHeader, StreamFormat, T35Buf, TemporalUnit,
-    TemporalUnitBuf, UnitEdits, obus, rewrite_metadata,
+    DynamicMetadata, MetadataEdit, NalBuf, SequenceHeader, T35Buf, TemporalUnit, TemporalUnitBuf,
+    UnitEdits, obus, rewrite_metadata,
 };
 use crate::error::Error;
 use crate::job::{self, JobError};
@@ -84,38 +83,6 @@ fn the_mux_carries_the_metadata_of_an_av1_track_into_either_codec() {
     }
 }
 
-#[test]
-fn mkvmerge_takes_the_carry_of_an_av1_track_in_either_codec() {
-    let probe = film_in_av1();
-    let encodes = [
-        (x265_encode(), "av1-source-kept-hevc-with-carry"),
-        (svt_av1_encode(), "av1-source-kept-av1-with-carry"),
-        (qsv_av1_encode(), "av1-source-kept-av1-qsv-with-carry"),
-    ];
-    for (encode, snapshot) in encodes {
-        let spec = with_the_audio_synced(encoding(&probe, encode));
-        let graph = compiled(&spec, &kept_by_mkvmerge(&probe));
-        let expected = [
-            "encode (ffmpeg)",
-            "convert (dolby_vision)",
-            "remux (mkvmerge)",
-        ];
-        assert_eq!(steps(&graph), expected, "{snapshot}");
-        let order = graph.order().unwrap();
-        let Step::Carry(carry) = &graph[order[1]].step else {
-            panic!("{snapshot}: a carry");
-        };
-        assert_eq!(carry.source_codec, VideoCodec::Av1, "{snapshot}");
-        // HEVC goes to mkvmerge as a bare stream, AV1 as a Matroska copy
-        let format = match encode.codec {
-            VideoCodec::Hevc => StreamFormat::Raw,
-            VideoCodec::Av1 => StreamFormat::Matroska,
-        };
-        assert_eq!(carry.output_format, format, "{snapshot}");
-        insta::assert_snapshot!(snapshot, render(&graph));
-    }
-}
-
 /// An encode into `codec` at the encoder's fastest
 pub(super) fn fast_encode(codec: VideoCodec) -> VideoEncode {
     match codec {
@@ -164,17 +131,15 @@ fn fast_encoding(codec: VideoCodec, set: VideoIntents) -> VideoIntents {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source, whose GOPs
-/// hide frames, is encoded to HEVC and to AV1, beside its sound as it is
-/// and synced, which the mux writes alike. Each job verifies clean. Each
-/// output's frames hold the source frames' RPUs and HDR10+, which extract
-/// to the source's files byte for byte. The record follows the output's
-/// codec. The source's mastering display and light level stay
+/// The synthetic AV1 source, whose GOPs hide frames, is encoded to HEVC and
+/// to AV1, beside its sound as it is and synced, which the mux writes
+/// alike. Each job verifies clean. Each output's frames hold the source
+/// frames' RPUs and HDR10+, which extract to the source's files byte for
+/// byte. The record follows the output's codec. The source's mastering
+/// display and light level stay
 #[tokio::test]
 async fn an_av1_source_carries_its_metadata_into_either_codec_beside_its_sound_synced_or_not() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let synthetic = DynamicHdrAv1Source::write(&tools.ffmpeg, dir.path());
     let source = muxed_with_tone(&tools, dir.path(), &synthetic.matroska);
@@ -226,17 +191,14 @@ async fn an_av1_source_carries_its_metadata_into_either_codec_beside_its_sound_s
     }
 }
 
-/// Runs with MKVToolNix in tools/. An HEVC twin holds the
-/// RPUs and the HDR10+ of the synthetic AV1 source: x265's encode of the
-/// test pattern at the source's size and rate, given the source's RPU file
-/// and JSON. Each source is encoded to HEVC and to AV1 with an L5 edit. The
-/// carries of the twin and of the AV1 source write the same RPU file and
-/// JSON, byte for byte
+/// An HEVC twin holds the RPUs and the HDR10+ of the synthetic AV1 source:
+/// x265's encode of the test pattern at the source's size and rate, given
+/// the source's RPU file and JSON. Each source is encoded to HEVC and to
+/// AV1 with an L5 edit. The carries of the twin and of the AV1 source write
+/// the same RPU file and JSON, byte for byte
 #[tokio::test]
 async fn an_hevc_twin_and_an_av1_source_carry_the_same_rpus_and_hdr10plus() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let (synthetic, av1) = av1_source(&tools, dir.path()).await;
@@ -294,16 +256,14 @@ async fn an_hevc_twin_and_an_av1_source_carry_the_same_rpus_and_hdr10plus() {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source is
-/// encoded to HEVC and to AV1 under each other intent the carry takes: its
-/// RPUs removed, its HDR10+ dropped, an L6 edit, the CM v4.0 blocks taken
-/// out, and RPUs generated from its HDR10+. Each job verifies clean, which
-/// checks the record, the RPUs' profile and edits, and HDR10+
+/// The synthetic AV1 source is encoded to HEVC and to AV1 under each other
+/// intent the carry takes: its RPUs removed, its HDR10+ dropped, an L6
+/// edit, the CM v4.0 blocks taken out, and RPUs generated from its HDR10+.
+/// Each job verifies clean, which checks the record, the RPUs' profile and
+/// edits, and HDR10+
 #[tokio::test]
 async fn each_intent_of_the_carry_works_from_an_av1_source() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let (synthetic, probe) = av1_source(&tools, dir.path()).await;
     let dolby_vision = |dolby_vision| VideoIntents {
@@ -356,16 +316,14 @@ async fn each_intent_of_the_carry_works_from_an_av1_source() {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source's HDR10+ starts
-/// on its third frame. The probe reads no HDR10+ off its first frame. Every
-/// shown frame of AV1 holds HDR10+ or none does, so an AV1 encode writes
-/// none of it, beside its sound as it is and synced, which the mux writes
-/// alike. Each frame keeps its RPU, and each job verifies clean
+/// The synthetic AV1 source's HDR10+ starts on its third frame. The probe
+/// reads no HDR10+ off its first frame. Every shown frame of AV1 holds
+/// HDR10+ or none does, so an AV1 encode writes none of it, beside its
+/// sound as it is and synced, which the mux writes alike. Each frame keeps
+/// its RPU, and each job verifies clean
 #[tokio::test]
 async fn an_av1_source_whose_hdr10plus_starts_late_writes_none_of_it_into_av1() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let synthetic = DynamicHdrAv1Source::write(&tools.ffmpeg, dir.path());
     let late = dir.path().join("late.mkv");
@@ -432,16 +390,13 @@ fn with_hdr10plus_at_version_0(
     rewrite_metadata(unit, sequence, edits).unwrap()
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source's
-/// HDR10+ is at application version 0, which the probe reads off its first
-/// frame. An extraction of it is refused. A plain encode into either codec
-/// loses it, with a warning that names the version. Each frame keeps its
-/// RPU, and each job verifies clean
+/// The synthetic AV1 source's HDR10+ is at application version 0, which the
+/// probe reads off its first frame. An extraction of it is refused. A plain
+/// encode into either codec loses it, with a warning that names the
+/// version. Each frame keeps its RPU, and each job verifies clean
 #[tokio::test]
 async fn an_av1_source_whose_hdr10plus_is_at_version_0_loses_it_to_a_plain_encode() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let synthetic = DynamicHdrAv1Source::write(&tools.ffmpeg, dir.path());
     let version_0 = dir.path().join("version-0.mkv");
@@ -488,18 +443,15 @@ async fn an_av1_source_whose_hdr10plus_is_at_version_0_loses_it_to_a_plain_encod
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source takes an RPU
-/// file of RPUs past the 512 bytes that ffmpeg's AV1 decoders read. The
-/// carry reads the source's units back alone, so into HEVC each job
-/// verifies clean, beside its sound as it is and synced, which the mux
-/// writes alike. The RPU file read back out of each output is the one
-/// given. Into AV1 the job fails
+/// The synthetic AV1 source takes an RPU file of RPUs past the 512 bytes
+/// that ffmpeg's AV1 decoders read. The carry reads the source's units back
+/// alone, so into HEVC each job verifies clean, beside its sound as it is
+/// and synced, which the mux writes alike. The RPU file read back out of
+/// each output is the one given. Into AV1 the job fails
 #[tokio::test]
 async fn rpus_past_512_bytes_go_from_an_av1_source_into_hevc_alone_beside_its_sound_synced_or_not()
 {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let synthetic = DynamicHdrAv1Source::write(&tools.ffmpeg, dir.path());
     let source = muxed_with_tone(&tools, dir.path(), &synthetic.matroska);

@@ -8,7 +8,7 @@ use crate::ops::graph::{Graph, anchor};
 use crate::ops::{self, StepContext, compile};
 use crate::plan::PlanContext;
 use crate::probe::{self, MediaInfo};
-use crate::spec::{Destination, HdrMetadataFiles, RemuxSpec, SpecError, same_path};
+use crate::spec::{Destination, HdrMetadataFiles, RemuxSpec, SpecError, muxer_refusal, same_path};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -344,7 +344,15 @@ async fn drive(
     // 2. compile, against the staging names; the probes name VobSub's
     // pair here and are needed again for verification
     let (staged, staging) = stage(spec, &context.sources);
-    let graph = injected.unwrap_or_else(|| compile(&staged, &context, anchor(spec)));
+    let graph = match injected {
+        Some(graph) => graph,
+        // validate, which ran above, refuses each job that compiles into no
+        // steps, by these words
+        None => compile(&staged, &context, anchor(spec)).map_err(|refused| {
+            let errors = muxer_refusal(refused).into_iter().collect();
+            Error::InvalidSpec { errors }
+        })?,
+    };
     let order = graph.order()?;
     // `validate` refuses the container's staging path as a source and
     // cannot name the scratch paths, so those are refused here
@@ -767,7 +775,7 @@ mod tests {
                 ..PlanContext::default()
             };
             let (staged, _) = stage(&spec, &context.sources);
-            let graph = compile(&staged, &context, anchor(&spec));
+            let graph = compile(&staged, &context, anchor(&spec)).unwrap();
             let order = graph.order().unwrap().into_iter();
             let driven: Vec<_> = order.map(|ix| graph[ix].step.info()).collect();
             assert_eq!(driven, planned, "{case}");

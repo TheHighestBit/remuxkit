@@ -133,7 +133,7 @@ impl Size {
 /// One track's share of the map, or the attachments'
 #[derive(Debug, Clone)]
 struct Block {
-    /// `None` for the attachments and for a track mkvmerge cannot select
+    /// `None` for the attachments and for a track a job cannot select
     track: Option<TrackRef>,
     kind: Option<TrackKind>,
     /// What the block's width stands for. `None` draws it at
@@ -296,8 +296,7 @@ fn title(found: &Track, r: TrackRef, selection: Option<&TrackSelection>) -> Opti
     }
 }
 
-/// The input's streams mkvmerge cannot select, which never reach the
-/// output
+/// The input's streams a job cannot select, which never reach the output
 fn unsupported_blocks<'a>(
     info: &'a MediaInfo,
     measures: &'a HashMap<u64, Size>,

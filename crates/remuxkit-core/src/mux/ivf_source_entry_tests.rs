@@ -1,5 +1,5 @@
 //! The av1C and the entry of an IVF file of AV1, written by the muxer: the
-//! av1C of AV1-ISOBMFF 2.3.3 and the entry today's route writes
+//! av1C of AV1-ISOBMFF 2.3.3 and the entry mkvmerge writes
 
 use std::time::Duration;
 
@@ -20,8 +20,8 @@ use super::tests::run;
 /// presentation delay. Its config OBUs are the sequence header and the
 /// metadata ahead of the first frame, each as the stream holds them, as
 /// mkvmerge makes the av1C (`src/common/av1.cpp:506-513, 553-597`). The
-/// RPU and the HDR10+ among them go, as the pass of today's route takes
-/// them out
+/// RPU and the HDR10+ among them go, as a conversion's pass takes them
+/// out
 #[test]
 fn the_av1c_holds_the_sequence_headers_fields_and_the_metadata_ahead_of_the_first_frame() {
     let dir = tempfile::tempdir().unwrap();
@@ -82,7 +82,7 @@ fn the_av1c_holds_the_sequence_headers_fields_and_the_metadata_ahead_of_the_firs
     assert_eq!(av1c_fields(mono), [0x81, 0x04, 0x1C, 0x00]);
 }
 
-/// The entry today's route writes of an IVF file: track 1 of type video,
+/// The entry mkvmerge writes of an IVF file: track 1 of type video,
 /// `V_AV1`, the language `und` in both forms, the DefaultDuration of the
 /// track's frame rate, and the header's picture
 /// (`src/input/r_ivf.cpp:79-84`). The display is the picture's size, not

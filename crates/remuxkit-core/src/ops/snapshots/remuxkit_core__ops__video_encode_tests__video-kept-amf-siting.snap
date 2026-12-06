@@ -1,7 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/video_encode_tests.rs
-expression: render(&graph)
----
-encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:0 -c:v:0 hevc_amf -rc:v:0 cqp -qp_i:v:0 17 -qp_p:v:0 17 -quality:v:0 quality -g:v:0 250 -profile:v:0 main10 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -filter:v:0 setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,format=p010le -chroma_sample_location:v:0 topleft -map_metadata -1 -map_chapters -1 -f matroska file:out.mkv.remuxkit-tmp.0.mkv
-write colour (remuxkit): out.mkv.remuxkit-tmp.0.mkv track 1 -> out.mkv.remuxkit-tmp.1.hevc · times out.mkv.remuxkit-tmp.1.txt · chroma_sample_loc_type 2 in the SPS
-remux (mkvmerge): --output out.mkv --no-video --audio-tracks 1 --no-subtitles --no-attachments --sync 1:40 in.mkv --video-tracks 0 --no-audio --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 0:0 --forced-display-flag 0:0 --hearing-impaired-flag 0:0 --visual-impaired-flag 0:0 --commentary-flag 0:0 --original-flag 0:0 --text-descriptions-flag 0:0 --colour-primaries 0:9 --colour-transfer-characteristics 0:16 --colour-matrix-coefficients 0:9 --timestamps 0:out.mkv.remuxkit-tmp.1.txt out.mkv.remuxkit-tmp.1.hevc --track-order 1:0,0:1

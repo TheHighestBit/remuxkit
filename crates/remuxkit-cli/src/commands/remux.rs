@@ -140,8 +140,12 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
         }
     }
 
-    out.push('\n');
-    out.push_str(&label(th, "Steps"));
+    // a job that validate refuses for what writes it has no steps
+    if !plan.steps.is_empty() {
+        out.push('\n');
+        out.push_str(&label(th, "Steps"));
+    }
+
     for (i, step) in plan.steps.iter().enumerate() {
         out.push_str(&format!("  {}. {}\n", i + 1, step.title));
     }
@@ -378,7 +382,7 @@ fn build_spec(
     Ok(spec)
 }
 
-/// The `--add` list as mkvmerge will read it: the same file twice is one
+/// The `--add` list as the job will read it: the same file twice is one
 /// source, and the input cannot borrow from itself
 fn added_files(input: &Path, add: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     for path in add {
@@ -1675,7 +1679,7 @@ mod tests {
 
     #[test]
     fn dry_run_renders_a_sync() {
-        // PGS subtitles: mkvmerge syncs a bitmap track as it does text
+        // PGS subtitles: the mux syncs a bitmap track as it does text
         let info = fixture("green-mile");
         let mut opts = remux_opts();
         let stretched = TrackSync {

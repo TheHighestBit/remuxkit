@@ -1039,8 +1039,7 @@ pub enum Offer {
         /// Whether the picture can be measured for HDR10+
         measurable: bool,
     },
-    /// A subtitle, which mkvmerge shifts and stretches as it writes it
-    /// An audio or subtitle track, which mkvmerge shifts as it writes it,
+    /// An audio or subtitle track, which the mux shifts as it writes it,
     /// and stretches when it is a subtitle
     TrackSync { kind: TrackKind },
     /// An audio track, which ffmpeg encodes anew, as it is now
@@ -3171,7 +3170,8 @@ mod tests {
         };
         assert!(carries_hdr10plus(&version_0, Some(&json), matroska));
 
-        // the pass reads no MP4 file. mkvmerge copies its frames as they are
+        // the pass reads no MP4 file. The output copies its frames as they
+        // are
         let mp4 = ContainerInfo {
             format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
             ..ContainerInfo::default()

@@ -4,7 +4,7 @@ use crate::probe::AudioTrack;
 use crate::spec::{AudioCodec, AudioEncode};
 
 /// How late an encoded track may start when its sync moves its start
-/// before 0, in seconds. mkvmerge drops every frame that begins before 0.
+/// before 0, in seconds. The mux drops every frame that begins before 0.
 /// The track then starts with the first frame that begins after 0, which
 /// can be a whole frame late. The longest frame ffmpeg writes is a
 /// FLAC's, at 105 ms
@@ -13,8 +13,8 @@ const CUT_START_SLACK_SECS: f64 = 0.15;
 /// What `check` needs to know of the output container to check an
 /// encoded track's times in it
 pub(crate) struct Placement {
-    /// How far mkvmerge moves every time of the track, in seconds. That is
-    /// the shift of the track's sync and the move of its file's times
+    /// How far the output moves every time of the track, in seconds. That
+    /// is the shift of the track's sync and the move of its file's times
     pub(crate) shift_secs: f64,
     /// When the first video track starts: where its source file puts it in
     /// the output, then where the output has it. `check` compares how long
@@ -93,15 +93,15 @@ pub(crate) fn check(
     // moved by its sync
     let start = source.common.start_secs;
     let shifted = placement.zip(start).map(|(p, start)| start + p.shift_secs);
-    // mkvmerge drops the audio a sync moves before 0, so the track is
-    // that much shorter
+    // the mux drops the audio a sync moves before 0, so the track is that
+    // much shorter
     let dropped = shifted.map_or(0.0, |start| (-start).max(0.0));
 
     // an ADTS file stores no length. The probe guesses one from the
     // bitrate
     let stores_length = placement.is_some() || codec != AudioCodec::Aac;
     let length = written.common.duration_secs.map(|length| match placement {
-        // the length of a track in the output is mkvmerge's tag, which
+        // the length of a track in the output is the muxer's tag, which
         // counts from the track's start
         Some(_) => length,
         // the length of a file of its own counts from 0. Only an Ogg
@@ -282,7 +282,7 @@ mod tests {
             ["start: expected 2.500 s, got 1.001 s"]
         );
 
-        // a second and a half earlier: mkvmerge drops the half second that
+        // a second and a half earlier: the mux drops the half second that
         // falls before 0, in whole frames. A FLAC's first kept frame
         // started 76 ms in
         let earlier = placed(-1.5);

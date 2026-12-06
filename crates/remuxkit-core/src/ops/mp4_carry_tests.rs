@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use super::mp4_pass_tests::{VIDEO, converting, measurable_mp4, measured, mp4_of, video_mut};
-use super::video_encode_tests::kept_by_mkvmerge;
 use super::{Step, compile, graph};
 use crate::changes::{Change, TransformChange, changes};
 use crate::dovi::{Carry, StreamFormat};
@@ -9,7 +8,7 @@ use crate::mp4::CarryEditRefusal;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, MediaInfo, Mp4Answer, Mp4Refusal, TrackKind,
 };
-use crate::spec::{Extraction, RemuxSpec, TrackRef, VideoIntents};
+use crate::spec::{Destination, Extraction, RemuxSpec, TrackRef, VideoIntents};
 use crate::testing::{
     audio, hdr10, plan_context, svt_av1_encode, wide_pq_dolby_vision, x265_encode,
 };
@@ -23,13 +22,11 @@ pub(super) const PRIMING_NANOS: i64 = 21_333_333;
 
 /// An MP4 file of a profile 8.1 video with HDR10+ in its frames, served for
 /// every feature but the bake, beside an AAC track. The reader starts them
-/// at `video_start` and at `audio_start` nanoseconds. The AAC has no
-/// track_ID, so the muxer does not take it, and a job that keeps it is
-/// mkvmerge's: the carry runs as a step of its own there
+/// at `video_start` and at `audio_start` nanoseconds
 fn p81_beside_audio(video_start: i64, audio_start: i64) -> MediaInfo {
     let p81 = DvProfile::P8 { compat_id: 1 };
     let tracks = vec![wide_pq_dolby_vision(0, p81, 8, None), audio(1)];
-    let mut probe = kept_by_mkvmerge(&mp4_of(tracks, &[video_start, audio_start]));
+    let mut probe = mp4_of(tracks, &[video_start, audio_start]);
     let video = video_mut(&mut probe);
     video.pix_fmt = Some("yuv420p10le".to_owned());
     video.bitstream = Some(BitstreamInfo {
@@ -63,7 +60,7 @@ pub(super) fn picked_steps<T>(
     probe: &MediaInfo,
     pick: impl Fn(&Step) -> Option<T>,
 ) -> Vec<T> {
-    let graph = compile(spec, &plan_context(probe), graph::anchor(spec));
+    let graph = compile(spec, &plan_context(probe), graph::anchor(spec)).unwrap();
     let order = graph.order().unwrap();
 
     order
@@ -78,6 +75,17 @@ pub(super) fn carries(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Carry> {
         Step::Carry(carry) => Some((**carry).clone()),
         _ => None,
     })
+}
+
+/// The carries of the encodes that the mux of `spec` on `probe` runs
+fn mux_carries(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Carry> {
+    let carried = picked_steps(spec, probe, |step| match step {
+        Step::Mux(mux) => Some(mux.encodings().filter_map(|e| e.carry.clone()).collect()),
+        _ => None,
+    });
+    let carried: Vec<Vec<Carry>> = carried;
+
+    carried.into_iter().flatten().collect()
 }
 
 /// The warnings of `spec` on `probe` that a track loses its dynamic
@@ -133,7 +141,7 @@ fn an_av1_encode_of_an_mp4_video_carries_its_rpus_as_profile_10_1() {
         ..VideoIntents::default()
     };
     let spec = converting(&primed, av1);
-    let [carry] = &carries(&spec, &primed)[..] else {
+    let [carry] = &mux_carries(&spec, &primed)[..] else {
         panic!("one carry");
     };
     assert_eq!(carry.output_format, StreamFormat::Matroska);
@@ -174,11 +182,15 @@ fn an_extracted_encode_the_carry_reads_is_warned_of_its_delay() {
 /// ffmpeg's encode reads every frame of an MP4 track that the reader serves
 /// for the carry. Its progress counts them. It leaves out the frames
 /// outside other edit lists, so a track the reader does not serve counts
-/// none. The jobs are mkvmerge's, whose encodes ffmpeg reads the file for
+/// none. The jobs extract the encode alone, whose encode ffmpeg reads the
+/// file for
 #[test]
 fn the_encode_of_an_mp4_track_counts_its_frames_where_the_carry_takes_its_edits() {
     let counted = |probe: &MediaInfo| {
-        let spec = converting(probe, encoded());
+        let mut spec = converting(probe, encoded());
+        spec.destination = Destination::Untouched;
+        spec.tracks.clear();
+        spec.extracts = vec![Extraction::track(VIDEO, "out.hevc")];
         let found = picked_steps(&spec, probe, |step| match step {
             Step::Encode { counted, .. } => Some(*counted),
             _ => None,
@@ -186,7 +198,7 @@ fn the_encode_of_an_mp4_track_counts_its_frames_where_the_carry_takes_its_edits(
         found.into_iter().next().expect("an encode")
     };
     // a PQ picture without dynamic metadata has nothing to carry
-    let mut probe = kept_by_mkvmerge(&mp4_of(vec![hdr10(0), audio(1)], &[0, 0]));
+    let mut probe = mp4_of(vec![hdr10(0), audio(1)], &[0, 0]);
     video_mut(&mut probe).common.frames = Some(72);
     assert_eq!(counted(&probe), Some((VIDEO, 72)));
 

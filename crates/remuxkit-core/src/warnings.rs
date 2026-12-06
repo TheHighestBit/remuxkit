@@ -3,7 +3,6 @@ use std::fmt;
 use muxkit::encoding::unread_encoding;
 
 use crate::backends::ffmpeg::whole_mastering_display;
-use crate::backends::mkvmerge::nearest_signed_millis;
 use crate::cover::is_cover_name;
 use crate::ops::extract::{
     extraction_refusal, moved_by_ffprobe_starts, mp4_extraction_delay_nanos,
@@ -24,6 +23,7 @@ use crate::spec::{
     encode_carries_dynamic_metadata, fel_expands_brightness, has_dolby_vision, has_hdr10plus,
     ipt_picture, mp4_carry_refusal, unread_hdr10plus_version,
 };
+use crate::time_rounding::nearest_signed_millis;
 
 /// How far a borrowed track's length may stray from the input's before it
 /// looks like another cut, or the wrong file
@@ -963,9 +963,8 @@ mod tests {
     }
 
     /// The muxer writes every track plain but one whose encoding its
-    /// reader does not undo. The warning is of the muxer's files, and a
-    /// file mkvmerge writes has none. It writes each one whose input is no
-    /// Matroska file
+    /// reader does not undo. The warning is of a Matroska input's tracks,
+    /// and an input of another format has none
     #[test]
     fn a_track_the_muxer_keeps_as_it_is_stored_is_warned_of() {
         use crate::probe::TrackEncoding;

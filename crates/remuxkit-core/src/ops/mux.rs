@@ -11,7 +11,6 @@ use super::{
     Step, adts, bare_h264, bare_hevc, ivf, mux_bakes, mux_encodes, piped, piped_rewritten_text,
     rewrite,
 };
-use crate::backends::mkvmerge;
 use crate::changes::changes;
 use crate::dovi::Conversion;
 use crate::extract::{Route, files_written, route};
@@ -21,7 +20,7 @@ use crate::plan::PlanContext;
 use crate::probe::{LeftOut, MediaInfo, Mp4Refusal, TrackCommon, TrackKind, Unnumbered};
 use crate::spec::{
     Destination, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackSync, attachment_name, kept_values,
+    TrackSelection, TrackSync, attachment_name, kept_values, wants_webm,
 };
 
 /// Why none of the muxer's readers reads the file of `probe`. `None` for a
@@ -224,7 +223,7 @@ pub(crate) fn converts(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) 
 /// extraction of a track of an MP4 or an IVF file is a read of its own. An
 /// extraction of a track that the output drops is a read of its own too.
 /// So is one of a track of a file that ffmpeg's pipe carries, and one in a
-/// job that the copy or mkvmerge writes
+/// job that the copy writes
 pub(crate) fn reads_metadata_out_as_it_writes(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
@@ -830,7 +829,7 @@ pub(crate) fn add(
     let mux = Mux {
         sources,
         output: output.to_owned(),
-        webm: mkvmerge::wants_webm(spec.target()),
+        webm: wants_webm(spec.target()),
         tracks,
         title: rewrite::title_edit(&changes(spec, context)),
         keep_chapters: spec.keep_chapters,
@@ -996,7 +995,7 @@ mod tests {
             taken(&synced_extra, &with_extra),
             "a synced track of an extra"
         );
-        // mkvmerge still reads what is no Matroska file
+        // the muxer takes no track of a file of no format it knows
         let bare = info(vec![audio(0)]);
         let with_bare = [probe.clone(), bare.clone()];
         assert!(
@@ -1244,7 +1243,7 @@ mod tests {
         // what each step of the job writes of the tracks: the mux the
         // lines beside the output, and the read of the source the audio
         let steps_of = |spec: &RemuxSpec| {
-            let graph = compile(spec, &plan_context(&probe), anchor(spec));
+            let graph = compile(spec, &plan_context(&probe), anchor(spec)).unwrap();
             let order = graph.order().unwrap().into_iter();
             let (mut by_the_mux, mut by_a_read) = (Vec::new(), Vec::new());
             for step in order.map(|ix| &graph[ix].step) {
@@ -1326,7 +1325,7 @@ mod tests {
         let probe = film();
         let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         let context = plan_context(&probe);
-        let graph = compile(&spec, &context, anchor(&spec));
+        let graph = compile(&spec, &context, anchor(&spec)).unwrap();
         let muxes = graph.order().unwrap().into_iter();
         let bounds: Vec<u64> = muxes
             .filter_map(|ix| match &graph[ix].step {
@@ -1446,7 +1445,7 @@ mod tests {
                 sources: probes.to_vec(),
                 ..plan_context(input)
             };
-            let graph = compile(&spec, &context, anchor(&spec));
+            let graph = compile(&spec, &context, anchor(&spec)).unwrap();
             let mut steps = graph.order().unwrap().into_iter();
             let kinds = steps.find_map(|ix| match &graph[ix].step {
                 Step::Mux(mux) => Some(mux.sources.clone()),
@@ -1483,12 +1482,9 @@ mod tests {
     }
 
     /// The muxer takes the tracks of a fragmented MP4 file as it takes a
-    /// flat file's: each that the reader serves, by its track_ID. A job
-    /// that mkvmerge still writes is planned as it was before the reader
-    /// read fragments: what the reader says of a fragmented file's tracks
-    /// changes nothing of it
+    /// flat file's: each that the reader serves, by its track_ID
     #[test]
-    fn the_muxer_takes_a_fragmented_mp4_and_the_rest_of_the_plan_reads_it_as_before() {
+    fn the_muxer_takes_a_fragmented_mp4_as_it_takes_a_flat_one() {
         let film = fragmented_mp4_film();
         let spec = RemuxSpec::keeping_all(&film, "in.mp4", "out.mkv");
         assert!(muxes(&spec, std::slice::from_ref(&film)));
@@ -1514,8 +1510,7 @@ mod tests {
         assert!(!muxes(&spec, std::slice::from_ref(&before)));
 
         // the mux feeds an encode of a fragmented file's track as the
-        // reader reads it. Without the reader's facts the job is
-        // mkvmerge's
+        // reader reads it
         let mut encoded = spec.clone();
         encoded.transforms.push(TrackTransform {
             track: TrackRef::input(1),
@@ -1530,7 +1525,7 @@ mod tests {
         });
         assert!(muxes(&encoded, std::slice::from_ref(&film)));
         // by its track_ID, and every track of the mux names a source it has
-        let graph = compile(&encoded, &plan_context(&film), anchor(&encoded));
+        let graph = compile(&encoded, &plan_context(&film), anchor(&encoded)).unwrap();
         let mut steps = graph.order().unwrap().into_iter();
         let mux = steps
             .find_map(|ix| match &graph[ix].step {
@@ -1544,16 +1539,6 @@ mod tests {
         assert_eq!(fed, [(0, 2)]);
         let sources = mux.sources.len();
         assert!(mux.tracks.iter().all(|track| track.source < sources));
-        // each step of the plan, with all it is given
-        let planned = |probe: &MediaInfo| {
-            compile(&encoded, &plan_context(probe), anchor(&encoded)).to_string()
-        };
-        assert!(!planned(&film).contains("mkvmerge"), "{}", planned(&film));
-        assert!(
-            planned(&before).contains("mkvmerge"),
-            "{}",
-            planned(&before)
-        );
     }
 
     /// A fragmented MP4 file's video, of static values, encoded on a GPU:
@@ -1574,7 +1559,7 @@ mod tests {
             }),
         }];
 
-        let graph = compile(&spec, &plan_context(&film), anchor(&spec));
+        let graph = compile(&spec, &plan_context(&film), anchor(&spec)).unwrap();
         let mut steps = graph.order().unwrap().into_iter();
         let mux = steps
             .find_map(|ix| match &graph[ix].step {
@@ -1642,7 +1627,7 @@ mod tests {
         let context = plan_context(&probe);
         let webm_of = |output: &str| -> Vec<bool> {
             let spec = RemuxSpec::keeping_all(&probe, "in.mkv", output);
-            let graph = compile(&spec, &context, anchor(&spec));
+            let graph = compile(&spec, &context, anchor(&spec)).unwrap();
             let steps = graph.order().unwrap().into_iter();
             steps
                 .filter_map(|ix| match &graph[ix].step {
@@ -1661,7 +1646,7 @@ mod tests {
         // tracks
         let lines_of = |output: &str| {
             let spec = RemuxSpec::keeping_all(&probe, "in.mkv", output);
-            let graph = compile(&spec, &context, anchor(&spec));
+            let graph = compile(&spec, &context, anchor(&spec)).unwrap();
             let mut muxes = graph.order().unwrap().into_iter();
             let mux = muxes.find_map(|ix| match &graph[ix].step {
                 Step::Mux(mux) => Some(crate::ops::graph::mux_lines(mux)),
@@ -1684,7 +1669,7 @@ mod tests {
         probe.tracks[1].common_mut().unwrap().uid = None;
         let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         let context = plan_context(&probe);
-        let graph = compile(&spec, &context, anchor(&spec));
+        let graph = compile(&spec, &context, anchor(&spec)).unwrap();
         let steps: Vec<&Step> = (graph.order().unwrap().into_iter())
             .map(|ix| &graph[ix].step)
             .collect();

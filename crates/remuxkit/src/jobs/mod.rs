@@ -942,10 +942,12 @@ fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
     steps(&plan.steps)
 }
 
-/// `remux`; a numbered PLAN only when there is more than one step
+/// `remux`; a numbered PLAN only when there is more than one step. Nothing
+/// for a job without steps, which validate refuses
 fn steps<'a>(steps: &'a [StepInfo]) -> Element<'a, Message> {
     let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
     match steps {
+        [] => column![].into(),
         [step] => line(step.title.clone()).into(),
         many => {
             let lines = many

@@ -133,7 +133,7 @@ fn a_frame_lasts_until_the_next_frame_where_that_is_no_one_frame_on() {
 /// steady frame rate, which lie under a header that holds a time base. A
 /// step of such a header is no frame. Each frame lies at its own time, the
 /// steps counted exactly, and states no BlockDuration. A header that names
-/// no rate fails, by the words of today's route
+/// no rate fails
 #[test]
 fn without_a_frame_rate_the_track_has_no_default_duration() {
     let dir = tempfile::tempdir().unwrap();

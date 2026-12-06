@@ -24,8 +24,7 @@ pub(super) fn piped_subtitles(probe: &MediaInfo) -> Option<PipedSubtitles> {
 }
 
 /// A warning of each kept track whose file's text remuxkit's muxer reads as
-/// Windows-1252. mkvmerge reads such a file by the system's code page. The
-/// job warns of no rule of its own where mkvmerge writes the output
+/// Windows-1252. mkvmerge reads such a file by the system's code page
 pub(crate) fn texts_read_as_windows_1252(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     if !muxes(spec, probes) {
         return Vec::new();
@@ -43,8 +42,7 @@ pub(crate) fn texts_read_as_windows_1252(spec: &RemuxSpec, probes: &[MediaInfo])
 }
 
 /// Each kept track whose file has a line that ffmpeg's reader reads unlike
-/// mkvmerge's, with that line, where remuxkit's muxer writes the output.
-/// mkvmerge reads such a file its own way where it writes the output
+/// mkvmerge's, with that line, where remuxkit's muxer writes the output
 pub(crate) fn irregular_text_lines(
     spec: &RemuxSpec,
     probes: &[MediaInfo],

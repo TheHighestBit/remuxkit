@@ -5,12 +5,12 @@
 
 use std::slice::from_ref;
 
+use super::graph::anchor;
 use super::mux::not_for_the_muxer;
 use super::{
-    FileRefusal, NewFileWriter, NotForTheMuxer, PipedFileRefusal, PipedTrackRefusal, TrackRefusal,
-    new_file_writer,
+    FileRefusal, NotForTheMuxer, PipedFileRefusal, PipedTrackRefusal, TrackRefusal, compile,
 };
-use crate::plan::PlanContext;
+use crate::plan::{PlanContext, plan};
 use crate::probe::{self, MediaInfo, Track, Unnumbered};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Extraction, Intents, RemuxSpec, SpecError, TrackRef,
@@ -368,10 +368,10 @@ fn a_track_the_spec_refuses_is_named_by_the_specs_error_alone() {
 
 /// Validate asks what writes a job that writes a new file, and refuses
 /// each job that neither remuxkit's muxer nor the copy writes. A job that
-/// validate passes never reaches mkvmerge's route: each kind of file and
-/// track here, kept, encoded or synced, is written by the muxer or refused
+/// validate passes compiles into steps: each kind of file and track here,
+/// kept, encoded or synced, is written by the muxer or refused
 #[test]
-fn no_job_that_validate_passes_reaches_mkvmerge() {
+fn every_job_that_validate_passes_compiles_into_steps() {
     let mut ac3 = file_of("ac3", "raw AC-3", audio(0), "ac3");
     ac3.tracks[0].common_mut().unwrap().start_secs = Some(0.0);
     let mut early = ac3.clone();
@@ -420,13 +420,40 @@ fn no_job_that_validate_passes_reaches_mkvmerge() {
             };
 
             let valid = spec.validate(&context).is_ok();
-            let writer = new_file_writer(&spec, &probes);
-            let by_mkvmerge = matches!(writer, Some(NewFileWriter::Mkvmerge(_)));
-            assert!(
-                !(valid && by_mkvmerge),
-                "{shape} {:?}",
-                extra.container.format
-            );
+            let compiled = compile(&spec, &context, anchor(&spec)).is_ok();
+            assert!(!valid || compiled, "{shape} {:?}", extra.container.format);
         }
     }
+}
+
+/// A job whose new file neither the muxer nor the copy writes compiles into
+/// no steps, and its plan lists none. Compile answers with the first thing
+/// that keeps the job from the muxer, as validate names it: here an extra
+/// of a format that no reader of remuxkit's reads
+#[test]
+fn a_job_that_no_writer_takes_compiles_into_no_steps() {
+    let input = film();
+    let w64 = file_of("w64", "Sony Wave64", audio(0), "pcm_s16le");
+    let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+    spec.add_extra("extra.w64".into(), &w64).unwrap();
+    let context = PlanContext {
+        sources: vec![input.clone(), w64],
+        ..plan_context(&input)
+    };
+
+    let refusal = FileRefusal::NoReader {
+        format: Some("Sony Wave64".to_owned()),
+    };
+    let refused = NotForTheMuxer::File {
+        path: "extra.w64".into(),
+        refusal: refusal.clone(),
+    };
+    assert_eq!(compile(&spec, &context, anchor(&spec)).err(), Some(refused));
+    assert!(plan(&spec, &context).steps.is_empty());
+    let errors = spec.validate(&context).unwrap_err();
+    let named = SpecError::FileRefused {
+        path: "extra.w64".into(),
+        refusal,
+    };
+    assert_eq!(errors, [named]);
 }

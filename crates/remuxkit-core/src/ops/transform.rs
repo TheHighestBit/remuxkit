@@ -1,20 +1,19 @@
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use muxkit::{BlockAdditionMapping, MappingEdits};
 
-use super::bake::{Baked, FrameTimesReader, MUXED_TRACK_NUMBER, StreamTarget, written_level6};
+use super::bake::{Baked, MUXED_TRACK_NUMBER, StreamTarget, written_level6};
 use super::graph::{Graph, Node};
-use super::mkvmerge_move::{
-    bake_move_nanos, file_start_micros, mkvmerge_move_nanos, move_from_0_nanos,
+use super::output_move::{
+    bake_move_nanos, file_start_micros, kept_tracks_move_nanos, move_from_0_nanos,
 };
-use super::source_of_encode::{level6_static_values, source_of_encode};
-use super::video_encode_check::{FRAME_RATE_SLACK, display_aspect_of_encode};
-use super::{Step, bare_hevc, encode, mux, patch_gpu_stream};
-use crate::backends::{ffmpeg, mkvmerge};
+use super::source_of_encode::level6_static_values;
+use super::video_encode_check::FRAME_RATE_SLACK;
+use super::{Step, bare_hevc, patch_gpu_stream};
+use crate::backends::ffmpeg;
 use crate::changes;
 use crate::dovi::{
-    self, Carry, Conversion, Generate, GpuStreamPass, Mp4SourceClock, MuxedIvf, PictureChange,
+    self, Carry, Conversion, Generate, GpuStreamPass, Mp4SourceClock, PictureChange,
     ShotPeakSource, StreamFormat,
 };
 use crate::gpu_stream::{GpuStreamPatch, gpu_stream_patch};
@@ -22,17 +21,16 @@ use crate::hdr10plus_measure::{ChromaSiting, MeasuredFiles, MeasuredPicture, Mea
 use crate::job::Divergence;
 use crate::plan::PlanContext;
 use crate::probe::{
-    ContainerInfo, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, Level6, MediaInfo,
-    RpuInfo, Track, TrackCommon, TrackHeader, VideoTrack,
+    ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, RpuInfo,
+    TrackCommon, VideoTrack,
 };
 use crate::spec::{
-    CmVersion, DolbyVision, DvTarget, Edit, Encode, ExtractRef, Hdr10Plus, HdrMetadataFiles,
-    Intents, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    TrackTransform, VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus,
-    carries_rpu_or_hdr10plus, drops_own_rpus_for_webm, encode_carries_own_hdr10plus, has_hdr10plus,
-    implied_dolby_vision, kept_values, output_codec, starting_rpu,
+    CmVersion, DolbyVision, DvTarget, Edit, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
+    PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, VideoCodec,
+    VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, carries_rpu_or_hdr10plus,
+    drops_own_rpus_for_webm, encode_carries_own_hdr10plus, has_hdr10plus, implied_dolby_vision,
+    output_codec, starting_rpu,
 };
-use crate::static_hdr10::StaticHdr10;
 
 /// One track's conversion: the passes that make its stream what the spec
 /// asks for. Each pass reads the previous pass's output
@@ -64,14 +62,9 @@ pub(crate) struct Chain {
     pub(crate) hdr10plus_out: Option<PathBuf>,
     /// Whether the passes only add metadata the track lacks
     pub(crate) injects: bool,
-    /// Whether the track is an AV1 track of an IVF file that a container
-    /// written anew keeps without an encode, and mkvmerge writes the
-    /// container. Its pass writes it for the remux, changed or not
-    /// (`ivf_muxed_by_mkvmerge`)
-    pub(crate) kept_ivf: bool,
     /// The nanoseconds the job's move adds to the times of an MP4 track's
     /// blocks, the output's move of the file's kept tracks
-    /// (`mkvmerge_move_nanos`). A pass that reads the MP4 writes its
+    /// (`kept_tracks_move_nanos`). A pass that reads the MP4 writes its
     /// stream at those times, where the output puts its copy of the track.
     /// 0 for a track of another file
     pub(crate) moved_nanos: i64,
@@ -196,8 +189,6 @@ pub(crate) enum Pass {
         codec: VideoCodec,
         /// What the encode does to the picture
         picture: PictureChange,
-        /// The nanoseconds one frame of the source track lasts
-        frame_duration: Option<u64>,
         /// The source track's frame rate, as `dovi::frame_rate_fraction`
         /// gives it
         frame_rate: Option<(u32, u32)>,
@@ -216,8 +207,6 @@ pub(crate) enum Pass {
         patch: GpuStreamPatch,
         /// The codec the encode writes
         codec: VideoCodec,
-        /// The nanoseconds one frame of the source track lasts
-        frame_duration: Option<u64>,
         /// The source track's frame rate, as `dovi::frame_rate_fraction`
         /// gives it
         frame_rate: Option<(u32, u32)>,
@@ -302,7 +291,6 @@ impl Pass {
                 source: (video.width, video.height),
                 encoded,
             },
-            frame_duration: dovi::frame_nanos(video),
             frame_rate: dovi::frame_rate_fraction(video),
             // validate refuses an RPU file whose profile is unknown
             mappings: mappings.unwrap_or_default(),
@@ -317,7 +305,6 @@ impl Pass {
         Pass::PatchGpuStream {
             patch,
             codec,
-            frame_duration: dovi::frame_nanos(video),
             frame_rate: dovi::frame_rate_fraction(video),
         }
     }
@@ -349,9 +336,9 @@ impl Pass {
         container: &ContainerInfo,
         files: &HdrMetadataFiles,
     ) -> Pass {
-        // mkvmerge's mux of an IVF file has a record made from the first
-        // unit's RPU. mkvmerge misreads an RPU of 512 bytes, so the record
-        // of the RPUs the pass keeps replaces it
+        // mkvmerge's mux of an IVF file makes a record of the first unit's
+        // RPU, and misreads an RPU of 512 bytes. The pass writes the record
+        // of the RPUs it keeps
         let recorded = match &dolby_vision {
             None if container.is_ivf() && video.rpu.is_some() => Some(DolbyVision::default()),
             dolby_vision => dolby_vision.clone(),
@@ -379,15 +366,9 @@ impl Pass {
         }
     }
 
-    /// How the stream the pass writes is stored. `kept` says whether the
-    /// container keeps the track. A pass over an AV1 track, and a carry into
-    /// AV1, write a Matroska copy of the track for the remux: mkvmerge would
-    /// move a bare stream's first metadata into the av1C. They write IVF for
-    /// an extraction alone. The pass of a GPU's AV1 patch writes IVF. Its
-    /// units hold no dynamic metadata. mkvmerge copies the first unit's
-    /// static values into the av1C. Every unit with a sequence header holds
-    /// those values. Every other pass writes a bare HEVC stream
-    pub(crate) fn written_format(&self, kept: bool) -> StreamFormat {
+    /// How the stream the pass writes is stored: an AV1 stream in IVF, and
+    /// an HEVC stream bare
+    fn written_format(&self) -> StreamFormat {
         match self {
             Pass::Dovi {
                 codec: VideoCodec::Av1,
@@ -396,11 +377,8 @@ impl Pass {
             | Pass::Carry {
                 codec: VideoCodec::Av1,
                 ..
-            } => match kept {
-                true => StreamFormat::Matroska,
-                false => StreamFormat::Ivf,
-            },
-            Pass::PatchGpuStream {
+            }
+            | Pass::PatchGpuStream {
                 codec: VideoCodec::Av1,
                 ..
             } => StreamFormat::Ivf,
@@ -430,7 +408,7 @@ impl Pass {
     /// metadata files that the steps before the passes write. The carry
     /// reads no encode, writes no file, writes its frames into the Matroska
     /// output of the mux or the copy, and is not marked as injecting. The
-    /// caller sets those fields
+    /// caller sets those fields for a stream it writes
     fn carry_of(
         &self,
         name: String,
@@ -444,7 +422,6 @@ impl Pass {
             source_codec,
             codec,
             picture,
-            frame_duration,
             frame_rate,
             mappings,
             gpu_stream_patch,
@@ -461,14 +438,11 @@ impl Pass {
             mp4: *mp4,
             source_codec: *source_codec,
             name,
-            frame_duration: *frame_duration,
             frame_rate: *frame_rate,
             encoded: None,
             file_start: 0,
             output: None,
             output_format: StreamFormat::Matroska,
-            timestamps: None,
-            extraction: None,
             dolby_vision: dolby_vision.clone(),
             hdr10plus: hdr10plus.clone(),
             codec: *codec,
@@ -503,12 +477,11 @@ impl Pass {
 
     /// The Dolby Vision pass from `input` to `output`, with the intents
     /// of this pass and the metadata files it writes into the frames. It
-    /// writes its frames into a Matroska copy, as on the copy's route. It
-    /// reads no IVF file beside its input, writes no extraction and no
-    /// metadata file, and is not marked as injecting. The caller sets those
-    /// fields for a stream it writes. `name` is how a message names the
-    /// track. `made_before` holds the metadata files that the steps before
-    /// the passes write
+    /// writes its frames into the Matroska output of the mux or the copy.
+    /// It writes no metadata file, and is not marked as injecting. The
+    /// caller sets those fields for a stream it writes. `name` is how a
+    /// message names the track. `made_before` holds the metadata files that
+    /// the steps before the passes write
     fn conversion(
         &self,
         input: PathBuf,
@@ -543,9 +516,6 @@ impl Pass {
             mappings,
             frame_rate,
             picture,
-            muxed_ivf: None,
-            timestamps: None,
-            extraction: None,
             dolby_vision: dolby_vision.clone(),
             hdr10plus: hdr10plus.clone(),
             rpu_in,
@@ -580,20 +550,16 @@ impl Pass {
 }
 
 /// The chains `spec` asks for: one per video track it transforms or
-/// extracts HDR metadata from, and one per AV1 track of an IVF file that
-/// mkvmerge muxes for a container written anew (`ivf_muxed_by_mkvmerge`).
-/// `context` holds the probe of each source, and what the metadata files
-/// hold
+/// extracts HDR metadata from. `context` holds the probe of each source,
+/// and what the metadata files hold
 pub(crate) fn chains(spec: &RemuxSpec, context: &PlanContext) -> Vec<Chain> {
     let transformed = spec.transforms.iter().map(|t| t.track);
     let extracted = spec.extracts.iter().filter_map(|e| match e.subject() {
         ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
         ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
     });
-    let kept_ivf = (spec.tracks.iter().map(TrackSelection::track_ref))
-        .filter(|&track| ivf_muxed_by_mkvmerge(spec, context, track));
     let mut tracks: Vec<TrackRef> = Vec::new();
-    for track in transformed.chain(extracted).chain(kept_ivf) {
+    for track in transformed.chain(extracted) {
         if !tracks.contains(&track) {
             tracks.push(track);
         }
@@ -614,15 +580,8 @@ pub(crate) fn pass_reads_encode(spec: &RemuxSpec, context: &PlanContext, track: 
 
 /// Whether `track`, a track of the file `probe` describes, is an AV1 track
 /// of an IVF file that a container written anew keeps without an encode.
-/// mkvmerge's own mux of such a file copies the first unit's RPU and HDR10+
-/// into the av1C. HDR10+ AV1 keeps HDR10+ out of it. The mux numbers the
-/// frames at the header's rate, and leaves out their times. ffmpeg's IVF of
-/// a Matroska track has a header of 1000/1. So where mkvmerge writes the
-/// output, such a track goes through the IVF file's mux at the track's
-/// frame rate and a pass, as a converted one does. A track without that
-/// metadata needs the pass for its times alone. Verify checks each such
-/// track's frame rate and av1C (`muxed_ivf_check`), whoever writes the
-/// output
+/// Verify checks each such track's frame rate and av1C
+/// (`muxed_ivf_check`)
 pub(crate) fn keeps_av1_of_ivf(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
     let av1 =
         (probe.video(track.id)).is_some_and(|video| VideoCodec::of(video) == Some(VideoCodec::Av1));
@@ -631,21 +590,9 @@ pub(crate) fn keeps_av1_of_ivf(spec: &RemuxSpec, probe: &MediaInfo, track: Track
     av1 && !encoded && probe.container.is_ivf() && !track.is_derived() && spec.new_file_keeps(track)
 }
 
-/// Whether `track` is an AV1 track of an IVF file that mkvmerge muxes into
-/// scratch Matroska and a pass writes for the remux (`keeps_av1_of_ivf`).
-/// remuxkit's muxer reads the file itself where it writes the output.
-/// `context` holds the probe of each source
-fn ivf_muxed_by_mkvmerge(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> bool {
-    let probe = context.sources.get(track.source);
-    let kept = probe.is_some_and(|probe| keeps_av1_of_ivf(spec, probe, track));
-
-    kept && !mux::muxes(spec, &context.sources)
-}
-
 /// The chain of `track`. A track whose metadata is extracted but whose
-/// stream stays as it is gets a pass that only reads. A kept AV1 track of an
-/// IVF file that mkvmerge muxes gets a pass that writes it, changed or not.
-/// A track whose measured HDR10+ alone is extracted gets no pass
+/// stream stays as it is gets a pass that only reads. A track whose
+/// measured HDR10+ alone is extracted gets no pass
 fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Chain> {
     let probe = context.sources.get(track.source)?;
     let video = probe.video(track.id)?;
@@ -666,7 +613,7 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
 
     let container = &probe.container;
     let moved_nanos = match container.is_mp4() {
-        true => mkvmerge_move_nanos(spec, probe, track.source),
+        true => kept_tracks_move_nanos(spec, probe, track.source),
         false => 0,
     };
     let encode = set.and_then(|set| set.encode);
@@ -717,7 +664,6 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
             rpu_out: None,
             hdr10plus_out,
             injects,
-            kept_ivf: false,
             moved_nanos,
         });
     }
@@ -760,18 +706,15 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
             set.map(all).unwrap_or_default()
         }
     };
-    let kept_ivf = ivf_muxed_by_mkvmerge(spec, context, track);
     let extraction = if passes.is_empty() && bake.is_none() {
-        if !kept_ivf && rpu_out.is_none() && hdr10plus_out.is_none() {
+        if rpu_out.is_none() && hdr10plus_out.is_none() {
             return None;
         }
 
-        // a pass without an intent writes a kept IVF file's track for the
-        // remux, and the track's own extraction out of its copy. Otherwise
-        // it only reads the metadata, and the extraction step writes the
-        // track's own file
+        // a pass without an intent only reads the metadata, and the
+        // extraction step writes the track's own file
         passes.push(Pass::dovi(None, None, video, container, &context.files));
-        track_out.filter(|_| kept_ivf)
+        None
     } else {
         track_out
     };
@@ -809,7 +752,6 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
         rpu_out,
         hdr10plus_out,
         injects,
-        kept_ivf,
         moved_nanos,
     })
 }
@@ -818,8 +760,8 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
 /// whose blocks the job moves by `moved_nanos`. `None` for a file that is
 /// no MP4.
 ///
-/// The carry writes the frames at the job's move, where mkvmerge would put
-/// its copy of the track. A track the output keeps is at 0 or later there.
+/// The carry writes the frames at the job's move, where the output puts its
+/// copy of the track. A track the output keeps is at 0 or later there.
 /// A track the output does not keep can start before 0. The move is then
 /// made longer to start it at 0 (`move_from_0_nanos`), as its encode's
 /// offset is (`unkept_encode_offset_micros`)
@@ -836,19 +778,6 @@ fn mp4_source_clock(
         moved_nanos: move_from_0_nanos(moved_nanos, &video.common, container),
         ffprobe_start_micros: file_start_micros(container),
     })
-}
-
-/// Whether the output of `spec` takes `track`, a video track of the MP4
-/// file `probe` describes, from the stream a pass writes of it. mkvmerge
-/// reads that stream at the times the pass gives it, where it would put its
-/// own copy of the track
-pub(crate) fn converts_mp4_video(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
-    let converted = spec
-        .transform(track)
-        .and_then(Intents::video)
-        .is_some_and(|set| set.encode.is_none() && set.asks_metadata_pass());
-
-    converted && probe.container.is_mp4() && spec.new_file_keeps(track)
 }
 
 /// Whether the passes that `set` asks of `video` only add metadata it
@@ -871,27 +800,11 @@ fn only_adds_metadata(video: &VideoTrack, set: &VideoIntents) -> bool {
     (adds_rpus || adds_hdr10plus) && !changes_rpus && !changes_hdr10plus
 }
 
-/// The stream a chain wrote for the remux
-pub(crate) struct Converted {
-    pub(crate) track: TrackRef,
-    pub(crate) stream: PathBuf,
-    /// How the stream is stored: a bare HEVC stream, a bake's AV1 in IVF,
-    /// or a Matroska copy with the track alone of an AV1 encode, of a
-    /// converted AV1 track, or of a kept IVF file's track
-    pub(crate) format: StreamFormat,
-    /// The file of the times of the stream's frames, when the stream is an
-    /// encode's, the copy of an IVF file's track, or the bare stream of an
-    /// MP4 track. mkvmerge counts the times of a bare stream from 0 without
-    /// one. It numbers the AV1 frames of IVF at one rate
-    pub(crate) timestamps: Option<PathBuf>,
-}
-
 impl Chain {
     /// Whether a bake or a pass rewrites the stream. A chain that only
-    /// reads leaves the track as its source has it. A kept AV1 track of an
-    /// IVF file is written anew, changed or not
+    /// reads leaves the track as its source has it
     pub(crate) fn changes_stream(&self) -> bool {
-        self.bake.is_some() || self.kept_ivf || self.passes.iter().any(Pass::changes_stream)
+        self.bake.is_some() || self.passes.iter().any(Pass::changes_stream)
     }
 
     /// Whether the chain is the carry of an encoded track
@@ -914,17 +827,11 @@ impl Chain {
         self.bake.is_some() || self.reads_its_encode()
     }
 
-    /// Adds the chain's steps to `graph` and returns the stream the last
-    /// pass writes. The first pass reads the track out of `source`, whose
+    /// Adds the chain's steps to `graph`, for a track that the output does
+    /// not keep. The first pass reads the track out of `source`, whose
     /// `format` numbers the track `number`. The last pass writes the
-    /// track's own extraction, scratch for the remux when the container
-    /// keeps the track, and no stream otherwise. It also writes the
-    /// metadata extractions. A kept AV1 track, carried or converted, is
-    /// written to scratch for the remux. The pass writes the track's own
-    /// extraction beside it, as the IVF it writes of the track extracted
-    /// alone. mkvmerge muxes a kept IVF file into Matroska before the pass
-    /// reads it. The pass writes the times of the IVF file's frames for the
-    /// remux.
+    /// track's own extraction, and no stream where the job does not extract
+    /// the track. It also writes the metadata extractions.
     ///
     /// A carry also reads the track's encode out of the scratch file
     /// ffmpeg wrote, `encoded`. So does the pass that writes the static
@@ -936,41 +843,29 @@ impl Chain {
         source: &Path,
         format: StreamFormat,
         number: Option<u64>,
-        kept: bool,
         encoded: Option<ScratchEncode<'_>>,
-    ) -> Option<Converted> {
+    ) {
         let mut made_before = self.made_before(graph, source, format, number);
         let mut muxed_bake = None;
-        // a bake that the output keeps comes here on mkvmerge's route.
-        // mkvmerge reads its times. remuxkit's muxer reads the times of a
-        // bake that the output does not keep
-        let times_reader = match kept {
-            true => FrameTimesReader::Mkvmerge,
-            false => FrameTimesReader::Mux,
-        };
-        let target = |path, is_extraction| StreamTarget {
-            path,
-            is_extraction,
-            times_reader,
-        };
         match &self.bake {
             Some(bake) if self.passes.is_empty() => {
-                let baked_format = bake.stream_format();
-                let stream = self.stream_output(graph, kept, baked_format)?;
-                // a bare stream goes to the extraction
-                let extracted = self.extraction.is_some();
-                let target = target(stream, extracted);
-                let baked = bake.add(graph, source, number, self.name(), target);
-                return kept.then_some(Converted {
-                    track: self.track,
-                    stream: baked.stream,
-                    format: baked_format,
-                    timestamps: Some(baked.timestamps),
-                });
+                let Some(extraction) = self.extraction.clone() else {
+                    return;
+                };
+
+                let target = StreamTarget {
+                    path: extraction,
+                    is_extraction: true,
+                };
+                bake.add(graph, source, number, self.name(), target);
+                return;
             }
             Some(bake) => {
-                let stream = graph.scratch_path(bake.stream_format().extension());
-                let baked = bake.add(graph, source, number, self.name(), target(stream, false));
+                let target = StreamTarget {
+                    path: graph.scratch_path(bake.stream_format().extension()),
+                    is_extraction: false,
+                };
+                let baked = bake.add(graph, source, number, self.name(), target);
                 muxed_bake = Some(baked.muxed(graph, self.track.to_string()));
                 made_before.measured = baked.hdr10plus;
             }
@@ -987,50 +882,19 @@ impl Chain {
             None => encoded,
         };
         let (mut input, mut format, mut number) = (source.to_owned(), format, number);
-        // mkvmerge copies the first unit's metadata of an IVF file into the
-        // av1C, and makes a record of its RPU. The pass over the Matroska
-        // file takes both out. A GPU encode's patch reads the encode alone
-        let mut muxed_ivf = match self.passes.first() {
-            Some(Pass::Dovi { frame_rate, .. }) if format == StreamFormat::Ivf && kept => {
-                let muxed = ivf_muxed_into_matroska(graph, source, *frame_rate);
-                (input, format) = (muxed, StreamFormat::Matroska);
-                Some(source)
-            }
-            _ => None,
-        };
-        let mut converted = None;
         for (i, pass) in self.passes.iter().enumerate() {
             let last = i + 1 == self.passes.len();
-            let written_format = pass.written_format(kept);
+            let written_format = pass.written_format();
             let output = match last {
-                true => self.stream_output(graph, kept, written_format),
+                true => self.extraction.clone(),
                 false => Some(graph.scratch_path(written_format.extension())),
             };
             let (rpu_out, hdr10plus_out) = match last {
                 true => (self.rpu_out.clone(), self.hdr10plus_out.clone()),
                 false => (None, None),
             };
-            // a Matroska stream is scratch for the remux. Its pass writes the
-            // track's own extraction beside it
-            let mut extraction = (self.extraction.clone())
-                .filter(|_| last && written_format == StreamFormat::Matroska);
-            let timestamps;
             let node = match pass {
                 Pass::Dovi { .. } => {
-                    // the final mux gives the copy the IVF file's frame times
-                    let muxed_ivf = muxed_ivf.take().map(|ivf| MuxedIvf {
-                        ivf: ivf.to_owned(),
-                        timestamps: graph.scratch_path("txt"),
-                    });
-                    // a bare stream holds no times. mkvmerge reads those
-                    // of an MP4 track from a file the pass writes
-                    let mp4_timestamps = (format == StreamFormat::Mp4
-                        && written_format == StreamFormat::Raw
-                        && kept
-                        && output.is_some())
-                    .then(|| graph.scratch_path("txt"));
-                    timestamps = (muxed_ivf.as_ref().map(|muxed| muxed.timestamps.clone()))
-                        .or_else(|| mp4_timestamps.clone());
                     let moved_nanos = match format {
                         StreamFormat::Mp4 => self.moved_nanos,
                         StreamFormat::Raw | StreamFormat::Matroska | StreamFormat::Ivf => 0,
@@ -1039,9 +903,6 @@ impl Chain {
                     converting(Conversion {
                         moved_nanos,
                         output_format: written_format,
-                        muxed_ivf,
-                        timestamps: mp4_timestamps,
-                        extraction: extraction.take(),
                         rpu_out,
                         hdr10plus_out,
                         injects: self.injects,
@@ -1054,15 +915,11 @@ impl Chain {
                     let (Some(carry), Some(_)) = (carry, &output) else {
                         break;
                     };
-                    // only mkvmerge reads the timestamps file
-                    timestamps = kept.then(|| graph.scratch_path("txt"));
                     carrying(Carry {
                         encoded: encoded.map(|e| (e.path.to_owned(), e.number)),
                         file_start: encoded.map_or(0, |e| e.file_start),
                         output: output.clone(),
                         output_format: written_format,
-                        timestamps: timestamps.clone(),
-                        extraction: extraction.take(),
                         rpu_out,
                         hdr10plus_out,
                         injects: self.injects,
@@ -1073,22 +930,16 @@ impl Chain {
                 Pass::PatchGpuStream {
                     patch,
                     codec,
-                    frame_duration,
                     frame_rate,
                 } => {
                     let (Some(encoded), Some(written)) = (encoded, &output) else {
                         break;
                     };
-                    timestamps = kept.then(|| graph.scratch_path("txt"));
                     patch_gpu_stream::patching(GpuStreamPass {
                         encoded: (encoded.path.to_owned(), encoded.number),
                         name: self.name(),
                         output: written.clone(),
-                        // the last pass writes a bare stream to the extraction
-                        output_is_extraction: last && self.extraction.is_some(),
                         codec: *codec,
-                        timestamps: timestamps.clone(),
-                        frame_duration: *frame_duration,
                         frame_rate: *frame_rate,
                         patch: *patch,
                     })
@@ -1102,16 +953,8 @@ impl Chain {
                 break;
             };
 
-            (input, format, number) = (written.clone(), written_format, None);
-            converted = last.then_some(Converted {
-                track: self.track,
-                stream: written,
-                format: written_format,
-                timestamps,
-            });
+            (input, format, number) = (written, written_format, None);
         }
-
-        converted
     }
 
     /// What the writer of the output makes of the track numbered `number` in
@@ -1175,27 +1018,6 @@ impl Chain {
             hdr10plus_out: self.hdr10plus_out.clone(),
             injects: self.injects,
             ..pass.conversion(source, format, number, name, None, &made_before)
-        }
-    }
-
-    /// Where the chain's last step writes the track's stream, stored as
-    /// `format`: the track's own extraction, scratch for the remux when the
-    /// container keeps the track, and nowhere otherwise. A Matroska stream
-    /// is scratch for the remux, and its pass writes the extraction beside
-    /// it
-    fn stream_output(
-        &self,
-        graph: &mut Graph,
-        kept: bool,
-        format: StreamFormat,
-    ) -> Option<PathBuf> {
-        match &self.extraction {
-            Some(_) if format == StreamFormat::Matroska => {
-                Some(graph.scratch_path(format.extension()))
-            }
-            Some(extraction) => Some(extraction.clone()),
-            None if !kept => None,
-            None => Some(graph.scratch_path(format.extension())),
         }
     }
 
@@ -1335,9 +1157,6 @@ impl Generated {
                     mappings: MappingEdits::default(),
                     frame_rate: None,
                     picture: None,
-                    muxed_ivf: None,
-                    timestamps: None,
-                    extraction: None,
                     dolby_vision: None,
                     hdr10plus: None,
                     rpu_in: None,
@@ -1362,23 +1181,17 @@ impl Generated {
     }
 }
 
-/// The node of `conversion`: it reads its input, the IVF file its input was
-/// muxed from and the metadata files it takes. It writes its output, the
-/// track's extraction and the files it makes
+/// The node of `conversion`: it reads its input and the metadata files it
+/// takes. It writes its output and the files it makes
 fn converting(conversion: Conversion) -> Node {
-    let muxed_ivf = conversion.muxed_ivf.as_ref();
     let reads = [
         Some(&conversion.input),
-        muxed_ivf.map(|muxed| &muxed.ivf),
         conversion.rpu_in.as_ref(),
         conversion.hdr10plus_in.as_ref(),
     ];
     let generated = conversion.generate.as_ref().map(|g| &g.path);
     let writes = [
         conversion.output.as_ref(),
-        conversion.extraction.as_ref(),
-        muxed_ivf.map(|muxed| &muxed.timestamps),
-        conversion.timestamps.as_ref(),
         conversion.rpu_out.as_ref(),
         conversion.hdr10plus_out.as_ref(),
         generated,
@@ -1390,28 +1203,6 @@ fn converting(conversion: Conversion) -> Node {
         step: Step::Convert(Box::new(conversion)),
         rewrites: None,
     }
-}
-
-/// Adds the step that muxes the IVF file `ivf` into a scratch Matroska file,
-/// and returns that file. Its frames lie at `frame_rate`, the track's frame
-/// rate. The pass that reads the file writes the frames' own times for the
-/// remux
-fn ivf_muxed_into_matroska(
-    graph: &mut Graph,
-    ivf: &Path,
-    frame_rate: Option<(u32, u32)>,
-) -> PathBuf {
-    let path = graph.scratch_path(StreamFormat::Matroska.extension());
-    graph.add(Node {
-        step: Step::Remux {
-            args: mkvmerge::ivf_args(ivf, frame_rate, &path),
-        },
-        reads: vec![ivf.to_owned()],
-        writes: vec![path.clone()],
-        rewrites: None,
-    });
-
-    path
 }
 
 /// The node of `carry`: it reads the source, the encode and the metadata
@@ -1426,8 +1217,6 @@ fn carrying(carry: Carry) -> Node {
     ];
     let writes = [
         carry.output.as_ref(),
-        carry.timestamps.as_ref(),
-        carry.extraction.as_ref(),
         carry.rpu_out.as_ref(),
         carry.hdr10plus_out.as_ref(),
     ];
@@ -1440,302 +1229,11 @@ fn carrying(carry: Carry) -> Node {
     }
 }
 
-/// The spec rewritten for mkvmerge. A track that an earlier step
-/// converted or encoded is taken from the scratch file that step wrote,
-/// not from its source file. Each scratch file is one of the extras
-pub(crate) struct Lowered {
-    pub(crate) spec: RemuxSpec,
-    /// The probe of each file `spec` reads: the input's, then each
-    /// extra's
-    pub(crate) probes: Vec<MediaInfo>,
-    /// The mkvmerge file ids of the scratch Matroska files: ffmpeg's
-    /// encodes, and the copies of a carry or a pass. mkvmerge drops the track
-    /// tags of these files
-    pub(crate) scratch_matroska: Vec<usize>,
-    /// The milliseconds mkvmerge adds to the times of a track it reads, by
-    /// the track's ref in `spec`
-    pub(crate) moved_ms: Vec<(TrackRef, i64)>,
-    /// The file mkvmerge reads the times of a stream's frames from, by the
-    /// stream's file id: a carried stream, the copy of an IVF file's track,
-    /// or the bare stream of a converted MP4 track
-    pub(crate) timestamps: Vec<(usize, PathBuf)>,
-}
-
-/// Rewrites `spec` for mkvmerge. Each converted track is taken from its
-/// own scratch file, where it is track 0. A Matroska one counts among the
-/// scratch Matroska files, whose track tags mkvmerge drops. The encoded
-/// tracks of a source are taken from that source's scratch files, in the
-/// order `scratches` lists them. Every scratch file becomes an extra. A
-/// moved track's `Keep` edits become its source track's values, since the
-/// scratch file has nothing to keep. mkvmerge is not asked for a kept track
-/// that the output leaves out (`mux::left_out_of_the_output`)
-pub(crate) fn lower(
-    spec: &RemuxSpec,
-    probes: &[MediaInfo],
-    converted: &[Converted],
-    scratches: &[encode::Scratch],
-) -> Lowered {
-    let mut lowered = spec.clone();
-    let mut probes = probes.to_vec();
-
-    let mut timestamps = Vec::new();
-    let mut scratch_matroska = Vec::new();
-    for converted in converted {
-        let track = converted.track;
-        let video = probes
-            .get(track.source)
-            .and_then(|p| p.video(track.id))
-            .cloned();
-        let Some(mut video) = video else {
-            continue;
-        };
-        let to = TrackRef::new(lowered.extras.len() + 1, 0);
-        let container = &probes[track.source].container;
-        if !point_selection_at_scratch(&mut lowered, track, to, &video.common, container) {
-            continue;
-        }
-
-        lowered.extras.push(converted.stream.clone());
-        if let Some(intents) = spec.transform(track)
-            && let Some(encode) = intents.video_encode()
-        {
-            let container = &probes[track.source].container;
-            let into_webm = spec.keeps_in_webm(track);
-            let from_level6 = level6_static_values(intents, &video, container, into_webm);
-            if let Cow::Owned(encoded_from) =
-                source_of_encode(intents, &video, container, into_webm)
-            {
-                video = encoded_from;
-            }
-
-            // AV1 holds no shape of a pixel, so an IVF file loses it
-            let display_size = (converted.format == StreamFormat::Ivf)
-                .then(|| display_size_of_encode(&video, encode))
-                .flatten();
-            describe_as_encoded(&mut video, encode);
-            video.display_size = display_size;
-            // ffmpeg's track entry holds the light level of the frames its
-            // encoder reads. The frames of a GPU's AV1 lose theirs. A pass
-            // writes the light level of `from_level6` into its stream
-            if ffmpeg::frames_lose_static_side_data(encode)
-                && let Some(hdr10) = from_level6
-            {
-                give_header_light_level(&mut video, hdr10);
-            }
-        }
-
-        if let Some(file) = &converted.timestamps {
-            timestamps.push((to.source, file.clone()));
-        }
-
-        // mkvmerge drops the track tags of a Matroska copy: an encode's are
-        // ffmpeg's, and a converted track's would not come with a bare
-        // stream of it either. The copy's blocks keep their times, which a
-        // DefaultDuration on the command line would count anew from 0. The
-        // copy's entry holds the DefaultDuration
-        if converted.format == StreamFormat::Matroska {
-            scratch_matroska.push(to.source);
-            if let Some(header) = &mut video.header {
-                header.default_duration = None;
-            }
-        }
-
-        video.common.index = 0;
-        let format = converted.format.probe_format();
-        probes.push(scratch_probe(format, vec![Track::Video(Box::new(video))]));
-    }
-
-    for scratch in scratches {
-        lowered.extras.push(scratch.path.clone());
-        let source = lowered.extras.len();
-        let mut tracks = Vec::new();
-        for (id, (track, encode)) in scratch.tracks.iter().enumerate() {
-            let Some(probe) = probes.get(track.source) else {
-                continue;
-            };
-            let mut made = match encode {
-                Encode::Audio(encode) => {
-                    let Some(mut audio) = probe.audio(track.id).cloned() else {
-                        continue;
-                    };
-                    audio.channels = encode.encoded_channels(audio.channels);
-                    Track::Audio(audio)
-                }
-                Encode::Video(encode) => {
-                    let Some(mut video) = probe.video(track.id).cloned() else {
-                        continue;
-                    };
-                    describe_as_encoded(&mut video, *encode);
-                    Track::Video(Box::new(video))
-                }
-            };
-            let Some(common) = made.common_mut() else {
-                continue;
-            };
-
-            // a carried track's selection already points at its carry's
-            // stream. A track that is only extracted has no selection.
-            // Neither selection is changed here
-            let to = TrackRef::new(source, id as u64);
-            let kept = kept_values(*track, common);
-            point_selection_at_scratch(&mut lowered, *track, to, &kept, &probe.container);
-
-            common.index = id as u32;
-            common.codec = encode.probe_name().to_owned();
-            common.codec_id = Some(encode.codec_id().to_owned());
-            tracks.push(made);
-        }
-
-        probes.push(scratch_probe("matroska,webm", tracks));
-        scratch_matroska.push(source);
-    }
-
-    // mkvmerge shifts an MP4's times so that the earliest track it reads
-    // from the file starts at 0. An encoded or converted track is read
-    // from its scratch file instead. When that track was the MP4's
-    // earliest, mkvmerge shifts the MP4's other tracks further than a
-    // plain remux would. A sync on those tracks fixes that. The scratch
-    // files of encodes and conversions already hold the times of a plain
-    // remux. mkvmerge takes a sync in whole milliseconds, the nearest to
-    // the gap
-    let mut moved_ms = Vec::new();
-    for (source, probe) in probes.iter().enumerate().take(spec.extras.len() + 1) {
-        let read = || lowered.tracks.iter().filter(move |t| t.source == source);
-        if read().next().is_none() {
-            continue;
-        }
-
-        let plain = mkvmerge_move_nanos(spec, probe, source);
-        let actual = mkvmerge_move_nanos(&lowered, probe, source);
-        let ms = mkvmerge::nearest_signed_millis(plain.saturating_sub(actual));
-        if ms != 0 {
-            moved_ms.extend(read().map(|t| (t.track_ref(), ms)));
-        }
-    }
-
-    // mkvmerge is not asked for a track the output leaves out. Up to here
-    // a selection keeps its place in `lowered`
-    let mut asked = (spec.tracks.iter()).map(|kept| {
-        let probe = probes.get(kept.source);
-        let left_out = |probe| mux::left_out_of_the_output(spec, probe, kept.track_ref());
-        probe.and_then(left_out).is_none()
-    });
-    lowered.tracks.retain(|_| asked.next().unwrap_or(true));
-
-    Lowered {
-        spec: lowered,
-        probes,
-        scratch_matroska,
-        moved_ms,
-        timestamps,
-    }
-}
-
-/// The probe of a scratch file of `format`, as ffprobe names it, that holds
-/// `tracks`
-fn scratch_probe(format: &str, tracks: Vec<Track>) -> MediaInfo {
-    MediaInfo {
-        container: ContainerInfo {
-            format: Some(format.to_owned()),
-            ..ContainerInfo::default()
-        },
-        tracks,
-        attachments: Vec::new(),
-    }
-}
-
-/// Changes the probe of `video` to describe the track `encode` makes.
-/// The encoded track has the encoded size and no container crop. Its
-/// DefaultDuration is cleared. mkvmerge would count the track's times
-/// from 0 with it. It has no pose of its own: the encode refuses a picture
-/// its container turns. It has no display size from its container either.
-/// ffmpeg's encode states the shape of its pixels itself
-fn describe_as_encoded(video: &mut VideoTrack, encode: VideoEncode) {
-    let (shown_width, shown_height) = video.shown_size();
-    (video.width, video.height) = encode.picture_size(shown_width, shown_height);
-    video.cropping = None;
-    video.pose = None;
-    video.display_size = None;
-    if let Some(header) = &mut video.header {
-        header.default_duration = None;
-    }
-}
-
-/// The display size of the track `encode` makes of `video`. Its height is
-/// the encoded picture's. Its width shows the cropped picture in the shape
-/// of its pixels, in whole pixels. `None` for square pixels, or pixels of
-/// an unknown shape
-fn display_size_of_encode(video: &VideoTrack, encode: VideoEncode) -> Option<(u32, u32)> {
-    video.sample_aspect.filter(|pixel| pixel.num != pixel.den)?;
-    let aspect = display_aspect_of_encode(video, &encode)?;
-    let (shown_width, shown_height) = video.shown_size();
-    let (_, height) = encode.picture_size(shown_width, shown_height);
-
-    Some(((aspect * f64::from(height)).round() as u32, height))
-}
-
-/// Gives the header of `video` the light level of `hdr10`, where it holds
-/// none. A light level with one value known gives the other as 0, as the
-/// stream holds it. A value the header holds stays. mkvmerge's route passes
-/// the header on
-fn give_header_light_level(video: &mut VideoTrack, hdr10: Hdr10Info) {
-    let Some(light) = StaticHdr10::from(hdr10).light_level else {
-        return;
-    };
-
-    let header = video.header.get_or_insert_with(TrackHeader::default);
-    header.max_content_light.get_or_insert(light.max_cll.into());
-    header.max_frame_light.get_or_insert(light.max_fall.into());
-}
-
-/// Points the selection of `track` at `scratch_track`, the track of a
-/// scratch file that holds its converted or encoded stream. mkvmerge
-/// takes each kept track from the file and the track id its selection
-/// names, and the source file still holds the old stream. The selection
-/// keeps its place in the output's track order.
-///
-/// The UID is dropped, since the scratch track has a new one. Each `Keep`
-/// edit becomes the value of `kept` (`resolve`). Those are the source
-/// track's values, or the baseline of a derived track. The scratch file has
-/// no language, name or flags to keep. `container` is the file the source
-/// track is in.
-///
-/// Returns `false` when the spec keeps no such track
-fn point_selection_at_scratch(
-    lowered: &mut RemuxSpec,
-    track: TrackRef,
-    scratch_track: TrackRef,
-    kept: &TrackCommon,
-    container: &ContainerInfo,
-) -> bool {
-    let Some(selection) = lowered.track_mut(track) else {
-        return false;
-    };
-    selection.source = scratch_track.source;
-    selection.id = scratch_track.id;
-    selection.derived = scratch_track.derived;
-    selection.uid = None;
-    resolve(selection, kept, container);
-    let kind = selection.kind;
-
-    // mkvmerge looks a sync up by the track its selection names. The rest
-    // of the transform is done: the scratch file holds its result
-    let sync = lowered.transform(track).and_then(Intents::sync);
-    lowered.transforms.retain(|t| t.track != track);
-    if sync.is_some() {
-        lowered.transforms.push(TrackTransform {
-            track: scratch_track,
-            intents: Intents::of(kind).with_sync(sync),
-        });
-    }
-
-    true
-}
-
 /// Replaces each `Keep` edit of `selection` with the value of `kept`.
 /// `container` is the file the track is in. A bare stream has no flags, so
-/// the flags of its track stay `Keep`. mkvmerge then gives the track the
-/// flags it gives a bare stream's track in a plain remux
+/// the flags of its track stay `Keep`. The muxer gives the track the flags
+/// it gives a bare stream's track in a plain remux
+/// (`mux::default_unless_set`)
 pub(crate) fn resolve(
     selection: &mut TrackSelection,
     kept: &TrackCommon,
@@ -1882,9 +1380,8 @@ pub(crate) fn check(
 
 /// The disagreements between `video`, the AV1 track of an IVF file muxed
 /// into a container without an encode, and `source`, the IVF file's track
-/// (`keeps_av1_of_ivf`). mkvmerge numbers the frames of IVF at one rate,
-/// which may be the header's alone. The track's frame rate must be the
-/// source's. Its av1C must hold no RPU and no HDR10+
+/// (`keeps_av1_of_ivf`). The track's frame rate must be the source's. Its
+/// av1C must hold no RPU and no HDR10+
 pub(crate) fn muxed_ivf_check(source: &VideoTrack, video: &VideoTrack) -> Vec<Divergence> {
     let mut out: Vec<Divergence> = stale_av1c_check(video).into_iter().collect();
     if let (Some(expected), Some(actual)) = (source.frame_rate, video.frame_rate)
@@ -2034,13 +1531,9 @@ fn layers(d: &DoviInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::slice::from_ref;
-
     use super::*;
-    use crate::backends::mkvmerge;
-    use crate::probe::{Av1InBand, BitstreamInfo, HdrMetadataFile, TrackHeader};
-    use crate::spec::{ActiveArea, AudioCodec, AudioEncode, AudioIntents, Extraction, TrackSync};
+    use crate::probe::{Av1InBand, BitstreamInfo, Hdr10Info, HdrMetadataFile, Track};
+    use crate::spec::{ActiveArea, Extraction, TrackTransform};
     use crate::testing::{
         as_av1_track, audio, dolby_vision_7, hdr10, info, matroska_info, plan_context, video,
         wide_pq_dolby_vision,
@@ -2104,283 +1597,6 @@ mod tests {
         }];
         let probe = info(vec![audio(0), video(1)]);
         assert_eq!(chains(&spec, &plan_context(&probe)).len(), 1);
-    }
-
-    fn render(args: Vec<OsString>) -> String {
-        args.iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn lowering_moves_the_track_to_an_extra_that_declares_what_the_source_did() {
-        let mut probe = info(vec![video(0), audio(1)]);
-        let Track::Video(v) = &mut probe.tracks[0] else {
-            unreachable!()
-        };
-        v.common.language = Some("eng".to_owned());
-        v.common.language_ietf = Some("en".to_owned());
-        v.common.title = Some("Main".to_owned());
-        v.common.default = true;
-        v.header = Some(TrackHeader {
-            default_duration: Some(41_708_333),
-            color_primaries: Some(9),
-            color_transfer_characteristics: Some(16),
-            color_matrix_coefficients: Some(9),
-            color_range: Some(1),
-            chroma_siting: Some((1, 1)),
-            max_content_light: Some(1114),
-            max_frame_light: Some(109),
-            min_luminance: Some(0.005),
-            max_luminance: Some(4000.0),
-            chromaticity_coordinates: Some([(0.68, 0.32), (0.265, 0.69), (0.15, 0.06)]),
-            white_color_coordinates: Some((0.3127, 0.329)),
-        });
-        let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        let converted = [Converted {
-            track: TrackRef::input(0),
-            stream: PathBuf::from("out.mkv.remuxkit-tmp.0.hevc"),
-            format: StreamFormat::Raw,
-            timestamps: None,
-        }];
-
-        let Lowered {
-            spec: lowered,
-            probes,
-            scratch_matroska,
-            ..
-        } = lower(&spec, from_ref(&probe), &converted, &[]);
-        assert!(scratch_matroska.is_empty());
-        assert_eq!(
-            lowered.extras,
-            [PathBuf::from("out.mkv.remuxkit-tmp.0.hevc")]
-        );
-        let moved = &lowered.tracks[0];
-        assert_eq!((moved.source, moved.id, moved.uid), (1, 0, None));
-        assert_eq!(moved.language.as_deref(), Some("en"));
-        assert_eq!(moved.name, Edit::Set("Main".to_owned()));
-        assert_eq!((moved.default, moved.forced), (Some(true), Some(false)));
-        assert!(probes[1].container.is_hevc_stream());
-        insta::assert_snapshot!(
-            "lowered-with-header",
-            render(mkvmerge::args(&lowered, &probes, &[], &[], &[]))
-        );
-
-        // a source without a header has nothing to declare
-        let Track::Video(v) = &mut probe.tracks[0] else {
-            unreachable!()
-        };
-        v.header = None;
-        let lowered = lower(&spec, from_ref(&probe), &converted, &[]);
-        insta::assert_snapshot!(
-            "lowered-without-header",
-            render(mkvmerge::args(
-                &lowered.spec,
-                &lowered.probes,
-                &[],
-                &[],
-                &[]
-            ))
-        );
-    }
-
-    #[test]
-    fn lowering_leaves_the_edits_the_spec_already_has() {
-        let probe = info(vec![video(0)]);
-        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.tracks[0].forced = Some(true);
-        spec.tracks[0].language = Some("de".to_owned());
-        spec.tracks[0].name = Edit::Clear;
-        let converted = [Converted {
-            track: TrackRef::input(0),
-            stream: PathBuf::from("video.hevc"),
-            format: StreamFormat::Raw,
-            timestamps: None,
-        }];
-
-        let lowered = lower(&spec, from_ref(&probe), &converted, &[]).spec;
-        let moved = &lowered.tracks[0];
-        assert_eq!(moved.forced, Some(true));
-        assert_eq!(moved.language.as_deref(), Some("de"));
-        assert_eq!(moved.name, Edit::Clear);
-        // only what was left alone comes from the source
-        assert_eq!(moved.default, Some(false));
-    }
-
-    #[test]
-    fn lowering_leaves_the_flags_of_a_bare_streams_track_to_mkvmerge() {
-        // ffprobe gives a bare stream's track no flag, and mkvmerge gives it
-        // the default flag, as in a plain remux
-        let mut probe = info(vec![video(0)]);
-        let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        let converted = [Converted {
-            track: TrackRef::input(0),
-            stream: PathBuf::from("video.hevc"),
-            format: StreamFormat::Raw,
-            timestamps: None,
-        }];
-        for format in ["hevc", "ivf"] {
-            probe.container.format = Some(format.to_owned());
-            let lowered = lower(&spec, from_ref(&probe), &converted, &[]).spec;
-            let moved = &lowered.tracks[0];
-            let flags = TrackFlag::ALL.map(|flag| moved.flag(flag));
-            assert_eq!(flags, [None; 7], "{format}");
-        }
-    }
-
-    #[test]
-    fn lowering_resolves_a_derived_track_from_its_baseline() {
-        let mut probe = info(vec![video(0), audio(1)]);
-        let Track::Audio(a) = &mut probe.tracks[1] else {
-            unreachable!()
-        };
-        a.common.codec = "truehd".to_owned();
-        a.common.uid = Some(101);
-        a.common.language = Some("eng".to_owned());
-        a.common.title = Some("Main".to_owned());
-        a.common.default = true;
-        a.common.commentary = true;
-        a.channels = Some(8);
-        let ac3 = AudioEncode {
-            codec: AudioCodec::Ac3,
-            bitrate_kbps: Some(640),
-            downmix: None,
-        };
-        let derived = TrackRef::input(1).nth_derived(1);
-        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.keep_derived(derived, from_ref(&probe)).unwrap();
-        spec.transforms = vec![TrackTransform {
-            track: derived,
-            intents: Intents::Audio(AudioIntents {
-                encode: Some(ac3),
-                sync: None,
-            }),
-        }];
-        let scratch = encode::Scratch {
-            path: "out.mkv.remuxkit-tmp.0.mka".into(),
-            offset_micros: 0,
-            tracks: vec![(derived, Encode::Audio(ac3))],
-        };
-
-        let lowered = lower(&spec, from_ref(&probe), &[], from_ref(&scratch)).spec;
-        let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
-        assert_eq!(
-            places,
-            [TrackRef::input(0), TrackRef::input(1), TrackRef::new(1, 0)]
-        );
-        assert_eq!(lowered.tracks[1].uid, Some(101), "the source track stays");
-        assert!(lowered.transforms.is_empty());
-
-        // the language and the flags of the source track, without its
-        // default flag and its name
-        let made = &lowered.tracks[2];
-        assert_eq!(made.language.as_deref(), Some("eng"));
-        assert_eq!(made.commentary, Some(true));
-        assert_eq!(made.default, Some(false));
-        assert_eq!(made.name, Edit::Keep);
-    }
-
-    #[test]
-    fn lowering_moves_the_encoded_tracks_of_a_source_into_its_scratch() {
-        let mut probe = info(vec![video(0), audio(1), audio(2)]);
-        for (id, codec, channels) in [(1, "truehd", 8), (2, "eac3", 6)] {
-            let Track::Audio(a) = &mut probe.tracks[id] else {
-                unreachable!()
-            };
-            a.common.codec = codec.to_owned();
-            a.common.uid = Some(100 + id as u64);
-            a.common.language = Some("eng".to_owned());
-            a.common.title = Some("Main".to_owned());
-            a.common.default = id == 1;
-            a.channels = Some(channels);
-        }
-        let encode = |codec, bitrate_kbps| AudioEncode {
-            codec,
-            bitrate_kbps,
-            downmix: None,
-        };
-        let (ac3, flac) = (
-            encode(AudioCodec::Ac3, Some(640)),
-            encode(AudioCodec::Flac, None),
-        );
-        let sync = TrackSync {
-            shift_ms: -80,
-            stretch: None,
-        };
-        let encoding = |id, encode, sync| TrackTransform {
-            track: TrackRef::input(id),
-            intents: Intents::Audio(AudioIntents {
-                encode: Some(encode),
-                sync,
-            }),
-        };
-
-        // the E-AC-3 ahead of the TrueHD, as the scratch has them
-        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.select_tracks(&[0, 2, 1].map(TrackRef::input)).unwrap();
-        spec.tracks[2].name = Edit::Clear;
-        spec.transforms = vec![encoding(1, ac3, Some(sync)), encoding(2, flac, None)];
-        let scratch = encode::Scratch {
-            path: "out.mkv.remuxkit-tmp.0.mka".into(),
-            offset_micros: 0,
-            tracks: vec![
-                (TrackRef::input(2), Encode::Audio(flac)),
-                (TrackRef::input(1), Encode::Audio(ac3)),
-            ],
-        };
-
-        let Lowered {
-            spec: lowered,
-            probes,
-            scratch_matroska,
-            ..
-        } = lower(&spec, from_ref(&probe), &[], from_ref(&scratch));
-        assert_eq!(lowered.extras, from_ref(&scratch.path));
-        assert_eq!(scratch_matroska, [1]);
-        let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
-        let scratch_track = |id| TrackRef::new(1, id);
-        assert_eq!(
-            places,
-            [TrackRef::input(0), scratch_track(0), scratch_track(1)]
-        );
-
-        // ffmpeg writes no language, name or flag, so each comes from the
-        // source track or the spec
-        let (eac3, truehd) = (&lowered.tracks[1], &lowered.tracks[2]);
-        assert_eq!((eac3.uid, truehd.uid), (None, None));
-        assert_eq!(eac3.language.as_deref(), Some("eng"));
-        assert_eq!(eac3.name, Edit::Set("Main".to_owned()));
-        assert_eq!((eac3.default, truehd.default), (Some(false), Some(true)));
-        assert_eq!(truehd.name, Edit::Clear);
-
-        // the sync alone moves with its track, for mkvmerge to apply
-        assert_eq!(
-            lowered.transforms,
-            [TrackTransform {
-                track: scratch_track(1),
-                intents: Intents::Audio(AudioIntents {
-                    encode: None,
-                    sync: Some(sync),
-                }),
-            }]
-        );
-
-        // the scratch is probed as what the encodes make
-        let made: Vec<_> = probes[1]
-            .tracks
-            .iter()
-            .map(|t| match t {
-                Track::Audio(a) => (a.common.index, a.common.codec.as_str(), a.channels),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(made, [(0, "flac", Some(6)), (1, "ac3", Some(6))]);
-        assert_eq!(
-            probes[1].audio(1).unwrap().common.codec_id.as_deref(),
-            Some("A_AC3")
-        );
-        assert!(probes[1].container.is_matroska());
     }
 
     /// The lines of `check` on a bare stream whose RPU is `rpu`
@@ -2564,8 +1780,8 @@ mod tests {
     /// remuxkit's copy and its muxer write an HEVC track's record with the
     /// compatibility id of the colour the probe gives the track. A source
     /// whose record says id 2 under a colour of PQ comes out with id 1, and
-    /// verify expects 1 of it. Where mkvmerge writes the record, verify
-    /// expects the id the source's record gives
+    /// verify expects 1 of it. Where remuxkit does not write the record,
+    /// verify expects the id the source's record gives
     #[test]
     fn a_record_remuxkit_writes_is_expected_with_the_id_of_the_tracks_colour() {
         // BT.2020 and PQ

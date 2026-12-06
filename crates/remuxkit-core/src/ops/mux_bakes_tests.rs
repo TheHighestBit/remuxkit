@@ -120,13 +120,11 @@ fn route(spec: &RemuxSpec, probes: &[MediaInfo]) -> String {
         return format!("refused: {}", errors.join("; "));
     }
 
-    let graph = super::compile(spec, &context, super::graph::anchor(spec));
+    let graph = super::compile(spec, &context, super::graph::anchor(spec)).unwrap();
     let order = graph.order().unwrap();
+    // a bake writes the times of its frames to the nanosecond
     let times = order.iter().filter_map(|&ix| match &graph[ix].step {
-        Step::Bake(bake) => Some(match bake.frame_duration {
-            Some(_) => "times on frame grids",
-            None => "times to the nanosecond",
-        }),
+        Step::Bake(_) => Some("times to the nanosecond"),
         _ => None,
     });
 
@@ -463,7 +461,7 @@ fn a_kept_bake_is_a_source_of_the_mux_after_the_files_and_the_encodes() {
         (Path::new("in.mkv"), Some(1))
     );
     assert_eq!(bake.timestamps, PathBuf::from(times));
-    assert_eq!((bake.frame_duration, bake.moved_nanos), (None, 0));
+    assert_eq!(bake.moved_nanos, 0);
     let order = graph.order().unwrap();
     assert_eq!(graph[order[1]].reads, paths(&["in.mkv", stream, times]));
 }
@@ -706,9 +704,7 @@ fn verify_expects_the_baked_track_of_an_mp4_at_the_muxs_move() {
 }
 
 /// Verify expects the baked track under its track's UID, which the plan
-/// gives it, and the Dolby Vision record remuxkit writes. Where mkvmerge
-/// writes the job, the plan gives the track no UID, and the record is
-/// mkvmerge's
+/// gives it, and the Dolby Vision record remuxkit writes
 #[test]
 fn verify_expects_a_baked_track_under_its_tracks_uid_with_remuxkits_record() {
     let probe = film();
@@ -728,12 +724,6 @@ fn verify_expects_a_baked_track_under_its_tracks_uid_with_remuxkits_record() {
     assert_eq!(uids(&output), []);
     output.tracks[0].common_mut().unwrap().uid = Some(7);
     assert_eq!(uids(&output), [(Some(0), "101".to_owned())]);
-
-    let unnumbered = beside_an_unnumbered_track(&probe);
-    let spec = baking(&unnumbered, DvTarget::Profile81, None);
-    let graph = compiled(&spec, &unnumbered);
-    assert_eq!(planned_of(&graph), []);
-    assert!(!record_by_remuxkit(&spec, from_ref(&unnumbered), VIDEO));
 }
 
 /// The UIDs the plan of `graph` gives the tracks of its output, `out.mkv`
@@ -804,7 +794,7 @@ fn the_mux_after_a_bake_is_titled_as_the_mux_after_an_encode() {
             files: read_hdr_metadata_files(spec),
             ..context_of(probes)
         };
-        let graph = super::compile(spec, &context, super::graph::anchor(spec));
+        let graph = super::compile(spec, &context, super::graph::anchor(spec)).unwrap();
         let mux = graph.order().unwrap().into_iter().find_map(|ix| {
             let step = &graph[ix].step;
             matches!(step, Step::Mux(_)).then(|| (step.info(), super::graph::step_label(step)))
@@ -903,7 +893,7 @@ fn two_bakes_are_read_in_the_order_of_their_tracks() {
     spec.transforms.insert(0, baked_extra);
     let probes = [probe, extra];
     let context = context_of(&probes);
-    let graph = super::compile(&spec, &context, super::graph::anchor(&spec));
+    let graph = super::compile(&spec, &context, super::graph::anchor(&spec)).unwrap();
     let carried = "encode (remuxkit, dolby_vision)";
     assert_eq!(steps(&graph), ["bake (ffmpeg)", "bake (ffmpeg)", carried]);
 
@@ -947,7 +937,7 @@ fn a_bake_on_a_gpu_asks_the_mux_for_no_gpu_encoder() {
     let probes = [probe, second_film];
     assert!(mux::muxes(&spec, &probes));
     let context = context_of(&probes);
-    let graph = super::compile(&spec, &context, super::graph::anchor(&spec));
+    let graph = super::compile(&spec, &context, super::graph::anchor(&spec)).unwrap();
     let mux = the_mux(&graph);
     let fed: Vec<(usize, u64)> = (mux.encodings())
         .map(|encoding| (encoding.fed_source, encoding.fed_number))

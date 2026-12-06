@@ -202,7 +202,7 @@ pub enum JobUpdate {
 
 impl App {
     pub fn boot() -> (App, Task<Message>) {
-        let mut app = App::new(Tools::discover());
+        let mut app = App::new(Tools::default());
         let check = {
             let tools = app.tools.clone();
             Task::perform(async move { tools.verify().await }, |r| {

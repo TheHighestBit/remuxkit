@@ -32,10 +32,10 @@ use super::{
     plural, require_rpus, sei, sps, summary_warnings, t35,
 };
 use crate::backends::ffmpeg::leading_frames_warning;
-use crate::backends::mkvmerge::{nearest_millis, nearest_signed_millis};
 use crate::gpu_stream::{GpuStreamPatch, SpsColour};
 use crate::mp4::millis_of_nearest_tick;
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, VideoCodec};
+use crate::time_rounding::{nearest_millis, nearest_signed_millis};
 
 pub(crate) use gpu_stream_pass::{GpuStreamPass, patch_gpu_stream};
 pub(crate) use scratch::carry;
@@ -60,9 +60,6 @@ pub(crate) struct Carry {
     pub(crate) source_codec: VideoCodec,
     /// How a message names the track: `video #0`
     pub(crate) name: String,
-    /// The nanoseconds one frame of the source track lasts. `None` when
-    /// the track declares no frame rate
-    pub(crate) frame_duration: Option<u64>,
     /// The source track's frame rate, as a numerator and a denominator. An
     /// IVF output counts its frames' times in it when the frames lie on its
     /// steps. `None` when the track declares none
@@ -72,24 +69,16 @@ pub(crate) struct Carry {
     /// the frames over
     pub(crate) encoded: Option<(PathBuf, u64)>,
     /// Where the encode put the source file's start, in nanoseconds, for a
-    /// carry that reads a scratch file: the file's start, moved as
-    /// mkvmerge moves the file's tracks. It may be below 0. 0 in the mux
-    /// and in the copy, whose feeds keep the source's times
+    /// carry that reads a scratch file: the file's start, moved as the
+    /// output moves the file's tracks. It may be below 0. 0 in the mux and
+    /// in the copy, whose feeds keep the source's times
     pub(crate) file_start: i64,
     /// The stream written. `None` in the mux and in the copy
     pub(crate) output: Option<PathBuf>,
     /// How the carried frames are stored. In the mux and in the copy they
-    /// go into the Matroska output. Outside them, a Matroska stream is a
-    /// copy of the encode's scratch file with the encoded track alone
+    /// go into the Matroska output. Outside them, an HEVC stream is bare,
+    /// and an AV1 stream is IVF
     pub(crate) output_format: StreamFormat,
-    /// The file of the written frames' times, for mkvmerge. `None` in the
-    /// mux and in the copy, and when mkvmerge does not read the stream
-    /// written
-    pub(crate) timestamps: Option<PathBuf>,
-    /// The encoded track's own extraction, written as IVF beside a Matroska
-    /// copy of the encode. It is the IVF the carry writes of the track
-    /// extracted alone. `None` without such a copy
-    pub(crate) extraction: Option<PathBuf>,
     /// How the RPUs are converted on the way. `None` writes them as they
     /// are
     pub(crate) dolby_vision: Option<DolbyVision>,
@@ -97,8 +86,7 @@ pub(crate) struct Carry {
     /// The codec of the encoded frames
     pub(crate) codec: VideoCodec,
     /// The block addition mappings of the encoded track: the Dolby Vision
-    /// record of the RPUs the carry writes. mkvmerge makes the record of a
-    /// bare HEVC stream itself
+    /// record of the RPUs the carry writes
     pub(crate) mappings: Vec<BlockAdditionMapping>,
     /// Whether the carry only adds metadata the source track lacks: RPUs
     /// to a track without them, or HDR10+ to one without it
@@ -125,7 +113,7 @@ pub(crate) struct Carry {
 pub(crate) struct Mp4SourceClock {
     /// The nanoseconds added to the times of the track's blocks after its
     /// edit list. It is the job's move of the file's tracks, so the frames
-    /// are written where mkvmerge puts its own copy of the track. It is
+    /// are written where the output puts its copy of the track. It is
     /// longer when that move leaves a block before 0
     pub(crate) moved_nanos: i64,
     /// The file's start as ffprobe gives it, in whole microseconds. ffmpeg's
@@ -834,16 +822,6 @@ fn write_with_sps_colour<W: UnitWriter>(
     match colour.filter(|_| is_sps) {
         Some(colour) => out.nal(&sps::with_colour(nal, colour)?),
         None => out.nal(nal),
-    }
-}
-
-/// Fails for a bare stream of `frames` frames that mkvmerge cannot read.
-/// `for_mkvmerge` says whether the stream goes to mkvmerge. mkvmerge does
-/// not recognise a stream of one frame
-fn require_mkvmerge_readable(frames: u64, for_mkvmerge: bool) -> Result<(), Failure> {
-    match (frames, for_mkvmerge) {
-        (1, true) => Err(failed("mkvmerge cannot read a stream of one frame")),
-        _ => Ok(()),
     }
 }
 

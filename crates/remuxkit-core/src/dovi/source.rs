@@ -180,7 +180,6 @@ impl Source<'_> {
 pub(crate) struct Av1Source<'m> {
     pub(super) demuxed: Demuxed<'m>,
     pub(super) number: u64,
-    pub(super) uid: u64,
     /// The track's av1C
     pub(super) av1c: Vec<u8>,
     /// The track's width and height in pixels. `None` when its entry has
@@ -212,7 +211,7 @@ impl Av1Source<'static> {
         track: Option<u64>,
     ) -> Result<Av1Source<'static>, Failure> {
         let entry = demuxer.picked_entry(track, VideoCodec::Av1)?;
-        let (number, uid) = (entry.track_number().get(), entry.track_uid().get());
+        let number = entry.track_number().get();
         let av1c = entry.codec_private().ok_or_else(no_codec_private)?.to_vec();
         let picture_size =
             (entry.video()).map(|video| (video.pixel_width().get(), video.pixel_height().get()));
@@ -220,7 +219,6 @@ impl Av1Source<'static> {
         Ok(Av1Source {
             demuxed: Demuxed::Matroska(Box::new(demuxer)),
             number,
-            uid,
             av1c,
             picture_size,
         })
@@ -242,12 +240,6 @@ impl Av1Source<'_> {
     /// track_ID
     pub(crate) fn track_number(&self) -> u64 {
         self.number
-    }
-
-    /// The UID of the picked track. An MP4 track's is its track_ID, as the
-    /// reader's TrackEntry of it holds
-    pub(crate) fn track_uid(&self) -> u64 {
-        self.uid
     }
 
     /// The picked track's av1C

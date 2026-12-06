@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use muxkit::MatroskaFile;
 
-use super::mkvmerge_move_tests::video_edit_from_media_start;
 use super::mp4_pass_tests::VIDEO;
+use super::output_move_tests::video_edit_from_media_start;
 use super::tests::{run_clean, whole_job_tools};
 use super::video_encode_tests::{
     assert_carried_synthetic_metadata, assert_record_10_1, flac_audio,
@@ -199,18 +199,16 @@ fn loss_causes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<MetadataLossCause> {
     causes.collect()
 }
 
-/// Runs with mkvmerge in tools/. The encode of each shape of MP4 runs as
-/// the plan runs it: the mux feeds the video to its encode as remuxkit's
-/// MP4 reader reads it, so the carry's refusals of an edit list's shape do
-/// not stand. The encode holds the frames of the plain remux of the video,
-/// at their times, and every encoded frame takes its source frame's RPU
-/// and HDR10+: those read out of the output are the plain remux's, byte for
-/// byte. No warning speaks of a loss, and every job verifies clean
+/// The encode of each shape of MP4 runs as the plan runs it: the mux feeds
+/// the video to its encode as remuxkit's MP4 reader reads it, so the
+/// carry's refusals of an edit list's shape do not stand. The encode holds
+/// the frames of the plain remux of the video, at their times, and every
+/// encoded frame takes its source frame's RPU and HDR10+: those read out of
+/// the output are the plain remux's, byte for byte. No warning speaks of a
+/// loss, and every job verifies clean
 #[tokio::test]
 async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_each_shape() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     // large enough for SVT-AV1, and PQ, which HDR10+ in AV1 asks for
     write_real_source(&tools.ffmpeg, dir.path(), &["scale=256:144", PQ_COLOUR]);
@@ -283,13 +281,11 @@ async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_e
     assert_carried_synthetic_metadata(&output);
 }
 
-/// Runs with mkvmerge in tools/. The carry reads an AV1 track of an MP4
-/// out of the file, and writes its RPUs and its HDR10+ into an HEVC encode
+/// The carry reads an AV1 track of an MP4 out of the file, and writes its
+/// RPUs and its HDR10+ into an HEVC encode
 #[tokio::test]
 async fn an_hevc_encode_of_an_av1_mp4_carries_its_metadata() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let mp4 = copied_into_mp4(dir.path(), "av1.mp4", &source.matroska);
@@ -309,21 +305,18 @@ async fn an_hevc_encode_of_an_av1_mp4_carries_its_metadata() {
     assert!(carried == sources, "the source's metadata");
 }
 
-/// Runs with mkvmerge in tools/. A video whose composition offsets go below
-/// 0, without an edit list, starts a frame before 0. A job that keeps the
-/// AAC beside it and extracts the video's encode alone moves the file by
-/// the AAC, which leaves the video before 0. The carry moves it on to 0,
-/// and every frame of the extracted encode takes its source frame's
-/// metadata.
+/// A video whose composition offsets go below 0, without an edit list,
+/// starts a frame before 0. A job that keeps the AAC beside it and extracts
+/// the video's encode alone moves the file by the AAC, which leaves the
+/// video before 0. The carry moves it on to 0, and every frame of the
+/// extracted encode takes its source frame's metadata.
 ///
 /// The AAC's encode to FLAC starts where the AAC does. ffmpeg's Matroska
 /// muxer moves every track of a file whose first frame lies before 0. The
 /// video's encode has a scratch file of its own, which starts at 0
 #[tokio::test]
 async fn the_encode_of_an_mp4_video_before_0_is_carried_into_its_extraction() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     write_real_source(&tools.ffmpeg, dir.path(), &[]);
     let read = |name: &str| fs::read(dir.path().join(name)).unwrap();
@@ -360,11 +353,11 @@ async fn the_encode_of_an_mp4_video_before_0_is_carried_into_its_extraction() {
     assert_eq!(flac_start, Some(0.0), "the FLAC starts where the AAC does");
 }
 
-/// Runs with mkvmerge in tools/. An MP4 holds the video of the synthetic
-/// Dolby Vision source twice. The first copy's edit list starts its media
-/// at 0, before its first shown frame. ffmpeg reads that frame at 0, and
-/// mkvmerge two frames in, so the reader refuses it the carry. The second
-/// copy has no edit list, and starts two frames in for both.
+/// An MP4 holds the video of the synthetic Dolby Vision source twice. The
+/// first copy's edit list starts its media at 0, before its first shown
+/// frame. ffmpeg reads that frame at 0, and mkvmerge two frames in, so the
+/// reader refuses it the carry. The second copy has no edit list, and
+/// starts two frames in for both.
 ///
 /// The job's move starts both videos at 0, and their encodes share a
 /// scratch file. Each encode starts at 0 there. ffmpeg's Matroska muxer
@@ -373,9 +366,7 @@ async fn the_encode_of_an_mp4_video_before_0_is_carried_into_its_extraction() {
 /// second takes its source frame's RPU and HDR10+
 #[tokio::test]
 async fn a_carry_pairs_its_frames_beside_a_video_edited_from_its_media_start() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     write_real_source(&tools.ffmpeg, dir.path(), &[]);
     let read = |name: &str| fs::read(dir.path().join(name)).unwrap();

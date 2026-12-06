@@ -10,7 +10,6 @@ use super::MuxError;
 use super::listed_times::{ListedTimes, whole_frames_or_apart};
 use super::one_track::OneTrackFile;
 use super::vpx_frame_headers::{KeyFrameFacts, VpxCodec, vp9_codec_private};
-use crate::backends::mkvmerge::nearest_millis;
 use crate::dovi::{
     AV1C_MARKER_AND_VERSION, Failure, IvfHeader, IvfReader, OBU_FRAME, OBU_FRAME_HEADER,
     OBU_METADATA, OBU_REDUNDANT_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, ObuBuf,
@@ -18,6 +17,7 @@ use crate::dovi::{
     av1c_without_dynamic_metadata, header_len, obus, sequence_facts, write_leb128,
 };
 use crate::probe::Tier;
+use crate::time_rounding::nearest_millis;
 use crate::watched::{Watch, Watched};
 
 /// The bytes the read of the file buffers. A unit of a UHD keyframe takes
@@ -525,7 +525,7 @@ pub(crate) fn ivf_frame_follows(time: u64, shown: bool, ahead: u64, ahead_shown:
     time > ahead || (time == ahead && !(shown && ahead_shown))
 }
 
-/// The time `nanos` at its nearest millisecond, where today's route writes
+/// The time `nanos` at its nearest millisecond, where mkvmerge writes
 /// a frame of an IVF file. mkvmerge writes a track of pictures in
 /// milliseconds, and counts the Segment's Duration from those times. The
 /// muxer counts the Duration from the times it is given
@@ -775,7 +775,7 @@ fn av1c_fields(facts: &SequenceFacts) -> [u8; 4] {
     ]
 }
 
-/// The data of the TrackEntry of the track of an IVF file, as today's route
+/// The data of the TrackEntry of the track of an IVF file, as mkvmerge
 /// writes it: the number 1, the type, the language, `codec_id`,
 /// `codec_private`, the DefaultDuration `frame_nanos`, and the Video master
 /// of a picture of `size`. The plan gives the track its UID.

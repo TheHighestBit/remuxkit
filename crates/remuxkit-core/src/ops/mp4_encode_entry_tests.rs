@@ -54,16 +54,14 @@ fn flac() -> Intents {
     })
 }
 
-/// Runs with MKVToolNix in tools/. ffmpeg's QuickTime file states the
-/// languages of its tracks in Macintosh codes, which remuxkit's MP4 reader
-/// does not read. The probe reads English. An encode of the sound states
-/// the probe's language, as every track of an MP4 file does whose entry
-/// states none, and the job verifies clean
+/// ffmpeg's QuickTime file states the languages of its tracks in Macintosh
+/// codes, which remuxkit's MP4 reader does not read. The probe reads
+/// English. An encode of the sound states the probe's language, as every
+/// track of an MP4 file does whose entry states none, and the job verifies
+/// clean
 #[tokio::test]
 async fn an_encode_of_a_quicktime_tracks_sound_states_the_language_the_probe_reads() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let tone = ["-f", "lavfi", "-i", "sine=duration=2", "-c:a", "aac"];
     let english = ["-metadata:s:a:0", "language=eng"];
@@ -79,17 +77,14 @@ async fn an_encode_of_a_quicktime_tracks_sound_states_the_language_the_probe_rea
     assert_eq!(language.as_deref(), Some("eng"));
 }
 
-/// Runs with MKVToolNix in tools/. A QuickTime file's picture of 320 by
-/// 240 is shown at 16:9 by its `pasp`. ffmpeg writes its `tkhd` at the
-/// pixel size for HEVC. The MP4 reader's entry then holds the display size
-/// the `pasp` gives, 426.67, so 427, by 240. The encode keeps that size,
-/// which shows the picture at 16:9 to within a pixel, and the job verifies
-/// clean
+/// A QuickTime file's picture of 320 by 240 is shown at 16:9 by its `pasp`.
+/// ffmpeg writes its `tkhd` at the pixel size for HEVC. The MP4 reader's
+/// entry then holds the display size the `pasp` gives, 426.67, so 427, by
+/// 240. The encode keeps that size, which shows the picture at 16:9 to
+/// within a pixel, and the job verifies clean
 #[tokio::test]
 async fn an_encode_of_a_quicktime_picture_is_shown_at_the_aspect_of_its_pasp() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let picture = [
         "-f",
@@ -140,14 +135,11 @@ async fn an_encode_of_a_quicktime_picture_is_shown_at_the_aspect_of_its_pasp() {
     assert_eq!(shown, (Some(427), Some(240), None));
 }
 
-/// Runs with MKVToolNix in tools/. ffmpeg's MP4 file of two sounds
-/// disables the second. An encode of that sound keeps it disabled, as the
-/// plain remux of the file keeps it
+/// ffmpeg's MP4 file of two sounds disables the second. An encode of that
+/// sound keeps it disabled, as the plain remux of the file keeps it
 #[tokio::test]
 async fn an_encode_of_a_disabled_mp4_track_is_disabled_as_its_plain_remux() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let tones = [
         "-f",

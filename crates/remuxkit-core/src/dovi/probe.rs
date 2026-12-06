@@ -495,7 +495,7 @@ mod tests {
     /// The synthetic AV1 source probes as Dolby Vision 10.1 in Matroska, by
     /// its record. Its IVF has no record, and a bare stream needs none. Both
     /// files have the first frame's RPU attached. Their first frame has
-    /// HDR10+, an RPU and static HDR10 metadata. mkvmerge reads both
+    /// HDR10+, an RPU and static HDR10 metadata
     #[test]
     fn the_synthetic_av1_source_probes_with_its_first_rpu_in_matroska_and_in_ivf() {
         let dir = tempfile::tempdir().unwrap();
@@ -518,7 +518,6 @@ mod tests {
             let max_cll = video.hdr10.as_ref().and_then(|hdr10| hdr10.max_cll);
             assert_eq!(max_cll, Some(1000), "{format:?}");
             assert_eq!(video.mismatches(&info.container), [], "{format:?}");
-            assert_eq!(info.container.mkvmerge_reads, Some(true), "{format:?}");
         }
     }
 }

@@ -5,7 +5,7 @@ use super::super::ivf::IvfReader;
 use super::super::obu::static_hdr10_obus;
 use super::super::obu_static_hdr10_tests::assert_static_hdr10_in_key_units;
 use super::super::obu_tests::{av1c, delimiter, hidden, sequence_header, shown, unit};
-use super::carry_tests::{ENCODERS_LIGHT_LEVEL, gpu_stream_pass, times_in};
+use super::carry_tests::{ENCODERS_LIGHT_LEVEL, gpu_stream_pass};
 use super::*;
 use crate::fel::frame_times::write_frame_times;
 use crate::mux::{IvfFile, Source};
@@ -63,8 +63,6 @@ fn the_static_values_go_alone_into_an_av1_encode_that_carries_nothing_dynamic() 
     }
 
     assert_eq!(frames, expected);
-    let times = times_in(pass.timestamps.as_ref().unwrap());
-    assert_eq!(times, ["42", "83", "125", "167"]);
 }
 
 /// libsvtav1 encodes a picture without static HDR10 metadata, as a GPU's
@@ -83,8 +81,7 @@ fn the_static_values_go_into_a_muxed_av1_encode_written_as_ivf() {
     let times: Vec<u64> = (frames.clone())
         .map(|frame| frame * 1_001_000_000_000 / 24_000)
         .collect();
-    let frame_duration = Some(41_708_333);
-    write_frame_times(&at("bake.txt"), &times, frame_duration).unwrap();
+    write_frame_times(&at("bake.txt"), &times).unwrap();
     let timed = IvfFile {
         path: plain,
         frame_rate: IVF_FRAME_RATE,
@@ -97,7 +94,6 @@ fn the_static_values_go_into_a_muxed_av1_encode_written_as_ivf() {
         encoded: (at("muxed.mkv"), 1),
         output: at("written.ivf"),
         codec: VideoCodec::Av1,
-        frame_duration,
         frame_rate: IVF_FRAME_RATE,
         ..gpu_stream_pass(&dir)
     };

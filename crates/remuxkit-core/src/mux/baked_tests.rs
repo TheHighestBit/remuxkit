@@ -59,7 +59,7 @@ pub(super) fn baked_stream(dir: &Path, name: &str, filters: &[&str]) -> PathBuf 
 /// The times file `name` in `dir` that lists `times`, in nanoseconds
 pub(super) fn times_file(dir: &Path, name: &str, times: &[u64]) -> PathBuf {
     let path = dir.join(name);
-    write_frame_times(&path, times, None).unwrap();
+    write_frame_times(&path, times).unwrap();
 
     path
 }

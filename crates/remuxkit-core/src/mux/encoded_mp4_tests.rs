@@ -242,7 +242,6 @@ pub(super) fn fed_carry(dir: &TempDir, file: &Path, number: u64) -> Carry {
         encoded: None,
         output: None,
         output_format: StreamFormat::Matroska,
-        timestamps: None,
         ..plain_carry(dir)
     }
 }

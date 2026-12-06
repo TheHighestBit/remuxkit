@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::Step;
 use super::av1_carry_tests::{extracted_metadata, fast_encode};
 use super::bake::baked_hdr10;
-use super::bake_job_tests::{assert_rpus_at_8_1, rewritten_for_mkvmerge, with_static_hdr10};
+use super::bake_job_tests::{assert_rpus_at_8_1, rewritten_by_ffmpeg, with_static_hdr10};
 use super::tests::{TestCtx, av1_source_with_tone, beside_a_tone, dolby_vision_source_with_tone};
 use super::video_encode_tests::{
     assert_carried_synthetic_metadata, assert_record_8_1, assert_record_10_1, with_the_audio_synced,
@@ -346,7 +346,7 @@ fn gpu_a_profile_7_source_is_baked_on_each_gpu_encoder() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = gpu_test_runtime();
     let written = DualLayerSource::write_sized(&tools.ffmpeg, dir.path(), TRIAL_SIZE);
-    let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
+    let source = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
     let probe = runtime
         .block_on(probe::probe_with(&tools, &source))
         .unwrap();
@@ -455,7 +455,7 @@ fn gpu_a_profile_7_source_is_baked_into_av1_on_each_gpu_encoder() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = gpu_test_runtime();
     let written = DualLayerSource::write_sized(&tools.ffmpeg, dir.path(), TRIAL_SIZE);
-    let rewritten = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
+    let rewritten = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
     let source = with_static_hdr10(&rewritten);
     let probe = runtime
         .block_on(probe::probe_with(&tools, &source))

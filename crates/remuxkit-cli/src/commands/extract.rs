@@ -432,7 +432,7 @@ mod tests {
         // zlib, then bzlib
         let mut probe = info(vec![video(0), subtitle_of(1, 0), subtitle_of(2, 1)]);
         probe.container.format = Some("matroska,webm".to_owned());
-        remuxkit_core::testing::number_as_mkvmerge(&mut probe);
+        remuxkit_core::testing::give_tracks_numbers_and_uids(&mut probe);
         let mut opts = extract_opts();
         opts.kind = vec![Kind::Subtitle];
 

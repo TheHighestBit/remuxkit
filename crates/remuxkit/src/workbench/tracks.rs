@@ -44,7 +44,7 @@ pub(super) fn tracks<'a>(
     let mut audio = Rows::default();
     let mut subtitles = Rows::default();
     let mut other = Rows::default();
-    // `r` is the row's ref, and `None` for a track mkvmerge cannot select.
+    // `r` is the row's ref, and `None` for a track a job cannot select.
     // For a derived row, `track` is the probed track it is derived from
     let mut place = |r: Option<TrackRef>, track: &'a Track| {
         let source = r.map_or(0, |r| r.source);
@@ -182,7 +182,7 @@ pub(super) fn tracks<'a>(
 }
 
 /// How many bytes `track` takes in the output. `r` is its ref, and `None`
-/// for a track mkvmerge cannot select. A derived track and an encoded
+/// for a track a job cannot select. A derived track and an encoded
 /// video track are as big as their encodes are estimated to be. `None`
 /// when that is not known
 pub(super) fn output_bytes(
@@ -288,7 +288,7 @@ impl<'a> Rows<'a> {
 /// What a class's rows hold, for its group row's buttons and keys
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ClassCounts {
-    /// The rows mkvmerge can select
+    /// The rows a job can select
     pub(super) selectable: usize,
     pub(super) kept: usize,
     /// The kept rows that can be excluded. A derived row is excluded only
@@ -326,7 +326,7 @@ pub(super) fn class_counts(edits: &Edits, sources: &[MediaInfo], kind: TrackKind
 }
 
 /// A class of tracks under its group row. `class` brings the `+`, the
-/// keep-all and exclude-all buttons and the picks for the classes mkvmerge
+/// keep-all and exclude-all buttons and the picks for the classes a job
 /// can select, with what the class's rows hold. `gear` is the class's
 /// PROCESSING
 fn section<'a>(

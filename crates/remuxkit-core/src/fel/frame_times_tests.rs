@@ -48,37 +48,14 @@ fn the_exact_times_the_writer_writes_read_back_to_the_nanosecond() {
         (1 << 53) + 999_999,
         u64::MAX,
     ];
-    write_frame_times(&path, &awkward, None).unwrap();
+    write_frame_times(&path, &awkward).unwrap();
     assert_eq!(read_frame_times(&path).unwrap(), awkward);
 
     let film: Vec<u64> = (0..5000u64)
         .map(|frame| (frame * 1_001_000_000_000 + 12_000) / 24_000)
         .collect();
-    write_frame_times(&path, &film, None).unwrap();
+    write_frame_times(&path, &film).unwrap();
     assert_eq!(read_frame_times(&path).unwrap(), film);
-}
-
-/// On a frame grid the writer moves each time within its own millisecond
-/// and puts the frames one frame apart. The read gives those times: 5,000
-/// frames at 24000/1001 frames a second, from 1 s, in whole milliseconds,
-/// read back each in its own millisecond and each a frame after the one
-/// ahead of it
-#[test]
-fn the_times_the_writer_puts_on_a_frame_grid_read_back_in_their_milliseconds() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("times.txt");
-    let millis: Vec<u64> = (0..5000u64)
-        .map(|frame| 1000 + (frame * 1_001_000 + 12_000) / 24_000)
-        .collect();
-    let given: Vec<u64> = millis.iter().map(|millis| millis * 1_000_000).collect();
-    write_frame_times(&path, &given, Some(FRAME_NANOS)).unwrap();
-
-    let read = read_frame_times(&path).unwrap();
-    let in_millis: Vec<u64> = (read.iter())
-        .map(|nanos| (nanos + 500_000) / 1_000_000)
-        .collect();
-    assert_eq!(in_millis, millis);
-    assert!(read.windows(2).all(|pair| pair[1] - pair[0] == FRAME_NANOS));
 }
 
 /// A file of the documented form: its header, then a time in milliseconds

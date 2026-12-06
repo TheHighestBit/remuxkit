@@ -12,10 +12,10 @@ use super::bake_tests::{
     BAKED_AND_CARRIED, compiled, edit_video_intents, steps, the_bake, the_mux,
 };
 use super::graph::anchor;
-use super::mkvmerge_move::output_move_nanos;
 use super::mp4_bake_tests::baking_mp4;
 use super::mux;
 use super::mux_bakes_tests::context_of;
+use super::output_move::output_move_nanos;
 use super::tests::{run_clean, whole_job_tools};
 use super::video_encode_tests::flac_audio;
 use crate::fel::compose_track_tests::{DualLayerSource, ElParameterSets};
@@ -37,18 +37,15 @@ fn moved_by_the_mux(mux: &Mux, path: &Path) -> i64 {
     mp4_move(&movie, path, &numbers).unwrap().nanos
 }
 
-/// Runs with MKVToolNix in tools/. ffmpeg copies the synthetic profile 7
-/// source into an MP4 file, its EL in band, in each shape of its video's
-/// edit list (`Mp4EditShapes`). The bake of each video is planned to the
-/// move the mux gives the file's tracks, to the nanosecond. That is also
-/// the move of the mux's plain remux of the file: its first frame of the
-/// video lies at the reader's start of the video, moved, to the output's
-/// tick
+/// ffmpeg copies the synthetic profile 7 source into an MP4 file, its EL in
+/// band, in each shape of its video's edit list (`Mp4EditShapes`). The bake
+/// of each video is planned to the move the mux gives the file's tracks, to
+/// the nanosecond. That is also the move of the mux's plain remux of the
+/// file: its first frame of the video lies at the reader's start of the
+/// video, moved, to the output's tick
 #[tokio::test]
 async fn the_bakes_move_is_the_muxs_in_each_shape_of_edit_list() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
@@ -168,17 +165,15 @@ async fn hevc_beside_primed_aac(
     (probe, primed)
 }
 
-/// Runs with MKVToolNix in tools/. An MP4 file's AAC starts ahead of its
-/// video by its priming. A job keeps the video alone and extracts the
-/// AAC's encode to FLAC, which the mux feeds. The kept video lies where the
-/// plain remux of the video alone puts it: the move counts the kept tracks
-/// of the file, not a track read for its extraction alone. The extraction
-/// holds the samples the extraction of the kept AAC's encode holds
+/// An MP4 file's AAC starts ahead of its video by its priming. A job keeps
+/// the video alone and extracts the AAC's encode to FLAC, which the mux
+/// feeds. The kept video lies where the plain remux of the video alone puts
+/// it: the move counts the kept tracks of the file, not a track read for
+/// its extraction alone. The extraction holds the samples the extraction of
+/// the kept AAC's encode holds
 #[tokio::test]
 async fn a_track_fed_only_for_its_extraction_counts_in_no_move() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let (probe, primed) = hevc_beside_primed_aac(&tools, dir.path()).await;
     let start_of = |track: TrackRef| {
@@ -223,18 +218,16 @@ async fn a_track_fed_only_for_its_extraction_counts_in_no_move() {
     );
 }
 
-/// Runs with MKVToolNix in tools/. The input's AAC starts ahead of its
-/// video by its priming, and the job keeps the input's video alone. Beside
-/// it the job keeps the AAC of a second file, encoded to FLAC. The encode
-/// is made of the second file, and its track counts in no move of the
-/// input, though the input's AAC has its track_ID. So the plan moves the
-/// input as the plain remux of its video alone does, and so does the mux.
-/// The input's video lies where that remux puts it
+/// The input's AAC starts ahead of its video by its priming, and the job
+/// keeps the input's video alone. Beside it the job keeps the AAC of a
+/// second file, encoded to FLAC. The encode is made of the second file, and
+/// its track counts in no move of the input, though the input's AAC has its
+/// track_ID. So the plan moves the input as the plain remux of its video
+/// alone does, and so does the mux. The input's video lies where that remux
+/// puts it
 #[tokio::test]
 async fn a_track_made_of_another_file_counts_in_no_move_of_the_input() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let files = |name: &str| dir.path().join(name);
     let (probe, primed) = hevc_beside_primed_aac(&tools, dir.path()).await;
@@ -252,7 +245,7 @@ async fn a_track_made_of_another_file_counts_in_no_move_of_the_input() {
     }];
     let probes = [probe.clone(), other_probe];
     assert!(mux::muxes(&two, &probes));
-    let graph = super::compile(&two, &context_of(&probes), anchor(&two));
+    let graph = super::compile(&two, &context_of(&probes), anchor(&two)).unwrap();
     let mut plain = RemuxSpec::keeping_all(&probe, &primed, files("plain.mkv"));
     plain.select_tracks(&[VIDEO]).unwrap();
 

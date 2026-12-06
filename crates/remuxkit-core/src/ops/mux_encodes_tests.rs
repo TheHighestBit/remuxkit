@@ -23,8 +23,9 @@ use crate::spec::{
     VideoEncode, VideoIntents,
 };
 use crate::testing::{
-    audio, dolby_vision_7, hdr10, info, matroska_info, mp4_extraction_facts, number_as_mkvmerge,
-    nvenc_encode, plan_context, qsv_av1_encode, subtitle, svt_av1_encode, video, x265_encode,
+    audio, dolby_vision_7, give_tracks_numbers_and_uids, hdr10, info, matroska_info,
+    mp4_extraction_facts, nvenc_encode, plan_context, qsv_av1_encode, subtitle, svt_av1_encode,
+    video, x265_encode,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -95,7 +96,7 @@ fn context_of(probes: &[MediaInfo]) -> PlanContext {
 }
 
 fn compiled(spec: &RemuxSpec, context: &PlanContext) -> Graph {
-    compile(spec, context, anchor(spec))
+    compile(spec, context, anchor(spec)).unwrap()
 }
 
 /// The label of each step of `graph`, in the order they run
@@ -318,8 +319,7 @@ fn an_encoded_track_is_read_from_its_encode_by_its_place_there() {
 
 /// A sync of an encoded track is made on the packets of its encode, as
 /// mkvmerge makes it on ffmpeg's file. The copy takes no sync. The job is
-/// one step of the mux. The track's own file is ffmpeg's, as on mkvmerge's
-/// route
+/// one step of the mux. The track's own file is ffmpeg's
 #[test]
 fn a_sync_of_an_encoded_track_is_made_on_its_encode() {
     let probe = film();
@@ -677,7 +677,7 @@ fn file_of(format: &str, codecs: &[&str], starts: &[f64]) -> MediaInfo {
 /// track, and a track of a file that ffmpeg's pipe carries, such as a
 /// transport stream's, a program stream's and a bare AC-3 file's. So it
 /// does for the file as the input and as an extra. The job is one step of
-/// the mux, which writes the output, and no step is mkvmerge's
+/// the mux, which writes the output
 #[test]
 fn the_mux_feeds_the_encode_of_a_track_of_each_file_its_readers_read() {
     let matroska = film();
@@ -757,7 +757,7 @@ fn the_routes_of_a_transport_streams_encode_are_a_matroska_files() {
     let ts = file_of("mpegts", &["hevc", "ac3", "ac3"], &[0.0, 0.0, 0.0]);
     let mut twin = ts.clone();
     twin.container.format = Some("matroska,webm".to_owned());
-    number_as_mkvmerge(&mut twin);
+    give_tracks_numbers_and_uids(&mut twin);
     let film = film();
     let sound = TrackRef::input(2);
     let synced = |shift_ms| {

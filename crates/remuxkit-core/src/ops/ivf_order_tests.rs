@@ -24,7 +24,7 @@ use crate::testing::{
 /// the muxer
 fn mux_of(probe: &MediaInfo, path: &Path, dir: &Path) -> Option<Box<crate::mux::Mux>> {
     let spec = RemuxSpec::keeping_all(probe, path, dir.join("out.mkv"));
-    let graph = compile(&spec, &plan_context(probe), anchor(&spec));
+    let graph = compile(&spec, &plan_context(probe), anchor(&spec)).ok()?;
     let order = graph.order().unwrap();
 
     order.into_iter().find_map(|ix| match &graph[ix].step {

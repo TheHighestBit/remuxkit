@@ -140,7 +140,7 @@ pub(crate) enum SourceContainer {
     /// `covr` images
     Mp4 {
         /// Nanoseconds added to each track's times after its edit list. It
-        /// is the move mkvmerge makes of the job's tracks of the file
+        /// is the move the output makes of the job's tracks of the file
         moved_nanos: i64,
     },
 }

@@ -158,17 +158,14 @@ pub(super) fn video_of(probe: &MediaInfo) -> &VideoTrack {
     probe.video(0).expect("the file has its video")
 }
 
-/// Runs with MKVToolNix in tools/. The Matroska copy changes
-/// the metadata of the synthetic AV1 source's track, as it does an HEVC
-/// track's: its RPUs removed, its HDR10+ dropped, an L5 edit, an RPU file,
-/// an HDR10+ JSON and RPUs generated from its HDR10+. Each job verifies
-/// clean. Each frame holds what the job wrote, and the record follows the
-/// RPUs
+/// The Matroska copy changes the metadata of the synthetic AV1 source's
+/// track, as it does an HEVC track's: its RPUs removed, its HDR10+ dropped,
+/// an L5 edit, an RPU file, an HDR10+ JSON and RPUs generated from its
+/// HDR10+. Each job verifies clean. Each frame holds what the job wrote,
+/// and the record follows the RPUs
 #[tokio::test]
 async fn each_metadata_change_of_an_av1_track_in_the_copy_verifies_clean() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let (source, probe) = av1_source(&tools, dir.path()).await;
     let input = Av1Input {
@@ -281,15 +278,13 @@ async fn each_metadata_change_of_an_av1_track_in_the_copy_verifies_clean() {
     }
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic AV1 source's
-/// av1C holds the first unit's RPU and HDR10+, as mkvmerge's mux of an IVF
-/// file has them. A drop and an L5 edit in the copy each take both out of
-/// the av1C, which keeps its other config OBUs. Each job verifies clean
+/// The synthetic AV1 source's av1C holds the first unit's RPU and HDR10+,
+/// as mkvmerge's mux of an IVF file has them. A drop and an L5 edit in the
+/// copy each take both out of the av1C, which keeps its other config OBUs.
+/// Each job verifies clean
 #[tokio::test]
 async fn a_change_in_the_copy_takes_the_old_metadata_out_of_the_av1c() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let muxed = with_metadata_in_av1c(&source, dir.path());

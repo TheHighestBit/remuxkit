@@ -83,21 +83,18 @@ async fn plain(tools: &Tools, source: &Path, output: &Path) -> RemuxSpec {
     RemuxSpec::keeping_all(&probe, source, output)
 }
 
-/// Runs with MKVToolNix in tools/. The plain remux of a QuickTime file
-/// shows its picture at the shape its `pasp` states, which overrides the
-/// shape the stream states (ISO/IEC 14496-12, 12.1.4), a whole file and a
-/// fragmented one alike. mkvmerge takes the aspect ratio of an H.264 SPS,
-/// and not that of `pasp`. It takes no ratio of an HEVC record [measured:
-/// mkvmerge v100]. The remux shows a picture whose SPS and `pasp` agree as
-/// mkvmerge's does. It shows the picture whose SPS states 4:3 and whose
-/// `pasp` states square pixels at its pixels' size, and the HEVC picture
-/// at 4:3. mkvmerge's shows the first at 4:3 and the second at its pixels'
-/// size. Each job verifies clean
+/// The plain remux of a QuickTime file shows its picture at the shape its
+/// `pasp` states, which overrides the shape the stream states (ISO/IEC
+/// 14496-12, 12.1.4), a whole file and a fragmented one alike. mkvmerge
+/// takes the aspect ratio of an H.264 SPS, and not that of `pasp`. It takes
+/// no ratio of an HEVC record [measured: mkvmerge v100]. The remux shows a
+/// picture whose SPS and `pasp` agree as mkvmerge's does. It shows the
+/// picture whose SPS states 4:3 and whose `pasp` states square pixels at
+/// its pixels' size, and the HEVC picture at 4:3. mkvmerge's shows the
+/// first at 4:3 and the second at its pixels' size. Each job verifies clean
 #[tokio::test]
 async fn the_plain_remux_of_an_mp4_picture_shows_it_at_the_shape_of_its_pasp() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
 
     let mut shown = Vec::new();
@@ -113,16 +110,13 @@ async fn the_plain_remux_of_an_mp4_picture_shows_it_at_the_shape_of_its_pasp() {
     assert_eq!(shown, [(85, 48), (64, 64), (85, 48), (64, 48), (85, 48)]);
 }
 
-/// Runs with MKVToolNix in tools/. An encode of a QuickTime picture is
-/// shown at the aspect of its plain remux, to within a whole pixel's
-/// rounding: where its SPS and `pasp` give its pixels one shape, where
-/// they give two, and where its `pasp` alone gives one. Each job verifies
-/// clean
+/// An encode of a QuickTime picture is shown at the aspect of its plain
+/// remux, to within a whole pixel's rounding: where its SPS and `pasp` give
+/// its pixels one shape, where they give two, and where its `pasp` alone
+/// gives one. Each job verifies clean
 #[tokio::test]
 async fn an_encode_of_an_mp4_picture_keeps_the_aspect_of_its_plain_remux() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
     let dir = tempfile::tempdir().unwrap();
     let x265 = VideoEncode {
         codec: VideoCodec::Hevc,

@@ -9,9 +9,8 @@ use super::obu::{
 };
 use super::writer::{UnitTime, UnitWriter};
 use super::{CHUNK, Failure, Nal, Progress, TemporalUnit, TemporalUnitBuf, clock_text, plural};
-use crate::backends::mkvmerge::nearest_millis;
-use crate::fel::frame_times::write_frame_times;
 use crate::ops::STAGING_SUFFIX;
+use crate::time_rounding::nearest_millis;
 
 const SIGNATURE: &[u8; 4] = b"DKIF";
 
@@ -22,6 +21,10 @@ const FILE_HEADER_LEN: usize = 32;
 
 /// A frame's header: its size in 4 bytes, then its time in 8
 const FRAME_HEADER_LEN: usize = 12;
+
+/// The bytes that one read takes in a walk of an IVF file's frame headers.
+/// A read takes the headers of several short frames at once
+const FRAME_HEADERS_READ: usize = 256;
 
 /// Where in the file header its rate lies. Its scale follows it
 const RATE_AT: u64 = 16;
@@ -75,8 +78,8 @@ const COMMON_FRAME_RATES: [(u32, u32); 9] = [
 pub(crate) struct IvfHeader {
     pub(crate) width: u16,
     pub(crate) height: u16,
-    /// The frame rate's numerator: 24000 at 23.976 fps. mkvmerge reads the
-    /// frame rate from it and `scale`
+    /// The frame rate's numerator: 24000 at 23.976 fps. The frame rate is
+    /// it over `scale`
     pub(crate) rate: u32,
     /// The frame rate's denominator: 1001 at 23.976 fps
     pub(crate) scale: u32,
@@ -569,7 +572,7 @@ impl FfmpegIvf {
     pub(crate) fn retime(&self) -> Result<Option<String>, Failure> {
         let file = File::open(&self.path)?;
         // a frame's header alone is read, so a small buffer serves
-        let mut reader = IvfReader::new(BufReader::with_capacity(FRAME_HEADER_LEN, file))?;
+        let mut reader = IvfReader::new(BufReader::with_capacity(FRAME_HEADERS_READ, file))?;
         let header = reader.header();
         let mut nanos = Vec::new();
         while let Some((_, steps)) = reader.pass_over_next_frame()? {
@@ -613,40 +616,6 @@ pub(super) fn ivf_file(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(true)
         .open(path)
-}
-
-/// Writes the times of the frames of the AV1 IVF file `ivf` to `path`, as a
-/// timestamps file for mkvmerge, in the file's order. A header whose steps
-/// hold one frame each (`dense_on_steps`) names the frames' rate, and a
-/// step lasts whole nanoseconds. Any other header holds a time base, such as
-/// the 24000/1 of ffmpeg's IVF of an MP4 track, and its steps are counted
-/// exactly. `frame_rate` is the track's frame rate. The times lie on grids
-/// of its frame's duration where they fit them. A frame of 0 bytes gets no
-/// time, and neither does a last frame that the file ends inside, since
-/// mkvmerge's mux of the file leaves both out. Returns how many times are
-/// written. Fails on a file that is not IVF, and on a header that names no
-/// rate
-pub(super) fn write_ivf_timestamps(
-    ivf: &Path,
-    path: &Path,
-    frame_rate: Option<(u32, u32)>,
-) -> Result<usize, Failure> {
-    let (header, steps) = whole_ivf_frame_times(ivf)?;
-    let whole_steps = dense_on_steps(&steps);
-    let nanos: Option<Vec<u64>> = (steps.iter())
-        .map(|&steps| header.nanos(steps, whole_steps))
-        .collect();
-    let Some(nanos) = nanos else {
-        return Err(Failure::Stream(
-            "the IVF file's header names no frame rate".to_owned(),
-        ));
-    };
-
-    let frame_duration = frame_rate
-        .and_then(|(num, den)| (1_000_000_000 * u64::from(den)).checked_div(u64::from(num)));
-    write_frame_times(path, &nanos, frame_duration)?;
-
-    Ok(nanos.len())
 }
 
 /// One frame of an IVF file
@@ -802,7 +771,7 @@ pub(crate) fn ivf_frame_times(path: &Path) -> Result<(IvfHeader, Vec<u64>), Fail
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     // a frame's header alone is read, so a small buffer serves
-    let reader = IvfReader::new(BufReader::with_capacity(FRAME_HEADER_LEN, file))?;
+    let reader = IvfReader::new(BufReader::with_capacity(FRAME_HEADERS_READ, file))?;
 
     match frames_held_whole(reader, len)? {
         WholeFrames { cut: true, .. } => Err(cut_frame()),
@@ -827,7 +796,7 @@ pub(crate) fn whole_ivf_frames(path: &Path) -> Result<(IvfHeader, Vec<IvfFramePl
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     // a frame's header alone is read, so a small buffer serves
-    let (reader, _) = IvfReader::of_any_codec(BufReader::with_capacity(FRAME_HEADER_LEN, file))?;
+    let (reader, _) = IvfReader::of_any_codec(BufReader::with_capacity(FRAME_HEADERS_READ, file))?;
     let WholeFrames { header, frames, .. } = frames_held_whole(reader, len)?;
 
     Ok((header, frames))
@@ -1219,31 +1188,9 @@ mod tests {
     }
 
     #[test]
-    fn the_timestamps_of_an_ivf_file_leave_out_a_cut_last_frame() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ivf, timestamps) = (dir.path().join("in.ivf"), dir.path().join("in.txt"));
-        let file = written(&[(0, &BLOCK), (1, &DELIMITED), (3, &BLOCK)]);
-        std::fs::write(&ivf, &file[..file.len() - 1]).unwrap();
-
-        let film = Some((24000, 1001));
-        assert_eq!(write_ivf_timestamps(&ivf, &timestamps, film).unwrap(), 2);
-        assert_eq!(timestamps_millis(&timestamps).len(), 2);
-    }
-
-    /// The times of a timestamps file in milliseconds, past the line that
-    /// names its format
-    fn timestamps_millis(path: &Path) -> Vec<f64> {
-        let written = std::fs::read_to_string(path).unwrap();
-
-        (written.lines().skip(1))
-            .map(|line| line.parse().unwrap())
-            .collect()
-    }
-
-    #[test]
     fn frames_of_0_bytes_and_zero_padding_get_no_time_and_move_no_frame() {
         let dir = tempfile::tempdir().unwrap();
-        let (ivf, timestamps) = (dir.path().join("in.ivf"), dir.path().join("in.txt"));
+        let ivf = dir.path().join("in.ivf");
         let mut file = written(&[(5, &BLOCK), (6, &DELIMITED), (8, &BLOCK)]);
         // a frame of 0 bytes before the last frame, and zero padding of ten
         // frame headers after it
@@ -1258,14 +1205,6 @@ mod tests {
         let (_, frames) = read(&file).unwrap();
         let times: Vec<u64> = frames.iter().map(|frame| frame.time).collect();
         assert_eq!(times, [5, 6, 8]);
-
-        // in the file's order, from the first frame's time
-        let film = Some((24000, 1001));
-        assert_eq!(write_ivf_timestamps(&ivf, &timestamps, film).unwrap(), 3);
-        let rounded: Vec<u64> = (timestamps_millis(&timestamps).iter())
-            .map(|millis| millis.round() as u64)
-            .collect();
-        assert_eq!(rounded, [209, 250, 334]);
     }
 
     /// Writes an IVF file to `path` under `header`, with a frame at each of
@@ -1277,53 +1216,6 @@ mod tests {
         }
 
         std::fs::write(path, writer.finish().unwrap().into_inner()).unwrap();
-    }
-
-    #[test]
-    fn the_times_of_an_ivf_file_whose_header_is_a_time_base_keep_their_milliseconds_for_an_hour() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ivf, timestamps) = (dir.path().join("in.ivf"), dir.path().join("in.txt"));
-        // each frame's time against its own, in ticks of `rate`
-        let check = |rate: u32, ticks: &[u64], frame_rate| {
-            let header = IvfHeader {
-                rate,
-                scale: 1,
-                ..UHD_23_976
-            };
-            write_ivf_file(&ivf, header, ticks.iter().copied());
-
-            write_ivf_timestamps(&ivf, &timestamps, frame_rate).unwrap();
-            let written = timestamps_millis(&timestamps);
-            assert_eq!(written.len(), ticks.len(), "{rate}");
-            for (frame, (millis, tick)) in written.iter().zip(ticks).enumerate() {
-                let own = *tick as f64 * 1000.0 / f64::from(rate);
-                assert!(
-                    (millis - own).abs() < 0.5,
-                    "{rate}: frame {frame} at {millis} ms, its own time {own} ms"
-                );
-            }
-        };
-        // an hour of 23.976 fps, in ticks of 1/24000 s and of 1/90000 s
-        let frames = 86_400;
-        for rate in [24000, 90000] {
-            let tick_of = |frame: u64| (frame * u64::from(rate) * 1001 + 12_000) / 24000;
-            let ticks: Vec<u64> = (0..frames).map(tick_of).collect();
-            check(rate, &ticks, Some((24000, 1001)));
-        }
-
-        // an hour of a variable frame rate in ticks of 1/90000 s, 3000 to
-        // 4500 apart. ffprobe names no other frame rate than the ticks'
-        let mut seed: u64 = 1;
-        let mut tick = 0;
-        let variable: Vec<u64> = (0..frames)
-            .map(|_| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let at = tick;
-                tick += 3000 + (seed >> 33) % 1500;
-                at
-            })
-            .collect();
-        check(90000, &variable, Some((90000, 1)));
     }
 
     #[test]

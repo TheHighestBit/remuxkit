@@ -31,16 +31,6 @@ pub(super) const VIDEO: TrackRef = TrackRef::input(0);
 pub(super) const BAKED_AND_CARRIED: [&str; 2] =
     ["bake (ffmpeg)", "encode (remuxkit, dolby_vision)"];
 
-/// The steps of a job that keeps the film's baked video beside a track the
-/// muxer does not take, in the order they run. mkvmerge muxes the bake's
-/// stream for the carry, and writes the output
-pub(super) const BAKED_AND_CARRIED_BY_MKVMERGE: [&str; 4] = [
-    "bake (ffmpeg)",
-    "remux (mkvmerge)",
-    "convert (dolby_vision)",
-    "remux (mkvmerge)",
-];
-
 /// The mux among the steps of `graph`
 pub(super) fn the_mux(graph: &Graph) -> &Mux {
     let mut order = graph.order().unwrap().into_iter();
@@ -157,7 +147,7 @@ pub(super) fn baking(
 }
 
 pub(super) fn compiled(spec: &RemuxSpec, probe: &MediaInfo) -> Graph {
-    compile(spec, &plan_context(probe), graph::anchor(spec))
+    compile(spec, &plan_context(probe), graph::anchor(spec)).unwrap()
 }
 
 /// The title and the engine of each step, in the order they run
@@ -203,9 +193,7 @@ fn a_baked_tracks_hdr10_is_the_l6_of_its_fel_with_the_sources_primaries() {
 
 /// The mux reads the bake's stream with the file of its times, which the
 /// bake writes to the nanosecond. It carries the track's metadata into the
-/// baked frames as into an encode's. Beside a track the muxer does not
-/// take, mkvmerge muxes the bake's stream at times on grids of frames, the
-/// carry reads that, and mkvmerge writes the output
+/// baked frames as into an encode's
 #[test]
 fn a_baked_track_is_muxed_with_its_times_and_carried_like_an_encode() {
     let probe = film();
@@ -226,7 +214,6 @@ fn a_baked_track_is_muxed_with_its_times_and_carried_like_an_encode() {
 
     let bake = the_bake(&graph);
     assert_eq!((bake.track, bake.size), (Some(1), (3840, 2160)));
-    assert_eq!(bake.frame_duration, None, "times to the nanosecond");
     assert_eq!(bake.hdr10plus_measurement, None);
     let read_by_the_mux = the_baking(&graph);
     let BakedStream::Hevc(stream) = &read_by_the_mux.stream else {
@@ -242,29 +229,6 @@ fn a_baked_track_is_muxed_with_its_times_and_carried_like_an_encode() {
     assert_eq!(carry.encoded, None, "the mux reads the bake's stream");
     assert!(carry.baked);
     insta::assert_snapshot!("baked", render(&graph));
-
-    let unnumbered = beside_an_unnumbered_track(&probe);
-    let graph = compiled(&baking(&unnumbered, DvTarget::Profile81, None), &unnumbered);
-    assert_eq!(steps(&graph), BAKED_AND_CARRIED_BY_MKVMERGE);
-    let order = graph.order().unwrap();
-    let [bake, mux, carry, output_remux] = [0, 1, 2, 3].map(|at| &graph[order[at]]);
-    let muxed = "out.mkv.remuxkit-tmp.1.mkv";
-    let (stream, times) = ("out.mkv.remuxkit-tmp.2.hevc", "out.mkv.remuxkit-tmp.2.txt");
-    assert_eq!(bake.writes, paths(&[baked, baked_times]));
-    assert_eq!(mux.reads, paths(&[baked, baked_times]));
-    assert_eq!(mux.writes, paths(&[muxed]));
-    assert_eq!(carry.reads, paths(&["in.mkv", muxed]));
-    assert_eq!(carry.writes, paths(&[stream, times]));
-    assert_eq!(output_remux.reads, paths(&["in.mkv", stream, times]));
-
-    assert_eq!(the_bake(&graph).frame_duration, Some(41_708_333));
-    let Step::Carry(carry) = &carry.step else {
-        panic!("a carry");
-    };
-    assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
-    assert_eq!(carry.file_start, 0, "the bake's times are the source's");
-    assert!(carry.baked);
-    insta::assert_snapshot!("baked-by-mkvmerge", render(&graph));
 }
 
 #[test]
@@ -324,8 +288,7 @@ pub(super) fn baked_static_hdr10(probe: &MediaInfo) -> StaticHdr10 {
 }
 
 /// The mux writes the static values of the bake into the frames of a GPU's
-/// bake that carries nothing. mkvmerge's route writes them in a pass of
-/// their own
+/// bake that carries nothing
 #[test]
 fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_the_mux() {
     let probe = film();
@@ -345,26 +308,6 @@ fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_the_mux() {
         (&None, Some(patch))
     );
     insta::assert_snapshot!("baked-on-gpu-alone", render(&graph));
-
-    let unnumbered = beside_an_unnumbered_track(&probe);
-    let graph = compiled(
-        &baking_on_nvenc(&unnumbered, DvTarget::Removed),
-        &unnumbered,
-    );
-    let expected = [
-        "bake (ffmpeg)",
-        "remux (mkvmerge)",
-        "write hdr10 (remuxkit)",
-        "remux (mkvmerge)",
-    ];
-    assert_eq!(steps(&graph), expected);
-    let order = graph.order().unwrap();
-    let Step::PatchGpuStream(pass) = &graph[order[2]].step else {
-        panic!("the pass of the patch");
-    };
-    let muxed = PathBuf::from("out.mkv.remuxkit-tmp.1.mkv");
-    assert_eq!(pass.encoded, (muxed, 1));
-    assert_eq!(pass.patch, patch);
 }
 
 #[test]
@@ -422,8 +365,7 @@ pub(super) fn rated_film() -> MediaInfo {
 }
 
 /// The bake into AV1 writes IVF, which the mux reads at the bake's times
-/// and carries into, with a record of 10.1. Beside a track the muxer does
-/// not take, the carry writes a Matroska copy of mkvmerge's mux of the IVF
+/// and carries into, with a record of 10.1
 #[test]
 fn a_bake_into_av1_writes_ivf_which_the_mux_carries_into_with_a_10_1_record() {
     let probe = film();
@@ -455,26 +397,6 @@ fn a_bake_into_av1_writes_ivf_which_the_mux_carries_into_with_a_10_1_record() {
     };
     assert_eq!(record.extra_data[..5], [0x01, 0x00, 0x14, 0x35, 0x10]);
     insta::assert_snapshot!("baked-into-av1", render(&graph));
-
-    let unnumbered = beside_an_unnumbered_track(&probe);
-    let graph = compiled(
-        &baking_into_av1(&unnumbered, DvTarget::Profile81),
-        &unnumbered,
-    );
-    assert_eq!(steps(&graph), BAKED_AND_CARRIED_BY_MKVMERGE);
-    let order = graph.order().unwrap();
-    let [mux, carry, output_remux] = [1, 2, 3].map(|at| &graph[order[at]]);
-    let muxed = "out.mkv.remuxkit-tmp.1.mkv";
-    let (copy, times) = ("out.mkv.remuxkit-tmp.2.mkv", "out.mkv.remuxkit-tmp.2.txt");
-    assert_eq!(mux.reads, paths(&[baked, baked_times]));
-    assert_eq!(carry.reads, paths(&["in.mkv", muxed]));
-    assert_eq!(carry.writes, paths(&[copy, times]));
-    assert_eq!(output_remux.reads, paths(&["in.mkv", copy, times]));
-    let Step::Carry(carry) = &carry.step else {
-        panic!("a carry");
-    };
-    assert_eq!(carry.output_format, StreamFormat::Matroska);
-    assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
 }
 
 #[test]
@@ -497,7 +419,6 @@ fn an_extracted_bake_into_av1_is_written_as_ivf_by_its_carry() {
         panic!("a carry");
     };
     assert_eq!(carry.output_format, StreamFormat::Ivf);
-    assert_eq!(carry.timestamps, None, "only mkvmerge reads the times");
     insta::assert_snapshot!("baked-into-av1-extracted", render(&graph));
 
     // kept as well, the tap of the kept track writes the IVF file from the
@@ -531,7 +452,7 @@ fn mux_writing<'g>(graph: &'g Graph, output: &str) -> &'g Mux {
 /// its frames' times to the nanosecond. The mux reads the bake's stream
 /// with that times file as its one source, and writes the stream's track
 /// alone. The carry reads that track, numbered 1, where the bake's times
-/// are the source's own. No mkvmerge runs
+/// are the source's own
 #[test]
 fn a_bake_the_output_does_not_keep_is_muxed_into_scratch_by_remuxkit() {
     let probe = film();
@@ -545,11 +466,6 @@ fn a_bake_the_output_does_not_keep_is_muxed_into_scratch_by_remuxkit() {
         "convert (dolby_vision)",
     ];
     assert_eq!(steps(&graph), expected);
-    assert_eq!(
-        the_bake(&graph).frame_duration,
-        None,
-        "times to the nanosecond"
-    );
 
     let order = graph.order().unwrap();
     let [bake, mux, carry] = [0, 1, 2].map(|at| &graph[order[at]]);

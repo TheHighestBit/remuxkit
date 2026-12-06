@@ -39,13 +39,12 @@ use crate::testing::{
 const MS: u64 = 1_000_000;
 
 /// The carry of `plain_carry` as the copy runs it. It names no encoded
-/// file, no output and no timestamps file
+/// file and no output
 fn carry_in_the_copy(dir: &TempDir) -> Carry {
     Carry {
         encoded: None,
         output: None,
         output_format: StreamFormat::Matroska,
-        timestamps: None,
         ..plain_carry(dir)
     }
 }
@@ -542,7 +541,7 @@ fn a_frame_the_source_does_not_have_fails_the_carry() {
 /// track fed to the ffmpeg of `args` and carried
 fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
     let source = dir.path().join("source.mkv");
-    let (uid, frame_duration) = first_track(&source);
+    let (uid, _) = first_track(&source);
     let spliced = SplicedTrack {
         from: 1,
         number: 1,
@@ -556,10 +555,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
         input: source.clone(),
         output: dir.path().join("copied.mkv"),
         conversions: Vec::new(),
-        carries: vec![Carry {
-            frame_duration,
-            ..carry_in_the_copy(dir)
-        }],
+        carries: vec![carry_in_the_copy(dir)],
         encodes: vec![Encoding {
             fed: 1,
             track: TrackRef::input(0),

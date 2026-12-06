@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub use muxkit::Edit;
 
-use crate::backends::mkvmerge;
+use crate::ops::STAGING_SUFFIX;
 use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
@@ -40,6 +40,7 @@ pub(crate) use transform::{
     has_hdr10plus, implied_dolby_vision, is_hlg, is_pq, is_wide_gamut, mp4_carry_refusal,
     rpu_of_source, rpus_without_record, transfer_is, unread_hdr10plus_version,
 };
+pub(crate) use validate::muxer_refusal;
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
 pub(crate) use video_encode::{CodecEncoder, container_refuses_encode, encodes_video_of};
 pub use video_encode::{
@@ -132,8 +133,8 @@ impl Destination {
 pub enum WrittenInto {
     /// A Matroska file written anew. It records the track's Dolby Vision
     Matroska,
-    /// A WebM file written anew. It holds no Dolby Vision record: neither
-    /// remuxkit's muxer nor mkvmerge writes one into it
+    /// A WebM file written anew. It holds no Dolby Vision record: remuxkit's
+    /// muxer writes none into it
     Webm,
     /// No container written anew: a file of the track's own, such as its
     /// stream or its RPUs alone. Neither holds a record
@@ -143,10 +144,10 @@ pub enum WrittenInto {
 /// One kept track and the edits applied to it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackSelection {
-    /// mkvmerge file id: 0 = the input, n = `extras[n-1]`
+    /// The file id: 0 = the input, n = `extras[n-1]`
     #[serde(default)]
     pub source: usize,
-    /// mkvmerge track id (file order; equals the ffprobe stream index)
+    /// The track id (file order; equals the ffprobe stream index)
     pub id: u64,
     /// 0 = the track itself, n = the nth track derived from it
     #[serde(default, skip_serializing_if = "track::is_zero")]
@@ -214,7 +215,7 @@ impl TrackSelection {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentSelection {
-    /// An input attachment, by mkvmerge id
+    /// An input attachment, by its id
     Keep(u64),
     /// A file attached to the output
     Attach {
@@ -234,7 +235,7 @@ pub enum Extraction {
         track: TrackRef,
         path: PathBuf,
     },
-    /// An input attachment, by mkvmerge id
+    /// An input attachment, by its id
     Attachment {
         id: u64,
         path: PathBuf,
@@ -358,7 +359,7 @@ impl Extraction {
         *self.path_mut() = files.swap_remove(0);
     }
 
-    /// The mkvmerge file id the extraction reads
+    /// The file id the extraction reads
     pub fn source(&self) -> usize {
         match self {
             Extraction::Track { track, .. }
@@ -556,7 +557,7 @@ impl RemuxSpec {
         self.destination.in_place()
     }
 
-    /// The file behind mkvmerge file id `source`
+    /// The file behind file id `source`
     pub fn source_path(&self, source: usize) -> Option<&Path> {
         match source {
             0 => Some(&self.input),
@@ -564,7 +565,7 @@ impl RemuxSpec {
         }
     }
 
-    /// Every file mkvmerge reads, in file id order
+    /// Every source file of the job, in file id order
     pub fn sources(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.input.as_path()).chain(self.extras.iter().map(PathBuf::as_path))
     }
@@ -601,7 +602,7 @@ impl RemuxSpec {
     /// The file that holds the output's copy of `track`
     pub fn written_into(&self, track: TrackRef) -> WrittenInto {
         match self.new_file_keeps(track) {
-            true if mkvmerge::wants_webm(self.target()) => WrittenInto::Webm,
+            true if wants_webm(self.target()) => WrittenInto::Webm,
             true => WrittenInto::Matroska,
             false => WrittenInto::OwnFile,
         }
@@ -651,7 +652,7 @@ impl RemuxSpec {
         self.rpu_files().chain(self.hdr10plus_files())
     }
 
-    /// Whether a kept track or an extraction reads mkvmerge file `source`
+    /// Whether a kept track or an extraction reads file `source`
     fn reads(&self, source: usize) -> bool {
         self.tracks.iter().any(|t| t.source == source)
             || self.extracts.iter().any(|e| e.source() == source)
@@ -740,7 +741,7 @@ impl TrackSelection {
         TrackSelection::keeping_from(0, track)
     }
 
-    /// The identity selection for `track` of mkvmerge file `source`
+    /// The identity selection for `track` of file `source`
     pub fn keeping_from(source: usize, track: &Track) -> Option<TrackSelection> {
         let kind = track.kind()?;
         let common = track.common()?;
@@ -846,6 +847,14 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether `output` asks for a WebM file, seen through the staging path
+pub(crate) fn wants_webm(output: &Path) -> bool {
+    let name = output.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let name = name.strip_suffix(STAGING_SUFFIX).unwrap_or(&name);
+
+    name.ends_with(".webm")
+}
+
 // `serde` doesn't support `#[serde(default = true)]` for bools, so we need a function
 fn yes() -> bool {
     true
@@ -894,6 +903,21 @@ mod tests {
         assert!(spec.keep_chapters);
         assert_eq!(spec.attachments, vec![AttachmentSelection::Keep(1)]);
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+    }
+
+    /// A kept track goes into a WebM file where the output's name ends in
+    /// `.webm`, in any case. The staging suffix does not hide the extension
+    #[test]
+    fn a_webm_output_is_known_by_its_extension_through_the_staging_path() {
+        let info = info(vec![video(0)]);
+        let written_into = |output: &str| {
+            let spec = RemuxSpec::keeping_all(&info, "in.mkv", output);
+            spec.written_into(TrackRef::input(0))
+        };
+
+        assert_eq!(written_into("out.webm"), WrittenInto::Webm);
+        assert_eq!(written_into("out.WebM.remuxkit-tmp"), WrittenInto::Webm);
+        assert_eq!(written_into("out.mkv"), WrittenInto::Matroska);
     }
 
     #[test]

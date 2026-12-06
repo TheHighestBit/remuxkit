@@ -33,8 +33,6 @@ enum Kind {
     Mux(Vec<(usize, StreamFormat, Option<u64>, bool)>),
     /// The Matroska copy
     Copy,
-    /// mkvmerge
-    Mkvmerge,
     /// A pass of its own over a track, which writes a stream or only
     /// metadata files
     Pass { writes_a_stream: bool },
@@ -49,7 +47,7 @@ fn planned(spec: &RemuxSpec, probes: &[MediaInfo]) -> Graph {
         ..plan_context(&probes[0])
     };
 
-    compile(spec, &context, anchor(spec))
+    compile(spec, &context, anchor(spec)).unwrap()
 }
 
 /// The kinds of the steps of the plan of `spec`, in their order
@@ -67,7 +65,6 @@ fn steps_of(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Kind> {
                 Kind::Mux(passes.collect())
             }
             Step::Rewrite(_) => Kind::Copy,
-            Step::Remux { .. } => Kind::Mkvmerge,
             Step::Convert(pass) => Kind::Pass {
                 writes_a_stream: pass.output.is_some(),
             },

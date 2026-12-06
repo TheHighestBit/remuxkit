@@ -3,9 +3,6 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use muxkit::copy::{Copier, CopyEdits};
-use muxkit::{BlockAdditionMapping, CodecPrivateEdit, KeptTrack, MappingEdits, OutputTrack};
-
 use super::super::ivf::{IvfHeader, IvfRate, IvfTiming, IvfWriter, ivf_side};
 use super::super::matroska::with_parameter_sets;
 use super::super::mp4_source::{BlocksBeforeZero, Mp4Movie};
@@ -13,13 +10,10 @@ use super::super::obu::SequenceHeader;
 use super::super::source::{Av1Source, Source};
 use super::super::writer::AnnexBWriter;
 use super::super::{CHUNK, Failure, Progress, StreamFormat};
-use super::{
-    Carry, Carrying, Mp4SourceClock, SourceTimeCount, clock_text, failed, require_mkvmerge_readable,
-};
-use crate::backends::mkvmerge::nearest_millis;
-use crate::fel::frame_times::write_frame_times;
+use super::{Carry, Carrying, Mp4SourceClock, SourceTimeCount, clock_text, failed};
 use crate::mp4::nanos_of_nearest_tick;
 use crate::spec::VideoCodec;
+use crate::time_rounding::nearest_millis;
 
 /// The track of an encode in the scratch Matroska file ffmpeg wrote
 #[derive(Debug, Clone, Copy)]
@@ -33,11 +27,8 @@ struct ScratchTrack<'a> {
 /// track for its metadata, then the encoded track. Either track is HEVC or
 /// AV1. The source track is in a Matroska file or an MP4 file. It writes
 /// the encoded frames with their metadata. An HEVC encode is written as a
-/// bare stream. An AV1 encode is written as a Matroska copy of the scratch
-/// file for mkvmerge, or as IVF. The track's own extraction is written as
-/// IVF beside the copy. A stream for mkvmerge also gets the file of its
-/// frames' times. Blocks until the files are written. `cancel` is read once
-/// per frame, and once per cluster in a Matroska copy
+/// bare stream, and an AV1 encode as IVF. Blocks until the stream is
+/// written. `cancel` is read once per frame
 pub(crate) fn carry(
     carry: &Carry,
     progress: &mut dyn FnMut(f32),
@@ -88,34 +79,16 @@ pub(crate) fn carry(
         number: *encoded_track,
     };
     let mut scratch_bytes_read = |bytes| progress.at(source_len + bytes);
-    let (hevc_frames, written_warnings) = match (carry.codec, carry.output_format) {
+    let written_warnings = match (carry.codec, carry.output_format) {
         (VideoCodec::Hevc, StreamFormat::Raw) => {
-            let frames = write_hevc_stream(
+            write_hevc_stream(
                 &mut carrying,
                 scratch,
                 output,
                 &cancelled,
                 &mut scratch_bytes_read,
             )?;
-            (Some(frames), Vec::new())
-        }
-        (VideoCodec::Av1, StreamFormat::Matroska) => {
-            let extraction = match &carry.extraction {
-                Some(path) => Some((path.as_path(), ivf_header(carry, &carrying.source_times)?)),
-                None => None,
-            };
-            let (mut warnings, timing) = copy_av1_matroska(
-                &mut carrying,
-                scratch,
-                output,
-                extraction,
-                &carry.mappings,
-                &cancelled,
-                &mut scratch_bytes_read,
-            )?;
-            let extracted = carry.extraction.as_deref().zip(timing);
-            warnings.extend(extracted.and_then(|(path, timing)| timing.warning(path)));
-            (None, warnings)
+            Vec::new()
         }
         (VideoCodec::Av1, StreamFormat::Ivf) => {
             let header = ivf_header(carry, &carrying.source_times)?;
@@ -127,7 +100,7 @@ pub(crate) fn carry(
                 &cancelled,
                 &mut scratch_bytes_read,
             )?;
-            (None, timing.warning(output).into_iter().collect())
+            timing.warning(output).into_iter().collect()
         }
         (codec, format) => {
             return Err(Failure::Stream(format!(
@@ -136,15 +109,6 @@ pub(crate) fn carry(
         }
     };
     let carried = carrying.finish()?;
-    // only a stream for mkvmerge has a file of its times
-    if let Some(frames) = hevc_frames {
-        require_mkvmerge_readable(frames, carry.timestamps.is_some())?;
-    }
-
-    if let Some(path) = &carry.timestamps {
-        write_frame_times(path, &carried.times, carry.frame_duration)?;
-    }
-
     progress.at(source_len + encoded_len);
 
     Ok([carried.warnings, written_warnings].concat())
@@ -250,14 +214,14 @@ fn read_av1_source(
 /// Writes the HEVC track `encoded` with the metadata `carrying` holds as a
 /// bare stream to `output`. `cancelled` is asked once per frame.
 /// `scratch_bytes_read` is told how many bytes of the scratch file are
-/// read. Returns how many frames are written
+/// read
 fn write_hevc_stream(
     carrying: &mut Carrying,
     encoded: ScratchTrack,
     output: &Path,
     cancelled: &dyn Fn() -> Result<(), Failure>,
     scratch_bytes_read: &mut dyn FnMut(u64),
-) -> Result<u64, Failure> {
+) -> Result<(), Failure> {
     let mut source = Source::open(encoded.path, Some(encoded.number))?;
     let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(output)?));
     let tick = source.timestamp_scale();
@@ -274,86 +238,7 @@ fn write_hevc_stream(
 
     out.finish()?;
 
-    Ok(decoded)
-}
-
-/// Copies the scratch file of the AV1 track `encoded` to `output`, with
-/// that track alone. Its frames take the metadata `carrying` holds, and
-/// its entry takes `mappings`. Each block keeps ffmpeg's time. The track's
-/// UID is read from the file, since ffmpeg draws it as it writes. The
-/// frames also go to the IVF file of `extraction`, under its header and
-/// the rate it holds, as `write_av1_ivf` writes them. `cancelled` is asked
-/// once per cluster. `scratch_bytes_read` is told how many bytes of the
-/// scratch file are read. Returns the copy's warnings, and what the job
-/// warns of in the IVF file's frame times
-fn copy_av1_matroska(
-    carrying: &mut Carrying,
-    encoded: ScratchTrack,
-    output: &Path,
-    extraction: Option<(&Path, (IvfHeader, IvfRate))>,
-    mappings: &[BlockAdditionMapping],
-    cancelled: &dyn Fn() -> Result<(), Failure>,
-    scratch_bytes_read: &mut dyn FnMut(u64),
-) -> Result<(Vec<String>, Option<IvfTiming>), Failure> {
-    let source = Av1Source::open(encoded.path, Some(encoded.number))?;
-    let mut sequence = SequenceHeader::in_encoded_av1c(source.av1c()).map_err(Failure::Stream)?;
-    let kept = KeptTrack {
-        number: encoded.number,
-        uid: source.track_uid(),
-        rewritten: true,
-        mappings: MappingEdits {
-            remove: Vec::new(),
-            add: mappings.to_vec(),
-            max_block_addition_id: (!mappings.is_empty()).then_some(1),
-        },
-        codec_private: CodecPrivateEdit::Keep,
-        ..Default::default()
-    };
-    let edits = CopyEdits {
-        tracks: vec![OutputTrack::Kept(kept)],
-        ..CopyEdits::default()
-    };
-
-    let mut ivf = match extraction {
-        Some((path, (header, rate))) => {
-            let out = BufWriter::with_capacity(CHUNK, File::create(path)?);
-            Some((IvfWriter::new(out, header)?, header, rate))
-        }
-        None => None,
-    };
-    let earliest_source_time = carrying.source_times.iter().copied().min().unwrap_or(0);
-    let mut frame_numbers = Vec::new();
-    let mut copier = Copier::open(encoded.path, output, edits, &crate::CALLER)?;
-    while copier.read_next_cluster()? {
-        cancelled()?;
-        let tick = copier.timestamp_scale();
-        while let Some(block) = copier.next_block()? {
-            let (track, decoded) = (block.track, block.decoded);
-            let time = nearest_millis(block.timestamp * tick);
-            let (unit, source_time) =
-                carrying.encoded_av1_unit(time, block.frame, &mut sequence)?;
-            if let Some((ivf, header, _)) = &mut ivf {
-                let frame_number =
-                    ivf_frame_number(header, earliest_source_time, source_time, time)?;
-                ivf.write_frame(frame_number, &unit)?;
-                frame_numbers.push(frame_number);
-            }
-
-            copier.replace(track, decoded, unit)?;
-        }
-
-        scratch_bytes_read(copier.input_position());
-    }
-
-    let timing = match ivf {
-        Some((ivf, _, rate)) => {
-            ivf.finish()?.flush()?;
-            Some(rate.timing(&frame_numbers))
-        }
-        None => None,
-    };
-
-    Ok((copier.finish()?, timing))
+    Ok(())
 }
 
 /// Writes the AV1 track `encoded` with the metadata `carrying` holds as

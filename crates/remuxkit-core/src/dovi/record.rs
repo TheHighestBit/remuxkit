@@ -250,12 +250,6 @@ fn level(video: &VideoTrack) -> u8 {
     }
 }
 
-/// The nanoseconds one frame of `video` lasts, as `frame_duration` gives
-/// them
-pub(crate) fn frame_nanos(video: &VideoTrack) -> Option<u64> {
-    frame_duration(video).and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-}
-
 /// The frame rate of `video` as a numerator and a denominator: 24000 and
 /// 1001 at 23.976 fps. `None` when the track declares no frame rate, or one
 /// past 32 bits

@@ -285,8 +285,8 @@ fn video_master_shown_at(
 
 /// The plan shows an MP4 file's encoded picture at the aspect the probe
 /// gives it. A fed entry without a display size shows it at its pixels',
-/// so the picture is shown at the plan's aspect, an aspect ratio, as
-/// mkvmerge's route wrote it. A fed display size that shows the plan's
+/// so the picture is shown at the plan's aspect, an aspect ratio. A fed
+/// display size that shows the plan's
 /// aspect stays as the fed entry stores it, a whole pixel off or not
 #[test]
 fn an_mp4_files_picture_is_shown_at_the_aspect_the_plan_gives_it() {

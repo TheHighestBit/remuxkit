@@ -11,13 +11,12 @@ use muxkit::{Attachment, AttachmentData, Chapters, Head, Packet, Tags, TrackEntr
 use super::MuxError;
 use super::pcm::PCM_BLOCK;
 use super::sound_frames::access_units;
-use crate::backends::mkvmerge::mp4_cover_name;
 use crate::mp4::{
     Chapter, EditList, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
     MovieHead, Mp4Error, Mp4Frame, Packing, READ_BUFFER, Track, TrackBlocks, TrackClock,
     UnreadText, buffer_of, lengthened_to_start_at_0,
 };
-use crate::probe::{mp4_cover_images, starts_with_a_major_sync};
+use crate::probe::{mp4_cover_images, mp4_cover_name, starts_with_a_major_sync};
 use crate::watched::{Watch, Watched};
 
 /// The nanoseconds of a second

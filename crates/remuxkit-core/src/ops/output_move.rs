@@ -1,7 +1,7 @@
-use crate::backends::mkvmerge::nearest_signed;
 use crate::mp4::{Move, lengthened_to_start_at_0};
 use crate::probe::{ContainerInfo, MediaInfo, Mp4Facts, TrackCommon};
 use crate::spec::{Destination, RemuxSpec, TrackRef};
+use crate::time_rounding::nearest_signed;
 
 /// The nanoseconds of a microsecond
 const NANOS_PER_MICROSECOND: i64 = 1_000;
@@ -27,7 +27,7 @@ const NANOS_PER_SECOND: f64 = 1e9;
 /// mkvmerge also moves an MP4's first audio track earlier by the encoder
 /// delay of the file's `iTunSMPB` (`r_qtmp4.cpp:409-415`). That delay
 /// takes no part in the move
-pub(crate) fn mkvmerge_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
+pub(crate) fn kept_tracks_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
     if probe.container.is_matroska() {
         return 0;
     }
@@ -53,7 +53,7 @@ pub(crate) fn mkvmerge_move_nanos(spec: &RemuxSpec, probe: &MediaInfo, source: u
 /// earliest of them starts at 0 on the reader's clocks. Its move counts
 /// every track the output keeps and writes, and no track it reads for an
 /// extraction alone (`Mux::numbers_in_the_move`). That is the move of
-/// `mkvmerge_move_nanos`.
+/// `kept_tracks_move_nanos`.
 ///
 /// A job that writes no new file takes the move of its kept tracks too, so
 /// its extractions lie where a remux puts the tracks. Where the reader
@@ -64,11 +64,11 @@ pub(crate) fn output_move_nanos(spec: &RemuxSpec, probes: &[MediaInfo], source: 
         return 0;
     };
 
-    mkvmerge_move_nanos(spec, probe, source)
+    kept_tracks_move_nanos(spec, probe, source)
 }
 
 /// Whether the move of the tracks `spec` keeps of MP4 file `source` comes
-/// from ffprobe's starts (`mkvmerge_move_nanos`). It does where the move
+/// from ffprobe's starts (`kept_tracks_move_nanos`). It does where the move
 /// counts a track that remuxkit's reader does not time, which only a job
 /// that writes no new file counts. `probe` is the probe of the file.
 /// `false` for a file of another container
@@ -178,22 +178,6 @@ fn mp4_facts(common: &TrackCommon, container: &ContainerInfo) -> Option<Mp4Facts
     container.is_mp4().then_some(common.mp4).flatten()
 }
 
-/// The `-output_ts_offset` of the encode of tracks of file `source` into a
-/// scratch file, in whole microseconds. ffmpeg starts the file's times at
-/// 0. The offset puts them back at the file's start as ffprobe gives it,
-/// moved as mkvmerge moves the file's kept tracks. The scratch's times
-/// then lie where mkvmerge puts the tracks it copies of the file.
-///
-/// ffmpeg reads the offset in whole microseconds, and drops the digits
-/// past them (`parseutils.c:685-696`). So the offset is rounded to them
-/// here. The carry pairs frames by the same value
-pub(crate) fn encode_offset_micros(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> i64 {
-    let start = ffprobe_start_nanos(&probe.container);
-    let moved = start.saturating_add(mkvmerge_move_nanos(spec, probe, source));
-
-    nearest_signed(moved, NANOS_PER_MICROSECOND)
-}
-
 /// The `-output_ts_offset` of the encode of `common`, a video track of file
 /// `source` that `spec` does not keep, into a scratch file of its own, in
 /// whole microseconds. `probe` is the probe of the file. It is
@@ -209,7 +193,7 @@ pub(crate) fn unkept_encode_offset_micros(
     source: usize,
     common: &TrackCommon,
 ) -> i64 {
-    let moved = mkvmerge_move_nanos(spec, probe, source);
+    let moved = kept_tracks_move_nanos(spec, probe, source);
     let first_frame = ffmpeg_first_frame_nanos(common, &probe.container);
     let moved = lengthened_to_start_at_0(moved, first_frame);
     let start = ffprobe_start_nanos(&probe.container);
@@ -332,9 +316,9 @@ pub(crate) fn ffmpeg_first_frame_nanos(
     }
 }
 
-/// `mkvmerge_move_nanos` in seconds, as verify compares a probe's starts
-pub(crate) fn mkvmerge_move_secs(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> f64 {
-    secs_of_nanos(mkvmerge_move_nanos(spec, probe, source))
+/// `kept_tracks_move_nanos` in seconds, as verify compares a probe's starts
+pub(crate) fn kept_tracks_move_secs(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> f64 {
+    secs_of_nanos(kept_tracks_move_nanos(spec, probe, source))
 }
 
 /// Where the output's copy of `common`, a track of file `source` that
@@ -369,13 +353,13 @@ pub(crate) fn copy_start_nanos(
         None => nanos_of_secs(common.start_secs?),
     };
 
-    Some(start.saturating_add(mkvmerge_move_nanos(spec, probe, source)))
+    Some(start.saturating_add(kept_tracks_move_nanos(spec, probe, source)))
 }
 
 /// How far the output of `spec` moves the encode of `common`, a video
 /// track of file `source`, from the times ffprobe gives the track, in
 /// seconds. `probe` is the probe of the file. That is the move of the
-/// file's tracks (`mkvmerge_move_nanos`), and the filter of the encode that
+/// file's tracks (`kept_tracks_move_nanos`), and the filter of the encode that
 /// takes back ffmpeg's shift of the track's frames
 /// (`ffmpeg_first_frame_shift_nanos`)
 pub(crate) fn encoded_video_moved_secs(
@@ -386,7 +370,7 @@ pub(crate) fn encoded_video_moved_secs(
 ) -> f64 {
     let shift = ffmpeg_first_frame_shift_nanos(common, &probe.container);
 
-    secs_of_nanos(mkvmerge_move_nanos(spec, probe, source).saturating_add(shift))
+    secs_of_nanos(kept_tracks_move_nanos(spec, probe, source).saturating_add(shift))
 }
 
 /// How far the output of `spec` moves the encode of `common`, a track of

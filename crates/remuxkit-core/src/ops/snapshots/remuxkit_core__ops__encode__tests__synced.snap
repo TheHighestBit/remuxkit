@@ -1,6 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/encode.rs
-expression: render(&graph)
----
-encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:1 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -output_ts_offset 0.977 -f matroska file:out.mkv.remuxkit-tmp.0.mka
-remux (mkvmerge): --output out.mkv --video-tracks 0 --audio-tracks 2 --subtitle-tracks 3 --no-attachments in.mkv --no-video --audio-tracks 0 --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 0:0 --forced-display-flag 0:0 --hearing-impaired-flag 0:0 --visual-impaired-flag 0:0 --commentary-flag 0:0 --original-flag 0:0 --text-descriptions-flag 0:0 --language 0:eng --sync 0:-80 --no-track-tags out.mkv.remuxkit-tmp.0.mka --track-order 0:0,1:0,0:2,0:3

@@ -216,8 +216,7 @@ mod tests {
     /// A file the muxer writes holds every track plain. A track stored
     /// under zlib grows by about half the size its statistics count, which
     /// is its plain size. A bzlib track stays as it is stored, and so does
-    /// every track of a file mkvmerge writes, as it writes each one whose
-    /// input is no Matroska file
+    /// every track of an input that is no Matroska file
     #[test]
     fn a_track_that_comes_out_inflated_counts_for_what_it_grows_by() {
         use crate::probe::TrackEncoding;
@@ -230,7 +229,7 @@ mod tests {
             let mut probe = probe();
             probe.tracks.push(pgs);
             probe.container.format = Some(format.to_owned());
-            crate::testing::number_as_mkvmerge(&mut probe);
+            crate::testing::give_tracks_numbers_and_uids(&mut probe);
             probe
         };
         let with_subtitles = |algorithm| in_a_file_of("matroska,webm", algorithm);

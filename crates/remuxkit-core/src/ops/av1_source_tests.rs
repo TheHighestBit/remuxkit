@@ -102,7 +102,7 @@ fn fast_hevc_encoding(probe: &MediaInfo, source: &Path, output: &Path) -> RemuxS
 /// the mux's or the copy's encodes of the fed tracks, or the encode steps'
 /// videos
 fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
-    let graph = compile(spec, &plan_context(probe), graph::anchor(spec));
+    let graph = compile(spec, &plan_context(probe), graph::anchor(spec)).unwrap();
     let order = graph.order().unwrap();
 
     (order.iter())
@@ -119,15 +119,13 @@ fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
         .collect()
 }
 
-/// Runs with MKVToolNix in tools/. A synthetic AV1 source is encoded to
-/// HEVC on the CPU, beside its sound as it is and synced, which the mux
-/// writes alike. The plan decodes its stream as AV1, which dav1d decodes.
-/// The job names the CPU, and verifies clean
+/// A synthetic AV1 source is encoded to HEVC on the CPU, beside its sound
+/// as it is and synced, which the mux writes alike. The plan decodes its
+/// stream as AV1, which dav1d decodes. The job names the CPU, and verifies
+/// clean
 #[tokio::test]
 async fn an_av1_source_is_decoded_on_the_cpu_and_encoded_beside_its_sound_synced_or_not() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let source = av1_source_with_tone(&tools, dir.path(), SOURCE_SIZE);

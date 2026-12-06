@@ -295,7 +295,7 @@ impl Session {
 /// What the user has done to a file
 #[derive(Debug)]
 pub struct Edits {
-    /// The remux mkvmerge will run: kept tracks in output order, with their edits
+    /// The remux the job will run: kept tracks in output order, with their edits
     pub spec: RemuxSpec,
     /// Excluded tracks, parked with their edits so that including one again
     /// brings its name, language and flags back

@@ -1,18 +1,13 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use muxkit::OneTrackMatroska;
-
+use super::Failure;
 use super::convert::{Pass, Summary};
-use super::inject::Injection;
 use super::matroska::{Record, no_codec_private, pass_over_av1_track, pass_over_hevc_track};
-use super::obu::av1c_without_dynamic_metadata;
 use super::source::{Av1Source, Demuxed, PickedFrame, Source};
-use super::writer::{UnitTime, UnitWriter};
-use super::{CHUNK, Conversion, Failure, Nal, TemporalUnit};
-use crate::fel::frame_times::write_frame_times;
+use super::writer::UnitWriter;
 use crate::mp4::{
     EnhancementLayerSets, EntryError, FileOrderReader, MatroskaEntry, MediaFacts, Move, Movie,
     Mp4Error, Track, TrackBlocks, TrackClock, lengthened_to_start_at_0,
@@ -249,7 +244,6 @@ impl Mp4Movie {
 
         Ok(Av1Source {
             number: picked.track_id.into(),
-            uid: picked.track_id.into(),
             av1c,
             picture_size,
             demuxed: Demuxed::Mp4(self.blocks(&picked)?),
@@ -264,21 +258,6 @@ impl Mp4Movie {
         let reader = FileOrderReader::new(input, self.movie.file_length, vec![blocks])?;
 
         Ok(Mp4Blocks { track_id, reader })
-    }
-}
-
-impl PickedTrack<'_> {
-    /// The time of each of the track's blocks in nanoseconds, in the order
-    /// the blocks are shown. Each is the time the read of its block gives it
-    fn shown_times(&self) -> Result<Vec<u64>, Failure> {
-        let blocks = self.clock.blocks(self.moved);
-        let times: Result<Vec<u64>, Failure> = blocks
-            .map(|block| block_nanos(self.track_id, block.time))
-            .collect();
-        let mut times = times?;
-        times.sort_unstable();
-
-        Ok(times)
     }
 }
 
@@ -329,17 +308,11 @@ fn mp4_failure(error: Mp4Error) -> Failure {
 /// `tkhd` track_ID, or over its first HEVC or AV1 video track. Its blocks
 /// are moved by `moved_nanos`, and further when that leaves one before 0
 /// (`Mp4Movie::picked`). The track's codec picks how its blocks reach the
-/// pass.
-///
-/// Once the pass is done, the times of its blocks go into the timestamps
-/// file `timestamps` for mkvmerge. mkvmerge gives the frames of a bare
-/// stream those times in the order they are shown. The times lie on grids
-/// of the track's most common frame duration
+/// pass
 pub(super) fn mp4<W: UnitWriter>(
     input: &Path,
     track: Option<u64>,
     moved_nanos: i64,
-    timestamps: Option<&Path>,
     pass: Pass<W>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
@@ -347,131 +320,15 @@ pub(super) fn mp4<W: UnitWriter>(
     let movie = Mp4Movie::open(input)?;
     let before_zero = BlocksBeforeZero::MoveTrack;
     let picked = movie.picked(track, &VideoCodec::ALL, moved_nanos, before_zero)?;
-    let shown_times = match timestamps {
-        Some(_) => picked.shown_times()?,
-        None => Vec::new(),
-    };
-    let frame_duration = match &picked.entry.media {
-        MediaFacts::Video(video) => video.frame_duration,
-        MediaFacts::Audio(_) | MediaFacts::Subtitles => None,
-    };
-    let passed = match picked.codec {
+
+    match picked.codec {
         VideoCodec::Hevc => {
             let source = movie.hevc_source_of(picked)?;
-            pass_over_hevc_track(source, pass, progress, cancel)?
+            pass_over_hevc_track(source, pass, progress, cancel)
         }
         VideoCodec::Av1 => {
             let source = movie.av1_source_of(picked)?;
-            pass_over_av1_track(source, pass, progress, cancel)?
+            pass_over_av1_track(source, pass, progress, cancel)
         }
-    };
-
-    if let Some(path) = timestamps {
-        write_frame_times(path, &shown_times, frame_duration)?;
-    }
-
-    Ok(passed)
-}
-
-/// Writes the AV1 track that `conversion` reads out of an MP4 file into the
-/// Matroska file `output`, with that track alone, as its pass converts it.
-/// mkvmerge takes the track from it. `injection` holds the metadata files
-/// the pass writes.
-///
-/// The track's entry is the one remuxkit's reader makes of the MP4 track,
-/// with the conversion's mapping edits and its av1C edit. Each block keeps
-/// its time after the job's move, and its sync flag as its keyframe flag.
-/// `cancel` is read once per block. Returns what the pass counted, the
-/// file's warnings, and how many blocks it wrote
-pub(super) fn write_converted_av1_matroska(
-    conversion: &Conversion,
-    injection: Option<Injection>,
-    output: &Path,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<(Summary, Vec<String>, u64), Failure> {
-    let movie = Mp4Movie::open(&conversion.input)?;
-    let (track, moved, before_zero) = (
-        conversion.track,
-        conversion.moved_nanos,
-        BlocksBeforeZero::MoveTrack,
-    );
-    let picked = movie.picked(track, &[VideoCodec::Av1], moved, before_zero)?;
-    let mut entry = picked.entry.clone();
-    if conversion.strips_av1c()
-        && let Some(av1c) = &entry.codec_private
-    {
-        let edited = av1c_without_dynamic_metadata(av1c)
-            .map_err(|reason| Failure::Stream(format!("the av1C cannot be read: {reason}")))?;
-        entry.codec_private = Some(edited);
-    }
-
-    let data = entry.track_entry_data_with(1, &conversion.mappings);
-    let out = BufWriter::with_capacity(CHUNK, File::create(output)?);
-    let units = Av1MatroskaUnits {
-        out: OneTrackMatroska::new(out, &data, crate::APP)?,
-        time: None,
-        keyframe: false,
-        written: 0,
-    };
-    let source = movie.av1_source_of(picked)?;
-    let pass = conversion.pass(units, injection);
-    let (summary, units) = pass_over_av1_track(source, pass, progress, cancel)?;
-    let written = units.written;
-    units.out.finish()?.flush()?;
-
-    Ok((summary, Vec::new(), written))
-}
-
-/// AV1 temporal units written as the blocks of a Matroska file of one
-/// track. Each block takes the time and the keyframe flag its unit is given
-/// before the unit comes
-struct Av1MatroskaUnits<W: Write> {
-    out: OneTrackMatroska<W>,
-    /// The time given the unit that comes next
-    time: Option<UnitTime>,
-    keyframe: bool,
-    /// How many units are written
-    written: u64,
-}
-
-impl<W: Write> UnitWriter for Av1MatroskaUnits<W> {
-    fn begin_unit(&mut self, decoded: u64) -> Result<(), Failure> {
-        Err(Failure::Stream(format!(
-            "access unit {decoded} came to the Matroska file of an AV1 track"
-        )))
-    }
-
-    fn nal(&mut self, _data: Nal) -> Result<(), Failure> {
-        Err(Failure::Stream(
-            "a NAL unit came to the Matroska file of an AV1 track".to_owned(),
-        ))
-    }
-
-    fn end_unit(&mut self) -> Result<(), Failure> {
-        Err(Failure::Stream(
-            "an access unit came to the Matroska file of an AV1 track".to_owned(),
-        ))
-    }
-
-    fn temporal_unit(&mut self, decoded: u64, unit: TemporalUnit) -> Result<(), Failure> {
-        let Some(UnitTime::MatroskaNanos(time)) = self.time.take() else {
-            return Err(Failure::Stream(format!(
-                "AV1 temporal unit {decoded} came without the time of its block"
-            )));
-        };
-
-        self.out.frame(time, unit, self.keyframe)?;
-        self.written += 1;
-
-        Ok(())
-    }
-
-    fn time_next_unit(&mut self, time: UnitTime) {
-        self.time = Some(time);
-    }
-
-    fn key_next_unit(&mut self, keyframe: bool) {
-        self.keyframe = keyframe;
     }
 }

@@ -14,7 +14,6 @@ use super::transform::Rewritten;
 use crate::backends::ffmpeg::{
     EncodeInput, EncodeOutput, EncodedTrack, encode_args, stdout_rewrap_args,
 };
-use crate::backends::mkvmerge;
 use crate::changes::{Change, changes};
 use crate::copy::{Encoding, Rewrite};
 use crate::gpu_stream::GpuStreamPatch;
@@ -23,11 +22,11 @@ use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{
     CodecEncoder, Destination, Edit, ExtractRef, RemuxSpec, TrackFlag, TrackRef, TrackTransform,
-    VideoCodec, VideoIntents, attachment_name, bakes_fel,
+    VideoCodec, VideoIntents, attachment_name, bakes_fel, wants_webm,
 };
 
-/// Whether the Matroska copy can write the output of `spec`, in place of
-/// the scratch files and mkvmerge. `probes` holds one probe per source. It
+/// Whether the Matroska copy can write the output of `spec`. `probes`
+/// holds one probe per source. It
 /// can for a new Matroska file of the input's tracks, when a track is
 /// encoded. The copy then also converts each kept track that a pass
 /// converts. The plan asks it of a job that remuxkit's muxer does not
@@ -37,7 +36,7 @@ pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
         return false;
     };
     // the copy writes Matroska, from a WebM input too
-    if mkvmerge::wants_webm(path) || !input.container.is_matroska() {
+    if wants_webm(path) || !input.container.is_matroska() {
         return false;
     }
 
@@ -57,7 +56,7 @@ pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
         return false;
     }
 
-    // mkvmerge moves a synced track's times, and the copy moves none
+    // a sync moves a track's times, and the copy moves none
     if spec.transforms.iter().any(|t| t.intents.sync().is_some()) {
         return false;
     }

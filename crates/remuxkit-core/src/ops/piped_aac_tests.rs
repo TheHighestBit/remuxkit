@@ -40,7 +40,7 @@ fn planned(spec: &RemuxSpec, probes: &[MediaInfo]) -> Mux {
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),
@@ -147,7 +147,7 @@ fn planned_with_writes(film: &MediaInfo, tracks: &[usize]) -> (Mux, Vec<PathBuf>
     let mut spec = RemuxSpec::keeping_all(film, "in.ts", "out.mkv");
     let all = std::mem::take(&mut spec.tracks);
     spec.tracks = tracks.iter().map(|place| all[*place].clone()).collect();
-    let graph = compile(&spec, &plan_context(film), anchor(&spec));
+    let graph = compile(&spec, &plan_context(film), anchor(&spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some((mux.as_ref().clone(), graph[ix].writes.clone())),

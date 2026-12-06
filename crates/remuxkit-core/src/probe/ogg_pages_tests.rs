@@ -281,7 +281,7 @@ fn a_comment_header_with_the_largest_cover_picture_reads_whole() {
 
 /// A header packet that never ends is read no further than 32 MiB, and the
 /// file's pages do not read. The probe then has no facts of the file, and
-/// the file keeps mkvmerge
+/// the muxer refuses the file
 #[test]
 fn a_header_packet_that_never_ends_is_read_no_further_than_32_mib() {
     let dir = tempfile::tempdir().unwrap();

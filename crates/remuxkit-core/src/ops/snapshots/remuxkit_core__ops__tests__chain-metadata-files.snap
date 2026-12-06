@@ -1,6 +1,0 @@
----
-source: crates/remuxkit-core/src/ops/mod.rs
-expression: render(&graph)
----
-inject (dolby_vision): in.mkv Raw track None -> out.mkv.remuxkit-tmp.0.hevc Some(Keep) Some(File("other.json")) · rpu in other.rpu.bin · hdr10+ in other.json · rpu out in.rpu.bin · hdr10+ out in.hdr10plus.json
-remux (mkvmerge): --output out.mkv --no-video --no-audio --no-subtitles --no-attachments in.mkv --video-tracks 0 --no-audio --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 0:0 --forced-display-flag 0:0 --hearing-impaired-flag 0:0 --visual-impaired-flag 0:0 --commentary-flag 0:0 --original-flag 0:0 --text-descriptions-flag 0:0 out.mkv.remuxkit-tmp.0.hevc --track-order 1:0

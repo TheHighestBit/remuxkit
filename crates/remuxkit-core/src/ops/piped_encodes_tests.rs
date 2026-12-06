@@ -59,7 +59,7 @@ fn ran(spec: &RemuxSpec, probes: &[MediaInfo]) -> (Mux, Vec<Divergence>) {
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let steps: Vec<&Step> = (graph.order().unwrap().into_iter())
         .map(|ix| &graph[ix].step)
         .collect();

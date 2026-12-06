@@ -36,8 +36,6 @@ enum Kind {
     Mux,
     /// The Matroska copy
     Copy,
-    /// mkvmerge
-    Mkvmerge,
     /// A pass of its own over a track, which writes a stream or only
     /// metadata files
     Pass { writes_a_stream: bool },
@@ -52,7 +50,7 @@ fn steps_of(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Kind> {
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let order = graph.order().unwrap().into_iter();
 
     order
@@ -69,7 +67,6 @@ fn steps_of(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Kind> {
                 }
             }
             Step::Rewrite(_) => Kind::Copy,
-            Step::Remux { .. } => Kind::Mkvmerge,
             Step::Convert(pass) => Kind::Pass {
                 writes_a_stream: pass.output.is_some(),
             },
@@ -392,7 +389,7 @@ fn a_kept_and_extracted_converted_track_is_tapped_by_the_mux() {
     spec.extracts
         .push(Extraction::track(VIDEO, Path::new("video.hevc")));
     let context = plan_context(&probe);
-    let graph = compile(&spec, &context, anchor(&spec));
+    let graph = compile(&spec, &context, anchor(&spec)).unwrap();
     let steps: Vec<&Step> = (graph.order().unwrap().into_iter())
         .map(|ix| &graph[ix].step)
         .collect();
@@ -418,7 +415,7 @@ fn the_steps_that_make_a_conversions_files_come_ahead_of_the_mux() {
         ..VideoIntents::default()
     });
     let context = plan_context(&probe);
-    let graph = compile(&spec, &context, anchor(&spec));
+    let graph = compile(&spec, &context, anchor(&spec)).unwrap();
     let order = graph.order().unwrap();
     let &[measure, mux] = order.as_slice() else {
         panic!("two steps, got {}", order.len());
@@ -460,7 +457,7 @@ fn the_mux_lists_the_metadata_files_its_conversions_read_and_write() {
         Extraction::rpu(VIDEO, "out.rpu.bin"),
         Extraction::hdr10plus(VIDEO, "out.json"),
     ]);
-    let graph = compile(&spec, &plan_context(&probe), anchor(&spec));
+    let graph = compile(&spec, &plan_context(&probe), anchor(&spec)).unwrap();
     let order = graph.order().unwrap();
 
     let &[mux] = order.as_slice() else {
@@ -505,7 +502,7 @@ fn a_mux_injects_where_every_pass_injects_and_converts_otherwise() {
             sources: probes.to_vec(),
             ..plan_context(&probes[0])
         };
-        let graph = compile(spec, &context, anchor(spec));
+        let graph = compile(spec, &context, anchor(spec)).unwrap();
         let order = graph.order().unwrap();
         let &[mux] = order.as_slice() else {
             panic!("one step, got {}", order.len());

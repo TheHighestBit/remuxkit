@@ -36,16 +36,6 @@ impl StreamFormat {
         }
     }
 
-    /// The name ffprobe gives a file of the format
-    pub(crate) fn probe_format(self) -> &'static str {
-        match self {
-            StreamFormat::Raw => "hevc",
-            StreamFormat::Matroska => "matroska,webm",
-            StreamFormat::Ivf => "ivf",
-            StreamFormat::Mp4 => "mov,mp4,m4a,3gp,3g2,mj2",
-        }
-    }
-
     /// The format of `container`. `None` for a file that is neither a bare
     /// stream, Matroska nor MP4
     pub(crate) fn of(container: &ContainerInfo) -> Option<StreamFormat> {
@@ -79,8 +69,8 @@ pub(crate) struct Conversion {
     pub(crate) name: String,
     /// `None` when the pass writes only the metadata files
     pub(crate) output: Option<PathBuf>,
-    /// How the output is stored: a bare HEVC stream, a Matroska copy of an
-    /// AV1 track for mkvmerge, or IVF. Unread without an output
+    /// How the output is stored: a bare HEVC stream, or IVF. Unread without
+    /// an output
     pub(crate) output_format: StreamFormat,
     /// What the pass makes of the block addition mappings of the track's
     /// entry, where a Matroska copy writes it
@@ -93,16 +83,6 @@ pub(crate) struct Conversion {
     /// from an AV1 track of a Matroska file names it in its header, and
     /// verify checks that header against the probe
     pub(crate) picture: Option<(u32, u32)>,
-    /// The IVF file that mkvmerge muxed the Matroska input from
-    pub(crate) muxed_ivf: Option<MuxedIvf>,
-    /// The file of the frames' times that the pass writes beside the bare
-    /// stream of an MP4 track, for mkvmerge. Without the file, mkvmerge
-    /// counts a bare stream's frames at one rate
-    pub(crate) timestamps: Option<PathBuf>,
-    /// The track's own extraction, which the pass writes as IVF out of its
-    /// Matroska copy. It is the IVF the pass writes of the track extracted
-    /// alone
-    pub(crate) extraction: Option<PathBuf>,
     pub(crate) dolby_vision: Option<DolbyVision>,
     pub(crate) hdr10plus: Option<Hdr10Plus>,
     /// The RPU file written in place of the track's RPUs. The track's
@@ -120,22 +100,10 @@ pub(crate) struct Conversion {
     pub(crate) injects: bool,
 }
 
-/// The IVF file that mkvmerge muxed a pass's Matroska input from. mkvmerge
-/// numbers the AV1 frames of IVF at one rate, and leaves out their own
-/// times
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MuxedIvf {
-    pub(crate) ivf: PathBuf,
-    /// The file of the IVF frames' times, which the pass writes for the
-    /// remux
-    pub(crate) timestamps: PathBuf,
-}
-
 impl Conversion {
     /// The pass this conversion asks for, writing into `out`. `injection`
     /// holds the metadata files the pass writes. A pass without an intent
-    /// and without metadata files copies each AV1 unit as it is. It writes a
-    /// kept IVF file's track for its times, its av1C and its record alone
+    /// and without metadata files copies each AV1 unit as it is
     pub(super) fn pass<W: UnitWriter>(
         &self,
         out: W,
@@ -187,10 +155,9 @@ impl Conversion {
     /// Vision RPU or HDR10+ metadata. mkvmerge copies the first unit's RPU
     /// and HDR10+ there when it muxes an IVF file. The frames hold what the
     /// pass writes, so that copy would be stale. A change of either kind
-    /// takes both out of the av1C. So does a pass over mkvmerge's mux of an
-    /// IVF file, changed or not. HDR10+ AV1 keeps HDR10+ out of the av1C
+    /// takes both out of the av1C. HDR10+ AV1 keeps HDR10+ out of the av1C
     pub(crate) fn strips_av1c(&self) -> bool {
-        self.changes_dynamic_metadata() || self.muxed_ivf.is_some()
+        self.changes_dynamic_metadata()
     }
 
     /// The edit of an AV1 track's av1C where a Matroska copy writes the

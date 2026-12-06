@@ -18,8 +18,6 @@ impl From<RawFormat> for ContainerInfo {
             size_bytes: raw.size,
             bit_rate: raw.bit_rate,
             title: raw.tags.get("title").cloned(),
-            // from the streams, set later
-            mkvmerge_reads: None,
             // from remuxkit's own read of an MP4 file, set later
             mp4_reader_failure: None,
             mp4_fragmented: false,

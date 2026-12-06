@@ -1,7 +1,7 @@
-use muxkit::identity::{ContentEncoding, Identity, TrackEntry};
+use muxkit::identity::{AttachedFile, ContentEncoding, Identity, TrackEntry};
 
 use super::types::*;
-use crate::backends::{ffprobe, mkvmerge};
+use crate::backends::ffprobe;
 
 /// Gives each track what its Matroska entry in `identity` says. Gives the
 /// file the attachments mkvmerge lists. A track whose entry's CodecID
@@ -9,13 +9,13 @@ use crate::backends::{ffprobe, mkvmerge};
 /// another track's. A track without a TrackNumber gets the reason
 /// (`TrackCommon::unnumbered`)
 pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity) {
-    let listed = mkvmerge::listed_attachments(&identity.attachments);
+    let listed = listed_attachments(&identity.attachments);
     info.attachments = (listed.into_iter())
         .map(|file| Attachment {
             id: file.place,
             filename: file.name.clone(),
             mimetype: (file.media_type.as_deref())
-                .map(|media_type| mkvmerge::font_media_type(media_type).to_owned()),
+                .map(|media_type| font_media_type(media_type).to_owned()),
             size: file.size,
             description: file.description.clone().filter(|d| !d.is_empty()),
             uid: file.uid,
@@ -64,6 +64,34 @@ pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity
         if let Track::Video(video) = track {
             video.header = Some(track_header(entry));
         }
+    }
+}
+
+/// The attachments of `files` that mkvmerge lists. It leaves out a file
+/// without data or a media type. It leaves out a file whose UID an earlier
+/// listed file has too
+fn listed_attachments(files: &[AttachedFile]) -> Vec<&AttachedFile> {
+    let mut listed: Vec<&AttachedFile> = Vec::new();
+    for file in files {
+        let has_data = file.size.is_some_and(|size| size > 0);
+        let typed = file.media_type.as_deref().is_some_and(|t| !t.is_empty());
+        let uid = file.uid.filter(|uid| *uid != 0);
+        let repeated = uid.is_some() && listed.iter().any(|earlier| earlier.uid == uid);
+        if has_data && typed && !repeated {
+            listed.push(file);
+        }
+    }
+
+    listed
+}
+
+/// `media_type` with a legacy font media type in its current name, as
+/// mkvmerge names it
+pub(crate) fn font_media_type(media_type: &str) -> &str {
+    match media_type {
+        "application/vnd.ms-opentype" | "application/x-font-otf" => "font/otf",
+        "application/x-font-ttf" | "application/x-truetype-font" => "font/ttf",
+        other => other,
     }
 }
 

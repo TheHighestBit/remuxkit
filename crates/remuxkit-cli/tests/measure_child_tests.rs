@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -6,8 +5,8 @@ use std::thread;
 
 use remuxkit_core::measure_child::SELECTOR;
 use remuxkit_core::testing::{
-    self, AV1_PATTERN_FRAMES, PQ_COLOUR, SVT_STATIC_HDR10_PARAMS, dev_tool,
-    encode_av1_test_pattern, lossless_hevc_twin, run_tool,
+    self, AV1_PATTERN_FRAMES, PQ_COLOUR, SVT_STATIC_HDR10_PARAMS, encode_av1_test_pattern,
+    lossless_hevc_twin, run_tool,
 };
 use remuxkit_ffmpeg::LinkedTool;
 
@@ -86,14 +85,6 @@ fn a_measuring_child_refuses_a_spec_of_another_protocol() {
     assert!(refusal.contains("Restart remuxkit"), "{refusal}");
 }
 
-/// The CLI options that name the repository's own tools. `None` when one is
-/// missing
-fn dev_tool_options() -> Option<Vec<OsString>> {
-    let mkvmerge = dev_tool("mkvmerge")?;
-
-    Some(vec!["--mkvmerge".into(), mkvmerge.into_os_string()])
-}
-
 /// Runs the linked ffmpeg with `args`, with errors alone in its log.
 /// Panics unless it succeeds
 fn run_ffmpeg(args: &[&str]) {
@@ -115,9 +106,6 @@ fn of_track_0(path: &Path) -> String {
 
 #[test]
 fn an_extraction_measures_in_a_measuring_child() {
-    let Some(tools) = dev_tool_options() else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("in.mkv");
     // PQ in BT.2020, which the measurement takes
@@ -137,7 +125,6 @@ fn an_extraction_measures_in_a_measuring_child() {
 
     let extracted = Command::new(CLI)
         .arg("extract")
-        .args(&tools)
         .arg(&source)
         .args(["--measure-hdr10plus", "0", "--extract-hdr10plus"])
         .arg(of_track_0(&json))
@@ -181,13 +168,11 @@ impl Av1Sources {
     }
 }
 
-/// Runs the CLI with `args`, then the repository's tools in `tools`, and
-/// `--decode-on cpu`. Panics unless it succeeds. A job whose output
-/// diverges from its spec fails it
-fn run_cli(args: &[&str], tools: &[OsString]) {
+/// Runs the CLI with `args`, then `--decode-on cpu`. Panics unless it
+/// succeeds. A job whose output diverges from its spec fails it
+fn run_cli(args: &[&str]) {
     let output = Command::new(CLI)
         .args(args)
-        .args(tools)
         .args(["--decode-on", "cpu"])
         .stdin(Stdio::null())
         .output()
@@ -197,39 +182,28 @@ fn run_cli(args: &[&str], tools: &[OsString]) {
 
 /// The HDR10+ JSON that `extract` writes to `json` of the video of
 /// `input`, measured from its picture when `measured` is set
-fn extracted_hdr10plus(
-    input: &Path,
-    measured: bool,
-    json: &Path,
-    tools: &[OsString],
-) -> serde_json::Value {
+fn extracted_hdr10plus(input: &Path, measured: bool, json: &Path) -> serde_json::Value {
     let measure: &[&str] = match measured {
         true => &["--measure-hdr10plus", "0"],
         false => &[],
     };
     let (input, json_of_track_0) = (text(input), of_track_0(json));
     let extracted = ["--extract-hdr10plus", &json_of_track_0];
-    run_cli(
-        &[&["extract", &input][..], measure, &extracted].concat(),
-        tools,
-    );
+    run_cli(&[&["extract", &input][..], measure, &extracted].concat());
 
     serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap()
 }
 
 /// The RPU file that `extract` writes to `rpus` of the video of `input`,
 /// generated from its measured HDR10+ when `generated` is set
-fn extracted_rpus(input: &Path, generated: bool, rpus: &Path, tools: &[OsString]) -> Vec<u8> {
+fn extracted_rpus(input: &Path, generated: bool, rpus: &Path) -> Vec<u8> {
     let generate: &[&str] = match generated {
         true => &["--dv-generate-measured", "0"],
         false => &[],
     };
     let (input, rpus_of_track_0) = (text(input), of_track_0(rpus));
     let extracted = ["--extract-rpu", &rpus_of_track_0];
-    run_cli(
-        &[&["extract", &input][..], generate, &extracted].concat(),
-        tools,
-    );
+    run_cli(&[&["extract", &input][..], generate, &extracted].concat());
 
     std::fs::read(rpus).unwrap()
 }
@@ -350,7 +324,6 @@ fn run_each_route(
     sources: &Av1Sources,
     dir: &Path,
     asked: &[&str],
-    tools: &[OsString],
     check: &mut dyn FnMut(&str, &Path, &str),
 ) {
     let with_tone = with_tone(sources, dir);
@@ -358,7 +331,7 @@ fn run_each_route(
         let output = dir.join(format!("into-{}.mkv", route.case));
         let (input, written) = (text(route.input), text(&output));
         let remux = ["remux", &input, "-o", &written];
-        run_cli(&[&remux[..], asked, route.options].concat(), tools);
+        run_cli(&[&remux[..], asked, route.options].concat());
 
         check(route.case, &output, route.decoder);
     }
@@ -368,7 +341,7 @@ fn run_each_route(
     std::fs::create_dir(&ivf_dir).unwrap();
     let (input, output) = (ivf_dir.join("in.ivf"), ivf_dir.join("in.0.ivf"));
     std::fs::copy(&sources.ivf, &input).unwrap();
-    run_cli(&[&["extract", &text(&input)][..], asked].concat(), tools);
+    run_cli(&[&["extract", &text(&input)][..], asked].concat());
     assert_eq!(ivf_header_and_times(&output), ivf_header_and_times(&input));
 
     check("ivf", &output, "libdav1d");
@@ -382,18 +355,15 @@ fn run_each_route(
 /// measured HDR10+, which reads back as the JSON measured alone
 #[test]
 fn a_measurement_of_an_av1_track_goes_into_each_route() {
-    let Some(tools) = dev_tool_options() else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let sources = Av1Sources::write(dir.path());
-    let measured = extracted_hdr10plus(&sources.matroska, true, &at("measured.json"), &tools);
+    let measured = extracted_hdr10plus(&sources.matroska, true, &at("measured.json"));
     let scenes = measured["SceneInfo"].as_array().unwrap();
     assert_eq!(scenes.len(), AV1_PATTERN_FRAMES);
-    let of_ivf = extracted_hdr10plus(&sources.ivf, true, &at("ivf-measured.json"), &tools);
+    let of_ivf = extracted_hdr10plus(&sources.ivf, true, &at("ivf-measured.json"));
     assert!(of_ivf == measured, "the IVF file measures otherwise");
-    let twin = extracted_hdr10plus(&sources.hevc_twin, true, &at("twin.json"), &tools);
+    let twin = extracted_hdr10plus(&sources.hevc_twin, true, &at("twin.json"));
     assert!(twin == measured, "the HEVC twin measures otherwise");
 
     let asked = ["--measure-hdr10plus", "0"];
@@ -401,10 +371,8 @@ fn a_measurement_of_an_av1_track_goes_into_each_route() {
         &sources,
         dir.path(),
         &asked,
-        &tools,
         &mut |case, output, decoder| {
-            let read_back =
-                extracted_hdr10plus(output, false, &at(&format!("{case}.json")), &tools);
+            let read_back = extracted_hdr10plus(output, false, &at(&format!("{case}.json")));
             assert!(
                 read_back == measured,
                 "{case}: the HDR10+ read back differs"
@@ -423,22 +391,18 @@ fn a_measurement_of_an_av1_track_goes_into_each_route() {
 /// read back as those generated from the HEVC twin
 #[test]
 fn rpus_generated_from_a_measurement_of_an_av1_track_go_into_each_route() {
-    let Some(tools) = dev_tool_options() else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let sources = Av1Sources::write(dir.path());
-    let twin = extracted_rpus(&sources.hevc_twin, true, &at("twin.rpu.bin"), &tools);
+    let twin = extracted_rpus(&sources.hevc_twin, true, &at("twin.rpu.bin"));
 
     let asked = ["--dv-generate-measured", "0"];
     run_each_route(
         &sources,
         dir.path(),
         &asked,
-        &tools,
         &mut |case, output, decoder| {
-            let read_back = extracted_rpus(output, false, &at(&format!("{case}.rpu.bin")), &tools);
+            let read_back = extracted_rpus(output, false, &at(&format!("{case}.rpu.bin")));
             assert!(read_back == twin, "{case}: the RPUs read back differ");
             let shown = frames_with_metadata(output, decoder);
             assert_eq!(shown.frames, AV1_PATTERN_FRAMES, "{case}");
@@ -476,7 +440,6 @@ const UPSTREAM_MESSAGES: [&str; 4] = [
 #[test]
 #[ignore = "needs the Vulkan SDK's validation layer"]
 fn the_shared_gpu_passes_vulkans_validation() {
-    let tools = dev_tool_options().expect("the repository's tools are at hand");
     let dir = tempfile::tempdir().unwrap();
     // PQ in BT.2020, larger than the smallest picture a hardware decoder
     // takes. The decoder has fewer images than the frames, so it waits on
@@ -491,7 +454,7 @@ fn the_shared_gpu_passes_vulkans_validation() {
         let written = source.to_string_lossy();
         run_ffmpeg(&[&picture[..], &encoder, &[&written]].concat());
 
-        assert_measures_under_vulkans_validation(&source, dir.path(), codec, allowed, &tools);
+        assert_measures_under_vulkans_validation(&source, dir.path(), codec, allowed);
     }
 }
 
@@ -504,14 +467,12 @@ fn assert_measures_under_vulkans_validation(
     dir: &Path,
     case: &str,
     allowed: Option<fn(&str) -> bool>,
-    tools: &[OsString],
 ) {
     let json = dir.join(format!("{case}.json"));
     let report = dir.join(format!("{case}-validation.txt"));
 
     let extracted = Command::new(CLI)
         .arg("extract")
-        .args(tools)
         .arg(source)
         .args(["--measure-hdr10plus", "0", "--extract-hdr10plus"])
         .arg(of_track_0(&json))

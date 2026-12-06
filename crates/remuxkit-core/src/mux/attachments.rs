@@ -6,8 +6,8 @@ use muxkit::{AddedAttachment, AttachedFile, Attachment, AttachmentData, Head, Ma
 
 use super::reading::Part;
 use super::{Mux, MuxError};
-use crate::backends::mkvmerge::font_media_type;
 use crate::cover::attachment_media_type;
+use crate::probe::font_media_type;
 use crate::watched::Watched;
 
 /// The bytes of an attached file's start that its media type is told by

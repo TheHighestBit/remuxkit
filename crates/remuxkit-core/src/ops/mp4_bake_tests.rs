@@ -8,7 +8,7 @@ use super::bake_tests::{
 };
 use super::encode::frames_ffmpeg_reads;
 use super::mp4_carry_tests::{AUDIO, PRIMING_NANOS, carries, losses, picked_steps};
-use super::mp4_pass_tests::{VIDEO, mp4_of, values};
+use super::mp4_pass_tests::{VIDEO, mp4_of};
 use super::source_of_encode::source_of_encode;
 use super::tests::{run_clean, whole_job_tools};
 use crate::changes::{Change, TransformChange, changes};
@@ -26,6 +26,14 @@ use crate::spec::{
     bake_measures_hdr10plus, offers,
 };
 use crate::testing::{Mp4EditShapes, ffmpeg_to_file, plan_context, x265_encode};
+
+/// The value of `option` in `args`, each time it is given
+fn values<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
+    (args.windows(2))
+        .filter(|pair| pair[0] == option)
+        .map(|pair| pair[1].as_str())
+        .collect()
+}
 
 /// `bake_tests::film` in an MP4 file at 23.976 frames a second. Its video's
 /// track_ID is 1 and its AAC's 2. remuxkit's MP4 reader serves the video
@@ -130,7 +138,6 @@ fn an_mp4_video_is_baked_at_the_jobs_move_and_carried_at_the_bakes_times() {
         (Some("in.mp4"), StreamFormat::Mp4, Some(1))
     );
     assert_eq!(bake.moved_nanos, PRIMING_NANOS);
-    assert_eq!(bake.frame_duration, None, "times to the nanosecond");
     let clock = Mp4SourceClock {
         moved_nanos: PRIMING_NANOS,
         ffprobe_start_micros: 0,
@@ -320,7 +327,7 @@ fn verify_expects_the_bake_of_an_mp4_video_at_the_readers_times() {
         probe
     };
     let refused = |refusal| Mp4Answer::Refused(Mp4Refusal::CarryEdit(refusal));
-    // the cut starts its frames half a second before its edit. mkvmerge
+    // the cut starts its frames half a second before its edit. The output
     // moves them to 0, and the AAC to half a second
     let cut = read_from(-500_000_000, refused(CarryEditRefusal::MovedStart));
     let end_trimmed = read_from(0, refused(CarryEditRefusal::TrimmedEnd));
@@ -383,17 +390,15 @@ fn the_bake_of_an_mp4_takes_the_containers_crop_off_before_its_encode_and_its_me
     assert!(graph.ends_with("split=2[encoded][measured]"), "{graph}");
 }
 
-/// Runs with MKVToolNix in tools/. ffmpeg copies the synthetic profile 7
-/// source into an MP4 file, its EL in band, in each shape of its video's
-/// edit list (`Mp4EditShapes`). The reader serves each for the bake. It
-/// refuses four of them the carry. Each is baked through a whole job, its
-/// RPUs written at 8.1. Each output passes the job's verify, and its RPU
-/// maps by the identity. Its video holds every frame of the source
+/// ffmpeg copies the synthetic profile 7 source into an MP4 file, its EL in
+/// band, in each shape of its video's edit list (`Mp4EditShapes`). The
+/// reader serves each for the bake. It refuses four of them the carry. Each
+/// is baked through a whole job, its RPUs written at 8.1. Each output
+/// passes the job's verify, and its RPU maps by the identity. Its video
+/// holds every frame of the source
 #[tokio::test]
 async fn an_mp4_bake_runs_through_a_whole_job_on_each_shape_of_edit_list() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());

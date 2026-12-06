@@ -1562,8 +1562,9 @@ mod tests {
     /// The Dolby Vision and HDR10+ sections of an MP4 video beside its
     /// encode show where the mux feeds the video to the encode. The video's
     /// edit list cuts its start, which the carry refuses only to ffmpeg's
-    /// own read of the file, as validate answers. Where mkvmerge keeps the
-    /// job, the carry stays refused, and the pane leaves the sections out
+    /// own read of the file, as validate answers. Where the job is kept from
+    /// the muxer, the carry stays refused, and the pane leaves the sections
+    /// out
     #[test]
     fn the_metadata_sections_show_beside_an_encode_the_mux_feeds() {
         for numbered in [true, false] {

@@ -155,7 +155,7 @@ pub(crate) fn as_fed_to_its_encode<'a>(
 ///
 /// Validate, the plan and verify ask it alike. A track the mux does not
 /// feed keeps every answer of its probe: one that is only extracted, one
-/// of a job mkvmerge writes, one of a job in place
+/// of a job the copy writes, one of a job in place
 pub(crate) fn as_the_mux_feeds<'c>(
     spec: &RemuxSpec,
     context: &'c PlanContext,

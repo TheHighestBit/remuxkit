@@ -85,9 +85,8 @@ pub(super) fn ivf_source(probe: &MediaInfo, context: &PlanContext, path: &Path) 
 /// `context` holds what the metadata files hold.
 ///
 /// The track's frame rate is the probe's, as mkvmerge's mux of the file
-/// takes it on today's route. A track whose first frame holds an RPU gets
-/// the record of profile 10 that the pass of that route writes
-/// (`Pass::dovi`)
+/// takes it. A track whose first frame holds an RPU gets the record of
+/// profile 10 that a pass writes (`Pass::dovi`)
 fn ivf_file(probe: &MediaInfo, context: &PlanContext, path: &Path) -> IvfFile {
     let video = probe.tracks.iter().find_map(|track| match track {
         Track::Video(video) => Some(video.as_ref()),

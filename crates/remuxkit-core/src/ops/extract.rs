@@ -4,7 +4,7 @@ use muxkit::encoding::unread_encoding;
 
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
-use super::mkvmerge_move::{ffmpeg_first_frame_nanos, moves_by_ffprobe_starts, output_move_nanos};
+use super::output_move::{ffmpeg_first_frame_nanos, moves_by_ffprobe_starts, output_move_nanos};
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
@@ -825,8 +825,8 @@ fn unreadable_ivf(name: &str) -> Divergence {
 
 /// The IVF file `written`, which a pass wrote of the track of the IVF file
 /// `input`, against that file. Its file header and its frames' times stay.
-/// A last frame that `input` ends inside is not among them, since
-/// mkvmerge's mux of the file leaves it out
+/// A last frame that `input` ends inside is not among them, as mkvmerge
+/// leaves it out of its mux of the file
 fn ivf_of_ivf_check(name: &str, written: &Path, input: &Path) -> Vec<Divergence> {
     let Ok((header, times)) = dovi::ivf_frame_times(written) else {
         return vec![unreadable_ivf(name)];

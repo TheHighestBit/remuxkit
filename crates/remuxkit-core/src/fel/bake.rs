@@ -56,12 +56,6 @@ pub(crate) struct Bake {
     pub(crate) encode_args: Vec<OsString>,
     /// The file of the encoded frames' times the bake writes
     pub(crate) timestamps: PathBuf,
-    /// The nanoseconds one frame of the track lasts. The file of the times
-    /// holds them on grids of such frames, from which mkvmerge takes the
-    /// track's DefaultDuration. `None` writes each time to the nanosecond,
-    /// as the mux reads it. `None` too when the track declares no frame
-    /// rate
-    pub(crate) frame_duration: Option<u64>,
     /// The IVF file of an encode into AV1. `None` for an encode into HEVC
     pub(crate) ivf: Option<BakedIvf>,
     /// How the bake measures the HDR10+ of the dithered picture, and where
@@ -90,9 +84,9 @@ impl BakedIvf {
     /// Whether the bake gives the file's frames the times `times`, in
     /// nanoseconds. An extraction takes them. Its header holds a time base
     /// where they fit no frame rate (`IvfRate`). A scratch file whose times
-    /// fit no frame rate keeps the times ffmpeg counted. The mux and
-    /// mkvmerge read the times of a scratch file's frames from the bake's
-    /// timestamps file, not from the IVF file
+    /// fit no frame rate keeps the times ffmpeg counted. The mux reads the
+    /// times of a scratch file's frames from the bake's timestamps file, not
+    /// from the IVF file
     fn takes_the_times(&self, times: &[u64]) -> bool {
         let fits_a_frame_rate = matches!(
             IvfRate::of(self.declared_rate, times),
@@ -299,7 +293,7 @@ fn bake_track(
         (gpu.fell_back)();
     }
 
-    write_frame_times(&bake.timestamps, &times, bake.frame_duration)?;
+    write_frame_times(&bake.timestamps, &times)?;
     let mut ivf_warning = None;
     if let Some(ivf) = &bake.ivf
         && ivf.takes_the_times(&times)
@@ -521,7 +515,6 @@ mod tests {
             size: BL_SIZE,
             encode_args,
             timestamps: dir.join("baked.txt"),
-            frame_duration: None,
             ivf: None,
             hdr10plus_measurement: measured.then(|| BakeMeasurement {
                 picture: SOURCE_PICTURE,

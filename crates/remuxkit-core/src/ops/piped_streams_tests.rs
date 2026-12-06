@@ -1,5 +1,5 @@
 //! Which transport streams and program streams the muxer writes through
-//! ffmpeg's pipe, and which keep mkvmerge, by what the probe found of their
+//! ffmpeg's pipe, and which it refuses, by what the probe found of their
 //! tracks: VC-1, and a Blu-ray's LPCM by the sample format its decoder gives
 
 use std::sync::Arc;
@@ -53,7 +53,7 @@ fn remuxing(file: &MediaInfo) -> Remuxing {
         sources: vec![file.clone()],
         ..plan_context(file)
     };
-    let graph = compile(&spec, &context, anchor(&spec));
+    let graph = compile(&spec, &context, anchor(&spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux: Option<Mux> = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),
@@ -82,7 +82,7 @@ fn a_transport_stream_with_vc1_goes_to_the_muxer() {
 /// ffmpeg's decoder of a Blu-ray's LPCM gives 16 bits as `s16`, and 24 bits
 /// as `s32` (`libavcodec/pcm-bluray.c`). The pipe writes 16 bits with the
 /// `pcm_s16le` encoder and 24 bits with `pcm_s24le`, and copies every other
-/// stream. A track whose sample format ffprobe did not read keeps mkvmerge
+/// stream. A track whose sample format ffprobe did not read is refused
 #[test]
 fn bluray_lpcm_of_16_or_24_bits_goes_to_the_muxer_as_pcm_of_its_bits() {
     let film = |sample_format: &str| {

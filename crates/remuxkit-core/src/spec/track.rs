@@ -20,7 +20,7 @@ pub(super) fn is_zero(derived: &u16) -> bool {
 }
 
 impl TrackRef {
-    /// Track `id` of mkvmerge file `source`
+    /// Track `id` of file `source`
     pub const fn new(source: usize, id: u64) -> TrackRef {
         TrackRef {
             source,
@@ -148,7 +148,7 @@ impl std::fmt::Debug for TrackRef {
     }
 }
 
-/// The per-track flags a selection can set, one mkvmerge option each
+/// The per-track flags a selection can set
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]

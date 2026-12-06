@@ -13,33 +13,19 @@ use remuxkit_core::spec::{
 use remuxkit_core::testing;
 use remuxkit_core::tools::{DecodeOn, ToolProgram, Tools};
 
-fn tool_path(name: &str) -> PathBuf {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools")
-        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-
-    if file.is_file() { file } else { name.into() }
-}
-
-/// `None` (skip the test) when MKVToolNix cannot be launched.
-/// A linked tool that does not start fails the test
-async fn available() -> Option<Tools> {
+/// The tools of a test. A tool that does not start fails the test
+async fn verified_tools() -> Tools {
     let tools = Tools {
         ffprobe: testing::ffprobe(),
         ffmpeg: testing::ffmpeg(),
-        mkvmerge: tool_path("mkvmerge"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     };
-
-    match tools.verify().await {
-        Ok(()) => Some(tools),
-        Err(e @ Error::LinkedToolUnavailable { .. }) => panic!("{e}"),
-        Err(e) => {
-            eprintln!("skipping e2e test: {e}");
-            None
-        }
+    if let Err(e) = tools.verify().await {
+        panic!("{e}");
     }
+
+    tools
 }
 
 fn test_dir(name: &str) -> PathBuf {
@@ -155,9 +141,7 @@ fn steps_announced(events: &[JobEvent]) -> Vec<usize> {
 
 #[tokio::test]
 async fn extractions_land_beside_an_untouched_source() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("extract");
     let input = synthesize_with_subtitle(&tools.ffmpeg, &dir).await;
     let before = std::fs::metadata(&input).unwrap().len();
@@ -215,9 +199,7 @@ async fn extractions_land_beside_an_untouched_source() {
 
 #[tokio::test]
 async fn ffmpeg_copies_the_codecs_the_extraction_does_not_write() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("extract-through-ffmpeg");
     let clip = |name: &str| {
         let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/extract/goldens");
@@ -276,9 +258,7 @@ async fn ffmpeg_copies_the_codecs_the_extraction_does_not_write() {
 
 #[tokio::test]
 async fn drop_and_keep_reads_once_and_remuxes_once() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("drop-and-keep");
     let input = synthesize(&tools.ffmpeg, &dir).await;
     let output = dir.join("out.mkv");
@@ -341,7 +321,7 @@ async fn synthesize_extras(ffmpeg: &ToolProgram, dir: &Path) -> (PathBuf, PathBu
     (audio, subs)
 }
 
-/// Every selectable track of mkvmerge file `source`, kept
+/// Every selectable track of file `source`, kept
 fn borrow_all(spec: &mut RemuxSpec, source: usize, info: &probe::MediaInfo) {
     let tracks = info.tracks.iter();
     spec.tracks
@@ -366,9 +346,7 @@ fn tracks_of(info: &probe::MediaInfo) -> Vec<(&'static str, Option<&str>)> {
 
 #[tokio::test]
 async fn remux_round_trips_through_verification() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("round-trip");
     let input = synthesize(&tools.ffmpeg, &dir).await;
     let output = dir.join("out.mkv");
@@ -414,9 +392,7 @@ async fn remux_round_trips_through_verification() {
 
 #[tokio::test]
 async fn in_place_edit_round_trips_through_verification() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("in-place");
     let input = synthesize(&tools.ffmpeg, &dir).await;
 
@@ -456,9 +432,7 @@ async fn in_place_edit_round_trips_through_verification() {
 
 #[tokio::test]
 async fn in_place_attachment_swap_round_trips() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("in-place-attach");
     let input = synthesize(&tools.ffmpeg, &dir).await;
     let cover = synthesize_image(&tools.ffmpeg, &dir, "art.png", "64x96").await;
@@ -518,9 +492,7 @@ async fn synthesize_image(ffmpeg: &ToolProgram, dir: &Path, name: &str, size: &s
 
 #[tokio::test]
 async fn cover_names_follow_real_encoders_headers() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("cover-names");
 
     let portrait = synthesize_image(&tools.ffmpeg, &dir, "p.png", "64x96").await;
@@ -560,9 +532,7 @@ async fn apply(tools: &Tools, spec: &RemuxSpec) {
 
 #[tokio::test]
 async fn staging_named_input_is_rejected_and_untouched() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("staging-alias");
     let input = synthesize(&tools.ffmpeg, &dir).await;
     let tmp_named = dir.join("out.mkv.remuxkit-tmp");
@@ -588,14 +558,12 @@ async fn staging_named_input_is_rejected_and_untouched() {
 
 #[tokio::test]
 async fn webm_output_enforces_webm_compliance() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("webm");
     let input = synthesize(&tools.ffmpeg, &dir).await;
 
-    // HEVC/AC-3 are not WebM codecs: the job is refused before mkvmerge
-    // runs, rather than a mislabeled Matroska file landing on a .webm path
+    // HEVC/AC-3 are not WebM codecs: the job is refused before it runs,
+    // rather than a mislabeled Matroska file landing on a .webm path
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.webm"));
 
@@ -618,7 +586,7 @@ async fn webm_output_enforces_webm_compliance() {
 
     // remuxkit's MP4 reader names the codec of each track of an MP4, as a
     // Matroska entry does. The HEVC video and the AC-3 tracks are refused
-    // before mkvmerge runs
+    // before the job runs
     let mp4 = dir.join("input.mp4");
     let status = tools
         .ffmpeg
@@ -736,9 +704,7 @@ async fn synthesize_mp4(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
 async fn an_mp4_input_is_written_by_the_muxer_and_verifies() {
     use muxkit::{DocType, MatroskaFile};
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("mp4-written");
     let input = synthesize_mp4(&tools.ffmpeg, &dir).await;
     let mut tag = mp4ameta::Tag::read_from_path(&input).unwrap();
@@ -868,9 +834,7 @@ async fn an_mp4_input_converted_is_written_by_the_muxer_and_verifies() {
     use remuxkit_core::probe::{DvProfile, HdrFormat};
     use remuxkit_core::spec::{DolbyVision, RpuSource};
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("mp4-converted");
     let input = dir.join("in.mp4");
     testing::pq_source(&tools.ffmpeg, &[], &input);
@@ -948,9 +912,7 @@ async fn a_matroska_input_converted_is_written_by_the_muxer_and_verifies() {
     use remuxkit_core::probe::{DvProfile, HdrFormat};
     use remuxkit_core::spec::{DolbyVision, DvTarget, RpuSource};
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("matroska-converted");
     let input = dir.join("in.mkv");
     testing::pq_source(&tools.ffmpeg, &[], &input);
@@ -1053,9 +1015,7 @@ async fn a_damaged_frame_of_a_converted_track_goes_out_as_the_source_has_it() {
     use remuxkit_core::job::JobError;
     use remuxkit_core::spec::{DolbyVision, RpuSource};
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("damaged-frame");
     let clean = dir.join("clean.mkv");
     testing::pq_source(&tools.ffmpeg, &[], &clean);
@@ -1148,9 +1108,7 @@ async fn a_damaged_frame_of_a_converted_track_goes_out_as_the_source_has_it() {
 async fn a_fragmented_mp4_is_written_by_the_muxer_and_verifies() {
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("mp4-fragmented");
     let flat = synthesize_mp4(&tools.ffmpeg, &dir).await;
     let input = dir.join("fragmented.mp4");
@@ -1232,9 +1190,7 @@ async fn a_fragmented_mp4_is_written_by_the_muxer_and_verifies() {
 async fn an_mpeg4_part_2_picture_of_an_mp4_is_read_by_the_reader() {
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("mp4-mpeg4-part-2");
     let input = dir.join("input.mp4");
     let status = (tools.ffmpeg.command())
@@ -1313,9 +1269,7 @@ async fn an_mpeg4_part_2_picture_of_an_mp4_is_read_by_the_reader() {
 async fn a_webm_output_is_written_in_time_order_and_verifies() {
     use muxkit::{DocType, MatroskaFile};
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("webm-written");
     let input = synthesize_for_webm(&tools.ffmpeg, &dir).await;
     let info = probe::probe_with(&tools, &input).await.unwrap();
@@ -1357,7 +1311,7 @@ async fn a_webm_output_is_written_in_time_order_and_verifies() {
         let mut written = MatroskaFile::open(std::fs::File::open(&output).unwrap()).unwrap();
         assert_eq!(written.doc_type(), DocType::WebM, "{name}");
         assert_eq!(written.info().timestamp_scale, 1_000_000, "{name}");
-        // the file is the muxer's, and not mkvmerge's
+        // the file is the muxer's
         let muxing_app = written.info().muxing_app.clone().unwrap_or_default();
         assert!(muxing_app.starts_with("muxkit "), "{name}: {muxing_app}");
         let mut times = Vec::new();
@@ -1393,9 +1347,7 @@ async fn a_webm_output_is_written_in_time_order_and_verifies() {
 
 #[tokio::test]
 async fn stale_spec_is_rejected_at_remux_time() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("stale");
     let input = synthesize(&tools.ffmpeg, &dir).await;
 
@@ -1430,9 +1382,7 @@ async fn stale_spec_is_rejected_at_remux_time() {
 
 #[tokio::test]
 async fn borrowed_tracks_round_trip_through_verification() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("extras");
     let input = synthesize(&tools.ffmpeg, &dir).await;
     let (audio, subs) = synthesize_extras(&tools.ffmpeg, &dir).await;
@@ -1490,9 +1440,7 @@ async fn borrowed_tracks_round_trip_through_verification() {
 
 #[tokio::test]
 async fn a_container_builds_from_bare_streams() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("from-scratch");
     let source = synthesize(&tools.ffmpeg, &dir).await;
     let (audio, subs) = synthesize_extras(&tools.ffmpeg, &dir).await;
@@ -1568,9 +1516,7 @@ async fn packet_starts(tools: &Tools, path: &Path, select: &str) -> Vec<(u32, f6
 
 #[tokio::test]
 async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("sync");
     // the input's subtitle has one cue, at 0.5 s
     let input = synthesize_with_subtitle(&tools.ffmpeg, &dir).await;
@@ -1629,7 +1575,7 @@ async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle()
         let times = cues.iter().filter(|(s, _)| *s == stream);
         times.map(|(_, secs)| *secs).collect()
     };
-    // mkvmerge stretches first, then shifts, and keeps whole milliseconds
+    // the mux stretches first, then shifts, and keeps whole milliseconds
     let stretched = |secs: f64| secs * 25.0 / 24.0 - 0.1;
     for (stream, expected) in [(2, vec![0.75]), (3, vec![stretched(0.5), stretched(1.0)])] {
         let actual = of(stream);
@@ -1683,9 +1629,7 @@ fn audio_tracks(info: &probe::MediaInfo) -> Vec<(&str, Option<&str>)> {
 
 #[tokio::test]
 async fn an_encoded_track_is_kept_and_extracted_beside_a_track_synced_or_not() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
 
     // the mux feeds ffmpeg and writes the container in one step, and makes
     // the sync of the other track there too
@@ -1767,9 +1711,7 @@ fn to_small_hevc(track: TrackRef) -> TrackTransform {
 
 #[tokio::test]
 async fn an_encoded_video_track_is_kept_beside_a_track_synced_or_not() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
 
     // the mux feeds ffmpeg and writes the container in one step, and makes
     // the sync of the other track there too
@@ -1825,9 +1767,7 @@ async fn an_encoded_video_track_is_kept_beside_a_track_synced_or_not() {
 
 #[tokio::test]
 async fn a_derived_track_is_kept_beside_its_source_track_synced_or_not() {
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
 
     // the mux names the track as it writes it, with the other track
     // synced or not
@@ -1894,9 +1834,7 @@ async fn a_transport_stream_is_written_by_the_muxer_and_verifies() {
         TS_AC3, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TsStream, TsUnit, ffmpeg_to_file, mpeg_ts,
     };
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("transport-stream");
     // a second of AC-3 at 192 kb/s and 48 kHz: frames of 768 bytes that
     // last 32 ms, 2880 ticks of the stream's clock (ATSC A/52, table 5.18)
@@ -1974,9 +1912,7 @@ async fn a_file_of_sound_alone_is_written_by_the_muxer_frame_by_frame() {
 
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("sound-alone");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-sound/tone.dts");
     let input = dir.join("in.dts");
@@ -2038,9 +1974,7 @@ async fn a_bare_dts_file_at_44_1_khz_is_written_by_the_muxer_at_its_frames_count
 
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("sound-alone-44-1");
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-sound/tone-44100.dts");
@@ -2097,9 +2031,7 @@ async fn a_subrip_file_in_windows_1252_is_written_by_the_muxer_in_utf8_and_verif
     use remuxkit_core::probe::TextEncoding;
     use remuxkit_core::warnings::Warning;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("subrip-windows-1252");
     let input = dir.join("in.srt");
     // "Grüße" and "– €" in Windows-1252, where 0x96 is the en dash and 0x80
@@ -2174,9 +2106,7 @@ async fn an_avi_file_with_b_pictures_is_written_by_the_muxer_and_verifies() {
     use muxkit::MatroskaFile;
     use remuxkit_core::testing::ffmpeg_to_file;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("avi");
     let picture = "testsrc2=size=64x48:rate=25:duration=2";
     let tone = "sine=frequency=440:sample_rate=48000:duration=2";
@@ -2240,9 +2170,7 @@ async fn a_transport_stream_with_aac_is_written_through_a_scratch_file_and_verif
         TsUnit, ffmpeg_to_file, mpeg_ts,
     };
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("transport-stream-aac");
     let tone = "sine=frequency=440:sample_rate=48000:duration=1";
     let encoded = |name: &str, codec: &[&str]| {
@@ -2340,9 +2268,7 @@ async fn a_transport_stream_with_aac_is_written_through_a_scratch_file_and_verif
 async fn bytes_of_an_ac3_file_that_hold_no_frame_are_left_out_as_mkvmerge_leaves_them_out() {
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("sound-no-frame");
     let tone = dir.join("tone.ac3");
     let tone_text = tone.to_string_lossy().into_owned();
@@ -2420,9 +2346,7 @@ async fn an_avi_with_b_frames_after_frames_without_them_is_written_by_the_muxer(
 
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("avi-joined");
     let input = dir.join("in.avi");
     let fixture =
@@ -2475,9 +2399,7 @@ async fn a_bare_hevc_stream_is_written_by_the_muxer_and_verifies() {
 
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("bare-hevc");
     let input = dir.join("in.hevc");
     let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:log-level=error";
@@ -2538,9 +2460,7 @@ async fn an_ivf_file_of_av1_is_written_by_the_muxer_and_verifies() {
 
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("ivf");
     let input = dir.join("in.ivf");
     // the encoder writes its settings to the terminal at any other level
@@ -2615,9 +2535,7 @@ async fn a_bare_h264_stream_is_written_by_the_muxer_and_verifies() {
     use muxkit::MatroskaFile;
     use remuxkit_core::probe::H264FirstSps;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("bare-h264");
     let input = dir.join("in.h264");
     let fixture =
@@ -2692,9 +2610,7 @@ async fn a_subrip_file_in_utf16_borrowed_beside_a_film_is_written_by_the_muxer()
     use muxkit::MatroskaFile;
     use remuxkit_core::probe::TextEncoding;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("subrip-utf16");
     let input = synthesize(&tools.ffmpeg, &dir).await;
     let subs = dir.join("subs.srt");
@@ -2767,9 +2683,7 @@ async fn a_subrip_file_in_utf16_borrowed_beside_a_film_is_written_by_the_muxer()
 async fn an_ogg_file_of_opus_is_written_by_the_muxer_packet_by_packet() {
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("ogg-opus");
     let input = dir.join("in.opus");
     let input_text = input.to_string_lossy().into_owned();
@@ -2858,9 +2772,7 @@ async fn a_bluray_transport_stream_with_lpcm_is_written_by_the_muxer_and_verifie
         ffmpeg_to_file, hdmv_mpeg_ts,
     };
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("bluray-lpcm");
     let tone = "sine=frequency=440:sample_rate=48000:duration=1";
     let ac3 = ffmpeg_to_file(
@@ -2967,9 +2879,7 @@ async fn a_bare_mpeg2_stream_is_written_by_the_muxer_and_verifies() {
 
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("bare-mpeg2");
     let input = dir.join("in.m2v");
     let fixture =
@@ -3037,9 +2947,7 @@ async fn a_bare_mpeg2_stream_is_written_by_the_muxer_and_verifies() {
 async fn an_ogg_file_of_vorbis_is_written_by_the_muxer_packet_by_packet() {
     use muxkit::MatroskaFile;
 
-    let Some(tools) = available().await else {
-        return;
-    };
+    let tools = verified_tools().await;
     let dir = test_dir("ogg-vorbis");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-ogg/clicks.ogg");
     let input = dir.join("in.ogg");

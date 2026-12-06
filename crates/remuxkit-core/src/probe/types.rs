@@ -299,10 +299,6 @@ pub struct ContainerInfo {
     pub size_bytes: Option<u64>,
     pub bit_rate: Option<u64>,
     pub title: Option<String>, // tags.title
-    /// Whether mkvmerge reads the file, by its format and its streams.
-    /// `None` when ffprobe names no format
-    #[serde(skip)]
-    pub mkvmerge_reads: Option<bool>,
     /// Why remuxkit's own reader reads none of the MP4 file's tracks, as
     /// its error says it: "the file has no moov box". `None` for a file it
     /// reads, and for a file that is no MP4
@@ -593,7 +589,7 @@ pub enum Track {
     Other { index: u32, codec_type: String }, // catch-all: unrecognized AND unnormalizable
 }
 
-/// The track classes mkvmerge selects by
+/// The classes of track a job selects
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TrackKind {
     Video,
@@ -622,8 +618,7 @@ impl Track {
         }
     }
 
-    /// The class mkvmerge selects the track by; `None` for the streams it
-    /// cannot select
+    /// The track's class; `None` for the streams a job cannot select
     pub fn kind(&self) -> Option<TrackKind> {
         match self {
             Track::Video(_) => Some(TrackKind::Video),
@@ -693,8 +688,8 @@ pub struct TrackCommon {
     /// takes the file as it did before the reader read fragments: `mp4`
     /// is `None`, and each feature of the reader is refused for the file
     /// (`Mp4Refusal::Fragmented`)
-    // TODO: attach a fragmented file's tracks as a flat file's, once no
-    // job of an MP4 file takes mkvmerge. Its extractions open then
+    // TODO: attach a fragmented file's tracks as a flat file's. Its
+    // extractions open then
     #[serde(skip)]
     pub fragmented: Option<FragmentedTrack>,
 }
@@ -744,19 +739,19 @@ pub struct TrackEncoding {
 
 impl MediaInfo {
     /// The video, audio and subtitle tracks in file order, each with its
-    /// class; the mkvmerge track id is the index of the shared fields
+    /// class; the track id is the index of the shared fields
     pub fn selectable(&self) -> impl Iterator<Item = (TrackKind, &TrackCommon)> {
         self.tracks
             .iter()
             .filter_map(|t| Some((t.kind()?, t.common()?)))
     }
 
-    /// The selectable track at mkvmerge id `id`
+    /// The selectable track at id `id`
     pub fn track(&self, id: u64) -> Option<(TrackKind, &TrackCommon)> {
         self.selectable().find(|(_, c)| u64::from(c.index) == id)
     }
 
-    /// The video track at mkvmerge id `id`, whole
+    /// The video track at id `id`, whole
     pub fn video(&self, id: u64) -> Option<&VideoTrack> {
         self.tracks.iter().find_map(|t| match t {
             Track::Video(video) if u64::from(video.common.index) == id => Some(video.as_ref()),
@@ -764,7 +759,7 @@ impl MediaInfo {
         })
     }
 
-    /// The audio track at mkvmerge id `id`, whole
+    /// The audio track at id `id`, whole
     pub fn audio(&self, id: u64) -> Option<&AudioTrack> {
         self.tracks.iter().find_map(|t| match t {
             Track::Audio(audio) if u64::from(audio.common.index) == id => Some(audio),

@@ -134,14 +134,9 @@ enum Cli {
     Licences,
 }
 
-/// Explicit tool locations, overriding discovery. Also what decodes a
-/// video track, and the GPU each GPU encoder runs on
+/// What decodes a video track, and the GPU each GPU encoder runs on
 #[derive(clap::Args)]
 struct ToolArgs {
-    /// The mkvmerge executable to use
-    #[arg(long)]
-    mkvmerge: Option<PathBuf>,
-
     /// What decodes a track for a measurement, an encode or a bake. `cpu` is
     /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
     /// command lists the GPUs. By default the first discrete GPU decodes. A
@@ -171,10 +166,7 @@ struct ToolArgs {
 
 impl ToolArgs {
     fn resolve(self) -> Tools {
-        let mut tools = Tools::discover();
-        if let Some(p) = self.mkvmerge {
-            tools.mkvmerge = p;
-        }
+        let mut tools = Tools::default();
         if let Some(decode_on) = self.decode_on {
             tools.decode_on = decode_on;
         }
@@ -186,7 +178,7 @@ impl ToolArgs {
     }
 
     /// The tools, once each one starts. A spinner shows while they are
-    /// checked, since the check starts six tools in turn, and lists the
+    /// checked, since the check starts the tools in turn, and lists the
     /// GPUs when one is named
     async fn verified(self) -> anyhow::Result<Tools> {
         let tools = self.resolve();

@@ -54,14 +54,10 @@ fn source_of_eight_gops(dir: &Path) -> PathBuf {
 /// The carry of the metadata of track 1 of `source.mkv` in `dir` into the
 /// frames of a stream on disk. It converts no RPU
 fn carry_of(dir: &tempfile::TempDir) -> Carry {
-    let source = dir.path().join("source.mkv");
-    let frame_duration = entry_of(&source, 1).default_duration();
     Carry {
         encoded: None,
         output: None,
         output_format: StreamFormat::Matroska,
-        timestamps: None,
-        frame_duration: frame_duration.map(|lasts| lasts.as_nanos() as u64),
         ..plain_carry(dir)
     }
 }

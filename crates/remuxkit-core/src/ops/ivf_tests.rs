@@ -26,8 +26,6 @@ const VIDEO: TrackRef = TrackRef::input(0);
 enum Kind {
     /// remuxkit's muxer, with the files it reads
     Mux(Vec<Source>),
-    /// mkvmerge
-    Mkvmerge,
     /// A pass over a track, which reads the file and writes a stream or
     /// only metadata files
     Pass { writes_a_stream: bool },
@@ -42,13 +40,12 @@ fn steps_of(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Kind> {
         sources: probes.to_vec(),
         ..plan_context(&probes[0])
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let order = graph.order().unwrap().into_iter();
 
     order
         .map(|ix| match &graph[ix].step {
             Step::Mux(mux) => Kind::Mux(mux.sources.clone()),
-            Step::Remux { .. } => Kind::Mkvmerge,
             Step::Convert(pass) => Kind::Pass {
                 writes_a_stream: pass.output.is_some(),
             },
@@ -106,9 +103,9 @@ fn muxed_sources(steps: &[Kind]) -> Option<&[Source]> {
 
 /// A plain remux of an IVF file, into Matroska or WebM, is one step: the
 /// muxer reads the file at the track's frame rate. A track whose first
-/// frame holds an RPU gets the record of profile 10 a pass writes on
-/// today's route: its BlockAddIDType is `dvvC`, and its profile 10 lies
-/// in the 7 bits ahead of the level
+/// frame holds an RPU gets the record of profile 10 that a pass writes:
+/// its BlockAddIDType is `dvvC`, and its profile 10 lies in the 7 bits
+/// ahead of the level
 #[test]
 fn a_plain_remux_of_an_ivf_file_is_one_step_of_the_muxer() {
     let probe = ivf_probe();
@@ -196,7 +193,6 @@ fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
             matches!(sources[..], [Source::Ivf(_)]),
             "{case}: {sources:?}"
         );
-        assert!(!steps.contains(&Kind::Mkvmerge), "{case}: {steps:?}");
         let writes_a_stream = Kind::Pass {
             writes_a_stream: true,
         };
@@ -416,7 +412,7 @@ fn the_rpus_of_a_track_the_muxer_writes_are_a_read_of_the_file() {
 fn the_ivf_files_track_is_a_default_track_unless_the_job_says_otherwise() {
     let probe = ivf_probe();
     let flags_of = |spec: &RemuxSpec| {
-        let graph = compile(spec, &plan_context(&probe), anchor(spec));
+        let graph = compile(spec, &plan_context(&probe), anchor(spec)).unwrap();
         let mut order = graph.order().unwrap().into_iter();
         let mux = order.find_map(|ix| match &graph[ix].step {
             Step::Mux(mux) => Some(mux.tracks[0].entry.flags.clone()),

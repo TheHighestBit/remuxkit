@@ -12,7 +12,7 @@ use crate::static_hdr10::{
 
 /// How far the display aspect of an encoded picture may be from its
 /// source's, as a share of it. A scaled side is rounded to an even
-/// number, and mkvmerge stores a display size in whole pixels
+/// number, and the output stores a display size in whole pixels
 const DISPLAY_ASPECT_SLACK: f64 = 0.01;
 
 /// How far an encoded track's frame rate may be from its source's, in
@@ -407,7 +407,7 @@ fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Di
         }
     }
 
-    // mkvmerge writes the source's header values into the container on its
+    // the mux writes the source's header values into the container on its
     // own. Only the first frame shows a stream that lost them
     let written_frame_bare =
         (written.bitstream.as_ref()).is_some_and(|bitstream| bitstream.hdr10.is_none());
@@ -807,7 +807,7 @@ mod tests {
             hdr10: framed.hdr10,
             ..BitstreamInfo::default()
         });
-        // mkvmerge wrote the values into the container all the same
+        // the mux wrote the values into the container all the same
         let mut written = source();
         written.bitstream = Some(encoded_frame());
         assert_eq!(
@@ -1277,7 +1277,7 @@ mod tests {
         let length = divergence_of(|v| v.common.duration_secs = Some(30.0));
         assert_eq!(length, "length: expected 41.7 s, got 30.0 s");
 
-        // a video that mkvmerge counted from 0
+        // a video that the output counted from 0
         let start = divergence_of(|v| v.common.start_secs = Some(0.0));
         assert_eq!(start, "start: expected 0.083 s, got 0.000 s");
 
@@ -1297,7 +1297,7 @@ mod tests {
             "no frame left out"
         );
 
-        // mkvmerge moves an MP4's times to start at 0
+        // the output moves an MP4's times to start at 0
         let mut moved = source();
         moved.common.start_secs = Some(0.0);
         assert_eq!(

@@ -144,7 +144,7 @@ pub(super) fn is_compact(pane: f32) -> bool {
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
 #[derive(Default)]
 pub(super) struct TrackRow<'a> {
-    /// `None` for what mkvmerge cannot select (unsupported streams)
+    /// `None` for what a job cannot select (unsupported streams)
     pub(super) id: Option<TrackRef>,
     /// The class, for the colour of what crosses a file boundary
     pub(super) kind: Option<TrackKind>,

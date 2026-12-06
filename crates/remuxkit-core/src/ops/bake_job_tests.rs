@@ -28,18 +28,16 @@ use crate::testing::{
 use crate::tools::{DecodeOn, ToolProgram, Tools};
 use muxkit::{MatroskaFile, id};
 
-/// Runs with MKVToolNix in tools/. The synthetic profile 7
-/// source is baked through a whole job, its RPUs written at 8.1. The
-/// output passes the job's verify, and its RPU maps by the identity
+/// The synthetic profile 7 source is baked through a whole job, its RPUs
+/// written at 8.1. The output passes the job's verify, and its RPU maps by
+/// the identity
 #[tokio::test]
 async fn a_bake_runs_through_a_whole_job() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
-    let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
+    let source = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
     let probe = probe::probe_with(&tools, &source).await.unwrap();
     let output = dir.path().join("baked.mkv");
     let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
@@ -65,26 +63,23 @@ async fn a_bake_runs_through_a_whole_job() {
     assert_rpus_at_8_1(&baked, "an x265 bake");
 }
 
-/// Runs with MKVToolNix in tools/. The synthetic profile 7
-/// source, with static HDR10 values below its FEL's L6, is encoded to AV1.
-/// The encode bakes the FEL by default. Three jobs run, and each verifies
-/// clean. The first keeps and extracts the track, and its bake measures
-/// HDR10+. The second extracts the track alone, with HDR10+ from a JSON
-/// whose frames differ. A frame carried out of order would show there. The
-/// third has nothing to carry, so the bake writes the extracted file
-/// itself. Every frame of the first two jobs' outputs holds its HDR10+,
-/// then an RPU at 8.1. The Matroska output's record says 10.1. The third
-/// job's IVF file counts its frames at 23.976 fps. Each output's first
-/// frame holds the bake's static values
+/// The synthetic profile 7 source, with static HDR10 values below its FEL's
+/// L6, is encoded to AV1. The encode bakes the FEL by default. Three jobs
+/// run, and each verifies clean. The first keeps and extracts the track,
+/// and its bake measures HDR10+. The second extracts the track alone, with
+/// HDR10+ from a JSON whose frames differ. A frame carried out of order
+/// would show there. The third has nothing to carry, so the bake writes the
+/// extracted file itself. Every frame of the first two jobs' outputs holds
+/// its HDR10+, then an RPU at 8.1. The Matroska output's record says 10.1.
+/// The third job's IVF file counts its frames at 23.976 fps. Each output's
+/// first frame holds the bake's static values
 #[tokio::test]
 async fn a_bake_into_av1_runs_through_a_whole_job_kept_and_extracted() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
-    let rewritten = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
+    let rewritten = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
     let source = with_static_hdr10(&rewritten);
     let probe = probe::probe_with(&tools, &source).await.unwrap();
     let video = probe.video(0).unwrap();
@@ -330,19 +325,16 @@ async fn a_bake_of_a_variable_frame_rate_carries_an_rpu_into_each_frame() {
     assert_rpu_file_at_8_1(&rpus, FRAMES);
 }
 
-/// Runs with MKVToolNix in tools/. ffmpeg copies the synthetic profile 7
-/// source into MP4 with pixels 5:4 wide, so that its picture of 128 by 64
-/// is shown at 5:2. The copy states that shape in a `pasp` alone, its
-/// `tkhd` at the picture's pixels. A second copy's `tkhd` states the shown
-/// width of 160 as well. A bake's encoder reads raw frames, which say
-/// nothing of their pixels' shape. The bake of each is shown at 5:2, as
-/// the probe reads the picture, and so is the bake of the first scaled to
-/// half its size. Each job verifies clean
+/// ffmpeg copies the synthetic profile 7 source into MP4 with pixels 5:4
+/// wide, so that its picture of 128 by 64 is shown at 5:2. The copy states
+/// that shape in a `pasp` alone, its `tkhd` at the picture's pixels. A
+/// second copy's `tkhd` states the shown width of 160 as well. A bake's
+/// encoder reads raw frames, which say nothing of their pixels' shape. The
+/// bake of each is shown at 5:2, as the probe reads the picture, and so is
+/// the bake of the first scaled to half its size. Each job verifies clean
 #[tokio::test]
 async fn a_bake_of_an_mp4_is_shown_at_the_aspect_the_probe_reads() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
@@ -396,22 +388,19 @@ async fn a_bake_of_an_mp4_is_shown_at_the_aspect_the_probe_reads() {
     }
 }
 
-/// Runs with MKVToolNix in tools/. ffmpeg copies the synthetic source,
-/// whose picture is 128 by 64, and states it shown at 2:1, so that the
-/// probe reads its pixels as square. A bake of it scaled to 64 by 32, and
-/// one cropped by 8 rows at the top and at the bottom, are each shown at
-/// the shape of their pixels, as an encode of square pixels is. So their
-/// entries state no display size. Nor does the scaled bake into AV1 in a
-/// WebM file. Each job verifies clean
+/// ffmpeg copies the synthetic source, whose picture is 128 by 64, and
+/// states it shown at 2:1, so that the probe reads its pixels as square. A
+/// bake of it scaled to 64 by 32, and one cropped by 8 rows at the top and
+/// at the bottom, are each shown at the shape of their pixels, as an encode
+/// of square pixels is. So their entries state no display size. Nor does
+/// the scaled bake into AV1 in a WebM file. Each job verifies clean
 #[tokio::test]
 async fn a_scaled_or_cropped_bake_of_square_pixels_states_no_display_size() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
-    let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
+    let source = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
     let source = source.to_string_lossy().into_owned();
     let shown = ["-i", &source, "-map", "0", "-c", "copy", "-aspect", "2:1"];
     let source = ffmpeg_to_file(dir.path(), "square.mkv", &shown);
@@ -539,10 +528,9 @@ async fn assert_static_values_of_bake(tools: &Tools, file: &Path, hdr10: Hdr10In
     assert!(coordinates.all(within_a_step), "{file:?}: {first_frame:?}");
 }
 
-/// Writes `written` again as `source.mkv` beside it, and returns its
-/// path. mkvmerge reads no track of the hand-written file. ffmpeg copies
-/// every packet as it was
-pub(super) fn rewritten_for_mkvmerge(ffmpeg: &ToolProgram, written: &DualLayerSource) -> PathBuf {
+/// Writes `written` again as `source.mkv` beside it, with ffmpeg, and
+/// returns its path. ffmpeg copies every packet as it was
+pub(super) fn rewritten_by_ffmpeg(ffmpeg: &ToolProgram, written: &DualLayerSource) -> PathBuf {
     let source = written.path.with_file_name("source.mkv");
     let (from, to) = (written.path.to_str().unwrap(), source.to_str().unwrap());
     run_tool(

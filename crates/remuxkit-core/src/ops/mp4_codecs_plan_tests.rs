@@ -135,7 +135,7 @@ fn an_extraction_without_an_output_takes_the_move_of_a_new_file_of_its_tracks() 
 
 /// An extraction of a track of an MP4 file the output keeps no track of
 /// takes the move of all the file's tracks, as any job that keeps none of
-/// a file's tracks takes it (`mkvmerge_move_nanos`). The muxer writes the
+/// a file's tracks takes it (`kept_tracks_move_nanos`). The muxer writes the
 /// output, which holds an extra's track alone.
 ///
 /// The text starts at 10 ms and the other tracks at 40 ms. The move counts

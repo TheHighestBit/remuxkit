@@ -13,8 +13,8 @@ pub struct Span {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Text,
-    /// A track class; `None` is the class of attachments and of tracks
-    /// mkvmerge cannot select
+    /// A track class; `None` is the class of attachments and of tracks a
+    /// job cannot select
     Kind(Option<TrackKind>),
     /// `#4`, with the track behind it for a frontend that shows its source
     Track(TrackRef),

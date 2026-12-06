@@ -2,18 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_UNSPEC63, NAL_VPS};
-use muxkit::{BlockAdditionMapping, FrameBuf, MappingEdits};
+use muxkit::FrameBuf;
 
 use super::mp4_source::{BlocksBeforeZero, Mp4Movie};
-use super::obu_tests::{av1c, sequence_header};
-use super::record::DVVC;
-use super::rewrite::tests::{blocks, entry};
-use super::rewrite_av1_tests::{assert_each_frame_converted, av1_film, to_81_with_offsets};
 use super::{
     Conversion, EL_WRAPPER, Failure, Nal, NalBuf, StreamFormat, convert, nal_type, rpu_info,
 };
 use crate::spec::{DolbyVision, DvTarget};
-use crate::testing::av1::av1_units;
 use crate::testing::{
     Mp4Edit, Mp4File, Mp4Sample, Mp4Track, dolby_vision_box, esds, hevc_frame, hvcc, mp4_box, nals,
     reading_pass, rpu_nal, sound_entry, visual_entry,
@@ -210,19 +205,16 @@ fn a_move_before_0_lengthens_to_0_or_fails_by_the_callers_choice() {
 }
 
 /// The pass over an MP4 track writes the bare stream with the record's
-/// parameter sets behind the first delimiter, as for Matroska. The times
-/// file holds the blocks' moved times in the order they are shown
+/// parameter sets behind the first delimiter, as for Matroska
 #[test]
-fn a_pass_over_an_mp4_track_writes_its_stream_and_the_times_mkvmerge_gives_it() {
+fn a_pass_over_an_mp4_track_writes_its_stream_with_the_records_sets() {
     let dir = tempfile::tempdir().unwrap();
     let path = hevc_mp4(dir.path());
-    let (output, times) = (dir.path().join("out.hevc"), dir.path().join("times.txt"));
-    let moved = 41_708_333;
+    let output = dir.path().join("out.hevc");
     let conversion = Conversion {
-        moved_nanos: moved,
+        moved_nanos: 41_708_333,
         output: Some(output.clone()),
         output_format: StreamFormat::Raw,
-        timestamps: Some(times.clone()),
         dolby_vision: Some(DolbyVision {
             target: DvTarget::Profile81,
             ..DolbyVision::default()
@@ -242,106 +234,6 @@ fn a_pass_over_an_mp4_track_writes_its_stream_and_the_times_mkvmerge_gives_it() 
         "the sets follow each IRAP's delimiter, the layer is gone"
     );
     assert_eq!(rpu_info(nals(&out)[5]).unwrap().profile, 8);
-
-    let mut shown: Vec<i64> = presented_nanos().iter().map(|t| t + moved).collect();
-    shown.sort_unstable();
-    let written = std::fs::read_to_string(&times).unwrap();
-    let millis: Vec<f64> = (written.lines().skip(1))
-        .map(|l| l.parse().unwrap())
-        .collect();
-    let expected: Vec<f64> = shown.iter().map(|&t| t as f64 / 1e6).collect();
-    assert_eq!(millis.len(), expected.len());
-    for (written, expected) in millis.iter().zip(&expected) {
-        assert!(
-            (written - expected).abs() < 0.5,
-            "{written} against {expected}"
-        );
-    }
-}
-
-/// An MP4 file of `av1_film`'s AV1 track, written into `dir`. Its `av1C`
-/// holds the first unit's metadata, and its record is of profile 10. The
-/// frames lie at 1000, 1042 and 1083 ms. The first sample alone is a sync
-/// sample
-fn av1_mp4(dir: &Path) -> PathBuf {
-    let (config, units) = av1_film();
-    let ticks = [42, 41, 41];
-    let samples: Vec<Mp4Sample> = (units.iter().zip(ticks).enumerate())
-        .map(|(n, (unit, duration))| Mp4Sample {
-            sync: n == 0,
-            ..Mp4Sample::new(unit, duration)
-        })
-        .collect();
-    let boxes = [
-        mp4_box(b"av1C", &config),
-        dolby_vision_box(b"dvvC", 10, 1, false, 1),
-    ];
-    let entry = visual_entry(b"av01", 64, 32, &boxes);
-    let mut track = Mp4Track::new(1, b"vide", entry, 1000, samples);
-    track.edits = Some(vec![Mp4Edit::new(0, -1), Mp4Edit::new(125, 0)]);
-    track.edits.as_mut().unwrap()[0].segment_duration = 1000;
-
-    let path = dir.join("av1.mp4");
-    std::fs::write(&path, Mp4File::new(vec![track]).bytes()).unwrap();
-
-    path
-}
-
-/// The converted AV1 track of an MP4 file goes into a Matroska file of its
-/// own, under the entry the reader makes of the track. The entry takes the
-/// mapping edits and loses the first unit's metadata from its `av1C`. Each
-/// block keeps its time and its sync flag. The track's own extraction is
-/// written out of it as IVF
-#[test]
-fn a_converted_av1_track_of_an_mp4_goes_into_a_matroska_file_of_its_own() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = av1_mp4(dir.path());
-    let (output, ivf) = (dir.path().join("out.mkv"), dir.path().join("out.ivf"));
-    let record = BlockAdditionMapping {
-        id_value: None,
-        name: Some("Dolby Vision configuration".to_owned()),
-        id_type: DVVC,
-        extra_data: [&[1, 0, 0x14, 0x0D, 0x10][..], &[0; 19]].concat(),
-    };
-    let conversion = Conversion {
-        moved_nanos: 21_000_000,
-        output: Some(output.clone()),
-        output_format: StreamFormat::Matroska,
-        extraction: Some(ivf.clone()),
-        mappings: MappingEdits {
-            remove: vec![DVVC],
-            add: vec![record.clone()],
-            max_block_addition_id: Some(1),
-        },
-        frame_rate: Some((24_000, 1001)),
-        picture: Some((64, 32)),
-        dolby_vision: Some(to_81_with_offsets()),
-        ..reading_pass(input, StreamFormat::Mp4, Some(1))
-    };
-
-    let (summary, warnings) = convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-    assert_eq!((summary.rpus, warnings), (3, Vec::new()));
-    let (codec_private, mappings) = entry(&output, 1);
-    assert_eq!(codec_private, av1c(0, &[sequence_header()]));
-    let name = record.name.clone().unwrap().into_bytes();
-    assert_eq!(mappings, [(name, record.id_type, record.extra_data)]);
-    let times: Vec<u64> = blocks(&output).map(|(_, time, _)| time).collect();
-    // after the empty edit of 1 s, and the move
-    assert_eq!(times, [1_021_000_000, 1_063_000_000, 1_104_000_000]);
-    assert_each_frame_converted(&av1_units(&output));
-    assert_each_frame_converted(&av1_units(&ivf));
-
-    let keyframes: Vec<bool> = {
-        let input = std::io::BufReader::new(std::fs::File::open(&output).unwrap());
-        let mut demuxer = matroska_demuxer::MatroskaFile::open(input).unwrap();
-        let mut frame = matroska_demuxer::Frame::default();
-        let mut flags = Vec::new();
-        while demuxer.next_frame(&mut frame).unwrap() {
-            flags.push(frame.is_keyframe == Some(true));
-        }
-        flags
-    };
-    assert_eq!(keyframes, [true, false, false]);
 }
 
 /// The MP4 arm reads a video track of a codec the pass reads, which the

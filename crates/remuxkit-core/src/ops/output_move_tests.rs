@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::slice::from_ref;
 
 use super::fed_by_the_mux;
-use super::mkvmerge_move::output_move_nanos;
 use super::mp4_carry_tests::picked_steps;
 use super::mp4_pass_tests::mp4_of;
+use super::output_move::output_move_nanos;
 use super::tests::{render, run_clean, whole_job_tools};
-use super::video_encode_tests::{encoding, film, kept_by_mkvmerge, with_the_audio_synced};
+use super::video_encode_tests::{encoding, film};
 use super::{Step, compile, graph, remux};
 use crate::dovi::{AMF_SPS, Nal};
 use crate::mp4::EntryRefusal;
@@ -202,7 +202,7 @@ fn job_keeping(probe: &MediaInfo, kept: &[TrackRef], encoded: &[TrackRef]) -> Re
 
 /// Each value that follows `option` in the plan of `spec` on `probe`
 fn plan_values(spec: &RemuxSpec, probe: &MediaInfo, option: &str) -> Vec<String> {
-    let rendered = render(&compile(spec, &plan_context(probe), graph::anchor(spec)));
+    let rendered = render(&compile(spec, &plan_context(probe), graph::anchor(spec)).unwrap());
     let words: Vec<&str> = rendered.split_whitespace().collect();
 
     (words.windows(2))
@@ -214,11 +214,6 @@ fn plan_values(spec: &RemuxSpec, probe: &MediaInfo, option: &str) -> Vec<String>
 /// The encode's `-output_ts_offset` in the plan of `spec` on `probe`
 fn offsets(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
     plan_values(spec, probe, "-output_ts_offset")
-}
-
-/// mkvmerge's `--sync` in the plan of `spec` on `probe`
-fn syncs(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<String> {
-    plan_values(spec, probe, "--sync")
 }
 
 /// The filters of the video encode of each output of the plan of `spec` on
@@ -271,44 +266,33 @@ fn expected(track: usize, start: &str) -> Vec<(usize, String)> {
 }
 
 /// ffmpeg's default MP4 starts its AAC 1024 samples before 0, in an edit
-/// list. ffprobe starts it at 0. mkvmerge moves every track it reads by
-/// the AAC's start. A remux puts the video 21 ms in
+/// list. ffprobe starts it at 0. The output moves every track it keeps of
+/// the file by the AAC's start. A remux puts the video 21 ms in
 #[test]
 fn an_aac_primed_mp4_moves_by_its_audios_start_after_the_edit() {
-    let no_values = Vec::<String>::new();
     let dir = tempfile::tempdir().unwrap();
     let file = primed(dir.path());
-    let probe = kept_by_mkvmerge(&probed(&file));
+    let probe = probed(&file);
     assert_eq!(probe.container.start_secs, Some(0.0));
     assert_eq!(clock_move_nanos(&file, &[1, 2]), PRIMING_NANOS);
     assert_eq!(clock_move_nanos(&file, &[1]), 0);
 
-    // the encoded video lands where mkvmerge puts its copy
+    // the encoded video lands where the output puts its copy
     let video_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
-    assert_eq!(offsets(&video_encoded, &probe), ["0.021333"]);
-    assert_eq!(syncs(&video_encoded, &probe), no_values);
     assert_eq!(
         expected_starts(&video_encoded, &probe, &[10.0, 0.0]),
         expected(0, "0.021 s")
     );
 
-    // mkvmerge reads the video alone and moves it by nothing. Its sync
-    // puts it where the move of both tracks does
-    let audio_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[AUDIO]);
-    assert_eq!(offsets(&audio_encoded, &probe), ["0.021333"]);
-    assert_eq!(syncs(&audio_encoded, &probe), ["0:21"]);
-
-    // the audio alone moves by its own start
+    // the audio alone is expected at 0, where its plain remux starts
     let audio_alone = job_keeping(&probe, &[AUDIO], &[AUDIO]);
-    assert_eq!(offsets(&audio_alone, &probe), ["0.021333"]);
     assert_eq!(
         expected_starts(&audio_alone, &probe, &[10.0]),
-        expected(0, "0.021 s")
+        expected(0, "0.000 s")
     );
 
     // the video alone does not move by the audio it leaves out
     let video_alone = job_keeping(&probe, &[VIDEO], &[VIDEO]);
-    assert_eq!(offsets(&video_alone, &probe), no_values);
     assert_eq!(
         expected_starts(&video_alone, &probe, &[10.0]),
         expected(0, "0.000 s")
@@ -324,7 +308,7 @@ fn an_mp4_of_b_frames_without_edit_lists_moves_by_its_first_shown_frame() {
     let dir = tempfile::tempdir().unwrap();
     let options = ["-use_editlist", "0"];
     let file = copied_with_options(dir.path(), &primed(dir.path()), "plain.mp4", &options);
-    let probe = kept_by_mkvmerge(&probed(&file));
+    let probe = probed(&file);
     assert_eq!(probe.video(0).unwrap().common.start_secs, Some(0.083417));
     assert_eq!(clock_move_nanos(&file, &[1]), -83_416_666);
     assert_eq!(clock_move_nanos(&file, &[1, 2]), 0);
@@ -333,7 +317,6 @@ fn an_mp4_of_b_frames_without_edit_lists_moves_by_its_first_shown_frame() {
     // and moves it to 0. No offset moves the encode
     let video_alone = job_keeping(&probe, &[VIDEO], &[VIDEO]);
     assert_eq!(offsets(&video_alone, &probe), no_values);
-    assert_eq!(syncs(&video_alone, &probe), no_values);
     assert_eq!(
         expected_starts(&video_alone, &probe, &[10.0]),
         expected(0, "0.000 s")
@@ -346,12 +329,6 @@ fn an_mp4_of_b_frames_without_edit_lists_moves_by_its_first_shown_frame() {
         expected_starts(&video_encoded, &probe, &[10.0, 0.0]),
         expected(0, "0.083 s")
     );
-
-    // mkvmerge reads the video alone and moves it to 0. Its sync puts it
-    // back
-    let audio_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[AUDIO]);
-    assert_eq!(offsets(&audio_encoded, &probe), no_values);
-    assert_eq!(syncs(&audio_encoded, &probe), ["0:83"]);
 }
 
 /// An empty edit of 500 ms delays the video, and ffprobe starts it at
@@ -365,13 +342,12 @@ fn an_mp4_whose_video_follows_an_empty_edit_moves_by_its_primed_audio() {
         aac_track(2, priming_edit()),
     ];
     let file = built_mp4(dir.path(), "delayed.mp4", tracks);
-    let probe = kept_by_mkvmerge(&probed(&file));
+    let probe = probed(&file);
     assert_eq!(probe.video(0).unwrap().common.start_secs, Some(0.5));
     assert_eq!(clock_move_nanos(&file, &[1, 2]), PRIMING_NANOS);
     assert_eq!(clock_move_nanos(&file, &[1]), -500_000_000);
 
     let video_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
-    assert_eq!(offsets(&video_encoded, &probe), ["0.021333"]);
     assert_eq!(
         expected_starts(&video_encoded, &probe, &[10.0, 0.0]),
         expected(0, "0.521 s")
@@ -386,81 +362,25 @@ fn an_mp4_whose_video_follows_an_empty_edit_moves_by_its_primed_audio() {
     );
 }
 
-/// A lossless cut keeps the picture and the sound from half a second
-/// before the cut. The reader starts them there, and mkvmerge shows them.
-/// ffprobe starts both at the cut. The FLAC of the AAC starts at the cut
-/// too. Verify measures it from where mkvmerge puts the copied picture
-#[test]
-fn an_audio_encode_beside_the_copied_video_of_a_cut_is_placed_by_mkvmerges_copy() {
-    let clean = Vec::<(usize, String)>::new();
-    let dir = tempfile::tempdir().unwrap();
-    let file = cut(dir.path(), &primed(dir.path()), "cut.mp4");
-    let probe = kept_by_mkvmerge(&probed(&file));
-    let video = probe.video(0).unwrap().common.mp4.unwrap();
-    assert_eq!(video.first_block_nanos, Some(-500_000_000));
-    assert_eq!(probe.video(0).unwrap().common.start_secs, Some(0.0));
-    let moved = clock_move_nanos(&file, &[1, 2]);
-    assert_eq!(moved, 500_000_000 + PRIMING_NANOS);
-
-    let audio_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[AUDIO]);
-    assert_eq!(offsets(&audio_encoded, &probe), ["0.521333"]);
-    assert_eq!(syncs(&audio_encoded, &probe), ["0:21"]);
-    assert_eq!(
-        expected_starts(&audio_encoded, &probe, &[0.021, 0.521]),
-        clean
-    );
-    // the sound beside the first frame mkvmerge keeps is half a second
-    // early
-    assert_eq!(
-        expected_starts(&audio_encoded, &probe, &[0.021, 0.021]),
-        expected(1, "0.500 s")
-    );
-
-    // a cut of open GOPs keeps a keyframe half a millisecond after the cut,
-    // then the B-frames that show before it. The probe starts mkvmerge's
-    // copy at that keyframe, its first block
-    let open_gops = primed_with_keyframes(dir.path(), "open-gops.mp4", 12);
-    let file = cut(dir.path(), &open_gops, "open-gops-cut.mp4");
-    let probe = kept_by_mkvmerge(&probed(&file));
-    let video = probe.video(0).unwrap().common.mp4.unwrap();
-    assert_eq!(video.start_nanos, Some(-124_625_000));
-    assert_eq!(video.first_block_nanos, Some(500_000));
-    let audio_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[AUDIO]);
-    assert_eq!(offsets(&audio_encoded, &probe), ["0.222667"]);
-    assert_eq!(syncs(&audio_encoded, &probe), ["0:98"]);
-    assert_eq!(
-        expected_starts(&audio_encoded, &probe, &[0.223, 0.223]),
-        clean
-    );
-}
-
 /// The video's edit list starts its media at 0, two frames before its
-/// first shown frame. mkvmerge starts the video there, 83 ms in, beside the
-/// primed AAC. ffprobe starts it at 0, and so does ffmpeg's read of it. A
-/// filter of the encode moves its frames to where mkvmerge shows its copy.
+/// first shown frame. The output starts the video there, 83 ms in, beside
+/// the primed AAC. ffprobe starts it at 0, and so does ffmpeg's read of it.
 ///
-/// Kept alone, the video moves to 0. Its frames would then lie 83 ms before
-/// 0 without the filter. ffmpeg's Matroska muxer would move them, and every
-/// other track of the scratch file, to 0. An encode written by ffmpeg into
-/// a file of its own keeps ffmpeg's times
+/// Kept alone, the video moves to 0. An encode written by ffmpeg into a
+/// file of its own keeps ffmpeg's times
 #[test]
-fn a_video_edited_from_its_media_start_is_placed_as_mkvmerge_times_it() {
+fn a_video_edited_from_its_media_start_is_placed_where_its_copy_starts() {
     let no_values = Vec::<String>::new();
     let dir = tempfile::tempdir().unwrap();
     let file = video_edit_from_media_start(dir.path(), &primed(dir.path()));
-    let probe = kept_by_mkvmerge(&probed(&file));
+    let probe = probed(&file);
     let video = probe.video(0).unwrap().common.mp4.unwrap();
     let shift_nanos = 83_416_666;
     assert_eq!(video.start_nanos, Some(shift_nanos));
     assert_eq!(probe.video(0).unwrap().common.start_secs, Some(0.0));
     assert_eq!(clock_move_nanos(&file, &[1, 2]), PRIMING_NANOS);
-    let shifted = [format!("setpts=PTS+round(0.{shift_nanos:09}/TB)")];
 
-    // the encode's frames are 83 ms early, and its filter moves them back
     let video_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
-    assert_eq!(offsets(&video_encoded, &probe), ["0.021333"]);
-    assert_eq!(video_filters(&video_encoded, &probe), shifted);
-    assert_eq!(syncs(&video_encoded, &probe), no_values);
     let clean = Vec::<(usize, String)>::new();
     assert_eq!(
         expected_starts(&video_encoded, &probe, &[0.104, 0.0]),
@@ -471,11 +391,8 @@ fn a_video_edited_from_its_media_start_is_placed_as_mkvmerge_times_it() {
         expected(0, "0.105 s")
     );
 
-    // mkvmerge reads the video alone and moves it to 0. Its sync puts it
-    // 105 ms in, where the FLAC's 21 ms are measured from
+    // the FLAC's 21 ms are measured from the video's copy, 105 ms in
     let audio_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[AUDIO]);
-    assert_eq!(offsets(&audio_encoded, &probe), ["0.021333"]);
-    assert_eq!(syncs(&audio_encoded, &probe), ["0:105"]);
     assert_eq!(
         expected_starts(&audio_encoded, &probe, &[0.105, 0.021]),
         clean
@@ -486,7 +403,6 @@ fn a_video_edited_from_its_media_start_is_placed_as_mkvmerge_times_it() {
     let video_alone = job_keeping(&probe, &[VIDEO], &[VIDEO]);
     assert_eq!(offsets(&video_alone, &probe), no_values);
     assert_eq!(video_filters(&video_alone, &probe), no_values);
-    assert_eq!(syncs(&video_alone, &probe), no_values);
     assert_eq!(
         expected_starts(&video_alone, &probe, &[10.0]),
         expected(0, "0.000 s")
@@ -500,19 +416,15 @@ fn a_video_edited_from_its_media_start_is_placed_as_mkvmerge_times_it() {
 /// The video edited from its media start, encoded beside its sound. The
 /// mux feeds it to its encode as the reader reads it, 83 ms after the
 /// edit, and moves it with the sound by the AAC's priming. No filter and
-/// no offset move the encode. On mkvmerge's route ffmpeg's encode starts
-/// the video at its first frame, and the filter moves it back. Verify
-/// expects the encode where mkvmerge puts the plain remux of the video,
-/// 105 ms in, on each route
+/// no offset move the encode. Verify expects the encode where the plain
+/// remux of the video starts, 105 ms in
 #[test]
-fn an_encoded_mp4_picture_is_expected_where_its_plain_remux_starts_on_each_route() {
+fn an_encoded_mp4_picture_is_expected_where_its_plain_remux_starts() {
     let no_values = Vec::<String>::new();
     let clean = Vec::<(usize, String)>::new();
     let dir = tempfile::tempdir().unwrap();
     let file = video_edit_from_media_start(dir.path(), &primed(dir.path()));
     let probe = probed(&file);
-    let shift_nanos = 83_416_666;
-    let shifted = [format!("setpts=PTS+round(0.{shift_nanos:09}/TB)")];
 
     let muxed = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
     assert!(fed_by_the_mux(&muxed, from_ref(&probe), VIDEO));
@@ -521,16 +433,6 @@ fn an_encoded_mp4_picture_is_expected_where_its_plain_remux_starts_on_each_route
     assert_eq!(expected_starts(&muxed, &probe, &[0.105, 0.0]), clean);
     assert_eq!(
         expected_starts(&muxed, &probe, &[0.021, 0.0]),
-        expected(0, "0.105 s")
-    );
-
-    let kept = kept_by_mkvmerge(&probe);
-    let by_mkvmerge = job_keeping(&kept, &[VIDEO, AUDIO], &[VIDEO]);
-    assert!(!fed_by_the_mux(&by_mkvmerge, from_ref(&kept), VIDEO));
-    assert_eq!(video_filters(&by_mkvmerge, &kept), shifted);
-    assert_eq!(expected_starts(&by_mkvmerge, &kept, &[0.105, 0.0]), clean);
-    assert_eq!(
-        expected_starts(&by_mkvmerge, &kept, &[0.021, 0.0]),
         expected(0, "0.105 s")
     );
 }
@@ -574,7 +476,6 @@ fn the_unkept_encode_of_a_cut_video_starts_at_ffmpegs_first_frame() {
 /// of them at 0
 #[test]
 fn a_track_the_reader_does_not_time_takes_no_part_in_the_move() {
-    let no_values = Vec::<String>::new();
     let dir = tempfile::tempdir().unwrap();
     let two_edits = vec![Mp4Edit::new(500, 0), Mp4Edit::new(481, 24576)];
     let tracks = vec![
@@ -583,7 +484,7 @@ fn a_track_the_reader_does_not_time_takes_no_part_in_the_move() {
         aac_track(3, two_edits),
     ];
     let file = built_mp4(dir.path(), "edited.mp4", tracks);
-    let probe = kept_by_mkvmerge(&probed(&file));
+    let probe = probed(&file);
     let untimed = probe.audio(2).unwrap().common.mp4.unwrap();
     assert!(!untimed.timed);
     let ffprobe_starts = (probe.selectable()).map(|(_, c)| c.start_secs);
@@ -595,29 +496,31 @@ fn a_track_the_reader_does_not_time_takes_no_part_in_the_move() {
     // the reader starts the primed AAC 21 ms before 0, and the move starts
     // it at 0, with the untimed track and without it
     let all = job_keeping(&probe, &[VIDEO, AUDIO, TrackRef::input(2)], &[VIDEO]);
-    assert_eq!(offsets(&all, &probe), ["0.021333"]);
+    assert_eq!(output_move_nanos(&all, from_ref(&probe), 0), PRIMING_NANOS);
     assert_eq!(
         expected_starts(&all, &probe, &[10.0, 0.0, 0.0]),
         expected(0, "0.021 s")
     );
     let timed = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
-    assert_eq!(offsets(&timed, &probe), ["0.021333"]);
+    assert_eq!(
+        output_move_nanos(&timed, from_ref(&probe), 0),
+        PRIMING_NANOS
+    );
 
     // the video starts at 0, and nothing moves
     let unprimed = job_keeping(&probe, &[VIDEO, TrackRef::input(2)], &[VIDEO]);
-    assert_eq!(offsets(&unprimed, &probe), no_values);
+    assert_eq!(output_move_nanos(&unprimed, from_ref(&probe), 0), 0);
 }
 
-/// ffmpeg's fragmented MP4 has no edit list, and the plan of a job that
-/// mkvmerge writes reads none of what the reader says of it. ffprobe
-/// starts its video two frames in
+/// ffmpeg's fragmented MP4 has no edit list, and the plan reads none of
+/// what the reader says of it. ffprobe starts its video two frames in
 #[test]
 fn a_file_the_reader_does_not_read_moves_by_ffprobes_starts() {
     let no_values = Vec::<String>::new();
     let dir = tempfile::tempdir().unwrap();
     let options = ["-movflags", "frag_keyframe+empty_moov"];
     let file = copied_with_options(dir.path(), &primed(dir.path()), "frag.mp4", &options);
-    let probe = kept_by_mkvmerge(&probed(&file));
+    let probe = probed(&file);
     // the plan reads none of the reader's facts of a fragmented file
     assert!(probe.container.mp4_fragmented);
     assert!(probe.selectable().all(|(_, common)| common.mp4.is_none()));
@@ -665,15 +568,18 @@ fn a_track_the_output_leaves_out_takes_no_part_in_the_move() {
     assert_eq!(moved(&with_text), 0);
 }
 
-/// mkvmerge keeps a Matroska file's times. The encode puts its scratch
-/// back at the file's start. The carry pairs frames from there, for a
-/// start below 0 too
+/// The output keeps a Matroska file's times. The encode of a track that is
+/// only extracted puts its scratch back at the file's start. The carry
+/// pairs frames from there, for a start below 0 too
 #[test]
 fn a_matroska_source_keeps_its_start_in_the_encode_and_the_carry() {
-    let mut probe = kept_by_mkvmerge(&film());
+    let mut probe = film();
     let carry_start = |probe: &MediaInfo| {
-        let spec = with_the_audio_synced(encoding(probe, x265_encode()));
-        let graph = compile(&spec, &plan_context(probe), graph::anchor(&spec));
+        let mut spec = encoding(probe, x265_encode());
+        spec.destination = Destination::Untouched;
+        spec.tracks.clear();
+        spec.extracts = vec![Extraction::track(VIDEO, "out.hevc")];
+        let graph = compile(&spec, &plan_context(probe), graph::anchor(&spec)).unwrap();
         let order = graph.order().unwrap();
         let carry = order.iter().find_map(|&node| match &graph[node].step {
             Step::Carry(carry) => Some(carry.file_start),
@@ -717,15 +623,12 @@ async fn starts_of_run(
     starts_of(tools, output).await
 }
 
-/// Runs with MKVToolNix in tools/. mkvmerge's Matroska of ffmpeg's default
-/// MP4 starts the video 21 ms after the AAC [measured: mkvmerge v100]. The
-/// encode of the video, as the plan runs it, lands at the same place beside
-/// the AAC's copy
+/// mkvmerge's Matroska of ffmpeg's default MP4 starts the video 21 ms after
+/// the AAC [measured: mkvmerge v100]. The encode of the video, as the plan
+/// runs it, lands at the same place beside the AAC's copy
 #[tokio::test]
 async fn an_encode_of_an_aac_primed_mp4_lands_where_mkvmerge_puts_its_video() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let source = primed(dir.path());
@@ -736,17 +639,14 @@ async fn an_encode_of_an_aac_primed_mp4_lands_where_mkvmerge_puts_its_video() {
     assert_eq!(starts_of_run(&tools, spec, &source, &output).await, starts);
 }
 
-/// Runs with MKVToolNix in tools/. The mux feeds the AAC of a cut as the
-/// reader reads it, from half a second before the cut, so its FLAC starts
-/// where mkvmerge's copy of the AAC starts: at 0. The first frame mkvmerge
-/// keeps of the video is half a second before the cut, or after it in a
-/// cut of open GOPs, 21 ms or 223 ms after the AAC [measured: mkvmerge
-/// v100]. The job verifies clean
+/// The mux feeds the AAC of a cut as the reader reads it, from half a
+/// second before the cut, so its FLAC starts where mkvmerge's copy of the
+/// AAC starts: at 0. The first frame mkvmerge keeps of the video is half a
+/// second before the cut, or after it in a cut of open GOPs, 21 ms or 223
+/// ms after the AAC [measured: mkvmerge v100]. The job verifies clean
 #[tokio::test]
 async fn an_audio_encode_beside_the_copied_video_of_a_cut_starts_where_its_copy_starts() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let open_gops = primed_with_keyframes(dir.path(), "open-gops.mp4", 12);
@@ -764,17 +664,15 @@ async fn an_audio_encode_beside_the_copied_video_of_a_cut_starts_where_its_copy_
     }
 }
 
-/// Runs with MKVToolNix in tools/. The video's edit list starts its media
-/// two frames before its first shown frame. mkvmerge shows its copy of the
-/// video 105 ms after the AAC [measured: mkvmerge v100]. The encode of the
-/// video lands there. The FLAC of the AAC beside the copied video holds the
-/// AAC's priming, as the mux feeds it, and starts where mkvmerge's copy of
-/// the AAC starts. Each job verifies clean
+/// The video's edit list starts its media two frames before its first shown
+/// frame. mkvmerge shows its copy of the video 105 ms after the AAC
+/// [measured: mkvmerge v100]. The encode of the video lands there. The FLAC
+/// of the AAC beside the copied video holds the AAC's priming, as the mux
+/// feeds it, and starts where mkvmerge's copy of the AAC starts. Each job
+/// verifies clean
 #[tokio::test]
 async fn a_video_edited_from_its_media_start_is_encoded_where_mkvmerge_puts_it() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let source = video_edit_from_media_start(dir.path(), &primed(dir.path()));
@@ -794,17 +692,14 @@ async fn a_video_edited_from_its_media_start_is_encoded_where_mkvmerge_puts_it()
     assert_eq!(output, remuxed);
 }
 
-/// Runs with MKVToolNix in tools/. The video's edit list starts its media
-/// two frames before its first shown frame, and the job's move starts the
-/// video at 0. Its encode lands at 0, where mkvmerge puts its copy of the
-/// video kept alone. The AAC behind an empty edit of 200 ms starts after
-/// the video. The FLAC of it keeps its place beside the video. Each job
-/// verifies clean
+/// The video's edit list starts its media two frames before its first shown
+/// frame, and the job's move starts the video at 0. Its encode lands at 0,
+/// where mkvmerge puts its copy of the video kept alone. The AAC behind an
+/// empty edit of 200 ms starts after the video. The FLAC of it keeps its
+/// place beside the video. Each job verifies clean
 #[tokio::test]
 async fn a_video_edited_from_its_media_start_and_moved_to_0_is_encoded_at_0() {
-    let Some(tools) = whole_job_tools() else {
-        return;
-    };
+    let tools = whole_job_tools();
 
     let dir = tempfile::tempdir().unwrap();
     let source = video_edit_from_media_start(dir.path(), &primed(dir.path()));

@@ -1,6 +1,6 @@
 //! Fixture-driven plan tests: what the compiler says a spec will do, pinned
 //! against the recorded probes. The change lists are the reviewable
-//! artifact here, as the argument vectors are in `remux_args.rs`
+//! artifact here
 
 use remuxkit_core::changes::Change;
 use remuxkit_core::probe::{MediaInfo, TrackKind};
@@ -63,8 +63,8 @@ fn identity_plans_change_nothing() {
 fn green_mile_curated_plan() {
     let (info, mut spec) = identity("green-mile");
 
-    // the same edits as the args snapshot: keep video, TrueHD, AC-3 and
-    // the English SDH subtitle; TrueHD and the subtitle become defaults
+    // keep video, TrueHD, AC-3 and the English SDH subtitle; TrueHD and
+    // the subtitle become defaults
     spec.tracks.retain(|t| [0, 1, 2, 4].contains(&t.id));
     for t in &mut spec.tracks {
         match t.id {
@@ -179,5 +179,63 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
         matches!(plan.changes[..], [Change::Extract { .. }]),
         "the extraction is the plan's one change: {:?}",
         plan.changes
+    );
+}
+
+#[test]
+fn identity_specs_validate() {
+    for name in [
+        "green-mile",
+        "pianist",
+        "expanse-s02e01",
+        "fireflies",
+        "lantern",
+    ] {
+        let (info, spec) = identity(name);
+        assert_eq!(
+            spec.validate(&plan_context(&info)),
+            Ok(()),
+            "fixture: {name}"
+        );
+        assert_eq!(
+            spec.tracks.len(),
+            info.tracks.len(),
+            "every probed track selects; attachments sit beside the list"
+        );
+    }
+}
+
+#[test]
+fn stale_or_broken_specs_are_rejected() {
+    let (info, fresh) = identity("green-mile");
+
+    // the file changed on disk: probed UID no longer matches
+    let mut stale = fresh.clone();
+    let real_uid = stale.tracks[1].uid.expect("fixture carries UIDs");
+    stale.tracks[1].uid = Some(real_uid.wrapping_add(1));
+    let errors = stale.validate(&plan_context(&info)).unwrap_err();
+    assert!(
+        matches!(
+            errors[..],
+            [SpecError::UidMismatch {
+                track: TrackRef { id: 1, .. },
+                ..
+            }]
+        ),
+        "got: {errors:?}"
+    );
+
+    // an id beyond the source's tracks
+    let mut unknown = fresh.clone();
+    unknown.tracks[0].id = 99;
+    let errors = unknown.validate(&plan_context(&info)).unwrap_err();
+    assert!(
+        matches!(
+            errors[..],
+            [SpecError::UnknownTrack {
+                track: TrackRef { id: 99, .. }
+            }]
+        ),
+        "got: {errors:?}"
     );
 }

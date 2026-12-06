@@ -1,6 +1,6 @@
-//! Which files of sound alone that an earlier build left to mkvmerge go
-//! through ffmpeg's pipe into the muxer now, and which keep mkvmerge: held
-//! against the kinds this build compared with mkvmerge v100 [measured]
+//! Which files of sound alone go through ffmpeg's pipe into the muxer, and
+//! which are refused: held against the kinds this build compared with
+//! mkvmerge v100 [measured]
 
 use std::path::Path;
 
@@ -58,7 +58,7 @@ fn a_bare_file_at_any_rate_of_its_codec_goes_through_ffmpegs_pipe() {
 }
 
 /// A WAV file of PCM in each form mkvmerge reads goes through ffmpeg's
-/// pipe, and so does one of AC-3. A WAV file of DTS keeps mkvmerge:
+/// pipe, and so does one of AC-3. A WAV file of DTS is refused:
 /// ffmpeg reads the DTS of IEC 61937 bursts in PCM as DTS, where mkvmerge
 /// writes the PCM [measured]. ffmpeg reads PCM of 24 bits in 32 as
 /// `pcm_f24le`, where mkvmerge writes 32-bit integers [measured]. mkvmerge
@@ -97,7 +97,7 @@ fn a_wav_file_of_each_form_of_pcm_and_of_ac3_goes_through_ffmpegs_pipe() {
 
 /// A FLAC file that ends with tags goes through ffmpeg's pipe where the
 /// probe read how many bytes they take. One whose tags do not each state
-/// their length keeps mkvmerge
+/// their length is refused
 #[test]
 fn a_flac_file_with_tags_at_its_end_goes_through_ffmpegs_pipe_where_their_length_is_known() {
     let cases = [
@@ -120,7 +120,7 @@ fn a_flac_file_with_tags_at_its_end_goes_through_ffmpegs_pipe_where_their_length
 
 /// A bare AC-3 or E-AC-3 file whose first packet is no frame goes through
 /// ffmpeg's pipe. The read leaves that packet out. A bare TrueHD file with
-/// AC-3 frames among its units keeps mkvmerge, and one without them goes
+/// AC-3 frames among its units is refused, and one without them goes
 /// through ffmpeg's pipe
 #[test]
 fn a_bare_ac3_file_with_bytes_ahead_of_its_first_frame_goes_through_ffmpegs_pipe() {

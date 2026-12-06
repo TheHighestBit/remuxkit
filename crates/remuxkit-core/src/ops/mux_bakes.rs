@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::bake::{FrameTimesReader, StreamTarget, baked_hdr10, written_level6};
+use super::bake::{StreamTarget, baked_hdr10, written_level6};
 use super::graph::Graph;
 use super::mux::{muxes, number_in_its_file};
 use super::mux_encodes::shown_aspect_of_encode;
@@ -97,7 +97,6 @@ pub(super) fn baking(
     let target = StreamTarget {
         path: stream.clone(),
         is_extraction: into_extraction.is_some(),
-        times_reader: FrameTimesReader::Mux,
     };
     let written = bake.add(graph, fed_path, Some(fed_number), label.clone(), target);
     let (carry, gpu_stream_patch) = match rewritten {

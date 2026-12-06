@@ -109,7 +109,7 @@ fn planned(spec: &RemuxSpec, film: &MediaInfo) -> Mux {
         sources: vec![film.clone()],
         ..plan_context(film)
     };
-    let graph = compile(spec, &context, anchor(spec));
+    let graph = compile(spec, &context, anchor(spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),
@@ -128,7 +128,7 @@ fn remuxing(spec: &RemuxSpec, film: &MediaInfo) -> Remuxing {
 }
 
 /// A DVD's program stream and an FLV file go to the muxer with the codecs
-/// each was tested with, and keep mkvmerge with any other kept track. A
+/// each was tested with, and are kept from it with any other kept track. A
 /// track the job drops does not count
 #[test]
 fn a_program_stream_or_an_flv_goes_to_the_muxer_with_the_codecs_tested() {
@@ -157,7 +157,7 @@ fn a_program_stream_or_an_flv_goes_to_the_muxer_with_the_codecs_tested() {
 /// An AVI's MPEG-4 part 2 goes to the muxer whether the decoder holds frames
 /// back or not, and its AC-3 or MP3 with it or by itself. mkvmerge writes
 /// such a picture, B pictures and all, at the place of each chunk. A
-/// picture or a sound of another codec keeps mkvmerge
+/// picture or a sound of another codec keeps the file from the muxer
 #[test]
 fn an_avis_mpeg4_goes_to_the_muxer_with_b_pictures_and_without() {
     for held_back in [0, 1, 2] {

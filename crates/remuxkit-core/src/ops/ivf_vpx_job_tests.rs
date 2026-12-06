@@ -39,7 +39,7 @@ fn written(output: &Path) -> (TrackEntry, Vec<(u64, Option<u64>)>) {
 /// Whether each step of the plan of `spec` is remuxkit's muxer. `probe` is
 /// the input's probe
 fn muxed_alone(spec: &RemuxSpec, probe: &MediaInfo) -> bool {
-    let graph = compile(spec, &plan_context(probe), anchor(spec));
+    let graph = compile(spec, &plan_context(probe), anchor(spec)).unwrap();
     let order = graph.order().unwrap();
 
     !order.is_empty()

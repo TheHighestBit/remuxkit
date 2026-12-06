@@ -57,7 +57,7 @@ fn ivf(units: &[TemporalUnitBuf], rate: (u32, u32), step: impl Fn(usize) -> u64)
 fn written(dir: &Path, ivf: &[u8], times: &[u64]) -> (PathBuf, PathBuf) {
     let (path, file) = (dir.join("in.ivf"), dir.join("in.txt"));
     std::fs::write(&path, ivf).unwrap();
-    write_frame_times(&file, times, None).unwrap();
+    write_frame_times(&file, times).unwrap();
 
     (path, file)
 }

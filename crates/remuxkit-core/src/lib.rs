@@ -45,6 +45,7 @@ pub(crate) mod static_hdr10;
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub mod testing;
+pub(crate) mod time_rounding;
 pub mod tools;
 pub(crate) mod vorbis_headers;
 #[cfg(test)]

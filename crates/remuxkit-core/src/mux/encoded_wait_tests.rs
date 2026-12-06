@@ -12,8 +12,8 @@ use muxkit::ebml::{Header, children, uint_child};
 use muxkit::{Head, MatroskaFile, Muxer, MuxerOptions, PacketBuf, id};
 
 use super::encoded_tests::{
-    ENCODED_UID, KEPT_UID, encoding, entry_of, file_order, job, own_encode, packets,
-    picture_and_sound, picture_run, run, sound_run, track, ultrafast,
+    ENCODED_UID, KEPT_UID, encoding, file_order, job, own_encode, packets, picture_and_sound,
+    picture_run, run, sound_run, track, ultrafast,
 };
 use super::tests;
 use super::{Mux, Source, mux};
@@ -534,14 +534,11 @@ fn a_carry_that_holds_frames_keeps_the_sound_waiting() {
     let frames: Vec<String> = (0..400).map(testing::hdr10plus_frame).collect();
     let json = at("in.json");
     fs::write(&json, testing::hdr10plus_json(&frames)).unwrap();
-    let frame_duration = entry_of(&input, 1).default_duration();
     let from_the_file = Carry {
         source: input.clone(),
         encoded: None,
         output: None,
         output_format: StreamFormat::Matroska,
-        timestamps: None,
-        frame_duration: frame_duration.map(|lasts| lasts.as_nanos() as u64),
         hdr10plus: Some(Hdr10Plus::File(json.clone())),
         hdr10plus_in: Some(json),
         ..plain_carry(&dir)

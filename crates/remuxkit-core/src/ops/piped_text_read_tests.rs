@@ -83,7 +83,7 @@ pub(super) struct Outcome {
 
 /// The mux that the plan of `spec` over `context` has
 fn planned(spec: &RemuxSpec, context: &PlanContext) -> Mux {
-    let graph = compile(spec, context, anchor(spec));
+    let graph = compile(spec, context, anchor(spec)).unwrap();
     let mut steps = graph.order().unwrap().into_iter();
     let mux = steps.find_map(|ix| match &graph[ix].step {
         Step::Mux(mux) => Some(mux.as_ref().clone()),

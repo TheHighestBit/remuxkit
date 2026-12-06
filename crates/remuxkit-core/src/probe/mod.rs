@@ -62,8 +62,9 @@ pub use irregular_text_line::{
 };
 pub(crate) use level::CodedLevel;
 pub use level::{Tier, VideoLevel};
+pub(crate) use matroska_identity::font_media_type;
 pub use mp4_answers::{LeftOut, Mp4Answer, Mp4Facts, Mp4Feature, Mp4Refusal, Uncarried};
-pub(crate) use mp4_covers::mp4_cover_images;
+pub(crate) use mp4_covers::{mp4_cover_images, mp4_cover_name};
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
@@ -88,7 +89,7 @@ use std::path::{Path, PathBuf};
 use muxkit::Identity;
 use serde::Deserialize;
 
-use crate::backends::{ffmpeg, ffprobe, mkvmerge};
+use crate::backends::{ffmpeg, ffprobe};
 use crate::dovi::{self, HevcStart, StreamFormat, frame_rate_fraction, whole_ivf_frames};
 use crate::error::{Error, ProbeError};
 use crate::mux::VpxCodec;
@@ -289,7 +290,7 @@ async fn set_ivf_facts_from_its_frames(input: &Path, info: &mut MediaInfo) {
         let read = av1::frame_rate_and_length(header, &steps, probed)
             .ok_or(IvfFramesUntimed::NoFrameRate)?;
         let shown = (vpx == Some(VpxCodec::Vp8) && read.0.is_none())
-            .then(|| av1::vp8_frame_rate_and_length(&path, probed))
+            .then(|| av1::vp8_frame_rate_and_length(&path, header, &frames, probed))
             .flatten()
             .filter(|(frame_rate, _)| frame_rate.is_some());
 
@@ -807,7 +808,6 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
         .iter_mut()
         .filter(|s| convert::statistics_stale(s, duration, writing_app))
         .for_each(convert::drop_statistics);
-    let mkvmerge_reads = mkvmerge::reads(raw.format.format_name.as_deref(), &raw.streams);
     let attached_pictures = raw.streams.iter().any(|s| s.disposition.attached_pic != 0);
     let mut objects = stream_objects(json).into_iter();
     let streams = raw
@@ -817,7 +817,6 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
 
     Ok(MediaInfo {
         container: ContainerInfo {
-            mkvmerge_reads,
             attached_pictures,
             ..raw.format.into()
         },

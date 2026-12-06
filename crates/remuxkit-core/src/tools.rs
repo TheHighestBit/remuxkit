@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
@@ -21,7 +21,6 @@ use crate::spec::{QualityScale, VideoCodec, VideoEncoder};
 pub struct Tools {
     pub ffprobe: ToolProgram,
     pub ffmpeg: ToolProgram,
-    pub mkvmerge: PathBuf,
     /// What decodes the picture of a measured, an encoded or a baked track
     pub decode_on: DecodeOn,
     /// The GPU each hardware encoder runs on, by any part of its name. An
@@ -76,31 +75,14 @@ impl ToolProgram {
 }
 
 impl Default for Tools {
-    /// ffmpeg and ffprobe linked into the running binary. Every other tool
-    /// is resolved from `PATH`
-    fn default() -> Self {
-        Tools::with_linked_tools(|name| name.into())
-    }
-}
-
-impl Tools {
-    /// ffmpeg and ffprobe linked into the running binary. Each other tool
-    /// is found in a `tools` directory next to the running binary (the
-    /// shipped layout), then in a `tools` directory under the current
-    /// directory (the dev layout), then on `PATH`.
+    /// ffmpeg and ffprobe linked into the running binary. When the running
+    /// binary's path cannot be read, they get an empty path, and a tool
+    /// with an empty path fails to start.
     ///
     /// A binary that calls it must call
     /// `remuxkit_ffmpeg::run_tool_if_selected` first in `main`. Without
     /// that call, each tool start runs the whole binary again
-    pub fn discover() -> Tools {
-        Tools::with_linked_tools(locate)
-    }
-
-    /// ffmpeg and ffprobe linked into the running binary, and each other
-    /// tool at the path `find` gives for its name. When the running
-    /// binary's path cannot be read, ffmpeg and ffprobe get an empty path.
-    /// A tool with an empty path fails to start
-    fn with_linked_tools(find: impl Fn(&str) -> PathBuf) -> Tools {
+    fn default() -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
         let linked = |tool| ToolProgram::Linked {
             exe: exe.clone(),
@@ -110,12 +92,13 @@ impl Tools {
         Tools {
             ffprobe: linked(LinkedTool::Ffprobe),
             ffmpeg: linked(LinkedTool::Ffmpeg),
-            mkvmerge: find("mkvmerge"),
             decode_on: DecodeOn::Default,
             encode_gpus: BTreeMap::new(),
         }
     }
+}
 
+impl Tools {
     /// Checks that each tool starts. One start of ffmpeg checks ffprobe too
     /// when one executable carries both
     pub async fn verify(&self) -> Result<(), Error> {
@@ -123,7 +106,6 @@ impl Tools {
         if !one_executable(&self.ffmpeg, &self.ffprobe) {
             check_version(&self.ffprobe, "ffprobe").await?;
         }
-        check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
         if let DecodeOn::Gpu(gpu) = &self.decode_on {
             check_decode_gpu(&self.ffmpeg, gpu).await?;
         }
@@ -381,43 +363,6 @@ async fn check_encode_gpus(
     }
 }
 
-fn locate(name: &str) -> PathBuf {
-    let dirs = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("tools")))
-        .into_iter()
-        .chain(std::iter::once(PathBuf::from("tools")));
-
-    locate_in(dirs, name)
-}
-
-/// First `dirs` entry containing the tool wins; bare name (resolved via
-/// `PATH` at spawn time) otherwise
-fn locate_in(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-
-    for dir in dirs {
-        let path = dir.join(&file);
-        if path.is_file() {
-            return std::path::absolute(&path).unwrap_or(path);
-        }
-    }
-
-    name.into()
-}
-
-async fn check(path: &Path, tool: &'static str, args: &[&str]) -> Result<(), Error> {
-    let mut cmd = command(path);
-    cmd.args(args);
-    run_to_success(cmd)
-        .await
-        .map_err(|source| Error::ToolUnavailable {
-            tool,
-            path: path.to_owned(),
-            source,
-        })
-}
-
 /// Fails unless `program`, which runs `tool`, exits with success from
 /// `-version`
 async fn check_version(program: &ToolProgram, tool: &'static str) -> Result<(), Error> {
@@ -499,23 +444,5 @@ mod tests {
             Err(Error::LinkedToolUnavailable { tool, .. }) => assert_eq!(tool, "ffmpeg"),
             other => panic!("expected LinkedToolUnavailable, got: {other:?}"),
         }
-    }
-
-    #[test]
-    fn locate_prefers_tools_dir() {
-        let dir = std::env::temp_dir().join("remuxkit-locate-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = format!("fakeprobe{}", std::env::consts::EXE_SUFFIX);
-        std::fs::write(dir.join(&file), b"").unwrap();
-
-        let found = locate_in([dir.clone()], "fakeprobe");
-        assert_eq!(found, dir.join(&file));
-        assert!(found.is_absolute());
-
-        assert_eq!(
-            locate_in([dir], "missing-tool"),
-            PathBuf::from("missing-tool"),
-            "falls back to PATH resolution"
-        );
     }
 }

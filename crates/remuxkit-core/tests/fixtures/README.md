@@ -105,7 +105,7 @@ encoder for, for the tests of remuxkit's framer
 48 pixels of two seconds, and was made with libx264 in the full ffmpeg
 n8.1.2 of `tools/reference-ffmpeg` (`ffmpeg -hide_banner -v error -y`
 ahead of each command below). The values the tests hold of each stream's
-output by the old route are those of mkvmerge v100.
+output are those of mkvmerge v100.
 
 | fixture                      | what it is                                                                 | command |
 | ---------------------------- | -------------------------------------------------------------------------- | ------- |
