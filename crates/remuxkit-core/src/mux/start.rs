@@ -14,6 +14,7 @@ use super::piped::PipedFile;
 use super::reading::{Given, ReadBy, Reader, Reading, fed_by, reader_of};
 use super::sync::{SyncedPackets, stretched_nanos};
 use super::tap::Tap;
+use super::written::vpx_codec;
 use super::{How, Input, Mux, MuxError, MuxedTrack, T35_BLOCK_ADD_ID, Written, of_source};
 use crate::extract::subtitle_blocks_counted;
 use crate::probe::TrackKind;
@@ -249,6 +250,7 @@ pub(super) fn start<'a, 'w, 'p>(
                     number,
                     label: track.label.clone(),
                     unmapped_t35: false,
+                    vpx: vpx_codec(&entry),
                     entry,
                     given: Given::default(),
                     tap,
@@ -299,6 +301,7 @@ pub(super) fn start<'a, 'w, 'p>(
                     number,
                     label: track.label.clone(),
                     unmapped_t35: false,
+                    vpx: None,
                     entry: TrackEntry::from_source(&[])?,
                     given: Given::default(),
                     tap: None,
@@ -397,6 +400,7 @@ pub(super) fn start<'a, 'w, 'p>(
                 number,
                 label: track.label.clone(),
                 unmapped_t35,
+                vpx: vpx_codec(&entry),
                 entry,
                 given: Given::default(),
                 tap,

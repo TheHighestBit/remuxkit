@@ -670,7 +670,7 @@ fn data_bytes(packet: &Packet<'_>) -> u64 {
 }
 
 /// `codec_id` without the NUL bytes a Matroska string may end with
-fn without_padding(codec_id: &[u8]) -> &[u8] {
+pub(super) fn without_padding(codec_id: &[u8]) -> &[u8] {
     let end = codec_id
         .iter()
         .rposition(|byte| *byte != 0)

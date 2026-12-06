@@ -254,6 +254,8 @@ mod vpx_frame_headers;
 #[cfg(test)]
 mod vpx_frame_headers_tests;
 #[cfg(test)]
+mod vpx_keyframes_tests;
+#[cfg(test)]
 mod webm_tests;
 mod windows_1252;
 #[cfg(test)]

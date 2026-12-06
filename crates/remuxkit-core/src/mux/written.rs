@@ -1,11 +1,13 @@
 use std::io::{self, Seek};
 use std::time::Duration;
 
-use muxkit::{BlockAdditionMapping, Muxer, Packet, TrackEntry, TrackNumber};
+use muxkit::{BlockAdditionMapping, Muxer, Packet, TrackEntry, TrackNumber, id};
 
+use super::conversion::without_padding;
 use super::reading::Given;
 use super::sync::stretched_nanos;
 use super::tap::Tap;
+use super::vpx_frame_headers::VpxCodec;
 use super::{MuxError, MuxedTrack};
 
 /// The BlockAddID under which a WebM file's blocks hold ITU-T T.35
@@ -29,11 +31,41 @@ pub(super) struct Written {
     /// BlockMore it finds no mapping for. mkvmerge adds the mapping with
     /// the first such BlockMore (`src/input/r_matroska.cpp:331-349`)
     pub(super) unmapped_t35: bool,
+    /// The codec of a track of VP8 or VP9 (`vpx_codec`)
+    pub(super) vpx: Option<VpxCodec>,
     pub(super) given: Given,
     pub(super) tap: Option<Tap>,
 }
 
+/// The codec of the track of `entry` where its CodecID says VP8 or VP9
+pub(super) fn vpx_codec(entry: &TrackEntry) -> Option<VpxCodec> {
+    let codec_id = entry.child(id::CODEC_ID).map(without_padding)?;
+
+    [VpxCodec::Vp8, VpxCodec::Vp9]
+        .into_iter()
+        .find(|codec| codec.codec_id() == codec_id)
+}
+
 impl Written {
+    /// `packet` with the keyframe flag that its frame's own header states,
+    /// for a track of VP8 or VP9 (RFC 6386, 9.1; VP9 6.2). A source may flag
+    /// a frame that is no key frame. The output then has a cue point at it,
+    /// and a seek to it decodes nothing. mkvmerge goes by the header too
+    /// (`src/output/p_vpx.cpp:104`). A frame whose header does not read is
+    /// no key frame. A key frame refers to no other frame, so its
+    /// ReferenceBlocks go. A lace stays as its source has it
+    fn keyed_by_its_frame<'p>(&self, packet: &Packet<'p>) -> Packet<'p> {
+        let mut packet = *packet;
+        if let (Some(codec), Some(frame)) = (self.vpx, packet.frames.only()) {
+            packet.keyframe = codec.frame_header(frame).keyframe;
+            if packet.keyframe {
+                packet.references = &[];
+            }
+        }
+
+        packet
+    }
+
     /// Writes `packet` of the track, and into the track's own file where
     /// it has one
     pub(super) fn write<W: io::Write + Seek>(
@@ -41,6 +73,7 @@ impl Written {
         muxer: &mut Muxer<W>,
         packet: &Packet<'_>,
     ) -> Result<(), MuxError> {
+        let packet = &self.keyed_by_its_frame(packet);
         if self.unmapped_t35 && packet.additions.get(T35_BLOCK_ADD_ID).is_some() {
             self.entry.add_mapping(&BlockAdditionMapping {
                 id_value: Some(T35_BLOCK_ADD_ID),
@@ -99,6 +132,7 @@ impl Written {
         if let (None, Some(path)) = (&self.tap, &planned.tap) {
             self.tap = Some(Tap::open_encoded(path, &planned.label, &entry, ivf_rate)?);
         }
+        self.vpx = vpx_codec(&entry);
         self.entry = entry;
 
         Ok(())
