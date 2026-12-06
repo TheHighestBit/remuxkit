@@ -2,28 +2,32 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 
 use hevc_parser::HevcParser;
 use hevc_parser::hevc::NALUnit;
-use hevc_parser::io::processor::{HevcProcessor, HevcProcessorOpts};
-use hevc_parser::io::{IoFormat, IoProcessor};
+use hevc_parser::io::IoProcessor;
 
 use super::convert::{Pass, Summary};
 use super::display_order::presented;
 use super::writer::UnitWriter;
-use super::{CHUNK, Failure, Nal, Progress};
+use super::{CHUNK, ENDS_INSIDE_A_UNIT, Failure, Nal, Progress, is_unread_rpu};
+
+/// The bytes of the start code that the parser finds a unit behind
+const START_CODE_BYTES: usize = 3;
+
+/// The bytes of a unit's header
+const HEADER_BYTES: usize = 2;
 
 /// What the reader saw, shared with the driver that reports it
 #[derive(Default)]
 struct Reading {
     bytes: AtomicU64,
-    error: Mutex<Option<io::Error>>,
 }
 
-/// A reader that fills the buffer it is given. hevc_parser takes a short
-/// read for the end of the stream
+/// A reader that fills the buffer it is given. The walk over a bare stream
+/// takes a short read for the end of the stream
 pub(super) struct Counted<R> {
     inner: R,
     reading: Arc<Reading>,
@@ -46,11 +50,7 @@ impl<R: Read> Read for Counted<R> {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    *self.reading.error.lock().unwrap() =
-                        Some(io::Error::new(e.kind(), e.to_string()));
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
         self.reading.bytes.fetch_add(filled as u64, Relaxed);
@@ -140,30 +140,115 @@ impl<W: UnitWriter> Driver<'_, W> {
     }
 }
 
-/// hevc_parser's walk over a bare stream. With `parse_nals` off it only
-/// splits at the start codes. With it on it also numbers the frames in
-/// display order, and keeps a record of every NAL unit to do so.
+/// Where a walk over a bare stream found the stream to end
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamEnd {
+    /// Behind a unit that the walk gave, as far as the walk can tell
+    BehindAUnit,
+    /// Inside a unit, which the walk left out
+    InsideAUnit,
+}
+
+/// A walk over a bare stream with hevc_parser's parser, which gives
+/// `processor` the units of each read. With `parse_nals` off the parser
+/// only splits at the start codes. With it on it also numbers the frames
+/// in display order, and keeps a record of every NAL unit to do so.
 ///
-/// A panic in the walk is a stream failure. It reads the first byte of a
-/// NAL unit that has none
+/// The stream's last unit is left out where the stream ends inside it
+/// (`last_unit`).
+///
+/// A panic in the walk is a stream failure. The parser reads the first
+/// byte of a NAL unit that has none
 pub(super) fn split(
     reader: &mut dyn Read,
     processor: &mut dyn IoProcessor,
     parse_nals: bool,
-) -> Result<(), Failure> {
-    let opts = HevcProcessorOpts {
-        buffer_frame: false,
-        parse_nals,
-        limit: None,
-        container_opts: None,
-    };
-    let mut hevc = HevcProcessor::new(IoFormat::Raw, opts, CHUNK);
-    match std::panic::catch_unwind(AssertUnwindSafe(|| hevc.process_io(reader, processor))) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(Failure::Stream(error.to_string())),
-        Err(_) => Err(Failure::Stream(
+) -> Result<StreamEnd, Failure> {
+    let walked = std::panic::catch_unwind(AssertUnwindSafe(|| walk(reader, processor, parse_nals)));
+
+    walked.unwrap_or_else(|_| {
+        Err(Failure::Stream(
             "the stream could not be split into NAL units".to_owned(),
-        )),
+        ))
+    })
+}
+
+/// The walk of `split`. A read shorter than `CHUNK` is the stream's last.
+/// The last unit of any other read may go on in the next read, and waits
+/// for it
+fn walk(
+    reader: &mut dyn Read,
+    processor: &mut dyn IoProcessor,
+    parse_nals: bool,
+) -> Result<StreamEnd, Failure> {
+    let failed = |error: anyhow::Error| Failure::Stream(error.to_string());
+    let mut parser = HevcParser::default();
+    let mut read = vec![0; CHUNK];
+    // the bytes read whose units are not yet given
+    let mut held = Vec::with_capacity(CHUNK);
+    let mut starts = Vec::new();
+    let mut end = StreamEnd::BehindAUnit;
+    loop {
+        let count = reader.read(&mut read)?;
+        let ends = count < read.len();
+        held.extend_from_slice(&read[..count]);
+        parser.get_offsets(&held, &mut starts);
+        let Some(last) = starts.pop() else {
+            if ends {
+                break;
+            }
+            continue;
+        };
+
+        let whole = parser.split_nals(&held, &starts, last, parse_nals);
+        let mut nals = whole.map_err(failed)?;
+        if ends {
+            match last_unit(&mut parser, &held, last, parse_nals) {
+                LastUnit::Read(nal) => nals.push(nal),
+                LastUnit::Empty => {}
+                LastUnit::Cut => end = StreamEnd::InsideAUnit,
+            }
+        }
+        let given = processor.process_nals(&parser, &nals, &held);
+        given.map_err(failed)?;
+        if ends {
+            break;
+        }
+
+        held.drain(..last);
+    }
+    parser.finish();
+    processor.finalize(&parser).map_err(failed)?;
+
+    Ok(end)
+}
+
+/// What the walk makes of the stream's last unit
+enum LastUnit {
+    Read(NALUnit),
+    /// The unit holds no byte but zero bytes, which belong to no unit
+    Empty,
+    /// The stream ends inside the unit
+    Cut,
+}
+
+/// The stream's last unit, which lies behind the start code at `start` of
+/// `held`. The stream ends inside a unit that is shorter than its header,
+/// inside an RPU that does not read, and inside a unit that the parser
+/// cannot read
+fn last_unit(parser: &mut HevcParser, held: &[u8], start: usize, parse_nals: bool) -> LastUnit {
+    let unit = held.get(start + START_CODE_BYTES..).unwrap_or_default();
+    if unit.iter().all(|&byte| byte == 0) {
+        return LastUnit::Empty;
+    }
+    if unit.len() < HEADER_BYTES || is_unread_rpu(unit) {
+        return LastUnit::Cut;
+    }
+
+    let read = parser.split_nals(held, &[start], start, parse_nals);
+    match read.ok().and_then(|mut nals| nals.pop()) {
+        Some(nal) => LastUnit::Read(nal),
+        None => LastUnit::Cut,
     }
 }
 
@@ -191,14 +276,11 @@ pub(crate) fn stream<W: UnitWriter>(
         failure: None,
         seen: 0,
     };
-    let result = split(&mut reader, &mut driver, parse_nals);
+    let end = split(&mut reader, &mut driver, parse_nals);
     if let Some(failure) = driver.failure {
         return Err(failure);
     }
-    result?;
-    if let Some(error) = reading.error.lock().unwrap().take() {
-        return Err(Failure::Io(error));
-    }
+    let end = end?;
     let read = reading.bytes.load(Relaxed);
     if read != len {
         return Err(Failure::Stream(format!(
@@ -207,7 +289,12 @@ pub(crate) fn stream<W: UnitWriter>(
     }
     driver.progress.at(len);
 
-    driver.pass.finish()
+    let (mut summary, out) = driver.pass.finish()?;
+    if end == StreamEnd::InsideAUnit {
+        summary.read_warnings.push(ENDS_INSIDE_A_UNIT.to_owned());
+    }
+
+    Ok((summary, out))
 }
 
 #[cfg(test)]
@@ -225,7 +312,7 @@ mod tests {
     const EL: Nal = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
 
     #[test]
-    fn an_empty_nal_unit_is_a_stream_failure_and_no_panic() {
+    fn an_empty_nal_unit_inside_the_stream_is_a_stream_failure_and_no_panic() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.hevc");
         let run = |written: Stream| {
@@ -244,13 +331,37 @@ mod tests {
             matches!(doubled, Err(Failure::Stream(_))),
             "got: {doubled:?}"
         );
-        // a start code at the very end
-        let trailing = run(&annex_b(&[IDR, TRAIL, &[]]));
-        assert!(
-            matches!(trailing, Err(Failure::Stream(_))),
-            "got: {trailing:?}"
-        );
         assert!(run(&annex_b(&[IDR, TRAIL])).is_ok());
+        // a start code at the very end starts no unit
+        assert!(run(&annex_b(&[IDR, TRAIL, &[]])).is_ok());
+    }
+
+    /// The stream's last unit is left out, with a warning, where the stream
+    /// ends inside it: an RPU that does not read, and a unit shorter than
+    /// its header. An RPU ends with a checksum, so one that is cut does not
+    /// read
+    #[test]
+    fn a_unit_that_the_streams_end_cuts_is_left_out_with_a_warning() {
+        let rpu = rpu_nal("transformers");
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.hevc");
+        // the units written, the RPUs counted, and what the read met
+        let ended_by = |last: Nal| {
+            std::fs::write(&input, annex_b(&[IDR, &rpu, TRAIL, last])).unwrap();
+            let mut out = Vec::new();
+            let pass = Pass::new(AnnexBWriter(&mut out), None, None);
+            let (summary, _) = stream(&input, pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+
+            (nals(&out).len(), summary.rpus, summary.read_warnings)
+        };
+        let cut = vec!["the stream ends inside a unit. The unit is left out".to_owned()];
+
+        assert_eq!(ended_by(&rpu), (4, 2, Vec::new()));
+        // an RPU without its last bytes, and one of its header alone
+        assert_eq!(ended_by(&rpu[..rpu.len() - 5]), (3, 1, cut.clone()));
+        assert_eq!(ended_by(&rpu[..2]), (3, 1, cut.clone()));
+        // half of a unit's header
+        assert_eq!(ended_by(&[0x02]), (3, 1, cut));
     }
 
     #[test]

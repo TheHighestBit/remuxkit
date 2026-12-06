@@ -560,8 +560,7 @@ fn the_files_read_out_of_a_bare_stream_hold_the_frames_the_output_keeps() {
 /// out. The mux that reads the metadata out goes on past each, and warns of
 /// what the same job without the pass warns of. Its files hold an entry
 /// for each frame of the output. The read of its own writes the same files
-/// of the Matroska file, and warns of the cut too. It fails on the bare
-/// stream
+/// of each, and warns of the cut too
 #[test]
 fn a_source_cut_short_is_read_out_by_the_mux_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
@@ -593,14 +592,19 @@ fn a_source_cut_short_is_read_out_by_the_mux_with_a_warning() {
     );
     let (rpus, hdr10plus) = eight_frames_entries();
     assert_entries(&beside, &rpus, &hdr10plus);
-    let alone = dovi::convert(&bare, &mut |_| {}, &AtomicBool::new(false));
-    assert!(alone.is_err(), "the read of a bare stream of its own fails");
 
     let kept = 0..X265_FRAMES - 1;
     let of_the_stream: (Vec<u16>, Vec<u32>) = (
         kept.clone().map(level1_shown_at).collect(),
         kept.map(average_shown_at).collect(),
     );
+    let beside = writing_beside(&bare);
+    let (summary, _) = dovi::convert(&beside, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        summary.read_warnings,
+        ["the stream ends inside a unit. The unit is left out"]
+    );
+    assert_entries(&beside, &of_the_stream.0, &of_the_stream.1);
     let jobs = [
         (&cut_film, matroska, (rpus, hdr10plus)),
         (&cut_stream, bare, of_the_stream),

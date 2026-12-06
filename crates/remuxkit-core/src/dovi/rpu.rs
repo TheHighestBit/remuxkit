@@ -5,6 +5,7 @@ use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::extension_metadata::blocks::{ExtMetadataBlock, ExtMetadataBlockLevel6};
 use dolby_vision::rpu::rpu_data_mapping::{DoviMappingMethod, RpuDataMapping};
 use dolby_vision::rpu::rpu_data_nlq::DoviELType;
+use hevc_parser::hevc::NAL_UNSPEC62;
 
 use super::{Nal, NalBuf};
 use crate::probe::{Enhancement, Level6, RpuInfo};
@@ -17,6 +18,15 @@ pub(crate) fn rpu_info(nal: Nal) -> Option<RpuInfo> {
     let parsed = panic::catch_unwind(|| DoviRpu::parse_unspec62_nalu(nal));
 
     parsed.ok()?.ok().map(|rpu| describe(&rpu))
+}
+
+/// Whether `nal` is a unit of type 62 that holds no RPU that reads. An RPU
+/// ends with a checksum, so one that the end of its stream cuts does not
+/// read
+pub(crate) fn is_unread_rpu(nal: Nal) -> bool {
+    let is_rpu = nal.first().is_some_and(|first| first >> 1 == NAL_UNSPEC62);
+
+    is_rpu && rpu_info(nal).is_none()
 }
 
 pub(crate) fn describe(rpu: &DoviRpu) -> RpuInfo {

@@ -54,7 +54,7 @@ pub(crate) struct Summary {
     /// The AV1 units the pass made longer in a stream that signals a
     /// decoder model. The model counts the bytes they gained (AV1 E.2)
     pub(crate) grown_under_decoder_model: u64,
-    /// What the read of a Matroska file met and went on from
+    /// What the read of the source met and went on from
     pub(crate) read_warnings: Vec<String>,
 }
 

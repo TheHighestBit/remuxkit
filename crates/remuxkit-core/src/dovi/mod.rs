@@ -3,6 +3,8 @@ mod av1_conversion_in_the_mux_tests;
 #[cfg(test)]
 mod av1_output_tests;
 mod bare_hevc;
+#[cfg(test)]
+mod bare_hevc_cut_tests;
 mod carry;
 mod conversion;
 mod convert;
@@ -98,7 +100,7 @@ pub(crate) use record::{
 };
 pub(crate) use record::{frame_rate_fraction, record_as_mkvmerge_writes_it};
 pub(crate) use rpu::PictureChange;
-pub(crate) use rpu::rpu_info;
+pub(crate) use rpu::{is_unread_rpu, rpu_info};
 #[cfg(test)]
 pub(crate) use sei::static_hdr10_nals;
 pub(crate) use sequence_facts::SequenceFacts;
@@ -121,6 +123,10 @@ const CHUNK: usize = 100_000;
 /// The NAL header of an RPU: type 62, layer 0, temporal id 0. An RPU file
 /// leaves it out
 pub(crate) const RPU_NAL_HEADER: [u8; 2] = [0x7C, 0x01];
+
+/// The warning of the reader of a bare stream that ends inside its last
+/// unit
+pub(crate) const ENDS_INSIDE_A_UNIT: &str = "the stream ends inside a unit. The unit is left out";
 
 /// The header of a type 63 unit that wraps a unit of the enhancement
 /// layer: type 63, layer 0, temporal id 0

@@ -8,7 +8,7 @@ use super::annex_b::{AnnexBUnits, UnitEnd};
 use super::frame_run::{FrameRun, Picture};
 use super::listed_times::ListedTimes;
 use super::one_track::OneTrackFile;
-use crate::dovi::Nal;
+use crate::dovi::{ENDS_INSIDE_A_UNIT, Nal};
 use crate::watched::{Watch, Watched};
 
 /// What the rules of a codec make of a unit of a bare stream
@@ -38,6 +38,13 @@ pub(super) trait AccessUnitRules {
     /// gives way to the units the picture puts ahead of the access unit.
     /// Such a unit is left out. None gives way unless the rules say so
     fn gives_way_to_the_units_ahead(&self, _nal: Nal) -> bool {
+        false
+    }
+
+    /// Whether the stream's end cuts `nal`, the stream's last unit, where
+    /// `place` takes the unit for a whole one. Such a unit is left out, and
+    /// the access unit it joins stays. None is cut unless the rules say so
+    fn is_cut_by_the_streams_end(&self, _nal: Nal) -> bool {
         false
     }
 }
@@ -74,7 +81,8 @@ pub(super) struct NalStreamTrack<'w, 'a, R> {
     ended: bool,
     /// The frames left out at the stream's start
     left_out_at_start: u64,
-    /// Whether a unit was left out where the stream ends inside it
+    /// Whether a unit that the rules cannot read was left out where the
+    /// stream ends inside it. Its frame may be left out with it
     cut_short: bool,
     /// The times of the frames, where a times file lists them
     times: Option<ListedTimes>,
@@ -185,6 +193,15 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
                 "the unit at byte {at} of the stream is longer than a block holds"
             ))
         })?;
+        // the frame of such a unit stays, so the read leaves no frame out
+        let at_the_end = read.end == UnitEnd::AtTheStreamsEnd;
+        if at_the_end && self.rules.is_cut_by_the_streams_end(unit) {
+            self.run.drop_unit(start);
+            self.warnings.push(ENDS_INSIDE_A_UNIT.to_owned());
+            self.end();
+            return Ok(());
+        }
+
         let place = self.rules.place(unit);
         let place = place.map_err(|why| {
             MuxError::Failed(format!("the unit at byte {at} of the stream {why}"))
@@ -216,8 +233,7 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
             UnitPlace::Unread => {
                 self.run.drop_unit(start);
                 self.cut_short = true;
-                self.warnings
-                    .push("the stream ends inside a unit. The unit is left out".to_owned());
+                self.warnings.push(ENDS_INSIDE_A_UNIT.to_owned());
                 self.end();
             }
         }

@@ -470,6 +470,34 @@ fn the_dolby_vision_record_is_the_one_of_the_first_rpu_that_reads() {
     assert_eq!(blocks(&job)[0].units, [sets(), first].concat());
 }
 
+/// An RPU that the stream's end cuts is left out, with a warning, and its
+/// frame stays. An RPU ends with a checksum, so one that is cut does not
+/// read
+#[test]
+fn an_rpu_that_the_streams_end_cuts_is_left_out_and_its_frame_stays() {
+    let of_8 = record_of(8);
+    let rpu = rpu_nal("pianist");
+    let first = vec![slice(IDR_N_LP, I_SLICE, 0, 0), rpu.clone()];
+    let second = slice(TRAIL_R, P_SLICE, 1, 1);
+    // what the run met, and the units of the output's last block
+    let ended_by = |last: &[u8]| {
+        let frames = [first.clone(), vec![second.clone(), last.to_vec()]];
+        let (_dir, job, ran) = mux_of(&[sets(), frames.concat()].concat(), &[(8, &of_8)]);
+        let met = ran.unwrap();
+
+        (met, blocks(&job).pop().map(|block| block.units))
+    };
+    let cut = "the stream ends inside a unit. The unit is left out".to_owned();
+
+    let whole = vec![second.clone(), rpu.clone()];
+    assert_eq!(ended_by(&rpu), (Vec::new(), Some(whole)));
+    // an RPU without its last bytes, and one of its header and a byte alone
+    for length in [rpu.len() - 5, 3] {
+        let without_it = (vec![cut.clone()], Some(vec![second.clone()]));
+        assert_eq!(ended_by(&rpu[..length]), without_it);
+    }
+}
+
 /// A first RPU of a profile that the job has no record of fails the job by
 /// name
 #[test]

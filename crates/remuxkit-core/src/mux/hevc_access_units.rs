@@ -10,7 +10,7 @@ use super::hevc_syntax::{
     slice_head, sps_facts, temporal_id, unit_type, user_data_unregistered, vps_id,
 };
 use super::nal_stream::{AccessUnitRules, UnitPlace};
-use crate::dovi::{Nal, NalBuf, PayloadBuf, rpu_info};
+use crate::dovi::{Nal, NalBuf, PayloadBuf, is_unread_rpu, rpu_info};
 
 /// The parameter sets of one layer of a stream: the latest of each id, in
 /// the order the ids first came in
@@ -393,6 +393,11 @@ impl AccessUnitRules for HevcAccessUnits {
                 })
             }
         }
+    }
+
+    /// An RPU that does not read. It joins the access unit of its picture
+    fn is_cut_by_the_streams_end(&self, nal: Nal) -> bool {
+        is_unread_rpu(nal)
     }
 }
 
