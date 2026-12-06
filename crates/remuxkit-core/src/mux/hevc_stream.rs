@@ -89,6 +89,8 @@ fn described(rules: &HevcAccessUnits, stream: &BareHevc) -> Result<Described, Mu
     Ok(Described {
         entry: TrackEntry::from_source(&entry)?,
         spacing: 2 * (frame_nanos / 2),
+        // a times file places each frame, whatever the stream states
+        lacks_a_frame_rate: sps.frame_nanos.is_none() && stream.times.is_none(),
     })
 }
 

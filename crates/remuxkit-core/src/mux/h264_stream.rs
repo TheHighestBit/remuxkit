@@ -85,16 +85,22 @@ fn described(rules: &H264AccessUnits) -> Result<Described, MuxError> {
     Ok(Described {
         entry: TrackEntry::from_source(&entry)?,
         spacing: frame_nanos,
+        lacks_a_frame_rate: stated_field_nanos(sps.field_nanos).is_none(),
     })
+}
+
+/// The nanoseconds a field lasts by its SPS's timing, a tick of which lasts
+/// `tick_nanos`. `None` where the SPS states no timing, and where its tick
+/// is shorter than `SHORTEST_FIELD_NANOS`
+fn stated_field_nanos(tick_nanos: Option<u64>) -> Option<u64> {
+    tick_nanos.filter(|nanos| *nanos >= SHORTEST_FIELD_NANOS)
 }
 
 /// The nanoseconds a field lasts, as mkvmerge times it, where a tick of its
 /// SPS's timing lasts `tick_nanos`. `tick_nanos` is `None` where the SPS
 /// states no timing
 pub(super) fn field_lasts(tick_nanos: Option<u64>) -> u64 {
-    tick_nanos
-        .filter(|nanos| *nanos >= SHORTEST_FIELD_NANOS)
-        .unwrap_or(UNTIMED_FIELD_NANOS)
+    stated_field_nanos(tick_nanos).unwrap_or(UNTIMED_FIELD_NANOS)
 }
 
 /// The DefaultDuration mkvmerge states for frames of `frame_nanos`

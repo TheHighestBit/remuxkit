@@ -48,6 +48,9 @@ pub(super) struct Described {
     pub(super) entry: TrackEntry,
     /// The nanoseconds from one frame to the next
     pub(super) spacing: u64,
+    /// Whether nothing states the stream's frame rate. `spacing` is then
+    /// that of 25 frames a second, and the reader warns of it
+    pub(super) lacks_a_frame_rate: bool,
 }
 
 /// A bare stream of NAL units, as a reader of the mux: its one track, which
@@ -132,6 +135,11 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
         let described = describe(&track.rules)?;
         track.entry = described.entry;
         track.spacing = described.spacing;
+        if described.lacks_a_frame_rate {
+            track.warnings.push(
+                "the stream states no frame rate, and is written at 25 frames a second".to_owned(),
+            );
+        }
 
         Ok(track)
     }
