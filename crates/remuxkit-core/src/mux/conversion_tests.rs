@@ -19,7 +19,6 @@ use super::hevc_access_units_tests::{bare_hevc_job, sets};
 use super::hevc_syntax_tests::{B_SLICE, I_SLICE, IDR_N_LP, P_SLICE, TRAIL_N, TRAIL_R, slice};
 use super::tests::{annex_b, film, kept, run};
 use super::{BareHevc, IvfFile, Mux, MuxError, MuxedTrack, Source};
-use crate::copy::{self, Rewrite};
 use crate::dovi::{Conversion, Nal, NalBuf, ObuBuf, StreamFormat, TemporalUnitBuf, shown};
 use crate::extract::{SourceContainer, SourceExtraction, TrackExtraction, extract};
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, RpuSource, TrackSync};
@@ -32,7 +31,6 @@ use crate::testing::{
     dolby_vision_box, hevc_frame, hvcc, matroska, matroska_hevc_timed, mp4_box, reading_pass,
     rpu_file_of, rpu_nal, simple_block, track_entry, visual_entry,
 };
-use crate::tools::ToolProgram;
 
 // hand-made units: each header names its type, the rest is filler
 pub(super) const AUD: Nal = &[0x46, 0x01, 0x50];
@@ -565,6 +563,20 @@ fn film_and_rpus(dir: &Path) -> (Mux, PathBuf) {
     (job, rpus)
 }
 
+/// Frame `n` of `p7_film_with_rpus`, in the file's order, without its RPU
+/// and its enhancement layer, and with the RPU of `rpus_of_eight_frames` of
+/// its place in display order after its last unit. Each group of four
+/// frames is shown as 0, 3, 1, 2
+fn with_the_files_rpu(n: usize, frame: &[u8]) -> FrameBuf {
+    let by_display = rpus_of_eight_frames();
+    let display = n / 4 * 4 + [0, 3, 1, 2][n % 4];
+    let units = units_of(&without_units(frame, &[RPU_TYPE, EL_TYPE]));
+    let mut units: Vec<Nal> = units.iter().map(Vec::as_slice).collect();
+    units.push(&by_display[display]);
+
+    hevc_frame(&units)
+}
+
 /// A pass that writes an RPU file places each frame in display order
 /// before it writes the frame, so it gives a frame back once the next
 /// group of pictures starts. Frame `n` of the file shows at 0, 3, 1 or 2 of
@@ -579,14 +591,6 @@ fn frames_shown_out_of_their_order_take_the_rpus_of_their_display_order() {
     let (plain, converted) = plain_and_converted(&job, 0, conversion);
 
     let by_display = rpus_of_eight_frames();
-    let shown_at = [0, 3, 1, 2];
-    let with_the_files_rpu = |n: usize, frame: &[u8]| {
-        let display = n / 4 * 4 + shown_at[n % 4];
-        let units = units_of(&without_units(frame, &[RPU_TYPE, EL_TYPE]));
-        let mut units: Vec<Nal> = units.iter().map(Vec::as_slice).collect();
-        units.push(&by_display[display]);
-        hevc_frame(&units)
-    };
     assert_converted(&plain, &converted, 1, &with_the_files_rpu);
     let of_video = converted.iter().filter(|packet| packet.track == 1);
     let averages: Vec<u16> = of_video
@@ -765,11 +769,10 @@ pub(super) fn film_with_additions(doc_type: &str, mapped: Option<u64>) -> Vec<u8
 }
 
 /// A conversion that removes the mapping of a BlockAddIDType removes the
-/// BlockMores of its BlockAddID with it, as the copy removes them. A WebM
-/// file's entries map no BlockAddID 4, which holds ITU-T T.35 metadata
-/// there. The BlockMores of other BlockAddIDs stay. So it is whether the
-/// pass gives each frame back as it takes it, or holds the frames, as one
-/// that writes an RPU file does
+/// BlockMores of its BlockAddID with it. A WebM file's entries map no
+/// BlockAddID 4, which holds ITU-T T.35 metadata there. The BlockMores of
+/// other BlockAddIDs stay. So it is whether the pass gives each frame back
+/// as it takes it, or holds the frames, as one that writes an RPU file does
 #[test]
 fn the_blockmores_of_a_removed_mapping_go_with_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -822,9 +825,8 @@ fn light_level_obu() -> ObuBuf {
 }
 
 /// A conversion of an AV1 track that changes its metadata takes the RPU
-/// and the HDR10+ out of the av1C, as the copy does: the frames hold what
-/// the pass writes. The av1C keeps its four bytes of fields and its other
-/// config OBUs
+/// and the HDR10+ out of the av1C: the frames hold what the pass writes.
+/// The av1C keeps its four bytes of fields and its other config OBUs
 #[test]
 fn a_converted_av1_tracks_av1c_loses_its_dynamic_metadata() {
     let dir = tempfile::tempdir().unwrap();
@@ -844,8 +846,8 @@ fn a_converted_av1_tracks_av1c_loses_its_dynamic_metadata() {
     assert_eq!(written.codec_private(), Some(&without[..]));
 }
 
-/// A converted track whose file has no block of it fails the job, as the
-/// copy fails it: the pass has no frame to convert
+/// A converted track whose file has no block of it fails the job: the pass
+/// has no frame to convert
 #[test]
 fn a_converted_track_without_a_block_fails() {
     let dir = tempfile::tempdir().unwrap();
@@ -861,50 +863,12 @@ fn a_converted_track_without_a_block_fails() {
     assert!(matches!(failed, Err(MuxError::Failed(_))), "{failed:?}");
 }
 
-/// The copy of `job`'s input into `output`, with track 1 converted by
-/// `conversion` under the mapping edits it states
-pub(super) fn copied(
-    job: &Mux,
-    conversion: &Conversion,
-    output: &Path,
-) -> Result<Vec<String>, copy::Failure> {
-    use muxkit::copy::CopyEdits;
-    use muxkit::{KeptTrack, OutputTrack};
-
-    let kept = |number, uid, rewritten| {
-        OutputTrack::Kept(KeptTrack {
-            number,
-            uid,
-            rewritten,
-            mappings: match rewritten {
-                true => conversion.mappings.clone(),
-                false => MappingEdits::default(),
-            },
-            ..Default::default()
-        })
-    };
-    let rewrite = Rewrite {
-        input: job.input().to_owned(),
-        output: output.to_owned(),
-        conversions: vec![conversion.clone()],
-        carries: Vec::new(),
-        encodes: Vec::new(),
-        edits: CopyEdits {
-            tracks: vec![kept(1, 201, true), kept(2, 202, false)],
-            ..CopyEdits::default()
-        },
-    };
-    let no_ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
-    let cancel = AtomicBool::new(false);
-
-    copy::rewrite(&rewrite, &no_ffmpeg, None, None, &mut |_| {}, &cancel)
-}
-
 /// A frame with two RPUs ahead of its next slice has the second dropped,
-/// and a pass that finds no RPU of the track's own fails. The mux warns and
-/// fails as the copy does
+/// with a warning, and a pass that finds no RPU of the track's own fails.
+/// The words are those of the Matroska copy's pass [measured: the Matroska
+/// copy, before its removal]
 #[test]
-fn the_passes_warnings_and_failures_are_the_copys() {
+fn a_pass_warns_of_a_dropped_rpu_and_fails_without_one() {
     let dir = tempfile::tempdir().unwrap();
     let rpu = rpu_nal("transformers");
     let twice = p7_film(&|n| match n {
@@ -920,28 +884,25 @@ fn the_passes_warnings_and_failures_are_the_copys() {
         }),
         ..reading_pass(job.input().to_owned(), StreamFormat::Matroska, Some(1))
     };
-    let conversions = converted_at(0, to_81.clone());
-    let by_the_copy = copied(&job, &to_81, &dir.path().join("copy.mkv")).unwrap();
-    assert!(!by_the_copy.is_empty());
-    assert_eq!(run_converting(&job, &conversions).unwrap(), by_the_copy);
+    let conversions = converted_at(0, to_81);
+    let warnings = run_converting(&job, &conversions).unwrap();
+    assert_eq!(warnings, ["1 duplicate RPUs dropped"]);
 
     std::fs::write(job.input(), p7_film(&|_| Vec::new())).unwrap();
-    let copy = copied(&job, &to_81, &dir.path().join("copy.mkv"));
-    let Err(copy::Failure::Pass(crate::dovi::Failure::Stream(by_the_copy))) = copy else {
-        panic!("{copy:?}");
-    };
     match run_converting(&job, &conversions) {
-        Err(MuxError::Failed(reason)) => assert_eq!(reason, by_the_copy),
+        Err(MuxError::Failed(reason)) => assert_eq!(reason, "the stream carries no RPU"),
         other => panic!("{other:?}"),
     }
 }
 
-/// The stage and the copy convert a Matroska input alike: the same frames
-/// at the same times with the same flags, and an entry of the same
-/// mappings. The muxer states the MaxBlockAdditionID of the blocks it
-/// writes (RFC 9559, 5.1.4.1.16), which the copy takes from the conversion
+/// A conversion's edits of the mappings come into the converted track's
+/// entry: the records it removes go, and the one it adds comes. The
+/// muxer states the MaxBlockAdditionID of the blocks it writes (RFC 9559,
+/// 5.1.4.1.16), which is none here. Each packet holds the frame the RPU
+/// file makes of the source's, at the time and with the flags of the job
+/// without the conversion
 #[test]
-fn the_stage_converts_a_matroska_input_as_the_copy_does() {
+fn a_conversions_mapping_edits_come_into_the_entry() {
     let dir = tempfile::tempdir().unwrap();
     let (job, rpus) = film_and_rpus(dir.path());
     let conversion = Conversion {
@@ -952,12 +913,10 @@ fn the_stage_converts_a_matroska_input_as_the_copy_does() {
         },
         ..writing_rpus(job.input(), &rpus)
     };
-    let copy = dir.path().join("copy.mkv");
-    copied(&job, &conversion, &copy).unwrap();
-    run_converting(&job, &converted_at(0, conversion)).unwrap();
+    let (plain, converted) = plain_and_converted(&job, 0, conversion);
 
-    assert_eq!(written(&job.output), written(&copy));
-    let (ours, the_copys) = (entry_of(&job.output, 1), entry_of(&copy, 1));
-    assert_eq!(mapping_types(&ours), [DVVC]);
-    assert_eq!(mapping_types(&ours), mapping_types(&the_copys));
+    assert_converted(&plain, &converted, 1, &with_the_files_rpu);
+    let entry = entry_of(&job.output, 1);
+    assert_eq!(mapping_types(&entry), [DVVC]);
+    assert_eq!(entry.child(id::MAX_BLOCK_ADDITION_ID), None);
 }

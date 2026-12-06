@@ -1,7 +1,8 @@
 //! A remux: a file read by the reader and written by the muxer, with
 //! tracks dropped and entries edited on the way. What a dropped track
 //! leaves behind in the entries, the chapters and the tags is held to RFC
-//! 9559, and to the rules the copy has for it where the RFC leaves a choice
+//! 9559, and to the rules this crate has for it where the RFC leaves a
+//! choice
 
 use std::io::Cursor;
 use std::num::NonZeroU64;
@@ -315,7 +316,7 @@ fn a_dropped_track_takes_what_names_it() {
 /// A ChapterTrack lists the tracks its chapter is for. RFC 9559 does not
 /// have the element, which older files do, so the oracle does not know it
 /// and this test reads it with the crate's own EBML reader. The rule is
-/// the copy's: the UID of a dropped track goes from a ChapterTrack that
+/// this crate's: the UID of a dropped track goes from a ChapterTrack that
 /// names a kept track too, and one that names dropped tracks alone stays
 /// as it is, since without it the chapter would be for every track.
 ///

@@ -110,30 +110,6 @@ pub(super) fn read_fields<R: Read + Seek>(
     Ok(fields)
 }
 
-/// The children of `master` and where each starts in the file, read up to
-/// the first that cannot be read. Their data is not read
-pub(super) fn read_children<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    master: Placed,
-) -> Result<Vec<Placed>, Error> {
-    let mut children = Vec::new();
-    let Some(mut left) = master.header.size else {
-        return Ok(children);
-    };
-
-    seek_to(input, master.data_at())?;
-    while left > 0 {
-        let at = input.stream_position()?;
-        let Some(header) = passed_over(read_child_header(input, &mut left).map(Some))? else {
-            break;
-        };
-        children.push(Placed { at, header });
-        skip(input, header)?;
-    }
-
-    Ok(children)
-}
-
 /// The fields of each child `kind` of `master`, read as `read_fields` reads
 /// them, with where the child starts. The children are read in one pass, up
 /// to the first that cannot be read

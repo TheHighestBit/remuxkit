@@ -14,8 +14,8 @@ use std::time::Duration;
 use muxkit::{FrameBuf, id};
 
 use super::conversion_tests::{
-    AUD, EL, IDR, PPS, SPS, TRAIL, VPS, converted_at, copied, run_converting, units_of,
-    writing_rpus, written,
+    AUD, EL, IDR, PPS, SPS, TRAIL, VPS, converted_at, run_converting, units_of, writing_rpus,
+    written,
 };
 use super::tests::{job, kept};
 use super::{Mux, MuxError, MuxedTrack, Source};
@@ -557,29 +557,4 @@ fn a_damaged_sample_of_an_mp4_track_goes_out_as_its_source() {
         };
         assert!(*frame == expected, "sample {n}");
     }
-}
-
-/// The Matroska copy keeps its own way with a damaged frame, which this
-/// rule leaves. It writes the frame with the units of it that can be read,
-/// as its pass makes them, and warns of nothing. The units ahead of a slice
-/// whose length runs past the frame are a delimiter and an HDR10+ SEI, and
-/// a pass that drops HDR10+ keeps the delimiter
-#[test]
-fn the_copy_writes_a_damaged_frame_with_its_units_that_can_be_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let rpu = rpu_nal("transformers");
-    let own = |n: usize| units(n, &rpu);
-    let sources = frames_of(&own, &[(MIDDLE, Damage::Slice(0x7FFF_FFF0))]);
-    let job = job_of(dir.path(), &sources);
-    let copy = dir.path().join("copy.mkv");
-
-    let conversion = changing(&job, dropping_hdr10plus);
-    let warnings = copied(&job, &conversion, &copy).unwrap();
-    assert_eq!(warnings, Vec::<String>::new());
-    let video = written(&copy)
-        .into_iter()
-        .filter(|packet| packet.track == 1);
-    let frames: Vec<FrameBuf> = video.map(|packet| packet.frame).collect();
-    assert_eq!(frames.len(), FRAMES);
-    assert_eq!(frames[MIDDLE], hevc_frame(&[AUD]));
 }

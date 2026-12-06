@@ -122,11 +122,10 @@ impl<'a> Encodes<'a> {
 
 /// Adds the encode run of file `source` to `graph`. One ffmpeg reads the
 /// file once and makes every encode of its tracks that the job extracts.
-/// The mux and the copy run the encodes the output keeps. The encode of a
-/// video that a pass reads goes into a scratch file of its own, at an
-/// offset that starts it at 0 or later (`unkept_encode_offset_micros`).
-/// Each scratch file is returned. A source without such an encode gets no
-/// step.
+/// The mux runs the encodes the output keeps. The encode of a video that a
+/// pass reads goes into a scratch file of its own, at an offset that starts
+/// it at 0 or later (`unkept_encode_offset_micros`). Each scratch file is
+/// returned. A source without such an encode gets no step.
 ///
 /// An audio extraction is encoded on its own, to its own path. A video
 /// track is encoded once. `read_by_a_pass` holds the video tracks whose

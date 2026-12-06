@@ -1,22 +1,25 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::Path;
 
 use super::encode::Encodes;
-use super::mux::{NotForTheMuxer, muxes, not_taken};
+use super::mux::{NotForTheMuxer, muxes, not_taken, number_in_its_file};
 use super::piped;
-use super::rewrite::fed_encodings;
-use super::transform::Rewritten;
-use crate::backends::ffmpeg::EncodedTrack;
+use super::transform::EncodePass;
+use crate::backends::ffmpeg::fed_encode::EncodeRun;
+use crate::backends::ffmpeg::{
+    DecodedStream, EncodeInput, EncodeOutput, EncodedTrack, encode_args, stdout_rewrap_args,
+};
 use crate::dovi::frame_rate_fraction;
 use crate::extract::divisor::gcd;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::mux::{Encoding, ReadAlone};
 use crate::plan::PlanContext;
-use crate::probe::{AudioTrack, MediaInfo, Mp4Answer, Mp4Refusal, Track, VideoTrack};
+use crate::probe::{AudioTrack, MediaInfo, Mp4Answer, Mp4Refusal, Track, TrackKind, VideoTrack};
 use crate::spec::{
-    ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, TrackTransform,
-    VideoCodec, VideoEncode,
+    CodecEncoder, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection,
+    TrackTransform, VideoCodec, VideoEncode,
 };
 
 /// The nanoseconds of a second
@@ -155,7 +158,7 @@ pub(crate) fn as_fed_to_its_encode<'a>(
 ///
 /// Validate, the plan and verify ask it alike. A track the mux does not
 /// feed keeps every answer of its probe: one that is only extracted, one
-/// of a job the copy writes, one of a job in place
+/// of a job in place
 pub(crate) fn as_the_mux_feeds<'c>(
     spec: &RemuxSpec,
     context: &'c PlanContext,
@@ -250,15 +253,14 @@ pub(super) fn place_in_its_encode(spec: &RemuxSpec, track: TrackRef) -> u64 {
 }
 
 /// The encodes the mux of `spec` runs, one for each track of `fed`, in its
-/// order. `context` holds the probe of each source. `rewritten` holds the
-/// carry or the GPU encode's patch of each fed video track that has one.
-/// Each encode's ffmpeg takes the arguments the copy gives it for the same
-/// track
+/// order. `context` holds the probe of each source. `encode_passes` holds
+/// the carry or the GPU encode's patch of each fed video track that has
+/// one
 pub(super) fn encodings(
     spec: &RemuxSpec,
     context: &PlanContext,
     fed: &[TrackRef],
-    rewritten: &[(TrackRef, Rewritten)],
+    encode_passes: &[(TrackRef, EncodePass)],
 ) -> Vec<Encoding> {
     let sources: BTreeSet<usize> = fed.iter().map(|track| track.source).collect();
     let mut encodings = Vec::with_capacity(fed.len());
@@ -270,23 +272,21 @@ pub(super) fn encodings(
         let fed_from = with_fed_starts(spec, probe, source, fed);
         let encodes = run_by_the_mux(spec, &fed_from, source);
         let of_source = || {
-            rewritten
+            encode_passes
                 .iter()
                 .filter(move |(track, _)| track.source == source)
         };
         let patch_by_track: Vec<(u64, GpuStreamPatch)> = of_source()
             .filter_map(|(_, made)| match made {
-                Rewritten::GpuStreamPatch { track, patch } => Some((*track, *patch)),
-                Rewritten::Conversion(_) | Rewritten::Carry(_) => None,
+                EncodePass::GpuStreamPatch { track, patch } => Some((*track, *patch)),
+                EncodePass::Carry(_) => None,
             })
             .collect();
 
         for ffmpeg in fed_encodings(&encodes, &fed_from, source, &patch_by_track) {
             let carry = of_source().find_map(|(track, made)| match made {
-                Rewritten::Carry(carry) if *track == ffmpeg.track => Some((**carry).clone()),
-                Rewritten::Carry(_)
-                | Rewritten::Conversion(_)
-                | Rewritten::GpuStreamPatch { .. } => None,
+                EncodePass::Carry(carry) if *track == ffmpeg.track => Some((**carry).clone()),
+                EncodePass::Carry(_) | EncodePass::GpuStreamPatch { .. } => None,
             });
             let kept = (encodes.kept.iter())
                 .map(|(track, _)| *track)
@@ -426,4 +426,131 @@ pub(super) fn extracted_by_ffmpeg<'a>(
 
         (fed.contains(&track.base()) && sound.is_some()).then_some(path.as_path())
     })
+}
+
+/// One ffmpeg that the mux feeds one source track on its stdin. It writes
+/// the track's kept encodes on its stdout as one stream: Matroska, or NUT
+/// that the ffmpeg of `rewrap` turns into Matroska. It writes each encoded
+/// extraction of the track to a file
+#[derive(Debug, Clone)]
+struct FedEncoding {
+    /// The number of the track ffmpeg is fed, in its file
+    fed: u64,
+    /// The track ffmpeg is fed
+    track: TrackRef,
+    kind: TrackKind,
+    /// ffmpeg's arguments after the global ones
+    args: Vec<OsString>,
+    /// The track of each output stream, by output then by stream. A
+    /// warning names a stream by its track
+    tracks: Vec<Vec<TrackRef>>,
+    /// The arguments of a second ffmpeg that rewraps the first one's stdout
+    /// into Matroska, after the global ones. `None` when the first ffmpeg
+    /// writes Matroska itself
+    rewrap: Option<Vec<OsString>>,
+    /// What is written into the frames of the fed track's GPU encode, when
+    /// it carries nothing dynamic
+    gpu_stream_patch: Option<GpuStreamPatch>,
+    /// What encodes the fed track's picture. `None` for an audio track
+    encoder: Option<CodecEncoder>,
+    /// The fed track's stream, which a video encode decodes. `None` for an
+    /// audio track
+    decoded: Option<DecodedStream>,
+}
+
+impl FedEncoding {
+    /// The run of the ffmpeg fed the track. Its messages name the fed track
+    /// as `video #0`
+    fn encode_run(&self) -> EncodeRun {
+        EncodeRun {
+            label: format!("{} #{}", self.kind, self.track),
+            kind: self.kind,
+            args: self.args.clone(),
+            log_tracks: self.tracks.clone(),
+            rewrap: self.rewrap.clone(),
+            encoder: self.encoder,
+            decoded: self.decoded,
+        }
+    }
+}
+
+/// The ffmpegs that make `encodes`, the encodes of tracks of file `source`,
+/// fed by the mux. `probe` is the probe of the file. Each track with an
+/// encode is fed to an ffmpeg of its own. That ffmpeg writes the track's
+/// kept encodes to its stdout as one stream. A second ffmpeg rewraps that
+/// stream into Matroska where an encoder writes its header late. The first
+/// ffmpeg writes each encoded extraction of the track to a file.
+/// `patch_by_track` holds the patch of a GPU encode by the number of its
+/// track in the file
+fn fed_encodings(
+    encodes: &Encodes,
+    probe: &MediaInfo,
+    source: usize,
+    patch_by_track: &[(u64, GpuStreamPatch)],
+) -> Vec<FedEncoding> {
+    let kept_ids = encodes.kept.iter().map(|(track, _)| track.id);
+    let extracted_ids = encodes.extracted.iter().map(|(_, track, _)| track.id);
+    let fed: BTreeSet<u64> = kept_ids.chain(extracted_ids).collect();
+
+    let mut ffmpegs = Vec::new();
+    for id in fed {
+        let Some((kind, common)) = probe.track(id) else {
+            continue;
+        };
+        // a fragmented MP4 file's track by its track_ID
+        let Some(number) = number_in_its_file(probe, common) else {
+            continue;
+        };
+        let kept = encodes.kept.iter().filter(|(track, _)| track.id == id);
+        let extracted = encodes
+            .extracted
+            .iter()
+            .filter(|(_, track, _)| track.id == id);
+        let made =
+            (kept.clone().map(|(_, made)| made)).chain(extracted.clone().map(|(.., made)| made));
+        let decoded = (made.clone()).find_map(|made| reading_the_feed(*made).decoded_stream());
+        let video_encoders = made.filter_map(EncodedTrack::video_encoder);
+        let encoder = CodecEncoder::of_step(video_encoders);
+
+        let mut outputs = Vec::new();
+        let mut tracks = Vec::new();
+        let (kept_tracks, kept_encodes): (Vec<TrackRef>, Vec<EncodedTrack>) = kept
+            .map(|(track, made)| (*track, reading_the_feed(*made)))
+            .unzip();
+        let rewrap = stdout_rewrap_args(&kept_encodes);
+        if !kept_tracks.is_empty() {
+            outputs.push(EncodeOutput::Stdout {
+                tracks: kept_encodes,
+            });
+            tracks.push(kept_tracks);
+        }
+
+        for (path, track, made) in extracted {
+            let made = reading_the_feed(*made);
+            outputs.push(EncodeOutput::Extraction { path, track: made });
+            tracks.push(vec![*track]);
+        }
+
+        ffmpegs.push(FedEncoding {
+            fed: number,
+            track: TrackRef::new(source, id),
+            kind,
+            args: encode_args(&EncodeInput::Feed, &outputs),
+            tracks,
+            rewrap,
+            gpu_stream_patch: (patch_by_track.iter())
+                .find(|(track, _)| *track == number)
+                .map(|&(_, patch)| patch),
+            encoder,
+            decoded,
+        });
+    }
+
+    ffmpegs
+}
+
+/// The encode `made`, reading its track from the mux's feed. The feed
+/// holds one track. ffmpeg numbers that track 0
+fn reading_the_feed(made: EncodedTrack) -> EncodedTrack {
+    made.reading_stream(0)
 }

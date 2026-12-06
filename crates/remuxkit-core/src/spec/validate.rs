@@ -1427,9 +1427,9 @@ impl RemuxSpec {
             }
         }
 
-        // the pass reads each frame as its block stores it, which neither
-        // the copy nor the demuxer decodes. ffmpeg decodes the frames of a
-        // track that is only encoded
+        // the pass reads each frame as its block stores it, which the
+        // demuxer does not decode. ffmpeg decodes the frames of a track that
+        // is only encoded
         let read_by_the_pass = |t: &&TrackTransform| {
             let Some(set) = t.intents.video() else {
                 return false;
@@ -1520,11 +1520,11 @@ const WEBM_CODECS: &[&str] = &["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", "A_OPUS"];
 /// The codecs of `WEBM_CODECS` by the names ffprobe gives them
 const WEBM_CODEC_NAMES: &[&str] = &["vp8", "vp9", "av1", "vorbis", "opus"];
 
-/// The refusals of a job of `spec` that writes a new file, which neither
-/// remuxkit's muxer nor the Matroska copy writes
-/// (`ops::new_file_writer`): each thing that keeps the job from the muxer
-/// (`ops::mux::kept_from_the_muxer`). `probes` holds the probe of each
-/// source. Validate refuses a job for what writes it here alone.
+/// The refusals of a job of `spec` that writes a new file, which remuxkit's
+/// muxer does not write (`ops::new_file_writer`): each thing that keeps the
+/// job from the muxer (`ops::mux::kept_from_the_muxer`). `probes` holds the
+/// probe of each source. Validate refuses a job for what writes it here
+/// alone.
 ///
 /// A file and a track are named once. A kept track that the mux does not
 /// write as the spec asks is refused by an error of its own
@@ -4486,7 +4486,7 @@ mod tests {
     }
 
     /// `probe` with its track 0 coded as AV1. Its tracks have the numbers
-    /// and UIDs of a Matroska file, which the copy needs to convert AV1
+    /// and UIDs of a Matroska file
     fn as_av1(mut probe: MediaInfo) -> MediaInfo {
         let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!("track 0 is the video");
@@ -4636,7 +4636,7 @@ mod tests {
                 found: HdrFormat::Sdr,
             }])
         );
-        // the Matroska copy writes the file into an AV1 track
+        // the mux writes the file into an AV1 track
         let av1 = as_av1(pq(Some(10)));
         assert_eq!(with_dv(&av1, from_file(DvTarget::Keep), &p8), Ok(()));
         // Dolby Vision of the track's own changes nothing: profile 7 has a PQ

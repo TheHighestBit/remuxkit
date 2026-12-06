@@ -6,10 +6,6 @@ mod attachments;
 mod block;
 mod chain;
 mod check;
-/// The copy of one Matroska file with some of its tracks' frames replaced.
-/// remuxkit uses it until the muxer takes its place
-#[doc(hidden)]
-pub mod copy;
 pub mod ebml;
 mod edit;
 pub mod encoding;
@@ -29,7 +25,6 @@ mod packet;
 mod read;
 mod reader;
 mod source_track;
-mod splice;
 mod tags;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -61,19 +56,8 @@ pub use reader::{
     AttachedFile, Chapters, DocType, MatroskaFile, MatroskaStream, SegmentInfo, Tags, Warning,
 };
 pub use source_track::SourceTrack;
-pub use splice::{Encoded, EncodedBlock, EncodedStream};
 pub use track_start::{TrackStart, read_track_start};
-pub use tracks::{BlockAdditionMapping, EntryEdits, codec_id, codec_private, with_codec_private};
-
-// What the copy alone is asked with and answers with, hidden as it is
-#[doc(hidden)]
-pub use attachments::AttachmentEdits;
-#[doc(hidden)]
-pub use feed::FeedPart;
-#[doc(hidden)]
-pub use tracks::{
-    CodecPrivateEdit, CodecPrivateOf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack,
-};
+pub use tracks::{BlockAdditionMapping, EntryEdits, MappingEdits, codec_id, codec_private};
 
 /// Tri-state edit for values where mkvmerge distinguishes "don't touch"
 /// from "set" and "remove"
@@ -112,26 +96,6 @@ pub struct Language {
 /// The app the tests' files name as their writer
 #[cfg(test)]
 pub(crate) const TEST_APP: &str = "an app 1.0";
-
-/// What the tests' copies are called with
-#[cfg(test)]
-pub(crate) const TEST_CALLER: copy::Caller<'static> = copy::Caller {
-    app: TEST_APP,
-    media_type: test_media_type,
-    codec_private: first_two_bytes,
-};
-
-/// The CodecPrivate the tests' caller gives a track: the first two bytes of
-/// the one it has. One of fewer fails with a message that names the track
-#[cfg(test)]
-pub(crate) fn first_two_bytes(track: u64, codec_private: &[u8]) -> Result<Vec<u8>, String> {
-    match codec_private.get(..2) {
-        Some(kept) => Ok(kept.to_vec()),
-        None => Err(format!(
-            "the CodecPrivate of track {track} has fewer than two bytes"
-        )),
-    }
-}
 
 /// The media type the tests' attached files get. A PNG is told by the
 /// start of its bytes, whatever its name. A font and a text file are told

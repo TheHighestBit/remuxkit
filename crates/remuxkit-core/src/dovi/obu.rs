@@ -130,10 +130,10 @@ pub(crate) fn av1c_without_dynamic_metadata(av1c: &[u8]) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
-/// The av1C a Matroska copy gives track `number`, whose entry holds `av1c`,
-/// where `Conversion::av1c_edit` asks for one: `av1c` without its dynamic
-/// metadata. Fails with the message the copy fails with
-pub(crate) fn copied_av1c(number: u64, av1c: &[u8]) -> Result<Vec<u8>, String> {
+/// The av1C of converted track `number`, whose entry holds `av1c`, where
+/// `Conversion::strips_av1c` asks for one: `av1c` without its dynamic
+/// metadata. Fails with a message that names the track
+pub(crate) fn converted_av1c(number: u64, av1c: &[u8]) -> Result<Vec<u8>, String> {
     av1c_without_dynamic_metadata(av1c)
         .map_err(|reason| format!("the av1C of track {number} cannot be read: {reason}"))
 }

@@ -232,27 +232,6 @@ pub fn dev_tools() -> Tools {
     }
 }
 
-/// Writes the Matroska file `in.mkv` into `dir` and returns its path.
-/// `ffmpeg` encodes and writes it. MPEG-4 video is its track 1, and mono
-/// AC-3 its track 2. The video lasts `video_secs`, and the audio
-/// `audio_secs`
-pub fn mpeg4_ac3_file(
-    ffmpeg: &ToolProgram,
-    dir: &Path,
-    video_secs: u32,
-    audio_secs: u32,
-) -> PathBuf {
-    let input = dir.join("in.mkv");
-    let text = input.to_string_lossy();
-    let video = format!("testsrc=size=64x64:rate=25:duration={video_secs}");
-    let audio = format!("sine=frequency=440:duration={audio_secs}");
-    let inputs = ["-f", "lavfi", "-i", &video, "-f", "lavfi", "-i", &audio];
-    let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &text];
-    run_tool(ffmpeg, &[&["-v", "error"], &inputs[..], &codecs].concat());
-
-    input
-}
-
 /// Writes `letterboxed.mkv` into `dir` and returns its path. A picture of
 /// 320 by 180 sits between a black bar of 30 rows above it and one below
 /// it. It lasts 4 seconds

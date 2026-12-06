@@ -1,11 +1,6 @@
 use std::time::Duration;
 
 use super::Error;
-use super::ebml::Child;
-use super::id;
-
-/// The CodecID of a FLAC track
-const CODEC_ID: &[u8] = b"A_FLAC";
 
 /// A FLAC track's CodecPrivate starts with this marker. One metadata block
 /// header and the STREAMINFO follow it
@@ -25,13 +20,6 @@ const TOTAL_SAMPLES_AT: usize = 21;
 
 /// The bytes the marker, the block header and the STREAMINFO take
 const STREAM_INFO_END: usize = 42;
-
-/// Whether `fields`, the fields of a track entry, are those of a FLAC
-/// track
-pub(super) fn is_flac(fields: &[Child]) -> bool {
-    let codec_id = fields.iter().find(|f| f.header.id == id::CODEC_ID);
-    codec_id.is_some_and(|codec_id| codec_id.data == CODEC_ID)
-}
 
 /// What the frames of a FLAC track add up to. An encoder that writes to a
 /// pipe cannot go back to put these into the STREAMINFO it wrote first

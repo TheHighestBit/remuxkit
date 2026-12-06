@@ -217,23 +217,6 @@ pub fn first_child(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Error> {
     Ok(None)
 }
 
-/// The first child `id` of the master whose data is `data`, once every
-/// child is read. A child that cannot be read fails, as with `children`,
-/// and no list of them is made
-pub fn first_child_of_all(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Error> {
-    let mut first = None;
-    let mut at = 0;
-    while at < data.len() {
-        let found = child(data, at)?;
-        at += found.bytes.len();
-        if first.is_none() && found.header.id == id {
-            first = Some(found);
-        }
-    }
-
-    Ok(first)
-}
-
 /// The children of the master whose data is `data`, in order, up to the
 /// first that cannot be read
 pub fn readable_children(data: &[u8]) -> Vec<Child<'_>> {
@@ -731,6 +714,24 @@ mod tests {
         write_uint(&mut out, id::TRACK_NUMBER, 0);
         write_uint(&mut out, id::TRACK_NUMBER, 256);
         assert_eq!(out, [0xD7, 0x81, 0, 0xD7, 0x82, 1, 0]);
+    }
+
+    #[test]
+    fn a_signed_integer_is_written_in_as_few_bytes_as_it_takes() {
+        let written = |value: i64| {
+            let mut out = Vec::new();
+            write_int(&mut out, id::REFERENCE_BLOCK, value);
+            out
+        };
+        assert_eq!(written(-42), [0xFB, 0x81, 0xD6]);
+        assert_eq!(written(127), [0xFB, 0x81, 0x7F]);
+        assert_eq!(written(128), [0xFB, 0x82, 0x00, 0x80]);
+        assert_eq!(written(-129), [0xFB, 0x82, 0xFF, 0x7F]);
+        for value in [0, -1, 1, -128, 300, -2016, i64::MIN, i64::MAX] {
+            let element = written(value);
+            assert_eq!(read_int(&element[2..]).unwrap(), value);
+        }
+        assert_eq!(read_int(&[]).unwrap(), 0);
     }
 
     #[test]

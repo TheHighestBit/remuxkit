@@ -10,8 +10,7 @@ use dolby_vision::rpu::extension_metadata::blocks::{
     ExtMetadataBlock, ExtMetadataBlockLevel1, ExtMetadataBlockLevel253,
 };
 use matroska_demuxer::{Frame, MatroskaFile, TrackEntry};
-use muxkit::copy::{Copier, CopyEdits};
-use muxkit::{BlockAdditionMapping, CodecPrivateEdit, KeptTrack, MappingEdits, OutputTrack, id};
+use muxkit::{BlockAdditionMapping, Head, Muxer, MuxerOptions, id};
 
 use super::{
     AV1_PATTERN_FRAMES, AV1_PATTERN_RATE, AV1_PATTERN_SIZE, Element, SVT_STATIC_HDR10_PARAMS,
@@ -120,7 +119,7 @@ impl DynamicHdrAv1Source {
                 .map(|index| hdr10plus_sei(DynamicHdrAv1Source::hdr10plus_average(index)))
                 .collect(),
         };
-        let units = source.copy_with_metadata(&encoded);
+        let units = source.write_with_metadata(&encoded);
         write_ivf(&source.ivf, IVF_HEADER, &units);
 
         source
@@ -156,75 +155,80 @@ impl DynamicHdrAv1Source {
         set_track_entry_fields(to, 1, &[(&[], av1c)]);
     }
 
-    /// Copies ffmpeg's encode `encoded` to `self.matroska`, with the
+    /// Writes ffmpeg's encode `encoded` to `self.matroska`, with the
     /// metadata written into each block and the record added to the track.
     /// Returns the blocks' new frames in file order
-    fn copy_with_metadata(&self, encoded: &Path) -> Vec<TemporalUnitBuf> {
+    fn write_with_metadata(&self, encoded: &Path) -> Vec<TemporalUnitBuf> {
         let record = BlockAdditionMapping {
             id_value: None,
             name: Some("Dolby Vision configuration".to_owned()),
             id_type: DVVC,
             extra_data: [&RECORD_10_1[..], &[0; 24 - RECORD_10_1.len()]].concat(),
         };
-        let mappings = MappingEdits {
-            remove: Vec::new(),
-            add: vec![record],
-            max_block_addition_id: Some(1),
-        };
 
         let mut sequence = SequenceHeader::default();
         let mut units = Vec::new();
-        copy_rewriting_av1_frames(encoded, &self.matroska, mappings, |decoded, frame| {
-            // each unit shows one frame, so the blocks' decode order is the
-            // frames' display order
-            let rpu = from_rpu_nal(&self.rpus[decoded], Av1RpuSize::Any).unwrap();
-            let hdr10plus = from_hdr10plus_sei(&self.hdr10plus[decoded]).unwrap();
-            let edits = UnitEdits {
-                rpu: MetadataEdit::Write(&rpu),
-                hdr10plus: MetadataEdit::Write(&hdr10plus),
-            };
-            let unit = rewrite_metadata(frame, &mut sequence, edits).unwrap();
-            units.push(unit.clone());
+        write_av1_track_with_new_frames(
+            encoded,
+            &self.matroska,
+            Some(&record),
+            |decoded, frame| {
+                // each unit shows one frame, so the blocks' decode order is the
+                // frames' display order
+                let rpu = from_rpu_nal(&self.rpus[decoded], Av1RpuSize::Any).unwrap();
+                let hdr10plus = from_hdr10plus_sei(&self.hdr10plus[decoded]).unwrap();
+                let edits = UnitEdits {
+                    rpu: MetadataEdit::Write(&rpu),
+                    hdr10plus: MetadataEdit::Write(&hdr10plus),
+                };
+                let unit = rewrite_metadata(frame, &mut sequence, edits).unwrap();
+                units.push(unit.clone());
 
-            unit
-        });
+                unit
+            },
+        );
         assert_eq!(units.len(), DYNAMIC_HDR_AV1_FRAMES, "one block per frame");
 
         units
     }
 }
 
-/// Copies the Matroska file `source` to `output` with its first AV1 track
-/// alone. `rewrite` makes each of the track's frames, given its index in
-/// file order and the frame. The track's entry takes `mappings`
-pub(crate) fn copy_rewriting_av1_frames(
+/// Writes `output`, by the crate's muxer, with the first AV1 track of the
+/// Matroska file `source` alone. Each packet keeps its time, its duration
+/// and its flags. `make` makes each of the track's frames, given its index
+/// in file order and the frame. The track's entry takes `record` where one
+/// is given
+pub(crate) fn write_av1_track_with_new_frames(
     source: &Path,
     output: &Path,
-    mappings: MappingEdits,
-    mut rewrite: impl FnMut(usize, TemporalUnit) -> TemporalUnitBuf,
+    record: Option<&BlockAdditionMapping>,
+    mut make: impl FnMut(usize, TemporalUnit) -> TemporalUnitBuf,
 ) {
-    let (_, entry) = av1_track(BufReader::new(File::open(source).unwrap()));
-    let kept = KeptTrack {
-        number: entry.track_number().get(),
-        uid: entry.track_uid().get(),
-        rewritten: true,
-        mappings,
-        codec_private: CodecPrivateEdit::Keep,
-        ..Default::default()
-    };
-    let edits = CopyEdits {
-        tracks: vec![OutputTrack::Kept(kept)],
-        ..CopyEdits::default()
-    };
+    let input = BufReader::new(File::open(source).unwrap());
+    let mut file = muxkit::MatroskaFile::open(input).unwrap();
+    let of_av1 = |entry: &&muxkit::TrackEntry| entry.child(id::CODEC_ID) == Some(b"V_AV1");
+    let mut entry = (file.tracks().iter().find(of_av1))
+        .expect("an AV1 track")
+        .clone();
+    let number = entry.number().expect("the track's number");
+    if let Some(record) = record {
+        entry.add_mapping(record);
+    }
+    file.read_tracks(&[number]);
 
-    let mut copier = Copier::open(source, output, edits, &crate::CALLER).unwrap();
-    while let Some(block) = copier.next().unwrap() {
-        let (track, decoded) = (block.track, block.decoded);
-        let frame = rewrite(decoded as usize, block.frame);
-        copier.replace(track, decoded, frame).unwrap();
+    let mut head = Head::new(MuxerOptions::new(crate::APP));
+    let track = head.add_track(entry).unwrap();
+    let mut muxer = Muxer::start(File::create(output).unwrap(), head).unwrap();
+    let mut index = 0;
+    while let Some((_, read)) = file.next_packet().unwrap() {
+        let frame = make(index, read.frames.iter().next().expect("a frame"));
+        index += 1;
+        let mut packet = read;
+        packet.frames = muxkit::Frames::one(&frame);
+        muxer.write(track, &packet).unwrap();
     }
 
-    assert_eq!(copier.finish().unwrap(), Vec::<String>::new());
+    muxer.finish().unwrap();
 }
 
 /// Writes `plain.ivf` into `dir` and returns its path. It is the picture of

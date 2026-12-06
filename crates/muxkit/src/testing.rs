@@ -21,7 +21,7 @@ pub enum Element {
     Unsized(u32, Vec<Element>),
     /// A master whose first child is a CRC-32 of the rest
     Checked(u32, Vec<Element>),
-    /// A master with an eight-byte size, as the copy writes the Segment
+    /// A master with an eight-byte size
     Wide(u32, Vec<Element>),
 }
 
@@ -96,7 +96,8 @@ pub fn ebml_header(doc_type: &str, version: u64, max_size_length: u64) -> Elemen
     )
 }
 
-/// A Matroska file holding `segment`, its header as the copy writes it
+/// A Matroska file of version 4 holding `segment`, in a Segment with an
+/// eight-byte size
 pub fn matroska(segment: Vec<Element>) -> Vec<u8> {
     [
         ebml_header("matroska", 4, 8),

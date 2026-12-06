@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use muxkit::{CodecPrivateEdit, MappingEdits};
+use muxkit::MappingEdits;
 
 use super::inject::Injection;
 use super::writer::UnitWriter;
@@ -73,7 +73,7 @@ pub(crate) struct Conversion {
     /// an output
     pub(crate) output_format: StreamFormat,
     /// What the pass makes of the block addition mappings of the track's
-    /// entry, where a Matroska copy writes it
+    /// entry, where the mux writes it
     pub(crate) mappings: MappingEdits,
     /// The track's frame rate, as `frame_rate_fraction` gives it. IVF from
     /// an AV1 track of a Matroska file names a rate its frames lie on, and
@@ -158,15 +158,6 @@ impl Conversion {
     /// takes both out of the av1C. HDR10+ AV1 keeps HDR10+ out of the av1C
     pub(crate) fn strips_av1c(&self) -> bool {
         self.changes_dynamic_metadata()
-    }
-
-    /// The edit of an AV1 track's av1C where a Matroska copy writes the
-    /// track's entry. `CALLER` gives the av1C
-    pub(crate) fn av1c_edit(&self) -> CodecPrivateEdit {
-        match self.strips_av1c() {
-            true => CodecPrivateEdit::FromCaller,
-            false => CodecPrivateEdit::Keep,
-        }
     }
 
     /// The warnings of the pass, which ended with the counts of `summary`.

@@ -22,7 +22,7 @@ use crate::backends::ffmpeg::{
     EncodeInput, EncodeOutput, EncodedTrack, HardwareDecoder, StepDecoder, encode_args,
 };
 use crate::dovi::{
-    Carry, SplicedGpuStreamPatch, StreamFormat, block_times, extract_metadata, plain_carry,
+    Carry, GpuStreamPatchInTheMux, StreamFormat, block_times, extract_metadata, plain_carry,
     write_real_source,
 };
 use crate::gpu_stream::tests::P3_1000_PATCH;
@@ -343,9 +343,9 @@ fn a_sound_encode_holds_what_ffmpeg_encodes_of_the_sound() {
     );
 }
 
-/// A sound encode that is only extracted is fed by the mux, as the copy
-/// feeds it. ffmpeg writes the extraction, and nothing on its stdout. The
-/// file is ffmpeg's own encode of the sound
+/// A sound encode that is only extracted is fed by the mux. ffmpeg writes
+/// the extraction, and nothing on its stdout. The file is ffmpeg's own
+/// encode of the sound
 #[test]
 fn a_sound_encode_that_is_only_extracted_is_fed_by_the_mux() {
     let dir = tempfile::tempdir().unwrap();
@@ -530,9 +530,9 @@ fn a_sync_moves_the_packets_of_the_encode() {
     assert_eq!(packets(&job.output, 2), moved);
 }
 
-/// A GPU encode's patch writes its static values into x265's frames and
-/// its colour into the entry, as it does in the copy. The patch is put on
-/// a CPU encode here, as no GPU is needed for it
+/// A GPU encode's patch writes its static values into x265's frames and its
+/// colour into the entry. The patch is put on a CPU encode here, as no GPU
+/// is needed for it
 #[test]
 fn the_patch_of_a_gpu_encode_goes_into_the_encoded_frames() {
     let dir = tempfile::tempdir().unwrap();
@@ -552,7 +552,7 @@ fn the_patch_of_a_gpu_encode_goes_into_the_encoded_frames() {
     );
     run(&job).unwrap();
 
-    let mut patch = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Hevc);
+    let mut patch = GpuStreamPatchInTheMux::new(P3_1000_PATCH, VideoCodec::Hevc);
     let own_entry = entry_of(&own, 1);
     let private = patch
         .encoded_codec_private(own_entry.codec_private().unwrap())
@@ -762,7 +762,7 @@ fn an_encode_whose_ffmpeg_ends_before_its_feed_fails_the_mux() {
 
 /// Runs on a GPU with Vulkan. The step's decoder is the GPU's Vulkan,
 /// which does not decode a picture of 64 by 64. ffmpeg goes on in software.
-/// The job hears of it once, by the name the copy gives a fallback, though
+/// The job hears of it once, by the name of the fallback, though
 /// the mux tells its progress many times after ffmpeg's log says so. It is
 /// warned of the track the CPU decoded
 #[test]

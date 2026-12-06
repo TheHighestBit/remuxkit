@@ -100,8 +100,8 @@ const P010_ON_STDOUT: [&str; 9] = [
 ];
 
 /// After [`GLOBAL`], the progress blocks on stdout. The ffmpeg of an
-/// encode that the mux or the copy feeds runs without them, since its
-/// stdout carries the encoded stream
+/// encode that the mux feeds runs without them, since its stdout carries
+/// the encoded stream
 const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 
 /// The most pictures a decoder holds back to put them in display order.
@@ -256,7 +256,7 @@ pub(crate) fn fed_command(
 /// ffmpeg with `args` after the global ones and `coder_args`, and with
 /// its stdin, stdout and stderr on pipes. `coder_args` pick the run's
 /// decoder and open the GPU it encodes on. It prints no progress. It is a
-/// std command, since the mux and the copy spawn it from a blocking thread
+/// std command, since the mux spawns it from a blocking thread
 pub(crate) fn piped_command(
     ffmpeg: &ToolProgram,
     coder_args: &[OsString],

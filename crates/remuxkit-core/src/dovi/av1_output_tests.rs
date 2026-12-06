@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use super::av1_conversion_in_the_mux_tests::{
+    assert_each_frame_converted, av1_film, to_81_with_offsets,
+};
 use super::convert::Summary;
 use super::ivf::{IvfHeader, ivf_frame_times};
 use super::obu_tests::{av1c, delimiter, shown, timed_sequence_header, unit};
-use super::rewrite_av1_tests::{assert_each_frame_converted, av1_film, to_81_with_offsets};
 use super::{
     Conversion, StreamFormat, TemporalUnit, convert, convert_with_warnings, decoder_model_warning,
 };
@@ -41,7 +43,7 @@ fn writing(conversion: Conversion, output: &Path, format: StreamFormat) -> Conve
     }
 }
 
-/// What the pass of `conversion` counted, and the warnings of its copy
+/// What the pass of `conversion` counted, and its warnings
 fn converted(conversion: &Conversion) -> (Summary, Vec<String>) {
     convert(conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap()
 }

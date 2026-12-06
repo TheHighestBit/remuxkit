@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use muxkit::{MappingEdits, id};
+use muxkit::id;
 
 use super::child::run_child_work;
 use super::parent::{
@@ -22,7 +22,9 @@ use crate::hdr10plus_measure::{
 };
 use crate::raw_frames::{FeedFailure, PictureCount, feed};
 use crate::spec::VideoCodec;
-use crate::testing::av1::{DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, copy_rewriting_av1_frames};
+use crate::testing::av1::{
+    DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, write_av1_track_with_new_frames,
+};
 use crate::testing::{
     self, Element, ffmpeg_to_file, gpu_av1_decoders, gpu_lock, hardware_hevc_source, hevc_source,
     lossless_hevc_twin, open_gop_cut_at_cra, set_track_entry_fields, shared_vulkan_decoder,
@@ -307,8 +309,7 @@ fn an_av1_unit_without_its_shown_frame_makes_the_decode_short() {
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let short = dir.path().join("short.mkv");
     let last = DYNAMIC_HDR_AV1_FRAMES - 1;
-    let mappings = MappingEdits::default();
-    copy_rewriting_av1_frames(&source.matroska, &short, mappings, |index, unit| {
+    write_av1_track_with_new_frames(&source.matroska, &short, None, |index, unit| {
         let found = obus(unit).unwrap();
         let shown = shown_frame(&found, SequenceHeader::default()).unwrap();
         let kept = (found.iter().enumerate())

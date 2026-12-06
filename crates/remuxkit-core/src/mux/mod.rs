@@ -939,8 +939,7 @@ fn written(
 }
 
 /// `mux` as a step of a job. A job with an encode resolves its decoder and
-/// its encoders first, as the copy does (`resolve_coders`). The job is told
-/// their names
+/// its encoders first (`resolve_coders`). The job is told their names
 pub(crate) fn run(job: &Mux, tools: &Tools, sink: &Sink) -> Result<JobOutcome, JobError> {
     let encoders: Vec<CodecEncoder> = (job.encodings())
         .filter_map(|encoding| encoding.run.encoder)

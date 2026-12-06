@@ -16,9 +16,6 @@ pub(crate) struct Converting {
     reading: BlockReading,
     /// How a message names the track
     track: String,
-    /// Whether an HEVC frame whose NAL unit lengths do not match its size
-    /// goes out as its source has it (`writing_damaged_frames_unconverted`)
-    keeps_damaged_frames: bool,
     /// How many frames went out as their sources have them
     damaged_frames: u64,
 }
@@ -73,20 +70,8 @@ impl Converting {
             pass: conversion.pass(frames, injection),
             reading,
             track: track.to_owned(),
-            keeps_damaged_frames: false,
             damaged_frames: 0,
         })
-    }
-
-    /// The pass writing each HEVC frame whose NAL unit lengths do not match
-    /// its size as its source has it. A length that runs past the frame's
-    /// end does not match, nor does a frame that ends inside a length. The
-    /// frame's NAL units that can be read still go through the pass.
-    /// Without this, the frame goes out with those units alone
-    // TODO: every pass writes them so, once the Matroska copy is gone
-    pub(crate) fn writing_damaged_frames_unconverted(mut self) -> Converting {
-        self.keeps_damaged_frames = true;
-        self
     }
 
     /// How many HEVC frames whose NAL unit lengths do not match their sizes
@@ -116,8 +101,7 @@ impl Converting {
     /// track's blocks. `timestamp` is the frame's time, counted in any unit.
     /// An HEVC frame past the last one the metadata files hold an entry for
     /// fails. An HEVC frame whose NAL unit lengths do not match its size
-    /// keeps its place in decode order and in display order, whether it
-    /// goes out unconverted or not
+    /// keeps its place in decode order and in display order
     pub(crate) fn frame(
         &mut self,
         decoded: u64,
@@ -141,7 +125,12 @@ impl Converting {
                 // a unit of length 0 is skipped, and damages no frame
                 let (mut nals, damaged) = length_prefixed_units(frame, *length_size);
                 nals.retain(|nal| !nal.is_empty());
-                if damaged && self.keeps_damaged_frames {
+                // an HEVC frame whose NAL unit lengths do not match its size
+                // goes out as its source has it. A length that runs past the
+                // frame's end does not match, nor does a frame that ends
+                // inside a length. The frame's NAL units that can be read
+                // still go through the pass
+                if damaged {
                     self.damaged_frames += 1;
                     self.pass.writer().write_as_source(decoded, frame);
                     self.pass.keep_unit_as_source(decoded)?;

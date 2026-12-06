@@ -1,11 +1,6 @@
-use std::ffi::OsString;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use muxkit::copy::CopyEdits;
-use muxkit::{FrameBuf, OutputTrack, SplicedTrack, check};
+use muxkit::FrameBuf;
 use tempfile::TempDir;
 
 use super::super::ObuBuf;
@@ -14,33 +9,21 @@ use super::super::obu::{OBU_FRAME, static_hdr10_obus};
 use super::super::obu_tests::{
     av1c, hidden, obu, reduced_sequence_header, rpu_t35, sequence_header, shown, t35_obu, unit,
 };
-use super::carry_tests::{
-    AUD, ENCODERS_LIGHT_LEVEL, IDR, PPS, SPS, TRAIL, VPS, block_times, first_track, plain_carry,
-    rpu, ultrafast_hevc,
-};
-use super::real_source_tests::{extract_metadata, write_real_source};
-use super::spliced::CarriedFrame;
+use super::carry_tests::{AUD, ENCODERS_LIGHT_LEVEL, IDR, PPS, SPS, TRAIL, VPS, plain_carry, rpu};
+use super::in_the_mux::CarriedFrame;
 use super::*;
-use crate::backends::ffmpeg::{
-    DecodedStream, EncodeInput, EncodeOutput, EncodedTrack, encode_args,
-};
-use crate::copy::{self, Encoding, Rewrite};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{P3_1000_PATCH, TOPLEFT_PATCH};
-use crate::probe::{Track, TrackKind};
-use crate::spec::TrackRef;
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::av1::{hdr10plus_obu, obu_of_rpu_nal, rpu_obu, rpu_of_more_than_512_bytes};
-use crate::testing::{
-    self, annex_b, assert_decodes, hdr10plus_sei, hevc_frame, hvcc, rpu_file_of, video, x265_encode,
-};
+use crate::testing::{annex_b, hdr10plus_sei, hevc_frame, hvcc, rpu_file_of};
 
 /// The nanoseconds of one millisecond
 const MS: u64 = 1_000_000;
 
-/// The carry of `plain_carry` as the copy runs it. It names no encoded
+/// The carry of `plain_carry` as the mux runs it. It names no encoded
 /// file and no output
-fn carry_in_the_copy(dir: &TempDir) -> Carry {
+fn carry_in_the_mux(dir: &TempDir) -> Carry {
     Carry {
         encoded: None,
         output: None,
@@ -51,39 +34,39 @@ fn carry_in_the_copy(dir: &TempDir) -> Carry {
 
 /// `carry` started, with the CodecPrivate of the source track and of the
 /// encoded track. Both name four-byte lengths
-fn started(carry: &Carry) -> SplicedCarry<&'static str> {
-    let mut spliced = SplicedCarry::begin(carry).unwrap();
+fn started(carry: &Carry) -> CarryInTheMux<&'static str> {
+    let mut in_the_mux = CarryInTheMux::begin(carry).unwrap();
     let hvcc = hvcc(&[VPS, SPS, PPS]);
-    spliced.source_codec_private(&hvcc).unwrap();
-    spliced.encoded_codec_private(&hvcc).unwrap();
+    in_the_mux.source_codec_private(&hvcc).unwrap();
+    in_the_mux.encoded_codec_private(&hvcc).unwrap();
 
-    spliced
+    in_the_mux
 }
 
 #[test]
 fn a_returned_frame_takes_the_static_values_alone_as_it_comes() {
-    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Hevc);
-    assert!(spliced.rewrite(&hevc_frame(&[AUD, IDR])).is_err());
+    let mut in_the_mux = GpuStreamPatchInTheMux::new(P3_1000_PATCH, VideoCodec::Hevc);
+    assert!(in_the_mux.rewrite(&hevc_frame(&[AUD, IDR])).is_err());
 
-    spliced
+    in_the_mux
         .encoded_codec_private(&hvcc(&[VPS, SPS, PPS]))
         .unwrap();
     let written = crate::dovi::sei::static_hdr10_nals(P3_1000_HDR10);
     let [light_level, display] = [&written[0][..], &written[1][..]];
     assert_eq!(
-        spliced.rewrite(&hevc_frame(&[AUD, IDR])).unwrap(),
+        in_the_mux.rewrite(&hevc_frame(&[AUD, IDR])).unwrap(),
         hevc_frame(&[AUD, light_level, display, IDR])
     );
     assert_eq!(
-        spliced.rewrite(&hevc_frame(&[AUD, TRAIL])).unwrap(),
+        in_the_mux.rewrite(&hevc_frame(&[AUD, TRAIL])).unwrap(),
         hevc_frame(&[AUD, TRAIL])
     );
 }
 
 #[test]
 fn a_returned_av1_frame_takes_the_static_values_alone_after_its_sequence_header() {
-    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Av1);
-    let patched = spliced
+    let mut in_the_mux = GpuStreamPatchInTheMux::new(P3_1000_PATCH, VideoCodec::Av1);
+    let patched = in_the_mux
         .encoded_codec_private(&av1c(0, &[sequence_header()]))
         .unwrap();
     assert_eq!(patched, None, "the av1C stays as ffmpeg wrote it");
@@ -93,26 +76,26 @@ fn a_returned_av1_frame_takes_the_static_values_alone_after_its_sequence_header(
     let written = static_hdr10_obus(P3_1000_HDR10);
     let key = unit(&[&[sequence_header()], &own[..], &[shown()]].concat());
     assert_eq!(
-        spliced.rewrite(&key).unwrap(),
+        in_the_mux.rewrite(&key).unwrap(),
         unit(&[&[sequence_header()], &written[..], &[shown()]].concat())
     );
     let inter = unit(&[&own[..], &[shown()]].concat());
-    assert_eq!(spliced.rewrite(&inter).unwrap(), unit(&[shown()]));
+    assert_eq!(in_the_mux.rewrite(&inter).unwrap(), unit(&[shown()]));
 
     // a patch without static values leaves the encoder's own
     let no_values = crate::gpu_stream::GpuStreamPatch {
         static_hdr10: None,
         sps_colour: None,
     };
-    let mut spliced = SplicedGpuStreamPatch::new(no_values, VideoCodec::Av1);
-    assert_eq!(spliced.rewrite(&key).unwrap(), key);
+    let mut in_the_mux = GpuStreamPatchInTheMux::new(no_values, VideoCodec::Av1);
+    assert_eq!(in_the_mux.rewrite(&key).unwrap(), key);
 }
 
 #[test]
 fn the_codec_private_of_an_amf_encode_takes_the_sources_siting() {
-    let mut spliced = SplicedGpuStreamPatch::new(TOPLEFT_PATCH, VideoCodec::Hevc);
+    let mut in_the_mux = GpuStreamPatchInTheMux::new(TOPLEFT_PATCH, VideoCodec::Hevc);
     let hvcc = hvcc(&[VPS, AMF_SPS, PPS]);
-    let patched = spliced.encoded_codec_private(&hvcc).unwrap();
+    let patched = in_the_mux.encoded_codec_private(&hvcc).unwrap();
     let patched = patched.expect("the record takes the colour");
     assert_eq!(
         vui_colour(&Record::parse(&patched).unwrap().parameter_sets[1]).1,
@@ -123,20 +106,20 @@ fn the_codec_private_of_an_amf_encode_takes_the_sources_siting() {
     let dir = tempfile::tempdir().unwrap();
     let carry = Carry {
         gpu_stream_patch: Some(TOPLEFT_PATCH),
-        ..carry_in_the_copy(&dir)
+        ..carry_in_the_mux(&dir)
     };
-    let mut carried = SplicedCarry::<&'static str>::begin(&carry).unwrap();
+    let mut carried = CarryInTheMux::<&'static str>::begin(&carry).unwrap();
     assert_eq!(carried.encoded_codec_private(&hvcc).unwrap(), Some(patched));
 
     // the static values alone leave the record as it is
-    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Hevc);
-    assert_eq!(spliced.encoded_codec_private(&hvcc).unwrap(), None);
+    let mut in_the_mux = GpuStreamPatchInTheMux::new(P3_1000_PATCH, VideoCodec::Hevc);
+    assert_eq!(in_the_mux.encoded_codec_private(&hvcc).unwrap(), None);
 }
 
 #[test]
 fn a_returned_frame_gets_the_metadata_and_the_time_of_its_source_frame() {
     let dir = tempfile::tempdir().unwrap();
-    let mut carry = started(&carry_in_the_copy(&dir));
+    let mut carry = started(&carry_in_the_mux(&dir));
     let (first, second) = (rpu(1, 0), rpu(2, 0));
     // the source's times are finer than the milliseconds of the encode
     carry
@@ -174,7 +157,7 @@ fn a_returned_frame_waits_until_the_metadata_of_its_source_frame_is_known() {
     fs::write(&file, annex_b(&rpus.each_ref().map(|rpu| &rpu[2..]))).unwrap();
     let mut carry = started(&Carry {
         rpu_in: Some(file),
-        ..carry_in_the_copy(&dir)
+        ..carry_in_the_mux(&dir)
     });
 
     // an RPU file's entries are in display order. The pass knows that
@@ -205,21 +188,21 @@ fn a_returned_frame_waits_until_the_metadata_of_its_source_frame_is_known() {
     assert_eq!(carry.finish().unwrap(), Vec::<String>::new());
 }
 
-/// `carry_in_the_copy` into AV1, started with the CodecPrivate of the
+/// `carry_in_the_mux` into AV1, started with the CodecPrivate of the
 /// source track and the av1C `encoded_av1c`
-fn started_into_av1(dir: &TempDir, encoded_av1c: &[u8]) -> SplicedCarry<&'static str> {
+fn started_into_av1(dir: &TempDir, encoded_av1c: &[u8]) -> CarryInTheMux<&'static str> {
     let carry = Carry {
         codec: VideoCodec::Av1,
-        ..carry_in_the_copy(dir)
+        ..carry_in_the_mux(dir)
     };
-    let mut spliced = SplicedCarry::begin(&carry).unwrap();
-    spliced
+    let mut in_the_mux = CarryInTheMux::begin(&carry).unwrap();
+    in_the_mux
         .source_codec_private(&hvcc(&[VPS, SPS, PPS]))
         .unwrap();
-    let patched = spliced.encoded_codec_private(encoded_av1c).unwrap();
+    let patched = in_the_mux.encoded_codec_private(encoded_av1c).unwrap();
     assert_eq!(patched, None, "the av1C stays as ffmpeg wrote it");
 
-    spliced
+    in_the_mux
 }
 
 #[test]
@@ -275,9 +258,9 @@ fn a_gpus_av1_frame_takes_the_static_values_after_its_sequence_header() {
     let carry = Carry {
         codec: VideoCodec::Av1,
         gpu_stream_patch: Some(P3_1000_PATCH),
-        ..carry_in_the_copy(&dir)
+        ..carry_in_the_mux(&dir)
     };
-    let mut carry = SplicedCarry::<&'static str>::begin(&carry).unwrap();
+    let mut carry = CarryInTheMux::<&'static str>::begin(&carry).unwrap();
     carry.source_codec_private(&hvcc(&[VPS, SPS, PPS])).unwrap();
     let patched = carry
         .encoded_codec_private(&av1c(0, &[sequence_header()]))
@@ -345,18 +328,18 @@ fn the_sequence_header_of_the_av1c_is_in_force_at_the_first_frame() {
 
 /// `carry` of an AV1 source, started with an av1C of a sequence header and
 /// the CodecPrivate `encoded`
-fn started_from_av1(carry: Carry, encoded: &[u8]) -> SplicedCarry<&'static str> {
+fn started_from_av1(carry: Carry, encoded: &[u8]) -> CarryInTheMux<&'static str> {
     let carry = Carry {
         source_codec: VideoCodec::Av1,
         ..carry
     };
-    let mut spliced = SplicedCarry::begin(&carry).unwrap();
-    spliced
+    let mut in_the_mux = CarryInTheMux::begin(&carry).unwrap();
+    in_the_mux
         .source_codec_private(&av1c(0, &[sequence_header()]))
         .unwrap();
-    spliced.encoded_codec_private(encoded).unwrap();
+    in_the_mux.encoded_codec_private(encoded).unwrap();
 
-    spliced
+    in_the_mux
 }
 
 /// Three AV1 source frames, each with its RPU of `rpus`: a key unit with
@@ -383,7 +366,7 @@ fn av1_source_frames(rpus: &[NalBuf; 3]) -> [TemporalUnitBuf; 3] {
 #[test]
 fn an_av1_source_frame_gives_its_metadata_to_the_hevc_frame_of_its_time() {
     let dir = tempfile::tempdir().unwrap();
-    let mut carry = started_from_av1(carry_in_the_copy(&dir), &hvcc(&[VPS, SPS, PPS]));
+    let mut carry = started_from_av1(carry_in_the_mux(&dir), &hvcc(&[VPS, SPS, PPS]));
     let rpus = [rpu(1, 0), rpu(2, 0), rpu(3, 0)];
     let times = [0, 41_708_333, 83_416_666];
     for (time, frame) in times.into_iter().zip(av1_source_frames(&rpus)) {
@@ -420,7 +403,7 @@ fn an_av1_source_frame_gives_its_metadata_to_the_av1_frame_of_its_time() {
     let encoded_av1c = av1c(0, &[sequence_header()]);
     let into_av1 = Carry {
         codec: VideoCodec::Av1,
-        ..carry_in_the_copy(&dir)
+        ..carry_in_the_mux(&dir)
     };
     let mut carry = started_from_av1(into_av1, &encoded_av1c);
     let rpus = [rpu(1, 0), rpu(2, 0), rpu(3, 0)];
@@ -452,7 +435,7 @@ fn an_av1_source_frame_gives_its_metadata_to_the_av1_frame_of_its_time() {
 #[test]
 fn an_av1_source_frame_whose_rpu_cannot_be_read_fails_the_carry() {
     let dir = tempfile::tempdir().unwrap();
-    let mut carry = started_from_av1(carry_in_the_copy(&dir), &hvcc(&[VPS, SPS, PPS]));
+    let mut carry = started_from_av1(carry_in_the_mux(&dir), &hvcc(&[VPS, SPS, PPS]));
     let unreadable = t35_obu(&rpu_t35(&[1, 2, 3]), 0);
     let failed = carry.source_frame(0, &unit(&[sequence_header(), unreadable, shown()]));
     assert!(matches!(failed, Err(Failure::Stream(_))), "{failed:?}");
@@ -470,7 +453,7 @@ fn an_rpu_file_past_512_bytes_goes_from_an_av1_source_into_hevc_alone() {
     let from_file = |codec| Carry {
         codec,
         rpu_in: Some(rpu_file.clone()),
-        ..carry_in_the_copy(&dir)
+        ..carry_in_the_mux(&dir)
     };
     let source_frames = [unit(&[sequence_header(), shown()]), unit(&[shown()])];
     let times = [0, 41_708_333];
@@ -525,7 +508,7 @@ fn an_rpu_that_cannot_go_into_av1_fails_the_carry() {
 #[test]
 fn a_frame_the_source_does_not_have_fails_the_carry() {
     let dir = tempfile::tempdir().unwrap();
-    let mut carry = started(&carry_in_the_copy(&dir));
+    let mut carry = started(&carry_in_the_mux(&dir));
     carry.source_frame(0, &hevc_frame(&[AUD, IDR])).unwrap();
 
     carry.returned_frame(500 * MS, hevc_frame(&[AUD, IDR]), "stray");
@@ -534,126 +517,5 @@ fn a_frame_the_source_does_not_have_fails_the_carry() {
     assert!(
         matches!(&failed, Err(Failure::Stream(r)) if r == reason),
         "{failed:?}"
-    );
-}
-
-/// The copy of `source.mkv` of `dir` into `copied.mkv`, with its video
-/// track fed to the ffmpeg of `args` and carried
-fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
-    let source = dir.path().join("source.mkv");
-    let (uid, _) = first_track(&source);
-    let spliced = SplicedTrack {
-        from: 1,
-        number: 1,
-        uid: Some(uid),
-        derived: false,
-        mappings: Vec::new(),
-        ..Default::default()
-    };
-
-    Rewrite {
-        input: source.clone(),
-        output: dir.path().join("copied.mkv"),
-        conversions: Vec::new(),
-        carries: vec![carry_in_the_copy(dir)],
-        encodes: vec![Encoding {
-            fed: 1,
-            track: TrackRef::input(0),
-            kind: TrackKind::Video,
-            args,
-            tracks: vec![vec![TrackRef::input(0)]],
-            rewrap: None,
-            gpu_stream_patch: None,
-            encoder: Some(x265_encode().codec_encoder()),
-            decoded: Some(DecodedStream {
-                index: 0,
-                codec: VideoCodec::Hevc,
-            }),
-            ivfs: Vec::new(),
-        }],
-        edits: CopyEdits {
-            tracks: vec![OutputTrack::Spliced(spliced)],
-            fed: vec![1],
-            names: [(1, "video #0".to_owned())].into(),
-            carried: vec![1],
-            drop_chapters: false,
-            ..Default::default()
-        },
-    }
-}
-
-/// The copy feeds x265 the source of `write_real_source` and carries the
-/// track's metadata into the blocks x265 returns. The RPUs and the HDR10+
-/// metadata read out of the copy are the source's, byte for byte, and each
-/// frame has its source frame's time
-#[test]
-fn a_real_encode_is_carried_inside_the_copy() {
-    let ffmpeg = testing::ffmpeg();
-    let dir = tempfile::tempdir().unwrap();
-    let at = |name: &str| dir.path().join(name);
-    let same =
-        |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-    write_real_source(&ffmpeg, dir.path(), &[]);
-
-    let Track::Video(probed) = video(0) else {
-        unreachable!()
-    };
-    let stdout = EncodeOutput::Stdout {
-        tracks: vec![EncodedTrack::Video {
-            stream: 0,
-            encode: ultrafast_hevc(),
-            source: &probed,
-            written_hdr10: None,
-            first_frame_shift_nanos: 0,
-        }],
-    };
-    let job = carried_copy(&dir, encode_args(&EncodeInput::Feed, &[stdout]));
-    let mut seen = Vec::new();
-    let never = AtomicBool::new(false);
-    let warnings = copy::rewrite(&job, &ffmpeg, None, None, &mut |p| seen.push(p), &never).unwrap();
-    assert_eq!(warnings, Vec::<String>::new());
-
-    // the progress waits just under its end for the encoder's last frames
-    let [.., before_the_end, end] = seen[..] else {
-        panic!("the copy reports its progress more than once, got {seen:?}");
-    };
-    assert!(before_the_end < 1.0 && end == 1.0, "{seen:?}");
-
-    check(&job.output).expect("the copy passes the checker");
-    extract_metadata(dir.path(), "copied.mkv", "copied");
-    assert!(same("copied.rpu.bin", "source.rpu.bin"));
-    assert!(same("copied.json", "source.json"));
-    assert_eq!(block_times(&job.output), block_times(&job.input));
-    assert_decodes(&ffmpeg, &job.output);
-}
-
-/// The ffmpeg of the copy never reads its feed and returns nothing for a
-/// minute. A cancel ends the copy long before that
-#[test]
-fn a_cancel_reaches_a_copy_that_waits_for_a_carried_encode() {
-    let ffmpeg = testing::ffmpeg();
-    let dir = tempfile::tempdir().unwrap();
-    write_real_source(&ffmpeg, dir.path(), &[]);
-
-    #[rustfmt::skip]
-    let idle = ["-re", "-f", "lavfi", "-i", "anullsrc", "-t", "60", "-f", "null", "-"];
-    let job = carried_copy(&dir, idle.map(OsString::from).to_vec());
-    let cancel = AtomicBool::new(false);
-    let started = Instant::now();
-    let stopped = thread::scope(|scope| {
-        scope.spawn(|| {
-            thread::sleep(Duration::from_millis(500));
-            cancel.store(true, Relaxed);
-        });
-        copy::rewrite(&job, &ffmpeg, None, None, &mut |_| {}, &cancel)
-    });
-    assert!(
-        matches!(stopped, Err(copy::Failure::Pass(Failure::Cancelled))),
-        "got: {stopped:?}"
-    );
-    let waited = started.elapsed();
-    assert!(
-        waited < Duration::from_secs(20),
-        "the copy waited {waited:?}"
     );
 }

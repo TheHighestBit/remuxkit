@@ -1,9 +1,10 @@
-//! The Matroska copy's own job through the mux: the conversion of a
-//! Matroska input's video track, planned as a job is planned, written by
-//! the mux and by the copy of the same conversion. The copy is the model.
-//! Each packet keeps its frames, its time, its duration, its keyframe flag,
-//! its references and its BlockMores, and each entry keeps its elements.
-//! The differences the plan names are each asserted by name
+//! The conversion of a Matroska input's video track, planned as a job is
+//! planned and written by the mux. The input is the model. Each packet
+//! keeps its time, its duration, its keyframe flag, its references and its
+//! BlockMores, and a frame of a track that is not converted keeps its
+//! bytes. A converted frame keeps its units but its metadata. Each entry
+//! keeps its elements. The differences the plan names are each asserted by
+//! name
 
 use std::fs::File;
 use std::path::Path;
@@ -13,17 +14,15 @@ use std::time::Duration;
 use muxkit::ebml::{children, uint_child};
 use muxkit::{MatroskaFile, id};
 
-use super::graph::{Graph, anchor};
-use super::rewrite;
-use super::transform::Rewritten;
+use super::graph::anchor;
 use super::{Step, compile};
-use crate::dovi::{Nal, ObuBuf, TemporalUnitBuf, av1c, shown, unit};
+use crate::dovi::{Nal, OBU_METADATA, ObuBuf, TemporalUnitBuf, av1c, obus, rpu_info, shown, unit};
 use crate::probe::{MediaInfo, TrackEncoding};
 use crate::spec::{
     ActiveArea, DolbyVision, DvTarget, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackTransform,
     VideoIntents,
 };
-use crate::testing::av1::{hdr10plus_obu, rpu_obu};
+use crate::testing::av1::{DynamicMetadataObu, hdr10plus_obu, rpu_obu, shown_frame_metadata};
 use crate::testing::{
     self, Element, audio, block, block_group, cluster, dolby_vision_7, green_mile_in_av1,
     hevc_frame, hvcc, matroska, matroska_info, plan_context, rpu_nal, simple_block, subtitle,
@@ -41,7 +40,8 @@ const IDR: Nal = &[0x26, 0x01, 0xAF];
 const TRAIL: Nal = &[0x02, 0x01, 0xD0];
 const EL: Nal = &[0x7E, 0x01, 0xAA];
 
-/// The NAL unit type of a unit of the enhancement layer
+/// The NAL unit types of an RPU and of a unit of the enhancement layer
+const RPU_TYPE: u8 = 62;
 const EL_TYPE: u8 = 63;
 
 /// BlockAddIDTypes of Dolby Vision's records and of the enhancement
@@ -280,9 +280,8 @@ fn converting(probe: &MediaInfo, input: &Path, output: &Path, intents: VideoInte
 }
 
 /// Writes the output of `spec` through the one step of the mux that the
-/// plan makes of it, and the copy of the same conversions to `copy`. The
-/// plan's context is `probe`'s alone
-fn through_the_mux_and_the_copy(spec: &RemuxSpec, probe: &MediaInfo, copy: &Path) {
+/// plan makes of it. The plan's context is `probe`'s alone
+fn through_the_mux(spec: &RemuxSpec, probe: &MediaInfo) {
     let context = plan_context(probe);
     let graph = compile(spec, &context, anchor(spec)).unwrap();
     let order = graph.order().unwrap();
@@ -293,30 +292,11 @@ fn through_the_mux_and_the_copy(spec: &RemuxSpec, probe: &MediaInfo, copy: &Path
         panic!("the plan sends the conversion to the mux");
     };
 
-    // the copy takes the conversions that the mux makes
-    let conversions = mux
-        .tracks
-        .iter()
-        .filter_map(|track| track.conversion.clone());
-    let rewritten = conversions
-        .map(|c| Rewritten::Conversion(Box::new(c)))
-        .collect();
-    let mut copied = Graph::new(copy);
-    rewrite::add(&mut copied, spec, &context, rewritten, copy);
-    let order = copied.order().unwrap();
-    let [only] = order[..] else {
-        panic!("one step of the copy, got {}", order.len());
-    };
-    let Step::Rewrite(rewrite) = &copied[only].step else {
-        panic!("the copy");
-    };
-
     let (ffmpeg, cancel) = (testing::ffmpeg(), AtomicBool::new(false));
     crate::mux::mux(mux, &ffmpeg, &mut |_| {}, &cancel).unwrap();
-    crate::copy::rewrite(rewrite, &ffmpeg, None, None, &mut |_| {}, &cancel).unwrap();
 }
 
-/// One packet of an output, as the gate compares it
+/// One packet of a file, as the tests compare it
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Written {
     track: u64,
@@ -403,20 +383,40 @@ fn muxing_app(path: &Path) -> String {
     file.info().muxing_app.clone().unwrap()
 }
 
-/// Asserts that the mux wrote `mux` and the copy wrote `copy`: MuxingApp
-/// names the crate where the muxer writes a file ("The layout"), and
-/// remuxkit where the copy does
-fn assert_written_by_each(mux: &Path, copy: &Path) {
+/// Asserts that the muxer wrote `mux`: MuxingApp names the crate where the
+/// muxer writes a file ("The layout")
+fn assert_written_by_the_muxer(mux: &Path) {
     assert!(
         muxing_app(mux).starts_with("muxkit "),
         "{}",
         muxing_app(mux)
     );
-    assert!(
-        muxing_app(copy).starts_with("remuxkit "),
-        "{}",
-        muxing_app(copy)
-    );
+}
+
+/// `packets` without their frames
+fn without_frames(packets: &[Written]) -> Vec<Written> {
+    let without = |packet: &Written| Written {
+        frames: Vec::new(),
+        ..packet.clone()
+    };
+
+    packets.iter().map(without).collect()
+}
+
+/// The BlockAddIDType of each mapping of `entry`
+fn mapping_types(entry: &[(u32, Vec<u8>)]) -> Vec<u64> {
+    let mappings = entry
+        .iter()
+        .filter(|(id, _)| *id == id::BLOCK_ADDITION_MAPPING);
+    let of = |(_, bytes): &(u32, Vec<u8>)| {
+        let mapping = children(bytes).unwrap().remove(0);
+        let fields = children(mapping.data).unwrap();
+        uint_child(&fields, id::BLOCK_ADD_ID_TYPE)
+            .unwrap()
+            .unwrap_or(0)
+    };
+
+    mappings.map(of).collect()
 }
 
 /// The units of an HEVC frame, each behind a length of four bytes
@@ -432,22 +432,24 @@ fn units_of(frame: &[u8]) -> Vec<Vec<u8>> {
     units
 }
 
-/// A profile 7 track made 8.1 comes out of the mux as out of the copy: each
-/// track's packets with the same frames, times, durations, keyframe flags,
-/// references and BlockMores. The video's frames lose the enhancement
-/// layer. The entries are the same but for what the plan names:
+/// A profile 7 track made 8.1 keeps each packet of its input: its time,
+/// its duration, its keyframe flag, its references and its BlockMores. The
+/// video's frames keep their units but the RPU, which is of profile 8 now,
+/// and the units of the enhancement layer, which go. The other tracks'
+/// frames keep their bytes. The entries are the input's but for what the
+/// plan names:
+/// - the video's mappings are the record of the converted RPUs alone;
 /// - the muxer states the MaxBlockAdditionID of the blocks it writes (RFC
-///   9559, 5.1.4.1.16, "Entries, UIDs and numbers"). The copy writes the 1
-///   that mkvmerge states beside a made record. The video gets none from
-///   the mux, and the audio, whose BlockMores have BlockAddID 1, gets 1;
-/// - the muxer writes a PGS track plain, where the copy keeps its zlib
-///   ("Writes PGS, DVB, VobSub and USF tracks plain")
+///   9559, 5.1.4.1.16, "Entries, UIDs and numbers"). The video gets none,
+///   and the audio, whose BlockMores have BlockAddID 1, gets 1;
+/// - the muxer writes a PGS track plain ("Writes PGS, DVB, VobSub and USF
+///   tracks plain")
 #[test]
-fn a_profile_7_track_made_81_comes_out_of_the_mux_as_out_of_the_copy() {
+fn a_profile_7_track_made_81_keeps_its_packets_and_its_entry() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.mkv");
     std::fs::write(&input, p7_film()).unwrap();
-    let (mux, copy) = (dir.path().join("mux.mkv"), dir.path().join("copy.mkv"));
+    let mux = dir.path().join("mux.mkv");
     let to_81 = VideoIntents {
         dolby_vision: Some(DolbyVision {
             target: DvTarget::Profile81,
@@ -456,17 +458,39 @@ fn a_profile_7_track_made_81_comes_out_of_the_mux_as_out_of_the_copy() {
         ..VideoIntents::default()
     };
     let probe = p7_probe();
-    through_the_mux_and_the_copy(&converting(&probe, &input, &mux, to_81), &probe, &copy);
-    assert_written_by_each(&mux, &copy);
+    through_the_mux(&converting(&probe, &input, &mux, to_81), &probe);
+    assert_written_by_the_muxer(&mux);
 
     for number in 1..=3 {
+        let (ours, its) = (packets_of(&mux, number), packets_of(&input, number));
         assert_eq!(
-            packets_of(&mux, number),
-            packets_of(&copy, number),
+            without_frames(&ours),
+            without_frames(&its),
             "track {number}"
         );
+        if number == 1 {
+            continue;
+        }
+        assert_eq!(ours, its, "track {number}");
     }
     let video = packets_of(&mux, 1);
+    for (packet, source) in video.iter().zip(packets_of(&input, 1)) {
+        let units = units_of(&packet.frames[0]);
+        let not_metadata = |unit: &&Vec<u8>| ![RPU_TYPE, EL_TYPE].contains(&(unit[0] >> 1));
+        let kept: Vec<&Vec<u8>> = units.iter().filter(not_metadata).collect();
+        let of_source = units_of(&source.frames[0]);
+        assert_eq!(
+            kept,
+            of_source.iter().filter(not_metadata).collect::<Vec<_>>()
+        );
+        let rpus: Vec<&Vec<u8>> = (units.iter())
+            .filter(|unit| unit[0] >> 1 == RPU_TYPE)
+            .collect();
+        let [rpu] = rpus[..] else {
+            panic!("one RPU a frame, got {}", rpus.len());
+        };
+        assert_eq!(rpu_info(rpu).map(|rpu| rpu.profile), Some(8));
+    }
     let millis: Vec<u64> = (video.iter())
         .map(|packet| packet.time.as_millis() as u64)
         .collect();
@@ -489,39 +513,42 @@ fn a_profile_7_track_made_81_comes_out_of_the_mux_as_out_of_the_copy() {
     let lines: Vec<Vec<Vec<u8>>> = packets_of(&mux, 3).into_iter().map(|p| p.frames).collect();
     assert_eq!(lines, [vec![b"line 0".to_vec()], vec![b"line 1".to_vec()]]);
 
-    let named = [id::MAX_BLOCK_ADDITION_ID, id::CONTENT_ENCODINGS];
+    let named = [
+        id::BLOCK_ADDITION_MAPPING,
+        id::MAX_BLOCK_ADDITION_ID,
+        id::CONTENT_ENCODINGS,
+    ];
     for number in 1..=3 {
-        let (ours, the_copys) = (entry_of(&mux, number), entry_of(&copy, number));
+        let (ours, its) = (entry_of(&mux, number), entry_of(&input, number));
         assert_eq!(
             without(&ours, &named),
-            without(&the_copys, &named),
+            without(&its, &named),
             "entry {number}"
         );
     }
-    let max_of = |path: &Path, number| uint_of(&entry_of(path, number), id::MAX_BLOCK_ADDITION_ID);
-    assert_eq!((max_of(&mux, 1), max_of(&copy, 1)), (None, Some(1)));
-    assert_eq!((max_of(&mux, 2), max_of(&copy, 2)), (Some(1), None));
-    let encoded = |path: &Path| {
-        let entry = entry_of(path, 3);
-        entry.iter().any(|(id, _)| *id == id::CONTENT_ENCODINGS)
-    };
-    assert_eq!((encoded(&mux), encoded(&copy)), (false, true));
+    assert_eq!(mapping_types(&entry_of(&mux, 1)), [DVVC]);
+    assert_eq!(mapping_types(&entry_of(&mux, 2)), Vec::<u64>::new());
+    let max_of = |number| uint_of(&entry_of(&mux, number), id::MAX_BLOCK_ADDITION_ID);
+    assert_eq!((max_of(1), max_of(2)), (None, Some(1)));
+    let encoded = (entry_of(&mux, 3).iter()).any(|(id, _)| *id == id::CONTENT_ENCODINGS);
+    assert!(!encoded);
 }
 
 /// An AV1 track whose Dolby Vision is cropped and whose HDR10+ is dropped
-/// comes out of the mux as out of the copy: each track's packets with the
-/// same frames, times, durations, keyframe flags and references. The
-/// entries are the same, the av1C without the RPU and the HDR10+ on both,
-/// but for the MaxBlockAdditionID the muxer states of the blocks it writes
-/// (RFC 9559, 5.1.4.1.16). The copy writes the 1 that mkvmerge states
-/// beside a made record. The mux writes none, since no block has a
-/// BlockMore
+/// keeps each packet of its input: its time, its duration, its keyframe
+/// flag and its references. Each frame keeps its OBUs but its metadata, and
+/// holds its RPU alone, with no active area left. The audio keeps its
+/// packets whole. The entries are the input's but for what the plan names:
+/// the video's av1C loses the RPU and the HDR10+, and its mappings are the
+/// record of the converted RPUs alone. The muxer states the
+/// MaxBlockAdditionID of the blocks it writes (RFC 9559, 5.1.4.1.16), and
+/// writes none, since no block has a BlockMore
 #[test]
-fn an_av1_track_converted_comes_out_of_the_mux_as_out_of_the_copy() {
+fn a_cropped_av1_track_without_hdr10plus_keeps_its_packets_and_its_entry() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.mkv");
     std::fs::write(&input, av1_film()).unwrap();
-    let (mux, copy) = (dir.path().join("mux.mkv"), dir.path().join("copy.mkv"));
+    let mux = dir.path().join("mux.mkv");
     let cropped = VideoIntents {
         dolby_vision: Some(DolbyVision {
             active_area: Some(ActiveArea::Crop),
@@ -531,42 +558,57 @@ fn an_av1_track_converted_comes_out_of_the_mux_as_out_of_the_copy() {
         ..VideoIntents::default()
     };
     let probe = av1_probe();
-    through_the_mux_and_the_copy(&converting(&probe, &input, &mux, cropped), &probe, &copy);
-    assert_written_by_each(&mux, &copy);
+    through_the_mux(&converting(&probe, &input, &mux, cropped), &probe);
+    assert_written_by_the_muxer(&mux);
 
-    for number in 1..=2 {
-        assert_eq!(
-            packets_of(&mux, number),
-            packets_of(&copy, number),
-            "track {number}"
-        );
+    let (ours, its) = (packets_of(&mux, 1), packets_of(&input, 1));
+    assert_eq!(without_frames(&ours), without_frames(&its));
+    assert_eq!(packets_of(&mux, 2), packets_of(&input, 2));
+    let not_metadata = |unit: &[u8]| -> Vec<Vec<u8>> {
+        let found = obus(unit).unwrap().into_iter();
+        let kept = found.filter(|obu| obu.obu_type() != OBU_METADATA);
+        kept.map(|obu| obu.bytes.to_vec()).collect()
+    };
+    for (n, (packet, source)) in ours.iter().zip(&its).enumerate() {
+        let (frame, of_source) = (&packet.frames[0], &source.frames[0]);
+        assert_eq!(not_metadata(frame), not_metadata(of_source), "frame {n}");
     }
-    let video = packets_of(&mux, 1);
-    let millis: Vec<u64> = (video.iter())
+    let units: Vec<TemporalUnitBuf> = ours.iter().map(|p| p.frames[0].clone()).collect();
+    for (n, metadata) in shown_frame_metadata(&units).into_iter().enumerate() {
+        let [DynamicMetadataObu::Rpu(rpu)] = &metadata[..] else {
+            panic!("frame {n} holds its RPU alone: {metadata:?}");
+        };
+        let active_area = rpu_info(rpu).and_then(|rpu| rpu.active_area);
+        assert_eq!(active_area, Some([0; 4]), "frame {n}");
+    }
+    let millis: Vec<u64> = (ours.iter())
         .map(|packet| packet.time.as_millis() as u64)
         .collect();
     assert_eq!(millis, AV1_FRAME_MILLIS);
-    for (n, packet) in video.iter().enumerate() {
+    for (n, packet) in ours.iter().enumerate() {
         let hdr10plus = hdr10plus_obu(100 + n as u32);
         let holds = |frame: &[u8]| (frame.windows(hdr10plus.len())).any(|at| at == hdr10plus);
         assert!(!holds(&packet.frames[0]), "frame {n} keeps its HDR10+");
     }
 
-    let named = [id::MAX_BLOCK_ADDITION_ID];
+    let named = [
+        id::CODEC_PRIVATE,
+        id::BLOCK_ADDITION_MAPPING,
+        id::MAX_BLOCK_ADDITION_ID,
+    ];
     for number in 1..=2 {
-        let (ours, the_copys) = (entry_of(&mux, number), entry_of(&copy, number));
+        let (ours, its) = (entry_of(&mux, number), entry_of(&input, number));
         assert_eq!(
             without(&ours, &named),
-            without(&the_copys, &named),
+            without(&its, &named),
             "entry {number}"
         );
     }
-    let max_of = |path: &Path| uint_of(&entry_of(path, 1), id::MAX_BLOCK_ADDITION_ID);
-    assert_eq!((max_of(&mux), max_of(&copy)), (None, Some(1)));
+    assert_eq!(mapping_types(&entry_of(&mux, 1)), [DVVC]);
+    let max_of = uint_of(&entry_of(&mux, 1), id::MAX_BLOCK_ADDITION_ID);
+    assert_eq!(max_of, None);
     let without_metadata = av1c(0, &[]);
-    let codec_private = |path: &Path| {
-        let file = MatroskaFile::open(File::open(path).unwrap()).unwrap();
-        file.tracks()[0].codec_private().map(<[u8]>::to_vec)
-    };
-    assert_eq!(codec_private(&mux), Some(without_metadata));
+    let file = MatroskaFile::open(File::open(&mux).unwrap()).unwrap();
+    let codec_private = file.tracks()[0].codec_private().map(<[u8]>::to_vec);
+    assert_eq!(codec_private, Some(without_metadata));
 }

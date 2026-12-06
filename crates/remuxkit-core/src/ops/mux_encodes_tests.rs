@@ -1,22 +1,21 @@
 //! The plans of jobs whose encodes remuxkit's muxer runs, and of the jobs
-//! whose encodes it does not run. A job the copy can write is held
-//! against the copy's own plan of it: each ffmpeg the mux runs is the
-//! copy's run for it
+//! whose encodes it does not run. The runs of the encodes of a Matroska
+//! input's tracks are held to the runs the Matroska copy planned for the
+//! same jobs [measured: the copy's plans, before its removal]
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::slice::from_ref;
 
-use super::encode::Encodes;
 use super::graph::{Graph, anchor, step_label};
 use super::remux::{record_by_remuxkit, verify};
-use super::rewrite::fed_encodings;
-use super::transform::Rewritten;
-use super::{NotForTheMuxer, Step, TrackRefusal, compile, mux, rewrite};
-use crate::copy::Rewrite;
+use super::{NotForTheMuxer, Step, TrackRefusal, compile, mux};
+use crate::backends::ffmpeg::DecodedStream;
+use crate::backends::ffmpeg::fed_encode::EncodeRun;
 use crate::estimate::estimate;
 use crate::mux::{Encoding, Mux, Source};
 use crate::plan::{PlanContext, StepKind};
-use crate::probe::{MediaInfo, Mp4Answer, Track, TrackEncoding, Unnumbered};
+use crate::probe::{MediaInfo, Mp4Answer, Track, TrackEncoding, TrackKind, Unnumbered};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction, Intents,
     PictureCrop, Rational, RemuxSpec, SpecError, TrackRef, TrackSync, TrackTransform, VideoCodec,
@@ -117,67 +116,51 @@ fn the_mux(graph: &Graph) -> &Mux {
     mux.unwrap_or_else(|| panic!("a mux among {:?}", labels(graph)))
 }
 
-/// The copy's plan of `spec`, from its own step. The copy takes the
-/// conversions of `mux`, and the carries and the GPU patches of its
-/// encodes
-fn the_copy_of(spec: &RemuxSpec, context: &PlanContext, mux: &Mux) -> Rewrite {
-    let conversions = (mux.tracks.iter())
-        .filter_map(|track| track.conversion.clone())
-        .map(|conversion| Rewritten::Conversion(Box::new(conversion)));
-    let made = mux
-        .encodings()
-        .filter_map(|e| match (&e.carry, e.gpu_stream_patch) {
-            (Some(carry), _) => Some(Rewritten::Carry(Box::new(carry.clone()))),
-            (None, Some(patch)) => Some(Rewritten::GpuStreamPatch {
-                track: e.fed_number,
-                patch,
-            }),
-            (None, None) => None,
-        });
-    let output = Path::new("out.mkv");
-    let mut graph = Graph::new(output);
-    rewrite::add(
-        &mut graph,
-        spec,
-        context,
-        conversions.chain(made).collect(),
-        output,
-    );
-    let order = graph.order().unwrap();
-    let [only] = order[..] else {
-        panic!("one step of the copy, got {}", order.len());
-    };
-    let Step::Rewrite(rewrite) = &graph[only].step else {
-        panic!("the copy");
+/// The run of an ffmpeg fed track `fed` of the input, which `label` names
+/// and which writes the tracks `log_tracks`, with the arguments `args`. No
+/// second ffmpeg rewraps its stream
+fn run_of(fed: TrackRef, label: &str, log_tracks: Vec<Vec<TrackRef>>, args: &[&str]) -> EncodeRun {
+    let kind = match fed.id {
+        0 => TrackKind::Video,
+        _ => TrackKind::Audio,
     };
 
-    (**rewrite).clone()
-}
-
-/// Asserts that each encode `mux` runs is one the copy of `spec` runs, in
-/// its order, of the same fed track, with the same patch and the same run
-fn assert_the_copys_ffmpegs(spec: &RemuxSpec, context: &PlanContext, mux: &Mux, case: &str) {
-    let copy = the_copy_of(spec, context, mux);
-    let encodings: Vec<&Encoding> = mux.encodings().collect();
-    assert_eq!(encodings.len(), copy.encodes.len(), "{case}");
-    for (encoding, copied) in encodings.into_iter().zip(&copy.encodes) {
-        assert_eq!(
-            (encoding.fed_source, encoding.fed_number),
-            (0, copied.fed),
-            "{case}"
-        );
-        assert_eq!(encoding.fed_path, PathBuf::from("in.mkv"), "{case}");
-        assert_eq!(encoding.gpu_stream_patch, copied.gpu_stream_patch, "{case}");
-        assert_eq!(encoding.run, copied.encode_run(), "{case}");
+    EncodeRun {
+        label: label.to_owned(),
+        kind,
+        args: args.iter().map(OsString::from).collect(),
+        log_tracks,
+        rewrap: None,
+        encoder: None,
+        decoded: None,
     }
 }
 
-/// Each job the copy can write is one step of the mux. The mux runs the
-/// copy's ffmpegs: one for each fed track, with the copy's arguments. A step
-/// that encodes is titled as the copy's step is, and names ffmpeg beside
-/// remuxkit
+/// Asserts that `mux` runs `expected`, an encode of each of the fed tracks
+/// of the input that `expected` gives by number, in their order, none with
+/// a patch
+fn assert_runs(mux: &Mux, expected: &[(u64, EncodeRun)], case: &str) {
+    let encodings: Vec<&Encoding> = mux.encodings().collect();
+    assert_eq!(encodings.len(), expected.len(), "{case}");
+    for (encoding, (fed, run)) in encodings.into_iter().zip(expected) {
+        assert_eq!(
+            (encoding.fed_source, encoding.fed_number),
+            (0, *fed),
+            "{case}"
+        );
+        assert_eq!(encoding.fed_path, PathBuf::from("in.mkv"), "{case}");
+        assert_eq!(encoding.gpu_stream_patch, None, "{case}");
+        assert_eq!(encoding.run, *run, "{case}");
+    }
+}
+
+/// Each job of a Matroska input's encodes is one step of the mux. The mux
+/// runs one ffmpeg for each fed track, with the arguments the Matroska copy
+/// planned for the same job [measured: the copy's plans, before its
+/// removal]. A step that encodes is titled for its work, and names ffmpeg
+/// beside remuxkit
 #[test]
-fn each_job_of_the_copy_is_one_step_of_the_mux_with_the_copys_ffmpegs() {
+fn each_job_of_a_matroska_inputs_encodes_is_one_step_of_the_mux() {
     let probe = film();
     let context = plan_context(&probe);
     let derived = [1, 2].map(|n| FIRST_AUDIO.nth_derived(n));
@@ -209,14 +192,101 @@ fn each_job_of_the_copy_is_one_step_of_the_mux_with_the_copys_ffmpegs() {
         sound_encode(SECOND_AUDIO, AudioCodec::Flac, None),
     ];
 
-    let cases = [
-        ("kept and extracted", kept_and_extracted, "encode"),
-        ("two derived", two_derived, "encode"),
-        ("only extracted", only_extracted, "encode"),
-        ("beside a conversion", beside_a_conversion, "convert"),
+    #[rustfmt::skip]
+    let kept_and_extracted_args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:a:0", "flac", "-frame_size:a:0", "1152",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "pipe:1",
+        "-map", "0:0", "-c:a:0", "flac", "-frame_size:a:0", "1152",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "flac", "file:in.flac",
     ];
-    for (case, spec, title) in cases {
-        assert!(rewrite::copies(&spec, from_ref(&probe)), "{case}");
+    #[rustfmt::skip]
+    let two_derived_args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:a:0", "ac3", "-b:a:0", "640k",
+        "-map", "0:0", "-c:a:1", "libopus", "-b:a:1", "256k", "-mapping_family:a:1", "1",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "pipe:1",
+    ];
+    #[rustfmt::skip]
+    let only_extracted_args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:a:0", "ac3", "-b:a:0", "640k",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "ac3", "file:in.ac3",
+    ];
+    #[rustfmt::skip]
+    let ac3_args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:a:0", "ac3", "-b:a:0", "640k",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "pipe:1",
+    ];
+    #[rustfmt::skip]
+    let flac_args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:a:0", "flac", "-frame_size:a:0", "1152",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "pipe:1",
+    ];
+    let first = |derived: &[TrackRef]| vec![derived.to_vec()];
+
+    let cases = [
+        (
+            "kept and extracted",
+            kept_and_extracted,
+            "encode",
+            vec![(
+                2,
+                run_of(
+                    FIRST_AUDIO,
+                    "audio #1",
+                    vec![vec![FIRST_AUDIO], vec![FIRST_AUDIO]],
+                    &kept_and_extracted_args,
+                ),
+            )],
+        ),
+        (
+            "two derived",
+            two_derived,
+            "encode",
+            vec![(
+                2,
+                run_of(FIRST_AUDIO, "audio #1", first(&derived), &two_derived_args),
+            )],
+        ),
+        (
+            "only extracted",
+            only_extracted,
+            "encode",
+            vec![(
+                2,
+                run_of(
+                    FIRST_AUDIO,
+                    "audio #1",
+                    first(&derived[..1]),
+                    &only_extracted_args,
+                ),
+            )],
+        ),
+        (
+            "beside a conversion",
+            beside_a_conversion,
+            "convert",
+            vec![
+                (
+                    2,
+                    run_of(FIRST_AUDIO, "audio #1", first(&derived[..1]), &ac3_args),
+                ),
+                (
+                    3,
+                    run_of(
+                        SECOND_AUDIO,
+                        "audio #2",
+                        vec![vec![SECOND_AUDIO]],
+                        &flac_args,
+                    ),
+                ),
+            ],
+        ),
+    ];
+    for (case, spec, title, runs) in cases {
         let graph = compiled(&spec, &context);
         let [label] = &labels(&graph)[..] else {
             panic!("{case}: one step, got {:?}", labels(&graph));
@@ -227,16 +297,17 @@ fn each_job_of_the_copy_is_one_step_of_the_mux_with_the_copys_ffmpegs() {
         };
         assert_eq!(*label, format!("{title} ({engine})"), "{case}");
         let mux = the_mux(&graph);
-        assert_the_copys_ffmpegs(&spec, &context, mux, case);
+        assert_runs(mux, &runs, case);
         // ffmpeg writes a sound encode's own file
         assert!(mux.tracks.iter().all(|track| track.tap.is_none()), "{case}");
     }
 }
 
-/// The copy rewraps Quick Sync's AV1, which writes its header late. The
-/// mux runs the same two ffmpegs
+/// Quick Sync's AV1 writes its header late, so a second ffmpeg rewraps its
+/// stream. The mux runs the two ffmpegs the Matroska copy planned for the
+/// same job [measured: the copy's plans, before its removal]
 #[test]
-fn quick_syncs_av1_is_rewrapped_as_in_the_copy() {
+fn quick_syncs_av1_is_rewrapped_by_a_second_ffmpeg() {
     let probe = matroska_info(vec![hdr10(0), audio(1)]);
     let context = plan_context(&probe);
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
@@ -249,14 +320,38 @@ fn quick_syncs_av1_is_rewrapped_as_in_the_copy() {
         panic!("one encode");
     };
     assert!(encoding.run.rewrap.is_some());
-    assert_the_copys_ffmpegs(&spec, &context, mux, "Quick Sync's AV1");
+    #[rustfmt::skip]
+    let args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:v:0", "av1_qsv", "-global_quality:v:0", "17", "-g:v:0", "248",
+        "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
+        "-filter:v:0", "format=p010le",
+        "-bsf:v:0", "av1_metadata=color_primaries=2:matrix_coefficients=2",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-avoid_negative_ts", "disabled",
+        "-f", "nut", "pipe:1",
+    ];
+    #[rustfmt::skip]
+    let rewrap = [
+        "-copyts", "-f", "nut", "-i", "pipe:0", "-map", "0", "-c", "copy", "-map_metadata", "-1",
+        "-f", "matroska", "pipe:1",
+    ];
+    let run = EncodeRun {
+        rewrap: Some(rewrap.iter().map(OsString::from).collect()),
+        encoder: Some(qsv_av1_encode().codec_encoder()),
+        decoded: Some(DecodedStream {
+            index: 0,
+            codec: VideoCodec::Hevc,
+        }),
+        ..run_of(VIDEO, "video #0", vec![vec![VIDEO]], &args)
+    };
+    assert_runs(mux, &[(1, run)], "Quick Sync's AV1");
 }
 
 /// An encoded track is read from the source of its encode, after the job's
 /// files, by its place in the encode's stream: the kept encodes of one fed
 /// track in the output's order. One that takes its fed track's place keeps
-/// that track's UID, as the copy keeps it. A derived track is kept beside
-/// its fed track, and gets a UID drawn, no track's of the file
+/// that track's UID. A derived track is kept beside its fed track, and gets
+/// a UID drawn, no track's of the file
 #[test]
 fn an_encoded_track_is_read_from_its_encode_by_its_place_there() {
     let probe = film();
@@ -318,8 +413,8 @@ fn an_encoded_track_is_read_from_its_encode_by_its_place_there() {
 }
 
 /// A sync of an encoded track is made on the packets of its encode, as
-/// mkvmerge makes it on ffmpeg's file. The copy takes no sync. The job is
-/// one step of the mux. The track's own file is ffmpeg's
+/// mkvmerge makes it on ffmpeg's file. The job is one step of the mux. The
+/// track's own file is ffmpeg's
 #[test]
 fn a_sync_of_an_encoded_track_is_made_on_its_encode() {
     let probe = film();
@@ -327,7 +422,6 @@ fn a_sync_of_an_encoded_track_is_made_on_its_encode() {
     let mut flac = sound_encode(FIRST_AUDIO, AudioCodec::Flac, None);
     flac.intents = flac.intents.with_sync(shifted(-80));
     spec.transforms = vec![flac];
-    assert!(!rewrite::copies(&spec, from_ref(&probe)));
 
     let graph = compiled(&spec, &plan_context(&probe));
     assert_eq!(labels(&graph), ["encode (remuxkit, ffmpeg)"]);
@@ -353,11 +447,11 @@ fn a_sync_of_an_encoded_track_is_made_on_its_encode() {
     assert!(args.contains(&"file:in.flac".into()), "{args:?}");
 }
 
-/// The copy takes no job with a WebM output, a track without a UID, or two
-/// tracks with one UID. The mux runs the encodes of each. It writes WebM
-/// for its name, and draws the UIDs the tracks lack
+/// A job with a WebM output, a track without a UID, or two tracks with one
+/// UID is one step of the mux, which runs its encode. It writes WebM for
+/// its name, and draws the UIDs the tracks lack
 #[test]
-fn the_shapes_the_copy_refuses_are_one_step_of_the_mux() {
+fn a_webm_output_and_tracks_without_a_uid_of_their_own_are_one_step_of_the_mux() {
     let probe = film();
     let mut webm = RemuxSpec::keeping_all(&probe, "in.mkv", "out.webm");
     webm.select_tracks(&[FIRST_AUDIO]).unwrap();
@@ -382,7 +476,6 @@ fn the_shapes_the_copy_refuses_are_one_step_of_the_mux() {
         ("two tracks with one UID", encoding(&shared), shared.clone()),
     ];
     for (case, spec, probe) in cases {
-        assert!(!rewrite::copies(&spec, from_ref(&probe)), "{case}");
         let graph = compiled(&spec, &plan_context(&probe));
         assert_eq!(labels(&graph), ["encode (remuxkit, ffmpeg)"], "{case}");
         let mux = the_mux(&graph);
@@ -410,7 +503,6 @@ fn a_kept_picture_encode_is_extracted_by_the_tap_of_its_track() {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.transforms = vec![picture_encode(VIDEO, x265_encode())];
         spec.extracts = vec![Extraction::track(VIDEO, "in.hevc")];
-        assert!(!rewrite::copies(&spec, from_ref(&probe)), "{case}");
         let graph = compiled(&spec, &plan_context(&probe));
         let order = graph.order().unwrap();
         let [only] = order[..] else {
@@ -532,7 +624,8 @@ fn a_picture_encode_only_extracted_leaves_the_sound_encode_with_the_mux() {
 }
 
 /// A Matroska extra's track is fed from the extra, which the mux reads for
-/// it. ffmpeg's messages name the track by its file's letter
+/// it. ffmpeg's messages name the track by its file's letter. Its ffmpeg
+/// takes the arguments that the encode of a track of the input takes
 #[test]
 fn an_extras_track_is_fed_from_the_extra() {
     let probe = film();
@@ -562,13 +655,22 @@ fn an_extras_track_is_fed_from_the_extra() {
         "the extra's track 1"
     );
     assert_eq!(encoding.fed_path, PathBuf::from("extra.mka"));
-    assert_eq!(encoding.run.label, "audio #A0");
-    assert_eq!(encoding.run.log_tracks, [[borrowed]]);
-    let encodes = Encodes::of(&spec, &extra, 1);
-    let [copied] = &fed_encodings(&encodes, &extra, 1, &[])[..] else {
-        panic!("one ffmpeg of the extra");
+    #[rustfmt::skip]
+    let flac_args = [
+        "-copyts", "-drc_scale", "0", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:0", "-c:a:0", "flac", "-frame_size:a:0", "1152",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "pipe:1",
+    ];
+    let run = EncodeRun {
+        label: "audio #A0".to_owned(),
+        kind: TrackKind::Audio,
+        args: flac_args.iter().map(OsString::from).collect(),
+        log_tracks: vec![vec![borrowed]],
+        rewrap: None,
+        encoder: None,
+        decoded: None,
     };
-    assert_eq!(encoding.run, copied.encode_run());
+    assert_eq!(encoding.run, run);
     let kept = mux.tracks.last().unwrap();
     assert_eq!((kept.source, kept.number), (2, 1));
     // the extra's track has the UID of the input's video
@@ -997,12 +1099,11 @@ fn the_jobs_whose_encodes_the_mux_does_not_run() {
     insta::assert_snapshot!("mux-encode-routes-kept", out);
 }
 
-/// A step of the mux that encodes is the encode, a transform, as the copy's
-/// step is. Beside a conversion it is the conversion's pass. A carry
-/// injects where its RPUs are new to the track, as in the copy. The step
-/// decodes the fed video's codec
+/// A step of the mux that encodes is the encode, a transform. Beside a
+/// conversion it is the conversion's pass. A carry injects where its RPUs
+/// are new to the track. The step decodes the fed video's codec
 #[test]
-fn a_mux_that_encodes_is_titled_as_the_copy_and_decodes_its_fed_videos() {
+fn a_mux_that_encodes_is_titled_for_its_work_and_decodes_its_fed_videos() {
     let probe = film();
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
     spec.transforms = vec![picture_encode(VIDEO, x265_encode())];
@@ -1075,10 +1176,9 @@ fn verify_expects_the_uid_the_plan_gives_each_encoded_track() {
     assert!(record_by_remuxkit(&spec, from_ref(&probe), VIDEO));
 }
 
-/// The entry of a derived track's encode is no default track, as the copy
-/// writes it, whatever its fed track is. Where the job makes it one, the
-/// plan sets the flag. Where the job says it is none, the entry has it so
-/// already
+/// The entry of a derived track's encode is no default track, whatever its
+/// fed track is. Where the job makes it one, the plan sets the flag. Where
+/// the job says it is none, the entry has it so already
 #[test]
 fn a_derived_track_is_no_default_track_unless_the_job_makes_it_one() {
     let mut probe = film();

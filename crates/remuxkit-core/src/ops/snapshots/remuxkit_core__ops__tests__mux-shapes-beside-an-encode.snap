@@ -2,7 +2,7 @@
 source: crates/remuxkit-core/src/ops/mod.rs
 expression: out
 ---
-a job the copy can write: convert (remuxkit, dolby_vision, ffmpeg)
+a Matroska input's numbered tracks: convert (remuxkit, dolby_vision, ffmpeg)
 a WebM output: convert (remuxkit, dolby_vision, ffmpeg)
 a track without a UID: convert (remuxkit, dolby_vision, ffmpeg)
 two tracks with one UID: convert (remuxkit, dolby_vision, ffmpeg)

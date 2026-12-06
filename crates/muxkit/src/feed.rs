@@ -3,13 +3,12 @@ use std::io::{self, BufReader, Write};
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use super::block::write_block;
-use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
+use super::ebml::{Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
 use super::layout::{Layout, read_placed};
 use super::muxer::{Block, signed_ticks, ticks};
 use super::track_start::{MOST_TRACKS_BYTES, track_entry};
-use super::{Error, Frame, FrameBuf, Packet, TrackEntry};
+use super::{Error, Frame, Packet, TrackEntry};
 
 /// The number a fed track has in its feed
 const FED_TRACK_NUMBER: u64 = 1;
@@ -21,20 +20,6 @@ const KEYFRAME: u8 = 0x80;
 /// Cluster's header and its Timestamp: an ID of four bytes and a size of
 /// up to eight, then an ID, a size and up to eight bytes of value
 const CLUSTER_HEAD_ROOM: usize = 4 + 8 + 1 + 1 + 8;
-
-/// The next bytes of the feed of one encode
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FeedPart {
-    /// The source track the encode reads
-    pub from: u64,
-    pub bytes: Vec<u8>,
-    /// How many blocks of the track `bytes` holds
-    pub block_count: u64,
-    /// The time and the frame of each of those blocks, for a track whose
-    /// frames the copy hands out. The time is in the source's ticks. Empty
-    /// for any other track
-    pub frames: Vec<(u64, FrameBuf)>,
-}
 
 /// Writes the start of a feed. A feed is a Matroska stream of one source
 /// track, written to ffmpeg's stdin. The start is the EBML header, a
@@ -97,24 +82,6 @@ fn write_start(out: &mut Vec<u8>, info: &[u8], entry: &[u8]) -> Result<(), Error
         Ok(())
     })?;
     write_element(out, id::TRACKS, &tracks);
-
-    Ok(())
-}
-
-/// Writes a feed cluster with Timestamp `timestamp`. Each of `blocks` is a
-/// source SimpleBlock or BlockGroup. Each keeps its time, its lacing and
-/// its other fields. Only its track number changes
-pub(super) fn write_feed_cluster(
-    out: &mut Vec<u8>,
-    timestamp: u64,
-    blocks: &[Child],
-) -> Result<(), Error> {
-    let mut cluster = Vec::new();
-    write_uint(&mut cluster, id::TIMESTAMP, timestamp);
-    for block in blocks {
-        write_block(&mut cluster, block, FED_TRACK_NUMBER, None, None)?;
-    }
-    write_element(out, id::CLUSTER, &cluster);
 
     Ok(())
 }

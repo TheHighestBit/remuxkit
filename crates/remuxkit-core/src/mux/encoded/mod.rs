@@ -15,7 +15,7 @@ use super::sync::synced_nanos;
 use super::{Mux, MuxError};
 use crate::backends::ffmpeg::fed_encode::{FedEncode, Returned};
 use crate::dovi::Failure;
-use crate::dovi::SplicedGpuStreamPatch;
+use crate::dovi::GpuStreamPatchInTheMux;
 use crate::spec::TrackSync;
 
 mod baked_stream;
@@ -94,7 +94,7 @@ pub(super) struct EncodedRead<'w> {
     mappings: Vec<BlockAdditionMapping>,
     /// The aspect the plan shows an encoded picture at
     shown_aspect: Option<(u64, u64)>,
-    patch: Option<SplicedGpuStreamPatch>,
+    patch: Option<GpuStreamPatchInTheMux>,
     /// The packets that are back from ffmpeg, in its order, each with its
     /// track's number in ffmpeg's stream
     ready: VecDeque<(u64, PacketBuf)>,
@@ -153,7 +153,7 @@ impl<'w> EncodedRead<'w> {
             outputs: outputs_of(job, source, &encoding.derived),
             mappings,
             shown_aspect: encoding.shown_aspect,
-            patch: patch.map(|(patch, encoder)| SplicedGpuStreamPatch::new(patch, encoder.codec)),
+            patch: patch.map(|(patch, encoder)| GpuStreamPatchInTheMux::new(patch, encoder.codec)),
             ready: VecDeque::new(),
             given: PacketBuf::default(),
             late: Vec::new(),
@@ -373,10 +373,9 @@ impl<'w> EncodedRead<'w> {
         }
         let given = packet.as_packet();
 
-        // the frame's length counts in the track's statistics, as the copy
-        // counts it. A FLAC block states none. A frame the sync puts before
-        // 0 is no frame of the track, and its samples are no part of the
-        // totals
+        // the frame's length counts in the track's statistics. A FLAC block
+        // states none. A frame the sync puts before 0 is no frame of the
+        // track, and its samples are no part of the totals
         let time = i128::try_from(given.time.as_nanos()).unwrap_or(i128::MAX);
         let held = (output.sync).is_none_or(|sync| synced_nanos(sync, time) >= 0);
         let mut flac_lasts = None;
@@ -629,8 +628,7 @@ pub(super) fn carry_failed(failure: Failure) -> MuxError {
 }
 
 /// ffmpeg's arguments of an encode the mux reads, with its Matroska
-/// clusters on the pipe held to a block each (`CLUSTER_TIME_LIMIT`). The
-/// copy's arguments are its own
+/// clusters on the pipe held to a block each (`CLUSTER_TIME_LIMIT`)
 pub(super) fn with_short_clusters(args: &[OsString]) -> Vec<OsString> {
     let pipe = args.iter().position(|arg| arg == "pipe:1");
     let muxer = pipe.and_then(|at| at.checked_sub(2));

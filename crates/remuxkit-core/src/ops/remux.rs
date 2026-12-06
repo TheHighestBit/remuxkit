@@ -5,9 +5,7 @@ use super::output_move::{
     kept_tracks_move_secs, reader_start_and_length_secs,
 };
 use super::source_of_encode::source_of_encode;
-use super::{
-    STAGING_SUFFIX, audio_encode_check, encode, mux, rewrite, transform, video_encode_check,
-};
+use super::{STAGING_SUFFIX, audio_encode_check, encode, mux, transform, video_encode_check};
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
@@ -29,17 +27,14 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 }
 
 /// Whether remuxkit writes the Dolby Vision record of `track`, a converted
-/// or encoded track that the output of `spec` keeps: the copy writes every
-/// kept track's, and the mux a track's it converts or encodes. Each writes
-/// the record of `dovi::mapping_edits`, whose compatibility id is the
-/// colour's. The mux keeps the record of any other track as its file has
-/// it
+/// or encoded track that the output of `spec` keeps: the mux writes the
+/// record of a track it converts or encodes, that of
+/// `dovi::mapping_edits`, whose compatibility id is the colour's. The mux
+/// keeps the record of any other track as its file has it
 pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> bool {
-    let muxed = mux::muxes(spec, probes);
     let encoded = spec.transform(track).and_then(Intents::encode).is_some();
-    let by_the_mux = muxed && (encoded || mux::converts(spec, probes, track));
 
-    (!muxed && rewrite::copies(spec, probes)) || by_the_mux
+    mux::muxes(spec, probes) && (encoded || mux::converts(spec, probes, track))
 }
 
 /// Check a probe of the produced output against the spec that produced
@@ -216,10 +211,10 @@ pub(crate) fn verify(
         // The muxer ends a track at a frame that the source is cut off
         // inside, so the check lets one frame go. It packs the PCM of an
         // MP4 file anew, so PCM is checked by its length. Without a count,
-        // the stored length is checked.
-        // remuxkit's muxer gives a pass each frame of a track it converts.
-        // The pass gives one frame back for each it takes. Such a track is
-        // counted as a copy, by its frames or by its length.
+        // the stored length is checked. remuxkit's muxer gives a pass each
+        // frame of a track it converts. The pass gives one frame back for
+        // each it takes. Such a track is counted as a copy, by its frames
+        // or by its length.
         //
         // A track whose times a sync alone corrects is a copy too, but for
         // the frames the sync moves before the start, which are left out:

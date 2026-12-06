@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::Error;
@@ -12,16 +12,6 @@ const START_BYTES: u64 = 64;
 
 /// The bytes a stream moves at a time
 const STREAM_PART: usize = 1 << 20;
-
-/// What the copy makes of the attachments. The output holds them in one
-/// Attachments element, after the Void that follows Tracks. The added files
-/// come first. The kept ones follow in the source's order
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AttachmentEdits {
-    /// The FileUIDs of the source's attachments the output keeps
-    pub kept: Vec<u64>,
-    pub added: Vec<AddedAttachment>,
-}
 
 /// A file attached to the output
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +25,11 @@ pub struct AddedAttachment {
 /// start of its bytes, 64 of them at most
 pub type MediaTypeOf = fn(&Path, &[u8]) -> &'static str;
 
-/// An added file, opened, with the bytes its AttachedFile holds ahead of
+/// An added file's length, with the bytes its AttachedFile holds ahead of
 /// the file's own: the AttachedFile's header, FileName, FileMediaType,
 /// FileUID and the header of FileData
 #[derive(Debug)]
 pub(super) struct AddedFile {
-    pub(super) file: File,
     /// The file's length in bytes
     pub(super) length: u64,
     pub(super) head: Vec<u8>,
@@ -65,7 +54,6 @@ impl AddedFile {
             .take(START_BYTES)
             .read_to_end(&mut start)
             .map_err(named)?;
-        file.seek(SeekFrom::Start(0)).map_err(named)?;
 
         let uid = new_file_uid(taken)?;
         taken.insert(uid);
@@ -81,12 +69,7 @@ impl AddedFile {
         Header::new(id::ATTACHED_FILE, fields.len() as u64 + length).write(&mut head);
         head.extend(fields);
 
-        Ok(AddedFile { file, length, head })
-    }
-
-    /// The bytes the AttachedFile takes, its header included
-    pub(super) fn element_length(&self) -> u64 {
-        self.head.len() as u64 + self.length
+        Ok(AddedFile { length, head })
     }
 }
 

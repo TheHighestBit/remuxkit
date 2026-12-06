@@ -385,10 +385,10 @@ fn gpu_a_profile_7_source_is_baked_on_each_gpu_encoder() {
 /// this machine has, such as `qsv`. The synthetic Dolby Vision source,
 /// tagged PQ with BT.2020 primaries and matrix, is encoded to AV1 on each,
 /// beside its sound as it is and synced, which the mux writes alike. Quick
-/// Sync's AV1 is rewrapped by a second ffmpeg first, as in the copy. The
-/// job names the GPU encoder and verifies clean. Each frame holds its
-/// source frame's RPU and HDR10+, HDR10+ first. The record says 10.1, over
-/// RPUs of profile 8. The av1C holds neither
+/// Sync's AV1 is rewrapped by a second ffmpeg first. The job names the GPU
+/// encoder and verifies clean. Each frame holds its source frame's RPU and
+/// HDR10+, HDR10+ first. The record says 10.1, over RPUs of profile 8. The
+/// av1C holds neither
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_a_dolby_vision_source_is_encoded_to_av1_on_each_gpu_encoder_beside_its_sound_synced_or_not()
@@ -570,8 +570,7 @@ fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
 
                 let (events, report) = run_job(&runtime, &tools, &spec, &case);
                 assert_ran_clean_on(encoder, &events, &report, &case);
-                // the mux runs NVENC's pass inside its one step, as the
-                // copy did
+                // the mux runs NVENC's pass inside its one step
                 let steps = (events.iter())
                     .filter(|event| matches!(event, JobEvent::Step(_)))
                     .count();

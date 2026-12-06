@@ -6,7 +6,7 @@ use muxkit::{
 
 use super::Step;
 use super::graph::Node;
-use super::rewrite::{entry_edits, title_edit};
+use super::header_edits::{entry_edits, title_edit};
 use crate::changes::changes;
 use crate::cover::attachment_media_type;
 use crate::job::{JobError, JobOutcome};

@@ -5,12 +5,12 @@ mod baked_frames_tests;
 #[cfg(test)]
 pub(super) mod carry_tests;
 mod gpu_stream_pass;
+mod in_the_mux;
+#[cfg(test)]
+mod in_the_mux_tests;
 #[cfg(test)]
 pub(super) mod real_source_tests;
 mod scratch;
-mod spliced;
-#[cfg(test)]
-mod spliced_tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -38,8 +38,8 @@ use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, VideoCodec};
 use crate::time_rounding::{nearest_millis, nearest_signed_millis};
 
 pub(crate) use gpu_stream_pass::{GpuStreamPass, patch_gpu_stream};
+pub(crate) use in_the_mux::{CarryInTheMux, GpuStreamPatchInTheMux};
 pub(crate) use scratch::carry;
-pub(crate) use spliced::{SplicedCarry, SplicedGpuStreamPatch};
 
 /// What the pass carries across the encode of one track. ffmpeg encodes
 /// the picture and drops the RPUs and the HDR10+ metadata. The pass reads
@@ -65,19 +65,19 @@ pub(crate) struct Carry {
     /// steps. `None` when the track declares none
     pub(crate) frame_rate: Option<(u32, u32)>,
     /// The scratch Matroska file that holds the encode, and the encoded
-    /// track's number there. `None` in the mux and in the copy, which hand
-    /// the frames over
+    /// track's number there. `None` in the mux, which hands the frames
+    /// over
     pub(crate) encoded: Option<(PathBuf, u64)>,
     /// Where the encode put the source file's start, in nanoseconds, for a
     /// carry that reads a scratch file: the file's start, moved as the
-    /// output moves the file's tracks. It may be below 0. 0 in the mux and
-    /// in the copy, whose feeds keep the source's times
+    /// output moves the file's tracks. It may be below 0. 0 in the mux,
+    /// whose feeds keep the source's times
     pub(crate) file_start: i64,
-    /// The stream written. `None` in the mux and in the copy
+    /// The stream written. `None` in the mux
     pub(crate) output: Option<PathBuf>,
-    /// How the carried frames are stored. In the mux and in the copy they
-    /// go into the Matroska output. Outside them, an HEVC stream is bare,
-    /// and an AV1 stream is IVF
+    /// How the carried frames are stored. In the mux they go into the
+    /// Matroska output. Outside it, an HEVC stream is bare, and an AV1
+    /// stream is IVF
     pub(crate) output_format: StreamFormat,
     /// How the RPUs are converted on the way. `None` writes them as they
     /// are
@@ -840,7 +840,7 @@ fn failed(message: &str) -> Failure {
 /// its own. A file that starts off a whole millisecond can come out one
 /// millisecond beside the source's rounded time.
 ///
-/// A Matroska file's times are counted from `file_start`. The copy's feed
+/// A Matroska file's times are counted from `file_start`. The mux's feed
 /// keeps the source's times, and its `file_start` is 0. An MP4 track's
 /// frames come at the reader's times, moved. ffmpeg counts them from the
 /// move and the file's start at a tick of the track. The offset of the

@@ -5,7 +5,7 @@ use super::bake::{StreamTarget, baked_hdr10, written_level6};
 use super::graph::Graph;
 use super::mux::{muxes, number_in_its_file};
 use super::mux_encodes::shown_aspect_of_encode;
-use super::transform::{Chain, Rewritten};
+use super::transform::{Chain, EncodePass};
 use crate::dovi::{Carry, StreamFormat, frame_rate_fraction};
 use crate::gpu_stream::gpu_stream_patch;
 use crate::mux::{BakedStream, Baking, BareHevc, IvfFile, Source};
@@ -45,7 +45,7 @@ pub(crate) fn baked_tracks(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<TrackR
 /// `track`, a track of the file of `probe`, as the bake's chain has a pass
 /// for either. The tap of the kept track then writes the track's
 /// extraction. A bake that neither changes writes its extraction itself
-pub(super) fn bake_rewritten(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+pub(super) fn bake_changed_by_a_pass(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
     let set = spec.transform(track).and_then(Intents::video);
     let encode = set.and_then(|set| set.encode);
     let (Some(encode), Some(video)) = (encode, probe.video(track.id)) else {
@@ -85,10 +85,9 @@ pub(super) fn baking(
     let fed_path = spec.source_path(track.source)?;
     // the chain's one pass is the carry or the patch
     let fed_format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Matroska);
-    let rewritten = (!chain.passes.is_empty())
-        .then(|| chain.rewritten(graph, fed_path, fed_format, fed_number));
+    let pass = chain.encode_pass(graph, fed_path, fed_format, fed_number);
     let format = bake.stream_format();
-    let into_extraction = (chain.extraction.clone()).filter(|_| rewritten.is_none());
+    let into_extraction = (chain.extraction.clone()).filter(|_| pass.is_none());
     let stream = match &into_extraction {
         Some(extraction) => extraction.clone(),
         None => graph.scratch_path(format.extension()),
@@ -99,8 +98,8 @@ pub(super) fn baking(
         is_extraction: into_extraction.is_some(),
     };
     let written = bake.add(graph, fed_path, Some(fed_number), label.clone(), target);
-    let (carry, gpu_stream_patch) = match rewritten {
-        Some(Rewritten::Carry(carry)) => {
+    let (carry, gpu_stream_patch) = match pass {
+        Some(EncodePass::Carry(carry)) => {
             let carry = *carry;
             let carry = Carry {
                 hdr10plus_in: written.hdr10plus.or(carry.hdr10plus_in),
@@ -109,8 +108,8 @@ pub(super) fn baking(
             };
             (Some(carry), None)
         }
-        Some(Rewritten::GpuStreamPatch { patch, .. }) => (None, Some(patch)),
-        Some(Rewritten::Conversion(_)) | None => (None, None),
+        Some(EncodePass::GpuStreamPatch { patch, .. }) => (None, Some(patch)),
+        None => (None, None),
     };
     let tapped = chain.extraction.is_some() && into_extraction.is_none();
     let times = Some(written.timestamps);

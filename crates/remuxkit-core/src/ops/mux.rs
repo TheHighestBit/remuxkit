@@ -6,10 +6,10 @@ use muxkit::AddedAttachment;
 use super::extract::output_codec_id;
 use super::graph::{Graph, Node};
 use super::remux_refusals::{FileRefusal, TrackRefusal};
-use super::transform::Rewritten;
+use super::transform::EncodePass;
 use super::{
-    Step, adts, bare_h264, bare_hevc, ivf, mux_bakes, mux_encodes, piped, piped_rewritten_text,
-    rewrite,
+    Step, adts, bare_h264, bare_hevc, header_edits, ivf, mux_bakes, mux_encodes, piped,
+    piped_rewritten_text,
 };
 use crate::changes::changes;
 use crate::dovi::Conversion;
@@ -222,8 +222,7 @@ pub(crate) fn converts(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) 
 /// end a track at a frame the file ends inside, with a warning alone. So an
 /// extraction of a track of an MP4 or an IVF file is a read of its own. An
 /// extraction of a track that the output drops is a read of its own too.
-/// So is one of a track of a file that ffmpeg's pipe carries, and one in a
-/// job that the copy writes
+/// So is one of a track of a file that ffmpeg's pipe carries
 pub(crate) fn reads_metadata_out_as_it_writes(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
@@ -520,7 +519,7 @@ pub(crate) fn tapped(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<(TrackRef, P
         let in_process = output_codec_id(spec, *track, common).and_then(route);
         let made_by_the_mux = match spec.transform(*track).and_then(Intents::encode) {
             Some(Encode::Video(_)) if mux_bakes::bakes(spec, probes, *track) => {
-                mux_bakes::bake_rewritten(spec, probe, *track)
+                mux_bakes::bake_changed_by_a_pass(spec, probe, *track)
             }
             Some(Encode::Video(_)) => true,
             Some(Encode::Audio(_)) => false,
@@ -554,15 +553,14 @@ fn draw_uid(taken: &dyn Fn(u64) -> bool) -> u64 {
 /// verify knows which to expect. So does an extra's track that has the UID
 /// of a track of the input the output drops.
 ///
-/// An encoded track is read from the source of its encode, after the
-/// files, by its place in the encode's stream (`fed_tracks`). One that
-/// takes its fed track's place keeps that track's UID, as the copy keeps
-/// it. A derived track gets one drawn. A baked track is read from the
-/// stream of its bake, after the encodes (`mux_bakes::baked_tracks`), and
-/// keeps its track's UID
+/// An encoded track is read from the source of its encode, after the files,
+/// by its place in the encode's stream (`fed_tracks`). One that takes its
+/// fed track's place keeps that track's UID. A derived track gets one
+/// drawn. A baked track is read from the stream of its bake, after the
+/// encodes (`mux_bakes::baked_tracks`), and keeps its track's UID
 fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
     let probes = &context.sources;
-    let mut entries = rewrite::entry_edits(&changes(spec, context));
+    let mut entries = header_edits::entry_edits(&changes(spec, context));
     let tapped = tapped(spec, probes);
     let fed = mux_encodes::fed_tracks(spec, probes);
     let baked_tracks = mux_bakes::baked_tracks(spec, probes);
@@ -709,16 +707,16 @@ fn tracks(spec: &RemuxSpec, context: &PlanContext) -> Vec<MuxedTrack> {
 /// Adds to `graph` the mux of the sources of `spec` into `output`.
 /// `converted` holds the conversion of each kept track that the mux
 /// converts (`converts`), or reads metadata out of
-/// (`reads_metadata_out_as_it_writes`). `rewritten` holds the carry or the
-/// GPU encode's patch of each video track whose encode the mux runs and
-/// that has one. `baked` holds the bake of each track whose bake's stream
+/// (`reads_metadata_out_as_it_writes`). `encode_passes` holds the carry or
+/// the GPU encode's patch of each video track whose encode the mux runs
+/// and that has one. `baked` holds the bake of each track whose bake's stream
 /// the mux reads (`mux_bakes::baked_tracks`)
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
     context: &PlanContext,
     converted: Vec<(TrackRef, Conversion)>,
-    rewritten: Vec<(TrackRef, Rewritten)>,
+    encode_passes: Vec<(TrackRef, EncodePass)>,
     baked: Vec<(TrackRef, Baking)>,
     output: &Path,
 ) {
@@ -767,7 +765,7 @@ pub(crate) fn add(
     }
     // the metadata files each carry writes into the encoded frames, and
     // those it writes of them
-    for (taken, made) in rewritten.iter().map(|(_, made)| made.metadata_files()) {
+    for (taken, made) in encode_passes.iter().map(|(_, pass)| pass.metadata_files()) {
         reads.extend(taken.into_iter().flatten().cloned());
         writes.extend(made.into_iter().flatten().cloned());
     }
@@ -823,7 +821,7 @@ pub(crate) fn add(
             remuxing.text_copy = Some(copy);
         }
     }
-    let encodings = mux_encodes::encodings(spec, context, &fed, &rewritten);
+    let encodings = mux_encodes::encodings(spec, context, &fed, &encode_passes);
     sources.extend(encodings.into_iter().map(|e| Source::Encoded(Box::new(e))));
     sources.extend(mux_bakes::baked_sources(spec, &context.sources, baked));
     let mux = Mux {
@@ -831,7 +829,7 @@ pub(crate) fn add(
         output: output.to_owned(),
         webm: wants_webm(spec.target()),
         tracks,
-        title: rewrite::title_edit(&changes(spec, context)),
+        title: header_edits::title_edit(&changes(spec, context)),
         keep_chapters: spec.keep_chapters,
         attached: attached.collect(),
         kept_attachments: spec.kept_attachments().collect(),

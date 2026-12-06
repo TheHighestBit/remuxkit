@@ -45,8 +45,7 @@ const SMALLEST_FLAC_BLOCK_SIZE: u32 = 576;
 /// What an encode run reads
 pub(crate) enum EncodeInput<'a> {
     File(&'a Path),
-    /// One track as a Matroska stream on stdin, which the mux or the copy
-    /// feeds
+    /// One track as a Matroska stream on stdin, which the mux feeds
     Feed,
 }
 
@@ -58,9 +57,9 @@ pub(crate) enum EncodeOutput<'a> {
         offset_micros: i64,
         tracks: Vec<EncodedTrack<'a>>,
     },
-    /// The encoded tracks the mux or the copy keeps, as one stream on
-    /// stdout. It is NUT where `writes_nut` holds, for a second ffmpeg to
-    /// rewrap into Matroska, else Matroska
+    /// The encoded tracks the mux keeps, as one stream on stdout. It is NUT
+    /// where `writes_nut` holds, for a second ffmpeg to rewrap into
+    /// Matroska, else Matroska
     Stdout { tracks: Vec<EncodedTrack<'a>> },
     /// One encoded track in a file of its codec's own format
     Extraction {
@@ -171,8 +170,8 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             args.extend(decoder.map(OsString::from));
             args.extend(["-i".into(), file(path)]);
         }
-        // the feed carries the input's own times, which the mux or the
-        // copy places the encoded blocks by
+        // the feed carries the input's own times, which the mux places the
+        // encoded blocks by
         EncodeInput::Feed => {
             args.push("-copyts".into());
             args.extend(decoder.map(OsString::from));
@@ -217,7 +216,7 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             }
             // NUT moves every stream's times when one stream's first
             // decoding time is below 0, as a stream of B-frames' is. The
-            // copy places the blocks by the times as they are
+            // mux places the blocks by the times as they are
             EncodeOutput::Stdout { tracks } if writes_nut(tracks) => {
                 let nut = ["-avoid_negative_ts", "disabled", "-f", "nut", "pipe:1"];
                 args.extend(nut.map(OsString::from));
@@ -289,7 +288,7 @@ pub(crate) fn stdout_rewrap_args(tracks: &[EncodedTrack]) -> Option<Vec<OsString
 /// The arguments of an ffmpeg that rewraps the NUT on its stdin into
 /// Matroska on its stdout, with the times and the streams as they are
 pub(crate) fn rewrap_args() -> Vec<OsString> {
-    // the times are the ones the mux or the copy places the blocks by
+    // the times are the ones the mux places the packets by
     let input = ["-copyts", "-f", "nut", "-i", "pipe:0"];
     // the encode's tags land in the output otherwise
     let output = [
@@ -1329,7 +1328,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_copys_run_reads_its_feed_and_writes_matroska_on_stdout() {
+    fn a_fed_run_reads_its_feed_and_writes_matroska_on_stdout() {
         let ac3 = source("ac3", 2, "stereo", 48_000);
         let opus = encoded(0, encoding(AudioCodec::Opus, Some(128)), &ac3);
         let outputs = [

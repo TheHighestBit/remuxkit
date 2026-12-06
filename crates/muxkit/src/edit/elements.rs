@@ -747,7 +747,7 @@ fn tags_without<R: Read + Seek>(
     }
 
     let kept_attachments = &attachment_uids - deleted;
-    let edits = TagEdits::without_statistics(&track_uids, drop_chapters, Some(&kept_attachments));
+    let edits = TagEdits::new(&track_uids, drop_chapters, Some(&kept_attachments));
     if old.len() == 1 && !tags.change(&edits)? {
         return Ok(None);
     }

@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod av1_conversion_in_the_mux_tests;
+#[cfg(test)]
 mod av1_output_tests;
 mod bare_hevc;
 mod carry;
@@ -28,9 +30,6 @@ mod obu_static_hdr10_tests;
 mod obu_tests;
 mod probe;
 mod record;
-mod rewrite;
-#[cfg(test)]
-mod rewrite_av1_tests;
 mod rpu;
 mod sei;
 mod sequence_facts;
@@ -50,7 +49,9 @@ pub(crate) use carry::carry_tests::{block_times, plain_carry};
 pub(crate) use carry::real_source_tests::{
     extract_metadata, write_real_source, write_real_source_in_gops_of,
 };
-pub(crate) use carry::{Carry, GpuStreamPass, Mp4SourceClock, SplicedCarry, SplicedGpuStreamPatch};
+pub(crate) use carry::{
+    Carry, CarryInTheMux, GpuStreamPass, GpuStreamPatchInTheMux, Mp4SourceClock,
+};
 pub(crate) use conversion::{Conversion, StreamFormat};
 pub(crate) use converting::Converting;
 pub(crate) use display_order::{is_irap, nal_type};
@@ -74,7 +75,7 @@ pub(crate) use obu::{
 };
 pub(crate) use obu::{
     Av1c, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, TEMPORAL_DELIMITER, TypedMetadata,
-    copied_av1c, is_scalable_unit, obus, starts_with_temporal_delimiter,
+    converted_av1c, is_scalable_unit, obus, starts_with_temporal_delimiter,
 };
 #[cfg(test)]
 pub(crate) use obu::{
@@ -92,7 +93,6 @@ pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
 };
 pub(crate) use record::{frame_rate_fraction, record_as_mkvmerge_writes_it};
-pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;
 #[cfg(test)]
@@ -182,8 +182,7 @@ pub type T35Buf = Vec<u8>;
 pub(crate) enum Failure {
     Cancelled,
     Io(io::Error),
-    /// The reason a pass or a copy cannot go on. It is shown as the job's
-    /// error
+    /// The reason a pass cannot go on. It is shown as the job's error
     Stream(String),
 }
 

@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -13,9 +13,7 @@ use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
 use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_COLOUR};
 use crate::mp4::nanos_of_nearest_tick;
-use crate::spec::{
-    ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
-};
+use crate::spec::{ActiveArea, DvTarget, VideoCodec};
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::static_hdr10::{ContentLightLevel, StaticHdr10};
 use crate::testing::av1::{hdr10plus_obu, matroska_av1_timed, obu_of_rpu_nal};
@@ -192,7 +190,7 @@ fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
 }
 
 #[test]
-fn an_av1_source_is_read_unit_by_unit_outside_the_copy() {
+fn an_av1_source_is_read_unit_by_unit_outside_the_mux() {
     let dir = tempfile::tempdir().unwrap();
     let carry = Carry {
         source_codec: VideoCodec::Av1,
@@ -792,32 +790,4 @@ pub(crate) fn block_times(file: &Path) -> Vec<u64> {
     times.sort_unstable();
 
     times
-}
-
-/// The first track of the Matroska file `file`, as its UID and its
-/// DefaultDuration in nanoseconds
-pub(super) fn first_track(file: &Path) -> (u64, Option<u64>) {
-    let reader = std::io::BufReader::new(File::open(file).unwrap());
-    let file = matroska_demuxer::MatroskaFile::open(reader).unwrap();
-    let track = &file.tracks()[0];
-
-    (
-        track.track_uid().get(),
-        track.default_duration().map(|ns| ns.get()),
-    )
-}
-
-/// An x265 encode at CRF 30 with the `ultrafast` preset. The picture is
-/// neither cropped nor scaled
-pub(super) fn ultrafast_hevc() -> VideoEncode {
-    VideoEncode {
-        codec: VideoCodec::Hevc,
-        encoder: VideoEncoder::Cpu,
-        quality: 30,
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
-        crop: None,
-        scale: None,
-        fel: None,
-        parallelism: None,
-    }
 }

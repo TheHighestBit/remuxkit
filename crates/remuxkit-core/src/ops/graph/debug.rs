@@ -2,10 +2,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 
-use muxkit::copy::CopyEdits;
-use muxkit::{
-    BlockAdditionMapping, CodecPrivateEdit, EntryEdits, InPlaceEdits, MappingEdits, OutputTrack,
-};
+use muxkit::{BlockAdditionMapping, EntryEdits, InPlaceEdits, MappingEdits};
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
@@ -90,55 +87,6 @@ impl fmt::Display for Node {
             }
             Step::Carry(carry) => carry_fields(f, carry),
             Step::PatchGpuStream(pass) => gpu_stream_pass_fields(f, pass),
-            Step::Rewrite(rewrite) => {
-                let edits = &rewrite.edits;
-                let tracks = edits.tracks.iter().map(|track| match track {
-                    OutputTrack::Kept(t) => {
-                        let converted = if t.rewritten { ", converted" } else { "" };
-                        format!("{} uid {}{converted}", t.number, t.uid)
-                    }
-                    OutputTrack::Spliced(t) => {
-                        let uid = (t.uid)
-                            .map_or_else(|| "derived".to_owned(), |uid| format!("uid {uid}"));
-                        format!("encode {} of {}, {uid}", t.number, t.from)
-                    }
-                });
-                field(f, "tracks", tracks)?;
-                if edits.drop_chapters {
-                    field(f, "chapters", ["dropped"])?;
-                }
-                field(f, "edits", copy_edit_lines(edits))?;
-
-                for c in &rewrite.conversions {
-                    conversion_fields(f, c)?;
-                    let mut kept = edits.tracks.iter().filter_map(OutputTrack::kept);
-                    if let Some(track) = kept.find(|t| Some(t.number) == c.track) {
-                        entry_edit_fields(f, &track.mappings, track.codec_private)?;
-                    }
-                }
-
-                for carry in &rewrite.carries {
-                    carry_fields(f, carry)?;
-                    let mut spliced = edits.tracks.iter().filter_map(OutputTrack::spliced);
-                    if let Some(track) = spliced.find(|t| t.from == carry.track) {
-                        let added = track.mappings.iter().map(added_mapping_line);
-                        field(f, "mappings", added)?;
-                    }
-                }
-
-                for encoding in &rewrite.encodes {
-                    field(f, "ffmpeg", [format!("fed track {}", encoding.fed)])?;
-                    field(f, "args", self.encode_lines(&encoding.args))?;
-                    if let Some(rewrap) = &encoding.rewrap {
-                        field(f, "rewrap", self.encode_lines(rewrap))?;
-                    }
-                    if let Some(patch) = &encoding.gpu_stream_patch {
-                        field(f, "patch", gpu_stream_patch_lines(patch))?;
-                    }
-                }
-
-                Ok(())
-            }
             Step::Generate { generate, .. } => field(f, "generate", generate_lines(generate)),
             Step::MeasureHdr10Plus(measurement) => measurement_fields(f, measurement),
             Step::Bake(bake) => bake_fields(f, self, bake),
@@ -251,22 +199,6 @@ fn written_stream_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Res
         StreamFormat::Ivf => field(f, "written", ["IVF"]),
         StreamFormat::Mp4 => field(f, "written", ["MP4"]),
         StreamFormat::Matroska => field(f, "written", ["Matroska"]),
-    }
-}
-
-/// What a Matroska copy writes into a kept track's entry: `mappings`, and
-/// the av1C edit `codec_private`
-fn entry_edit_fields(
-    f: &mut fmt::Formatter<'_>,
-    mappings: &MappingEdits,
-    codec_private: CodecPrivateEdit,
-) -> fmt::Result {
-    field(f, "mappings", mapping_lines(mappings))?;
-    match codec_private {
-        // the one CodecPrivate a plan asks of the caller is the av1C of
-        // `Conversion::av1c_edit`
-        CodecPrivateEdit::FromCaller => field(f, "av1C", ["without its RPU and HDR10+"]),
-        CodecPrivateEdit::Keep => Ok(()),
     }
 }
 
@@ -444,10 +376,6 @@ pub(in crate::ops) fn engine(step: &Step) -> &'static str {
         | Step::MeasureHdr10Plus(_)
         | Step::Bake(_)
         | Step::Encode { .. } => "ffmpeg",
-        // a copy that converts nothing only encodes
-        Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => "ffmpeg",
-        // the planner gives the copy no job without an encode
-        Step::Rewrite(_) => "dolby_vision, ffmpeg",
         Step::Convert(_) | Step::Carry(_) | Step::Generate { .. } => "dolby_vision",
         #[cfg(test)]
         Step::Script { .. } => "script",
@@ -569,43 +497,6 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
     let all: Vec<String> = added.chain(kept).collect();
     if !all.is_empty() {
         lines.push(format!("attachments: {}", all.join(", ")));
-    }
-
-    lines
-}
-
-/// What a Matroska copy sets in Info, in the output's entries and in the
-/// attachments, a line each: `title "Film"`, `track 3: forced on, language
-/// de-AT (ger)`, `attachments: add "cover.png", keep uid 9`
-pub(in crate::ops) fn copy_edit_lines(edits: &CopyEdits) -> Vec<String> {
-    let mut lines = Vec::new();
-    match &edits.title {
-        Edit::Set(title) => lines.push(format!("title {title:?}")),
-        Edit::Clear => lines.push("title removed".to_owned()),
-        Edit::Keep => {}
-    }
-
-    for (place, track) in edits.tracks.iter().enumerate() {
-        let entry = match track {
-            OutputTrack::Kept(track) => &track.entry,
-            OutputTrack::Spliced(track) => &track.entry,
-        };
-        let set = entry_lines(entry);
-        if !set.is_empty() {
-            lines.push(format!("track {}: {}", place + 1, set.join(", ")));
-        }
-    }
-
-    if let Some(attachments) = &edits.attachments {
-        let added = (attachments.added.iter()).map(|added| format!("add {:?}", added.name));
-        let kept = (attachments.kept.iter()).map(|uid| format!("keep uid {uid}"));
-        let all: Vec<String> = added.chain(kept).collect();
-        let listed = if all.is_empty() {
-            "none".to_owned()
-        } else {
-            all.join(", ")
-        };
-        lines.push(format!("attachments: {listed}"));
     }
 
     lines

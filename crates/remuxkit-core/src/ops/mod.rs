@@ -31,6 +31,7 @@ mod gpu_av1_bake_tests;
 #[cfg(test)]
 mod gpu_encode_tests;
 pub(crate) mod graph;
+mod header_edits;
 mod ivf;
 #[cfg(test)]
 mod ivf_order_tests;
@@ -38,6 +39,10 @@ mod ivf_order_tests;
 mod ivf_tests;
 #[cfg(test)]
 mod ivf_vpx_job_tests;
+#[cfg(test)]
+mod made_probes_tests;
+#[cfg(test)]
+mod matroska_conversion_tests;
 #[cfg(test)]
 mod mp4_bake_tests;
 #[cfg(test)]
@@ -62,8 +67,6 @@ mod mp4_move_tests;
 mod mp4_pass_tests;
 pub(crate) mod mux;
 pub use mux::NotForTheMuxer;
-#[cfg(test)]
-mod mux_against_copy_tests;
 mod mux_bakes;
 #[cfg(test)]
 mod mux_bakes_tests;
@@ -84,6 +87,8 @@ pub(crate) use mux_encodes::{
 mod mux_encodes_tests;
 #[cfg(test)]
 mod mux_metadata_read_out_tests;
+#[cfg(test)]
+mod new_file_writer_tests;
 #[cfg(test)]
 mod opus_sync_tests;
 mod patch_gpu_stream;
@@ -140,7 +145,6 @@ pub use remux_refusals::{
     AviPictureRefusal, BareH264Refusal, FileRefusal, IvfRefusal, OggRefusal, PipedFileRefusal,
     PipedTrackRefusal, TrackRefusal,
 };
-pub(crate) mod rewrite;
 pub(crate) mod source_of_encode;
 pub(crate) mod transform;
 mod video_encode_check;
@@ -155,7 +159,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::sync::{Notify, mpsc};
 
 use crate::backends::{Job, ffmpeg};
-use crate::copy;
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
 use crate::fel;
@@ -233,24 +236,18 @@ pub(crate) enum Step {
         ivfs: Vec<dovi::FfmpegIvf>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
-    /// picture, outside the mux and the copy. It writes a bare stream and
-    /// the file of its frames' times. The mux reads both, where it writes
-    /// the output
+    /// picture, outside the mux. It writes a bare stream and the file of its
+    /// frames' times. The mux reads both, where it writes the output
     Bake(Box<fel::bake::Bake>),
-    /// The carry of one encoded track, outside the mux and the copy
+    /// The carry of one encoded track, outside the mux
     Carry(Box<dovi::Carry>),
     /// Writes a GPU encode's patch into one encoded track, outside the mux
-    /// and the copy
     PatchGpuStream(Box<dovi::GpuStreamPass>),
-    /// The Matroska copy of the input. It runs the encodes of the input's
-    /// tracks and converts the frames of a kept track as it writes the
-    /// output
-    Rewrite(Box<copy::Rewrite>),
     /// Writes the new container with remuxkit's own muxer, which may convert
     /// the frames of a track on their way. It runs the encodes of the tracks
     /// it feeds to ffmpeg. It resolves their decoder and encoders when it
-    /// starts, as the copy does. It reads the stream a bake wrote, and
-    /// carries the Dolby Vision and HDR10+ of the baked track into it
+    /// starts. It reads the stream a bake wrote, and carries the Dolby
+    /// Vision and HDR10+ of the baked track into it
     Mux(Box<muxer::Mux>),
     /// Edits the source in place
     EditInPlace(Box<edit_in_place::InPlaceEdit>),
@@ -264,12 +261,9 @@ pub(crate) enum Step {
 pub(crate) enum NewFileWriter {
     /// remuxkit's own muxer
     Muxer,
-    /// The Matroska copy of the input. It writes a job with an encode that
-    /// the muxer leaves
-    Copy,
-    /// Neither the muxer nor the copy writes the job. It holds the first
-    /// thing that keeps the job from the muxer. Validate refuses every such
-    /// job, and `compile` fails on it
+    /// Nothing writes the job. It holds the first thing that keeps the job
+    /// from the muxer. Validate refuses every such job, and `compile` fails
+    /// on it
     Refused(NotForTheMuxer),
 }
 
@@ -284,7 +278,6 @@ pub(crate) fn new_file_writer(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<
 
     let writer = match mux::not_for_the_muxer(spec, probes) {
         None => NewFileWriter::Muxer,
-        Some(_) if rewrite::copies(spec, probes) => NewFileWriter::Copy,
         Some(not_for_the_muxer) => NewFileWriter::Refused(not_for_the_muxer),
     };
 
@@ -292,8 +285,8 @@ pub(crate) fn new_file_writer(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<
 }
 
 /// The steps that realize `spec`, with the files each touches. Fails for a
-/// job whose new file neither the muxer nor the copy writes, with the first
-/// thing that keeps the job from the muxer (`new_file_writer`)
+/// job whose new file the muxer does not write, with the first thing that
+/// keeps the job from the muxer (`new_file_writer`)
 pub(crate) fn compile(
     spec: &RemuxSpec,
     context: &PlanContext,
@@ -308,8 +301,6 @@ pub(crate) fn compile(
 
     let mut graph = Graph::new(anchor);
     let chains = transform::chains(spec, context);
-    let muxing = writer == Some(NewFileWriter::Muxer);
-    let copying = writer == Some(NewFileWriter::Copy);
     let fed = mux_encodes::fed_tracks(spec, probes);
 
     // the extractions first: a cancel during the long read is a clean
@@ -342,22 +333,16 @@ pub(crate) fn compile(
     // each source file with an encoded track gets one ffmpeg step. The
     // step reads the file once, however many of its tracks are encoded. A
     // video that a pass reads and the output does not keep has a scratch
-    // file of its own. When the copy runs, every encoded track is an input
-    // track. The copy runs those encodes itself and gets no ffmpeg step.
-    // The mux runs the encodes of the tracks it feeds, and the step of a
-    // file is left with the picture encodes that are only extracted
-    let sources_with_ffmpeg = if copying {
-        0..0
-    } else {
-        0..spec.extras.len() + 1
-    };
+    // file of its own. The mux runs the encodes of the tracks it feeds, and
+    // the step of a file is left with the picture encodes that are only
+    // extracted
     let tracks_of = |reads: fn(&transform::Chain) -> bool| -> Vec<TrackRef> {
         let chains = chains.iter().filter(|chain| reads(chain));
         chains.map(|chain| chain.track).collect()
     };
     let read_by_a_pass = tracks_of(transform::Chain::reads_its_encode);
     let carried = tracks_of(transform::Chain::carries);
-    let scratches: Vec<encode::Scratch> = sources_with_ffmpeg
+    let scratches: Vec<encode::Scratch> = (0..spec.extras.len() + 1)
         .flat_map(|source| {
             encode::add(
                 &mut graph,
@@ -372,14 +357,11 @@ pub(crate) fn compile(
         .collect();
 
     // the chains' steps, each reading the track out of its source file.
-    // The copy converts or carries the kept tracks, or writes their static
-    // values, as it writes the output. The mux converts the kept tracks as
-    // it writes them, and carries the metadata of a kept track it encodes.
-    // It also reads the metadata out of a kept track that it writes as the
-    // track's file has it
-    let mut rewritten = Vec::new();
+    // The mux converts the kept tracks as it writes them, and carries the
+    // metadata of a kept track it encodes. It also reads the metadata out
+    // of a kept track that it writes as the track's file has it
     let mut converted_by_the_mux = Vec::new();
-    let mut rewritten_by_the_mux = Vec::new();
+    let mut encode_passes = Vec::new();
     let mut baked_for_the_mux = Vec::new();
     for c in &chains {
         let Some(probe) = probes.get(c.track.source) else {
@@ -397,20 +379,15 @@ pub(crate) fn compile(
         // out of the track as it writes it, where its rule takes the track.
         // Any other such chain is a read of its own
         let kept = spec.new_file_keeps(c.track) && c.changes_stream();
-        if copying
-            && kept
-            && let Some(number) = number
-        {
-            rewritten.push(c.rewritten(&mut graph, source, format, number));
-            continue;
-        }
         // a fragmented MP4 file's track is fed by its track_ID
         let fed_number = (probe.video(c.track.id))
             .and_then(|video| mux::number_in_its_file(probe, &video.common))
             .filter(|_| fed.contains(&c.track));
-        if kept && let Some(number) = fed_number {
-            let rewritten = c.rewritten(&mut graph, source, format, number);
-            rewritten_by_the_mux.push((c.track, rewritten));
+        if kept
+            && let Some(number) = fed_number
+            && let Some(pass) = c.encode_pass(&mut graph, source, format, number)
+        {
+            encode_passes.push((c.track, pass));
             continue;
         }
         // the mux reads the stream of a kept bake, which the bake's step
@@ -420,7 +397,7 @@ pub(crate) fn compile(
             continue;
         }
         let read_out = mux::reads_metadata_out_as_it_writes(spec, probes, c.track);
-        if (muxing && kept) || read_out {
+        if kept || read_out {
             let conversion = c.conversion_in_the_output(&mut graph, source, format, number);
             converted_by_the_mux.push((c.track, conversion));
             continue;
@@ -441,14 +418,10 @@ pub(crate) fn compile(
     }
 
     match &spec.destination {
-        Destination::NewFile { path } if muxing => {
-            let (converted, rewritten) = (converted_by_the_mux, rewritten_by_the_mux);
-            let baked = baked_for_the_mux;
-            mux::add(&mut graph, spec, context, converted, rewritten, baked, path);
-        }
-        // the copy writes any other new file (`new_file_writer`)
         Destination::NewFile { path } => {
-            rewrite::add(&mut graph, spec, context, rewritten, path);
+            let (converted, passes) = (converted_by_the_mux, encode_passes);
+            let baked = baked_for_the_mux;
+            mux::add(&mut graph, spec, context, converted, passes, baked, path);
         }
         Destination::InPlace => {
             graph.add(edit_in_place::editing(spec, context));
@@ -500,13 +473,6 @@ impl Step {
             }
             // a pass that writes no stream only writes the metadata files
             Step::Convert(c) if c.output.is_none() => ("extract", "extracting", StepKind::Extract),
-            Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => {
-                ("encode", "encoding", StepKind::Transform)
-            }
-            Step::Rewrite(rewrite) => {
-                let (title, verb) = pass_title(rewrite.injects());
-                (title, verb, StepKind::Transform)
-            }
             Step::Convert(conversion) => {
                 let (title, verb) = pass_title(conversion.injects);
                 (title, verb, StepKind::Transform)
@@ -686,7 +652,6 @@ impl Step {
             } if CodecEncoder::of_step(encoders.iter().copied()).is_some() => {
                 videos.iter().map(|(_, stream)| stream.codec).collect()
             }
-            Step::Rewrite(rewrite) => rewrite.decoded_codecs(),
             Step::Mux(mux) => (mux.encodings())
                 .filter_map(|encoding| Some(encoding.run.decoded?.codec))
                 .collect(),
@@ -723,10 +688,6 @@ impl Step {
                 Ok(local::spawn(move |sink| {
                     dovi::run_generate(&json, &generate, sink)
                 }))
-            }
-            Step::Rewrite(rewrite) => {
-                let (rewrite, tools) = (rewrite.clone(), tools.clone());
-                Ok(local::spawn(move |sink| copy::run(&rewrite, &tools, sink)))
             }
             Step::MeasureHdr10Plus(measurement) => {
                 let (measurement, ffmpeg, decode_on) = (
@@ -849,12 +810,9 @@ pub(crate) struct StepContext<'a> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-
-    use muxkit::OutputTrack;
-
     use std::slice::from_ref;
 
-    use super::graph::{copy_edit_lines, gpu_stream_patch_lines, mapping_lines};
+    use super::graph::{gpu_stream_patch_lines, mapping_lines};
     use super::*;
     use crate::dovi::{rpu_info, write_real_source};
     use crate::job::Verification;
@@ -1202,11 +1160,9 @@ mod tests {
 
     /// The steps in order with their arguments. A conversion reads as its
     /// input, its track and its output, then the metadata files it reads
-    /// and writes. A rewrite reads as its input and output, its tracks with
-    /// the converted ones starred, then its conversions. Each ffmpeg of a
-    /// rewrite then reads as its fed track's number and its arguments. A mux
-    /// reads as its input and output, its lines and its conversions. Each
-    /// ffmpeg of a mux then reads as its fed track and its arguments
+    /// and writes. A mux reads as its input and output, its lines and its
+    /// conversions. Each ffmpeg of a mux then reads as its fed track and its
+    /// arguments
     pub(super) fn render(graph: &Graph) -> String {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
@@ -1285,49 +1241,6 @@ mod tests {
                 Step::Convert(c) => conversion_line(c),
                 Step::Carry(carry) => carry_line(carry),
                 Step::PatchGpuStream(pass) => gpu_stream_pass_line(pass),
-                Step::Rewrite(rewrite) => {
-                    // `2*` is a rewritten track. `2:1` is track 1 of the
-                    // encode of track 2, and `2:1+` a derived track
-                    let tracks: Vec<String> = (rewrite.edits.tracks.iter())
-                        .map(|track| match track {
-                            OutputTrack::Kept(t) if t.rewritten => format!("{}*", t.number),
-                            OutputTrack::Kept(t) => t.number.to_string(),
-                            OutputTrack::Spliced(t) if t.derived => {
-                                format!("{}:{}+", t.from, t.number)
-                            }
-                            OutputTrack::Spliced(t) => format!("{}:{}", t.from, t.number),
-                        })
-                        .collect();
-                    let mut line = format!(
-                        "{} -> {} · tracks {}",
-                        rewrite.input.display(),
-                        rewrite.output.display(),
-                        tracks.join(" ")
-                    );
-                    if rewrite.edits.drop_chapters {
-                        line.push_str(" · no chapters");
-                    }
-                    for edit in copy_edit_lines(&rewrite.edits) {
-                        line.push_str(&format!(" · {edit}"));
-                    }
-                    for c in &rewrite.conversions {
-                        line.push_str(&format!(" · {}", conversion_line(c)));
-                    }
-                    for carry in &rewrite.carries {
-                        line.push_str(&format!(" · carry {}", carry_line(carry)));
-                    }
-                    for e in &rewrite.encodes {
-                        line.push_str(&format!(" · fed {}: {}", e.fed, joined(&e.args)));
-                        if let Some(rewrap) = &e.rewrap {
-                            line.push_str(&format!(" | {}", joined(rewrap)));
-                        }
-                        if let Some(patch) = &e.gpu_stream_patch {
-                            let values = gpu_stream_patch_lines(patch).join(", ");
-                            line.push_str(&format!(" · {values}"));
-                        }
-                    }
-                    line
-                }
                 Step::Generate { json, generate } => {
                     let mut line = format!("{} -> {}", json.display(), generate.path.display());
                     if let Some(level1) = &generate.measured_level1 {
@@ -1653,8 +1566,7 @@ mod tests {
         spec
     }
 
-    /// `film_to_81` with the audio track `audio` encoded to FLAC, a job the
-    /// copy can write
+    /// `film_to_81` with the audio track `audio` encoded to FLAC
     fn film_to_81_beside_an_encode(probe: &MediaInfo, audio: TrackRef) -> RemuxSpec {
         let mut spec = film_to_81(probe);
         spec.transforms.push(encoded(audio, AudioCodec::Flac, None));
@@ -2032,13 +1944,15 @@ mod tests {
         insta::assert_snapshot!("mux-edits", render(&graph));
     }
 
-    /// A job the copy can write converts the video beside an encode. A job
-    /// that breaks one of the copy's conditions is the mux's all the same,
+    /// A job of a Matroska input's numbered tracks converts the video beside
+    /// an encode in one step of the mux. A WebM output, a track without a
+    /// UID, two tracks with one UID, a sync, an extraction of the converted
+    /// track and an encoded track's sync are each the mux's all the same,
     /// one step that converts and encodes. A job that drops the converted
     /// track and extracts its RPUs leaves the encode with the mux, and the
     /// RPUs with a pass of their own
     #[test]
-    fn each_shape_the_copy_refuses_is_the_muxs_where_the_muxer_reads_its_files() {
+    fn each_shape_of_a_conversion_beside_an_encode_is_the_muxs() {
         let probe = film();
         let changed = |change: &dyn Fn(&mut MediaInfo)| {
             let mut probe = film();
@@ -2068,7 +1982,7 @@ mod tests {
 
         let cases = [
             (
-                "a job the copy can write",
+                "a Matroska input's numbered tracks",
                 beside_an_encode(&probe),
                 plan_context(&probe),
             ),
@@ -2128,6 +2042,6 @@ mod tests {
                 .collect();
             out.push_str(&format!("{reason}: {}\n", steps.join(", ")));
         }
-        insta::assert_snapshot!("mux-shapes-the-copy-refuses", out);
+        insta::assert_snapshot!("mux-shapes-beside-an-encode", out);
     }
 }

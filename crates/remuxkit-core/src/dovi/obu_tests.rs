@@ -768,9 +768,10 @@ fn an_av1c_loses_its_rpu_and_its_hdr10plus_alone() {
     let failed = av1c_without_dynamic_metadata(&[1, 2]);
     assert!(failed.is_err(), "got: {failed:?}");
 
-    // a copy gets the same av1C, and a message that names the track
-    assert_eq!(copied_av1c(3, &muxed), stripped);
-    let message = copied_av1c(3, &[1, 2]).unwrap_err();
+    // a converted track gets the same av1C, and a message that names the
+    // track
+    assert_eq!(converted_av1c(3, &muxed), stripped);
+    let message = converted_av1c(3, &[1, 2]).unwrap_err();
     let start = "the av1C of track 3 cannot be read: ";
     assert!(message.starts_with(start), "got: {message}");
 }

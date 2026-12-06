@@ -3,8 +3,7 @@ mod debug;
 
 #[cfg(test)]
 pub(super) use debug::{
-    copy_edit_lines, engine, gpu_stream_patch_lines, in_place_edit_lines, mapping_lines, mux_lines,
-    step_label,
+    engine, gpu_stream_patch_lines, in_place_edit_lines, mapping_lines, mux_lines, step_label,
 };
 
 use std::collections::BTreeSet;

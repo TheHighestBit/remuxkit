@@ -19,7 +19,7 @@ pub(crate) struct CarriedFrame<B> {
     /// The time of its source frame, in nanoseconds
     pub(crate) source_time: u64,
     pub(crate) frame: FrameBuf,
-    /// What the copy gave with the returned frame
+    /// What the mux gave with the returned frame
     pub(crate) block: B,
 }
 
@@ -93,17 +93,16 @@ struct WaitingFrame<B> {
     block: B,
 }
 
-/// The carry of one track inside the mux or a Matroska copy. Either gives
-/// it each frame the track's encode is fed, and each frame the encode
-/// returns. It gives back each returned frame with the metadata and the
-/// time of its source frame.
+/// The carry of one track inside the mux. The mux gives it each frame the
+/// track's encode is fed, and each frame the encode returns. It gives back
+/// each returned frame with the metadata and the time of its source frame.
 ///
 /// A pass that writes a metadata file into HEVC source frames knows a
 /// frame's metadata once the next keyframe has come. A frame the encode
 /// returns before that waits here. An AV1 source frame is its own display
 /// frame, so its metadata is known as it comes. The frames leave in the
 /// order the encode returned them
-pub(crate) struct SplicedCarry<B> {
+pub(crate) struct CarryInTheMux<B> {
     carrying: Carrying,
     /// The codec of the source track
     source_codec: VideoCodec,
@@ -118,11 +117,11 @@ pub(crate) struct SplicedCarry<B> {
     waiting: VecDeque<WaitingFrame<B>>,
 }
 
-impl<B> SplicedCarry<B> {
+impl<B> CarryInTheMux<B> {
     /// Starts `carry`. The metadata files it writes into the frames are
-    /// read here, before the copy creates its output
-    pub(crate) fn begin(carry: &Carry) -> Result<SplicedCarry<B>, Failure> {
-        Ok(SplicedCarry {
+    /// read here, before the mux creates its output
+    pub(crate) fn begin(carry: &Carry) -> Result<CarryInTheMux<B>, Failure> {
+        Ok(CarryInTheMux {
             carrying: Carrying::begin(carry, SourceTimeCount::Matroska)?,
             source_codec: carry.source_codec,
             source: None,
@@ -130,11 +129,6 @@ impl<B> SplicedCarry<B> {
             encoded: None,
             waiting: VecDeque::new(),
         })
-    }
-
-    /// Whether the source track's CodecPrivate has been given
-    pub(crate) fn has_source_codec_private(&self) -> bool {
-        self.source.is_some()
     }
 
     /// Takes `codec_private`, the CodecPrivate of the source track. An hvcC
@@ -268,10 +262,10 @@ impl<B> SplicedCarry<B> {
     }
 }
 
-/// The writing of a patch into one encoded track inside a Matroska copy.
+/// The writing of a patch into one encoded track inside the mux.
 /// The track's encode carries nothing dynamic. Each frame the encode
 /// returns is rewritten as it comes
-pub(crate) struct SplicedGpuStreamPatch {
+pub(crate) struct GpuStreamPatchInTheMux {
     frames: PatchedFrames,
 }
 
@@ -295,9 +289,9 @@ enum PatchedFrames {
     },
 }
 
-impl SplicedGpuStreamPatch {
+impl GpuStreamPatchInTheMux {
     /// The writing of `patch` into an encoded track of `codec`
-    pub(crate) fn new(patch: GpuStreamPatch, codec: VideoCodec) -> SplicedGpuStreamPatch {
+    pub(crate) fn new(patch: GpuStreamPatch, codec: VideoCodec) -> GpuStreamPatchInTheMux {
         let frames = match codec {
             VideoCodec::Hevc => PatchedFrames::Hevc {
                 patch: UnitPatch::of(patch),
@@ -309,7 +303,7 @@ impl SplicedGpuStreamPatch {
             },
         };
 
-        SplicedGpuStreamPatch { frames }
+        GpuStreamPatchInTheMux { frames }
     }
 
     /// Takes `codec_private`, the CodecPrivate of the encoded track. An

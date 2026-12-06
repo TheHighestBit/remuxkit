@@ -1,9 +1,8 @@
-//! The pass that a Matroska copy and the mux drive over the frames of a
-//! converted track. A pass that writes metadata files into HEVC frames
-//! gives each frame the entry of its place in display order, so it holds
-//! the frames since the last IRAP access unit until their places are
-//! known. The entries a test expects are worked out by hand from the
-//! frames' times
+//! The pass that the mux drives over the frames of a converted track. A
+//! pass that writes metadata files into HEVC frames gives each frame the
+//! entry of its place in display order, so it holds the frames since the
+//! last IRAP access unit until their places are known. The entries a test
+//! expects are worked out by hand from the frames' times
 
 use std::path::Path;
 

@@ -13,7 +13,7 @@ use super::encoded::{carry_failed, with_short_clusters};
 use super::reading::{ReadBy, Reader, Reading, reader_of};
 use super::{Mux, MuxError};
 use crate::backends::ffmpeg::fed_encode::{EncodeRun, FedEncode, StepCoders, run_on_coders};
-use crate::dovi::{Carry, Failure, SplicedCarry};
+use crate::dovi::{Carry, CarryInTheMux, Failure};
 use crate::tools::ToolProgram;
 use crate::watched::Watch;
 
@@ -48,7 +48,7 @@ pub(super) struct FedState {
     pub(super) waiting_since_fed: u64,
     /// The carry of the fed track's metadata into the encoded frames. It
     /// takes each fed frame as it is fed
-    pub(super) carry: Option<SplicedCarry<PacketBuf>>,
+    pub(super) carry: Option<CarryInTheMux<PacketBuf>>,
     /// The failure of the carry with a fed frame. The encode's reader
     /// gives it
     pub(super) carry_failed: Option<Failure>,
@@ -61,7 +61,7 @@ impl FedState {
     /// carries the fed track's metadata
     pub(super) fn new(
         feed: PacketFeed<BufWriter<ChildStdin>>,
-        carry: Option<SplicedCarry<PacketBuf>>,
+        carry: Option<CarryInTheMux<PacketBuf>>,
     ) -> FedState {
         FedState {
             feed: Some(feed),
@@ -71,7 +71,7 @@ impl FedState {
 
     /// The state of a track fed to `carry` alone, which carries its
     /// metadata into a stream on disk
-    pub(super) fn without_ffmpeg(carry: Option<SplicedCarry<PacketBuf>>) -> FedState {
+    pub(super) fn without_ffmpeg(carry: Option<CarryInTheMux<PacketBuf>>) -> FedState {
         FedState {
             feed: None,
             stopped: false,
@@ -296,15 +296,15 @@ pub(super) fn start_encodes(
 pub(super) fn begun_carry(
     carry: &Carry,
     fed: &TrackEntry,
-) -> Result<SplicedCarry<PacketBuf>, MuxError> {
-    let mut spliced = SplicedCarry::begin(carry).map_err(carry_failed)?;
+) -> Result<CarryInTheMux<PacketBuf>, MuxError> {
+    let mut in_the_mux = CarryInTheMux::begin(carry).map_err(carry_failed)?;
     if let Some(codec_private) = fed.codec_private() {
-        spliced
+        in_the_mux
             .source_codec_private(codec_private)
             .map_err(carry_failed)?;
     }
 
-    Ok(spliced)
+    Ok(in_the_mux)
 }
 
 /// Whether the output keeps track `number` of the read `read` of a file as
@@ -316,9 +316,9 @@ pub(super) fn kept_as_read(job: &Mux, read: (usize, ReadBy), number: u64) -> boo
 }
 
 /// The entry of track `number` of `file`, and the ticks its feed counts in.
-/// A Matroska file's track is fed at its file's ticks, as the copy feeds it:
-/// ffmpeg times the frames of sound by the ticks of its input. A track of
-/// another file is fed at 1 ns, as its reader times it
+/// A Matroska file's track is fed at its file's ticks: ffmpeg times the
+/// frames of sound by the ticks of its input. A track of another file is
+/// fed at 1 ns, as its reader times it
 pub(super) fn fed_entry(
     file: &Reading<'_, '_, '_>,
     number: u64,

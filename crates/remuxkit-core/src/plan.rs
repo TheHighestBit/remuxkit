@@ -320,8 +320,8 @@ impl JobSteps {
 }
 
 /// Always produces a plan: an invalid spec still has changes worth showing
-/// beside its errors. A job whose new file neither the muxer nor the copy
-/// writes has no steps. Validate refuses such a job
+/// beside its errors. A job whose new file the muxer does not write has no
+/// steps. Validate refuses such a job
 pub fn plan(spec: &RemuxSpec, context: &PlanContext) -> Plan {
     let graph = compile(spec, context, anchor(spec));
     // Note that this will stat the output path

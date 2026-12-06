@@ -272,7 +272,7 @@ impl Tags {
     pub fn retain_tracks(&mut self, kept: &[u64]) -> Result<(), Error> {
         let kept: HashSet<u64> = kept.iter().copied().collect();
 
-        self.without(&TagEdits::without_statistics(&kept, false, None))
+        self.without(&TagEdits::new(&kept, false, None))
     }
 
     /// Removes each TagEditionUID and each TagChapterUID, for a file
@@ -280,7 +280,7 @@ impl Tags {
     pub fn remove_chapter_targets(&mut self) -> Result<(), Error> {
         let every_track = named_tracks(&self.data)?;
 
-        self.without(&TagEdits::without_statistics(&every_track, true, None))
+        self.without(&TagEdits::new(&every_track, true, None))
     }
 
     /// Removes each TagAttachmentUID that is not in `kept`. A Tag that
@@ -289,11 +289,7 @@ impl Tags {
         let every_track = named_tracks(&self.data)?;
         let kept: HashSet<u64> = kept.iter().copied().collect();
 
-        self.without(&TagEdits::without_statistics(
-            &every_track,
-            false,
-            Some(&kept),
-        ))
+        self.without(&TagEdits::new(&every_track, false, Some(&kept)))
     }
 
     /// The name and the string of each SimpleTag of the Tags that name

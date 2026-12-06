@@ -127,8 +127,8 @@ fn assert_cropped_rpus(source: &DynamicHdrAv1Source, file: &Path) {
 
 /// The synthetic AV1 source sits beside a tone that is synced. The mux
 /// converts the track's frames as it writes them, and makes the sync. The
-/// track's metadata changes as in the copy: the RPUs removed, an L5 edit,
-/// HDR10+ dropped. Each job verifies clean. The video's blocks keep their
+/// track's metadata changes: the RPUs removed, an L5 edit, HDR10+
+/// dropped. Each job verifies clean. The video's blocks keep their
 /// times, and the tone starts later
 #[tokio::test]
 async fn each_change_of_an_av1_track_beside_a_synced_tone_verifies_clean() {
@@ -428,12 +428,12 @@ pub(super) fn plan_of(spec: &RemuxSpec, probes: &MediaInfo) -> String {
     render(&compile(spec, &plan_context(probes), graph::anchor(spec)).unwrap())
 }
 
-/// The plans of a change of an AV1 track that the copy does not write: with
-/// a sync, the mux converts the track as it writes it. The mux writes a
-/// plain remux of an IVF file where the probe read a sequence header in
-/// its first frame. IVF into IVF is one pass
+/// The plans of a change of an AV1 track with a sync: the mux converts the
+/// track as it writes it. The mux writes a plain remux of an IVF file where
+/// the probe read a sequence header in its first frame. IVF into IVF is one
+/// pass
 #[test]
-fn the_plans_of_av1_conversions_outside_the_copy() {
+fn the_plans_of_av1_conversions_with_a_sync_and_of_ivf() {
     let green = green_mile_in_av1();
     let mut synced = converting_spec(&green, Path::new("in.mkv"), Path::new("out.mkv"), level5());
     synced.transforms.push(tone_synced());

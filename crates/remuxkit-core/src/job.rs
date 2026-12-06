@@ -84,7 +84,7 @@ pub enum JobError {
     #[error("the edit in place could not read or write a file")]
     EditInPlaceIo(#[source] std::io::Error),
 
-    /// A copy that only encodes could not read or write one of its files
+    /// An encode could not read or write one of its files
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
 

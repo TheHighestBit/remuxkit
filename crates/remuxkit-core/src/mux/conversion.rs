@@ -8,7 +8,7 @@ use muxkit::{Additions, FrameBuf, Frames, Packet, PacketBuf, TrackEntry, id};
 use super::feed::Feeds;
 use super::queue::{Lanes, Spare};
 use super::{Mux, MuxError, MuxedTrack, Reading, of_source};
-use crate::dovi::{Conversion, Converting, Failure, copied_av1c};
+use crate::dovi::{Conversion, Converting, Failure, converted_av1c};
 use crate::spec::VideoCodec;
 
 /// The BlockAddID and the BlockAddIDType of ITU-T T.35 metadata, HDR10+
@@ -153,7 +153,6 @@ impl ConversionStage {
             entry.codec_private(),
         );
         let converting = converting.map_err(failed)?;
-        let converting = converting.writing_damaged_frames_unconverted();
         let converted = converted_entry(entry, track.number, conversion)?;
         self.tracks.push(ConvertedTrack {
             number: track.number,
@@ -495,7 +494,7 @@ impl ConversionStage {
 
     /// Ends the pass of each converted track, and gives the frames each
     /// still held to their packets. The warnings of each pass are kept for
-    /// `finish`. A pass that was given no frame fails, as the copy's does
+    /// `finish`. A pass that was given no frame fails
     fn end_passes(&mut self) -> Result<(), MuxError> {
         self.ended = true;
         let ConversionStage {
@@ -721,10 +720,9 @@ fn mapping_type(mapping: &[u8]) -> Result<Option<u64>, MuxError> {
 /// `conversion` makes of it. The mappings of the BlockAddIDTypes the
 /// conversion removes go. Its mappings come after the entry's fields. An
 /// AV1 track's av1C loses the RPU and the HDR10+ metadata the frames now
-/// hold (`Conversion::av1c_edit`). They are the edits a Matroska copy makes
-/// of a converted track's entry (`KeptTrack`). The copy also sets the
-/// conversion's MaxBlockAdditionID. The muxer states the highest BlockAddID
-/// of the blocks it writes in its place (RFC 9559, 5.1.4.1.16)
+/// hold (`Conversion::strips_av1c`). The conversion's MaxBlockAdditionID is
+/// not written. The muxer states the highest BlockAddID of the blocks it
+/// writes in its place (RFC 9559, 5.1.4.1.16)
 fn converted_entry(
     entry: &TrackEntry,
     number: u64,
@@ -742,7 +740,7 @@ fn converted_entry(
         match field.header.id {
             id::BLOCK_ADDITION_MAPPING if removed(field.data)? => {}
             id::CODEC_PRIVATE if av1 && conversion.strips_av1c() => {
-                let av1c = copied_av1c(number, field.data).map_err(MuxError::Failed)?;
+                let av1c = converted_av1c(number, field.data).map_err(MuxError::Failed)?;
                 write_element(&mut data, id::CODEC_PRIVATE, &av1c);
             }
             _ => data.extend_from_slice(field.bytes),

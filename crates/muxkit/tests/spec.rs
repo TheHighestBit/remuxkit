@@ -31,17 +31,16 @@ mod statistics_tags;
 mod webm;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use muxkit::copy::{Caller, Copier, CopyEdits};
 use muxkit::testing::{
     Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head, tag,
     track_entry,
 };
 use muxkit::{
-    AddedAttachment, AttachmentChanges, DeletedAttachment, Edit, Encoded, EncodedStream,
-    EntryEdits, InPlaceEdits, KeptTrack, Language, OneTrackMatroska, OutputTrack, SplicedTrack,
-    TrackEdit, TrackFlag, edit_in_place, write_feed_frame, write_feed_start,
+    AddedAttachment, AttachmentChanges, DeletedAttachment, Edit, EntryEdits, InPlaceEdits,
+    Language, OneTrackMatroska, TrackEdit, TrackFlag, edit_in_place, write_feed_frame,
+    write_feed_start,
 };
 use oracle::{Block, Document};
 
@@ -83,16 +82,6 @@ const VOID: u32 = 0xEC;
 fn media_type(_: &Path, _: &[u8]) -> &'static str {
     "image/png"
 }
-
-fn same_codec_private(_: u64, private: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(private.to_vec())
-}
-
-const CALLER: Caller<'static> = Caller {
-    app: "spec tests 1.0",
-    media_type,
-    codec_private: same_codec_private,
-};
 
 fn text(id: u32, value: &str) -> Element {
     Element::Data(id, value.as_bytes().to_vec())
@@ -270,21 +259,6 @@ fn decoded(blocks: &[Block], track: u64) -> Vec<(i64, bool, Vec<u8>)> {
         .collect()
 }
 
-fn kept(number: u64, uid: u64, rewritten: bool) -> OutputTrack {
-    OutputTrack::Kept(KeptTrack {
-        number,
-        uid,
-        rewritten,
-        ..Default::default()
-    })
-}
-
-fn paths(dir: &tempfile::TempDir, input: &[u8]) -> (PathBuf, PathBuf) {
-    let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
-    fs::write(&from, input).unwrap();
-    (from, to)
-}
-
 #[test]
 fn the_files_these_tests_start_from_are_valid() {
     valid(&source());
@@ -294,55 +268,6 @@ fn the_files_these_tests_start_from_are_valid() {
         matroska,
     ));
     valid(&file_with(None, Vec::new(), unsized_segment));
-}
-
-/// The output of a copy is a valid Matroska file, and each track decodes
-/// to the frames it was given, at the times of the source
-#[test]
-fn a_copy_with_replaced_frames_is_a_valid_file_of_the_same_blocks() {
-    let input = source();
-    let dir = tempfile::tempdir().unwrap();
-    let (from, to) = paths(&dir, &input);
-    let edits = CopyEdits {
-        tracks: vec![kept(1, 101, true), kept(2, 102, false)],
-        title: Edit::Set("A title".to_owned()),
-        ..Default::default()
-    };
-
-    let mut copier = Copier::open(&from, &to, edits, &CALLER).unwrap();
-    while let Some(block) = copier.next().unwrap() {
-        let (track, decoded) = (block.track, block.decoded);
-        // one frame shrinks, the others grow
-        let frame = match decoded {
-            1 => b"v".to_vec(),
-            _ => [block.frame, &[0xAB; 300]].concat(),
-        };
-        copier.replace(track, decoded, frame).unwrap();
-    }
-    assert_eq!(copier.finish().unwrap(), Vec::<String>::new());
-
-    let output = fs::read(&to).unwrap();
-    let document = valid(&output);
-    let (before, after) = (Document::read(&input).blocks(), document.blocks());
-    assert_eq!(decoded(&after, 2), decoded(&before, 2));
-    let video: Vec<_> = (decoded(&before, 1).into_iter().enumerate())
-        .map(|(n, (time, keyframe, frame))| match n {
-            1 => (time, keyframe, b"v".to_vec()),
-            _ => (time, keyframe, [&frame[..], &[0xAB; 300]].concat()),
-        })
-        .collect();
-    assert_eq!(decoded(&after, 1), video);
-    let info = document.first("Info").unwrap();
-    assert_eq!(info.text_of("Title", &output).as_deref(), Some("A title"));
-    // RFC 9559 22.1: each keyframe of a video track SHOULD have a CuePoint
-    let cues = document
-        .first("Cues")
-        .expect("RFC 9559 22.1: a file SHOULD have Cues");
-    let times: Vec<u64> = cues
-        .all("CuePoint")
-        .filter_map(|p| p.uint_of("CueTime", &output))
-        .collect();
-    assert_eq!(times, [0, 1000]);
 }
 
 /// RFC 9559 5.1.2.13 and 5.1.2.14 make MuxingApp and WritingApp mandatory,
@@ -356,51 +281,6 @@ fn assert_names_its_apps(document: &Document, caller: &str) {
         info.text_of("WritingApp", document.file).as_deref(),
         Some(caller)
     );
-}
-
-/// The feed of a track is a valid Matroska stream of that one track, with
-/// the source's frames at the source's times, and it names its apps
-#[test]
-fn the_feed_of_a_track_is_a_valid_stream_of_its_blocks() {
-    let input = source();
-    let dir = tempfile::tempdir().unwrap();
-    let (from, to) = paths(&dir, &input);
-    let edits = CopyEdits {
-        tracks: vec![kept(1, 101, false), kept(2, 102, false)],
-        fed: vec![2],
-        ..Default::default()
-    };
-
-    let mut copier = Copier::open(&from, &to, edits, &CALLER).unwrap();
-    assert_eq!(copier.next().unwrap(), None);
-    let parts = copier.take_feed_parts();
-    assert!(parts.iter().all(|part| part.from == 2));
-    let feed: Vec<u8> = parts.into_iter().flat_map(|part| part.bytes).collect();
-    copier.finish().unwrap();
-
-    let document = valid(&feed);
-    assert!(
-        document.segment.unknown_size,
-        "a stream's Segment is not sized (RFC 8794 6.2)"
-    );
-    assert_names_its_apps(&document, CALLER.app);
-    let entries: Vec<_> = document
-        .first("Tracks")
-        .unwrap()
-        .all("TrackEntry")
-        .collect();
-    assert_eq!(entries.len(), 1);
-    let number = entries[0].uint_of("TrackNumber", &feed).unwrap();
-    assert_eq!(
-        entries[0].text_of("CodecID", &feed).as_deref(),
-        Some("A_AC3")
-    );
-    let blocks = document.blocks();
-    assert_eq!(
-        decoded(&blocks, number),
-        decoded(&Document::read(&input).blocks(), 2)
-    );
-    assert_eq!(decoded(&blocks, number).len(), blocks.len());
 }
 
 /// A feed written frame by frame, by a caller that holds the frames, is a
@@ -462,143 +342,6 @@ fn a_file_of_one_track_is_a_valid_file_of_its_frames() {
             (41_708_333, false, b"frame 1".to_vec())
         ]
     );
-}
-
-/// An encoded stream as an encoder writes one to a pipe: a Segment and
-/// clusters of unknown size, one track numbered 1
-fn encoded_stream(entry: Element, clusters: Vec<Vec<Element>>, sized: bool) -> Vec<u8> {
-    let mut segment = vec![info(None), Element::Master(TRACKS, vec![entry])];
-    for (n, blocks) in clusters.into_iter().enumerate() {
-        let mut fields = vec![Element::uint(0xE7, n as u64 * 1000)];
-        fields.extend(blocks);
-        segment.push(match sized {
-            true => Element::Master(CLUSTER, fields),
-            false => Element::Unsized(CLUSTER, fields),
-        });
-    }
-    let stream = unsized_segment(segment);
-    valid(&stream);
-    stream
-}
-
-/// Gives `copier` the encoded stream of source track `from`
-fn splice(copier: &mut Copier, from: u64, stream: &[u8]) {
-    let mut stream = EncodedStream::open(stream).unwrap();
-    while let Some(found) = stream.next().unwrap() {
-        match found {
-            Encoded::Entry { number, data } => {
-                copier.take_encoded_entry(from, number, &data).unwrap()
-            }
-            Encoded::Block(block) => copier.splice(from, block).unwrap(),
-        }
-    }
-    copier.note_encode_ended(from).unwrap();
-}
-
-/// Encoded streams take the place of both tracks. The video has B-frames,
-/// so its blocks are not in the order of their times
-#[test]
-fn spliced_streams_give_a_valid_file_of_their_blocks_in_their_order() {
-    let input = source();
-    let dir = tempfile::tempdir().unwrap();
-    let (from, to) = paths(&dir, &input);
-    let video = encoded_stream(
-        entry(1, 7, 1, "V_MPEGH/ISO/HEVC", Vec::new()),
-        vec![
-            vec![
-                frame(1, 0, true, b"I 0"),
-                frame(1, 120, false, b"P 120"),
-                frame(1, 40, false, b"B 40"),
-                frame(1, 80, false, b"B 80"),
-            ],
-            vec![
-                frame(1, 0, true, b"I 1000"),
-                frame(1, 120, false, b"P 1120"),
-                frame(1, 40, false, b"B 1040"),
-                frame(1, 80, false, b"B 1080"),
-            ],
-        ],
-        true,
-    );
-    let audio = encoded_stream(
-        entry(1, 8, 2, "A_AAC", Vec::new()),
-        vec![
-            vec![frame(1, 0, true, b"aac 0"), frame(1, 21, true, b"aac 21")],
-            vec![frame(1, 3, true, b"aac 1003")],
-        ],
-        true,
-    );
-    let spliced = |from: u64, uid: u64| {
-        OutputTrack::Spliced(SplicedTrack {
-            from,
-            number: 1,
-            uid: Some(uid),
-            ..Default::default()
-        })
-    };
-    let edits = CopyEdits {
-        tracks: vec![spliced(1, 101), spliced(2, 102)],
-        ..Default::default()
-    };
-
-    let mut copier = Copier::open(&from, &to, edits, &CALLER).unwrap();
-    assert_eq!(copier.next().unwrap(), None);
-    splice(&mut copier, 1, &video);
-    splice(&mut copier, 2, &audio);
-    assert_eq!(copier.finish().unwrap(), Vec::<String>::new());
-
-    let output = fs::read(&to).unwrap();
-    let document = valid(&output);
-    let blocks = document.blocks();
-    // a decoder needs the blocks of a track in the order the encoder wrote
-    // them, each at its time
-    assert_eq!(
-        decoded(&blocks, 1),
-        decoded(&Document::read(&video).blocks(), 1)
-    );
-    assert_eq!(
-        decoded(&blocks, 2),
-        decoded(&Document::read(&audio).blocks(), 1)
-    );
-    assert_eq!(blocks.len(), 11);
-
-    // the entries keep the number and the UID of the tracks they replace,
-    // and name the codecs of the streams
-    let entries: Vec<_> = document
-        .first("Tracks")
-        .unwrap()
-        .all("TrackEntry")
-        .collect();
-    let read = |n: usize, name: &str| entries[n].uint_of(name, &output).unwrap();
-    assert_eq!((read(0, "TrackNumber"), read(0, "TrackUID")), (1, 101));
-    assert_eq!((read(1, "TrackNumber"), read(1, "TrackUID")), (2, 102));
-    assert_eq!(
-        entries[0].text_of("CodecID", &output).as_deref(),
-        Some("V_MPEGH/ISO/HEVC")
-    );
-    assert_eq!(
-        entries[1].text_of("CodecID", &output).as_deref(),
-        Some("A_AAC")
-    );
-    assert_eq!(
-        entries[1].text_of("Name", &output).as_deref(),
-        Some("Stereo")
-    );
-
-    // RFC 9559 22.1: each keyframe of a video track SHOULD have a CuePoint,
-    // and a frame that is no keyframe is not to have one
-    let cues = document.first("Cues").unwrap();
-    let mut cued = Vec::new();
-    for point in cues.all("CuePoint") {
-        for positions in point.all("CueTrackPositions") {
-            cued.push((
-                point.uint_of("CueTime", &output).unwrap(),
-                positions.uint_of("CueTrack", &output).unwrap(),
-            ));
-        }
-    }
-    cued.retain(|(_, track)| *track == 1);
-    assert_eq!(cued, [(0, 1), (1000, 1)]);
 }
 
 fn attachments() -> Element {
@@ -882,118 +625,6 @@ fn an_edit_to_masters_with_crc_32s_leaves_each_crc_32_true() {
     assert!(with_crc.count() >= 2, "the masters keep their CRC-32s");
 }
 
-/// The statistics tags are no part of RFC 9559. mkvmerge defines them: the
-/// frames and the bytes of the track, the time from its first block to the
-/// end of its last, and the bits a second over that time
-#[test]
-fn the_statistics_of_a_rewritten_track_count_its_blocks() {
-    // the source's statistics of the track are stale
-    let stale = [
-        ("BPS", "1"),
-        ("DURATION", "00:00:00.001000000"),
-        ("NUMBER_OF_FRAMES", "1"),
-        ("NUMBER_OF_BYTES", "1"),
-    ];
-    let statistics = Element::Master(
-        TAGS,
-        vec![tag(vec![Element::uint(TAG_TRACK_UID, 102)], &stale)],
-    );
-    let input = file_with(None, vec![statistics], matroska);
-    let dir = tempfile::tempdir().unwrap();
-    let (from, to) = paths(&dir, &input);
-    let edits = CopyEdits {
-        tracks: vec![kept(1, 101, false), kept(2, 102, true)],
-        ..Default::default()
-    };
-    let mut copier = Copier::open(&from, &to, edits, &CALLER).unwrap();
-    while let Some(block) = copier.next().unwrap() {
-        let (track, decoded, frame) = (block.track, block.decoded, block.frame.to_vec());
-        copier.replace(track, decoded, frame).unwrap();
-    }
-    copier.finish().unwrap();
-
-    let output = fs::read(&to).unwrap();
-    let document = valid(&output);
-    let audio: Vec<Block> = document
-        .blocks()
-        .into_iter()
-        .filter(|b| b.track == 2)
-        .collect();
-    let bytes: usize = audio.iter().map(|block| block.payload.len()).sum();
-    // the last block is in a BlockGroup with a BlockDuration of 32 ms
-    let ends = audio
-        .iter()
-        .map(|b| b.time + b.duration.unwrap_or(0) as i64)
-        .max()
-        .unwrap();
-    let millis = (ends - audio[0].time) as usize;
-
-    let tags = document.first("Tags").unwrap();
-    let of_track = tags.all("Tag").find(|tag| {
-        tag.child("Targets")
-            .and_then(|targets| targets.uint_of("TagTrackUID", &output))
-            == Some(102)
-            && tag
-                .all("SimpleTag")
-                .any(|simple| simple.text_of("TagName", &output).as_deref() == Some("BPS"))
-    });
-    let value = |name: &str| {
-        let mut simple = of_track.unwrap().all("SimpleTag");
-        let found =
-            simple.find(|simple| simple.text_of("TagName", &output).as_deref() == Some(name));
-        found.unwrap().text_of("TagString", &output).unwrap()
-    };
-    assert_eq!(value("NUMBER_OF_FRAMES"), audio.len().to_string());
-    assert_eq!(value("NUMBER_OF_BYTES"), bytes.to_string());
-    assert_eq!(
-        value("DURATION"),
-        format!("00:00:01.{:03}000000", millis - 1000)
-    );
-    assert_eq!(value("BPS"), (bytes * 8 * 1000 / millis).to_string());
-}
-
-/// A copy leaves room for a title and a track name of 500 bytes each, so
-/// an edit of them moves nothing and the file keeps its length. No clause
-/// asks for the room. It is this crate's choice, as it is mkvmerge's
-#[test]
-fn a_copy_leaves_room_for_an_edit_of_its_title_and_a_name() {
-    let input = source();
-    let dir = tempfile::tempdir().unwrap();
-    let (from, to) = paths(&dir, &input);
-    let edits = CopyEdits {
-        tracks: vec![kept(1, 101, false), kept(2, 102, false)],
-        ..Default::default()
-    };
-    let mut copier = Copier::open(&from, &to, edits, &CALLER).unwrap();
-    assert_eq!(copier.next().unwrap(), None);
-    copier.finish().unwrap();
-    let copy = fs::read(&to).unwrap();
-    let before = valid(&copy);
-
-    let edits = InPlaceEdits {
-        title: Edit::Set("n".repeat(500)),
-        tracks: vec![track_edit(
-            1,
-            EntryEdits {
-                name: Edit::Set("n".repeat(500)),
-                ..EntryEdits::default()
-            },
-        )],
-        ..InPlaceEdits::default()
-    };
-    let output = edited(&copy, &edits);
-    let after = valid(&output);
-    assert_eq!(output.len(), copy.len());
-    // Info and Tracks are still ahead of the first Cluster
-    let first_cluster = after.first("Cluster").unwrap().at;
-    assert!(after.first("Info").unwrap().at < first_cluster);
-    assert!(after.first("Tracks").unwrap().at < first_cluster);
-    assert_eq!(
-        after.first("Cluster").unwrap().at,
-        before.first("Cluster").unwrap().at
-    );
-}
-
 /// The file in a document of Matroska version 2, which holds no element of
 /// a later version
 fn version_2(elements: Vec<Element>) -> Vec<u8> {
@@ -1061,30 +692,6 @@ fn an_edit_that_writes_an_element_of_version_4_raises_the_doc_type_version() {
         valid(&output).ebml.uint_of("DocTypeVersion", &output),
         Some(2)
     );
-}
-
-/// The same rule for a copy: it writes CueRelativePosition, of version 4
-/// (RFC 9559 5.1.5.1.2.3), into a file that came as version 2
-#[test]
-fn a_copy_of_a_version_2_file_declares_the_version_of_what_it_writes() {
-    let input = file_with(None, Vec::new(), version_2);
-    let dir = tempfile::tempdir().unwrap();
-    let (from, to) = paths(&dir, &input);
-    let mut audio = KeptTrack {
-        number: 2,
-        uid: 102,
-        ..Default::default()
-    };
-    audio.entry.flags = [(TrackFlag::Commentary, true)].into();
-    let edits = CopyEdits {
-        tracks: vec![kept(1, 101, false), OutputTrack::Kept(audio)],
-        ..Default::default()
-    };
-    let mut copier = Copier::open(&from, &to, edits, &CALLER).unwrap();
-    assert_eq!(copier.next().unwrap(), None);
-    copier.finish().unwrap();
-    let output = fs::read(&to).unwrap();
-    valid(&output);
 }
 
 /// A file whose Info, Tracks, Attachments, Chapters and Tags each start

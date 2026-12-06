@@ -118,9 +118,9 @@ impl TrackEntry {
         }
     }
 
-    /// Makes `edits` in the entry, as the copy and the edit in place make
-    /// them. Each field they set takes the place of the entry's own, at
-    /// the entry's end, and a name they clear goes
+    /// Makes `edits` in the entry, as the edit in place makes them. Each
+    /// field they set takes the place of the entry's own, at the entry's
+    /// end, and a name they clear goes
     fn edit(&mut self, edits: &EntryEdits) {
         let header = Header::new(id::TRACK_ENTRY, 0);
         let mut body = Vec::new();

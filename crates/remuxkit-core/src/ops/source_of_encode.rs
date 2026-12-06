@@ -59,8 +59,8 @@ fn described_source<'a>(
     }
 
     match level6_static_values(intents, source, container, into_webm) {
-        // the track header keeps the source's values. The mux and the copy
-        // keep the source's track entry
+        // the track header keeps the source's values. The mux keeps the
+        // source's track entry
         Some(hdr10) => {
             let mut encoded_from = source.clone();
             describe_static_values(&mut encoded_from, hdr10);

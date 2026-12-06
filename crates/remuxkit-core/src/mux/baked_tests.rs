@@ -26,7 +26,7 @@ use super::tests::{self, pictures, run, text};
 use super::{
     BAKED_TRACK_NUMBER, BakedStream, Baking, BareHevc, Mux, MuxError, MuxedTrack, Source, mux,
 };
-use crate::dovi::SplicedGpuStreamPatch;
+use crate::dovi::GpuStreamPatchInTheMux;
 use crate::fel::frame_times::write_frame_times;
 use crate::gpu_stream::tests::P3_1000_PATCH;
 use crate::probe::Hdr10Info;
@@ -550,7 +550,7 @@ fn a_gpu_bake_is_patched_and_its_file_holds_the_outputs_track() {
 
     let alone = stream_alone(&stream);
     let own_entry = entry_of(&alone.output, 1);
-    let mut patch = SplicedGpuStreamPatch::new(P3_1000_PATCH, VideoCodec::Hevc);
+    let mut patch = GpuStreamPatchInTheMux::new(P3_1000_PATCH, VideoCodec::Hevc);
     let own_private = own_entry.codec_private().unwrap();
     let private = patch.encoded_codec_private(own_private).unwrap();
     let private = private.unwrap_or_else(|| own_private.to_vec());

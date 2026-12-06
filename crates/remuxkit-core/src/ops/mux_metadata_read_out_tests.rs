@@ -31,8 +31,6 @@ enum Kind {
     /// the output, the format and the number it reads the track by, and
     /// whether the pass changes the frames
     Mux(Vec<(usize, StreamFormat, Option<u64>, bool)>),
-    /// The Matroska copy
-    Copy,
     /// A pass of its own over a track, which writes a stream or only
     /// metadata files
     Pass { writes_a_stream: bool },
@@ -64,7 +62,6 @@ fn steps_of(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Kind> {
                 });
                 Kind::Mux(passes.collect())
             }
-            Step::Rewrite(_) => Kind::Copy,
             Step::Convert(pass) => Kind::Pass {
                 writes_a_stream: pass.output.is_some(),
             },

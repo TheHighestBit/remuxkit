@@ -131,15 +131,13 @@ fn measured_picture(video: &VideoTrack) -> MeasuredPicture {
     }
 }
 
-/// What the Matroska copy or the mux makes of a kept track's chain
-pub(crate) enum Rewritten {
-    /// The copy converts the track's frames as it copies them
-    Conversion(Box<Conversion>),
-    /// The mux or the copy carries the track's metadata across the track's
-    /// encode
+/// What the mux makes of the chain of a kept track that it feeds to an
+/// encode
+pub(crate) enum EncodePass {
+    /// The mux carries the track's metadata across the track's encode
     Carry(Box<Carry>),
-    /// The mux or the copy writes a patch into the frames of the track's
-    /// GPU encode. The encode carries nothing dynamic
+    /// The mux writes a patch into the frames of the track's GPU encode.
+    /// The encode carries nothing dynamic
     GpuStreamPatch {
         /// The track's number in the input
         track: u64,
@@ -147,15 +145,12 @@ pub(crate) enum Rewritten {
     },
 }
 
-impl Rewritten {
+impl EncodePass {
     /// The metadata files it reads, then the ones it writes
     pub(crate) fn metadata_files(&self) -> ([&Option<PathBuf>; 2], [&Option<PathBuf>; 2]) {
         match self {
-            Rewritten::Conversion(c) => {
-                ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out])
-            }
-            Rewritten::Carry(c) => ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out]),
-            Rewritten::GpuStreamPatch { .. } => ([&None, &None], [&None, &None]),
+            EncodePass::Carry(c) => ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out]),
+            EncodePass::GpuStreamPatch { .. } => ([&None, &None], [&None, &None]),
         }
     }
 }
@@ -170,7 +165,7 @@ pub(crate) enum Pass {
         /// The codec of the track, which the pass keeps
         codec: VideoCodec,
         /// What the pass makes of the block addition mappings of the
-        /// track's entry, where a Matroska copy writes it
+        /// track's entry, where the mux writes it
         mappings: MappingEdits,
         /// The track's frame rate, as `dovi::frame_rate_fraction` gives it
         frame_rate: Option<(u32, u32)>,
@@ -179,7 +174,7 @@ pub(crate) enum Pass {
     },
     /// The pass that writes into the encoded frames the RPUs and the
     /// HDR10+ metadata the output carries. The encode itself is not a
-    /// pass: the source's encode run, the mux or the copy makes it
+    /// pass: the source's encode run or the mux makes it
     Carry {
         dolby_vision: Option<DolbyVision>,
         hdr10plus: Option<Hdr10Plus>,
@@ -407,7 +402,7 @@ impl Pass {
     /// `name` is how a message names the track. `made_before` holds the
     /// metadata files that the steps before the passes write. The carry
     /// reads no encode, writes no file, writes its frames into the Matroska
-    /// output of the mux or the copy, and is not marked as injecting. The
+    /// output of the mux, and is not marked as injecting. The
     /// caller sets those fields for a stream it writes
     fn carry_of(
         &self,
@@ -475,13 +470,13 @@ impl Pass {
         }
     }
 
-    /// The Dolby Vision pass from `input` to `output`, with the intents
-    /// of this pass and the metadata files it writes into the frames. It
-    /// writes its frames into the Matroska output of the mux or the copy.
-    /// It writes no metadata file, and is not marked as injecting. The
-    /// caller sets those fields for a stream it writes. `name` is how a
-    /// message names the track. `made_before` holds the metadata files that
-    /// the steps before the passes write
+    /// The Dolby Vision pass from `input` to `output`, with the intents of
+    /// this pass and the metadata files it writes into the frames. It
+    /// writes its frames into the Matroska output of the mux. It writes no
+    /// metadata file, and is not marked as injecting. The caller sets those
+    /// fields for a stream it writes. `name` is how a message names the
+    /// track. `made_before` holds the metadata files that the steps before
+    /// the passes write
     fn conversion(
         &self,
         input: PathBuf,
@@ -957,51 +952,49 @@ impl Chain {
         }
     }
 
-    /// What the writer of the output makes of the track numbered `number` in
-    /// `source`, a file stored as `format`: the Matroska copy, or the mux
-    /// that feeds the track to its encode. It converts the frames of a
-    /// track that is not encoded, and carries the metadata of an encoded
-    /// one. It writes the static HDR10 values into an encode that carries
-    /// nothing dynamic. The steps that measure the track's HDR10+ and that
-    /// generate its RPUs are added to `graph`. They read `source` as
-    /// `format` says
-    pub(crate) fn rewritten(
+    /// What the mux makes of the track numbered `number` in `source`, a file
+    /// stored as `format`, which it feeds to the track's encode. It carries
+    /// the metadata of the encode, or writes the static HDR10 values into
+    /// an encode that carries nothing dynamic. The steps that measure the
+    /// track's HDR10+ and that generate its RPUs are added to `graph`. They
+    /// read `source` as `format` says. `None` for a chain without a pass,
+    /// and for one whose pass converts the frames of a track that is not
+    /// encoded. The mux feeds the track of neither to an encode in a job
+    /// that validate passes
+    pub(crate) fn encode_pass(
         &self,
         graph: &mut Graph,
         source: &Path,
         format: StreamFormat,
         number: u64,
-    ) -> Rewritten {
-        let pass = (self.passes.first()).expect("a chain with no pass keeps no track");
+    ) -> Option<EncodePass> {
+        let pass = self.passes.first()?;
         match pass {
-            Pass::PatchGpuStream { patch, .. } => Rewritten::GpuStreamPatch {
+            Pass::PatchGpuStream { patch, .. } => Some(EncodePass::GpuStreamPatch {
                 track: number,
                 patch: *patch,
-            },
+            }),
             Pass::Carry { .. } => {
                 let made_before = self.made_before(graph, source, format, Some(number));
                 let carry = pass.carry_of(self.name(), source.to_owned(), number, &made_before);
                 let carry = carry.expect("a carry's pass makes a carry");
-                Rewritten::Carry(Box::new(Carry {
+                Some(EncodePass::Carry(Box::new(Carry {
                     rpu_out: self.rpu_out.clone(),
                     hdr10plus_out: self.hdr10plus_out.clone(),
                     injects: self.injects,
                     ..carry
-                }))
+                })))
             }
-            Pass::Dovi { .. } => {
-                let converted = self.conversion_in_the_output(graph, source, format, Some(number));
-                Rewritten::Conversion(Box::new(converted))
-            }
+            Pass::Dovi { .. } => None,
         }
     }
 
-    /// The conversion that the writer of the output makes of the frames of
-    /// the track numbered `number` in `source`, as it writes them: the
-    /// Matroska copy, or the mux. `format` says how `source` numbers the
-    /// track. A bare stream's has no number. The conversion writes the
-    /// chain's metadata extractions. The steps that measure the track's
-    /// HDR10+ and that generate its RPUs are added to `graph`
+    /// The conversion that the mux makes of the frames of the track
+    /// numbered `number` in `source`, as it writes them. `format` says how
+    /// `source` numbers the track. A bare stream's has no number. The
+    /// conversion writes the chain's metadata extractions. The steps that
+    /// measure the track's HDR10+ and that generate its RPUs are added to
+    /// `graph`
     pub(crate) fn conversion_in_the_output(
         &self,
         graph: &mut Graph,
@@ -1274,9 +1267,9 @@ pub(crate) fn resolve(
 /// no RPU and no HDR10+. Verify checks the av1C of an IVF file's track
 /// muxed without an encode beside its frame rate (`muxed_ivf_check`).
 ///
-/// `record_by_remuxkit` says that remuxkit's copy or its muxer wrote the
-/// track's record. An HEVC track's record then has the compatibility id
-/// of `source`'s colour, as the probe gives it, as it has in AV1
+/// `record_by_remuxkit` says that remuxkit's muxer wrote the track's
+/// record. An HEVC track's record then has the compatibility id of
+/// `source`'s colour, as the probe gives it, as it has in AV1
 /// (`dovi::written_record_profile`)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check(

@@ -111,7 +111,7 @@ pub(crate) struct Mux {
     pub(crate) title: Edit<String>,
     pub(crate) keep_chapters: bool,
     /// The files attached. The output holds them ahead of the kept
-    /// attachments, as mkvmerge and the copy do
+    /// attachments, as mkvmerge does
     pub(crate) attached: Vec<AddedAttachment>,
     /// The places of the input's attachments the output keeps
     pub(crate) kept_attachments: Vec<u64>,
@@ -270,8 +270,8 @@ impl Mux {
     /// What the mux does beside the remux. A mux that converts a track is
     /// that track's pass. A pass that only reads the metadata out of a
     /// track converts nothing. A mux that encodes and converts nothing is
-    /// the encode, as the copy is. So is a mux that carries onto a baked
-    /// track or patches its frames
+    /// the encode. So is a mux that carries onto a baked track or patches
+    /// its frames
     pub(crate) fn work(&self) -> MuxWork {
         if self.converted().next().is_some() {
             let carries = self.encodings().filter_map(|e| e.carry.as_ref());
@@ -283,9 +283,9 @@ impl Mux {
             };
         }
 
-        let rewrites_a_bake = (self.bakings())
+        let changes_a_bake = (self.bakings())
             .any(|baking| baking.carry.is_some() || baking.gpu_stream_patch.is_some());
-        match self.encodings().next().is_some() || rewrites_a_bake {
+        match self.encodings().next().is_some() || changes_a_bake {
             true => MuxWork::Encode,
             false => MuxWork::Remux,
         }

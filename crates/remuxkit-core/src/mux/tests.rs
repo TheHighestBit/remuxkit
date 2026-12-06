@@ -415,7 +415,7 @@ fn dropped_chapters_take_their_tags() {
     assert_eq!(comments(&job), ["of the audio"]);
 }
 
-/// The attached files come first, as mkvmerge and the copy write them. A
+/// The attached files come first, as mkvmerge writes them. A
 /// picture's media type is told by its bytes. A kept font's legacy media
 /// type takes its current name, as mkvmerge gives it
 /// (`r_matroska.cpp:923`). The tag of an attachment that is not kept goes

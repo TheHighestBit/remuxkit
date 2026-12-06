@@ -23,7 +23,7 @@ struct ScratchTrack<'a> {
     number: u64,
 }
 
-/// The carry `carry` asks for, outside the copy. It reads the source
+/// The carry `carry` asks for, outside the mux. It reads the source
 /// track for its metadata, then the encoded track. Either track is HEVC or
 /// AV1. The source track is in a Matroska file or an MP4 file. It writes
 /// the encoded frames with their metadata. An HEVC encode is written as a
@@ -36,7 +36,7 @@ pub(crate) fn carry(
 ) -> Result<Vec<String>, Failure> {
     let (Some((encoded, encoded_track)), Some(output)) = (&carry.encoded, &carry.output) else {
         return Err(failed(
-            "a carry outside the copy names no encoded file or no output",
+            "a carry outside the mux names no encoded file or no output",
         ));
     };
     let cancelled = || match cancel.load(Relaxed) {
@@ -104,7 +104,7 @@ pub(crate) fn carry(
         }
         (codec, format) => {
             return Err(Failure::Stream(format!(
-                "a carry outside the copy writes no {codec} stream as {format:?}"
+                "a carry outside the mux writes no {codec} stream as {format:?}"
             )));
         }
     };

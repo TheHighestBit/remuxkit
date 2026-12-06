@@ -30,9 +30,9 @@ fn fixture(dir: &Path, name: &str) -> PathBuf {
     copy
 }
 
-/// What mkvmerge v100 writes of a fixture [measured]: the
-/// blocks it flags as keyframes and as discardable, by their places in
-/// the file, its DefaultDuration, and its CodecPrivate
+/// What mkvmerge v100 writes of a fixture [measured]: the blocks it flags
+/// as keyframes and as discardable, by their places in the file, its
+/// DefaultDuration, and its CodecPrivate
 struct MkvmergesOutput {
     keyframes: &'static [usize],
     discardable: &'static [usize],

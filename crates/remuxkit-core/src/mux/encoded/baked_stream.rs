@@ -11,7 +11,7 @@ use super::super::feed::{FedState, begun_carry};
 use super::super::one_track::OneTrackFile;
 use super::super::{BakedStream, Baking, Mux, MuxError};
 use super::{EncodedRead, Returning, outputs_of};
-use crate::dovi::SplicedGpuStreamPatch;
+use crate::dovi::GpuStreamPatchInTheMux;
 use crate::spec::VideoCodec;
 
 impl<'w> EncodedRead<'w> {
@@ -45,7 +45,7 @@ impl<'w> EncodedRead<'w> {
             outputs: outputs_of(job, source, &[]),
             mappings,
             shown_aspect: baking.shown_aspect,
-            patch: (baking.gpu_stream_patch).map(|patch| SplicedGpuStreamPatch::new(patch, codec)),
+            patch: (baking.gpu_stream_patch).map(|patch| GpuStreamPatchInTheMux::new(patch, codec)),
             ready: VecDeque::new(),
             given: PacketBuf::default(),
             late: Vec::new(),

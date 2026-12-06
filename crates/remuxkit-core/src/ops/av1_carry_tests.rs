@@ -1,8 +1,6 @@
 use std::fs;
 use std::path::Path;
 
-use muxkit::MappingEdits;
-
 use super::av1_conversion_tests::{
     OFFSETS, av1_source, converting_spec, decoded_rpus_alone, run_into, video_of, written_metadata,
 };
@@ -28,8 +26,8 @@ use crate::spec::{
     VideoIntents, X265Preset,
 };
 use crate::testing::av1::{
-    DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, copy_rewriting_av1_frames, dav1d_frame_metadata,
-    rpu_of_more_than_512_bytes,
+    DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, dav1d_frame_metadata, rpu_of_more_than_512_bytes,
+    write_av1_track_with_new_frames,
 };
 use crate::testing::{
     PQ_COLOUR, as_av1_track, hevc_source, plan_context, qsv_av1_encode, rpu_file_of,
@@ -328,8 +326,7 @@ async fn an_av1_source_whose_hdr10plus_starts_late_writes_none_of_it_into_av1() 
     let synthetic = DynamicHdrAv1Source::write(&tools.ffmpeg, dir.path());
     let late = dir.path().join("late.mkv");
     let mut sequence = SequenceHeader::default();
-    let mappings = MappingEdits::default();
-    copy_rewriting_av1_frames(&synthetic.matroska, &late, mappings, |index, unit| {
+    write_av1_track_with_new_frames(&synthetic.matroska, &late, None, |index, unit| {
         let hdr10plus = match index {
             0 | 1 => MetadataEdit::Drop,
             _ => MetadataEdit::Keep,
@@ -401,8 +398,7 @@ async fn an_av1_source_whose_hdr10plus_is_at_version_0_loses_it_to_a_plain_encod
     let synthetic = DynamicHdrAv1Source::write(&tools.ffmpeg, dir.path());
     let version_0 = dir.path().join("version-0.mkv");
     let mut sequence = SequenceHeader::default();
-    let mappings = MappingEdits::default();
-    copy_rewriting_av1_frames(&synthetic.matroska, &version_0, mappings, |_, unit| {
+    write_av1_track_with_new_frames(&synthetic.matroska, &version_0, None, |_, unit| {
         with_hdr10plus_at_version_0(unit, &mut sequence)
     });
     let probe = probe::probe_with(&tools, &version_0).await.unwrap();

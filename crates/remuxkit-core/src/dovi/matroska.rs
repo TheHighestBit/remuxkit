@@ -248,9 +248,8 @@ pub(crate) struct Av1TrackStart {
 }
 
 /// The CodecPrivate and the first block of AV1 track `number` of the
-/// Matroska file `input`. The file is read at the byte level, as the copy
-/// reads it. Fails when the file cannot be read, and when the track's
-/// CodecID is not AV1's
+/// Matroska file `input`. The file is read at the byte level. Fails when
+/// the file cannot be read, and when the track's CodecID is not AV1's
 pub(crate) fn read_av1_track_start(input: &Path, number: u64) -> Result<Av1TrackStart, Failure> {
     let start = read_track_start(input, number, MOST_FIRST_BLOCK_LEAD_NANOS)?;
     if codec_id(&start.entry)? != Some(VideoCodec::Av1.codec_id().as_bytes()) {

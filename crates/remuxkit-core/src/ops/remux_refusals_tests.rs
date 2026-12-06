@@ -1,7 +1,6 @@
 //! What keeps a job that writes a new file from remuxkit's muxer, each by
 //! its typed reason, and the words of each form of refusal. Validate
-//! refuses every such job that the Matroska copy does not write, before it
-//! starts
+//! refuses every such job before it starts
 
 use std::slice::from_ref;
 
@@ -367,7 +366,7 @@ fn a_track_the_spec_refuses_is_named_by_the_specs_error_alone() {
 }
 
 /// Validate asks what writes a job that writes a new file, and refuses
-/// each job that neither remuxkit's muxer nor the copy writes. A job that
+/// each job that remuxkit's muxer does not write. A job that
 /// validate passes compiles into steps: each kind of file and track here,
 /// kept, encoded or synced, is written by the muxer or refused
 #[test]
@@ -426,12 +425,12 @@ fn every_job_that_validate_passes_compiles_into_steps() {
     }
 }
 
-/// A job whose new file neither the muxer nor the copy writes compiles into
-/// no steps, and its plan lists none. Compile answers with the first thing
-/// that keeps the job from the muxer, as validate names it: here an extra
-/// of a format that no reader of remuxkit's reads
+/// A job whose new file the muxer does not write compiles into no steps,
+/// and its plan lists none. Compile answers with the first thing that
+/// keeps the job from the muxer, as validate names it: here an extra of a
+/// format that no reader of remuxkit's reads
 #[test]
-fn a_job_that_no_writer_takes_compiles_into_no_steps() {
+fn a_job_the_muxer_does_not_write_compiles_into_no_steps() {
     let input = film();
     let w64 = file_of("w64", "Sony Wave64", audio(0), "pcm_s16le");
     let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");

@@ -1,21 +1,16 @@
-//! The entry of a track that an encode writes, against the copy's rule.
-//! The expected entries are the ones the copy's own tests expect of the
-//! same inputs, or the entries the copy writes of the same inputs.
+//! The entry of a track that an encode writes. The expected entries are
+//! made by hand from the inputs, or are the entries the Matroska copy wrote
+//! of the same inputs [measured: the Matroska copy, before its removal]
 
 use std::collections::BTreeMap;
-use std::fs;
 
-use muxkit::copy::{Copier, CopyEdits};
 use muxkit::ebml::children;
 use muxkit::id::{self, Id};
-use muxkit::{
-    BlockAdditionMapping, EncodedBlock, EntryEdits, Language, OutputTrack, SplicedTrack,
-    TrackEntry, TrackFlag, read_track_entry,
-};
+use muxkit::{BlockAdditionMapping, EntryEdits, Language, TrackEntry, TrackFlag};
 
 use super::encoded_entry::{EncodedTrackPlan, bytes_beside_the_encode, encoded_entry};
 use crate::spec::Edit;
-use crate::testing::{Element, cluster, matroska, simple_block, track_entry};
+use crate::testing::{Element, track_entry};
 
 /// The BlockAddIDType of a Dolby Vision configuration record
 const DVVC: u64 = 0x6476_7643;
@@ -634,58 +629,23 @@ fn a_video_track_takes_the_plans_mappings_and_none_of_the_fed_tracks() {
     assert_eq!(mapping[1], (id::BLOCK_ADD_ID_EXTRA_DATA, vec![8, 1]));
 }
 
-/// The data of the entry the copy writes of the encode of the only track
-/// of a file, whose entry has `fed_fields`. ffmpeg's entry has
-/// `encoded_fields`. The copy places the encode as `spliced` says
-fn copied_entry(
-    fed_fields: Vec<Element>,
-    encoded_fields: Vec<Element>,
-    spliced: SplicedTrack,
-) -> Vec<u8> {
-    let info = vec![
-        Element::uint(id::TIMESTAMP_SCALE, 1_000_000),
-        Element::Data(id::MUXING_APP, b"test".to_vec()),
-        Element::Data(id::WRITING_APP, b"test".to_vec()),
-    ];
-    let file = matroska(vec![
-        Element::Master(id::INFO, info),
-        Element::Master(id::TRACKS, vec![track_entry(1, 101, fed_fields)]),
-        cluster(0, vec![simple_block(1, 0, b"fed")]),
-    ]);
-    let dir = tempfile::tempdir().unwrap();
-    let (input, output) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
-    fs::write(&input, file).unwrap();
-    let edits = CopyEdits {
-        tracks: vec![OutputTrack::Spliced(spliced)],
-        ..CopyEdits::default()
-    };
-
-    let mut copier = Copier::open(&input, &output, edits, &crate::CALLER).unwrap();
-    assert_eq!(copier.next().unwrap(), None, "no track is rewritten");
-    let encoded = track_entry(1, 999, encoded_fields).data();
-    copier.take_encoded_entry(1, 1, &encoded).unwrap();
-    let block = EncodedBlock {
-        track: 1,
-        ticks: 0,
-        timestamp_scale: 1_000_000,
-        exact_time: None,
-        element: simple_block(1, 0, b"encoded").bytes(),
-    };
-    copier.splice(1, block).unwrap();
-    copier.note_encode_ended(1).unwrap();
-    copier.finish().unwrap();
-
-    read_track_entry(&output, 1).unwrap()
+/// The bytes `hex` spells, two digits a byte
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect()
 }
 
-/// The entry of each shape is the one the copy writes of the same inputs:
-/// a track in the fed track's place with edits that set, clear and keep
-/// fields, a derived track whose edit keeps it no default track, Opus with
-/// its delays, and a cropped picture with its colour and a carry's mapping.
-/// The copy leaves FlagEnabled out. The encoded track keeps the fed
-/// track's, as its plain remux keeps it
+/// The entry of each shape holds the fields the Matroska copy wrote of the
+/// same inputs, in their order [measured: the Matroska copy, before its
+/// removal]: a track in the fed track's place with edits that set, clear
+/// and keep fields, a derived track whose edit keeps it no default track,
+/// Opus with its delays, and a cropped picture with its colour and a
+/// carry's mapping. The copy left FlagEnabled out. The encoded track keeps
+/// the fed track's, as its plain remux keeps it
 #[test]
-fn each_entry_is_the_one_the_copy_writes_of_the_same_inputs() {
+fn each_entry_holds_the_fields_measured_of_its_inputs() {
     let opus = vec![
         Element::Data(id::LANGUAGE, b"und".to_vec()),
         Element::uint(id::FLAG_LACING, 0),
@@ -759,32 +719,80 @@ fn each_entry_is_the_one_the_copy_writes_of_the_same_inputs() {
         extra_data: vec![8, 1],
     }];
 
+    // the fields of the entry of each shape, but its FlagEnabled, each as
+    // its ID and the hex of its data
+    let in_place = [
+        (id::TRACK_NUMBER, "01"),
+        (id::TRACK_UID, "65"),
+        (id::LANGUAGE, "676572"),
+        (id::LANGUAGE_BCP47, "6465"),
+        (id::FLAG_DEFAULT, "01"),
+        (id::FLAG_COMMENTARY, "01"),
+        (id::FLAG_FORCED, "00"),
+        (id::FLAG_ORIGINAL, "01"),
+        (id::FLAG_LACING, "00"),
+        (id::CODEC_ID, "415f4f505553"),
+        (id::CODEC_PRIVATE, "4f70757348656164"),
+        (id::CODEC_DELAY, "632ea0"),
+        (id::SEEK_PRE_ROLL, "04c4b400"),
+        (id::TRACK_TYPE, "02"),
+        (id::AUDIO, "9f8102"),
+    ];
+    // a derived track's UID is the plan's
+    let beside = [
+        (id::TRACK_NUMBER, "01"),
+        (id::TRACK_UID, "07"),
+        (id::FLAG_COMMENTARY, "01"),
+        (id::FLAG_FORCED, "01"),
+        (id::FLAG_DEFAULT, "00"),
+        (id::NAME, "53746572656f"),
+        (id::LANGUAGE, "656e67"),
+        (id::LANGUAGE_BCP47, "656e"),
+        (id::FLAG_LACING, "00"),
+        (id::CODEC_ID, "415f4f505553"),
+        (id::CODEC_PRIVATE, "4f70757348656164"),
+        (id::CODEC_DELAY, "632ea0"),
+        (id::SEEK_PRE_ROLL, "04c4b400"),
+        (id::TRACK_TYPE, "02"),
+        (id::AUDIO, "9f8102"),
+    ];
+    let cropped = [
+        (id::TRACK_NUMBER, "01"),
+        (id::TRACK_UID, "65"),
+        (id::CODEC_ID, "565f4d504547482f49534f2f48455643"),
+        (id::TRACK_TYPE, "01"),
+        (id::DEFAULT_DURATION, "027c6b2d"),
+        (id::VIDEO, "b08205a0ba82043855b08455b18109"),
+        (id::CODEC_PRIVATE, "010203"),
+        (
+            id::BLOCK_ADDITION_MAPPING,
+            "41a49a446f6c627920566973696f6e20636f6e66696775726174696f6e41e7846476764341ed820801",
+        ),
+    ];
+
     // the fed track's fields, ffmpeg's, the edits, whether the track is
-    // derived, and the mappings
+    // derived, the mappings, and the fields the entry holds
     let shapes = [
-        (sound.clone(), opus.clone(), edits, false, Vec::new()),
-        (sound, opus, derived_edits, true, Vec::new()),
+        (
+            sound.clone(),
+            opus.clone(),
+            edits,
+            false,
+            Vec::new(),
+            &in_place[..],
+        ),
+        (sound, opus, derived_edits, true, Vec::new(), &beside[..]),
         (
             picture,
             encoded_picture,
             EntryEdits::default(),
             false,
             carried,
+            &cropped[..],
         ),
     ];
-    for (fed_fields, encoded_fields, edits, derived, mappings) in shapes {
-        let spliced = SplicedTrack {
-            from: 1,
-            number: 1,
-            uid: (!derived).then_some(101),
-            derived,
-            mappings: mappings.clone(),
-            entry: edits.clone(),
-        };
-        let copied = copied_entry(fed_fields.clone(), encoded_fields.clone(), spliced);
-        // the copy draws a derived track's UID
-        let uid = TrackEntry::from_source(&copied).unwrap().uid().unwrap();
-
+    for (fed_fields, encoded_fields, edits, derived, mappings, measured) in shapes {
+        let uid = if derived { 7 } else { 101 };
         let plan = EncodedTrackPlan {
             number: 1,
             uid,
@@ -803,7 +811,10 @@ fn each_entry_is_the_one_the_copy_writes_of_the_same_inputs() {
         };
         let but_enabled = written.iter().filter(|(id, _)| *id != id::FLAG_ENABLED);
         let but_enabled: Vec<(Id, Vec<u8>)> = but_enabled.cloned().collect();
-        assert_eq!(but_enabled, fields_of(&copied), "derived: {derived}");
+        let measured: Vec<(Id, Vec<u8>)> = (measured.iter())
+            .map(|&(id, hex)| (id, unhex(hex)))
+            .collect();
+        assert_eq!(but_enabled, measured, "derived: {derived}");
         let of_fed = enabled(&fields_of(fed.data()));
         assert_eq!(enabled(&written), of_fed, "derived: {derived}");
     }

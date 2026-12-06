@@ -665,8 +665,8 @@ pub(crate) async fn verify(
         }
 
         let intents = spec.transform(track);
-        // the pass writes the IVF of an AV1 track it converts. It writes a
-        // kept track's out of its Matroska copy
+        // the pass writes the IVF of an AV1 track it converts. The mux writes
+        // a kept track's out of the packets the output gets
         let ivf = matches!(&found, Found::Probed(file) if file.container.is_ivf());
         let ivf_by_the_pass = ivf
             && (intents.and_then(Intents::video)).is_some_and(VideoIntents::asks_metadata_pass)

@@ -99,8 +99,7 @@ fn fast_hevc_encoding(probe: &MediaInfo, source: &Path, output: &Path) -> RemuxS
 }
 
 /// The decode of each video stream that `spec`'s plan from `probe` encodes:
-/// the mux's or the copy's encodes of the fed tracks, or the encode steps'
-/// videos
+/// the mux's encodes of the fed tracks, or the encode steps' videos
 fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
     let graph = compile(spec, &plan_context(probe), graph::anchor(spec)).unwrap();
     let order = graph.order().unwrap();
@@ -109,9 +108,6 @@ fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
         .flat_map(|&node| match &graph[node].step {
             Step::Mux(mux) => (mux.encodings())
                 .filter_map(|encoding| encoding.run.decoded)
-                .collect(),
-            Step::Rewrite(rewrite) => (rewrite.encodes.iter())
-                .filter_map(|encoding| encoding.decoded)
                 .collect(),
             Step::Encode { videos, .. } => videos.iter().map(|&(_, stream)| stream).collect(),
             _ => Vec::new(),

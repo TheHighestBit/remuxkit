@@ -15,7 +15,7 @@ use crate::spec::VideoCodec;
 use crate::time_rounding::nearest_millis;
 
 /// The pass that writes a patch into a GPU encode that carries nothing
-/// dynamic. It reads the encode alone, outside the copy
+/// dynamic. It reads the encode alone, outside the mux
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GpuStreamPass {
     /// The scratch Matroska file that holds the encode, and the encoded

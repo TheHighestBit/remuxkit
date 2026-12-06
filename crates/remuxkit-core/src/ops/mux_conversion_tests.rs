@@ -34,8 +34,6 @@ enum Kind {
     Converting(Vec<(usize, StreamFormat, Option<u64>)>),
     /// remuxkit's muxer, converting no track
     Mux,
-    /// The Matroska copy
-    Copy,
     /// A pass of its own over a track, which writes a stream or only
     /// metadata files
     Pass { writes_a_stream: bool },
@@ -66,7 +64,6 @@ fn steps_of(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Kind> {
                     false => Kind::Converting(converted),
                 }
             }
-            Step::Rewrite(_) => Kind::Copy,
             Step::Convert(pass) => Kind::Pass {
                 writes_a_stream: pass.output.is_some(),
             },
@@ -525,7 +522,8 @@ fn a_mux_injects_where_every_pass_injects_and_converts_otherwise() {
 /// Verify expects of a converted track the record its writer writes. The
 /// mux, which also converts beside an encode, writes remuxkit's record,
 /// whose compatibility id is the colour's. A job beside an encode of an MP4
-/// file's track that the muxer does not take is refused
+/// file's track that the muxer does not take is refused, and remuxkit
+/// writes no record in it
 #[test]
 fn remuxkit_writes_the_record_of_a_track_the_mux_converts() {
     let probe = film();
@@ -562,4 +560,5 @@ fn remuxkit_writes_the_record_of_a_track_the_mux_converts() {
         refusal: TrackRefusal::Mp4(Mp4Refusal::NoTrack),
     };
     assert_eq!(not_for_the_muxer(&beside_mp4, &with_mp4), Some(refused));
+    assert!(!written_by_remuxkit(&beside_mp4, &with_mp4));
 }
