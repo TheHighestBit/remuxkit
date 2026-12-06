@@ -22,7 +22,7 @@ use crate::probe::{AudioTrack, Track, TrackKind};
 use crate::spec::{
     AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
-use crate::testing::{self, run_mkvmerge, run_tool};
+use crate::testing::{self, run_tool};
 use crate::tools::ToolProgram;
 
 /// The app the tests' feeds name
@@ -560,12 +560,8 @@ fn x265_encode() -> VideoEncode {
 #[test]
 fn a_video_encode_that_leaves_out_leading_frames_warns_of_them() {
     let dir = tempfile::tempdir().unwrap();
-    let cut = dir.path().join("cut.hevc");
-    testing::open_gop_cut_at_cra(&testing::ffmpeg(), &cut);
     let file = dir.path().join("cut.mkv");
-    let (to, from) = (file.to_string_lossy(), cut.to_string_lossy());
-    let mkvmerge = testing::dev_tool("mkvmerge").expect("tools/ has mkvmerge");
-    run_mkvmerge(&mkvmerge, &["--quiet", "-o", &to, &from]);
+    testing::open_gop_cut_at_cra_in_matroska(&testing::ffmpeg(), &file);
     let (feed, fed) = feed_of(&file);
     let Track::Video(source) = testing::video(0) else {
         unreachable!()

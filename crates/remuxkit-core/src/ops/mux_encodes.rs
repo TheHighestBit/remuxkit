@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::encode::Encodes;
-use super::mux::{NotForTheMuxer, muxes, taken_from_its_file};
+use super::mux::{NotForTheMuxer, muxes, not_taken};
 use super::piped;
 use super::rewrite::fed_encodings;
 use super::transform::Rewritten;
@@ -23,42 +23,67 @@ use crate::spec::{
 const NANOS_PER_SECOND: f64 = 1e9;
 
 /// Whether remuxkit's muxer runs the encodes of `spec`, where it writes
-/// the output (`encode_not_run`)
+/// the output (`unfed_encodes`)
 pub(super) fn runs_encodes(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
-    encode_not_run(spec, probes).is_none()
+    unfed_encodes(spec, probes).is_empty()
 }
 
-/// The first encode of `spec` that remuxkit's muxer does not run, where it
-/// writes the output. `probes` holds the probe of each source. `None` where
-/// the muxer runs every encode of the job.
+/// Whether the refusals of a new file of `spec` that the muxer does not
+/// write leave no encode untold (`mux::kept_from_the_muxer`). They name
+/// each encode that the mux does not run where the output keeps an encode.
+/// Where it keeps none they name no encode, and there is none to name
+/// where the mux runs every encode of the job
+pub(crate) fn new_file_refusals_tell_of_unfed_encodes(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+) -> bool {
+    let keeps_an_encode = (spec.tracks.iter().map(TrackSelection::track_ref))
+        .any(|track| spec.transform(track).and_then(Intents::encode).is_some());
+
+    keeps_an_encode || runs_encodes(spec, probes)
+}
+
+/// What keeps remuxkit's muxer from running each encode of `spec` that it
+/// does not run, where it writes the output, in the order of the
+/// transforms. `probes` holds the probe of each source. Empty where the
+/// muxer runs every encode of the job.
 ///
 /// The mux feeds each fed track to its ffmpeg as the reader of the track's
 /// file reads it. It feeds the track of every kept encode, and of every
 /// sound encode that is only extracted. A picture encode that is only
 /// extracted runs as a step of its own.
 ///
-/// It feeds a track that the muxer takes from its file
-/// (`taken_from_its_file`), of every file one of its readers reads. A fed
-/// track it does not take keeps every encode of its job on the route it
-/// has. The mux runs every encode of the job in one step, which opens one
-/// GPU encoder. Validate refuses GPU encodes of two encoders in one job. A
-/// bake encodes in a step of its own, and the mux reads its stream
+/// It feeds a track that the muxer takes from its file, of every file one
+/// of its readers reads (`mux::not_taken`). A derived track is fed its base
+/// track. A fed track it does not take keeps every encode of its job from
+/// the mux. The mux runs every encode of the job in one step, which opens
+/// one GPU encoder. Validate refuses GPU encodes of two encoders in one
+/// job. A bake encodes in a step of its own, and the mux reads its stream
 /// (`mux_bakes`). The mux reads the track of a kept bake too, for the
 /// bake's carry and its move. So the track's file counts as a fed track's
-pub(super) fn encode_not_run(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<NotForTheMuxer> {
+pub(super) fn unfed_encodes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<NotForTheMuxer> {
     let encoded = spec
         .transforms
         .iter()
         .filter(|t| t.intents.encode().is_some());
+    let mut unfed = Vec::new();
     for t in encoded {
         let sound = t.intents.audio_encode().is_some();
-        let fed = spec.new_file_keeps(t.track) || (sound && extracted(spec, t.track));
-        if fed && !fed_from_its_file(probes, t.track.base()) {
-            return Some(NotForTheMuxer::Encode { track: t.track });
+        let kept = spec.new_file_keeps(t.track);
+        if !kept && !(sound && extracted(spec, t.track)) {
+            continue;
         }
+
+        let not_taken = not_taken(spec, probes, t.track, true);
+        unfed.extend(not_taken.map(|not_taken| match not_taken {
+            NotForTheMuxer::Track { track, refusal } if !kept => {
+                NotForTheMuxer::Encode { track, refusal }
+            }
+            not_taken => not_taken,
+        }));
     }
 
-    None
+    unfed
 }
 
 /// Whether `spec` extracts `track` as a file of its own
@@ -66,22 +91,6 @@ fn extracted(spec: &RemuxSpec, track: TrackRef) -> bool {
     let own_file = ExtractRef::Track(track);
 
     spec.extracts.iter().any(|e| e.subject() == own_file)
-}
-
-/// Whether the mux can feed `track` to an encode, as the reader of its
-/// file reads it: a track that the muxer takes from its file. The muxer
-/// takes a Matroska file's track by its TrackNumber, an MP4 file's by its
-/// track_ID, and a track of a file of any other kind by its stream's
-/// index. `probes` holds the probe of each source
-fn fed_from_its_file(probes: &[MediaInfo], track: TrackRef) -> bool {
-    let Some(probe) = probes.get(track.source) else {
-        return false;
-    };
-    let Some((_, common)) = probe.track(track.id) else {
-        return false;
-    };
-
-    taken_from_its_file(probe, common)
 }
 
 /// The tracks the mux of `spec` feeds an encode, by file and then by id.

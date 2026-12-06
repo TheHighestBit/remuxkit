@@ -12,6 +12,7 @@ impl From<RawFormat> for ContainerInfo {
     fn from(raw: RawFormat) -> Self {
         ContainerInfo {
             format: raw.format_name,
+            format_long_name: raw.format_long_name,
             start_secs: raw.start_time,
             duration_secs: raw.duration,
             size_bytes: raw.size,
@@ -47,10 +48,13 @@ impl From<RawFormat> for ContainerInfo {
             // stream, set later
             mpeg_video_starts_at_an_i_picture: false,
             // from the probe's own read of an IVF file's frames, set later
-            ivf_frames_timed: false,
+            ivf_frames_untimed: None,
             ivf_frame_out_of_order: None,
             ivf_frame_time_too_large: None,
             ivf_size_unstated: false,
+            // from the probe's own read of a Matroska file's entries, set
+            // later
+            matroska_entries_unread: false,
         }
     }
 }
@@ -488,6 +492,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         language_ietf: None,               // from the Matroska entry, attached later
         uid: None,                         // from the Matroska entry, attached later
         number: None,                      // from the Matroska entry, attached later
+        unnumbered: None,                  // from the Matroska entry, attached later
         content_encoding_algorithms: None, // from the Matroska entry, attached later
         content_encodings: Vec::new(),     // from the Matroska entry, attached later
         block_additions: false,            // from the Matroska entry, attached later

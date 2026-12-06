@@ -7,7 +7,8 @@ use std::path::Path;
 
 use super::graph::anchor;
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::{file_refused, piped_track_refused};
+use super::{FileRefusal, PipedTrackRefusal, Step, compile};
 use crate::mux::{Mux, PipedSound, PipedStart, Source};
 use crate::plan::PlanContext;
 use crate::probe::{self, FirstFrame, MediaInfo, Track};
@@ -121,24 +122,51 @@ fn each_kind_of_sound_alone_goes_through_ffmpegs_pipe_and_keeps_its_times() {
     }
 }
 
-/// What the pipe does not carry keeps mkvmerge: AAC in LATM, W64, PCM of a
-/// kind not tested, MPEG audio of Layer I, a codec whose frame length the
-/// probe did not read, and a DTS track without a core
+/// What the pipe does not carry is refused by what it is. AAC in LATM and
+/// W64 are kinds of file that no reader takes. PCM of a kind not tested
+/// and MPEG audio of Layer I are codecs that the pipe was not tested with
+/// in their kind of file. A codec whose frame length the probe did not
+/// read, as of a DTS track without a core, is refused for its first frame
 #[test]
-fn a_file_of_sound_the_pipe_does_not_carry_keeps_mkvmerge() {
-    let cases = [
-        ("loas", "aac_latm", 48_000, None),
-        ("w64", "pcm_s16le", 48_000, None),
-        ("wav", "adpcm_ms", 48_000, None),
-        ("mp3", "mp1", 44_100, None),
-        ("eac3", "eac3", 48_000, None),
-        ("dts", "dts", 48_000, None),
-        ("wv", "wavpack", 44_100, None),
-    ];
+fn a_file_of_sound_the_pipe_does_not_carry_is_refused_by_what_it_is() {
+    let no_reader = |format: &str, codec: &str| {
+        let file = sound_file(format, codec, 48_000, None);
+        matches!(file_refused(&file), Some(FileRefusal::NoReader { .. }))
+    };
+    assert!(no_reader("loas", "aac_latm"));
+    assert!(no_reader("w64", "pcm_s16le"));
 
-    for (format, codec, rate, first_frame) in cases {
-        let file = sound_file(format, codec, rate, first_frame);
-        assert!(!on_the_pipe(&file), "{format} {codec} at {rate}");
+    let not_carried = |codec: &str, kind| PipedTrackRefusal::CodecNotCarried {
+        codec: codec.to_owned(),
+        kind,
+    };
+    let unread = |codec: &str| PipedTrackRefusal::FirstFrameUnread {
+        codec: codec.to_owned(),
+    };
+    let cases = [
+        (
+            "wav",
+            "adpcm_ms",
+            48_000,
+            not_carried("adpcm_ms", "a WAV file"),
+        ),
+        (
+            "mp3",
+            "mp1",
+            44_100,
+            not_carried("mp1", "an MPEG audio file"),
+        ),
+        ("eac3", "eac3", 48_000, unread("eac3")),
+        ("dts", "dts", 48_000, unread("dts")),
+        ("wv", "wavpack", 44_100, unread("wavpack")),
+    ];
+    for (format, codec, rate, refusal) in cases {
+        let file = sound_file(format, codec, rate, None);
+        assert_eq!(
+            piped_track_refused(&file),
+            Some(refusal),
+            "{format} {codec}"
+        );
     }
 }
 
@@ -213,22 +241,29 @@ fn a_transport_streams_sound_is_not_counted_and_takes_its_first_frame() {
 }
 
 /// A kept sound track whose first packet the probe read, and which starts
-/// with no whole frame of its codec, keeps mkvmerge in a bare DTS, TrueHD,
-/// MLP or WavPack file. ffmpeg's stream of such a track does not hold
+/// with no whole frame of its codec, is refused in a bare DTS, TrueHD, MLP
+/// or WavPack file. ffmpeg's stream of such a track does not hold
 /// mkvmerge's frames. A track that starts with a frame, and one whose start
 /// the probe did not read, go through ffmpeg's pipe
 #[test]
-fn a_bare_sound_file_that_does_not_start_with_a_frame_keeps_mkvmerge() {
+fn a_bare_sound_file_that_does_not_start_with_a_frame_is_refused() {
     let cases = [
-        ("dts", "dts", 48_000, frames_of(512, 48_000)),
-        ("truehd", "truehd", 48_000, None),
-        ("mlp", "mlp", 48_000, None),
-        ("wv", "wavpack", 44_100, frames_of(4000, 44_100)),
+        ("dts", "dts", 48_000, frames_of(512, 48_000), "a DTS file"),
+        ("truehd", "truehd", 48_000, None, "a TrueHD file"),
+        ("mlp", "mlp", 48_000, None, "an MLP file"),
+        (
+            "wv",
+            "wavpack",
+            44_100,
+            frames_of(4000, 44_100),
+            "a WavPack file",
+        ),
     ];
 
-    for (format, codec, rate, first_frame) in cases {
-        for (starts_with_a_frame, carried) in
-            [(Some(true), true), (None, true), (Some(false), false)]
+    for (format, codec, rate, first_frame, kind) in cases {
+        let cut = PipedTrackRefusal::StartsInsideAFrame { kind };
+        for (starts_with_a_frame, refusal) in
+            [(Some(true), None), (None, None), (Some(false), Some(cut))]
         {
             let mut file = sound_file(format, codec, rate, first_frame);
             let Track::Audio(sound) = &mut file.tracks[0] else {
@@ -236,9 +271,9 @@ fn a_bare_sound_file_that_does_not_start_with_a_frame_keeps_mkvmerge() {
             };
             sound.starts_with_a_frame = starts_with_a_frame;
 
-            let piped = on_the_pipe(&file);
-
-            assert_eq!(piped, carried, "{format} {codec} {starts_with_a_frame:?}");
+            let case = format!("{format} {codec} {starts_with_a_frame:?}");
+            assert_eq!(on_the_pipe(&file), refusal.is_none(), "{case}");
+            assert_eq!(piped_track_refused(&file), refusal, "{case}");
         }
     }
 }
@@ -330,15 +365,27 @@ fn a_bare_sound_files_first_frames_are_timed_as_the_file_has_them() {
 }
 
 /// DTS joins the kinds of a program stream's sound, as a DVD carries it.
-/// MP3 in a program stream keeps mkvmerge, and so do AAC, E-AC-3 and LPCM
+/// MP3 in a program stream is refused, and so are AAC, E-AC-3 and a DVD's
+/// LPCM
 #[test]
-fn a_program_streams_dts_goes_through_ffmpegs_pipe_and_its_mp3_keeps_mkvmerge() {
+fn a_program_streams_dts_goes_through_ffmpegs_pipe_and_its_mp3_is_refused() {
     let dts = sound_file("mpeg", "dts", 48_000, frames_of(512, 48_000));
     assert!(on_the_pipe(&dts));
 
-    for codec in ["mp3", "aac", "eac3", "pcm_dvd"] {
+    // ffprobe's long name of a DVD's LPCM names its bits alone
+    let codecs = [
+        ("mp3", "mp3"),
+        ("aac", "aac"),
+        ("eac3", "eac3"),
+        ("pcm_dvd", "LPCM of a DVD"),
+    ];
+    for (codec, in_words) in codecs {
         let file = sound_file("mpeg", codec, 48_000, frames_of(1536, 48_000));
-        assert!(!on_the_pipe(&file), "{codec}");
+        let refusal = PipedTrackRefusal::CodecNotCarried {
+            codec: in_words.to_owned(),
+            kind: "a program stream",
+        };
+        assert_eq!(piped_track_refused(&file), Some(refusal), "{codec}");
     }
 }
 

@@ -1,3 +1,4 @@
+use super::remux_refusals::OggRefusal;
 use crate::languages;
 use crate::probe::{FfprobeValue, MediaInfo, OggFacts, TrackCommon, member};
 
@@ -28,11 +29,12 @@ fn language_comment(common: &TrackCommon) -> Option<String> {
     }
 }
 
-/// Whether ffmpeg's pipe carries the Ogg file of `probe` into the muxer.
+/// Why ffmpeg's pipe does not carry the Ogg file of `probe` into the muxer.
+/// `None` for a file it carries.
 ///
 /// The file holds one logical stream, which no other follows, and no page
 /// of it is missing (`OggFacts`). An Ogg file of more than one stream, a
-/// chained file, and a file with a hole keep mkvmerge.
+/// chained file, and a file with a hole are refused.
 ///
 /// An Opus stream's header states its input sample rate. mkvmerge writes a
 /// rate of 0 as the track's SamplingFrequency, which RFC 9559,
@@ -54,20 +56,48 @@ fn language_comment(common: &TrackCommon) -> Option<String> {
 /// language as it is, and mkvmerge looks it up as a code or a name
 // TODO: the cover pictures of an Ogg file, once the muxer attaches a picture
 // of a METADATA_BLOCK_PICTURE comment as mkvmerge does
-pub(super) fn ogg_file_carried(probe: &MediaInfo) -> bool {
+pub(super) fn ogg_refusal(probe: &MediaInfo) -> Option<OggRefusal> {
     let container = &probe.container;
     let [track] = &probe.tracks[..] else {
-        return false;
+        return Some(OggRefusal::SeveralStreams);
     };
-    let language_read_alike = |value: String| {
+    let Some(ogg) = container.ogg else {
+        return Some(OggRefusal::PagesUnread);
+    };
+    let ogg = OggFacts { packets: 0, ..ogg };
+    if ogg != ONE_WHOLE_STREAM {
+        let refusal = match ogg {
+            OggFacts { streams, .. } if streams != 1 => OggRefusal::SeveralStreams,
+            OggFacts {
+                missing_page: true, ..
+            } => OggRefusal::MissingPage,
+            OggFacts {
+                chapter_comments: true,
+                ..
+            } => OggRefusal::ChapterComments,
+            _ => OggRefusal::OpusRateUnspecified,
+        };
+        return Some(refusal);
+    }
+    if container.start_secs != Some(0.0) {
+        let refusal = match container.start_secs {
+            Some(start) if start > 0.0 => OggRefusal::StartsLate,
+            Some(start) if start < 0.0 => OggRefusal::StartsEarly,
+            _ => OggRefusal::StartUnknown,
+        };
+        return Some(refusal);
+    }
+    if container.attached_pictures {
+        return Some(OggRefusal::CoverPicture);
+    }
+
+    let language_read_alike = |value: &String| {
         let lowercase = value.bytes().all(|byte| byte.is_ascii_lowercase());
-        lowercase && languages::find(&value).is_some()
+        lowercase && languages::find(value).is_some()
     };
     let language = track.common().and_then(language_comment);
-    let one_whole_stream = |ogg: OggFacts| OggFacts { packets: 0, ..ogg } == ONE_WHOLE_STREAM;
 
-    container.ogg.is_some_and(one_whole_stream)
-        && container.start_secs == Some(0.0)
-        && !container.attached_pictures
-        && language.is_none_or(language_read_alike)
+    language
+        .filter(|language| !language_read_alike(language))
+        .map(|language| OggRefusal::LanguageNotACode { language })
 }

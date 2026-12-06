@@ -1,8 +1,7 @@
 //! A transport stream whose Dolby Vision RPUs no record declares: the
 //! record made of its first RPU, held against a record worked out by hand
 //! from the RPU's fields (Dolby Vision streams within the ISO base media
-//! file format, the dvcC and dvvC boxes), and the files that still keep
-//! mkvmerge
+//! file format, the dvcC and dvvC boxes), and the files that are refused
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,7 +13,8 @@ use muxkit::{BlockAdditionMapping, MatroskaFile, id};
 
 use super::graph::anchor;
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::piped_file_refused;
+use super::{PipedFileRefusal, Step, compile};
 use crate::mux::{Mux, Source};
 use crate::probe::{BitstreamInfo, ColorInfo, DoviInfo, FfprobeValue, MediaInfo, Rational, Track};
 use crate::spec::RemuxSpec;
@@ -115,7 +115,7 @@ fn transport_stream(tracks: Vec<Track>) -> MediaInfo {
 }
 
 /// The mux of a job that keeps every track of `file`. `None` where the
-/// job keeps mkvmerge
+/// muxer does not write the job
 fn planned(file: &MediaInfo) -> Option<Mux> {
     let spec = RemuxSpec::keeping_all(file, "in.ts", "out.mkv");
     if !muxes(&spec, std::slice::from_ref(file)) {
@@ -215,9 +215,10 @@ fn a_file_that_declares_its_record_gets_none_made() {
 /// profile 7 with a VDR of 12 bits, and profile 4 with another. mkvmerge
 /// writes the layer's HEVC configuration beside such a record [measured],
 /// which ffmpeg's stream does not give. A file whose RPUs ffprobe printed
-/// no field of keeps mkvmerge too: no profile is known
+/// no field of is refused too: no profile is known. Each is refused by the
+/// profile its first RPU names
 #[test]
-fn a_track_whose_first_rpu_names_no_profile_of_one_layer_keeps_mkvmerge() {
+fn a_track_whose_first_rpu_names_no_profile_of_one_layer_is_refused() {
     let layered = |vdr_bit_depth| RpuFields {
         vdr_bit_depth,
         el_spatial_resampling_filter_flag: 1,
@@ -226,9 +227,17 @@ fn a_track_whose_first_rpu_names_no_profile_of_one_layer_keeps_mkvmerge() {
     };
     let picture = |fields| transport_stream(vec![with_rpu(0, (3840, 2160), 24, fields)]);
 
-    assert!(planned(&picture(Some(layered(12)))).is_none(), "profile 7");
-    assert!(planned(&picture(Some(layered(14)))).is_none(), "profile 4");
-    assert!(planned(&picture(None)).is_none(), "no fields");
+    let without_a_record = |profile| PipedFileRefusal::DolbyVisionWithoutRecord {
+        kind: "a transport stream",
+        profile,
+    };
+    let refused = |file: &MediaInfo| piped_file_refused(file);
+    let of_7 = refused(&picture(Some(layered(12))));
+    assert_eq!(of_7, Some(without_a_record(Some(7))), "profile 7");
+    let of_4 = refused(&picture(Some(layered(14))));
+    assert_eq!(of_4, Some(without_a_record(Some(4))), "profile 4");
+    let no_fields = refused(&picture(None));
+    assert_eq!(no_fields, Some(without_a_record(None)), "no fields");
     assert!(planned(&picture(Some(PROFILE_8))).is_some());
 
     // a Blu-ray's enhancement layer in a track of its own, whose RPUs are
@@ -236,7 +245,8 @@ fn a_track_whose_first_rpu_names_no_profile_of_one_layer_keeps_mkvmerge() {
     let mut base = video(0);
     base.common_mut().unwrap().codec = "hevc".to_owned();
     let two_layers = transport_stream(vec![base, with_rpu(1, (1920, 1080), 24, Some(layered(12)))]);
-    assert!(planned(&two_layers).is_none(), "two tracks");
+    let refusal = refused(&two_layers);
+    assert_eq!(refusal, Some(without_a_record(Some(7))), "two tracks");
 }
 
 /// The NAL unit type of an access unit delimiter (ITU-T H.265, table 7-1)

@@ -198,22 +198,20 @@ fn a_video_track_of_a_matroska_or_an_mp4_file_takes_an_encode() {
     }
 }
 
+/// The file's other refusals stand beside the encode's: a file of these
+/// kinds does not carry every track of `pq`
 #[test]
 fn a_video_is_encoded_only_from_a_matroska_or_an_mp4_file() {
-    let from = |format: &str| {
+    let error = SpecError::EncodeVideoContainer { track: VIDEO };
+    let refused_from = |format: &str| {
         let mut probe = pq();
         probe.container.format = Some(format.to_owned());
-        refused(&probe, encoded(x265(18)))
+        refused(&probe, encoded(x265(18))).contains(&error)
     };
-    let error = SpecError::EncodeVideoContainer { track: VIDEO };
 
-    assert_eq!(from("avi"), from_ref(&error));
-    assert_eq!(from("mpegts"), from_ref(&error));
-    assert_eq!(
-        from("hevc"),
-        from_ref(&error),
-        "a bare stream has no timestamps"
-    );
+    assert!(refused_from("avi"));
+    assert!(refused_from("mpegts"));
+    assert!(refused_from("hevc"), "a bare stream has no timestamps");
     assert_eq!(
         error.to_string(),
         "track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file"
@@ -1545,7 +1543,9 @@ fn a_gpu_encode_takes_limited_range_4_2_0_up_to_8192_wide() {
 #[test]
 fn the_video_encodes_of_one_file_take_one_gpu_encoder_of_one_codec() {
     let mut probe = pq();
-    probe.tracks.push(hdr10(2));
+    let mut other = hdr10(2);
+    other.common_mut().unwrap().number = Some(3);
+    probe.tracks.push(other);
     let second = TrackRef::input(2);
     let both = |first: VideoEncode, other: VideoEncode| {
         let mut spec = keeping(&probe, encoded(first));

@@ -13,8 +13,7 @@ use muxkit::{MatroskaFile, TrackEntry, id};
 use super::entry::{MatroskaEntry, MediaFacts};
 use super::movie::Movie;
 use crate::testing::{
-    Mp4File, Mp4Sample, Mp4Track, dev_tool, esds, ffmpeg_to_file, mp4_box, run_mkvmerge,
-    sound_entry, visual_entry,
+    Mp4File, Mp4Sample, Mp4Track, esds, ffmpeg_to_file, mp4_box, sound_entry, visual_entry,
 };
 
 /// The entry of each track of the MP4 file at `path`
@@ -101,7 +100,6 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Runs with the linked ffmpeg, and with MKVToolNix in tools/ for DNxHR.
 /// The bundle's encoders write MPEG-4 part 2, MJPEG, A-law and mu-law.
 /// ffmpeg writes MJPEG into an `.mp4` under `mp4v` of object type 0x6C. The
 /// fixtures hold ProRes, DNxHR, H.263 and AMR. Each entry's CodecID and
@@ -171,16 +169,6 @@ fn each_entry_is_the_entry_ffmpeg_writes_of_the_same_track() {
         "V_MJPEG",
     ];
     assert_eq!(codec_ids, expected);
-
-    let Some(mkvmerge) = dev_tool("mkvmerge") else {
-        return;
-    };
-    let by_mkvmerge = dir.path().join("dnxhr.mkvmerge.mkv");
-    let (output, input) = (by_mkvmerge.to_string_lossy(), inputs[4].to_string_lossy());
-    run_mkvmerge(&mkvmerge, &["-q", "-o", &output, &input]);
-    let description = entries_of(&inputs[4])[0].codec_private.clone();
-    let theirs = matroska_entries(&by_mkvmerge);
-    assert_eq!(description.as_deref(), theirs[0].codec_private());
 }
 
 /// A video track of `entry`, of two samples of 40 ms

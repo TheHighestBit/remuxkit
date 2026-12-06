@@ -6,7 +6,8 @@ use crate::backends::{ffprobe, mkvmerge};
 /// Gives each track what its Matroska entry in `identity` says. Gives the
 /// file the attachments mkvmerge lists. A track whose entry's CodecID
 /// disagrees with ffprobe's codec gets nothing, since the entry may be
-/// another track's
+/// another track's. A track without a TrackNumber gets the reason
+/// (`TrackCommon::unnumbered`)
 pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity) {
     let listed = mkvmerge::listed_attachments(&identity.attachments);
     info.attachments = (listed.into_iter())
@@ -25,13 +26,21 @@ pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity
         let Some(common) = track.common_mut() else {
             continue;
         };
-        let Some(entry) = entry_of_stream(identity, common.index) else {
-            continue;
+        let entry = match entry_of_stream(identity, common.index) {
+            Ok(entry) => entry,
+            Err(unnumbered) => {
+                common.unnumbered = Some(unnumbered);
+                continue;
+            }
         };
+        // ffprobe gives no stream of an entry without a CodecID
         let Some(codec_id) = entry.codec_id.as_deref() else {
+            common.unnumbered = Some(Unnumbered::NoEntry);
             continue;
         };
         if !ffprobe::names_matroska_codec(codec_id, &common.codec) {
+            let codec_id = codec_id.to_owned();
+            common.unnumbered = Some(Unnumbered::CodecDisagrees { codec_id });
             continue;
         }
 
@@ -39,6 +48,7 @@ pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity
         common.language_ietf = entry.language_bcp47.clone();
         common.uid = entry.uid;
         common.number = entry.number;
+        common.unnumbered = entry.number.is_none().then_some(Unnumbered::NoNumber);
         common.content_encoding_algorithms = compression_algorithms(entry);
         common.content_encodings = (entry.content_encodings.iter())
             .map(|encoding| TrackEncoding {
@@ -58,19 +68,22 @@ pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity
 }
 
 /// The entry of the track ffprobe gives stream `index`. ffprobe numbers the
-/// entries it does not pass over, from 0. `None` for an entry whose
-/// TrackNumber an earlier entry has, since a number selects one track
-fn entry_of_stream(identity: &Identity, index: u32) -> Option<&TrackEntry> {
+/// entries it does not pass over, from 0. An entry whose TrackNumber an
+/// earlier entry has is refused, since a number selects one track
+fn entry_of_stream(identity: &Identity, index: u32) -> Result<&TrackEntry, Unnumbered> {
     let gives_stream = |entry: &&TrackEntry| {
         ffprobe::gives_matroska_stream(entry.track_type, entry.codec_id.as_deref())
     };
     let mut streams = identity.tracks.iter().filter(gives_stream);
-    let entry = streams.nth(index as usize)?;
+    let entry = streams.nth(index as usize).ok_or(Unnumbered::NoEntry)?;
     let first_of_its_number = (identity.tracks.iter()).find(|e| e.number == entry.number);
 
-    first_of_its_number
-        .is_some_and(|first| std::ptr::eq(first, entry))
-        .then_some(entry)
+    match (first_of_its_number, entry.number) {
+        (Some(first), Some(number)) if !std::ptr::eq(first, entry) => {
+            Err(Unnumbered::NumberRepeated { number })
+        }
+        _ => Ok(entry),
+    }
 }
 
 /// The ContentCompAlgo of each compression of `entry`, in their order,
@@ -253,6 +266,11 @@ mod tests {
             c.number, None,
             "a CodecID that disagrees with ffprobe's codec"
         );
+        let disagrees = Unnumbered::CodecDisagrees {
+            codec_id: "S_HDMV/PGS".to_owned(),
+        };
+        assert_eq!(c.unnumbered, Some(disagrees));
+        assert_eq!(info.tracks[0].common().unwrap().unnumbered, None);
     }
 
     #[test]
@@ -277,6 +295,32 @@ mod tests {
             .collect();
         let expected = [(Some(1), Some(11)), (None, None), (Some(2), Some(13))];
         assert_eq!(taken, expected.map(Some));
+        let repeated = Unnumbered::NumberRepeated { number: 1 };
+        assert_eq!(info.tracks[1].common().unwrap().unnumbered, Some(repeated));
+    }
+
+    /// A stream of which the file's entries hold none gets no number, and
+    /// the reason. So does an entry that states no TrackNumber
+    #[test]
+    fn a_stream_without_an_entry_or_a_number_gets_the_reason() {
+        let mut info = info_of(vec![coded("audio", "ac3", 0), coded("audio", "ac3", 1)]);
+        let unnumbered = TrackEntry {
+            number: None,
+            ..entry(1, 2, "A_AC3")
+        };
+        let identity = Identity {
+            tracks: vec![unnumbered],
+            ..Identity::default()
+        };
+        attach_matroska_identity(&mut info, &identity);
+
+        let reasons: Vec<_> = (info.tracks.iter())
+            .map(|track| track.common().unwrap().unnumbered.clone())
+            .collect();
+        assert_eq!(
+            reasons,
+            [Some(Unnumbered::NoNumber), Some(Unnumbered::NoEntry)]
+        );
     }
 
     #[test]

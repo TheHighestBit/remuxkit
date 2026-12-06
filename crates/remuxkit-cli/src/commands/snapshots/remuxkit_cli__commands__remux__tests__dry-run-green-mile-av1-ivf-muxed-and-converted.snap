@@ -7,6 +7,4 @@ Changes:
   video #0 HDR10+: dropped
 
 Steps:
-  1. remux
-  2. convert
-  3. remux
+  1. convert

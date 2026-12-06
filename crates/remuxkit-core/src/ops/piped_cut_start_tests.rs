@@ -11,7 +11,7 @@ use std::time::Duration;
 use muxkit::MatroskaFile;
 
 use super::graph::anchor;
-use super::{Step, compile};
+use super::{PipedTrackRefusal, Step, TrackRefusal, compile};
 use crate::mux::{Mux, PipedStart, Source};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Track};
@@ -494,8 +494,10 @@ fn bluray_lpcm_of_20_bits_is_read_by_its_header_and_refused() {
     assert_eq!(audio.common.codec, "pcm_bluray");
     assert_eq!(audio.bit_depth, Some(20));
     let spec = RemuxSpec::keeping_all(&probe, &input, dir.path().join("out.mkv"));
-    let refused = SpecError::BlurayLpcmOf20Bits {
+    let bits = Some(20);
+    let refused = SpecError::TrackRefused {
         track: TrackRef::input(0),
+        refusal: TrackRefusal::Piped(PipedTrackRefusal::BlurayLpcmUndecoded { bits }),
     };
     assert_eq!(spec.validate(&plan_context(&probe)), Err(vec![refused]));
 }

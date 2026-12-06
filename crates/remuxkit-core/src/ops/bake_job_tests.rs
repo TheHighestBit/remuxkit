@@ -22,8 +22,8 @@ use crate::static_hdr10::AV1_CHROMATICITY_STEPS_PER_UNIT;
 use crate::testing::av1::matroska_av1_codec_private;
 use crate::testing::{
     Nal, NalBuf, Unit, dev_tools, ffmpeg_to_file, hdr10plus_frame, hdr10plus_json,
-    hdr10plus_json_averages, matroska_hevc_with_timestamp_scale, plan_context, run_mkvmerge,
-    run_tool, svt_av1_encode, with_track_width, x265_encode,
+    hdr10plus_json_averages, matroska_hevc_with_timestamp_scale, plan_context, pq_static_values,
+    run_tool, set_track_entry_fields, svt_av1_encode, with_track_width, x265_encode,
 };
 use crate::tools::{DecodeOn, ToolProgram, Tools};
 use muxkit::{MatroskaFile, id};
@@ -85,7 +85,7 @@ async fn a_bake_into_av1_runs_through_a_whole_job_kept_and_extracted() {
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
     let rewritten = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
-    let source = with_static_hdr10(&tools.mkvmerge, &rewritten);
+    let source = with_static_hdr10(&rewritten);
     let probe = probe::probe_with(&tools, &source).await.unwrap();
     let video = probe.video(0).unwrap();
     let encode = VideoEncode {
@@ -496,25 +496,16 @@ async fn a_scaled_or_cropped_bake_of_square_pixels_states_no_display_size() {
     }
 }
 
-/// `source` muxed again by mkvmerge into `hdr10.mkv` beside it, with
-/// static HDR10 values in its header. Returns the new file's path. The
-/// mastering display has P3's primaries and runs from 0.005 to 1000 nits.
-/// MaxCLL is 1000 and MaxFALL 400. The synthetic source's L6 says 4000
-/// nits, so its FEL brightens the picture. mkvmerge keeps every NAL unit
-pub(super) fn with_static_hdr10(mkvmerge: &Path, source: &Path) -> PathBuf {
+/// `source` copied into `hdr10.mkv` beside it, with static HDR10 values in
+/// the header of its track 1 (`pq_static_values`). Returns the new file's
+/// path. The mastering display has P3's primaries and runs from 0.005 to
+/// 1000 nits. MaxCLL is 1000 and MaxFALL 400. The synthetic source's L6
+/// says 4000 nits, so its FEL brightens the picture. The copy keeps every
+/// block as it was
+pub(super) fn with_static_hdr10(source: &Path) -> PathBuf {
     let output = source.with_file_name("hdr10.mkv");
-    let (from, to) = (source.to_str().unwrap(), output.to_str().unwrap());
-    let primaries = "0:0.68,0.32,0.265,0.69,0.15,0.06";
-    let header = [
-        ["--chromaticity-coordinates", primaries],
-        ["--white-colour-coordinates", "0:0.3127,0.329"],
-        ["--max-luminance", "0:1000"],
-        ["--min-luminance", "0:0.005"],
-        ["--max-content-light", "0:1000"],
-        ["--max-frame-light", "0:400"],
-    ];
-    let args = [&["-q", "-o", to][..], header.as_flattened(), &[from]].concat();
-    run_mkvmerge(mkvmerge, &args);
+    fs::copy(source, &output).unwrap();
+    set_track_entry_fields(&output, 1, &pq_static_values());
 
     output
 }

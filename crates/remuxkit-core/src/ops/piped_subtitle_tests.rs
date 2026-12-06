@@ -180,10 +180,11 @@ fn the_plan_warns_of_a_track_whose_text_is_read_as_windows_1252() {
     assert_eq!(read(&subtitle_file("ass", "ass", 1, 1.0, utf16)), []);
 }
 
-/// mkvmerge reads a text that is not UTF-8 by the system's code page. The
-/// job warns of remuxkit's own rule alone
+/// The job warns of remuxkit's own rule of a text that is not UTF-8 where
+/// remuxkit's muxer writes it. A job that it does not write, here for an
+/// AVI's tracks of no codec it carries, is refused, and not warned of
 #[test]
-fn a_track_that_mkvmerge_writes_is_not_warned_of() {
+fn a_track_of_a_job_the_muxer_does_not_write_is_not_warned_of() {
     let mut film = info(vec![video(0), audio(1)]);
     film.container.format = Some("avi".to_owned());
     let extra = subtitle_file("srt", "subrip", 1, 1.0, Some(TextEncoding::Windows1252));
@@ -200,4 +201,6 @@ fn a_track_that_mkvmerge_writes_is_not_warned_of() {
 
     let read = |warning: &Warning| matches!(warning, Warning::TextReadAsWindows1252 { .. });
     assert!(!found.iter().any(read), "{found:?}");
+    assert!(!muxes(&spec, &context.sources));
+    assert!(spec.validate(&context).is_err());
 }

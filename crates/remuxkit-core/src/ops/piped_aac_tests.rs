@@ -1,7 +1,7 @@
 //! Which files of AAC go to remuxkit's ADTS reader, which through a
-//! scratch file, which through ffmpeg's pipe, and which keep mkvmerge:
-//! held against docs/design/native-muxer.md, "Files that are not
-//! Matroska, after the arc"
+//! scratch file, which through ffmpeg's pipe, and which are refused: held
+//! against docs/design/native-muxer.md, "Files that are not Matroska,
+//! after the arc"
 
 use std::path::PathBuf;
 
@@ -9,7 +9,8 @@ use muxkit::TrackFlag as EntryFlag;
 
 use super::graph::{anchor, mux_lines};
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::{file_refused, piped_track_refused};
+use super::{FileRefusal, PipedTrackRefusal, Step, compile};
 use crate::mux::{Mux, PipedStart, Source};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Track};
@@ -62,18 +63,22 @@ fn a_bare_adts_file_is_read_by_remuxkits_adts_reader() {
     assert!(mux.tracks[0].drawn());
 }
 
+/// A file of AAC in LATM is a file that no reader takes, under ffprobe's
+/// name of LATM and under that of ADTS alike
 #[test]
-fn a_file_of_aac_in_latm_or_of_another_codec_keeps_mkvmerge() {
+fn a_file_of_aac_in_latm_or_of_another_codec_is_refused() {
     let taken = |file: &MediaInfo| {
         let spec = RemuxSpec::keeping_all(file, "in", "out.mka");
         muxes(&spec, std::slice::from_ref(file))
     };
     assert!(taken(&bare_aac("aac")));
 
-    assert!(!taken(&bare_aac("loas")));
+    let no_reader =
+        |file: &MediaInfo| matches!(file_refused(file), Some(FileRefusal::NoReader { .. }));
+    assert!(no_reader(&bare_aac("loas")));
     let mut latm = bare_aac("aac");
     latm.tracks[0] = of_codec(audio(0), "aac_latm");
-    assert!(!taken(&latm));
+    assert!(no_reader(&latm));
 }
 
 /// The entry of the reader's track states no flag, and a bare file of
@@ -211,15 +216,17 @@ fn an_extras_aac_goes_through_a_scratch_file_of_its_own() {
 }
 
 /// ffmpeg's Matroska muxer writes AAC in LATM as A_MS/ACM, where mkvmerge
-/// writes A_AAC
+/// writes A_AAC. Such a track is refused
 #[test]
-fn a_transport_stream_whose_aac_is_in_latm_keeps_mkvmerge() {
+fn a_transport_stream_whose_aac_is_in_latm_is_refused() {
     let mut film = ts_with_aac();
     film.tracks[1] = of_codec(audio(1), "aac_latm");
 
-    let spec = RemuxSpec::keeping_all(&film, "in.ts", "out.mkv");
-
-    assert!(!muxes(&spec, std::slice::from_ref(&film)));
+    let latm = PipedTrackRefusal::CodecNotCarried {
+        codec: "aac_latm".to_owned(),
+        kind: "a transport stream",
+    };
+    assert_eq!(piped_track_refused(&film), Some(latm));
 }
 
 /// A transport stream whose AAC starts inside an ADTS frame goes through

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::remux_refusals::FileRefusal;
 use crate::dovi::ConfigurationRecord;
 use crate::mux::{BareHevc, UNTIMED_FRAME_NANOS};
 use crate::probe::{MediaInfo, Track, TrackHeader, VideoTrack};
@@ -22,17 +23,25 @@ fn hevc_track(probe: &MediaInfo) -> Option<&VideoTrack> {
     }
 }
 
-/// Whether remuxkit's framer reads the file of `probe`: a bare HEVC stream
-/// of one track of HEVC. A stream whose first RPU names a profile of
-/// Dolby Vision that the framer writes no record of keeps mkvmerge
-pub(super) fn reads_file(probe: &MediaInfo) -> bool {
-    let video = hevc_track(probe).filter(|_| probe.container.is_hevc_stream());
-    let recorded = |video: &VideoTrack| {
-        let profile = video.rpu.map(|rpu| rpu.profile);
-        profile.is_none_or(|profile| RECORDED_PROFILES.contains(&profile))
-    };
+/// Whether remuxkit's framer reads the file of `probe`. `None` for a file
+/// that is no bare HEVC stream of one track of HEVC. A stream whose first
+/// RPU names a profile of Dolby Vision that the framer writes no record of
+/// is refused, with that profile
+pub(super) fn read_or_refused(probe: &MediaInfo) -> Option<Result<(), FileRefusal>> {
+    let video = hevc_track(probe).filter(|_| probe.container.is_hevc_stream())?;
+    let profile = video.rpu.map(|rpu| rpu.profile);
+    let unrecorded = profile.filter(|profile| !RECORDED_PROFILES.contains(profile));
 
-    video.is_some_and(recorded)
+    Some(match unrecorded {
+        Some(profile) => Err(FileRefusal::BareHevcDolbyVision { profile }),
+        None => Ok(()),
+    })
+}
+
+/// Whether remuxkit's framer reads the file of `probe`, a bare HEVC stream
+/// (`read_or_refused`)
+pub(super) fn reads_file(probe: &MediaInfo) -> bool {
+    matches!(read_or_refused(probe), Some(Ok(())))
 }
 
 /// `video`, the track of a bare HEVC stream, with the frame duration the

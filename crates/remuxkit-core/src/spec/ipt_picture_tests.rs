@@ -36,7 +36,8 @@ fn p10_0_av1() -> MediaInfo {
     ipt_source(DvProfile::P10 { compat_id: 0 }, as_av1_track)
 }
 
-/// The track of `p10_0_av1` alone, in an IVF file. It has no record
+/// The track of `p10_0_av1` alone, in an IVF file. It has no record. The
+/// probe read the sequence header of its first frame
 fn p10_0_ivf() -> MediaInfo {
     let mut probe = p10_0_av1();
     probe.tracks.truncate(1);
@@ -45,6 +46,7 @@ fn p10_0_ivf() -> MediaInfo {
         unreachable!("track 0 is the video");
     };
     (video.hdr, video.dovi) = (HdrFormat::DolbyVision(DvProfile::Other(10)), None);
+    video.coded.get_or_insert_default();
 
     probe
 }

@@ -16,13 +16,13 @@ use muxkit::{BlockAdditionMapping, CodecPrivateEdit, KeptTrack, MappingEdits, Ou
 use super::{
     AV1_PATTERN_FRAMES, AV1_PATTERN_RATE, AV1_PATTERN_SIZE, Element, SVT_STATIC_HDR10_PARAMS,
     cluster, encode_av1_test_pattern, ffprobe, hdr10plus_sei, hvcc, matroska, rpu_nal, run_tool,
-    simple_block, track_entry,
+    set_track_entry_fields, simple_block, track_entry,
 };
 use crate::dovi::{
     Av1RpuSize, DynamicMetadata, IvfHeader, IvfReader, IvfWriter, MetadataEdit, Nal, NalBuf,
-    ObuBuf, SequenceHeader, T35Buf, TemporalUnit, TemporalUnitBuf, UnitEdits, from_hdr10plus_sei,
-    from_rpu_nal, metadata_obu, obus, rewrite_metadata, shown_frame, shown_frame_metadata_start,
-    to_rpu_nal,
+    OBU_METADATA, OBU_SEQUENCE_HEADER, ObuBuf, SequenceHeader, T35Buf, TemporalUnit,
+    TemporalUnitBuf, UnitEdits, from_hdr10plus_sei, from_rpu_nal, metadata_obu, obus,
+    rewrite_metadata, shown_frame, shown_frame_metadata_start, to_rpu_nal,
 };
 use crate::probe::MasteringPrimaries;
 use crate::spec::VideoCodec;
@@ -135,6 +135,25 @@ impl DynamicHdrAv1Source {
     /// `index`
     pub(crate) fn hdr10plus_average(index: usize) -> u32 {
         400 + index as u32
+    }
+
+    /// Writes `to`, a copy of the source's Matroska file whose av1C holds
+    /// the first temporal unit's sequence header and metadata OBUs behind
+    /// its four bytes of fields, in the unit's order. They are the static
+    /// values, then the HDR10+ and the RPU. mkvmerge writes the av1C of an
+    /// IVF file so [measured: mkvmerge v100]
+    pub(crate) fn write_with_first_unit_in_av1c(&self, to: &Path) {
+        let fields = matroska_av1_codec_private(&self.matroska)[..4].to_vec();
+        let first = av1_units(&self.ivf).swap_remove(0);
+        let config = (obus(&first).unwrap().into_iter())
+            .filter(|obu| matches!(obu.obu_type(), OBU_SEQUENCE_HEADER | OBU_METADATA))
+            .flat_map(|obu| obu.bytes.to_vec());
+        let av1c = Element::Data(
+            id::CODEC_PRIVATE,
+            fields.into_iter().chain(config).collect(),
+        );
+        std::fs::copy(&self.matroska, to).unwrap();
+        set_track_entry_fields(to, 1, &[(&[], av1c)]);
     }
 
     /// Copies ffmpeg's encode `encoded` to `self.matroska`, with the

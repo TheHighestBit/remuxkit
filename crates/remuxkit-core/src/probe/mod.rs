@@ -260,8 +260,8 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
 /// (`av1::frame_rate_and_length`). A file of VP8 whose frames' times give
 /// no frame rate gets the one of its frames that show a picture
 /// (`av1::vp8_frame_rate_and_length`). A file whose frames' times do not
-/// read keeps ffprobe's values. `ContainerInfo::ivf_frames_timed` says
-/// whether they read.
+/// read keeps ffprobe's values. `ContainerInfo::ivf_frames_untimed` says
+/// why they do not read.
 ///
 /// The read of the frames tells on which frame remuxkit's IVF reader fails
 /// for its time, at the frame rate given here
@@ -278,21 +278,35 @@ async fn set_ivf_facts_from_its_frames(input: &Path, info: &mut MediaInfo) {
     let vpx = video.and_then(|video| VpxCodec::of(&video.common.codec));
     let path = input.to_owned();
     let read = tokio::task::spawn_blocking(move || {
-        let (header, frames) = whole_ivf_frames(&path).ok()?;
+        let (header, frames) =
+            whole_ivf_frames(&path).map_err(|_| IvfFramesUntimed::NoWholeFrame)?;
+        if frames.is_empty() {
+            return Err(IvfFramesUntimed::NoWholeFrame);
+        }
         let steps: Vec<u64> = frames.iter().map(|frame| frame.time).collect();
-        let read = av1::frame_rate_and_length(header, &steps, probed)?;
+        // with a frame to time, the read fails where the header states a
+        // rate of 0
+        let read = av1::frame_rate_and_length(header, &steps, probed)
+            .ok_or(IvfFramesUntimed::NoFrameRate)?;
         let shown = (vpx == Some(VpxCodec::Vp8) && read.0.is_none())
             .then(|| av1::vp8_frame_rate_and_length(&path, probed))
             .flatten()
             .filter(|(frame_rate, _)| frame_rate.is_some());
 
-        Some((header, frames, shown.unwrap_or(read)))
+        Ok((header, frames, shown.unwrap_or(read)))
     });
-    let Ok(Some((header, frames, (frame_rate, secs)))) = read.await else {
-        return;
+    let (header, frames, (frame_rate, secs)) = match read.await {
+        Ok(Ok(read)) => read,
+        Ok(Err(untimed)) => {
+            info.container.ivf_frames_untimed = Some(untimed);
+            return;
+        }
+        Err(_) => {
+            info.container.ivf_frames_untimed = Some(IvfFramesUntimed::NoWholeFrame);
+            return;
+        }
     };
 
-    info.container.ivf_frames_timed = true;
     let bit_rate =
         (info.container.size_bytes).map(|size| (size as f64 * 8.0 / secs).round() as u64);
     info.container.duration_secs = Some(secs);
@@ -676,9 +690,10 @@ pub fn assemble(
 }
 
 /// A Matroska file's entries and attachments, or an MP4 file's covers and
-/// tracks. `None` is a read that stopped short. Returns what the reader read
-/// of the start of each video track of an MP4 file, by the track's place
-/// among the video tracks
+/// tracks. `None` is a read that stopped short. A Matroska file without its
+/// entries is marked so (`ContainerInfo::matroska_entries_unread`). Returns
+/// what the reader read of the start of each video track of an MP4 file, by
+/// the track's place among the video tracks
 fn attach_container_read(
     info: &mut MediaInfo,
     container_read: Option<ContainerRead>,
@@ -696,6 +711,10 @@ fn attach_container_read(
             attach_mp4_tracks(info, tracks)
         }
         None if info.container.is_mp4() => attach_mp4_tracks(info, Err(UNFINISHED_READ.to_owned())),
+        _ if info.container.is_matroska() => {
+            info.container.matroska_entries_unread = true;
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }
@@ -1143,6 +1162,39 @@ mod tests {
         assert_eq!(read("h264").await, Some(facts));
         assert_eq!(read("avi").await, None);
         assert_eq!(read("hevc").await, None);
+    }
+
+    /// The probe says why it could not time the frames of an IVF file: its
+    /// header states a frame rate of 0, or it holds no whole frame. It says
+    /// nothing of a file whose frames it times
+    #[tokio::test]
+    async fn the_probe_says_why_the_frames_of_an_ivf_file_have_no_times() {
+        use crate::testing::{vp8_key_frame, vpx_ivf};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let frames = [(0, vp8_key_frame((64, 48))), (1, vp8_key_frame((64, 48)))];
+        let untimed = |file: Vec<u8>| {
+            std::fs::write(&path, file).unwrap();
+            let path = path.clone();
+            async move {
+                let mut info = crate::testing::info(vec![crate::testing::video(0)]);
+                info.tracks[0].common_mut().unwrap().codec = "vp8".to_owned();
+                set_ivf_facts_from_its_frames(&path, &mut info).await;
+
+                info.container.ivf_frames_untimed
+            }
+        };
+
+        let timed = vpx_ivf(b"VP80", (64, 48), (25, 1), &frames);
+        assert_eq!(untimed(timed).await, None);
+        let no_rate = vpx_ivf(b"VP80", (64, 48), (0, 1), &frames);
+        assert_eq!(untimed(no_rate).await, Some(IvfFramesUntimed::NoFrameRate));
+        let no_frame = vpx_ivf(b"VP80", (64, 48), (25, 1), &[]);
+        assert_eq!(
+            untimed(no_frame).await,
+            Some(IvfFramesUntimed::NoWholeFrame)
+        );
     }
 
     #[test]

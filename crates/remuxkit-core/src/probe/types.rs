@@ -291,6 +291,9 @@ pub struct MediaInfo {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ContainerInfo {
     pub format: Option<String>, // demuxer family as ffprobe names it, e.g. "matroska,webm"
+    /// ffprobe's long name of the format: "RealMedia"
+    #[serde(skip)]
+    pub format_long_name: Option<String>,
     pub start_secs: Option<f64>, // when the file starts, ffprobe's start_time
     pub duration_secs: Option<f64>,
     pub size_bytes: Option<u64>,
@@ -371,12 +374,12 @@ pub struct ContainerInfo {
     /// and for a file of another kind
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mpeg_video_starts_at_an_i_picture: bool,
-    /// Whether the probe read the times of an IVF file's frames: the
-    /// header names a frame rate, and the file holds a whole frame
-    /// (`av1::frame_rate_and_length`). remuxkit's IVF reader fails on a
-    /// file without either. `false` for a file of another kind
+    /// Why the probe could not read the times of an IVF file's frames
+    /// (`av1::frame_rate_and_length`). remuxkit's IVF reader fails on such
+    /// a file. `None` for a file whose frames the probe timed, and for a
+    /// file of another kind
     #[serde(skip)]
-    pub ivf_frames_timed: bool,
+    pub ivf_frames_untimed: Option<IvfFramesUntimed>,
     /// The first frame of an IVF file, counted from 1, on which remuxkit's
     /// IVF reader fails for its time: one before the time of the frame
     /// ahead of it, or at that time where both show a picture
@@ -396,6 +399,34 @@ pub struct ContainerInfo {
     /// (`av1::vpx_ivf_size_unstated`). `false` for a file of another kind
     #[serde(skip)]
     pub ivf_size_unstated: bool,
+    /// Whether the probe's read of a Matroska file's track entries stopped
+    /// short: the file's head does not read to its end. The probe numbers
+    /// none of its tracks then. `false` for a file of another kind
+    #[serde(skip)]
+    pub matroska_entries_unread: bool,
+}
+
+/// Why the probe could not read the times of an IVF file's frames
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IvfFramesUntimed {
+    /// The file's header states a frame rate of 0
+    NoFrameRate,
+    /// The file holds no whole frame
+    NoWholeFrame,
+}
+
+/// Why the probe gives a track of a Matroska file no TrackNumber
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unnumbered {
+    /// The probe finds no entry of the track among the file's entries
+    NoEntry,
+    /// The track's entry states no TrackNumber
+    NoNumber,
+    /// An earlier entry of the file states the track's TrackNumber
+    NumberRepeated { number: u64 },
+    /// The entry's CodecID names another codec than ffprobe reads of the
+    /// track's frames. The entry may be another track's
+    CodecDisagrees { codec_id: String },
 }
 
 /// What the probe read of an Ogg file's pages and comments
@@ -635,6 +666,10 @@ pub struct TrackCommon {
     pub frames: Option<u64>,     // "NUMBER_OF_FRAMES" statistics tag
     pub uid: Option<u64>,        // Matroska TrackUID
     pub number: Option<u64>,     // Matroska TrackNumber, 1-based
+    /// Why a track of a Matroska file has no `number`. `None` for a
+    /// numbered track, and for a track of another kind of file
+    #[serde(skip)]
+    pub unnumbered: Option<Unnumbered>,
     pub content_encoding_algorithms: Option<String>, // "0" zlib, "3" header removal
     /// Each ContentEncoding of the Matroska entry, in its order
     #[serde(skip_serializing_if = "Vec::is_empty")]

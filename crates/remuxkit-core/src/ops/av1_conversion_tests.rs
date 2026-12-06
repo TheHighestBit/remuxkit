@@ -13,7 +13,7 @@ use crate::testing::av1::{
     av1_units, dav1d_frame_metadata, matroska_av1_codec_private, rpu_level1_average,
     shown_frame_metadata,
 };
-use crate::testing::{self, hdr10plus_frame, hdr10plus_json, rpu_file_of, rpu_nal, run_mkvmerge};
+use crate::testing::{self, hdr10plus_frame, hdr10plus_json, rpu_file_of, rpu_nal};
 use crate::tools::Tools;
 
 const VIDEO: TrackRef = TrackRef::input(0);
@@ -40,16 +40,12 @@ pub(super) async fn av1_source(tools: &Tools, dir: &Path) -> (DynamicHdrAv1Sourc
     (source, probe)
 }
 
-/// mkvmerge's mux of the synthetic source's IVF file, written into `dir`
-/// as `muxed.mkv`. Its av1C holds the first unit's RPU and HDR10+
-pub(super) fn ivf_muxed_by_mkvmerge(
-    tools: &Tools,
-    source: &DynamicHdrAv1Source,
-    dir: &Path,
-) -> PathBuf {
+/// The synthetic source's Matroska file, written into `dir` as
+/// `muxed.mkv`, with the first unit's RPU and HDR10+ in its av1C. mkvmerge
+/// writes such an av1C of an IVF file
+pub(super) fn with_metadata_in_av1c(source: &DynamicHdrAv1Source, dir: &Path) -> PathBuf {
     let muxed = dir.join("muxed.mkv");
-    let (output, ivf) = (muxed.to_string_lossy(), source.ivf.to_string_lossy());
-    run_mkvmerge(&tools.mkvmerge, &["-q", "-o", &output, &ivf]);
+    source.write_with_first_unit_in_av1c(&muxed);
 
     muxed
 }
@@ -285,25 +281,21 @@ async fn each_metadata_change_of_an_av1_track_in_the_copy_verifies_clean() {
     }
 }
 
-/// Runs with MKVToolNix in tools/. mkvmerge muxes the IVF
-/// file of the synthetic AV1 source, and copies the first unit's RPU and
-/// HDR10+ into the av1C. A drop and an L5 edit in the copy each take both
-/// out of the av1C, which keeps its other config OBUs. Each job verifies
-/// clean
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source's
+/// av1C holds the first unit's RPU and HDR10+, as mkvmerge's mux of an IVF
+/// file has them. A drop and an L5 edit in the copy each take both out of
+/// the av1C, which keeps its other config OBUs. Each job verifies clean
 #[tokio::test]
-async fn a_change_in_the_copy_takes_the_old_metadata_out_of_mkvmerges_av1c() {
+async fn a_change_in_the_copy_takes_the_old_metadata_out_of_the_av1c() {
     let Some(tools) = whole_job_tools() else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
-    let muxed = ivf_muxed_by_mkvmerge(&tools, &source, dir.path());
+    let muxed = with_metadata_in_av1c(&source, dir.path());
     let probe = probe::probe_with(&tools, &muxed).await.unwrap();
     let in_band = video_of(&probe).av1_in_band.expect("the stream's values");
-    assert!(
-        in_band.dynamic_metadata_in_av1c,
-        "mkvmerge's av1C holds both"
-    );
+    assert!(in_band.dynamic_metadata_in_av1c, "the av1C holds both");
 
     let kept = static_config_obus(&muxed);
     let input = Av1Input {

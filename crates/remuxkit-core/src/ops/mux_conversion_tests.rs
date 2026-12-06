@@ -1,23 +1,23 @@
 //! Which jobs with a converted track the mux writes, converting the track's
-//! frames as it writes them, and which keep mkvmerge's route: one case for
-//! each condition of the mux's, and one for each kind of encode beside the
+//! frames as it writes them, and which are refused: one case for each
+//! condition of the mux's, and one for each kind of encode beside the
 //! conversion
 
 use std::path::{Path, PathBuf};
 
 use super::graph::anchor;
-use super::mux::muxes;
+use super::mux::{muxes, not_for_the_muxer};
 use super::remux::record_by_remuxkit;
-use super::{Step, compile};
+use super::{NotForTheMuxer, Step, TrackRefusal, compile};
 use crate::dovi::StreamFormat;
 use crate::mp4::SampleCountMismatch;
 use crate::mux::Source;
 use crate::plan::PlanContext;
-use crate::probe::{MediaInfo, Mp4Answer};
+use crate::probe::{MediaInfo, Mp4Answer, Mp4Refusal};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction,
-    Hdr10Plus, Intents, RemuxSpec, RpuSource, TrackRef, TrackSelection, TrackSync, TrackTransform,
-    VideoIntents,
+    Hdr10Plus, Intents, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSelection, TrackSync,
+    TrackTransform, VideoIntents,
 };
 use crate::testing::{
     audio, dolby_vision_7, hdr10, info, matroska_info, mp4_extraction_facts, plan_context,
@@ -281,7 +281,7 @@ fn mp4_film() -> MediaInfo {
 /// A converted track of each of the muxer's own readers is the muxer's: a
 /// Matroska extra's, and an MP4 input's. The mux converts the track out of
 /// its file, by its number there. An MP4 track that the muxer does not take
-/// from its file keeps mkvmerge's route
+/// from its file is refused
 #[test]
 fn a_converted_track_of_each_reader_of_the_mux_is_the_muxers() {
     let [input, extra] = extra_film();
@@ -306,8 +306,16 @@ fn a_converted_track_of_each_reader_of_the_mux_is_the_muxers() {
         chunked: 2,
     });
     let probes = std::slice::from_ref(&disagreeing);
-    assert!(!muxes(&spec, probes));
-    assert!(steps_of(&spec, probes).contains(&Kind::Mkvmerge));
+    let counts = SampleCountMismatch {
+        sized: 2,
+        timed: 1,
+        chunked: 2,
+    };
+    let refused = NotForTheMuxer::Track {
+        track: TrackRef::input(1),
+        refusal: TrackRefusal::Mp4(Mp4Refusal::TablesDisagree(counts)),
+    };
+    assert_eq!(not_for_the_muxer(&spec, probes), Some(refused));
 }
 
 /// A transport stream of an HEVC video and an AC-3 track, which ffmpeg's
@@ -323,18 +331,21 @@ fn transport_stream() -> MediaInfo {
     probe
 }
 
-/// A converted track of a file that ffmpeg's pipe carries keeps mkvmerge's
-/// route. The pipe carries the file as it is
+/// The mux converts no track of a file that ffmpeg's pipe carries. The pipe
+/// carries the file as it is. Validate refuses such a conversion by the
+/// pass's own refusal, and names nothing that keeps the job from the muxer
 #[test]
-fn a_converted_track_of_a_file_the_pipe_carries_keeps_mkvmerges_route() {
+fn a_converted_track_of_a_file_the_pipe_carries_is_refused_by_validate() {
     let ts = transport_stream();
     let probes = std::slice::from_ref(&ts);
     let plain = RemuxSpec::keeping_all(&ts, "in.ts", "out.mkv");
     assert_eq!(steps_of(&plain, probes), [Kind::Mux]);
 
     let spec = converting(&ts, "in.ts", "out.mkv");
-    assert!(!muxes(&spec, probes));
-    assert!(steps_of(&spec, probes).ends_with(&[Kind::Mkvmerge]));
+    let spec_refused = NotForTheMuxer::SpecRefused { track: VIDEO };
+    assert_eq!(not_for_the_muxer(&spec, probes), Some(spec_refused));
+    let unread = SpecError::TransformContainerUnread { track: VIDEO };
+    assert_eq!(spec.validate(&plan_context(&ts)), Err(vec![unread]));
 }
 
 /// A converted track that the output does not keep is only extracted. Its
@@ -516,8 +527,8 @@ fn a_mux_injects_where_every_pass_injects_and_converts_otherwise() {
 
 /// Verify expects of a converted track the record its writer writes. The
 /// mux, which also converts beside an encode, writes remuxkit's record,
-/// whose compatibility id is the colour's. mkvmerge writes its own, where
-/// an encode of a track of an MP4 file keeps the job on its route
+/// whose compatibility id is the colour's. A job beside an encode of an MP4
+/// file's track that the muxer does not take is refused
 #[test]
 fn remuxkit_writes_the_record_of_a_track_the_mux_converts() {
     let probe = film();
@@ -543,12 +554,15 @@ fn remuxkit_writes_the_record_of_a_track_the_mux_converts() {
     let mut mp4 = mp4_film();
     mp4.tracks[1].common_mut().unwrap().number = None;
     let with_mp4 = [probe.clone(), mp4.clone()];
-    let mut by_mkvmerge = converting(&probe, "in.mkv", "out.mkv");
-    by_mkvmerge.extras.push(PathBuf::from("extra.mp4"));
+    let mut beside_mp4 = converting(&probe, "in.mkv", "out.mkv");
+    beside_mp4.extras.push(PathBuf::from("extra.mp4"));
     let of_mp4 = TrackRef::new(1, 1);
     let sound = TrackSelection::keeping_from(1, &mp4.tracks[1]).unwrap();
-    by_mkvmerge.tracks.push(sound);
-    by_mkvmerge.transforms.push(to_flac(of_mp4));
-    assert!(steps_of(&by_mkvmerge, &with_mp4).contains(&Kind::Mkvmerge));
-    assert!(!written_by_remuxkit(&by_mkvmerge, &with_mp4));
+    beside_mp4.tracks.push(sound);
+    beside_mp4.transforms.push(to_flac(of_mp4));
+    let refused = NotForTheMuxer::Track {
+        track: of_mp4,
+        refusal: TrackRefusal::Mp4(Mp4Refusal::NoTrack),
+    };
+    assert_eq!(not_for_the_muxer(&beside_mp4, &with_mp4), Some(refused));
 }

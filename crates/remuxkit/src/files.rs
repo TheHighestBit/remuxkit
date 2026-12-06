@@ -614,10 +614,9 @@ mod tests {
         use remuxkit_core::spec::{
             DolbyVision, DvTarget, Edit, Intents, TrackRef, TrackTransform, VideoIntents,
         };
-        use remuxkit_core::testing::{audio, dolby_vision_7, info};
+        use remuxkit_core::testing::{audio, dolby_vision_7, numbered_matroska_info};
 
-        let mut probe = info(vec![dolby_vision_7(0), audio(1)]);
-        probe.container.format = Some("matroska,webm".to_owned());
+        let probe = numbered_matroska_info(vec![dolby_vision_7(0), audio(1)]);
         let mut session = Session::new(probe, Path::new("in.mkv"));
         session.edit(|_, edits| {
             edits.spec.title = Edit::Set("Retitled".to_owned());

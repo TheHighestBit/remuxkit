@@ -18,8 +18,8 @@ use crate::backends::ffmpeg::fed_encode::EncodeRun;
 use crate::dovi::{Carry, StreamFormat, extract_metadata, plain_carry, write_real_source};
 use crate::spec::{AudioCodec, Edit};
 use crate::testing::{
-    self, Mp4EditShapes, ffmpeg_to_file, mp4_box, mp4_full_box, run_mkvmerge, run_tool,
-    with_first_track_shown_a_frame_early,
+    self, Mp4EditShapes, ffmpeg_to_file, mp4_box, mp4_full_box, run_tool,
+    with_first_track_shown_a_frame_early, with_frames_on_their_rate,
 };
 
 /// The options of each copy ffmpeg makes into MP4. They keep the Dolby
@@ -49,22 +49,12 @@ fn copied_into_mp4(dir: &Path, name: &str, source: &Path, more: &[&str]) -> Path
 /// Writes into `dir` the synthetic Dolby Vision source of 48 frames with
 /// B-frames, each with an RPU and an HDR10+ message of its own, at the
 /// microseconds of its 24000/1001 frames. Then the shapes of its video in
-/// MP4. `None` without mkvmerge in tools/
-pub(super) fn picture_shapes(dir: &Path) -> Option<Vec<Shape>> {
+/// MP4
+pub(super) fn picture_shapes(dir: &Path) -> Vec<Shape> {
     let ffmpeg = testing::ffmpeg();
-    let mkvmerge = testing::dev_tool("mkvmerge")?;
-    write_real_source(&ffmpeg, &mkvmerge, dir, &[]);
-    let text = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    write_real_source(&ffmpeg, dir, &[]);
     let fine = dir.join("source-us.mkv");
-    let microseconds = [
-        "-q",
-        "-o",
-        &text("source-us.mkv"),
-        "--timestamp-scale",
-        "1000",
-        &text("source.hevc"),
-    ];
-    run_mkvmerge(&mkvmerge, &microseconds);
+    with_frames_on_their_rate(&dir.join("source.mkv"), &fine, 1000, (24000, 1001));
 
     let video = copied_into_mp4(dir, "video.mp4", &fine, &[]);
     let shapes = Mp4EditShapes::write(dir, &video, &COPIED, 2, "0.5");
@@ -79,7 +69,7 @@ pub(super) fn picture_shapes(dir: &Path) -> Option<Vec<Shape>> {
         file,
         number: 1,
     };
-    Some(vec![
+    vec![
         shape("no edit list", shapes.no_edits),
         shape("offsets below 0 without an edit list", early),
         shape("one edit from the first frame", shapes.from_first_frame),
@@ -90,7 +80,7 @@ pub(super) fn picture_shapes(dir: &Path) -> Option<Vec<Shape>> {
         shape("an empty edit, then the media", shapes.delayed),
         shape("an empty edit beside primed AAC", shapes.delayed_beside_aac),
         shape("fragments with their decode times", fragmented),
-    ])
+    ]
 }
 
 /// `file`, an MP4 whose `moov` comes last, with an `iTunSMPB` that states
@@ -313,16 +303,13 @@ pub(super) fn decoded(file: &Path) -> (Vec<i32>, String) {
     (samples, start)
 }
 
-/// Runs with mkvmerge in tools/. In every shape of an MP4 video's edit
-/// list, the mux's x265 encode of the video holds the frames of its plain
-/// remux, at their times, each with the RPU and the HDR10+ of its source
-/// frame
+/// In every shape of an MP4 video's edit list, the mux's x265 encode of the
+/// video holds the frames of its plain remux, at their times, each with the
+/// RPU and the HDR10+ of its source frame
 #[test]
 fn an_mp4_picture_encode_holds_the_frames_of_its_plain_remux_in_each_shape() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(shapes) = picture_shapes(dir.path()) else {
-        return;
-    };
+    let shapes = picture_shapes(dir.path());
 
     let at = |name: &str| dir.path().join(name);
     let same = |a: &str, b: &str| fs::read(at(a)).unwrap() == fs::read(at(b)).unwrap();

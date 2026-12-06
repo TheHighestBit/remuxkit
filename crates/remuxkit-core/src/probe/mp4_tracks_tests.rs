@@ -16,6 +16,7 @@ use crate::dovi::{
 };
 use crate::fel::compose_track_tests::{DualLayerSource, FRAMES};
 use crate::mp4::{CarryEditRefusal, EditRefusal, EntryRefusal, FourCc, Refusal};
+use crate::ops::TrackRefusal;
 use crate::ops::encode::frames_ffmpeg_reads;
 use crate::spec::{
     DolbyVision, DvTarget, Intents, RemuxSpec, SpecError, TrackRef, TrackTransform, VideoIntents,
@@ -349,9 +350,9 @@ fn a_kept_track_whose_tables_disagree_refuses_the_job() {
 
     let errors = spec.validate(&plan_context(&info)).unwrap_err();
     let counts = facts(numbered(&info, 6)).table_mismatch.unwrap();
-    let refused = SpecError::Mp4TrackRefused {
+    let refused = SpecError::TrackRefused {
         track: TrackRef::input(4),
-        refusal: Mp4Refusal::TablesDisagree(counts),
+        refusal: TrackRefusal::Mp4(Mp4Refusal::TablesDisagree(counts)),
     };
     assert!(errors.contains(&refused), "{errors:?}");
 }

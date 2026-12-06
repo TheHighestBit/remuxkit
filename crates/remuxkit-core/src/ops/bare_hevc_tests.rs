@@ -1,6 +1,6 @@
 //! Which jobs of a bare HEVC stream go to remuxkit's framer and muxer, and
-//! which keep the route they have: held against docs/design/native-muxer.md,
-//! "Bare HEVC", and the step's scope. The muxer takes a stream that the job
+//! which are refused: held against docs/design/native-muxer.md, "Bare
+//! HEVC", and the step's scope. The muxer takes a stream that the job
 //! keeps as it is, or with a sync alone, in a new Matroska file. A stream
 //! gets the Dolby Vision record mkvmerge makes of RPUs of each profile the
 //! framer writes
@@ -10,8 +10,8 @@ use std::path::Path;
 use muxkit::TrackFlag as EntryFlag;
 
 use super::graph::anchor;
-use super::mux::muxes;
-use super::{Step, compile};
+use super::mux::{muxes, not_for_the_muxer};
+use super::{FileRefusal, NotForTheMuxer, Step, compile};
 use crate::mux::{BareHevc, Mux, Source};
 use crate::plan::PlanContext;
 use crate::probe::{DvProfile, MediaInfo, Rational, Track, TrackHeader, TrackKind};
@@ -233,10 +233,11 @@ fn a_converted_streams_record_counts_its_level_as_the_kept_streams_does() {
 }
 
 /// A stream whose first RPU names a profile of which the framer writes no
-/// record keeps mkvmerge, converted or not. A file of another codec does
-/// too. The mux converts the stream's Dolby Vision as it writes it
+/// record is refused by that profile, converted or not (question 41 of the
+/// plan). A file of another codec is a file that no reader takes. The mux
+/// converts the stream's Dolby Vision as it writes it
 #[test]
-fn a_stream_of_another_profile_keeps_its_route() {
+fn a_stream_of_another_profile_is_refused() {
     let taken = |stream: &MediaInfo, transforms: Vec<TrackTransform>| {
         let mut spec = RemuxSpec::keeping_all(stream, "in.hevc", "out.mkv");
         spec.transforms = transforms;
@@ -246,7 +247,16 @@ fn a_stream_of_another_profile_keeps_its_route() {
     assert!(taken(&p8, Vec::new()));
 
     let p4 = bare(wide_pq_dolby_vision(0, DvProfile::Other(4), 4, None));
-    assert!(!taken(&p4, Vec::new()));
+    let of_profile_4 = |transforms: Vec<TrackTransform>| {
+        let mut spec = RemuxSpec::keeping_all(&p4, "in.hevc", "out.mkv");
+        spec.transforms = transforms;
+        not_for_the_muxer(&spec, std::slice::from_ref(&p4))
+    };
+    let profile_4 = Some(NotForTheMuxer::File {
+        path: "in.hevc".into(),
+        refusal: FileRefusal::BareHevcDolbyVision { profile: 4 },
+    });
+    assert_eq!(of_profile_4(Vec::new()), profile_4);
     let to_81 = TrackTransform {
         track: TrackRef::input(0),
         intents: Intents::Video(VideoIntents {
@@ -259,13 +269,20 @@ fn a_stream_of_another_profile_keeps_its_route() {
         }),
     };
     assert!(taken(&p8, vec![to_81.clone()]));
-    assert!(!taken(&p4, vec![to_81]));
+    assert_eq!(of_profile_4(vec![to_81]), profile_4);
 
     let mut h264 = bare(video(0));
     if let Track::Video(video) = &mut h264.tracks[0] {
         video.common.codec = "h264".to_owned();
     }
-    assert!(!taken(&h264, Vec::new()));
+    let spec = RemuxSpec::keeping_all(&h264, "in.hevc", "out.mkv");
+    assert!(matches!(
+        not_for_the_muxer(&spec, std::slice::from_ref(&h264)),
+        Some(NotForTheMuxer::File {
+            refusal: FileRefusal::NoReader { .. },
+            ..
+        })
+    ));
 }
 
 /// A bare stream beside a Matroska input is an extra the framer reads. A

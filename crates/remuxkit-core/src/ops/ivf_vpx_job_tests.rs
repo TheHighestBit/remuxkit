@@ -72,7 +72,7 @@ async fn a_remux_of_vp8_with_an_alternate_reference_frame_is_the_muxers_alone() 
     std::fs::write(&input, vpx_ivf(b"VP80", (64, 48), (1000, 1), &frames)).unwrap();
 
     let probe = probe::probe_with(&tools, &input).await.unwrap();
-    assert!(probe.container.ivf_frames_timed);
+    assert_eq!(probe.container.ivf_frames_untimed, None);
     assert_eq!(
         probed_frame_rate(&probe),
         Some(Rational { num: 25, den: 1 })

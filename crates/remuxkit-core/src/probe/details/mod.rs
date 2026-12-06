@@ -347,6 +347,8 @@ fn common_section(common: &TrackCommon) -> Section {
         frames,
         uid,
         number,
+        // the refusal of a remux of the track names it
+        unnumbered: _,
         content_encoding_algorithms,
         content_encodings,
         block_additions,

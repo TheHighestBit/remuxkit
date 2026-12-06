@@ -2866,8 +2866,12 @@ mod tests {
 
     #[test]
     fn every_edit_the_gear_offers_on_an_ivf_files_av1_track_runs() {
-        // the AV1 `green-mile` alone in an IVF file, which holds no record
-        let ivf = green_mile_in_ivf();
+        // the AV1 `green-mile` alone in an IVF file, which holds no record.
+        // The probe read the sequence header of its first frame
+        let mut ivf = green_mile_in_ivf();
+        if let Track::Video(video) = &mut ivf.tracks[0] {
+            video.coded = Some(Default::default());
+        }
         let video = ivf.video(0).expect("track 0 is the video");
         let count = video.common.frames.expect("the fixture counts its frames");
         let first = video.rpu.expect("the fixture's first RPU");
@@ -2921,8 +2925,7 @@ mod tests {
             vec![VideoEdit::FilePicked(HdrFilePurpose::Hdr10Plus, json)],
         ]);
 
-        // kept, which mkvmerge muxes into Matroska, and also extracted as
-        // IVF
+        // kept, which remuxkit's muxer reads, and also extracted as IVF
         let context = PlanContext {
             sources: vec![ivf.clone()],
             files: files.clone(),

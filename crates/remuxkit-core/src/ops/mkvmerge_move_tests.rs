@@ -21,7 +21,7 @@ use crate::spec::{
 use crate::static_hdr10::tests::P3_1000_PROBED;
 use crate::testing::{
     Mp4Edit, Mp4File, Mp4Sample, Mp4Track, audio, esds, ffmpeg_to_file, hdr10, hevc_frame, hvcc,
-    mp4_box, nvenc_encode, plan_context, probed, run_mkvmerge, sample_entry, sound_entry, subtitle,
+    mp4_box, nvenc_encode, plan_context, probed, sample_entry, sound_entry, subtitle,
     timed_text_entry, timed_text_sample, visual_entry, with_track_edits, x265_encode,
 };
 use crate::tools::Tools;
@@ -717,22 +717,10 @@ async fn starts_of_run(
     starts_of(tools, output).await
 }
 
-/// The start of each track of mkvmerge's Matroska of `source`, written
-/// into `dir`, in seconds
-async fn starts_of_mkvmerge_remux(tools: &Tools, source: &Path, dir: &Path) -> Vec<Option<f64>> {
-    let remuxed = dir.join("remuxed.mkv");
-    let text = |path: &Path| path.to_string_lossy().into_owned();
-    run_mkvmerge(
-        &tools.mkvmerge,
-        &["-q", "-o", &text(&remuxed), &text(source)],
-    );
-
-    starts_of(tools, &remuxed).await
-}
-
 /// Runs with MKVToolNix in tools/. mkvmerge's Matroska of ffmpeg's default
-/// MP4 starts the video 21 ms after the AAC. The encode of the video, as
-/// the plan runs it, lands at the same place beside the AAC's copy
+/// MP4 starts the video 21 ms after the AAC [measured: mkvmerge v100]. The
+/// encode of the video, as the plan runs it, lands at the same place beside
+/// the AAC's copy
 #[tokio::test]
 async fn an_encode_of_an_aac_primed_mp4_lands_where_mkvmerge_puts_its_video() {
     let Some(tools) = whole_job_tools() else {
@@ -746,17 +734,14 @@ async fn an_encode_of_an_aac_primed_mp4_lands_where_mkvmerge_puts_its_video() {
     let starts = [Some(0.021), Some(0.0)];
     let output = dir.path().join("out.mkv");
     assert_eq!(starts_of_run(&tools, spec, &source, &output).await, starts);
-    assert_eq!(
-        starts_of_mkvmerge_remux(&tools, &source, dir.path()).await,
-        starts
-    );
 }
 
 /// Runs with MKVToolNix in tools/. The mux feeds the AAC of a cut as the
 /// reader reads it, from half a second before the cut, so its FLAC starts
-/// where mkvmerge's copy of the AAC starts. The first frame mkvmerge keeps
-/// of the video is half a second before the cut, or after it in a cut of
-/// open GOPs. The job verifies clean
+/// where mkvmerge's copy of the AAC starts: at 0. The first frame mkvmerge
+/// keeps of the video is half a second before the cut, or after it in a
+/// cut of open GOPs, 21 ms or 223 ms after the AAC [measured: mkvmerge
+/// v100]. The job verifies clean
 #[tokio::test]
 async fn an_audio_encode_beside_the_copied_video_of_a_cut_starts_where_its_copy_starts() {
     let Some(tools) = whole_job_tools() else {
@@ -775,17 +760,16 @@ async fn an_audio_encode_beside_the_copied_video_of_a_cut_starts_where_its_copy_
         let spec = job_keeping(&probe, &[VIDEO, AUDIO], &[AUDIO]);
         let output = dir.path().join(format!("{name}.mkv"));
         let output = starts_of_run(&tools, spec, &source, &output).await;
-        assert_eq!(output[0], starts, "{name}");
-        let remuxed = starts_of_mkvmerge_remux(&tools, &source, dir.path()).await;
-        assert_eq!(output, remuxed, "{name}: the copies' starts");
+        assert_eq!(output, [starts, Some(0.0)], "{name}");
     }
 }
 
 /// Runs with MKVToolNix in tools/. The video's edit list starts its media
-/// two frames before its first shown frame. The encode of the video lands
-/// where mkvmerge shows its copy. The FLAC of the AAC beside the copied
-/// video holds the AAC's priming, as the mux feeds it, and starts where
-/// mkvmerge's copy of the AAC starts. Each job verifies clean
+/// two frames before its first shown frame. mkvmerge shows its copy of the
+/// video 105 ms after the AAC [measured: mkvmerge v100]. The encode of the
+/// video lands there. The FLAC of the AAC beside the copied video holds the
+/// AAC's priming, as the mux feeds it, and starts where mkvmerge's copy of
+/// the AAC starts. Each job verifies clean
 #[tokio::test]
 async fn a_video_edited_from_its_media_start_is_encoded_where_mkvmerge_puts_it() {
     let Some(tools) = whole_job_tools() else {
@@ -795,8 +779,7 @@ async fn a_video_edited_from_its_media_start_is_encoded_where_mkvmerge_puts_it()
     let dir = tempfile::tempdir().unwrap();
     let source = video_edit_from_media_start(dir.path(), &primed(dir.path()));
     let probe = probe::probe_with(&tools, &source).await.unwrap();
-    let remuxed = starts_of_mkvmerge_remux(&tools, &source, dir.path()).await;
-    assert_eq!(remuxed, [Some(0.105), Some(0.0)]);
+    let remuxed = [Some(0.105), Some(0.0)];
 
     let video_encoded = job_keeping(&probe, &[VIDEO, AUDIO], &[VIDEO]);
     let output = dir.path().join("video-encoded.mkv");

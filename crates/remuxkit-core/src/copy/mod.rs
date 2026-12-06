@@ -378,8 +378,7 @@ mod tests {
         AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
     };
     use crate::testing::{
-        self, Element, assert_decodes, cluster, dev_tool, matroska, mpeg4_ac3_file, simple_block,
-        track_entry,
+        self, Element, assert_decodes, cluster, matroska, mpeg4_ac3_file, simple_block, track_entry,
     };
 
     /// The copy of `job` on ffmpeg's own decoder, with no GPU opened
@@ -540,22 +539,15 @@ mod tests {
         assert_eq!(attached, expected);
     }
 
-    /// The bundle's helper as ffmpeg, and mkvmerge from `tools/`. `None`
-    /// when `tools/` has no mkvmerge
-    fn ffmpeg_and_mkvmerge() -> Option<(ToolProgram, PathBuf)> {
-        Some((testing::ffmpeg(), dev_tool("mkvmerge")?))
-    }
-
     /// The file `mpeg4_ac3_file` writes into `dir`. Its path comes with
     /// the number and the UID of its video track, then of its audio track
     fn sample(
         ffmpeg: &ToolProgram,
-        mkvmerge: &Path,
         dir: &Path,
         video_secs: u32,
         audio_secs: u32,
     ) -> (PathBuf, [(u64, u64); 2]) {
-        let input = mpeg4_ac3_file(ffmpeg, mkvmerge, dir, video_secs, audio_secs);
+        let input = mpeg4_ac3_file(ffmpeg, dir, video_secs, audio_secs);
         let [video, audio] = tracks(&input)[..] else {
             panic!("the sample has two tracks");
         };
@@ -651,13 +643,11 @@ mod tests {
 
     #[test]
     fn an_encode_takes_the_place_of_its_track_in_the_copy() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         // the audio ends 27 s before the video does, so its feed ends
         // before the input does
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 30, 3);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 30, 3);
         let output = dir.path().join("out.mkv");
 
         let source = sample_audio();
@@ -693,11 +683,9 @@ mod tests {
 
     #[test]
     fn a_derived_track_goes_beside_its_source_track_and_into_a_file_of_its_own() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 3, 3);
         let (output, extraction) = (dir.path().join("out.mkv"), dir.path().join("out.flac"));
 
         let source = sample_audio();
@@ -746,11 +734,9 @@ mod tests {
 
     #[test]
     fn an_encode_that_is_only_extracted_leaves_the_tracks_as_they_are() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 3, 3);
         let (output, extraction) = (dir.path().join("out.mkv"), dir.path().join("out.flac"));
 
         // ffmpeg writes the file, and nothing to its stdout
@@ -776,11 +762,9 @@ mod tests {
 
     #[test]
     fn an_ffmpeg_that_fails_fails_the_copy_with_its_exit_code_and_its_error_lines() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 3, 3);
 
         // the feed has one stream, and the run maps a sixth
         let source = sample_audio();
@@ -807,11 +791,9 @@ mod tests {
 
     #[test]
     fn an_encode_written_as_nut_is_rewrapped_into_matroska_and_copied_alike() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 30, 3);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 30, 3);
         let source = sample_audio();
         // the FLAC on the run's stdout as NUT, when a rewrap reads it
         let copied = |rewrap: Option<Vec<OsString>>, name: &str| {
@@ -861,11 +843,9 @@ mod tests {
 
     #[test]
     fn a_video_encoder_that_refuses_its_settings_fails_the_copy_with_its_error_line() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 3, 3);
 
         // x265 takes a CRF of 51 at most
         let Track::Video(source) = testing::video(0) else {
@@ -924,12 +904,10 @@ mod tests {
 
     #[test]
     fn an_ffmpeg_that_exits_before_its_feed_ends_fails_the_copy() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         // far more audio than ffmpeg reads ahead and a pipe holds
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 120, 120);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 120, 120);
 
         // an output that ends after half a second, which ends the run
         let source = sample_audio();
@@ -966,11 +944,9 @@ mod tests {
 
     #[test]
     fn a_cancel_reaches_a_copy_that_waits_on_a_write_to_ffmpeg() {
-        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
-        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 120, 120);
+        let (input, [video, audio]) = sample(&ffmpeg, dir.path(), 120, 120);
 
         // an ffmpeg that runs for a minute and never reads its stdin, so
         // the pipe fills up and the copy's write waits

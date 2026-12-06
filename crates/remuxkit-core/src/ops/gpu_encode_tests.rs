@@ -7,7 +7,7 @@ use super::Step;
 use super::av1_carry_tests::{extracted_metadata, fast_encode};
 use super::bake::baked_hdr10;
 use super::bake_job_tests::{assert_rpus_at_8_1, rewritten_for_mkvmerge, with_static_hdr10};
-use super::tests::{TestCtx, av1_source_with_tone, dolby_vision_source_with_tone, flac_tone};
+use super::tests::{TestCtx, av1_source_with_tone, beside_a_tone, dolby_vision_source_with_tone};
 use super::video_encode_tests::{
     assert_carried_synthetic_metadata, assert_record_8_1, assert_record_10_1, with_the_audio_synced,
 };
@@ -26,7 +26,7 @@ use crate::static_hdr10::tests::P3_1000;
 use crate::testing::av1::{DecodedStaticHdr10, av1_units, dav1d_static_hdr10};
 use crate::testing::{
     PQ_COLOUR, dev_tools, gpu_av1_decoders, gpu_av1_encoders, gpu_encoders, gpu_lock, hevc_source,
-    nvenc_encode, pq_source, run_mkvmerge,
+    nvenc_encode, pq_source, pq_static_values, set_track_entry_fields,
 };
 use crate::tools::{ToolProgram, Tools};
 
@@ -142,30 +142,12 @@ fn dolby_vision_source(tools: &Tools, dir: &Path, picture_filters: &[&str]) -> P
     dolby_vision_source_with_tone(tools, dir, &filters)
 }
 
-/// The header options of mkvmerge that give track 0 `pq_source`'s static
-/// values
-const PQ_HEADER_VALUES: [&str; 12] = [
-    "--chromaticity-coordinates",
-    "0:0.68,0.32,0.265,0.69,0.15,0.06",
-    "--white-colour-coordinates",
-    "0:0.3127,0.329",
-    "--max-luminance",
-    "0:1000",
-    "--min-luminance",
-    "0:0.005",
-    "--max-content-light",
-    "0:1000",
-    "--max-frame-light",
-    "0:400",
-];
-
 /// Writes `source.mkv` into `dir` and returns its path. Its video is
 /// `pq_source`'s picture at `TRIAL_SIZE`, top-left chroma in its VUI. Its
 /// static values are in the SEI of the frames, or, when `in_header`, in
 /// the Matroska header alone. A FLAC track of two seconds is beside the
 /// video
 fn hdr10_source(tools: &Tools, dir: &Path, in_header: bool) -> PathBuf {
-    let text = |path: &Path| path.to_string_lossy().into_owned();
     let video = dir.join("video.mkv");
     let scale = format!("scale={}:{}", TRIAL_SIZE.0, TRIAL_SIZE.1);
     if in_header {
@@ -174,15 +156,11 @@ fn hdr10_source(tools: &Tools, dir: &Path, in_header: bool) -> PathBuf {
     } else {
         pq_source(&tools.ffmpeg, &[&scale], &video);
     }
-    let audio = flac_tone(tools, dir);
     let source = dir.join("source.mkv");
-    let (source_text, video_text) = (text(&source), text(&video));
-    let mut args = vec!["-q", "-o", &source_text];
+    beside_a_tone(tools, dir, &video, &source);
     if in_header {
-        args.extend(PQ_HEADER_VALUES);
+        set_track_entry_fields(&source, 1, &pq_static_values());
     }
-    args.extend([video_text.as_str(), &audio]);
-    run_mkvmerge(&tools.mkvmerge, &args);
 
     source
 }
@@ -478,7 +456,7 @@ fn gpu_a_profile_7_source_is_baked_into_av1_on_each_gpu_encoder() {
     let runtime = gpu_test_runtime();
     let written = DualLayerSource::write_sized(&tools.ffmpeg, dir.path(), TRIAL_SIZE);
     let rewritten = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
-    let source = with_static_hdr10(&tools.mkvmerge, &rewritten);
+    let source = with_static_hdr10(&rewritten);
     let probe = runtime
         .block_on(probe::probe_with(&tools, &source))
         .unwrap();

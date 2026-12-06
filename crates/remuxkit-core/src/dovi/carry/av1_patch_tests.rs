@@ -8,12 +8,13 @@ use super::super::obu_tests::{av1c, delimiter, hidden, sequence_header, shown, u
 use super::carry_tests::{ENCODERS_LIGHT_LEVEL, gpu_stream_pass, times_in};
 use super::*;
 use crate::fel::frame_times::write_frame_times;
+use crate::mux::{IvfFile, Source};
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::av1::{
     DYNAMIC_HDR_AV1_FRAMES, DecodedStaticHdr10, IVF_HEADER, dav1d_static_hdr10, matroska_av1_timed,
     plain_av1_ivf,
 };
-use crate::testing::{self, dev_tool, run_mkvmerge};
+use crate::testing::{self, muxed_alone};
 
 /// The frame rate of `IVF_HEADER`, as a numerator and a denominator
 const IVF_FRAME_RATE: Option<(u32, u32)> = Some((IVF_HEADER.rate, IVF_HEADER.scale));
@@ -66,21 +67,17 @@ fn the_static_values_go_alone_into_an_av1_encode_that_carries_nothing_dynamic() 
     assert_eq!(times, ["42", "83", "125", "167"]);
 }
 
-/// Runs with mkvmerge in tools/. libsvtav1 encodes a picture without
-/// static HDR10 metadata, as a GPU's AV1 writes a bake. mkvmerge muxes the
-/// IVF file at the frames' times, as a bake's step does, from the third
-/// frame of 23.976 fps on. The pass writes the static values into the
-/// stream's two key units. Its IVF file takes the picture's size from
-/// mkvmerge's track and counts its frames from the earliest's step.
-/// libdav1d reads the values back onto every frame
+/// libsvtav1 encodes a picture without static HDR10 metadata, as a GPU's
+/// AV1 writes a bake. remuxkit's muxer writes the IVF file at the frames'
+/// times, as a bake's step does, from the third frame of 23.976 fps on.
+/// The pass writes the static values into the stream's two key units. Its
+/// IVF file takes the picture's size from the muxed track and counts its
+/// frames from the earliest's step. libdav1d reads the values back onto
+/// every frame
 #[test]
 fn the_static_values_go_into_a_muxed_av1_encode_written_as_ivf() {
-    let Some(mkvmerge) = dev_tool("mkvmerge") else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
-    let text = |name: &str| at(name).to_string_lossy().into_owned();
     let plain = plain_av1_ivf(&testing::ffmpeg(), dir.path());
     let frames = 2..2 + DYNAMIC_HDR_AV1_FRAMES as u64;
     let times: Vec<u64> = (frames.clone())
@@ -88,17 +85,13 @@ fn the_static_values_go_into_a_muxed_av1_encode_written_as_ivf() {
         .collect();
     let frame_duration = Some(41_708_333);
     write_frame_times(&at("bake.txt"), &times, frame_duration).unwrap();
-    let timestamps = format!("0:{}", text("bake.txt"));
-    let plain = plain.to_string_lossy();
-    let muxing = [
-        "-q",
-        "-o",
-        &text("muxed.mkv"),
-        "--timestamps",
-        &timestamps,
-        &plain,
-    ];
-    run_mkvmerge(&mkvmerge, &muxing);
+    let timed = IvfFile {
+        path: plain,
+        frame_rate: IVF_FRAME_RATE,
+        mappings: Vec::new(),
+        times: Some(at("bake.txt")),
+    };
+    muxed_alone(Source::Ivf(timed), &at("muxed.mkv"));
 
     let pass = GpuStreamPass {
         encoded: (at("muxed.mkv"), 1),

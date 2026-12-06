@@ -488,6 +488,7 @@ mod tests {
             attachments: Vec::new(),
             container: ContainerInfo {
                 format: Some("matroska,webm".to_owned()),
+                format_long_name: Some("Matroska / WebM".to_owned()),
                 start_secs: Some(0.0),
                 duration_secs: Some(11315.584),
                 size_bytes: Some(34_215_479_539),
@@ -509,10 +510,11 @@ mod tests {
                 attached_pictures: false,
                 ogg: None,
                 mpeg_video_starts_at_an_i_picture: false,
-                ivf_frames_timed: false,
+                ivf_frames_untimed: None,
                 ivf_frame_out_of_order: None,
                 ivf_frame_time_too_large: None,
                 ivf_size_unstated: false,
+                matroska_entries_unread: false,
             },
             tracks: vec![audio(common(0, "ac3"))],
         };

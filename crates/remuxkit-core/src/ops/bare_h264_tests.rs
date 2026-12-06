@@ -1,6 +1,6 @@
 //! Which jobs of a bare H.264 stream go to remuxkit's framer and muxer, and
-//! which keep the route they have: held against docs/design/native-muxer.md,
-//! "Bare H.264", and the step's scope. The muxer takes a stream that the job
+//! which are refused: held against docs/design/native-muxer.md, "Bare
+//! H.264", and the step's scope. The muxer takes a stream that the job
 //! keeps as it is, or with a sync of another track alone, in a new
 //! Matroska file, where the probe read the stream's first SPS to count its
 //! pictures' order by type 0 or 2 and to code frames alone
@@ -11,7 +11,8 @@ use muxkit::TrackFlag as EntryFlag;
 
 use super::graph::anchor;
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::file_refused;
+use super::{BareH264Refusal, FileRefusal, Step, compile};
 use crate::mux::{Mux, Source};
 use crate::plan::PlanContext;
 use crate::probe::{H264FirstSps, MediaInfo, Track, TrackKind};
@@ -106,29 +107,37 @@ fn a_bare_streams_track_is_a_default_track_unless_the_spec_says_otherwise() {
 
 /// The framer takes a stream whose first SPS counts by type 0 or 2 and
 /// codes frames alone. A stream of type 1, one that may hold fields, and
-/// one whose head holds no SPS that reads keep mkvmerge, and so does a
-/// track of H.264 in a file of another kind
+/// one whose head holds no SPS that reads are refused (question 41 of the
+/// plan), each by what its SPS says. So is a track of H.264 in a file of a
+/// kind that no reader takes
 #[test]
-fn a_stream_the_framer_does_not_take_keeps_its_route() {
+fn a_stream_the_framer_does_not_take_is_refused() {
     let of_type = |pic_order_cnt_type| {
         bare(Some(H264FirstSps {
             pic_order_cnt_type,
             ..FRAMED
         }))
     };
+    let refused = |refusal| Some(FileRefusal::BareH264(refusal));
     assert!(taken(&of_type(0)));
     assert!(taken(&of_type(2)));
-    assert!(!taken(&of_type(1)));
+    let type_1 = BareH264Refusal::PictureOrderType { order_type: 1 };
+    assert_eq!(file_refused(&of_type(1)), refused(type_1));
 
     let fields = bare(Some(H264FirstSps {
         frames_alone: false,
         ..FRAMED
     }));
-    assert!(!taken(&fields));
-    assert!(!taken(&bare(None)));
+    let fields_allowed = BareH264Refusal::FieldsAllowed;
+    assert_eq!(file_refused(&fields), refused(fields_allowed));
+    let unread = BareH264Refusal::SpsUnread;
+    assert_eq!(file_refused(&bare(None)), refused(unread));
     let mut in_another_file = bare(Some(FRAMED));
     in_another_file.container.format = Some("asf".to_owned());
-    assert!(!taken(&in_another_file));
+    assert!(matches!(
+        file_refused(&in_another_file),
+        Some(FileRefusal::NoReader { .. })
+    ));
 }
 
 /// A bare stream beside a Matroska input is an extra the framer reads. A

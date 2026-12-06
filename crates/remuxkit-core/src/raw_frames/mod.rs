@@ -467,7 +467,7 @@ mod tests {
     use crate::backends::ffmpeg::{HardwareDecoder, hardware_decoder};
     use crate::job::JobEvent;
     use crate::testing::{
-        self, dev_tool, hevc_source, lossless_hevc, open_gop_cut_at_cra, run_mkvmerge,
+        self, hevc_source, lossless_hevc, open_gop_cut_at_cra, open_gop_cut_at_cra_in_matroska,
     };
 
     const NAME: &str = "video #0";
@@ -669,15 +669,11 @@ mod tests {
     #[test]
     fn a_stream_cut_at_a_cra_leaves_out_its_rasl_pictures_alone() {
         let ffmpeg = testing::ffmpeg();
-        let Some(mkvmerge) = dev_tool("mkvmerge") else {
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
         let stream = dir.path().join("cut.hevc");
         open_gop_cut_at_cra(&ffmpeg, &stream);
         let matroska = dir.path().join("cut.mkv");
-        let (to, from) = (matroska.to_str().unwrap(), stream.to_str().unwrap());
-        run_mkvmerge(&mkvmerge, &["--quiet", "-o", to, from]);
+        open_gop_cut_at_cra_in_matroska(&ffmpeg, &matroska);
         let not_cancelled = AtomicBool::new(false);
 
         for (input, format) in [

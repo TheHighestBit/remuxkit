@@ -4,6 +4,7 @@ mod av1_test_pattern;
 mod avi;
 mod bluray_lpcm;
 mod h264_units;
+mod matroska_edits;
 mod matroska_hevc;
 mod mp4_boxes;
 mod mp4_edit_shapes;
@@ -51,6 +52,10 @@ pub use h264_units::{
     H264_RECOVERY_POINT, H264_RECOVERY_POINT_PAYLOAD, H264_SEI, H264_SI_SLICE, H264_SPS,
     H264OrderCount, H264Slice, H264Sps, h264_pps, h264_pps_of_redundant_pictures, h264_sei,
     h264_unit,
+};
+pub use matroska_edits::{
+    float_element, pq_static_values, set_track_entry_fields, with_blocks_from,
+    with_frames_on_their_rate, with_frames_xiph_laced,
 };
 pub use matroska_hevc::{
     hevc_frame, hvcc, matroska_hevc, matroska_hevc_timed, matroska_hevc_with_timestamp_scale,
@@ -229,24 +234,22 @@ pub fn dev_tools() -> Tools {
 }
 
 /// Writes the Matroska file `in.mkv` into `dir` and returns its path.
-/// `ffmpeg` encodes it and `mkvmerge` writes it. MPEG-4 video is its
-/// track 1, and mono AC-3 its track 2. The video lasts `video_secs`, and
-/// the audio `audio_secs`
+/// `ffmpeg` encodes and writes it. MPEG-4 video is its track 1, and mono
+/// AC-3 its track 2. The video lasts `video_secs`, and the audio
+/// `audio_secs`
 pub fn mpeg4_ac3_file(
     ffmpeg: &ToolProgram,
-    mkvmerge: &Path,
     dir: &Path,
     video_secs: u32,
     audio_secs: u32,
 ) -> PathBuf {
-    let text = |path: &Path| path.to_string_lossy().into_owned();
-    let (raw, input) = (text(&dir.join("raw.mkv")), dir.join("in.mkv"));
+    let input = dir.join("in.mkv");
+    let text = input.to_string_lossy();
     let video = format!("testsrc=size=64x64:rate=25:duration={video_secs}");
     let audio = format!("sine=frequency=440:duration={audio_secs}");
     let inputs = ["-f", "lavfi", "-i", &video, "-f", "lavfi", "-i", &audio];
-    let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
+    let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &text];
     run_tool(ffmpeg, &[&["-v", "error"], &inputs[..], &codecs].concat());
-    run_mkvmerge(mkvmerge, &["-q", "-o", &text(&input), &raw]);
 
     input
 }
@@ -370,6 +373,119 @@ pub(crate) fn probed(file: &Path) -> MediaInfo {
         .unwrap()
 }
 
+/// Writes `output`, the Matroska file of the one track of `source`, by
+/// remuxkit's muxer. `source` is a file of one track that a reader of
+/// remuxkit's own reads, such as a bare HEVC stream or an IVF file. The
+/// track is number 1
+#[cfg(test)]
+pub(crate) fn muxed_alone(source: crate::mux::Source, output: &Path) {
+    muxed_by_remuxkit(vec![source], &[(0, 0, 0)], output);
+}
+
+/// Writes `output` with remuxkit's muxer. Each of `tracks` is a track of a
+/// Matroska file, given by the file and its TrackNumber there. The output
+/// keeps them in their order, each moved by its milliseconds
+#[cfg(test)]
+pub(crate) fn muxed_matroska_tracks(output: &Path, tracks: &[(&Path, u64, i64)]) {
+    use crate::mux::Source;
+
+    let mut files: Vec<&Path> = Vec::new();
+    let mut kept = Vec::new();
+    for &(file, number, shift_ms) in tracks {
+        let source = match files.iter().position(|known| *known == file) {
+            Some(source) => source,
+            None => {
+                files.push(file);
+                files.len() - 1
+            }
+        };
+        kept.push((source, number, shift_ms));
+    }
+
+    let sources = files
+        .iter()
+        .map(|file| Source::Matroska(file.to_path_buf()));
+
+    muxed_by_remuxkit(sources.collect(), &kept, output);
+}
+
+/// Writes `output` of `sources` with remuxkit's muxer. Each of `tracks` is
+/// the place of its source, its number there and its move in milliseconds.
+/// Panics unless the mux succeeds without a warning
+#[cfg(test)]
+fn muxed_by_remuxkit(
+    sources: Vec<crate::mux::Source>,
+    tracks: &[(usize, u64, i64)],
+    output: &Path,
+) {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::mux::{Mux, MuxedTrack, mux};
+    use crate::spec::{Edit, TrackSync};
+
+    let kept = |(place, &(source, number, shift_ms)): (usize, &(usize, u64, i64))| MuxedTrack {
+        source,
+        number,
+        label: place.to_string(),
+        uid: 1 + place as u64,
+        named: None,
+        entry: muxkit::EntryEdits::default(),
+        sync: (shift_ms != 0).then_some(TrackSync {
+            shift_ms,
+            stretch: None,
+        }),
+        alone: false,
+        tap: None,
+        conversion: None,
+    };
+    let job = Mux {
+        sources,
+        output: output.to_owned(),
+        webm: false,
+        tracks: tracks.iter().enumerate().map(kept).collect(),
+        title: Edit::Keep,
+        keep_chapters: true,
+        attached: Vec::new(),
+        kept_attachments: Vec::new(),
+        most_held_bytes: 1 << 30,
+    };
+    let warnings = mux(&job, &ffmpeg(), &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// Writes `output`, the plain remux of every track of `input` into
+/// Matroska, by a job of remuxkit's on the tools of `dev_tools`. The job
+/// runs on a thread and a runtime of its own, so a test on tokio's runtime
+/// can call it too. Panics unless the job succeeds without a warning
+#[cfg(test)]
+pub(crate) fn plain_remux_by_a_job(input: &Path, output: &Path) {
+    use crate::job::JobOutcome;
+    use crate::spec::RemuxSpec;
+
+    let remux = async || {
+        let tools = dev_tools();
+        let probe = probe::probe_with(&tools, input).await.unwrap();
+        let spec = RemuxSpec::keeping_all(&probe, input, output);
+        let mut running = crate::job::run(&tools, &spec);
+        while running.events.recv().await.is_some() {}
+        let report = running.wait().await.unwrap();
+        assert!(
+            matches!(report.outcome, JobOutcome::Success),
+            "{input:?}: {:?}",
+            report.outcome
+        );
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(remux());
+        });
+    });
+}
+
 /// Asserts that ffmpeg decodes `file` without an error line
 pub fn assert_decodes(ffmpeg: &ToolProgram, file: &Path) {
     let file = file.to_str().expect("a temporary path is UTF-8");
@@ -480,13 +596,22 @@ pub fn lossless_hevc_with_options(
     run_tool(ffmpeg, &args);
 }
 
+/// x265's options of an encode in open GOPs of 24 frames. The RASL
+/// pictures of each CRA picture reference the GOP before it
+const OPEN_GOPS: &str =
+    "keyint=24:min-keyint=24:open-gop=1:bframes=4:repeat-headers=1:log-level=error";
+
 /// Writes a bare HEVC stream of open GOPs to `to`, cut at its first CRA
 /// picture. That picture's RASL pictures reference the GOP before it, so
 /// no decoder can show them
 pub fn open_gop_cut_at_cra(ffmpeg: &ToolProgram, to: &Path) {
     let whole = to.with_extension("whole.hevc");
-    let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:repeat-headers=1:log-level=error";
-    hevc_source(ffmpeg, &[], &["-x265-params", x265, "-f", "hevc"], &whole);
+    hevc_source(
+        ffmpeg,
+        &[],
+        &["-x265-params", OPEN_GOPS, "-f", "hevc"],
+        &whole,
+    );
     let stream = std::fs::read(&whole).unwrap();
 
     // where each unit's NAL header starts, and its type
@@ -515,6 +640,51 @@ pub fn open_gop_cut_at_cra(ffmpeg: &ToolProgram, to: &Path) {
     std::fs::write(to, &stream[start..]).unwrap();
 }
 
+/// Writes the encode of `open_gop_cut_at_cra` to the Matroska file `to`,
+/// cut at its first CRA picture. ffmpeg writes the whole encode into
+/// Matroska, which times its frames. The cut keeps the blocks from the
+/// CRA's on, in file order. Its RASL pictures keep their times, ahead of
+/// the CRA's
+pub fn open_gop_cut_at_cra_in_matroska(ffmpeg: &ToolProgram, to: &Path) {
+    let whole = to.with_extension("whole.mkv");
+    hevc_source(
+        ffmpeg,
+        &[],
+        &["-x265-params", OPEN_GOPS, "-f", "matroska"],
+        &whole,
+    );
+    let file = std::fs::File::open(&whole).unwrap();
+    let mut demuxer = matroska_demuxer::MatroskaFile::open(std::io::BufReader::new(file)).unwrap();
+    let mut frame = matroska_demuxer::Frame::default();
+    let mut slices = Vec::new();
+    while demuxer.next_frame(&mut frame).unwrap() {
+        slices.push(first_slice_type(&frame.data));
+    }
+
+    let cra = (slices.iter().skip(1))
+        .position(|kind| *kind == Some(NAL_CRA_NUT))
+        .expect("a CRA picture after the first picture");
+
+    with_blocks_from(&whole, to, cra + 1);
+}
+
+/// The type of the first slice of `frame`, its NAL units each behind a
+/// length of four bytes. `None` without a slice
+fn first_slice_type(frame: &[u8]) -> Option<u8> {
+    let mut at = 0;
+    while at + 4 < frame.len() {
+        let length = u32::from_be_bytes(frame[at..at + 4].try_into().unwrap()) as usize;
+        let kind = frame[at + 4] >> 1 & 0x3F;
+        if NALUnit::is_type_slice(kind) {
+            return Some(kind);
+        }
+
+        at += 4 + length;
+    }
+
+    None
+}
+
 pub fn common(index: u32) -> TrackCommon {
     TrackCommon {
         index,
@@ -537,6 +707,7 @@ pub fn common(index: u32) -> TrackCommon {
         frames: None,
         uid: None,
         number: None,
+        unnumbered: None,
         content_encoding_algorithms: None,
         content_encodings: Vec::new(),
         block_additions: false,
@@ -723,7 +894,6 @@ pub fn green_mile_in_ivf() -> MediaInfo {
     probed.hdr = HdrFormat::DolbyVision(DvProfile::Other(10));
     let mut ivf = info(vec![video]);
     ivf.container.format = Some("ivf".to_owned());
-    ivf.container.ivf_frames_timed = true;
 
     ivf
 }
@@ -930,6 +1100,18 @@ pub fn matroska_info(tracks: Vec<Track>) -> MediaInfo {
     let mut info = info(tracks);
     info.container.format = Some("matroska,webm".to_owned());
     number_as_mkvmerge(&mut info);
+
+    info
+}
+
+/// `info` of a Matroska file as remuxkit's muxer reads one: each track is
+/// numbered by its place, from 1. Each track keeps its UID
+pub fn numbered_matroska_info(tracks: Vec<Track>) -> MediaInfo {
+    let mut info = info(tracks);
+    info.container.format = Some("matroska,webm".to_owned());
+    for common in info.tracks.iter_mut().filter_map(Track::common_mut) {
+        common.number = Some(u64::from(common.index) + 1);
+    }
 
     info
 }

@@ -1,5 +1,5 @@
 //! The plans of jobs whose encodes remuxkit's muxer runs, and of the jobs
-//! whose encodes keep the route they have. A job the copy can write is held
+//! whose encodes it does not run. A job the copy can write is held
 //! against the copy's own plan of it: each ffmpeg the mux runs is the
 //! copy's run for it
 
@@ -11,16 +11,16 @@ use super::graph::{Graph, anchor, step_label};
 use super::remux::{record_by_remuxkit, verify};
 use super::rewrite::fed_encodings;
 use super::transform::Rewritten;
-use super::{Step, compile, mux, rewrite};
+use super::{NotForTheMuxer, Step, TrackRefusal, compile, mux, rewrite};
 use crate::copy::Rewrite;
 use crate::estimate::estimate;
 use crate::mux::{Encoding, Mux, Source};
 use crate::plan::{PlanContext, StepKind};
-use crate::probe::{MediaInfo, Mp4Answer, Track, TrackEncoding};
+use crate::probe::{MediaInfo, Mp4Answer, Track, TrackEncoding, Unnumbered};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction, Intents,
-    PictureCrop, Rational, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
-    VideoIntents,
+    PictureCrop, Rational, RemuxSpec, SpecError, TrackRef, TrackSync, TrackTransform, VideoCodec,
+    VideoEncode, VideoIntents,
 };
 use crate::testing::{
     audio, dolby_vision_7, hdr10, info, matroska_info, mp4_extraction_facts, number_as_mkvmerge,
@@ -902,14 +902,14 @@ fn an_unkept_track_of_a_piped_file_whose_encode_is_only_extracted_is_read_alone(
     assert_eq!(moved_of(&beside), (-9_900_000_000, None, vec![1, 2]));
 }
 
-/// What writes the output of each job that keeps its route: a job with a
-/// kept track the muxer does not take, encoded or not, and a converted
-/// track of a file ffmpeg's pipe carries beside an encode. mkvmerge writes
-/// each. A job in place has no mux. Beside a job the mux writes, a picture
-/// encode that is only extracted keeps its own step, an MP4 track's as a
-/// Matroska track's
+/// A job with a kept track the muxer does not take, encoded or not, is
+/// refused by that track. So is a converted track of a file ffmpeg's pipe
+/// carries beside an encode, which validate refuses by the pass's own
+/// refusal. A job in place has no mux. Beside a job the mux writes, a
+/// picture encode that is only extracted keeps its own step, an MP4
+/// track's as a Matroska track's
 #[test]
-fn the_jobs_whose_encodes_keep_their_route() {
+fn the_jobs_whose_encodes_the_mux_does_not_run() {
     let probe = film();
     let mp4 = mp4_film();
 
@@ -948,22 +948,35 @@ fn the_jobs_whose_encodes_keep_their_route() {
     mp4_extracted.transforms = vec![picture_encode(of_the_extra, x265_encode())];
     mp4_extracted.extracts = vec![Extraction::track(of_the_extra, "extra.hevc")];
 
-    let cases: [(&str, RemuxSpec, Vec<MediaInfo>); 5] = [
+    let unnumbered_track = |track| NotForTheMuxer::Track {
+        track,
+        refusal: TrackRefusal::Unnumbered(Unnumbered::NoNumber),
+    };
+    let refused = [
         (
-            "a track the muxer does not take",
             of_unnumbered,
             vec![unnumbered],
+            unnumbered_track(TrackRef::input(3)),
         ),
         (
-            "an encoded track the muxer does not take",
             of_unnumbered_audio,
             vec![unnumbered_audio],
+            unnumbered_track(FIRST_AUDIO),
         ),
         (
-            "a converted piped track",
-            piped,
-            vec![transport_stream, sound],
+            piped.clone(),
+            vec![transport_stream.clone(), sound.clone()],
+            NotForTheMuxer::SpecRefused { track: VIDEO },
         ),
+    ];
+    for (spec, probes, refusal) in refused {
+        assert_eq!(mux::not_for_the_muxer(&spec, &probes), Some(refusal));
+    }
+    let context = context_of(&[transport_stream, sound]);
+    let unread = SpecError::TransformContainerUnread { track: VIDEO };
+    assert_eq!(piped.validate(&context), Err(vec![unread]));
+
+    let cases: [(&str, RemuxSpec, Vec<MediaInfo>); 2] = [
         ("in place", in_place, vec![probe.clone()]),
         (
             "an MP4 picture only extracted",

@@ -1,14 +1,15 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use super::piped_avi::{avi_filters, avi_picture_read, avi_pictures};
-use super::piped_dovi::{needs_a_record_not_made, records_made_of_rpus};
+use super::piped_avi::{avi_filters, avi_picture_refusal, avi_pictures};
+use super::piped_dovi::{record_refusal, records_made_of_rpus};
 use super::piped_lpcm::{lpcm_encoders, lpcm_without_an_encoder};
-use super::piped_ogg::ogg_file_carried;
+use super::piped_ogg::ogg_refusal;
 use super::piped_sound::{
     first_packets_dropped, frames_countable, rate_unknown, sound_of, starts_without_a_frame,
 };
 use super::piped_subtitles::piped_subtitles;
+use super::remux_refusals::{PipedFileRefusal, PipedTrackRefusal};
 use crate::mux::{EXTENDED_STREAMS, MovedFrom, PipedClock, ReadAlone, Remuxing};
 use crate::probe::{EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member};
 use crate::spec::{RemuxSpec, TrackRef};
@@ -29,6 +30,8 @@ const NANOS_PER_SECOND: f64 = 1e9;
 struct PipedKind {
     /// The name ffprobe gives the format
     format: &'static str,
+    /// The kind of file in words, for a refusal: "a transport stream"
+    named: &'static str,
     /// The codecs of the tracks the pipe carries, as ffprobe names them.
     /// Each is one a build step tested on a file
     codecs: &'static [&'static str],
@@ -48,9 +51,14 @@ struct PipedKind {
 impl PipedKind {
     /// A kind whose file is moved to start with its earliest kept track of
     /// sound or picture
-    const fn moved(format: &'static str, codecs: &'static [&'static str]) -> PipedKind {
+    const fn moved(
+        format: &'static str,
+        named: &'static str,
+        codecs: &'static [&'static str],
+    ) -> PipedKind {
         PipedKind {
             format,
+            named,
             codecs,
             keeps_its_times: false,
             input_options: &[],
@@ -60,10 +68,14 @@ impl PipedKind {
     }
 
     /// A kind whose file keeps its own times
-    const fn at_its_own_times(format: &'static str, codecs: &'static [&'static str]) -> PipedKind {
+    const fn at_its_own_times(
+        format: &'static str,
+        named: &'static str,
+        codecs: &'static [&'static str],
+    ) -> PipedKind {
         PipedKind {
             keeps_its_times: true,
-            ..PipedKind::moved(format, codecs)
+            ..PipedKind::moved(format, named, codecs)
         }
     }
 }
@@ -99,32 +111,33 @@ const READ_64_KIB_AT_A_TIME: &[&str] = &["-raw_packet_size", "65536"];
 const KINDS: &[PipedKind] = &[
     PipedKind {
         clock: PipedClock::TransportStream,
-        ..PipedKind::moved("mpegts", OF_A_TRANSPORT_STREAM)
+        ..PipedKind::moved("mpegts", "a transport stream", OF_A_TRANSPORT_STREAM)
     },
-    PipedKind::at_its_own_times("sup", &["hdmv_pgs_subtitle"]),
+    PipedKind::at_its_own_times("sup", "a SUP file", &["hdmv_pgs_subtitle"]),
     PipedKind {
         input_options: READ_64_KIB_AT_A_TIME,
-        ..PipedKind::at_its_own_times("ac3", &["ac3"])
-    },
-    PipedKind {
-        input_options: READ_64_KIB_AT_A_TIME,
-        ..PipedKind::at_its_own_times("eac3", &["eac3"])
+        ..PipedKind::at_its_own_times("ac3", "an AC-3 file", &["ac3"])
     },
     PipedKind {
         input_options: READ_64_KIB_AT_A_TIME,
-        ..PipedKind::at_its_own_times("dts", &["dts"])
+        ..PipedKind::at_its_own_times("eac3", "an E-AC-3 file", &["eac3"])
     },
-    PipedKind::at_its_own_times("truehd", &["truehd"]),
-    PipedKind::at_its_own_times("mlp", &["mlp"]),
-    PipedKind::at_its_own_times("flac", &["flac"]),
-    PipedKind::at_its_own_times("mp3", &["mp2", "mp3"]),
-    PipedKind::at_its_own_times("tta", &["tta"]),
-    PipedKind::at_its_own_times("caf", &["alac"]),
-    PipedKind::at_its_own_times("wv", &["wavpack"]),
+    PipedKind {
+        input_options: READ_64_KIB_AT_A_TIME,
+        ..PipedKind::at_its_own_times("dts", "a DTS file", &["dts"])
+    },
+    PipedKind::at_its_own_times("truehd", "a TrueHD file", &["truehd"]),
+    PipedKind::at_its_own_times("mlp", "an MLP file", &["mlp"]),
+    PipedKind::at_its_own_times("flac", "a FLAC file", &["flac"]),
+    PipedKind::at_its_own_times("mp3", "an MPEG audio file", &["mp2", "mp3"]),
+    PipedKind::at_its_own_times("tta", "a TTA file", &["tta"]),
+    PipedKind::at_its_own_times("caf", "a CAF file", &["alac"]),
+    PipedKind::at_its_own_times("wv", "a WavPack file", &["wavpack"]),
     // TODO: DTS in a WAV file. ffmpeg reads the DTS of IEC 61937 bursts in
     // PCM as DTS, where mkvmerge writes the PCM
     PipedKind::at_its_own_times(
         "wav",
+        "a WAV file",
         &[
             "pcm_s16le",
             "pcm_s24le",
@@ -137,11 +150,11 @@ const KINDS: &[PipedKind] = &[
     ),
     PipedKind {
         clock: PipedClock::OggGranules,
-        ..PipedKind::at_its_own_times("ogg", &["opus", "flac", "vorbis"])
+        ..PipedKind::at_its_own_times("ogg", "an Ogg file", &["opus", "flac", "vorbis"])
     },
-    PipedKind::at_its_own_times("srt", &["subrip"]),
-    PipedKind::at_its_own_times("ass", &["ass"]),
-    PipedKind::at_its_own_times("vobsub", &["dvd_subtitle"]),
+    PipedKind::at_its_own_times("srt", "a SubRip file", &["subrip"]),
+    PipedKind::at_its_own_times("ass", "an SSA or ASS script", &["ass"]),
+    PipedKind::at_its_own_times("vobsub", "a VobSub file", &["dvd_subtitle"]),
     // Without `+genpts` ffmpeg's Matroska muxer stops at the first frame
     // whose PES packet states no time
     // TODO: DVD LPCM, which ffmpeg's Matroska muxer has no tag for, and DVD
@@ -149,24 +162,46 @@ const KINDS: &[PipedKind] = &[
     PipedKind {
         input_options: &["-fflags", "+genpts"],
         clock: PipedClock::ProgramStream,
-        ..PipedKind::moved("mpeg", &["mpeg2video", "mpeg1video", "ac3", "mp2", "dts"])
+        ..PipedKind::moved(
+            "mpeg",
+            "a program stream",
+            &["mpeg2video", "mpeg1video", "ac3", "mp2", "dts"],
+        )
     },
     // An AVI file gives each frame the place of its chunk. The read keeps
     // that place as the frame's time, as mkvmerge does (`piped_avi`)
     // TODO: MPEG-2 and MP2, each once a test carries it
-    PipedKind::moved("avi", &["ac3", "mp3", "mpeg4", "msmpeg4v3", "h264"]),
+    PipedKind::moved(
+        "avi",
+        "an AVI file",
+        &["ac3", "mp3", "mpeg4", "msmpeg4v3", "h264"],
+    ),
     // TODO: VP6, of which no file was at hand
-    PipedKind::moved("flv", &["h264", "aac", "mp3", "flv1"]),
+    PipedKind::moved("flv", "an FLV file", &["h264", "aac", "mp3", "flv1"]),
     // The read times a bare stream's frames by their headers. ffmpeg's
     // Matroska muxer stops at the first frame without `+genpts`
     PipedKind {
         input_options: &["-fflags", "+genpts"],
         bare_mpeg_video: true,
-        ..PipedKind::at_its_own_times("mpegvideo", &["mpeg2video", "mpeg1video"])
+        ..PipedKind::at_its_own_times(
+            "mpegvideo",
+            "a bare MPEG video stream",
+            &["mpeg2video", "mpeg1video"],
+        )
     },
 ];
 
-/// The kind of the file of `probe`, where ffmpeg's pipe carries it.
+/// The kind of the file of `probe` by ffprobe's name of its format, whether
+/// ffmpeg's pipe carries the file or not
+fn kind_by_format(probe: &MediaInfo) -> Option<&'static PipedKind> {
+    let names = probe.container.format.as_deref()?;
+    let mut kinds = KINDS.iter();
+
+    kinds.find(|kind| names.split(',').any(|name| name == kind.format))
+}
+
+/// Why ffmpeg's pipe does not carry the file of `probe`, a file of `kind`.
+/// `None` for a file it carries.
 ///
 /// A file that starts before 0 is not carried. ffmpeg's Matroska muxer
 /// has no time before 0 to give a block.
@@ -205,17 +240,14 @@ const KINDS: &[PipedKind] = &[
 ///
 /// Nor is an Ogg file of more than one stream, one with a hole, one that
 /// starts late, one with a cover picture, or one whose comments name
-/// chapters or a language that is no code (`ogg_file_carried`).
+/// chapters or a language that is no code (`ogg_refusal`).
 ///
 /// Nor is a bare MPEG-1 or MPEG-2 video stream that does not start with a
 /// sequence header and an I picture. ffmpeg's stream leaves out each
 /// picture ahead of the first I picture. mkvmerge leaves out such a P
 /// picture and keeps such a B picture [measured]
-fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
+fn refusal_of_file(probe: &MediaInfo, kind: &PipedKind) -> Option<PipedFileRefusal> {
     let container = &probe.container;
-    let names = container.format.as_deref()?;
-    let mut kinds = KINDS.iter();
-    let kind = kinds.find(|kind| names.split(',').any(|name| name == kind.format))?;
     let enhancement_layer = |track: &Track| match track {
         Track::Video(video) => video.dovi.as_ref().is_some_and(|dovi| dovi.profile == 7),
         _ => false,
@@ -225,60 +257,91 @@ fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
         .iter()
         .filter(|track| track.kind() == Some(TrackKind::Video));
     if pictures.count() > 1 && probe.tracks.iter().any(enhancement_layer) {
-        return None;
+        let kind = kind.named;
+        return Some(PipedFileRefusal::EnhancementLayerTrack { kind });
     }
 
-    let rpus_without_a_record = |track: &Track| match track {
-        Track::Video(video) => needs_a_record_not_made(video, container),
-        _ => false,
-    };
-    if probe.tracks.iter().any(rpus_without_a_record) {
-        return None;
+    let without_a_record = probe.tracks.iter().find_map(|track| match track {
+        Track::Video(video) => record_refusal(video, container, kind.named),
+        _ => None,
+    });
+    if without_a_record.is_some() {
+        return without_a_record;
     }
 
     // TODO: WavPack with a correction file, once the muxer writes the
     // correction file's blocks as BlockAdditions
     if kind.format == "wv" && container.correction_file {
-        return None;
+        return Some(PipedFileRefusal::WavPackCorrectionFile);
     }
 
     // TODO: WavPack that ends with an ID3v1 tag, once ffmpeg reads the
     // file without the tag
     if kind.format == "wv" && container.end_tag == Some(EndTag::Id3v1) {
-        return None;
+        return Some(PipedFileRefusal::WavPackId3v1);
     }
 
     // TODO: FLAC that ends with a tag of no stated length, once the read
     // finds where the file's last frame ends
     let end_tag_unsized = container.end_tag.is_some() && container.end_tag_bytes.is_none();
     if kind.format == "flac" && end_tag_unsized {
-        return None;
+        return Some(PipedFileRefusal::FlacEndTagUnsized);
     }
 
     if kind.format == "flac" && container.flac_rate_unstated {
-        return None;
+        return Some(PipedFileRefusal::FlacRateUnstated);
     }
 
     // TODO: TrueHD with AC-3 frames among its units, once the read writes
     // them as a track of their own
     if kind.format == "truehd" && container.truehd_with_ac3 {
-        return None;
+        return Some(PipedFileRefusal::TrueHdWithAc3);
     }
 
-    if kind.format == "ogg" && !ogg_file_carried(probe) {
-        return None;
+    if kind.format == "ogg"
+        && let Some(refusal) = ogg_refusal(probe)
+    {
+        return Some(PipedFileRefusal::Ogg(refusal));
     }
 
     // TODO: a bare MPEG-1 or MPEG-2 stream that starts ahead of its first I
     // picture. ffmpeg's stream leaves out the pictures ahead of it, and
     // mkvmerge keeps the B pictures among them
     if kind.bare_mpeg_video && !container.mpeg_video_starts_at_an_i_picture {
-        return None;
+        let mpeg_1 = (probe.tracks.iter()).any(|track| {
+            let codec = track.common().map(|common| common.codec.as_str());
+            codec == Some("mpeg1video")
+        });
+        let version = if mpeg_1 { 1 } else { 2 };
+        return Some(PipedFileRefusal::MpegVideoNotAtAnIPicture { version });
     }
 
-    let starts_from_0 = container.start_secs.is_none_or(|start| start >= 0.0);
+    let before_0 = container.start_secs.filter(|start| *start < 0.0);
 
-    starts_from_0.then_some(kind)
+    before_0.map(|start| PipedFileRefusal::StartsBeforeZero {
+        kind: kind.named,
+        millis: millis_down(start),
+    })
+}
+
+/// `secs` in whole milliseconds, down to the next. A time just before 0
+/// stays before 0
+fn millis_down(secs: f64) -> i64 {
+    (secs * 1000.0).floor() as i64
+}
+
+/// The kind of the file of `probe`, where ffmpeg's pipe carries it
+fn kind_of(probe: &MediaInfo) -> Option<&'static PipedKind> {
+    kind_by_format(probe).filter(|kind| refusal_of_file(probe, kind).is_none())
+}
+
+/// Whether ffmpeg's pipe carries the file of `probe` into the muxer. `None`
+/// for a file of a kind the pipe does not take. The refusal of a file of a
+/// kind it takes, which it does not carry (`refusal_of_file`)
+pub(super) fn carried_or_refused(probe: &MediaInfo) -> Option<Result<(), PipedFileRefusal>> {
+    let kind = kind_by_format(probe)?;
+
+    Some(refusal_of_file(probe, kind).map_or(Ok(()), Err))
 }
 
 /// Whether ffmpeg's pipe carries the file of `probe` into the muxer
@@ -301,29 +364,72 @@ fn size_unknown(probe: &MediaInfo, common: &TrackCommon) -> bool {
     probe.tracks.iter().any(of_no_size)
 }
 
-/// Whether ffmpeg's pipe carries `common`, a track of the file of `probe`,
-/// into the muxer.
-///
-/// It carries no sound whose sample rate the probe does not know
-/// (`rate_unknown`), and no picture whose size it does not know
-/// (`size_unknown`). Nor does it carry a picture of an AVI file that the
-/// read does not take (`avi_picture_read`)
-pub(super) fn carries(probe: &MediaInfo, common: &TrackCommon) -> bool {
-    let codec = common.codec.as_str();
-    let starts_from_0 = common.start_secs.is_none_or(|start| start >= 0.0);
-    let carried = |kind: &PipedKind| kind.codecs.contains(&codec);
-    // each frame of a file that keeps its times lies at its count of frames
-    let counted = kind_of(probe).is_some_and(|kind| kind.keeps_its_times);
-    let countable = !counted || frames_countable(probe, common);
+/// The words of a codec whose long name ffprobe gives reads as no name a
+/// person knows it by, by ffprobe's short name of it. ffprobe gives a
+/// DVD's LPCM as "PCM signed 20|24-bit big-endian"
+const CODECS_IN_WORDS: [(&str, &str); 1] = [("pcm_dvd", "LPCM of a DVD")];
 
-    kind_of(probe).is_some_and(carried)
-        && starts_from_0
-        && countable
-        && !starts_without_a_frame(probe, common)
-        && !lpcm_without_an_encoder(common)
-        && !rate_unknown(probe, common)
-        && !size_unknown(probe, common)
-        && avi_picture_read(probe, common)
+/// The codec of `common` in words: ffprobe's long name of it, else its
+/// short name
+fn codec_named(common: &TrackCommon) -> String {
+    let mut in_words = CODECS_IN_WORDS.iter();
+    if let Some((_, words)) = in_words.find(|(codec, _)| *codec == common.codec) {
+        return (*words).to_owned();
+    }
+
+    let printed = common.ffprobe.as_deref();
+    let long_name = printed.and_then(|printed| match member(printed, "codec_long_name")? {
+        FfprobeValue::Scalar(value) => value.as_str(),
+        FfprobeValue::Array(_) | FfprobeValue::Object(_) => None,
+    });
+
+    long_name.unwrap_or(&common.codec).to_owned()
+}
+
+/// Why ffmpeg's pipe does not carry `common`, a track of the file of
+/// `probe`, where the pipe carries the file (`carries_file`). `None` for a
+/// track it carries.
+///
+/// It carries a track of a codec it was tested with in that kind of file,
+/// which starts from 0. Each frame of a file that keeps its times lies at
+/// its count of frames, so the length of each frame must be known
+/// (`frames_countable`). It carries no sound whose sample rate the probe
+/// does not know (`rate_unknown`), and no picture whose size it does not
+/// know (`size_unknown`). Nor does it carry a picture of an AVI file that
+/// the read does not take (`avi_picture_refusal`)
+pub(super) fn track_refusal(probe: &MediaInfo, common: &TrackCommon) -> Option<PipedTrackRefusal> {
+    let kind = kind_by_format(probe)?;
+    if !kind.codecs.contains(&common.codec.as_str()) {
+        let codec = codec_named(common);
+        let kind = kind.named;
+        return Some(PipedTrackRefusal::CodecNotCarried { codec, kind });
+    }
+    if let Some(start) = common.start_secs.filter(|start| *start < 0.0) {
+        let millis = millis_down(start);
+        return Some(PipedTrackRefusal::StartsBeforeZero { millis });
+    }
+    if kind.keeps_its_times && !frames_countable(probe, common) {
+        let codec = codec_named(common);
+        return Some(PipedTrackRefusal::FirstFrameUnread { codec });
+    }
+    if starts_without_a_frame(probe, common) {
+        let kind = kind.named;
+        return Some(PipedTrackRefusal::StartsInsideAFrame { kind });
+    }
+    if lpcm_without_an_encoder(common) {
+        let bits = probe
+            .audio(common.index.into())
+            .and_then(|audio| audio.bit_depth);
+        return Some(PipedTrackRefusal::BlurayLpcmUndecoded { bits });
+    }
+    if rate_unknown(probe, common) {
+        return Some(PipedTrackRefusal::SampleRateUnknown);
+    }
+    if size_unknown(probe, common) {
+        return Some(PipedTrackRefusal::PictureSizeUnknown);
+    }
+
+    avi_picture_refusal(probe, common).map(PipedTrackRefusal::AviPicture)
 }
 
 /// `ticks` of `num`/`den` seconds each in whole milliseconds, to the

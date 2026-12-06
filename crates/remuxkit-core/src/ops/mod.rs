@@ -50,6 +50,8 @@ mod mp4_carry_tests;
 #[cfg(test)]
 mod mp4_codecs_plan_tests;
 #[cfg(test)]
+mod mp4_dav1_tests;
+#[cfg(test)]
 mod mp4_display_size_tests;
 #[cfg(test)]
 mod mp4_encode_entry_tests;
@@ -59,8 +61,6 @@ mod mp4_extract_tests;
 mod mp4_kept_tracks_tests;
 #[cfg(test)]
 mod mp4_move_tests;
-#[cfg(test)]
-mod mp4_pass_against_mkvmerge_tests;
 #[cfg(test)]
 mod mp4_pass_tests;
 pub(crate) mod mux;
@@ -76,7 +76,9 @@ mod mux_conversion_frames_tests;
 mod mux_conversion_tests;
 mod mux_encodes;
 pub use mux_encodes::probe_as_the_job_reads;
-pub(crate) use mux_encodes::{as_fed_to_its_encode, as_the_mux_feeds, fed_by_the_mux};
+pub(crate) use mux_encodes::{
+    as_fed_to_its_encode, as_the_mux_feeds, fed_by_the_mux, new_file_refusals_tell_of_unfed_encodes,
+};
 #[cfg(test)]
 mod mux_encodes_tests;
 #[cfg(test)]
@@ -130,6 +132,13 @@ mod piped_tests;
 mod piped_text_read_tests;
 pub(crate) mod positions;
 pub(crate) mod remux;
+mod remux_refusals;
+#[cfg(test)]
+mod remux_refusals_tests;
+pub use remux_refusals::{
+    AviPictureRefusal, BareH264Refusal, FileRefusal, IvfRefusal, OggRefusal, PipedFileRefusal,
+    PipedTrackRefusal, TrackRefusal,
+};
 pub(crate) mod rewrite;
 pub(crate) mod source_of_encode;
 pub(crate) mod transform;
@@ -262,7 +271,9 @@ pub(crate) enum NewFileWriter {
     /// the muxer leaves
     Copy,
     /// mkvmerge, where neither the muxer nor the copy writes the job. It
-    /// holds the first thing that keeps the job from the muxer
+    /// holds the first thing that keeps the job from the muxer. Validate
+    /// refuses every such job, so only a job it did not pass gets here
+    // TODO: mkvmerge's route goes
     Mkvmerge(NotForTheMuxer),
 }
 
@@ -887,7 +898,7 @@ mod tests {
     };
     use crate::testing::{
         attachment, audio, dev_tools, dolby_vision_7, hdr10, info, matroska_info, plan_context,
-        run_mkvmerge, run_tool, subtitle, video,
+        run_tool, subtitle, video,
     };
 
     pub(super) struct TestCtx {
@@ -939,15 +950,11 @@ mod tests {
         dir: &Path,
         picture_filters: &[&str],
     ) -> PathBuf {
-        let text = |path: &Path| path.to_string_lossy().into_owned();
         let video = dir.join("video");
         std::fs::create_dir(&video).unwrap();
-        write_real_source(&tools.ffmpeg, &tools.mkvmerge, &video, picture_filters);
-        let tone = flac_tone(tools, dir);
+        write_real_source(&tools.ffmpeg, &video, picture_filters);
         let source = dir.join("source.mkv");
-        let video_only = text(&video.join("source.mkv"));
-        let mux = ["-q", "-o", &text(&source), &video_only, &tone];
-        run_mkvmerge(&tools.mkvmerge, &mux);
+        beside_a_tone(tools, dir, &video.join("source.mkv"), &source);
 
         source
     }
@@ -961,8 +968,7 @@ mod tests {
         dir: &Path,
         (width, height): (usize, usize),
     ) -> PathBuf {
-        let text = |path: &Path| path.to_string_lossy().into_owned();
-        let video = text(&dir.join("av1.mkv"));
+        let video = dir.join("av1.mkv");
         let picture = format!("testsrc2=size={width}x{height}:rate=24,format=yuv420p10le");
         let input = ["-v", "error", "-f", "lavfi", "-i", &picture];
         let encode = [
@@ -975,11 +981,10 @@ mod tests {
             "-g",
             "24",
         ];
-        run_tool(&tools.ffmpeg, &[&input[..], &encode, &[&video]].concat());
-        let tone = flac_tone(tools, dir);
+        let written = video.to_string_lossy();
+        run_tool(&tools.ffmpeg, &[&input[..], &encode, &[&written]].concat());
         let source = dir.join("source.mkv");
-        let mux = ["-q", "-o", &text(&source), &video, &tone];
-        run_mkvmerge(&tools.mkvmerge, &mux);
+        beside_a_tone(tools, dir, &video, &source);
 
         source
     }
@@ -987,18 +992,26 @@ mod tests {
     /// Writes `with-tone.mkv` into `dir` and returns its path. It is the
     /// Matroska file `video` with a FLAC track of two seconds beside it
     pub(super) fn muxed_with_tone(tools: &Tools, dir: &Path, video: &Path) -> PathBuf {
-        let text = |path: &Path| path.to_string_lossy().into_owned();
-        let tone = flac_tone(tools, dir);
         let muxed = dir.join("with-tone.mkv");
-        let mux = ["-q", "-o", &text(&muxed), &text(video), &tone];
-        run_mkvmerge(&tools.mkvmerge, &mux);
+        beside_a_tone(tools, dir, video, &muxed);
 
         muxed
     }
 
+    /// Writes `output`, ffmpeg's copy of the tracks of the Matroska file
+    /// `video` with `flac_tone`'s tone after them. The tone is written into
+    /// `dir`
+    pub(super) fn beside_a_tone(tools: &Tools, dir: &Path, video: &Path, output: &Path) {
+        let tone = flac_tone(tools, dir);
+        let (video, output) = (video.to_string_lossy(), output.to_string_lossy());
+        let inputs = ["-v", "error", "-y", "-i", &video, "-i", &tone];
+        let copy = ["-map", "0", "-map", "1", "-c", "copy", &output];
+        run_tool(&tools.ffmpeg, &[&inputs[..], &copy].concat());
+    }
+
     /// Writes a FLAC track of two seconds to `tone.flac` in `dir`, and
     /// returns its path
-    pub(super) fn flac_tone(tools: &Tools, dir: &Path) -> String {
+    fn flac_tone(tools: &Tools, dir: &Path) -> String {
         let tone = dir.join("tone.flac").to_string_lossy().into_owned();
         let sine = "sine=frequency=440:duration=2";
         let encode_tone = [

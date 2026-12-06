@@ -428,9 +428,9 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         self.stream.info()
     }
 
-    /// The stream's chapters. An Ogg file has none. The plan keeps mkvmerge
-    /// for an Opus or a Vorbis stream whose comments name chapters, and
-    /// mkvmerge reads no chapters of a FLAC stream's comments
+    /// The stream's chapters. An Ogg file has none. The plan refuses an
+    /// Opus or a Vorbis stream whose comments name chapters, and mkvmerge
+    /// reads no chapters of a FLAC stream's comments
     pub(super) fn chapters(&self) -> Option<&Chapters> {
         if self.ogg.is_some() {
             return None;

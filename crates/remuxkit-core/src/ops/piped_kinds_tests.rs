@@ -1,12 +1,13 @@
 //! What the plan tells ffmpeg's pipe of a file by its kind, and which files
-//! keep mkvmerge by what the probe found in the file outside its stream:
-//! the options of ffmpeg's read, the clock whose times libavformat wraps,
-//! a WavPack file's correction file, a tag at the end of a FLAC or WavPack
+//! are refused by what the probe found in the file outside its stream: the
+//! options of ffmpeg's read, the clock whose times libavformat wraps, a
+//! WavPack file's correction file, a tag at the end of a FLAC or WavPack
 //! file, and a script whose events are in another order
 
 use super::graph::anchor;
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::piped_file_refused;
+use super::{PipedFileRefusal, Step, compile};
 use crate::mux::{Mux, PipedClock, Remuxing, Source};
 use crate::plan::PlanContext;
 use crate::probe::{EndTag, FirstFrame, IrregularLine, IrregularTextLine, MediaInfo, Track};
@@ -132,22 +133,25 @@ fn the_clock_of_a_transport_stream_and_of_a_program_stream_wraps() {
 
 /// mkvmerge writes each block of a hybrid WavPack file's correction file as
 /// a BlockAddition of the block it corrects [measured]. ffmpeg's stream
-/// holds the WavPack file alone
+/// holds the WavPack file alone. Such a file is refused
 #[test]
-fn a_wavpack_file_with_a_correction_file_beside_it_keeps_mkvmerge() {
+fn a_wavpack_file_with_a_correction_file_beside_it_is_refused() {
     let mut file = sound_file("wv", "wavpack", Some(4000));
     assert!(on_the_pipe(&file));
 
     file.container.correction_file = true;
-    assert!(!on_the_pipe(&file));
+    let beside = PipedFileRefusal::WavPackCorrectionFile;
+    assert_eq!(piped_file_refused(&file), Some(beside));
 }
 
 /// ffmpeg's read of a WavPack file that ends with an ID3v1 tag fails, and
 /// one that ends with an APE tag alone is read right. ffmpeg's stream of a
 /// FLAC file holds an ID3v1 or APE tag at its end in its last frame. Its
-/// MPEG audio reader passes over either [measured, ffmpeg n8.1]
+/// MPEG audio reader passes over either [measured, ffmpeg n8.1]. A FLAC
+/// file whose tag states no length that the probe read, and a WavPack file
+/// that ends with an ID3v1 tag, are refused
 #[test]
-fn a_flac_file_that_ends_with_a_tag_or_a_wavpack_file_that_ends_with_id3v1_keeps_mkvmerge() {
+fn a_flac_file_that_ends_with_a_tag_or_a_wavpack_file_that_ends_with_id3v1_is_refused() {
     let ending_with = |format: &str, codec: &str, samples: Option<u32>, tag: EndTag| {
         let mut file = sound_file(format, codec, samples);
         file.container.end_tag = Some(tag);
@@ -155,11 +159,14 @@ fn a_flac_file_that_ends_with_a_tag_or_a_wavpack_file_that_ends_with_id3v1_keeps
     };
 
     for tag in [EndTag::Id3v1, EndTag::Ape] {
-        assert!(!on_the_pipe(&ending_with("flac", "flac", None, tag)));
+        let of_no_length = Some(PipedFileRefusal::FlacEndTagUnsized);
+        let flac = ending_with("flac", "flac", None, tag);
+        assert_eq!(piped_file_refused(&flac), of_no_length, "{tag:?}");
         assert!(on_the_pipe(&ending_with("mp3", "mp3", None, tag)));
     }
     let wavpack = |tag| ending_with("wv", "wavpack", Some(4000), tag);
-    assert!(!on_the_pipe(&wavpack(EndTag::Id3v1)));
+    let id3v1 = Some(PipedFileRefusal::WavPackId3v1);
+    assert_eq!(piped_file_refused(&wavpack(EndTag::Id3v1)), id3v1);
     assert!(on_the_pipe(&wavpack(EndTag::Ape)));
 }
 

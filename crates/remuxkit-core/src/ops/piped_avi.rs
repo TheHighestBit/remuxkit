@@ -1,3 +1,4 @@
+use super::remux_refusals::AviPictureRefusal;
 use crate::mux::AviPicture;
 use crate::probe::{MediaInfo, TrackCommon, TrackKind};
 use crate::spec::RemuxSpec;
@@ -40,10 +41,10 @@ fn is_avi(probe: &MediaInfo) -> bool {
     names.split(',').any(|name| name == AVI)
 }
 
-/// Whether the read takes `common`, a track of the file of `probe`, by what
-/// the probe read of the file's header list and of the track's first
-/// chunks. Only a picture of an AVI file whose codec `AVI_PICTURES` names
-/// is held to it.
+/// Why the read does not take `common`, a track of the file of `probe`, by
+/// what the probe read of the file's header list and of the track's first
+/// chunks. `None` for a track it takes. Only a picture of an AVI file whose
+/// codec `AVI_PICTURES` names is held to it.
 ///
 /// The read takes a picture that the header states as a picture, with a
 /// frame rate. It makes the entry of Video for Windows and of DivX 3 of the
@@ -52,7 +53,10 @@ fn is_avi(probe: &MediaInfo) -> bool {
 /// as a field. So the read takes no H.264 whose first SPS is of type 1, or
 /// whose first picture is a field. An SPS that allows fields is no bar,
 /// where the pictures are frames
-pub(super) fn avi_picture_read(probe: &MediaInfo, common: &TrackCommon) -> bool {
+pub(super) fn avi_picture_refusal(
+    probe: &MediaInfo,
+    common: &TrackCommon,
+) -> Option<AviPictureRefusal> {
     let of_codec = AVI_PICTURES
         .iter()
         .find(|(codec, _)| *codec == common.codec);
@@ -60,28 +64,36 @@ pub(super) fn avi_picture_read(probe: &MediaInfo, common: &TrackCommon) -> bool 
         probe.track(common.index.into()),
         Some((TrackKind::Video, _))
     );
-    let Some((_, picture)) = of_codec.filter(|_| video && is_avi(probe)) else {
-        return true;
+    let (_, picture) = of_codec.filter(|_| video && is_avi(probe))?;
+    let Some(streams) = probe.container.avi_streams.as_deref() else {
+        return Some(AviPictureRefusal::HeaderListUnread);
     };
-    let streams = probe.container.avi_streams.as_deref();
     let index = usize::try_from(common.index).ok();
-    let Some(stream) = streams
-        .zip(index)
-        .and_then(|(streams, index)| streams.get(index))
-    else {
-        return false;
+    let Some(stream) = index.and_then(|index| streams.get(index)) else {
+        return Some(AviPictureRefusal::NoStream);
     };
-    if !stream.picture || !stream.frame_rate {
-        return false;
+    if !stream.picture {
+        return Some(AviPictureRefusal::NotAPicture);
+    }
+    if !stream.frame_rate {
+        return Some(AviPictureRefusal::NoFrameRate);
     }
 
     match picture {
-        AviPicture::VideoForWindows | AviPicture::DivX3 => {
-            stream.format_bytes >= BITMAPINFOHEADER_BYTES
+        AviPicture::VideoForWindows | AviPicture::DivX3 => (stream.format_bytes
+            < BITMAPINFOHEADER_BYTES)
+            .then_some(AviPictureRefusal::FormatShort {
+                bytes: stream.format_bytes,
+            }),
+        AviPicture::H264 => {
+            let h264 = stream.h264?;
+            if h264.pic_order_cnt_type == Some(ORDER_COUNT_TYPE_1) {
+                return Some(AviPictureRefusal::H264PictureOrderType1);
+            }
+
+            h264.first_picture_a_field
+                .then_some(AviPictureRefusal::H264FirstPictureAField)
         }
-        AviPicture::H264 => stream.h264.is_none_or(|h264| {
-            h264.pic_order_cnt_type != Some(ORDER_COUNT_TYPE_1) && !h264.first_picture_a_field
-        }),
     }
 }
 

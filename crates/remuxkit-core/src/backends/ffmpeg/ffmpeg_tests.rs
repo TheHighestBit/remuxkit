@@ -2,6 +2,7 @@ use std::f32::consts::{PI, TAU};
 use std::ffi::OsStr;
 use std::fs;
 
+use muxkit::id;
 use rayon::prelude::*;
 
 use super::encode_args::muxer;
@@ -12,7 +13,8 @@ use crate::probe::{Hdr10Info, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::{
-    self, PQ_COLOUR, hevc_source, nvenc_encode, pq_source, probed, run_encode, run_mkvmerge,
+    self, Element, PQ_COLOUR, float_element, hevc_source, muxed_matroska_tracks, nvenc_encode,
+    pq_source, probed, run_encode, set_track_entry_fields,
 };
 use crate::tools::ToolProgram;
 
@@ -350,39 +352,26 @@ fn writes_at_each_end_of_the_rates() {
     });
 }
 
-/// Runs with mkvmerge in tools/. A track with a click one second in is
-/// encoded and muxed back beside its source's video. The click plays when
-/// it did in the source. That holds for audio that starts with the video,
-/// for audio that starts half a second late, and for a file whose every
-/// track starts late
+/// A track with a click one second in is encoded and muxed back beside
+/// its source's video. The click plays when it did in the source. That
+/// holds for audio that starts with the video, for audio that starts half
+/// a second late, and for a file whose every track starts late
 #[test]
 fn keeps_a_click_in_time_whatever_the_start() {
     let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
-    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
-    let (video, audio) = (dir.path().join("video.hevc"), dir.path().join("click.flac"));
+    let (video, audio) = (dir.path().join("video.mkv"), dir.path().join("click.mka"));
     let picture = "testsrc=size=320x240:rate=24000/1001:duration=4";
     let mut args = vec!["-v", "error", "-f", "lavfi", "-i", picture];
     args.extend(["-c:v", "libx265", "-preset", "ultrafast"]);
     args.extend(["-x265-params", "log-level=error"]);
-    args.extend(["-f", "hevc", utf8(&video)]);
+    args.push(utf8(&video));
     output(&ffmpeg, &args).unwrap();
     let click = "aevalsrc='if(eq(n,48000),0.9,0)|if(eq(n,48000),0.9,0)':s=48000:d=4";
     let mut args = vec!["-v", "error", "-f", "lavfi", "-i", click];
     args.extend(["-c:a", "flac", utf8(&audio)]);
     output(&ffmpeg, &args).unwrap();
 
-    // mkvmerge exits with 1 when it only warns
-    let mux = |args: &[&str]| {
-        let output = std::process::Command::new(&mkvmerge)
-            .args(args)
-            .output()
-            .unwrap();
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(matches!(output.status.code(), Some(0 | 1)), "{printed}");
-    };
     // when the loudest sample of the audio of `file` plays, in seconds
     let click = |file: &Path| {
         let mut args = vec!["-v", "error", "-copyts", "-i", utf8(file), "-map", "0:a:0"];
@@ -395,17 +384,14 @@ fn keeps_a_click_in_time_whatever_the_start() {
 
     let check = |name: &str, video_late: bool, audio_late: bool| {
         let at = |file: &str| dir.path().join(format!("{name}.{file}"));
-        let (source_file, scratch, muxed) = (at("source.mkv"), at("scratch.mka"), at("muxed.mkv"));
-        let mut args = vec!["-q", "-o", utf8(&source_file)];
-        if video_late {
-            args.extend(["--sync", "0:500"]);
-        }
-        args.extend(["--default-duration", "0:24000/1001p", utf8(&video)]);
-        if audio_late {
-            args.extend(["--sync", "0:500"]);
-        }
-        args.push(utf8(&audio));
-        mux(&args);
+        let (source_file, scratch, remuxed) =
+            (at("source.mkv"), at("scratch.mka"), at("muxed.mkv"));
+        let late_by = |late: bool| if late { 500 } else { 0 };
+        let tracks = [
+            (video.as_path(), 1, late_by(video_late)),
+            (audio.as_path(), 1, late_by(audio_late)),
+        ];
+        muxed_matroska_tracks(&source_file, &tracks);
 
         let expected = if audio_late { 1.5 } else { 1.0 };
         assert!((click(&source_file) - expected).abs() < 0.0005, "{name}");
@@ -425,15 +411,9 @@ fn keeps_a_click_in_time_whatever_the_start() {
             run_encode(&ffmpeg, &source_file, &outputs)
                 .unwrap_or_else(|e| panic!("{name} {codec}: {e}"));
 
-            mux(&[
-                "-q",
-                "-o",
-                utf8(&muxed),
-                "-A",
-                utf8(&source_file),
-                utf8(&scratch),
-            ]);
-            let moved = click(&muxed) - expected;
+            let tracks = [(source_file.as_path(), 1, 0), (scratch.as_path(), 1, 0)];
+            muxed_matroska_tracks(&remuxed, &tracks);
+            let moved = click(&remuxed) - expected;
             assert!(moved.abs() < 0.0015, "{name} {codec}: moved by {moved} s");
         }
     };
@@ -918,17 +898,12 @@ fn an_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pq.mkv");
     hevc_source(&ffmpeg, &[PQ_COLOUR], &[], &source);
+    let mastering = [id::VIDEO, id::COLOUR, id::MASTERING_METADATA];
     let luminances = [
-        "--set",
-        "max-luminance=1000",
-        "--set",
-        "min-luminance=0.005",
+        (&mastering[..], float_element(id::LUMINANCE_MAX, 1000.0)),
+        (&mastering[..], float_element(id::LUMINANCE_MIN, 0.005)),
     ];
-    let edit = [&[utf8(&source), "--edit", "track:v1"][..], &luminances].concat();
-    let mut mkvpropedit =
-        std::process::Command::new(testing::dev_tool("mkvpropedit").unwrap_or_default());
-    let edited = mkvpropedit.args(&edit).output().unwrap();
-    assert!(edited.status.success(), "{edit:?}: {edited:?}");
+    set_track_entry_fields(&source, 1, &luminances);
     let info = probed(&source);
     let video = info.video(0).expect("the source has its video track");
     let hdr10 = video.hdr10.expect("the container holds the luminances");
@@ -994,23 +969,23 @@ fn encodes_a_video_and_an_audio_track_into_one_output() {
     }
 }
 
-/// Runs with mkvmerge in tools/. The stream of the source declares no
-/// colour, and its container declares a PQ picture. Each video encoder
-/// writes a stream that declares the container's colour
+/// The stream of the source declares no colour, and its container declares
+/// a PQ picture. Each video encoder writes a stream that declares the
+/// container's colour
 #[test]
 fn writes_the_colour_only_the_container_declares_into_the_stream() {
     let ffmpeg = testing::ffmpeg();
-    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
-    let (bare, source) = (dir.path().join("bare.hevc"), dir.path().join("in.mkv"));
-    hevc_source(&ffmpeg, &[], &["-f", "hevc"], &bare);
-    let mut args = vec!["-q", "-o", utf8(&source)];
-    args.extend(["--colour-matrix-coefficients", "0:9"]);
-    args.extend(["--colour-transfer-characteristics", "0:16"]);
-    args.extend(["--colour-primaries", "0:9", utf8(&bare)]);
-    run_mkvmerge(&mkvmerge, &args);
+    let source = dir.path().join("in.mkv");
+    hevc_source(&ffmpeg, &[], &["-f", "matroska"], &source);
+    // BT.2020's matrix and primaries, and PQ
+    let colour = [id::VIDEO, id::COLOUR];
+    let pq = [
+        (&colour[..], Element::uint(id::MATRIX_COEFFICIENTS, 9)),
+        (&colour[..], Element::uint(id::TRANSFER_CHARACTERISTICS, 16)),
+        (&colour[..], Element::uint(id::PRIMARIES, 9)),
+    ];
+    set_track_entry_fields(&source, 1, &pq);
 
     let info = probed(&source);
     let video = info.video(0).expect("the source has its video track");

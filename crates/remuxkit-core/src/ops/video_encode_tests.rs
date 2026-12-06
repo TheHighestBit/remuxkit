@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use muxkit::id;
+
 use super::tests::{
     assert_hdr10plus_then_rpu_on_each_frame, dolby_vision_source_with_tone, paths, render,
     run_clean, whole_job_tools,
@@ -24,8 +26,9 @@ use crate::static_hdr10::StaticHdr10;
 use crate::static_hdr10::tests::{LEVEL6_1000, P3_1000_PROBED};
 use crate::testing::av1::matroska_av1_codec_private;
 use crate::testing::{
-    PQ_COLOUR, amf_encode, as_av1_track, audio, hdr10, matroska_info, nvenc_encode, plan_context,
-    qsv_av1_encode, run_mkvmerge, svt_av1_encode, x265_encode,
+    Element, PQ_COLOUR, amf_encode, as_av1_track, audio, hdr10, matroska_info,
+    muxed_matroska_tracks, nvenc_encode, plan_context, qsv_av1_encode, set_track_entry_fields,
+    svt_av1_encode, x265_encode,
 };
 use crate::tools::Tools;
 
@@ -1751,10 +1754,9 @@ async fn an_av1_encode_that_starts_after_0_is_extracted_alike_alone_and_kept() {
 
     let dir = tempfile::tempdir().unwrap();
     let (source, _) = dynamic_hdr_source(&tools, dir.path()).await;
-    let text = |path: &Path| path.to_string_lossy().into_owned();
     let late = dir.path().join("late.mkv");
-    let shift = ["-q", "-o", &text(&late), "--sync", "0:83", &text(&source)];
-    run_mkvmerge(&tools.mkvmerge, &shift);
+    // the video moved by 83 ms, its tone kept where it was
+    muxed_matroska_tracks(&late, &[(&source, 1, 83), (&source, 2, 0)]);
     let probe = probe::probe_with(&tools, &late).await.unwrap();
 
     let alone = dir.path().join("alone.ivf");
@@ -1789,14 +1791,8 @@ async fn an_av1_encode_of_a_track_with_a_rounded_frame_duration_is_extracted_ali
 
     let dir = tempfile::tempdir().unwrap();
     let (source, _) = dynamic_hdr_source(&tools, dir.path()).await;
-    let rounded = ["--edit", "track:v1", "--set", "default-duration=42000000"];
-    let mkvpropedit = crate::testing::dev_tool("mkvpropedit").unwrap_or_default();
-    let edited = std::process::Command::new(mkvpropedit)
-        .arg(&source)
-        .args(rounded)
-        .output()
-        .unwrap();
-    assert!(edited.status.success(), "{edited:?}");
+    let rounded = Element::uint(id::DEFAULT_DURATION, 42_000_000);
+    set_track_entry_fields(&source, 1, &[(&[], rounded)]);
     let probe = probe::probe_with(&tools, &source).await.unwrap();
     let declared = probe.video(0).and_then(frame_rate_fraction);
     assert_eq!(declared, Some((500, 21)));

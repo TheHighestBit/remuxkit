@@ -1498,8 +1498,13 @@ mod tests {
 
     #[test]
     fn dry_run_renders_an_ivf_file_muxed_and_converted() {
-        // an IVF file names no codec id and holds no record
-        let ivf = green_mile_in_ivf();
+        // an IVF file names no codec id and holds no record. remuxkit's
+        // muxer converts the track as it reads the file, where the probe
+        // read a sequence header in its first frame
+        let mut ivf = green_mile_in_ivf();
+        if let Track::Video(video) = &mut ivf.tracks[0] {
+            video.coded = Some(CodedHeaders::default());
+        }
         let mut opts = remux_opts();
         opts.dolby_vision.drop_hdr10plus = vec![TrackRef::input(0)];
 

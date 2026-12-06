@@ -426,9 +426,9 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
 
 /// The kept tracks that remuxkit's muxer writes as they are stored, since
 /// its reader does not undo their encoding. It warns of the muxer's files
-/// alone. What mkvmerge makes of such a track in the files it still writes
-/// is its own: v100 leaves a bzlib track out. The output holds the encode
-/// of an encoded track
+/// alone. Validate refuses a job of a new file that the muxer does not
+/// write, where the Matroska copy does not write it either. The output
+/// holds the encode of an encoded track
 fn tracks_kept_encoded(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     if !mux::muxes(spec, probes) {
         return Vec::new();

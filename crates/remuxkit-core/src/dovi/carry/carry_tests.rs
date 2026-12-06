@@ -876,7 +876,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
     let text = |name: &str| at(name).to_string_lossy().into_owned();
     let same =
         |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-    write_real_source(&ffmpeg, &mkvmerge, dir.path(), &[]);
+    write_real_source(&ffmpeg, dir.path(), &[]);
 
     let Track::Video(probed) = video(0) else {
         unreachable!()

@@ -28,10 +28,9 @@ pub(super) fn bakes(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> 
 
 /// The kept tracks of `spec` whose bakes the mux reads, in the output's
 /// order. The mux reads the stream of each as a source of its own, after
-/// the encodes it runs. Empty where the muxer does not write the output. A
-/// kept bake beside a kept track or an encode that the muxer does not take
-/// keeps mkvmerge's route. `probes` holds the probe of each source
-// TODO: that route goes with mkvmerge at step 14
+/// the encodes it runs. Empty where the muxer does not write the output.
+/// Validate refuses a kept bake beside a kept track or an encode that the
+/// muxer does not take. `probes` holds the probe of each source
 pub(crate) fn baked_tracks(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<TrackRef> {
     if !muxes(spec, probes) {
         return Vec::new();

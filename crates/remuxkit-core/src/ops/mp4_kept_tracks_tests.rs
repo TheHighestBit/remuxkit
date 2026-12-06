@@ -15,7 +15,7 @@ use super::tests::run_clean;
 use crate::changes::{Change, changes};
 use crate::dovi::AMF_SPS;
 use crate::mp4::{EditRefusal, EntryRefusal, FourCc, Refusal};
-use crate::ops::NotForTheMuxer;
+use crate::ops::{FileRefusal, TrackRefusal};
 use crate::plan::PlanContext;
 use crate::probe::{self, LeftOut, MediaInfo, Mp4Refusal, TrackKind, Uncarried};
 use crate::spec::{
@@ -391,9 +391,9 @@ async fn a_kept_track_the_reader_does_not_serve_refuses_the_job() {
     let mut spec = RemuxSpec::keeping_all(&source, &input, dir.path().join("out.mkv"));
 
     let errors = spec.validate(&plan_context(&source)).unwrap_err();
-    let refused = |place: u64, refusal: Mp4Refusal| SpecError::Mp4TrackRefused {
+    let refused = |place: u64, refusal: Mp4Refusal| SpecError::TrackRefused {
         track: TrackRef::input(place),
-        refusal,
+        refusal: TrackRefusal::Mp4(refusal),
     };
     let counts = source.tracks[5]
         .common()
@@ -453,13 +453,13 @@ async fn an_encode_the_mux_cannot_feed_refuses_the_job() {
         .unwrap()
         .table_mismatch;
     let expected = [
-        SpecError::Mp4TrackRefused {
+        SpecError::TrackRefused {
             track: empty,
-            refusal: Mp4Refusal::NoSamples,
+            refusal: TrackRefusal::Mp4(Mp4Refusal::NoSamples),
         },
-        SpecError::Mp4TrackRefused {
+        SpecError::TrackRefused {
             track: disagreeing,
-            refusal: Mp4Refusal::TablesDisagree(counts.unwrap()),
+            refusal: TrackRefusal::Mp4(Mp4Refusal::TablesDisagree(counts.unwrap())),
         },
     ];
     assert_eq!(errors, expected);
@@ -509,13 +509,13 @@ async fn a_derived_track_is_refused_as_its_encode_is_and_named_once_with_its_bas
     spec.select_tracks(&[TrackRef::input(0), empty]).unwrap();
     spec.keep_derived(of_empty, probes).unwrap();
     let errors = spec.validate(&plan_context(&source)).unwrap_err();
-    let refused = SpecError::Mp4TrackRefused {
+    let refused = SpecError::TrackRefused {
         track: of_empty,
-        refusal: Mp4Refusal::NoSamples,
+        refusal: TrackRefusal::Mp4(Mp4Refusal::NoSamples),
     };
     assert!(errors.contains(&refused), "{errors:?}");
     let base_refused =
-        |e: &SpecError| matches!(e, SpecError::Mp4TrackRefused { track, .. } if *track == empty);
+        |e: &SpecError| matches!(e, SpecError::TrackRefused { track, .. } if *track == empty);
     assert!(!errors.iter().any(base_refused), "{errors:?}");
 
     let mut spec = RemuxSpec::keeping_all(&source, &input, dir.path().join("out.mkv"));
@@ -523,12 +523,12 @@ async fn a_derived_track_is_refused_as_its_encode_is_and_named_once_with_its_bas
     spec.keep_derived(of_cut, probes).unwrap();
     spec.transforms = vec![flac_of(of_cut)];
     let errors = spec.validate(&plan_context(&source)).unwrap_err();
-    let named = |e: &&SpecError| matches!(e, SpecError::Mp4TrackRefused { .. });
+    let named = |e: &&SpecError| matches!(e, SpecError::TrackRefused { .. });
     let named: Vec<&SpecError> = errors.iter().filter(named).collect();
     let edits = Refusal::Edits(EditRefusal::SeveralMediaEdits(2));
-    let refused = SpecError::Mp4TrackRefused {
+    let refused = SpecError::TrackRefused {
         track: cut,
-        refusal: Mp4Refusal::Track(edits),
+        refusal: TrackRefusal::Mp4(Mp4Refusal::Track(edits)),
     };
     assert_eq!(named, [&refused]);
 }
@@ -556,9 +556,9 @@ async fn a_file_the_reader_reads_nothing_of_refuses_the_job() {
     let mut spec = RemuxSpec::keeping_all(&source, &input, dir.path().join("out.mkv"));
 
     let errors = spec.validate(&plan_context(&source)).unwrap_err();
-    let refused = SpecError::Mp4FileUnread {
+    let refused = SpecError::FileRefused {
         path: input.clone(),
-        reason,
+        refusal: FileRefusal::Mp4Unread { reason },
     };
     assert_eq!(errors, std::slice::from_ref(&refused));
 
@@ -577,13 +577,12 @@ async fn a_file_the_reader_reads_nothing_of_refuses_the_job() {
     assert!(errors.contains(&refused), "{errors:?}");
 }
 
-/// A job that keeps a track of an MP4 file is refused before it starts
-/// where a track that remuxkit's muxer does not take keeps the job from
-/// the muxer. mkvmerge would write such a job, and it does not read every
-/// MP4 track right. The refusal names the MP4 file and that track. The job
-/// without the track is the muxer's
+/// A job that keeps a track of an MP4 file beside a file that remuxkit's
+/// muxer does not read is refused by that file alone: here a Wave64 file,
+/// which no reader takes. The MP4 file is not named. The job without the
+/// other file's track is the muxer's
 #[tokio::test]
-async fn an_mp4_beside_a_track_the_muxer_does_not_take_refuses_the_job() {
+async fn an_mp4_beside_a_file_the_muxer_does_not_read_is_refused_by_that_file() {
     let tools = dev_tools();
     let dir = tempfile::tempdir().unwrap();
     let input = written(dir.path(), &with_video(Vec::new()));
@@ -594,7 +593,7 @@ async fn an_mp4_beside_a_track_the_muxer_does_not_take_refuses_the_job() {
     let source = probed(&tools, &input).await;
     let extra = probed(&tools, &dub).await;
     let mut spec = RemuxSpec::keeping_all(&source, &input, dir.path().join("out.mkv"));
-    spec.extras.push(dub);
+    spec.extras.push(dub.clone());
     spec.tracks
         .push(TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap());
     let context = PlanContext {
@@ -602,11 +601,11 @@ async fn an_mp4_beside_a_track_the_muxer_does_not_take_refuses_the_job() {
         ..plan_context(&source)
     };
 
-    let refused = SpecError::Mp4BesideMkvmerge {
-        path: input,
-        beside: NotForTheMuxer::Track {
-            track: TrackRef::new(1, 0),
-        },
+    // ffprobe's long name of the format [measured, ffprobe n8.1]
+    let wave64 = Some("Sony Wave64".to_owned());
+    let refused = SpecError::FileRefused {
+        path: dub,
+        refusal: FileRefusal::NoReader { format: wave64 },
     };
     assert_eq!(spec.validate(&context), Err(vec![refused]));
     spec.tracks.pop();

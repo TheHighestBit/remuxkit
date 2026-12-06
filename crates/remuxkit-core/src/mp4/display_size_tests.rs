@@ -1,14 +1,9 @@
-use std::fs::{self, File};
 use std::io::Cursor;
-use std::path::Path;
-
-use muxkit::{MatroskaFile, ebml, id};
 
 use super::entry::{MatroskaEntry, MediaFacts};
 use super::movie::Movie;
 use crate::testing::{
-    self, H264Sps, Mp4File, Mp4Sample, Mp4Track, h264_pps, mp4_box, pasp, run_mkvmerge,
-    visual_entry,
+    H264Sps, Mp4File, Mp4Sample, Mp4Track, h264_pps, mp4_box, pasp, visual_entry,
 };
 
 /// An H.264 configuration record of `sets`, each with a PPS of its own
@@ -70,79 +65,59 @@ fn read_display_size(bytes: &[u8]) -> Option<(u32, u32)> {
     video.display_size
 }
 
-/// The display size of the picture of the Matroska file `file`. `None`
-/// where it is the pixel size, or where the file states none
-fn written_display_size(file: &Path) -> Option<(u32, u32)> {
-    let read = MatroskaFile::open(File::open(file).unwrap()).unwrap();
-    let video = read.tracks()[0].child(id::VIDEO).unwrap().to_vec();
-    let fields = ebml::children(&video).unwrap();
-    let field = |field_id| ebml::uint_child(&fields, field_id).unwrap();
-    let pixels = (field(id::PIXEL_WIDTH), field(id::PIXEL_HEIGHT));
-    let shown = (field(id::DISPLAY_WIDTH), field(id::DISPLAY_HEIGHT));
-    let size = |(width, height): (Option<u64>, Option<u64>)| Some((width? as u32, height? as u32));
-
-    size(shown).filter(|_| shown != pixels)
-}
-
-/// Runs with mkvmerge in tools/. Where `tkhd` states no size, or the
-/// pixel size, the display size of an H.264 picture of an MP4 file is the
-/// one mkvmerge gives it from the aspect ratios the SPSs of its record
-/// state. mkvmerge takes the first SPS that states a ratio it knows: past
-/// an SPS without one, and past one of a reserved idc, but not past one
-/// whose ratio is unspecified. A `tkhd` of another size than the pixels'
-/// comes before any ratio
+/// Where `tkhd` states no size, or the pixel size, the display size of an
+/// H.264 picture of an MP4 file is the one mkvmerge gives it from the
+/// aspect ratios the SPSs of its record state [measured: mkvmerge v100].
+/// mkvmerge takes the first SPS that states a ratio it knows: past an SPS
+/// without one, and past one of a reserved idc, but not past one whose
+/// ratio is unspecified. mkvmerge widens 1920 pixels by 4:3, and heightens
+/// 1080 by 4:3. A `tkhd` of another size than the pixels' comes before any
+/// ratio. A square ratio, or one left unspecified, states no display size
 #[test]
 fn an_h264_record_shows_the_picture_at_the_size_mkvmerge_gives_it() {
-    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
     let without_vui = H264Sps {
         vui: false,
         ..sps(0, None)
     };
     let wide = |id| sps(id, Some((14, (0, 0))));
+    let (widened, own) = (Some((2560, 1080)), Some((2400, 1080)));
     let cases = [
-        ("4:3", vec![wide(0)], (0, 0)),
-        ("3:4", vec![sps(0, Some((255, (3, 4))))], (0, 0)),
-        ("square", vec![sps(0, Some((1, (0, 0))))], (0, 0)),
-        ("unspecified", vec![sps(0, Some((0, (0, 0))))], (0, 0)),
-        ("none", vec![sps(0, None)], (0, 0)),
-        ("none, 4:3", vec![sps(0, None), wide(1)], (0, 0)),
-        ("no VUI, 4:3", vec![without_vui, wide(1)], (0, 0)),
+        ("4:3", vec![wide(0)], (0, 0), widened),
+        (
+            "3:4",
+            vec![sps(0, Some((255, (3, 4))))],
+            (0, 0),
+            Some((1920, 1440)),
+        ),
+        ("square", vec![sps(0, Some((1, (0, 0))))], (0, 0), None),
+        ("unspecified", vec![sps(0, Some((0, (0, 0))))], (0, 0), None),
+        ("none", vec![sps(0, None)], (0, 0), None),
+        ("none, 4:3", vec![sps(0, None), wide(1)], (0, 0), widened),
+        ("no VUI, 4:3", vec![without_vui, wide(1)], (0, 0), widened),
         (
             "reserved, 4:3",
             vec![sps(0, Some((200, (0, 0)))), wide(1)],
             (0, 0),
+            widened,
         ),
         (
             "unspecified, 4:3",
             vec![sps(0, Some((0, (0, 0)))), wide(1)],
             (0, 0),
+            None,
         ),
-        ("4:3 in a tkhd of the pixels", vec![wide(0)], (1920, 1080)),
-        ("4:3 in a tkhd of its own", vec![wide(0)], (2400, 1080)),
+        (
+            "4:3 in a tkhd of the pixels",
+            vec![wide(0)],
+            (1920, 1080),
+            widened,
+        ),
+        ("4:3 in a tkhd of its own", vec![wide(0)], (2400, 1080), own),
     ];
 
-    let mut shown = Vec::new();
-    for (case, sets, tkhd) in cases {
-        let bytes = file_of(&sets, tkhd);
-        let source = dir.path().join("in.mp4");
-        fs::write(&source, &bytes).unwrap();
-        let model = dir.path().join("mkvmerge.mkv");
-        let text = |path: &Path| path.to_string_lossy().into_owned();
-        run_mkvmerge(&mkvmerge, &["-q", "-o", &text(&model), &text(&source)]);
-
-        let expected = written_display_size(&model);
-        assert_eq!(read_display_size(&bytes), expected, "{case}");
-        shown.push(expected);
+    for (case, sets, tkhd, shown) in cases {
+        assert_eq!(read_display_size(&file_of(&sets, tkhd)), shown, "{case}");
     }
-
-    // mkvmerge widens 1920 pixels by 4:3, and heightens 1080 by 4:3. A
-    // tkhd of its own size comes first
-    assert_eq!(shown[0], Some((2560, 1080)));
-    assert_eq!(shown[1], Some((1920, 1440)));
-    assert_eq!(shown[9..], [Some((2560, 1080)), Some((2400, 1080))]);
 }
 
 /// The display size the MP4 reader's entry states of a picture of the

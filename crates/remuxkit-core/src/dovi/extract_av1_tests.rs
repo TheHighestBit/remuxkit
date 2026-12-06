@@ -14,8 +14,8 @@ use crate::testing::av1::{
     matroska_av1_codec_private, obu_of_rpu_nal, write_ivf,
 };
 use crate::testing::{
-    self, Unit, dev_tool, hdr10plus_json_averages, hdr10plus_sei, matroska_hevc_timed,
-    reading_pass, rpu_file_of, rpu_nal, run_mkvmerge,
+    self, Unit, hdr10plus_json_averages, hdr10plus_sei, matroska_hevc_timed, reading_pass,
+    rpu_file_of, rpu_nal,
 };
 
 /// The RPU file and the HDR10+ JSON an extraction writes into `dir`
@@ -189,20 +189,16 @@ fn the_pass_over_an_av1_track_starts_from_the_sequence_header_of_its_av1c() {
     assert!(matches!(failed, Err(Failure::Stream(_))), "got: {failed:?}");
 }
 
-/// Runs with mkvmerge in tools/. mkvmerge muxes the IVF file of the
-/// libsvtav1 source, and copies the first unit's RPU and HDR10+ into the
-/// av1C. Each frame's own metadata comes out in display order, from that
-/// file as from the source's own Matroska and IVF files
+/// The libsvtav1 source's Matroska file holds the first unit's RPU and
+/// HDR10+ in its av1C too, as mkvmerge's mux of an IVF file does. Each
+/// frame's own metadata comes out in display order, from that file as from
+/// the source's own Matroska and IVF files
 #[test]
-fn a_matroska_file_mkvmerge_muxed_from_ivf_gives_each_frames_own_metadata() {
-    let Some(mkvmerge) = dev_tool("mkvmerge") else {
-        return;
-    };
+fn a_matroska_file_with_the_first_units_metadata_in_its_av1c_gives_each_frames_own_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
     let muxed = dir.path().join("muxed.mkv");
-    let text = |path: &Path| path.to_string_lossy().into_owned();
-    run_mkvmerge(&mkvmerge, &["-q", "-o", &text(&muxed), &text(&source.ivf)]);
+    source.write_with_first_unit_in_av1c(&muxed);
     let av1c = matroska_av1_codec_private(&muxed);
     let config_obus = obus(Av1c::read(&av1c).unwrap().config_obus).unwrap();
     let held: Vec<DynamicMetadata> = (config_obus.iter())
@@ -213,7 +209,7 @@ fn a_matroska_file_mkvmerge_muxed_from_ivf_gives_each_frames_own_metadata() {
             held[..],
             [DynamicMetadata::Hdr10Plus(_), DynamicMetadata::Rpu(_)]
         ),
-        "mkvmerge's av1C holds the first unit's HDR10+ and RPU: {held:?}"
+        "the av1C holds the first unit's HDR10+ and RPU: {held:?}"
     );
 
     let extracted = Extracted::in_dir(dir.path());

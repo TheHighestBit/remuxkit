@@ -1183,7 +1183,9 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
 mod tests {
     use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
-    use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, info, plan_context, png_header};
+    use remuxkit_core::testing::{
+        audio, dolby_vision_7, hdr10, info, numbered_matroska_info, plan_context, png_header,
+    };
     use remuxkit_core::tools::{DecodeOn, ToolProgram};
 
     use super::*;
@@ -1194,9 +1196,8 @@ mod tests {
     fn an_encode_on_pick_sets_what_an_encode_starts_on_and_a_queued_job_keeps_its_picks() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("m/in.mkv".into());
-        let mut probe = info(vec![hdr10(0)]);
         // a video track is encoded only from a Matroska or an MP4 file
-        probe.container.format = Some("matroska,webm".to_owned());
+        let probe = numbered_matroska_info(vec![hdr10(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
         app.active = Some(id);
         // the queued job waits
@@ -1251,8 +1252,7 @@ mod tests {
 
     #[test]
     fn a_session_drops_impossible_in_place_consent() {
-        let mut probe = info(vec![audio(0), audio(1)]);
-        probe.container.format = Some("matroska,webm".to_owned());
+        let probe = numbered_matroska_info(vec![audio(0), audio(1)]);
         let mut session = Session::new(probe, Path::new("in.mkv"));
 
         // consent with a qualifying edit stands
@@ -1398,12 +1398,11 @@ mod tests {
     }
 
     /// `probe` as a Matroska file with AC-3 audio, so its tracks extract
-    fn extractable(mut probe: MediaInfo) -> MediaInfo {
-        probe.container.format = Some("matroska,webm".to_owned());
+    fn extractable(probe: MediaInfo) -> MediaInfo {
+        let mut probe = numbered_matroska_info(probe.tracks);
         for t in &mut probe.tracks {
             if let remuxkit_core::probe::Track::Audio(a) = t {
                 a.common.codec_id = Some("A_AC3".to_owned());
-                a.common.number = Some(u64::from(a.common.index) + 1);
             }
         }
         probe
@@ -1722,8 +1721,9 @@ mod tests {
         });
         let plan = plan::plan(&spec, &plan_context(&probe));
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+        // remuxkit's muxer converts the track as it writes it
         let steps: Vec<&str> = plan.steps.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(steps, ["convert", "remux"]);
+        assert_eq!(steps, ["convert"]);
 
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
@@ -1740,10 +1740,7 @@ mod tests {
         let _ = app.handle(event(JobEvent::Progress(0.45)));
 
         let job = app.files.get(id).unwrap().job.as_ref().unwrap();
-        assert_eq!(
-            crate::app::rail::job_status(job).0,
-            "1/2 · converting · 45%"
-        );
+        assert_eq!(crate::app::rail::job_status(job).0, "converting · 45%");
         let JobState::Running { run, .. } = job else {
             unreachable!()
         };
@@ -2043,7 +2040,7 @@ mod tests {
     fn remux_waits_for_a_probing_pick() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let probe = info(vec![audio(0)]);
+        let probe = numbered_matroska_info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         app.active = Some(id);
         let kind = probe::TrackKind::Audio;

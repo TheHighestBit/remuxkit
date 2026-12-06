@@ -8,11 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use super::graph::{Graph, anchor};
-use super::mux::reads_metadata_out_as_it_writes;
-use super::{Step, compile};
+use super::mux::{not_for_the_muxer, reads_metadata_out_as_it_writes};
+use super::{NotForTheMuxer, Step, TrackRefusal, compile};
 use crate::dovi::StreamFormat;
 use crate::plan::{PlanContext, StepKind};
-use crate::probe::{CodedHeaders, MediaInfo, Mp4Answer, Track};
+use crate::probe::{CodedHeaders, MediaInfo, Mp4Answer, Mp4Refusal, Track};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents,
     RemuxSpec, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoIntents,
@@ -293,10 +293,11 @@ fn audio_to_flac(track: TrackRef) -> TrackTransform {
 }
 
 /// A job with an encode is the mux's, which reads the metadata out of the
-/// track as it writes it. A job mkvmerge writes keeps the track's read of
-/// its own: one that encodes a track of an MP4 file
+/// track as it writes it. A job that the muxer does not write reads none
+/// out: one that encodes a track of an MP4 file that the muxer does not
+/// take, which is refused
 #[test]
-fn a_job_mkvmerge_writes_keeps_the_tracks_own_read() {
+fn a_job_with_an_encode_is_the_muxers_and_reads_the_metadata_out() {
     let probe = film();
     let probes = std::slice::from_ref(&probe);
 
@@ -311,21 +312,23 @@ fn a_job_mkvmerge_writes_keeps_the_tracks_own_read() {
     let mut mp4 = mp4_film();
     mp4.tracks[1].common_mut().unwrap().number = None;
     let with_mp4 = [probe.clone(), mp4.clone()];
-    let mut by_mkvmerge = extracting(&probe, "in.mkv", "out.mkv");
-    by_mkvmerge.extras.push(PathBuf::from("extra.mp4"));
+    let mut beside_mp4 = extracting(&probe, "in.mkv", "out.mkv");
+    beside_mp4.extras.push(PathBuf::from("extra.mp4"));
     let of_mp4 = TrackSelection::keeping_from(1, &mp4.tracks[1]).unwrap();
-    by_mkvmerge.tracks.push(of_mp4);
-    by_mkvmerge
+    beside_mp4.tracks.push(of_mp4);
+    beside_mp4
         .transforms
         .push(audio_to_flac(TrackRef::new(1, 1)));
     assert!(!reads_metadata_out_as_it_writes(
-        &by_mkvmerge,
+        &beside_mp4,
         &with_mp4,
         VIDEO
     ));
-    let steps = steps_of(&by_mkvmerge, &with_mp4);
-    assert_eq!(steps.last(), Some(&Kind::Mkvmerge), "{steps:?}");
-    assert!(steps.contains(&READ_OF_ITS_OWN), "{steps:?}");
+    let refused = NotForTheMuxer::Track {
+        track: TrackRef::new(1, 1),
+        refusal: TrackRefusal::Mp4(Mp4Refusal::NoTrack),
+    };
+    assert_eq!(not_for_the_muxer(&beside_mp4, &with_mp4), Some(refused));
 }
 
 /// The conversion of `track` to profile 8.1

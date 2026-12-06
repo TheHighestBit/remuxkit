@@ -197,10 +197,9 @@ pub(super) fn copy_converted_av1_track(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::ffi::OsString;
     use std::fs::File;
     use std::io::{BufReader, Read};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use matroska_demuxer::MatroskaFile;
@@ -208,17 +207,14 @@ pub(super) mod tests {
     use muxkit::ebml::{Child, Header, children, uint_child};
     use muxkit::{CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
 
-    use super::super::matroska::{Record, units};
-    use super::super::record::mapping_edits;
+    use super::super::matroska::units;
     use super::super::{Nal, StreamFormat, Unit, convert};
     use super::*;
-    use crate::backends::mkvmerge::header_elements;
     use crate::copy::{self, Rewrite};
-    use crate::probe::{self, Track};
-    use crate::spec::{DolbyVision, DvTarget, HdrMetadataFiles, VideoCodec};
+    use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{
-        Element, annex_b, cluster, dev_tools, hevc_frame, hvcc, matroska, nals, rpu_nal,
-        simple_block, track_entry,
+        Element, annex_b, cluster, hevc_frame, hvcc, matroska, nals, rpu_nal, simple_block,
+        track_entry,
     };
     use crate::tools::ToolProgram;
 
@@ -498,125 +494,5 @@ pub(super) mod tests {
             return (data(&fields, id::CODEC_PRIVATE), mappings);
         }
         panic!("{} has no track {number}", file.display());
-    }
-
-    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file, with mkvmerge in
-    /// `tools/`, to compare its copy converted to
-    /// 8.1 with what the chain writes: the Annex B pass's stream, muxed by
-    /// mkvmerge with the track's header
-    #[tokio::test]
-    async fn the_copy_writes_what_the_chain_writes() {
-        let tools = dev_tools();
-        let (Ok(clip), true) = (std::env::var("REMUXKIT_DV_CLIP"), tools.mkvmerge.is_file()) else {
-            return;
-        };
-        let clip = PathBuf::from(clip);
-        let info = probe::probe_with(&tools, &clip).await.unwrap();
-        let video = (info.tracks.iter())
-            .find_map(|track| match track {
-                Track::Video(video) if video.rpu.is_some() => Some(video.as_ref()),
-                _ => None,
-            })
-            .expect("the clip has Dolby Vision");
-        let number = video.common.number.unwrap();
-        let conversion = to_81(&clip, number, None, None);
-        let dolby_vision = conversion.dolby_vision.as_ref();
-        let files = HdrMetadataFiles::default();
-        let mappings = mapping_edits(dolby_vision, None, video, VideoCodec::Hevc, &files).unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("copy.mkv");
-        let kept = info.selectable().map(|(_, common)| {
-            let rewritten = common.number == Some(number);
-            OutputTrack::Kept(KeptTrack {
-                number: common.number.unwrap(),
-                uid: common.uid.unwrap(),
-                rewritten,
-                mappings: match rewritten {
-                    true => mappings.clone(),
-                    false => MappingEdits::default(),
-                },
-                codec_private: CodecPrivateEdit::Keep,
-                ..Default::default()
-            })
-        });
-        let job = Rewrite {
-            input: clip.clone(),
-            output: copy.clone(),
-            conversions: vec![conversion.clone()],
-            carries: Vec::new(),
-            encodes: Vec::new(),
-            edits: CopyEdits {
-                tracks: kept.collect(),
-                fed: Vec::new(),
-                names: Default::default(),
-                carried: Vec::new(),
-                drop_chapters: false,
-                ..Default::default()
-            },
-        };
-        let warnings = rewrite(&job, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        assert_eq!(warnings, Vec::<String>::new());
-        println!("{:?}", check(&copy).unwrap());
-
-        let stream = dir.path().join("chain.hevc");
-        let bare = Conversion {
-            output: Some(stream.clone()),
-            ..conversion
-        };
-        convert(&bare, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        let chain = dir.path().join("chain.mkv");
-        let mut args: Vec<OsString> = vec!["-o".into(), chain.clone().into()];
-        let header = video.header.as_ref().map(header_elements);
-        for (option, value) in header.unwrap_or_default() {
-            args.extend([format!("--{option}").into(), format!("0:{value}").into()]);
-        }
-        args.push(stream.into());
-        let muxed = std::process::Command::new(&tools.mkvmerge)
-            .args(&args)
-            .output()
-            .unwrap();
-        // 1 is success with warnings
-        assert!(
-            matches!(muxed.status.code(), Some(0 | 1)),
-            "{}",
-            String::from_utf8_lossy(&muxed.stdout)
-        );
-
-        // the copy keeps the source's record, which may have SEI arrays or
-        // flags mkvmerge writes otherwise
-        let ours = entry(&copy, number);
-        let theirs = entry(&chain, 1);
-        let (our_record, their_record) = (Record::parse(&ours.0), Record::parse(&theirs.0));
-        let (our_record, their_record) = (our_record.unwrap(), their_record.unwrap());
-        assert_eq!(our_record, their_record, "the parameter sets differ");
-        if ours.0 != theirs.0 {
-            println!("the codec private data differs beside the parameter sets");
-        }
-        assert_eq!(ours.1, theirs.1, "the mappings differ");
-
-        let copied = blocks(&copy).filter(|(track, ..)| *track == number);
-        let mut chained = blocks(&chain);
-        let mut count = 0;
-        // the copy's time less the chain's, in ticks
-        let mut shifts = Vec::new();
-        for (_, time, frame) in copied {
-            let (_, chain_time, chain_frame) = (chained.next())
-                .unwrap_or_else(|| panic!("the chain has {count} blocks, the copy more"));
-            let same = units(&frame, our_record.length_size)
-                == units(&chain_frame, their_record.length_size);
-            assert!(same, "block {count} differs");
-            shifts.push(time as i64 - chain_time as i64);
-            count += 1;
-        }
-        assert!(
-            chained.next().is_none(),
-            "the chain has more than {count} blocks"
-        );
-
-        let shifted = shifts.iter().filter(|shift| **shift != 0).count();
-        let least = shifts.iter().min().copied().unwrap_or_default();
-        let most = shifts.iter().max().copied().unwrap_or_default();
-        println!("{count} blocks, {shifted} at another time, by {least} to {most} ticks");
     }
 }

@@ -9,7 +9,7 @@ mod golomb;
 mod hevc;
 mod ivf;
 #[cfg(test)]
-mod mp4_against_mkvextract_tests;
+mod mp4_decode_tests;
 mod mp4_source;
 #[cfg(test)]
 mod mp4_source_tests;

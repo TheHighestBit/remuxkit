@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::probe;
-use crate::testing::{self, dev_tool, run_tool};
+use crate::testing::{self, run_tool};
 
 /// Writes `name` into `dir` with ffmpeg: `source` through `output`
 fn written(dir: &Path, name: &str, source: &[&str], output: &[&str]) -> String {
@@ -32,18 +32,6 @@ fn dtshd_of(dts: &str, to: &Path) -> String {
     to.to_string_lossy().into_owned()
 }
 
-/// Whether mkvmerge recognizes the file at `path` and supports it
-fn mkvmerge_reads(mkvmerge: &Path, path: &str) -> bool {
-    let output = std::process::Command::new(mkvmerge)
-        .args(["-J", path])
-        .output()
-        .unwrap();
-    let identified: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let container = &identified["container"];
-
-    container["recognized"] == true && container["supported"] == true
-}
-
 /// Whether the probe takes the file at `path` for one mkvmerge reads
 fn probe_says_mkvmerge_reads(path: &str) -> Option<bool> {
     let shown = ["-show_streams", "-show_format", path];
@@ -54,11 +42,11 @@ fn probe_says_mkvmerge_reads(path: &str) -> Option<bool> {
     info.container.mkvmerge_reads
 }
 
+/// The probe says mkvmerge reads a file where mkvmerge recognizes it and
+/// supports it [measured: mkvmerge v100]. It reads PCM in WAV, LATM, FLAC
+/// in Matroska, DTS and DTS-HD. It reads no ADPCM in WAV, no NUT and no DV
 #[test]
 fn the_formats_mkvmerge_reads_are_the_ones_it_takes() {
-    let Some(mkvmerge) = dev_tool("mkvmerge") else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
     let sine = ["sine=duration=0.2:sample_rate=48000"];
     let audio: &[(&str, &[&str], bool)] = &[
@@ -81,7 +69,6 @@ fn the_formats_mkvmerge_reads_are_the_ones_it_takes() {
     files.push((dts, true));
 
     for (file, read) in files {
-        assert_eq!(mkvmerge_reads(&mkvmerge, &file), read, "mkvmerge on {file}");
         assert_eq!(probe_says_mkvmerge_reads(&file), Some(read), "{file}");
     }
 }

@@ -2657,8 +2657,13 @@ mod tests {
         );
 
         // the track alone in an IVF file, which gives it no codec ID. The
-        // last pass writes it once it converts it
-        let mut b = Bench::new(vec![testing::green_mile_in_ivf()]);
+        // last pass writes it once it converts it. The probe read the
+        // sequence header of its first frame
+        let mut ivf = testing::green_mile_in_ivf();
+        if let remuxkit_core::probe::Track::Video(video) = &mut ivf.tracks[0] {
+            video.coded = Some(Default::default());
+        }
+        let mut b = Bench::new(vec![ivf]);
         b.edits.spec.input = "in.ivf".into();
         b.send(Message::Extract(input(0)));
         assert_eq!(extracted(&b.edits.spec), [], "not converted");

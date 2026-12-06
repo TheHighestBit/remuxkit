@@ -2,8 +2,7 @@
 //! frame takes its source frame's RPU and HDR10+, from a Matroska source
 //! and from an MP4 one, into HEVC and into AV1. An MP4 file's sound lies
 //! where its plain remux puts it, whether the source's video is read for a
-//! carry or only counted. These run with mkvmerge in tools/, which writes
-//! the source
+//! carry or only counted
 
 use std::fs;
 use std::io::Cursor;
@@ -38,20 +37,18 @@ const DVVC: u64 = 0x6476_7643;
 /// Writes into `dir` the source of `write_real_source`: 48 frames with
 /// B-frames, each with an RPU and an HDR10+ message of its own, as
 /// `source.mkv`, and the same frames without the metadata as
-/// `plain.hevc`. `None` without mkvmerge in tools/
-fn real_source(dir: &Path) -> Option<PathBuf> {
-    let mkvmerge = testing::dev_tool("mkvmerge")?;
-    write_real_source(&testing::ffmpeg(), &mkvmerge, dir, &[]);
+/// `plain.hevc`
+fn real_source(dir: &Path) -> PathBuf {
+    write_real_source(&testing::ffmpeg(), dir, &[]);
 
-    Some(dir.join("source.mkv"))
+    dir.join("source.mkv")
 }
 
 /// `real_source` in eight GOPs of six frames
-fn source_of_eight_gops(dir: &Path) -> Option<PathBuf> {
-    let mkvmerge = testing::dev_tool("mkvmerge")?;
-    write_real_source_in_gops_of(&testing::ffmpeg(), &mkvmerge, dir, 6);
+fn source_of_eight_gops(dir: &Path) -> PathBuf {
+    write_real_source_in_gops_of(&testing::ffmpeg(), dir, 6);
 
-    Some(dir.join("source.mkv"))
+    dir.join("source.mkv")
 }
 
 /// The carry of the metadata of track 1 of `source.mkv` in `dir` into the
@@ -81,9 +78,7 @@ fn same(dir: &Path, a: &str, b: &str) -> bool {
 #[test]
 fn a_baked_stream_carries_each_source_frames_metadata() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(source) = real_source(dir.path()) else {
-        return;
-    };
+    let source = real_source(dir.path());
     let at = |name: &str| dir.path().join(name);
     let listed = block_times(&source);
     let times = times_file(dir.path(), "baked.txt", &listed);
@@ -119,9 +114,7 @@ fn a_baked_stream_carries_each_source_frames_metadata() {
 #[test]
 fn a_baked_frame_of_no_source_frame_fails_the_mux() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(source) = real_source(dir.path()) else {
-        return;
-    };
+    let source = real_source(dir.path());
     let at = |name: &str| dir.path().join(name);
     let mut listed = block_times(&source);
     if let Some(last) = listed.last_mut() {
@@ -189,18 +182,22 @@ fn most_from_keyframe_to_keyframe(file: &Path, number: u64) -> u64 {
 #[test]
 fn the_source_frames_read_for_a_bakes_carry_alone_wait_for_no_conversion() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
-        return;
-    };
-    let Some(source) = source_of_eight_gops(dir.path()) else {
-        return;
-    };
+    let source = source_of_eight_gops(dir.path());
     let at = |name: &str| dir.path().join(name);
-    // the stream that `source.mkv` holds, twice
+    // the track that `source.mkv` holds, twice
     let twice = at("twice.mkv");
-    let (from, to) = (at("source.hevc"), twice.to_string_lossy());
-    let from = from.to_string_lossy();
-    testing::run_mkvmerge(&mkvmerge, &["-q", "-o", &to, &from, &from]);
+    let both = Mux {
+        output: twice.clone(),
+        ..job(
+            dir.path(),
+            vec![
+                Source::Matroska(source.clone()),
+                Source::Matroska(source.clone()),
+            ],
+            vec![kept(0, 1, 0x7E1), kept(1, 1, 0x7E2)],
+        )
+    };
+    assert_eq!(run(&both).unwrap(), Vec::<String>::new());
     let listed = block_times(&source);
     let times = times_file(dir.path(), "baked.txt", &listed);
     let carry = Carry {
@@ -244,9 +241,7 @@ fn the_source_frames_read_for_a_bakes_carry_alone_wait_for_no_conversion() {
 #[test]
 fn a_baked_frame_waits_for_its_own_source_frame_alone() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(source) = source_of_eight_gops(dir.path()) else {
-        return;
-    };
+    let source = source_of_eight_gops(dir.path());
     let at = |name: &str| dir.path().join(name);
     let input = with_a_longer_sound(dir.path(), &source, 10);
     let plain = Mux {
@@ -309,9 +304,7 @@ fn with_a_longer_sound(dir: &Path, source: &Path, secs: u32) -> PathBuf {
 #[test]
 fn a_carried_bake_keeps_the_order_of_its_plain_remux_beside_a_longer_sound() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(source) = real_source(dir.path()) else {
-        return;
-    };
+    let source = real_source(dir.path());
     let at = |name: &str| dir.path().join(name);
     let input = with_a_longer_sound(dir.path(), &source, 4);
     let plain = Mux {
@@ -388,9 +381,7 @@ fn mapped_records(file: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn a_baked_av1_stream_carries_each_source_frames_metadata_at_10_1() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(source) = real_source(dir.path()) else {
-        return;
-    };
+    let source = real_source(dir.path());
     let ivf = plain_av1_ivf(&testing::ffmpeg(), dir.path());
     let listed = block_times(&source);
     let times = times_file(dir.path(), "baked.txt", &listed);
@@ -476,10 +467,7 @@ fn furthest_back(order: &[(u64, Duration)]) -> Duration {
 #[test]
 fn an_mp4_sound_lies_where_its_plain_remux_puts_it_beside_a_bake_of_the_video() {
     let dir = tempfile::tempdir().unwrap();
-    if real_source(dir.path()).is_none() {
-        return;
-    }
-
+    real_source(dir.path());
     let at = |name: &str| dir.path().join(name);
 
     for (n, (shape, file)) in sound_and_video(dir.path()).into_iter().enumerate() {

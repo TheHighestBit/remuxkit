@@ -565,21 +565,18 @@ fn the_patch_of_a_gpu_encode_goes_into_the_encoded_frames() {
     assert_eq!(packets(&job.output, 1), patched);
 }
 
-/// Runs with mkvmerge in tools/. The mux feeds x265 a source of 48 frames
-/// with B-frames, each with an RPU and an HDR10+ message of its own, and
-/// carries them into x265's frames. What is read out of the output is the
-/// source's, byte for byte, and each frame has its source frame's time
+/// The mux feeds x265 a source of 48 frames with B-frames, each with an
+/// RPU and an HDR10+ message of its own, and carries them into x265's
+/// frames. What is read out of the output is the source's, byte for byte,
+/// and each frame has its source frame's time
 #[test]
 fn the_metadata_of_a_carried_encode_is_the_sources_byte_for_byte() {
     let ffmpeg = testing::ffmpeg();
-    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let same =
         |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-    write_real_source(&ffmpeg, &mkvmerge, dir.path(), &[]);
+    write_real_source(&ffmpeg, dir.path(), &[]);
     let source = at("source.mkv");
     let probe = testing::probed(&source);
     let x265 = picture_run(&probe, 0, ultrafast());

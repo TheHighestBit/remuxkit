@@ -7,7 +7,7 @@ use std::thread;
 use remuxkit_core::measure_child::SELECTOR;
 use remuxkit_core::testing::{
     self, AV1_PATTERN_FRAMES, PQ_COLOUR, SVT_STATIC_HDR10_PARAMS, dev_tool,
-    encode_av1_test_pattern, lossless_hevc_twin, run_mkvmerge, run_tool,
+    encode_av1_test_pattern, lossless_hevc_twin, run_tool,
 };
 use remuxkit_ffmpeg::LinkedTool;
 
@@ -287,14 +287,16 @@ fn ivf_header_and_times(file: &Path) -> (Vec<u8>, Vec<u64>) {
     (bytes[..32].to_vec(), times)
 }
 
-/// The AV1 source's video beside a FLAC tone, in `with-tone.mkv` in `dir`
-fn with_tone(sources: &Av1Sources, dir: &Path, mkvmerge: &Path) -> PathBuf {
+/// The AV1 source's video beside a FLAC tone, in `with-tone.mkv` in `dir`.
+/// ffmpeg copies the video
+fn with_tone(sources: &Av1Sources, dir: &Path) -> PathBuf {
     let muxed = dir.join("with-tone.mkv");
     let (tone, muxed_text) = (text(&dir.join("tone.flac")), text(&muxed));
     let sine = "sine=frequency=440:duration=2";
     run_ffmpeg(&["-f", "lavfi", "-i", sine, "-c:a", "flac", &tone]);
     let video = text(&sources.matroska);
-    run_mkvmerge(mkvmerge, &["-q", "-o", &muxed_text, &video, &tone]);
+    let copy = ["-map", "0", "-map", "1", "-c", "copy", &muxed_text];
+    run_ffmpeg(&[&["-i", &video, "-i", &tone][..], &copy].concat());
 
     muxed
 }
@@ -351,8 +353,7 @@ fn run_each_route(
     tools: &[OsString],
     check: &mut dyn FnMut(&str, &Path, &str),
 ) {
-    let mkvmerge = dev_tool("mkvmerge").expect("the repository's tools are at hand");
-    let with_tone = with_tone(sources, dir, &mkvmerge);
+    let with_tone = with_tone(sources, dir);
     for route in matroska_routes(sources, &with_tone) {
         let output = dir.join(format!("into-{}.mkv", route.case));
         let (input, written) = (text(route.input), text(&output));

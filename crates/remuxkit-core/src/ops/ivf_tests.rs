@@ -1,17 +1,18 @@
 //! Which jobs with an IVF file of AV1, VP8 or VP9 remuxkit's muxer writes,
-//! reading the file itself, and which keep today's route: mkvmerge's mux of
-//! the file into scratch Matroska, a pass, and mkvmerge's remux. The muxer
-//! takes a job that keeps the file's track as it is, beside a sync of
-//! another track, or converted by a pass. A job that encodes the track
-//! keeps today's route
+//! reading the file itself, and which files it refuses before the job. The
+//! muxer takes a job that keeps the file's track as it is, beside a sync of
+//! another track, or converted by a pass. A file that its reader does not
+//! read is refused by what the probe found of it
 
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 
 use super::graph::anchor;
-use super::{Step, compile};
+use super::mux::not_for_the_muxer;
+use super::{FileRefusal, IvfRefusal, NotForTheMuxer, Step, compile};
 use crate::mux::{Source, VpxCodec, VpxIvfFile};
 use crate::plan::PlanContext;
-use crate::probe::{CodedHeaders, HdrFormat, MediaInfo, Track};
+use crate::probe::{CodedHeaders, HdrFormat, IvfFramesUntimed, MediaInfo, Track};
 use crate::spec::{
     ActiveArea, AudioIntents, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, RemuxSpec,
     RpuSource, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoIntents,
@@ -204,26 +205,23 @@ fn a_job_whose_pass_changes_the_frames_is_the_muxers() {
 }
 
 /// The track's entry is made of the sequence header of the file's first
-/// frame. A file whose first frame holds none, as the probe reads it,
-/// keeps today's route
+/// frame. A file whose first frame holds none, as the probe reads it, is
+/// refused (question 41 of the plan)
 #[test]
-fn an_ivf_file_the_reader_does_not_read_keeps_mkvmerge() {
+fn an_ivf_file_of_av1_without_a_sequence_header_is_refused() {
     let mut headless = ivf_probe();
     if let Track::Video(video) = &mut headless.tracks[0] {
         video.coded = None;
     }
-    let steps = steps_of(
-        &plain(&headless, "out.mkv"),
-        std::slice::from_ref(&headless),
+
+    let refused = not_for_the_muxer(&plain(&headless, "out.mkv"), from_ref(&headless));
+    assert_eq!(
+        refused,
+        Some(NotForTheMuxer::File {
+            path: PathBuf::from("in.ivf"),
+            refusal: FileRefusal::Ivf(IvfRefusal::NoSequenceHeader),
+        })
     );
-    let route = [
-        Kind::Mkvmerge,
-        Kind::Pass {
-            writes_a_stream: true,
-        },
-        Kind::Mkvmerge,
-    ];
-    assert_eq!(steps, route);
 }
 
 /// The reader fails on a file whose header names no frame rate, on one
@@ -231,38 +229,66 @@ fn an_ivf_file_the_reader_does_not_read_keeps_mkvmerge() {
 /// ahead of it, and on a frame whose time does not fit 64 bits of
 /// nanoseconds. It fails on a file of VP8 or VP9 whose header states
 /// a side of 0 and that holds no key frame that states a size. The probe
-/// tells of each, and the job does not reach the reader. A file of AV1
-/// keeps today's route, and so does one of VP9, which mkvmerge muxes alone
+/// tells of each, and the job is refused by what the probe found, of AV1
+/// and of VP9 alike
 #[test]
-fn an_ivf_file_the_reader_fails_on_does_not_reach_the_reader() {
-    // `probe` as the probe reads a file of `case`
-    let refused = |mut probe: MediaInfo, case: &str| {
-        match case {
-            "untimed" => probe.container.ivf_frames_timed = false,
-            "out of order" => probe.container.ivf_frame_out_of_order = Some(3),
-            "time too large" => probe.container.ivf_frame_time_too_large = Some(3),
-            _ => probe.container.ivf_size_unstated = true,
+fn an_ivf_file_the_reader_fails_on_is_refused_by_what_the_probe_found() {
+    // `probe` as the probe reads a file of `refusal`
+    let found = |mut probe: MediaInfo, refusal: IvfRefusal| {
+        let container = &mut probe.container;
+        match refusal {
+            IvfRefusal::Untimed(untimed) => container.ivf_frames_untimed = Some(untimed),
+            IvfRefusal::FrameOutOfOrder { frame } => {
+                container.ivf_frame_out_of_order = Some(frame);
+            }
+            IvfRefusal::FrameTimeTooLarge { frame } => {
+                container.ivf_frame_time_too_large = Some(frame);
+            }
+            IvfRefusal::SizeUnstated => container.ivf_size_unstated = true,
+            IvfRefusal::NoSequenceHeader => unreachable!("the probe of the track's start"),
         }
         probe
     };
-    for case in ["untimed", "out of order", "time too large", "no size"] {
-        let vp9 = refused(vpx_probe("vp9"), case);
-        let steps = steps_of(&plain(&vp9, "out.mkv"), std::slice::from_ref(&vp9));
-        assert_eq!(steps, [Kind::Mkvmerge], "{case}");
-    }
-
-    let av1_route = [
-        Kind::Mkvmerge,
-        Kind::Pass {
-            writes_a_stream: true,
-        },
-        Kind::Mkvmerge,
+    let refused_as =
+        |probe: &MediaInfo| match not_for_the_muxer(&plain(probe, "out.mkv"), from_ref(probe)) {
+            Some(NotForTheMuxer::File {
+                refusal: FileRefusal::Ivf(refusal),
+                ..
+            }) => Some(refusal),
+            _ => None,
+        };
+    let of_both = [
+        IvfRefusal::Untimed(IvfFramesUntimed::NoFrameRate),
+        IvfRefusal::Untimed(IvfFramesUntimed::NoWholeFrame),
+        IvfRefusal::FrameOutOfOrder { frame: 3 },
+        IvfRefusal::FrameTimeTooLarge { frame: 3 },
     ];
-    for case in ["untimed", "out of order", "time too large"] {
-        let av1 = refused(ivf_probe(), case);
-        let steps = steps_of(&plain(&av1, "out.mkv"), std::slice::from_ref(&av1));
-        assert_eq!(steps, av1_route, "{case}");
+    for refusal in of_both.into_iter().chain([IvfRefusal::SizeUnstated]) {
+        let vp9 = found(vpx_probe("vp9"), refusal);
+        assert_eq!(refused_as(&vp9), Some(refusal), "{refusal:?}");
     }
+    for refusal in of_both {
+        let av1 = found(ivf_probe(), refusal);
+        assert_eq!(refused_as(&av1), Some(refusal), "{refusal:?}");
+    }
+}
+
+/// An IVF file of another codec than AV1, VP8 and VP9 is a file that no
+/// reader takes. It is named by ffprobe's long name of its format
+#[test]
+fn an_ivf_file_of_another_codec_is_a_file_no_reader_takes() {
+    let mut h264 = vpx_probe("h264");
+    h264.container.format_long_name = Some("On2 IVF".to_owned());
+
+    let refused = not_for_the_muxer(&plain(&h264, "out.mkv"), from_ref(&h264));
+    let format = Some("On2 IVF".to_owned());
+    assert_eq!(
+        refused,
+        Some(NotForTheMuxer::File {
+            path: PathBuf::from("in.ivf"),
+            refusal: FileRefusal::NoReader { format },
+        })
+    );
 }
 
 /// The probe of an IVF file of `codec`, `vp8` or `vp9`, as ffprobe names

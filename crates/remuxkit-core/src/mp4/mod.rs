@@ -39,8 +39,6 @@ mod fragments_tests;
 #[cfg(test)]
 mod head_tests;
 #[cfg(test)]
-mod mkvmerge_tests;
-#[cfg(test)]
 mod movie_tests;
 #[cfg(test)]
 mod sample_tables_tests;

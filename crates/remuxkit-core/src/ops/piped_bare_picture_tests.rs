@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use super::graph::anchor;
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::{piped_file_refused, piped_track_refused};
+use super::{PipedFileRefusal, PipedTrackRefusal, Step, compile};
 use crate::mux::{Remuxing, Source};
 use crate::plan::PlanContext;
 use crate::probe::{FfprobeValue, MediaInfo};
@@ -69,15 +70,24 @@ fn remuxing(file: &MediaInfo) -> Remuxing {
 /// read a sequence header and an I picture at its start. ffmpeg's stream
 /// of one that starts otherwise leaves out each picture ahead of its first
 /// I picture, and mkvmerge keeps the B pictures among them [measured]. Such
-/// a stream keeps mkvmerge
+/// a stream is refused
 #[test]
 fn a_bare_mpeg_video_stream_goes_to_the_muxer_where_it_starts_at_an_i_picture() {
-    for codec in ["mpeg2video", "mpeg1video"] {
+    for (codec, version) in [("mpeg2video", 2), ("mpeg1video", 1)] {
         assert!(taken(&bare_stream(codec, 0, true)), "{codec}");
-        assert!(!taken(&bare_stream(codec, 0, false)), "{codec}");
+        let refusal = PipedFileRefusal::MpegVideoNotAtAnIPicture { version };
+        let refused = piped_file_refused(&bare_stream(codec, 0, false));
+        assert_eq!(refused, Some(refusal), "{codec}");
     }
     // a codec the kind was not tested with
-    assert!(!taken(&bare_stream("h264", 0, true)));
+    let h264 = PipedTrackRefusal::CodecNotCarried {
+        codec: "h264".to_owned(),
+        kind: "a bare MPEG video stream",
+    };
+    assert_eq!(
+        piped_track_refused(&bare_stream("h264", 0, true)),
+        Some(h264)
+    );
 }
 
 /// ffmpeg's Matroska muxer stops at the first frame of a bare stream

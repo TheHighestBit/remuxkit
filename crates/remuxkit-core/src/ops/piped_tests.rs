@@ -8,12 +8,14 @@ use std::sync::Arc;
 use muxkit::TrackFlag as EntryFlag;
 
 use super::graph::{anchor, mux_lines};
-use super::mux::muxes;
-use super::{Step, compile};
+use super::mux::{muxes, not_for_the_muxer};
+use super::{
+    FileRefusal, NotForTheMuxer, PipedFileRefusal, PipedTrackRefusal, Step, TrackRefusal, compile,
+};
 use crate::mux::{Mux, Source};
 use crate::plan::PlanContext;
 use crate::probe::{BitstreamInfo, DoviInfo, FfprobeValue, MediaInfo, Track};
-use crate::spec::{RemuxSpec, TrackFlag, TrackSelection};
+use crate::spec::{RemuxSpec, TrackFlag, TrackRef, TrackSelection};
 use crate::testing::{audio, info, matroska_info, plan_context, subtitle, video};
 
 /// A track of `codec` that starts `start` seconds into its file
@@ -179,8 +181,31 @@ fn a_piped_track_is_a_default_track_unless_the_spec_says_otherwise() {
     assert_eq!(of_sound, [(&EntryFlag::Default, &false)]);
 }
 
+/// What keeps the job that keeps `tracks` of `film` from the muxer
+fn refused(film: &MediaInfo, tracks: &[usize]) -> Option<NotForTheMuxer> {
+    not_for_the_muxer(&keeping(film, tracks), std::slice::from_ref(film))
+}
+
+/// The refusal of the input, of ffmpeg's pipe for `refusal`
+fn piped_file_refused(refusal: PipedFileRefusal) -> Option<NotForTheMuxer> {
+    Some(NotForTheMuxer::File {
+        path: "in.ts".into(),
+        refusal: FileRefusal::Piped(refusal),
+    })
+}
+
+/// The refusal of track 1 of the input, of ffmpeg's pipe for `refusal`
+fn second_track_refused(refusal: PipedTrackRefusal) -> Option<NotForTheMuxer> {
+    Some(NotForTheMuxer::Track {
+        track: TrackRef::input(1),
+        refusal: TrackRefusal::Piped(refusal),
+    })
+}
+
+/// A file or a track the pipe was not tested with is refused, by what it
+/// is. A job that leaves the track out goes to the muxer
 #[test]
-fn a_file_or_a_track_the_pipe_was_not_tested_with_keeps_the_route_it_has() {
+fn a_file_or_a_track_the_pipe_was_not_tested_with_is_refused() {
     let film = ts_film();
     let taken = |film: &MediaInfo, tracks: &[usize]| {
         muxes(&keeping(film, tracks), std::slice::from_ref(film))
@@ -191,22 +216,40 @@ fn a_file_or_a_track_the_pipe_was_not_tested_with_keeps_the_route_it_has() {
     // mkvmerge writes A_AAC
     let mut with_latm = film.clone();
     with_latm.tracks[1].common_mut().unwrap().codec = "aac_latm".to_owned();
-    assert!(!taken(&with_latm, &[0, 1, 2]));
+    let latm = PipedTrackRefusal::CodecNotCarried {
+        codec: "aac_latm".to_owned(),
+        kind: "a transport stream",
+    };
+    assert_eq!(refused(&with_latm, &[0, 1, 2]), second_track_refused(latm));
     assert!(taken(&with_latm, &[0, 2]), "the track dropped");
 
     // ffmpeg's Matroska has no time before 0 to give a block
     let mut early = film.clone();
     early.container.start_secs = Some(-0.5);
-    assert!(!taken(&early, &[0, 1, 2]));
+    let before_0 = PipedFileRefusal::StartsBeforeZero {
+        kind: "a transport stream",
+        millis: -500,
+    };
+    assert_eq!(refused(&early, &[0, 1, 2]), piped_file_refused(before_0));
     let mut early_track = film.clone();
     early_track.tracks[1].common_mut().unwrap().start_secs = Some(-0.5);
-    assert!(!taken(&early_track, &[0, 1, 2]));
+    let before_0 = PipedTrackRefusal::StartsBeforeZero { millis: -500 };
+    assert_eq!(
+        refused(&early_track, &[0, 1, 2]),
+        second_track_refused(before_0)
+    );
     assert!(taken(&early_track, &[0, 2]), "the track dropped");
 
-    // a kind of file the table does not have
+    // a kind of file that no reader takes, by ffprobe's long name of it
     let mut other = film.clone();
     other.container.format = Some("asf".to_owned());
-    assert!(!taken(&other, &[0, 1]));
+    let asf = "ASF (Advanced / Active Streaming Format)".to_owned();
+    other.container.format_long_name = Some(asf.clone());
+    let no_reader = FileRefusal::NoReader { format: Some(asf) };
+    assert!(matches!(
+        refused(&other, &[0, 1]),
+        Some(NotForTheMuxer::File { refusal, .. }) if refusal == no_reader
+    ));
 }
 
 /// `track`, in whose frames the probe found Dolby Vision RPUs. The file
@@ -232,14 +275,20 @@ fn with_rpus(mut track: Track, profile: Option<u8>) -> Track {
 }
 
 /// ffmpeg's stream has a Dolby Vision record only where the file's program
-/// table declares one. mkvmerge makes one from the first RPU
+/// table declares one. mkvmerge makes one from the first RPU, and the plan
+/// makes one of profile 5 or 8. A file whose first RPU names another
+/// profile, or none, is refused
 #[test]
-fn a_transport_stream_with_rpus_and_no_record_keeps_mkvmerge() {
+fn a_transport_stream_with_rpus_and_no_record_is_refused() {
     let on_the_pipe =
         |film: &MediaInfo| muxes(&keeping(film, &[0, 1, 2]), std::slice::from_ref(film));
+    let without_a_record = piped_file_refused(PipedFileRefusal::DolbyVisionWithoutRecord {
+        kind: "a transport stream",
+        profile: None,
+    });
     let mut single_layer = ts_film();
     single_layer.tracks[0] = with_rpus(starting(video(0), "hevc", 600.0), None);
-    assert!(!on_the_pipe(&single_layer));
+    assert_eq!(refused(&single_layer, &[0, 1, 2]), without_a_record);
 
     // the enhancement layer's track holds the RPUs [measured]
     let mut dual_layer = info(vec![
@@ -248,7 +297,7 @@ fn a_transport_stream_with_rpus_and_no_record_keeps_mkvmerge() {
         starting(audio(2), "truehd", 600.0),
     ]);
     dual_layer.container.format = Some("mpegts".to_owned());
-    assert!(!on_the_pipe(&dual_layer));
+    assert_eq!(refused(&dual_layer, &[0, 1, 2]), without_a_record);
 
     let mut declared = ts_film();
     declared.tracks[0] = with_rpus(starting(video(0), "hevc", 600.0), Some(8));
@@ -305,8 +354,11 @@ fn the_plans_debug_text_names_each_streams_filter() {
     assert!(lines.iter().any(|line| line == read), "{lines:?}");
 }
 
+/// A transport stream whose Dolby Vision enhancement layer is a track of
+/// its own, as a UHD Blu-ray holds it, is refused, whichever of its tracks
+/// a job keeps (`fel-bake.md`'s non-goal)
 #[test]
-fn an_enhancement_layer_in_a_track_of_its_own_keeps_its_file_off_the_pipe() {
+fn an_enhancement_layer_in_a_track_of_its_own_is_refused_with_its_file() {
     let mut disc = info(vec![
         starting(video(0), "hevc", 600.0),
         starting(video(1), "hevc", 600.0),
@@ -327,11 +379,11 @@ fn an_enhancement_layer_in_a_track_of_its_own_keeps_its_file_off_the_pipe() {
         bl_present: false,
         compat_id: 0,
     });
-    assert!(!muxes(&spec, std::slice::from_ref(&disc)));
-    assert!(!muxes(
-        &keeping(&disc, &[0, 2]),
-        std::slice::from_ref(&disc)
-    ));
+    let own_track = piped_file_refused(PipedFileRefusal::EnhancementLayerTrack {
+        kind: "a transport stream",
+    });
+    assert_eq!(refused(&disc, &[0, 1, 2]), own_track);
+    assert_eq!(refused(&disc, &[0, 2]), own_track);
 }
 
 #[test]

@@ -20,9 +20,9 @@ use crate::spec::{
 };
 use crate::testing::av1::DynamicHdrAv1Source;
 use crate::testing::{
-    self, Mp4EditShapes, PQ_COLOUR, beside_primed_aac, ffmpeg_to_file, plan_context, run_mkvmerge,
-    svt_av1_encode, with_first_track_shown_a_frame_early, with_track_edits, without_track_edits,
-    x265_encode,
+    self, Mp4EditShapes, PQ_COLOUR, beside_primed_aac, ffmpeg_to_file, plan_context,
+    svt_av1_encode, with_first_track_shown_a_frame_early, with_frames_on_their_rate,
+    with_track_edits, without_track_edits, x265_encode,
 };
 use crate::tools::Tools;
 use crate::warnings::{MetadataLossCause, Warning, warnings};
@@ -213,29 +213,14 @@ async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_e
     };
     let dir = tempfile::tempdir().unwrap();
     // large enough for SVT-AV1, and PQ, which HDR10+ in AV1 asks for
-    write_real_source(
-        &tools.ffmpeg,
-        &tools.mkvmerge,
-        dir.path(),
-        &["scale=256:144", PQ_COLOUR],
-    );
+    write_real_source(&tools.ffmpeg, dir.path(), &["scale=256:144", PQ_COLOUR]);
     let source = dir.path().join("source.mkv");
     let read = |name: &str| fs::read(dir.path().join(name)).unwrap();
     let sources = [read("source.rpu.bin"), read("source.json")];
     // in microseconds, the frames keep their times of 24000/1001. Frame 12
     // lies 500.5 ms after the first, which ffmpeg rounds up
-    let text = |path: &Path| path.to_string_lossy().into_owned();
     let fine = dir.path().join("source-us.mkv");
-    let stream = dir.path().join("source.hevc");
-    let microseconds = [
-        "-q",
-        "-o",
-        &text(&fine),
-        "--timestamp-scale",
-        "1000",
-        &text(&stream),
-    ];
-    run_mkvmerge(&tools.mkvmerge, &microseconds);
+    with_frames_on_their_rate(&source, &fine, 1000, (24000, 1001));
 
     for (n, shape) in edit_shapes(dir.path(), &fine).into_iter().enumerate() {
         let name = shape.name;
@@ -340,7 +325,7 @@ async fn the_encode_of_an_mp4_video_before_0_is_carried_into_its_extraction() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    write_real_source(&tools.ffmpeg, &tools.mkvmerge, dir.path(), &[]);
+    write_real_source(&tools.ffmpeg, dir.path(), &[]);
     let read = |name: &str| fs::read(dir.path().join(name)).unwrap();
     let sources = [read("source.rpu.bin"), read("source.json")];
     let source = dir.path().join("source.mkv");
@@ -392,7 +377,7 @@ async fn a_carry_pairs_its_frames_beside_a_video_edited_from_its_media_start() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    write_real_source(&tools.ffmpeg, &tools.mkvmerge, dir.path(), &[]);
+    write_real_source(&tools.ffmpeg, dir.path(), &[]);
     let read = |name: &str| fs::read(dir.path().join(name)).unwrap();
     let sources = [read("source.rpu.bin"), read("source.json")];
     let video = copied_into_mp4(dir.path(), "video.mp4", &dir.path().join("source.mkv"));

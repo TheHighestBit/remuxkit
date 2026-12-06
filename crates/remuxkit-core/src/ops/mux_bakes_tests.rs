@@ -1,8 +1,8 @@
 //! The plans of jobs that bake a track. The mux reads the stream of a kept
 //! bake as a source of its own, in a job it writes. A bake beside a track
-//! or an encode the muxer does not take keeps mkvmerge's route. The muxer
-//! writes the stream of a bake that the output does not keep into scratch,
-//! for the pass that changes the bake's frames
+//! or an encode the muxer does not take is refused by that track. The
+//! muxer writes the stream of a bake that the output does not keep into
+//! scratch, for the pass that changes the bake's frames
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -142,13 +142,12 @@ fn route(spec: &RemuxSpec, probes: &[MediaInfo]) -> String {
 /// with a carry or without one, with HDR10+ measured or from a JSON, beside
 /// sound encodes of a Matroska and of an ADTS file, a sync and a derived
 /// track, kept and extracted, out of Matroska and MP4. The bake runs first
-/// and writes the times of its frames to the nanosecond. mkvmerge still
-/// writes a bake beside a track or an encode that the muxer does not take,
-/// with the times of the bake on grids of frames, from which it takes the
-/// track's DefaultDuration. The carry of a bake only extracted, beside a
-/// remux or in a job in place reads the bake's stream out of a scratch file
-/// of remuxkit's muxer. That bake writes its times to the nanosecond. A
-/// fragmented MP4, a bare stream and a transport stream stay refused
+/// and writes the times of its frames to the nanosecond. A bake beside a
+/// track or an encode that the muxer does not take is refused by that
+/// track. The carry of a bake only extracted, beside a remux or in a job in
+/// place reads the bake's stream out of a scratch file of remuxkit's muxer.
+/// That bake writes its times to the nanosecond. A fragmented MP4, a bare
+/// stream and a transport stream stay refused
 #[test]
 fn the_route_of_each_shape_of_a_bake_job() {
     let film = film();
@@ -222,9 +221,11 @@ fn the_route_of_each_shape_of_a_bake_job() {
         });
         spec
     };
+    // the film's picture alone, in a file of `format`
     let of_container = |format: &str| {
         let mut probe = film.clone();
         probe.container.format = Some(format.to_owned());
+        probe.tracks.truncate(1);
         probe
     };
     let (bare, transport_stream) = (of_container("hevc"), of_container("mpegts"));

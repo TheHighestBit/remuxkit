@@ -1,5 +1,5 @@
-//! Which Ogg files ffmpeg's pipe carries into the muxer, and which keep
-//! mkvmerge, by what the probe reads of them: an Ogg file of one Opus, FLAC
+//! Which Ogg files ffmpeg's pipe carries into the muxer, and which are
+//! refused, by what the probe reads of them: an Ogg file of one Opus, FLAC
 //! or Vorbis stream that starts at 0, and no file of more than one stream, with
 //! a hole, with a cover picture, or with chapters in its comments
 
@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use super::graph::anchor;
 use super::mux::muxes;
-use super::{Step, compile};
+use super::remux_refusals_tests::{piped_file_refused, piped_track_refused};
+use super::{OggRefusal, PipedFileRefusal, PipedTrackRefusal, Step, compile};
 use crate::mux::{Mux, PipedClock, Source};
 use crate::plan::PlanContext;
 use crate::probe::{self, FfprobeValue, MediaInfo, OggFacts, Track};
@@ -73,7 +74,7 @@ fn planned(file: &MediaInfo) -> Mux {
 /// An Ogg file of one Opus, FLAC or Vorbis stream goes through ffmpeg's
 /// pipe. It keeps its own times, on the clock of its granule positions, and
 /// each packet is counted from 0. The mux takes the probe's count of the
-/// packets that end in the file's pages. A Speex stream keeps mkvmerge
+/// packets that end in the file's pages. A Speex stream is refused
 #[test]
 fn an_ogg_file_of_one_opus_flac_or_vorbis_stream_goes_through_ffmpegs_pipe() {
     for codec in ["opus", "flac", "vorbis"] {
@@ -96,7 +97,20 @@ fn an_ogg_file_of_one_opus_flac_or_vorbis_stream_goes_through_ffmpegs_pipe() {
         assert!(remuxing.sound.iter().all(|sound| sound.counted), "{codec}");
     }
 
-    assert!(!on_the_pipe(&ogg_file("speex", Some(WHOLE))));
+    let speex = PipedTrackRefusal::CodecNotCarried {
+        codec: "speex".to_owned(),
+        kind: "an Ogg file",
+    };
+    let refused = piped_track_refused(&ogg_file("speex", Some(WHOLE)));
+    assert_eq!(refused, Some(speex));
+}
+
+/// Why ffmpeg's pipe does not carry the Ogg file of `file`
+fn ogg_refused(file: &MediaInfo) -> Option<OggRefusal> {
+    match piped_file_refused(file)? {
+        PipedFileRefusal::Ogg(refusal) => Some(refusal),
+        _ => None,
+    }
 }
 
 /// mkvmerge writes each stream of an Ogg file of several as a track, and
@@ -104,9 +118,9 @@ fn an_ogg_file_of_one_opus_flac_or_vorbis_stream_goes_through_ffmpegs_pipe() {
 /// chained file goes back in time at the second link. A file with a page
 /// missing, one whose comments name chapters, one of Opus whose input
 /// sample rate is not stated, and one whose pages the probe could not read
-/// keep mkvmerge too
+/// are refused too, each by what it is
 #[test]
-fn an_ogg_file_of_several_streams_or_with_a_hole_or_chapters_keeps_mkvmerge() {
+fn an_ogg_file_of_several_streams_or_with_a_hole_or_chapters_is_refused() {
     let facts = |streams, missing_page, chapter_comments, opus_rate_unspecified| OggFacts {
         streams,
         missing_page,
@@ -114,43 +128,65 @@ fn an_ogg_file_of_several_streams_or_with_a_hole_or_chapters_keeps_mkvmerge() {
         opus_rate_unspecified,
         packets: 0,
     };
-    for ogg in [
-        Some(facts(2, false, false, false)),
-        Some(facts(1, true, false, false)),
-        Some(facts(1, false, true, false)),
-        Some(facts(1, false, false, true)),
-        None,
+    for (ogg, refusal) in [
+        (
+            Some(facts(2, false, false, false)),
+            OggRefusal::SeveralStreams,
+        ),
+        (Some(facts(1, true, false, false)), OggRefusal::MissingPage),
+        (
+            Some(facts(1, false, true, false)),
+            OggRefusal::ChapterComments,
+        ),
+        (
+            Some(facts(1, false, false, true)),
+            OggRefusal::OpusRateUnspecified,
+        ),
+        (None, OggRefusal::PagesUnread),
     ] {
-        assert!(!on_the_pipe(&ogg_file("opus", ogg)), "{ogg:?}");
+        assert_eq!(
+            ogg_refused(&ogg_file("opus", ogg)),
+            Some(refusal),
+            "{ogg:?}"
+        );
     }
 
     let mut two_tracks = ogg_file("opus", Some(WHOLE));
     two_tracks.tracks.push(two_tracks.tracks[0].clone());
     two_tracks.tracks[1].common_mut().unwrap().index = 1;
-    assert!(!on_the_pipe(&two_tracks));
+    assert_eq!(ogg_refused(&two_tracks), Some(OggRefusal::SeveralStreams));
 }
 
 /// A file whose first page's granule position says samples came before it
 /// starts later than 0. mkvmerge keeps that start, and the muxer counts
-/// from 0 [measured]. A file with a picture among its comments keeps
-/// mkvmerge, which writes the picture as an attachment
+/// from 0 [measured]. Such a file is refused. So is a file that starts
+/// before 0, as a copy cut out of a longer file does, and a file whose
+/// start the probe did not read. So is a file with a picture among its
+/// comments, which mkvmerge writes as an attachment
 #[test]
-fn an_ogg_file_that_starts_late_or_holds_a_picture_keeps_mkvmerge() {
-    let mut late = ogg_file("opus", Some(WHOLE));
-    late.container.start_secs = Some(0.6);
-    assert!(!on_the_pipe(&late));
+fn an_ogg_file_that_does_not_start_at_0_or_holds_a_picture_is_refused() {
+    let started_at = |start_secs: Option<f64>| {
+        let mut file = ogg_file("opus", Some(WHOLE));
+        file.container.start_secs = start_secs;
+
+        ogg_refused(&file)
+    };
+    assert_eq!(started_at(Some(0.0)), None);
+    assert_eq!(started_at(Some(0.6)), Some(OggRefusal::StartsLate));
+    assert_eq!(started_at(Some(-0.5)), Some(OggRefusal::StartsEarly));
+    assert_eq!(started_at(None), Some(OggRefusal::StartUnknown));
 
     let mut covered = ogg_file("opus", Some(WHOLE));
     covered.container.attached_pictures = true;
-    assert!(!on_the_pipe(&covered));
+    assert_eq!(ogg_refused(&covered), Some(OggRefusal::CoverPicture));
 }
 
 /// mkvmerge looks a LANGUAGE comment up as a code of ISO 639 or as a
 /// language's name, where ffmpeg writes it as the track's language as it
 /// is. A code in lowercase reads alike to both [measured: `fre`, `de`].
-/// Any other value keeps mkvmerge
+/// Any other value is refused
 #[test]
-fn an_ogg_file_whose_language_comment_is_no_code_keeps_mkvmerge() {
+fn an_ogg_file_whose_language_comment_is_no_code_is_refused() {
     for (language, carried) in [
         ("fre", true),
         ("de", true),
@@ -168,6 +204,10 @@ fn an_ogg_file_whose_language_comment_is_no_code_keeps_mkvmerge() {
         file.tracks[0].common_mut().unwrap().ffprobe = Some(Arc::new(printed));
 
         assert_eq!(on_the_pipe(&file), carried, "{language}");
+        let refusal = (!carried).then(|| OggRefusal::LanguageNotACode {
+            language: language.to_owned(),
+        });
+        assert_eq!(ogg_refused(&file), refusal, "{language}");
     }
 }
 
@@ -211,8 +251,8 @@ fn picture_comment(png: &[u8]) -> String {
 
 /// The probe reads an Opus file that the linked ffmpeg wrote as one stream
 /// that has each of its pages. A cover picture among its comments is a
-/// stream ffprobe lists as attached, and the file keeps mkvmerge. The probe
-/// reads no pages of a file of two streams, which keeps mkvmerge too
+/// stream ffprobe lists as attached, and the file is refused. The probe
+/// reads no pages of a file of two streams, which is refused too
 #[tokio::test]
 async fn the_probe_reads_an_ogg_files_streams_and_its_cover_picture() {
     let dir = tempfile::tempdir().unwrap();
@@ -254,10 +294,10 @@ async fn the_probe_reads_an_ogg_files_streams_and_its_cover_picture() {
     let covered = probe::probe_with(&tools, &covered).await.unwrap();
     assert!(covered.container.attached_pictures);
     assert_eq!(covered.tracks.len(), 1);
-    assert!(!on_the_pipe(&covered));
+    assert_eq!(ogg_refused(&covered), Some(OggRefusal::CoverPicture));
 
     let two = probe::probe_with(&tools, &two).await.unwrap();
     assert_eq!(two.tracks.len(), 2);
     assert_eq!(two.container.ogg, None);
-    assert!(!on_the_pipe(&two));
+    assert_eq!(ogg_refused(&two), Some(OggRefusal::SeveralStreams));
 }

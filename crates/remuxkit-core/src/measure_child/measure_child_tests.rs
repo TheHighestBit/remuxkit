@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use muxkit::MappingEdits;
+use muxkit::{MappingEdits, id};
 
 use super::child::run_child_work;
 use super::parent::{
@@ -24,8 +24,8 @@ use crate::raw_frames::{FeedFailure, PictureCount, feed};
 use crate::spec::VideoCodec;
 use crate::testing::av1::{DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, copy_rewriting_av1_frames};
 use crate::testing::{
-    self, dev_tool, ffmpeg_to_file, gpu_av1_decoders, gpu_lock, hardware_hevc_source, hevc_source,
-    lossless_hevc_twin, open_gop_cut_at_cra, run_mkvmerge, shared_vulkan_decoder,
+    self, Element, ffmpeg_to_file, gpu_av1_decoders, gpu_lock, hardware_hevc_source, hevc_source,
+    lossless_hevc_twin, open_gop_cut_at_cra, set_track_entry_fields, shared_vulkan_decoder,
 };
 use crate::tools::DecodeOn;
 
@@ -160,19 +160,18 @@ fn a_child_measures_a_stream_cut_at_a_cra_as_the_command_line() {
 #[test]
 fn a_child_takes_the_containers_crop_off_as_the_command_line() {
     let ffmpeg = testing::ffmpeg();
-    let Some(mkvmerge) = dev_tool("mkvmerge") else {
-        return;
-    };
     let dir = tempfile::tempdir().unwrap();
-    let stream = dir.path().join("in.hevc");
-    hevc_source(&ffmpeg, &[], &["-f", "hevc"], &stream);
     let input = dir.path().join("cropped.mkv");
-    let (to, from) = (input.to_str().unwrap(), stream.to_str().unwrap());
-    // left, top, right and bottom, odd on every side
-    run_mkvmerge(
-        &mkvmerge,
-        &["--quiet", "--cropping", "0:3,5,1,7", "-o", to, from],
-    );
+    hevc_source(&ffmpeg, &[], &["-f", "matroska"], &input);
+    // odd on every side
+    let crop = [
+        (id::PIXEL_CROP_LEFT, 3),
+        (id::PIXEL_CROP_TOP, 5),
+        (id::PIXEL_CROP_RIGHT, 1),
+        (id::PIXEL_CROP_BOTTOM, 7),
+    ];
+    let fields = crop.map(|(side, pixels)| (&[id::VIDEO][..], Element::uint(side, pixels)));
+    set_track_entry_fields(&input, 1, &fields);
 
     let hevc = VideoCodec::Hevc;
     assert_measures_as_the_command_line(&input, StreamFormat::Matroska, hevc, &DecodeOn::Cpu);

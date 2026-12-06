@@ -1,41 +1,63 @@
 use std::path::Path;
 
+use super::remux_refusals::{FileRefusal, IvfRefusal};
 use crate::dovi::{frame_rate_fraction, mapping_edits};
 use crate::mux::{IvfFile, Source, VpxCodec, VpxIvfFile};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, Track};
 use crate::spec::{DolbyVision, VideoCodec};
 
-/// Whether remuxkit's IVF reader reads the file of `probe`: an IVF file of
-/// one track whose frames the probe timed. The track is AV1 whose first
-/// frame holds a sequence header, or it is VP8 or VP9. The reader makes an
-/// AV1 track's entry of that header.
+/// Whether remuxkit's IVF reader reads the file of `probe`. `None` for a
+/// file that is no IVF file of one track of AV1, VP8 or VP9. The refusal of
+/// such a file that the reader does not read.
+///
+/// The reader makes an AV1 track's entry of the sequence header of its
+/// first frame.
 ///
 /// The reader fails on a file whose header names no frame rate, and on one
 /// that holds no whole frame. The probe's read of the frames' times tells
-/// of both (`ContainerInfo::ivf_frames_timed`). The reader fails on a frame
-/// that does not follow the frame ahead of it, which the same read finds
-/// (`ContainerInfo::ivf_frame_out_of_order`). It fails on a frame whose
-/// time does not fit 64 bits of nanoseconds too
+/// of both (`ContainerInfo::ivf_frames_untimed`). The reader fails on a
+/// frame that does not follow the frame ahead of it, which the same read
+/// finds (`ContainerInfo::ivf_frame_out_of_order`). It fails on a frame
+/// whose time does not fit 64 bits of nanoseconds too
 /// (`ContainerInfo::ivf_frame_time_too_large`).
 ///
 /// The reader fails on a file of VP8 or VP9 whose header states a side of
 /// 0 and that holds no key frame that states a size. The probe reads the
 /// first frame of such a file alone (`ContainerInfo::ivf_size_unstated`).
 /// A file whose first key frame lies later is refused too
-pub(super) fn reads_file(probe: &MediaInfo) -> bool {
+pub(super) fn read_or_refused(probe: &MediaInfo) -> Option<Result<(), FileRefusal>> {
     let [Track::Video(video)] = &probe.tracks[..] else {
-        return false;
+        return None;
     };
-    let av1 = VideoCodec::of(video) == Some(VideoCodec::Av1) && video.coded.is_some();
+    let av1 = VideoCodec::of(video) == Some(VideoCodec::Av1);
     let vpx = VpxCodec::of(&video.common.codec).is_some();
     let container = &probe.container;
-    let frames_read = container.ivf_frames_timed
-        && container.ivf_frame_out_of_order.is_none()
-        && container.ivf_frame_time_too_large.is_none()
-        && !container.ivf_size_unstated;
+    if !container.is_ivf() || !(av1 || vpx) {
+        return None;
+    }
 
-    container.is_ivf() && frames_read && (av1 || vpx)
+    let refusal = if av1 && video.coded.is_none() {
+        Some(IvfRefusal::NoSequenceHeader)
+    } else if let Some(untimed) = container.ivf_frames_untimed {
+        Some(IvfRefusal::Untimed(untimed))
+    } else if let Some(frame) = container.ivf_frame_out_of_order {
+        Some(IvfRefusal::FrameOutOfOrder { frame })
+    } else if let Some(frame) = container.ivf_frame_time_too_large {
+        Some(IvfRefusal::FrameTimeTooLarge { frame })
+    } else {
+        container
+            .ivf_size_unstated
+            .then_some(IvfRefusal::SizeUnstated)
+    };
+
+    Some(refusal.map_or(Ok(()), |refusal| Err(FileRefusal::Ivf(refusal))))
+}
+
+/// Whether remuxkit's IVF reader reads the file of `probe`, an IVF file
+/// (`read_or_refused`)
+pub(super) fn reads_file(probe: &MediaInfo) -> bool {
+    matches!(read_or_refused(probe), Some(Ok(())))
 }
 
 /// What the mux reads the IVF file `path` as, the file of `probe`, which

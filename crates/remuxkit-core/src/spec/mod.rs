@@ -855,7 +855,9 @@ fn yes() -> bool {
 mod tests {
     use super::*;
     use crate::plan::PlanContext;
-    use crate::testing::{attachment, info, plan_context, subtitle, video};
+    // a test of another kind of file than Matroska sets its format
+    use crate::testing::numbered_matroska_info as info;
+    use crate::testing::{attachment, plan_context, subtitle, video};
 
     fn audio(index: u32, uid: Option<u64>) -> Track {
         let mut track = crate::testing::audio(index);

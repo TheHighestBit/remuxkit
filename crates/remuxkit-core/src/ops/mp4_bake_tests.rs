@@ -25,7 +25,7 @@ use crate::spec::{
     SpecError, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
     bake_measures_hdr10plus, offers,
 };
-use crate::testing::{Mp4EditShapes, ffmpeg_to_file, plan_context, run_mkvmerge, x265_encode};
+use crate::testing::{Mp4EditShapes, ffmpeg_to_file, plan_context, x265_encode};
 
 /// `bake_tests::film` in an MP4 file at 23.976 frames a second. Its video's
 /// track_ID is 1 and its AAC's 2. remuxkit's MP4 reader serves the video
@@ -388,8 +388,7 @@ fn the_bake_of_an_mp4_takes_the_containers_crop_off_before_its_encode_and_its_me
 /// edit list (`Mp4EditShapes`). The reader serves each for the bake. It
 /// refuses four of them the carry. Each is baked through a whole job, its
 /// RPUs written at 8.1. Each output passes the job's verify, and its RPU
-/// maps by the identity. Its video holds the frames of mkvmerge's copy of
-/// the MP4, from where that copy starts them
+/// maps by the identity. Its video holds every frame of the source
 #[tokio::test]
 async fn an_mp4_bake_runs_through_a_whole_job_on_each_shape_of_edit_list() {
     let Some(tools) = whole_job_tools() else {
@@ -452,18 +451,7 @@ async fn an_mp4_bake_runs_through_a_whole_job_on_each_shape_of_edit_list() {
 
         let baked = probe::probe_with(&tools, &output).await.unwrap();
         assert_rpus_at_8_1(&baked, &format!("the bake of {input:?}"));
-        let copy = input.with_extension("copy.mkv");
-        let paths = [&copy, &input].map(|path| path.to_string_lossy().into_owned());
-        run_mkvmerge(&tools.mkvmerge, &["-q", "-o", &paths[0], &paths[1]]);
-        let copied = probe::probe_with(&tools, &copy).await.unwrap();
-        let placed = |probe: &MediaInfo| {
-            let common = &probe.video(0).unwrap().common;
-            (common.frames, common.start_secs.unwrap())
-        };
-        let ((frames, start), (copied_frames, copied_start)) = (placed(&baked), placed(&copied));
+        let frames = baked.video(0).unwrap().common.frames;
         assert_eq!(frames, Some(FRAMES as u64), "{input:?}");
-        assert_eq!(frames, copied_frames, "{input:?}");
-        let placement = format!("{input:?}: {start} s, mkvmerge's copy at {copied_start} s");
-        assert!((start - copied_start).abs() <= 0.001, "{placement}");
     }
 }

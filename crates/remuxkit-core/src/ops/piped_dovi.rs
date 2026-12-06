@@ -1,6 +1,7 @@
 use dolby_vision::rpu::rpu_data_header::RpuDataHeader;
 use muxkit::BlockAdditionMapping;
 
+use super::remux_refusals::PipedFileRefusal;
 use crate::dovi::ConfigurationRecord;
 use crate::probe::{ContainerInfo, FfprobeValue, MediaInfo, Mismatch, Track, VideoTrack, member};
 use crate::spec::{RemuxSpec, VideoCodec};
@@ -77,11 +78,22 @@ fn record_made_of_rpus(
     profile.map(|profile| ConfigurationRecord::new(profile, VideoCodec::Hevc, video))
 }
 
-/// Whether ffmpeg's pipe does not carry `video`, a picture track of the
-/// file of `container`: its RPUs need a record that the file does not
-/// declare and that is not made of its first RPU
-pub(super) fn needs_a_record_not_made(video: &VideoTrack, container: &ContainerInfo) -> bool {
-    rpus_without_a_record(video, container) && record_made_of_rpus(video, container).is_none()
+/// Why ffmpeg's pipe does not carry the file of `container`, `kind` in
+/// words, for `video`, one of its picture tracks: the track's RPUs need a
+/// record that the file does not declare and that is not made of its first
+/// RPU. `None` for a track whose RPUs need none, or have one
+pub(super) fn record_refusal(
+    video: &VideoTrack,
+    container: &ContainerInfo,
+    kind: &'static str,
+) -> Option<PipedFileRefusal> {
+    let not_made =
+        rpus_without_a_record(video, container) && record_made_of_rpus(video, container).is_none();
+
+    not_made.then(|| PipedFileRefusal::DolbyVisionWithoutRecord {
+        kind,
+        profile: first_rpu_profile(video),
+    })
 }
 
 /// The record mkvmerge makes of the first RPU of each picture track that
