@@ -1,6 +1,9 @@
-# Backlog
-- Explore DV P7 encoding that combines FEL into the base layer. Like vapoursynth does it.
-- DV and HDR10+ with AV1
+# 1.0 blockers
+- Chapter editing.
+- Bump ffmpeg to 9.1 and svt-av1-hdr to 4.3.1.
+- Create an "expert" mode encoder options editor.
+- Go over user facing strings.
+- Clean up CI pipeline.
 
 # Building from source
 
