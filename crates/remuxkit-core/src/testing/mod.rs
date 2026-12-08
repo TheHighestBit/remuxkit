@@ -33,7 +33,8 @@ use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
     Hdr10Info, HdrFormat, Level6, MediaInfo, Mp4Answer, Mp4Facts, Mp4Refusal, RpuInfo,
-    SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon, VideoTrack,
+    SourceChapter, SourceChapters, SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon,
+    VideoTrack,
 };
 use crate::spec::{
     HdrMetadataFiles, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
@@ -973,8 +974,21 @@ pub fn attachment(id: u64) -> Attachment {
     }
 }
 
+/// The chapters of a Matroska file: `count` of them a minute apart from 0,
+/// named `Chapter 01` onwards, with the UIDs 1 onwards
+pub fn numbered_chapters(count: u64) -> SourceChapters {
+    let chapters = (0..count).map(|place| SourceChapter {
+        uid: Some(place + 1),
+        nanos: place * 60_000_000_000,
+        name: format!("Chapter {:02}", place + 1),
+    });
+
+    SourceChapters::Plain(chapters.collect())
+}
+
 pub fn info(tracks: Vec<Track>) -> MediaInfo {
     MediaInfo {
+        chapters: SourceChapters::None,
         container: ContainerInfo::default(),
         tracks,
         attachments: Vec::new(),

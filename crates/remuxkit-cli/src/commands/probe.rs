@@ -2,11 +2,12 @@ use std::path::Path;
 
 use remuxkit_core::probe::details::{LineKind, TrackDetails};
 use remuxkit_core::probe::display::{
-    format_atmos_mix, format_bitrate, format_duration, format_fps, format_khz, format_size,
+    format_atmos_mix, format_bitrate, format_chapter_time, format_duration, format_fps, format_khz,
+    format_size,
 };
 use remuxkit_core::probe::{
-    self, Attachment, Enhancement, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind,
-    Track, TrackCommon, TrackKind,
+    self, Attachment, Enhancement, HdrFormat, MediaInfo, Mismatch, SourceChapters, SpatialAudio,
+    SubtitleKind, Track, TrackCommon, TrackKind,
 };
 use remuxkit_core::span::{Line, Role, Span};
 use remuxkit_core::spec::TrackFlag;
@@ -15,7 +16,8 @@ use remuxkit_core::tools::Tools;
 use crate::theme::{BOLD, Theme, WARN};
 
 /// Probe `path` and print its track table, or the `--json` document. With
-/// `details`, everything the probe knows of each track follows the table
+/// `details`, everything the probe knows of each track follows the table,
+/// and then the file's chapters
 pub(crate) async fn run(
     tools: &Tools,
     path: &Path,
@@ -38,7 +40,7 @@ pub(crate) async fn run(
 }
 
 /// Everything the probe knows of each track, under the track's id and
-/// kind
+/// kind. Then each chapter of a list of times and names
 fn render_details(info: &MediaInfo, th: &Theme) -> String {
     let mut out = String::new();
     for track in &info.tracks {
@@ -64,6 +66,20 @@ fn render_details(info: &MediaInfo, th: &Theme) -> String {
             };
             out.push_str(&line);
             out.push('\n');
+        }
+    }
+
+    if let SourceChapters::Plain(chapters) = &info.chapters {
+        let head = Line::new().span(Role::Kind(None), "chapters").finish();
+        out.push_str(&format!("\n{}\n\n", th.render(&head)));
+        for chapter in chapters {
+            let line = Line::new()
+                .field(Role::Text, format_chapter_time(chapter.nanos))
+                .maybe(
+                    Some(&chapter.name).filter(|name| !name.is_empty()),
+                    |l, name| l.field(Role::Strong, name.as_str()),
+                );
+            out.push_str(&format!("  {}\n", th.render(&line.finish())));
         }
     }
 
@@ -135,6 +151,10 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
             value.push_str(&format!(" ({} overall)", format_bitrate(b)));
         }
         out.push_str(&header_line(th, "Size", Span::text(value)));
+    }
+
+    if let Some(chapters) = info.chapters.summary() {
+        out.push_str(&header_line(th, "Chapters", Span::text(chapters)));
     }
 
     if let Some(note) = c.mp4_reader_note() {
@@ -343,7 +363,7 @@ mod tests {
         AudioTrack, BitstreamInfo, ColorInfo, ContainerInfo, DvProfile, Hdr10Info, SubtitleTrack,
         VideoTrack,
     };
-    use remuxkit_core::testing::{fixture, info};
+    use remuxkit_core::testing::{fixture, info, numbered_chapters};
 
     fn common(index: u32, codec: &str) -> TrackCommon {
         let mut c = remuxkit_core::testing::common(index);
@@ -485,6 +505,7 @@ mod tests {
     #[test]
     fn renders_container_header() {
         let info = MediaInfo {
+            chapters: SourceChapters::None,
             attachments: Vec::new(),
             container: ContainerInfo {
                 format: Some("matroska,webm".to_owned()),
@@ -535,6 +556,7 @@ mod tests {
     #[test]
     fn the_mp4_readers_reason_shows_once_under_the_header() {
         let info = MediaInfo {
+            chapters: SourceChapters::None,
             attachments: Vec::new(),
             container: ContainerInfo {
                 format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
@@ -565,8 +587,27 @@ mod tests {
     }
 
     #[test]
+    fn the_chapters_are_counted_in_the_header_listed_under_details_and_held_in_the_json() {
+        let mut info = info(vec![audio(common(0, "ac3"))]);
+        info.chapters = numbered_chapters(2);
+
+        let out = render(&info, &Theme::plain());
+        assert!(
+            out.starts_with("Chapters   2, numbered names\n\n#0  audio"),
+            "got: {out:?}"
+        );
+        let details = render_details(&info, &Theme::plain());
+        let list = "\nchapters\n\n  0:00:00.000  Chapter 01\n  0:01:00.000  Chapter 02\n";
+        assert!(details.ends_with(list), "got: {details:?}");
+        let json = serde_json::to_value(json_report(&info)).unwrap();
+        assert_eq!(json["chapters"]["Plain"][1]["nanos"], 60_000_000_000u64);
+        assert_eq!(json["chapters"]["Plain"][1]["name"], "Chapter 02");
+    }
+
+    #[test]
     fn renders_attachments_after_the_tracks() {
         let info = MediaInfo {
+            chapters: SourceChapters::None,
             attachments: vec![
                 Attachment {
                     id: 1,
@@ -678,6 +719,7 @@ mod tests {
             av1_scalable: false,
         }));
         let info = MediaInfo {
+            chapters: SourceChapters::None,
             attachments: Vec::new(),
             container: ContainerInfo {
                 title: Some("Some Movie".to_owned()),

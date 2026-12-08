@@ -2168,6 +2168,7 @@ mod tests {
             uid: Some(uid),
         };
         let with_cover = |uid| MediaInfo {
+            chapters: probe::SourceChapters::None,
             attachments: vec![cover(uid)],
             container: remuxkit_core::probe::ContainerInfo {
                 format: Some("matroska,webm".to_owned()),

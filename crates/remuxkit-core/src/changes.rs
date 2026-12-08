@@ -6,7 +6,8 @@ use crate::ops::mux::left_out_of_the_output;
 use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
 use crate::probe::{
-    ContainerInfo, DvProfile, Enhancement, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+    ContainerInfo, DvProfile, Enhancement, Level6, MediaInfo, SourceChapters, TrackCommon,
+    TrackKind, VideoTrack,
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
@@ -982,9 +983,7 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         out.push(Change::Reorder);
     }
 
-    // chapters are not probed yet, so dropping them is always a change
-    // TODO actually implement chapter probing
-    if !spec.keep_chapters {
+    if !spec.keep_chapters && input.chapters != SourceChapters::None {
         out.push(Change::DropChapters);
     }
 
@@ -1175,8 +1174,8 @@ mod tests {
         RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoEncoder, VideoIntents,
     };
     use crate::testing::{
-        as_av1_track, attachment, audio, hdr10, info, matroska_info, plan_context, subtitle,
-        svt_av1_encode, video, wide_pq_dolby_vision, x265_encode,
+        as_av1_track, attachment, audio, hdr10, info, matroska_info, numbered_chapters,
+        plan_context, subtitle, svt_av1_encode, video, wide_pq_dolby_vision, x265_encode,
     };
     use std::path::PathBuf;
     use std::slice::from_ref;
@@ -1312,6 +1311,7 @@ mod tests {
     #[test]
     fn drops_reorders_chapters_attachments_in_order() {
         let mut probe = sample();
+        probe.chapters = numbered_chapters(3);
         let mut att = attachment(1);
         att.filename = Some("cover.jpg".to_owned());
         att.size = Some(86_513);
@@ -1339,7 +1339,8 @@ mod tests {
         );
 
         // no attachments to drop: only chapters
-        let probe = sample();
+        let mut probe = sample();
+        probe.chapters = numbered_chapters(3);
         let mut s = spec(&probe);
         s.keep_chapters = false;
         s.attachments.clear();
@@ -1347,6 +1348,12 @@ mod tests {
             changes(&s, &plan_context(&probe)),
             vec![Change::DropChapters]
         );
+
+        // a file without chapters has none to drop
+        let probe = sample();
+        let mut s = spec(&probe);
+        s.keep_chapters = false;
+        assert_eq!(changes(&s, &plan_context(&probe)), Vec::new());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use remuxkit_core::changes::Change;
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{Destination, Edit, Extraction, RemuxSpec, SpecError, TrackRef};
-use remuxkit_core::testing::{fixture, plan_context};
+use remuxkit_core::testing::{fixture, numbered_chapters, plan_context};
 
 fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
     let info = fixture(name);
@@ -94,7 +94,8 @@ fn green_mile_curated_plan() {
 
 #[test]
 fn fireflies_audio_reversed_plan() {
-    let (info, mut spec) = identity("fireflies");
+    let (mut info, mut spec) = identity("fireflies");
+    info.chapters = numbered_chapters(3);
     spec.tracks.retain(|t| t.kind == TrackKind::Audio);
     spec.tracks.reverse();
     spec.keep_chapters = false;

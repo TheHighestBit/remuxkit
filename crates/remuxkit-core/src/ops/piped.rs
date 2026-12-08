@@ -11,7 +11,9 @@ use super::piped_sound::{
 use super::piped_subtitles::piped_subtitles;
 use super::remux_refusals::{PipedFileRefusal, PipedTrackRefusal};
 use crate::mux::{EXTENDED_STREAMS, MovedFrom, PipedClock, ReadAlone, Remuxing};
-use crate::probe::{EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member};
+use crate::probe::{
+    ContainerInfo, EndTag, FfprobeValue, MediaInfo, Track, TrackCommon, TrackKind, member,
+};
 use crate::spec::{RemuxSpec, TrackRef};
 
 /// The nanoseconds of a millisecond
@@ -191,13 +193,29 @@ const KINDS: &[PipedKind] = &[
     },
 ];
 
-/// The kind of the file of `probe` by ffprobe's name of its format, whether
-/// ffmpeg's pipe carries the file or not
-fn kind_by_format(probe: &MediaInfo) -> Option<&'static PipedKind> {
-    let names = probe.container.format.as_deref()?;
+/// The kind of a file of `container` by ffprobe's name of its format,
+/// whether ffmpeg's pipe carries the file or not
+fn kind_of_container(container: &ContainerInfo) -> Option<&'static PipedKind> {
+    let names = container.format.as_deref()?;
     let mut kinds = KINDS.iter();
 
     kinds.find(|kind| names.split(',').any(|name| name == kind.format))
+}
+
+/// The kind of the file of `probe` by ffprobe's name of its format, whether
+/// ffmpeg's pipe carries the file or not
+fn kind_by_format(probe: &MediaInfo) -> Option<&'static PipedKind> {
+    kind_of_container(&probe.container)
+}
+
+/// Whether a job's output takes the chapters of a file of `container` from
+/// ffmpeg's stream of the file. It does of each kind of file the pipe
+/// takes, but for an Ogg file, whose chapters the mux leaves out
+/// (`PipedFile::chapters`). ffprobe lists the chapters ffmpeg's stream
+/// holds [measured, ffmpeg n8.1, on an MP3 file with chapters in its ID3
+/// tag]
+pub(crate) fn takes_its_chapters_of_ffmpeg(container: &ContainerInfo) -> bool {
+    kind_of_container(container).is_some_and(|kind| kind.clock != PipedClock::OggGranules)
 }
 
 /// Why ffmpeg's pipe does not carry the file of `probe`, a file of `kind`.

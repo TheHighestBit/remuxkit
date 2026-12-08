@@ -34,6 +34,9 @@ mod ogg_pages_tests;
 mod sound_file_extras;
 #[cfg(test)]
 mod sound_file_extras_tests;
+mod source_chapters;
+#[cfg(test)]
+mod source_chapters_tests;
 mod ssa_event_lines;
 #[cfg(test)]
 mod ssa_event_lines_tests;
@@ -65,13 +68,14 @@ pub use level::{Tier, VideoLevel};
 pub(crate) use matroska_identity::font_media_type;
 pub use mp4_answers::{LeftOut, Mp4Answer, Mp4Facts, Mp4Feature, Mp4Refusal, Uncarried};
 pub(crate) use mp4_covers::{mp4_cover_images, mp4_cover_name};
+pub use source_chapters::{ChapterNames, SourceChapter, SourceChapters};
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 use avi_head::read_avi_head;
 pub(crate) use convert::pix_fmt_bit_depth;
 use first_packets::read_first_packets;
-use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4_tracks};
+use mp4_tracks::{FirstKeptBlock, Mp4TrackRead, attach_mp4_tracks, read_mp4};
 use mpeg_video_start::read_mpeg_video_start;
 pub(crate) use ogg_comments::{Comment, comments_of_header};
 pub(crate) use ogg_pages::first_packets_of_file;
@@ -80,6 +84,7 @@ pub(crate) use sound_file_extras::end_tags_of_file;
 use sound_file_extras::{
     has_correction_file, read_end_tag, read_end_tag_bytes, read_flac_rate_unstated,
 };
+use source_chapters::RawChapter;
 use text_encoding::read_text_facts;
 pub(crate) use text_encoding::subtitle_text_of;
 pub(crate) use text_for_ffmpeg::text_for_ffmpeg;
@@ -92,6 +97,7 @@ use serde::Deserialize;
 use crate::backends::{ffmpeg, ffprobe};
 use crate::dovi::{self, HevcStart, StreamFormat, frame_rate_fraction, whole_ivf_frames};
 use crate::error::{Error, ProbeError};
+use crate::mp4;
 use crate::mux::VpxCodec;
 use crate::spec::{PictureCrop, VideoCodec};
 use crate::tools::Tools;
@@ -103,6 +109,8 @@ struct RawProbeOutput {
     streams: Vec<RawStream>,
     #[serde(default)]
     format: RawFormat,
+    #[serde(default)]
+    chapters: Vec<RawChapter>,
 }
 
 /// Ceiling for the best-effort enrichment probes
@@ -158,6 +166,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         "json",
         "-show_streams",
         "-show_format",
+        "-show_chapters",
         "-show_error",
     ];
 
@@ -525,25 +534,36 @@ impl From<HevcStart> for TrackStart {
 enum ContainerRead {
     /// A Matroska file's entries and attachments
     Matroska(Identity),
-    /// An MP4 file's covers, as attachments, and its tracks as remuxkit's
-    /// reader reads them. `covers` is `None` when they cannot be read.
-    /// `tracks` fails with the reader's reason
+    /// An MP4 file's covers, as attachments, and its tracks and chapters as
+    /// remuxkit's reader reads them. `covers` is `None` when they cannot be
+    /// read. `tracks` fails with the reader's reason, and `chapters` is
+    /// then empty
     Mp4 {
         covers: Option<Vec<Attachment>>,
         tracks: Result<Vec<Mp4TrackRead>, String>,
+        chapters: Vec<mp4::Chapter>,
     },
 }
 
-/// The Matroska entries and attachments of `input`, else its MP4 covers
-/// and tracks, read on the blocking pool. A file that is neither gives an
-/// `Mp4` read whose tracks fail. `None` when the read stops short
+/// The Matroska entries, attachments and chapters of `input`, else its MP4
+/// covers, tracks and chapters, read on the blocking pool. A file that is
+/// neither gives an `Mp4` read whose tracks fail. `None` when the read
+/// stops short
 async fn read_entries_or_mp4(input: PathBuf) -> Option<ContainerRead> {
     let read = tokio::task::spawn_blocking(move || match muxkit::identify(&input) {
         Ok(identity) => ContainerRead::Matroska(identity),
-        Err(_) => ContainerRead::Mp4 {
-            covers: mp4_covers::covers(&input),
-            tracks: read_mp4_tracks(&input).map_err(|error| error.to_string()),
-        },
+        Err(_) => {
+            let covers = mp4_covers::covers(&input);
+            let (tracks, chapters) = match read_mp4(&input) {
+                Ok(read) => (Ok(read.tracks), read.chapters),
+                Err(error) => (Err(error.to_string()), Vec::new()),
+            };
+            ContainerRead::Mp4 {
+                covers,
+                tracks,
+                chapters,
+            }
+        }
     });
 
     read.await.ok()
@@ -690,8 +710,8 @@ pub fn assemble(
     Ok(info)
 }
 
-/// A Matroska file's entries and attachments, or an MP4 file's covers and
-/// tracks. `None` is a read that stopped short. A Matroska file without its
+/// A Matroska file's entries, attachments and chapters, or an MP4 file's
+/// covers, tracks and chapters. `None` is a read that stopped short. A Matroska file without its
 /// entries is marked so (`ContainerInfo::matroska_entries_unread`). Returns
 /// what the reader read of the start of each video track of an MP4 file, by
 /// the track's place among the video tracks
@@ -704,10 +724,15 @@ fn attach_container_read(
             matroska_identity::attach_matroska_identity(info, &identity);
             Vec::new()
         }
-        Some(ContainerRead::Mp4 { covers, tracks }) if info.container.is_mp4() => {
+        Some(ContainerRead::Mp4 {
+            covers,
+            tracks,
+            chapters,
+        }) if info.container.is_mp4() => {
             if let Some(covers) = covers {
                 info.attachments = covers;
             }
+            info.chapters = SourceChapters::of_mp4(&chapters);
 
             attach_mp4_tracks(info, tracks)
         }
@@ -815,11 +840,18 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
         .into_iter()
         .map(|s| (s, objects.next().flatten()));
 
+    let container = ContainerInfo {
+        attached_pictures,
+        ..raw.format.into()
+    };
+    let chapters = match crate::ops::takes_its_chapters_of_ffmpeg(&container) {
+        true => SourceChapters::of_ffprobe(&raw.chapters),
+        false => SourceChapters::None,
+    };
+
     Ok(MediaInfo {
-        container: ContainerInfo {
-            attached_pictures,
-            ..raw.format.into()
-        },
+        container,
+        chapters,
         // ffprobe presents attachments as streams, so we throw those away.
         // The container's own read picks attachments up later.
         tracks: streams

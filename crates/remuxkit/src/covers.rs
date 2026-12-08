@@ -177,6 +177,7 @@ mod tests {
 
     fn container(format: &str) -> MediaInfo {
         MediaInfo {
+            chapters: remuxkit_core::probe::SourceChapters::None,
             attachments: Vec::new(),
             container: remuxkit_core::probe::ContainerInfo {
                 format: Some(format.to_owned()),

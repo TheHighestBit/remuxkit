@@ -1,14 +1,16 @@
 use muxkit::identity::{AttachedFile, ContentEncoding, Identity, TrackEntry};
 
+use super::SourceChapters;
 use super::types::*;
 use crate::backends::ffprobe;
 
 /// Gives each track what its Matroska entry in `identity` says. Gives the
-/// file the attachments mkvmerge lists. A track whose entry's CodecID
+/// file the attachments mkvmerge lists, and its chapters. A track whose entry's CodecID
 /// disagrees with ffprobe's codec gets nothing, since the entry may be
 /// another track's. A track without a TrackNumber gets the reason
 /// (`TrackCommon::unnumbered`)
 pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity) {
+    info.chapters = SourceChapters::of_matroska(identity.chapters.as_ref());
     let listed = listed_attachments(&identity.attachments);
     info.attachments = (listed.into_iter())
         .map(|file| Attachment {
@@ -202,6 +204,7 @@ mod tests {
 
     fn info_of(tracks: Vec<Track>) -> MediaInfo {
         MediaInfo {
+            chapters: SourceChapters::None,
             container: ContainerInfo::default(),
             tracks,
             attachments: Vec::new(),

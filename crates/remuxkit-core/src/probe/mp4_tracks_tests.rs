@@ -5,7 +5,7 @@ use mp4ameta::{Img, ImgFmt, Tag};
 use std::io::Cursor;
 use std::path::Path;
 
-use super::mp4_tracks::{read_tracks_from, stream_track_id, track_name};
+use super::mp4_tracks::{read_mp4_from, stream_track_id, track_name};
 use super::{
     DvProfile, Enhancement, FfprobeValue, HdrFormat, MediaInfo, Mp4Answer, Mp4Facts, Mp4Feature,
     Mp4Refusal, ProjectionPose, Track, TrackCommon, TrackHeader, Uncarried,
@@ -704,14 +704,14 @@ fn a_fragmented_files_tracks_have_the_readers_facts_apart() {
 fn the_probes_read_of_a_damaged_mp4_fails_or_reads_but_never_panics() {
     let file = built_file();
     for length in 0..file.len() {
-        let _ = read_tracks_from(&mut Cursor::new(&file[..length]));
+        let _ = read_mp4_from(&mut Cursor::new(&file[..length]));
     }
 
     let mut damaged = file.clone();
     for at in 0..file.len() {
         for flip in [0xFF, 0x80, 0x01] {
             damaged[at] ^= flip;
-            let _ = read_tracks_from(&mut Cursor::new(&damaged));
+            let _ = read_mp4_from(&mut Cursor::new(&damaged));
             damaged[at] ^= flip;
         }
     }

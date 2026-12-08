@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::{
-    CodedHeaders, FfprobeObject, IrregularTextLine, Mp4Answer, Mp4Facts, Mp4Refusal, VideoLevel,
+    CodedHeaders, FfprobeObject, IrregularTextLine, Mp4Answer, Mp4Facts, Mp4Refusal,
+    SourceChapters, VideoLevel,
 };
 
 /// Represents one stream element from the ffprobe output
@@ -285,6 +286,7 @@ pub struct MediaInfo {
     pub container: ContainerInfo,
     pub tracks: Vec<Track>,
     pub attachments: Vec<Attachment>,
+    pub chapters: SourceChapters,
 }
 
 /// Typed container-level info

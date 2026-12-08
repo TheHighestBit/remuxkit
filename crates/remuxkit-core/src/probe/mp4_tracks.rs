@@ -73,21 +73,30 @@ pub(super) struct FirstKeptBlock {
     pub(super) middle_in_media_nanos: Option<i64>,
 }
 
-/// Each track of the MP4 file `input` as remuxkit's reader reads it. Fails
-/// with the reader's error when it reads none of them
-pub(super) fn read_mp4_tracks(input: &Path) -> Result<Vec<Mp4TrackRead>, Mp4Error> {
-    read_tracks_from(&mut File::open(input)?)
+/// What the probe reads of an MP4 file itself
+#[derive(Debug)]
+pub(super) struct Mp4Read {
+    pub(super) tracks: Vec<Mp4TrackRead>,
+    /// The chapters a mux of the file writes (`Movie::chapters`)
+    pub(super) chapters: Vec<mp4::Chapter>,
 }
 
-/// Each track of the MP4 file on `input`, as `read_mp4_tracks` reads them
-pub(super) fn read_tracks_from<R: Read + Seek>(
-    input: &mut R,
-) -> Result<Vec<Mp4TrackRead>, Mp4Error> {
-    let movie = Movie::read(input)?;
+/// Each track of the MP4 file `input` as remuxkit's reader reads it, and
+/// the file's chapters. Fails with the reader's error when it reads none of
+/// the tracks
+pub(super) fn read_mp4(input: &Path) -> Result<Mp4Read, Mp4Error> {
+    read_mp4_from(&mut File::open(input)?)
+}
 
-    (movie.tracks.iter())
-        .map(|track| read_track(&movie, track, input))
-        .collect()
+/// What `read_mp4` reads, of the MP4 file on `input`
+pub(super) fn read_mp4_from<R: Read + Seek>(input: &mut R) -> Result<Mp4Read, Mp4Error> {
+    let movie = Movie::read(input)?;
+    let tracks = (movie.tracks.iter()).map(|track| read_track(&movie, track, input));
+
+    Ok(Mp4Read {
+        tracks: tracks.collect::<Result<_, _>>()?,
+        chapters: movie.chapters(input)?,
+    })
 }
 
 /// What the probe reads of `track`, a track of `movie`, out of the file

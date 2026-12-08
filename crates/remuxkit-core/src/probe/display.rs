@@ -108,7 +108,21 @@ pub fn format_duration(secs: f64) -> String {
     format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
 }
 
-/// "31.9 GiB", "4.2 MiB", "29 B"
+/// Where a chapter starts, as "1:02:03.456". The time is cut to its
+/// millisecond
+pub fn format_chapter_time(nanos: u64) -> String {
+    let millis = nanos / 1_000_000;
+    let seconds = millis / 1000;
+
+    format!(
+        "{}:{:02}:{:02}.{:03}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        millis % 1000
+    )
+}
+
 /// The file's name, or the whole path when it has none
 pub fn file_name(path: &Path) -> String {
     path.file_name()
@@ -117,6 +131,7 @@ pub fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// "31.9 GiB", "4.2 MiB", "29 B"
 pub fn format_size(bytes: u64) -> String {
     let b = bytes as f64;
     match b {

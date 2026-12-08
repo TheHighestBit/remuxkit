@@ -93,6 +93,7 @@ mod new_file_writer_tests;
 mod opus_sync_tests;
 mod patch_gpu_stream;
 mod piped;
+pub(crate) use piped::takes_its_chapters_of_ffmpeg;
 #[cfg(test)]
 mod piped_aac_tests;
 mod piped_avi;
