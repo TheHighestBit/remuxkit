@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use muxkit::ebml::{children, read_uint};
 use muxkit::testing::{ebml_header, tag};
-use muxkit::{AddedAttachment, ChapterRow, ChapterShape, EntryEdits, MatroskaFile, TrackEntry, id};
+use muxkit::{
+    AddedAttachment, ChapterRow, ChapterShape, Chapters, EntryEdits, MatroskaFile, TrackEntry, id,
+};
 
 use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::dovi::NalBuf;
@@ -459,6 +461,23 @@ fn a_list_of_chapters_is_written_over_the_inputs_and_keeps_the_tags_of_its_chapt
     let list = chapter_list(&job);
     assert_eq!((list[0].1, list[0].2.as_str()), (20, "Only"));
     assert!(list.len() == 1 && ![0, 71].contains(&list[0].0));
+    assert_eq!(comments(&job), ["of the audio"]);
+}
+
+/// The film has one chapter, UID 71 at 0, and a tag of it. The Chapters a
+/// chapter file states take the place of the film's whole, so the tag of
+/// the film's chapter goes
+#[test]
+fn the_chapters_of_a_chapter_file_are_written_in_place_of_the_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path(), &film(Vec::new()));
+    let rows = [chapter_row(None, 5, "One"), chapter_row(None, 30, "")];
+    let of_file = Chapters::of_rows(None, &rows).unwrap();
+    job.chapters = MuxedChapters::Element(of_file.clone());
+
+    assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+
+    assert_eq!(output(&job).chapters(), Some(&of_file));
     assert_eq!(comments(&job), ["of the audio"]);
 }
 

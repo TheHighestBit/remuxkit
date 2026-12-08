@@ -574,6 +574,7 @@ pub(crate) async fn verify(
     let PlanContext {
         sources: probes,
         files,
+        ..
     } = context;
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();

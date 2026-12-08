@@ -390,6 +390,13 @@ impl Change {
                 };
                 line.verb("chapters").joiner(": ").text(what)
             }
+            Change::Chapters(ChapterChange::OfFile { path, chapters }) => line
+                .verb("chapters")
+                .joiner(": ")
+                .maybe(*chapters, |line, count| {
+                    line.text(count.to_string()).joiner(" · ")
+                })
+                .text(file_name(path)),
             Change::DropAttachment { id, filename, size } => line
                 .verb("drop")
                 .joiner(" ")
@@ -1009,7 +1016,7 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         out.push(Change::Reorder);
     }
 
-    if let Some(change) = spec.chapters.change(&input.chapters) {
+    if let Some(change) = (spec.chapters).change(&input.chapters, &context.chapter_files) {
         out.push(Change::Chapters(change));
     }
 
@@ -1379,6 +1386,31 @@ mod tests {
             row(Some(3), 120, "Chapter 03"),
         ]);
         assert_eq!(changes(&s, &plan_context(&probe)), []);
+    }
+
+    /// The line names the file without its folder. A file that was not
+    /// read has no count
+    #[test]
+    fn a_chapter_file_is_a_change_that_names_the_file_and_counts_its_chapters() {
+        let mut probe = sample();
+        probe.chapters = numbered_chapters(3);
+        let mut s = spec(&probe);
+        s.chapters = ChapterPlan::File("lists/film.txt".into());
+        let mut context = plan_context(&probe);
+
+        let found = changes(&s, &context);
+        assert_eq!(found[0].to_string(), "chapters: film.txt");
+
+        let of_file = crate::testing::chapter_file(&[(0, "Start"), (90, "End")]);
+        let read = ("lists/film.txt".into(), Ok(of_file));
+        context.chapter_files.extend([read]);
+        let found = changes(&s, &context);
+        let change = ChapterChange::OfFile {
+            path: "lists/film.txt".into(),
+            chapters: Some(2),
+        };
+        assert_eq!(found, [Change::Chapters(change)]);
+        assert_eq!(found[0].to_string(), "chapters: 2 \u{b7} film.txt");
     }
 
     #[test]
@@ -2527,6 +2559,7 @@ mod tests {
         let context = PlanContext {
             sources: vec![probe.clone()],
             files: files.clone(),
+            ..PlanContext::default()
         };
         changes(&s, &context)
             .iter()

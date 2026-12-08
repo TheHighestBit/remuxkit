@@ -545,8 +545,7 @@ pub(crate) fn data_of_rows(source: &[u8], rows: &[ChapterRow]) -> Result<Vec<u8>
     // a drawn UID is none the source has. A tag of a chapter that goes
     // then names no new chapter
     let mut taken = uids(source).chapters;
-    let first = readable_children(source).into_iter().next();
-    let checked = first.is_some_and(|first| first.header.id == id::CRC_32);
+    let source_data = source;
     let source = PlainSource::read(source);
     let of_source: &[SourceChapter] = source.as_ref().map_or(&[], |source| &source.chapters);
     let by_uid: HashMap<u64, &SourceChapter> = (of_source.iter())
@@ -583,15 +582,29 @@ pub(crate) fn data_of_rows(source: &[u8], rows: &[ChapterRow]) -> Result<Vec<u8>
         None => {
             let mut edition = Vec::new();
             write_element(&mut edition, id::EDITION_ENTRY, &atoms.concat());
-            let mut data = Vec::new();
-            if checked {
-                write_crc(&mut data, &edition);
-            }
-            data.extend(edition);
 
-            Ok(data)
+            Ok(checked_as(source_data, edition))
         }
     }
+}
+
+/// `data`, the data of a Chapters, with the CRC-32 of it ahead where the
+/// Chapters whose data is `source` start with a CRC-32 and `data` does not
+pub(crate) fn checked_as(source: &[u8], data: Vec<u8>) -> Vec<u8> {
+    let starts_with_crc = |data: &[u8]| {
+        let first = readable_children(data).into_iter().next();
+
+        first.is_some_and(|first| first.header.id == id::CRC_32)
+    };
+    if !starts_with_crc(source) || starts_with_crc(&data) {
+        return data;
+    }
+
+    let mut checked = Vec::with_capacity(data.len() + 6);
+    write_crc(&mut checked, &data);
+    checked.extend(data);
+
+    checked
 }
 
 /// Whether `rows` state the plain list of the Chapters whose data is

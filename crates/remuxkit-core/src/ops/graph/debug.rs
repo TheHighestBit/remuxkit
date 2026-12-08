@@ -450,6 +450,9 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
         MuxedChapters::Keep => {}
         MuxedChapters::Drop => lines.push("no chapters".to_owned()),
         MuxedChapters::List(rows) => lines.push(format!("chapters: a list of {}", rows.len())),
+        MuxedChapters::Element(chapters) => {
+            lines.push(format!("chapters: {} bytes", chapters.data().len()));
+        }
     }
 
     for (source, file) in mux.sources.iter().enumerate() {
@@ -534,6 +537,9 @@ pub(in crate::ops) fn in_place_edit_lines(edits: &InPlaceEdits) -> Vec<String> {
         ChapterEdit::Keep => {}
         ChapterEdit::Drop => lines.push("no chapters".to_owned()),
         ChapterEdit::List(rows) => lines.push(format!("chapters: a list of {}", rows.len())),
+        ChapterEdit::Element(chapters) => {
+            lines.push(format!("chapters: {} bytes", chapters.data().len()));
+        }
     }
 
     lines

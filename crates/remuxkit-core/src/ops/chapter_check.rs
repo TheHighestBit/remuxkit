@@ -1,25 +1,33 @@
+use crate::chapter_file::ChapterFiles;
 use crate::job::Divergence;
 use crate::probe::MediaInfo;
 use crate::probe::display::format_chapter_time;
 use crate::spec::{ListedChapters, OutputChapters, RemuxSpec};
 
 /// How the chapters of `output` differ from what the job of `spec` makes
-/// of the chapters of `input`, its input. Both are probes.
+/// of the chapters of `input`, its input. Both are probes. `files` hold
+/// what was read of the spec's chapter file.
 ///
 /// Rows the job writes are held by their times and their names, and so
 /// are kept chapters that are a plain list. Kept chapters that are no
-/// plain list are held by their counts.
+/// plain list are held by their counts. A chapter file's chapters are
+/// held as kept ones are.
 ///
 /// Chapters that ffmpeg's stream of the input carries are not held where
 /// the job keeps them. The output has them only with a kept track of the
 /// input, and has none of an Ogg file
-pub(super) fn check(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Option<Divergence> {
-    let kept = spec.chapters.of_output(&input.chapters) == OutputChapters::OfInput;
+pub(super) fn check(
+    spec: &RemuxSpec,
+    input: &MediaInfo,
+    output: &MediaInfo,
+    files: &ChapterFiles,
+) -> Option<Divergence> {
+    let kept = spec.chapters.of_output(&input.chapters, files) == OutputChapters::OfInput;
     if kept && !read_by_remuxkit(input) {
         return None;
     }
 
-    let expected = spec.chapters.listed_in_output(&input.chapters);
+    let expected = spec.chapters.listed_in_output(&input.chapters, files);
     let found = ListedChapters::of(&output.chapters);
     let same = match (&expected, &found) {
         // a WebM file leaves out what made the chapters no plain list, and

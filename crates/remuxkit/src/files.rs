@@ -9,9 +9,7 @@ use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
-use remuxkit_core::spec::{
-    Destination, DolbyVision, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection,
-};
+use remuxkit_core::spec::{Destination, DolbyVision, RemuxSpec, TrackRef, TrackSelection};
 use remuxkit_core::tools::Tools;
 
 /// The containers of video that a reader of the muxer takes. A folder
@@ -256,7 +254,7 @@ impl Session {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
         let context = PlanContext {
             sources: vec![info],
-            files: HdrMetadataFiles::new(),
+            ..PlanContext::default()
         };
         Session {
             plan: plan(&spec, &context),

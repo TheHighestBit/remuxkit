@@ -4,8 +4,30 @@ use muxkit::ChapterEdit;
 
 use super::Step;
 use super::edit_in_place::editing;
+use crate::plan::PlanContext;
 use crate::spec::{ChapterPlan, ChapterRow, Destination, RemuxSpec};
-use crate::testing::{audio, matroska_info, numbered_chapters, plan_context, video};
+use crate::testing::{audio, chapter_file, matroska_info, numbered_chapters, plan_context, video};
+
+/// A chapter file's chapters are written as they were read, the UIDs the
+/// read drew among them
+#[test]
+fn an_edit_in_place_writes_the_chapters_a_plans_chapter_file_states() {
+    let mut probe = matroska_info(vec![video(0), audio(1)]);
+    probe.chapters = numbered_chapters(2);
+    let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
+    spec.chapters = ChapterPlan::File("list.txt".into());
+    let of_file = chapter_file(&[(0, "Start"), (90, "End")]);
+    let context = PlanContext {
+        chapter_files: [("list.txt".into(), Ok(of_file.clone()))].into(),
+        ..plan_context(&probe)
+    };
+
+    let Step::EditInPlace(edit) = editing(&spec, &context).step else {
+        panic!("a job in place is an edit in place");
+    };
+
+    assert_eq!(edit.edits.chapters, ChapterEdit::Element(of_file.chapters));
+}
 
 /// The edit is given what `ChapterPlan::of_output` says the output holds.
 /// A list without a row holds none, and a list that states the file's own

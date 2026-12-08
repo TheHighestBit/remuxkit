@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use super::chapter_check::check;
+use crate::chapter_file::ChapterFiles;
 use crate::job::Divergence;
 use crate::probe::{MediaInfo, SourceChapter, SourceChapters};
 use crate::spec::{ChapterPlan, ChapterRow, RemuxSpec};
-use crate::testing::{audio, info, matroska_info, numbered_chapters, video};
+use crate::testing::{audio, chapter_file, info, matroska_info, numbered_chapters, video};
 
 fn row(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> ChapterRow {
     ChapterRow {
@@ -43,12 +44,34 @@ fn found(plan: ChapterPlan, input: &MediaInfo, output: SourceChapters) -> Option
     let mut spec = RemuxSpec::keeping_all(input, "in.mkv", "out.mkv");
     spec.chapters = plan;
 
-    check(&spec, input, &film(output))
+    check(&spec, input, &film(output), &ChapterFiles::new())
 }
 
 /// The field of what verify finds
 fn field(found: Option<Divergence>) -> Option<String> {
     found.map(|divergence| divergence.field)
+}
+
+/// A chapter file's chapters take the place of the input's, so the output
+/// is held to what the file states
+#[test]
+fn the_chapters_of_a_chapter_file_are_held_by_their_times_and_their_names() {
+    let input = film(numbered_chapters(3));
+    let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+    spec.chapters = ChapterPlan::File("list.txt".into());
+    let of_file = chapter_file(&[(0, "Start"), (90, "End")]);
+    let files: ChapterFiles = [("list.txt".into(), Ok(of_file))].into();
+    let found = |output: SourceChapters| check(&spec, &input, &film(output), &files);
+
+    assert_eq!(found(listed(&[(0, "Start"), (90, "End")])), None);
+    assert_eq!(
+        field(found(listed(&[(0, "Start"), (91, "End")]))).as_deref(),
+        Some("chapter 2")
+    );
+    assert_eq!(
+        field(found(numbered_chapters(3))).as_deref(),
+        Some("chapters")
+    );
 }
 
 #[test]

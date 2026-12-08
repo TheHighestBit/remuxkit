@@ -738,6 +738,7 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
     let context = PlanContext {
         sources: vec![p7.clone()],
         files: HdrMetadataFiles::from([("other.rpu.bin".into(), Ok(rpus))]),
+        ..PlanContext::default()
     };
 
     assert_eq!(keeping(&p7, from_file).validate(&context), Ok(()));
@@ -845,6 +846,7 @@ fn a_bake_composes_by_the_tracks_own_rpus() {
     let context = PlanContext {
         sources: vec![fel.clone()],
         files: HdrMetadataFiles::from([("other.rpu.bin".into(), Ok(rpus))]),
+        ..PlanContext::default()
     };
     let checked = |encode| keeping(&fel, from_file(encode)).validate(&context);
     let error = SpecError::BakeForeignRpus { track: VIDEO };
@@ -1045,6 +1047,7 @@ fn hdr10plus_at_a_version_other_than_1_is_refused_for_what_asks_a_pass_to_read_i
     let context = PlanContext {
         sources: vec![version_0.clone()],
         files: HdrMetadataFiles::from([("other.json".into(), Ok(json))]),
+        ..PlanContext::default()
     };
     let rewrites = [
         Hdr10Plus::Drop,
@@ -1117,6 +1120,7 @@ fn an_encode_carries_the_dolby_vision_and_hdr10plus_of_an_av1_source() {
     let context = PlanContext {
         sources: vec![av1.clone()],
         files: HdrMetadataFiles::from([("other.json".into(), Ok(json))]),
+        ..PlanContext::default()
     };
     for encode in [x265(18), svt_av1(30)] {
         let codec = encode.codec;

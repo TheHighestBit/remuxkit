@@ -8,6 +8,7 @@ pub(crate) const APP: &str = concat!("remuxkit ", env!("CARGO_PKG_VERSION"));
 
 pub mod backends;
 pub mod changes;
+pub mod chapter_file;
 pub mod cover;
 pub(crate) mod dovi;
 pub mod error;

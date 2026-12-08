@@ -82,10 +82,11 @@ fn in_place_edits(spec: &RemuxSpec, context: &PlanContext) -> InPlaceEdits {
         title: title_edit(&changes),
         tracks: tracks.into_iter().map(|(_, edit)| edit).collect(),
         attachments,
-        chapters: match spec.chapters.of_output(&input.chapters) {
+        chapters: match (spec.chapters).of_output(&input.chapters, &context.chapter_files) {
             OutputChapters::OfInput => ChapterEdit::Keep,
             OutputChapters::None => ChapterEdit::Drop,
             OutputChapters::Rows(rows) => ChapterEdit::List(rows.to_vec()),
+            OutputChapters::OfFile(file) => ChapterEdit::Element(file.chapters.clone()),
         },
     }
 }

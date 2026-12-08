@@ -285,8 +285,14 @@ struct RemuxOpts {
     title: Option<String>,
 
     /// Drop all chapters
-    #[arg(long)]
+    #[arg(long, conflicts_with = "chapters")]
     no_chapters: bool,
+
+    /// Take the output's chapters from a chapter file, in place of the
+    /// input's: a text of `CHAPTER01=00:00:00.000` and
+    /// `CHAPTER01NAME=A name` lines
+    #[arg(long, value_name = "FILE")]
+    chapters: Option<PathBuf>,
 
     /// Drop all attachments
     #[arg(long)]
@@ -1463,6 +1469,21 @@ mod tests {
     fn cli_definition_is_consistent() {
         use clap::CommandFactory as _;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn remux_takes_a_chapter_file_or_no_chapters_but_not_both() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+        let remux = ["remux", "in.mkv", "-o", "out.mkv"];
+
+        let with_file = parse(&[&remux[..], &["--chapters", "list.txt"]].concat());
+        let Ok(Cli::Remux { opts, .. }) = with_file else {
+            panic!("a chapter file is taken");
+        };
+        assert_eq!(opts.chapters, Some(PathBuf::from("list.txt")));
+        assert!(
+            parse(&[&remux[..], &["--chapters", "list.txt", "--no-chapters"]].concat()).is_err()
+        );
     }
 
     #[test]

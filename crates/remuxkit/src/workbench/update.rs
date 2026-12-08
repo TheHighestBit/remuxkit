@@ -53,7 +53,7 @@ pub fn update(
         other => other,
     };
 
-    let PlanContext { sources, files } = context;
+    let PlanContext { sources, files, .. } = context;
     let Edits {
         spec,
         parked,

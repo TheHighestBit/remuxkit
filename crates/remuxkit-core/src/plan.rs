@@ -2,13 +2,16 @@ use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::changes::{Change, changes};
+use crate::chapter_file::ChapterFiles;
 use crate::error::Error;
 use crate::estimate::{Estimate, estimate};
 use crate::job::{JobEvent, JobReport, Verification};
 use crate::ops::compile;
 use crate::ops::graph::anchor;
 use crate::probe::{self, MediaInfo};
-use crate::spec::{HdrMetadataFiles, RemuxSpec, SpecError, read_hdr_metadata_files};
+use crate::spec::{
+    HdrMetadataFiles, RemuxSpec, SpecError, read_chapter_files, read_hdr_metadata_files,
+};
 use crate::tools::Tools;
 use crate::warnings::{Warning, warnings};
 
@@ -20,10 +23,13 @@ pub struct PlanContext {
     pub sources: Vec<MediaInfo>,
     /// What each HDR metadata file the spec names holds
     pub files: HdrMetadataFiles,
+    /// What each chapter file the spec names holds
+    pub chapter_files: ChapterFiles,
 }
 
 impl PlanContext {
-    /// Every source of `spec` probed, and every metadata file it names read
+    /// Every source of `spec` probed, and every metadata file and chapter
+    /// file it names read
     pub async fn read(tools: &Tools, spec: &RemuxSpec) -> Result<PlanContext, Error> {
         let mut sources = Vec::new();
         for source in spec.sources() {
@@ -31,14 +37,18 @@ impl PlanContext {
         }
         // a read that panicked leaves its file unread, which `validate`
         // reports
-        let files = tokio::task::spawn_blocking({
+        let (files, chapter_files) = tokio::task::spawn_blocking({
             let spec = spec.clone();
-            move || read_hdr_metadata_files(&spec)
+            move || (read_hdr_metadata_files(&spec), read_chapter_files(&spec))
         })
         .await
         .unwrap_or_default();
 
-        Ok(PlanContext { sources, files })
+        Ok(PlanContext {
+            sources,
+            files,
+            chapter_files,
+        })
     }
 }
 

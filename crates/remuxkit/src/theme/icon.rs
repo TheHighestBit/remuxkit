@@ -45,7 +45,7 @@ pub fn verb(c: &Change) -> char {
         Change::Drop { .. }
         | Change::Chapters(ChapterChange::Dropped)
         | Change::DropAttachment { .. } => MINUS,
-        Change::Chapters(ChapterChange::Edited { .. }) => PENCIL,
+        Change::Chapters(ChapterChange::Edited { .. } | ChapterChange::OfFile { .. }) => PENCIL,
         Change::Add { .. } => PLUS,
         Change::Attach { .. } => PAPERCLIP,
         Change::Reorder => UP_DOWN,

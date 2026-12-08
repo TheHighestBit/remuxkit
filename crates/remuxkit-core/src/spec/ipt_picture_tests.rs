@@ -185,6 +185,7 @@ fn validated(spec: &RemuxSpec, probe: &MediaInfo) -> Result<(), Vec<SpecError>> 
     let context = PlanContext {
         sources: vec![probe.clone()],
         files: files(),
+        ..PlanContext::default()
     };
 
     spec.validate(&context)
@@ -196,6 +197,7 @@ fn loss_warnings(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Warning> {
     let context = PlanContext {
         sources: vec![probe.clone()],
         files: files(),
+        ..PlanContext::default()
     };
     let mut all = warnings(spec, &context);
     all.retain(|warning| {

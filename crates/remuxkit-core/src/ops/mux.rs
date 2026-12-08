@@ -833,7 +833,7 @@ pub(crate) fn add(
         webm: wants_webm(spec.target()),
         tracks,
         title: header_edits::title_edit(&changes(spec, context)),
-        chapters: muxed_chapters(spec, context.sources.first()),
+        chapters: muxed_chapters(spec, context),
         attached: attached.collect(),
         kept_attachments: spec.kept_attachments().collect(),
         most_held_bytes: MOST_HELD_BYTES,
@@ -846,15 +846,17 @@ pub(crate) fn add(
     });
 }
 
-/// What the mux of `spec` writes of chapters. `input` is the probe of the
-/// job's input
-fn muxed_chapters(spec: &RemuxSpec, input: Option<&MediaInfo>) -> MuxedChapters {
+/// What the mux of `spec` writes of chapters. A chapter file's chapters
+/// travel with the job as they were read
+fn muxed_chapters(spec: &RemuxSpec, context: &PlanContext) -> MuxedChapters {
     let none = SourceChapters::None;
+    let input = context.sources.first();
     let of_input = input.map_or(&none, |input| &input.chapters);
-    match spec.chapters.of_output(of_input) {
+    match (spec.chapters).of_output(of_input, &context.chapter_files) {
         OutputChapters::OfInput => MuxedChapters::Keep,
         OutputChapters::None => MuxedChapters::Drop,
         OutputChapters::Rows(rows) => MuxedChapters::List(rows.to_vec()),
+        OutputChapters::OfFile(file) => MuxedChapters::Element(file.chapters.clone()),
     }
 }
 
@@ -1711,6 +1713,30 @@ mod tests {
             muxed(ChapterPlan::List(edited.clone())),
             MuxedChapters::List(edited)
         );
+    }
+
+    /// A chapter file's chapters travel with the job as they were read,
+    /// the UIDs the read drew among them
+    #[test]
+    fn the_mux_writes_the_chapters_a_plans_chapter_file_states() {
+        let mut probe = matroska_info(vec![video(0), audio(1)]);
+        probe.chapters = numbered_chapters(2);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.chapters = ChapterPlan::File("list.txt".into());
+        let of_file = crate::testing::chapter_file(&[(0, "Start"), (90, "End")]);
+        let context = PlanContext {
+            chapter_files: [("list.txt".into(), Ok(of_file.clone()))].into(),
+            ..plan_context(&probe)
+        };
+
+        let graph = compile(&spec, &context, anchor(&spec)).unwrap();
+        let steps = graph.order().unwrap().into_iter();
+        let mut muxes = steps.filter_map(|ix| match &graph[ix].step {
+            Step::Mux(mux) => Some(mux.chapters.clone()),
+            _ => None,
+        });
+
+        assert_eq!(muxes.next(), Some(MuxedChapters::Element(of_file.chapters)));
     }
 
     /// Verify expects the UID the plan drew for a track, at the track's

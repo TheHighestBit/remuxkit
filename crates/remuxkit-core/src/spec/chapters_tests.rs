@@ -1,9 +1,12 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::chapters::{ChapterChange, ChapterPlan, ChapterRow, ListedChapters, OutputChapters};
 use super::{Destination, RemuxSpec, SpecError};
+use crate::chapter_file::{ChapterFile, ChapterFileError, ChapterFiles};
+use crate::plan::PlanContext;
 use crate::probe::{SourceChapter, SourceChapters};
-use crate::testing::{matroska_info, numbered_chapters, plan_context, video};
+use crate::testing::{chapter_file, matroska_info, numbered_chapters, plan_context, video};
 
 fn row(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> ChapterRow {
     ChapterRow {
@@ -50,7 +53,7 @@ fn edited(renamed: usize, moved: usize, added: usize, removed: usize) -> Option<
 }
 
 fn change_of(rows: Vec<ChapterRow>, input: &SourceChapters) -> Option<ChapterChange> {
-    ChapterPlan::List(rows).change(input)
+    ChapterPlan::List(rows).change(input, &ChapterFiles::new())
 }
 
 #[test]
@@ -58,10 +61,13 @@ fn a_list_that_states_the_inputs_own_chapters_changes_nothing() {
     let own = vec![row(71, 0, "One"), row(72, 60, "Two"), row(73, 120, "Three")];
     let plan = ChapterPlan::List(own.clone());
 
-    assert_eq!(plan.change(&of_matroska()), None);
-    assert_eq!(plan.of_output(&of_matroska()), OutputChapters::OfInput);
+    assert_eq!(plan.change(&of_matroska(), &ChapterFiles::new()), None);
     assert_eq!(
-        plan.listed_in_output(&of_matroska()),
+        plan.of_output(&of_matroska(), &ChapterFiles::new()),
+        OutputChapters::OfInput
+    );
+    assert_eq!(
+        plan.listed_in_output(&of_matroska(), &ChapterFiles::new()),
         ListedChapters::of(&of_matroska())
     );
 
@@ -164,13 +170,28 @@ fn a_list_over_chapters_that_are_no_plain_list_adds_its_rows_and_removes_them_al
 #[test]
 fn a_drop_and_an_empty_list_change_only_an_input_that_has_chapters() {
     for plan in [ChapterPlan::Drop, ChapterPlan::List(Vec::new())] {
-        assert_eq!(plan.change(&of_matroska()), Some(ChapterChange::Dropped));
-        assert_eq!(plan.change(&SourceChapters::None), None);
-        assert_eq!(plan.of_output(&of_matroska()), OutputChapters::None);
-        assert_eq!(plan.listed_in_output(&of_matroska()), ListedChapters::None);
+        assert_eq!(
+            plan.change(&of_matroska(), &ChapterFiles::new()),
+            Some(ChapterChange::Dropped)
+        );
+        assert_eq!(
+            plan.change(&SourceChapters::None, &ChapterFiles::new()),
+            None
+        );
+        assert_eq!(
+            plan.of_output(&of_matroska(), &ChapterFiles::new()),
+            OutputChapters::None
+        );
+        assert_eq!(
+            plan.listed_in_output(&of_matroska(), &ChapterFiles::new()),
+            ListedChapters::None
+        );
     }
 
-    assert_eq!(ChapterPlan::Keep.change(&of_matroska()), None);
+    assert_eq!(
+        ChapterPlan::Keep.change(&of_matroska(), &ChapterFiles::new()),
+        None
+    );
 }
 
 /// A file may hold its chapters out of the order of their times. A list
@@ -182,10 +203,13 @@ fn a_list_of_chapters_the_input_holds_out_of_time_order_changes_their_order() {
     let rows = vec![row(72, 60, "Two"), row(71, 0, "One")];
     let plan = ChapterPlan::List(rows);
 
-    assert_eq!(plan.change(&input), edited(0, 0, 0, 0));
+    assert_eq!(
+        plan.change(&input, &ChapterFiles::new()),
+        edited(0, 0, 0, 0)
+    );
     let in_time = vec![(0, "One".to_owned()), (60_000_000_000, "Two".to_owned())];
     assert_eq!(
-        plan.listed_in_output(&input),
+        plan.listed_in_output(&input, &ChapterFiles::new()),
         ListedChapters::Plain(in_time)
     );
 }
@@ -205,15 +229,16 @@ fn the_output_lists_the_rows_in_the_order_of_their_times_and_rows_at_one_time_in
         (60_000_000_000, "Second at a minute".to_owned()),
     ];
     assert_eq!(
-        plan.listed_in_output(&of_matroska()),
+        plan.listed_in_output(&of_matroska(), &ChapterFiles::new()),
         ListedChapters::Plain(listed)
     );
 }
 
 #[test]
 fn a_row_the_input_cannot_take_is_a_problem_of_the_list() {
-    let problems =
-        |rows: Vec<ChapterRow>, input: &SourceChapters| ChapterPlan::List(rows).problems(input);
+    let problems = |rows: Vec<ChapterRow>, input: &SourceChapters| {
+        ChapterPlan::List(rows).problems(input, &ChapterFiles::new())
+    };
 
     let unknown = problems(vec![row(99, 0, "")], &of_matroska());
     assert_eq!(unknown, [SpecError::UnknownChapter { uid: 99 }]);
@@ -247,7 +272,10 @@ fn a_row_the_input_cannot_take_is_a_problem_of_the_list() {
 
     let fine = vec![row(71, 0, "One"), row(None, 5, "New")];
     assert_eq!(problems(fine, &of_matroska()), []);
-    assert_eq!(ChapterPlan::Drop.problems(&of_matroska()), []);
+    assert_eq!(
+        ChapterPlan::Drop.problems(&of_matroska(), &ChapterFiles::new()),
+        []
+    );
 }
 
 /// The rows are held against the chapters of the job's input when its spec
@@ -266,6 +294,99 @@ fn a_spec_with_a_list_the_input_cannot_take_is_refused() {
 
     spec.chapters = ChapterPlan::List(vec![row(1, 0, "One"), row(None, 5, "New")]);
     assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+}
+
+/// What a read gave of the chapter file `list.txt`
+fn files_with(read: Result<ChapterFile, ChapterFileError>) -> ChapterFiles {
+    [(PathBuf::from("list.txt"), read)].into()
+}
+
+/// The input's chapters give the output nothing, whatever they are
+#[test]
+fn a_chapter_files_chapters_are_the_outputs_and_none_of_the_inputs() {
+    let plan = ChapterPlan::File("list.txt".into());
+    let file = chapter_file(&[(0, "Start"), (90, "")]);
+    let files = files_with(Ok(file.clone()));
+
+    for input in [of_matroska(), SourceChapters::None] {
+        assert_eq!(
+            plan.of_output(&input, &files),
+            OutputChapters::OfFile(&file)
+        );
+        let listed = vec![(0, "Start".to_owned()), (90_000_000_000, String::new())];
+        assert_eq!(
+            plan.listed_in_output(&input, &files),
+            ListedChapters::Plain(listed)
+        );
+        let change = ChapterChange::OfFile {
+            path: "list.txt".into(),
+            chapters: Some(2),
+        };
+        assert_eq!(plan.change(&input, &files), Some(change));
+        assert_eq!(plan.problems(&input, &files), []);
+    }
+}
+
+/// A file that does not read is refused when the spec is validated, with
+/// what its read said. So is a file that nothing read. Its change is
+/// listed all the same, without a count
+#[test]
+fn a_chapter_file_that_was_not_read_is_refused_and_still_listed_as_a_change() {
+    let mut probe = matroska_info(vec![video(0)]);
+    probe.chapters = numbered_chapters(2);
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+    spec.chapters = ChapterPlan::File("list.txt".into());
+    let context = |read: Option<Result<ChapterFile, ChapterFileError>>| PlanContext {
+        chapter_files: read.map(files_with).unwrap_or_default(),
+        ..plan_context(&probe)
+    };
+    let refused = |reason: String| {
+        Err(vec![SpecError::ChapterFileUnreadable {
+            path: "list.txt".into(),
+            reason,
+        }])
+    };
+
+    let unread = context(None);
+    assert_eq!(
+        spec.validate(&unread),
+        refused("the file was not read".to_owned())
+    );
+    let without_a_chapter = ChapterFileError::NoChapter;
+    assert_eq!(
+        spec.validate(&context(Some(Err(without_a_chapter.clone())))),
+        refused(without_a_chapter.to_string())
+    );
+
+    let files = &unread.chapter_files;
+    let change = ChapterChange::OfFile {
+        path: "list.txt".into(),
+        chapters: None,
+    };
+    assert_eq!(spec.chapters.change(&probe.chapters, files), Some(change));
+    assert_eq!(
+        spec.chapters.of_output(&probe.chapters, files),
+        OutputChapters::OfInput
+    );
+}
+
+/// An edit in place writes a chapter file's chapters, so a job with one
+/// needs no remux
+#[test]
+fn a_job_takes_a_chapter_file_that_was_read_into_a_new_file_and_in_place() {
+    let mut probe = matroska_info(vec![video(0)]);
+    probe.chapters = numbered_chapters(2);
+    let read = PlanContext {
+        chapter_files: files_with(Ok(chapter_file(&[(0, "Start")]))),
+        ..plan_context(&probe)
+    };
+
+    for destination in [Destination::new_file("out.mkv"), Destination::InPlace] {
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", destination);
+        spec.chapters = ChapterPlan::File("list.txt".into());
+
+        assert_eq!(spec.validate(&read), Ok(()));
+    }
 }
 
 /// An edit in place writes a list of chapters, so a job with one needs no

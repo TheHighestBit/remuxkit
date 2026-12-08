@@ -104,6 +104,9 @@ pub enum SpecError {
     )]
     ChapterNameHoldsZero { row: usize },
 
+    #[error("the chapter file `{}` cannot be used: {reason}", path.display())]
+    ChapterFileUnreadable { path: PathBuf, reason: String },
+
     #[error("`{}` is attached more than once", path.display())]
     DuplicateAttach { path: PathBuf },
 
@@ -775,6 +778,7 @@ impl RemuxSpec {
         let PlanContext {
             sources: probes,
             files,
+            chapter_files,
         } = context;
         let mut errors = Vec::new();
 
@@ -974,7 +978,7 @@ impl RemuxSpec {
             }
         }
 
-        errors.extend(self.chapters.problems(&probes[0].chapters));
+        errors.extend(self.chapters.problems(&probes[0].chapters, chapter_files));
 
         let output = match &self.destination {
             Destination::NewFile { path } => Some(path.as_path()),
@@ -4551,6 +4555,7 @@ mod tests {
         spec.validate(&PlanContext {
             sources: vec![probe.clone()],
             files: files.clone(),
+            ..PlanContext::default()
         })
     }
 
@@ -5132,6 +5137,7 @@ mod tests {
         let context = PlanContext {
             sources: vec![probe.clone()],
             files,
+            ..PlanContext::default()
         };
         assert_eq!(spec.validate(&context), Ok(()));
         // and they carry the transform on their own

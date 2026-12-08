@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 pub use muxkit::Edit;
 
+use crate::chapter_file::{self, ChapterFiles};
 use crate::ops::STAGING_SUFFIX;
 use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
@@ -67,6 +68,15 @@ pub fn read_hdr_metadata_files(spec: &RemuxSpec) -> HdrMetadataFiles {
 
     rpus.chain(jsons)
         .map(|(path, read)| (path.to_owned(), read))
+        .collect()
+}
+
+/// The chapter file `spec` names, read now
+pub fn read_chapter_files(spec: &RemuxSpec) -> ChapterFiles {
+    let named = spec.chapters.file().into_iter();
+
+    named
+        .map(|path| (path.to_owned(), chapter_file::read(path)))
         .collect()
 }
 

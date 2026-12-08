@@ -28,6 +28,7 @@ use fearless_simd::Level;
 use hdr10plus::metadata_json::MetadataJsonRoot;
 use hevc_parser::hevc::{NAL_CRA_NUT, NAL_SEI_PREFIX, NAL_VPS, NALUnit};
 
+use crate::chapter_file::ChapterFile;
 use crate::mp4::CarryEditRefusal;
 use crate::plan::PlanContext;
 use crate::probe::{
@@ -36,9 +37,7 @@ use crate::probe::{
     SourceChapter, SourceChapters, SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon,
     VideoTrack,
 };
-use crate::spec::{
-    HdrMetadataFiles, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
-};
+use crate::spec::{NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
 use crate::tools::{DecodeOn, LinkedTool, ToolProgram, Tools};
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
@@ -986,6 +985,21 @@ pub fn numbered_chapters(count: u64) -> SourceChapters {
     SourceChapters::Plain(chapters.collect())
 }
 
+/// What a read gives of a chapter file that states `chapters`, each by its
+/// start in seconds and its name
+pub fn chapter_file(chapters: &[(u64, &str)]) -> ChapterFile {
+    let row = |(secs, name): &(u64, &str)| muxkit::ChapterRow {
+        uid: None,
+        start: std::time::Duration::from_secs(*secs),
+        name: (*name).to_owned(),
+    };
+    let rows: Vec<muxkit::ChapterRow> = chapters.iter().map(row).collect();
+
+    ChapterFile {
+        chapters: muxkit::Chapters::of_rows(None, &rows).unwrap(),
+    }
+}
+
 pub fn info(tracks: Vec<Track>) -> MediaInfo {
     MediaInfo {
         chapters: SourceChapters::None,
@@ -1121,7 +1135,7 @@ pub fn give_tracks_numbers_and_uids(info: &mut MediaInfo) {
 pub fn plan_context(input: &MediaInfo) -> PlanContext {
     PlanContext {
         sources: vec![input.clone()],
-        files: HdrMetadataFiles::new(),
+        ..PlanContext::default()
     }
 }
 

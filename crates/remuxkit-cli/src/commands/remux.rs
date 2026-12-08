@@ -12,7 +12,7 @@ use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec::{
     AttachmentSelection, ChapterPlan, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
-    TrackSelection, attachment_name, read_hdr_metadata_files, same_path,
+    TrackSelection, attachment_name, read_chapter_files, read_hdr_metadata_files, same_path,
 };
 use remuxkit_core::tools::Tools;
 use remuxkit_core::warnings::Warning;
@@ -80,7 +80,11 @@ pub(super) async fn finish(
     // first RPU says which profile that is
     super::transform::resolve_named_targets(&mut spec, &sources, &files);
     let spec = &spec;
-    let context = PlanContext { files, sources };
+    let context = PlanContext {
+        chapter_files: read_chapter_files(spec),
+        files,
+        sources,
+    };
     let plan = plan(spec, &context);
     let th = Theme::detect();
     if dry_run {
@@ -317,6 +321,10 @@ fn build_spec(
     };
     if opts.no_chapters {
         spec.chapters = ChapterPlan::Drop;
+    }
+
+    if let Some(file) = &opts.chapters {
+        spec.chapters = ChapterPlan::File(file.clone());
     }
     for id in &opts.drop_attachments {
         anyhow::ensure!(
@@ -747,6 +755,7 @@ mod tests {
             names: Vec::new(),
             title: None,
             no_chapters: false,
+            chapters: None,
             no_attachments: false,
             drop_attachments: Vec::new(),
             attach: Vec::new(),

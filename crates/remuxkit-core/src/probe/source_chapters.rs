@@ -90,7 +90,7 @@ impl SourceChapters {
     }
 
     /// The chapters of a Matroska file whose Chapters have `shape`
-    pub(super) fn of_matroska(shape: Option<&ChapterShape>) -> SourceChapters {
+    pub(crate) fn of_matroska(shape: Option<&ChapterShape>) -> SourceChapters {
         match shape {
             None => SourceChapters::None,
             Some(ChapterShape::Plain(chapters)) => {

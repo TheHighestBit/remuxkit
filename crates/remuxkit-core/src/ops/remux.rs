@@ -57,6 +57,7 @@ pub(crate) fn verify(
     let PlanContext {
         sources: probes,
         files,
+        chapter_files,
     } = context;
     let mut out = Vec::new();
 
@@ -436,7 +437,7 @@ pub(crate) fn verify(
     }
 
     if let Some(input) = probes.first() {
-        out.extend(chapter_check::check(spec, input, output));
+        out.extend(chapter_check::check(spec, input, output, chapter_files));
         out.extend(attachments(spec, input, output));
     }
 

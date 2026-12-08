@@ -14,7 +14,8 @@ use crate::testing::{Element, cluster, ebml_header, matroska, simple_block, tag}
 
 /// A name that takes more bytes than the Chapters of `two_chapters`, so
 /// the Chapters that hold it do not fit over them
-const LONG_NAME: &str = "A name that takes more bytes than the Chapters it is written over, by far";
+pub(super) const LONG_NAME: &str =
+    "A name that takes more bytes than the Chapters it is written over, by far";
 
 fn row(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> ChapterRow {
     ChapterRow {
@@ -33,7 +34,7 @@ fn listed(rows: Vec<ChapterRow>) -> InPlaceEdits {
 
 /// The fields of a chapter `uid` that starts at `secs` seconds, and its
 /// ChapterDisplay with `name` in English
-fn chapter_fields(uid: u64, secs: u64, name: &str) -> (Vec<Element>, Vec<Element>) {
+pub(super) fn chapter_fields(uid: u64, secs: u64, name: &str) -> (Vec<Element>, Vec<Element>) {
     let fields = vec![
         Element::uint(id::CHAPTER_UID, uid),
         Element::uint(id::CHAPTER_TIME_START, secs * 1_000_000_000),
@@ -43,7 +44,7 @@ fn chapter_fields(uid: u64, secs: u64, name: &str) -> (Vec<Element>, Vec<Element
     (fields, display)
 }
 
-fn chapter(uid: u64, secs: u64, name: &str) -> Element {
+pub(super) fn chapter(uid: u64, secs: u64, name: &str) -> Element {
     let (mut fields, display) = chapter_fields(uid, secs, name);
     fields.push(Element::Master(id::CHAPTER_DISPLAY, display));
 
@@ -51,7 +52,7 @@ fn chapter(uid: u64, secs: u64, name: &str) -> Element {
 }
 
 /// Chapters of one edition, UID 7, with `chapters`
-fn chapters_of(chapters: Vec<Element>) -> Element {
+pub(super) fn chapters_of(chapters: Vec<Element>) -> Element {
     let mut edition = vec![Element::uint(id::EDITION_UID, 7)];
     edition.extend(chapters);
 
@@ -62,7 +63,7 @@ fn chapters_of(chapters: Vec<Element>) -> Element {
 }
 
 /// Chapter 8, "One" at 0, and chapter 9, "Two" at a minute
-fn two_chapters() -> Element {
+pub(super) fn two_chapters() -> Element {
     chapters_of(vec![chapter(8, 0, "One"), chapter(9, 60, "Two")])
 }
 
@@ -84,7 +85,7 @@ fn tags_of_all() -> Element {
     )
 }
 
-fn film() -> Vec<u8> {
+pub(super) fn film() -> Vec<u8> {
     listed_file(vec![
         info("A"),
         tracks(),
@@ -110,14 +111,14 @@ fn list_of(path: &Path) -> Vec<(u64, u64, String)> {
 }
 
 /// The list without its UIDs
-fn rows_of(path: &Path) -> Vec<(u64, String)> {
+pub(super) fn rows_of(path: &Path) -> Vec<(u64, String)> {
     let list = list_of(path).into_iter();
 
     list.map(|(_, secs, name)| (secs, name)).collect()
 }
 
 /// The data of the file's one element `id`
-fn data_of(path: &Path, id: Id) -> Vec<u8> {
+pub(super) fn data_of(path: &Path, id: Id) -> Vec<u8> {
     let layout = layout_of(path);
     let found: Vec<_> = layout.all(id).collect();
     let [element] = found[..] else {
@@ -129,7 +130,7 @@ fn data_of(path: &Path, id: Id) -> Vec<u8> {
 }
 
 /// The TITLE of each Tag of the file at `path`
-fn tag_titles(path: &Path) -> Vec<String> {
+pub(super) fn tag_titles(path: &Path) -> Vec<String> {
     let tags = data_of(path, id::TAGS);
     let mut titles = Vec::new();
     for tag in children(&tags).unwrap() {
@@ -149,7 +150,7 @@ fn tag_titles(path: &Path) -> Vec<String> {
 
 /// The count of the file's Chapters that a SeekHead lists, and of those
 /// that none lists
-fn chapters_listed_and_not(path: &Path) -> (usize, usize) {
+pub(super) fn chapters_listed_and_not(path: &Path) -> (usize, usize) {
     let layout = layout_of(path);
     let listed = layout.all(id::CHAPTERS).filter(|c| layout.is_listed(*c));
     let listed = listed.count();
@@ -160,7 +161,11 @@ fn chapters_listed_and_not(path: &Path) -> (usize, usize) {
 /// Stops the edit of `source` by `edits` after each of its writes in turn,
 /// from none of them to all. `at_stop` is given the file each stop left,
 /// and the count of the writes done
-fn at_each_stop(source: &[u8], edits: &InPlaceEdits, mut at_stop: impl FnMut(&Path, usize)) {
+pub(super) fn at_each_stop(
+    source: &[u8],
+    edits: &InPlaceEdits,
+    mut at_stop: impl FnMut(&Path, usize),
+) {
     let dir = tempfile::tempdir().unwrap();
     let path = written(dir.path(), source);
     let plan = plan(&path, edits, test_media_type).unwrap();
@@ -170,14 +175,14 @@ fn at_each_stop(source: &[u8], edits: &InPlaceEdits, mut at_stop: impl FnMut(&Pa
     }
 }
 
-fn times_and_names(rows: &[(u64, &str)]) -> Vec<(u64, String)> {
+pub(super) fn times_and_names(rows: &[(u64, &str)]) -> Vec<(u64, String)> {
     let rows = rows.iter();
 
     rows.map(|(secs, name)| (*secs, (*name).to_owned()))
         .collect()
 }
 
-fn doc_type_version(path: &Path) -> u64 {
+pub(super) fn doc_type_version(path: &Path) -> u64 {
     let bytes = std::fs::read(path).unwrap();
     let ebml = Header::parse(&bytes).unwrap();
     let fields = children(&bytes[ebml.len()..][..ebml.size.unwrap() as usize]).unwrap();
@@ -462,7 +467,7 @@ fn checked_chapters(wrong: &[Id]) -> Element {
     master(id::CHAPTERS, wrong_in(id::CHAPTERS), vec![edition])
 }
 
-fn checked_film(wrong: &[Id]) -> Vec<u8> {
+pub(super) fn checked_film(wrong: &[Id]) -> Vec<u8> {
     listed_file(vec![
         info("A"),
         tracks(),

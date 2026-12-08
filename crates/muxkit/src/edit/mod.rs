@@ -16,6 +16,8 @@ mod writes;
 #[cfg(test)]
 mod appending_tests;
 #[cfg(test)]
+mod chapter_element_tests;
+#[cfg(test)]
 mod chapter_list_tests;
 #[cfg(test)]
 mod edit_tests;
@@ -38,7 +40,7 @@ use std::path::Path;
 
 use super::id::{self, Id};
 use super::layout::Layout;
-use super::{AddedAttachment, ChapterRow, Edit, EntryEdits, Error, MediaTypeOf};
+use super::{AddedAttachment, ChapterRow, Chapters, Edit, EntryEdits, Error, MediaTypeOf};
 
 /// What an edit in place changes in a Matroska file
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,6 +79,18 @@ pub enum ChapterEdit {
     /// Fails for a file whose Chapters only the search of its end found,
     /// where no SeekHead lists others. An edit writes no such element
     List(Vec<ChapterRow>),
+    /// These Chapters, in place of every Chapters of the file. Nothing of
+    /// the file's chapters stays. The Tags keep the targets of the
+    /// chapters and the editions the new ones hold. Chapters without an
+    /// edition are `Drop`.
+    ///
+    /// Chapters with the data of the file's one Chapters leave that
+    /// element as it is. Where the file's Chapters start with a CRC-32,
+    /// the new ones start with the CRC-32 of their own data. The
+    /// DocTypeVersion is raised to 4 where they add a ChapLanguageBCP47
+    /// to a chapter. Fails as `List` does for Chapters that only the
+    /// search of the file's end found
+    Element(Chapters),
 }
 
 impl InPlaceEdits {
@@ -96,7 +110,12 @@ impl InPlaceEdits {
             ids.push(id::ATTACHMENTS);
         }
 
-        if matches!(&self.chapters, ChapterEdit::List(rows) if !rows.is_empty()) {
+        let writes_chapters = match &self.chapters {
+            ChapterEdit::Keep | ChapterEdit::Drop => false,
+            ChapterEdit::List(rows) => !rows.is_empty(),
+            ChapterEdit::Element(chapters) => !chapters.is_empty(),
+        };
+        if writes_chapters {
             ids.push(id::CHAPTERS);
         }
 

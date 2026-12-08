@@ -467,7 +467,7 @@ pub(super) fn start<'a, 'w, 'p>(
     // chapters that do not read whole are left out, and so is each tag
     // that does not, as the reader leaves out what it cannot read beside
     // the clusters
-    let reads_chapters = job.chapters != MuxedChapters::Drop;
+    let reads_chapters = matches!(job.chapters, MuxedChapters::Keep | MuxedChapters::List(_));
     let of_movie = match movie.filter(|_| reads_chapters) {
         Some(movie) => {
             let mut file = BufReader::new(File::open(job.input())?);
@@ -499,6 +499,10 @@ pub(super) fn start<'a, 'w, 'p>(
                 of_input
             }
         },
+        MuxedChapters::Element(chapters) => {
+            tagged = Some(ChapterUids::default());
+            Some(chapters.clone())
+        }
     };
     if let Some(mut chapters) = chapters {
         let mut edit = || {

@@ -8,7 +8,7 @@ use crate::ops::graph::{Graph, anchor};
 use crate::ops::{self, StepContext, compile};
 use crate::plan::PlanContext;
 use crate::probe::{self, MediaInfo};
-use crate::spec::{Destination, HdrMetadataFiles, RemuxSpec, SpecError, muxer_refusal, same_path};
+use crate::spec::{Destination, RemuxSpec, SpecError, muxer_refusal, same_path};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -327,7 +327,7 @@ async fn drive(
         Some((graph, input)) => {
             let context = PlanContext {
                 sources: vec![input],
-                files: HdrMetadataFiles::new(),
+                ..PlanContext::default()
             };
             (Some(graph), context)
         }

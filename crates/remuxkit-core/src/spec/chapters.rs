@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::path::{Path, PathBuf};
 
 pub use muxkit::ChapterRow;
 
 use super::SpecError;
+use crate::chapter_file::{ChapterFile, ChapterFiles};
 use crate::probe::{SourceChapter, SourceChapters};
 
 /// What a job's output holds of chapters
@@ -18,6 +20,9 @@ pub enum ChapterPlan {
     /// row with the UID of a chapter of the input is that chapter, and
     /// keeps what else it holds. A row without a UID is a new chapter
     List(Vec<ChapterRow>),
+    /// What this chapter file states, and nothing of the input's. A
+    /// `PlanContext` holds what was read of the file
+    File(PathBuf),
 }
 
 /// What a job makes of its input's chapters
@@ -33,6 +38,13 @@ pub enum ChapterChange {
         added: usize,
         removed: usize,
     },
+    /// The chapters of a chapter file in place of the input's
+    OfFile {
+        path: PathBuf,
+        /// How many chapters the file states. `None` for a file that was
+        /// not read
+        chapters: Option<u64>,
+    },
 }
 
 /// What a job's output holds of chapters
@@ -44,6 +56,8 @@ pub enum OutputChapters<'p> {
     /// These rows in the order of their times, in place of the input's
     /// chapters. There is at least one
     Rows(&'p [ChapterRow]),
+    /// What this chapter file states, and nothing of the input's
+    OfFile(&'p ChapterFile),
 }
 
 /// The chapters of a file as a probe lists them, without their UIDs. A
@@ -83,24 +97,52 @@ impl ListedChapters {
 }
 
 impl ChapterPlan {
+    /// The chapter file the plan names
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            ChapterPlan::File(path) => Some(path),
+            ChapterPlan::Keep | ChapterPlan::Drop | ChapterPlan::List(_) => None,
+        }
+    }
+
     /// What the output holds of chapters where the job's input holds
-    /// `input`. A list without a row is none. A list that states the
-    /// input's own chapters is the input's as they are
-    pub fn of_output(&self, input: &SourceChapters) -> OutputChapters<'_> {
+    /// `input`, and `files` hold what was read of the plan's chapter file.
+    /// A list without a row is none. A list that states the input's own
+    /// chapters is the input's as they are. So is a chapter file that was
+    /// not read, which validation refuses
+    pub fn of_output<'p>(
+        &'p self,
+        input: &SourceChapters,
+        files: &'p ChapterFiles,
+    ) -> OutputChapters<'p> {
         match self {
             ChapterPlan::Keep => OutputChapters::OfInput,
             ChapterPlan::Drop => OutputChapters::None,
             ChapterPlan::List(rows) if rows.is_empty() => OutputChapters::None,
             ChapterPlan::List(rows) if states_the_list_of(rows, input) => OutputChapters::OfInput,
             ChapterPlan::List(rows) => OutputChapters::Rows(rows),
+            ChapterPlan::File(path) => match files.get(path) {
+                Some(Ok(file)) => OutputChapters::OfFile(file),
+                Some(Err(_)) | None => OutputChapters::OfInput,
+            },
         }
     }
 
     /// What the plan changes of the chapters of `input`, the job's input.
-    /// `None` where the output holds them as they are
-    pub fn change(&self, input: &SourceChapters) -> Option<ChapterChange> {
-        match self.of_output(input) {
-            OutputChapters::OfInput => None,
+    /// `None` where the output holds them as they are. A chapter file is
+    /// a change though it was not read
+    pub fn change(&self, input: &SourceChapters, files: &ChapterFiles) -> Option<ChapterChange> {
+        if let ChapterPlan::File(path) = self {
+            let read = files.get(path).and_then(|read| read.as_ref().ok());
+
+            return Some(ChapterChange::OfFile {
+                path: path.clone(),
+                chapters: read.map(|file| file.listed().count()),
+            });
+        }
+
+        match self.of_output(input, files) {
+            OutputChapters::OfInput | OutputChapters::OfFile(_) => None,
             OutputChapters::None => {
                 (*input != SourceChapters::None).then_some(ChapterChange::Dropped)
             }
@@ -110,22 +152,41 @@ impl ChapterPlan {
 
     /// What a probe lists of the output's chapters where the job's input
     /// holds `input`
-    pub(crate) fn listed_in_output(&self, input: &SourceChapters) -> ListedChapters {
-        match self.of_output(input) {
+    pub(crate) fn listed_in_output(
+        &self,
+        input: &SourceChapters,
+        files: &ChapterFiles,
+    ) -> ListedChapters {
+        match self.of_output(input, files) {
             OutputChapters::OfInput => ListedChapters::of(input),
             OutputChapters::None => ListedChapters::None,
             OutputChapters::Rows(rows) => {
                 let rows = in_time(rows).into_iter();
                 ListedChapters::Plain(rows.map(|row| (nanos(row), row.name.clone())).collect())
             }
+            OutputChapters::OfFile(file) => ListedChapters::of(&file.listed()),
         }
     }
 
-    /// Why the plan cannot be written over the chapters of `input`, the
-    /// job's input
-    pub(super) fn problems(&self, input: &SourceChapters) -> Vec<SpecError> {
-        let ChapterPlan::List(rows) = self else {
-            return Vec::new();
+    /// Why the plan cannot be written: rows that the chapters of `input`,
+    /// the job's input, cannot take, and a chapter file that `files` do
+    /// not hold as read
+    pub(super) fn problems(&self, input: &SourceChapters, files: &ChapterFiles) -> Vec<SpecError> {
+        let rows = match self {
+            ChapterPlan::Keep | ChapterPlan::Drop => return Vec::new(),
+            ChapterPlan::List(rows) => rows,
+            ChapterPlan::File(path) => {
+                let reason = match files.get(path) {
+                    Some(Ok(_)) => return Vec::new(),
+                    Some(Err(error)) => error.to_string(),
+                    None => "the file was not read".to_owned(),
+                };
+
+                return vec![SpecError::ChapterFileUnreadable {
+                    path: path.clone(),
+                    reason,
+                }];
+            }
         };
         let of_input: &[SourceChapter] = match input {
             SourceChapters::Plain(list) => list,

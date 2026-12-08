@@ -487,6 +487,42 @@ async fn in_place_list_of_chapters_round_trips_through_verification() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A job takes its output's chapters from a chapter file, into a new file
+/// and then in place, and its verification holds each output to what the
+/// file states
+#[tokio::test]
+async fn chapters_of_a_chapter_file_round_trip_through_verification() {
+    let tools = verified_tools().await;
+    let dir = test_dir("chapter-file");
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let list = dir.join("list.txt");
+    let two = "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Start\n\
+               CHAPTER02=00:00:01.500\nCHAPTER02NAME=Middle\n";
+    std::fs::write(&list, two).unwrap();
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    spec.chapters = ChapterPlan::File(list.clone());
+    apply(&tools, &spec).await;
+
+    let muxed = probe::probe_with(&tools, &output).await.unwrap();
+    assert_eq!(
+        chapter_times_and_names(&muxed),
+        [(0, "Start"), (1500, "Middle")]
+    );
+
+    std::fs::write(&list, "CHAPTER01=00:00:00.500\nCHAPTER01NAME=Only\n").unwrap();
+    let mut spec = RemuxSpec::keeping_all_to(&muxed, output.clone(), Destination::InPlace);
+    spec.chapters = ChapterPlan::File(list);
+    apply(&tools, &spec).await;
+
+    let edited = probe::probe_with(&tools, &output).await.unwrap();
+    assert_eq!(chapter_times_and_names(&edited), [(500, "Only")]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn in_place_attachment_swap_round_trips() {
     let tools = verified_tools().await;

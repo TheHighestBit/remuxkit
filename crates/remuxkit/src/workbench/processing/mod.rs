@@ -763,7 +763,7 @@ pub fn processing<'a>(
     encode_on: EncodeOnFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let PlanContext { sources, files } = context;
+    let PlanContext { sources, files, .. } = context;
     let spec = &edits.spec;
     let tracks = pane.scope.tracks(spec);
     let (subject, name, kind, offered) = match pane.scope {
@@ -1756,7 +1756,7 @@ mod tests {
         });
         let context = PlanContext {
             sources: vec![probe.clone()],
-            files: HdrMetadataFiles::new(),
+            ..PlanContext::default()
         };
         let lines = changes(&spec, &context);
         let line = lines.into_iter().find(|line| {
@@ -2232,6 +2232,7 @@ mod tests {
         let context = PlanContext {
             sources: vec![probe.clone()],
             files: none,
+            ..PlanContext::default()
         };
         assert_eq!(spec.validate(&context), Ok(()));
     }
@@ -2606,6 +2607,7 @@ mod tests {
         let context = PlanContext {
             sources: vec![probe.clone()],
             files: none,
+            ..PlanContext::default()
         };
         assert_eq!(spec.validate(&context), Ok(()));
     }
@@ -2930,6 +2932,7 @@ mod tests {
         let context = PlanContext {
             sources: vec![ivf.clone()],
             files: files.clone(),
+            ..PlanContext::default()
         };
         for edits in edits {
             let video = applied(&ivf, &files, &edits);

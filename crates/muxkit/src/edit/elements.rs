@@ -14,7 +14,7 @@ use super::super::identify::read_fields_of_each;
 use super::super::layout::{Layout, Placed, passed_over, read_placed};
 use super::super::tags::{TagEdits, Tags};
 use super::super::{Edit, Error, TrackFlag};
-use super::chapter_elements::{chapters_dropped, chapters_listed};
+use super::chapter_elements::{chapters_dropped, chapters_listed, chapters_replaced};
 use super::writes::{Piece, Write, in_one_block};
 use super::{AttachmentChanges, ChapterEdit, InPlaceEdits, TrackEdit, refused};
 
@@ -149,25 +149,26 @@ pub(super) fn changes<R: Read + Seek>(
         deleted = uids;
     }
 
-    // the editions and the chapters whose tags stay. `None` leaves every
-    // tag of a chapter as it is
-    let kept_chapters = match &edits.chapters {
+    let chapters = match &edits.chapters {
         ChapterEdit::Keep => None,
-        ChapterEdit::List(rows) if !rows.is_empty() => {
-            let listed = chapters_listed(input, layout, rows)?;
-            if listed.adds_bcp47 && !tracks_are_newer {
-                changes.in_place.extend(doc_type_version(input, layout)?);
-            }
-
-            changes.replacements.extend(listed.replacement);
-            Some(listed.uids)
+        ChapterEdit::List(rows) if !rows.is_empty() => Some(chapters_listed(input, layout, rows)?),
+        ChapterEdit::Element(chapters) if !chapters.is_empty() => {
+            Some(chapters_replaced(input, layout, chapters)?)
         }
-        ChapterEdit::Drop | ChapterEdit::List(_) => {
-            changes.replacements.extend(chapters_dropped(layout));
-            Some(ChapterUids::default())
+        ChapterEdit::Drop | ChapterEdit::List(_) | ChapterEdit::Element(_) => {
+            Some(chapters_dropped(layout))
         }
     };
+    if chapters.as_ref().is_some_and(|new| new.adds_bcp47) && !tracks_are_newer {
+        changes.in_place.extend(doc_type_version(input, layout)?);
+    }
 
+    // the editions and the chapters whose tags stay. `None` leaves every
+    // tag of a chapter as it is
+    let kept_chapters = chapters.map(|new| {
+        changes.replacements.extend(new.replacement);
+        new.uids
+    });
     let tags = tags_without(input, layout, kept_chapters.as_ref(), &deleted)?;
     changes.replacements.extend(tags);
 
