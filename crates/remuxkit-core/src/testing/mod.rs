@@ -401,7 +401,7 @@ fn muxed_by_remuxkit(
 ) {
     use std::sync::atomic::AtomicBool;
 
-    use crate::mux::{Mux, MuxedTrack, mux};
+    use crate::mux::{Mux, MuxedChapters, MuxedTrack, mux};
     use crate::spec::{Edit, TrackSync};
 
     let kept = |(place, &(source, number, shift_ms)): (usize, &(usize, u64, i64))| MuxedTrack {
@@ -425,7 +425,7 @@ fn muxed_by_remuxkit(
         webm: false,
         tracks: tracks.iter().enumerate().map(kept).collect(),
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

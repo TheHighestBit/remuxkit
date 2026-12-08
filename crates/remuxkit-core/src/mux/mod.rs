@@ -289,7 +289,7 @@ use self::hevc_stream::open_bare_hevc;
 pub(crate) use self::hevc_stream::{BareHevc, UNTIMED_FRAME_NANOS};
 use self::ivf_source::IvfTrack;
 pub(crate) use self::ivf_source::{IvfFile, VpxIvfFile, ivf_frame_follows, ivf_frame_nanos};
-pub(crate) use self::job::{Mux, MuxError, MuxWork, MuxedTrack, Source};
+pub(crate) use self::job::{Mux, MuxError, MuxWork, MuxedChapters, MuxedTrack, Source};
 use self::merge::merge;
 #[cfg(test)]
 pub(crate) use self::mp4::mp4_move;

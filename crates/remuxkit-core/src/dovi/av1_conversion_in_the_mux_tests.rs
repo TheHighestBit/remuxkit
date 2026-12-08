@@ -14,7 +14,7 @@ use super::{
     Conversion, NalBuf, StreamFormat, TemporalUnitBuf, decoder_model_warning, from_hdr10plus_sei,
     rpu_info,
 };
-use crate::mux::{Mux, MuxedTrack, Source, mux};
+use crate::mux::{Mux, MuxedChapters, MuxedTrack, Source, mux};
 use crate::spec::{ActiveArea, DolbyVision, DvTarget, Edit};
 use crate::testing::av1::{
     DynamicMetadataObu, av1_units, hdr10plus_obu, matroska_av1, matroska_av1_codec_private,
@@ -112,7 +112,7 @@ fn converted_by_the_mux(
         webm: false,
         tracks: tracks.iter().map(kept).collect(),
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

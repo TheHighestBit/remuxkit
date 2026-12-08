@@ -13,7 +13,7 @@ use muxkit::EntryEdits;
 use super::ivf_source::{IvfFile, IvfTrack};
 use super::one_track::OneTrackFile;
 use super::tests::{output, run};
-use super::{Mux, MuxError, MuxedTrack, Source};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source};
 use crate::dovi::{TemporalUnitBuf, ivf_file_header};
 use crate::fel::frame_times::write_frame_times;
 use crate::spec::Edit;
@@ -237,7 +237,7 @@ fn the_mux_writes_the_listed_times_and_the_frame_ahead_of_a_gap_lasts_its_gap() 
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

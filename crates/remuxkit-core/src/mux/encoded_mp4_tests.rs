@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use super::encode::Encoding;
 use super::encoded_tests::{packets, picture_run, sound_run, ultrafast};
-use super::{Mux, MuxError, MuxedTrack, Source, mux};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::backends::ffmpeg::fed_encode::EncodeRun;
 use crate::dovi::{Carry, StreamFormat, extract_metadata, plain_carry, write_real_source};
 use crate::spec::{AudioCodec, Edit};
@@ -189,7 +189,7 @@ pub(super) fn plain_job(file: &Path, number: u64, output: &Path) -> Mux {
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

@@ -15,7 +15,9 @@ use super::reading::{Given, ReadBy, Reader, Reading, fed_by, reader_of};
 use super::sync::{SyncedPackets, stretched_nanos};
 use super::tap::Tap;
 use super::written::vpx_codec;
-use super::{How, Input, Mux, MuxError, MuxedTrack, T35_BLOCK_ADD_ID, Written, of_source};
+use super::{
+    How, Input, Mux, MuxError, MuxedChapters, MuxedTrack, T35_BLOCK_ADD_ID, Written, of_source,
+};
 use crate::extract::subtitle_blocks_counted;
 use crate::probe::TrackKind;
 use crate::spec::Edit;
@@ -462,7 +464,8 @@ pub(super) fn start<'a, 'w, 'p>(
     // chapters that do not read whole are left out, and so is each tag
     // that does not, as the reader leaves out what it cannot read beside
     // the clusters
-    let of_movie = match movie.filter(|_| job.keep_chapters) {
+    let keeps_chapters = job.chapters == MuxedChapters::Keep;
+    let of_movie = match movie.filter(|_| keeps_chapters) {
         Some(movie) => {
             let mut file = BufReader::new(File::open(job.input())?);
             mp4::chapters_of(&movie.chapters(&mut file)?)?
@@ -471,7 +474,7 @@ pub(super) fn start<'a, 'w, 'p>(
     };
     let of_file = input.as_deref().and_then(MatroskaFile::chapters);
     let of_file = of_file.or(chapters_of_pipe.as_ref());
-    let chapters = of_file.filter(|_| job.keep_chapters).cloned().or(of_movie);
+    let chapters = of_file.filter(|_| keeps_chapters).cloned().or(of_movie);
     if let Some(mut chapters) = chapters {
         let mut edit = || {
             chapters.retain_tracks(&kept_uids)?;
@@ -501,7 +504,7 @@ pub(super) fn start<'a, 'w, 'p>(
     for tag in children(tags).unwrap_or_default() {
         let edited = Tags::from_source(tag.bytes).and_then(|mut tag| {
             tag.retain_tracks(&kept_uids)?;
-            if !job.keep_chapters {
+            if !keeps_chapters {
                 tag.remove_chapter_targets()?;
             }
             tag.retain_attachments(&kept_files)?;

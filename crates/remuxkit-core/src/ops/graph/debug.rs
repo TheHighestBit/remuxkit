@@ -11,7 +11,7 @@ use crate::extract::SourceContainer;
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
-use crate::mux::{BakedStream, Baking, Mux, Source};
+use crate::mux::{BakedStream, Baking, Mux, MuxedChapters, Source};
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, TrackRef, VideoCodec};
@@ -446,7 +446,7 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
         Edit::Clear => lines.push("title removed".to_owned()),
         Edit::Keep => {}
     }
-    if !mux.keep_chapters {
+    if mux.chapters == MuxedChapters::Drop {
         lines.push("no chapters".to_owned());
     }
 

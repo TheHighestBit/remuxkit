@@ -12,7 +12,7 @@ use muxkit::ebml::{children, read_uint};
 use muxkit::{DocType, id};
 
 use super::tests::{comments, film, output, run};
-use super::{Mux, MuxError, MuxedTrack, Source, mux};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
     self, Mp4Edit, Mp4File, Mp4Run, Mp4Sample, Mp4Track, dops, esds, hvcc, mp4_box, mp4_full_box,
@@ -94,7 +94,7 @@ fn job(dir: &Path, file: &[u8], tracks: &[u64]) -> Mux {
         webm: false,
         tracks: kept.map(|(id, uid)| kept_of(0, *id, uid)).collect(),
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,
@@ -728,7 +728,7 @@ fn an_mp4_input_gives_the_output_its_title_its_chapters_and_its_comment() {
 
     // the plan's edits stand over the file's own
     job.title = Edit::Set("Another".to_owned());
-    job.keep_chapters = false;
+    job.chapters = MuxedChapters::Drop;
     job.tracks[1].entry.name = Edit::Clear;
     assert_eq!(run(&job).unwrap(), Vec::<String>::new());
     let written = output(&job);

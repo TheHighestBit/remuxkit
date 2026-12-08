@@ -16,7 +16,7 @@ use muxkit::{EntryEdits, MatroskaFile, TrackEntry, id};
 
 use super::encode::Encoding;
 use super::tests::{self, compressed};
-use super::{Mux, MuxError, MuxedTrack, Source, mux};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::backends::ffmpeg::fed_encode::{EncodeRun, StepCoders};
 use crate::backends::ffmpeg::{
     EncodeInput, EncodeOutput, EncodedTrack, HardwareDecoder, StepDecoder, encode_args,
@@ -212,7 +212,7 @@ pub(super) fn job(dir: &Path, sources: Vec<Source>, tracks: Vec<MuxedTrack>) -> 
         webm: false,
         tracks,
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

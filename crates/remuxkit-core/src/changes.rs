@@ -11,11 +11,11 @@ use crate::probe::{
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
-    HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoEncode, VideoIntents, WrittenInto, attachment_name, bakes_fel, derived_baseline,
-    gains_record, has_hdr10plus, implied_dolby_vision, kbps_label, kept_values, output_codec,
-    quality_label, rpu_of_source, rpus_without_record, starting_rpu,
+    self, AudioEncode, AudioIntents, ChapterPlan, Destination, Edit, ExtractRef, Extraction,
+    Hdr10Plus, HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef,
+    TrackSelection, VideoEncode, VideoIntents, WrittenInto, attachment_name, bakes_fel,
+    derived_baseline, gains_record, has_hdr10plus, implied_dolby_vision, kbps_label, kept_values,
+    output_codec, quality_label, rpu_of_source, rpus_without_record, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -983,7 +983,7 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         out.push(Change::Reorder);
     }
 
-    if !spec.keep_chapters && input.chapters != SourceChapters::None {
+    if spec.chapters == ChapterPlan::Drop && input.chapters != SourceChapters::None {
         out.push(Change::DropChapters);
     }
 
@@ -1318,7 +1318,7 @@ mod tests {
         probe.attachments.push(att);
         let mut s = spec(&probe);
         s.select_tracks(&[0, 3, 1].map(TrackRef::input)).unwrap(); // drops 2, subtitle before audio
-        s.keep_chapters = false;
+        s.chapters = ChapterPlan::Drop;
         s.attachments.clear();
         assert_eq!(
             changes(&s, &plan_context(&probe)),
@@ -1342,7 +1342,7 @@ mod tests {
         let mut probe = sample();
         probe.chapters = numbered_chapters(3);
         let mut s = spec(&probe);
-        s.keep_chapters = false;
+        s.chapters = ChapterPlan::Drop;
         s.attachments.clear();
         assert_eq!(
             changes(&s, &plan_context(&probe)),
@@ -1352,7 +1352,7 @@ mod tests {
         // a file without chapters has none to drop
         let probe = sample();
         let mut s = spec(&probe);
-        s.keep_chapters = false;
+        s.chapters = ChapterPlan::Drop;
         assert_eq!(changes(&s, &plan_context(&probe)), Vec::new());
     }
 

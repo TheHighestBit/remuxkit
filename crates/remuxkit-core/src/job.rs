@@ -598,7 +598,7 @@ mod tests {
     use super::*;
     use crate::ops::graph::Node;
     use crate::ops::{Step, extract, remux};
-    use crate::spec::{Edit, Extraction, TrackRef};
+    use crate::spec::{ChapterPlan, Edit, Extraction, TrackRef};
     use crate::tools::ToolProgram;
 
     /// A driver over injected steps, skipping probe + validate + compile;
@@ -683,7 +683,7 @@ mod tests {
             replace: Vec::new(),
             title: Edit::Keep,
             tracks: Vec::new(),
-            keep_chapters: true,
+            chapters: ChapterPlan::Keep,
             attachments: Vec::new(),
             extracts: Vec::new(),
             transforms: Vec::new(),

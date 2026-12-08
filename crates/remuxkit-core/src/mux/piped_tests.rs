@@ -12,7 +12,7 @@ use super::piped::PipedFile;
 use super::piped_entry::as_the_output_takes_it;
 use super::remuxing::AskedOfPipe;
 use super::tests::{output, run};
-use super::{Mux, MuxError, MuxedTrack, PipedClock, Remuxing, Source, mux};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, PipedClock, Remuxing, Source, mux};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
     self, TS_AC3, TS_PRIVATE_STREAM_1, TS_TICKS_PER_SECOND, TsStream, TsUnit, ffmpeg_to_file,
@@ -114,7 +114,7 @@ pub(super) fn piped_job(path: PathBuf, moved_nanos: i64, streams: &[u64]) -> Mux
             .map(|(place, stream)| piped_track(place, *stream))
             .collect(),
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

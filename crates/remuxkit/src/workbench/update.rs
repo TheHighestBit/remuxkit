@@ -13,9 +13,9 @@ use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackTransform, VideoIntents, encode_allows_metadata_changes, kept_values,
-    same_path, webm_rules_out,
+    AttachmentSelection, ChapterPlan, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag,
+    TrackRef, TrackSelection, TrackTransform, VideoIntents, encode_allows_metadata_changes,
+    kept_values, same_path, webm_rules_out,
 };
 
 use super::keys;
@@ -599,7 +599,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         Change::ExtractHdr10Plus { track, .. } => {
             drop_extraction(spec, ExtractRef::Hdr10Plus(*track));
         }
-        Change::DropChapters => spec.keep_chapters = true,
+        Change::DropChapters => spec.chapters = ChapterPlan::Keep,
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
@@ -2099,14 +2099,14 @@ mod tests {
         };
 
         b.send(Message::Title("Mile".to_owned()));
-        b.edits.spec.keep_chapters = false;
+        b.edits.spec.chapters = ChapterPlan::Drop;
         b.reset(&Change::Title {
             from: None,
             to: None,
         });
         b.reset(&Change::DropChapters);
         assert_eq!(b.edits.spec.title, Edit::Keep);
-        assert!(b.edits.spec.keep_chapters);
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
 
         // a dropped attachment's ↺ restores its Keep among the others
         b.edits.spec.attachments = vec![
@@ -2201,7 +2201,7 @@ mod tests {
         b.send(Message::Name(input(2), "X".to_owned()));
         b.send(Message::Toggle(input(2)));
         b.send(Message::Move(input(3), 0));
-        b.edits.spec.keep_chapters = false;
+        b.edits.spec.chapters = ChapterPlan::Drop;
 
         b.reset_all();
         assert_eq!(

@@ -17,7 +17,7 @@ use std::time::Duration;
 use muxkit::EntryEdits;
 
 use super::tests::{Block, annex_b, blocks, run};
-use super::{Mux, MuxError, MuxedTrack, Source};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source};
 use crate::dovi::NalBuf;
 use crate::spec::Edit;
 use crate::testing::{
@@ -104,7 +104,7 @@ pub(super) fn bare_h264_job(path: PathBuf, most_held_bytes: u64) -> Mux {
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes,

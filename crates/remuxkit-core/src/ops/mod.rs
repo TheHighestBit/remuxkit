@@ -846,9 +846,9 @@ mod tests {
     use crate::job::Verification;
     use crate::probe::{MediaInfo, RpuInfo};
     use crate::spec::{
-        AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit,
-        Extraction, Hdr10Plus, Intents, PeakSource, RpuSource, TrackRef, TrackSync, TrackTransform,
-        VideoIntents,
+        AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, ChapterPlan, DolbyVision,
+        DvTarget, Edit, Extraction, Hdr10Plus, Intents, PeakSource, RpuSource, TrackRef, TrackSync,
+        TrackTransform, VideoIntents,
     };
     use crate::testing::av1::{
         DecodedFrameMetadata, DynamicMetadataObu, av1_units, dav1d_frame_metadata,
@@ -1127,7 +1127,7 @@ mod tests {
             replace: Vec::new(),
             title: Edit::Keep,
             tracks: Vec::new(),
-            keep_chapters: true,
+            chapters: ChapterPlan::Keep,
             attachments: vec![AttachmentSelection::Attach {
                 path: "font.ttf".into(),
                 name: None,
@@ -1657,7 +1657,7 @@ mod tests {
 
         // the mux drops and reorders
         spec.select_tracks(&[3, 0, 1].map(TrackRef::input)).unwrap();
-        spec.keep_chapters = false;
+        spec.chapters = ChapterPlan::Drop;
         insta::assert_snapshot!("mux-encode-drops-and-order", rendered(&spec));
     }
 
@@ -1671,7 +1671,7 @@ mod tests {
         spec.title = Edit::Set("Film".to_owned());
         spec.tracks[2].forced = Some(true);
         spec.select_tracks(&[3, 0, 2].map(TrackRef::input)).unwrap();
-        spec.keep_chapters = false;
+        spec.chapters = ChapterPlan::Drop;
         let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec)).unwrap();
         let order = graph.order().unwrap();
 
@@ -1987,7 +1987,7 @@ mod tests {
         spec.title = Edit::Set("Film".to_owned());
         spec.tracks[0].forced = Some(true);
         spec.tracks[2].language = Some("de-AT".to_owned());
-        spec.keep_chapters = false;
+        spec.chapters = ChapterPlan::Drop;
         spec.attachments = vec![
             AttachmentSelection::Keep(2),
             AttachmentSelection::Attach {

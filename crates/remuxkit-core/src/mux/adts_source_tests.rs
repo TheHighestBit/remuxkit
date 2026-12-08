@@ -12,7 +12,7 @@ use muxkit::{EntryEdits, TrackEntry, id};
 
 use super::adts_tests::{Fields, header, lc_48k_stereo};
 use super::tests::{output, run};
-use super::{Mux, MuxError, MuxedTrack, Source, mux};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::spec::Edit;
 use crate::testing::{self, ffmpeg_to_file};
 
@@ -70,7 +70,7 @@ fn adts_job(path: PathBuf) -> Mux {
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

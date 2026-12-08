@@ -12,9 +12,10 @@ use super::{NewFileWriter, Step, as_the_mux_feeds, compile, new_file_writer};
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, TrackKind};
 use crate::spec::{
-    AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget,
-    Edit, Extraction, FelUse, Hdr10Plus, Intents, RemuxSpec, SubtitleIntents, TrackRef,
-    TrackSelection, TrackSync, TrackTransform, VideoEncode, VideoIntents,
+    AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, ChapterPlan, Destination,
+    DolbyVision, DvTarget, Edit, Extraction, FelUse, Hdr10Plus, Intents, RemuxSpec,
+    SubtitleIntents, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoEncode,
+    VideoIntents,
 };
 use crate::testing::{nvenc_encode, plan_context, svt_av1_encode, x265_encode};
 
@@ -404,7 +405,7 @@ fn apply(spec: &mut RemuxSpec, probes: &[MediaInfo], change: Change, nth: usize)
                 track.language = Some("est".to_owned());
             }
         }
-        Change::NoChapters => spec.keep_chapters = false,
+        Change::NoChapters => spec.chapters = ChapterPlan::Drop,
         Change::UnknownTrack => {
             let Some(mut selection) = spec.tracks.first().cloned() else {
                 return false;

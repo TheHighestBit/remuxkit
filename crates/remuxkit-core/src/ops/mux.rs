@@ -15,12 +15,12 @@ use crate::changes::changes;
 use crate::dovi::Conversion;
 use crate::extract::{Route, files_written, route};
 use crate::languages::LanguageTag;
-use crate::mux::{BAKED_TRACK_NUMBER, Baking, Mux, MuxedTrack, Source};
+use crate::mux::{BAKED_TRACK_NUMBER, Baking, Mux, MuxedChapters, MuxedTrack, Source};
 use crate::plan::PlanContext;
 use crate::probe::{LeftOut, MediaInfo, Mp4Refusal, TrackCommon, TrackKind, Unnumbered};
 use crate::spec::{
-    Destination, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackSync, attachment_name, kept_values, wants_webm,
+    ChapterPlan, Destination, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag,
+    TrackRef, TrackSelection, TrackSync, attachment_name, kept_values, wants_webm,
 };
 
 /// Why none of the muxer's readers reads the file of `probe`. `None` for a
@@ -831,7 +831,10 @@ pub(crate) fn add(
         webm: wants_webm(spec.target()),
         tracks,
         title: header_edits::title_edit(&changes(spec, context)),
-        keep_chapters: spec.keep_chapters,
+        chapters: match spec.chapters {
+            ChapterPlan::Keep => MuxedChapters::Keep,
+            ChapterPlan::Drop => MuxedChapters::Drop,
+        },
         attached: attached.collect(),
         kept_attachments: spec.kept_attachments().collect(),
         most_held_bytes: MOST_HELD_BYTES,
@@ -940,7 +943,7 @@ mod tests {
             s.tracks.reverse();
             s.tracks.pop();
             s.title = Edit::Set("Film".to_owned());
-            s.keep_chapters = false;
+            s.chapters = ChapterPlan::Drop;
         });
         assert!(taken(&reordered, &probes), "drops, an order and edits");
         // a pass over a dropped track writes nothing into the file

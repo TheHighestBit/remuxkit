@@ -11,7 +11,7 @@ use remuxkit_core::plan::{JobSteps, Plan, PlanContext, StepInfo, StepState, plan
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec::{
-    AttachmentSelection, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
+    AttachmentSelection, ChapterPlan, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
     TrackSelection, attachment_name, read_hdr_metadata_files, same_path,
 };
 use remuxkit_core::tools::Tools;
@@ -315,7 +315,9 @@ fn build_spec(
         Some(t) if t.is_empty() => Edit::Clear,
         Some(t) => Edit::Set(t.clone()),
     };
-    spec.keep_chapters = !opts.no_chapters;
+    if opts.no_chapters {
+        spec.chapters = ChapterPlan::Drop;
+    }
     for id in &opts.drop_attachments {
         anyhow::ensure!(
             probes[0].attachments.iter().any(|a| a.id == *id),
@@ -795,7 +797,7 @@ mod tests {
         assert_eq!(spec.tracks[3].language.as_deref(), Some("en"));
         assert_eq!(spec.tracks[2].name, Edit::Clear);
         assert_eq!(spec.title, Edit::Clear);
-        assert!(spec.keep_chapters);
+        assert_eq!(spec.chapters, ChapterPlan::Keep);
         assert!(spec.attachments.is_empty());
 
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));

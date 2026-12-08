@@ -14,7 +14,7 @@ use muxkit::ebml::{children, read_uint};
 use muxkit::testing::{ebml_header, tag};
 use muxkit::{AddedAttachment, EntryEdits, MatroskaFile, TrackEntry, id};
 
-use super::{Mux, MuxError, MuxedTrack, Source, mux};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::dovi::NalBuf;
 use crate::spec::Edit;
 use crate::testing::{
@@ -179,7 +179,7 @@ pub(super) fn job(dir: &Path, source: &[u8]) -> Mux {
         webm: false,
         tracks: vec![kept(1, 101), kept(2, 102), kept(3, 103)],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,
@@ -409,7 +409,7 @@ fn dropped_chapters_take_their_tags() {
     assert!(output(&job).chapters().is_some());
     assert_eq!(comments(&job), ["of the audio", "of the chapter"]);
 
-    job.keep_chapters = false;
+    job.chapters = MuxedChapters::Drop;
     run(&job).unwrap();
     assert!(output(&job).chapters().is_none());
     assert_eq!(comments(&job), ["of the audio"]);

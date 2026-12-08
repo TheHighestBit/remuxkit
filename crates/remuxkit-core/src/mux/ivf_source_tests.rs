@@ -11,7 +11,7 @@ use muxkit::ebml::{children, read_uint};
 use muxkit::{BlockAdditionMapping, EntryEdits, TrackEntry, id};
 
 use super::tests::{output, run};
-use super::{IvfFile, Mux, MuxError, MuxedTrack, Source};
+use super::{IvfFile, Mux, MuxError, MuxedChapters, MuxedTrack, Source};
 use crate::dovi::{IvfReader, ObuBuf, TemporalUnitBuf, ivf_file_header, write_leb128};
 use crate::spec::Edit;
 use crate::testing::av1::plain_av1_ivf;
@@ -278,7 +278,7 @@ pub(super) fn ivf_job(
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

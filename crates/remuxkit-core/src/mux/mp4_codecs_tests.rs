@@ -12,7 +12,7 @@ use muxkit::ebml::{children, read_uint};
 use muxkit::{MatroskaFile, TrackEntry, id};
 
 use super::tests::{output, run};
-use super::{Mux, MuxedTrack, Source};
+use super::{Mux, MuxedChapters, MuxedTrack, Source};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
     Mp4Edit, Mp4File, Mp4Run, Mp4Sample, Mp4Track, esds, ffmpeg_to_file, mp4_box, mp4_full_box,
@@ -51,7 +51,7 @@ pub(super) fn job(input: PathBuf, tracks: &[u64]) -> Mux {
         webm: false,
         tracks: kept.map(|(id, uid)| kept_of(0, *id, uid)).collect(),
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

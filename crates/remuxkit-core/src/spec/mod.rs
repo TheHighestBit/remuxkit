@@ -1,3 +1,4 @@
+mod chapters;
 mod fel;
 #[cfg(test)]
 mod ipt_picture_tests;
@@ -20,6 +21,7 @@ use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
 
+pub use chapters::ChapterPlan;
 pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{
     bakes_both_layers, bakes_fel, default_fel_use, fel_expands_brightness, has_bakeable_layers,
@@ -87,8 +89,8 @@ pub struct RemuxSpec {
     pub title: Edit<String>,
     /// The kept tracks; the order here is the output track order
     pub tracks: Vec<TrackSelection>,
-    #[serde(default = "yes")]
-    pub keep_chapters: bool,
+    #[serde(default)]
+    pub chapters: ChapterPlan,
     #[serde(default)]
     pub attachments: Vec<AttachmentSelection>,
     /// Tracks written to files of their own
@@ -398,7 +400,7 @@ impl RemuxSpec {
                 .iter()
                 .filter_map(TrackSelection::keeping)
                 .collect(),
-            keep_chapters: true,
+            chapters: ChapterPlan::Keep,
             attachments: info
                 .attachments
                 .iter()
@@ -855,11 +857,6 @@ pub(crate) fn wants_webm(output: &Path) -> bool {
     name.ends_with(".webm")
 }
 
-// `serde` doesn't support `#[serde(default = true)]` for bools, so we need a function
-fn yes() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,7 +897,7 @@ mod tests {
         );
         assert_eq!(spec.tracks[1].uid, Some(7));
         assert_eq!(spec.title, Edit::Keep);
-        assert!(spec.keep_chapters);
+        assert_eq!(spec.chapters, ChapterPlan::Keep);
         assert_eq!(spec.attachments, vec![AttachmentSelection::Keep(1)]);
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     }
@@ -986,7 +983,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(spec.title, Edit::Keep);
-        assert!(spec.keep_chapters);
+        assert_eq!(spec.chapters, ChapterPlan::Keep);
         assert!(spec.attachments.is_empty());
         assert!(spec.extracts.is_empty());
         assert!(!spec.overwrite, "overwriting is opt-in");

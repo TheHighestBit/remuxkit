@@ -11,7 +11,7 @@ use muxkit::{EntryEdits, id};
 
 use super::ivf_source_tests::{entry, video_uint};
 use super::tests::{output, run};
-use super::{Mux, MuxError, MuxedTrack, Source, VpxCodec, VpxIvfFile};
+use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, VpxCodec, VpxIvfFile};
 use crate::spec::Edit;
 use crate::testing::{
     VP9_8_BIT_420, Vp9Format, vp8_inter_frame, vp8_key_frame, vp9_inter_frame, vp9_key_frame,
@@ -62,7 +62,7 @@ fn vpx_job(dir: &Path, codec: VpxCodec, bytes: &[u8], frame_rate: Option<(u32, u
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

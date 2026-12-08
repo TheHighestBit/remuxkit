@@ -4,7 +4,7 @@ use muxkit::ebml::read_uint;
 use muxkit::id;
 
 use super::tests::{output, run};
-use super::{Mux, MuxedTrack, Source};
+use super::{Mux, MuxedChapters, MuxedTrack, Source};
 use crate::spec::Edit;
 use crate::testing::{Mp4File, Mp4Run, Mp4Sample, Mp4Track, mp4_mvex, sound_entry, with_fragments};
 
@@ -62,7 +62,7 @@ fn job(dir: &Path, file: &[u8]) -> Mux {
             conversion: None,
         }],
         title: Edit::Keep,
-        keep_chapters: true,
+        chapters: MuxedChapters::Keep,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: 1 << 30,

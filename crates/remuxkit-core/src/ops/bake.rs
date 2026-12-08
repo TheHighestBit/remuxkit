@@ -10,7 +10,7 @@ use crate::backends::ffmpeg::bake::bake_args;
 use crate::dovi::{self, StreamFormat};
 use crate::fel::bake::{Bake, BakeMeasurement, BakedIvf};
 use crate::hdr10plus_measure::{MeasuredFiles, MeasuredPicture};
-use crate::mux::{BareHevc, IvfFile, Mux, MuxedTrack, Source};
+use crate::mux::{BareHevc, IvfFile, Mux, MuxedChapters, MuxedTrack, Source};
 use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
 use crate::spec::{Edit, VideoCodec, VideoEncode, VideoIntents};
 use crate::static_hdr10::StaticHdr10;
@@ -223,7 +223,7 @@ fn one_track_mux(source: Source, output: &Path, label: String) -> Mux {
         webm: false,
         tracks: vec![track],
         title: Edit::Keep,
-        keep_chapters: false,
+        chapters: MuxedChapters::Drop,
         attached: Vec::new(),
         kept_attachments: Vec::new(),
         most_held_bytes: MOST_HELD_BYTES,

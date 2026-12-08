@@ -10,6 +10,14 @@ use crate::dovi::Conversion;
 use crate::spec::{Edit, TrackSync};
 use crate::watched::heard_a_cancel;
 
+/// What a mux writes of chapters
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MuxedChapters {
+    /// The input's, as they are
+    Keep,
+    Drop,
+}
+
 /// A file that the tracks of a mux are read from, by what reads it
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Source {
@@ -109,7 +117,7 @@ pub(crate) struct Mux {
     /// The output's tracks, in its order
     pub(crate) tracks: Vec<MuxedTrack>,
     pub(crate) title: Edit<String>,
-    pub(crate) keep_chapters: bool,
+    pub(crate) chapters: MuxedChapters,
     /// The files attached. The output holds them ahead of the kept
     /// attachments, as mkvmerge does
     pub(crate) attached: Vec<AddedAttachment>,
