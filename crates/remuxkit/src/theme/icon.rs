@@ -1,5 +1,6 @@
 use iced::widget::{Text, text};
 use remuxkit_core::changes::Change;
+use remuxkit_core::spec::ChapterChange;
 
 use super::{Theme, font};
 
@@ -41,7 +42,10 @@ pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
 pub fn verb(c: &Change) -> char {
     match c {
         Change::Title { .. } => TYPE,
-        Change::Drop { .. } | Change::DropChapters | Change::DropAttachment { .. } => MINUS,
+        Change::Drop { .. }
+        | Change::Chapters(ChapterChange::Dropped)
+        | Change::DropAttachment { .. } => MINUS,
+        Change::Chapters(ChapterChange::Edited { .. }) => PENCIL,
         Change::Add { .. } => PLUS,
         Change::Attach { .. } => PAPERCLIP,
         Change::Reorder => UP_DOWN,

@@ -23,6 +23,9 @@ mod bare_h264_tests;
 mod bare_hevc;
 #[cfg(test)]
 mod bare_hevc_tests;
+mod chapter_check;
+#[cfg(test)]
+mod chapter_check_tests;
 mod edit_in_place;
 pub(crate) mod encode;
 pub mod extract;

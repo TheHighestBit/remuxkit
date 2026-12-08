@@ -13,4 +13,4 @@ Drop { track: 11, kind: Subtitle, saves: Some(13883314) }
 Drop { track: 12, kind: Subtitle, saves: Some(13087550) }
 Drop { track: 13, kind: Subtitle, saves: Some(23898091) }
 Reorder
-DropChapters
+Chapters(Dropped)

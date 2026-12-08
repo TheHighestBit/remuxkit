@@ -1,4 +1,6 @@
 mod chapters;
+#[cfg(test)]
+mod chapters_tests;
 mod fel;
 #[cfg(test)]
 mod ipt_picture_tests;
@@ -21,7 +23,8 @@ use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
 
-pub use chapters::ChapterPlan;
+pub(crate) use chapters::ListedChapters;
+pub use chapters::{ChapterChange, ChapterPlan, ChapterRow, OutputChapters};
 pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{
     bakes_both_layers, bakes_fel, default_fel_use, fel_expands_brightness, has_bakeable_layers,

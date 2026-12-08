@@ -12,7 +12,7 @@ use crate::cover::attachment_media_type;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::plan::PlanContext;
-use crate::spec::{ChapterPlan, RemuxSpec, attachment_name};
+use crate::spec::{OutputChapters, RemuxSpec, attachment_name};
 
 /// The edits of a file in place
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +81,7 @@ fn in_place_edits(spec: &RemuxSpec, context: &PlanContext) -> InPlaceEdits {
         title: title_edit(&changes),
         tracks: tracks.into_iter().map(|(_, edit)| edit).collect(),
         attachments,
-        drop_chapters: spec.chapters == ChapterPlan::Drop,
+        drop_chapters: spec.chapters.of_output(&input.chapters) == OutputChapters::None,
     }
 }
 

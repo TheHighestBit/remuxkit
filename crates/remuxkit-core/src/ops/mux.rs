@@ -17,9 +17,11 @@ use crate::extract::{Route, files_written, route};
 use crate::languages::LanguageTag;
 use crate::mux::{BAKED_TRACK_NUMBER, Baking, Mux, MuxedChapters, MuxedTrack, Source};
 use crate::plan::PlanContext;
-use crate::probe::{LeftOut, MediaInfo, Mp4Refusal, TrackCommon, TrackKind, Unnumbered};
+use crate::probe::{
+    LeftOut, MediaInfo, Mp4Refusal, SourceChapters, TrackCommon, TrackKind, Unnumbered,
+};
 use crate::spec::{
-    ChapterPlan, Destination, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag,
+    Destination, Encode, ExtractRef, Extraction, Intents, OutputChapters, RemuxSpec, TrackFlag,
     TrackRef, TrackSelection, TrackSync, attachment_name, kept_values, wants_webm,
 };
 
@@ -831,10 +833,7 @@ pub(crate) fn add(
         webm: wants_webm(spec.target()),
         tracks,
         title: header_edits::title_edit(&changes(spec, context)),
-        chapters: match spec.chapters {
-            ChapterPlan::Keep => MuxedChapters::Keep,
-            ChapterPlan::Drop => MuxedChapters::Drop,
-        },
+        chapters: muxed_chapters(spec, context.sources.first()),
         attached: attached.collect(),
         kept_attachments: spec.kept_attachments().collect(),
         most_held_bytes: MOST_HELD_BYTES,
@@ -845,6 +844,18 @@ pub(crate) fn add(
         writes,
         rewrites: None,
     });
+}
+
+/// What the mux of `spec` writes of chapters. `input` is the probe of the
+/// job's input
+fn muxed_chapters(spec: &RemuxSpec, input: Option<&MediaInfo>) -> MuxedChapters {
+    let none = SourceChapters::None;
+    let of_input = input.map_or(&none, |input| &input.chapters);
+    match spec.chapters.of_output(of_input) {
+        OutputChapters::OfInput => MuxedChapters::Keep,
+        OutputChapters::None => MuxedChapters::Drop,
+        OutputChapters::Rows(rows) => MuxedChapters::List(rows.to_vec()),
+    }
 }
 
 /// The TrackUID the plan gives a track of the output whose UID the source
@@ -881,12 +892,12 @@ mod tests {
     use crate::ops::graph::anchor;
     use crate::probe::{Mp4Answer, Mp4Facts, Uncarried};
     use crate::spec::{
-        AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit, Intents,
-        TrackSelection, TrackSync, TrackTransform, VideoIntents,
+        AudioCodec, AudioEncode, AudioIntents, ChapterPlan, ChapterRow, DolbyVision, DvTarget,
+        Edit, Intents, TrackSelection, TrackSync, TrackTransform, VideoIntents,
     };
     use crate::testing::{
-        audio, dolby_vision_7, info, matroska_info, mp4_extraction_facts, plan_context, subtitle,
-        video,
+        audio, dolby_vision_7, info, matroska_info, mp4_extraction_facts, numbered_chapters,
+        plan_context, subtitle, video,
     };
 
     /// A video, two audio tracks and a subtitle track, numbered 1 to 4 with
@@ -1661,6 +1672,45 @@ mod tests {
             ["tracks 1 2 3 4", "as WebM, each track read by itself"]
         );
         assert_eq!(lines_of("out.mkv"), ["tracks 1 2 3 4"]);
+    }
+
+    #[test]
+    fn the_mux_writes_a_plans_list_of_chapters_unless_it_states_the_inputs_own() {
+        let mut probe = matroska_info(vec![video(0), audio(1)]);
+        probe.chapters = numbered_chapters(2);
+        let muxed = |plan: ChapterPlan| {
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+            spec.chapters = plan;
+            let graph = compile(&spec, &plan_context(&probe), anchor(&spec)).unwrap();
+            let steps = graph.order().unwrap().into_iter();
+            let mut muxes = steps.filter_map(|ix| match &graph[ix].step {
+                Step::Mux(mux) => Some(mux.chapters.clone()),
+                _ => None,
+            });
+
+            muxes.next().unwrap()
+        };
+        let row = |uid: Option<u64>, secs: u64, name: &str| ChapterRow {
+            uid,
+            start: std::time::Duration::from_secs(secs),
+            name: name.to_owned(),
+        };
+
+        assert_eq!(muxed(ChapterPlan::Keep), MuxedChapters::Keep);
+        assert_eq!(muxed(ChapterPlan::Drop), MuxedChapters::Drop);
+        assert_eq!(muxed(ChapterPlan::List(Vec::new())), MuxedChapters::Drop);
+
+        let own = vec![
+            row(Some(1), 0, "Chapter 01"),
+            row(Some(2), 60, "Chapter 02"),
+        ];
+        assert_eq!(muxed(ChapterPlan::List(own)), MuxedChapters::Keep);
+
+        let edited = vec![row(Some(1), 0, "Start"), row(None, 30, "New")];
+        assert_eq!(
+            muxed(ChapterPlan::List(edited.clone())),
+            MuxedChapters::List(edited)
+        );
     }
 
     /// Verify expects the UID the plan drew for a track, at the track's

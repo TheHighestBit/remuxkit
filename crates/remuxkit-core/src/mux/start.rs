@@ -6,7 +6,8 @@ use std::time::Duration;
 use muxkit::ebml::children;
 use muxkit::encoding::{ContentEncoding, unread_encoding};
 use muxkit::{
-    ChapterUids, DocType, Head, MatroskaFile, MuxerOptions, Tags, TimestampScale, TrackEntry, id,
+    ChapterUids, Chapters, DocType, Head, MatroskaFile, MuxerOptions, Tags, TimestampScale,
+    TrackEntry, id,
 };
 
 use super::attachments::attachments;
@@ -466,8 +467,8 @@ pub(super) fn start<'a, 'w, 'p>(
     // chapters that do not read whole are left out, and so is each tag
     // that does not, as the reader leaves out what it cannot read beside
     // the clusters
-    let keeps_chapters = job.chapters == MuxedChapters::Keep;
-    let of_movie = match movie.filter(|_| keeps_chapters) {
+    let reads_chapters = job.chapters != MuxedChapters::Drop;
+    let of_movie = match movie.filter(|_| reads_chapters) {
         Some(movie) => {
             let mut file = BufReader::new(File::open(job.input())?);
             mp4::chapters_of(&movie.chapters(&mut file)?)?
@@ -476,7 +477,29 @@ pub(super) fn start<'a, 'w, 'p>(
     };
     let of_file = input.as_deref().and_then(MatroskaFile::chapters);
     let of_file = of_file.or(chapters_of_pipe.as_ref());
-    let chapters = of_file.filter(|_| keeps_chapters).cloned().or(of_movie);
+    let of_input = of_file.filter(|_| reads_chapters).cloned().or(of_movie);
+    // the editions and the chapters whose tags stay. `None` leaves every
+    // tag of the input's chapters as it is
+    let mut tagged = None;
+    let chapters = match &job.chapters {
+        MuxedChapters::Keep => of_input,
+        MuxedChapters::Drop => {
+            tagged = Some(ChapterUids::default());
+            None
+        }
+        MuxedChapters::List(rows) => match Chapters::of_rows(of_input.as_ref(), rows) {
+            Ok(list) => {
+                tagged = Some(ChapterUids::default());
+                Some(list)
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "the list of chapters cannot be written, and the input's are kept: {error}"
+                ));
+                of_input
+            }
+        },
+    };
     if let Some(mut chapters) = chapters {
         let mut edit = || {
             chapters.retain_tracks(&kept_uids)?;
@@ -490,7 +513,13 @@ pub(super) fn start<'a, 'w, 'p>(
         };
         match edit() {
             Ok(()) if chapters.is_empty() => {}
-            Ok(()) => head.set_chapters(chapters),
+            Ok(()) => {
+                if let Some(tagged) = &mut tagged {
+                    *tagged = chapters.uids();
+                }
+
+                head.set_chapters(chapters);
+            }
             Err(error) => warnings.push(format!(
                 "the source's chapters do not read, and are left out: {error}"
             )),
@@ -506,8 +535,8 @@ pub(super) fn start<'a, 'w, 'p>(
     for tag in children(tags).unwrap_or_default() {
         let edited = Tags::from_source(tag.bytes).and_then(|mut tag| {
             tag.retain_tracks(&kept_uids)?;
-            if !keeps_chapters {
-                tag.retain_chapters(&ChapterUids::default())?;
+            if let Some(tagged) = &tagged {
+                tag.retain_chapters(tagged)?;
             }
             tag.retain_attachments(&kept_files)?;
             for (from, to) in changed(&named) {

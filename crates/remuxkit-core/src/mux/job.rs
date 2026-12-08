@@ -1,7 +1,7 @@
 use std::io::{self, IntoInnerError};
 use std::path::{Path, PathBuf};
 
-use muxkit::{AddedAttachment, EntryEdits};
+use muxkit::{AddedAttachment, ChapterRow, EntryEdits};
 
 use super::encode::Encoding;
 use super::{Baking, BareHevc, IvfFile, Remuxing, VpxIvfFile};
@@ -16,6 +16,9 @@ pub(crate) enum MuxedChapters {
     /// The input's, as they are
     Keep,
     Drop,
+    /// These rows, written over the input's chapters
+    /// (`muxkit::Chapters::of_rows`)
+    List(Vec<ChapterRow>),
 }
 
 /// A file that the tracks of a mux are read from, by what reads it

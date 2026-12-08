@@ -88,6 +88,22 @@ pub enum SpecError {
     #[error("attachment {id} is listed more than once")]
     DuplicateAttachment { id: u64 },
 
+    #[error("the chapter with UID {uid} does not exist in the input")]
+    UnknownChapter { uid: u64 },
+
+    #[error("the chapter with UID {uid} is listed more than once")]
+    DuplicateChapter { uid: u64 },
+
+    /// `row` counts the list's rows from 1
+    #[error("chapter {row} of the list starts later than a Matroska file can state")]
+    ChapterTooLate { row: usize },
+
+    /// `row` counts the list's rows from 1
+    #[error(
+        "the name of chapter {row} of the list holds a zero byte, which ends a name in a Matroska file"
+    )]
+    ChapterNameHoldsZero { row: usize },
+
     #[error("`{}` is attached more than once", path.display())]
     DuplicateAttach { path: PathBuf },
 
@@ -957,6 +973,8 @@ impl RemuxSpec {
                 }
             }
         }
+
+        errors.extend(self.chapters.problems(&probes[0].chapters));
 
         let output = match &self.destination {
             Destination::NewFile { path } => Some(path.as_path()),

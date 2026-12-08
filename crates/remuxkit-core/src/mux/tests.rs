@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use muxkit::ebml::{children, read_uint};
 use muxkit::testing::{ebml_header, tag};
-use muxkit::{AddedAttachment, EntryEdits, MatroskaFile, TrackEntry, id};
+use muxkit::{AddedAttachment, ChapterRow, ChapterShape, EntryEdits, MatroskaFile, TrackEntry, id};
 
 use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::dovi::NalBuf;
@@ -413,6 +413,66 @@ fn dropped_chapters_take_their_tags() {
     run(&job).unwrap();
     assert!(output(&job).chapters().is_none());
     assert_eq!(comments(&job), ["of the audio"]);
+}
+
+pub(super) fn chapter_row(uid: impl Into<Option<u64>>, millis: u64, name: &str) -> ChapterRow {
+    ChapterRow {
+        uid: uid.into(),
+        start: Duration::from_millis(millis),
+        name: name.to_owned(),
+    }
+}
+
+/// The UID, the start in milliseconds and the name of each chapter of the
+/// output, whose chapters are a plain list
+fn chapter_list(job: &Mux) -> Vec<(u64, u128, String)> {
+    let reader = output(job);
+    let Some(ChapterShape::Plain(list)) = reader.chapters().map(|chapters| chapters.shape()) else {
+        panic!("the output has no plain list of chapters");
+    };
+    let listed = list.into_iter();
+
+    listed
+        .map(|chapter| (chapter.uid, chapter.start.as_millis(), chapter.name))
+        .collect()
+}
+
+/// The film has one chapter, UID 71 at 0, and a tag of it
+#[test]
+fn a_list_of_chapters_is_written_over_the_inputs_and_keeps_the_tags_of_its_chapters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path(), &film(Vec::new()));
+    job.chapters = MuxedChapters::List(vec![
+        chapter_row(None, 20, "Second"),
+        chapter_row(71, 0, "First"),
+    ]);
+    assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+    let list = chapter_list(&job);
+    assert_eq!(list[0], (71, 0, "First".to_owned()));
+    assert_eq!((list[1].1, list[1].2.as_str()), (20, "Second"));
+    assert!(list.len() == 2 && ![0, 71].contains(&list[1].0));
+    assert_eq!(comments(&job), ["of the audio", "of the chapter"]);
+
+    // a list without the film's chapter takes the chapter's tag with it
+    job.chapters = MuxedChapters::List(vec![chapter_row(None, 20, "Only")]);
+    assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+    let list = chapter_list(&job);
+    assert_eq!((list[0].1, list[0].2.as_str()), (20, "Only"));
+    assert!(list.len() == 1 && ![0, 71].contains(&list[0].0));
+    assert_eq!(comments(&job), ["of the audio"]);
+}
+
+/// Validation refuses such a list before the job. The mux meets one where
+/// the file changed after its probe
+#[test]
+fn a_list_the_inputs_chapters_cannot_take_leaves_them_as_they_are_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path(), &film(Vec::new()));
+    job.chapters = MuxedChapters::List(vec![chapter_row(99, 0, "No chapter of the film")]);
+
+    assert_eq!(run(&job).unwrap().len(), 1);
+    assert_eq!(chapter_list(&job), [(71, 0, String::new())]);
+    assert_eq!(comments(&job), ["of the audio", "of the chapter"]);
 }
 
 /// The attached files come first, as mkvmerge writes them. A

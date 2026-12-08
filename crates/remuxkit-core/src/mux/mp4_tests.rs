@@ -11,7 +11,7 @@ use mp4ameta::{Img, ImgFmt, Tag};
 use muxkit::ebml::{children, read_uint};
 use muxkit::{DocType, id};
 
-use super::tests::{comments, film, output, run};
+use super::tests::{chapter_row, comments, film, output, run};
 use super::{Mux, MuxError, MuxedChapters, MuxedTrack, Source, mux};
 use crate::spec::{Edit, TrackSync};
 use crate::testing::{
@@ -735,6 +735,21 @@ fn an_mp4_input_gives_the_output_its_title_its_chapters_and_its_comment() {
     assert_eq!(written.info().title.as_deref(), Some("Another"));
     assert_eq!(chapters(&job), []);
     assert!(written.tracks()[1].child(id::NAME).is_none());
+
+    // a list is written in place of the file's chapters. They have no UID
+    // for a row to name
+    job.chapters = MuxedChapters::List(vec![
+        chapter_row(None, 2500, "Late"),
+        chapter_row(None, 0, "Opening"),
+    ]);
+    assert_eq!(run(&job).unwrap(), Vec::<String>::new());
+    let listed = chapters(&job);
+    let named: Vec<(&str, u64)> = (listed.iter())
+        .map(|(name, millis, _)| (name.as_str(), *millis))
+        .collect();
+    assert_eq!(named, [("Opening", 0), ("Late", 2500)]);
+    let languages = chapter_languages(&job);
+    assert_eq!(languages, vec![("und".to_owned(), "und".to_owned()); 2]);
 }
 
 /// The covers of an MP4 input are its attachments, each by its place among

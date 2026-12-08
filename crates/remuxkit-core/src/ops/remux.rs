@@ -5,7 +5,9 @@ use super::output_move::{
     kept_tracks_move_secs, reader_start_and_length_secs,
 };
 use super::source_of_encode::source_of_encode;
-use super::{STAGING_SUFFIX, audio_encode_check, encode, mux, transform, video_encode_check};
+use super::{
+    STAGING_SUFFIX, audio_encode_check, chapter_check, encode, mux, transform, video_encode_check,
+};
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
@@ -38,8 +40,8 @@ pub(super) fn record_by_remuxkit(spec: &RemuxSpec, probes: &[MediaInfo], track: 
 }
 
 /// Check a probe of the produced output against the spec that produced
-/// it: track count, order, kinds, every explicitly requested edit, and the
-/// attachment set item by item. `context` is what the job read before it
+/// it: track count, order, kinds, every explicitly requested edit, the
+/// chapters, and the attachment set item by item. `context` is what the job read before it
 /// ran. A kept track that the output leaves out is not looked for
 /// (`mux::left_out_of_the_output`). `planned` holds the TrackUID that
 /// the plan of remuxkit's muxer drew for a track or gave an encoded one, by
@@ -434,6 +436,7 @@ pub(crate) fn verify(
     }
 
     if let Some(input) = probes.first() {
+        out.extend(chapter_check::check(spec, input, output));
         out.extend(attachments(spec, input, output));
     }
 

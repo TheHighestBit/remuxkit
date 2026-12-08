@@ -446,8 +446,10 @@ pub(in crate::ops) fn mux_lines(mux: &Mux) -> Vec<String> {
         Edit::Clear => lines.push("title removed".to_owned()),
         Edit::Keep => {}
     }
-    if mux.chapters == MuxedChapters::Drop {
-        lines.push("no chapters".to_owned());
+    match &mux.chapters {
+        MuxedChapters::Keep => {}
+        MuxedChapters::Drop => lines.push("no chapters".to_owned()),
+        MuxedChapters::List(rows) => lines.push(format!("chapters: a list of {}", rows.len())),
     }
 
     for (source, file) in mux.sources.iter().enumerate() {

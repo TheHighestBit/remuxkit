@@ -599,7 +599,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         Change::ExtractHdr10Plus { track, .. } => {
             drop_extraction(spec, ExtractRef::Hdr10Plus(*track));
         }
-        Change::DropChapters => spec.chapters = ChapterPlan::Keep,
+        Change::Chapters(_) => spec.chapters = ChapterPlan::Keep,
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
@@ -1159,8 +1159,8 @@ mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::{Attachment, BitstreamInfo, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
-        AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer, Preset,
-        SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
+        AudioCodec, AudioEncode, AudioIntents, ChapterChange, Destination, DolbyVision, DvTarget,
+        Offer, Preset, SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         self, dolby_vision_7, info, jpeg_file, mp4_extraction_facts, png_file, subtitle,
@@ -2104,7 +2104,7 @@ mod tests {
             from: None,
             to: None,
         });
-        b.reset(&Change::DropChapters);
+        b.reset(&Change::Chapters(ChapterChange::Dropped));
         assert_eq!(b.edits.spec.title, Edit::Keep);
         assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
 

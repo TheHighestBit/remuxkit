@@ -6,12 +6,11 @@ use crate::ops::mux::left_out_of_the_output;
 use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
 use crate::probe::{
-    ContainerInfo, DvProfile, Enhancement, Level6, MediaInfo, SourceChapters, TrackCommon,
-    TrackKind, VideoTrack,
+    ContainerInfo, DvProfile, Enhancement, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    self, AudioEncode, AudioIntents, ChapterPlan, Destination, Edit, ExtractRef, Extraction,
+    self, AudioEncode, AudioIntents, ChapterChange, Destination, Edit, ExtractRef, Extraction,
     Hdr10Plus, HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef,
     TrackSelection, VideoEncode, VideoIntents, WrittenInto, attachment_name, bakes_fel,
     derived_baseline, gains_record, has_hdr10plus, implied_dolby_vision, kbps_label, kept_values,
@@ -89,7 +88,8 @@ pub enum Change {
         /// the estimated size of its encode
         size: Option<u64>,
     },
-    DropChapters,
+    /// What the job makes of the input's chapters
+    Chapters(ChapterChange),
     /// An input attachment left out of the output's set
     DropAttachment {
         id: u64,
@@ -210,13 +210,15 @@ impl Change {
             | Change::Flag { .. }
             | Change::Language { .. }
             | Change::Name { .. }
-            | Change::DropChapters
+            | Change::Chapters(ChapterChange::Dropped)
             | Change::Extract { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
             | Change::ExtractAttachment { .. }
             | Change::ExtractRpu { .. }
             | Change::ExtractHdr10Plus { .. } => false,
+            // TODO: an edit in place writes a list of chapters
+            Change::Chapters(ChapterChange::Edited { .. }) => true,
         }
     }
 
@@ -261,7 +263,7 @@ impl Change {
             Change::Title { .. }
             | Change::Reorder
             | Change::Default { .. }
-            | Change::DropChapters
+            | Change::Chapters(_)
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
             | Change::ExtractAttachment { .. } => None,
@@ -363,7 +365,33 @@ impl Change {
                 .maybe(*size, |line, bytes| {
                     line.joiner(" · ").quiet(format_size(bytes))
                 }),
-            Change::DropChapters => line.verb("drop").joiner(" ").text("chapters"),
+            Change::Chapters(ChapterChange::Dropped) => {
+                line.verb("drop").joiner(" ").text("chapters")
+            }
+            Change::Chapters(ChapterChange::Edited {
+                renamed,
+                moved,
+                added,
+                removed,
+            }) => {
+                let counts = [
+                    (renamed, "renamed"),
+                    (moved, "moved"),
+                    (added, "added"),
+                    (removed, "removed"),
+                ];
+                let counted = counts.iter().filter(|(count, _)| **count > 0);
+                let counted: Vec<String> = counted
+                    .map(|(count, what)| format!("{count} {what}"))
+                    .collect();
+                // a list that changes no chapter still puts them in the
+                // order of their times
+                let what = match counted.is_empty() {
+                    true => "in time order".to_owned(),
+                    false => counted.join(", "),
+                };
+                line.verb("chapters").joiner(": ").text(what)
+            }
             Change::DropAttachment { id, filename, size } => line
                 .verb("drop")
                 .joiner(" ")
@@ -983,8 +1011,8 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         out.push(Change::Reorder);
     }
 
-    if spec.chapters == ChapterPlan::Drop && input.chapters != SourceChapters::None {
-        out.push(Change::DropChapters);
+    if let Some(change) = spec.chapters.change(&input.chapters) {
+        out.push(Change::Chapters(change));
     }
 
     for a in &input.attachments {
@@ -1170,8 +1198,9 @@ mod tests {
     use super::*;
     use crate::probe::{HdrFormat, HdrMetadataFile, RpuInfo, Track};
     use crate::spec::{
-        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
-        RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoEncoder, VideoIntents,
+        ActiveArea, AttachmentSelection, ChapterPlan, ChapterRow, CmVersion, DolbyVision, DvTarget,
+        Hdr10Plus, PeakSource, RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoEncoder,
+        VideoIntents,
     };
     use crate::testing::{
         as_av1_track, attachment, audio, hdr10, info, matroska_info, numbered_chapters,
@@ -1309,6 +1338,52 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_chapters_is_a_change_that_counts_what_it_edits() {
+        let mut probe = sample();
+        probe.chapters = numbered_chapters(3);
+        let row = |uid: Option<u64>, secs: u64, name: &str| ChapterRow {
+            uid,
+            start: std::time::Duration::from_secs(secs),
+            name: name.to_owned(),
+        };
+        let mut s = spec(&probe);
+        s.chapters = ChapterPlan::List(vec![
+            row(Some(1), 0, "Opening"),
+            row(Some(2), 61, "Chapter 02"),
+            row(None, 200, "New"),
+        ]);
+
+        let found = changes(&s, &plan_context(&probe));
+        let edited = ChapterChange::Edited {
+            renamed: 1,
+            moved: 1,
+            added: 1,
+            removed: 1,
+        };
+        assert_eq!(found, [Change::Chapters(edited)]);
+        assert_eq!(
+            found[0].to_string(),
+            "chapters: 1 renamed, 1 moved, 1 added, 1 removed"
+        );
+
+        // the line names only what the list changes
+        s.chapters = ChapterPlan::List(vec![
+            row(Some(1), 0, "Chapter 01"),
+            row(Some(3), 120, "Chapter 03"),
+        ]);
+        let found = changes(&s, &plan_context(&probe));
+        assert_eq!(found[0].to_string(), "chapters: 1 removed");
+
+        // a list of the input's own chapters is no change
+        s.chapters = ChapterPlan::List(vec![
+            row(Some(1), 0, "Chapter 01"),
+            row(Some(2), 60, "Chapter 02"),
+            row(Some(3), 120, "Chapter 03"),
+        ]);
+        assert_eq!(changes(&s, &plan_context(&probe)), []);
+    }
+
+    #[test]
     fn drops_reorders_chapters_attachments_in_order() {
         let mut probe = sample();
         probe.chapters = numbered_chapters(3);
@@ -1329,7 +1404,7 @@ mod tests {
                     saves: Some(1_500_000)
                 },
                 Change::Reorder,
-                Change::DropChapters,
+                Change::Chapters(ChapterChange::Dropped),
                 Change::DropAttachment {
                     id: 1,
                     filename: Some("cover.jpg".to_owned()),
@@ -1346,7 +1421,7 @@ mod tests {
         s.attachments.clear();
         assert_eq!(
             changes(&s, &plan_context(&probe)),
-            vec![Change::DropChapters]
+            vec![Change::Chapters(ChapterChange::Dropped)]
         );
 
         // a file without chapters has none to drop
@@ -1442,7 +1517,7 @@ mod tests {
                 name: "cover.png".to_owned(),
                 size: None,
             },
-            Change::DropChapters,
+            Change::Chapters(ChapterChange::Dropped),
         ];
 
         for c in need {

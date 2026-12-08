@@ -1,0 +1,269 @@
+use std::time::Duration;
+
+use super::chapters::{ChapterChange, ChapterPlan, ChapterRow, ListedChapters, OutputChapters};
+use super::{RemuxSpec, SpecError};
+use crate::probe::{SourceChapter, SourceChapters};
+use crate::testing::{matroska_info, numbered_chapters, plan_context, video};
+
+fn row(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> ChapterRow {
+    ChapterRow {
+        uid: uid.into(),
+        start: Duration::from_secs(secs),
+        name: name.to_owned(),
+    }
+}
+
+fn chapter(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> SourceChapter {
+    SourceChapter {
+        uid: uid.into(),
+        nanos: secs * 1_000_000_000,
+        name: name.to_owned(),
+    }
+}
+
+/// Three chapters of a Matroska file, a minute apart
+fn of_matroska() -> SourceChapters {
+    SourceChapters::Plain(vec![
+        chapter(71, 0, "One"),
+        chapter(72, 60, "Two"),
+        chapter(73, 120, "Three"),
+    ])
+}
+
+/// The same three chapters of a file that is not Matroska, which have no
+/// UIDs
+fn without_uids() -> SourceChapters {
+    SourceChapters::Plain(vec![
+        chapter(None, 0, "One"),
+        chapter(None, 60, "Two"),
+        chapter(None, 120, "Three"),
+    ])
+}
+
+fn edited(renamed: usize, moved: usize, added: usize, removed: usize) -> Option<ChapterChange> {
+    Some(ChapterChange::Edited {
+        renamed,
+        moved,
+        added,
+        removed,
+    })
+}
+
+fn change_of(rows: Vec<ChapterRow>, input: &SourceChapters) -> Option<ChapterChange> {
+    ChapterPlan::List(rows).change(input)
+}
+
+#[test]
+fn a_list_that_states_the_inputs_own_chapters_changes_nothing() {
+    let own = vec![row(71, 0, "One"), row(72, 60, "Two"), row(73, 120, "Three")];
+    let plan = ChapterPlan::List(own.clone());
+
+    assert_eq!(plan.change(&of_matroska()), None);
+    assert_eq!(plan.of_output(&of_matroska()), OutputChapters::OfInput);
+    assert_eq!(
+        plan.listed_in_output(&of_matroska()),
+        ListedChapters::of(&of_matroska())
+    );
+
+    // the rows are written in the order of their times, so their own order
+    // changes nothing
+    let shuffled = vec![own[2].clone(), own[0].clone(), own[1].clone()];
+    assert_eq!(change_of(shuffled, &of_matroska()), None);
+
+    let own = vec![
+        row(None, 0, "One"),
+        row(None, 60, "Two"),
+        row(None, 120, "Three"),
+    ];
+    assert_eq!(change_of(own, &without_uids()), None);
+}
+
+#[test]
+fn a_list_is_counted_by_the_chapters_it_renames_moves_adds_and_leaves_out() {
+    let renamed = vec![
+        row(71, 0, "Eins"),
+        row(72, 60, "Two"),
+        row(73, 120, "Three"),
+    ];
+    assert_eq!(change_of(renamed, &of_matroska()), edited(1, 0, 0, 0));
+
+    let moved = vec![row(71, 0, "One"), row(72, 61, "Two"), row(73, 120, "Three")];
+    assert_eq!(change_of(moved, &of_matroska()), edited(0, 1, 0, 0));
+
+    // a chapter with a new name at a new time counts as both
+    let both = vec![
+        row(71, 0, "One"),
+        row(72, 61, "Zwei"),
+        row(73, 120, "Three"),
+    ];
+    assert_eq!(change_of(both, &of_matroska()), edited(1, 1, 0, 0));
+
+    let added = vec![
+        row(71, 0, "One"),
+        row(72, 60, "Two"),
+        row(73, 120, "Three"),
+        row(None, 180, "Four"),
+    ];
+    assert_eq!(change_of(added, &of_matroska()), edited(0, 0, 1, 0));
+
+    let left_out = vec![row(71, 0, "One"), row(73, 120, "Three")];
+    assert_eq!(change_of(left_out, &of_matroska()), edited(0, 0, 0, 1));
+}
+
+/// A row without a UID is a new chapter of a Matroska file, whatever its
+/// time and its name: it has none of the chapter's other elements
+#[test]
+fn a_row_without_a_uid_is_no_chapter_of_a_matroska_file() {
+    let rows = vec![
+        row(71, 0, "One"),
+        row(None, 60, "Two"),
+        row(73, 120, "Three"),
+    ];
+
+    assert_eq!(change_of(rows, &of_matroska()), edited(0, 0, 1, 1));
+}
+
+#[test]
+fn chapters_without_uids_are_told_by_their_times_and_then_by_their_names() {
+    let renamed = vec![
+        row(None, 0, "One"),
+        row(None, 60, "Zwei"),
+        row(None, 120, "Three"),
+    ];
+    assert_eq!(change_of(renamed, &without_uids()), edited(1, 0, 0, 0));
+
+    let moved = vec![
+        row(None, 0, "One"),
+        row(None, 61, "Two"),
+        row(None, 120, "Three"),
+    ];
+    assert_eq!(change_of(moved, &without_uids()), edited(0, 1, 0, 0));
+
+    // a row at no chapter's time with no chapter's name is new, and the
+    // chapter it stands for is gone
+    let replaced = vec![
+        row(None, 0, "One"),
+        row(None, 61, "Zwei"),
+        row(None, 120, "Three"),
+    ];
+    assert_eq!(change_of(replaced, &without_uids()), edited(0, 0, 1, 1));
+}
+
+#[test]
+fn a_list_over_chapters_that_are_no_plain_list_adds_its_rows_and_removes_them_all() {
+    let input = SourceChapters::Other {
+        editions: 2,
+        chapters: 16,
+    };
+    let rows = vec![row(None, 0, "One"), row(None, 60, "Two")];
+
+    assert_eq!(change_of(rows.clone(), &input), edited(0, 0, 2, 16));
+    assert_eq!(change_of(rows, &SourceChapters::None), edited(0, 0, 2, 0));
+}
+
+#[test]
+fn a_drop_and_an_empty_list_change_only_an_input_that_has_chapters() {
+    for plan in [ChapterPlan::Drop, ChapterPlan::List(Vec::new())] {
+        assert_eq!(plan.change(&of_matroska()), Some(ChapterChange::Dropped));
+        assert_eq!(plan.change(&SourceChapters::None), None);
+        assert_eq!(plan.of_output(&of_matroska()), OutputChapters::None);
+        assert_eq!(plan.listed_in_output(&of_matroska()), ListedChapters::None);
+    }
+
+    assert_eq!(ChapterPlan::Keep.change(&of_matroska()), None);
+}
+
+/// A file may hold its chapters out of the order of their times. A list
+/// of them is written in that order, which is a change though no chapter
+/// is renamed, moved, added or left out
+#[test]
+fn a_list_of_chapters_the_input_holds_out_of_time_order_changes_their_order() {
+    let input = SourceChapters::Plain(vec![chapter(72, 60, "Two"), chapter(71, 0, "One")]);
+    let rows = vec![row(72, 60, "Two"), row(71, 0, "One")];
+    let plan = ChapterPlan::List(rows);
+
+    assert_eq!(plan.change(&input), edited(0, 0, 0, 0));
+    let in_time = vec![(0, "One".to_owned()), (60_000_000_000, "Two".to_owned())];
+    assert_eq!(
+        plan.listed_in_output(&input),
+        ListedChapters::Plain(in_time)
+    );
+}
+
+#[test]
+fn the_output_lists_the_rows_in_the_order_of_their_times_and_rows_at_one_time_in_theirs() {
+    let rows = vec![
+        row(71, 60, "First at a minute"),
+        row(None, 60, "Second at a minute"),
+        row(None, 0, "Start"),
+    ];
+    let plan = ChapterPlan::List(rows);
+
+    let listed = vec![
+        (0, "Start".to_owned()),
+        (60_000_000_000, "First at a minute".to_owned()),
+        (60_000_000_000, "Second at a minute".to_owned()),
+    ];
+    assert_eq!(
+        plan.listed_in_output(&of_matroska()),
+        ListedChapters::Plain(listed)
+    );
+}
+
+#[test]
+fn a_row_the_input_cannot_take_is_a_problem_of_the_list() {
+    let problems =
+        |rows: Vec<ChapterRow>, input: &SourceChapters| ChapterPlan::List(rows).problems(input);
+
+    let unknown = problems(vec![row(99, 0, "")], &of_matroska());
+    assert_eq!(unknown, [SpecError::UnknownChapter { uid: 99 }]);
+
+    let twice = problems(vec![row(71, 0, ""), row(71, 5, "")], &of_matroska());
+    assert_eq!(twice, [SpecError::DuplicateChapter { uid: 71 }]);
+
+    // chapters that are no plain list have no chapter a row may be
+    let other = SourceChapters::Other {
+        editions: 2,
+        chapters: 3,
+    };
+    let of_other = problems(vec![row(71, 0, "")], &other);
+    assert_eq!(of_other, [SpecError::UnknownChapter { uid: 71 }]);
+
+    // a zero byte ends a name in a Matroska file
+    let zero = problems(
+        vec![row(None, 0, "One"), row(None, 5, "T\0wo")],
+        &of_matroska(),
+    );
+    assert_eq!(zero, [SpecError::ChapterNameHoldsZero { row: 2 }]);
+
+    // a chapter's start counts nanoseconds in 64 bits
+    let too_late = ChapterRow {
+        uid: None,
+        start: Duration::from_nanos(u64::MAX) + Duration::from_nanos(1),
+        name: String::new(),
+    };
+    let late = problems(vec![too_late], &SourceChapters::None);
+    assert_eq!(late, [SpecError::ChapterTooLate { row: 1 }]);
+
+    let fine = vec![row(71, 0, "One"), row(None, 5, "New")];
+    assert_eq!(problems(fine, &of_matroska()), []);
+    assert_eq!(ChapterPlan::Drop.problems(&of_matroska()), []);
+}
+
+/// The rows are held against the chapters of the job's input when its spec
+/// is validated
+#[test]
+fn a_spec_with_a_list_the_input_cannot_take_is_refused() {
+    let mut probe = matroska_info(vec![video(0)]);
+    probe.chapters = numbered_chapters(2);
+    let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+
+    spec.chapters = ChapterPlan::List(vec![row(1, 0, "One"), row(9, 5, "Nine")]);
+    assert_eq!(
+        spec.validate(&plan_context(&probe)),
+        Err(vec![SpecError::UnknownChapter { uid: 9 }])
+    );
+
+    spec.chapters = ChapterPlan::List(vec![row(1, 0, "One"), row(None, 5, "New")]);
+    assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+}
