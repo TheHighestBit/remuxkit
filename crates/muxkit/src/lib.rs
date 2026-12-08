@@ -32,12 +32,13 @@ mod tags;
 pub mod testing;
 mod track_start;
 mod tracks;
+mod uids;
 mod webm;
 
 use std::io;
 
 pub use attachments::{AddedAttachment, MediaTypeOf};
-pub use chapters::{ChapterShape, PlainChapter};
+pub use chapters::{ChapterRow, ChapterShape, ChapterUids, PlainChapter};
 #[cfg(any(test, feature = "test-util"))]
 pub use check::check;
 pub use check::{Checked, check_edited_positions, check_positions};

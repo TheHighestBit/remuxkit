@@ -5,6 +5,8 @@
 
 #[path = "spec/by_cues.rs"]
 mod by_cues;
+#[path = "spec/chapter_rows.rs"]
+mod chapter_rows;
 #[path = "spec/chapter_shape.rs"]
 mod chapter_shape;
 #[path = "spec/muxer.rs"]

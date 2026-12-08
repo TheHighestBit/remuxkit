@@ -1,10 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ebml::{children, read_uint, readable_children};
-use crate::id;
+use crate::Error;
+use crate::ebml::{
+    Child, Header, Rebuilt, children, read_uint, readable_children, rebuild_to_end, write_element,
+    write_uint,
+};
+use crate::{id, uids};
+
+/// The language of a name whose language nobody stated, as a ChapLanguage
+/// and as a ChapLanguageBCP47 hold it
+const UNDETERMINED: &[u8] = b"und";
 
 /// What a Chapters element is to an editor of its chapters
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +31,57 @@ pub struct PlainChapter {
     pub start: Duration,
     /// Empty for a chapter without a name
     pub name: String,
+}
+
+/// A row of the list of chapters an edit writes
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterRow {
+    /// The ChapterUID of the chapter of the source whose other elements the
+    /// row keeps. `None` is a new chapter, whose UID is drawn
+    pub uid: Option<u64>,
+    pub start: Duration,
+    /// Empty is a chapter without a name
+    pub name: String,
+}
+
+/// The UIDs a tag names the editions and the chapters of a file by
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChapterUids {
+    pub editions: HashSet<u64>,
+    pub chapters: HashSet<u64>,
+}
+
+impl ChapterUids {
+    /// Whether a TagEditionUID of `uid` names an edition of these. A UID of
+    /// 0 names every edition of a file (RFC 9559, 5.1.8.1.1.4), so it
+    /// names one where the file has a chapter at all
+    pub(crate) fn hold_edition(&self, uid: u64) -> bool {
+        match uid {
+            0 => !self.editions.is_empty() || !self.chapters.is_empty(),
+            uid => self.editions.contains(&uid),
+        }
+    }
+
+    /// Whether a TagChapterUID of `uid` names a chapter of these. A UID of
+    /// 0 names every chapter of a file (RFC 9559, 5.1.8.1.1.5)
+    pub(crate) fn hold_chapter(&self, uid: u64) -> bool {
+        match uid {
+            0 => !self.chapters.is_empty(),
+            uid => self.chapters.contains(&uid),
+        }
+    }
+}
+
+/// A chapter of a plain list, as its ChapterAtom states it
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatedChapter {
+    uid: u64,
+    /// In nanoseconds, as a ChapterTimeStart counts whatever the
+    /// TimestampScale (RFC 9559, 5.1.7.1.4.3)
+    start: u64,
+    /// In nanoseconds
+    end: Option<u64>,
+    name: String,
 }
 
 /// The shape of the Chapters whose data is `data`. The chapters are a
@@ -44,7 +103,12 @@ pub struct PlainChapter {
 /// chapter is. So does an element that does not read
 pub(crate) fn shape(data: &[u8]) -> ChapterShape {
     if let Some(chapters) = plain_list(data) {
-        return ChapterShape::Plain(chapters);
+        let chapters = chapters.into_iter().map(|chapter| PlainChapter {
+            uid: chapter.uid,
+            start: Duration::from_nanos(chapter.start),
+            name: chapter.name,
+        });
+        return ChapterShape::Plain(chapters.collect());
     }
 
     let children = readable_children(data);
@@ -76,9 +140,42 @@ fn chapters_in(edition: &[u8]) -> u64 {
     count
 }
 
+/// Every EditionUID and every ChapterUID of the Chapters whose data is
+/// `data`, with those of a chapter inside a chapter. A master that does
+/// not read whole gives the UIDs ahead of the fault
+pub(crate) fn uids(data: &[u8]) -> ChapterUids {
+    let mut uids = ChapterUids::default();
+    let editions = readable_children(data);
+    for edition in editions
+        .iter()
+        .filter(|child| child.header.id == id::EDITION_ENTRY)
+    {
+        let mut masters = Vec::new();
+        for child in readable_children(edition.data) {
+            match child.header.id {
+                id::EDITION_UID => uids.editions.extend(read_uint(child.data).ok()),
+                id::CHAPTER_ATOM => masters.push(child.data),
+                _ => {}
+            }
+        }
+
+        while let Some(atom) = masters.pop() {
+            for child in readable_children(atom) {
+                match child.header.id {
+                    id::CHAPTER_UID => uids.chapters.extend(read_uint(child.data).ok()),
+                    id::CHAPTER_ATOM => masters.push(child.data),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    uids
+}
+
 /// The chapters of the Chapters whose data is `data`. `None` when they
 /// are no plain list
-fn plain_list(data: &[u8]) -> Option<Vec<PlainChapter>> {
+fn plain_list(data: &[u8]) -> Option<Vec<StatedChapter>> {
     let mut editions = Vec::new();
     for child in children(data).ok()? {
         match child.header.id {
@@ -112,7 +209,7 @@ fn plain_list(data: &[u8]) -> Option<Vec<PlainChapter>> {
 
 /// The chapter of the ChapterAtom whose data is `data`. `None` when it is
 /// no chapter of a plain list
-fn plain_chapter(data: &[u8]) -> Option<PlainChapter> {
+fn plain_chapter(data: &[u8]) -> Option<StatedChapter> {
     let (mut uid, mut start, mut end, mut name) = (None, None, None, None);
     for field in children(data).ok()? {
         match field.header.id {
@@ -129,11 +226,10 @@ fn plain_chapter(data: &[u8]) -> Option<PlainChapter> {
         }
     }
 
-    Some(PlainChapter {
+    Some(StatedChapter {
         uid: uid?,
-        // a ChapterTimeStart counts nanoseconds, whatever the
-        // TimestampScale (RFC 9559, 5.1.7.1.4.3)
-        start: Duration::from_nanos(start?),
+        start: start?,
+        end,
         name: name.unwrap_or_default(),
     })
 }
@@ -178,4 +274,379 @@ pub(crate) fn text(data: &[u8]) -> String {
     let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
 
     String::from_utf8_lossy(&data[..end]).into_owned()
+}
+
+/// A chapter of a source's plain list, with the element that states it
+struct SourceChapter<'a> {
+    stated: StatedChapter,
+    atom: Child<'a>,
+}
+
+/// The plain list of a source's Chapters
+struct PlainSource<'a> {
+    /// The data of the Chapters
+    data: &'a [u8],
+    /// In the element's order
+    chapters: Vec<SourceChapter<'a>>,
+}
+
+impl<'a> PlainSource<'a> {
+    /// The plain list of the Chapters whose data is `data`. `None` for
+    /// chapters that are no plain list, and for Chapters without an
+    /// EditionEntry
+    fn read(data: &'a [u8]) -> Option<PlainSource<'a>> {
+        let stated = plain_list(data)?;
+        let is = |id| move |child: &Child| child.header.id == id;
+        let edition = children(data)
+            .ok()?
+            .into_iter()
+            .find(is(id::EDITION_ENTRY))?;
+        let atoms = children(edition.data)
+            .ok()?
+            .into_iter()
+            .filter(is(id::CHAPTER_ATOM));
+        let chapters = stated
+            .into_iter()
+            .zip(atoms)
+            .map(|(stated, atom)| SourceChapter { stated, atom });
+
+        Some(PlainSource {
+            data,
+            chapters: chapters.collect(),
+        })
+    }
+
+    /// The data of the Chapters with `atoms` in place of its ChapterAtoms.
+    /// Each stands where the source's chapter of its place stood, and
+    /// those past the source's last chapter follow it. What else the
+    /// Chapters and its EditionEntry hold stays where it is, and a CRC-32
+    /// either starts with is counted again
+    fn with_atoms(&self, atoms: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+        let mut data = Vec::new();
+        let chapters = Header::new(id::CHAPTERS, 0);
+        rebuild_to_end(&mut data, chapters, self.data, |out, rebuilt| {
+            match rebuilt {
+                Rebuilt::Child(edition) if edition.header.id == id::EDITION_ENTRY => {
+                    let mut left = atoms.iter();
+                    let mut stood = 0;
+                    let mut body = Vec::new();
+                    let own = |out: &mut Vec<u8>, rebuilt| {
+                        let here = match rebuilt {
+                            Rebuilt::Child(Child { header, bytes, .. })
+                                if header.id != id::CHAPTER_ATOM =>
+                            {
+                                out.extend_from_slice(bytes);
+                                0
+                            }
+                            Rebuilt::Child(_) => {
+                                stood += 1;
+                                match stood == self.chapters.len() {
+                                    true => usize::MAX,
+                                    false => 1,
+                                }
+                            }
+                            // an edition without a chapter takes them at
+                            // its end
+                            Rebuilt::End => usize::MAX,
+                        };
+                        for atom in left.by_ref().take(here) {
+                            out.extend_from_slice(atom);
+                        }
+                        Ok(())
+                    };
+                    let header = rebuild_to_end(&mut body, edition.header, edition.data, own)?;
+                    header.write(out);
+                    out.extend(body);
+                }
+                Rebuilt::Child(other) => out.extend_from_slice(other.bytes),
+                Rebuilt::End => {}
+            }
+            Ok(())
+        })?;
+
+        Ok(data)
+    }
+}
+
+/// A row of an edit, with what it is written from
+struct PlacedRow<'r, 's, 'a> {
+    /// In nanoseconds
+    start: u64,
+    row: &'r ChapterRow,
+    /// The chapter of the source that the row names
+    chapter: Option<&'s SourceChapter<'a>>,
+}
+
+/// The data of a Chapters that holds `rows` as one plain list, in the
+/// order of their times. Rows at one time keep their order. `source` is
+/// the data of the Chapters the list is written over, empty for none.
+///
+/// - A row with the UID of a chapter of `source` is that chapter's
+///   ChapterAtom, with its start and its name set to the row's. What else
+///   the atom holds stays. An atom the row changes nothing of is written
+///   byte for byte.
+/// - A changed name takes the place of the ChapString in the chapter's
+///   ChapterDisplay. The display's languages and countries stay. A chapter
+///   that had no ChapterDisplay gets one, as a new chapter does.
+/// - A cleared name takes the chapter's ChapterDisplay away. A
+///   ChapterDisplay that held no name stays.
+/// - A row without a UID is a new ChapterAtom: a ChapterUID drawn at
+///   random, the start, and a ChapterDisplay of the name in an
+///   undetermined language. Without a language a reader takes the name
+///   for English (RFC 9559, 5.1.7.1.4.11). A new chapter without a name
+///   has no ChapterDisplay.
+/// - A plain list of `source` keeps what else its Chapters and its
+///   EditionEntry hold. Over chapters that are no plain list, and over no
+///   chapters, the list is one EditionEntry of nothing but its chapters.
+/// - The ends follow `ends_of`.
+///
+/// No row gives no chapters: empty data. `placed` says which rows fail
+pub(crate) fn data_of_rows(source: &[u8], rows: &[ChapterRow]) -> Result<Vec<u8>, Error> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // a drawn UID is none the source has. A tag of a chapter that goes
+    // then names no new chapter
+    let mut taken = uids(source).chapters;
+    let source = PlainSource::read(source);
+    let of_source: &[SourceChapter] = source.as_ref().map_or(&[], |source| &source.chapters);
+    let by_uid: HashMap<u64, &SourceChapter> = (of_source.iter())
+        .map(|chapter| (chapter.stated.uid, chapter))
+        .collect();
+
+    let mut named = HashSet::new();
+    let mut in_time = Vec::with_capacity(rows.len());
+    for row in rows {
+        in_time.push(placed(row, &by_uid, &mut named)?);
+    }
+    in_time.sort_by_key(|row| row.start);
+
+    let ends = ends_of(of_source, &in_time);
+    let mut atoms = Vec::with_capacity(in_time.len());
+    for (placed, end) in in_time.iter().zip(ends) {
+        let name = &placed.row.name;
+        let mut atom = Vec::new();
+        match placed.chapter {
+            Some(chapter) => write_edited_atom(&mut atom, chapter, placed.start, name, end)?,
+            None => {
+                // a ChapterUID is not 0 (RFC 9559, 5.1.7.1.4.1). It names
+                // one chapter, so no two chapters share one
+                let uid = uids::drawn(|uid| taken.contains(&uid))?;
+                taken.insert(uid);
+                write_new_atom(&mut atom, uid, placed.start, name, end);
+            }
+        }
+        atoms.push(atom);
+    }
+
+    match source {
+        Some(source) => source.with_atoms(&atoms),
+        None => {
+            let mut data = Vec::new();
+            write_element(&mut data, id::EDITION_ENTRY, &atoms.concat());
+            Ok(data)
+        }
+    }
+}
+
+/// `row` with its start in nanoseconds and the chapter it names. `by_uid`
+/// holds the chapters of the source's plain list. `named` holds the UIDs
+/// of the rows before this one, and takes this row's.
+///
+/// Fails for a start past the nanoseconds a ChapterTimeStart counts. Fails
+/// for a name that holds a zero byte: a zero byte ends a string in the
+/// file (RFC 8794, 13), so the file would hold another name. Fails for a
+/// UID that is no chapter of the source's plain list. Fails for a UID that
+/// a row before this one has
+fn placed<'r, 's, 'a>(
+    row: &'r ChapterRow,
+    by_uid: &HashMap<u64, &'s SourceChapter<'a>>,
+    named: &mut HashSet<u64>,
+) -> Result<PlacedRow<'r, 's, 'a>, Error> {
+    let refused = |why: String| Err(Error::Format(why));
+    let Ok(start) = u64::try_from(row.start.as_nanos()) else {
+        return refused("a chapter starts past what a ChapterTimeStart holds".to_owned());
+    };
+
+    if row.name.contains('\0') {
+        return refused("a chapter's name holds a zero byte".to_owned());
+    }
+
+    let chapter = match row.uid {
+        None => None,
+        Some(uid) => {
+            let Some(chapter) = by_uid.get(&uid) else {
+                return refused(format!(
+                    "a row names the chapter of ChapterUID {uid}, and the source's list has none"
+                ));
+            };
+
+            if !named.insert(uid) {
+                return refused(format!("two rows name the chapter of ChapterUID {uid}"));
+            }
+
+            Some(*chapter)
+        }
+    };
+
+    Ok(PlacedRow {
+        start,
+        row,
+        chapter,
+    })
+}
+
+/// Where each row of `rows` ends, in nanoseconds. `None` is a chapter
+/// without an end. The rows are in the order of their times. `of_source`
+/// are the chapters of the list the rows are written over.
+///
+/// - Rows that only rename the source's chapters keep each end as the
+///   source states it.
+/// - Any other edit goes by the shape of the source's ends. Where each
+///   chapter of the source ends at the start of the next in time, each row
+///   ends at the start of the next row. The last row ends where the
+///   source's last chapter ends. A last row that starts after that end has
+///   none.
+/// - Ends stated in another way no longer fit beside a changed start, a
+///   new row or a chapter without a row. Such an edit removes every end.
+/// - Over a source without an end, no row gets one.
+///
+/// A row gets an end it did not have only as a new chapter: where a row
+/// of a chapter is given one, every chapter of the source states one
+fn ends_of(of_source: &[SourceChapter], rows: &[PlacedRow]) -> Vec<Option<u64>> {
+    let renames = |row: &PlacedRow| {
+        let chapter = row.chapter;
+        chapter.is_some_and(|chapter| chapter.stated.start == row.start)
+    };
+    // no two rows name one chapter, so as many rows as chapters name each
+    if rows.len() == of_source.len() && rows.iter().all(renames) {
+        let own = |row: &PlacedRow| row.chapter.and_then(|chapter| chapter.stated.end);
+        return rows.iter().map(own).collect();
+    }
+
+    let mut in_time: Vec<&StatedChapter> =
+        (of_source.iter()).map(|chapter| &chapter.stated).collect();
+    in_time.sort_by_key(|chapter| chapter.start);
+    let each_ends_at_the_next = (in_time.windows(2)).all(|pair| pair[0].end == Some(pair[1].start));
+    let last_end = in_time.last().and_then(|last| last.end);
+    let Some(last_end) = last_end.filter(|_| each_ends_at_the_next) else {
+        return vec![None; rows.len()];
+    };
+
+    let starts = rows.iter().map(|row| row.start);
+    let next_starts = starts.clone().skip(1).map(Some).chain([None]);
+    let ends = starts.zip(next_starts).map(|(start, next)| match next {
+        Some(next) => Some(next),
+        None => (start <= last_end).then_some(last_end),
+    });
+
+    ends.collect()
+}
+
+/// The ChapterAtom of `chapter` as an edit leaves it. `start` and `end`
+/// are in nanoseconds. A field the edit does not change keeps its bytes.
+/// An end takes the place of the one the chapter states, and `ends_of`
+/// gives an end to no chapter that states none
+fn write_edited_atom(
+    out: &mut Vec<u8>,
+    chapter: &SourceChapter,
+    start: u64,
+    name: &str,
+    end: Option<u64>,
+) -> Result<(), Error> {
+    let stated = &chapter.stated;
+    debug_assert!(end.is_none() || stated.end.is_some());
+    if start == stated.start && name == stated.name && end == stated.end {
+        out.extend_from_slice(chapter.atom.bytes);
+        return Ok(());
+    }
+
+    let mut displayed = false;
+    let mut body = Vec::new();
+    let fields = |out: &mut Vec<u8>, rebuilt| {
+        let field: Child = match rebuilt {
+            Rebuilt::Child(field) => field,
+            Rebuilt::End if !displayed && !name.is_empty() => {
+                write_new_display(out, name);
+                return Ok(());
+            }
+            Rebuilt::End => return Ok(()),
+        };
+        match field.header.id {
+            id::CHAPTER_TIME_START if start != stated.start => {
+                write_uint(out, id::CHAPTER_TIME_START, start);
+            }
+            id::CHAPTER_TIME_END if end != stated.end => {
+                if let Some(end) = end {
+                    write_uint(out, id::CHAPTER_TIME_END, end);
+                }
+            }
+            id::CHAPTER_DISPLAY => {
+                displayed = true;
+                match name {
+                    _ if name == stated.name => out.extend_from_slice(field.bytes),
+                    "" => {}
+                    _ => write_renamed_display(out, field, name)?,
+                }
+            }
+            _ => out.extend_from_slice(field.bytes),
+        }
+        Ok(())
+    };
+    let header = rebuild_to_end(&mut body, chapter.atom.header, chapter.atom.data, fields)?;
+    header.write(out);
+    out.extend(body);
+
+    Ok(())
+}
+
+/// The ChapterDisplay `display` with `name` as its ChapString. What else
+/// it holds stays
+fn write_renamed_display(out: &mut Vec<u8>, display: Child, name: &str) -> Result<(), Error> {
+    let mut named = false;
+    let mut body = Vec::new();
+    let fields = |out: &mut Vec<u8>, rebuilt| {
+        match rebuilt {
+            Rebuilt::Child(Child { header, bytes, .. }) if header.id != id::CHAP_STRING => {
+                out.extend_from_slice(bytes);
+            }
+            Rebuilt::Child(_) | Rebuilt::End if !named => {
+                write_element(out, id::CHAP_STRING, name.as_bytes());
+                named = true;
+            }
+            Rebuilt::Child(_) | Rebuilt::End => {}
+        }
+        Ok(())
+    };
+    let header = rebuild_to_end(&mut body, display.header, display.data, fields)?;
+    header.write(out);
+    out.extend(body);
+
+    Ok(())
+}
+
+/// A ChapterDisplay of `name` in an undetermined language
+fn write_new_display(out: &mut Vec<u8>, name: &str) {
+    let mut display = Vec::new();
+    write_element(&mut display, id::CHAP_STRING, name.as_bytes());
+    write_element(&mut display, id::CHAP_LANGUAGE, UNDETERMINED);
+    write_element(&mut display, id::CHAP_LANGUAGE_BCP47, UNDETERMINED);
+    write_element(out, id::CHAPTER_DISPLAY, &display);
+}
+
+/// A ChapterAtom of a new chapter. Without a name it has no ChapterDisplay
+fn write_new_atom(out: &mut Vec<u8>, uid: u64, start: u64, name: &str, end: Option<u64>) {
+    let mut atom = Vec::new();
+    write_uint(&mut atom, id::CHAPTER_UID, uid);
+    write_uint(&mut atom, id::CHAPTER_TIME_START, start);
+    if let Some(end) = end {
+        write_uint(&mut atom, id::CHAPTER_TIME_END, end);
+    }
+
+    if !name.is_empty() {
+        write_new_display(&mut atom, name);
+    }
+
+    write_element(out, id::CHAPTER_ATOM, &atom);
 }

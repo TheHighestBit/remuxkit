@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use muxkit::ebml::children;
 use muxkit::encoding::{ContentEncoding, unread_encoding};
-use muxkit::{DocType, Head, MatroskaFile, MuxerOptions, Tags, TimestampScale, TrackEntry, id};
+use muxkit::{
+    ChapterUids, DocType, Head, MatroskaFile, MuxerOptions, Tags, TimestampScale, TrackEntry, id,
+};
 
 use super::attachments::attachments;
 use super::feed::fed_entry;
@@ -505,7 +507,7 @@ pub(super) fn start<'a, 'w, 'p>(
         let edited = Tags::from_source(tag.bytes).and_then(|mut tag| {
             tag.retain_tracks(&kept_uids)?;
             if !keeps_chapters {
-                tag.remove_chapter_targets()?;
+                tag.retain_chapters(&ChapterUids::default())?;
             }
             tag.retain_attachments(&kept_files)?;
             for (from, to) in changed(&named) {

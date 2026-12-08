@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::Error;
 use super::ebml::{Header, write_element, write_uint};
-use super::id;
+use super::{id, uids};
 
 /// The bytes of a file's start that its media type is told by
 const START_BYTES: u64 = 64;
@@ -101,15 +101,8 @@ pub(super) fn stream(
     Ok(())
 }
 
-/// A FileUID no attachment in `taken` has, drawn at random
+/// A FileUID no attachment in `taken` has, drawn at random. A FileUID is
+/// never 0
 fn new_file_uid(taken: &HashSet<u64>) -> Result<u64, Error> {
-    loop {
-        let mut bytes = [0; 8];
-        getrandom::fill(&mut bytes).map_err(io::Error::from)?;
-        let uid = u64::from_be_bytes(bytes);
-        // a FileUID is never 0
-        if uid != 0 && !taken.contains(&uid) {
-            return Ok(uid);
-        }
-    }
+    uids::drawn(|uid| taken.contains(&uid))
 }

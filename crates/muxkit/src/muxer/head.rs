@@ -1,12 +1,12 @@
 use std::fmt;
-use std::io::{self, Read};
+use std::io::Read;
 use std::num::NonZeroU64;
 use std::time::SystemTime;
 
 use crate::ebml::{Header, children, read_float, read_uint, write_element, write_uint};
 use crate::id::{self, Id};
 use crate::info::date_utc;
-use crate::{Chapters, DocType, Error, Tags, TrackEntry, webm};
+use crate::{Chapters, DocType, Error, Tags, TrackEntry, uids, webm};
 
 /// MuxingApp: the library that wrote the file
 const MUXING_APP: &str = concat!("muxkit ", env!("CARGO_PKG_VERSION"));
@@ -309,14 +309,7 @@ impl Head {
 
     /// A UID that is not 0 and that `taken` does not hold, drawn at random
     fn new_uid(&self, taken: fn(&Head, u64) -> bool) -> Result<u64, Error> {
-        loop {
-            let mut bytes = [0; 8];
-            getrandom::fill(&mut bytes).map_err(io::Error::from)?;
-            let uid = u64::from_be_bytes(bytes);
-            if uid != 0 && !taken(self, uid) {
-                return Ok(uid);
-            }
-        }
+        uids::drawn(|uid| taken(self, uid))
     }
 }
 

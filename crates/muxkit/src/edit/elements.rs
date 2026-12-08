@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use super::super::attachments::{AddedFile, MediaTypeOf, stream};
+use super::super::chapters::ChapterUids;
 use super::super::check::{crc_holds_in, crc_holds_to};
 use super::super::ebml::{
     Child, Header, Rebuilt, children, find_child, read_child_header, read_uint, readable_children,
@@ -747,7 +748,9 @@ fn tags_without<R: Read + Seek>(
     }
 
     let kept_attachments = &attachment_uids - deleted;
-    let edits = TagEdits::new(&track_uids, drop_chapters, Some(&kept_attachments));
+    let no_chapters = ChapterUids::default();
+    let kept_chapters = drop_chapters.then_some(&no_chapters);
+    let edits = TagEdits::new(&track_uids, kept_chapters, Some(&kept_attachments));
     if old.len() == 1 && !tags.change(&edits)? {
         return Ok(None);
     }

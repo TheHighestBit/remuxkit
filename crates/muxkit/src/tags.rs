@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use super::Error;
+use super::chapters::ChapterUids;
 use super::ebml::{
     Child, Header, children, crc_32_holds, read_uint, rebuild, write_master, write_uint,
 };
@@ -103,8 +104,10 @@ pub(super) struct TagEdits<'a> {
     /// The UIDs of the output's tracks. A TagTrackUID naming another is
     /// dropped
     pub(super) output_uids: &'a HashSet<u64>,
-    /// Every TagEditionUID and TagChapterUID is dropped
-    pub(super) drop_chapters: bool,
+    /// The editions and the chapters the output holds. A TagEditionUID or
+    /// a TagChapterUID naming none of them is dropped. `None` keeps every
+    /// one
+    pub(super) kept_chapters: Option<&'a ChapterUids>,
     /// The UIDs of the attachments the output keeps. A TagAttachmentUID
     /// naming another is dropped. `None` keeps every one
     pub(super) attachment_uids: Option<&'a HashSet<u64>>,
@@ -113,12 +116,12 @@ pub(super) struct TagEdits<'a> {
 impl<'a> TagEdits<'a> {
     pub(super) fn new(
         output_uids: &'a HashSet<u64>,
-        drop_chapters: bool,
+        kept_chapters: Option<&'a ChapterUids>,
         attachment_uids: Option<&'a HashSet<u64>>,
     ) -> TagEdits<'a> {
         TagEdits {
             output_uids,
-            drop_chapters,
+            kept_chapters,
             attachment_uids,
         }
     }
@@ -127,7 +130,8 @@ impl<'a> TagEdits<'a> {
     fn drops(&self, id: Id, uid: u64) -> bool {
         match id {
             id::TAG_TRACK_UID => uid != 0 && !self.output_uids.contains(&uid),
-            id::TAG_EDITION_UID | id::TAG_CHAPTER_UID => self.drop_chapters,
+            id::TAG_EDITION_UID => (self.kept_chapters).is_some_and(|kept| !kept.hold_edition(uid)),
+            id::TAG_CHAPTER_UID => (self.kept_chapters).is_some_and(|kept| !kept.hold_chapter(uid)),
             id::TAG_ATTACHMENT_UID => {
                 uid != 0
                     && self
@@ -479,8 +483,8 @@ mod tests {
         Element::uint(id::TAG_TRACK_UID, uid)
     }
 
-    fn edits(kept: &HashSet<u64>, drop_chapters: bool) -> TagEdits<'_> {
-        TagEdits::new(kept, drop_chapters, None)
+    fn edits<'a>(kept: &'a HashSet<u64>, chapters: Option<&'a ChapterUids>) -> TagEdits<'a> {
+        TagEdits::new(kept, chapters, None)
     }
 
     /// `tags` read as one Tags element and written with `edits`, without
@@ -518,16 +522,18 @@ mod tests {
             every.clone(),
         ];
         let kept = HashSet::from([1]);
+        let no_chapters = ChapterUids::default();
+        let without_chapters = edits(&kept, Some(&no_chapters));
 
         // a Tag on track 1 in a chapter goes with the chapter
         let expected = [whole_file, one.clone(), one, every];
-        assert_eq!(written(&input, &edits(&kept, true)), Some(bytes(&expected)));
-        assert_eq!(written(&input[2..3], &edits(&kept, true)), None);
+        assert_eq!(written(&input, &without_chapters), Some(bytes(&expected)));
+        assert_eq!(written(&input[2..3], &without_chapters), None);
 
         // a Tag on track 2 in a chapter goes with the track
         let chapter = Element::uint(id::TAG_CHAPTER_UID, 7);
         let in_chapter = [tag(vec![chapter, track(2)], &TITLE)];
-        assert_eq!(written(&in_chapter, &edits(&kept, false)), None);
+        assert_eq!(written(&in_chapter, &edits(&kept, None)), None);
     }
 
     #[test]
@@ -542,7 +548,7 @@ mod tests {
         let kept = HashSet::from([6]);
         let edits = TagEdits {
             attachment_uids: Some(&kept),
-            ..edits(&tracks, false)
+            ..edits(&tracks, None)
         };
 
         let expected = [input[1].clone(), tag(vec![attachment(6)], &TITLE)];

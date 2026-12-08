@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::chapters::{self, ChapterShape};
+use crate::chapters::{self, ChapterRow, ChapterShape, ChapterUids};
 use crate::ebml::{
     Header, Rebuilt, children, read_float, read_int, read_uint, readable_children, rebuild_to_end,
 };
@@ -170,6 +170,51 @@ impl Chapters {
         chapters::shape(&self.data)
     }
 
+    /// The Chapters that hold `rows` as one plain list, in the order of
+    /// their times. Rows at one time keep their order.
+    ///
+    /// A row with the UID of a chapter of `source` is that chapter with
+    /// the row's start and name. It keeps what else the chapter holds. A
+    /// changed name keeps the languages of the old one. A cleared name
+    /// takes the chapter's ChapterDisplay away.
+    ///
+    /// A row without a UID is a new chapter. Its UID is drawn, and its
+    /// name is in an undetermined language. Without a name it has no
+    /// ChapterDisplay.
+    ///
+    /// A plain list of `source` keeps what else its edition holds. Over
+    /// chapters that are no plain list, and over none, the list is one
+    /// edition of nothing but its chapters.
+    ///
+    /// Rows that only rename the chapters of `source` keep each end. Any
+    /// other edit goes by the shape of the ends of `source`. Where each
+    /// chapter ends at the start of the next, the rows do too. The last
+    /// row then ends where the last chapter of `source` ends, and states
+    /// no end where it starts after that. Ends stated in another way are
+    /// all removed.
+    ///
+    /// No row gives Chapters that are empty.
+    ///
+    /// Fails for a row whose UID is no chapter of the plain list of
+    /// `source`. Fails for two rows of one UID. Fails for a name that
+    /// holds a zero byte, which ends a name in the file. Fails for a
+    /// start past the 584 years a ChapterTimeStart counts. Fails where
+    /// the system gives no random number for a new chapter's UID
+    pub fn of_rows(source: Option<&Chapters>, rows: &[ChapterRow]) -> Result<Chapters, Error> {
+        let source = source.map_or(&[][..], Chapters::data);
+
+        Ok(Chapters {
+            data: chapters::data_of_rows(source, rows)?,
+        })
+    }
+
+    /// The UIDs of the editions and of the chapters, a chapter inside a
+    /// chapter too. They are what `Tags::retain_chapters` keeps the tags
+    /// of
+    pub fn uids(&self) -> ChapterUids {
+        chapters::uids(&self.data)
+    }
+
     /// Removes each ChapterTrackUID that is not in `kept`, from every
     /// ChapterTrack that names a kept track too. A ChapterTrack that names
     /// no kept track stays as it is: without it its chapter would apply to
@@ -277,15 +322,18 @@ impl Tags {
     pub fn retain_tracks(&mut self, kept: &[u64]) -> Result<(), Error> {
         let kept: HashSet<u64> = kept.iter().copied().collect();
 
-        self.without(&TagEdits::new(&kept, false, None))
+        self.without(&TagEdits::new(&kept, None, None))
     }
 
-    /// Removes each TagEditionUID and each TagChapterUID, for a file
-    /// without its source's chapters. A Tag that named any is left out
-    pub fn remove_chapter_targets(&mut self) -> Result<(), Error> {
+    /// Removes each TagEditionUID and each TagChapterUID that names none
+    /// of `kept`, the editions and the chapters a file holds. A UID of 0
+    /// names every one a file has, so it goes for a file without
+    /// chapters. A Tag that loses every edition or every chapter it named
+    /// is left out: without them it would describe every one
+    pub fn retain_chapters(&mut self, kept: &ChapterUids) -> Result<(), Error> {
         let every_track = named_tracks(&self.data)?;
 
-        self.without(&TagEdits::new(&every_track, true, None))
+        self.without(&TagEdits::new(&every_track, Some(kept), None))
     }
 
     /// Removes each TagAttachmentUID that is not in `kept`. A Tag that
@@ -294,7 +342,7 @@ impl Tags {
         let every_track = named_tracks(&self.data)?;
         let kept: HashSet<u64> = kept.iter().copied().collect();
 
-        self.without(&TagEdits::new(&every_track, false, Some(&kept)))
+        self.without(&TagEdits::new(&every_track, None, Some(&kept)))
     }
 
     /// The name and the string of each SimpleTag of the Tags that name

@@ -8,31 +8,31 @@ use muxkit::{ChapterShape, Chapters, PlainChapter};
 
 use super::*;
 
-const EDITION_UID: u32 = 0x45BC;
-const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
-const EDITION_FLAG_ORDERED: u32 = 0x45DD;
-const CHAPTER_STRING_UID: u32 = 0x5654;
-const CHAPTER_TIME_END: u32 = 0x92;
-const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
-const CHAPTER_SEGMENT_UUID: u32 = 0x6E67;
-const CHAPTER_PHYSICAL_EQUIV: u32 = 0x63C3;
-const CHAPTER_DISPLAY: u32 = 0x80;
-const CHAP_STRING: u32 = 0x85;
-const CHAP_LANGUAGE: u32 = 0x437C;
-const CHAP_LANGUAGE_BCP47: u32 = 0x437D;
-const CHAP_COUNTRY: u32 = 0x437E;
-const CHAP_PROCESS: u32 = 0x6944;
+pub(super) const EDITION_UID: u32 = 0x45BC;
+pub(super) const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
+pub(super) const EDITION_FLAG_ORDERED: u32 = 0x45DD;
+pub(super) const CHAPTER_STRING_UID: u32 = 0x5654;
+pub(super) const CHAPTER_TIME_END: u32 = 0x92;
+pub(super) const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
+pub(super) const CHAPTER_SEGMENT_UUID: u32 = 0x6E67;
+pub(super) const CHAPTER_PHYSICAL_EQUIV: u32 = 0x63C3;
+pub(super) const CHAPTER_DISPLAY: u32 = 0x80;
+pub(super) const CHAP_STRING: u32 = 0x85;
+pub(super) const CHAP_LANGUAGE: u32 = 0x437C;
+pub(super) const CHAP_LANGUAGE_BCP47: u32 = 0x437D;
+pub(super) const CHAP_COUNTRY: u32 = 0x437E;
+pub(super) const CHAP_PROCESS: u32 = 0x6944;
 // RFC 9559 has neither of these two. mkvmerge 100 writes an
 // EditionFlagHidden and a ChapterFlagEnabled under these IDs
-const EDITION_FLAG_HIDDEN: u32 = 0x45BD;
-const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
-const CHAPTER_TRACK: u32 = 0x8F;
+pub(super) const EDITION_FLAG_HIDDEN: u32 = 0x45BD;
+pub(super) const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
+pub(super) const CHAPTER_TRACK: u32 = 0x8F;
 // elements of Matroska version 5
-const EDITION_DISPLAY: u32 = 0x4520;
-const CHAPTER_SKIP_TYPE: u32 = 0x4588;
+pub(super) const EDITION_DISPLAY: u32 = 0x4520;
+pub(super) const CHAPTER_SKIP_TYPE: u32 = 0x4588;
 
 /// A ChapterAtom of `uid` that starts at `start` nanoseconds, then `rest`
-fn atom(uid: u64, start: u64, rest: Vec<Element>) -> Element {
+pub(super) fn atom(uid: u64, start: u64, rest: Vec<Element>) -> Element {
     let mut fields = vec![
         Element::uint(CHAPTER_UID, uid),
         Element::uint(CHAPTER_TIME_START, start),
@@ -42,14 +42,14 @@ fn atom(uid: u64, start: u64, rest: Vec<Element>) -> Element {
 }
 
 /// A ChapterDisplay of `name` in English
-fn display(name: &str) -> Element {
+pub(super) fn display(name: &str) -> Element {
     Element::Master(
         CHAPTER_DISPLAY,
         vec![text(CHAP_STRING, name), text(CHAP_LANGUAGE, "eng")],
     )
 }
 
-fn edition(fields: Vec<Element>) -> Element {
+pub(super) fn edition(fields: Vec<Element>) -> Element {
     Element::Master(EDITION_ENTRY, fields)
 }
 

@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 use std::time::{Duration, UNIX_EPOCH};
 
 use muxkit::{
-    Attachment, AttachmentData, Edit, EntryEdits, Head, Language, MatroskaFile, Muxer,
+    Attachment, AttachmentData, ChapterUids, Edit, EntryEdits, Head, Language, MatroskaFile, Muxer,
     MuxerOptions, Packet, Tags, TimestampScale, TrackFlag, TrackNumber,
 };
 
@@ -389,7 +389,7 @@ fn a_tag_keeps_the_targets_the_file_still_has() {
     );
     let mut tags = Tags::from_source(&all.data()).unwrap();
     tags.retain_tracks(&[101]).unwrap();
-    tags.remove_chapter_targets().unwrap();
+    tags.retain_chapters(&ChapterUids::default()).unwrap();
 
     let source = source_of_three_tracks(false);
     let reader = MatroskaFile::open(Cursor::new(&source[..])).unwrap();
