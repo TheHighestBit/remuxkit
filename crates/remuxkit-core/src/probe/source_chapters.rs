@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
-use muxkit::ChapterShape;
+use muxkit::{ChapterRow, ChapterShape};
 
 use crate::mp4;
 
@@ -87,6 +88,24 @@ impl SourceChapters {
                 Some(format!("{chapters} in {editions} editions"))
             }
         }
+    }
+
+    /// The rows that state a plain list as it is, each chapter with its
+    /// UID. A name ends at its first zero byte, where a reader of a
+    /// Matroska file ends it (RFC 8794, 13). `None` for chapters that are
+    /// no plain list, and for a file without chapters
+    pub fn rows(&self) -> Option<Vec<ChapterRow>> {
+        let SourceChapters::Plain(chapters) = self else {
+            return None;
+        };
+        let name = |chapter: &SourceChapter| chapter.name.split('\0').next().map(str::to_owned);
+        let rows = chapters.iter().map(|chapter| ChapterRow {
+            uid: chapter.uid,
+            start: Duration::from_nanos(chapter.nanos),
+            name: name(chapter).unwrap_or_default(),
+        });
+
+        Some(rows.collect())
     }
 
     /// The chapters of a Matroska file whose Chapters have `shape`

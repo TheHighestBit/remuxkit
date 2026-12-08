@@ -2,6 +2,7 @@ mod commands;
 mod progress;
 mod theme;
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -293,6 +294,26 @@ struct RemuxOpts {
     /// and `CHAPTER01NAME=A name` lines
     #[arg(long, value_name = "FILE")]
     chapters: Option<PathBuf>,
+
+    /// Write a chapter every so many minutes from the start, in place of
+    /// the input's chapters, named `Chapter 01`, `Chapter 02` and so on
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        conflicts_with_all = ["no_chapters", "chapters"]
+    )]
+    generate_chapters: Option<NonZeroU32>,
+
+    /// Give the chapters new names: `numbered` names them `Chapter 01`,
+    /// `Chapter 02` and so on, and `none` takes their names away. The
+    /// chapters are the input's, or those of `--generate-chapters`
+    #[arg(
+        long,
+        value_enum,
+        value_name = "NAMES",
+        conflicts_with_all = ["no_chapters", "chapters"]
+    )]
+    chapter_names: Option<NewChapterNames>,
 
     /// Drop all attachments
     #[arg(long)]
@@ -818,6 +839,13 @@ enum Crop {
     Detect,
 }
 
+/// The names `--chapter-names` gives a list of chapters
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NewChapterNames {
+    Numbered,
+    None,
+}
+
 /// A track class as `--kind` names it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Kind {
@@ -865,6 +893,9 @@ const REMUX_EXAMPLES: &str = "Examples:
   Rename a chapter: write the list as text, edit that file, and give it back:
       remuxkit-cli extract in.mkv --extract-chapters=chapters.txt
       remuxkit-cli remux in.mkv --in-place --chapters chapters.txt
+
+  Give a film without chapters one every ten minutes:
+      remuxkit-cli remux in.mkv --in-place --generate-chapters 10
 
   Convert the Dolby Vision video from profile 7 to 8.1, which more players support:
       remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1
@@ -1550,6 +1581,36 @@ mod tests {
         assert_eq!(opts.extract_chapters, Some(None));
         assert_eq!(opts.items.len(), 1);
         assert!(parse(&["extract", "in.mkv", "--extract-chapters"]).is_ok());
+    }
+
+    /// A chapter file states its own names, and no chapters have none to
+    /// give. So neither goes with a made list or with new names
+    #[test]
+    fn remux_makes_and_names_a_list_of_chapters_but_not_beside_a_chapter_file_or_none() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+        let remux = ["remux", "in.mkv", "-o", "out.mkv"];
+        let with = |options: &[&str]| parse(&[&remux[..], options].concat());
+        let generate: &[&str] = &["--generate-chapters", "10"];
+        let names: &[&str] = &["--chapter-names", "none"];
+
+        let Ok(Cli::Remux { opts, .. }) = with(&[generate, names].concat()) else {
+            panic!("marks without names");
+        };
+        assert_eq!(opts.generate_chapters, NonZeroU32::new(10));
+        assert_eq!(opts.chapter_names, Some(NewChapterNames::None));
+        let Ok(Cli::Remux { opts, .. }) = with(&["--chapter-names", "numbered"]) else {
+            panic!("numbered names");
+        };
+        assert_eq!(opts.chapter_names, Some(NewChapterNames::Numbered));
+
+        assert!(with(&["--generate-chapters", "0"]).is_err());
+        assert!(with(&["--generate-chapters", "2.5"]).is_err());
+        assert!(with(&["--chapter-names", "roman"]).is_err());
+        let beside: [&[&str]; 2] = [&["--no-chapters"], &["--chapters", "list.txt"]];
+        for other in beside {
+            assert!(with(&[generate, other].concat()).is_err());
+            assert!(with(&[names, other].concat()).is_err());
+        }
     }
 
     #[test]

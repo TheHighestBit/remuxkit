@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use muxkit::ChapterRow;
 
@@ -218,6 +220,47 @@ impl ChapterPlan {
         }
 
         problems
+    }
+}
+
+/// The most chapters `marks_every` makes. A file whose length is wrong by
+/// far would ask for millions
+pub const MOST_MARKS: u32 = 100_000;
+
+/// A new chapter every `minutes` of a file that is `length` long, each
+/// named by its number. The first stands at the file's start, and none at
+/// its end, where a chapter would have no length. `None` where that is
+/// more than `MOST_MARKS` chapters
+pub fn marks_every(minutes: NonZeroU32, length: Duration) -> Option<Vec<ChapterRow>> {
+    let interval = Duration::from_secs(60 * u64::from(minutes.get()));
+    let before_the_end = length.saturating_sub(Duration::from_nanos(1));
+    let last = before_the_end.as_nanos() / interval.as_nanos();
+    let last = u32::try_from(last).ok().filter(|last| *last < MOST_MARKS)?;
+    let mark = |nth: u32| ChapterRow {
+        uid: None,
+        start: interval * nth,
+        name: String::new(),
+    };
+    let mut marks: Vec<ChapterRow> = (0..=last).map(mark).collect();
+    name_by_number(&mut marks);
+
+    Some(marks)
+}
+
+/// Names each of `rows` `Chapter` and its number, as `Chapter 01`. The
+/// numbers follow the rows' times, the order the rows are written in
+pub fn name_by_number(rows: &mut [ChapterRow]) {
+    let mut in_time: Vec<&mut ChapterRow> = rows.iter_mut().collect();
+    in_time.sort_by_key(|row| row.start);
+    for (place, row) in in_time.into_iter().enumerate() {
+        row.name = format!("Chapter {:02}", place + 1);
+    }
+}
+
+/// A row without a name is written as a chapter without one
+pub fn clear_names(rows: &mut [ChapterRow]) {
+    for row in rows {
+        row.name.clear();
     }
 }
 

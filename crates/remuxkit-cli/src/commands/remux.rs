@@ -9,17 +9,17 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, JobReport, Verification};
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, StepInfo, StepState, plan};
 use remuxkit_core::probe::display::{format_duration, format_size};
-use remuxkit_core::probe::{self, MediaInfo};
+use remuxkit_core::probe::{self, MediaInfo, SourceChapters};
 use remuxkit_core::spec::{
-    AttachmentSelection, ChapterPlan, Destination, Edit, ExtractRef, RemuxSpec, SpecError,
-    TrackFlag, TrackRef, TrackSelection, attachment_name, read_chapter_files,
-    read_hdr_metadata_files, same_path,
+    AttachmentSelection, ChapterPlan, ChapterRow, Destination, Edit, ExtractRef, MOST_MARKS,
+    RemuxSpec, SpecError, TrackFlag, TrackRef, TrackSelection, attachment_name, clear_names,
+    marks_every, name_by_number, read_chapter_files, read_hdr_metadata_files, same_path,
 };
 use remuxkit_core::tools::Tools;
 use remuxkit_core::warnings::Warning;
 
 use crate::theme::{DIM, Theme, WARN};
-use crate::{RemuxOpts, Reported, flag_option, progress};
+use crate::{NewChapterNames, RemuxOpts, Reported, flag_option, progress};
 
 /// Probe, detect the crops `--crop ID:detect` asks for, build the spec
 /// from the CLI options, and run the remux with a `\r`-updating status
@@ -204,6 +204,55 @@ pub(super) fn label(th: &Theme, name: &str) -> String {
     format!("{}\n", th.paint(DIM, format!("{name}:")))
 }
 
+/// The list of chapters `--generate-chapters` and `--chapter-names` make
+/// for the output of a job over `input`. `None` where neither is given.
+/// The marks go by the length the input states. New names go to the marks,
+/// and without marks to the input's own list, whose chapters keep their
+/// UIDs
+fn listed_chapters(opts: &RemuxOpts, input: &MediaInfo) -> anyhow::Result<Option<Vec<ChapterRow>>> {
+    let marks = match opts.generate_chapters {
+        None => None,
+        Some(minutes) => {
+            let secs = input.container.duration_secs;
+            let length = secs.and_then(|secs| Duration::try_from_secs_f64(secs).ok());
+            let Some((secs, length)) = secs.zip(length) else {
+                anyhow::bail!("--generate-chapters: the input does not say how long it is");
+            };
+            let Some(marks) = marks_every(minutes, length) else {
+                anyhow::bail!(
+                    "--generate-chapters: the input says it is {} long, which makes more than \
+                     {MOST_MARKS} chapters",
+                    format_duration(secs)
+                );
+            };
+
+            Some(marks)
+        }
+    };
+    let Some(names) = opts.chapter_names else {
+        return Ok(marks);
+    };
+    let mut rows = match (marks, &input.chapters) {
+        (Some(marks), _) => marks,
+        (None, SourceChapters::None) => {
+            anyhow::bail!("--chapter-names: the input has no chapters")
+        }
+        (None, chapters) => match chapters.rows() {
+            Some(rows) => rows,
+            None => anyhow::bail!(
+                "--chapter-names: the input's chapters are more than a list of times and names, \
+                 and such chapters are kept or dropped whole"
+            ),
+        },
+    };
+    match names {
+        NewChapterNames::Numbered => name_by_number(&mut rows),
+        NewChapterNames::None => clear_names(&mut rows),
+    }
+
+    Ok(Some(rows))
+}
+
 /// Map the CLI options onto a spec, starting from the identity remux of
 /// the input and every added file. `probes` holds one probe per file,
 /// the input's first
@@ -327,6 +376,11 @@ fn build_spec(
     if let Some(file) = &opts.chapters {
         spec.chapters = ChapterPlan::File(file.clone());
     }
+
+    if let Some(rows) = listed_chapters(opts, &probes[0])? {
+        spec.chapters = ChapterPlan::List(rows);
+    }
+
     for id in &opts.drop_attachments {
         anyhow::ensure!(
             probes[0].attachments.iter().any(|a| a.id == *id),
@@ -715,6 +769,7 @@ fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Them
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::slice::from_ref;
 
     use super::*;
@@ -724,7 +779,7 @@ mod tests {
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::{
         CodedHeaders, DvProfile, HdrFormat, HdrMetadataFile, Mp4Answer, Mp4Facts, Mp4Refusal,
-        Track, TrackKind, Uncarried,
+        SourceChapter, Track, TrackKind, Uncarried,
     };
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
@@ -761,6 +816,8 @@ mod tests {
             title: None,
             no_chapters: false,
             chapters: None,
+            generate_chapters: None,
+            chapter_names: None,
             no_attachments: false,
             drop_attachments: Vec::new(),
             attach: Vec::new(),
@@ -778,6 +835,107 @@ mod tests {
             in_place: false,
             dry_run: false,
         }
+    }
+
+    /// A probe of a file that states `secs` as its length and holds
+    /// `chapters`
+    fn file_with(secs: Option<f64>, chapters: SourceChapters) -> MediaInfo {
+        let mut probe = info(vec![video(0)]);
+        probe.container.duration_secs = secs;
+        probe.chapters = chapters;
+
+        probe
+    }
+
+    /// The list of chapters in the spec that `opts` build over `probe`
+    fn rows_built(probe: &MediaInfo, opts: &RemuxOpts) -> anyhow::Result<Vec<ChapterRow>> {
+        let output = Some("out.mkv".into());
+        let spec = build_spec(from_ref(probe), "in.mkv".into(), output, opts)?;
+        let ChapterPlan::List(rows) = spec.chapters else {
+            panic!("no list of chapters: {:?}", spec.chapters);
+        };
+
+        Ok(rows)
+    }
+
+    /// Two chapters with names of their own, 90 seconds apart
+    fn two_named_chapters() -> SourceChapters {
+        let chapter = |uid, secs: u64, name: &str| SourceChapter {
+            uid: Some(uid),
+            nanos: secs * 1_000_000_000,
+            name: name.to_owned(),
+        };
+
+        SourceChapters::Plain(vec![chapter(5, 0, "Opening"), chapter(6, 90, "End")])
+    }
+
+    /// The marks are the output's whole list, so the input's own chapters
+    /// go. The marks go by the input's length, and a file that states none
+    /// gets no marks
+    #[test]
+    fn generated_chapters_take_the_place_of_the_inputs() {
+        let twenty_five_minutes = file_with(Some(1500.0), two_named_chapters());
+        let mut opts = remux_opts();
+        opts.generate_chapters = NonZeroU32::new(10);
+
+        let rows = rows_built(&twenty_five_minutes, &opts).unwrap();
+
+        let marks: Vec<_> = rows
+            .iter()
+            .map(|row| (row.uid, row.start.as_secs()))
+            .collect();
+        assert_eq!(marks, [(None, 0), (None, 600), (None, 1200)]);
+        assert_eq!(rows[2].name, "Chapter 03");
+
+        opts.chapter_names = Some(NewChapterNames::None);
+        let rows = rows_built(&twenty_five_minutes, &opts).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.name.is_empty()));
+
+        let without_length = file_with(None, two_named_chapters());
+        assert!(rows_built(&without_length, &opts).is_err());
+    }
+
+    /// Each row has its chapter's UID, so the chapter keeps its time and
+    /// what else it holds
+    #[test]
+    fn new_names_go_to_the_inputs_own_chapters() {
+        let probe = file_with(Some(1500.0), two_named_chapters());
+        let mut opts = remux_opts();
+        let uids_and_names = |rows: &[ChapterRow]| -> Vec<(Option<u64>, String)> {
+            rows.iter().map(|row| (row.uid, row.name.clone())).collect()
+        };
+
+        opts.chapter_names = Some(NewChapterNames::Numbered);
+        let rows = rows_built(&probe, &opts).unwrap();
+        let numbered = [
+            (Some(5), "Chapter 01".to_owned()),
+            (Some(6), "Chapter 02".to_owned()),
+        ];
+        assert_eq!(uids_and_names(&rows), numbered);
+        assert_eq!(rows[1].start, Duration::from_secs(90));
+
+        opts.chapter_names = Some(NewChapterNames::None);
+        let rows = rows_built(&probe, &opts).unwrap();
+        assert_eq!(
+            uids_and_names(&rows),
+            [(Some(5), String::new()), (Some(6), String::new())]
+        );
+    }
+
+    /// Chapters that are no plain list are kept or dropped whole, and a
+    /// file without chapters has no names to change
+    #[test]
+    fn new_names_are_refused_where_the_input_has_no_plain_list() {
+        let mut opts = remux_opts();
+        opts.chapter_names = Some(NewChapterNames::Numbered);
+        let two_editions = SourceChapters::Other {
+            editions: 2,
+            chapters: 5,
+        };
+
+        assert!(rows_built(&file_with(Some(1500.0), SourceChapters::None), &opts).is_err());
+        assert!(rows_built(&file_with(Some(1500.0), two_editions), &opts).is_err());
     }
 
     #[test]

@@ -1,11 +1,15 @@
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::chapters::{ChapterChange, ChapterPlan, ChapterRow, ListedChapters, OutputChapters};
+use super::chapters::{
+    ChapterChange, ChapterPlan, ChapterRow, ListedChapters, MOST_MARKS, OutputChapters,
+    clear_names, marks_every, name_by_number,
+};
 use super::{Destination, RemuxSpec, SpecError};
 use crate::chapter_file::{ChapterFile, ChapterFileError, ChapterFiles};
 use crate::plan::PlanContext;
-use crate::probe::{SourceChapter, SourceChapters};
+use crate::probe::{ChapterNames, SourceChapter, SourceChapters};
 use crate::testing::{chapter_file, matroska_info, numbered_chapters, plan_context, video};
 
 fn row(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> ChapterRow {
@@ -406,4 +410,133 @@ fn a_job_in_place_takes_a_list_of_chapters() {
         spec.validate(&plan_context(&probe)),
         Err(vec![SpecError::InPlaceNothingToDo])
     );
+}
+
+/// The names of `rows`, in the rows' order
+fn names_of(rows: &[ChapterRow]) -> Vec<&str> {
+    rows.iter().map(|row| row.name.as_str()).collect()
+}
+
+/// A mark starts a chapter. So none stands at the file's end, and a file
+/// has the one at its start however short it is
+#[test]
+fn a_mark_stands_at_the_start_and_at_each_interval_before_the_files_end() {
+    let minutes = |count: u64| Duration::from_secs(60 * count);
+    let starts = |every: u32, length: Duration| {
+        let marks = marks_every(NonZeroU32::new(every).unwrap(), length).unwrap();
+
+        marks.iter().map(|row| row.start).collect::<Vec<_>>()
+    };
+    let three = [minutes(0), minutes(10), minutes(20)];
+
+    assert_eq!(starts(10, minutes(25)), three);
+    assert_eq!(starts(10, minutes(20)), three[..2]);
+    assert_eq!(starts(10, minutes(20) + Duration::from_nanos(1)), three);
+    assert_eq!(starts(10, minutes(3)), three[..1]);
+    assert_eq!(starts(10, Duration::ZERO), three[..1]);
+}
+
+/// A probe of the output reads the names as numbered names
+#[test]
+fn marks_are_new_chapters_with_numbered_names() {
+    let every_minute = NonZeroU32::new(1).unwrap();
+
+    let marks = marks_every(every_minute, Duration::from_secs(150)).unwrap();
+
+    assert_eq!(names_of(&marks), ["Chapter 01", "Chapter 02", "Chapter 03"]);
+    assert!(marks.iter().all(|row| row.uid.is_none()));
+    let names = ChapterNames::of(names_of(&marks).into_iter());
+    assert_eq!(names, ChapterNames::Numbered);
+}
+
+/// A file whose length is wrong by far would ask for millions of marks
+#[test]
+fn no_more_marks_are_made_than_the_most() {
+    let every_minute = NonZeroU32::new(1).unwrap();
+    let longest = Duration::from_secs(60 * u64::from(MOST_MARKS));
+    let count = |length| marks_every(every_minute, length).map(|marks| marks.len());
+
+    assert_eq!(count(longest), Some(MOST_MARKS as usize));
+    assert_eq!(count(longest + Duration::from_nanos(1)), None);
+    assert_eq!(count(Duration::MAX), None);
+}
+
+/// The numbers follow the times, the order the chapters are written in.
+/// Rows at one time keep their order
+#[test]
+fn numbered_names_follow_the_rows_times_and_change_nothing_else() {
+    let mut rows = vec![
+        row(7, 120, "Third"),
+        row(None, 0, ""),
+        row(9, 60, "Second"),
+        row(None, 60, "Second too"),
+    ];
+
+    name_by_number(&mut rows);
+
+    let numbered = [
+        row(7, 120, "Chapter 04"),
+        row(None, 0, "Chapter 01"),
+        row(9, 60, "Chapter 02"),
+        row(None, 60, "Chapter 03"),
+    ];
+    assert_eq!(rows, numbered);
+}
+
+#[test]
+fn a_numbered_name_has_two_digits_and_more_past_99() {
+    let mut rows: Vec<ChapterRow> = (0..100).map(|secs| row(None, secs, "")).collect();
+
+    name_by_number(&mut rows);
+
+    assert_eq!(rows[8].name, "Chapter 09");
+    assert_eq!(rows[99].name, "Chapter 100");
+}
+
+#[test]
+fn cleared_names_leave_each_row_without_a_name_and_change_nothing_else() {
+    let mut rows = vec![row(7, 120, "Third"), row(None, 0, "")];
+
+    clear_names(&mut rows);
+
+    assert_eq!(rows, [row(7, 120, ""), row(None, 0, "")]);
+}
+
+/// An edit of the input's list starts from its rows, so a list of them
+/// alone changes nothing
+#[test]
+fn the_rows_of_the_inputs_list_state_it_as_it_is() {
+    let input = of_matroska();
+
+    let rows = input.rows().unwrap();
+
+    let stated = [row(71, 0, "One"), row(72, 60, "Two"), row(73, 120, "Three")];
+    assert_eq!(rows, stated);
+    let unchanged = ChapterPlan::List(rows).change(&input, &ChapterFiles::new());
+    assert_eq!(unchanged, None);
+    assert_eq!(without_uids().rows().unwrap()[1], row(None, 60, "Two"));
+}
+
+#[test]
+fn chapters_that_are_no_plain_list_have_no_rows() {
+    let other = SourceChapters::Other {
+        editions: 2,
+        chapters: 5,
+    };
+
+    assert_eq!(other.rows(), None);
+    assert_eq!(SourceChapters::None.rows(), None);
+}
+
+/// A zero byte ends a name in a Matroska file (RFC 8794, 13), and a row
+/// with one in its name is refused. So the row has the name a reader reads
+#[test]
+fn a_rows_name_ends_where_a_zero_byte_ends_the_chapters_name() {
+    let input = SourceChapters::Plain(vec![chapter(71, 0, "One\0padding")]);
+
+    let rows = input.rows().unwrap();
+
+    assert_eq!(rows, [row(71, 0, "One")]);
+    let problems = ChapterPlan::List(rows).problems(&input, &ChapterFiles::new());
+    assert_eq!(problems, []);
 }

@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use muxkit::{ChapterRow, Chapters, MatroskaFile};
 
@@ -11,7 +10,6 @@ use crate::chapter_file::{self, ChapterFile, ChapterFileFormat};
 use crate::job::{Divergence, JobError, JobOutcome};
 use crate::local::Sink;
 use crate::plan::PlanContext;
-use crate::probe::SourceChapters;
 use crate::spec::{Destination, Extraction, ListedChapters, RemuxSpec};
 
 /// The chapters of a file, written into a chapter file
@@ -28,7 +26,9 @@ pub(crate) struct ChapterExport {
 pub(crate) enum ExportedChapters {
     /// The Chapters this Matroska file holds when the export is written
     OfMatroska(PathBuf),
-    /// These chapters, which a probe lists of a file that is not Matroska
+    /// These chapters, which a probe lists of a file that is not Matroska.
+    /// Such a file gives its chapters no UID, so each is written as a new
+    /// chapter
     Listed(Vec<ChapterRow>),
 }
 
@@ -65,7 +65,7 @@ pub(super) fn node(spec: &RemuxSpec, context: &PlanContext) -> Option<Node> {
             let input = context.sources.first()?;
             let chapters = match input.container.is_matroska() {
                 true => ExportedChapters::OfMatroska(spec.input.clone()),
-                false => ExportedChapters::Listed(rows_of(&input.chapters)),
+                false => ExportedChapters::Listed(input.chapters.rows().unwrap_or_default()),
             };
             (chapters, &spec.input)
         }
@@ -87,22 +87,6 @@ pub(super) fn of_edited_file(spec: &RemuxSpec) -> Option<ChapterExport> {
     let chapters = ExportedChapters::OfMatroska(spec.input.clone());
 
     Some(ChapterExport::new(chapters, chapter_file_of(spec)?))
-}
-
-/// The chapters a probe lists of a file that is not Matroska, as new rows.
-/// Such a file gives its chapters no UID
-fn rows_of(chapters: &SourceChapters) -> Vec<ChapterRow> {
-    let list = match chapters {
-        SourceChapters::Plain(list) => list.as_slice(),
-        SourceChapters::None | SourceChapters::Other { .. } => &[],
-    };
-    let rows = list.iter().map(|chapter| ChapterRow {
-        uid: None,
-        start: Duration::from_nanos(chapter.nanos),
-        name: chapter.name.clone(),
-    });
-
-    rows.collect()
 }
 
 /// The chapters `export` writes, read now. `None` for a file without any
