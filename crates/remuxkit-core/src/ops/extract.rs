@@ -6,9 +6,12 @@ use super::encode::{LENGTH_SLACK_SECS, length_bounds};
 use super::graph::Node;
 use super::output_move::{ffmpeg_first_frame_nanos, moves_by_ffprobe_starts, output_move_nanos};
 use super::source_of_encode::source_of_encode;
-use super::{STAGING_SUFFIX, Step, audio_encode_check, transform, video_encode_check};
+use super::{
+    STAGING_SUFFIX, Step, audio_encode_check, chapter_export, transform, video_encode_check,
+};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::ffmpeg::{self, CopiedStream};
+use crate::chapter_file::{self, ChapterFileFormat};
 use crate::dovi::{self, IvfHeader};
 use crate::extract::{
     AttachmentExtraction, Route, SourceContainer, SourceExtraction, TrackExtraction, codec_in_wav,
@@ -56,7 +59,8 @@ pub(crate) fn files(spec: &RemuxSpec, e: &Extraction, probes: &[MediaInfo]) -> V
         }
         Extraction::Attachment { path, .. }
         | Extraction::Rpu { path, .. }
-        | Extraction::Hdr10Plus { path, .. } => vec![path.clone()],
+        | Extraction::Hdr10Plus { path, .. }
+        | Extraction::Chapters { path } => vec![path.clone()],
     }
 }
 
@@ -139,7 +143,8 @@ pub(crate) fn nodes(
             Extraction::Track { .. }
             | Extraction::Attachment { .. }
             | Extraction::Rpu { .. }
-            | Extraction::Hdr10Plus { .. } => {}
+            | Extraction::Hdr10Plus { .. }
+            | Extraction::Chapters { .. } => {}
         }
     }
 
@@ -505,7 +510,7 @@ pub fn metadata_path(spec: &RemuxSpec, dir: &Path, subject: ExtractRef) -> Optio
     let (track, ext) = match subject {
         ExtractRef::Rpu(track) => (track, "rpu.bin"),
         ExtractRef::Hdr10Plus(track) => (track, "hdr10plus.json"),
-        ExtractRef::Track(_) | ExtractRef::Attachment(_) => return None,
+        ExtractRef::Track(_) | ExtractRef::Attachment(_) | ExtractRef::Chapters => return None,
     };
     let source = spec.source_path(track.source)?;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
@@ -519,9 +524,25 @@ pub fn metadata_path(spec: &RemuxSpec, dir: &Path, subject: ExtractRef) -> Optio
     )))
 }
 
+/// Where the chapters go when they are extracted into `dir` and get no
+/// path of their own in `spec`: `<stem>.chapters.xml`, after the input.
+/// When the name is taken, `export` goes before `.chapters.xml`
+pub fn chapters_path(spec: &RemuxSpec, dir: &Path) -> PathBuf {
+    let stem = spec.input.file_stem().unwrap_or_default();
+    let name = free_name(
+        &stem.to_string_lossy(),
+        "chapters.xml",
+        "export",
+        true,
+        &taken(spec, dir),
+    );
+
+    dir.join(name)
+}
+
 /// The names the job already writes or reads in `dir`: its extractions,
 /// its output, every source it reads, the metadata files its transforms
-/// read and the files it attaches
+/// read, its chapter file and the files it attaches
 fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
     let output = match &spec.destination {
         Destination::NewFile { path } => Some(path.as_path()),
@@ -534,6 +555,7 @@ fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
         .chain(output)
         .chain(spec.read_sources())
         .chain(spec.hdr_metadata_files())
+        .chain(spec.chapters.file())
         .chain(spec.attached_files().map(|(path, _)| path))
         .filter(|path| same_path(path.parent().unwrap_or(Path::new("")), dir))
         .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
@@ -642,6 +664,23 @@ pub(crate) async fn verify(
                     .find(|a| a.id == id)
                     .and_then(|a| a.size);
                 divergences.extend(attachment_check(&name, expected, size));
+                continue;
+            }
+            ExtractRef::Chapters => {
+                let read = match size {
+                    None => Err("(missing)"),
+                    Some(0) => Err("(empty)"),
+                    Some(_) => {
+                        let path = path.clone();
+                        let read = tokio::task::spawn_blocking(move || chapter_file::read(&path));
+                        match read.await {
+                            Ok(Ok(file)) => Ok(file),
+                            Ok(Err(_)) | Err(_) => Err("(unreadable)"),
+                        }
+                    }
+                };
+                let format = ChapterFileFormat::written_at(path);
+                divergences.extend(chapter_export::check(spec, context, &name, format, read));
                 continue;
             }
         };

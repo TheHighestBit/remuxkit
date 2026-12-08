@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use remuxkit_core::ops::extract::{
-    attachment_path, derived_path, extraction_refusal, metadata_path,
+    attachment_path, chapters_path, derived_path, extraction_refusal, metadata_path,
 };
 use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
@@ -107,6 +107,8 @@ fn build_spec(
         }
     }
     items.extend(opts.attachments.iter().cloned());
+    let chapters = opts.extract_chapters.iter();
+    items.extend(chapters.map(|path| (ExtractRef::Chapters, path.clone())));
     add_extractions(&mut spec, probes, &items, opts.dir.as_deref())?;
 
     Ok(spec)
@@ -144,6 +146,7 @@ pub(super) fn add_extractions(
                     )
                 })?
             }
+            ExtractRef::Chapters => chapters_path(spec, &dir),
         };
         let path = path.clone().unwrap_or(derived);
         let mut extraction = match *subject {
@@ -151,6 +154,7 @@ pub(super) fn add_extractions(
             ExtractRef::Attachment(id) => Extraction::attachment(id, path),
             ExtractRef::Rpu(track) => Extraction::rpu(track, path),
             ExtractRef::Hdr10Plus(track) => Extraction::hdr10plus(track, path),
+            ExtractRef::Chapters => Extraction::chapters(path),
         };
         extraction.normalise_path(spec, probes);
         spec.extracts.push(extraction);
@@ -276,6 +280,7 @@ mod tests {
             attachments: Vec::new(),
             extract_rpus: Vec::new(),
             extract_hdr10plus: Vec::new(),
+            extract_chapters: None,
             dolby_vision: crate::DolbyVisionOpts::default(),
             encode: crate::EncodeOpts::default(),
             dir: None,

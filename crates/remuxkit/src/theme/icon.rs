@@ -56,6 +56,7 @@ pub fn verb(c: &Change) -> char {
         Change::Name { .. } => PENCIL,
         Change::Transform { .. } => WAND,
         Change::Extract { .. }
+        | Change::ExtractChapters { .. }
         | Change::ExtractAttachment { .. }
         | Change::ExtractRpu { .. }
         | Change::ExtractHdr10Plus { .. } => FILE_OUT,

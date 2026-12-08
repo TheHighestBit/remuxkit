@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use remuxkit_core::chapter_file;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobEvent, JobOutcome, Verification};
 use remuxkit_core::plan::{PlanContext, plan};
@@ -573,6 +574,70 @@ async fn editions_of_an_xml_chapter_file_round_trip_through_verification() {
 
     let edited = probe::probe_with(&tools, &output).await.unwrap();
     assert_eq!(chapter_times_and_names(&edited), [(500, "Only")]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chapter file that a job extracts holds the chapters of the job's
+/// output, the UIDs the output's new chapters got among them. That holds
+/// for a new file, for an edit in place and for a job that only extracts,
+/// and each job's verification holds the chapter file to the plan
+#[tokio::test]
+async fn extracted_chapters_are_those_of_the_output_with_the_uids_it_gave_them() {
+    let tools = verified_tools().await;
+    let dir = test_dir("chapter-export");
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let row = |uid: Option<u64>, millis: u64, name: &str| ChapterRow {
+        uid,
+        start: std::time::Duration::from_millis(millis),
+        name: name.to_owned(),
+    };
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let of_new_file = dir.join("out.chapters.xml");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    spec.chapters = ChapterPlan::List(vec![row(None, 0, "Start"), row(None, 1500, "Middle")]);
+    spec.extracts.push(Extraction::chapters(&of_new_file));
+    apply(&tools, &spec).await;
+
+    let muxed = probe::probe_with(&tools, &output).await.unwrap();
+    assert_eq!(
+        chapter_times_and_names(&muxed),
+        [(0, "Start"), (1500, "Middle")]
+    );
+    let extracted = chapter_file::read(&of_new_file).unwrap();
+    assert_eq!(extracted.listed(), muxed.chapters);
+
+    let SourceChapters::Plain(list) = &muxed.chapters else {
+        unreachable!()
+    };
+    let as_text = dir.join("edited.txt");
+    let mut spec = RemuxSpec::keeping_all_to(&muxed, output.clone(), Destination::InPlace);
+    spec.chapters = ChapterPlan::List(vec![
+        row(list[0].uid, 0, "Opening"),
+        row(list[1].uid, 1500, "Middle"),
+        row(None, 2500, "End"),
+    ]);
+    spec.extracts.push(Extraction::chapters(&as_text));
+    apply(&tools, &spec).await;
+
+    assert_eq!(
+        std::fs::read_to_string(&as_text).unwrap(),
+        "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Opening\nCHAPTER02=00:00:01.500\n\
+         CHAPTER02NAME=Middle\nCHAPTER03=00:00:02.500\nCHAPTER03NAME=End\n"
+    );
+
+    let edited = probe::probe_with(&tools, &output).await.unwrap();
+    let alone = dir.join("alone.xml");
+    let mut spec = RemuxSpec::keeping_all_to(&edited, output.clone(), Destination::Untouched);
+    spec.extracts.push(Extraction::chapters(&alone));
+    apply(&tools, &spec).await;
+
+    assert_eq!(
+        chapter_file::read(&alone).unwrap().listed(),
+        edited.chapters
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -551,7 +551,7 @@ pub(crate) fn chains(spec: &RemuxSpec, context: &PlanContext) -> Vec<Chain> {
     let transformed = spec.transforms.iter().map(|t| t.track);
     let extracted = spec.extracts.iter().filter_map(|e| match e.subject() {
         ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
-        ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
+        ExtractRef::Track(_) | ExtractRef::Attachment(_) | ExtractRef::Chapters => None,
     });
     let mut tracks: Vec<TrackRef> = Vec::new();
     for track in transformed.chain(extracted) {

@@ -11,8 +11,9 @@ use remuxkit_core::plan::{JobSteps, Plan, PlanContext, StepInfo, StepState, plan
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec::{
-    AttachmentSelection, ChapterPlan, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
-    TrackSelection, attachment_name, read_chapter_files, read_hdr_metadata_files, same_path,
+    AttachmentSelection, ChapterPlan, Destination, Edit, ExtractRef, RemuxSpec, SpecError,
+    TrackFlag, TrackRef, TrackSelection, attachment_name, read_chapter_files,
+    read_hdr_metadata_files, same_path,
 };
 use remuxkit_core::tools::Tools;
 use remuxkit_core::warnings::Warning;
@@ -378,11 +379,15 @@ fn build_spec(
     super::transform::add_video_transforms(&mut spec, probes, &opts.dolby_vision, &opts.encode)?;
     super::transform::add_audio_encodes(&mut spec, &opts.encode)?;
     super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
+    let chapters = opts.extract_chapters.iter();
+    let chapters = chapters.map(|path| (ExtractRef::Chapters, path.clone()));
+    let chapters: Vec<_> = chapters.collect();
     let items = [
         ("--extract", &opts.extract),
         ("--extract-attachment", &opts.extract_attachments),
         ("--extract-rpu", &opts.extract_rpus),
         ("--extract-hdr10plus", &opts.extract_hdr10plus),
+        ("--extract-chapters", &chapters),
     ];
     for (cli_option, items) in items {
         super::extract::add_extractions(&mut spec, probes, items, opts.extract_dir.as_deref())
@@ -767,6 +772,7 @@ mod tests {
             extract_attachments: Vec::new(),
             extract_rpus: Vec::new(),
             extract_hdr10plus: Vec::new(),
+            extract_chapters: None,
             extract_dir: None,
             overwrite: false,
             in_place: false,

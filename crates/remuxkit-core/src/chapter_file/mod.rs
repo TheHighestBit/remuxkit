@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod format_tests;
+#[cfg(test)]
 mod read_tests;
 mod text;
 #[cfg(test)]
@@ -13,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use muxkit::Chapters;
+use muxkit::{ChapterShape, Chapters};
 
 pub use self::text::text_of;
 pub use self::xml::xml_of;
@@ -43,6 +45,38 @@ impl ChapterFile {
     /// The file's chapters as a probe lists those of a Matroska file
     pub fn listed(&self) -> SourceChapters {
         SourceChapters::of_matroska(Some(&self.chapters.shape()))
+    }
+}
+
+/// The format a chapter file is written in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChapterFileFormat {
+    /// Matroska's chapter XML, which states any chapters
+    Xml,
+    /// The simple text format, which states a plain list
+    Text,
+}
+
+impl ChapterFileFormat {
+    /// The format of a chapter file written at `path`. It is XML for a
+    /// name that ends in `.xml`, in letters of either case, and the text
+    /// format for any other
+    pub fn written_at(path: &Path) -> ChapterFileFormat {
+        let extension = path.extension();
+        match extension.is_some_and(|extension| extension.eq_ignore_ascii_case("xml")) {
+            true => ChapterFileFormat::Xml,
+            false => ChapterFileFormat::Text,
+        }
+    }
+}
+
+/// `chapters` as a chapter file in `format`. `None` for the text format
+/// and chapters that are no plain list
+pub fn written(chapters: &Chapters, format: ChapterFileFormat) -> Option<String> {
+    match (format, chapters.shape()) {
+        (ChapterFileFormat::Xml, _) => Some(xml_of(chapters)),
+        (ChapterFileFormat::Text, ChapterShape::Plain(list)) => Some(text_of(&list)),
+        (ChapterFileFormat::Text, ChapterShape::Other { .. }) => None,
     }
 }
 

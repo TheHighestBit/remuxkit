@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod chapter_export_tests;
 mod chapters;
 #[cfg(test)]
 mod chapters_tests;
@@ -242,7 +244,7 @@ pub enum AttachmentSelection {
     },
 }
 
-/// A stream written to a file of its own by the extraction
+/// A part of the job's files written to a file of its own
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Extraction {
@@ -265,6 +267,12 @@ pub enum Extraction {
         track: TrackRef,
         path: PathBuf,
     },
+    /// The chapters the output holds, as a chapter file. They are the
+    /// input's where the job writes no output. A path that ends in `.xml`
+    /// takes Matroska's chapter XML, and any other the simple text format
+    Chapters {
+        path: PathBuf,
+    },
 }
 
 /// What an extraction reads
@@ -274,6 +282,7 @@ pub enum ExtractRef {
     Attachment(u64),
     Rpu(TrackRef),
     Hdr10Plus(TrackRef),
+    Chapters,
 }
 
 impl std::fmt::Display for ExtractRef {
@@ -283,18 +292,20 @@ impl std::fmt::Display for ExtractRef {
             ExtractRef::Attachment(id) => write!(f, "attachment {id}"),
             ExtractRef::Rpu(track) => write!(f, "the RPUs of track {track}"),
             ExtractRef::Hdr10Plus(track) => write!(f, "the HDR10+ metadata of track {track}"),
+            ExtractRef::Chapters => write!(f, "the chapters"),
         }
     }
 }
 
 impl ExtractRef {
-    /// The track the extraction reads. `None` for an attachment
+    /// The track the extraction reads. `None` for an attachment and for
+    /// the chapters
     pub fn track(self) -> Option<TrackRef> {
         match self {
             ExtractRef::Track(track) | ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
                 Some(track)
             }
-            ExtractRef::Attachment(_) => None,
+            ExtractRef::Attachment(_) | ExtractRef::Chapters => None,
         }
     }
 }
@@ -328,12 +339,17 @@ impl Extraction {
         }
     }
 
+    pub fn chapters(path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Chapters { path: path.into() }
+    }
+
     pub fn subject(&self) -> ExtractRef {
         match self {
             Extraction::Track { track, .. } => ExtractRef::Track(*track),
             Extraction::Attachment { id, .. } => ExtractRef::Attachment(*id),
             Extraction::Rpu { track, .. } => ExtractRef::Rpu(*track),
             Extraction::Hdr10Plus { track, .. } => ExtractRef::Hdr10Plus(*track),
+            Extraction::Chapters { .. } => ExtractRef::Chapters,
         }
     }
 
@@ -347,7 +363,8 @@ impl Extraction {
             Extraction::Track { path, .. }
             | Extraction::Attachment { path, .. }
             | Extraction::Rpu { path, .. }
-            | Extraction::Hdr10Plus { path, .. } => path,
+            | Extraction::Hdr10Plus { path, .. }
+            | Extraction::Chapters { path } => path,
         }
     }
 
@@ -356,7 +373,8 @@ impl Extraction {
             Extraction::Track { path, .. }
             | Extraction::Attachment { path, .. }
             | Extraction::Rpu { path, .. }
-            | Extraction::Hdr10Plus { path, .. } => path,
+            | Extraction::Hdr10Plus { path, .. }
+            | Extraction::Chapters { path } => path,
         }
     }
 
@@ -380,7 +398,7 @@ impl Extraction {
             Extraction::Track { track, .. }
             | Extraction::Rpu { track, .. }
             | Extraction::Hdr10Plus { track, .. } => track.source,
-            Extraction::Attachment { .. } => 0,
+            Extraction::Attachment { .. } | Extraction::Chapters { .. } => 0,
         }
     }
 }

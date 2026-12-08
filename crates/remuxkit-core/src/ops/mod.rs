@@ -26,6 +26,9 @@ mod bare_hevc_tests;
 mod chapter_check;
 #[cfg(test)]
 mod chapter_check_tests;
+mod chapter_export;
+#[cfg(test)]
+mod chapter_export_tests;
 mod edit_in_place;
 #[cfg(test)]
 mod edit_in_place_tests;
@@ -256,8 +259,11 @@ pub(crate) enum Step {
     /// starts. It reads the stream a bake wrote, and carries the Dolby
     /// Vision and HDR10+ of the baked track into it
     Mux(Box<muxer::Mux>),
-    /// Edits the source in place
+    /// Edits the source in place. It writes the job's chapter file once
+    /// the edit is done
     EditInPlace(Box<edit_in_place::InPlaceEdit>),
+    /// Writes the chapters of a file into a chapter file
+    ExportChapters(Box<chapter_export::ChapterExport>),
     /// A shell one-liner standing in for a tool
     #[cfg(test)]
     Script { script: String },
@@ -436,6 +442,11 @@ pub(crate) fn compile(
         Destination::Untouched => {}
     }
 
+    // the chapter file last: it holds the chapters the new file has
+    if let Some(node) = chapter_export::node(spec, context) {
+        graph.add(node);
+    }
+
     // `cfg!` would still compile the call, and release builds have no `dot`
     #[cfg(debug_assertions)]
     println!("\nDEBUG ONLY INFO:\n\n{graph}{}", graph.dot());
@@ -472,7 +483,7 @@ impl StepCoders {
 impl Step {
     pub(crate) fn info(&self) -> StepInfo {
         let (title, verb, kind) = match self {
-            Step::Extract(_) | Step::ExtractThroughFfmpeg { .. } => {
+            Step::Extract(_) | Step::ExtractThroughFfmpeg { .. } | Step::ExportChapters(_) => {
                 ("extract", "extracting", StepKind::Extract)
             }
             Step::Convert(c) if c.generate.is_some() => {
@@ -764,6 +775,10 @@ impl Step {
             Step::EditInPlace(edit) => {
                 let edit = edit.clone();
                 Ok(local::spawn(move |sink| edit_in_place::run(&edit, sink)))
+            }
+            Step::ExportChapters(export) => {
+                let export = export.clone();
+                Ok(local::spawn(move |sink| chapter_export::run(&export, sink)))
             }
             #[cfg(test)]
             Step::Script { script } => crate::testing::script_job::spawn_script(script),
@@ -1242,6 +1257,7 @@ mod tests {
                     let edits = graph::in_place_edit_lines(&edit.edits);
                     format!("{} · {}", edit.path.display(), edits.join(" · "))
                 }
+                Step::ExportChapters(export) => graph::chapter_export_line(export),
                 Step::Mux(mux) => {
                     let (input, output) = (mux.input().display(), mux.output.display());
                     let mut line = format!("{input} -> {output}");

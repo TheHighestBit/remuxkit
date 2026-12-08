@@ -412,7 +412,10 @@ pub fn update(
             spec.extracts.retain(|e| match e.subject() {
                 ExtractRef::Track(track) => !of_kind.contains(&track),
                 // a metadata file has its own pill
-                ExtractRef::Attachment(_) | ExtractRef::Rpu(_) | ExtractRef::Hdr10Plus(_) => true,
+                ExtractRef::Attachment(_)
+                | ExtractRef::Rpu(_)
+                | ExtractRef::Hdr10Plus(_)
+                | ExtractRef::Chapters => true,
             });
         }
         Message::ExtractNoneAttachments => {
@@ -600,6 +603,9 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
             drop_extraction(spec, ExtractRef::Hdr10Plus(*track));
         }
         Change::Chapters(_) => spec.chapters = ChapterPlan::Keep,
+        Change::ExtractChapters { .. } => {
+            drop_extraction(spec, ExtractRef::Chapters);
+        }
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
@@ -963,7 +969,7 @@ fn extract_metadata(spec: &mut RemuxSpec, subject: ExtractRef) {
     spec.extracts.push(match subject {
         ExtractRef::Rpu(track) => Extraction::rpu(track, path),
         ExtractRef::Hdr10Plus(track) => Extraction::hdr10plus(track, path),
-        ExtractRef::Track(_) | ExtractRef::Attachment(_) => return,
+        ExtractRef::Track(_) | ExtractRef::Attachment(_) | ExtractRef::Chapters => return,
     });
 }
 
@@ -1330,7 +1336,8 @@ mod tests {
                 Extraction::Track { track, path } => Some((*track, path.as_path())),
                 Extraction::Attachment { .. }
                 | Extraction::Rpu { .. }
-                | Extraction::Hdr10Plus { .. } => None,
+                | Extraction::Hdr10Plus { .. }
+                | Extraction::Chapters { .. } => None,
             })
             .collect()
     }

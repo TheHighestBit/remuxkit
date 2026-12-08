@@ -6,6 +6,7 @@ use muxkit::{
 };
 
 use super::Step;
+use super::chapter_export::{self, ChapterExport};
 use super::graph::Node;
 use super::header_edits::{entry_edits, title_edit};
 use crate::changes::changes;
@@ -20,14 +21,22 @@ use crate::spec::{OutputChapters, RemuxSpec, attachment_name};
 pub(crate) struct InPlaceEdit {
     pub(crate) path: PathBuf,
     pub(crate) edits: InPlaceEdits,
+    /// The chapter file the job writes of the edited file. A step of its
+    /// own would run after a step that no cancel stops, and a cancel
+    /// between the two would report the edit as not made
+    pub(crate) chapter_export: Option<ChapterExport>,
 }
 
 /// The node that makes the edits of `spec` to its input. It reads the files
-/// it attaches, and rewrites the input
+/// it attaches, rewrites the input, and writes the job's chapter file
 pub(super) fn editing(spec: &RemuxSpec, context: &PlanContext) -> Node {
+    let chapter_export = chapter_export::of_edited_file(spec);
+    let writes = chapter_export.iter().map(|export| export.path.clone());
+    let writes = writes.collect();
     let edit = InPlaceEdit {
         path: spec.input.clone(),
         edits: in_place_edits(spec, context),
+        chapter_export,
     };
 
     Node {
@@ -36,7 +45,7 @@ pub(super) fn editing(spec: &RemuxSpec, context: &PlanContext) -> Node {
             .attached_files()
             .map(|(path, _)| path.to_owned())
             .collect(),
-        writes: Vec::new(),
+        writes,
         rewrites: Some(spec.input.clone()),
     }
 }
@@ -98,10 +107,23 @@ fn make(edit: &InPlaceEdit, progress: &mut dyn FnMut(f32)) -> Result<(), muxkit:
     edit_in_place(&edit.path, &edit.edits, attachment_media_type, progress)
 }
 
-/// `edit` as a job's work. A cancel does not stop it
+/// `edit` as a job's work. A cancel does not stop it. A chapter file that
+/// cannot be written is a warning: the edit is made by then
 pub(super) fn run(edit: &InPlaceEdit, sink: &Sink) -> Result<JobOutcome, JobError> {
     match make(edit, &mut |share| sink.progress(share)) {
-        Ok(()) => Ok(JobOutcome::Success),
+        Ok(()) => {
+            let Some(export) = &edit.chapter_export else {
+                return Ok(JobOutcome::Success);
+            };
+            let unwritten = match chapter_export::write(export) {
+                Ok(None) => return Ok(JobOutcome::Success),
+                Ok(Some(unwritten)) => unwritten,
+                Err(error) => format!("the chapter file was not written: {error}"),
+            };
+            sink.warning(unwritten);
+
+            Ok(JobOutcome::SuccessWithWarnings)
+        }
         Err(muxkit::Error::Io(error)) => Err(JobError::EditInPlaceIo(error)),
         Err(error @ (muxkit::Error::Format(_) | muxkit::Error::Track { .. })) => {
             let reason = error.to_string();
@@ -164,6 +186,7 @@ mod tests {
                 }),
                 ..InPlaceEdits::default()
             },
+            chapter_export: None,
         };
 
         make(&edit, &mut |_| {}).unwrap();

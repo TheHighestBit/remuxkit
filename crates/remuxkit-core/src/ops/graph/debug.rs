@@ -6,6 +6,7 @@ use muxkit::{BlockAdditionMapping, ChapterEdit, EntryEdits, InPlaceEdits, Mappin
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
+use crate::chapter_file::ChapterFileFormat;
 use crate::dovi::{Carry, Conversion, Generate, GpuStreamPass, ShotPeakSource, StreamFormat};
 use crate::extract::SourceContainer;
 use crate::fel::bake::Bake;
@@ -13,6 +14,7 @@ use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
 use crate::mux::{BakedStream, Baking, Mux, MuxedChapters, Source};
 use crate::ops::Step;
+use crate::ops::chapter_export::{ChapterExport, ExportedChapters};
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, TrackFlag, TrackRef, VideoCodec};
 
@@ -37,7 +39,12 @@ impl fmt::Display for Node {
                 field(f, "attachments", attachments)
             }
             Step::ExtractThroughFfmpeg { args, .. } => field(f, "args", self.arg_lines(args)),
-            Step::EditInPlace(edit) => field(f, "edits", in_place_edit_lines(&edit.edits)),
+            Step::EditInPlace(edit) => {
+                field(f, "edits", in_place_edit_lines(&edit.edits))?;
+                let export = edit.chapter_export.iter().map(chapter_export_line);
+                field(f, "chapters", export)
+            }
+            Step::ExportChapters(export) => field(f, "chapters", [chapter_export_line(export)]),
             Step::Mux(mux) => {
                 field(f, "mux", mux_lines(mux))?;
                 for (place, track) in mux.tracks.iter().enumerate() {
@@ -365,13 +372,30 @@ pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
     lines
 }
 
+/// What a chapter export reads and the chapter file it writes
+pub(in crate::ops) fn chapter_export_line(export: &ChapterExport) -> String {
+    let chapters = match &export.chapters {
+        ExportedChapters::OfMatroska(path) => path.display().to_string(),
+        ExportedChapters::Listed(rows) => format!("{} listed", rows.len()),
+    };
+    let format = match export.format {
+        ChapterFileFormat::Xml => "xml",
+        ChapterFileFormat::Text => "text",
+    };
+
+    format!("{chapters} -> {} as {format}", export.path.display())
+}
+
 /// The tool or the library that does the work of `step`. A frontend names
 /// none: this tells a graph's steps apart where two do the same work, as
 /// the mux and a run of ffmpeg both encode
 pub(in crate::ops) fn engine(step: &Step) -> &'static str {
     match step {
         Step::Mux(mux) => mux_engine(mux),
-        Step::Extract(_) | Step::EditInPlace(_) | Step::PatchGpuStream(_) => "remuxkit",
+        Step::Extract(_)
+        | Step::EditInPlace(_)
+        | Step::ExportChapters(_)
+        | Step::PatchGpuStream(_) => "remuxkit",
         Step::ExtractThroughFfmpeg { .. }
         | Step::MeasureHdr10Plus(_)
         | Step::Bake(_)

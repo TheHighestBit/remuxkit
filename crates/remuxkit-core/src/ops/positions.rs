@@ -96,6 +96,7 @@ mod tests {
         let edit = Step::EditInPlace(Box::new(InPlaceEdit {
             path: path.clone(),
             edits: InPlaceEdits::default(),
+            chapter_export: None,
         }));
         let remux = Step::Script {
             script: String::new(),
@@ -117,6 +118,7 @@ mod tests {
                 title: crate::spec::Edit::Set("A".to_owned()),
                 ..InPlaceEdits::default()
             },
+            chapter_export: None,
         }));
 
         let written = written_in_place([&edit].into_iter());

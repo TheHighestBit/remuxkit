@@ -90,6 +90,8 @@ pub enum Change {
     },
     /// What the job makes of the input's chapters
     Chapters(ChapterChange),
+    /// The chapters written to a chapter file
+    ExtractChapters { path: std::path::PathBuf },
     /// An input attachment left out of the output's set
     DropAttachment {
         id: u64,
@@ -211,6 +213,7 @@ impl Change {
             | Change::Language { .. }
             | Change::Name { .. }
             | Change::Chapters(_)
+            | Change::ExtractChapters { .. }
             | Change::Extract { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
@@ -238,6 +241,7 @@ impl Change {
     pub fn touches_container(&self) -> bool {
         match self {
             Change::Extract { .. }
+            | Change::ExtractChapters { .. }
             | Change::ExtractAttachment { .. }
             | Change::ExtractRpu { .. }
             | Change::ExtractHdr10Plus { .. } => false,
@@ -262,6 +266,7 @@ impl Change {
             | Change::Reorder
             | Change::Default { .. }
             | Change::Chapters(_)
+            | Change::ExtractChapters { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
             | Change::ExtractAttachment { .. } => None,
@@ -396,6 +401,12 @@ impl Change {
                 .maybe(*chapters, |line, count| {
                     line.text(count.to_string()).joiner(" · ")
                 })
+                .text(file_name(path)),
+            Change::ExtractChapters { path } => line
+                .verb("extract")
+                .joiner(" ")
+                .text("chapters")
+                .joiner(" · ")
                 .text(file_name(path)),
             Change::DropAttachment { id, filename, size } => line
                 .verb("drop")
@@ -1020,6 +1031,12 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         out.push(Change::Chapters(change));
     }
 
+    for extraction in &spec.extracts {
+        if let Extraction::Chapters { path } = extraction {
+            out.push(Change::ExtractChapters { path: path.clone() });
+        }
+    }
+
     for a in &input.attachments {
         if !spec.kept_attachments().any(|id| id == a.id) {
             out.push(Change::DropAttachment {
@@ -1386,6 +1403,29 @@ mod tests {
             row(Some(3), 120, "Chapter 03"),
         ]);
         assert_eq!(changes(&s, &plan_context(&probe)), []);
+    }
+
+    /// An extraction leaves the container as it is, so a job in place
+    /// takes it
+    #[test]
+    fn the_extraction_of_the_chapters_is_a_change_that_names_its_file() {
+        let mut probe = sample();
+        probe.chapters = numbered_chapters(3);
+        let mut s = spec(&probe);
+        s.extracts
+            .push(Extraction::chapters("lists/film.chapters.xml"));
+
+        let found = changes(&s, &plan_context(&probe));
+
+        let change = Change::ExtractChapters {
+            path: "lists/film.chapters.xml".into(),
+        };
+        assert_eq!(found, [change]);
+        assert_eq!(
+            found[0].to_string(),
+            "extract chapters \u{b7} film.chapters.xml"
+        );
+        assert!(!found[0].needs_remux() && !found[0].touches_container());
     }
 
     /// The line names the file without its folder. A file that was not

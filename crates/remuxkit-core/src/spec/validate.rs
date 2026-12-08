@@ -10,14 +10,16 @@ use super::transform::{
 use super::validate_video_encode::{mixed_gpu_encoders, video_encode_blockers};
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
-    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
-    Rates, Rational, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, Takes, TrackRef, TrackSelection,
-    TrackSync, TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu,
-    container_refuses_encode, default_layout, same_path, wants_webm,
+    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
+    ListedChapters, Preset, Rates, Rational, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, Takes,
+    TrackRef, TrackSelection, TrackSync, TrackTransform, VideoCodec, VideoEncoder,
+    carries_hdr10plus, carries_rpu, container_refuses_encode, default_layout, same_path,
+    wants_webm,
 };
 use muxkit::encoding::unread_encoding;
 
 use crate::changes::{Change, changes};
+use crate::chapter_file::ChapterFileFormat;
 use crate::dovi;
 use crate::languages::{LanguageTag, TagError};
 use crate::ops::piped_subtitles::irregular_text_lines;
@@ -731,6 +733,16 @@ pub enum SpecError {
 
     #[error("{subject} cannot be extracted: the output carries none")]
     NothingToExtract { subject: ExtractRef },
+
+    #[error("the chapters cannot be extracted: there are none")]
+    NoChaptersToExtract,
+
+    #[error(
+        "the chapters cannot be written into `{}` as text: they are more than a list of times \
+         and names. A path that ends in `.xml` writes them as XML",
+        path.display()
+    )]
+    ChaptersNotPlainForText { path: PathBuf },
 }
 
 /// What is wrong with the quality `quality` of an encode by `encoder` of
@@ -1008,6 +1020,21 @@ impl RemuxSpec {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
+                // a job that leaves its input as it is keeps the chapters,
+                // so what its output would hold is what the input holds
+                ExtractRef::Chapters => {
+                    let chapters = &probes[0].chapters;
+                    let listed = (self.chapters).listed_in_output(chapters, chapter_files);
+                    let format = ChapterFileFormat::written_at(e.path());
+                    match listed {
+                        ListedChapters::None => errors.push(SpecError::NoChaptersToExtract),
+                        ListedChapters::Counted { .. } if format == ChapterFileFormat::Text => {
+                            let path = e.path().to_owned();
+                            errors.push(SpecError::ChaptersNotPlainForText { path });
+                        }
+                        ListedChapters::Plain(_) | ListedChapters::Counted { .. } => {}
+                    }
+                }
                 ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
                     match known.get(&track.base()) {
                         None => errors.push(SpecError::UnknownTrack { track }),
@@ -1101,6 +1128,7 @@ impl RemuxSpec {
                     .map(PathBuf::as_path)
                     .chain(output)
                     .chain(self.inputs())
+                    .chain(self.chapters.file())
                     .any(|p| same_path(p, &path));
                 let aliased = || {
                     self.inputs()
@@ -1472,7 +1500,7 @@ impl RemuxSpec {
             .map(|t| t.track);
         let extracted = self.extracts.iter().filter_map(|e| match e.subject() {
             ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
-            ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
+            ExtractRef::Track(_) | ExtractRef::Attachment(_) | ExtractRef::Chapters => None,
         });
         let mut encoded = Vec::new();
         for track in converted.chain(extracted) {

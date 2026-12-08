@@ -358,6 +358,19 @@ struct RemuxOpts {
     #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
     extract_hdr10plus: Vec<ExtractItem>,
 
+    /// Also write the chapters the output holds to a chapter file, as
+    /// `--extract-chapters` or `--extract-chapters=PATH`; without a path it
+    /// is `<input>.chapters.xml` beside the input. A path that ends in
+    /// `.xml` takes Matroska chapter XML, and any other a text of
+    /// `CHAPTER01=00:00:00.000` and `CHAPTER01NAME=A name` lines
+    #[arg(
+        long = "extract-chapters",
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    extract_chapters: Option<Option<PathBuf>>,
+
     /// Where the extractions named after their source go
     #[arg(long, value_name = "DIR")]
     extract_dir: Option<PathBuf>,
@@ -479,13 +492,14 @@ fn flag_option(flag: TrackFlag, set: bool) -> &'static str {
 #[derive(clap::Args)]
 struct ExtractOpts {
     /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment`,
-    /// `--extract-rpu`, `--extract-hdr10plus`, `--encode` or a conversion CLI
-    /// option may stand in for the list
+    /// `--extract-rpu`, `--extract-hdr10plus`, `--extract-chapters`,
+    /// `--encode` or a conversion CLI option may stand in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
         required_unless_present_any = [
-            "kind", "attachments", "extract_rpus", "extract_hdr10plus", "dolby_vision",
+            "kind", "attachments", "extract_rpus", "extract_hdr10plus", "extract_chapters",
+            "dolby_vision",
             "dv_rpu", "dv_generate", "dv_generate_measured", "dv_crop", "dv_active_area",
             "dv_level6", "dv_cm29", "drop_hdr10plus", "hdr10plus_json", "measure_hdr10plus",
             "encode"
@@ -512,6 +526,19 @@ struct ExtractOpts {
     /// `<input>.hdr10plus.json` (repeatable)
     #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
     extract_hdr10plus: Vec<ExtractItem>,
+
+    /// The chapters, to a chapter file, as `--extract-chapters` or
+    /// `--extract-chapters=PATH`; without a path the file is
+    /// `<input>.chapters.xml`. A path that ends in `.xml` takes Matroska
+    /// chapter XML, and any other a text of `CHAPTER01=00:00:00.000` and
+    /// `CHAPTER01NAME=A name` lines
+    #[arg(
+        long = "extract-chapters",
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    extract_chapters: Option<Option<PathBuf>>,
 
     /// A conversion CLI option writes the converted stream, so its track
     /// need not be listed. When the track's metadata files carry every
@@ -835,6 +862,10 @@ const REMUX_EXAMPLES: &str = "Examples:
   Leave the commentary out of the copy but keep it as a file beside the input:
       remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,2,4 --extract 3
 
+  Rename a chapter: write the list as text, edit that file, and give it back:
+      remuxkit-cli extract in.mkv --extract-chapters=chapters.txt
+      remuxkit-cli remux in.mkv --in-place --chapters chapters.txt
+
   Convert the Dolby Vision video from profile 7 to 8.1, which more players support:
       remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1
 
@@ -871,6 +902,9 @@ const EXTRACT_EXAMPLES: &str = "Examples:
 
   Every subtitle track, into a folder:
       remuxkit-cli extract in.mkv --kind subtitle --dir subs
+
+  The chapters, as in.chapters.xml beside the input:
+      remuxkit-cli extract in.mkv --extract-chapters
 
   The video converted to Dolby Vision profile 8.1, as a bare stream beside the input:
       remuxkit-cli extract in.mkv --dolby-vision 0:8.1
@@ -1484,6 +1518,38 @@ mod tests {
         assert!(
             parse(&[&remux[..], &["--chapters", "list.txt", "--no-chapters"]].concat()).is_err()
         );
+    }
+
+    /// The path follows an equals sign. A word after a space is the next
+    /// argument, so that a track of `extract` is not read as the path
+    #[test]
+    fn the_chapters_are_extracted_to_a_path_or_to_the_name_after_the_input() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+        let remux = ["remux", "in.mkv", "-o", "out.mkv"];
+
+        let Ok(Cli::Remux { opts, .. }) = parse(&remux) else {
+            panic!("a remux");
+        };
+        assert_eq!(opts.extract_chapters, None);
+        let Ok(Cli::Remux { opts, .. }) = parse(&[&remux[..], &["--extract-chapters"]].concat())
+        else {
+            panic!("the path may be left out");
+        };
+        assert_eq!(opts.extract_chapters, Some(None));
+        let with_path = [&remux[..], &["--extract-chapters=list.txt"]].concat();
+        let Ok(Cli::Remux { opts, .. }) = parse(&with_path) else {
+            panic!("a path is taken");
+        };
+        assert_eq!(opts.extract_chapters, Some(Some(PathBuf::from("list.txt"))));
+
+        let Ok(Cli::Extract { opts, .. }) =
+            parse(&["extract", "in.mkv", "--extract-chapters", "4"])
+        else {
+            panic!("the chapters and a track");
+        };
+        assert_eq!(opts.extract_chapters, Some(None));
+        assert_eq!(opts.items.len(), 1);
+        assert!(parse(&["extract", "in.mkv", "--extract-chapters"]).is_ok());
     }
 
     #[test]

@@ -22,26 +22,20 @@ pub(super) fn check(
     output: &MediaInfo,
     files: &ChapterFiles,
 ) -> Option<Divergence> {
-    let kept = spec.chapters.of_output(&input.chapters, files) == OutputChapters::OfInput;
-    if kept && !read_by_remuxkit(input) {
+    let expected = held_of_output(spec, input, files)?;
+
+    difference(&expected, &ListedChapters::of(&output.chapters))
+}
+
+/// How a file that lists `found` differs from one that holds the chapters
+/// `expected`. Two plain lists of one length differ by their first chapter
+/// that differs, and any other two by their counts
+pub(super) fn difference(expected: &ListedChapters, found: &ListedChapters) -> Option<Divergence> {
+    if same(expected, found) {
         return None;
     }
 
-    let expected = spec.chapters.listed_in_output(&input.chapters, files);
-    let found = ListedChapters::of(&output.chapters);
-    let same = match (&expected, &found) {
-        // a WebM file leaves out what made the chapters no plain list, and
-        // a plain list is one edition
-        (ListedChapters::Counted { editions, chapters }, ListedChapters::Plain(list)) => {
-            *editions == 1 && *chapters == list.len() as u64
-        }
-        _ => expected == found,
-    };
-    if same {
-        return None;
-    }
-
-    let differing = match (&expected, &found) {
+    let differing = match (expected, found) {
         (ListedChapters::Plain(expected), ListedChapters::Plain(found))
             if expected.len() == found.len() =>
         {
@@ -62,10 +56,38 @@ pub(super) fn check(
         None => Divergence {
             track: None,
             field: "chapters".to_owned(),
-            expected: counted(&expected),
-            actual: counted(&found),
+            expected: counted(expected),
+            actual: counted(found),
         },
     })
+}
+
+/// What the output of the job of `spec` is held to list of chapters.
+/// `None` for kept chapters that ffmpeg's stream of the input carries,
+/// which are not held
+pub(super) fn held_of_output(
+    spec: &RemuxSpec,
+    input: &MediaInfo,
+    files: &ChapterFiles,
+) -> Option<ListedChapters> {
+    let kept = spec.chapters.of_output(&input.chapters, files) == OutputChapters::OfInput;
+    if kept && !read_by_remuxkit(input) {
+        return None;
+    }
+
+    Some(spec.chapters.listed_in_output(&input.chapters, files))
+}
+
+/// Whether a file that lists `found` holds the chapters `expected`
+fn same(expected: &ListedChapters, found: &ListedChapters) -> bool {
+    match (expected, found) {
+        // a WebM file leaves out what made the chapters no plain list, and
+        // a plain list is one edition
+        (ListedChapters::Counted { editions, chapters }, ListedChapters::Plain(list)) => {
+            *editions == 1 && *chapters == list.len() as u64
+        }
+        _ => expected == found,
+    }
 }
 
 /// Whether one of remuxkit's own readers gives a job the chapters of
@@ -84,7 +106,7 @@ fn shown_row((nanos, name): &(u64, String)) -> String {
     }
 }
 
-fn counted(chapters: &ListedChapters) -> String {
+pub(super) fn counted(chapters: &ListedChapters) -> String {
     match chapters {
         ListedChapters::None => "(none)".to_owned(),
         ListedChapters::Plain(list) => list.len().to_string(),
