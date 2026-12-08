@@ -1,6 +1,8 @@
 use std::io::{BufReader, Cursor};
+use std::time::Duration;
 
 use super::Error;
+use super::chapters::{ChapterShape, PlainChapter};
 use super::ebml::{Header, write_element};
 use super::id::{self, Id};
 use super::identify::identify_from;
@@ -418,4 +420,56 @@ fn every_tracks_ahead_of_the_clusters_holds_entries() {
     ];
     let identity = identified(file_of(segment)).unwrap();
     assert_eq!(numbers(&identity), [Some(1), Some(2), Some(3)]);
+}
+
+/// The chapters are read as a reader of the file's clusters holds them:
+/// the children of the Chapters that read
+#[test]
+fn the_shape_of_the_chapters_that_read_is_given() {
+    let atom = |uid, start, name: &str| {
+        let named = Element::Master(id::CHAPTER_DISPLAY, vec![text(id::CHAP_STRING, name)]);
+        let fields = vec![
+            Element::uint(id::CHAPTER_UID, uid),
+            Element::uint(id::CHAPTER_TIME_START, start),
+            named,
+        ];
+        Element::Master(id::CHAPTER_ATOM, fields)
+    };
+    let edition = Element::Master(
+        id::EDITION_ENTRY,
+        vec![atom(71, 0, "Start"), atom(72, 5_000_000_000, "End")],
+    );
+    let plain = ChapterShape::Plain(vec![
+        PlainChapter {
+            uid: 71,
+            start: Duration::ZERO,
+            name: "Start".to_owned(),
+        },
+        PlainChapter {
+            uid: 72,
+            start: Duration::from_secs(5),
+            name: "End".to_owned(),
+        },
+    ]);
+    let chapters_of = |segment: Vec<Element>| identified(file_of(segment)).unwrap().chapters;
+
+    let whole = Element::Master(id::CHAPTERS, vec![edition.clone()]);
+    assert_eq!(chapters_of(vec![info(), whole]), Some(plain.clone()));
+
+    // a second EditionEntry that runs past the Chapters
+    let mut cut = edition.bytes();
+    cut.extend([0x45, 0xB9, 0x85, 0x00]);
+    let cut = Element::Data(id::CHAPTERS, cut);
+    assert_eq!(chapters_of(vec![info(), cut]), Some(plain));
+
+    let two_editions = Element::Master(id::CHAPTERS, vec![edition.clone(), edition]);
+    let other = ChapterShape::Other {
+        editions: 2,
+        chapters: 4,
+    };
+    assert_eq!(chapters_of(vec![info(), two_editions]), Some(other));
+
+    let no_chapter = Element::Master(id::CHAPTERS, vec![Element::Data(id::VOID, vec![0; 4])]);
+    assert_eq!(chapters_of(vec![info(), no_chapter]), None);
+    assert_eq!(chapters_of(vec![info()]), None);
 }

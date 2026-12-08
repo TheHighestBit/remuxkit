@@ -5,6 +5,7 @@
 mod attachments;
 mod block;
 mod chain;
+mod chapters;
 mod check;
 pub mod ebml;
 mod edit;
@@ -36,6 +37,7 @@ mod webm;
 use std::io;
 
 pub use attachments::{AddedAttachment, MediaTypeOf};
+pub use chapters::{ChapterShape, PlainChapter};
 #[cfg(any(test, feature = "test-util"))]
 pub use check::check;
 pub use check::{Checked, check_edited_positions, check_positions};

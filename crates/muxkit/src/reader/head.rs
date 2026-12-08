@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::chapters::{self, ChapterShape};
 use crate::ebml::{
     Header, Rebuilt, children, read_float, read_int, read_uint, readable_children, rebuild_to_end,
 };
@@ -163,6 +164,10 @@ impl Chapters {
     /// The element's data: its EditionEntry children, one after another
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    pub fn shape(&self) -> ChapterShape {
+        chapters::shape(&self.data)
     }
 
     /// Removes each ChapterTrackUID that is not in `kept`, from every

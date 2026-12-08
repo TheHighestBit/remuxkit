@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// What a Matroska file says of itself in Info, Tracks and Attachments
+use crate::ChapterShape;
+
+/// What a Matroska file says of itself in Info, Tracks, Attachments and
+/// Chapters
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Identity {
@@ -12,6 +15,9 @@ pub struct Identity {
     pub tracks: Vec<TrackEntry>,
     /// In the order of their `place`
     pub attachments: Vec<AttachedFile>,
+    /// `None` for a file without a chapter
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<ChapterShape>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

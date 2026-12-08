@@ -3,6 +3,7 @@ use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 use super::Error;
+use super::chapters::{self, ChapterShape};
 use super::ebml::{
     Child, find_child, float_child, read_child_header, readable_children, uint_child,
 };
@@ -11,12 +12,16 @@ use super::identity::{
     AdditionMapping, AttachedFile, Colour, ContentCompression, ContentEncoding, Identity,
     MasteringMetadata, TrackEntry, TrackFlags, Video,
 };
-use super::layout::{Layout, Placed, passed_over};
+use super::layout::{Layout, Placed, passed_over, read_placed};
 use super::read::{read_data, seek_to, skip};
 
 /// The largest field a read takes. A larger field is stepped over, as are a
 /// CodecPrivate and a FileData
 const MOST_FIELD_BYTES: u64 = 1 << 20;
+
+/// The largest Chapters a read takes. A reader of the file's clusters
+/// holds none larger
+const MOST_CHAPTERS_BYTES: u64 = 64 << 20;
 
 /// What the Matroska file `path` says of itself. Fails when the file is
 /// not Matroska or cannot be read. A field that cannot be read is left out,
@@ -44,6 +49,10 @@ pub(super) fn identify_from<R: Read + Seek>(input: &mut BufReader<R>) -> Result<
     for attachments in layout.all_as_found(id::ATTACHMENTS) {
         let files = read_attached_files(input, attachments, &mut place)?;
         identity.attachments.extend(files);
+    }
+
+    if let Some(chapters) = layout.first(id::CHAPTERS) {
+        identity.chapters = read_chapter_shape(input, chapters)?;
     }
 
     Ok(identity)
@@ -178,6 +187,23 @@ fn read_attached_files<R: Read + Seek>(
     }
 
     Ok(files)
+}
+
+/// The shape of the chapters `chapters` holds, of its children that read.
+/// `None` when they hold no chapter, when none of them reads, and for an
+/// element larger than `MOST_CHAPTERS_BYTES`
+fn read_chapter_shape<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    chapters: Placed,
+) -> Result<Option<ChapterShape>, Error> {
+    let Some(data) = passed_over(read_placed(input, chapters, MOST_CHAPTERS_BYTES))? else {
+        return Ok(None);
+    };
+    let read = readable_children(&data);
+    let end = read.last().map_or(0, |last| last.at + last.bytes.len());
+    let shape = chapters::shape(&data[..end]);
+
+    Ok(Some(shape).filter(|shape| *shape != ChapterShape::Plain(Vec::new())))
 }
 
 /// The TrackEntry whose data is `data`

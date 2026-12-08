@@ -84,8 +84,12 @@ fn each_id_is_the_one_the_rfcs_give_its_element() {
         (id::WHITE_POINT_CHROMATICITY_Y, 0x55D8, "WhitePointChromaticityY, RFC 9559 5.1.4.1.28.38"),
         (id::LUMINANCE_MAX, 0x55D9, "LuminanceMax, RFC 9559 5.1.4.1.28.39"),
         (id::LUMINANCE_MIN, 0x55DA, "LuminanceMin, RFC 9559 5.1.4.1.28.40"),
+        (id::PROJECTION, 0x7670, "Projection, RFC 9559 5.1.4.1.28.41"),
+        (id::PROJECTION_POSE_YAW, 0x7673, "ProjectionPoseYaw, RFC 9559 5.1.4.1.28.44"),
+        (id::PROJECTION_POSE_ROLL, 0x7675, "ProjectionPoseRoll, RFC 9559 5.1.4.1.28.46"),
         (id::AUDIO, 0xE1, "Audio, RFC 9559 5.1.4.1.29"),
         (id::SAMPLING_FREQUENCY, 0xB5, "SamplingFrequency, RFC 9559 5.1.4.1.29.1"),
+        (id::OUTPUT_SAMPLING_FREQUENCY, 0x78B5, "OutputSamplingFrequency, RFC 9559 5.1.4.1.29.2"),
         (id::CHANNELS, 0x9F, "Channels, RFC 9559 5.1.4.1.29.3"),
         (id::BIT_DEPTH, 0x6264, "BitDepth, RFC 9559 5.1.4.1.29.4"),
         (id::CODEC_PRIVATE, 0x63A2, "CodecPrivate, RFC 9559 5.1.4.1.22"),
@@ -97,6 +101,7 @@ fn each_id_is_the_one_the_rfcs_give_its_element() {
         (id::CONTENT_COMPRESSION, 0x5034, "ContentCompression, RFC 9559 5.1.4.1.31.5"),
         (id::CONTENT_COMP_ALGO, 0x4254, "ContentCompAlgo, RFC 9559 5.1.4.1.31.6"),
         (id::CONTENT_COMP_SETTINGS, 0x4255, "ContentCompSettings, RFC 9559 5.1.4.1.31.7"),
+        (id::CONTENT_ENCRYPTION, 0x5035, "ContentEncryption, RFC 9559 5.1.4.1.31.8"),
         (id::TRACK_TIMESTAMP_SCALE, 0x23314F, "TrackTimestampScale, RFC 9559 5.1.4.1.15"),
         (id::MAX_BLOCK_ADDITION_ID, 0x55EE, "MaxBlockAdditionID, RFC 9559 5.1.4.1.16"),
         (id::BLOCK_ADDITION_MAPPING, 0x41E4, "BlockAdditionMapping, RFC 9559 5.1.4.1.17"),
@@ -112,7 +117,21 @@ fn each_id_is_the_one_the_rfcs_give_its_element() {
         (id::TRACK_JOIN_UID, 0xED, "TrackJoinUID, RFC 9559 5.1.4.1.30.6"),
         (id::CHAPTERS, 0x1043A770, "Chapters, RFC 9559 5.1.7"),
         (id::EDITION_ENTRY, 0x45B9, "EditionEntry, RFC 9559 5.1.7.1"),
+        (id::EDITION_UID, 0x45BC, "EditionUID, RFC 9559 5.1.7.1.1"),
+        (id::EDITION_FLAG_DEFAULT, 0x45DB, "EditionFlagDefault, RFC 9559 5.1.7.1.2"),
+        (id::EDITION_FLAG_ORDERED, 0x45DD, "EditionFlagOrdered, RFC 9559 5.1.7.1.3"),
         (id::CHAPTER_ATOM, 0xB6, "ChapterAtom, RFC 9559 5.1.7.1.4"),
+        (id::CHAPTER_UID, 0x73C4, "ChapterUID, RFC 9559 5.1.7.1.4.1"),
+        (id::CHAPTER_STRING_UID, 0x5654, "ChapterStringUID, RFC 9559 5.1.7.1.4.2"),
+        (id::CHAPTER_TIME_START, 0x91, "ChapterTimeStart, RFC 9559 5.1.7.1.4.3"),
+        (id::CHAPTER_TIME_END, 0x92, "ChapterTimeEnd, RFC 9559 5.1.7.1.4.4"),
+        (id::CHAPTER_FLAG_HIDDEN, 0x98, "ChapterFlagHidden, RFC 9559 5.1.7.1.4.5"),
+        (id::CHAPTER_PHYSICAL_EQUIV, 0x63C3, "ChapterPhysicalEquiv, RFC 9559 5.1.7.1.4.8"),
+        (id::CHAPTER_DISPLAY, 0x80, "ChapterDisplay, RFC 9559 5.1.7.1.4.9"),
+        (id::CHAP_STRING, 0x85, "ChapString, RFC 9559 5.1.7.1.4.10"),
+        (id::CHAP_LANGUAGE, 0x437C, "ChapLanguage, RFC 9559 5.1.7.1.4.11"),
+        (id::CHAP_LANGUAGE_BCP47, 0x437D, "ChapLanguageBCP47, RFC 9559 5.1.7.1.4.12"),
+        (id::CHAP_COUNTRY, 0x437E, "ChapCountry, RFC 9559 5.1.7.1.4.13"),
         (id::CLUSTER, 0x1F43B675, "Cluster, RFC 9559 5.1.3"),
         (id::TIMESTAMP, 0xE7, "Timestamp, RFC 9559 5.1.3.1"),
         (id::POSITION, 0xA7, "Position, RFC 9559 5.1.3.2"),
@@ -150,6 +169,7 @@ fn each_id_is_the_one_the_rfcs_give_its_element() {
         (id::TAG, 0x7373, "Tag, RFC 9559 5.1.8.1"),
         (id::TARGETS, 0x63C0, "Targets, RFC 9559 5.1.8.1.1"),
         (id::TARGET_TYPE_VALUE, 0x68CA, "TargetTypeValue, RFC 9559 5.1.8.1.1.1"),
+        (id::TARGET_TYPE, 0x63CA, "TargetType, RFC 9559 5.1.8.1.1.2"),
         (id::TAG_TRACK_UID, 0x63C5, "TagTrackUID, RFC 9559 5.1.8.1.1.3"),
         (id::TAG_EDITION_UID, 0x63C9, "TagEditionUID, RFC 9559 5.1.8.1.1.4"),
         (id::TAG_CHAPTER_UID, 0x63C4, "TagChapterUID, RFC 9559 5.1.8.1.1.5"),
@@ -157,10 +177,14 @@ fn each_id_is_the_one_the_rfcs_give_its_element() {
         (id::SIMPLE_TAG, 0x67C8, "SimpleTag, RFC 9559 5.1.8.1.2"),
         (id::TAG_NAME, 0x45A3, "TagName, RFC 9559 5.1.8.1.2.1"),
         (id::TAG_STRING, 0x4487, "TagString, RFC 9559 5.1.8.1.2.5"),
+        (id::TAG_LANGUAGE, 0x447A, "TagLanguage, RFC 9559 5.1.8.1.2.2"),
+        (id::TAG_LANGUAGE_BCP47, 0x447B, "TagLanguageBCP47, RFC 9559 5.1.8.1.2.3"),
+        (id::TAG_DEFAULT, 0x4484, "TagDefault, RFC 9559 5.1.8.1.2.4"),
+        (id::TAG_BINARY, 0x4485, "TagBinary, RFC 9559 5.1.8.1.2.6"),
     ];
     for (ours, theirs, element) in ids {
         assert_eq!(ours, theirs, "{element}");
     }
 }
 
-// No element of either RFC has the name of: CHAPTER_TRACK, CHAPTER_TRACK_UID
+// No element of either RFC has the name of: EDITION_FLAG_HIDDEN, CHAPTER_FLAG_ENABLED, CHAPTER_TRACK, CHAPTER_TRACK_UID
