@@ -87,16 +87,28 @@ fn stated_by(line: &str) -> Option<(u64, Stated<'_>)> {
 }
 
 /// The time `text` states as `H:MM:SS`, with or without a fraction of a
-/// second. `None` for a text that states none, and for a time past the
-/// 584 years a ChapterTimeStart counts
+/// second behind a point or a comma
 fn start_of(text: &str) -> Option<Duration> {
-    let (clock, fraction) = match text.split_once(['.', ',']) {
+    nanos_of_time(text, &['.', ','], false).map(Duration::from_nanos)
+}
+
+/// The count of nanoseconds `text` states as hours, minutes and seconds,
+/// `1:02:03`, with or without a fraction of one to nine digits behind one
+/// of `points`. The hours may be left out where `without_hours` says so.
+/// `None` for a text that states no such time, and for a time past the
+/// 584 years a ChapterTimeStart counts
+pub(super) fn nanos_of_time(text: &str, points: &[char], without_hours: bool) -> Option<u64> {
+    let (clock, fraction) = match text.split_once(points) {
         Some((clock, fraction)) => (clock, Some(fraction.trim())),
         None => (text, None),
     };
-    let mut parts = clock.split(':').map(number_of);
-    let (hours, minutes, seconds) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some() || minutes > 59 || seconds > 59 {
+    let parts: Vec<Option<u64>> = clock.split(':').map(number_of).collect();
+    let (hours, minutes, seconds) = match parts[..] {
+        [hours, minutes, seconds] => (hours?, minutes?, seconds?),
+        [minutes, seconds] if without_hours => (0, minutes?, seconds?),
+        _ => return None,
+    };
+    if minutes > 59 || seconds > 59 {
         return None;
     }
 
@@ -108,13 +120,12 @@ fn start_of(text: &str) -> Option<Duration> {
     let seconds = hours
         .checked_mul(3600)?
         .checked_add(minutes * 60 + seconds)?;
-    let start = Duration::new(seconds, nanos as u32);
 
-    u64::try_from(start.as_nanos()).is_ok().then_some(start)
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 
 /// The number `digits` states. `None` for a text of anything but digits
-fn number_of(digits: &str) -> Option<u64> {
+pub(super) fn number_of(digits: &str) -> Option<u64> {
     let digits = digits.trim();
     let all_digits = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
 

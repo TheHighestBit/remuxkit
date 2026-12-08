@@ -23,6 +23,8 @@ flate2 = "1.1.10"
 imagesize = { version = "0.15.0", default-features = false, features = ["jpeg", "png"] }
 petgraph = { version = "0.8", default-features = false, features = ["std"] }
 regex-lite = "0.1.9"
+# Reads Matroska's chapter XML. The version the GUI's font configuration pulls
+roxmltree = "0.20.0"
 dolby_vision = "3.4.0"
 hevc_parser = { version = "0.6.12", features = ["hevc_io"] }
 bitvec_helpers = { version = "4.0.2", default-features = false, features = ["bitstream-io"] }

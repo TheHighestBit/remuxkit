@@ -289,8 +289,8 @@ struct RemuxOpts {
     no_chapters: bool,
 
     /// Take the output's chapters from a chapter file, in place of the
-    /// input's: a text of `CHAPTER01=00:00:00.000` and
-    /// `CHAPTER01NAME=A name` lines
+    /// input's: Matroska chapter XML, or a text of `CHAPTER01=00:00:00.000`
+    /// and `CHAPTER01NAME=A name` lines
     #[arg(long, value_name = "FILE")]
     chapters: Option<PathBuf>,
 

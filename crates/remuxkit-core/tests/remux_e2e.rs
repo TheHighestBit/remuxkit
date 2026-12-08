@@ -523,6 +523,60 @@ async fn chapters_of_a_chapter_file_round_trip_through_verification() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A job takes chapters that are no plain list from a chapter file of
+/// XML, and its verification holds the output to the editions and the
+/// chapters the file states. A job in place then puts a plain list of a
+/// second XML file in their place
+#[tokio::test]
+async fn editions_of_an_xml_chapter_file_round_trip_through_verification() {
+    let tools = verified_tools().await;
+    let dir = test_dir("chapter-xml");
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let list = dir.join("list.xml");
+    let atom = |start: &str, name: &str| {
+        format!(
+            "<ChapterAtom><ChapterTimeStart>{start}</ChapterTimeStart><ChapterDisplay>\
+             <ChapterString>{name}</ChapterString><ChapterLanguage>eng</ChapterLanguage>\
+             </ChapterDisplay></ChapterAtom>\n"
+        )
+    };
+    let document = |editions: &[String]| {
+        let editions = editions.iter();
+        let editions = editions.map(|atoms| format!("<EditionEntry>\n{atoms}</EditionEntry>\n"));
+
+        format!(
+            "<?xml version=\"1.0\"?>\n<Chapters>\n{}</Chapters>\n",
+            editions.collect::<String>()
+        )
+    };
+    let first_cut = atom("00:00:00.000", "Start") + &atom("00:00:01.500", "Middle");
+    let second_cut = atom("00:00:00.250", "Late start");
+    std::fs::write(&list, document(&[first_cut, second_cut])).unwrap();
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let output = dir.join("out.mkv");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    spec.chapters = ChapterPlan::File(list.clone());
+    apply(&tools, &spec).await;
+
+    let muxed = probe::probe_with(&tools, &output).await.unwrap();
+    let two_editions = SourceChapters::Other {
+        editions: 2,
+        chapters: 3,
+    };
+    assert_eq!(muxed.chapters, two_editions);
+
+    std::fs::write(&list, document(&[atom("00:00:00.500", "Only")])).unwrap();
+    let mut spec = RemuxSpec::keeping_all_to(&muxed, output.clone(), Destination::InPlace);
+    spec.chapters = ChapterPlan::File(list);
+    apply(&tools, &spec).await;
+
+    let edited = probe::probe_with(&tools, &output).await.unwrap();
+    assert_eq!(chapter_times_and_names(&edited), [(500, "Only")]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn in_place_attachment_swap_round_trips() {
     let tools = verified_tools().await;

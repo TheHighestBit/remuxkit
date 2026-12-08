@@ -3,6 +3,9 @@ mod read_tests;
 mod text;
 #[cfg(test)]
 mod text_tests;
+mod xml;
+#[cfg(test)]
+mod xml_tests;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -13,6 +16,7 @@ use std::sync::Arc;
 use muxkit::Chapters;
 
 pub use self::text::text_of;
+pub use self::xml::xml_of;
 use crate::mux::utf8_of_utf16;
 use crate::probe::SourceChapters;
 
@@ -73,6 +77,49 @@ pub enum ChapterFileError {
     #[error("the file states no chapter")]
     NoChapter,
 
+    #[error("the file is no XML that reads: {0}")]
+    Xml(String),
+
+    #[error("the root element of the XML is `<{name}>`, and chapters are a `<Chapters>`")]
+    XmlRoot { name: String },
+
+    #[error("line {line}: a `<{inside}>` holds no `<{name}>`")]
+    XmlElement {
+        line: usize,
+        name: String,
+        inside: String,
+    },
+
+    #[error("line {line}: the attribute `{attribute}` of `<{name}>` is not read")]
+    XmlAttribute {
+        line: usize,
+        name: String,
+        attribute: String,
+    },
+
+    #[error("line {line}: `<{name}>` states no {expected}")]
+    XmlValue {
+        line: usize,
+        name: String,
+        expected: &'static str,
+    },
+
+    #[error(
+        "line {line}: `<{name}>` states its bytes as `{format}`, and they are read as `hex` or \
+         `ascii`"
+    )]
+    XmlBinaryFormat {
+        line: usize,
+        name: String,
+        format: String,
+    },
+
+    #[error(
+        "line {line}: the elements lie more than {} deep inside each other",
+        xml::MOST_NESTED
+    )]
+    XmlTooDeep { line: usize },
+
     #[error("{0}")]
     Unwritable(String),
 }
@@ -83,9 +130,9 @@ impl From<std::io::Error> for ChapterFileError {
     }
 }
 
-/// The chapter file at `path`, read now. It is a text of pairs of lines,
-/// `CHAPTER01=00:00:00.000` and `CHAPTER01NAME=A name`
-// TODO: read Matroska chapter XML
+/// The chapter file at `path`, read now. A text that starts with `<` is
+/// Matroska's chapter XML. Any other is the simple text format: pairs of
+/// lines, `CHAPTER01=00:00:00.000` and `CHAPTER01NAME=A name`
 pub fn read(path: &Path) -> Result<ChapterFile, ChapterFileError> {
     let mut bytes = Vec::new();
     let file = File::open(path)?;
@@ -94,7 +141,14 @@ pub fn read(path: &Path) -> Result<ChapterFile, ChapterFileError> {
         return Err(ChapterFileError::TooLarge);
     }
 
-    let rows = text::rows_of(&decoded(&bytes)?)?;
+    let text = decoded(&bytes)?;
+    if text.trim_start().starts_with('<') {
+        let chapters = xml::chapters_of(&text)?;
+
+        return Ok(ChapterFile { chapters });
+    }
+
+    let rows = text::rows_of(&text)?;
     let chapters = Chapters::of_rows(None, &rows)
         .map_err(|error| ChapterFileError::Unwritable(error.to_string()))?;
 

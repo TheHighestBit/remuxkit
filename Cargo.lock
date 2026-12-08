@@ -3143,6 +3143,7 @@ dependencies = [
  "regex-lite",
  "remuxkit-core",
  "remuxkit-ffmpeg",
+ "roxmltree",
  "same-file",
  "serde",
  "serde_json",
