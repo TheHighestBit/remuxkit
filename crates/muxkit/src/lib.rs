@@ -42,7 +42,9 @@ pub use chapters::{ChapterRow, ChapterShape, ChapterUids, PlainChapter};
 #[cfg(any(test, feature = "test-util"))]
 pub use check::check;
 pub use check::{Checked, check_edited_positions, check_positions};
-pub use edit::{AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place};
+pub use edit::{
+    AttachmentChanges, ChapterEdit, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place,
+};
 pub use entry::TrackEntry;
 pub use feed::{OneTrackMatroska, PacketFeed, write_feed_frame, write_feed_start};
 pub use flac::FlacTotals;

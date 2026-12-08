@@ -1,4 +1,5 @@
 mod appending;
+mod chapter_elements;
 mod elements;
 mod front_return;
 mod moved_elements;
@@ -14,6 +15,8 @@ mod writes;
 
 #[cfg(test)]
 mod appending_tests;
+#[cfg(test)]
+mod chapter_list_tests;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
@@ -35,7 +38,7 @@ use std::path::Path;
 
 use super::id::{self, Id};
 use super::layout::Layout;
-use super::{AddedAttachment, Edit, EntryEdits, Error, MediaTypeOf};
+use super::{AddedAttachment, ChapterRow, Edit, EntryEdits, Error, MediaTypeOf};
 
 /// What an edit in place changes in a Matroska file
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,8 +47,36 @@ pub struct InPlaceEdits {
     pub tracks: Vec<TrackEdit>,
     /// `None` leaves the attachments as they are
     pub attachments: Option<AttachmentChanges>,
-    /// Every Chapters goes. So do the Tags' targets that name a chapter
-    pub drop_chapters: bool,
+    pub chapters: ChapterEdit,
+}
+
+/// What an edit in place makes of the chapters
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ChapterEdit {
+    /// The file's, as they are
+    #[default]
+    Keep,
+    /// Every Chapters goes. So do the Tags' targets that name a chapter or
+    /// an edition
+    Drop,
+    /// These rows, written over the file's chapters as `Chapters::of_rows`
+    /// writes them. Every Chapters of the file gives way to the one they
+    /// make. Of several, the rows are written over the ones a read takes:
+    /// the first that a SeekHead lists, and without one the first in the
+    /// file. The Tags keep the targets of the chapters and the editions
+    /// the file then holds. A list without a row is `Drop`.
+    ///
+    /// Rows that state the chapters of the file's one Chapters leave that
+    /// element as it is. The Tags are held to the list all the same.
+    ///
+    /// The file's Chapters have to match the CRC-32 they start with. So
+    /// has a chapter, its EditionEntry or its ChapterDisplay that the rows
+    /// change. The DocTypeVersion is raised to 4 where the rows add a
+    /// ChapLanguageBCP47 to a chapter.
+    ///
+    /// Fails for a file whose Chapters only the search of its end found,
+    /// where no SeekHead lists others. An edit writes no such element
+    List(Vec<ChapterRow>),
 }
 
 impl InPlaceEdits {
@@ -65,7 +96,11 @@ impl InPlaceEdits {
             ids.push(id::ATTACHMENTS);
         }
 
-        if self.attachments.is_some() || self.drop_chapters {
+        if matches!(&self.chapters, ChapterEdit::List(rows) if !rows.is_empty()) {
+            ids.push(id::CHAPTERS);
+        }
+
+        if self.attachments.is_some() || self.chapters != ChapterEdit::Keep {
             ids.push(id::TAGS);
         }
 

@@ -210,15 +210,13 @@ impl Change {
             | Change::Flag { .. }
             | Change::Language { .. }
             | Change::Name { .. }
-            | Change::Chapters(ChapterChange::Dropped)
+            | Change::Chapters(_)
             | Change::Extract { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
             | Change::ExtractAttachment { .. }
             | Change::ExtractRpu { .. }
             | Change::ExtractHdr10Plus { .. } => false,
-            // TODO: an edit in place writes a list of chapters
-            Change::Chapters(ChapterChange::Edited { .. }) => true,
         }
     }
 

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::chapters::{ChapterChange, ChapterPlan, ChapterRow, ListedChapters, OutputChapters};
-use super::{RemuxSpec, SpecError};
+use super::{Destination, RemuxSpec, SpecError};
 use crate::probe::{SourceChapter, SourceChapters};
 use crate::testing::{matroska_info, numbered_chapters, plan_context, video};
 
@@ -266,4 +266,23 @@ fn a_spec_with_a_list_the_input_cannot_take_is_refused() {
 
     spec.chapters = ChapterPlan::List(vec![row(1, 0, "One"), row(None, 5, "New")]);
     assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+}
+
+/// An edit in place writes a list of chapters, so a job with one needs no
+/// remux
+#[test]
+fn a_job_in_place_takes_a_list_of_chapters() {
+    let mut probe = matroska_info(vec![video(0)]);
+    probe.chapters = numbered_chapters(2);
+    let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
+
+    spec.chapters = ChapterPlan::List(vec![row(1, 0, "One"), row(None, 5, "New")]);
+    assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+
+    // a list of the file's own chapters leaves the job nothing to do
+    spec.chapters = ChapterPlan::List(vec![row(1, 0, "Chapter 01"), row(2, 60, "Chapter 02")]);
+    assert_eq!(
+        spec.validate(&plan_context(&probe)),
+        Err(vec![SpecError::InPlaceNothingToDo])
+    );
 }

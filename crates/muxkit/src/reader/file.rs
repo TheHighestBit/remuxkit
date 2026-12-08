@@ -273,7 +273,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                 entries.push((TrackEntry::from_source(child.data), at));
             }
         }
-        let chapters = match layout.first(id::CHAPTERS) {
+        let chapters = match layout.listed_or_first(id::CHAPTERS) {
             Some(element) => {
                 let data = held(&mut input, element, MOST_HEAD_BYTES)?;
                 Chapters::from_source(&data)

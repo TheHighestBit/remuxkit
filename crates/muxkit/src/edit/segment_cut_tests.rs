@@ -4,7 +4,7 @@ use super::test_files::{
     attachments, chapter_tags, chapters, clusters, deleted, edited, every_stop_reads_old_or_new,
     every_tear_reads_old_or_new, info, segment_of, tracks, void, written,
 };
-use super::{AttachmentChanges, InPlaceEdits, edit_in_place};
+use super::{AttachmentChanges, ChapterEdit, InPlaceEdits, edit_in_place};
 use crate::test_media_type;
 use crate::testing::{cluster, matroska, simple_block};
 
@@ -63,7 +63,7 @@ fn a_cut_never_takes_a_cluster_an_old_span_of_a_wrong_size_hides() {
     source[tags_at + 4] = 0x80 | size as u8;
     let path = written(dir.path(), &source);
     let edits = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
 

@@ -36,15 +36,16 @@ mod webm;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use muxkit::testing::{
     Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head, tag,
     track_entry,
 };
 use muxkit::{
-    AddedAttachment, AttachmentChanges, DeletedAttachment, Edit, EntryEdits, InPlaceEdits,
-    Language, OneTrackMatroska, TrackEdit, TrackFlag, edit_in_place, write_feed_frame,
-    write_feed_start,
+    AddedAttachment, AttachmentChanges, ChapterEdit, ChapterRow, DeletedAttachment, Edit,
+    EntryEdits, InPlaceEdits, Language, OneTrackMatroska, TrackEdit, TrackFlag, edit_in_place,
+    write_feed_frame, write_feed_start,
 };
 use oracle::{Block, Document};
 
@@ -446,7 +447,7 @@ fn every_edit(dir: &Path, title: &str) -> InPlaceEdits {
                 name: "cover.png".to_owned(),
             }],
         }),
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
     }
 }
 
@@ -781,7 +782,7 @@ fn an_edit_of_a_master_whose_crc_32_is_wrong_is_refused() {
         name: "cover.png".to_owned(),
     };
     let no_chapters = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
     // some bytes of each master's data, and an edit that changes the master
@@ -968,7 +969,22 @@ fn first_attachment_deleted() -> InPlaceEdits {
 
 fn chapters_dropped() -> InPlaceEdits {
     InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
+        ..InPlaceEdits::default()
+    }
+}
+
+/// A list of chapters, each the UID of the file's chapter it is, its start
+/// in seconds and its name
+fn chapters_listed(rows: &[(Option<u64>, u64, &str)]) -> InPlaceEdits {
+    let rows = rows.iter().map(|&(uid, secs, name)| ChapterRow {
+        uid,
+        start: Duration::from_secs(secs),
+        name: name.to_owned(),
+    });
+
+    InPlaceEdits {
+        chapters: ChapterEdit::List(rows.collect()),
         ..InPlaceEdits::default()
     }
 }
@@ -1107,7 +1123,7 @@ fn an_edit_leaves_damaged_tags_it_does_not_change() {
 
     let title_and_no_chapters = InPlaceEdits {
         title: Edit::Set("B title".to_owned()),
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
     for edits in [
@@ -1117,7 +1133,10 @@ fn an_edit_leaves_damaged_tags_it_does_not_change() {
     ] {
         let output = edited(&input, &edits);
         let document = Document::read(&output);
-        assert_eq!(document.first("Chapters").is_none(), edits.drop_chapters);
+        assert_eq!(
+            document.first("Chapters").is_none(),
+            (edits.chapters == ChapterEdit::Drop)
+        );
         let after: Vec<String> = document.violations.iter().map(unplaced).collect();
         assert_eq!(after, before);
     }
@@ -1439,7 +1458,7 @@ fn an_edit_that_names_no_element_keeps_a_segments_crc_32_true() {
     assert_eq!(valid(&input).segment.children[0].id, 0xBF);
 
     let no_chapters = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
     for edits in [no_chapters, InPlaceEdits::default()] {
@@ -1470,7 +1489,7 @@ fn a_stale_seek_entry_in_a_segment_with_a_crc_32_leaves_the_crc_32_true() {
     assert!(!before.iter().any(|v| v.contains("CRC-32")), "{before:?}");
 
     let no_chapters = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
     let after = Document::read(&after_edit(&input, &no_chapters)).violations;
@@ -1550,6 +1569,18 @@ fn no_edit_adds_a_broken_rule_or_makes_a_wrong_crc_32_true() {
         ),
         ("a file added".to_owned(), attachments_changed(&[], true)),
         ("no chapters".to_owned(), chapters_dropped()),
+        (
+            "the chapter renamed".to_owned(),
+            chapters_listed(&[(Some(71), 0, "Opening")]),
+        ),
+        (
+            "the chapter moved and one added".to_owned(),
+            chapters_listed(&[(Some(71), 2, ""), (None, 5, "New")]),
+        ),
+        (
+            "another chapter in place of the file's".to_owned(),
+            chapters_listed(&[(None, 5, "Only")]),
+        ),
         ("a flag of version 4".to_owned(), commentary_edit()),
     ]);
     for title in ["A new title", &"t".repeat(50), &"t".repeat(6000)] {
@@ -1585,7 +1616,7 @@ fn no_edit_adds_a_broken_rule_or_makes_a_wrong_crc_32_true() {
                 };
 
                 let after = unplaced_rules(&output);
-                let chapters_gone = master == "Chapters" && edit.drop_chapters;
+                let chapters_gone = master == "Chapters" && (edit.chapters == ChapterEdit::Drop);
                 match chapters_gone {
                     true => assert_eq!(after, Vec::<String>::new(), "{label}"),
                     false => assert_eq!(after, before, "{label}"),
@@ -1745,7 +1776,7 @@ fn an_edit_to_a_file_of_two_seek_heads_breaks_no_rule_the_file_kept() {
             }],
             added: Vec::new(),
         }),
-        drop_chapters: false,
+        chapters: ChapterEdit::Keep,
     };
     let output = edited(input, &edits);
 

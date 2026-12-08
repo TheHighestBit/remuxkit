@@ -184,7 +184,8 @@ impl Chapters {
     ///
     /// A plain list of `source` keeps what else its edition holds. Over
     /// chapters that are no plain list, and over none, the list is one
-    /// edition of nothing but its chapters.
+    /// edition of nothing but its chapters. Chapters that start with a
+    /// CRC-32 still start with one.
     ///
     /// Rows that only rename the chapters of `source` keep each end. Any
     /// other edit goes by the shape of the ends of `source`. Where each

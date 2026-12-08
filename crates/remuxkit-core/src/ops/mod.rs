@@ -27,6 +27,8 @@ mod chapter_check;
 #[cfg(test)]
 mod chapter_check_tests;
 mod edit_in_place;
+#[cfg(test)]
+mod edit_in_place_tests;
 pub(crate) mod encode;
 pub mod extract;
 #[cfg(test)]

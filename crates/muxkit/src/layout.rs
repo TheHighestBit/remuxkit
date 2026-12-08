@@ -193,6 +193,16 @@ impl Layout {
         (self.elements.iter().copied()).filter(move |e| e.header.id == id)
     }
 
+    /// The element `id` that stands for the file's where it holds several.
+    /// It is the first that a SeekHead lists. Without one it is the first
+    /// in file order. An edit that stops leaves its new element beside the
+    /// old one, and a SeekHead lists one of the two
+    pub(crate) fn listed_or_first(&self, id: Id) -> Option<Placed> {
+        let listed = self.all(id).find(|element| self.is_listed(*element));
+
+        listed.or_else(|| self.first(id))
+    }
+
     pub(crate) fn is_searched(&self, element: Placed) -> bool {
         self.searched.contains(&element.at)
     }

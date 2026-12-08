@@ -51,7 +51,7 @@ pub(super) fn identify_from<R: Read + Seek>(input: &mut BufReader<R>) -> Result<
         identity.attachments.extend(files);
     }
 
-    if let Some(chapters) = layout.first(id::CHAPTERS) {
+    if let Some(chapters) = layout.listed_or_first(id::CHAPTERS) {
         identity.chapters = read_chapter_shape(input, chapters)?;
     }
 

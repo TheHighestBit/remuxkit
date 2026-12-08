@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 
-use muxkit::{BlockAdditionMapping, EntryEdits, InPlaceEdits, MappingEdits};
+use muxkit::{BlockAdditionMapping, ChapterEdit, EntryEdits, InPlaceEdits, MappingEdits};
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
@@ -529,8 +529,11 @@ pub(in crate::ops) fn in_place_edit_lines(edits: &InPlaceEdits) -> Vec<String> {
         let all: Vec<String> = deleted.chain(added).collect();
         lines.push(format!("attachments: {}", all.join(", ")));
     }
-    if edits.drop_chapters {
-        lines.push("no chapters".to_owned());
+
+    match &edits.chapters {
+        ChapterEdit::Keep => {}
+        ChapterEdit::Drop => lines.push("no chapters".to_owned()),
+        ChapterEdit::List(rows) => lines.push(format!("chapters: a list of {}", rows.len())),
     }
 
     lines

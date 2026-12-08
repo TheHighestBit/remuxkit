@@ -295,7 +295,11 @@ fn sort_replacements<R: Read + Seek>(
             continue;
         };
 
-        match value_change(input, &replacement.old, new)? {
+        let change = match replacement.listed_anew {
+            true => ValueChange::Moves,
+            false => value_change(input, &replacement.old, new)?,
+        };
+        match change {
             ValueChange::Unchanged => {}
             ValueChange::InPlace(write) => sorted.values.push(write),
             ValueChange::Moves => {

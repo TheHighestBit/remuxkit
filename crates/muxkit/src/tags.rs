@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use super::Error;
@@ -143,14 +143,18 @@ impl<'a> TagEdits<'a> {
     }
 }
 
-/// The source's Tags, written after the Cues as one element
+/// The Tag elements of every Tags of a file, for an edit to write as one
+/// Tags
 #[derive(Debug, Default)]
 pub(super) struct Tags {
     /// The first Tags element's header
     header: Option<Header>,
     /// Whether the first Tags element has a CRC-32
     crc: bool,
-    tags: Vec<Vec<u8>>,
+    /// Each Tag, with the count of Tags elements read ahead of its own
+    tags: Vec<(usize, Vec<u8>)>,
+    /// The count of Tags elements read
+    elements: usize,
 }
 
 impl Tags {
@@ -162,15 +166,18 @@ impl Tags {
             self.crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
         }
 
+        let element = self.elements;
+        self.elements += 1;
         let tags = elements.iter().filter(|c| c.header.id == id::TAG);
-        self.tags.extend(tags.map(|tag| tag.bytes.to_vec()));
+        self.tags
+            .extend(tags.map(|tag| (element, tag.bytes.to_vec())));
         Ok(())
     }
 
     /// Whether `edits` change a Tag or take one away
     pub(super) fn change(&self, edits: &TagEdits) -> Result<bool, Error> {
         let mut written = Vec::new();
-        for tag in &self.tags {
+        for (_, tag) in &self.tags {
             written.clear();
             write_tag(&mut written, tag, edits)?;
             if written != *tag {
@@ -187,7 +194,7 @@ impl Tags {
     /// is not held to its own
     pub(super) fn changed_tags_match_their_crcs(&self, edits: &TagEdits) -> Result<(), Error> {
         let mut written = Vec::new();
-        for tag in &self.tags {
+        for (_, tag) in &self.tags {
             written.clear();
             write_tag(&mut written, tag, edits)?;
             if written.is_empty() || written == *tag {
@@ -214,11 +221,26 @@ impl Tags {
     }
 
     /// The Tags with `edits` made. `false` when no Tag remains, and nothing
-    /// is written
+    /// is written.
+    ///
+    /// A Tag that two of the Tags elements hold is written once, where the
+    /// edits leave the same bytes of both. An edit that stopped left its
+    /// new Tags beside the old, and the same edit then finds each Tag that
+    /// stays in both. A Tag that one Tags element holds twice stays twice
     pub(super) fn write(&self, out: &mut Vec<u8>, edits: &TagEdits) -> Result<bool, Error> {
         let mut data = Vec::new();
-        for tag in &self.tags {
-            write_tag(&mut data, tag, edits)?;
+        // each Tag as it is written, with the Tags element it was first
+        // read from
+        let mut first_in: HashMap<Vec<u8>, usize> = HashMap::new();
+        for (element, tag) in &self.tags {
+            let mut written = Vec::new();
+            write_tag(&mut written, tag, edits)?;
+            if first_in.get(&written).is_some_and(|first| first != element) {
+                continue;
+            }
+
+            data.extend_from_slice(&written);
+            first_in.entry(written).or_insert(*element);
         }
 
         let Some(header) = self.header.filter(|_| !data.is_empty()) else {
@@ -534,6 +556,38 @@ mod tests {
         let chapter = Element::uint(id::TAG_CHAPTER_UID, 7);
         let in_chapter = [tag(vec![chapter, track(2)], &TITLE)];
         assert_eq!(written(&in_chapter, &edits(&kept, None)), None);
+    }
+
+    /// An edit that stopped leaves its new Tags beside the old. A Tag is
+    /// in both where it stays, and the old one of them may still name a
+    /// chapter that went. The same edit writes it once
+    #[test]
+    fn a_tag_that_two_tags_elements_hold_is_written_once() {
+        let chapter = |uid| Element::uint(id::TAG_CHAPTER_UID, uid);
+        let of_track = tag(vec![track(1)], &TITLE);
+        let of_two = tag(vec![chapter(8), chapter(9)], &TITLE);
+        let of_one = tag(vec![chapter(8)], &TITLE);
+        let old = vec![of_track.clone(), of_track.clone(), of_two];
+        let new = vec![of_track.clone(), of_track.clone(), of_one.clone()];
+        let mut source = Tags::default();
+        for element in [old, new] {
+            let input = Element::Master(id::TAGS, element).bytes();
+            let header = Header::parse(&input).unwrap();
+            source.read(header, &input[header.len()..]).unwrap();
+        }
+        let tracks = HashSet::from([1]);
+        let chapters = ChapterUids {
+            chapters: HashSet::from([8]),
+            ..ChapterUids::default()
+        };
+
+        let mut out = Vec::new();
+        let remains = source.write(&mut out, &edits(&tracks, Some(&chapters)));
+
+        // the Tag of the track is twice in each Tags, and stays twice
+        assert!(remains.unwrap());
+        let written = &out[Header::parse(&out).unwrap().len()..];
+        assert_eq!(written, bytes(&[of_track.clone(), of_track, of_one]));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::test_files::{
     tracks_with_private, void, written,
 };
 use super::writes::{self, Step, Write};
-use super::{AttachmentChanges, InPlaceEdits, edit_in_place, plan};
+use super::{AttachmentChanges, ChapterEdit, InPlaceEdits, edit_in_place, plan};
 use crate::test_media_type;
 use crate::testing::{Element, ebml_header, matroska, seek_head, simple_block, tag};
 
@@ -237,7 +237,7 @@ fn dropped_chapters_take_the_tags_that_name_them() {
         &listed_file(vec![info("A"), tracks(), chapters(), clusters(), tags]),
     );
     let edits = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
 
@@ -271,7 +271,7 @@ fn bytes_like_chapters_in_a_frame_are_neither_read_nor_voided() {
     assert_eq!(layout_of(&path).all(id::CHAPTERS).count(), 0);
     let before = std::fs::read(&path).unwrap();
     let edits = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
 
@@ -480,7 +480,7 @@ fn sweeping_edits(dir: &Path) -> InPlaceEdits {
                 name: "added.bin".to_owned(),
             }],
         }),
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
     }
 }
 
@@ -606,7 +606,7 @@ fn a_matroska_file_inside_a_void_lends_the_file_none_of_its_elements() {
     assert_eq!(layout.all(id::INFO).count(), 1, "the file's own Info alone");
     assert_eq!(layout.all(id::TAGS).count(), 1, "the file's own Tags alone");
     let edits = InPlaceEdits {
-        drop_chapters: true,
+        chapters: ChapterEdit::Drop,
         ..InPlaceEdits::default()
     };
 

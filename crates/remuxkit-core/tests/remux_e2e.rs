@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobEvent, JobOutcome, Verification};
 use remuxkit_core::plan::{PlanContext, plan};
-use remuxkit_core::probe;
+use remuxkit_core::probe::{self, MediaInfo, SourceChapters};
 use remuxkit_core::spec::{
-    AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination, Edit, Extraction,
-    Intents, Preset, RemuxSpec, ScaleToFit, SpecError, SubtitleIntents, TrackRef, TrackSelection,
-    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+    AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, ChapterPlan, ChapterRow,
+    Destination, Edit, Extraction, Intents, Preset, RemuxSpec, ScaleToFit, SpecError,
+    SubtitleIntents, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoCodec, VideoEncode,
+    VideoEncoder, VideoIntents, X265Preset,
 };
 use remuxkit_core::testing;
 use remuxkit_core::tools::{DecodeOn, ToolProgram, Tools};
@@ -421,6 +422,62 @@ async fn in_place_edit_round_trips_through_verification() {
     // the source itself carries the edits now; no other file appeared
     let edited = probe::probe_with(&tools, &input).await.unwrap();
     assert_eq!(edited.container.title.as_deref(), Some("Edited In Place"));
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "an in-place job writes no new files"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The start in milliseconds and the name of each chapter of a plain list
+fn chapter_times_and_names(info: &MediaInfo) -> Vec<(u64, &str)> {
+    let SourceChapters::Plain(list) = &info.chapters else {
+        panic!("no plain list: {:?}", info.chapters);
+    };
+    let listed = list.iter();
+
+    listed
+        .map(|chapter| (chapter.nanos / 1_000_000, chapter.name.as_str()))
+        .collect()
+}
+
+/// A job in place writes a list of chapters into a file that has none,
+/// and its verification holds the file to the list. A second job renames
+/// and moves one of those chapters by its UID, and the other goes
+#[tokio::test]
+async fn in_place_list_of_chapters_round_trips_through_verification() {
+    let tools = verified_tools().await;
+    let dir = test_dir("in-place-chapters");
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let row = |uid: Option<u64>, millis: u64, name: &str| ChapterRow {
+        uid,
+        start: std::time::Duration::from_millis(millis),
+        name: name.to_owned(),
+    };
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(info.chapters, SourceChapters::None);
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), Destination::InPlace);
+    spec.chapters = ChapterPlan::List(vec![row(None, 1000, "Middle"), row(None, 0, "Start")]);
+    apply(&tools, &spec).await;
+
+    let listed = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(
+        chapter_times_and_names(&listed),
+        [(0, "Start"), (1000, "Middle")]
+    );
+
+    let SourceChapters::Plain(list) = &listed.chapters else {
+        unreachable!()
+    };
+    let mut spec = RemuxSpec::keeping_all_to(&listed, input.clone(), Destination::InPlace);
+    spec.chapters = ChapterPlan::List(vec![row(list[1].uid, 1500, "End")]);
+    apply(&tools, &spec).await;
+
+    let edited = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(chapter_times_and_names(&edited), [(1500, "End")]);
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         1,

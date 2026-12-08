@@ -4,10 +4,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::check::crc_holds_in;
 use crate::ebml::{
-    Child, Header, Rebuilt, children, read_uint, readable_children, rebuild_to_end, write_element,
-    write_uint,
+    Child, Header, Rebuilt, children, read_uint, readable_children, rebuild_to_end, write_crc,
+    write_element, write_uint,
 };
+use crate::layout::Placed;
 use crate::{id, uids};
 
 /// The language of a name whose language nobody stated, as a ChapLanguage
@@ -138,6 +140,139 @@ fn chapters_in(edition: &[u8]) -> u64 {
     }
 
     count
+}
+
+/// Whether the Chapters whose data is `edited` hold a ChapLanguageBCP47, an
+/// element of Matroska version 4, that those of `source` do not. A chapter
+/// is told by its UID. It holds one where it has more of them than the
+/// chapter of `source` has
+pub(crate) fn adds_bcp47(source: &[u8], edited: &[u8]) -> bool {
+    let of_source = bcp47_by_chapter(source);
+    let mut of_edited = bcp47_by_chapter(edited).into_iter();
+
+    of_edited.any(|(uid, count)| count > of_source.get(&uid).copied().unwrap_or(0))
+}
+
+/// The count of ChapLanguageBCP47 elements in the ChapterDisplays of each
+/// chapter of the Chapters whose data is `data`, by the chapter's UID. A
+/// chapter inside a chapter counts on its own. Chapters without a UID
+/// count together under 0, which is no chapter's UID
+fn bcp47_by_chapter(data: &[u8]) -> HashMap<u64, usize> {
+    let editions = readable_children(data);
+    let editions = (editions.iter()).filter(|child| child.header.id == id::EDITION_ENTRY);
+    let mut atoms: Vec<&[u8]> = Vec::new();
+    for edition in editions {
+        let fields = readable_children(edition.data).into_iter();
+        let inside = fields.filter(|field| field.header.id == id::CHAPTER_ATOM);
+        atoms.extend(inside.map(|atom| atom.data));
+    }
+
+    let mut counts = HashMap::new();
+    while let Some(atom) = atoms.pop() {
+        let (mut uid, mut count) = (0, 0);
+        for field in readable_children(atom) {
+            match field.header.id {
+                id::CHAPTER_UID => uid = read_uint(field.data).unwrap_or(0),
+                id::CHAPTER_ATOM => atoms.push(field.data),
+                id::CHAPTER_DISPLAY => {
+                    let inside = readable_children(field.data).into_iter();
+                    count += inside
+                        .filter(|field| field.header.id == id::CHAP_LANGUAGE_BCP47)
+                        .count();
+                }
+                _ => {}
+            }
+        }
+        *counts.entry(uid).or_default() += count;
+    }
+
+    counts
+}
+
+/// Fails where an edit changes a master that does not match the CRC-32 it
+/// starts with. RFC 8794, 14.2, asks that of a change in place. `source` is
+/// the data of a file's Chapters, which starts at byte `source_at` of the
+/// file. `edited` is the data that takes its place.
+///
+/// The masters are the EditionEntry of a plain list, its chapters and their
+/// ChapterDisplays. A chapter is told by its UID. A master that `edited`
+/// holds with the same bytes is not changed. A master that `edited` leaves
+/// out goes whole, and is not held to its CRC-32
+pub(crate) fn changed_masters_match_their_crcs(
+    source: &[u8],
+    edited: &[u8],
+    source_at: u64,
+) -> Result<(), Error> {
+    // an edit writes none of the elements of chapters that are no plain
+    // list
+    if PlainSource::read(source).is_none() {
+        return Ok(());
+    }
+
+    fn first<'a>(data: &'a [u8], id: id::Id) -> Option<Child<'a>> {
+        let mut children = readable_children(data).into_iter();
+
+        children.find(|child| child.header.id == id)
+    }
+
+    fn atoms<'a>(edition: &'a [u8]) -> impl Iterator<Item = (Option<u64>, Child<'a>)> {
+        let atoms = readable_children(edition).into_iter();
+        let atoms = atoms.filter(|child| child.header.id == id::CHAPTER_ATOM);
+
+        atoms.map(|atom| {
+            let uid = first(atom.data, id::CHAPTER_UID);
+            (uid.and_then(|uid| read_uint(uid.data).ok()), atom)
+        })
+    }
+
+    let editions = (
+        first(source, id::EDITION_ENTRY),
+        first(edited, id::EDITION_ENTRY),
+    );
+    let (Some(edition), Some(edited_edition)) = editions else {
+        return Ok(());
+    };
+
+    if edition.bytes == edited_edition.bytes {
+        return Ok(());
+    }
+
+    let crc_holds = |master: &Child, at: u64| {
+        let header = master.header;
+
+        crc_holds_in(master.data, Placed { at, header })
+    };
+    let edition_at = source_at + edition.at as u64;
+    crc_holds(&edition, edition_at)?;
+
+    let edited_atoms: HashMap<u64, Child> = atoms(edited_edition.data)
+        .filter_map(|(uid, atom)| Some((uid?, atom)))
+        .collect();
+    for (uid, atom) in atoms(edition.data) {
+        let Some(edited_atom) = uid.and_then(|uid| edited_atoms.get(&uid)) else {
+            continue;
+        };
+
+        if edited_atom.bytes == atom.bytes {
+            continue;
+        }
+
+        let atom_at = edition_at + edition.header.len() as u64 + atom.at as u64;
+        crc_holds(&atom, atom_at)?;
+
+        let displays = (
+            first(atom.data, id::CHAPTER_DISPLAY),
+            first(edited_atom.data, id::CHAPTER_DISPLAY),
+        );
+        if let (Some(display), Some(edited_display)) = displays
+            && display.bytes != edited_display.bytes
+        {
+            let display_at = atom_at + atom.header.len() as u64 + display.at as u64;
+            crc_holds(&display, display_at)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Every EditionUID and every ChapterUID of the Chapters whose data is
@@ -398,6 +533,7 @@ struct PlacedRow<'r, 's, 'a> {
 /// - A plain list of `source` keeps what else its Chapters and its
 ///   EditionEntry hold. Over chapters that are no plain list, and over no
 ///   chapters, the list is one EditionEntry of nothing but its chapters.
+///   Chapters that start with a CRC-32 still start with one.
 /// - The ends follow `ends_of`.
 ///
 /// No row gives no chapters: empty data. `placed` says which rows fail
@@ -409,6 +545,8 @@ pub(crate) fn data_of_rows(source: &[u8], rows: &[ChapterRow]) -> Result<Vec<u8>
     // a drawn UID is none the source has. A tag of a chapter that goes
     // then names no new chapter
     let mut taken = uids(source).chapters;
+    let first = readable_children(source).into_iter().next();
+    let checked = first.is_some_and(|first| first.header.id == id::CRC_32);
     let source = PlainSource::read(source);
     let of_source: &[SourceChapter] = source.as_ref().map_or(&[], |source| &source.chapters);
     let by_uid: HashMap<u64, &SourceChapter> = (of_source.iter())
@@ -443,11 +581,34 @@ pub(crate) fn data_of_rows(source: &[u8], rows: &[ChapterRow]) -> Result<Vec<u8>
     match source {
         Some(source) => source.with_atoms(&atoms),
         None => {
+            let mut edition = Vec::new();
+            write_element(&mut edition, id::EDITION_ENTRY, &atoms.concat());
             let mut data = Vec::new();
-            write_element(&mut data, id::EDITION_ENTRY, &atoms.concat());
+            if checked {
+                write_crc(&mut data, &edition);
+            }
+            data.extend(edition);
+
             Ok(data)
         }
     }
+}
+
+/// Whether `rows` state the plain list of the Chapters whose data is
+/// `source` as it is. Each chapter then has a row with its UID, its start
+/// and its name, the chapters lie in the order of their times, and no
+/// other row is there
+pub(crate) fn rows_state_the_list_of(source: &[u8], rows: &[ChapterRow]) -> bool {
+    let ChapterShape::Plain(list) = shape(source) else {
+        return false;
+    };
+    let mut in_time: Vec<&ChapterRow> = rows.iter().collect();
+    in_time.sort_by_key(|row| row.start);
+    let same = |(row, chapter): (&&ChapterRow, &PlainChapter)| {
+        row.uid == Some(chapter.uid) && row.start == chapter.start && row.name == chapter.name
+    };
+
+    in_time.len() == list.len() && in_time.iter().zip(&list).all(same)
 }
 
 /// `row` with its start in nanoseconds and the chapter it names. `by_uid`

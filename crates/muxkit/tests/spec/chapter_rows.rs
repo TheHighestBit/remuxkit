@@ -546,6 +546,28 @@ fn a_list_over_no_plain_list_is_one_edition_of_nothing_but_its_chapters() {
     }
 }
 
+/// The source's Chapters start with a CRC-32, and are no plain list. The
+/// list's Chapters start with the CRC-32 of their own data (RFC 8794,
+/// 11.3.1)
+#[test]
+fn a_list_over_checked_chapters_that_are_no_plain_list_starts_with_a_crc_32_of_its_own() {
+    let two_editions = Element::Checked(
+        CHAPTERS,
+        vec![
+            edition(vec![atom(71, 0, vec![])]),
+            edition(vec![atom(72, 0, vec![])]),
+        ],
+    );
+    let source = Chapters::from_source(&two_editions.data()).unwrap();
+
+    let written = Chapters::of_rows(Some(&source), &[row(None, 5, "One")]).unwrap();
+
+    let uids = uids_of(&written);
+    let one = atom(uids[0], 5, vec![new_display("One")]);
+    let expected = Element::Checked(CHAPTERS, vec![edition(vec![one])]);
+    assert_eq!(written.data(), expected.data());
+}
+
 #[test]
 fn no_row_gives_no_chapters() {
     let written = Chapters::of_rows(Some(&chained()), &[]).unwrap();

@@ -14,20 +14,22 @@ use super::super::identify::read_fields_of_each;
 use super::super::layout::{Layout, Placed, passed_over, read_placed};
 use super::super::tags::{TagEdits, Tags};
 use super::super::{Edit, Error, TrackFlag};
+use super::chapter_elements::{chapters_dropped, chapters_listed};
 use super::writes::{Piece, Write, in_one_block};
-use super::{AttachmentChanges, InPlaceEdits, TrackEdit, refused};
+use super::{AttachmentChanges, ChapterEdit, InPlaceEdits, TrackEdit, refused};
 
 /// The largest Info an edit reads
 const MOST_INFO_BYTES: u64 = 1 << 20;
 
 /// The largest Tracks, Chapters or Tags an edit reads. A FLAC track's
 /// CodecPrivate may hold cover art
-const MOST_MASTER_BYTES: u64 = 64 << 20;
+pub(super) const MOST_MASTER_BYTES: u64 = 64 << 20;
 
 /// The largest EBML header an edit reads
 const MOST_EBML_HEADER_BYTES: u64 = 1 << 10;
 
-/// The DocTypeVersion of LanguageBCP47 and of the five newer flags
+/// The DocTypeVersion of LanguageBCP47, of the five newer flags and of
+/// ChapLanguageBCP47
 const NEWER_DOC_TYPE_VERSION: u64 = 4;
 
 /// A top-level element an edit writes
@@ -104,6 +106,10 @@ pub(super) struct Replacement {
     pub(super) old: Vec<Placed>,
     /// `None` leaves no instance
     pub(super) new: Option<NewElement>,
+    /// Whether the new element goes into free room, where a SeekHead lists
+    /// it, though its bytes fit over the old one's. An element that no
+    /// SeekHead lists stays unlisted when it is changed in its own bytes
+    pub(super) listed_anew: bool,
 }
 
 /// What `edits` change in the file `layout` describes, before any of it is
@@ -131,9 +137,10 @@ pub(super) fn changes<R: Read + Seek>(
     changes
         .replacements
         .extend(tracks_with(input, layout, &edits.tracks)?);
-    changes
-        .in_place
-        .extend(doc_type_version(input, layout, &edits.tracks)?);
+    let tracks_are_newer = edits.tracks.iter().any(writes_a_newer_element);
+    if tracks_are_newer {
+        changes.in_place.extend(doc_type_version(input, layout)?);
+    }
 
     let mut deleted = HashSet::new();
     if let Some(attachments) = &edits.attachments {
@@ -142,20 +149,34 @@ pub(super) fn changes<R: Read + Seek>(
         deleted = uids;
     }
 
-    if edits.drop_chapters {
-        changes.replacements.extend(chapters_dropped(layout));
-    }
+    // the editions and the chapters whose tags stay. `None` leaves every
+    // tag of a chapter as it is
+    let kept_chapters = match &edits.chapters {
+        ChapterEdit::Keep => None,
+        ChapterEdit::List(rows) if !rows.is_empty() => {
+            let listed = chapters_listed(input, layout, rows)?;
+            if listed.adds_bcp47 && !tracks_are_newer {
+                changes.in_place.extend(doc_type_version(input, layout)?);
+            }
 
-    changes
-        .replacements
-        .extend(tags_without(input, layout, edits.drop_chapters, &deleted)?);
+            changes.replacements.extend(listed.replacement);
+            Some(listed.uids)
+        }
+        ChapterEdit::Drop | ChapterEdit::List(_) => {
+            changes.replacements.extend(chapters_dropped(layout));
+            Some(ChapterUids::default())
+        }
+    };
+
+    let tags = tags_without(input, layout, kept_chapters.as_ref(), &deleted)?;
+    changes.replacements.extend(tags);
 
     Ok(changes)
 }
 
 /// The data of `element`, read whole. Fails when it is larger than `most`
 /// bytes
-fn read_whole<R: Read + Seek>(
+pub(super) fn read_whole<R: Read + Seek>(
     input: &mut BufReader<R>,
     element: Placed,
     most: u64,
@@ -256,6 +277,7 @@ fn info_with_title<R: Read + Seek>(
             header,
             data: vec![Piece::Bytes(body)],
         }),
+        listed_anew: false,
     }))
 }
 
@@ -313,6 +335,7 @@ fn tracks_with<R: Read + Seek>(
         id: id::TRACKS,
         old,
         new: Some(NewElement::from_bytes(bytes)?),
+        listed_anew: false,
     }))
 }
 
@@ -389,9 +412,17 @@ fn edited_entry(
     Ok(())
 }
 
-/// The DocTypeVersion raised to 4 in its own bytes. An edit that writes
-/// LanguageBCP47 or one of the five newer flags needs it. `None` when it is
-/// 4 or more already, or no edit needs it.
+/// Whether the edit of `track` writes an element of Matroska version 4:
+/// LanguageBCP47, or one of the five newer flags
+fn writes_a_newer_element(track: &TrackEdit) -> bool {
+    let newer = |flag: &TrackFlag| !matches!(flag, TrackFlag::Default | TrackFlag::Forced);
+
+    track.entry.language.is_some() || track.entry.flags.keys().any(newer)
+}
+
+/// The DocTypeVersion raised to 4 in its own bytes, for an edit that
+/// writes an element of Matroska version 4. `None` when it is 4 or more
+/// already.
 ///
 /// A header that starts with a CRC-32 has to match it, and gets the CRC-32
 /// of its new data in the same write. Fails when that write would lie in
@@ -399,15 +430,7 @@ fn edited_entry(
 fn doc_type_version<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
-    tracks: &[TrackEdit],
 ) -> Result<Option<Write>, Error> {
-    let newer = |flag: &TrackFlag| !matches!(flag, TrackFlag::Default | TrackFlag::Forced);
-    let needs =
-        |track: &TrackEdit| track.entry.language.is_some() || track.entry.flags.keys().any(newer);
-    if !tracks.iter().any(needs) {
-        return Ok(None);
-    }
-
     let ebml = layout.ebml;
     let data = read_whole(input, ebml, MOST_EBML_HEADER_BYTES)?;
     let fields = children(&data)?;
@@ -682,6 +705,7 @@ fn attachments_with<R: Read + Seek>(
             id: id::ATTACHMENTS,
             old,
             new: None,
+            listed_anew: false,
         });
         return Ok((replacement, deleted_uids));
     }
@@ -698,41 +722,32 @@ fn attachments_with<R: Read + Seek>(
         id: id::ATTACHMENTS,
         old,
         new: Some(new),
+        listed_anew: false,
     };
     Ok((Some(replacement), deleted_uids))
 }
 
-/// Every Chapters of the file that an edit may write, to turn into Voids
-fn chapters_dropped(layout: &Layout) -> Option<Replacement> {
-    let old: Vec<Placed> = editable(layout, id::CHAPTERS).collect();
-
-    (!old.is_empty()).then_some(Replacement {
-        id: id::CHAPTERS,
-        old,
-        new: None,
-    })
-}
-
 /// The elements `id` of the file that an edit may write. An element only
 /// the search of the file's end found is for reading alone
-fn editable(layout: &Layout, id: Id) -> impl Iterator<Item = Placed> {
+pub(super) fn editable(layout: &Layout, id: Id) -> impl Iterator<Item = Placed> {
     layout
         .all(id)
         .filter(|element| !layout.is_searched(*element))
 }
 
-/// The Tags without some targets. With `drop_chapters` the targets of the
-/// chapters go. So do the targets of the attachments `deleted` names. A Tag
-/// left without its targets of one kind goes. Several Tags become one.
-/// `None` when nothing changes
+/// The Tags without some targets. With `kept_chapters` the targets of the
+/// chapters and the editions it does not hold go. So do the targets of the
+/// attachments `deleted` names. A Tag left without its targets of one kind
+/// goes. Several Tags become one, and a Tag that two of them hold is
+/// written once (`Tags::write`). `None` when nothing changes
 fn tags_without<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
-    drop_chapters: bool,
+    kept_chapters: Option<&ChapterUids>,
     deleted: &HashSet<u64>,
 ) -> Result<Option<Replacement>, Error> {
     let old: Vec<Placed> = editable(layout, id::TAGS).collect();
-    if (!drop_chapters && deleted.is_empty()) || old.is_empty() {
+    if (kept_chapters.is_none() && deleted.is_empty()) || old.is_empty() {
         return Ok(None);
     }
 
@@ -748,8 +763,6 @@ fn tags_without<R: Read + Seek>(
     }
 
     let kept_attachments = &attachment_uids - deleted;
-    let no_chapters = ChapterUids::default();
-    let kept_chapters = drop_chapters.then_some(&no_chapters);
     let edits = TagEdits::new(&track_uids, kept_chapters, Some(&kept_attachments));
     if old.len() == 1 && !tags.change(&edits)? {
         return Ok(None);
@@ -767,6 +780,7 @@ fn tags_without<R: Read + Seek>(
         id: id::TAGS,
         old,
         new,
+        listed_anew: false,
     }))
 }
 

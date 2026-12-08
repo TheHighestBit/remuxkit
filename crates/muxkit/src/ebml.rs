@@ -408,7 +408,7 @@ pub(crate) fn crc_32_holds(data: &[u8]) -> Result<bool, Error> {
 }
 
 /// A CRC-32 element over `data`
-fn write_crc(out: &mut Vec<u8>, data: &[u8]) {
+pub(crate) fn write_crc(out: &mut Vec<u8>, data: &[u8]) {
     write_element(out, id::CRC_32, &crc32fast::hash(data).to_le_bytes());
 }
 
