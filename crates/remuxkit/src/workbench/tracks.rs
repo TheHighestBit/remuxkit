@@ -2,6 +2,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Id, Row, column, container, row, scrollable, space, text};
 use iced::{Center, Fill, Padding, Right};
 use remuxkit_core::estimate::encoded_size;
+use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
     Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, offers,
@@ -9,6 +10,7 @@ use remuxkit_core::spec::{
 use remuxkit_core::warnings::Warning;
 
 use super::attachments::attachments_section;
+use super::chapters::chapters_section;
 use super::processing::{Scope, class_wide};
 use super::rows::{
     CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, INFO, LANG, NAME_X, OP, OUT, OptionalColumns,
@@ -25,7 +27,7 @@ use crate::widgets::sortable::sortable;
 
 /// The main workbench tracks table
 pub(super) fn tracks<'a>(
-    sources: &'a [MediaInfo],
+    context: &'a PlanContext,
     edits: &'a Edits,
     picks: &'a [files::Pick],
     warnings: &'a [Warning],
@@ -33,6 +35,7 @@ pub(super) fn tracks<'a>(
     covers: &'a Covers,
     pane: f32,
 ) -> Element<'a, Message> {
+    let sources: &'a [MediaInfo] = &context.sources;
     // a borrowed row, a derived row and an attached file leave by their ×
     let close = (edits.order.iter()).any(|r| r.source != 0 || r.is_derived())
         || edits.spec.attached_files().next().is_some();
@@ -162,14 +165,10 @@ pub(super) fn tracks<'a>(
             let class = kind.map(|kind| (kind, class_counts(edits, sources, kind)));
             section(name, rows, class, gear, picks, state, columns)
         })
-        .chain([attachments_section(
-            &sources[0],
-            &edits.spec,
-            warnings,
-            covers,
-            state,
-            columns,
-        )]);
+        .chain([
+            attachments_section(&sources[0], &edits.spec, warnings, covers, state, columns),
+            chapters_section(&sources[0], &edits.spec, &context.chapter_files, columns),
+        ]);
 
     let list = scrollable(column(sections).width(Fill))
         .id(TRACKS)

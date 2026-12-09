@@ -16,6 +16,7 @@ use crate::widgets;
 pub(crate) use crate::workbench::languages::Entry;
 
 mod attachments;
+mod chapters;
 mod header;
 mod keys;
 mod labels;
@@ -435,8 +436,8 @@ pub fn view<'a>(
         .padding([0.0, SIDE])
         .into(),
         Probe::Ready(session) => {
-            let (sources, edits, plan) =
-                (&session.context().sources, session.edits(), session.plan());
+            let context = session.context();
+            let (sources, edits, plan) = (&context.sources, session.edits(), session.plan());
             let locked = file.job.is_some();
             let header = column![
                 header(file, &sources[0], &edits.spec, locked, focus),
@@ -446,7 +447,7 @@ pub fn view<'a>(
             let header = container(header).padding(padding::bottom(14).left(SIDE).right(SIDE));
             let table = responsive(move |size| {
                 tracks(
-                    sources,
+                    context,
                     edits,
                     &file.picks,
                     &plan.warnings,

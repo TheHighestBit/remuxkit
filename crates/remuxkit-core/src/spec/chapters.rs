@@ -65,7 +65,7 @@ pub enum OutputChapters<'p> {
 /// The chapters of a file as a probe lists them, without their UIDs. A
 /// plan's output is held against the output's by this
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ListedChapters {
+pub enum ListedChapters {
     None,
     /// Each chapter's start in nanoseconds and its name, in the file's
     /// order
@@ -154,11 +154,7 @@ impl ChapterPlan {
 
     /// What a probe lists of the output's chapters where the job's input
     /// holds `input`
-    pub(crate) fn listed_in_output(
-        &self,
-        input: &SourceChapters,
-        files: &ChapterFiles,
-    ) -> ListedChapters {
+    pub fn listed_in_output(&self, input: &SourceChapters, files: &ChapterFiles) -> ListedChapters {
         match self.of_output(input, files) {
             OutputChapters::OfInput => ListedChapters::of(input),
             OutputChapters::None => ListedChapters::None,

@@ -26,10 +26,9 @@ use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
 
-pub(crate) use chapters::ListedChapters;
 pub use chapters::{
-    ChapterChange, ChapterPlan, ChapterRow, MOST_MARKS, OutputChapters, clear_names, marks_every,
-    name_by_number,
+    ChapterChange, ChapterPlan, ChapterRow, ListedChapters, MOST_MARKS, OutputChapters,
+    clear_names, marks_every, name_by_number,
 };
 pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{

@@ -56,6 +56,15 @@ impl ChapterNames {
     }
 }
 
+/// How many chapters that are no plain list there are, as "16 in 2
+/// editions"
+pub fn chapters_in_editions(chapters: u64, editions: u64) -> String {
+    match editions {
+        1 => format!("{chapters} in 1 edition"),
+        _ => format!("{chapters} in {editions} editions"),
+    }
+}
+
 impl SourceChapters {
     /// How many chapters the file has
     pub fn count(&self) -> u64 {
@@ -80,12 +89,8 @@ impl SourceChapters {
                 };
                 Some(format!("{}, {names}", chapters.len()))
             }
-            SourceChapters::Other {
-                editions: 1,
-                chapters,
-            } => Some(format!("{chapters} in 1 edition")),
             SourceChapters::Other { editions, chapters } => {
-                Some(format!("{chapters} in {editions} editions"))
+                Some(chapters_in_editions(*chapters, *editions))
             }
         }
     }

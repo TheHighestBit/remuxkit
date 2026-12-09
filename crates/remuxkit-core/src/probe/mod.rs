@@ -68,7 +68,7 @@ pub use level::{Tier, VideoLevel};
 pub(crate) use matroska_identity::font_media_type;
 pub use mp4_answers::{LeftOut, Mp4Answer, Mp4Facts, Mp4Feature, Mp4Refusal, Uncarried};
 pub(crate) use mp4_covers::{mp4_cover_images, mp4_cover_name};
-pub use source_chapters::{ChapterNames, SourceChapter, SourceChapters};
+pub use source_chapters::{ChapterNames, SourceChapter, SourceChapters, chapters_in_editions};
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
