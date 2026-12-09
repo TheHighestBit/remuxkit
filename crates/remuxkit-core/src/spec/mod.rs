@@ -27,7 +27,7 @@ use crate::probe::{
 };
 
 pub use chapters::{
-    ChapterChange, ChapterPlan, ChapterRow, ListedChapters, MOST_MARKS, OutputChapters,
+    ChapterChange, ChapterPlan, ChapterRow, ListedChapters, MOST_MARKS, OutputChapters, RowChange,
     clear_names, marks_every, name_by_number,
 };
 pub use fel::{FelUse, bake_measures_hdr10plus};

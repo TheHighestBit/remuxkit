@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::{column, combo_box, container, operation, responsive, space, text};
+use iced::widget::{Id, column, combo_box, container, operation, responsive, space, text};
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
@@ -49,6 +49,24 @@ pub use update::{
     reset_all, update,
 };
 
+/// A name that is typed in its row
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameField {
+    Track(TrackRef),
+    /// A chapter by its place in the output's list, from 0
+    Chapter(usize),
+}
+
+impl NameField {
+    /// The field's id, so that the row's `✎` can focus it
+    fn id(self) -> Id {
+        match self {
+            NameField::Track(track) => Id::from(format!("name.{track}")),
+            NameField::Chapter(place) => Id::from(format!("chapter.name.{place}")),
+        }
+    }
+}
+
 /// Widget state kept between views
 #[derive(Debug)]
 pub struct State {
@@ -61,8 +79,8 @@ pub struct State {
     language_picker: combo_box::State<Entry>,
     /// The track whose flag strip is open, if any
     flags_open: Option<TrackRef>,
-    /// The track whose name is being typed, if any
-    naming: Option<TrackRef>,
+    /// The name that is being typed, if any
+    naming: Option<NameField>,
     /// The PROCESSING view the right pane shows, if any
     processing: Option<Pane>,
     /// The track whose row or block on the output map the pointer is
@@ -333,6 +351,11 @@ pub enum Message {
     EditName(TrackRef),
     /// A track's name as typed; empty clears it
     Name(TrackRef, String),
+    /// A chapter row's `✎`: the name becomes a field. The chapter is named
+    /// by its place in the output's list, from 0
+    EditChapterName(usize),
+    /// A chapter's name as typed; empty leaves it without a name
+    ChapterName(usize, String),
     /// Enter in the name field
     NameDone,
     /// A press anywhere while a name is being typed

@@ -77,16 +77,20 @@ pub enum ListedChapters {
     },
 }
 
+/// What a plan's list changes of one chapter the output lists
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowChange {
+    /// The name the input has for the chapter, where the row gives it
+    /// another
+    pub renamed_from: Option<String>,
+}
+
 impl ListedChapters {
     pub(crate) fn of(chapters: &SourceChapters) -> ListedChapters {
         match chapters {
             SourceChapters::None => ListedChapters::None,
             SourceChapters::Plain(list) => {
-                // a zero byte ends a name in a Matroska file (RFC 8794, 13)
-                let name = |chapter: &SourceChapter| {
-                    let name = chapter.name.split('\0').next();
-                    name.unwrap_or_default().to_owned()
-                };
+                let name = |chapter: &SourceChapter| chapter.name_as_read().to_owned();
                 let rows = list.iter().map(|chapter| (chapter.nanos, name(chapter)));
                 ListedChapters::Plain(rows.collect())
             }
@@ -164,6 +168,55 @@ impl ChapterPlan {
             }
             OutputChapters::OfFile(file) => ListedChapters::of(&file.listed()),
         }
+    }
+
+    /// The rows of the list a person edits, in the order of their times:
+    /// the plan's own list, or the rows that state the plain list of
+    /// `input`, the job's input. `None` where the output's chapters are no
+    /// such rows: chapters that are no plain list, a chapter file's
+    /// chapters, dropped chapters, and a file without chapters
+    pub fn rows_to_edit(&self, input: &SourceChapters) -> Option<Vec<ChapterRow>> {
+        match self {
+            ChapterPlan::Keep => input.rows(),
+            ChapterPlan::List(rows) => Some(in_time(rows).into_iter().cloned().collect()),
+            ChapterPlan::Drop | ChapterPlan::File(_) => None,
+        }
+    }
+
+    /// Gives the chapter at `place` of `rows_to_edit` the name `name`. The
+    /// places count from 0. The plan is a list of those rows from then on.
+    /// Changes nothing where no row is at `place`
+    pub fn rename(&mut self, place: usize, name: String, input: &SourceChapters) {
+        let Some(mut rows) = self.rows_to_edit(input) else {
+            return;
+        };
+        let Some(row) = rows.get_mut(place) else {
+            return;
+        };
+        row.name = name;
+
+        *self = ChapterPlan::List(rows);
+    }
+
+    /// What the plan's list changes of each of its rows, in the order of
+    /// the rows' times, where the job's input holds `input`. Empty for a
+    /// plan that is no list
+    pub fn row_changes(&self, input: &SourceChapters) -> Vec<RowChange> {
+        let ChapterPlan::List(rows) = self else {
+            return Vec::new();
+        };
+        let rows = in_time(rows);
+        let of_input = plain_list_of(input);
+        let chapter_of = chapter_of_each(&rows, of_input);
+        let change = |(row, place): (&&ChapterRow, Option<usize>)| {
+            let own_name = place.map(|place| of_input[place].name_as_read());
+
+            RowChange {
+                renamed_from: own_name.filter(|own| *own != row.name).map(str::to_owned),
+            }
+        };
+
+        rows.iter().zip(chapter_of).map(change).collect()
     }
 
     /// Why the plan cannot be written: rows that the chapters of `input`,
@@ -276,94 +329,117 @@ fn in_time(rows: &[ChapterRow]) -> Vec<&ChapterRow> {
 }
 
 /// Whether `rows` write the plain list of `input` as it is: the same
-/// chapters at the same times with the same names, in the file's order
+/// chapters at the same times with the names a reader reads, in the
+/// file's order
 fn states_the_list_of(rows: &[ChapterRow], input: &SourceChapters) -> bool {
     let SourceChapters::Plain(list) = input else {
         return false;
     };
     let same = |(row, chapter): (&ChapterRow, &SourceChapter)| {
-        row.uid == chapter.uid && nanos(row) == chapter.nanos && row.name == chapter.name
+        row.uid == chapter.uid && nanos(row) == chapter.nanos && row.name == chapter.name_as_read()
     };
 
     rows.len() == list.len() && in_time(rows).into_iter().zip(list).all(same)
 }
 
-/// What `rows` change of the chapters of `input`.
-///
-/// A row is the chapter whose UID it has. The chapters of a file that is
-/// not Matroska have no UID to go by. There a row at a chapter's time is
-/// that chapter, and of the rest a row with a chapter's name is that
-/// chapter. A row that is no chapter of the input is added, and a chapter
-/// that no row is goes. Chapters that are no plain list go whole
-fn edit_of(rows: &[ChapterRow], input: &SourceChapters) -> ChapterChange {
-    let (of_input, others): (&[SourceChapter], u64) = match input {
-        SourceChapters::None => (&[], 0),
-        SourceChapters::Plain(list) => (list, 0),
-        SourceChapters::Other { chapters, .. } => (&[], *chapters),
-    };
-    let by_uid: HashMap<u64, usize> = (of_input.iter().enumerate())
-        .filter_map(|(place, chapter)| Some((chapter.uid?, place)))
-        .collect();
-
-    let mut row_of: Vec<Option<&ChapterRow>> = vec![None; of_input.len()];
-    let mut without_chapter: Vec<&ChapterRow> = Vec::new();
-    for row in rows {
-        match row.uid.and_then(|uid| by_uid.get(&uid)) {
-            Some(&place) if row_of[place].is_none() => row_of[place] = Some(row),
-            _ => without_chapter.push(row),
-        }
+/// The chapters of `input` where they are a plain list
+fn plain_list_of(input: &SourceChapters) -> &[SourceChapter] {
+    match input {
+        SourceChapters::Plain(list) => list,
+        SourceChapters::None | SourceChapters::Other { .. } => &[],
     }
+}
 
-    let at_its_time = pair_by(without_chapter, of_input, &mut row_of, nanos, |c| c.nanos);
-    let name_of_row = |row: &ChapterRow| row.name.clone();
-    let new = pair_by(at_its_time, of_input, &mut row_of, name_of_row, |c| {
-        c.name.clone()
-    });
-
-    let pairs = || {
-        let pairs = row_of.iter().zip(of_input);
-        pairs.filter_map(|(row, chapter)| Some(((*row)?, chapter)))
+/// What `rows` change of the chapters of `input`. A row that is no chapter
+/// of the input is added, and a chapter that no row is goes. Chapters that
+/// are no plain list go whole
+fn edit_of(rows: &[ChapterRow], input: &SourceChapters) -> ChapterChange {
+    let of_input = plain_list_of(input);
+    let others = match input {
+        SourceChapters::None | SourceChapters::Plain(_) => 0,
+        SourceChapters::Other { chapters, .. } => *chapters as usize,
     };
+    let rows: Vec<&ChapterRow> = rows.iter().collect();
+    let chapter_of = chapter_of_each(&rows, of_input);
+    let pairs = || {
+        let pairs = rows.iter().zip(&chapter_of);
+        pairs.filter_map(|(row, place)| Some((*row, &of_input[(*place)?])))
+    };
+    let kept = pairs().count();
 
     ChapterChange::Edited {
         renamed: pairs()
-            .filter(|(row, chapter)| row.name != chapter.name)
+            .filter(|(row, chapter)| row.name != chapter.name_as_read())
             .count(),
         moved: pairs()
             .filter(|(row, chapter)| nanos(row) != chapter.nanos)
             .count(),
-        added: new.len(),
-        removed: row_of.iter().filter(|row| row.is_none()).count() + others as usize,
+        added: rows.len() - kept,
+        removed: of_input.len() - kept + others,
     }
 }
 
-/// Gives each row of `rows` that has no UID a chapter of `of_input`: the
-/// first one without a UID and without a row whose key is the row's.
-/// `row_of` holds each chapter's row. Returns the rows left without a
-/// chapter, in their order
-fn pair_by<'r, Key: Hash + Eq>(
-    rows: Vec<&'r ChapterRow>,
+/// The place in `of_input` of the chapter that each of `rows` is. `None`
+/// for a row that is a new chapter.
+///
+/// A row is the chapter whose UID it has. The chapters of a file that is
+/// not Matroska have no UID to go by. There a row at a chapter's time is
+/// that chapter, and of the rest a row with a chapter's name is that
+/// chapter
+fn chapter_of_each(rows: &[&ChapterRow], of_input: &[SourceChapter]) -> Vec<Option<usize>> {
+    let by_uid: HashMap<u64, usize> = (of_input.iter().enumerate())
+        .filter_map(|(place, chapter)| Some((chapter.uid?, place)))
+        .collect();
+
+    let mut chapter_of: Vec<Option<usize>> = vec![None; rows.len()];
+    let mut has_row = vec![false; of_input.len()];
+    for (row, chapter) in rows.iter().zip(&mut chapter_of) {
+        let named = row.uid.and_then(|uid| by_uid.get(&uid));
+        if let Some(&place) = named.filter(|place| !has_row[**place]) {
+            has_row[place] = true;
+            *chapter = Some(place);
+        }
+    }
+
+    let (chapters, taken) = (&mut chapter_of, &mut has_row);
+    pair_by(rows, of_input, chapters, taken, nanos, |c| c.nanos);
+    let name_of_row = |row: &ChapterRow| row.name.clone();
+    pair_by(rows, of_input, chapters, taken, name_of_row, |c| {
+        c.name_as_read().to_owned()
+    });
+
+    chapter_of
+}
+
+/// Gives each row of `rows` that has no UID and no chapter a chapter of
+/// `of_input`: the first one without a UID and without a row whose key is
+/// the row's. `chapter_of` holds each row's chapter, and `has_row` says
+/// which chapters have a row
+fn pair_by<Key: Hash + Eq>(
+    rows: &[&ChapterRow],
     of_input: &[SourceChapter],
-    row_of: &mut [Option<&'r ChapterRow>],
+    chapter_of: &mut [Option<usize>],
+    has_row: &mut [bool],
     key_of_row: impl Fn(&ChapterRow) -> Key,
     key_of_chapter: impl Fn(&SourceChapter) -> Key,
-) -> Vec<&'r ChapterRow> {
+) {
     let mut free: HashMap<Key, VecDeque<usize>> = HashMap::new();
     for (place, chapter) in of_input.iter().enumerate() {
-        if chapter.uid.is_none() && row_of[place].is_none() {
+        if chapter.uid.is_none() && !has_row[place] {
             let of_key = free.entry(key_of_chapter(chapter)).or_default();
             of_key.push_back(place);
         }
     }
 
-    let mut left = Vec::new();
-    for row in rows {
-        let of_key = free.get_mut(&key_of_row(row)).filter(|_| row.uid.is_none());
-        match of_key.and_then(VecDeque::pop_front) {
-            Some(place) => row_of[place] = Some(row),
-            None => left.push(row),
+    for (row, chapter) in rows.iter().zip(chapter_of) {
+        if row.uid.is_some() || chapter.is_some() {
+            continue;
+        }
+
+        let of_key = free.get_mut(&key_of_row(row));
+        if let Some(place) = of_key.and_then(VecDeque::pop_front) {
+            has_row[place] = true;
+            *chapter = Some(place);
         }
     }
-
-    left
 }

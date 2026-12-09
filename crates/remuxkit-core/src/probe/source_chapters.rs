@@ -29,6 +29,14 @@ pub struct SourceChapter {
     pub name: String,
 }
 
+impl SourceChapter {
+    /// The name a reader of the file reads. A name ends at its first zero
+    /// byte in a Matroska file (RFC 8794, 13)
+    pub fn name_as_read(&self) -> &str {
+        self.name.split('\0').next().unwrap_or_default()
+    }
+}
+
 /// What the names of a list of chapters say
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChapterNames {
@@ -96,18 +104,16 @@ impl SourceChapters {
     }
 
     /// The rows that state a plain list as it is, each chapter with its
-    /// UID. A name ends at its first zero byte, where a reader of a
-    /// Matroska file ends it (RFC 8794, 13). `None` for chapters that are
-    /// no plain list, and for a file without chapters
+    /// UID and the name a reader reads. `None` for chapters that are no
+    /// plain list, and for a file without chapters
     pub fn rows(&self) -> Option<Vec<ChapterRow>> {
         let SourceChapters::Plain(chapters) = self else {
             return None;
         };
-        let name = |chapter: &SourceChapter| chapter.name.split('\0').next().map(str::to_owned);
         let rows = chapters.iter().map(|chapter| ChapterRow {
             uid: chapter.uid,
             start: Duration::from_nanos(chapter.nanos),
-            name: name(chapter).unwrap_or_default(),
+            name: chapter.name_as_read().to_owned(),
         });
 
         Some(rows.collect())

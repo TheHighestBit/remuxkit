@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::chapters::{
-    ChapterChange, ChapterPlan, ChapterRow, ListedChapters, MOST_MARKS, OutputChapters,
+    ChapterChange, ChapterPlan, ChapterRow, ListedChapters, MOST_MARKS, OutputChapters, RowChange,
     clear_names, marks_every, name_by_number,
 };
 use super::{Destination, RemuxSpec, SpecError};
@@ -539,4 +539,149 @@ fn a_rows_name_ends_where_a_zero_byte_ends_the_chapters_name() {
     assert_eq!(rows, [row(71, 0, "One")]);
     let problems = ChapterPlan::List(rows).problems(&input, &ChapterFiles::new());
     assert_eq!(problems, []);
+}
+
+fn renamed_from(name: &str) -> RowChange {
+    RowChange {
+        renamed_from: Some(name.to_owned()),
+    }
+}
+
+#[test]
+fn the_rows_to_edit_are_the_plans_list_in_time_order_or_the_inputs_plain_list() {
+    let input = of_matroska();
+    let other = SourceChapters::Other {
+        editions: 2,
+        chapters: 5,
+    };
+    let list = ChapterPlan::List(vec![row(73, 120, "Three"), row(None, 30, "New")]);
+    let of_file = ChapterPlan::File("chapters.xml".into());
+
+    assert_eq!(ChapterPlan::Keep.rows_to_edit(&input), input.rows());
+    let in_time = vec![row(None, 30, "New"), row(73, 120, "Three")];
+    assert_eq!(list.rows_to_edit(&input), Some(in_time.clone()));
+    assert_eq!(list.rows_to_edit(&other), Some(in_time));
+
+    assert_eq!(ChapterPlan::Keep.rows_to_edit(&other), None);
+    assert_eq!(ChapterPlan::Keep.rows_to_edit(&SourceChapters::None), None);
+    assert_eq!(ChapterPlan::Drop.rows_to_edit(&input), None);
+    assert_eq!(of_file.rows_to_edit(&input), None);
+}
+
+#[test]
+fn a_rename_names_the_chapter_at_its_place_and_makes_the_plan_a_list() {
+    let input = of_matroska();
+    let mut plan = ChapterPlan::Keep;
+
+    plan.rename(1, "Second".to_owned(), &input);
+
+    let rows = vec![
+        row(71, 0, "One"),
+        row(72, 60, "Second"),
+        row(73, 120, "Three"),
+    ];
+    assert_eq!(plan, ChapterPlan::List(rows));
+    let change = plan.change(&input, &ChapterFiles::new());
+    assert_eq!(change, edited(1, 0, 0, 0));
+}
+
+/// The output lists its chapters in the order of their times, and a row's
+/// place is its place there
+#[test]
+fn a_rename_counts_its_place_in_the_order_of_the_rows_times() {
+    let rows = vec![
+        row(73, 120, "Three"),
+        row(None, 30, "New"),
+        row(71, 0, "One"),
+    ];
+    let mut plan = ChapterPlan::List(rows);
+
+    plan.rename(1, "Half a minute".to_owned(), &of_matroska());
+
+    let rows = vec![
+        row(71, 0, "One"),
+        row(None, 30, "Half a minute"),
+        row(73, 120, "Three"),
+    ];
+    assert_eq!(plan, ChapterPlan::List(rows));
+}
+
+#[test]
+fn a_rename_changes_nothing_where_no_row_is_at_its_place() {
+    let other = SourceChapters::Other {
+        editions: 2,
+        chapters: 5,
+    };
+    let of_file = ChapterPlan::File("chapters.xml".into());
+    let plans = [
+        (ChapterPlan::Keep, of_matroska(), 3),
+        (ChapterPlan::List(vec![row(71, 0, "One")]), of_matroska(), 1),
+        (ChapterPlan::Keep, other, 0),
+        (ChapterPlan::Keep, SourceChapters::None, 0),
+        (ChapterPlan::Drop, of_matroska(), 0),
+        (of_file, of_matroska(), 0),
+    ];
+
+    for (plan, input, place) in plans {
+        let mut renamed = plan.clone();
+        renamed.rename(place, "Name".to_owned(), &input);
+
+        assert_eq!(renamed, plan);
+    }
+}
+
+#[test]
+fn a_renamed_row_says_the_name_the_input_has_for_its_chapter() {
+    let input = of_matroska();
+    let unchanged = RowChange::default();
+    let rows = vec![
+        row(None, 30, "New"),
+        row(73, 120, "Three"),
+        row(71, 0, "One"),
+    ];
+    let mut plan = ChapterPlan::List(rows);
+
+    plan.rename(2, "Last".to_owned(), &input);
+
+    // a new chapter has no name in the input
+    let changes = [unchanged.clone(), unchanged.clone(), renamed_from("Three")];
+    assert_eq!(plan.row_changes(&input), changes);
+
+    plan.rename(2, "Three".to_owned(), &input);
+
+    let changes = [unchanged.clone(), unchanged.clone(), unchanged.clone()];
+    assert_eq!(plan.row_changes(&input), changes);
+    assert_eq!(ChapterPlan::Keep.row_changes(&input), []);
+}
+
+#[test]
+fn a_renamed_row_without_a_uid_is_the_chapter_at_its_time() {
+    let input = without_uids();
+    let unchanged = RowChange::default();
+    let mut plan = ChapterPlan::Keep;
+
+    plan.rename(1, "Second".to_owned(), &input);
+
+    let changes = [unchanged.clone(), renamed_from("Two"), unchanged];
+    assert_eq!(plan.row_changes(&input), changes);
+}
+
+/// A row has the name a reader reads, which ends at a zero byte. So a row
+/// that states such a name gives its chapter no other name
+#[test]
+fn a_row_that_states_a_name_up_to_its_zero_byte_does_not_rename_the_chapter() {
+    let padded = chapter(71, 0, "One\0padding");
+    let input = SourceChapters::Plain(vec![padded, chapter(72, 60, "Two")]);
+    let mut plan = ChapterPlan::Keep;
+
+    plan.rename(1, "Second".to_owned(), &input);
+
+    let change = plan.change(&input, &ChapterFiles::new());
+    assert_eq!(change, edited(1, 0, 0, 0));
+    let changes = [RowChange::default(), renamed_from("Two")];
+    assert_eq!(plan.row_changes(&input), changes);
+
+    plan.rename(1, "Two".to_owned(), &input);
+
+    assert_eq!(plan.change(&input, &ChapterFiles::new()), None);
 }

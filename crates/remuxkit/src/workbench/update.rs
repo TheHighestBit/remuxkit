@@ -20,8 +20,7 @@ use remuxkit_core::spec::{
 
 use super::keys;
 use super::processing::{self, Pane, Scope, VideoEdit};
-use super::rows::name_id;
-use super::{Message, State, scroll};
+use super::{Message, NameField, State, scroll};
 use crate::files::Edits;
 
 pub fn update(
@@ -68,6 +67,8 @@ pub fn update(
         message,
         Message::EditName(_)
             | Message::Name(..)
+            | Message::EditChapterName(_)
+            | Message::ChapterName(..)
             | Message::Pressed
             | Message::NameFocus(true)
             | Message::Hover(..)
@@ -426,22 +427,35 @@ pub fn update(
         Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
         Message::EditName(track) => {
-            state.naming = Some(track);
-            return operation::focus(name_id(track));
+            let field = NameField::Track(track);
+            state.naming = Some(field);
+            return operation::focus(field.id());
+        }
+        Message::EditChapterName(place) => {
+            let field = NameField::Chapter(place);
+            state.naming = Some(field);
+            return operation::focus(field.id());
         }
         Message::NameDone | Message::NameFocus(_) => {}
         Message::Pressed => {
             // the field goes with its row: a reset from the jobs pane may have
             // excluded or removed it without a message here
-            let field = state
-                .naming
-                .filter(|track| spec.tracks.iter().any(|t| t.track_ref() == *track));
-            match field {
-                Some(track) => {
-                    return operation::is_focused(name_id(track)).map(Message::NameFocus);
+            let has_row = |field: &NameField| match *field {
+                NameField::Track(track) => spec.tracks.iter().any(|t| t.track_ref() == track),
+                NameField::Chapter(place) => {
+                    let rows = spec.chapters.rows_to_edit(&sources[0].chapters);
+                    rows.is_some_and(|rows| place < rows.len())
+                }
+            };
+            match state.naming.filter(has_row) {
+                Some(field) => {
+                    return operation::is_focused(field.id()).map(Message::NameFocus);
                 }
                 None => state.naming = None,
             }
+        }
+        Message::ChapterName(place, name) => {
+            spec.chapters.rename(place, name, &sources[0].chapters);
         }
         Message::Name(track, name) => {
             let Some(source) = source_track(sources, track) else {
@@ -1166,7 +1180,7 @@ mod tests {
     use remuxkit_core::probe::{Attachment, BitstreamInfo, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, AudioIntents, ChapterChange, Destination, DolbyVision, DvTarget,
-        Offer, Preset, SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
+        ListedChapters, Offer, Preset, SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         self, dolby_vision_7, info, jpeg_file, mp4_extraction_facts, png_file, subtitle,
@@ -2080,6 +2094,70 @@ mod tests {
         let mut b = file();
         b.send(Message::Flag(input(1), TrackFlag::Default));
         assert_eq!(b.edits.spec.tracks[0].default, Some(false));
+    }
+
+    /// A file with three chapters, named `Chapter 01` onwards
+    fn file_with_chapters() -> Bench {
+        let mut probe = info(vec![audio(1, true)]);
+        probe.chapters = testing::numbered_chapters(3);
+
+        Bench::new(vec![probe])
+    }
+
+    /// The names of the chapters the bench's output lists
+    fn chapter_names(b: &Bench) -> Vec<String> {
+        let (input, files) = (&b.context.sources[0].chapters, &b.context.chapter_files);
+        match b.edits.spec.chapters.listed_in_output(input, files) {
+            ListedChapters::Plain(rows) => rows.into_iter().map(|(_, name)| name).collect(),
+            other => panic!("no list of chapters: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_chapters_name_is_typed_in_its_row_until_enter() {
+        let mut b = file_with_chapters();
+
+        b.send(Message::EditChapterName(1));
+        b.send(Message::ChapterName(1, "Stor".to_owned()));
+        b.send(Message::ChapterName(1, "Storm".to_owned()));
+
+        assert_eq!(chapter_names(&b), ["Chapter 01", "Storm", "Chapter 03"]);
+        assert!(b.state.typing(), "the field stays while the name is typed");
+
+        b.send(Message::NameDone);
+
+        assert!(!b.state.typing());
+        assert_eq!(chapter_names(&b), ["Chapter 01", "Storm", "Chapter 03"]);
+    }
+
+    #[test]
+    fn a_chapter_that_gets_its_own_name_back_is_no_change() {
+        let mut b = file_with_chapters();
+        let change = |b: &Bench| {
+            let (input, files) = (&b.context.sources[0].chapters, &b.context.chapter_files);
+            b.edits.spec.chapters.change(input, files)
+        };
+
+        b.send(Message::ChapterName(2, String::new()));
+
+        assert_eq!(chapter_names(&b), ["Chapter 01", "Chapter 02", ""]);
+        assert!(change(&b).is_some());
+
+        b.send(Message::ChapterName(2, "Chapter 03".to_owned()));
+
+        assert_eq!(change(&b), None);
+    }
+
+    /// A reset from the jobs pane sends no message here
+    #[test]
+    fn a_chapters_name_field_goes_when_its_row_is_gone() {
+        let mut b = file_with_chapters();
+        b.send(Message::EditChapterName(1));
+
+        b.edits.spec.chapters = ChapterPlan::Drop;
+        b.send(Message::Pressed);
+
+        assert!(!b.state.typing());
     }
 
     #[test]

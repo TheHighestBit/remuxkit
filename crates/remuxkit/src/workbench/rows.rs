@@ -22,7 +22,7 @@ use super::labels::{
     short_layout, spatial_tip,
 };
 use super::languages::Entry;
-use super::{Message, Scope, State};
+use super::{Message, NameField, Scope, State};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
@@ -95,7 +95,7 @@ const COMPACT_BELOW: f32 = ROW_FIXED + CLOSE + GAP + FORMAT_LEAST + NAME_MIN;
 /// Around the pencil and the ↺ in a row's NAME
 const NAME_GLYPH_PADDING: [u16; 2] = [1, 2];
 /// Around a chip in a row's NAME
-const NAME_CHIP_PADDING: [u16; 2] = [1, 6];
+pub(super) const NAME_CHIP_PADDING: [u16; 2] = [1, 6];
 
 /// The columns that come and go, and FORMAT's width. Every row of the
 /// table shows the same ones, so the columns line up
@@ -424,36 +424,23 @@ pub(super) fn track_row<'a>(
     let out = tipped(out.into(), out_tip);
 
     let name: Element<'_, Message> = match editable {
-        Some(id) if state.naming == Some(id) => {
-            text_input("unnamed", title.as_deref().unwrap_or(""))
-                .id(name_id(id))
-                .on_input(move |name| Message::Name(id, name))
-                .on_submit(Message::NameDone)
-                .font(theme::font::UI_MEDIUM)
-                .size(theme::text::BODY)
-                .padding([2, 8])
-                .into()
+        Some(id) if state.naming == Some(NameField::Track(id)) => {
+            let field = NameField::Track(id).id();
+            let typed = title.as_deref().unwrap_or("");
+
+            name_field(field, typed, move |name| Message::Name(id, name))
         }
         _ => {
-            let pencil = editable.map(|id| {
-                button(theme::icon::glyph(theme::icon::PENCIL).size(theme::text::SMALL))
-                    .on_press(Message::EditName(id))
-                    .padding(NAME_GLYPH_PADDING)
-                    .style(theme::button::ghost)
-            });
-            let undo = editable.zip(reset).map(|(id, original)| {
-                button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
-                    .on_press_with(move || Message::Name(id, original.clone()))
-                    .padding(NAME_GLYPH_PADDING)
-                    .style(theme::button::ghost)
-            });
+            let pencil = editable.map(|id| name_glyph(theme::icon::PENCIL, Message::EditName(id)));
+            let undo = (editable.zip(reset))
+                .map(|(id, original)| name_glyph(theme::icon::RESET, Message::Name(id, original)));
             let size = size
                 .filter(|_| compact && !kept && id.is_some())
                 .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
 
             lead(name_text(title.as_deref(), kept))
-                .extend(pencil.map(Into::into))
-                .extend(undo.map(Into::into))
+                .extend(pencil)
+                .extend(undo)
                 .extend(chips.into_iter().map(|c| chip(c, NAME_CHIP_PADDING)))
                 .extend(size.map(Into::into))
                 .into()
@@ -750,9 +737,29 @@ pub(super) fn row_strip<'a>(line: String, color: fn(&Theme) -> Color) -> Element
     widgets::strip_with(line.into(), color, STRIP_PADDING)
 }
 
-/// The name input's id, so `✎` can focus it
-pub(super) fn name_id(id: TrackRef) -> Id {
-    Id::from(format!("name.{id}"))
+/// The field a name is typed in, in its row. Enter ends the typing
+pub(super) fn name_field<'a>(
+    id: Id,
+    name: &str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input("unnamed", name)
+        .id(id)
+        .on_input(on_input)
+        .on_submit(Message::NameDone)
+        .font(theme::font::UI_MEDIUM)
+        .size(theme::text::BODY)
+        .padding([2, 8])
+        .into()
+}
+
+/// A glyph's button after a name: its `✎` or its `↺`
+pub(super) fn name_glyph<'a>(glyph: char, on_press: Message) -> Element<'a, Message> {
+    button(theme::icon::glyph(glyph).size(theme::text::SMALL))
+        .on_press(on_press)
+        .padding(NAME_GLYPH_PADDING)
+        .style(theme::button::ghost)
+        .into()
 }
 
 /// `D | F | S  ⋯`: the three main flags, then the rest

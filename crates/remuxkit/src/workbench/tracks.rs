@@ -167,7 +167,13 @@ pub(super) fn tracks<'a>(
         })
         .chain([
             attachments_section(&sources[0], &edits.spec, warnings, covers, state, columns),
-            chapters_section(&sources[0], &edits.spec, &context.chapter_files, columns),
+            chapters_section(
+                &sources[0],
+                &edits.spec,
+                &context.chapter_files,
+                state,
+                columns,
+            ),
         ]);
 
     let list = scrollable(column(sections).width(Fill))
