@@ -1,19 +1,19 @@
 use std::time::Duration;
 
-use iced::widget::{button, column, container, keyed_column, row, space, text_input};
+use iced::widget::{Id, button, column, container, keyed_column, row, space, text_input};
 use iced::{Center, Fill, Right};
 use remuxkit_core::chapter_file::{ChapterFiles, start_as_typed};
 use remuxkit_core::probe::display::format_chapter_time;
-use remuxkit_core::probe::{MediaInfo, chapters_in_editions};
-use remuxkit_core::spec::{EditedRow, ListedChapters, RemuxSpec};
+use remuxkit_core::probe::{MediaInfo, SourceChapters, chapters_in_editions};
+use remuxkit_core::spec::{ChapterPlan, EditedRow, ListedChapters, RemuxSpec};
 
 use super::rows::{
     CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, name_field,
     name_glyph, name_text,
 };
-use super::tracks::{add_button, group_row, section_heading};
+use super::tracks::{add_button, group_row, header_action, section_heading};
 use super::{Message, RowField, State};
-use crate::theme::{self, Element};
+use crate::theme::{self, Element, Section};
 use crate::widgets::{self, Chip, chip, lead, mono};
 
 /// Beside the digits of a time, in its button and in its field
@@ -47,29 +47,41 @@ pub(super) fn chapters_section<'a>(
 ) -> Element<'a, Message> {
     let plan = &spec.chapters;
     if let Some(rows) = plan.rows_to_edit(&info.chapters) {
-        return edited_list(&rows, state, columns);
+        return edited_list(&rows, plan, &info.chapters, state, columns);
     }
+
+    // chapters that take no edit can still go as a whole
+    let remove_all = || header_action("remove all", Some(Message::RemoveAllChapters));
 
     let chapters = match plan.listed_in_output(&info.chapters, files) {
         ListedChapters::None => {
-            let heading = section_heading("chapters", "none".to_owned(), None);
+            let heading = section_heading("chapters", "0".to_owned(), Section::Chapters);
 
             return group_row(heading, None, false, None, None, columns, None);
         }
         ListedChapters::Counted { editions, chapters } => {
-            let heading = section_heading("chapters", chapters.to_string(), None);
+            let heading = section_heading("chapters", chapters.to_string(), Section::Chapters);
             let in_editions = chapters_in_editions(chapters, editions);
             let hint = format!("more than a list of times and names · {in_editions}");
             let label = Chip::new("unsupported format", |t| t.warning).tip(Some(hint));
             let label = chip(label, NAME_CHIP_PADDING);
+            let actions = Some(remove_all());
 
-            return group_row(heading, Some(label), false, None, None, columns, None);
+            return group_row(heading, Some(label), false, actions, None, columns, None);
         }
         ListedChapters::Plain(chapters) => chapters,
     };
 
-    let heading = section_heading("chapters", chapters.len().to_string(), None);
-    let group = group_row(heading, None, false, None, None, columns, None);
+    let heading = section_heading("chapters", chapters.len().to_string(), Section::Chapters);
+    let group = group_row(
+        heading,
+        None,
+        false,
+        Some(remove_all()),
+        None,
+        columns,
+        None,
+    );
     let times: Vec<String> = (chapters.iter())
         .map(|(nanos, _)| format_chapter_time(*nanos))
         .collect();
@@ -78,26 +90,47 @@ pub(super) fn chapters_section<'a>(
         let time = time_cell(time_text(time, width), None);
         let name = name_text(Some(name.as_str()).filter(|name| !name.is_empty()), true);
 
-        chapter_row(place + 1, time, name.into(), None)
+        chapter_row(place + 1, time, name.into(), None, None)
     });
 
     column([group].into_iter().chain(rows)).into()
 }
 
-/// The list a person edits: its group row with the `+`, and a row for each
-/// chapter in the order the output lists them in
+/// The buttons that act on the whole list a person edits. One whose press
+/// would change nothing takes none
+fn list_actions<'a>(plan: &ChapterPlan, input: &SourceChapters) -> Element<'a, Message> {
+    let changes_names = |edit: fn(&mut ChapterPlan, &SourceChapters)| {
+        let mut edited = plan.clone();
+        edit(&mut edited, input);
+
+        edited != *plan
+    };
+    let number = changes_names(ChapterPlan::number_names).then_some(Message::NumberChapterNames);
+    let clear = changes_names(ChapterPlan::clear_names).then_some(Message::ClearChapterNames);
+
+    row![
+        header_action("number names", number),
+        header_action("clear names", clear),
+        header_action("remove all", Some(Message::RemoveAllChapters)),
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// The list a person edits: its group row with the `+` and the list's
+/// buttons, and a row for each chapter in the order the output lists them
+/// in. `plan` over `input` gives `rows`
 fn edited_list<'a>(
     rows: &[EditedRow],
+    plan: &ChapterPlan,
+    input: &SourceChapters,
     state: &State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
-    let count = match rows.len() {
-        0 => "none".to_owned(),
-        count => count.to_string(),
-    };
-    let add = add_button(None, Message::AddChapter, "add a chapter");
-    let heading = section_heading("chapters", count, None);
-    let group = group_row(heading, Some(add), false, None, None, columns, None);
+    let add = add_button(Section::Chapters, Message::AddChapter, "add a chapter");
+    let heading = section_heading("chapters", rows.len().to_string(), Section::Chapters);
+    let actions = (!rows.is_empty()).then(|| list_actions(plan, input));
+    let group = group_row(heading, Some(add), false, actions, None, columns, None);
     let times: Vec<String> = rows.iter().map(|row| shown_time(row.start)).collect();
     let width = time_width(&times);
     // a row is keyed by its index, so that a press that moves the rows
@@ -107,8 +140,9 @@ fn edited_list<'a>(
         let time = edited_time(row, time, width, state);
         let name = edited_name(row, state);
         let remove = Some(Message::RemoveChapter(index));
+        let row = chapter_row(place + 1, time, name, remove, Some(row_id(index)));
 
-        (index, chapter_row(place + 1, time, name, remove))
+        (index, row)
     });
 
     column![group, keyed_column(rows)].into()
@@ -206,13 +240,21 @@ fn edited_name<'a>(row: &EditedRow, state: &State) -> Element<'a, Message> {
     lead(shown).push(pencil).extend(undo).into()
 }
 
+/// What the row of the chapter at `index` of the list a person edits is
+/// found by
+pub(super) fn row_id(index: usize) -> Id {
+    Id::from(format!("chapter.row.{index}"))
+}
+
 /// One chapter: its number in the list, its time and its name. `remove`
-/// is the message of the `×` of a row that can be taken away
+/// is the message of the `×` of a row that can be taken away. `id` is
+/// what the row is found by
 fn chapter_row<'a>(
     number: usize,
     time: Element<'a, Message>,
     name: Element<'a, Message>,
     remove: Option<Message>,
+    id: Option<Id>,
 ) -> Element<'a, Message> {
     let number = mono(number.to_string())
         .style(theme::text::color(|t| t.accent))
@@ -242,6 +284,10 @@ fn chapter_row<'a>(
         .width(Fill)
         .padding(ROW_PAD)
         .style(theme::container::kept_row);
+    let card = match id {
+        Some(id) => card.id(id),
+        None => card,
+    };
 
     column![card, widgets::hairline(|t| t.border_subtle)].into()
 }

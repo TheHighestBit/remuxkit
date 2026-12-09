@@ -389,6 +389,12 @@ pub enum Message {
     AddChapter,
     /// A chapter row's `×`
     RemoveChapter(usize),
+    /// `number names` of CHAPTERS: each chapter is named by its number
+    NumberChapterNames,
+    /// `clear names` of CHAPTERS: no chapter has a name
+    ClearChapterNames,
+    /// `remove all` of CHAPTERS: the output holds no chapters
+    RemoveAllChapters,
     /// Enter in a row's field
     TypingDone,
     /// A press anywhere while a row's field is typed in

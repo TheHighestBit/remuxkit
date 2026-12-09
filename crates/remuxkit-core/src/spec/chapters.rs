@@ -285,6 +285,34 @@ impl ChapterPlan {
         }
     }
 
+    /// Names each row of the list a person edits `Chapter` and its number,
+    /// as `Chapter 01`, in the order of the rows' times. Changes nothing
+    /// where the output's chapters are no such list
+    pub fn number_names(&mut self, input: &SourceChapters) {
+        self.edit_list(input, name_by_number);
+    }
+
+    /// Leaves each row of the list a person edits without a name. Changes
+    /// nothing where the output's chapters are no such list
+    pub fn clear_names(&mut self, input: &SourceChapters) {
+        self.edit_list(input, clear_names);
+    }
+
+    /// Makes `edit` of the list a person edits. The plan is that list from
+    /// then on. An edit that leaves the list as it was leaves the plan as
+    /// it was
+    fn edit_list(&mut self, input: &SourceChapters, edit: impl FnOnce(&mut [ChapterRow])) {
+        let Some(mut rows) = self.list_to_edit(input) else {
+            return;
+        };
+        let before = rows.clone();
+        edit(&mut rows);
+
+        if rows != before {
+            *self = ChapterPlan::List(rows);
+        }
+    }
+
     /// Adds a new chapter without a name to the list a person edits. It
     /// starts a minute after the list's last chapter, and at the file's
     /// start in a list without a chapter. Returns the new row's index.

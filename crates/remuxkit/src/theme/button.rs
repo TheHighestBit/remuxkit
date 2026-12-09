@@ -2,7 +2,7 @@ use iced::widget::button::{Catalog, Status, Style, StyleFn};
 use iced::{Color, border};
 use remuxkit_core::probe::TrackKind;
 
-use super::{CONTROL_RADIUS, MAP_RADIUS, SURFACE_RADIUS, Theme, mix};
+use super::{CONTROL_RADIUS, MAP_RADIUS, SURFACE_RADIUS, Section, Theme, mix};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -228,13 +228,10 @@ pub fn map_block(
     }
 }
 
-/// A section's `+`, in its class colour
-pub fn add(kind: Option<TrackKind>) -> impl Fn(&Theme, Status) -> Style {
+/// A section's `+`, in the section's colour
+pub fn add(section: Section) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
-        let color = match kind {
-            Some(kind) => theme.class_color(kind),
-            None => theme.text_dim, // attachments
-        };
+        let color = theme.section_color(section);
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         Style {
             background: hovered.then(|| color.scale_alpha(0.15).into()),

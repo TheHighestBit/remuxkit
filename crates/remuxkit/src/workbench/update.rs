@@ -18,11 +18,12 @@ use remuxkit_core::spec::{
     kept_values, same_path, webm_rules_out,
 };
 
-use super::chapters::shown_time;
+use super::chapters::{row_id, shown_time};
 use super::keys;
 use super::processing::{self, Pane, Scope, VideoEdit};
-use super::{Message, RowField, State, TRACKS, scroll};
+use super::{Message, RowField, State, scroll};
 use crate::files::Edits;
+use crate::widgets::reveal;
 
 pub fn update(
     state: &mut State,
@@ -474,10 +475,10 @@ pub fn update(
             let input = &sources[0].chapters;
             if let Some(index) = spec.chapters.add_row(input) {
                 let field = RowField::ChapterTime(index).id();
-                // the new chapter is the list's last, at the table's end.
-                // Its time is a guess, so what is typed takes its place
+                // the new chapter's time is a guess, so what is typed takes
+                // its place
                 return Task::batch([
-                    operation::snap_to_end(TRACKS),
+                    reveal(row_id(index)),
                     open_time_field(state, spec, input, index),
                     operation::select_all(field),
                 ]);
@@ -486,6 +487,9 @@ pub fn update(
         Message::RemoveChapter(index) => {
             spec.chapters.remove_row(index, &sources[0].chapters);
         }
+        Message::NumberChapterNames => spec.chapters.number_names(&sources[0].chapters),
+        Message::ClearChapterNames => spec.chapters.clear_names(&sources[0].chapters),
+        Message::RemoveAllChapters => spec.chapters = ChapterPlan::Drop,
         Message::Name(track, name) => {
             let Some(source) = source_track(sources, track) else {
                 return Task::none();
@@ -2331,6 +2335,37 @@ mod tests {
         b.send(Message::RemoveChapter(1));
 
         assert_eq!(chapter_names(&b), ["Chapter 01", "Chapter 03"]);
+    }
+
+    #[test]
+    fn the_lists_buttons_clear_and_number_the_chapters_names() {
+        let mut b = file_with_chapters();
+
+        b.send(Message::ClearChapterNames);
+
+        assert_eq!(chapter_names(&b), ["", "", ""]);
+
+        b.send(Message::RemoveChapter(1));
+        b.send(Message::NumberChapterNames);
+
+        assert_eq!(chapter_names(&b), ["Chapter 01", "Chapter 02"]);
+    }
+
+    #[test]
+    fn remove_all_drops_a_list_of_chapters_and_chapters_of_an_unsupported_format() {
+        let mut unsupported = info(vec![audio(1, true)]);
+        unsupported.chapters = SourceChapters::Other {
+            editions: 2,
+            chapters: 16,
+        };
+
+        for mut b in [file_with_chapters(), Bench::new(vec![unsupported])] {
+            b.send(Message::RemoveAllChapters);
+
+            let (input, files) = (&b.context.sources[0].chapters, &b.context.chapter_files);
+            let change = b.edits.spec.chapters.change(input, files);
+            assert_eq!(change, Some(ChapterChange::Dropped));
+        }
     }
 
     /// The typed time was for a row of the list that the reset replaced

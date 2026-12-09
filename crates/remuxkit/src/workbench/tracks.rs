@@ -21,7 +21,7 @@ use super::update::{extractable, probed_track};
 use super::{Message, State, TRACKS, keys};
 use crate::covers::Covers;
 use crate::files::{self, Edits};
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element, Section, Theme};
 use crate::widgets;
 use crate::widgets::sortable::sortable;
 
@@ -166,7 +166,6 @@ pub(super) fn tracks<'a>(
             section(name, rows, class, gear, picks, state, columns)
         })
         .chain([
-            attachments_section(&sources[0], &edits.spec, warnings, covers, state, columns),
             chapters_section(
                 &sources[0],
                 &edits.spec,
@@ -174,6 +173,7 @@ pub(super) fn tracks<'a>(
                 state,
                 columns,
             ),
+            attachments_section(&sources[0], &edits.spec, warnings, covers, state, columns),
         ]);
 
     let list = scrollable(column(sections).width(Fill))
@@ -352,7 +352,7 @@ fn section<'a>(
             counts.selectable,
             rows.keyed.len() + rows.rest.len(),
         ),
-        kind,
+        Section::Tracks(kind),
     );
 
     let mut body = column![match kind {
@@ -369,7 +369,7 @@ fn section<'a>(
             group_row(
                 heading,
                 Some(add_button(
-                    Some(kind),
+                    Section::Tracks(Some(kind)),
                     Message::Add(kind),
                     "add from another file",
                 )),
@@ -489,13 +489,13 @@ fn class_gear<'a>(kind: TrackKind, spec: &RemuxSpec, state: &State) -> Element<'
 
 /// A section header's `+`
 pub(super) fn add_button<'a>(
-    kind: Option<TrackKind>,
+    section: Section,
     message: Message,
     tip: &'static str,
 ) -> Element<'a, Message> {
     let add = widgets::glyph_square(theme::icon::PLUS)
         .on_press(message)
-        .style(theme::button::add(kind));
+        .style(theme::button::add(section));
 
     widgets::hinted(add, tip)
 }
@@ -512,13 +512,13 @@ pub(super) fn kept_count(kept: usize, selectable: usize, total: usize) -> String
 pub(super) fn section_heading<'a>(
     name: &str,
     count: String,
-    kind: Option<TrackKind>,
+    section: Section,
 ) -> text::Text<'a, Theme> {
     text(format!("{} · {count}", name.to_uppercase()))
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::None)
-        .style(theme::text::class(kind))
+        .style(theme::text::section(section))
 }
 
 /// The header's keep-all and exclude-all buttons
@@ -550,7 +550,11 @@ pub(super) fn extract_pair<'a>(
     }
 }
 
-fn header_action<'a>(label: &'static str, message: Option<Message>) -> Element<'a, Message> {
+/// A text button of a group row. It takes no press without a `message`
+pub(super) fn header_action<'a>(
+    label: &'static str,
+    message: Option<Message>,
+) -> Element<'a, Message> {
     widgets::small_button(label)
         .on_press_maybe(message)
         .style(theme::button::secondary)

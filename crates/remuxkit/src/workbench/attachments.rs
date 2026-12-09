@@ -18,7 +18,7 @@ use super::tracks::{
 use super::{Message, State};
 use crate::covers::{self, Cover, Covers};
 use crate::files;
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{self, Chip, chip, lead, mono};
 
 /// What the attachments hold, for their group row's buttons and keys
@@ -86,12 +86,12 @@ pub(super) fn attachments_section<'a>(
     let heading = section_heading(
         "attachments",
         kept_count(kept + added, input + added, input + added),
-        None,
+        Section::Attachments,
     );
     let group = group_row(
         heading,
         Some(add_button(
-            None,
+            Section::Attachments,
             Message::AddAttachment,
             "attach cover art or fonts",
         )),

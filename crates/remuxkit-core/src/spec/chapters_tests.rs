@@ -856,3 +856,68 @@ fn a_list_whose_last_row_is_removed_drops_the_inputs_chapters() {
     let change = plan.change(&input, &ChapterFiles::new());
     assert_eq!(change, Some(ChapterChange::Dropped));
 }
+
+#[test]
+fn the_lists_names_are_numbered_in_the_order_of_the_rows_times() {
+    let input = of_matroska();
+    let mut plan = ChapterPlan::List(vec![
+        row(73, 120, "Three"),
+        row(None, 30, ""),
+        row(71, 0, "One"),
+    ]);
+
+    plan.number_names(&input);
+
+    let rows = vec![
+        row(73, 120, "Chapter 03"),
+        row(None, 30, "Chapter 02"),
+        row(71, 0, "Chapter 01"),
+    ];
+    assert_eq!(plan, ChapterPlan::List(rows));
+}
+
+#[test]
+fn the_lists_names_are_cleared_and_each_row_stays_its_chapter() {
+    let input = of_matroska();
+    let mut plan = ChapterPlan::Keep;
+
+    plan.clear_names(&input);
+
+    let rows = vec![row(71, 0, ""), row(72, 60, ""), row(73, 120, "")];
+    assert_eq!(plan, ChapterPlan::List(rows));
+    let change = plan.change(&input, &ChapterFiles::new());
+    assert_eq!(change, edited(3, 0, 0, 0));
+}
+
+/// So a control that numbers or clears the names can tell that it has
+/// nothing to do
+#[test]
+fn names_that_are_as_asked_for_leave_the_plan_as_it_was() {
+    let numbered = numbered_chapters(3);
+    let without_names = SourceChapters::Plain(vec![chapter(71, 0, ""), chapter(72, 60, "")]);
+    let mut plan = ChapterPlan::Keep;
+
+    plan.number_names(&numbered);
+    plan.clear_names(&without_names);
+    plan.number_names(&SourceChapters::None);
+
+    assert_eq!(plan, ChapterPlan::Keep);
+}
+
+#[test]
+fn no_names_are_numbered_or_cleared_in_chapters_that_are_no_list_to_edit() {
+    let of_file = ChapterPlan::File("chapters.xml".into());
+
+    for (plan, input) in [
+        (ChapterPlan::Keep, other_chapters()),
+        (of_file, of_matroska()),
+    ] {
+        let mut numbered = plan.clone();
+        numbered.number_names(&input);
+        let mut cleared = plan.clone();
+        cleared.clear_names(&input);
+
+        assert_eq!(numbered, plan);
+        assert_eq!(cleared, plan);
+    }
+}

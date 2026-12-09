@@ -117,6 +117,17 @@ pub struct Theme {
     pub subtitle: Color,
     pub dolby_vision: Color,
     pub neutral: Color,
+    /// The heading of the CHAPTERS section and its `+`
+    pub chapters: Color,
+}
+
+/// A section of the workbench's table
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// The tracks of a class. `None` for tracks without one
+    Tracks(Option<TrackKind>),
+    Attachments,
+    Chapters,
 }
 
 impl Theme {
@@ -152,6 +163,7 @@ impl Theme {
         subtitle: color!(0xc9a13f),
         dolby_vision: color!(0xb48cc9),
         neutral: color!(0x8b939b),
+        chapters: color!(0x949ddb),
     };
 
     /// The colour a track class is drawn in wherever it appears
@@ -160,6 +172,16 @@ impl Theme {
             TrackKind::Video => self.video,
             TrackKind::Audio => self.audio,
             TrackKind::Subtitle => self.subtitle,
+        }
+    }
+
+    /// The colour of a section's heading and its `+`. ATTACHMENTS has none
+    /// of its own
+    pub fn section_color(&self, section: Section) -> Color {
+        match section {
+            Section::Tracks(Some(kind)) => self.class_color(kind),
+            Section::Tracks(None) | Section::Attachments => self.text_dim,
+            Section::Chapters => self.chapters,
         }
     }
 

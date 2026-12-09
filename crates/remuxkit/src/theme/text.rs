@@ -4,7 +4,7 @@ use remuxkit_core::job::Verification;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::details::FieldValue;
 
-use super::Theme;
+use super::{Section, Theme};
 
 // The type scale
 /// The container title, the file name in an empty pane
@@ -153,6 +153,13 @@ pub fn compared_value(known: bool, differs: bool) -> fn(&Theme) -> Style {
         (false, _) => dim,
         (true, true) => warning,
         (true, false) => soft,
+    }
+}
+
+/// The heading of a section of the workbench's table
+pub fn section(section: Section) -> impl Fn(&Theme) -> Style {
+    move |theme| Style {
+        color: Some(theme.section_color(section)),
     }
 }
 
