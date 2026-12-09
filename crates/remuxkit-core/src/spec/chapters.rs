@@ -7,7 +7,7 @@ use std::time::Duration;
 pub use muxkit::ChapterRow;
 
 use super::SpecError;
-use crate::chapter_file::{ChapterFile, ChapterFiles};
+use crate::chapter_file::{ChapterFile, ChapterFiles, start_as_typed};
 use crate::probe::{SourceChapter, SourceChapters};
 
 /// What a job's output holds of chapters
@@ -77,13 +77,25 @@ pub enum ListedChapters {
     },
 }
 
-/// What a plan's list changes of one chapter the output lists
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RowChange {
+/// One row of the list a person edits, with what it changes of its
+/// chapter
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedRow {
+    /// The row's place in the list, from 0. An edit names the row by it.
+    /// It stays as it is while the row moves in time
+    pub index: usize,
+    pub start: Duration,
+    pub name: String,
     /// The name the input has for the chapter, where the row gives it
     /// another
     pub renamed_from: Option<String>,
+    /// Where the chapter starts in the input, where the row starts
+    /// elsewhere
+    pub moved_from: Option<Duration>,
 }
+
+/// How long after a list's last chapter a new chapter starts
+const NEW_ROW_AFTER: Duration = Duration::from_secs(60);
 
 impl ListedChapters {
     pub(crate) fn of(chapters: &SourceChapters) -> ListedChapters {
@@ -170,53 +182,140 @@ impl ChapterPlan {
         }
     }
 
-    /// The rows of the list a person edits, in the order of their times:
-    /// the plan's own list, or the rows that state the plain list of
-    /// `input`, the job's input. `None` where the output's chapters are no
-    /// such rows: chapters that are no plain list, a chapter file's
-    /// chapters, dropped chapters, and a file without chapters
-    pub fn rows_to_edit(&self, input: &SourceChapters) -> Option<Vec<ChapterRow>> {
-        match self {
-            ChapterPlan::Keep => input.rows(),
-            ChapterPlan::List(rows) => Some(in_time(rows).into_iter().cloned().collect()),
-            ChapterPlan::Drop | ChapterPlan::File(_) => None,
+    /// The list a person edits, in the order the plan holds it in: the
+    /// plan's own list, or the rows that state the plain list of `input`,
+    /// the job's input. Empty for dropped chapters and for a file without
+    /// chapters. `None` where the output's chapters are no such list:
+    /// chapters that are no plain list, and a chapter file's chapters
+    fn list_to_edit(&self, input: &SourceChapters) -> Option<Vec<ChapterRow>> {
+        match (self, input) {
+            (ChapterPlan::Keep, SourceChapters::Other { .. }) => None,
+            (ChapterPlan::Keep, input) => Some(input.rows().unwrap_or_default()),
+            (ChapterPlan::Drop, _) => Some(Vec::new()),
+            (ChapterPlan::List(rows), _) => Some(rows.clone()),
+            (ChapterPlan::File(_), _) => None,
         }
     }
 
-    /// Gives the chapter at `place` of `rows_to_edit` the name `name`. The
-    /// places count from 0. The plan is a list of those rows from then on.
-    /// Changes nothing where no row is at `place`
-    pub fn rename(&mut self, place: usize, name: String, input: &SourceChapters) {
-        let Some(mut rows) = self.rows_to_edit(input) else {
-            return;
-        };
-        let Some(row) = rows.get_mut(place) else {
-            return;
-        };
-        row.name = name;
-
-        *self = ChapterPlan::List(rows);
-    }
-
-    /// What the plan's list changes of each of its rows, in the order of
-    /// the rows' times, where the job's input holds `input`. Empty for a
-    /// plan that is no list
-    pub fn row_changes(&self, input: &SourceChapters) -> Vec<RowChange> {
-        let ChapterPlan::List(rows) = self else {
-            return Vec::new();
-        };
-        let rows = in_time(rows);
+    /// The rows of the list a person edits, in the order the output lists
+    /// them in, where the job's input holds `input`. Empty for dropped
+    /// chapters and for a file without chapters. `None` where the output's
+    /// chapters are no such list: chapters that are no plain list, and a
+    /// chapter file's chapters
+    pub fn rows_to_edit(&self, input: &SourceChapters) -> Option<Vec<EditedRow>> {
+        let list = self.list_to_edit(input)?;
         let of_input = plain_list_of(input);
+        let rows: Vec<&ChapterRow> = list.iter().collect();
         let chapter_of = chapter_of_each(&rows, of_input);
-        let change = |(row, place): (&&ChapterRow, Option<usize>)| {
-            let own_name = place.map(|place| of_input[place].name_as_read());
+        let edited = |(index, (row, place)): (usize, (&ChapterRow, Option<usize>))| {
+            let chapter = place.map(|place| &of_input[place]);
+            let own_name = chapter.map(SourceChapter::name_as_read);
+            let own_start = chapter.map(|chapter| chapter.nanos);
 
-            RowChange {
+            EditedRow {
+                index,
+                start: row.start,
+                name: row.name.clone(),
                 renamed_from: own_name.filter(|own| *own != row.name).map(str::to_owned),
+                moved_from: (own_start.filter(|own| *own != nanos(row))).map(Duration::from_nanos),
             }
         };
+        let mut rows: Vec<EditedRow> = (list.iter().zip(chapter_of).enumerate())
+            .map(edited)
+            .collect();
+        // a list is written in the order of its rows' times. The input's
+        // own chapters are kept in the file's order
+        if matches!(self, ChapterPlan::List(_)) {
+            rows.sort_by_key(|row| row.start);
+        }
 
-        rows.iter().zip(chapter_of).map(change).collect()
+        Some(rows)
+    }
+
+    /// Gives the row at `index` of the list a person edits the name
+    /// `name`. Changes nothing where the list has no such row
+    pub fn rename(&mut self, index: usize, name: String, input: &SourceChapters) {
+        self.edit_row(index, input, |row| row.name = name);
+    }
+
+    /// Moves the row at `index` of the list a person edits to `start`.
+    /// Changes nothing where the list has no such row
+    pub fn move_row(&mut self, index: usize, start: Duration, input: &SourceChapters) {
+        self.edit_row(index, input, |row| row.start = start);
+    }
+
+    /// Moves the row at `index` of the list a person edits to the time
+    /// `typed` states, as `1:02:03.456` or `2:03`. Changes nothing where
+    /// `typed` states no time. Changes nothing either where it states the
+    /// time the row shows, which is cut to its millisecond. So a row whose
+    /// time was not changed keeps its finer start
+    pub fn move_row_to_typed(&mut self, index: usize, typed: &str, input: &SourceChapters) {
+        let Some(start) = start_as_typed(typed) else {
+            return;
+        };
+
+        self.edit_row(index, input, |row| {
+            let shown = Duration::from_millis(nanos(row) / 1_000_000);
+            if start != shown {
+                row.start = start;
+            }
+        });
+    }
+
+    /// Makes `edit` of the row at `index` of the list a person edits. The
+    /// plan is that list from then on. An edit that leaves the row as it
+    /// was leaves the plan as it was
+    fn edit_row(
+        &mut self,
+        index: usize,
+        input: &SourceChapters,
+        edit: impl FnOnce(&mut ChapterRow),
+    ) {
+        let Some(mut rows) = self.list_to_edit(input) else {
+            return;
+        };
+        let Some(row) = rows.get_mut(index) else {
+            return;
+        };
+        let before = row.clone();
+        edit(row);
+
+        if *row != before {
+            *self = ChapterPlan::List(rows);
+        }
+    }
+
+    /// Adds a new chapter without a name to the list a person edits. It
+    /// starts a minute after the list's last chapter, and at the file's
+    /// start in a list without a chapter. Returns the new row's index.
+    /// `None` where the output's chapters are no such list
+    pub fn add_row(&mut self, input: &SourceChapters) -> Option<usize> {
+        let mut rows = self.list_to_edit(input)?;
+        let last = rows.iter().map(|row| row.start).max();
+        rows.push(ChapterRow {
+            uid: None,
+            start: last.map_or(Duration::ZERO, |last| last.saturating_add(NEW_ROW_AFTER)),
+            name: String::new(),
+        });
+        let index = rows.len() - 1;
+        *self = ChapterPlan::List(rows);
+
+        Some(index)
+    }
+
+    /// Takes the row at `index` out of the list a person edits. The rows
+    /// after it are named by an index one lower from then on. Changes
+    /// nothing where the list has no such row
+    pub fn remove_row(&mut self, index: usize, input: &SourceChapters) {
+        let Some(mut rows) = self.list_to_edit(input) else {
+            return;
+        };
+        if index >= rows.len() {
+            return;
+        }
+        rows.remove(index);
+
+        *self = ChapterPlan::List(rows);
     }
 
     /// Why the plan cannot be written: rows that the chapters of `input`,

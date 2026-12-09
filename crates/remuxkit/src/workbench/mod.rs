@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::{Id, column, combo_box, container, operation, responsive, space, text};
@@ -49,20 +50,24 @@ pub use update::{
     reset_all, update,
 };
 
-/// A name that is typed in its row
+/// A field of a row that takes typing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NameField {
-    Track(TrackRef),
-    /// A chapter by its place in the output's list, from 0
-    Chapter(usize),
+enum RowField {
+    TrackName(TrackRef),
+    /// A chapter's name. The chapter is named by its row's index in the
+    /// list a person edits
+    ChapterName(usize),
+    /// A chapter's time, by the same index
+    ChapterTime(usize),
 }
 
-impl NameField {
-    /// The field's id, so that the row's `✎` can focus it
+impl RowField {
+    /// The field's id, so that a press in its row can focus it
     fn id(self) -> Id {
         match self {
-            NameField::Track(track) => Id::from(format!("name.{track}")),
-            NameField::Chapter(place) => Id::from(format!("chapter.name.{place}")),
+            RowField::TrackName(track) => Id::from(format!("name.{track}")),
+            RowField::ChapterName(index) => Id::from(format!("chapter.name.{index}")),
+            RowField::ChapterTime(index) => Id::from(format!("chapter.time.{index}")),
         }
     }
 }
@@ -79,8 +84,11 @@ pub struct State {
     language_picker: combo_box::State<Entry>,
     /// The track whose flag strip is open, if any
     flags_open: Option<TrackRef>,
-    /// The name that is being typed, if any
-    naming: Option<NameField>,
+    /// The field of a row that is typed in, if any
+    typing_in: Option<RowField>,
+    /// The text typed in a chapter's time field. The chapter moves to it
+    /// once the typing ends
+    time_draft: String,
     /// The PROCESSING view the right pane shows, if any
     processing: Option<Pane>,
     /// The track whose row or block on the output map the pointer is
@@ -113,7 +121,8 @@ impl Default for State {
             file_tags: Vec::new(),
             language_picker: combo_box::State::new(languages::entries(&[])),
             flags_open: None,
-            naming: None,
+            typing_in: None,
+            time_draft: String::new(),
             processing: None,
             hovered: None,
             editing: false,
@@ -127,10 +136,10 @@ impl Default for State {
     }
 }
 
-/// While a name is being typed, every press is reported so the edit can
-/// end once one has taken the focus away
+/// While a row's field is typed in, every press is reported so the edit
+/// can end once one has taken the focus away
 pub fn subscription(state: &State) -> Subscription<Message> {
-    if state.naming.is_none() {
+    if state.typing_in.is_none() {
         return Subscription::none();
     }
 
@@ -146,7 +155,7 @@ impl State {
     pub fn set_file(&mut self, file: Option<FileId>, editing: bool, tags: Vec<String>) {
         if file != self.file || !editing {
             self.flags_open = None;
-            self.naming = None;
+            self.end_typing();
             self.processing = None;
         }
 
@@ -168,15 +177,15 @@ impl State {
         }
     }
 
-    /// The table's keys act: the file takes edits and no name is being
+    /// The table's keys act: the file takes edits and nothing is being
     /// typed
     pub fn takes_keys(&self) -> bool {
         self.editing && !self.typing()
     }
 
-    /// A name or a language box takes the typing
+    /// A row's field or a language box takes the typing
     pub fn typing(&self) -> bool {
-        self.naming.is_some() || self.language_typing
+        self.typing_in.is_some() || self.language_typing
     }
 
     /// Sets whether the row under the cursor shows its ring
@@ -184,9 +193,23 @@ impl State {
         self.cursor_shown = shown;
     }
 
-    /// Ends the typing of a name, as a press elsewhere does
-    pub fn end_naming(&mut self) {
-        self.naming = None;
+    /// Ends the typing in a row's field, as Escape does. A chapter's time
+    /// that was typed and not entered is dropped
+    pub fn end_typing(&mut self) {
+        self.typing_in = None;
+        self.time_draft.clear();
+    }
+
+    /// Ends the typing in a chapter's field, after a reset has put the
+    /// list back that the field's row was in
+    fn end_chapter_typing(&mut self) {
+        let in_chapter = matches!(
+            self.typing_in,
+            Some(RowField::ChapterName(_) | RowField::ChapterTime(_))
+        );
+        if in_chapter {
+            self.end_typing();
+        }
     }
 
     fn reset_picker(&mut self) {
@@ -352,16 +375,26 @@ pub enum Message {
     /// A track's name as typed; empty clears it
     Name(TrackRef, String),
     /// A chapter row's `✎`: the name becomes a field. The chapter is named
-    /// by its place in the output's list, from 0
+    /// by its row's index in the list a person edits
     EditChapterName(usize),
     /// A chapter's name as typed; empty leaves it without a name
     ChapterName(usize, String),
-    /// Enter in the name field
-    NameDone,
-    /// A press anywhere while a name is being typed
+    /// A press on a chapter's time: the time becomes a field
+    EditChapterTime(usize),
+    /// The text typed in a chapter's time field
+    ChapterTimeTyped(String),
+    /// The `↺` by a chapter's time: the chapter starts here again
+    ChapterStart(usize, Duration),
+    /// The `+` of CHAPTERS: a new chapter, whose time field opens
+    AddChapter,
+    /// A chapter row's `×`
+    RemoveChapter(usize),
+    /// Enter in a row's field
+    TypingDone,
+    /// A press anywhere while a row's field is typed in
     Pressed,
-    /// Whether the name field kept the focus through that press
-    NameFocus(bool),
+    /// Whether the field kept the focus through that press
+    TypingFocus(bool),
     Language(TrackRef, Entry),
     /// A language picker lost focus without a pick
     LanguagePickerClosed,

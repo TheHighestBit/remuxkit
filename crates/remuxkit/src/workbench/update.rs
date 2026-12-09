@@ -11,16 +11,17 @@ use remuxkit_core::ops::extract::{
 };
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
+use remuxkit_core::probe::{MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, ChapterPlan, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag,
     TrackRef, TrackSelection, TrackTransform, VideoIntents, encode_allows_metadata_changes,
     kept_values, same_path, webm_rules_out,
 };
 
+use super::chapters::shown_time;
 use super::keys;
 use super::processing::{self, Pane, Scope, VideoEdit};
-use super::{Message, NameField, State, scroll};
+use super::{Message, RowField, State, TRACKS, scroll};
 use crate::files::Edits;
 
 pub fn update(
@@ -69,12 +70,14 @@ pub fn update(
             | Message::Name(..)
             | Message::EditChapterName(_)
             | Message::ChapterName(..)
+            | Message::EditChapterTime(_)
+            | Message::ChapterTimeTyped(_)
             | Message::Pressed
-            | Message::NameFocus(true)
+            | Message::TypingFocus(true)
             | Message::Hover(..)
             | Message::PointerLeftMap
     ) {
-        state.naming = None;
+        end_typing(state, spec, sources);
     }
     match message {
         Message::Toggle(track) => {
@@ -427,35 +430,61 @@ pub fn update(
         Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
         Message::EditName(track) => {
-            let field = NameField::Track(track);
-            state.naming = Some(field);
+            end_typing(state, spec, sources);
+            let field = RowField::TrackName(track);
+            state.typing_in = Some(field);
             return operation::focus(field.id());
         }
-        Message::EditChapterName(place) => {
-            let field = NameField::Chapter(place);
-            state.naming = Some(field);
+        Message::EditChapterName(index) => {
+            end_typing(state, spec, sources);
+            let field = RowField::ChapterName(index);
+            state.typing_in = Some(field);
             return operation::focus(field.id());
         }
-        Message::NameDone | Message::NameFocus(_) => {}
+        Message::EditChapterTime(index) => {
+            end_typing(state, spec, sources);
+            return open_time_field(state, spec, &sources[0].chapters, index);
+        }
+        Message::TypingDone | Message::TypingFocus(_) => {}
         Message::Pressed => {
             // the field goes with its row: a reset from the jobs pane may have
             // excluded or removed it without a message here
-            let has_row = |field: &NameField| match *field {
-                NameField::Track(track) => spec.tracks.iter().any(|t| t.track_ref() == track),
-                NameField::Chapter(place) => {
+            let has_row = |field: &RowField| match *field {
+                RowField::TrackName(track) => spec.tracks.iter().any(|t| t.track_ref() == track),
+                RowField::ChapterName(index) | RowField::ChapterTime(index) => {
                     let rows = spec.chapters.rows_to_edit(&sources[0].chapters);
-                    rows.is_some_and(|rows| place < rows.len())
+                    rows.is_some_and(|rows| index < rows.len())
                 }
             };
-            match state.naming.filter(has_row) {
+            match state.typing_in.filter(has_row) {
                 Some(field) => {
-                    return operation::is_focused(field.id()).map(Message::NameFocus);
+                    return operation::is_focused(field.id()).map(Message::TypingFocus);
                 }
-                None => state.naming = None,
+                None => state.end_typing(),
             }
         }
-        Message::ChapterName(place, name) => {
-            spec.chapters.rename(place, name, &sources[0].chapters);
+        Message::ChapterName(index, name) => {
+            spec.chapters.rename(index, name, &sources[0].chapters);
+        }
+        Message::ChapterTimeTyped(typed) => state.time_draft = typed,
+        Message::ChapterStart(index, start) => {
+            spec.chapters.move_row(index, start, &sources[0].chapters);
+        }
+        Message::AddChapter => {
+            let input = &sources[0].chapters;
+            if let Some(index) = spec.chapters.add_row(input) {
+                let field = RowField::ChapterTime(index).id();
+                // the new chapter is the list's last, at the table's end.
+                // Its time is a guess, so what is typed takes its place
+                return Task::batch([
+                    operation::snap_to_end(TRACKS),
+                    open_time_field(state, spec, input, index),
+                    operation::select_all(field),
+                ]);
+            }
+        }
+        Message::RemoveChapter(index) => {
+            spec.chapters.remove_row(index, &sources[0].chapters);
         }
         Message::Name(track, name) => {
             let Some(source) = source_track(sources, track) else {
@@ -497,6 +526,35 @@ pub fn update(
     keep_unextracted_derived(spec, parked, order, sources);
 
     Task::none()
+}
+
+/// Ends the typing in a row's field. A chapter's time that was typed is
+/// entered: the chapter moves to it where it reads as a time
+fn end_typing(state: &mut State, spec: &mut RemuxSpec, sources: &[MediaInfo]) {
+    if let (Some(RowField::ChapterTime(index)), Some(input)) = (state.typing_in, sources.first()) {
+        (spec.chapters).move_row_to_typed(index, &state.time_draft, &input.chapters);
+    }
+
+    state.end_typing();
+}
+
+/// Makes the time of the chapter at `index` a field that holds the time
+/// its row shows
+fn open_time_field(
+    state: &mut State,
+    spec: &RemuxSpec,
+    input: &SourceChapters,
+    index: usize,
+) -> Task<Message> {
+    let rows = spec.chapters.rows_to_edit(input).unwrap_or_default();
+    let Some(row) = rows.iter().find(|row| row.index == index) else {
+        return Task::none();
+    };
+    let field = RowField::ChapterTime(index);
+    state.typing_in = Some(field);
+    state.time_draft = shown_time(row.start);
+
+    operation::focus(field.id())
 }
 
 /// Undo the edit behind one planned change, the jobs pane's `↺`
@@ -616,7 +674,10 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         Change::ExtractHdr10Plus { track, .. } => {
             drop_extraction(spec, ExtractRef::Hdr10Plus(*track));
         }
-        Change::Chapters(_) => spec.chapters = ChapterPlan::Keep,
+        Change::Chapters(_) => {
+            spec.chapters = ChapterPlan::Keep;
+            state.end_chapter_typing();
+        }
         Change::ExtractChapters { .. } => {
             drop_extraction(spec, ExtractRef::Chapters);
         }
@@ -801,6 +862,7 @@ pub fn reset_all(state: &mut State, edits: &mut Edits, sources: &mut Vec<MediaIn
     sources.truncate(1);
     edits.reset(&sources[0]);
     state.close_missing(&edits.order);
+    state.end_chapter_typing();
     if let Some(pane) = state.processing.as_mut() {
         pane.drafts = Default::default();
     }
@@ -1176,6 +1238,8 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::{Attachment, BitstreamInfo, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
@@ -2124,7 +2188,7 @@ mod tests {
         assert_eq!(chapter_names(&b), ["Chapter 01", "Storm", "Chapter 03"]);
         assert!(b.state.typing(), "the field stays while the name is typed");
 
-        b.send(Message::NameDone);
+        b.send(Message::TypingDone);
 
         assert!(!b.state.typing());
         assert_eq!(chapter_names(&b), ["Chapter 01", "Storm", "Chapter 03"]);
@@ -2146,6 +2210,141 @@ mod tests {
         b.send(Message::ChapterName(2, "Chapter 03".to_owned()));
 
         assert_eq!(change(&b), None);
+    }
+
+    /// Types `time` into the time field of the chapter at `index`
+    fn type_time(b: &mut Bench, index: usize, time: &str) {
+        b.send(Message::EditChapterTime(index));
+        b.send(Message::ChapterTimeTyped(time.to_owned()));
+    }
+
+    #[test]
+    fn a_typed_time_moves_its_chapter_once_enter_ends_the_typing() {
+        let mut b = file_with_chapters();
+
+        type_time(&mut b, 0, "0:01:30");
+
+        assert!(b.state.typing());
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
+
+        b.send(Message::TypingDone);
+
+        assert!(!b.state.typing());
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 02", "Chapter 01", "Chapter 03"]
+        );
+    }
+
+    #[test]
+    fn a_press_elsewhere_enters_the_typed_time() {
+        let mut b = file_with_chapters();
+        type_time(&mut b, 0, "0:01:30");
+
+        b.send(Message::TypingFocus(false));
+
+        assert!(!b.state.typing());
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 02", "Chapter 01", "Chapter 03"]
+        );
+    }
+
+    /// A row is named by its index in the list, which a move in time leaves
+    /// as it is. So the press that ends the typing reaches the row it was
+    /// made on
+    #[test]
+    fn a_press_on_another_rows_control_reaches_that_row_after_the_typed_time_moved_one() {
+        let mut b = file_with_chapters();
+        type_time(&mut b, 0, "0:02:30");
+
+        b.send(Message::TypingFocus(false));
+        b.send(Message::RemoveChapter(2));
+
+        assert_eq!(chapter_names(&b), ["Chapter 02", "Chapter 01"]);
+    }
+
+    #[test]
+    fn escape_drops_a_typed_time() {
+        let mut b = file_with_chapters();
+        type_time(&mut b, 0, "0:01:30");
+
+        b.state.end_typing();
+        b.send(Message::TypingDone);
+
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
+    }
+
+    #[test]
+    fn a_typed_text_that_states_no_time_leaves_its_chapter_where_it_was() {
+        let mut b = file_with_chapters();
+        type_time(&mut b, 0, "later");
+
+        b.send(Message::TypingDone);
+
+        assert!(!b.state.typing());
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
+    }
+
+    #[test]
+    fn the_reset_by_a_moved_chapters_time_puts_it_back() {
+        let mut b = file_with_chapters();
+        type_time(&mut b, 0, "0:01:30");
+        b.send(Message::TypingDone);
+
+        b.send(Message::ChapterStart(0, Duration::ZERO));
+
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 01", "Chapter 02", "Chapter 03"]
+        );
+        let (input, files) = (&b.context.sources[0].chapters, &b.context.chapter_files);
+        assert_eq!(b.edits.spec.chapters.change(input, files), None);
+    }
+
+    #[test]
+    fn a_new_chapter_is_the_lists_last_and_its_time_field_opens() {
+        let mut b = file_with_chapters();
+
+        b.send(Message::AddChapter);
+
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 01", "Chapter 02", "Chapter 03", ""]
+        );
+        assert!(b.state.typing());
+        assert_eq!(b.state.time_draft, "0:03:00.000");
+
+        b.send(Message::ChapterTimeTyped("0:30".to_owned()));
+        b.send(Message::TypingDone);
+
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 01", "", "Chapter 02", "Chapter 03"]
+        );
+    }
+
+    #[test]
+    fn a_removed_chapter_goes_from_the_list() {
+        let mut b = file_with_chapters();
+
+        b.send(Message::RemoveChapter(1));
+
+        assert_eq!(chapter_names(&b), ["Chapter 01", "Chapter 03"]);
+    }
+
+    /// The typed time was for a row of the list that the reset replaced
+    #[test]
+    fn a_reset_of_the_chapters_drops_a_time_that_was_typed_and_not_entered() {
+        let mut b = file_with_chapters();
+        b.send(Message::RemoveChapter(2));
+        type_time(&mut b, 0, "0:01:30");
+
+        b.reset(&Change::Chapters(ChapterChange::Dropped));
+        b.send(Message::TypingDone);
+
+        assert!(!b.state.typing());
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
     }
 
     /// A reset from the jobs pane sends no message here

@@ -1,37 +1,43 @@
-use iced::widget::{column, container, row, space};
-use iced::{Center, Fill, Padding, Right};
-use remuxkit_core::chapter_file::ChapterFiles;
+use std::time::Duration;
+
+use iced::widget::{button, column, container, keyed_column, row, space, text_input};
+use iced::{Center, Fill, Right};
+use remuxkit_core::chapter_file::{ChapterFiles, start_as_typed};
 use remuxkit_core::probe::display::format_chapter_time;
 use remuxkit_core::probe::{MediaInfo, chapters_in_editions};
-use remuxkit_core::spec::{ListedChapters, RemuxSpec};
+use remuxkit_core::spec::{EditedRow, ListedChapters, RemuxSpec};
 
 use super::rows::{
-    GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, name_field, name_glyph,
-    name_text,
+    CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, name_field,
+    name_glyph, name_text,
 };
-use super::tracks::{group_row, section_heading};
-use super::{Message, NameField, State};
+use super::tracks::{add_button, group_row, section_heading};
+use super::{Message, RowField, State};
 use crate::theme::{self, Element};
 use crate::widgets::{self, Chip, chip, lead, mono};
 
-/// What a time keeps clear on its right, so that the names stand apart
-/// from the times
-const TIME_INSET: f32 = 6.0;
+/// Beside the digits of a time, in its button and in its field
+const TIME_PAD: f32 = 4.0;
+/// What a time's cell keeps free before the digits of the list's widest
+/// time. A field scrolls its text unless 5 points are free for the caret.
+/// The rest is the room of two more characters, for a typed time that is
+/// longer than the widest one shown
+const TIME_ROOM: f32 = 20.0;
+/// The slot of the `↺` after a time. Every row keeps it, so that the names
+/// start at one place
+const TIME_RESET: f32 = 18.0;
 /// The most the field of a name takes of its row
 const NAME_FIELD: f32 = 420.0;
 
-/// How a chapter's row takes a new name
-struct Rename {
-    /// The name is being typed
-    typing: bool,
-    /// The name the row's `↺` puts back, for a chapter with another name
-    /// than the input has for it
-    own_name: Option<String>,
+/// Where a chapter starts, as its row shows it
+pub(super) fn shown_time(start: Duration) -> String {
+    format_chapter_time(u64::try_from(start.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// The chapters the output holds, under their group row. A list of times
-/// and names has a row for each chapter. Chapters that are more than such
-/// a list show as a count, with their editions in a hint
+/// and names has a row for each chapter, and takes edits where it is the
+/// input's or the plan's own. Chapters that are more than such a list show
+/// as a count, with their editions in a hint
 pub(super) fn chapters_section<'a>(
     info: &MediaInfo,
     spec: &RemuxSpec,
@@ -40,6 +46,10 @@ pub(super) fn chapters_section<'a>(
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let plan = &spec.chapters;
+    if let Some(rows) = plan.rows_to_edit(&info.chapters) {
+        return edited_list(&rows, state, columns);
+    }
+
     let chapters = match plan.listed_in_output(&info.chapters, files) {
         ListedChapters::None => {
             let heading = section_heading("chapters", "none".to_owned(), None);
@@ -63,75 +73,169 @@ pub(super) fn chapters_section<'a>(
     let times: Vec<String> = (chapters.iter())
         .map(|(nanos, _)| format_chapter_time(*nanos))
         .collect();
-    let widest = times
-        .iter()
-        .map(|time| widgets::mono_width(time))
-        .fold(0.0, f32::max);
-    // the rows a rename goes by lie in the order the output lists them in
-    let takes_renames = plan.rows_to_edit(&info.chapters).is_some();
-    let changes = plan.row_changes(&info.chapters);
-    let rename_of = |place: usize| Rename {
-        typing: state.naming == Some(NameField::Chapter(place)),
-        own_name: changes.get(place).and_then(|c| c.renamed_from.clone()),
-    };
+    let width = time_width(&times);
     let rows = (chapters.iter().zip(times).enumerate()).map(|(place, ((_, name), time))| {
-        let rename = takes_renames.then(|| rename_of(place));
+        let time = time_cell(time_text(time, width), None);
+        let name = name_text(Some(name.as_str()).filter(|name| !name.is_empty()), true);
 
-        chapter_row(place, time, widest, name, rename)
+        chapter_row(place + 1, time, name.into(), None)
     });
 
     column([group].into_iter().chain(rows)).into()
 }
 
-/// One chapter: its number in the list, where it starts and its name.
-/// `place` counts from 0. `time_width` is the width of the list's widest
-/// time. A row without a `rename` shows its name and takes no other
-fn chapter_row<'a>(
-    place: usize,
-    time: String,
-    time_width: f32,
-    name: &str,
-    rename: Option<Rename>,
+/// The list a person edits: its group row with the `+`, and a row for each
+/// chapter in the order the output lists them in
+fn edited_list<'a>(
+    rows: &[EditedRow],
+    state: &State,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
-    let number = mono((place + 1).to_string())
+    let count = match rows.len() {
+        0 => "none".to_owned(),
+        count => count.to_string(),
+    };
+    let add = add_button(None, Message::AddChapter, "add a chapter");
+    let heading = section_heading("chapters", count, None);
+    let group = group_row(heading, Some(add), false, None, None, columns, None);
+    let times: Vec<String> = rows.iter().map(|row| shown_time(row.start)).collect();
+    let width = time_width(&times);
+    // a row is keyed by its index, so that a press that moves the rows
+    // lands on no other row's control
+    let rows = (rows.iter().zip(times).enumerate()).map(|(place, (row, time))| {
+        let index = row.index;
+        let time = edited_time(row, time, width, state);
+        let name = edited_name(row, state);
+        let remove = Some(Message::RemoveChapter(index));
+
+        (index, chapter_row(place + 1, time, name, remove))
+    });
+
+    column![group, keyed_column(rows)].into()
+}
+
+/// How wide the times of a list of `times` are shown: the widest of them,
+/// the room its field keeps, and what stands beside the digits
+fn time_width(times: &[String]) -> f32 {
+    let widths = times.iter().map(|time| widgets::mono_width(time));
+
+    widths.fold(0.0, f32::max) + TIME_ROOM + 2.0 * TIME_PAD
+}
+
+/// A time that takes no press, `width` wide. The times end at one place,
+/// so their digits line up down the list
+fn time_text<'a>(time: String, width: f32) -> Element<'a, Message> {
+    container(mono(time).style(theme::text::soft))
+        .width(width)
+        .padding([0.0, TIME_PAD])
+        .align_x(Right)
+        .into()
+}
+
+/// A time and the slot of its `↺`
+fn time_cell<'a>(
+    time: Element<'a, Message>,
+    undo: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let undo = container(undo.unwrap_or_else(|| space().into()))
+        .width(TIME_RESET)
+        .align_x(Center);
+
+    row![time, undo].align_y(Center).into()
+}
+
+/// The time of a row that takes edits: a press makes it a field, and a
+/// moved chapter has the `↺` that puts it back. `width` is how wide the
+/// list's times are shown
+fn edited_time<'a>(
+    row: &EditedRow,
+    time: String,
+    width: f32,
+    state: &State,
+) -> Element<'a, Message> {
+    let index = row.index;
+    let field = RowField::ChapterTime(index);
+    if state.typing_in == Some(field) {
+        let reads = start_as_typed(&state.time_draft).is_some();
+        let typed = text_input("", &state.time_draft)
+            .id(field.id())
+            .on_input(Message::ChapterTimeTyped)
+            .on_submit(Message::TypingDone)
+            .font(theme::font::MONO)
+            .size(theme::text::MONO)
+            .align_x(Right)
+            .padding([2.0, TIME_PAD])
+            .width(width)
+            .style(theme::text_input::entered(reads));
+
+        return time_cell(typed.into(), None);
+    }
+
+    let shown = button(mono(time).width(Fill).align_x(Right))
+        .on_press(Message::EditChapterTime(index))
+        .width(width)
+        .padding([2.0, TIME_PAD])
+        .style(theme::button::value);
+    let undo = (row.moved_from)
+        .map(|own| name_glyph(theme::icon::RESET, Message::ChapterStart(index, own)));
+
+    time_cell(shown.into(), undo)
+}
+
+/// The name of a row that takes edits: its `✎` makes it a field, and a
+/// renamed chapter has the `↺` that puts its own name back
+fn edited_name<'a>(row: &EditedRow, state: &State) -> Element<'a, Message> {
+    let index = row.index;
+    let field = RowField::ChapterName(index);
+    if state.typing_in == Some(field) {
+        let typed = name_field(field.id(), &row.name, move |name| {
+            Message::ChapterName(index, name)
+        });
+
+        return container(typed).max_width(NAME_FIELD).into();
+    }
+
+    let shown = name_text(
+        Some(row.name.as_str()).filter(|name| !name.is_empty()),
+        true,
+    );
+    let pencil = name_glyph(theme::icon::PENCIL, Message::EditChapterName(index));
+    let undo = (row.renamed_from.clone())
+        .map(|own| name_glyph(theme::icon::RESET, Message::ChapterName(index, own)));
+
+    lead(shown).push(pencil).extend(undo).into()
+}
+
+/// One chapter: its number in the list, its time and its name. `remove`
+/// is the message of the `×` of a row that can be taken away
+fn chapter_row<'a>(
+    number: usize,
+    time: Element<'a, Message>,
+    name: Element<'a, Message>,
+    remove: Option<Message>,
+) -> Element<'a, Message> {
+    let number = mono(number.to_string())
         .style(theme::text::color(|t| t.accent))
         .width(OUT)
         .center();
-    // the times end at one place, so their digits line up down the list
-    let time = container(mono(time).style(theme::text::soft))
-        .width(time_width + TIME_INSET)
-        .padding(Padding::ZERO.right(TIME_INSET))
-        .align_x(Right);
-    let name: Element<'_, Message> = match rename {
-        Some(Rename { typing: true, .. }) => {
-            let field = NameField::Chapter(place).id();
-            let field = name_field(field, name, move |name| Message::ChapterName(place, name));
-
-            container(field).max_width(NAME_FIELD).into()
-        }
-        rename => {
-            let shown = name_text(Some(name).filter(|name| !name.is_empty()), true);
-            let pencil = (rename.as_ref())
-                .map(|_| name_glyph(theme::icon::PENCIL, Message::EditChapterName(place)));
-            let undo = (rename.and_then(|rename| rename.own_name))
-                .map(|own| name_glyph(theme::icon::RESET, Message::ChapterName(place, own)));
-
-            lead(shown).extend(pencil).extend(undo).into()
-        }
-    };
-    // a name longer than the row ends at the row's edge
+    // a name longer than the row ends before the row's `×`
     let name = container(name).width(Fill).clip(true);
+    let remove: Element<'_, Message> = match remove {
+        Some(message) => widgets::close().width(CLOSE).on_press(message).into(),
+        None => space().width(CLOSE).into(),
+    };
     let cells = row![
         space().width(HANDLE),
         space().width(INFO),
         number,
         time,
-        name
+        name,
+        remove
     ]
     .spacing(GAP)
     .align_y(Center)
-    // as high as a field, so that a row keeps its height while its name is
-    // typed
+    // as high as a field, so that a row keeps its height while it is typed
+    // in
     .height(theme::CONTROL_HEIGHT);
 
     let card = container(cells)

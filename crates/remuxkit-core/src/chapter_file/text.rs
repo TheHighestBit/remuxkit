@@ -92,6 +92,13 @@ fn start_of(text: &str) -> Option<Duration> {
     nanos_of_time(text, &['.', ','], false).map(Duration::from_nanos)
 }
 
+/// The time a person typed, as `1:02:03.456` or without its hours as
+/// `2:03`, with or without the fraction. `None` for a text that states no
+/// such time
+pub fn start_as_typed(typed: &str) -> Option<Duration> {
+    nanos_of_time(typed, &['.', ','], true).map(Duration::from_nanos)
+}
+
 /// The count of nanoseconds `text` states as hours, minutes and seconds,
 /// `1:02:03`, with or without a fraction of one to nine digits behind one
 /// of `points`. The hours may be left out where `without_hours` says so.

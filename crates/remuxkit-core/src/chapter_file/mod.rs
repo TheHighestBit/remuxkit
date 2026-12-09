@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use muxkit::{ChapterShape, Chapters};
 
-pub use self::text::text_of;
+pub use self::text::{start_as_typed, text_of};
 pub use self::xml::xml_of;
 use crate::mux::utf8_of_utf16;
 use crate::probe::SourceChapters;

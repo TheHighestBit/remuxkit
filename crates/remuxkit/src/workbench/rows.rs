@@ -22,7 +22,7 @@ use super::labels::{
     short_layout, spatial_tip,
 };
 use super::languages::Entry;
-use super::{Message, NameField, Scope, State};
+use super::{Message, RowField, Scope, State};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
@@ -424,8 +424,8 @@ pub(super) fn track_row<'a>(
     let out = tipped(out.into(), out_tip);
 
     let name: Element<'_, Message> = match editable {
-        Some(id) if state.naming == Some(NameField::Track(id)) => {
-            let field = NameField::Track(id).id();
+        Some(id) if state.typing_in == Some(RowField::TrackName(id)) => {
+            let field = RowField::TrackName(id).id();
             let typed = title.as_deref().unwrap_or("");
 
             name_field(field, typed, move |name| Message::Name(id, name))
@@ -746,7 +746,7 @@ pub(super) fn name_field<'a>(
     text_input("unnamed", name)
         .id(id)
         .on_input(on_input)
-        .on_submit(Message::NameDone)
+        .on_submit(Message::TypingDone)
         .font(theme::font::UI_MEDIUM)
         .size(theme::text::BODY)
         .padding([2, 8])

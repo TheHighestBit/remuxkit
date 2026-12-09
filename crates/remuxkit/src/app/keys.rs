@@ -197,7 +197,7 @@ impl App {
 
             // a name field took Escape, and the typing of the name ends
             if key.as_ref() == Key::Named(Named::Escape) {
-                self.workbench.end_naming();
+                self.workbench.end_typing();
             }
 
             return Task::none();
@@ -374,7 +374,7 @@ impl App {
     /// Puts the focus on `to` and shows it there
     fn move_to(&mut self, to: DrawnStop) -> Task<Message> {
         if to.id != TABLE {
-            self.workbench.end_naming();
+            self.workbench.end_typing();
         }
 
         self.focus = Focus::on(&to, Seen::Shown);

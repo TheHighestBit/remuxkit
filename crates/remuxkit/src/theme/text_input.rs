@@ -34,6 +34,21 @@ pub fn field(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// A field whose text is entered once the typing ends: a chapter's time.
+/// Its border is in the warning colour while the text does not read
+pub fn entered(reads: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let style = field(theme, status);
+        match reads {
+            true => style,
+            false => Style {
+                border: style.border.color(theme.warning),
+                ..style
+            },
+        }
+    }
+}
+
 /// The container title: a raised box while set, a recessed one while
 /// empty, so the field carries both "editable" and "nothing here"
 pub fn title(empty: bool) -> impl Fn(&Theme, Status) -> Style {

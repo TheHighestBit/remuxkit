@@ -30,6 +30,22 @@ pub fn ghost(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// A value in a row that a press turns into its field: a chapter's time.
+/// On hover a border shows where the field's will be
+pub fn value(theme: &Theme, status: Status) -> Style {
+    let hovered = matches!(status, Status::Hovered | Status::Pressed);
+    let (ink, border_color) = match hovered {
+        true => (theme.text, theme.border),
+        false => (theme.text_soft, Color::TRANSPARENT),
+    };
+
+    Style {
+        text_color: ink,
+        border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
+        ..Style::default()
+    }
+}
+
 /// An inline text action
 pub fn link(theme: &Theme, status: Status) -> Style {
     Style {
