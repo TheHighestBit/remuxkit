@@ -18,7 +18,7 @@ const TIME_INSET: f32 = 6.0;
 
 /// The chapters the output holds, under their group row. A list of times
 /// and names has a row for each chapter. Chapters that are more than such
-/// a list show as a count
+/// a list show as a count, with their editions in a hint
 pub(super) fn chapters_section<'a>(
     info: &MediaInfo,
     spec: &RemuxSpec,
@@ -32,13 +32,14 @@ pub(super) fn chapters_section<'a>(
             return group_row(heading, None, false, None, None, columns, None);
         }
         ListedChapters::Counted { editions, chapters } => {
-            let count = chapters_in_editions(chapters, editions);
-            let heading = section_heading("chapters", count, None);
+            let heading = section_heading("chapters", chapters.to_string(), None);
             let note = text("unsupported format")
                 .size(theme::text::SMALL)
                 .wrapping(Wrapping::None)
                 .style(theme::text::dim);
-            let note = hinted(note, "more than a list of times and names");
+            let in_editions = chapters_in_editions(chapters, editions);
+            let hint = format!("more than a list of times and names · {in_editions}");
+            let note = hinted(note, hint);
 
             return group_row(heading, Some(note), false, None, None, columns, None);
         }
