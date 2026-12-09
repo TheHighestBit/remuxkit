@@ -6,6 +6,7 @@ use iced::futures::{SinkExt, stream};
 use iced::widget::pane_grid;
 use iced::window::Window;
 use iced::{Task, window};
+use remuxkit_core::chapter_file::{self, ChapterFile, ChapterFileError};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
@@ -14,8 +15,8 @@ use remuxkit_core::{plan, spec};
 use tokio::sync::mpsc;
 
 use super::dialogs::{
-    confirm_quit, pick_attachments, pick_extra, pick_extract, pick_files, pick_hdr_file,
-    pick_output,
+    confirm_quit, pick_attachments, pick_chapter_file, pick_extra, pick_extract, pick_files,
+    pick_hdr_file, pick_output,
 };
 use super::rail::ADD_FILES;
 use super::{App, JobUpdate, Message, Page};
@@ -258,6 +259,49 @@ impl App {
                         .map(Message::Workbench),
                     None => Task::none(),
                 }
+            }
+            Message::Workbench(workbench::Message::ImportChapters) => {
+                if editing(&mut self.files, self.active).is_none() {
+                    return Task::none();
+                }
+                let Some(id) = self.active else {
+                    return Task::none();
+                };
+
+                self.dialog(pick_chapter_file, move |path| {
+                    Message::ChapterFilePicked(id, path)
+                })
+            }
+            Message::ChapterFilePicked(id, path) => {
+                self.dialog_open = false;
+                let Some(path) = path else {
+                    return Task::none();
+                };
+
+                Task::perform(read_chapter_file(path.clone()), move |read| {
+                    Message::ChapterFileRead(id, path.clone(), read)
+                })
+            }
+            Message::ChapterFileRead(id, path, read) => {
+                let refused = match read {
+                    Ok(file) => {
+                        if let Some(session) = editing(&mut self.files, Some(id)) {
+                            session.edit(|context, edits| {
+                                workbench::import_chapters(edits, context, path, file);
+                            });
+                        }
+
+                        None
+                    }
+                    Err(error) => Some((path, error.to_string())),
+                };
+                // the workbench shows the open file, which may be another
+                // by now
+                if self.active == Some(id) {
+                    self.workbench.chapter_file_read(refused);
+                }
+
+                Task::none()
             }
             Message::Workbench(workbench::Message::PickDecodeOn(decode_on)) => {
                 self.tools.decode_on = decode_on;
@@ -1142,6 +1186,13 @@ fn run_job(tools: Tools, spec: spec::RemuxSpec, id: FileId) -> Task<Message> {
         };
         let _ = out.send(Message::Job(id, update)).await;
     }))
+}
+
+/// What the chapter file at `path` holds, read on a blocking thread
+async fn read_chapter_file(path: PathBuf) -> Result<ChapterFile, ChapterFileError> {
+    tokio::task::spawn_blocking(move || chapter_file::read(&path))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e).into()))
 }
 
 /// What the file at `path` holds, read on a blocking thread: an RPU file,

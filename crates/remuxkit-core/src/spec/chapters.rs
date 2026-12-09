@@ -123,6 +123,24 @@ impl ChapterPlan {
         }
     }
 
+    /// The plan that takes in the chapter file at `path`, which holds
+    /// `file`, where the job's input holds `input`. A plain list becomes
+    /// the list a person edits. A row of it is the input's chapter whose
+    /// UID the file states for it, and any other row is a new chapter.
+    /// Chapters that are no plain list stay the file's
+    pub fn of_imported(path: &Path, file: &ChapterFile, input: &SourceChapters) -> ChapterPlan {
+        let Some(mut rows) = file.listed().rows() else {
+            return ChapterPlan::File(path.to_owned());
+        };
+        let of_input = plain_list_of(input).iter();
+        let of_input: HashSet<u64> = of_input.filter_map(|chapter| chapter.uid).collect();
+        for row in &mut rows {
+            row.uid = row.uid.filter(|uid| of_input.contains(uid));
+        }
+
+        ChapterPlan::List(rows)
+    }
+
     /// What the output holds of chapters where the job's input holds
     /// `input`, and `files` hold what was read of the plan's chapter file.
     /// A list without a row is none. A list that states the input's own

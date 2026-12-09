@@ -26,7 +26,7 @@ use super::Message;
 use super::rows::extract_pill;
 use crate::files::{CropDetection, Edits, short_name};
 use crate::focus::{Area as FocusArea, Focus};
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::stop::Choices;
 use crate::widgets::{self, hairline, mono};
 
@@ -936,7 +936,7 @@ fn metadata_pill<'a>(
     let set = spec.extracts.iter().any(|e| e.subject() == subject);
 
     (carried || set).then(|| {
-        let pill = extract_pill(Some(TrackKind::Video), set, message);
+        let pill = extract_pill(Section::Tracks(Some(TrackKind::Video)), set, message);
         focus.control(FocusArea::Right, id, widgets::hinted(pill, hint))
     })
 }

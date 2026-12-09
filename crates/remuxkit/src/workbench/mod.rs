@@ -46,8 +46,8 @@ pub use processing::{
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{
-    add, attach, borrow, has_edit_behind, match_dolby_vision_to_webm, offers, probed_track, reset,
-    reset_all, update,
+    add, attach, borrow, has_edit_behind, import_chapters, match_dolby_vision_to_webm, offers,
+    probed_track, reset, reset_all, update,
 };
 
 /// A field of a row that takes typing
@@ -89,6 +89,8 @@ pub struct State {
     /// The text typed in a chapter's time field. The chapter moves to it
     /// once the typing ends
     time_draft: String,
+    /// The chapter file that was picked last and did not read, and why
+    refused_chapter_file: Option<(PathBuf, String)>,
     /// The PROCESSING view the right pane shows, if any
     processing: Option<Pane>,
     /// The track whose row or block on the output map the pointer is
@@ -123,6 +125,7 @@ impl Default for State {
             flags_open: None,
             typing_in: None,
             time_draft: String::new(),
+            refused_chapter_file: None,
             processing: None,
             hovered: None,
             editing: false,
@@ -161,6 +164,7 @@ impl State {
 
         if file != self.file {
             self.file = file;
+            self.refused_chapter_file = None;
             self.hovered = None;
             self.cursor = None;
             self.cursor_shown = false;
@@ -200,8 +204,19 @@ impl State {
         self.time_draft.clear();
     }
 
-    /// Ends the typing in a chapter's field, after a reset has put the
-    /// list back that the field's row was in
+    /// A picked chapter file was read. `refused` holds a file that did not
+    /// read, and why. The chapters of any other file took the place of
+    /// the list
+    pub fn chapter_file_read(&mut self, refused: Option<(PathBuf, String)>) {
+        if refused.is_none() {
+            self.end_chapter_typing();
+        }
+
+        self.refused_chapter_file = refused;
+    }
+
+    /// Ends the typing in a chapter's field, after the list that the
+    /// field's row was in has gone
     fn end_chapter_typing(&mut self) {
         let in_chapter = matches!(
             self.typing_in,
@@ -385,8 +400,16 @@ pub enum Message {
     ChapterTimeTyped(String),
     /// The `↺` by a chapter's time: the chapter starts here again
     ChapterStart(usize, Duration),
-    /// The `+` of CHAPTERS: a new chapter, whose time field opens
+    /// `new chapter` of CHAPTERS: a new chapter, whose time field opens
     AddChapter,
+    /// The `+` of CHAPTERS: take the chapters of a chapter file. The app
+    /// runs the dialog
+    ImportChapters,
+    /// Take away the strip of a chapter file that did not read
+    DismissChapterFile,
+    /// Write the output's chapters to a file of their own; again to clear
+    /// the extraction
+    ExtractChapters,
     /// A chapter row's `×`
     RemoveChapter(usize),
     /// `number names` of CHAPTERS: each chapter is named by its number

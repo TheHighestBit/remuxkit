@@ -1000,6 +1000,27 @@ pub fn chapter_file(chapters: &[(u64, &str)]) -> ChapterFile {
     }
 }
 
+/// What a read gives of a chapter file whose chapters are no plain list:
+/// two editions with one chapter each
+pub fn chapter_file_of_two_editions() -> ChapterFile {
+    use muxkit::id;
+    use muxkit::testing::Element;
+
+    let atom = Element::Master(
+        id::CHAPTER_ATOM,
+        vec![
+            Element::uint(id::CHAPTER_UID, 1),
+            Element::uint(id::CHAPTER_TIME_START, 0),
+        ],
+    );
+    let edition = Element::Master(id::EDITION_ENTRY, vec![atom]);
+    let chapters = Element::Master(id::CHAPTERS, vec![edition.clone(), edition]);
+
+    ChapterFile {
+        chapters: muxkit::Chapters::from_source(&chapters.data()).unwrap(),
+    }
+}
+
 pub fn info(tracks: Vec<Track>) -> MediaInfo {
     MediaInfo {
         chapters: SourceChapters::None,

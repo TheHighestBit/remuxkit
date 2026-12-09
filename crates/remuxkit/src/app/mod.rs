@@ -7,6 +7,7 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::{Event, Fill, Padding, Size, Subscription, Task, event, mouse, padding, touch, window};
+use remuxkit_core::chapter_file::{ChapterFile, ChapterFileError};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
@@ -142,6 +143,10 @@ pub enum Message {
         PathBuf,
         Result<probe::HdrMetadataFile, probe::HdrMetadataFileError>,
     ),
+    /// The dialog of the CHAPTERS `+` closed with this file, or none
+    ChapterFilePicked(FileId, Option<PathBuf>),
+    /// What the picked chapter file was read to hold
+    ChapterFileRead(FileId, PathBuf, Result<ChapterFile, ChapterFileError>),
     /// What a crop detection found of the track, read out of the file at
     /// the path. `None` is a picture without bars
     CropDetected(

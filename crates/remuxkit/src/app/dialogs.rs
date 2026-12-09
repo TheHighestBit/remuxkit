@@ -85,6 +85,20 @@ pub(super) fn pick_hdr_file(
     async move { picked.await.map(|h| h.path().to_owned()) }
 }
 
+/// The dialog of the CHAPTERS `+`, owned by `parent`
+pub(super) fn pick_chapter_file(
+    parent: &dyn Window,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Take chapters from")
+        .add_filter("Chapter files", &["xml", "txt"])
+        .add_filter("All files", &["*"])
+        .set_parent(parent)
+        .pick_file();
+
+    async move { picked.await.map(|h| h.path().to_owned()) }
+}
+
 /// The picked files' paths; none when the dialog was cancelled
 async fn paths(picked: impl Future<Output = Option<Vec<FileHandle>>>) -> Vec<PathBuf> {
     picked

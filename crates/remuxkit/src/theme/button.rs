@@ -244,14 +244,11 @@ pub fn add(section: Section) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
-/// The extract pill, in the class colour like the section's `+`
-pub fn extract(kind: Option<TrackKind>, set: bool) -> impl Fn(&Theme, Status) -> Style {
+/// The extract pill, in the section's colour like the section's `+`
+pub fn extract(section: Section, set: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
-        let color = match kind {
-            Some(kind) => theme.class_color(kind),
-            None => theme.text_dim, // attachments
-        };
+        let color = theme.section_color(section);
 
         if set {
             Style {

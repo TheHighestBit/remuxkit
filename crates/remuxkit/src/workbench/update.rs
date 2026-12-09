@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use iced::Task;
 use iced::widget::operation;
 use remuxkit_core::changes::{Change, TransformChange};
+use remuxkit_core::chapter_file::ChapterFile;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
-    attachment_path, derived_path, extension, extraction_refusal, metadata_path, output_codec_id,
-    shared_folder,
+    attachment_path, chapters_path, derived_path, extension, extraction_refusal, metadata_path,
+    output_codec_id, shared_folder,
 };
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
@@ -160,6 +161,7 @@ pub fn update(
         ),
         Message::Add(_)
         | Message::AddAttachment
+        | Message::ImportChapters
         | Message::Dismiss(..)
         | Message::ChooseExtract(_)
         | Message::PickFile(..)
@@ -490,6 +492,13 @@ pub fn update(
         Message::NumberChapterNames => spec.chapters.number_names(&sources[0].chapters),
         Message::ClearChapterNames => spec.chapters.clear_names(&sources[0].chapters),
         Message::RemoveAllChapters => spec.chapters = ChapterPlan::Drop,
+        Message::DismissChapterFile => state.refused_chapter_file = None,
+        Message::ExtractChapters => {
+            if !drop_extraction(spec, ExtractRef::Chapters) {
+                let path = chapters_path(spec, &extract_folder(spec));
+                spec.extracts.push(Extraction::chapters(path));
+            }
+        }
         Message::Name(track, name) => {
             let Some(source) = source_track(sources, track) else {
                 return Task::none();
@@ -956,6 +965,26 @@ pub fn attach(edits: &mut Edits, sources: &[MediaInfo], path: PathBuf) {
     );
     spec.attachments
         .push(AttachmentSelection::Attach { path, name });
+}
+
+/// Takes the chapters that the chapter file at `path` holds in place of
+/// the output's. `file` is what was read of it
+pub fn import_chapters(
+    edits: &mut Edits,
+    context: &mut PlanContext,
+    path: PathBuf,
+    file: ChapterFile,
+) {
+    let Some(input) = context.sources.first() else {
+        return;
+    };
+    let plan = ChapterPlan::of_imported(&path, &file, &input.chapters);
+    // the plan and the job read a chapter file's chapters from the context
+    if plan.file().is_some() {
+        context.chapter_files.insert(path, Ok(file));
+    }
+
+    edits.spec.chapters = plan;
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -2366,6 +2395,64 @@ mod tests {
             let change = b.edits.spec.chapters.change(input, files);
             assert_eq!(change, Some(ChapterChange::Dropped));
         }
+    }
+
+    #[test]
+    fn a_chapter_file_with_a_plain_list_gives_the_list_that_is_edited_on() {
+        let mut b = file_with_chapters();
+        let file = testing::chapter_file(&[(0, "Start"), (90, "Storm")]);
+
+        import_chapters(&mut b.edits, &mut b.context, "list.txt".into(), file);
+        b.send(Message::ChapterName(1, "Calm".to_owned()));
+
+        assert_eq!(chapter_names(&b), ["Start", "Calm"]);
+        assert!(b.context.chapter_files.is_empty());
+    }
+
+    /// The plan and the job read such a file's chapters from the context
+    #[test]
+    fn a_chapter_file_with_more_than_a_plain_list_goes_to_the_output_as_it_is() {
+        let mut b = file_with_chapters();
+        let file = testing::chapter_file_of_two_editions();
+
+        import_chapters(&mut b.edits, &mut b.context, "list.xml".into(), file);
+
+        let (input, files) = (&b.context.sources[0].chapters, &b.context.chapter_files);
+        let chapters = &b.edits.spec.chapters;
+        assert_eq!(*chapters, ChapterPlan::File("list.xml".into()));
+        let change = ChapterChange::OfFile {
+            path: "list.xml".into(),
+            chapters: Some(2),
+        };
+        assert_eq!(chapters.change(input, files), Some(change));
+    }
+
+    /// The typed time was for a row of the list that the file's chapters
+    /// replaced
+    #[test]
+    fn a_chapter_file_that_is_taken_in_drops_a_time_that_was_typed_and_not_entered() {
+        let mut b = file_with_chapters();
+        type_time(&mut b, 0, "0:01:30");
+
+        b.state.chapter_file_read(None);
+        b.send(Message::TypingDone);
+
+        assert!(!b.state.typing());
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
+    }
+
+    #[test]
+    fn the_chapters_pill_extracts_them_beside_the_input_and_a_second_press_clears_it() {
+        let mut b = file_with_chapters();
+
+        b.send(Message::ExtractChapters);
+
+        let beside_the_input = Extraction::chapters("in.chapters.xml");
+        assert_eq!(b.edits.spec.extracts, [beside_the_input]);
+
+        b.send(Message::ExtractChapters);
+
+        assert!(b.edits.spec.extracts.is_empty());
     }
 
     /// The typed time was for a row of the list that the reset replaced

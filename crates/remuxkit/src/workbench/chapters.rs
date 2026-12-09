@@ -1,18 +1,23 @@
+use std::path::Path;
 use std::time::Duration;
 
+use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, keyed_column, row, space, text_input};
 use iced::{Center, Fill, Right};
 use remuxkit_core::chapter_file::{ChapterFiles, start_as_typed};
 use remuxkit_core::probe::display::format_chapter_time;
 use remuxkit_core::probe::{MediaInfo, SourceChapters, chapters_in_editions};
-use remuxkit_core::spec::{ChapterPlan, EditedRow, ListedChapters, RemuxSpec};
+use remuxkit_core::spec::{
+    ChapterPlan, EditedRow, ExtractRef, Extraction, ListedChapters, RemuxSpec,
+};
 
 use super::rows::{
-    CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, name_field,
-    name_glyph, name_text,
+    CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, STRIP_PADDING,
+    extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text,
 };
 use super::tracks::{add_button, group_row, header_action, section_heading};
 use super::{Message, RowField, State};
+use crate::files;
 use crate::theme::{self, Element, Section};
 use crate::widgets::{self, Chip, chip, lead, mono};
 
@@ -47,41 +52,28 @@ pub(super) fn chapters_section<'a>(
 ) -> Element<'a, Message> {
     let plan = &spec.chapters;
     if let Some(rows) = plan.rows_to_edit(&info.chapters) {
-        return edited_list(&rows, plan, &info.chapters, state, columns);
+        return edited_list(&rows, spec, &info.chapters, state, columns);
     }
 
     // chapters that take no edit can still go as a whole
-    let remove_all = || header_action("remove all", Some(Message::RemoveAllChapters));
+    let remove_all = || vec![remove_all_button(columns)];
+    let group =
+        |count: u64, label, buttons| section_top(count, label, buttons, spec, state, columns);
 
     let chapters = match plan.listed_in_output(&info.chapters, files) {
-        ListedChapters::None => {
-            let heading = section_heading("chapters", "0".to_owned(), Section::Chapters);
-
-            return group_row(heading, None, false, None, None, columns, None);
-        }
+        ListedChapters::None => return group(0, None, Vec::new()),
         ListedChapters::Counted { editions, chapters } => {
-            let heading = section_heading("chapters", chapters.to_string(), Section::Chapters);
             let in_editions = chapters_in_editions(chapters, editions);
             let hint = format!("more than a list of times and names · {in_editions}");
             let label = Chip::new("unsupported format", |t| t.warning).tip(Some(hint));
             let label = chip(label, NAME_CHIP_PADDING);
-            let actions = Some(remove_all());
 
-            return group_row(heading, Some(label), false, actions, None, columns, None);
+            return group(chapters, Some(label), remove_all());
         }
         ListedChapters::Plain(chapters) => chapters,
     };
 
-    let heading = section_heading("chapters", chapters.len().to_string(), Section::Chapters);
-    let group = group_row(
-        heading,
-        None,
-        false,
-        Some(remove_all()),
-        None,
-        columns,
-        None,
-    );
+    let group = group(chapters.len() as u64, None, remove_all());
     let times: Vec<String> = (chapters.iter())
         .map(|(nanos, _)| format_chapter_time(*nanos))
         .collect();
@@ -96,9 +88,126 @@ pub(super) fn chapters_section<'a>(
     column([group].into_iter().chain(rows)).into()
 }
 
-/// The buttons that act on the whole list a person edits. One whose press
-/// would change nothing takes none
-fn list_actions<'a>(plan: &ChapterPlan, input: &SourceChapters) -> Element<'a, Message> {
+/// The CHAPTERS row and the strips under it. The row holds the count of
+/// the output's chapters, the `+` that takes a chapter file in, `label`
+/// after it, the `buttons` that act on all the chapters, and the extract
+/// pill. A strip says why a picked chapter file did not read, and one
+/// says where the extracted chapters go
+fn section_top<'a>(
+    count: u64,
+    label: Option<Element<'a, Message>>,
+    buttons: Vec<Element<'a, Message>>,
+    spec: &RemuxSpec,
+    state: &State,
+    columns: OptionalColumns,
+) -> Element<'a, Message> {
+    let heading = section_heading("chapters", count.to_string(), Section::Chapters);
+    let import = add_button(
+        Section::Chapters,
+        Message::ImportChapters,
+        "import a chapter file",
+    );
+    let after_heading = row![import].extend(label).spacing(8).align_y(Center);
+
+    let extraction = (spec.extracts.iter()).find(|e| e.subject() == ExtractRef::Chapters);
+    // extracted chapters keep the pill though the output holds none, so
+    // that it can be cleared
+    let pill: Element<'_, Message> = match count > 0 || extraction.is_some() {
+        true => extract_pill(
+            Section::Chapters,
+            extraction.is_some(),
+            Message::ExtractChapters,
+        ),
+        false => space().into(),
+    };
+    let actions = row![row(buttons).spacing(6), extract_cell(pill)]
+        .spacing(GAP)
+        .align_y(Center);
+
+    let group = group_row(
+        heading,
+        Some(after_heading.into()),
+        false,
+        Some(actions.into()),
+        None,
+        columns,
+        None,
+    );
+    let refused =
+        (state.refused_chapter_file.as_ref()).map(|(path, reason)| refused_file(path, reason));
+    let extracted_to = extraction.map(|extraction| {
+        let path = Extraction::path(extraction);
+        let strip = extract_strip(path, Some(ExtractRef::Chapters), columns);
+
+        column![strip, widgets::hairline(|t| t.border_subtle)].into()
+    });
+
+    column![group].extend(refused).extend(extracted_to).into()
+}
+
+/// The strip of a picked chapter file that did not read, with the reason
+fn refused_file<'a>(path: &Path, reason: &str) -> Element<'a, Message> {
+    let line = widgets::selectable(format!("{} · {reason}", files::short_name(path, 40)))
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::danger)
+        .width(Fill);
+    let dismiss = widgets::close().on_press(Message::DismissChapterFile);
+    let strip = widgets::strip_with(
+        row![line, dismiss].spacing(8).align_y(Center).into(),
+        |t| t.danger,
+        STRIP_PADDING,
+    );
+
+    column![strip, widgets::hairline(|t| t.border_subtle)].into()
+}
+
+/// A button of the section's row. The row of a table without FORMAT and
+/// SIZE has no room for `label`. There the button reads `short`, and a
+/// hint says `whole`
+fn section_button<'a>(
+    label: &'static str,
+    short: &'static str,
+    whole: &'static str,
+    message: Option<Message>,
+    columns: OptionalColumns,
+) -> Element<'a, Message> {
+    if columns.compact {
+        widgets::hinted(header_action(short, message), whole)
+    } else {
+        header_action(label, message)
+    }
+}
+
+fn remove_all_button<'a>(columns: OptionalColumns) -> Element<'a, Message> {
+    section_button(
+        "remove all",
+        "remove",
+        "remove all chapters",
+        Some(Message::RemoveAllChapters),
+        columns,
+    )
+}
+
+/// The buttons of the list a person edits: a new chapter, and those that
+/// act on the whole list, which a list without a chapter has none of. One
+/// whose press would change nothing takes none
+fn list_buttons<'a>(
+    plan: &ChapterPlan,
+    input: &SourceChapters,
+    empty: bool,
+    columns: OptionalColumns,
+) -> Vec<Element<'a, Message>> {
+    let new = section_button(
+        "new chapter",
+        "new",
+        "a new chapter",
+        Some(Message::AddChapter),
+        columns,
+    );
+    if empty {
+        return vec![new];
+    }
     let changes_names = |edit: fn(&mut ChapterPlan, &SourceChapters)| {
         let mut edited = plan.clone();
         edit(&mut edited, input);
@@ -107,30 +216,36 @@ fn list_actions<'a>(plan: &ChapterPlan, input: &SourceChapters) -> Element<'a, M
     };
     let number = changes_names(ChapterPlan::number_names).then_some(Message::NumberChapterNames);
     let clear = changes_names(ChapterPlan::clear_names).then_some(Message::ClearChapterNames);
+    let number = section_button(
+        "number names",
+        "number",
+        "name each chapter by its number",
+        number,
+        columns,
+    );
+    let clear = section_button(
+        "clear names",
+        "clear",
+        "leave each chapter without a name",
+        clear,
+        columns,
+    );
 
-    row![
-        header_action("number names", number),
-        header_action("clear names", clear),
-        header_action("remove all", Some(Message::RemoveAllChapters)),
-    ]
-    .spacing(6)
-    .into()
+    vec![new, number, clear, remove_all_button(columns)]
 }
 
-/// The list a person edits: its group row with the `+` and the list's
-/// buttons, and a row for each chapter in the order the output lists them
-/// in. `plan` over `input` gives `rows`
+/// The list a person edits: the section's row with the list's buttons,
+/// and a row for each chapter in the order the output lists them in. The
+/// chapters of `spec` over `input` give `rows`
 fn edited_list<'a>(
     rows: &[EditedRow],
-    plan: &ChapterPlan,
+    spec: &RemuxSpec,
     input: &SourceChapters,
     state: &State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
-    let add = add_button(Section::Chapters, Message::AddChapter, "add a chapter");
-    let heading = section_heading("chapters", rows.len().to_string(), Section::Chapters);
-    let actions = (!rows.is_empty()).then(|| list_actions(plan, input));
-    let group = group_row(heading, Some(add), false, actions, None, columns, None);
+    let buttons = list_buttons(&spec.chapters, input, rows.is_empty(), columns);
+    let group = section_top(rows.len() as u64, None, buttons, spec, state, columns);
     let times: Vec<String> = rows.iter().map(|row| shown_time(row.start)).collect();
     let width = time_width(&times);
     // a row is keyed by its index, so that a press that moves the rows

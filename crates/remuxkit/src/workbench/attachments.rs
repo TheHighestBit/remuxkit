@@ -180,7 +180,11 @@ fn attachment_row<'a>(
     facts.extend(a.mimetype.clone());
     facts.extend(a.description.clone());
     let pill: Element<'_, Message> = if extractable {
-        extract_pill(None, extract.is_some(), Message::ExtractAttachment(a.id))
+        extract_pill(
+            Section::Attachments,
+            extract.is_some(),
+            Message::ExtractAttachment(a.id),
+        )
     } else {
         space().into()
     };

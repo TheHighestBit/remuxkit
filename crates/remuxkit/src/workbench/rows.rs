@@ -23,7 +23,7 @@ use super::labels::{
 };
 use super::languages::Entry;
 use super::{Message, RowField, Scope, State};
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
 /// The drag grip's gutter
@@ -541,7 +541,11 @@ pub(super) fn track_row<'a>(
     // extract is an operation of its own, in the last column,
     // regardless if the track is kept or not
     let pill: Element<'_, Message> = match id.filter(|_| extractable) {
-        Some(id) => extract_pill(kind, extract.is_some(), Message::Extract(id)),
+        Some(id) => extract_pill(
+            Section::Tracks(kind),
+            extract.is_some(),
+            Message::Extract(id),
+        ),
         None => space().into(),
     };
     line = line.push(extract_cell(pill));
@@ -790,15 +794,15 @@ fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Eleme
     .into()
 }
 
-/// The row's extract toggle, in the class's colour
+/// The extract toggle of a row, in its section's colour
 pub(super) fn extract_pill<'a>(
-    kind: Option<TrackKind>,
+    section: Section,
     set: bool,
     message: Message,
 ) -> Element<'a, Message> {
     widgets::small_button("extract")
         .on_press(message)
-        .style(theme::button::extract(kind, set))
+        .style(theme::button::extract(section, set))
         .into()
 }
 

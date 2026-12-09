@@ -1,5 +1,5 @@
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::chapters::{
@@ -10,7 +10,10 @@ use super::{Destination, RemuxSpec, SpecError};
 use crate::chapter_file::{ChapterFile, ChapterFileError, ChapterFiles};
 use crate::plan::PlanContext;
 use crate::probe::{ChapterNames, SourceChapter, SourceChapters};
-use crate::testing::{chapter_file, matroska_info, numbered_chapters, plan_context, video};
+use crate::testing::{
+    chapter_file, chapter_file_of_two_editions, matroska_info, numbered_chapters, plan_context,
+    video,
+};
 
 fn row(uid: impl Into<Option<u64>>, secs: u64, name: &str) -> ChapterRow {
     ChapterRow {
@@ -920,4 +923,55 @@ fn no_names_are_numbered_or_cleared_in_chapters_that_are_no_list_to_edit() {
         assert_eq!(numbered, plan);
         assert_eq!(cleared, plan);
     }
+}
+
+/// The plain list a chapter file holds, with the UIDs its read drew
+fn listed_of(file: &ChapterFile) -> Vec<SourceChapter> {
+    match file.listed() {
+        SourceChapters::Plain(list) => list,
+        other => panic!("the file holds no plain list: {other:?}"),
+    }
+}
+
+#[test]
+fn an_imported_plain_list_is_the_list_to_edit_and_a_row_with_a_uid_of_the_input_is_its_chapter() {
+    let file = chapter_file(&[(0, "Start"), (90, "Middle"), (200, "End")]);
+    let of_file = listed_of(&file);
+    // the file's first chapter under another name, and a chapter the file
+    // does not state
+    let input = SourceChapters::Plain(vec![
+        chapter(of_file[0].uid, 0, "One"),
+        chapter(72, 60, "Two"),
+    ]);
+
+    let plan = ChapterPlan::of_imported(Path::new("list.xml"), &file, &input);
+
+    let rows = vec![
+        row(of_file[0].uid, 0, "Start"),
+        row(None, 90, "Middle"),
+        row(None, 200, "End"),
+    ];
+    assert_eq!(plan, ChapterPlan::List(rows));
+    assert_eq!(plan.problems(&input, &ChapterFiles::new()), []);
+    let change = plan.change(&input, &ChapterFiles::new());
+    assert_eq!(change, edited(1, 0, 2, 1));
+}
+
+#[test]
+fn an_imported_file_that_states_the_inputs_own_list_changes_nothing() {
+    let file = chapter_file(&[(0, "One"), (60, "Two")]);
+    let input = SourceChapters::Plain(listed_of(&file));
+
+    let plan = ChapterPlan::of_imported(Path::new("list.xml"), &file, &input);
+
+    assert_eq!(plan.change(&input, &ChapterFiles::new()), None);
+}
+
+#[test]
+fn imported_chapters_that_are_no_plain_list_stay_the_files() {
+    let file = chapter_file_of_two_editions();
+
+    let plan = ChapterPlan::of_imported(Path::new("list.xml"), &file, &of_matroska());
+
+    assert_eq!(plan, ChapterPlan::File("list.xml".into()));
 }
