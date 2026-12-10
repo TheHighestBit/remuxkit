@@ -118,9 +118,13 @@ pub fn table_row(lit: bool, cursor: bool) -> impl Fn(&Theme) -> Style {
 }
 
 /// A row of the output that is not a button, on the ground of a kept
-/// track's row
-pub fn kept_row(theme: &Theme) -> Style {
-    Style::default().background(theme.surface)
+/// track's row. It is ringed while the table's cursor is on it
+pub fn kept_row(cursor: bool) -> impl Fn(&Theme) -> Style {
+    move |theme| {
+        Style::default()
+            .background(theme.surface)
+            .border(cursor_ring(theme, cursor))
+    }
 }
 
 /// A group row of the track table, ringed while the table's cursor is on

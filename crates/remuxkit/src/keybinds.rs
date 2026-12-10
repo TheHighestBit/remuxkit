@@ -51,7 +51,7 @@ type Group = (&'static str, &'static [Binding]);
 
 /// The groups, a column at a time. A narrow pane puts the second column
 /// under the first
-const COLUMNS: &[&[Group]] = &[&[TABLE], &[WINDOW, RAIL_AND_QUEUE]];
+const COLUMNS: &[&[Group]] = &[&[TABLE, CHAPTERS], &[WINDOW, RAIL_AND_QUEUE]];
 
 const TABLE: Group = (
     "TABLE",
@@ -73,6 +73,17 @@ const TABLE: Group = (
         (&["enter"], "processing"),
         (&["I"], "details"),
         (&["F2"], "rename"),
+    ],
+);
+
+const CHAPTERS: Group = (
+    "CHAPTERS",
+    &[
+        (&["enter"], "time"),
+        (&["N"], "new chapter"),
+        (&["delete"], "remove, all on the group row"),
+        (&["M"], "number names, on the group row"),
+        (&["X"], "clear names, on the group row"),
     ],
 );
 

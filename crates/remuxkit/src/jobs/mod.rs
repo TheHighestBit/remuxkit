@@ -13,7 +13,9 @@ use remuxkit_core::job::{Extracted, JobReport, Verification};
 use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepKind, StepState};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::span::{Part, Role};
-use remuxkit_core::spec::{Hdr10Plus, RemuxSpec, RpuSource, SpecError, VideoEncoder, VideoIntents};
+use remuxkit_core::spec::{
+    ChapterChange, Hdr10Plus, RemuxSpec, RpuSource, SpecError, VideoEncoder, VideoIntents,
+};
 use remuxkit_core::tools::{DecodeOn, Tools};
 
 use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, describe};
@@ -896,6 +898,12 @@ fn parts<'a>(c: &Change, nested: bool) -> Parts<'a> {
     let mut detail = Vec::new();
     // every transform shares the wand, so its line names the transform
     let names_verb = matches!(c, Change::Transform { .. });
+    // a list of chapters shares the pencil with a track's name, and its
+    // line has no track, so the line says the word
+    let verb_is_subject = matches!(
+        c,
+        Change::Chapters(ChapterChange::Edited { .. } | ChapterChange::OfFile { .. })
+    );
     for s in c.spans() {
         let into = match s.part {
             Part::Verb if names_verb => {
@@ -905,6 +913,10 @@ fn parts<'a>(c: &Change, nested: bool) -> Parts<'a> {
                 detail.push(name.into());
                 verb = s.text;
                 continue;
+            }
+            Part::Verb if verb_is_subject => {
+                verb.clone_from(&s.text);
+                &mut subject
             }
             Part::Verb => {
                 verb = s.text;

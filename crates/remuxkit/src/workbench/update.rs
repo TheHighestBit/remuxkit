@@ -19,8 +19,8 @@ use remuxkit_core::spec::{
     kept_values, same_path, webm_rules_out,
 };
 
-use super::chapters::{row_id, shown_time};
-use super::keys;
+use super::chapters::shown_time;
+use super::keys::{self, CursorRow};
 use super::processing::{self, Pane, Scope, VideoEdit};
 use super::{Message, RowField, State, scroll};
 use crate::files::Edits;
@@ -476,11 +476,14 @@ pub fn update(
         Message::AddChapter => {
             let input = &sources[0].chapters;
             if let Some(index) = spec.chapters.add_row(input) {
+                let row = CursorRow::Chapter(index);
+                let shown = reveal(row.id());
+                state.cursor = Some(row);
                 let field = RowField::ChapterTime(index).id();
                 // the new chapter's time is a guess, so what is typed takes
                 // its place
                 return Task::batch([
-                    reveal(row_id(index)),
+                    shown,
                     open_time_field(state, spec, input, index),
                     operation::select_all(field),
                 ]);
@@ -2453,6 +2456,207 @@ mod tests {
         b.send(Message::ExtractChapters);
 
         assert!(b.edits.spec.extracts.is_empty());
+    }
+
+    /// Presses ↓ from the table's first row until the cursor is on `row`
+    fn walk_down_to(b: &mut Bench, row: &crate::workbench::CursorRow) {
+        use crate::workbench::TableKey;
+
+        b.send(Message::TableKey(TableKey::First));
+        for _ in 0..20 {
+            if b.state.cursor.as_ref() == Some(row) {
+                return;
+            }
+            b.send(Message::TableKey(TableKey::Down));
+        }
+
+        panic!("the cursor never came to {row:?}");
+    }
+
+    #[test]
+    fn the_cursor_walks_the_chapters_in_the_order_of_their_times_before_the_attachments() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_chapters();
+        // the first chapter now starts between the other two
+        b.send(Message::ChapterStart(0, Duration::from_secs(90)));
+        let down = |b: &mut Bench| {
+            b.send(Message::TableKey(TableKey::Down));
+            b.state.cursor.clone()
+        };
+
+        walk_down_to(&mut b, &CursorRow::Group(TrackKind::Subtitle));
+
+        assert_eq!(down(&mut b), Some(CursorRow::Chapters));
+        assert_eq!(down(&mut b), Some(CursorRow::Chapter(1)));
+        assert_eq!(down(&mut b), Some(CursorRow::Chapter(0)));
+        assert_eq!(down(&mut b), Some(CursorRow::Chapter(2)));
+        assert_eq!(down(&mut b), Some(CursorRow::Attachments));
+    }
+
+    #[test]
+    fn a_press_on_a_chapters_time_puts_the_cursor_on_its_row() {
+        use crate::workbench::CursorRow;
+
+        let mut b = file_with_chapters();
+
+        b.send(Message::EditChapterTime(2));
+
+        assert_eq!(b.state.cursor, Some(CursorRow::Chapter(2)));
+    }
+
+    #[test]
+    fn enter_on_a_chapters_row_types_its_time_and_f2_its_name() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_chapters();
+        walk_down_to(&mut b, &CursorRow::Chapter(1));
+
+        b.send(Message::TableKey(TableKey::Processing));
+
+        assert_eq!(b.state.typing_in, Some(RowField::ChapterTime(1)));
+        assert_eq!(b.state.time_draft, "0:01:00.000");
+
+        b.send(Message::TypingDone);
+        b.send(Message::TableKey(TableKey::Rename));
+
+        assert_eq!(b.state.typing_in, Some(RowField::ChapterName(1)));
+    }
+
+    #[test]
+    fn delete_on_a_chapters_row_removes_the_chapter_and_the_cursor_takes_the_row_in_its_place() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_chapters();
+        walk_down_to(&mut b, &CursorRow::Chapter(1));
+
+        b.send(Message::TableKey(TableKey::Remove));
+
+        assert_eq!(chapter_names(&b), ["Chapter 01", "Chapter 03"]);
+        assert_eq!(
+            b.state.cursor,
+            Some(CursorRow::Chapter(1)),
+            "the chapter that came after"
+        );
+
+        b.send(Message::TableKey(TableKey::Remove));
+
+        assert_eq!(chapter_names(&b), ["Chapter 01"]);
+        assert_eq!(b.state.cursor, Some(CursorRow::Attachments));
+    }
+
+    /// The chapter after the removed one is not the row that takes the
+    /// removed row's index
+    #[test]
+    fn delete_leaves_the_cursor_on_the_next_chapter_in_time_where_the_list_is_out_of_order() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_chapters();
+        // shown as Chapter 02, Chapter 03, Chapter 01
+        b.send(Message::ChapterStart(0, Duration::from_secs(300)));
+        walk_down_to(&mut b, &CursorRow::Chapter(1));
+
+        b.send(Message::TableKey(TableKey::Remove));
+
+        assert_eq!(chapter_names(&b), ["Chapter 03", "Chapter 01"]);
+        assert_eq!(b.state.cursor, Some(CursorRow::Chapter(1)), "Chapter 03");
+    }
+
+    #[test]
+    fn n_adds_a_chapter_from_a_chapters_row_and_the_cursor_goes_to_the_new_row() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_chapters();
+        walk_down_to(&mut b, &CursorRow::Chapter(0));
+
+        b.send(Message::TableKey(TableKey::NewChapter));
+
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 01", "Chapter 02", "Chapter 03", ""]
+        );
+        assert_eq!(b.state.cursor, Some(CursorRow::Chapter(3)));
+        assert_eq!(b.state.typing_in, Some(RowField::ChapterTime(3)));
+    }
+
+    #[test]
+    fn the_chapters_group_row_takes_the_keys_of_its_buttons() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_chapters();
+        walk_down_to(&mut b, &CursorRow::Chapters);
+        let key = |b: &mut Bench, key| b.send(Message::TableKey(key));
+
+        key(&mut b, TableKey::Extract);
+        assert_eq!(
+            b.edits.spec.extracts,
+            [Extraction::chapters("in.chapters.xml")]
+        );
+        key(&mut b, TableKey::Extract);
+        assert!(b.edits.spec.extracts.is_empty());
+
+        key(&mut b, TableKey::ClearNames);
+        assert_eq!(chapter_names(&b), ["", "", ""]);
+        key(&mut b, TableKey::NumberNames);
+        assert_eq!(
+            chapter_names(&b),
+            ["Chapter 01", "Chapter 02", "Chapter 03"]
+        );
+
+        key(&mut b, TableKey::Remove);
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Drop);
+        assert_eq!(b.state.cursor, Some(CursorRow::Chapters));
+
+        // no chapter is left to remove, and a new one starts a list
+        key(&mut b, TableKey::Remove);
+        key(&mut b, TableKey::Extract);
+        assert!(b.edits.spec.extracts.is_empty());
+        key(&mut b, TableKey::NewChapter);
+        assert_eq!(chapter_names(&b), [""]);
+    }
+
+    #[test]
+    fn a_adds_a_chapter_file_from_the_rows_of_the_chapters() {
+        use crate::workbench::{CursorRow, add_for_cursor};
+
+        let mut b = file_with_chapters();
+        for row in [CursorRow::Chapters, CursorRow::Chapter(2)] {
+            walk_down_to(&mut b, &row);
+
+            let adds = add_for_cursor(&b.state, &b.edits);
+
+            assert!(matches!(adds, Some(Message::ImportChapters)), "{row:?}");
+        }
+    }
+
+    /// Chapters that are no list of times and names have no rows, and of
+    /// their row's buttons only `remove all` and the extract pill
+    #[test]
+    fn chapters_of_an_unsupported_format_take_remove_all_and_extract_alone() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut probe = info(vec![audio(1, true)]);
+        probe.chapters = SourceChapters::Other {
+            editions: 2,
+            chapters: 16,
+        };
+        let mut b = Bench::new(vec![probe]);
+        walk_down_to(&mut b, &CursorRow::Chapters);
+        let key = |b: &mut Bench, key| b.send(Message::TableKey(key));
+
+        key(&mut b, TableKey::Down);
+        assert_eq!(b.state.cursor, Some(CursorRow::Attachments), "no rows");
+        key(&mut b, TableKey::Up);
+
+        key(&mut b, TableKey::NewChapter);
+        key(&mut b, TableKey::NumberNames);
+        key(&mut b, TableKey::ClearNames);
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Keep);
+
+        key(&mut b, TableKey::Extract);
+        assert_eq!(b.edits.spec.extracts.len(), 1);
+        key(&mut b, TableKey::Remove);
+        assert_eq!(b.edits.spec.chapters, ChapterPlan::Drop);
     }
 
     /// The typed time was for a row of the list that the reset replaced

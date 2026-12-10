@@ -9,6 +9,7 @@ use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, offers};
 
 use super::attachments::attachment_counts;
+use super::chapters::chapters_in_output;
 use super::processing::{Scope, class_wide};
 use super::tracks::class_counts;
 use super::update::{extractable, update};
@@ -24,9 +25,13 @@ const PAGE_ROWS: usize = 10;
 pub enum CursorRow {
     /// The group row of a class
     Group(TrackKind),
+    /// The group row of the chapters
+    Chapters,
     /// The group row of the attachments
     Attachments,
     Track(TrackRef),
+    /// A chapter of the list a person edits, by its row's index in the list
+    Chapter(usize),
     /// An attachment of the input, by its id
     Attachment(u64),
     /// A file attached to the output
@@ -38,8 +43,10 @@ impl CursorRow {
     pub fn id(&self) -> Id {
         Id::from(match self {
             CursorRow::Group(kind) => format!("row.group.{kind}"),
+            CursorRow::Chapters => "row.chapters".to_owned(),
             CursorRow::Attachments => "row.attachments".to_owned(),
             CursorRow::Track(track) => format!("row.track.{track}"),
+            CursorRow::Chapter(index) => format!("row.chapter.{index}"),
             CursorRow::Attachment(id) => format!("row.attachment.{id}"),
             CursorRow::Attached(path) => format!("row.attached.{}", path.display()),
         })
@@ -66,18 +73,26 @@ pub enum TableKey {
     Keep,
     Flag(TrackFlag),
     /// Extract the row. On a group row, extract all, or none once all are
-    /// extracted
+    /// extracted. On the chapters' group row, extract the chapters
     Extract,
-    /// Open the row's PROCESSING, or the class's on a group row, or close it
+    /// Open the row's PROCESSING, or the class's on a group row, or close
+    /// it. On a chapter's row, type its time
     Processing,
     Rename,
     /// Open the row's language box
     Language,
-    /// Add tracks of the row's class from another file, or attach files.
-    /// The app opens the dialog, as `add_for_cursor` says
+    /// Add tracks of the row's class from another file, attach files, or
+    /// take a chapter file in. The app opens the dialog, as
+    /// `add_for_cursor` says
     Add,
-    /// What the row's `×` does
+    /// What the row's `×` does. On the chapters' group row, remove all
     Remove,
+    /// A new chapter, from any row of the chapters
+    NewChapter,
+    /// Name each chapter by its number, on the chapters' group row
+    NumberNames,
+    /// Leave each chapter without a name, on the chapters' group row
+    ClearNames,
     /// Show what the probe knows of the row's track. The app opens the
     /// page, as `details_for_cursor` says
     Details,
@@ -110,6 +125,9 @@ pub fn table_key(key: &Key, modifiers: Modifiers) -> Option<TableKey> {
         "l" => Some(TableKey::Language),
         "a" => Some(TableKey::Add),
         "i" => Some(TableKey::Details),
+        "n" => Some(TableKey::NewChapter),
+        "m" => Some(TableKey::NumberNames),
+        "x" => Some(TableKey::ClearNames),
         _ => None,
     };
 
@@ -170,6 +188,15 @@ pub fn pressed_row(message: &Message) -> Option<CursorRow> {
         Message::ToggleAttachment(id) | Message::ExtractAttachment(id) => {
             Some(CursorRow::Attachment(*id))
         }
+        Message::AddChapter
+        | Message::ImportChapters
+        | Message::ExtractChapters
+        | Message::NumberChapterNames
+        | Message::ClearChapterNames
+        | Message::RemoveAllChapters => Some(CursorRow::Chapters),
+        Message::EditChapterName(index)
+        | Message::EditChapterTime(index)
+        | Message::ChapterStart(index, _) => Some(CursorRow::Chapter(*index)),
         _ => None,
     }
 }
@@ -195,6 +222,14 @@ pub(super) fn on_key(
     let message = match &rows[at] {
         CursorRow::Track(track) => track_message(state, edits, context, *track, key),
         CursorRow::Group(kind) => group_message(state, edits, context, *kind, key),
+        CursorRow::Chapters => chapters_message(edits, context, info, key),
+        CursorRow::Chapter(index) => match key {
+            TableKey::Processing => Some(Message::EditChapterTime(*index)),
+            TableKey::Rename => Some(Message::EditChapterName(*index)),
+            TableKey::Remove => Some(Message::RemoveChapter(*index)),
+            TableKey::NewChapter => Some(Message::AddChapter),
+            _ => None,
+        },
         CursorRow::Attachments => attachments_message(edits, info, key),
         CursorRow::Attachment(id) => match key {
             TableKey::Keep => Some(Message::ToggleAttachment(*id)),
@@ -217,10 +252,15 @@ pub(super) fn on_key(
         };
     };
 
+    // the chapters after a removed one are named by an index one lower, so
+    // the removed chapter's index names another row
+    let removed_chapter = matches!((&rows[at], key), (CursorRow::Chapter(_), TableKey::Remove));
     let task = update(state, edits, context, message);
     // a row the key took away leaves the cursor on the row in its place
     let rows = row_order(edits, info);
-    let here = (state.cursor.as_ref()).and_then(|c| rows.iter().position(|r| r == c));
+    let here = (state.cursor.as_ref())
+        .filter(|_| !removed_chapter)
+        .and_then(|c| rows.iter().position(|r| r == c));
     let shown = match here {
         Some(here) => {
             state.cursor_place = here;
@@ -375,7 +415,10 @@ fn track_message(
         | TableKey::PageUp
         | TableKey::PageDown
         | TableKey::Add
-        | TableKey::Details => None,
+        | TableKey::Details
+        | TableKey::NewChapter
+        | TableKey::NumberNames
+        | TableKey::ClearNames => None,
     }
 }
 
@@ -416,12 +459,38 @@ fn attachments_message(edits: &Edits, info: &MediaInfo, key: TableKey) -> Option
     }
 }
 
+/// What `key` does on the group row of the chapters: what the row's
+/// buttons do, each where the row shows its button. `info` is the file's
+/// own source
+fn chapters_message(
+    edits: &Edits,
+    context: &PlanContext,
+    info: &MediaInfo,
+    key: TableKey,
+) -> Option<Message> {
+    let spec = &edits.spec;
+    let in_output = chapters_in_output(info, spec, &context.chapter_files);
+    let extracted = (spec.extracts.iter()).any(|e| e.subject() == ExtractRef::Chapters);
+    let list = spec.chapters.rows_to_edit(&info.chapters);
+    let has_rows = list.as_ref().is_some_and(|rows| !rows.is_empty());
+    match key {
+        TableKey::NewChapter => list.map(|_| Message::AddChapter),
+        TableKey::NumberNames => has_rows.then_some(Message::NumberChapterNames),
+        TableKey::ClearNames => has_rows.then_some(Message::ClearChapterNames),
+        TableKey::Remove => (in_output > 0).then_some(Message::RemoveAllChapters),
+        TableKey::Extract => (in_output > 0 || extracted).then_some(Message::ExtractChapters),
+        _ => None,
+    }
+}
+
 /// What A adds from the cursor's row: tracks of its class from another
-/// file, or files to attach. The app opens the dialog
+/// file, files to attach, or a chapter file's chapters. The app opens the
+/// dialog
 pub fn add_for_cursor(state: &State, edits: &Edits) -> Option<Message> {
     match state.cursor.as_ref()? {
         CursorRow::Group(kind) => Some(Message::Add(*kind)),
         CursorRow::Track(track) => kind_of(edits, *track).map(Message::Add),
+        CursorRow::Chapters | CursorRow::Chapter(_) => Some(Message::ImportChapters),
         CursorRow::Attachments | CursorRow::Attachment(_) | CursorRow::Attached(_) => {
             Some(Message::AddAttachment)
         }
@@ -474,8 +543,9 @@ fn reveal_cursor(state: &State) -> Task<Message> {
 
 /// The rows the cursor can be on, in the order the table shows them. Each
 /// class's group row comes first, then its tracks in the user's order.
-/// The attachments' group row, the input's attachments and the attached
-/// files close it. `info` is the file's own source
+/// The chapters' group row follows, with the rows of the list a person
+/// edits. The attachments' group row, the input's attachments and the
+/// attached files close it. `info` is the file's own source
 fn row_order(edits: &Edits, info: &MediaInfo) -> Vec<CursorRow> {
     let mut rows = Vec::new();
     for kind in [TrackKind::Video, TrackKind::Audio, TrackKind::Subtitle] {
@@ -486,6 +556,10 @@ fn row_order(edits: &Edits, info: &MediaInfo) -> Vec<CursorRow> {
                 .map(CursorRow::Track),
         );
     }
+
+    rows.push(CursorRow::Chapters);
+    let chapters = edits.spec.chapters.rows_to_edit(&info.chapters);
+    rows.extend((chapters.iter().flatten()).map(|row| CursorRow::Chapter(row.index)));
 
     rows.push(CursorRow::Attachments);
     rows.extend(info.attachments.iter().map(|a| CursorRow::Attachment(a.id)));
@@ -510,7 +584,7 @@ mod tests {
         assert_eq!(key("F"), Some(TableKey::Flag(TrackFlag::Forced)));
         assert_eq!(key("s"), Some(TableKey::Flag(TrackFlag::HearingImpaired)));
         assert_eq!(key("c"), Some(TableKey::Flag(TrackFlag::Commentary)));
-        assert_eq!(key("x"), None);
+        assert_eq!(key("q"), None);
         assert_eq!(
             table_key(&Key::Named(Named::Space), Modifiers::CTRL),
             None,
@@ -521,5 +595,13 @@ mod tests {
             Some(TableKey::MoveUp)
         );
         assert_eq!(table_key(&Key::Character("d".into()), Modifiers::ALT), None);
+    }
+
+    #[test]
+    fn the_chapters_have_letters_that_no_flag_has() {
+        let key = |c: &str| table_key(&Key::Character(c.into()), Modifiers::empty());
+        assert_eq!(key("n"), Some(TableKey::NewChapter));
+        assert_eq!(key("M"), Some(TableKey::NumberNames));
+        assert_eq!(key("x"), Some(TableKey::ClearNames));
     }
 }

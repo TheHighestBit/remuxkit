@@ -16,7 +16,7 @@ use super::rows::{
     extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text,
 };
 use super::tracks::{add_button, group_row, header_action, section_heading};
-use super::{Message, RowField, State};
+use super::{CursorRow, Message, RowField, State};
 use crate::files;
 use crate::theme::{self, Element, Section};
 use crate::widgets::{self, Chip, chip, lead, mono};
@@ -37,6 +37,15 @@ const NAME_FIELD: f32 = 420.0;
 /// Where a chapter starts, as its row shows it
 pub(super) fn shown_time(start: Duration) -> String {
     format_chapter_time(u64::try_from(start.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// How many chapters the output holds
+pub(super) fn chapters_in_output(info: &MediaInfo, spec: &RemuxSpec, files: &ChapterFiles) -> u64 {
+    match spec.chapters.listed_in_output(&info.chapters, files) {
+        ListedChapters::None => 0,
+        ListedChapters::Counted { chapters, .. } => chapters,
+        ListedChapters::Plain(chapters) => chapters.len() as u64,
+    }
 }
 
 /// The chapters the output holds, under their group row. A list of times
@@ -124,6 +133,7 @@ fn section_top<'a>(
         .spacing(GAP)
         .align_y(Center);
 
+    let ringed = state.cursor_shown && state.cursor == Some(CursorRow::Chapters);
     let group = group_row(
         heading,
         Some(after_heading.into()),
@@ -131,7 +141,7 @@ fn section_top<'a>(
         Some(actions.into()),
         None,
         columns,
-        None,
+        Some((CursorRow::Chapters.id(), ringed)),
     );
     let refused =
         (state.refused_chapter_file.as_ref()).map(|(path, reason)| refused_file(path, reason));
@@ -255,7 +265,9 @@ fn edited_list<'a>(
         let time = edited_time(row, time, width, state);
         let name = edited_name(row, state);
         let remove = Some(Message::RemoveChapter(index));
-        let row = chapter_row(place + 1, time, name, remove, Some(row_id(index)));
+        let cursor = CursorRow::Chapter(index);
+        let ringed = state.cursor_shown && state.cursor.as_ref() == Some(&cursor);
+        let row = chapter_row(place + 1, time, name, remove, Some((cursor.id(), ringed)));
 
         (index, row)
     });
@@ -355,21 +367,16 @@ fn edited_name<'a>(row: &EditedRow, state: &State) -> Element<'a, Message> {
     lead(shown).push(pencil).extend(undo).into()
 }
 
-/// What the row of the chapter at `index` of the list a person edits is
-/// found by
-pub(super) fn row_id(index: usize) -> Id {
-    Id::from(format!("chapter.row.{index}"))
-}
-
 /// One chapter: its number in the list, its time and its name. `remove`
-/// is the message of the `×` of a row that can be taken away. `id` is
-/// what the row is found by
+/// is the message of the `×` of a row that can be taken away. `cursor`
+/// holds the id of a row the table's cursor can be on, and whether the
+/// cursor is on it
 fn chapter_row<'a>(
     number: usize,
     time: Element<'a, Message>,
     name: Element<'a, Message>,
     remove: Option<Message>,
-    id: Option<Id>,
+    cursor: Option<(Id, bool)>,
 ) -> Element<'a, Message> {
     let number = mono(number.to_string())
         .style(theme::text::color(|t| t.accent))
@@ -395,10 +402,11 @@ fn chapter_row<'a>(
     // in
     .height(theme::CONTROL_HEIGHT);
 
+    let (id, ringed) = cursor.map_or((None, false), |(id, ringed)| (Some(id), ringed));
     let card = container(cells)
         .width(Fill)
         .padding(ROW_PAD)
-        .style(theme::container::kept_row);
+        .style(theme::container::kept_row(ringed));
     let card = match id {
         Some(id) => card.id(id),
         None => card,
