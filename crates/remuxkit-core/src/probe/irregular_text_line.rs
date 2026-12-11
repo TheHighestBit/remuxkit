@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 /// A line of a SubRip file or a script that ffmpeg's reader reads unlike
-/// mkvmerge's [measured: ffmpeg 8.1.3, mkvmerge v100]. remuxkit's muxer
+/// mkvmerge's [measured: ffmpeg 9.1, mkvmerge v100]. remuxkit's muxer
 /// writes what ffmpeg reads of the text
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct IrregularTextLine {
@@ -106,12 +106,11 @@ pub enum IrregularLine {
     /// A line that mkvmerge takes for the start of a section, and the
     /// muxer's reads of a script do not (`starts_a_named_section`)
     SectionLineOfAnotherForm,
-    /// An event whose End lies before its Start. ffmpeg's event lasts until
-    /// the next event starts
-    EventEndsBeforeItStarts,
-    /// An event whose End lies before its Start, and that no event starts
-    /// after. ffmpeg's event has no length
-    LastEventEndsBeforeItStarts,
+    /// An event whose End lies at or before its Start. ffmpeg reads no
+    /// event of it, and keeps the line in the header. mkvmerge leaves out
+    /// one whose End lies before its Start. It writes one that ends at its
+    /// Start, with a length of 0 [measured]
+    EventLastsNoTime,
     /// An event whose Start lies before 0. The muxer leaves the event out.
     /// The copy leaves out one that starts more than 32.768 s before 0
     /// (`CueStartsBefore0`)
@@ -204,11 +203,8 @@ impl IrregularLine {
                 "a section line of an irregular form: it is read as a line of the section before \
                  it"
             }
-            IrregularLine::EventEndsBeforeItStarts => {
-                "an event that ends before it starts: it lasts until the next event starts"
-            }
-            IrregularLine::LastEventEndsBeforeItStarts => {
-                "an event that ends before it starts: it is written with no length"
+            IrregularLine::EventLastsNoTime => {
+                "an event that ends where or before it starts: it is left out"
             }
             IrregularLine::EventStartsBefore0 => "an event that starts before 0: it is left out",
         };
@@ -251,7 +247,8 @@ pub enum WhyNothingIsWritten {
     EachStartsBefore0,
     /// Each cue that ffmpeg reads ends where or before it starts, and no
     /// cue that starts later follows it. The muxer leaves out a cue of no
-    /// length
+    /// length. Or each event of a script ends where or before it starts.
+    /// ffmpeg reads no such event
     EachLastsNoTime,
     /// Each cue that ffmpeg reads holds no text but spaces and tabs
     EachHoldsNoText,

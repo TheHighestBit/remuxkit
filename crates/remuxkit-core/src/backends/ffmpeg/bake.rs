@@ -26,6 +26,9 @@ const ENCODED_PIXEL_FORMAT: &str = "yuv420p10le";
 /// encodes the picture at its quality and preset. x265 and SVT-AV1 write
 /// `hdr10` into their streams. A GPU encoder takes the picture as P010. A
 /// later pass writes `hdr10` into a GPU encoder's stream, HEVC or AV1. The
+/// raw frames are given the frame rate of `source`. The mux reads the frame
+/// rate of an HEVC track out of its stream. VideoToolbox's stream states
+/// none, so `stream_metadata_args` writes the frames' rate into it. The
 /// bare stream goes to `output`: HEVC in Annex B, or AV1 in IVF.
 /// With `measured`, ffmpeg also writes the dithered picture's frames on
 /// stdout in YUV4MPEG2, for the HDR10+ measurement
@@ -85,7 +88,12 @@ pub(crate) fn bake_args(
     }
 
     if on_gpu {
-        args.extend(stream_metadata_args(encode, source, stream));
+        args.extend(stream_metadata_args(
+            encode,
+            source,
+            source.frame_rate,
+            stream,
+        ));
     } else {
         args.extend(["-pix_fmt", ENCODED_PIXEL_FORMAT].map(str::to_owned));
         // the composed frames reach ffmpeg without side data. The encoder
@@ -337,6 +345,38 @@ pub(crate) mod tests {
                 "-bsf:v:0", "hevc_metadata=chroma_sample_loc_type=2",
                 "-f", "hevc", "file:baked.hevc",
             ]
+        );
+    }
+
+    #[test]
+    fn a_videotoolbox_bake_writes_the_frame_rate_of_its_frames_into_its_stream() {
+        let videotoolbox = VideoEncode {
+            encoder: VideoEncoder::VideoToolbox,
+            quality: 70,
+            preset: None,
+            ..nvenc_encode()
+        };
+        let filters_of = |source: &VideoTrack| {
+            let args = bake_args(videotoolbox, source, P3_1000_HDR10, false, Path::new("b"));
+            let args = strs(&args);
+            let at = args.iter().position(|arg| *arg == "-bsf:v:0").unwrap() + 1;
+            args[at].to_owned()
+        };
+        assert_eq!(
+            filters_of(&disc_picture()),
+            "filter_units=remove_types=62,\
+             hevc_metadata=chroma_sample_loc_type=2:tick_rate=24000/1001"
+        );
+
+        // frames given no rate are encoded at ffmpeg's 25 a second, which
+        // the mux takes a stream without a rate for
+        let unrated = VideoTrack {
+            frame_rate: None,
+            ..disc_picture()
+        };
+        assert_eq!(
+            filters_of(&unrated),
+            "filter_units=remove_types=62,hevc_metadata=chroma_sample_loc_type=2"
         );
     }
 

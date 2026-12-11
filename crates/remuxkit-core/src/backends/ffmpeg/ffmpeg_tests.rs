@@ -331,8 +331,10 @@ fn writes_at_each_end_of_the_rates() {
                 let refused = written(codec, channels, sample_rate, high + 1);
                 assert!(refused.is_err(), "{name} past {high} kbps: {refused:?}");
             }
+            // the encoder holds the rate of one and two channels some way
+            // past the top
             AudioCodec::Aac => {
-                let (under, over) = (share(low / 2), share(high * 3 / 2));
+                let (under, over) = (share(low / 2), share(high * 2));
                 assert!(under > 1.1 && over < 0.95, "{name}: {under} and {over}");
             }
             AudioCodec::Flac => unreachable!(),
@@ -1038,7 +1040,7 @@ fn writes_the_sources_siting_into_a_gpu_encodes_stream() {
             chroma_location: Some("topleft".to_owned()),
             ..video.clone()
         };
-        let options = video_encoder_args::stream_metadata_args(nvenc_encode(), &source, 0);
+        let options = video_encoder_args::stream_metadata_args(nvenc_encode(), &source, None, 0);
         let sited = dir.path().join(format!("sited.{extension}"));
         let mut args = vec!["-v", "error", "-y", "-i", utf8(&unsited), "-map", "0:0"];
         args.extend(["-c:v:0", "copy"]);

@@ -30,7 +30,8 @@ fn opus_frames(file: &Path) -> Vec<(Duration, Vec<u8>)> {
 
 /// ffmpeg's Opus tone is laced as mkvmerge laces Opus [measured: mkvmerge
 /// v100]: eight frames to a block in Xiph lacing, the block at its first
-/// frame's time, with no length stated of a lace. A sync that puts the
+/// frame's time, with no length stated of a lace, and no DefaultDuration
+/// in the track's entry. A sync that puts the
 /// first frames of a lace before 0 keeps those of its frames that land at 0
 /// or later, each moved by the sync. mkvmerge keeps the same frames
 /// [measured: mkvmerge v100]. That holds at each of four shifts

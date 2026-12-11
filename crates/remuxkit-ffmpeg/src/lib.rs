@@ -8,7 +8,7 @@ pub mod vulkan;
 
 use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 
-/// The version of the linked ffmpeg, such as `8.1.3`
+/// The version of the linked ffmpeg, such as `9.1`
 pub const FFMPEG_VERSION: &str = env!("REMUXKIT_FFMPEG_VERSION");
 
 /// The notices of remuxkit's binaries. The licence the binaries are

@@ -234,8 +234,8 @@ fn an_opus_streams_comments_give_the_name_and_the_tags_mkvmerge_writes() {
 }
 
 /// A FLAC frame lies at the samples of the frames before it, as a FLAC
-/// file's does. The linked ffmpeg's encoder writes frames of 4608 samples
-/// at 44.1 kHz [measured]. The DefaultDuration is one frame, cut down to a
+/// file's does. The stream is encoded in frames of 4608 samples at 44.1
+/// kHz. The DefaultDuration is one frame, cut down to a
 /// nanosecond, and the last frame lasts the 44,100 - 9 × 4608 = 2628
 /// samples left, as its header states.
 ///
@@ -246,7 +246,14 @@ fn an_opus_streams_comments_give_the_name_and_the_tags_mkvmerge_writes() {
 #[test]
 fn a_flac_streams_frames_lie_at_their_samples_and_its_header_is_the_codec_private() {
     let dir = tempfile::tempdir().unwrap();
-    let codec = ["-c:a", "flac", "-metadata", "TITLE=A title"];
+    let codec = [
+        "-c:a",
+        "flac",
+        "-frame_size",
+        "4608",
+        "-metadata",
+        "TITLE=A title",
+    ];
     let path = ogg_tone(dir.path(), "tone.oga", 44_100, 44_100, &codec);
     let headers = first_packets(&path, 2);
     let job = ogg_job(path);
@@ -693,10 +700,9 @@ fn move_granules(path: &Path, samples: i64) {
 }
 
 /// ffmpeg's copy of the fixture from 0.5 s, on pages of 100 ms, starts
-/// inside a page. ffmpeg counts the packets of that page back from its
-/// granule position, and has several of them before 0. mkvmerge reads no
-/// granule position of a Vorbis stream. Every packet lies at mkvmerge's
-/// count from 0
+/// inside a page. ffmpeg's read of the copy has its first packet before 0.
+/// mkvmerge reads no granule position of a Vorbis stream. Every packet lies
+/// at mkvmerge's count from 0
 #[test]
 fn a_vorbis_stream_cut_by_ffmpeg_lies_at_mkvmerges_count_from_0() {
     let dir = tempfile::tempdir().unwrap();
@@ -715,10 +721,7 @@ fn a_vorbis_stream_cut_by_ffmpeg_lies_at_mkvmerges_count_from_0() {
     ];
     let cut = ffmpeg_to_file(dir.path(), "cut.ogg", &args);
     let times = ffmpegs_packet_times(&cut);
-    assert!(
-        times.iter().filter(|time| **time < 0).count() > 1,
-        "{times:?}"
-    );
+    assert!(times[0] < 0, "{times:?}");
     let (_, packets) = vorbis_stream(&cut);
     let job = ogg_job(cut);
 
@@ -728,15 +731,16 @@ fn a_vorbis_stream_cut_by_ffmpeg_lies_at_mkvmerges_count_from_0() {
 }
 
 /// The fixture with each audio page's granule position 100 samples earlier.
-/// ffmpeg's stream then has packets 0 and 1 before 0. Every packet lies at
-/// mkvmerge's count from 0, as the fixture's do
+/// mkvmerge reads no granule position of a Vorbis stream. ffmpeg's stream
+/// has packet 0 before 0. Every packet lies at mkvmerge's count from 0, as
+/// the fixture's do
 #[test]
-fn a_vorbis_stream_whose_second_packet_lies_before_0_lies_at_mkvmerges_count() {
+fn a_vorbis_stream_whose_granule_positions_lie_early_lies_at_mkvmerges_count() {
     let dir = tempfile::tempdir().unwrap();
     let path = clicks_in(dir.path());
     move_granules(&path, -100);
     let times = ffmpegs_packet_times(&path);
-    assert!(times[1] < 0 && times[2] >= 0, "{times:?}");
+    assert!(times[0] < 0, "{times:?}");
     let (_, packets) = clicks();
     let job = ogg_job(path);
 
@@ -796,9 +800,10 @@ fn a_flac_stream_at_8_khz_lies_at_matroskas_default_rate() {
 }
 
 /// Two seconds of a stereo tone at 44.1 kHz in FLAC, which the linked
-/// ffmpeg encodes into the Ogg file `tone.oga` in `dir`
+/// ffmpeg encodes in frames of 4608 samples into the Ogg file `tone.oga`
+/// in `dir`
 fn flac_tone(dir: &Path) -> String {
-    let codec = ["-ac", "2", "-c:a", "flac"];
+    let codec = ["-ac", "2", "-c:a", "flac", "-frame_size", "4608"];
     let path = ogg_tone(dir, "tone.oga", 44_100, 88_200, &codec);
 
     path.to_string_lossy().into_owned()

@@ -354,10 +354,9 @@ impl OggTrack {
     /// Whether `met`, a warning of the read of ffmpeg's stream, is of a
     /// packet of a Vorbis stream that lies before 0. The read takes each
     /// packet of a Vorbis stream at mkvmerge's count, whatever time ffmpeg's
-    /// stream gives it (`VorbisTimes`). ffmpeg counts each packet back from
-    /// the granule position of its page (`vorbis_packet`,
-    /// `libavformat/oggparsevorbis.c`). That puts packet 0 before 0, and the
-    /// first packets of a file cut ahead of its first page's end
+    /// stream gives it (`VorbisTimes`). ffmpeg puts the stream's first
+    /// packet before 0, by the packet's own length (`vorbis_packet`,
+    /// `libavformat/oggparsevorbis.c`)
     pub(super) fn takes_a_start_before_0(&self, met: &Warning) -> bool {
         matches!(met, Warning::BeforeStart { .. }) && self.vorbis.is_some()
     }

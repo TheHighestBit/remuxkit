@@ -10,7 +10,6 @@ HEVC on NVENC, no Dolby Vision: bake (ffmpeg), encode (remuxkit) · times to the
 HEVC on NVENC at 8.1: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond
 AV1, no Dolby Vision: bake (ffmpeg), remux (remuxkit) · times to the nanosecond
 AV1 at 10.1: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond
-AV1 on Quick Sync at 10.1: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond
 beside a sound encode, a sync and a derived track: bake (ffmpeg), encode (remuxkit, dolby_vision, ffmpeg) · times to the nanosecond
 kept and extracted, no Dolby Vision: bake (ffmpeg), remux (remuxkit) · times to the nanosecond
 kept and extracted at 8.1, with its RPUs and HDR10+: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond

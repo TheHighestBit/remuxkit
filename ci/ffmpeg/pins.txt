@@ -18,21 +18,23 @@
 #       archive --format=tar --prefix=<name>-<version>/ <commit>
 # and checks the SHA-256 of that tar before gzip.
 
-bundle 8.1.3-5
+bundle 9.1-1
 
-ffmpeg 8.1.3 https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+ffmpeg 9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 x265 4.3 https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz 83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121
-# SVT-AV1-HDR: SVT-AV1 4.2.0 with tuning for film grain and HDR, which keeps
+# SVT-AV1-HDR: SVT-AV1 4.3.1 with tuning for film grain and HDR, which keeps
 # visibly more grain at the same size
-svt-av1 4.2.0-hdr git+https://github.com/juliobbv-p/svt-av1-hdr.git a46bc2d59774785f4db7341003fa23dbeb473b5a 6d667c31353d082515c8d36b4ed16832c98aca2dba30e3dcb44c194007e8198e
-dav1d 1.5.4 https://downloads.videolan.org/pub/videolan/dav1d/1.5.4/dav1d-1.5.4.tar.xz 686616b7c69eb88d44459391ab25cac13b6647a3b288835c5784e71c1514a5c5
+svt-av1 4.3.1-hdr git+https://github.com/juliobbv-p/svt-av1-hdr.git 421c65909eeb3703d5e8a7fda21a38374dc7565d 1ac9cd2561f4145dcb873d794b6ce4c284d72dc962cf05a029f27693fd073ef2
+dav1d 1.5.5 https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
 opus 1.6.1 https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 zimg 3.0.6 git+https://github.com/sekrit-twc/zimg.git f819b14e8f39d1282400b0d9543e8ef73c1b2bbd 281ed2588eb31228e6af746fc87c2202d72572d3b3bf6a4d6f36d4b383ccf8d6
 libvpl 2.17.0 git+https://github.com/intel/libvpl.git d77f9195cf495b937631607333288fd917ae8939 609f438794e0d4f2cf066aa7666ca482fe47ae74b766da0ab42f158b296d0da2
-zlib 1.3.2 https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
+zlib 1.4 https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
 nv-codec-headers 13.0.19.1 https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.0.19.1/nv-codec-headers-13.0.19.1.tar.gz eab9d02d461035a4baded23d4f2e2834e5b17934820b79cea45baaf0c85383eb
 amf-headers 1.5.3 https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz 0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be
-vulkan-headers 1.4.365 git+https://github.com/KhronosGroup/Vulkan-Headers.git c46850864f4661461b0f6cb9922c058ffea4915e 176bc67dc4974d635f0f936595e65b3910c49a1a2b31c2f7e93eebb8f9a44e93
+# Vulkan-Headers 1.4.370 no longer defines VK_KHR_portability_subset, which
+# ffmpeg 9.1 names
+vulkan-headers 1.4.369 git+https://github.com/KhronosGroup/Vulkan-Headers.git d277a0a3cda9c682708c93279f0c72cd6b0ae3f3 9899a78676dfddf3b608fa34f6ac0cb98eecb5d40f84e8abfde9ce283e6df08d
 libdrm 2.4.134 https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95
 libva 2.24.1 https://github.com/intel/libva/releases/download/2.24.1/libva-2.24.1.tar.bz2 eec6050b52876f229bd35e9df17cd31a06785e18e6f7990c445b584628483d67
 implib-so 20260801 git+https://github.com/yugr/Implib.so.git a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a 59f7c2f109753532b2162791e37846a126aa1a3a127bc652a4b0bc720e07d09c

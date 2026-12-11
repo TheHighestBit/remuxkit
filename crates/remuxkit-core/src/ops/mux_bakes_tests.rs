@@ -26,8 +26,8 @@ use crate::plan::{PlanContext, StepKind};
 use crate::probe::{FragmentedTrack, Hdr10Info, MediaInfo, Mp4Answer, Mp4Facts};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Edit, Extraction,
-    FelUse, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoEncode,
-    VideoIntents, read_hdr_metadata_files,
+    FelUse, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoCodec,
+    VideoEncode, VideoEncoder, VideoIntents, read_hdr_metadata_files,
 };
 use crate::static_hdr10::tests::P3_D65;
 use crate::testing::{
@@ -145,7 +145,9 @@ fn route(spec: &RemuxSpec, probes: &[MediaInfo]) -> String {
 /// track. The carry of a bake only extracted, beside a remux or in a job in
 /// place reads the bake's stream out of a scratch file of remuxkit's muxer.
 /// That bake writes its times to the nanosecond. A fragmented MP4, a bare
-/// stream and a transport stream stay refused
+/// stream and a transport stream stay refused. A bake into AV1 on Quick
+/// Sync takes the route of the CPU's AV1 on a platform where Quick Sync's
+/// AV1 is offered. It is refused on every other platform
 #[test]
 fn the_route_of_each_shape_of_a_bake_job() {
     let film = film();
@@ -276,11 +278,6 @@ fn the_route_of_each_shape_of_a_bake_job() {
             one(&film),
         ),
         (
-            "AV1 on Quick Sync at 10.1",
-            encoded_with(baking(&film, DvTarget::Profile81, None), qsv_av1_encode()),
-            one(&film),
-        ),
-        (
             "beside a sound encode, a sync and a derived track",
             with_derived_sound,
             one(&film),
@@ -375,6 +372,14 @@ fn the_route_of_each_shape_of_a_bake_job() {
         out.push_str(&format!("{case}: {}\n", route(&spec, &probes)));
     }
     insta::assert_snapshot!("bake-routes", out);
+
+    // the snapshot is one text for every platform, so this case stays out
+    let on_quick_sync = encoded_with(baking(&film, DvTarget::Profile81, None), qsv_av1_encode());
+    let expected = match VideoEncoder::Qsv.offers(VideoCodec::Av1) {
+        true => "bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond",
+        false => "refused: track 0: Quick Sync does not encode AV1 here",
+    };
+    assert_eq!(route(&on_quick_sync, &one(&film)), expected);
 }
 
 /// A kept bake is a source of the mux of its own, after the files and the

@@ -23,7 +23,7 @@
      then run `bash ci/ffmpeg/build.sh`.
 2. Run `cargo build --release`. The binaries are in `target/release`.
    Binaries you give away need the Rust crates' notices first: install
-   cargo-about with `cargo install cargo-about --version 0.9.2 --locked --features cli`
+   cargo-about with `cargo install cargo-about --version 0.9.3 --locked --features cli`
    and run `bash ci/notices/crates.sh` before the build.
 
 # Licence

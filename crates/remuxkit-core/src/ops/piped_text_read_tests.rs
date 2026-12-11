@@ -2,7 +2,7 @@
 //! taken through the probe, the plan and the mux. remuxkit's muxer writes
 //! what ffmpeg reads, with a warning that names the line. A line that
 //! would break the track refuses the job before it starts. What each
-//! reader makes of each line was measured with ffmpeg 8.1.3 and mkvmerge
+//! reader makes of each line was measured with ffmpeg 9.1 and mkvmerge
 //! v100, and each expected cue is worked out from the text by ffmpeg's
 //! reading (`IrregularLine`). A file that the copy which ffmpeg reads
 //! changes is written as the same file fixed by hand
@@ -237,7 +237,7 @@ fn a_nul_in_a_subrip_file_is_left_out() {
     assert_written_as_fixed("in.srt", &in_the_timing_line, CUES, found, &blocks);
 }
 
-/// ffmpeg 8.1.3 on Windows scans a number past an `int` as the number less
+/// ffmpeg 9.1 on Windows scans a number past an `int` as the number less
 /// 2^32, and writes the cue out of its place [measured]. Another C library
 /// reads it otherwise. The copy that ffmpeg reads leaves the cue out, from
 /// its number to the next cue's, and the file is written as the file

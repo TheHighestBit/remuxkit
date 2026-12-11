@@ -1,6 +1,6 @@
 //! Which lines of a SubRip file ffmpeg and mkvmerge take for timing lines,
 //! and at which times. Each form below was measured: the bundle's ffmpeg
-//! 8.1.3 (ffprobe's packets) and mkvmerge v100 (its blocks) read a file of
+//! 9.1 (ffprobe's packets) and mkvmerge v100 (its blocks) read a file of
 //! three cues whose second timing line has the form
 
 use super::subrip_timing_lines::{
@@ -37,7 +37,7 @@ type Form = (
 );
 
 /// Each form of a timing line, with the times ffmpeg reads of it and the
-/// times mkvmerge reads of it [measured: ffmpeg 8.1.3, mkvmerge v100].
+/// times mkvmerge reads of it [measured: ffmpeg 9.1, mkvmerge v100].
 /// `None` where the reader takes the line for no timing line. ffmpeg then
 /// adds the line to the cue before. mkvmerge stops there, after the cue
 /// before.

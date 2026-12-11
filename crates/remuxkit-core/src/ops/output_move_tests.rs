@@ -725,7 +725,9 @@ async fn a_video_edited_from_its_media_start_and_moved_to_0_is_encoded_at_0() {
     let duration = u32::try_from(edit.segment_duration).unwrap();
     let media_time = i32::try_from(edit.media_time).unwrap();
     let delayed = dir.path().join("audio-delayed.mp4");
-    let edits = [(200, -1), (duration, media_time)];
+    // 200 ms in the movie's ticks, which ffmpeg counts by the tracks'
+    // timescales
+    let edits = [(movie.timescale / 5, -1), (duration, media_time)];
     fs::write(&delayed, with_track_edits(&bytes, 1, &edits)).unwrap();
     let probe = probe::probe_with(&tools, &delayed).await.unwrap();
     assert_eq!(probe.container.start_secs, Some(0.0));
