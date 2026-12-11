@@ -11,6 +11,8 @@ mod licences;
 mod theme;
 mod track_details;
 mod widgets;
+#[cfg(windows)]
+mod windows_drop;
 mod workbench;
 
 use std::borrow::Cow;

@@ -161,6 +161,7 @@ pub enum Message {
     /// Take the file off the rail; refused while its job runs
     Remove(FileId),
     PaneResized(pane_grid::ResizeEvent),
+    WindowOpened(window::Id, f32),
     WindowResized(f32),
     Workbench(workbench::Message),
     Jobs(jobs::Message),
@@ -287,7 +288,7 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let events = event::listen_with(|event, status, _window| match event {
+        let events = event::listen_with(|event, status, window| match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
@@ -306,9 +307,10 @@ impl App {
             Event::Window(window::Event::FileHovered(_)) => Some(Message::DragOver(true)),
             Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DragOver(false)),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
-            Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
-                Some(Message::WindowResized(size.width))
+            Event::Window(window::Event::Opened { size, .. }) => {
+                Some(Message::WindowOpened(window, size.width))
             }
+            Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size.width)),
             Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
             Event::Window(window::Event::Focused) => Some(Message::Focused),
             _ => None,

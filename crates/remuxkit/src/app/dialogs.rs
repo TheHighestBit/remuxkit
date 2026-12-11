@@ -82,7 +82,7 @@ pub(super) fn pick_hdr_file(
         .set_parent(parent)
         .pick_file();
 
-    async move { picked.await.map(|h| h.path().to_owned()) }
+    async move { picked.await.map(picked_path) }
 }
 
 /// The dialog of the CHAPTERS `+`, owned by `parent`
@@ -96,7 +96,7 @@ pub(super) fn pick_chapter_file(
         .set_parent(parent)
         .pick_file();
 
-    async move { picked.await.map(|h| h.path().to_owned()) }
+    async move { picked.await.map(picked_path) }
 }
 
 /// The picked files' paths; none when the dialog was cancelled
@@ -105,8 +105,14 @@ async fn paths(picked: impl Future<Output = Option<Vec<FileHandle>>>) -> Vec<Pat
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|h| h.path().to_owned())
+        .map(picked_path)
         .collect()
+}
+
+/// A dialog on Windows gives a path of more than 260 characters behind
+/// `\\?\`
+fn picked_path(picked: FileHandle) -> PathBuf {
+    files::without_verbatim_prefix(picked.path().to_owned())
 }
 
 /// The save dialog for a job's output path, owned by `parent` and
@@ -161,5 +167,5 @@ fn save_as(
     }
 
     let picked = dialog.save_file();
-    async move { picked.await.map(|h| h.path().to_owned()) }
+    async move { picked.await.map(picked_path) }
 }

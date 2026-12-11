@@ -151,6 +151,11 @@ impl App {
                 self.clamp_panes();
                 Task::none()
             }
+            Message::WindowOpened(id, width) => {
+                self.width = width;
+                self.clamp_panes();
+                file_drags(id)
+            }
             Message::WindowResized(width) => {
                 self.width = width;
                 self.clamp_panes();
@@ -1011,6 +1016,7 @@ impl App {
     pub(super) fn open_all(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
         let (dirs, files): (Vec<_>, Vec<_>) = paths
             .into_iter()
+            .map(files::without_verbatim_prefix)
             .map(|p| std::path::absolute(&p).unwrap_or(p))
             .partition(|p| p.is_dir());
 
@@ -1214,6 +1220,31 @@ async fn read_hdr_file(
 /// Walk `dirs` on a blocking thread, streaming each directory's videos as
 /// they are found. Dropping the stream (e.g. the app exiting) ends the
 /// walk at the next directory
+/// The drags of files at the window `id`, from this crate's own drop
+/// target. It also reads a dropped path of more than 260 characters, which
+/// winit's target on Windows does not
+#[cfg(windows)]
+fn file_drags(id: window::Id) -> Task<Message> {
+    use crate::windows_drop::{FileDrag, replace_drop_target};
+
+    let (drags, received) = iced::futures::channel::mpsc::unbounded();
+    let replaced = window::run(id, move |window| replace_drop_target(window, drags));
+    let messages = Task::run(received, |drag| match drag {
+        FileDrag::Over => Message::DragOver(true),
+        FileDrag::Left => Message::DragOver(false),
+        FileDrag::Dropped(path) => Message::FileDropped(path),
+    });
+
+    Task::batch([replaced.discard(), messages])
+}
+
+/// winit's drop target reads every path on Linux and macOS, and its
+/// events come with the window's others
+#[cfg(not(windows))]
+fn file_drags(_: window::Id) -> Task<Message> {
+    Task::none()
+}
+
 fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {

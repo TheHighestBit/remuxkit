@@ -445,6 +445,43 @@ pub fn default_output(input: &Path) -> PathBuf {
     input.with_file_name(format!("{stem}.remux.mkv"))
 }
 
+/// `path` without a leading `\\?\`, where Windows reads the rest as the
+/// same file. A file dialog gives a path of more than 260 characters
+/// with that prefix. The prefix stays before a name Windows would read
+/// as another, like one that ends in a dot. Another system's path is left
+/// as it is
+pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::path::{Component, Prefix};
+
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return path;
+        };
+        let mut plain = match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => OsString::from(format!("{}:", char::from(letter))),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut start = OsString::from(r"\\");
+                start.push(server);
+                start.push(r"\");
+                start.push(share);
+                start
+            }
+            _ => return path,
+        };
+        plain.push(components.as_path());
+
+        let read_as_written =
+            std::path::absolute(&plain).is_ok_and(|read| read.as_os_str() == plain.as_os_str());
+        if read_as_written { plain.into() } else { path }
+    }
+
+    #[cfg(not(windows))]
+    path
+}
+
 /// The error and its causes on one line
 pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     let mut out = error.to_string();
@@ -677,6 +714,43 @@ mod tests {
             assert!(!offered.contains(&refused), "{refused}");
         }
         assert!(!is_video(Path::new("a.wmv")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_path_from_a_file_dialog_loses_its_prefix() {
+        let plain = |path: &str| without_verbatim_prefix(path.into());
+
+        assert_eq!(plain(r"\\?\D:\films\a.mkv"), Path::new(r"D:\films\a.mkv"));
+        assert_eq!(
+            plain(r"\\?\UNC\nas\films\a.mkv"),
+            Path::new(r"\\nas\films\a.mkv"),
+            "a share keeps its server and its name"
+        );
+
+        let long = format!(r"D:\{}\{}.mkv", "a".repeat(200), "b".repeat(200));
+        assert_eq!(plain(&format!(r"\\?\{long}")), Path::new(&long));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_windows_would_read_as_another_keeps_its_prefix() {
+        for kept in [
+            r"\\?\D:\films\a.mkv.",
+            r"\\?\D:\films\a ",
+            r"\\?\D:\films\..\a.mkv",
+            r"\\?\D:\films\nul",
+            r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\a.mkv",
+        ] {
+            assert_eq!(without_verbatim_prefix(kept.into()), Path::new(kept));
+        }
+    }
+
+    #[test]
+    fn a_path_without_the_prefix_is_left_as_it_is() {
+        for path in ["film.mkv", "films/a.mkv", r"D:\films\a.mkv"] {
+            assert_eq!(without_verbatim_prefix(path.into()), Path::new(path));
+        }
     }
 
     #[test]
