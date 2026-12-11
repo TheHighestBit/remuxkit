@@ -11,6 +11,12 @@ use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 /// The version of the linked ffmpeg, such as `9.1`
 pub const FFMPEG_VERSION: &str = env!("REMUXKIT_FFMPEG_VERSION");
 
+/// ffmpeg, the encoders linked beside it and the crates that write Dolby
+/// Vision and HDR10+ metadata. Each comes with its version, as
+/// `("x265", "4.3")`. ffmpeg is first
+pub const LIBRARY_VERSIONS: &[(&str, &str)] =
+    include!(concat!(env!("OUT_DIR"), "/library_versions.rs"));
+
 /// The notices of remuxkit's binaries. The licence the binaries are
 /// conveyed under comes first. The licences and notices of what they link
 /// and embed follow
@@ -180,6 +186,17 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let expected = format!("ffprobe version {FFMPEG_VERSION} ");
         assert!(stdout.starts_with(&expected), "{stdout}");
+    }
+
+    #[test]
+    fn library_versions_start_with_the_linked_ffmpeg() {
+        assert_eq!(LIBRARY_VERSIONS[0], ("ffmpeg", FFMPEG_VERSION));
+        for (name, version) in LIBRARY_VERSIONS {
+            let numbers = version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+            assert!(numbers, "{name} {version}");
+        }
     }
 
     /// The crates' part is there only after ci/notices/crates.sh has run

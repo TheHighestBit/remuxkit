@@ -162,7 +162,7 @@ pub fn view<'a>(
 /// The pane without a job to show
 fn nothing_to_run<'a>() -> Element<'a, Message> {
     container(
-        text("nothing to run")
+        text("Nothing to run")
             .size(theme::text::SMALL)
             .style(theme::text::dim),
     )

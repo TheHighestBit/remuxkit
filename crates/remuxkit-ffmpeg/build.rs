@@ -26,6 +26,7 @@ fn main() {
     let ffmpeg_version =
         pin_value(&pins, "ffmpeg").unwrap_or_else(|| fail("ci/ffmpeg/pins.txt pins no ffmpeg"));
     println!("cargo:rustc-env=REMUXKIT_FFMPEG_VERSION={ffmpeg_version}");
+    write_library_versions(&pins, &watched_text(&repo.join("Cargo.lock")));
 
     let bundles_path = repo.join("ci").join("ffmpeg").join("bundles.txt");
     println!("cargo:rerun-if-changed={}", bundles_path.display());
@@ -166,6 +167,59 @@ fn pin_value<'a>(pins: &'a str, name: &str) -> Option<&'a str> {
             None
         }
     })
+}
+
+/// Writes library_versions.rs to OUT_DIR. lib.rs includes the file as
+/// `LIBRARY_VERSIONS`. Every platform's bundle holds the three libraries
+/// named beside ffmpeg. The source check in `main` refuses a bundle built
+/// from other pins. So a pinned version is the linked one
+fn write_library_versions(pins: &str, lock: &str) {
+    let pinned = |name: &str| {
+        pin_value(pins, name).unwrap_or_else(|| fail(format!("ci/ffmpeg/pins.txt pins no {name}")))
+    };
+    // The pin's version carries the fork's name, as `4.3.1-hdr`
+    let svt_av1_hdr = pinned("svt-av1").strip_suffix("-hdr").unwrap_or_else(|| {
+        fail("The svt-av1 that ci/ffmpeg/pins.txt pins is not SVT-AV1-HDR, which build.rs names")
+    });
+    let locked = |name: &str| {
+        locked_version(lock, name)
+            .unwrap_or_else(|| fail(format!("Cargo.lock does not hold one version of {name}")))
+    };
+    let versions = [
+        ("ffmpeg", pinned("ffmpeg")),
+        ("x265", pinned("x265")),
+        ("SVT-AV1-HDR", svt_av1_hdr),
+        ("libopus", pinned("opus")),
+        ("dolby_vision", locked("dolby_vision")),
+        ("hdr10plus", locked("hdr10plus")),
+    ];
+
+    let rows: String = (versions.iter())
+        .map(|(name, version)| format!("    ({name:?}, {version:?}),\n"))
+        .collect();
+    let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
+    let path = Path::new(&out_dir).join("library_versions.rs");
+    fs::write(&path, format!("&[\n{rows}]\n"))
+        .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+}
+
+/// The version of the package `name` in Cargo.lock. `None` when the lock
+/// holds no such package, or holds it in more than one version
+fn locked_version<'a>(lock: &'a str, name: &str) -> Option<&'a str> {
+    let name_line = format!("name = \"{name}\"");
+    let mut lines = lock.lines();
+    let mut versions = Vec::new();
+    while let Some(line) = lines.next() {
+        if line == name_line {
+            let version = lines.next()?.strip_prefix("version = \"")?;
+            versions.push(version.strip_suffix('"')?);
+        }
+    }
+
+    match versions[..] {
+        [version] => Some(version),
+        _ => None,
+    }
 }
 
 /// The value of the manifest's `key=value` line

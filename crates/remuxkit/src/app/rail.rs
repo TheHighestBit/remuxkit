@@ -1,3 +1,5 @@
+use std::iter;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Center, Fill};
@@ -141,9 +143,10 @@ impl App {
         container(row).id(rail_row_id(file.id)).into()
     }
 
-    /// Under a hairline at the rail's foot: the tools, a spinner while they
-    /// are checked, and why they cannot be used. Under them, `keybinds` and
-    /// `licences` open their pages
+    /// Under a hairline at the rail's foot: remuxkit and the libraries with
+    /// their versions, a spinner while the tools are checked, and why the
+    /// tools cannot be used. Under them, `keybinds` and `licences` open
+    /// their pages
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = |s: &str| {
             widgets::selectable_mono(s.to_owned())
@@ -156,10 +159,7 @@ impl App {
                 .spacing(6)
                 .align_y(Center)
                 .into(),
-            Some(Ok(())) => {
-                let version = remuxkit_ffmpeg::FFMPEG_VERSION;
-                line(&format!("ffmpeg {version} (built-in)")).into()
-            }
+            Some(Ok(())) => line(&version_lines()).into(),
             Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
         };
         let page = |label, message| {
@@ -226,6 +226,18 @@ pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) 
         }
         JobState::Failed { .. } => ("failed".to_owned(), theme::text::danger),
     }
+}
+
+/// A line for remuxkit and one for each library, as `x265  4.3`, with the
+/// versions in one column
+fn version_lines() -> String {
+    let remuxkit = ("remuxkit", env!("CARGO_PKG_VERSION"));
+    let versions = || iter::once(&remuxkit).chain(remuxkit_ffmpeg::LIBRARY_VERSIONS);
+    let name_width = versions().map(|(name, _)| name.len());
+    let name_width = name_width.max().unwrap_or(0);
+    let lines = versions().map(|(name, version)| format!("{name:<name_width$}  {version}"));
+
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// "8 tracks · 3:08:36 · 31.9 GiB", with whatever the probe knew
