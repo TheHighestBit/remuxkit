@@ -1,9 +1,8 @@
 # 1.0 blockers
-- Chapter editing.
-- Bump ffmpeg to 9.1 and svt-av1-hdr to 4.3.1.
 - Create an "expert" mode encoder options editor.
 - Go over user facing strings.
 - Clean up CI pipeline.
+- Full test runs on all platforms and HW encoders.
 
 # Building from source
 
