@@ -110,9 +110,9 @@ async fn paths(picked: impl Future<Output = Option<Vec<FileHandle>>>) -> Vec<Pat
 }
 
 /// A dialog on Windows gives a path of more than 260 characters behind
-/// `\\?\`
+/// `\\?\` or under short names
 fn picked_path(picked: FileHandle) -> PathBuf {
-    files::without_verbatim_prefix(picked.path().to_owned())
+    files::under_own_names(picked.path().to_owned())
 }
 
 /// The save dialog for a job's output path, owned by `parent` and

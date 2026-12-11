@@ -445,6 +445,52 @@ pub fn default_output(input: &Path) -> PathBuf {
     input.with_file_name(format!("{stem}.remux.mkv"))
 }
 
+/// `path` under each file's own name, and without a leading `\\?\`.
+/// Windows gives a program a path of more than 260 characters under short
+/// names like `LONGNA~1.MKV` on a drive that keeps them, and behind `\\?\`
+/// on a drive that keeps none. A file that is not written yet takes its
+/// folder's names. Another system's path is left as it is
+pub fn under_own_names(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    let path = without_short_names(&path).unwrap_or(path);
+
+    without_verbatim_prefix(path)
+}
+
+/// `path` with a file's own name in place of each short name; none where
+/// Windows finds neither the file nor its folder
+#[cfg(windows)]
+fn without_short_names(path: &Path) -> Option<PathBuf> {
+    long_form(path).or_else(|| {
+        let folder = long_form(path.parent()?)?;
+
+        Some(folder.join(path.file_name()?))
+    })
+}
+
+/// The long form Windows gives for the path of a file that is there
+#[cfg(windows)]
+fn long_form(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+    use windows::core::HSTRING;
+
+    let short = HSTRING::from(path);
+    let mut long = vec![0; short.len() + 1];
+    loop {
+        // SAFETY: Windows writes no more than the length of `long`
+        let length = unsafe { GetLongPathNameW(&short, Some(&mut long)) } as usize;
+        match length {
+            0 => return None,
+            // the length Windows asks for counts the closing zero
+            needed if needed >= long.len() => long.resize(needed, 0),
+            written => return Some(OsString::from_wide(&long[..written]).into()),
+        }
+    }
+}
+
 /// `path` without a leading `\\?\`, where Windows reads the rest as the
 /// same file. A file dialog gives a path of more than 260 characters
 /// with that prefix. The prefix stays before a name Windows would read
@@ -751,6 +797,99 @@ mod tests {
         for path in ["film.mkv", "films/a.mkv", r"D:\films\a.mkv"] {
             assert_eq!(without_verbatim_prefix(path.into()), Path::new(path));
         }
+    }
+
+    /// Two folders and a file, whose names make a path of more than 260
+    /// characters
+    #[cfg(windows)]
+    fn long_names() -> PathBuf {
+        let file = format!("{}.mkv", "h".repeat(60));
+
+        ["f".repeat(120), "g".repeat(120), file].iter().collect()
+    }
+
+    #[cfg(windows)]
+    fn written_under(dir: &Path, names: &Path) -> PathBuf {
+        let file = dir.join(names);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"").unwrap();
+
+        file
+    }
+
+    /// `path` under the short names Windows keeps for its files, as a
+    /// program is given a path of more than 260 characters. A drive that
+    /// keeps no short names gives the path as it is
+    #[cfg(windows)]
+    fn under_short_names(path: &Path) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows::core::HSTRING;
+
+        // Windows reads a path of this length behind the prefix alone
+        let long = HSTRING::from(std::fs::canonicalize(path).unwrap().as_path());
+        let mut short = vec![0; long.len() + 1];
+        // SAFETY: Windows writes no more than the length of `short`
+        let written = unsafe { GetShortPathNameW(&long, Some(&mut short)) } as usize;
+        assert!(written > 0 && written < short.len(), "a short path");
+
+        without_verbatim_prefix(OsString::from_wide(&short[..written]).into())
+    }
+
+    #[cfg(windows)]
+    fn has_verbatim_prefix(path: &Path) -> bool {
+        path.as_os_str().to_string_lossy().starts_with(r"\\?\")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_under_short_names_comes_back_under_the_files_own_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = written_under(dir.path(), &long_names());
+
+        let read = under_own_names(under_short_names(&file));
+
+        assert!(read.ends_with(long_names()), "{read:?}");
+        assert!(!has_verbatim_prefix(&read), "{read:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_path_behind_the_prefix_comes_back_plain_under_the_files_own_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = written_under(dir.path(), &long_names());
+        let behind_prefix = std::fs::canonicalize(&file).unwrap();
+        assert!(has_verbatim_prefix(&behind_prefix));
+
+        let read = under_own_names(behind_prefix);
+
+        assert!(read.ends_with(long_names()), "{read:?}");
+        assert!(!has_verbatim_prefix(&read), "{read:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_not_written_yet_takes_its_folders_own_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = written_under(dir.path(), &long_names());
+        let folder = under_short_names(file.parent().unwrap());
+
+        let read = under_own_names(folder.join("new.mkv"));
+
+        assert!(
+            read.ends_with(long_names().with_file_name("new.mkv")),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_path_to_no_file_and_no_folder_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let nowhere = dir.path().join("nowhere").join("FILM~1.MKV");
+
+        assert_eq!(under_own_names(nowhere.clone()), nowhere);
     }
 
     #[test]

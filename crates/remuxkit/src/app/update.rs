@@ -1016,7 +1016,7 @@ impl App {
     pub(super) fn open_all(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
         let (dirs, files): (Vec<_>, Vec<_>) = paths
             .into_iter()
-            .map(files::without_verbatim_prefix)
+            .map(files::under_own_names)
             .map(|p| std::path::absolute(&p).unwrap_or(p))
             .partition(|p| p.is_dir());
 
