@@ -91,7 +91,7 @@ pub(super) fn pick_chapter_file(
 ) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
     let picked = rfd::AsyncFileDialog::new()
         .set_title("Take chapters from")
-        .add_filter("Chapter files", &["xml", "txt"])
+        .add_filter("Chapter files", files::CHAPTER_FILE_EXTENSIONS)
         .add_filter("All files", &["*"])
         .set_parent(parent)
         .pick_file();
@@ -146,7 +146,7 @@ pub(super) fn pick_extract(
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_parent(parent);
-    if let Some(ext) = current.extension().and_then(|e| e.to_str()) {
+    for ext in files::extensions_to_save_as(subject, current) {
         dialog = dialog.add_filter(format!("{} files", ext.to_ascii_uppercase()), &[ext]);
     }
 

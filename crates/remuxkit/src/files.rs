@@ -9,7 +9,9 @@ use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
-use remuxkit_core::spec::{Destination, DolbyVision, RemuxSpec, TrackRef, TrackSelection};
+use remuxkit_core::spec::{
+    Destination, DolbyVision, ExtractRef, RemuxSpec, TrackRef, TrackSelection,
+};
 use remuxkit_core::tools::Tools;
 
 /// The containers of video that a reader of the muxer takes. A folder
@@ -21,6 +23,10 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 /// What the attachments `+` dialog offers: cover art and the fonts
 /// subtitles use
 pub const ATTACHMENT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "ttf", "otf", "ttc"];
+
+/// The two kinds of chapter file: chapter XML, and a text of a time line
+/// and a name line for each chapter
+pub const CHAPTER_FILE_EXTENSIONS: &[&str] = &["xml", "txt"];
 
 pub fn is_video(path: &Path) -> bool {
     has_extension(path, VIDEO_EXTENSIONS)
@@ -53,6 +59,26 @@ pub fn extensions(kind: TrackKind) -> Vec<&'static str> {
         .chain(VIDEO_EXTENSIONS)
         .copied()
         .collect()
+}
+
+/// The kinds of file the save dialog of an extraction offers, by their
+/// extensions, where the extraction goes to `current`. The kind of
+/// `current` is the first. Chapters go to either kind of chapter file, and
+/// any other extraction to the one kind its path names
+pub fn extensions_to_save_as(subject: ExtractRef, current: &Path) -> Vec<String> {
+    let of_subject: &[&str] = match subject {
+        ExtractRef::Chapters => CHAPTER_FILE_EXTENSIONS,
+        _ => &[],
+    };
+    let own = current.extension().and_then(|own| own.to_str());
+    let mut offered: Vec<String> = own.into_iter().map(str::to_owned).collect();
+    for kind in of_subject {
+        if !offered.iter().any(|own| own.eq_ignore_ascii_case(kind)) {
+            offered.push((*kind).to_owned());
+        }
+    }
+
+    offered
 }
 
 /// What the add-files dialog offers: any of it opens as a job, a bare
@@ -728,6 +754,27 @@ mod tests {
             session.plan.errors.is_empty(),
             "got: {:?}",
             session.plan.errors
+        );
+    }
+
+    #[test]
+    fn the_save_dialog_of_chapters_offers_both_kinds_of_chapter_file() {
+        let offered = |subject, path: &str| extensions_to_save_as(subject, Path::new(path));
+
+        assert_eq!(
+            offered(ExtractRef::Chapters, "in.chapters.xml"),
+            ["xml", "txt"]
+        );
+        assert_eq!(
+            offered(ExtractRef::Chapters, "list.txt"),
+            ["txt", "xml"],
+            "the kind the path names is the first"
+        );
+        assert_eq!(offered(ExtractRef::Chapters, "LIST.XML"), ["XML", "txt"]);
+        assert_eq!(
+            offered(ExtractRef::Attachment(1), "cover.jpg"),
+            ["jpg"],
+            "an attachment has the one kind"
         );
     }
 

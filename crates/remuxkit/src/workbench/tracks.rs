@@ -170,6 +170,7 @@ pub(super) fn tracks<'a>(
                 &sources[0],
                 &edits.spec,
                 &context.chapter_files,
+                warnings,
                 state,
                 columns,
             ),

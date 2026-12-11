@@ -11,15 +11,15 @@ use crate::ops::mux;
 use crate::ops::piped_subtitles::{texts_read_as_windows_1252, texts_with_an_irregular_line};
 use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
-use crate::probe::display::format_duration;
+use crate::probe::display::{format_chapter_time, format_duration};
 use crate::probe::{
     ContainerInfo, DvProfile, HdrFormat, IrregularTextLine, LeftOut, MediaInfo, Mp4Refusal,
     SpatialAudio, TrackEncoding, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, RemuxSpec,
-    RpuSource, SpecError, TrackRef, TrackSelection, VideoCodec, VideoIntents, attachment_name,
-    bakes_fel, carries_hdr10plus, carries_rpu, container_refuses_encode,
+    AudioCodec, AudioIntents, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, ListedChapters,
+    RemuxSpec, RpuSource, SpecError, TrackRef, TrackSelection, VideoCodec, VideoIntents,
+    attachment_name, bakes_fel, carries_hdr10plus, carries_rpu, container_refuses_encode,
     encode_carries_dynamic_metadata, fel_expands_brightness, has_dolby_vision, has_hdr10plus,
     ipt_picture, mp4_carry_refusal, unread_hdr10plus_version,
 };
@@ -48,6 +48,14 @@ pub enum Warning {
     /// Input has an attachment that is also being attached to the output
     /// under the same name
     NameClash { id: u64, filename: String },
+    /// A chapter of the output's list of times and names that starts after
+    /// the input ends. `number` is its place in the list, from 1. Both
+    /// times are in nanoseconds
+    ChapterPastEnd {
+        number: usize,
+        start_nanos: u64,
+        end_nanos: u64,
+    },
     /// A lossy audio track encoded to a lossy codec, which lowers its
     /// quality further; `from` is its codec as ffprobe names it
     LossyAgain {
@@ -214,9 +222,10 @@ impl Warning {
             | Warning::Mp4ExtractionDelayed { track, .. }
             | Warning::TextReadAsWindows1252 { track }
             | Warning::IrregularTextLine { track, .. } => Some(*track),
-            Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
-                None
-            }
+            Warning::CoverNaming { .. }
+            | Warning::NameClash { .. }
+            | Warning::ChapterPastEnd { .. }
+            | Warning::NoDefaultAudio => None,
         }
     }
 
@@ -239,8 +248,18 @@ impl Warning {
             | Warning::Mp4ExtractionDelayed { .. }
             | Warning::TextReadAsWindows1252 { .. }
             | Warning::IrregularTextLine { .. }
+            | Warning::ChapterPastEnd { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
+        }
+    }
+
+    /// The chapter the warning is about, by its place in the output's list
+    /// from 1
+    pub fn chapter(&self) -> Option<usize> {
+        match self {
+            Warning::ChapterPastEnd { number, .. } => Some(*number),
+            _ => None,
         }
     }
 
@@ -267,6 +286,10 @@ impl Warning {
             Warning::NameClash { .. } => {
                 "attached again under this name: the output carries both, or one when the files are the same".to_owned()
             }
+            Warning::ChapterPastEnd { end_nanos, .. } => format!(
+                "starts after the input's end at {}",
+                format_chapter_time(*end_nanos)
+            ),
             // both codecs in ffprobe's names
             Warning::LossyAgain { from, to, .. } => format!(
                 "is already lossy {from}: encoding it to {} lowers its quality further",
@@ -370,6 +393,14 @@ impl fmt::Display for Warning {
             Warning::CoverNaming { id, filename } | Warning::NameClash { id, filename } => {
                 write!(f, "attachment #{id} · {filename} {}", self.detail())
             }
+            Warning::ChapterPastEnd {
+                number,
+                start_nanos,
+                ..
+            } => {
+                let start = format_chapter_time(*start_nanos);
+                write!(f, "chapter {number} · {start} {}", self.detail())
+            }
             Warning::LossyAgain { track, .. }
             | Warning::SpatialLost { track, .. }
             | Warning::Downmixed { track, .. }
@@ -415,6 +446,7 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
         out.extend(no_default_audio(spec, probes));
         out.extend(cover_naming(spec, probes));
         out.extend(name_clashes(spec, probes));
+        out.extend(chapters_past_the_end(spec, context));
         out.extend(tracks_kept_encoded(spec, probes));
         out.extend(mp4_tracks_left_out(spec, probes));
         out.extend(texts_read_as_windows_1252(spec, probes));
@@ -422,6 +454,33 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     }
 
     out
+}
+
+/// The chapters of the output's list of times and names that start after
+/// the input ends. Chapters that are no such list are not looked at, and
+/// neither are those of an input that states no length
+fn chapters_past_the_end(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
+    let Some(input) = context.sources.first() else {
+        return Vec::new();
+    };
+    let Some(end_secs) = input.container.duration_secs else {
+        return Vec::new();
+    };
+    let ListedChapters::Plain(chapters) =
+        (spec.chapters).listed_in_output(&input.chapters, &context.chapter_files)
+    else {
+        return Vec::new();
+    };
+    let end_nanos = (end_secs * 1e9).round() as u64;
+
+    (chapters.iter().enumerate())
+        .filter(|(_, (start_nanos, _))| *start_nanos > end_nanos)
+        .map(|(place, (start_nanos, _))| Warning::ChapterPastEnd {
+            number: place + 1,
+            start_nanos: *start_nanos,
+            end_nanos,
+        })
+        .collect()
 }
 
 /// The kept tracks that remuxkit's muxer writes as they are stored, since
@@ -1761,5 +1820,95 @@ mod tests {
         spec.attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(_)));
         assert!(warnings(&spec, &plan_context(&input)).is_empty());
+    }
+
+    /// The warnings of `spec` about its chapters, where the input is `probe`
+    fn of_chapters(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Warning> {
+        let mut found = warnings(spec, &plan_context(probe));
+        found.retain(|warning| warning.chapter().is_some());
+
+        found
+    }
+
+    /// An input of `secs` seconds with three chapters, at 0:00, 1:00 and
+    /// 2:00
+    fn with_three_chapters(secs: f64) -> MediaInfo {
+        let mut probe = info(vec![video(0)]);
+        probe.container.duration_secs = Some(secs);
+        probe.chapters = crate::testing::numbered_chapters(3);
+
+        probe
+    }
+
+    #[test]
+    fn a_chapter_that_starts_after_the_input_ends_is_warned_of() {
+        let probe = with_three_chapters(100.0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+
+        let found = of_chapters(&spec, &probe);
+
+        assert_eq!(
+            found,
+            [Warning::ChapterPastEnd {
+                number: 3,
+                start_nanos: 120_000_000_000,
+                end_nanos: 100_000_000_000,
+            }]
+        );
+        assert_eq!(
+            found[0].to_string(),
+            "chapter 3 · 0:02:00.000 starts after the input's end at 0:01:40.000"
+        );
+        assert_eq!(found[0].track(), None);
+        assert_eq!(found[0].attachment(), None);
+
+        spec.chapters = crate::spec::ChapterPlan::Drop;
+        assert_eq!(of_chapters(&spec, &probe), [], "the output holds none");
+    }
+
+    #[test]
+    fn a_chapter_at_the_inputs_end_is_not_warned_of() {
+        let spec = |probe: &MediaInfo| RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+
+        let ends_at_the_last = with_three_chapters(120.0);
+        assert_eq!(of_chapters(&spec(&ends_at_the_last), &ends_at_the_last), []);
+
+        // a length in seconds that is no whole count of nanoseconds as a
+        // float
+        let mut uneven = with_three_chapters(5591.123);
+        uneven.chapters = crate::probe::SourceChapters::Plain(vec![crate::probe::SourceChapter {
+            uid: Some(1),
+            nanos: 5_591_123_000_000,
+            name: String::new(),
+        }]);
+        assert_eq!(of_chapters(&spec(&uneven), &uneven), []);
+    }
+
+    #[test]
+    fn a_chapter_of_an_edited_list_is_named_by_its_place_in_the_order_of_the_times() {
+        use crate::spec::{ChapterPlan, ChapterRow};
+        let row = |secs| ChapterRow {
+            uid: None,
+            start: std::time::Duration::from_secs(secs),
+            name: String::new(),
+        };
+        let probe = with_three_chapters(100.0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.chapters = ChapterPlan::List(vec![row(150), row(30), row(10), row(101)]);
+
+        let numbers: Vec<_> = (of_chapters(&spec, &probe).iter())
+            .map(Warning::chapter)
+            .collect();
+
+        assert_eq!(numbers, [Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn the_chapters_of_an_input_that_states_no_length_are_not_warned_of() {
+        let mut probe = with_three_chapters(100.0);
+        probe.container.duration_secs = None;
+        let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+
+        assert_eq!(of_chapters(&spec, &probe), []);
     }
 }

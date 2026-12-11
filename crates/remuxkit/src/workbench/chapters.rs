@@ -10,10 +10,11 @@ use remuxkit_core::probe::{MediaInfo, SourceChapters, chapters_in_editions};
 use remuxkit_core::spec::{
     ChapterPlan, EditedRow, ExtractRef, Extraction, ListedChapters, RemuxSpec,
 };
+use remuxkit_core::warnings::Warning;
 
 use super::rows::{
     CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, STRIP_PADDING,
-    extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text,
+    extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text, row_strip,
 };
 use super::tracks::{add_button, group_row, header_action, section_heading};
 use super::{CursorRow, Message, RowField, State};
@@ -51,17 +52,19 @@ pub(super) fn chapters_in_output(info: &MediaInfo, spec: &RemuxSpec, files: &Cha
 /// The chapters the output holds, under their group row. A list of times
 /// and names has a row for each chapter, and takes edits where it is the
 /// input's or the plan's own. Chapters that are more than such a list show
-/// as a count, with their editions in a hint
+/// as a count, with their editions in a hint. A strip under a chapter's row
+/// says what `warnings` hold of it
 pub(super) fn chapters_section<'a>(
     info: &MediaInfo,
     spec: &RemuxSpec,
     files: &ChapterFiles,
+    warnings: &[Warning],
     state: &State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let plan = &spec.chapters;
     if let Some(rows) = plan.rows_to_edit(&info.chapters) {
-        return edited_list(&rows, spec, &info.chapters, state, columns);
+        return edited_list(&rows, spec, &info.chapters, warnings, state, columns);
     }
 
     // chapters that take no edit can still go as a whole
@@ -90,8 +93,9 @@ pub(super) fn chapters_section<'a>(
     let rows = (chapters.iter().zip(times).enumerate()).map(|(place, ((_, name), time))| {
         let time = time_cell(time_text(time, width), None);
         let name = name_text(Some(name.as_str()).filter(|name| !name.is_empty()), true);
+        let strips = warning_strips(warnings, place + 1);
 
-        chapter_row(place + 1, time, name.into(), None, None)
+        chapter_row(place + 1, time, name.into(), None, None, strips)
     });
 
     column([group].into_iter().chain(rows)).into()
@@ -251,6 +255,7 @@ fn edited_list<'a>(
     rows: &[EditedRow],
     spec: &RemuxSpec,
     input: &SourceChapters,
+    warnings: &[Warning],
     state: &State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
@@ -267,12 +272,23 @@ fn edited_list<'a>(
         let remove = Some(Message::RemoveChapter(index));
         let cursor = CursorRow::Chapter(index);
         let ringed = state.cursor_shown && state.cursor.as_ref() == Some(&cursor);
-        let row = chapter_row(place + 1, time, name, remove, Some((cursor.id(), ringed)));
+        let cursor = Some((cursor.id(), ringed));
+        let strips = warning_strips(warnings, place + 1);
+        let row = chapter_row(place + 1, time, name, remove, cursor, strips);
 
         (index, row)
     });
 
     column![group, keyed_column(rows)].into()
+}
+
+/// A strip for each of `warnings` about the chapter at `number` in the
+/// output's list, from 1
+fn warning_strips<'a>(warnings: &[Warning], number: usize) -> Vec<Element<'a, Message>> {
+    (warnings.iter())
+        .filter(|warning| warning.chapter() == Some(number))
+        .map(|warning| row_strip(warning.detail(), |t| t.warning))
+        .collect()
 }
 
 /// How wide the times of a list of `times` are shown: the widest of them,
@@ -370,13 +386,14 @@ fn edited_name<'a>(row: &EditedRow, state: &State) -> Element<'a, Message> {
 /// One chapter: its number in the list, its time and its name. `remove`
 /// is the message of the `×` of a row that can be taken away. `cursor`
 /// holds the id of a row the table's cursor can be on, and whether the
-/// cursor is on it
+/// cursor is on it. `strips` stand under the row
 fn chapter_row<'a>(
     number: usize,
     time: Element<'a, Message>,
     name: Element<'a, Message>,
     remove: Option<Message>,
     cursor: Option<(Id, bool)>,
+    strips: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let number = mono(number.to_string())
         .style(theme::text::color(|t| t.accent))
@@ -407,10 +424,16 @@ fn chapter_row<'a>(
         .width(Fill)
         .padding(ROW_PAD)
         .style(theme::container::kept_row(ringed));
-    let card = match id {
-        Some(id) => card.id(id),
-        None => card,
+    let card: Element<'_, Message> = match id {
+        Some(id) => card.id(id).into(),
+        None => card.into(),
     };
 
-    column![card, widgets::hairline(|t| t.border_subtle)].into()
+    column(
+        [card]
+            .into_iter()
+            .chain(strips)
+            .flat_map(|e| [e, widgets::hairline(|t| t.border_subtle)]),
+    )
+    .into()
 }
