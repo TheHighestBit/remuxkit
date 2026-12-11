@@ -2,7 +2,7 @@
 //! and what the muxer's track, which holds what ffmpeg reads, makes of it:
 //! an event line of another form, a section that mkvmerge finds alone, an
 //! event outside `[Events]`, an event's times, an event read in another
-//! order of fields, and a script of which ffmpeg reads no event. Each read below was measured: the bundle's ffmpeg 8.1.3
+//! order of fields, and a script of which ffmpeg reads no event. Each read below was measured: the bundle's ffmpeg 9.1
 //! (ffprobe's packets) and mkvmerge v100 (its blocks) read a script with
 //! the line
 
@@ -35,7 +35,7 @@ const NOT_READ_BY_FFMPEG: Option<IrregularLine> = Some(IrregularLine::EventNotRe
 
 const STARTS_BEFORE_0: Option<IrregularLine> = Some(IrregularLine::EventStartsBefore0);
 
-const ENDS_BEFORE_IT_STARTS: Option<IrregularLine> = Some(IrregularLine::EventEndsBeforeItStarts);
+const LASTS_NO_TIME: Option<IrregularLine> = Some(IrregularLine::EventLastsNoTime);
 
 const OUTSIDE: IrregularLine = IrregularLine::EventOutsideTheEvents;
 
@@ -65,17 +65,17 @@ const fn read(start: i64, end: i64) -> EventTimes {
 
 /// Each Start and End of an event, with the times in centiseconds that
 /// ffmpeg reads of the event and the times mkvmerge reads of it [measured:
-/// ffmpeg 8.1.3, mkvmerge v100]. `None` for ffmpeg where it keeps the line
-/// in the script's header. `None` for mkvmerge where it leaves the event
-/// out with a warning: a time that does not read, a time before 0, or an
-/// End before the Start. ffmpeg 8.1.3 on Windows scans a number past an
-/// `int` as the number less 2^32.
+/// ffmpeg 9.1, mkvmerge v100]. `None` for ffmpeg where it keeps the line
+/// in the script's header: a time that does not read, or an End at or
+/// before the Start. `None` for mkvmerge where it leaves the event out with
+/// a warning: a time that does not read, a time before 0, or an End before
+/// the Start. ffmpeg 9.1 on Windows scans a number past an `int` as the
+/// number less 2^32.
 ///
 /// The last column is what the muxer's track makes of the event: left out
 /// where ffmpeg does not read it, written at ffmpeg's times where mkvmerge
-/// does not read them, left out where it starts before 0, and kept until
-/// the third event where it ends before it starts. A number past an `int`
-/// is found on its own (`a_time_past_an_int_is_found`)
+/// does not read them, and left out where it starts before 0. A number past
+/// an `int` is found on its own (`a_time_past_an_int_is_found`)
 #[rustfmt::skip]
 const TIMES: [(&str, &str, EventTimes, EventTimes, Option<IrregularLine>); 21] = [
     ("0:00:03.00",         "0:00:04.50",         read(300, 450),           read(300, 450),       None),
@@ -93,8 +93,8 @@ const TIMES: [(&str, &str, EventTimes, EventTimes, Option<IrregularLine>); 21] =
     (" 0:00:03.00",        "0:00:04.50",         read(300, 450),           None,                 READ_BY_FFMPEG_ALONE),
     ("0:00:03.00 ",        "0:00:04.50",         None,                     None,                 NOT_READ_BY_FFMPEG),
     ("0: 00:03.00",        "0:00:04.50",         read(300, 450),           None,                 READ_BY_FFMPEG_ALONE),
-    ("0:00:03.00",         "0:00:03.00",         read(300, 300),           read(300, 300),       None),
-    ("0:00:04.50",         "0:00:03.00",         read(450, 300),           None,                 ENDS_BEFORE_IT_STARTS),
+    ("0:00:03.00",         "0:00:03.00",         None,                     read(300, 300),       LASTS_NO_TIME),
+    ("0:00:04.50",         "0:00:03.00",         None,                     None,                 LASTS_NO_TIME),
     ("x",                  "0:00:04.50",         None,                     None,                 NOT_READ_BY_FFMPEG),
     ("",                   "0:00:04.50",         None,                     None,                 NOT_READ_BY_FFMPEG),
     ("0:75:03.00",         "0:75:04.50",         read(450_300, 450_450),   read(450_300, 450_450), None),
@@ -102,11 +102,12 @@ const TIMES: [(&str, &str, EventTimes, EventTimes, Option<IrregularLine>); 21] =
                                                                            read(300_000_000_000, 300_000_000_100), None),
 ];
 
-/// An event whose times both read alike, and that mkvmerge keeps, is read
-/// alike. An End equal to the Start is kept by both. Every other event
-/// comes out as ffmpeg reads it: ffmpeg keeps the line of an event it does
-/// not read in the script's header, and keeps an event that mkvmerge leaves
-/// out
+/// An event whose times both read alike, and that both keep, is read alike.
+/// Every other event comes out as ffmpeg reads it. ffmpeg keeps the line of
+/// an event it does not read in the script's header: one whose times do not
+/// read, and one whose End lies at or before its Start. mkvmerge writes an
+/// event whose End equals its Start. ffmpeg keeps an event that mkvmerge
+/// leaves out for its times' form or its Start before 0
 #[test]
 fn an_event_whose_times_the_readers_read_otherwise_comes_out_as_ffmpeg_reads_it() {
     for (start, end, _, _, outcome) in TIMES {
@@ -146,7 +147,7 @@ fn an_event_that_ffmpeg_does_not_read_for_its_layer_or_its_end_is_left_out() {
 }
 
 /// Each line, whether ffmpeg reads it as an event, whether mkvmerge does
-/// [measured: ffmpeg 8.1.3, mkvmerge v100], and what the muxer's track
+/// [measured: ffmpeg 9.1, mkvmerge v100], and what the muxer's track
 /// makes of it. Each reader keeps a line that is no event in the header
 #[rustfmt::skip]
 const EVENT_LINES: [(&str, bool, bool, Option<IrregularLine>); 10] = [
@@ -182,7 +183,7 @@ fn a_dialogue_line_that_one_reader_reads_as_an_event_alone_comes_out_as_ffmpeg_r
 type SectionLine = (&'static str, bool, Option<(&'static str, IrregularLine)>);
 
 /// Scripts whose second event follows a line, whether mkvmerge reads that
-/// event, where ffmpeg reads both events [measured: ffmpeg 8.1.3, mkvmerge
+/// event, where ffmpeg reads both events [measured: ffmpeg 9.1, mkvmerge
 /// v100], and what the probe finds: the line, or the second event. mkvmerge
 /// reads `[Events]` and the other five sections it knows after blanks, a
 /// vertical tab and a form feed among them, with blanks between a name's
@@ -271,27 +272,18 @@ fn an_event_outside_the_events_or_ahead_of_their_format_line_is_found() {
     assert_eq!(found_in(&plain), None);
 }
 
-/// ffmpeg orders events by their starts, and gives one that ends before it
-/// starts the time until the next one starts. It gives none to such an
-/// event that no event starts after (`ff_subtitles_queue_finalize`,
-/// `libavformat/subtitles.c`), and the muxer writes it with no length
-/// [measured]
+/// ffmpeg reads no event of a line whose End lies at or before its Start
+/// (`read_dialogue`, `libavformat/assdec.c`). Such a line that mkvmerge
+/// reads as no event either is read alike: one with a tab after
+/// `Dialogue:`, and one after `[Fonts]` [measured]
 #[test]
-fn an_event_that_ends_before_it_starts_and_that_no_event_starts_after_has_no_length() {
-    let last = "Dialogue: 0,0:00:09.00,0:00:08.50,Default,,0,0,0,,last";
-    let script = [HEAD, EVENTS, FORMAT, FIRST, SECOND, last, "\r\n"].concat();
-    let line = &script[script.find(last).unwrap()..];
-    let no_length = IrregularLine::LastEventEndsBeforeItStarts;
-    assert_eq!(found_in(&script), Some((line, no_length)));
+fn a_line_that_lasts_no_time_and_that_mkvmerge_reads_as_no_event_is_read_alike() {
+    let tab = "Dialogue:\t0,0:00:03.00,0:00:02.50,Default,,0,0,0,,second";
+    assert_eq!(found_in(&with_second_event(tab)), None);
 
-    // a later event of the same start follows it
-    let same_start = "Dialogue: 0,0:00:09.00,0:00:09.50,Default,,0,0,0,,after";
-    let script = [
-        HEAD, EVENTS, FORMAT, FIRST, last, "\r\n", same_start, "\r\n",
-    ]
-    .concat();
-    let line = &script[script.find(last).unwrap()..];
-    assert_eq!(found_in(&script), Some((line, no_length)));
+    let no_length = "Dialogue: 0,0:00:03.00,0:00:03.00,Default,,0,0,0,,second\r\n";
+    let after_fonts = [HEAD, EVENTS, FORMAT, FIRST, "\r\n[Fonts]\r\n", no_length].concat();
+    assert_eq!(found_in(&after_fonts), None);
 }
 
 /// ffmpeg reads every event's fields in ASS's order. An event that the copy
@@ -325,6 +317,10 @@ fn an_event_that_ffmpeg_reads_in_another_order_than_its_format_line_is_found() {
     // a Format line in ASS's order ahead of the event
     let ordered = [HEAD, EVENTS, FORMAT, FIRST, tab, "\r\n"].concat();
     assert_eq!(ssa_event_fields_exchanged(ordered.as_bytes()), None);
+    // ffmpeg reads no event of a line that ends where it starts
+    let no_length = tab.replace("0:00:04.00", "0:00:03.00");
+    let unread = [HEAD, EVENTS, SWAPPED, FIRST, &no_length, "\r\n"].concat();
+    assert_eq!(ssa_event_fields_exchanged(unread.as_bytes()), None);
     // no Format line of events ahead of the event
     let in_script_info = ["[Script Info]\r\n", FIRST, "\r\n", EVENTS, SWAPPED, SECOND].concat();
     assert_eq!(ssa_event_fields_exchanged(in_script_info.as_bytes()), None);
@@ -382,10 +378,22 @@ fn a_script_whose_every_event_starts_before_0_writes_nothing() {
 
     let one_written = [HEAD, EVENTS, FORMAT, early, earlier, SECOND].concat();
     assert_eq!(ssa_nothing_written(one_written.as_bytes()), None);
-    // an event that ends before it starts is written with no length
-    let no_length = "Dialogue: 0,0:00:05.00,0:00:04.00,Default,,0,0,0,,x\r\n";
-    let script = [HEAD, EVENTS, FORMAT, no_length].concat();
-    assert_eq!(ssa_nothing_written(script.as_bytes()), None);
+}
+
+/// ffmpeg reads no event that ends where or before it starts. A script
+/// whose every event does writes nothing, and its first event is named. One
+/// event that lasts is written
+#[test]
+fn a_script_whose_every_event_lasts_no_time_writes_nothing() {
+    let backwards = "Dialogue: 0,0:00:05.00,0:00:04.00,Default,,0,0,0,,backwards\r\n";
+    let no_length = "Dialogue: 0,0:00:07.00,0:00:07.00,Default,,0,0,0,,no length\r\n";
+    let script = [HEAD, EVENTS, FORMAT, backwards, no_length].concat();
+    let no_time = WhyNothingIsWritten::EachLastsNoTime;
+    let found = ssa_nothing_written(script.as_bytes());
+    assert_eq!(found, Some((script.find(backwards).unwrap(), no_time)));
+
+    let one_written = [HEAD, EVENTS, FORMAT, backwards, no_length, SECOND].concat();
+    assert_eq!(ssa_nothing_written(one_written.as_bytes()), None);
 }
 
 /// An event at 0 is written. So is a script whose every event starts there

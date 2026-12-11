@@ -115,22 +115,19 @@ fn blocks_of(file: &[u8]) -> (Vec<Block>, u64, u64) {
     (blocks, number, timestamp_scale)
 }
 
-/// Writes `to`, a Matroska file of the Tracks of the file `file` and of
-/// `blocks` of its track `number`, at ticks of `timestamp_scale`
-/// nanoseconds. Each block is the SimpleBlock of a cluster of its own, at
-/// its time. A block's data is the frame after its flags, its lacing
-/// included. The BlockDuration, the DiscardPadding and the BlockAdditions
-/// of a BlockGroup of `file` are not written
-fn write_blocks(to: &Path, file: &[u8], number: u64, timestamp_scale: u64, blocks: &[Block]) {
+/// Writes `to`, a Matroska file of `tracks` and of `blocks` of its track
+/// `number`, at ticks of `timestamp_scale` nanoseconds. Each block is the
+/// SimpleBlock of a cluster of its own, at its time. A block's data is the
+/// frame after its flags, its lacing included. A BlockDuration, a
+/// DiscardPadding and the BlockAdditions of the file the blocks are from
+/// are not written
+fn write_blocks(to: &Path, tracks: Element, number: u64, timestamp_scale: u64, blocks: &[Block]) {
     let info = vec![
         Element::uint(id::TIMESTAMP_SCALE, timestamp_scale),
         Element::Data(id::MUXING_APP, b"test".to_vec()),
         Element::Data(id::WRITING_APP, b"test".to_vec()),
     ];
-    let mut written = vec![
-        Element::Master(id::INFO, info),
-        Element::Data(id::TRACKS, tracks_of(file).to_vec()),
-    ];
+    let mut written = vec![Element::Master(id::INFO, info), tracks];
     for (time, flags, frame) in blocks {
         let simple = Element::Data(id::SIMPLE_BLOCK, block(number, 0, *flags, frame));
         written.push(cluster(*time, vec![simple]));
@@ -160,14 +157,15 @@ pub fn with_frames_on_their_rate(
         blocks[at].0 = ((nanos + tick / 2) / tick) as u64;
     }
 
-    write_blocks(to, &file, number, timestamp_scale, &blocks);
+    write_blocks(to, tracks(&file), number, timestamp_scale, &blocks);
 }
 
 /// Writes `to`, the Matroska file `from` of one track whose frames are
 /// laced, `per_lace` frames to a SimpleBlock in Xiph lacing (RFC 9559,
 /// 10.3.2). The last lace holds the frames left. A lace lies at the time of
 /// its first frame, in a cluster of its own, and states no length. The
-/// track's entry and the file's TimestampScale are `from`'s
+/// track's entry is `from`'s without its DefaultDuration, so it states no
+/// frame's length either. The file's TimestampScale is `from`'s
 // TODO: a file as mkvmerge writes sound alone: ticks of a sample's length,
 // and a last lace with a DiscardPadding
 pub fn with_frames_xiph_laced(from: &Path, to: &Path, per_lace: usize) {
@@ -188,8 +186,9 @@ pub fn with_frames_xiph_laced(from: &Path, to: &Path, per_lace: usize) {
             (lace[0].0, 0x82, laced)
         })
         .collect();
+    let tracks = tracks_without_default_durations(&file);
 
-    write_blocks(to, &file, number, timestamp_scale, &laces);
+    write_blocks(to, tracks, number, timestamp_scale, &laces);
 }
 
 /// Writes `to`, the Matroska file `from` of one track from its block at
@@ -200,7 +199,30 @@ pub fn with_blocks_from(from: &Path, to: &Path, first: usize) {
     let file = std::fs::read(from).unwrap();
     let (blocks, number, timestamp_scale) = blocks_of(&file);
 
-    write_blocks(to, &file, number, timestamp_scale, &blocks[first..]);
+    write_blocks(to, tracks(&file), number, timestamp_scale, &blocks[first..]);
+}
+
+/// The Tracks of the Matroska file `file`, as they are
+fn tracks(file: &[u8]) -> Element {
+    Element::Data(id::TRACKS, tracks_of(file).to_vec())
+}
+
+/// The Tracks of the Matroska file `file`, each entry without its
+/// DefaultDuration
+fn tracks_without_default_durations(file: &[u8]) -> Element {
+    let entries = children(tracks_of(file)).unwrap();
+    let entries = entries.iter().filter_map(|entry| {
+        if entry.header.id != id::TRACK_ENTRY {
+            return kept(entry);
+        }
+
+        let mut fields = as_data(entry.data);
+        fields.retain(|field| field.id() != id::DEFAULT_DURATION);
+
+        Some(Element::Master(id::TRACK_ENTRY, fields))
+    });
+
+    Element::Master(id::TRACKS, entries.collect())
 }
 
 /// The data of the Tracks of the Matroska file `file`

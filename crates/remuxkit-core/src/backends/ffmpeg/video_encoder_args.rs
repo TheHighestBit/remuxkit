@@ -4,7 +4,7 @@ use hevc_parser::hevc::NAL_UNSPEC62;
 
 use super::encode_args::{av1_siting, encode_siting, h265_siting};
 use crate::gpu_stream::{UNSPECIFIED_COLOUR, UnspecifiedColour};
-use crate::probe::VideoTrack;
+use crate::probe::{Rational, VideoTrack};
 use crate::spec::{CodecEncoder, VideoCodec, VideoEncode, VideoEncoder};
 use crate::static_hdr10::{
     CHROMATICITY_STEPS_PER_UNIT, LUMINANCE_STEPS_PER_NIT, MasteringDisplay, StaticHdr10, in_steps,
@@ -315,10 +315,17 @@ pub(super) fn gpu_frame_filters(encoder: VideoEncoder, ten_bit: bool) -> Vec<Str
 /// stream. NVENC, AMF, Quick Sync and VideoToolbox write no siting of their
 /// own. `hevc_metadata` writes the siting and the unspecified values into
 /// a GPU encode's parameter sets. The pass writes AMF's. `av1_metadata`
-/// writes them into a GPU encode's AV1 sequence headers
+/// writes them into a GPU encode's AV1 sequence headers.
+///
+/// `given_frame_rate` is the frame rate the run gives the frames it
+/// encodes. A bake gives its raw frames one. VideoToolbox's HEVC stream
+/// states no frame rate. `hevc_metadata` writes the given rate into its
+/// parameter sets. An encode that reads a file gives none. Its Matroska
+/// file states the track's frame rate
 pub(super) fn stream_metadata_args(
     encode: VideoEncode,
     source: &VideoTrack,
+    given_frame_rate: Option<Rational>,
     n: usize,
 ) -> Vec<String> {
     let mut args = Vec::new();
@@ -352,6 +359,16 @@ pub(super) fn stream_metadata_args(
         .filter(|&(_, unspecified)| unspecified)
         .map(|(field, _)| format!("{field}={UNSPECIFIED_COLOUR}"));
     fields.extend(unspecified_fields);
+
+    // VideoToolbox writes no timing into its VPS or its SPS [measured: M3].
+    // A reader of the bare stream would take it for 25 frames a second
+    // TODO: Quick Sync's and VAAPI's HEVC, once a bake is tried on them
+    if encoder == VideoEncoder::VideoToolbox
+        && encode.codec == VideoCodec::Hevc
+        && let Some(rate) = given_frame_rate
+    {
+        fields.push(format!("tick_rate={rate}"));
+    }
 
     // AMF's stream does not go through `hevc_metadata`
     let goes_through_filter = match encode.codec {
@@ -445,7 +462,7 @@ pub(super) fn encodes_10_bits(source: &VideoTrack) -> bool {
 mod tests {
     use super::super::encode_args::tests::uhd_picture;
     use super::*;
-    use crate::probe::{BitstreamInfo, ColorInfo, MasteringPrimaries, Rational};
+    use crate::probe::{BitstreamInfo, ColorInfo, MasteringPrimaries};
     use crate::spec::{NvencPreset, Preset, ScaleToFit, X265Preset};
     use crate::static_hdr10::tests::P3_1000_HDR10;
 
@@ -620,7 +637,7 @@ mod tests {
     #[test]
     fn an_encode_writes_the_sources_siting_and_a_gpu_encode_its_undeclared_colour() {
         let args = |encoder, source: &VideoTrack, n| {
-            stream_metadata_args(hevc_encode(encoder, 22, None), source, n)
+            stream_metadata_args(hevc_encode(encoder, 22, None), source, None, n)
         };
         let topleft = declared_picture(Some("topleft"));
         assert_eq!(
@@ -706,7 +723,7 @@ mod tests {
     #[test]
     fn a_gpu_encode_of_av1_writes_its_siting_and_undeclared_colour_through_av1_metadata() {
         let args = |encoder, source: &VideoTrack| {
-            stream_metadata_args(av1_encode(encoder, 18, None), source, 0)
+            stream_metadata_args(av1_encode(encoder, 18, None), source, None, 0)
         };
         let qsv = VideoEncoder::Qsv;
         assert_eq!(
@@ -762,7 +779,7 @@ mod tests {
     fn videotoolboxs_own_rpus_are_taken_out_of_its_stream() {
         let encode = hevc_encode(VideoEncoder::VideoToolbox, 70, None);
         assert_eq!(
-            stream_metadata_args(encode, &declared_picture(Some("topleft")), 0),
+            stream_metadata_args(encode, &declared_picture(Some("topleft")), None, 0),
             [
                 "-chroma_sample_location:v:0",
                 "topleft",
@@ -771,9 +788,40 @@ mod tests {
             ]
         );
         assert_eq!(
-            stream_metadata_args(encode, &declared_picture(None), 0),
+            stream_metadata_args(encode, &declared_picture(None), None, 0),
             ["-bsf:v:0", "filter_units=remove_types=62"]
         );
+    }
+
+    #[test]
+    fn a_given_frame_rate_is_written_into_videotoolboxs_hevc_stream() {
+        let film_rate = Some(Rational {
+            num: 24000,
+            den: 1001,
+        });
+        let args = |encoder, source: &VideoTrack| {
+            stream_metadata_args(hevc_encode(encoder, 22, None), source, film_rate, 0)
+        };
+        let videotoolbox = VideoEncoder::VideoToolbox;
+        assert_eq!(
+            args(videotoolbox, &declared_picture(Some("topleft")))[3],
+            "filter_units=remove_types=62,\
+             hevc_metadata=chroma_sample_loc_type=2:tick_rate=24000/1001"
+        );
+        assert_eq!(
+            args(videotoolbox, &declared_picture(None)),
+            [
+                "-bsf:v:0",
+                "filter_units=remove_types=62,hevc_metadata=tick_rate=24000/1001"
+            ]
+        );
+
+        // NVENC's and Vulkan's streams state the rate their frames are
+        // given
+        for encoder in [VideoEncoder::Nvenc, VideoEncoder::Vulkan] {
+            let written = args(encoder, &declared_picture(None));
+            assert!(written.is_empty(), "{encoder:?}: {written:?}");
+        }
     }
 
     #[test]

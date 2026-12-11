@@ -14,7 +14,7 @@ iced_selection = "0.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }
 remuxkit-ffmpeg = { version = "0.0.0", path = "../remuxkit-ffmpeg" }
-rfd = "0.17"
+rfd = "0.18"
 # wraps the few lines of the notices wider than the licences view's text
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
 tokio = { version = "1", features = ["rt", "sync"] }

@@ -52,6 +52,9 @@ enum FfmpegsEvent {
     Times(Centis, Centis, (usize, usize)),
     /// An event with a number past a C `int` in its times
     PastAnInt,
+    /// An event whose End lies at or before its Start. ffmpeg reads no
+    /// event of it, and keeps the line in the script's header
+    LastsNoTime,
 }
 
 /// What ffmpeg reads of `line`, a line of a script without its line end.
@@ -59,7 +62,8 @@ enum FfmpegsEvent {
 /// ffmpeg scans the line as `Dialogue: %*[^,],%d:%d:%d%*c%d,%d:%d:%d%*c%d,`
 /// (`read_dialogue`, `libavformat/assdec.c`). The space after the colon
 /// takes blanks or none. The layer is at least one byte that is no comma.
-/// A comma follows the End
+/// A comma follows the End. ffmpeg reads no event of a line whose End lies
+/// at or before its Start
 fn ffmpegs_event(line: &[u8]) -> FfmpegsEvent {
     let Some(event) = line.strip_prefix(FFMPEGS_DIALOGUE) else {
         return FfmpegsEvent::NoEvent;
@@ -69,6 +73,8 @@ fn ffmpegs_event(line: &[u8]) -> FfmpegsEvent {
     match scanned_event_times(&mut scan) {
         None => FfmpegsEvent::NoEvent,
         Some(_) if scan.past_an_int => FfmpegsEvent::PastAnInt,
+        // TODO: ffmpeg reads an event where the End lies more than 2^31 cs before the Start
+        Some((start, end, _)) if end <= start => FfmpegsEvent::LastsNoTime,
         Some((start, end, (from, to))) => {
             FfmpegsEvent::Times(start, end, (line.len() - from, line.len() - to))
         }
@@ -127,7 +133,7 @@ pub(super) fn ssa_edits(script: &[u8]) -> Vec<TextEdit> {
                     },
                 }
             }
-            FfmpegsEvent::Times(..) | FfmpegsEvent::NoEvent => continue,
+            FfmpegsEvent::Times(..) | FfmpegsEvent::NoEvent | FfmpegsEvent::LastsNoTime => continue,
         };
         edits.push(edit);
     }
@@ -140,11 +146,12 @@ pub(super) fn ssa_edits(script: &[u8]) -> Vec<TextEdit> {
 /// names. `None` for a script of which an event is written.
 ///
 /// The muxer writes each event that ffmpeg reads, but one that starts
-/// before 0. The copy that ffmpeg reads leaves out an event with a time
-/// past a C `int` (`ssa_edits`). The line named is the first event that
-/// ffmpeg reads. Where ffmpeg reads none, it is the first line that
-/// mkvmerge reads as an event, or the script's first line. mkvmerge reads
-/// `Dialogue: ` in any case, and ffmpeg in this case alone
+/// before 0. ffmpeg reads no event that ends where or before it starts. The
+/// copy that ffmpeg reads leaves out an event with a time past a C `int`
+/// (`ssa_edits`). The line named is the first event that is left out for
+/// one of these reasons. Where the script holds none, it is the first line
+/// that mkvmerge reads as an event, or the script's first line. mkvmerge
+/// reads `Dialogue: ` in any case, and ffmpeg in this case alone
 pub(super) fn ssa_nothing_written(script: &[u8]) -> Option<(usize, WhyNothingIsWritten)> {
     let mut first = None;
     for (at, line) in lines_of(script) {
@@ -152,6 +159,7 @@ pub(super) fn ssa_nothing_written(script: &[u8]) -> Option<(usize, WhyNothingIsW
             FfmpegsEvent::Times(start, ..) if start >= 0 => return None,
             FfmpegsEvent::Times(..) => WhyNothingIsWritten::EachStartsBefore0,
             FfmpegsEvent::PastAnInt => WhyNothingIsWritten::EachTimeTooLarge,
+            FfmpegsEvent::LastsNoTime => WhyNothingIsWritten::EachLastsNoTime,
             FfmpegsEvent::NoEvent => continue,
         };
         first = match first {
@@ -204,7 +212,11 @@ pub(super) fn ssa_event_fields_exchanged(script: &[u8]) -> Option<usize> {
             continue;
         }
 
-        if another_order && !line.event && ffmpegs_event(line.line) != FfmpegsEvent::NoEvent {
+        let read = !matches!(
+            ffmpegs_event(line.line),
+            FfmpegsEvent::NoEvent | FfmpegsEvent::LastsNoTime
+        );
+        if another_order && !line.event && read {
             return Some(line.at);
         }
     }
@@ -236,36 +248,9 @@ fn names_of_event_fields(line: &[u8]) -> Option<&[u8]> {
 
 /// The first line of `script`, a script as ffmpeg reads it
 /// (`text_for_ffmpeg`), that ffmpeg reads unlike mkvmerge, by the offset
-/// of its start, and what it is (`irregular_line`).
-///
-/// An event that ends before it starts lasts until the next event that
-/// ffmpeg reads starts. ffmpeg orders its events by their starts, and
-/// events of one start by their places in the script
-/// (`ff_subtitles_queue_finalize`, `libavformat/subtitles.c`). The last
-/// event has no length
+/// of its start, and what it is (`irregular_line`)
 pub(super) fn irregular_script_line(script: &[u8]) -> Option<(usize, IrregularLine)> {
-    let mut lines = ssa_script_lines(script);
-    let (line, irregular) = lines.find_map(|line| {
-        let irregular = irregular_line(&line)?;
-        Some((line, irregular))
-    })?;
-    let start = match ffmpegs_event(line.line) {
-        FfmpegsEvent::Times(start, ..) if irregular == IrregularLine::EventEndsBeforeItStarts => {
-            start
-        }
-        _ => return Some((line.at, irregular)),
-    };
-    let events = ssa_script_lines(script).filter_map(|line| match ffmpegs_event(line.line) {
-        FfmpegsEvent::Times(start, ..) => Some((start, line.at)),
-        FfmpegsEvent::NoEvent | FfmpegsEvent::PastAnInt => None,
-    });
-    let next = events.filter(|event| *event > (start, line.at)).min();
-    let later = next.is_some_and(|(next_start, _)| next_start > start);
-
-    match later {
-        true => Some((line.at, irregular)),
-        false => Some((line.at, IrregularLine::LastEventEndsBeforeItStarts)),
-    }
+    ssa_script_lines(script).find_map(|line| Some((line.at, irregular_line(&line)?)))
 }
 
 /// What `line` of a script is that ffmpeg reads unlike mkvmerge. `None`
@@ -275,8 +260,9 @@ pub(super) fn irregular_script_line(script: &[u8]) -> Option<(usize, IrregularLi
 /// event, where it reads events. ffmpeg reads a line that starts with
 /// `Dialogue:` in this case as one, with blanks or none after the colon,
 /// wherever it lies (`ffmpegs_event`). mkvmerge leaves out an event whose
-/// times do not read (`event_times_of`), that starts before 0, or that ends
-/// before it starts. ffmpeg keeps such an event
+/// times do not read (`event_times_of`), or that starts before 0. ffmpeg
+/// keeps such an event. ffmpeg reads no event that ends where or before it
+/// starts. mkvmerge writes one that ends where it starts
 fn irregular_line(line: &ScriptLine<'_>) -> Option<IrregularLine> {
     if starts_a_section_to_mkvmerge(line.line) && !starts_a_named_section(line.line) {
         return Some(IrregularLine::SectionLineOfAnotherForm);
@@ -285,7 +271,8 @@ fn irregular_line(line: &ScriptLine<'_>) -> Option<IrregularLine> {
     let (start, end) = match ffmpegs_event(line.line) {
         FfmpegsEvent::Times(start, end, _) => (start, end),
         FfmpegsEvent::NoEvent if line.event => return Some(IrregularLine::EventNotReadByFfmpeg),
-        FfmpegsEvent::NoEvent | FfmpegsEvent::PastAnInt => return None,
+        FfmpegsEvent::LastsNoTime if line.event => return Some(IrregularLine::EventLastsNoTime),
+        FfmpegsEvent::NoEvent | FfmpegsEvent::LastsNoTime | FfmpegsEvent::PastAnInt => return None,
     };
     let mkvmerges = (line.line.strip_prefix(DIALOGUE)).and_then(event_times_of);
     if !line.in_the_events {
@@ -294,8 +281,6 @@ fn irregular_line(line: &ScriptLine<'_>) -> Option<IrregularLine> {
         Some(IrregularLine::EventReadByFfmpegAlone)
     } else if start < 0 {
         Some(IrregularLine::EventStartsBefore0)
-    } else if end < start {
-        Some(IrregularLine::EventEndsBeforeItStarts)
     } else {
         None
     }

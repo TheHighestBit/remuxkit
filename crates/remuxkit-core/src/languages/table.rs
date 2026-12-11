@@ -1,5 +1,5 @@
 // Written by ci/languages/generate.py from the IANA Language Subtag Registry
-// of 2026-09-17, iso-codes v4.20.1 and the ISDCF language registry of
+// of 2026-11-30, iso-codes v4.20.1 and the ISDCF language registry of
 // 2026-06-30. Do not edit.
 
 use super::Language;

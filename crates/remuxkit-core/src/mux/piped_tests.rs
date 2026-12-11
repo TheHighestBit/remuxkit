@@ -506,19 +506,25 @@ fn a_sync_moves_a_piped_track_from_where_its_file_has_it() {
     }
 }
 
-/// An MP4 file's AAC starts with the frames its encoder primes with, which
-/// its edit list puts before 0. ffmpeg's Matroska muxer would move every
-/// track of the file later by as much, and nothing would say so
+/// ffmpeg's cut of an MP4 file's video keeps the frames from the keyframe
+/// ahead of the cut, and its edit list puts them before 0. ffmpeg's
+/// Matroska muxer would move every track of the file later by as much, and
+/// nothing would say so
 #[test]
 fn a_file_with_a_packet_before_0_fails_the_job_and_is_not_moved_by_ffmpeg() {
     let dir = tempfile::tempdir().unwrap();
-    let tone = "sine=frequency=440:sample_rate=48000:duration=1";
-    let primed = ffmpeg_to_file(
-        dir.path(),
-        "in.mp4",
-        &["-f", "lavfi", "-i", tone, "-c:a", "aac", "-f", "mp4"],
-    );
-    let job = piped_job(primed, 0, &[0]);
+    // a keyframe every 0.4 s
+    let x265 = "log-level=error:keyint=10:min-keyint=10:bframes=0";
+    #[rustfmt::skip]
+    let whole = [
+        "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=25", "-frames:v", "25",
+        "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", x265,
+    ];
+    let whole = ffmpeg_to_file(dir.path(), "whole.mp4", &whole);
+    let whole = whole.to_string_lossy().into_owned();
+    let cut = ["-ss", "0.5", "-i", &whole, "-c", "copy"];
+    let cut = ffmpeg_to_file(dir.path(), "in.mp4", &cut);
+    let job = piped_job(cut, 0, &[0]);
 
     match run(&job) {
         Err(MuxError::Failed(reason)) => assert!(reason.contains("before 0"), "{reason}"),

@@ -1,6 +1,6 @@
 # The sources of the committed language tables, pinned by SHA-256.
 # generate.py --update rewrites this file.
-language-subtag-registry.txt  755fad43283be7b41ebe3c89ad054b6eaf928f404f9c0edb74799e0eab74beb1  2026-09-17
+language-subtag-registry.txt  8e63b8727190f7cf5749eab38213958292d08d81da84efadf252ad2186aad113  2026-11-30
 iso_639-2.json                0e9c25b3860cec74ce9367b0434c538caac4a3128a4c91c5fc7824fdc648d479  v4.20.1
 iso_639-3.json                2c61a9bb90a8c50c46bfbab484838863a12335bfdd0a92b4809f3faf1756b22d  v4.20.1
 iso_3166-1.json               f01b812b57fba9f31ff621bf33e7c7570a01964dbeb5be2167e94decf538c89f  v4.20.1

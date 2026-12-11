@@ -4418,7 +4418,7 @@ mod tests {
 
         // unknown channels take the rates of the encoder's most
         let unknown = encode_errors(|_| {}, encode(AudioCodec::Aac, Some(900), None));
-        assert_eq!(refused(unknown), "96 to 850 kbps");
+        assert_eq!(refused(unknown), "100 to 700 kbps");
 
         // E-AC-3's top follows the sample rate
         let at = |sample_rate: u32| {

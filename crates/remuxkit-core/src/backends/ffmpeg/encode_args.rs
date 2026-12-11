@@ -458,7 +458,7 @@ fn video_args(
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
     }
 
-    args.extend(stream_metadata_args(encode, source, n));
+    args.extend(stream_metadata_args(encode, source, None, n));
     args.extend(
         cpu_encoder_params(encode, written_hdr10, n)
             .into_iter()

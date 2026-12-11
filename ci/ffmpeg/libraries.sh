@@ -61,8 +61,8 @@ merge_libraries() {
 build_zlib() {
   cmake_build "$src/zlib" "$bld/zlib" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF
   if [ "$platform" = windows ]; then
-    # The static library is zs.lib, but zlib.pc names -lz
-    sed -i 's/ -lz$/ -lzs/' "$prefix/lib/pkgconfig/zlib.pc"
+    # The static library is libzs.lib, but zlib.pc names -lz
+    sed -i 's/ -lz$/ -llibzs/' "$prefix/lib/pkgconfig/zlib.pc"
   fi
 }
 
@@ -76,6 +76,13 @@ build_opus() {
 build_svt-av1() {
   cmake_build "$src/svt-av1" "$bld/svt-av1" ${nasm:+-DCMAKE_ASM_NASM_COMPILER="$nasm"} \
     -DBUILD_APPS=OFF -DBUILD_TESTING=OFF -DSVT_AV1_LTO=OFF
+  if [ "$platform" = windows ]; then
+    # SvtAv1Enc.pc undefines EB_DLL for a static link, and nothing defines
+    # it. ffmpeg's configure hands -UEB_DLL to link.exe too. link.exe warns
+    # of an option it does not know. Since ffmpeg 9.0, configure takes that
+    # warning for a failed check
+    sed -i '/^Cflags.private:/d' "$prefix/lib/pkgconfig/SvtAv1Enc.pc"
+  fi
 }
 
 build_dav1d() {

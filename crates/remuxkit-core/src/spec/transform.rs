@@ -379,10 +379,11 @@ impl AudioCodec {
             AudioCodec::Flac => None,
             // libopus refuses more than 256 kbps a channel
             AudioCodec::Opus => Some(Rates::Range(6 * channels..=256 * channels)),
-            // the encoder writes more than it is asked below 16 kbps a
-            // channel, and less above 170. The LFE of 5.1 takes next to
-            // nothing, so the sixth channel adds no rate
-            AudioCodec::Aac => Some(Rates::Range(16 * channels..=170 * channels.min(5))),
+            // the encoder writes more than it is asked below 14 kbps a
+            // channel, and less above 250. 5.1 is not written at its rate
+            // below 100 kbps or above 700 [measured: ffmpeg 9.1]
+            AudioCodec::Aac if channels == 6 => Some(Rates::Range(100..=700)),
+            AudioCodec::Aac => Some(Rates::Range(16 * channels..=170 * channels)),
             // AC-3 and E-AC-3 fail mid-run on a rate too low for the audio.
             // 32 kbps a channel is well above where they do
             AudioCodec::Eac3 => {
@@ -2042,7 +2043,8 @@ mod tests {
         assert_eq!(range(Opus, 2, 48_000), 12..=512);
         assert_eq!(range(Opus, 8, 48_000), 48..=2048);
         assert_eq!(range(Aac, 2, 48_000), 32..=340);
-        assert_eq!(range(Aac, 6, 48_000), 96..=850, "the LFE adds no rate");
+        assert_eq!(range(Aac, 5, 48_000), 80..=850);
+        assert_eq!(range(Aac, 6, 48_000), 100..=700, "5.1 has rates of its own");
         assert_eq!(range(Eac3, 2, 48_000), 64..=6144);
         assert_eq!(range(Eac3, 6, 48_000), 192..=6144);
 

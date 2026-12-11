@@ -43,9 +43,6 @@ const VULKAN_HEVC_ENCODE: [&str; 3] = [
     "VK_KHR_video_maintenance1",
 ];
 
-/// How ffmpeg's Vulkan ends the log line of the queue family it encodes on
-const ENCODE_QUEUE: &str = " for encode";
-
 /// How long a probe may run before it counts as failed. A hung driver
 /// would otherwise hold the job
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -504,8 +501,21 @@ fn vulkan_probe_of_log(log: &str) -> Option<VulkanProbe> {
         gpus,
         opened,
         decode_codecs: decode_codecs.collect(),
-        encodes_hevc: encodes_hevc && a_line_ends_with(ENCODE_QUEUE),
+        encodes_hevc: encodes_hevc && vulkan.clone().any(lists_encode_queue_family),
     })
+}
+
+/// Whether a line of the listing of a GPU's queue families names one that
+/// encodes: `4: transfer encode sparse (queues: 1)`
+fn lists_encode_queue_family(line: &str) -> bool {
+    let Some((index, family)) = line.split_once(": ") else {
+        return false;
+    };
+    let Some((does, _)) = family.rsplit_once(" (queues: ") else {
+        return false;
+    };
+
+    index.parse::<u32>().is_ok() && does.split(' ').any(|kind| kind == "encode")
 }
 
 /// The GPU of a line of the GPU listing: `0: NVIDIA GeForce RTX 3090
@@ -549,7 +559,7 @@ fn with_repeats_numbered(mut gpus: Vec<ListedGpu>) -> Vec<ListedGpu> {
 mod tests {
     use super::*;
 
-    /// The Vulkan lines of ffmpeg 8.1's log when it opens Vulkan's first
+    /// The Vulkan lines of ffmpeg 9.1's log when it opens Vulkan's first
     /// GPU. The machine has an RTX 3090 and an integrated AMD GPU
     const OPENED: &str = "\
 [Vulkan @ 000001561e69b100] GPU listing:
@@ -563,11 +573,11 @@ mod tests {
 [Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_encode_h265
 [Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_decode_h265
 [Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_decode_av1
+[Vulkan @ 000001561e69b100] Queue families:
 [Vulkan @ 000001561e69b100]     0: graphics compute transfer sparse (queues: 16)
 [Vulkan @ 000001561e69b100]     3: transfer decode sparse (queues: 1)
 [Vulkan @ 000001561e69b100]     4: transfer encode sparse (queues: 1)
-[Vulkan @ 000001561e69b100] Using queue family 3 (queues: 1) for decode
-[Vulkan @ 000001561e69b100] Using queue family 4 (queues: 1) for encode
+[Vulkan @ 000001561e69b100] Using device: NVIDIA GeForce RTX 3090
 ";
 
     pub(super) fn gpu(index: usize, name: &str, discrete: bool, device_id: u16) -> ListedGpu {
@@ -626,11 +636,14 @@ mod tests {
         };
         assert_eq!(decoded_without(VULKAN_HEVC_DECODE), [VideoCodec::Av1]);
         assert_eq!(decoded_without(VULKAN_AV1_DECODE), [VideoCodec::Hevc]);
-        // each of the three extensions and the queue are needed to encode
-        for needed in VULKAN_HEVC_ENCODE.into_iter().chain([ENCODE_QUEUE]) {
-            let without = OPENED.replace(needed, " left out");
+        // each of the three extensions is needed to encode
+        for needed in VULKAN_HEVC_ENCODE {
+            let without = OPENED.replace(needed, "left out");
             assert!(!vulkan_probe_of_log(&without).unwrap().encodes_hevc);
         }
+        // so is a queue family that encodes
+        let no_encode_family = OPENED.replace("transfer encode sparse", "transfer sparse");
+        assert!(!vulkan_probe_of_log(&no_encode_family).unwrap().encodes_hevc);
         assert_eq!(vulkan_probe_of_log("[info] no Vulkan here"), None);
     }
 

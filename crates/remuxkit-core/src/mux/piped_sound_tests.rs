@@ -33,6 +33,11 @@ const TS_TRUEHD: u8 = 0x83;
 /// `stream_id` of the first private stream (ISO/IEC 13818-1, table 2-22)
 const PRIVATE_STREAM_1: u8 = 0xBD;
 
+/// The arguments of a FLAC encode in frames of 4608 samples. Without a
+/// frame size, the linked ffmpeg's encoder writes a frame of each frame it
+/// is handed [measured: ffmpeg 9.1]
+const FLAC_FRAMES_OF_4608: [&str; 4] = ["-c:a", "flac", "-frame_size", "4608"];
+
 /// The fixture `name` of `tests/fixtures/piped-sound`, copied into `dir`
 pub(super) fn fixture(dir: &Path, name: &str) -> PathBuf {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/piped-sound");
@@ -365,9 +370,8 @@ fn a_piped_read_times_its_next_packet_at_the_packets_count() {
 /// 11172-3). Layer III at the rates of MPEG-2 holds 576 (ISO/IEC 13818-3).
 /// A TTA frame lasts 256/245 s: 25,078 samples at 24 kHz, to the
 /// nearest, of 25,077.55. The ALAC fixture's config states frames of 4096
-/// samples, and the WavPack fixture's first block states 4000. The linked
-/// ffmpeg's FLAC encoder writes blocks of 4608 samples at 44.1 kHz
-/// [measured].
+/// samples, and the WavPack fixture's first block states 4000. The FLAC
+/// file is encoded in frames of 4608 samples.
 ///
 /// mkvmerge states one frame as the DefaultDuration, cut down to a
 /// nanosecond: 26,122,448 ns for 1152 samples at 44.1 kHz, and for 576 at
@@ -381,7 +385,13 @@ fn a_piped_read_times_its_next_packet_at_the_packets_count() {
 #[test]
 fn the_frames_of_a_file_of_sound_alone_decode_as_its_own_each_at_its_count_of_frames() {
     let dir = tempfile::tempdir().unwrap();
-    let flac = encoded_tone(dir.path(), "tone.flac", 44_100, &["-c:a", "flac"], "flac");
+    let flac = encoded_tone(
+        dir.path(),
+        "tone.flac",
+        44_100,
+        &FLAC_FRAMES_OF_4608,
+        "flac",
+    );
     let mp3 = fixture(dir.path(), "tone.mp3");
     let mp3_22050 = fixture(dir.path(), "tone-22050.mp3");
     let mp2 = fixture(dir.path(), "tone.mp2");
@@ -443,7 +453,13 @@ fn the_frames_of_a_file_of_sound_alone_decode_as_its_own_each_at_its_count_of_fr
 #[test]
 fn the_last_frame_of_flac_wavpack_and_tta_lasts_as_mkvmerge_counts_it() {
     let dir = tempfile::tempdir().unwrap();
-    let flac = encoded_tone(dir.path(), "tone.flac", 44_100, &["-c:a", "flac"], "flac");
+    let flac = encoded_tone(
+        dir.path(),
+        "tone.flac",
+        44_100,
+        &FLAC_FRAMES_OF_4608,
+        "flac",
+    );
     let wavpack = fixture(dir.path(), "tone.wv");
     let tta = fixture(dir.path(), "tone.tta");
 
@@ -795,7 +811,13 @@ fn a_flac_files_codec_private_holds_its_metadata_blocks_but_padding_and_pictures
 #[test]
 fn a_flac_file_whose_streaminfo_states_a_rate_of_0_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let path = encoded_tone(dir.path(), "tone.flac", 44_100, &["-c:a", "flac"], "flac");
+    let path = encoded_tone(
+        dir.path(),
+        "tone.flac",
+        44_100,
+        &FLAC_FRAMES_OF_4608,
+        "flac",
+    );
     let mut file = std::fs::read(&path).unwrap();
     // the marker, the STREAMINFO's header, and its block and frame sizes.
     // The rate takes the 20 bits that follow (the FLAC format, STREAMINFO)

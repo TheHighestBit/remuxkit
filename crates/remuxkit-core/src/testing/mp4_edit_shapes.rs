@@ -24,10 +24,10 @@ pub struct Mp4EditShapes {
     pub cut: PathBuf,
     /// `from_first_frame` with its edit ended at two thirds of the media
     pub end_trimmed: PathBuf,
-    /// `from_first_frame` with an empty edit of 500 movie ticks ahead of its
+    /// `from_first_frame` with an empty edit of half a second ahead of its
     /// media edit
     pub delayed: PathBuf,
-    /// `primed` with an empty edit of 500 movie ticks ahead of the video's
+    /// `primed` with an empty edit of half a second ahead of the video's
     /// media edit
     pub delayed_beside_aac: PathBuf,
 }
@@ -57,14 +57,6 @@ impl Mp4EditShapes {
             primed_at(44_100, "primed-44100.mp4"),
         );
 
-        let bytes = fs::read(video).unwrap();
-        let movie = Movie::read(&mut Cursor::new(&bytes)).unwrap();
-        let EditList::Media(edit) = movie.tracks[0].edits else {
-            panic!("one media edit: {:?}", movie.tracks[0].edits)
-        };
-        let duration = u32::try_from(edit.segment_duration).unwrap();
-        let media_time = i32::try_from(edit.media_time).unwrap();
-        let delay = [(500, -1), (duration, media_time)];
         // the video's trak comes first
         let written = |name: &str, file: &Path, edits: &[(u32, i32)]| {
             let path = dir.join(name);
@@ -72,19 +64,40 @@ impl Mp4EditShapes {
             fs::write(&path, rewritten).unwrap();
             path
         };
+        // ffmpeg counts a movie's ticks by its tracks' timescales, so each
+        // file has its own
+        let delayed = |name: &str, file: &Path| {
+            let (movie_timescale, edit) = video_edit_of(file);
+            written(name, file, &[(movie_timescale / 2, -1), edit])
+        };
+        let (_, (duration, media_time)) = video_edit_of(video);
         let end_trim = [(duration * 2 / 3, media_time)];
 
         Mp4EditShapes {
             no_edits,
             end_trimmed: written("end-trimmed.mp4", video, &end_trim),
-            delayed: written("delayed.mp4", video, &delay),
-            delayed_beside_aac: written("delayed-beside-aac.mp4", &primed, &delay),
+            delayed: delayed("delayed.mp4", video),
+            delayed_beside_aac: delayed("delayed-beside-aac.mp4", &primed),
             from_first_frame: video.to_owned(),
             primed,
             primed_44100,
             cut,
         }
     }
+}
+
+/// The movie timescale of the MP4 file `file`, and the one media edit of
+/// its first track: its duration in movie ticks and its media time
+fn video_edit_of(file: &Path) -> (u32, (u32, i32)) {
+    let bytes = fs::read(file).unwrap();
+    let movie = Movie::read(&mut Cursor::new(&bytes)).unwrap();
+    let EditList::Media(edit) = movie.tracks[0].edits else {
+        panic!("one media edit: {:?}", movie.tracks[0].edits)
+    };
+    let duration = u32::try_from(edit.segment_duration).unwrap();
+    let media_time = i32::try_from(edit.media_time).unwrap();
+
+    (movie.timescale, (duration, media_time))
 }
 
 /// ffmpeg's MP4 `name` in `dir` of the video of `video`, an MP4 file, beside

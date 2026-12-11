@@ -7,12 +7,12 @@
 #   --target TRIPLE  the binaries' target, by default this machine's
 #
 # It needs cargo-about 0.9:
-#   cargo install cargo-about --version 0.9.2 --locked --features cli
+#   cargo install cargo-about --version 0.9.3 --locked --features cli
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-INSTALL="cargo install cargo-about --version 0.9.2 --locked --features cli"
+INSTALL="cargo install cargo-about --version 0.9.3 --locked --features cli"
 
 die() { echo "${0##*/}: $*" >&2; exit 1; }
 

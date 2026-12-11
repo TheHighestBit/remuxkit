@@ -4,7 +4,7 @@
 //! in its order. remuxkit's muxer writes what ffmpeg reads, with a warning
 //! that names the line. A line that would break the track refuses the job
 //! before it starts. What each reader makes of each line was measured with
-//! ffmpeg 8.1.3 and mkvmerge v100, and each expected event is worked out
+//! ffmpeg 9.1 and mkvmerge v100, and each expected event is worked out
 //! from the script by ffmpeg's reading (`IrregularLine`). A script that the
 //! copy changes is written as the same script fixed by hand
 //! (`assert_written_as_fixed`)
@@ -417,25 +417,42 @@ fn a_section_line_of_another_form_is_written_or_refused_by_its_place() {
     }
 }
 
-/// ffmpeg keeps an event that ends before it starts until the next event
-/// starts. It gives none that no event starts after a length, and the muxer
-/// writes that event with no length. mkvmerge leaves out both [measured]
+/// ffmpeg reads no event that ends where or before it starts, and keeps the
+/// line in the header. The event is left out. mkvmerge leaves out one that
+/// ends before it starts. It writes one that ends where it starts, with a
+/// length of 0 [measured]
 #[test]
-fn an_event_that_ends_before_it_starts_lasts_until_the_next_event() {
+fn an_event_that_ends_where_or_before_it_starts_is_left_out() {
+    let found = line(11, IrregularLine::EventLastsNoTime);
     for order in BOTH_ORDERS {
-        let second = event(order, "0", ("0:00:03.00", "0:00:02.50"), "Ann", "second");
-        let script = script_with(order, 1, &second);
-        let found = line(11, IrregularLine::EventEndsBeforeItStarts);
-        let kept = block(3000, 2000, "1,0,Default,Ann,0,0,0,,second");
-        let blocks = [written(0, 0), kept, written(2, 2)];
-        assert_written("in.ass", &each_encoding(&script), found, (&blocks, 0));
+        for end in ["0:00:02.50", "0:00:03.00"] {
+            let second = event(order, "0", ("0:00:03.00", end), "Ann", "second");
+            let script = script_with(order, 1, &second);
+            let files = &each_encoding(&script)[..];
+            assert_written("in.ass", files, found, (&second_left_out(), 0));
+        }
+    }
+}
 
-        let third = event(order, "0", ("0:00:05.00", "0:00:04.00"), "Cy", "caf\u{E9}");
-        let script = script_with(order, 2, &third);
-        let found = line(12, IrregularLine::LastEventEndsBeforeItStarts);
-        let no_length = (5000, None, "2,0,Default,Cy,0,0,0,,caf\u{E9}".to_owned());
-        let blocks = [written(0, 0), written(1, 1), no_length];
-        assert_written("in.ass", &[script.into_bytes()], found, (&blocks, 0));
+/// ffmpeg reads no event of a script whose every event ends where or before
+/// it starts. The track would be empty. The job is refused before it
+/// starts, by the script's first event. With one event that lasts, that
+/// event is written, and the job warns of the first event that does not
+#[test]
+fn a_script_whose_every_event_lasts_no_time_is_refused() {
+    let found = line(10, nothing_written(WhyNothingIsWritten::EachLastsNoTime));
+    let warned = line(10, IrregularLine::EventLastsNoTime);
+    for order in BOTH_ORDERS {
+        let backwards = event(order, "0", ("0:00:03.00", "0:00:02.50"), "Ann", "backwards");
+        let no_length = event(order, "0", ("0:00:04.00", "0:00:04.00"), "Bob", "no length");
+        let format = format_line(order);
+        let every = script(&["[Events]", format, &backwards, &no_length]);
+        assert_refused("in.ass", &each_encoding(&every), found);
+
+        let third = &events(order)[2];
+        let with_one = script(&["[Events]", format, &backwards, &no_length, third]);
+        let blocks = [written(0, 2)];
+        assert_written("in.ass", &[with_one.into_bytes()], warned, (&blocks, 0));
     }
 }
 
@@ -510,7 +527,7 @@ fn an_event_whose_times_mkvmerge_does_not_read_is_written_at_ffmpegs_times() {
     }
 }
 
-/// ffmpeg 8.1.3 on Windows scans a number past an `int` as the number less
+/// ffmpeg 9.1 on Windows scans a number past an `int` as the number less
 /// 2^32, and writes the event out of its place [measured]. Another C
 /// library reads it otherwise. The copy that ffmpeg reads leaves the event
 /// out, and the script is written as the script without it
@@ -533,9 +550,10 @@ fn an_event_with_a_time_past_an_int_is_left_out() {
 }
 
 /// ffmpeg holds an event's length in a C `int` of centiseconds. A length of
-/// 2^31 cs or more passes it, and ffmpeg's event ends before it starts
-/// [measured]. The copy that ffmpeg reads cuts the length to 2^31 - 1 cs,
-/// and the script is written as the script with that End
+/// 2^31 cs or more passes it. ffmpeg takes such an event to end before it
+/// starts, and reads no event of it [measured]. The copy that ffmpeg reads
+/// cuts the length to 2^31 - 1 cs, and the script is written as the script
+/// with that End
 #[test]
 fn an_event_too_long_for_ffmpeg_is_cut_to_the_longest_length_it_reads() {
     for order in BOTH_ORDERS {

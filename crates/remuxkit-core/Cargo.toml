@@ -36,7 +36,7 @@ fearless_simd = "1.1"
 # The version iced pulls. No DX12, GL or WebGPU: the measurement runs on
 # Vulkan and Metal only
 wgpu = { version = "27.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal"] }
-pollster = "0.4"
+pollster = "1.0"
 bytemuck = { version = "1.25", features = ["derive"] }
 libc = "0.2.189"
 mime_guess = { version = "2", default-features = false }
@@ -48,14 +48,15 @@ getrandom = { version = "0.4", features = ["std"] }
 memchr = "2.8"
 # Reads the parameter sets, the slice headers and the SEI of a bare H.264
 # stream
-h264-reader = "0.9"
+h264-reader = "0.10"
 # The version dolby_vision pulls. The read checks the CRC-16 that ends a
 # FLAC frame
 crc = "3.4.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }
 
+# The version ash and wgpu-hal pull
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
 
