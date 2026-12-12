@@ -1,5 +1,6 @@
 use std::slice::from_ref;
 
+use crate::encoder_parameters::ParameterProblem;
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
@@ -13,9 +14,9 @@ use crate::spec::{
     encode_allows_metadata_changes,
 };
 use crate::testing::{
-    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_bake_facts,
-    mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_pass_facts, plan_context,
-    read_as_mp4, wide_pq_dolby_vision,
+    as_av1_track, audio, brighter_fel, dolby_vision_7, expert_encode, hdr10, matroska_info,
+    mp4_bake_facts, mp4_bake_facts_behind_an_empty_edit, mp4_carry_facts, mp4_pass_facts,
+    plan_context, read_as_mp4, wide_pq_dolby_vision,
 };
 use crate::warnings::{Warning, warnings};
 
@@ -399,6 +400,111 @@ fn an_expert_setting_is_not_held_to_a_quality_or_a_preset() {
     // in a simple setting, x265 needs a preset and NVENC a CQ in its range
     assert_eq!(refused(&pq(), encoded(&expert(x265(18)))), []);
     assert_eq!(refused(&pq(), encoded(&expert(nvenc(22)))), []);
+}
+
+/// The parameters of an expert setting are held to the table of their
+/// encoder. `profile` follows the bit depth, so no line sets it
+#[test]
+fn an_expert_setting_is_refused_each_parameter_its_encoders_table_does_not_take() {
+    let line = [
+        ("rc_mode", "cqp"),
+        ("rc", "vbr"),
+        ("qp", "300"),
+        ("profile", "main"),
+        ("tune", ""),
+        ("qp", "20"),
+    ];
+    let found = refused(&pq(), encoded(&expert_encode(&vulkan(24), &line)));
+    let problems: Vec<(&str, &ParameterProblem)> = (found.iter())
+        .map(|error| match error {
+            SpecError::EncoderParameter {
+                track: VIDEO,
+                encoder: VideoEncoder::Vulkan,
+                codec: VideoCodec::Hevc,
+                name,
+                problem,
+            } => (name.as_str(), problem),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+
+    let [
+        ("rc", ParameterProblem::Unknown { nearest }),
+        ("qp", ParameterProblem::Value { value, .. }),
+        ("profile", ParameterProblem::Closed { reason }),
+        ("tune", ParameterProblem::NoValue),
+        ("qp", ParameterProblem::Twice),
+    ] = &problems[..]
+    else {
+        panic!("{problems:?}");
+    };
+    assert_eq!(nearest.as_deref(), Some("rc_mode"));
+    assert_eq!(value, "300");
+    assert!(!reason.is_empty());
+
+    let taken = [
+        ("rc_mode", "cqp"),
+        ("qp", "20"),
+        ("tune", "hq"),
+        ("b", "5M"),
+    ];
+    assert_eq!(
+        refused(&pq(), encoded(&expert_encode(&vulkan(24), &taken))),
+        []
+    );
+}
+
+#[test]
+fn a_refused_parameter_is_worded_by_what_is_wrong_with_it() {
+    let said = |encode: &VideoEncode, name: &str, problem| {
+        let error = SpecError::EncoderParameter {
+            track: VIDEO,
+            encoder: encode.encoder,
+            codec: encode.codec,
+            name: name.to_owned(),
+            problem,
+        };
+
+        error.to_string()
+    };
+    let unknown = |nearest: Option<&str>| ParameterProblem::Unknown {
+        nearest: nearest.map(str::to_owned),
+    };
+    let ffmpeg = remuxkit_ffmpeg::FFMPEG_VERSION;
+
+    assert_eq!(
+        said(&vulkan(24), "rc", unknown(Some("rc_mode"))),
+        format!(
+            "track 0: hevc_vulkan of ffmpeg {ffmpeg} has no parameter \"rc\"; the nearest is \"rc_mode\""
+        )
+    );
+    assert_eq!(
+        said(&vulkan(24), "zzz", unknown(None)),
+        format!("track 0: hevc_vulkan of ffmpeg {ffmpeg} has no parameter \"zzz\"")
+    );
+    assert_eq!(
+        said(&vulkan(24), "qp", ParameterProblem::Twice),
+        "track 0: \"qp\" is given more than once"
+    );
+    let closed = ParameterProblem::Closed {
+        reason: "the bit depth decides it".to_owned(),
+    };
+    assert_eq!(
+        said(&vulkan(24), "profile", closed),
+        "track 0: \"profile\" cannot be set: the bit depth decides it"
+    );
+    assert_eq!(
+        said(&vulkan(24), "tune", ParameterProblem::NoValue),
+        "track 0: \"tune\" has no value"
+    );
+    let value = ParameterProblem::Value {
+        value: "300".to_owned(),
+        takes: "a whole number from -1 to 255".to_owned(),
+    };
+    assert_eq!(
+        said(&vulkan(24), "qp", value),
+        "track 0: \"qp\" takes a whole number from -1 to 255, not \"300\""
+    );
 }
 
 #[test]

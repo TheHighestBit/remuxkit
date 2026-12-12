@@ -1,12 +1,13 @@
 use super::transform::is_interlaced;
 use super::video_encode::chroma_halved;
 use super::{
-    CodecEncoder, DvTarget, EncoderSettings, Preset, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM,
-    SpecError, TrackRef, VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus,
-    encode_carries_own_rpus, encode_rules_out, encodes_video_of, has_bakeable_layers, has_mel,
-    implied_dolby_vision, is_pq, is_wide_gamut, mp4_bake_refusal,
+    CodecEncoder, DvTarget, EncoderParameters, EncoderSettings, Preset, RemuxSpec, RpuSource,
+    SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec, VideoEncode, VideoIntents, bakes_fel,
+    carries_hdr10plus, encode_carries_own_rpus, encode_rules_out, encodes_video_of,
+    has_bakeable_layers, has_mel, implied_dolby_vision, is_pq, is_wide_gamut, mp4_bake_refusal,
 };
 use crate::backends::ffmpeg::decodes_full_range;
+use crate::encoder_parameters::{parameter_problems, table_of};
 use crate::probe::{ContainerInfo, VideoTrack};
 
 /// What stops `encode` of the video `track`, by what the probe says of
@@ -164,11 +165,39 @@ fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -
             *preset,
             *parallelism,
         )),
-        // TODO: check the parameters against the encoder's table
-        EncoderSettings::Expert(_) => {}
+        EncoderSettings::Expert(parameters) => {
+            errors.extend(expert_settings_blockers(track, encode, parameters));
+        }
     }
 
     errors
+}
+
+/// What the table of the encoder of `encode` has against `parameters`
+fn expert_settings_blockers(
+    track: TrackRef,
+    encode: &VideoEncode,
+    parameters: &EncoderParameters,
+) -> Vec<SpecError> {
+    let (codec, encoder) = (encode.codec, encode.encoder);
+    // a table without groups lists only what an encode starts with
+    // TODO: every table, once each is written whole
+    let whole = table_of(codec, encoder).filter(|table| !table.groups.is_empty());
+    let Some(table) = whole else {
+        return Vec::new();
+    };
+
+    let problems = parameter_problems(table, parameters).into_iter();
+
+    problems
+        .map(|(name, problem)| SpecError::EncoderParameter {
+            track,
+            encoder,
+            codec,
+            name,
+            problem,
+        })
+        .collect()
 }
 
 /// What stops the encoder of `encode` from taking `quality`, `preset` or

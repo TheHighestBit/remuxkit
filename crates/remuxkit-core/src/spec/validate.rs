@@ -21,6 +21,7 @@ use muxkit::encoding::unread_encoding;
 use crate::changes::{Change, changes};
 use crate::chapter_file::ChapterFileFormat;
 use crate::dovi;
+use crate::encoder_parameters::{ParameterProblem, table_of};
 use crate::languages::{LanguageTag, TagError};
 use crate::ops::piped_subtitles::irregular_text_lines;
 use crate::ops::{self, FileRefusal, NewFileWriter, NotForTheMuxer, TrackRefusal};
@@ -493,6 +494,17 @@ pub enum SpecError {
         level: u8,
     },
 
+    /// A parameter of an expert setting that the encoder's table does not
+    /// take as the setting gives it
+    #[error("track {track}: {}", parameter_problem(*encoder, *codec, name, problem))]
+    EncoderParameter {
+        track: TrackRef,
+        encoder: VideoEncoder,
+        codec: VideoCodec,
+        name: String,
+        problem: ParameterProblem,
+    },
+
     #[error("track {track}: {} does not encode {codec} here", encoder.codec_encoder_name(*codec))]
     EncodeEncoderCodec {
         track: TrackRef,
@@ -758,6 +770,40 @@ fn quality_problem(encoder: VideoEncoder, codec: VideoCodec, quality: u8) -> Str
         encoder.codec_encoder_name(codec),
         scale.word
     )
+}
+
+/// What is wrong with the parameter `name` that an expert setting gives
+/// `encoder` for `codec`
+fn parameter_problem(
+    encoder: VideoEncoder,
+    codec: VideoCodec,
+    name: &str,
+    problem: &ParameterProblem,
+) -> String {
+    match problem {
+        ParameterProblem::Unknown { nearest } => {
+            let table = table_of(codec, encoder);
+            let version = table.map_or("", |table| table.version.as_str());
+            let made_by = match encoder.ffmpeg_encoder(codec) {
+                Some(ffmpeg_encoder) if encoder.on_gpu() => {
+                    format!("{ffmpeg_encoder} of ffmpeg {version}")
+                }
+                _ => format!("{} {version}", encoder.codec_encoder_name(codec)),
+            };
+            let nearest = nearest.as_ref();
+            let offered = nearest.map_or_else(String::new, |nearest| {
+                format!("; the nearest is \"{nearest}\"")
+            });
+
+            format!("{made_by} has no parameter \"{name}\"{offered}")
+        }
+        ParameterProblem::Twice => format!("\"{name}\" is given more than once"),
+        ParameterProblem::Closed { reason } => format!("\"{name}\" cannot be set: {reason}"),
+        ParameterProblem::NoValue => format!("\"{name}\" has no value"),
+        ParameterProblem::Value { value, takes } => {
+            format!("\"{name}\" takes {takes}, not \"{value}\"")
+        }
+    }
 }
 
 /// What is wrong with the preset `preset` of an encode by `encoder` of
