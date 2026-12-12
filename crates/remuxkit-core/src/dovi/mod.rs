@@ -51,7 +51,7 @@ use std::sync::atomic::AtomicBool;
 pub(crate) use carry::carry_tests::{block_times, plain_carry};
 #[cfg(test)]
 pub(crate) use carry::real_source_tests::{
-    extract_metadata, write_real_source, write_real_source_in_gops_of,
+    extract_metadata, write_real_source, write_real_source_by, write_real_source_in_gops_of,
 };
 pub(crate) use carry::{
     Carry, CarryInTheMux, GpuStreamPass, GpuStreamPatchInTheMux, Mp4SourceClock,

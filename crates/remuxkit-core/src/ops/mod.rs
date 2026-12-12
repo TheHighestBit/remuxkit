@@ -88,6 +88,8 @@ mod mux_encodes;
 mod output_move;
 #[cfg(test)]
 mod output_move_tests;
+#[cfg(test)]
+mod parameter_sweep_tests;
 pub use mux_encodes::probe_as_the_job_reads;
 pub(crate) use mux_encodes::{
     as_fed_to_its_encode, as_the_mux_feeds, fed_by_the_mux, fed_tracks,
@@ -864,7 +866,7 @@ mod tests {
 
     use super::graph::{gpu_stream_patch_lines, mapping_lines};
     use super::*;
-    use crate::dovi::{rpu_info, write_real_source};
+    use crate::dovi::{rpu_info, write_real_source_by};
     use crate::job::Verification;
     use crate::probe::{MediaInfo, RpuInfo};
     use crate::spec::{
@@ -929,9 +931,20 @@ mod tests {
         dir: &Path,
         picture_filters: &[&str],
     ) -> PathBuf {
+        dolby_vision_source_with_tone_by(tools, dir, picture_filters, &[])
+    }
+
+    /// `dolby_vision_source_with_tone`, with `x265_options` given to the
+    /// x265 that encodes the picture
+    pub(super) fn dolby_vision_source_with_tone_by(
+        tools: &Tools,
+        dir: &Path,
+        picture_filters: &[&str],
+        x265_options: &[&str],
+    ) -> PathBuf {
         let video = dir.join("video");
         std::fs::create_dir(&video).unwrap();
-        write_real_source(&tools.ffmpeg, &video, picture_filters);
+        write_real_source_by(&tools.ffmpeg, &video, picture_filters, x265_options);
         let source = dir.join("source.mkv");
         beside_a_tone(tools, dir, &video.join("source.mkv"), &source);
 

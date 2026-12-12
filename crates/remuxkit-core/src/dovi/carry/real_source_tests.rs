@@ -74,7 +74,7 @@ pub(crate) fn write_real_source_in_gops_of(ffmpeg: &ToolProgram, dir: &Path, gop
 
 /// `write_real_source`, with `x265_options` given to x265 ahead of the
 /// stream's format
-fn write_real_source_by(
+pub(crate) fn write_real_source_by(
     ffmpeg: &ToolProgram,
     dir: &Path,
     picture_filters: &[&str],

@@ -35,7 +35,7 @@ const VIDEO: TrackRef = TrackRef::input(0);
 
 /// The width and height of the GPU tests' pictures, the trial's. Some GPU
 /// encoders refuse the synthetic sources' own sizes
-const TRIAL_SIZE: (usize, usize) = (640, 384);
+pub(super) const TRIAL_SIZE: (usize, usize) = (640, 384);
 
 /// An NVENC encode of one blank frame into `output`
 fn nvenc_step(output: &Path) -> Step {
@@ -168,7 +168,7 @@ fn hdr10_source(tools: &Tools, dir: &Path, in_header: bool) -> PathBuf {
 
 /// An encode into `codec` on `encoder`, at the start of its quality scale
 /// and its default preset
-fn encode_on(encoder: VideoEncoder, codec: VideoCodec) -> VideoEncode {
+pub(super) fn encode_on(encoder: VideoEncoder, codec: VideoCodec) -> VideoEncode {
     VideoEncode {
         codec,
         encoder,
@@ -199,7 +199,7 @@ fn encoding(probe: &MediaInfo, source: &Path, output: &Path, encode: &VideoEncod
 
 /// A runtime the GPU test drives itself. The test holds `gpu_lock` across
 /// the job
-fn gpu_test_runtime() -> tokio::runtime::Runtime {
+pub(super) fn gpu_test_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
