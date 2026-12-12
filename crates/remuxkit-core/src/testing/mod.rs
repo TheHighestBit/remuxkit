@@ -37,7 +37,9 @@ use crate::probe::{
     SourceChapter, SourceChapters, SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon,
     VideoTrack,
 };
-use crate::spec::{NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
+use crate::spec::{
+    EncoderSettings, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+};
 use crate::tools::{DecodeOn, LinkedTool, ToolProgram, Tools};
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
@@ -880,12 +882,10 @@ pub fn x265_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: 18,
-        preset: Some(Preset::X265(X265Preset::Slow)),
+        settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::Slow))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 
@@ -894,8 +894,7 @@ pub fn x265_encode() -> VideoEncode {
 pub fn svt_av1_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Av1,
-        quality: 25,
-        preset: Some(Preset::SvtAv1(4)),
+        settings: EncoderSettings::simple(25, Some(Preset::SvtAv1(4))),
         ..x265_encode()
     }
 }
@@ -906,12 +905,10 @@ pub fn nvenc_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Nvenc,
-        quality: 22,
-        preset: Some(Preset::Nvenc(NvencPreset::P7)),
+        settings: EncoderSettings::simple(22, Some(Preset::Nvenc(NvencPreset::P7))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 
@@ -920,8 +917,7 @@ pub fn nvenc_encode() -> VideoEncode {
 pub fn amf_encode() -> VideoEncode {
     VideoEncode {
         encoder: VideoEncoder::Amf,
-        quality: 17,
-        preset: None,
+        settings: EncoderSettings::simple(17, None),
         ..nvenc_encode()
     }
 }
@@ -932,8 +928,7 @@ pub fn qsv_av1_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Av1,
         encoder: VideoEncoder::Qsv,
-        quality: 17,
-        preset: None,
+        settings: EncoderSettings::simple(17, None),
         ..x265_encode()
     }
 }

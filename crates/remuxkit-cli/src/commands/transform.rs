@@ -222,13 +222,17 @@ pub(super) fn add_video_transforms(
         let encode = encodes.video_encodes().find(|(t, _)| *t == track);
         let encode = encode.map(|(_, encode)| {
             let encoder = of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu);
+            let mut settings = encode.settings.clone();
+            let preset = settings.preset();
+            settings.set_preset(preset.or_else(|| encoder.default_preset(encode.codec)));
+            settings.set_parallelism(of(&encodes.parallelism, track));
+
             VideoEncode {
                 encoder,
-                preset: (encode.preset).or_else(|| encoder.default_preset(encode.codec)),
+                settings,
                 crop,
                 scale: of(&encodes.scale, track),
                 fel: of(&encodes.fel, track),
-                parallelism: of(&encodes.parallelism, track),
                 ..encode
             }
         });

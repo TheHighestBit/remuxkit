@@ -20,7 +20,8 @@ use super::{
 };
 use crate::probe::{AudioTrack, Track, TrackKind};
 use crate::spec::{
-    AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    AudioCodec, AudioEncode, EncoderSettings, Preset, VideoCodec, VideoEncode, VideoEncoder,
+    X265Preset,
 };
 use crate::testing::{self, run_tool};
 use crate::tools::ToolProgram;
@@ -544,12 +545,10 @@ fn x265_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: 28,
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(28, Some(Preset::X265(X265Preset::UltraFast))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 

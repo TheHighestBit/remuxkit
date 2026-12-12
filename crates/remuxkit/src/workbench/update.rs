@@ -4026,7 +4026,7 @@ mod tests {
         let encode = |b: &Bench| {
             let transform = b.edits.spec.transform(input(0));
             let encode = transform.and_then(Intents::video_encode);
-            encode.map(|e| (e.codec, e.quality, e.preset))
+            encode.and_then(|e| Some((e.codec, e.settings.quality()?, e.settings.preset())))
         };
         b.send(Message::Extract(input(0)));
         assert_eq!(extracted_ext(&b).as_deref(), Some("hevc"));

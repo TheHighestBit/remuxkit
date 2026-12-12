@@ -6,8 +6,8 @@ use muxkit::{MatroskaFile, ebml, id};
 use super::tests::{run_clean, whole_job_tools};
 use crate::probe;
 use crate::spec::{
-    Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder,
-    VideoIntents, X265Preset,
+    EncoderSettings, Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoCodec, VideoEncode,
+    VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::ffmpeg_to_file;
 use crate::tools::Tools;
@@ -121,12 +121,10 @@ async fn an_encode_of_an_mp4_picture_keeps_the_aspect_of_its_plain_remux() {
     let x265 = VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: 30,
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::UltraFast))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     };
 
     let sources = sources(dir.path());

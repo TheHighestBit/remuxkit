@@ -430,19 +430,19 @@ mod tests {
     use super::super::encode_args::tests::uhd_picture;
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, MasteringPrimaries};
-    use crate::spec::{NvencPreset, Preset, ScaleToFit, X265Preset};
+    use crate::spec::{
+        EncoderParameters, EncoderSettings, NvencPreset, Parameter, Preset, ScaleToFit, X265Preset,
+    };
     use crate::static_hdr10::tests::P3_1000_HDR10;
 
     fn hevc_encode(encoder: VideoEncoder, quality: u8, preset: Option<Preset>) -> VideoEncode {
         VideoEncode {
             codec: VideoCodec::Hevc,
             encoder,
-            quality,
-            preset,
+            settings: EncoderSettings::simple(quality, preset),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         }
     }
 
@@ -821,7 +821,11 @@ mod tests {
     fn svt_av1_takes_every_parameter_in_the_one_option_of_its_library() {
         let preset_4 = Some(Preset::SvtAv1(4));
         let svt_av1 = |parallelism| VideoEncode {
-            parallelism,
+            settings: EncoderSettings::Simple {
+                quality: 25,
+                preset: preset_4,
+                parallelism,
+            },
             ..av1_encode(VideoEncoder::Cpu, 25, preset_4)
         };
         let params = |encode: &VideoEncode, hdr10| cpu_encoder_params(encode, hdr10, 0);
@@ -925,6 +929,146 @@ mod tests {
         assert_eq!(hevc_level(17000, 17000, film), None);
     }
 
+    /// `encode` with an expert setting of `parameters`, each a name and its
+    /// value
+    fn expert(encode: &VideoEncode, parameters: &[(&str, &str)]) -> VideoEncode {
+        let parameters = (parameters.iter()).map(|(name, value)| Parameter::new(*name, *value));
+
+        VideoEncode {
+            settings: EncoderSettings::Expert(EncoderParameters::new(parameters.collect())),
+            ..encode.clone()
+        }
+    }
+
+    #[test]
+    fn a_simple_setting_and_its_starting_parameters_give_the_same_arguments() {
+        for codec in VideoCodec::ALL {
+            for encoder in VideoEncoder::ALL {
+                let simple = VideoEncode {
+                    codec,
+                    encoder,
+                    settings: EncoderSettings::Simple {
+                        quality: encoder.quality_scale(codec).start,
+                        preset: encoder.default_preset(codec),
+                        parallelism: encoder.takes_parallelism(codec).then_some(3),
+                    },
+                    crop: None,
+                    scale: None,
+                    fel: None,
+                };
+                let expert = VideoEncode {
+                    settings: EncoderSettings::Expert(simple.parameters()),
+                    ..simple.clone()
+                };
+                for ten_bit in [true, false] {
+                    assert_eq!(
+                        encoder_args(&simple, ten_bit, Some(150), 1),
+                        encoder_args(&expert, ten_bit, Some(150), 1),
+                        "{codec:?} {encoder:?}"
+                    );
+                }
+                assert_eq!(
+                    cpu_encoder_params(&simple, Some(P3_1000_HDR10), 1),
+                    cpu_encoder_params(&expert, Some(P3_1000_HDR10), 1),
+                    "{codec:?} {encoder:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_expert_settings_parameters_are_all_its_encoder_is_told_beside_remuxkits_own() {
+        // x265's preset is an ffmpeg option. Every other name goes into
+        // its library's option, in the list's order
+        let x265 = hevc_encode(VideoEncoder::Cpu, 18, None);
+        let line = [
+            ("crf", "17"),
+            ("preset", "slower"),
+            ("sao", "0"),
+            ("qp", "20"),
+        ];
+        let x265_line = expert(&x265, &line);
+        assert_eq!(
+            encoder_args(&x265_line, true, None, 0),
+            ["-c:v:0", "libx265", "-preset:v:0", "slower"]
+        );
+        let light_alone = StaticHdr10 {
+            mastering_display: None,
+            ..P3_1000_HDR10
+        };
+        let params = ["-x265-params:v:0", "crf=17:sao=0:qp=20:max-cll=1000,400"];
+        assert_eq!(
+            cpu_encoder_params(&x265_line, Some(light_alone), 0),
+            Some(params.map(str::to_owned))
+        );
+
+        // an empty list runs the encoder at its defaults
+        let bare = expert(&x265, &[]);
+        assert_eq!(encoder_args(&bare, true, None, 0), ["-c:v:0", "libx265"]);
+        assert_eq!(cpu_encoder_params(&bare, None, 0), None);
+
+        // each parameter of a GPU's encoder is an ffmpeg option, after
+        // what remuxkit sets for itself
+        let nvenc = hevc_encode(VideoEncoder::Nvenc, 22, None);
+        let line = [("rc", "constqp"), ("qp", "20"), ("spatial-aq", "1")];
+        let nvenc_line = expert(&nvenc, &line);
+        #[rustfmt::skip]
+        assert_eq!(
+            encoder_args(&nvenc_line, true, None, 0),
+            [
+                "-c:v:0", "hevc_nvenc",
+                "-s12m_tc:v:0", "0",
+                "-profile:v:0", "main10",
+                "-rc:v:0", "constqp",
+                "-qp:v:0", "20",
+                "-spatial-aq:v:0", "1",
+            ]
+        );
+        assert_eq!(
+            cpu_encoder_params(&nvenc_line, Some(P3_1000_HDR10), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_value_keeps_its_colons_quotes_and_backslashes_inside_the_librarys_option() {
+        let x265 = hevc_encode(VideoEncoder::Cpu, 18, None);
+        let line = expert(&x265, &[("crf", "17"), ("note", r"a:b\c'd"), ("sao", "0")]);
+        let params = ["-x265-params:v:0", r"crf=17:note=a\:b\\c\'d:sao=0"];
+        assert_eq!(
+            cpu_encoder_params(&line, None, 0),
+            Some(params.map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn amf_keeps_the_level_its_parameters_give() {
+        let amf = hevc_encode(VideoEncoder::Amf, 17, None);
+        let own_level = expert(&amf, &[("level", "5.1"), ("qp_i", "17")]);
+        #[rustfmt::skip]
+        assert_eq!(
+            encoder_args(&own_level, true, Some(150), 0),
+            [
+                "-c:v:0", "hevc_amf",
+                "-profile:v:0", "main10",
+                "-level:v:0", "5.1",
+                "-qp_i:v:0", "17",
+            ]
+        );
+        // a list without one gets the level of the encoded picture
+        let no_level = expert(&amf, &[("qp_i", "17")]);
+        #[rustfmt::skip]
+        assert_eq!(
+            encoder_args(&no_level, true, Some(150), 0),
+            [
+                "-c:v:0", "hevc_amf",
+                "-profile:v:0", "main10",
+                "-level:v:0", "150",
+                "-qp_i:v:0", "17",
+            ]
+        );
+    }
+
     #[test]
     fn amf_is_given_the_level_of_the_encoded_picture() {
         let source = VideoTrack {
@@ -941,7 +1085,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             }),
-            ..amf
+            ..amf.clone()
         };
         assert_eq!(encode_level(&full_hd, &source), Some(120));
         let unknown_rate = VideoTrack {

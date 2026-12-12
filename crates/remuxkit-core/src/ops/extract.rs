@@ -1633,7 +1633,8 @@ mod tests {
     #[test]
     fn an_encoded_video_track_is_extracted_as_a_bare_stream_or_as_ivf() {
         use crate::spec::{
-            Preset, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+            EncoderSettings, Preset, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+            X265Preset,
         };
 
         let mut source = video(0);
@@ -1649,12 +1650,10 @@ mod tests {
             let encode = VideoEncode {
                 codec,
                 encoder: VideoEncoder::Cpu,
-                quality: 20,
-                preset: Some(preset),
+                settings: EncoderSettings::simple(20, Some(preset)),
                 crop: None,
                 scale: None,
                 fel: None,
-                parallelism: None,
             };
             spec.transforms = vec![TrackTransform {
                 track: r,

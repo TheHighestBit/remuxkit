@@ -3,8 +3,8 @@ use iced::widget::{Id, column, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
-    Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM, ScaleToFit,
-    TrackRef, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    EncoderSettings, Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,
+    ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::EncodeDevice;
 
@@ -16,18 +16,24 @@ use crate::widgets;
 use crate::workbench::Message;
 use crate::workbench::labels::codec_label;
 
-/// An encode to `codec` by `encoder`, at the quality and the preset the
-/// section starts them at. It has no crop and no scale
-fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
+/// An encode to `codec` by `encoder`, at the preset the section starts it
+/// at. Its quality is `quality_start`, else the start of the encoder's own
+/// scale. SVT-AV1 picks its level of parallelism. It has no crop and no
+/// scale
+fn starting_encode_to(
+    codec: VideoCodec,
+    encoder: VideoEncoder,
+    quality_start: Option<u8>,
+) -> VideoEncode {
+    let quality = quality_start.unwrap_or(encoder.quality_scale(codec).start);
+
     VideoEncode {
         codec,
         encoder,
-        quality: encoder.quality_scale(codec).start,
-        preset: encoder.default_preset(codec),
+        settings: EncoderSettings::simple(quality, encoder.default_preset(codec)),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 
@@ -35,12 +41,9 @@ fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
 /// `pick`. It is HEVC, at the entry's start of HEVC, else at the encoder's
 /// start
 pub(super) fn starting_encode(pick: &EncodeOnPick) -> VideoEncode {
-    let encode = starting_encode_to(VideoCodec::Hevc, pick.encoder);
+    let hevc = VideoCodec::Hevc;
 
-    VideoEncode {
-        quality: (pick.quality_start(VideoCodec::Hevc)).unwrap_or(encode.quality),
-        ..encode
-    }
+    starting_encode_to(hevc, pick.encoder, pick.quality_start(hevc))
 }
 
 /// `encode` with the `Encode on` entry `pick` picked. An entry without the
@@ -54,14 +57,13 @@ pub(super) fn restart_at_encoder(encode: &VideoEncode, pick: &EncodeOnPick) -> V
     } else {
         &restart_at_codec(encode, VideoCodec::Hevc, None)
     };
-    let started = starting_encode_to(encode.codec, pick.encoder);
+    let quality_start = pick.quality_start(encode.codec);
 
     VideoEncode {
-        quality: pick.quality_start(encode.codec).unwrap_or(started.quality),
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel,
-        ..started
+        ..starting_encode_to(encode.codec, pick.encoder, quality_start)
     }
 }
 
@@ -76,14 +78,11 @@ pub(super) fn restart_at_codec(
     codec: VideoCodec,
     quality_start: Option<u8>,
 ) -> VideoEncode {
-    let started = starting_encode_to(codec, encode.encoder);
-
     VideoEncode {
-        quality: quality_start.unwrap_or(started.quality),
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel,
-        ..started
+        ..starting_encode_to(codec, encode.encoder, quality_start)
     }
 }
 
@@ -328,19 +327,19 @@ fn summary(source: &VideoTrack, encode: Option<&VideoEncode>) -> String {
 /// Wide enough for a side of four digits
 const SIZE_FIELD_WIDTH: f32 = 50.0;
 
-/// The quality field, on `scale`. A typed value outside the scale leaves
-/// the field as it was. An empty field is the scale's lowest value, and
-/// that value shows as an empty field over its dim number. A cleared field
-/// then stays empty, and the next digit typed is the value's first
+/// The quality field, on `scale`, at the quality `current`. A typed value
+/// outside the scale leaves the field as it was. An empty field is the
+/// scale's lowest value, and that value shows as an empty field over its
+/// dim number. A cleared field then stays empty, and the next digit typed
+/// is the value's first
 fn quality_field<'a>(
     focus: &Focus,
-    encode: &VideoEncode,
+    current: u8,
     scale: &QualityScale,
     on_quality: impl Fn(u8) -> Message + 'a,
 ) -> Element<'a, Message> {
     let range = scale.range.clone();
     let lowest = *range.start();
-    let current = encode.quality;
     let typed = move |text: String| {
         let quality = match text.is_empty() {
             true => Some(lowest),
@@ -349,9 +348,9 @@ fn quality_field<'a>(
 
         on_quality(quality.unwrap_or(current))
     };
-    let shown = match encode.quality == lowest {
+    let shown = match current == lowest {
         true => String::new(),
-        false => encode.quality.to_string(),
+        false => current.to_string(),
     };
 
     let field = text_input(&lowest.to_string(), &shown)
@@ -428,7 +427,7 @@ pub(super) fn view<'a>(
     }
 
     let mut presets = offered_presets(encode.encoder, encode.codec);
-    if let Some(preset) = encode.preset
+    if let Some(preset) = encode.settings.preset()
         && !presets.contains(&preset)
     {
         presets.push(preset);
@@ -450,12 +449,17 @@ pub(super) fn view<'a>(
     // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
     let device_scale = device.and_then(|device| device.quality_scale(encode.codec));
     let scale = device_scale.cloned().unwrap_or(encoder_scale);
-    let word = scale.word;
-    let quality = quality_field(focus, &encode, &scale, move |quality| {
-        edit(VideoEdit::Quality(quality))
+    // TODO: an expert setting's line in place of the three controls
+    let simple = matches!(encode.settings, EncoderSettings::Simple { .. });
+    let quality = encode.settings.quality().map(|current| {
+        let on_quality = move |quality| edit(VideoEdit::Quality(quality));
+        let field = quality_field(focus, current, &scale, on_quality);
+
+        super::labelled(scale.word, Some(quality_hint(&scale)), field)
     });
-    let preset = (!presets.is_empty()).then(|| {
-        let picker = super::picker(focus, PRESET, presets, encode.preset, move |preset| {
+    let preset = (simple && !presets.is_empty()).then(|| {
+        let chosen = encode.settings.preset();
+        let picker = super::picker(focus, PRESET, presets, chosen, move |preset| {
             edit(VideoEdit::Preset(preset))
         });
         let hint = "a slower preset keeps more of the picture for each byte, and takes longer · \
@@ -463,8 +467,8 @@ pub(super) fn view<'a>(
 
         super::labelled("Preset", Some(hint), picker)
     });
-    let parallelism = (encode.encoder.takes_parallelism(encode.codec)).then(|| {
-        let chosen = Some(ParallelismChoice(encode.parallelism));
+    let parallelism = (simple && encode.encoder.takes_parallelism(encode.codec)).then(|| {
+        let chosen = Some(ParallelismChoice(encode.settings.parallelism()));
         let on_pick = move |ParallelismChoice(level)| edit(VideoEdit::Parallelism(level));
         let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick);
         let hint = "a lower level takes less memory and encodes slower · the picture is the \
@@ -518,7 +522,7 @@ pub(super) fn view<'a>(
     let size_hint = Some("scales the picture down until it fits in the box · it keeps its shape");
     let body = column![header, super::labelled("Codec", None, codec)]
         .extend(super::refusals(refused).map(super::indented))
-        .push(super::labelled(word, Some(quality_hint(&scale)), quality))
+        .extend(quality)
         .extend(preset)
         .extend(parallelism)
         .push(super::labelled("Crop", crop_hint, detection_line))
@@ -581,13 +585,14 @@ mod tests {
     fn the_switch_starts_at_hevc_and_a_codec_at_its_own_quality_and_preset() {
         let on = starting_encode(&EncodeOnPick::CPU);
         let slow = Preset::X265(X265Preset::Slow);
-        let hevc = (VideoCodec::Hevc, 18, Some(slow));
-        assert_eq!((on.codec, on.quality, on.preset), hevc);
+        let hevc = (VideoCodec::Hevc, EncoderSettings::simple(18, Some(slow)));
+        assert_eq!((on.codec, on.settings.clone()), hevc);
 
         let av1 = restart_at_codec(&on, VideoCodec::Av1, None);
+        let preset_4 = Some(Preset::SvtAv1(4));
         assert_eq!(
-            (av1.codec, av1.quality, av1.preset),
-            (VideoCodec::Av1, 25, Some(Preset::SvtAv1(4)))
+            (av1.codec, av1.settings.clone()),
+            (VideoCodec::Av1, EncoderSettings::simple(25, preset_4))
         );
         assert_eq!(restart_at_codec(&av1, VideoCodec::Hevc, None), on);
     }
@@ -603,18 +608,17 @@ mod tests {
     #[test]
     fn svt_av1_starts_at_its_own_parallelism_and_goes_back_to_it_on_a_new_codec_or_encoder() {
         let av1 = restart_at_codec(&starting_encode(&EncodeOnPick::CPU), VideoCodec::Av1, None);
-        assert_eq!(av1.parallelism, None, "SVT-AV1 picks its own");
-        let level_3 = VideoEncode {
-            parallelism: Some(3),
-            ..av1
-        };
+        let level = |encode: &VideoEncode| encode.settings.parallelism();
+        assert_eq!(level(&av1), None, "SVT-AV1 picks its own");
+        let mut level_3 = av1;
+        level_3.settings.set_parallelism(Some(3));
         let hevc = restart_at_codec(&level_3, VideoCodec::Hevc, None);
-        assert_eq!(hevc.parallelism, None);
+        assert_eq!(level(&hevc), None);
         let arc = on_gpu(
             VideoEncoder::Qsv,
             &[(VideoCodec::Hevc, 21), (VideoCodec::Av1, 16)],
         );
-        assert_eq!(restart_at_encoder(&level_3, &arc).parallelism, None);
+        assert_eq!(level(&restart_at_encoder(&level_3, &arc)), None);
     }
 
     #[test]
@@ -630,8 +634,8 @@ mod tests {
         let nvenc = restart_at_encoder(&cropped, &ampere);
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
         assert_eq!(
-            (nvenc.encoder, nvenc.quality, nvenc.preset),
-            (VideoEncoder::Nvenc, 24, p7)
+            (nvenc.encoder, nvenc.settings),
+            (VideoEncoder::Nvenc, EncoderSettings::simple(24, p7))
         );
         assert_eq!((nvenc.crop, nvenc.fel), (cropped.crop, cropped.fel));
 
@@ -641,16 +645,20 @@ mod tests {
         let vulkan_gpu = on_gpu(VideoEncoder::Vulkan, &[(VideoCodec::Hevc, 15)]);
         let vulkan = restart_at_encoder(&av1, &vulkan_gpu);
         assert_eq!(
-            (vulkan.codec, vulkan.quality, vulkan.preset),
-            (VideoCodec::Hevc, 15, None)
+            (vulkan.codec, vulkan.settings),
+            (VideoCodec::Hevc, EncoderSettings::simple(15, None))
         );
         assert_eq!(vulkan.crop, cropped.crop);
         let nvenc_av1 = VideoEncode {
             encoder: VideoEncoder::Nvenc,
-            ..av1
+            ..av1.clone()
         };
         let on_ampere = restart_at_encoder(&nvenc_av1, &ampere);
-        assert_eq!((on_ampere.codec, on_ampere.quality), (VideoCodec::Hevc, 24));
+        let quality = |encode: &VideoEncode| encode.settings.quality();
+        assert_eq!(
+            (on_ampere.codec, quality(&on_ampere)),
+            (VideoCodec::Hevc, Some(24))
+        );
 
         // a GPU that encodes AV1 keeps it, at the GPU's start of AV1
         let arc = on_gpu(
@@ -659,8 +667,8 @@ mod tests {
         );
         let qsv = restart_at_encoder(&av1, &arc);
         assert_eq!(
-            (qsv.codec, qsv.quality, qsv.preset),
-            (VideoCodec::Av1, 16, None)
+            (qsv.codec, qsv.settings),
+            (VideoCodec::Av1, EncoderSettings::simple(16, None))
         );
     }
 
@@ -668,19 +676,18 @@ mod tests {
     fn the_pick_s_quality_start_comes_before_the_encoder_s() {
         // VA-API on an Intel GPU starts HEVC on Quick Sync's scale
         let intel = on_gpu(VideoEncoder::Vaapi, &[(VideoCodec::Hevc, 14)]);
-        assert_eq!(starting_encode(&intel).quality, 14);
+        let quality = |encode: VideoEncode| encode.settings.quality();
+        assert_eq!(quality(starting_encode(&intel)), Some(14));
         let restarted = restart_at_encoder(&starting_encode(&EncodeOnPick::CPU), &intel);
-        assert_eq!(restarted.quality, 14);
+        assert_eq!(quality(restarted.clone()), Some(14));
 
         // so does the start a codec pick carries. Without one, the codec
         // goes back to the encoder's start, not to the quality it had
-        let av1 = VideoEncode {
-            quality: 30,
-            ..restart_at_codec(&restarted, VideoCodec::Av1, None)
-        };
-        let hevc = |start| restart_at_codec(&av1, VideoCodec::Hevc, start).quality;
-        assert_eq!(hevc(Some(14)), 14);
-        assert_eq!(hevc(None), 17);
+        let mut av1 = restart_at_codec(&restarted, VideoCodec::Av1, None);
+        av1.settings.set_quality(30);
+        let hevc = |start| quality(restart_at_codec(&av1, VideoCodec::Hevc, start));
+        assert_eq!(hevc(Some(14)), Some(14));
+        assert_eq!(hevc(None), Some(17));
     }
 
     #[test]

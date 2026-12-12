@@ -6,10 +6,11 @@ use crate::probe::{
     Mp4Answer, Mp4Facts, Mp4Refusal, RpuInfo, Track, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
-    HdrMetadataFiles, Intents, KeptRpus, NvencPreset, PeakSource, PictureCrop, Preset, RemuxSpec,
-    RpuSource, ScaleToFit, SpecError, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
-    VideoEncoder, VideoIntents, X265Preset, encode_allows_metadata_changes,
+    ActiveArea, Destination, DolbyVision, DvTarget, EncoderParameters, EncoderSettings, Extraction,
+    FelUse, Hdr10Plus, HdrMetadataFiles, Intents, KeptRpus, NvencPreset, PeakSource, PictureCrop,
+    Preset, RemuxSpec, RpuSource, ScaleToFit, SpecError, TrackRef, TrackSync, TrackTransform,
+    VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+    encode_allows_metadata_changes,
 };
 use crate::testing::{
     as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_bake_facts,
@@ -55,12 +56,10 @@ fn x265(crf: u8) -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: crf,
-        preset: Some(Preset::X265(X265Preset::Slow)),
+        settings: EncoderSettings::simple(crf, Some(Preset::X265(X265Preset::Slow))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 
@@ -68,20 +67,17 @@ fn svt_av1(crf: u8) -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Av1,
         encoder: VideoEncoder::Cpu,
-        quality: crf,
-        preset: Some(Preset::SvtAv1(4)),
+        settings: EncoderSettings::simple(crf, Some(Preset::SvtAv1(4))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 
 fn nvenc(cq: u8) -> VideoEncode {
     VideoEncode {
         encoder: VideoEncoder::Nvenc,
-        quality: cq,
-        preset: Some(Preset::Nvenc(NvencPreset::P7)),
+        settings: EncoderSettings::simple(cq, Some(Preset::Nvenc(NvencPreset::P7))),
         ..x265(18)
     }
 }
@@ -89,8 +85,7 @@ fn nvenc(cq: u8) -> VideoEncode {
 fn vulkan(qp: u8) -> VideoEncode {
     VideoEncode {
         encoder: VideoEncoder::Vulkan,
-        quality: qp,
-        preset: None,
+        settings: EncoderSettings::simple(qp, None),
         ..x265(18)
     }
 }
@@ -99,8 +94,7 @@ fn qsv(codec: VideoCodec, icq: u8) -> VideoEncode {
     VideoEncode {
         codec,
         encoder: VideoEncoder::Qsv,
-        quality: icq,
-        preset: None,
+        settings: EncoderSettings::simple(icq, None),
         ..x265(18)
     }
 }
@@ -360,10 +354,8 @@ fn a_crf_is_one_the_encoder_takes() {
 #[test]
 fn a_preset_is_one_of_its_encoders_own() {
     let with = |encode: &VideoEncode, preset| {
-        let with_preset = VideoEncode {
-            preset: Some(preset),
-            ..encode.clone()
-        };
+        let mut with_preset = encode.clone();
+        with_preset.settings.set_preset(Some(preset));
         refused(&pq(), encoded(&with_preset))
     };
     let error = |codec, preset| SpecError::EncodePreset {
@@ -386,7 +378,7 @@ fn a_preset_is_one_of_its_encoders_own() {
     assert_eq!(with(&svt_av1(25), Preset::SvtAv1(13)), []);
     // a CPU encoder has presets, so an encode names one
     let no_preset = VideoEncode {
-        preset: None,
+        settings: EncoderSettings::simple(18, None),
         ..x265(18)
     };
     assert_eq!(
@@ -399,12 +391,21 @@ fn a_preset_is_one_of_its_encoders_own() {
 }
 
 #[test]
+fn an_expert_setting_is_not_held_to_a_quality_or_a_preset() {
+    let expert = |encode: VideoEncode| VideoEncode {
+        settings: EncoderSettings::Expert(EncoderParameters::default()),
+        ..encode
+    };
+    // in a simple setting, x265 needs a preset and NVENC a CQ in its range
+    assert_eq!(refused(&pq(), encoded(&expert(x265(18)))), []);
+    assert_eq!(refused(&pq(), encoded(&expert(nvenc(22)))), []);
+}
+
+#[test]
 fn svt_av1_alone_takes_a_level_of_parallelism_from_1_to_6() {
     let at = |encode: &VideoEncode, level| {
-        let with_level = VideoEncode {
-            parallelism: Some(level),
-            ..encode.clone()
-        };
+        let mut with_level = encode.clone();
+        with_level.settings.set_parallelism(Some(level));
         refused(&pq(), encoded(&with_level))
     };
     let error = |encoder, codec, level| SpecError::EncodeParallelism {
@@ -1452,12 +1453,12 @@ fn a_gpu_encode_is_checked_on_its_encoders_own_scale_and_presets() {
     assert_eq!(refused(&pq(), encoded(&nvenc(60))), from_ref(&outside));
     let slow = Some(Preset::X265(X265Preset::Slow));
     let x265_preset = VideoEncode {
-        preset: slow,
+        settings: EncoderSettings::simple(22, slow),
         ..nvenc(22)
     };
     assert_eq!(refused(&pq(), encoded(&x265_preset)), [nvenc_error(slow)]);
     let no_preset = VideoEncode {
-        preset: None,
+        settings: EncoderSettings::simple(22, None),
         ..nvenc(22)
     };
     let missing = nvenc_error(None);
@@ -1465,15 +1466,16 @@ fn a_gpu_encode_is_checked_on_its_encoders_own_scale_and_presets() {
 
     // Vulkan has a QP and no presets
     assert_eq!(refused(&pq(), encoded(&vulkan(16))), []);
+    let p7 = nvenc(22).settings.preset();
     let vulkan_p7 = VideoEncode {
-        preset: nvenc(22).preset,
+        settings: EncoderSettings::simple(16, p7),
         ..vulkan(16)
     };
     let foreign = SpecError::EncodePreset {
         track: VIDEO,
         encoder: VideoEncoder::Vulkan,
         codec: VideoCodec::Hevc,
-        preset: vulkan_p7.preset,
+        preset: p7,
     };
     assert_eq!(refused(&pq(), encoded(&vulkan_p7)), from_ref(&foreign));
 
@@ -1620,8 +1622,7 @@ fn the_video_encodes_of_two_files_take_one_gpu_encoder_of_one_codec() {
     };
     let amf = VideoEncode {
         encoder: VideoEncoder::Amf,
-        quality: 20,
-        preset: None,
+        settings: EncoderSettings::simple(20, None),
         ..x265(18)
     };
 
@@ -1675,7 +1676,7 @@ fn a_gpu_encode_of_av1_carries_the_metadata_and_bakes_a_fel() {
     for fel_use in fel_uses {
         let encode = VideoEncode {
             fel: fel_use,
-            ..qsv_av1
+            ..qsv_av1.clone()
         };
         let to_81 = encoded_to(&encode, DvTarget::Profile81);
         assert_eq!(refused_here(refused(&fel, to_81)), [], "{fel_use:?}");

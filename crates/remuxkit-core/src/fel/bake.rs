@@ -423,7 +423,7 @@ mod tests {
     use crate::hdr10plus_measure::ChromaSiting;
     use crate::probe::{ColorInfo, Rational, Track, VideoTrack};
     use crate::raw_frames::frame_len;
-    use crate::spec::{Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
+    use crate::spec::{EncoderSettings, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
     use crate::static_hdr10::tests::P3_1000_HDR10;
     use crate::testing::av1::IVF_HEADER;
     use crate::testing::{self, run_tool};
@@ -495,12 +495,10 @@ mod tests {
         let encode = VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: 18,
-            preset: Some(Preset::X265(X265Preset::UltraFast)),
+            settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::UltraFast))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let output = dir.join("baked.hevc");
         let mut encode_args =

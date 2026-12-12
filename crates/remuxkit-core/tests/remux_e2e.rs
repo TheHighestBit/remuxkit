@@ -8,9 +8,9 @@ use remuxkit_core::plan::{PlanContext, plan};
 use remuxkit_core::probe::{self, MediaInfo, SourceChapters};
 use remuxkit_core::spec::{
     AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, ChapterPlan, ChapterRow,
-    Destination, Edit, Extraction, Intents, Preset, RemuxSpec, ScaleToFit, SpecError,
-    SubtitleIntents, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoCodec, VideoEncode,
-    VideoEncoder, VideoIntents, X265Preset,
+    Destination, Edit, EncoderSettings, Extraction, Intents, Preset, RemuxSpec, ScaleToFit,
+    SpecError, SubtitleIntents, TrackRef, TrackSelection, TrackSync, TrackTransform, VideoCodec,
+    VideoEncode, VideoEncoder, VideoIntents, X265Preset,
 };
 use remuxkit_core::testing;
 use remuxkit_core::tools::{DecodeOn, ToolProgram, Tools};
@@ -1901,15 +1901,13 @@ fn to_small_hevc(track: TrackRef) -> TrackTransform {
     let encode = VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: 30,
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::UltraFast))),
         crop: None,
         scale: Some(ScaleToFit {
             width: 160,
             height: 120,
         }),
         fel: None,
-        parallelism: None,
     };
 
     TrackTransform {

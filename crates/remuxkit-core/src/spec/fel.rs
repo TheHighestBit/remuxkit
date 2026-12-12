@@ -293,11 +293,11 @@ mod tests {
         let x265 = x265_encode();
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            ..x265
+            ..x265.clone()
         };
         let choosing = |fel| VideoEncode {
             fel: Some(fel),
-            ..x265
+            ..x265.clone()
         };
         assert!(bakes_fel(&x265, &fel, &matroska));
         assert!(!bakes_fel(&x265, &precise, &matroska));
@@ -337,13 +337,13 @@ mod tests {
         assert!(bake_measures_hdr10plus(&x265, &fel, &matroska));
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            ..x265
+            ..x265.clone()
         };
         assert!(bake_measures_hdr10plus(&av1, &fel, &matroska));
 
         let base_layer = VideoEncode {
             fel: Some(FelUse::BaseLayer),
-            ..x265
+            ..x265.clone()
         };
         assert!(!bake_measures_hdr10plus(&base_layer, &fel, &matroska));
         let (no_hdr10plus, _) = fel_in_matroska(|video| {
@@ -362,7 +362,7 @@ mod tests {
         // and measures nothing
         let composed = VideoEncode {
             fel: Some(FelUse::Composed),
-            ..x265
+            ..x265.clone()
         };
         assert!(bake_measures_hdr10plus(&composed, &fel, &matroska));
         let (rpu_alone, _) = fel_in_matroska(|video| {

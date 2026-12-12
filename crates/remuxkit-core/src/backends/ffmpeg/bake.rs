@@ -169,7 +169,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::backends::ffmpeg::encode_args::tests::{strs, uhd_picture, x265};
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Rational};
-    use crate::spec::{PictureCrop, ScaleToFit, VideoEncoder, X265Preset};
+    use crate::spec::{EncoderSettings, PictureCrop, ScaleToFit, VideoEncoder, X265Preset};
     use crate::static_hdr10::tests::P3_1000_HDR10;
     use crate::testing::{amf_encode, nvenc_encode, svt_av1_encode};
 
@@ -356,8 +356,7 @@ pub(crate) mod tests {
     fn a_videotoolbox_bake_writes_the_frame_rate_of_its_frames_into_its_stream() {
         let videotoolbox = VideoEncode {
             encoder: VideoEncoder::VideoToolbox,
-            quality: 70,
-            preset: None,
+            settings: EncoderSettings::simple(70, None),
             ..nvenc_encode()
         };
         let filters_of = |source: &VideoTrack| {
@@ -388,8 +387,7 @@ pub(crate) mod tests {
     fn a_measured_gpu_bake_uploads_the_encodes_frames_alone() {
         let vulkan = VideoEncode {
             encoder: VideoEncoder::Vulkan,
-            quality: 16,
-            preset: None,
+            settings: EncoderSettings::simple(16, None),
             ..nvenc_encode()
         };
         let args = bake_args(

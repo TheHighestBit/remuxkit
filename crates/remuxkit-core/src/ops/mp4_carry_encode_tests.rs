@@ -15,8 +15,8 @@ use crate::dovi::write_real_source;
 use crate::mp4::{CarryEditRefusal, EditList, Movie};
 use crate::probe::{self, HdrFormat, MediaInfo, Mp4Answer, Mp4Refusal};
 use crate::spec::{
-    Destination, Extraction, Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoEncode,
-    VideoIntents, X265Preset,
+    Destination, EncoderSettings, Extraction, Intents, Preset, RemuxSpec, TrackRef, TrackTransform,
+    VideoEncode, VideoIntents, X265Preset,
 };
 use crate::testing::av1::DynamicHdrAv1Source;
 use crate::testing::{
@@ -138,7 +138,7 @@ fn encoding(probe: &MediaInfo, file: &Path, output: &Path, encode: &VideoEncode)
 /// A fast x265 encode
 fn fast_x265() -> VideoEncode {
     VideoEncode {
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::UltraFast))),
         ..x265_encode()
     }
 }
@@ -271,8 +271,7 @@ async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_e
     let probe = probe::probe_with(&tools, &primed).await.unwrap();
     let output = dir.path().join("av1.mkv");
     let fast_av1 = VideoEncode {
-        quality: 50,
-        preset: Some(Preset::SvtAv1(12)),
+        settings: EncoderSettings::simple(50, Some(Preset::SvtAv1(12))),
         ..svt_av1_encode()
     };
     run_clean(&tools, &encoding(&probe, &primed, &output, &fast_av1)).await;

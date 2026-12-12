@@ -212,7 +212,7 @@ pub(super) fn edited<'p>(
             {
                 // a GPU with another start reads the quality on another
                 // scale. VA-API on an Intel GPU reads it as Quick Sync's ICQ
-                encode.quality = start;
+                encode.settings.set_quality(start);
             }
         }),
         VideoEdit::Codec(codec, quality_start) => with_encode(&mut video, |encode| {
@@ -221,13 +221,19 @@ pub(super) fn edited<'p>(
                 *encode = video_encode::restart_at_codec(encode, codec, quality_start);
             }
         }),
-        VideoEdit::Quality(quality) => with_encode(&mut video, |encode| encode.quality = quality),
-        VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = Some(preset)),
+        VideoEdit::Quality(quality) => {
+            with_encode(&mut video, |encode| encode.settings.set_quality(quality));
+        }
+        VideoEdit::Preset(preset) => {
+            with_encode(&mut video, |encode| {
+                encode.settings.set_preset(Some(preset))
+            });
+        }
         // a pick still in flight when the encoder or the codec changed is
         // dropped, so no level is left that the encode refuses
         VideoEdit::Parallelism(level) => with_encode(&mut video, |encode| {
             if encode.encoder.takes_parallelism(encode.codec) {
-                encode.parallelism = level;
+                encode.settings.set_parallelism(level);
             }
         }),
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
@@ -3053,7 +3059,10 @@ mod tests {
             gpu: Some("GPU".to_owned()),
             codecs: vec![(VideoCodec::Hevc, hevc_start)],
         };
-        let quality = |video: &VideoIntents| video.encode.as_ref().map(|encode| encode.quality);
+        let quality = |video: &VideoIntents| {
+            let encode = video.encode.as_ref();
+            encode.and_then(|encode| encode.settings.quality())
+        };
         // VA-API on an Intel GPU starts at Quick Sync's ICQ
         let encoded = apply(None, VideoEdit::Encode(true));
         let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(14), None));
@@ -3080,7 +3089,10 @@ mod tests {
         // each GPU starts away from NVENC's own starts, 22 and 27
         let blackwell = nvenc("RTX 5060", &[(VideoCodec::Hevc, 24), (VideoCodec::Av1, 30)]);
         let ampere = nvenc("RTX 3090", &[(VideoCodec::Hevc, 23)]);
-        let encode = |video: &VideoIntents| video.encode.as_ref().map(|e| (e.codec, e.quality));
+        let encode = |video: &VideoIntents| {
+            let encode = video.encode.as_ref();
+            encode.and_then(|e| Some((e.codec, e.settings.quality()?)))
+        };
 
         // AV1 starts at the GPU's start of AV1
         let encoded = apply(None, VideoEdit::Encode(true));
@@ -3147,8 +3159,10 @@ mod tests {
     fn the_parallelism_picker_sets_svt_av1_s_level_or_leaves_it_to_svt_av1() {
         let encoded = apply(None, VideoEdit::Encode(true));
         let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1, None));
-        let level =
-            |video: &VideoIntents| video.encode.as_ref().and_then(|encode| encode.parallelism);
+        let level = |video: &VideoIntents| {
+            let encode = video.encode.as_ref();
+            encode.and_then(|encode| encode.settings.parallelism())
+        };
         let set = apply(Some(av1), VideoEdit::Parallelism(Some(3)));
         assert_eq!(level(&set), Some(3));
         let auto = apply(Some(set), VideoEdit::Parallelism(None));

@@ -264,8 +264,8 @@ mod tests {
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::{DvProfile, Mp4Answer, Mp4Facts, Mp4Refusal, Track};
     use remuxkit_core::spec::{
-        AudioCodec, AudioEncode, Downmix, Encode, Preset, SpecError, VideoCodec, VideoEncode,
-        VideoEncoder,
+        AudioCodec, AudioEncode, Downmix, Encode, EncoderSettings, Preset, SpecError, VideoCodec,
+        VideoEncode, VideoEncoder,
     };
     use remuxkit_core::testing::{
         attachment, audio, dolby_vision_7, fixture, green_mile_in_av1, green_mile_in_ivf,
@@ -653,12 +653,10 @@ mod tests {
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 28,
-            preset: Some(Preset::SvtAv1(6)),
+            settings: EncoderSettings::simple(28, Some(Preset::SvtAv1(6))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let mut opts = extract_opts();
         opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1.clone()))];
@@ -681,12 +679,10 @@ mod tests {
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 18,
-            preset: None,
+            settings: EncoderSettings::simple(18, None),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let mut opts = extract_opts();
         opts.encode.encode = vec![(video, Encode::Video(av1))];
@@ -1004,12 +1000,10 @@ mod tests {
         let encode = |codec, quality| VideoEncode {
             codec,
             encoder: VideoEncoder::Cpu,
-            quality,
-            preset: None,
+            settings: EncoderSettings::simple(quality, None),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let encodes = [
             (encode(VideoCodec::Hevc, 22), "in.hevc", "hevc"),

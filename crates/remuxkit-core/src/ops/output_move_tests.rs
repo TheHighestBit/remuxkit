@@ -15,8 +15,8 @@ use crate::mp4::EntryRefusal;
 use crate::mp4::{EditList, MatroskaEntry, Move, Movie, TrackClock};
 use crate::probe::{self, FragmentedTrack, MediaInfo, Mp4Facts, Mp4Refusal, TrackKind, Uncarried};
 use crate::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Destination, Extraction, Intents, Preset, RemuxSpec,
-    TrackRef, TrackTransform, VideoEncode, VideoIntents, X265Preset,
+    AudioCodec, AudioEncode, AudioIntents, Destination, EncoderSettings, Extraction, Intents,
+    Preset, RemuxSpec, TrackRef, TrackTransform, VideoEncode, VideoIntents, X265Preset,
 };
 use crate::static_hdr10::tests::P3_1000_PROBED;
 use crate::testing::{
@@ -169,7 +169,7 @@ fn clock_move_nanos(file: &Path, track_ids: &[u32]) -> i64 {
 /// audio to FLAC
 fn job_keeping(probe: &MediaInfo, kept: &[TrackRef], encoded: &[TrackRef]) -> RemuxSpec {
     let x265 = VideoEncode {
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::UltraFast))),
         ..x265_encode()
     };
     let flac = AudioEncode {

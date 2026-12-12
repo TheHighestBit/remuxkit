@@ -563,11 +563,12 @@ impl TransformChange {
                     |line, encoder| line.joiner(" · ").quiet(encoder),
                 )
                 .joiner(" · ")
+                // TODO: an expert setting's line in place of `custom`
                 .quiet(quality_label(to))
-                .maybe(to.preset, |line, preset| {
+                .maybe(to.settings.preset(), |line, preset| {
                     line.joiner(" · ").quiet(preset_label(preset))
                 })
-                .maybe(to.parallelism, |line, level| {
+                .maybe(to.settings.parallelism(), |line, level| {
                     line.joiner(" · ").quiet(format!("parallelism {level}"))
                 })
                 .maybe(*cropped, |line, (width, height)| {
@@ -1221,8 +1222,8 @@ mod tests {
     use crate::probe::{HdrFormat, HdrMetadataFile, RpuInfo, Track};
     use crate::spec::{
         ActiveArea, AttachmentSelection, ChapterPlan, ChapterRow, CmVersion, DolbyVision, DvTarget,
-        Hdr10Plus, PeakSource, RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoEncoder,
-        VideoIntents,
+        EncoderParameters, EncoderSettings, Hdr10Plus, PeakSource, RpuSource, SubtitleIntents,
+        TrackSync, TrackTransform, VideoEncoder, VideoIntents,
     };
     use crate::testing::{
         as_av1_track, attachment, audio, hdr10, info, matroska_info, numbered_chapters,
@@ -2356,12 +2357,10 @@ mod tests {
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: 18,
-            preset: Some(Preset::X265(X265Preset::Slow)),
+            settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::Slow))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
 
         let plain = lines(encoded(&x265));
@@ -2379,8 +2378,7 @@ mod tests {
         // SVT-AV1's presets are numbers
         let svt_av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            quality: 28,
-            preset: Some(Preset::SvtAv1(6)),
+            settings: EncoderSettings::simple(28, Some(Preset::SvtAv1(6))),
             ..x265
         };
         assert_eq!(
@@ -2389,7 +2387,11 @@ mod tests {
         );
         // a level of parallelism follows the preset
         let parallel = VideoEncode {
-            parallelism: Some(3),
+            settings: EncoderSettings::Simple {
+                quality: 28,
+                preset: Some(Preset::SvtAv1(6)),
+                parallelism: Some(3),
+            },
             ..svt_av1
         };
         assert_eq!(
@@ -2400,8 +2402,7 @@ mod tests {
         // a GPU encoder is named, with its own quality word
         let nvenc = VideoEncode {
             encoder: VideoEncoder::Nvenc,
-            quality: 22,
-            preset: Some(Preset::Nvenc(NvencPreset::P7)),
+            settings: EncoderSettings::simple(22, Some(Preset::Nvenc(NvencPreset::P7))),
             ..x265
         };
         assert_eq!(
@@ -2410,8 +2411,7 @@ mod tests {
         );
         let vulkan = VideoEncode {
             encoder: VideoEncoder::Vulkan,
-            quality: 16,
-            preset: None,
+            settings: EncoderSettings::simple(16, None),
             ..x265
         };
         assert_eq!(
@@ -2432,7 +2432,7 @@ mod tests {
         };
         let cropped = VideoEncode {
             crop: Some(letterbox),
-            ..x265
+            ..x265.clone()
         };
         assert_eq!(
             lines(encoded(&cropped))[0].to_string(),
@@ -2440,7 +2440,7 @@ mod tests {
         );
         let scaled = VideoEncode {
             scale: Some(full_hd),
-            ..x265
+            ..x265.clone()
         };
         assert_eq!(
             lines(encoded(&scaled))[0].to_string(),
@@ -2453,6 +2453,16 @@ mod tests {
         assert_eq!(
             lines(encoded(&both))[0].to_string(),
             "video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1608 · 1920×804"
+        );
+
+        // an expert setting has no quality and no preset to name
+        let expert = VideoEncode {
+            settings: EncoderSettings::Expert(EncoderParameters::default()),
+            ..x265.clone()
+        };
+        assert_eq!(
+            lines(encoded(&expert))[0].to_string(),
+            "video #0 encode: hevc → hevc · custom"
         );
 
         // an HDR10+ intent keeps its own line, after the encode's

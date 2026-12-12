@@ -56,8 +56,8 @@ pub(crate) use validate::muxer_refusal;
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
 pub(crate) use video_encode::{CodecEncoder, container_refuses_encode, encodes_video_of};
 pub use video_encode::{
-    NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM, ScaleToFit, VideoCodec,
-    VideoEncode, VideoEncoder, X265Preset,
+    EncoderSettings, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,
+    ScaleToFit, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 
 /// What each HDR metadata file a spec names holds, by path

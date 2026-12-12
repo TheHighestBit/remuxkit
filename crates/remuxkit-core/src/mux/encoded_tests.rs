@@ -30,8 +30,8 @@ use crate::job::{JobEvent, JobOutcome};
 use crate::local;
 use crate::probe::{MediaInfo, TrackKind};
 use crate::spec::{
-    AudioCodec, AudioEncode, Edit, Preset, TrackSync, VideoCodec, VideoEncode, VideoEncoder,
-    X265Preset,
+    AudioCodec, AudioEncode, Edit, EncoderSettings, Preset, TrackSync, VideoCodec, VideoEncode,
+    VideoEncoder, X265Preset,
 };
 use crate::testing::{self, Element, cluster, ffmpeg_to_file, matroska, run_tool, simple_block};
 
@@ -130,12 +130,10 @@ pub(super) fn ultrafast() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: 30,
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::UltraFast))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 

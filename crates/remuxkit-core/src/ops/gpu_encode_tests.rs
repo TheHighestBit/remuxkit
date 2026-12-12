@@ -18,8 +18,8 @@ use crate::fel::compose_track_tests::DualLayerSource;
 use crate::job::{self, JobError, JobEvent, JobOutcome, JobReport, Verification};
 use crate::probe::{self, MediaInfo};
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, RemuxSpec,
-    TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+    Destination, DolbyVision, DvTarget, EncoderSettings, Extraction, FelUse, Hdr10Plus, Intents,
+    RemuxSpec, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
 };
 use crate::static_hdr10::StaticHdr10;
 use crate::static_hdr10::tests::P3_1000;
@@ -171,12 +171,13 @@ fn encode_on(encoder: VideoEncoder, codec: VideoCodec) -> VideoEncode {
     VideoEncode {
         codec,
         encoder,
-        quality: encoder.quality_scale(codec).start,
-        preset: encoder.default_preset(codec),
+        settings: EncoderSettings::simple(
+            encoder.quality_scale(codec).start,
+            encoder.default_preset(codec),
+        ),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     }
 }
 

@@ -1,10 +1,10 @@
 use super::transform::is_interlaced;
 use super::video_encode::chroma_halved;
 use super::{
-    CodecEncoder, DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef,
-    VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, encode_carries_own_rpus,
-    encode_rules_out, encodes_video_of, has_bakeable_layers, has_mel, implied_dolby_vision, is_pq,
-    is_wide_gamut, mp4_bake_refusal,
+    CodecEncoder, DvTarget, EncoderSettings, Preset, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM,
+    SpecError, TrackRef, VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus,
+    encode_carries_own_rpus, encode_rules_out, encodes_video_of, has_bakeable_layers, has_mel,
+    implied_dolby_vision, is_pq, is_wide_gamut, mp4_bake_refusal,
 };
 use crate::backends::ffmpeg::decodes_full_range;
 use crate::probe::{ContainerInfo, VideoTrack};
@@ -23,12 +23,10 @@ pub(super) fn video_encode_blockers(
     let VideoEncode {
         codec,
         encoder,
-        quality: _,
-        preset: _,
+        settings: _,
         crop,
         scale,
         fel: _,
-        parallelism: _,
     } = *encode;
     let mut errors = Vec::new();
 
@@ -129,17 +127,10 @@ pub(super) fn video_encode_blockers(
 }
 
 /// What stops the encoder of `encode` from taking the picture of the
-/// video `track`, the encode's quality, its preset or its level of
-/// parallelism. The encoder must encode the codec
+/// video `track`, or the encode's settings. The encoder must encode the
+/// codec
 fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -> Vec<SpecError> {
-    let VideoEncode {
-        codec,
-        encoder,
-        quality,
-        preset,
-        parallelism,
-        ..
-    } = *encode;
+    let (codec, encoder) = (encode.codec, encode.encoder);
     let mut errors = Vec::new();
 
     let untaken = video
@@ -160,6 +151,37 @@ fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -
             codec,
         });
     }
+
+    match &encode.settings {
+        EncoderSettings::Simple {
+            quality,
+            preset,
+            parallelism,
+        } => errors.extend(simple_settings_blockers(
+            track,
+            encode,
+            *quality,
+            *preset,
+            *parallelism,
+        )),
+        // TODO: check the parameters against the encoder's table
+        EncoderSettings::Expert(_) => {}
+    }
+
+    errors
+}
+
+/// What stops the encoder of `encode` from taking `quality`, `preset` or
+/// `parallelism`, the simple settings of the encode of `track`
+fn simple_settings_blockers(
+    track: TrackRef,
+    encode: &VideoEncode,
+    quality: u8,
+    preset: Option<Preset>,
+    parallelism: Option<u8>,
+) -> Vec<SpecError> {
+    let (codec, encoder) = (encode.codec, encode.encoder);
+    let mut errors = Vec::new();
 
     if !encoder.quality_scale(codec).range.contains(&quality) {
         errors.push(SpecError::EncodeQuality {

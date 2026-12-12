@@ -21,9 +21,9 @@ use crate::error::Error;
 use crate::job::{self, JobError};
 use crate::probe::{self, DvProfile, HdrFormat, Level6, MediaInfo};
 use crate::spec::{
-    CmVersion, Destination, DolbyVision, DvTarget, Extraction, Hdr10Plus, Intents, PeakSource,
-    Preset, RemuxSpec, RpuSource, SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode,
-    VideoIntents, X265Preset,
+    CmVersion, Destination, DolbyVision, DvTarget, EncoderSettings, Extraction, Hdr10Plus, Intents,
+    PeakSource, Preset, RemuxSpec, RpuSource, SpecError, TrackRef, TrackTransform, VideoCodec,
+    VideoEncode, VideoIntents, X265Preset,
 };
 use crate::testing::av1::{
     DYNAMIC_HDR_AV1_FRAMES, DynamicHdrAv1Source, dav1d_frame_metadata, rpu_of_more_than_512_bytes,
@@ -85,13 +85,11 @@ fn the_mux_carries_the_metadata_of_an_av1_track_into_either_codec() {
 pub(super) fn fast_encode(codec: VideoCodec) -> VideoEncode {
     match codec {
         VideoCodec::Hevc => VideoEncode {
-            quality: 30,
-            preset: Some(Preset::X265(X265Preset::UltraFast)),
+            settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::UltraFast))),
             ..x265_encode()
         },
         VideoCodec::Av1 => VideoEncode {
-            quality: 50,
-            preset: Some(Preset::SvtAv1(12)),
+            settings: EncoderSettings::simple(50, Some(Preset::SvtAv1(12))),
             ..svt_av1_encode()
         },
     }

@@ -1199,8 +1199,8 @@ mod tests {
         use crate::mp4::CarryEditRefusal;
         use crate::probe::{BitstreamInfo, Mp4Answer, Mp4Facts};
         use crate::spec::{
-            DolbyVision, Extraction, Hdr10Plus, Preset, TrackTransform, VideoEncode, VideoEncoder,
-            VideoIntents, X265Preset,
+            DolbyVision, EncoderSettings, Extraction, Hdr10Plus, Preset, TrackTransform,
+            VideoEncode, VideoEncoder, VideoIntents, X265Preset,
         };
         use crate::testing::{
             as_av1_track, brighter_fel, dolby_vision_7, hdr10, matroska_info, mp4_carry_facts,
@@ -1213,12 +1213,10 @@ mod tests {
             let encode = VideoEncode {
                 codec,
                 encoder: VideoEncoder::Cpu,
-                quality: 20,
-                preset: Some(preset),
+                settings: EncoderSettings::simple(20, Some(preset)),
                 crop: None,
                 scale: None,
                 fel: None,
-                parallelism: None,
             };
             TrackTransform {
                 track: TrackRef::input(0),

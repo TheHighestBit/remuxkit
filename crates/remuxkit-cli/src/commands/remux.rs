@@ -783,9 +783,9 @@ mod tests {
     };
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
-        ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, KeptRpus, NvencPreset, PeakSource,
-        PictureCrop, Preset, RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec,
-        VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+        EncoderSettings, ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, KeptRpus, NvencPreset,
+        PeakSource, PictureCrop, Preset, RpuSource, ScaleToFit, TrackSync, TrackTransform,
+        VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         dev_tools, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0, info,
@@ -2079,12 +2079,10 @@ mod tests {
         VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 28,
-            preset: Some(Preset::SvtAv1(6)),
+            settings: EncoderSettings::simple(28, Some(Preset::SvtAv1(6))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         }
     }
 
@@ -2095,12 +2093,10 @@ mod tests {
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: 18,
-            preset: Some(Preset::X265(X265Preset::Slow)),
+            settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::Slow))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let crop = PictureCrop {
             left: 0,
@@ -2169,12 +2165,10 @@ mod tests {
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: 18,
-            preset: Some(Preset::X265(X265Preset::Slow)),
+            settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::Slow))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(x265.clone()))];
@@ -2206,12 +2200,10 @@ mod tests {
         VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: 22,
-            preset: None,
+            settings: EncoderSettings::simple(22, None),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         }
     }
 
@@ -2230,7 +2222,7 @@ mod tests {
             )
             .unwrap();
             let encode = spec.transforms[0].intents.video_encode().unwrap();
-            (encode.encoder, encode.preset)
+            (encode.encoder, encode.settings.preset())
         };
 
         let slow = Some(Preset::X265(X265Preset::Slow));
@@ -2244,7 +2236,7 @@ mod tests {
         // a preset given stays, for validate to judge
         let slower = Some(Preset::X265(X265Preset::Slower));
         let given = VideoEncode {
-            preset: slower,
+            settings: EncoderSettings::simple(22, slower),
             ..hevc_at_22()
         };
         opts.encode.encode = vec![(video, Encode::Video(given))];
@@ -2269,7 +2261,8 @@ mod tests {
                 .intents
                 .video_encode()
                 .unwrap()
-                .parallelism
+                .settings
+                .parallelism()
         };
 
         assert_eq!(parallelism(&opts), None, "SVT-AV1 picks its own");
@@ -2308,7 +2301,7 @@ mod tests {
         let mut opts = remux_opts();
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            quality: 18,
+            settings: EncoderSettings::simple(18, None),
             ..hevc_at_22()
         };
         opts.encode.encode = vec![(video, Encode::Video(av1))];

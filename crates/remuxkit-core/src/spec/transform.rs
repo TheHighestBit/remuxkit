@@ -216,11 +216,15 @@ pub fn kbps_label(kbps: u32) -> String {
 }
 
 /// An encode's quality setting as the plan and the row show it, such as
-/// `crf 18` or `cq 22`. The word is the encoder's own
+/// `crf 18` or `cq 22`. The word is the encoder's own. An expert setting
+/// shows as `custom`
 pub fn quality_label(encode: &VideoEncode) -> String {
     let word = encode.encoder.quality_scale(encode.codec).word;
 
-    format!("{} {}", word.to_lowercase(), encode.quality)
+    match encode.settings.quality() {
+        Some(quality) => format!("{} {quality}", word.to_lowercase()),
+        None => "custom".to_owned(),
+    }
 }
 
 /// The channels an encode mixes its track down to
@@ -1798,7 +1802,7 @@ mod tests {
     use super::*;
     use crate::dovi::written_record_profile;
     use crate::probe::{HdrFormat, RpuInfo, Track};
-    use crate::spec::{Preset, VideoCodec, VideoEncoder};
+    use crate::spec::{EncoderSettings, Preset, VideoCodec, VideoEncoder};
     use crate::testing::{
         as_av1_track, brighter_fel, dolby_vision_7, info, matroska_info, wide_pq_dolby_vision,
         x265_encode,
@@ -2245,18 +2249,18 @@ mod tests {
 
     #[test]
     fn a_video_encode_alone_is_an_intent() {
-        let set: VideoIntents =
-            serde_json::from_str(r#"{"encode": {"codec": "av1", "crf": 25, "preset": 4}}"#)
-                .unwrap();
+        let set: VideoIntents = serde_json::from_str(
+            r#"{"encode": {"codec": "av1",
+                "settings": {"simple": {"quality": 25, "preset": 4}}}}"#,
+        )
+        .unwrap();
         let encode = VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 25,
-            preset: Some(Preset::SvtAv1(4)),
+            settings: EncoderSettings::simple(25, Some(Preset::SvtAv1(4))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         assert_eq!(
             set,
@@ -2948,12 +2952,10 @@ mod tests {
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 25,
-            preset: Some(Preset::SvtAv1(4)),
+            settings: EncoderSettings::simple(25, Some(Preset::SvtAv1(4))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let audio = Intents::of(TrackKind::Audio).with_audio_encode(Some(ac3));
         let video = Intents::Video(VideoIntents {
@@ -3136,12 +3138,10 @@ mod tests {
             encode: Some(VideoEncode {
                 codec,
                 encoder: VideoEncoder::Cpu,
-                quality: 20,
-                preset: Some(VideoEncoder::Cpu.presets(codec)[0]),
+                settings: EncoderSettings::simple(20, Some(VideoEncoder::Cpu.presets(codec)[0])),
                 crop: None,
                 scale: None,
                 fel: None,
-                parallelism: None,
             }),
             ..VideoIntents::default()
         };

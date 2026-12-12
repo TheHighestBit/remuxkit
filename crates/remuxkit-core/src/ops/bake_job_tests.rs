@@ -14,9 +14,9 @@ use crate::fel::compose_track_tests::{DualLayerSource, ElParameterSets, FRAMES};
 use crate::plan::PlanContext;
 use crate::probe::{self, DvProfile, Hdr10Info, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo};
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Edit, Extraction, FelUse, Hdr10Plus, Intents, PictureCrop,
-    Preset, RemuxSpec, ScaleToFit, TrackRef, TrackTransform, VideoEncode, VideoIntents, X265Preset,
-    bakes_fel, read_hdr_metadata_files,
+    Destination, DolbyVision, DvTarget, Edit, EncoderSettings, Extraction, FelUse, Hdr10Plus,
+    Intents, PictureCrop, Preset, RemuxSpec, ScaleToFit, TrackRef, TrackTransform, VideoEncode,
+    VideoIntents, X265Preset, bakes_fel, read_hdr_metadata_files,
 };
 use crate::static_hdr10::AV1_CHROMATICITY_STEPS_PER_UNIT;
 use crate::testing::av1::matroska_av1_codec_private;
@@ -45,7 +45,7 @@ async fn a_bake_runs_through_a_whole_job() {
         track: VIDEO,
         intents: Intents::Video(VideoIntents {
             encode: Some(VideoEncode {
-                preset: Some(Preset::X265(X265Preset::UltraFast)),
+                settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::UltraFast))),
                 fel: Some(FelUse::Composed),
                 ..x265_encode()
             }),
@@ -84,8 +84,7 @@ async fn a_bake_into_av1_runs_through_a_whole_job_kept_and_extracted() {
     let probe = probe::probe_with(&tools, &source).await.unwrap();
     let video = probe.video(0).unwrap();
     let encode = VideoEncode {
-        quality: 50,
-        preset: Some(Preset::SvtAv1(12)),
+        settings: EncoderSettings::simple(50, Some(Preset::SvtAv1(12))),
         ..svt_av1_encode()
     };
     let by_default = bakes_fel(&encode, video, &probe.container);
@@ -186,7 +185,7 @@ fn baked_at_8_1(hdr10plus: Option<Hdr10Plus>) -> TrackTransform {
         track: VIDEO,
         intents: Intents::Video(VideoIntents {
             encode: Some(VideoEncode {
-                preset: Some(Preset::X265(X265Preset::UltraFast)),
+                settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::UltraFast))),
                 fel: Some(FelUse::Composed),
                 ..x265_encode()
             }),
@@ -360,7 +359,10 @@ async fn a_bake_of_an_mp4_is_shown_at_the_aspect_the_probe_reads() {
             track: VIDEO,
             intents: Intents::Video(VideoIntents {
                 encode: Some(VideoEncode {
-                    preset: Some(Preset::X265(X265Preset::UltraFast)),
+                    settings: EncoderSettings::simple(
+                        18,
+                        Some(Preset::X265(X265Preset::UltraFast)),
+                    ),
                     fel: Some(FelUse::Composed),
                     scale,
                     ..x265_encode()
@@ -419,13 +421,12 @@ async fn a_scaled_or_cropped_bake_of_square_pixels_states_no_display_size() {
         bottom: 8,
     };
     let x265 = VideoEncode {
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::UltraFast))),
         fel: Some(FelUse::Composed),
         ..x265_encode()
     };
     let av1 = VideoEncode {
-        quality: 50,
-        preset: Some(Preset::SvtAv1(12)),
+        settings: EncoderSettings::simple(50, Some(Preset::SvtAv1(12))),
         fel: Some(FelUse::Composed),
         ..svt_av1_encode()
     };
@@ -434,7 +435,7 @@ async fn a_scaled_or_cropped_bake_of_square_pixels_states_no_display_size() {
             "scaled.mkv",
             VideoEncode {
                 scale: Some(half),
-                ..x265
+                ..x265.clone()
             },
             (64, 32),
         ),

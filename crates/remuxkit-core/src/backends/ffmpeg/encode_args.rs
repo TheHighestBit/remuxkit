@@ -743,7 +743,7 @@ pub(super) fn video_muxer(codec: VideoCodec) -> &'static str {
 pub(crate) mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Hdr10Info, Track};
-    use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoEncoder, X265Preset};
+    use crate::spec::{EncoderSettings, PictureCrop, Preset, ScaleToFit, VideoEncoder, X265Preset};
     use crate::static_hdr10::tests::{P3_1000, P3_1000_PROBED, P3_D65};
 
     pub(crate) fn strs(args: &[OsString]) -> Vec<&str> {
@@ -800,12 +800,10 @@ pub(crate) mod tests {
         VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: crf,
-            preset: Some(Preset::X265(preset)),
+            settings: EncoderSettings::simple(crf, Some(Preset::X265(preset))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         }
     }
 
@@ -859,8 +857,7 @@ pub(crate) mod tests {
     fn scaled_vulkan_encode() -> VideoEncode {
         VideoEncode {
             encoder: VideoEncoder::Vulkan,
-            quality: 16,
-            preset: None,
+            settings: EncoderSettings::simple(16, None),
             scale: Some(ScaleToFit {
                 width: 1920,
                 height: 1080,
@@ -966,7 +963,7 @@ pub(crate) mod tests {
         // AV1 has no value for a center siting
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            ..x265
+            ..x265.clone()
         };
         assert_eq!(encode_siting(&av1, &source), Some("topleft"));
         let center = VideoTrack {
@@ -985,7 +982,7 @@ pub(crate) mod tests {
     fn an_encode_takes_a_mastering_display_that_is_not_whole_off_its_frames() {
         let svt_av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            preset: Some(Preset::SvtAv1(4)),
+            settings: EncoderSettings::simple(30, Some(Preset::SvtAv1(4))),
             ..x265(30, X265Preset::Slow)
         };
         let source = |hdr10| VideoTrack {
@@ -1062,12 +1059,10 @@ pub(crate) mod tests {
         let svt_av1 = VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 25,
-            preset: Some(Preset::SvtAv1(4)),
+            settings: EncoderSettings::simple(25, Some(Preset::SvtAv1(4))),
             crop: None,
             scale: None,
             fel: None,
-            parallelism: None,
         };
         let av1 = EncodedTrack::Video {
             stream: 0,
@@ -1127,8 +1122,8 @@ pub(crate) mod tests {
         let hevc = x265(18, X265Preset::Slow);
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            preset: Some(Preset::SvtAv1(4)),
-            ..hevc
+            settings: EncoderSettings::simple(18, Some(Preset::SvtAv1(4))),
+            ..hevc.clone()
         };
 
         assert_eq!(extraction_of(&hevc), "hevc");
@@ -1386,7 +1381,7 @@ pub(crate) mod tests {
         assert_eq!(stdout_rewrap_args(std::slice::from_ref(&software)), None);
         let qsv_hevc = VideoEncode {
             codec: VideoCodec::Hevc,
-            ..qsv_av1
+            ..qsv_av1.clone()
         };
         assert_eq!(stdout_rewrap_args(&[encoded(&qsv_hevc)]), None);
         // a stream of two encodes is rewrapped when one of them needs it

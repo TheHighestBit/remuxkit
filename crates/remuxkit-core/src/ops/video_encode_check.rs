@@ -603,7 +603,9 @@ fn chromaticities(primaries: MasteringPrimaries) -> String {
 mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track, TrackCommon};
-    use crate::spec::{NvencPreset, PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncoder};
+    use crate::spec::{
+        EncoderSettings, NvencPreset, PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncoder,
+    };
     use crate::testing::{hdr10, qsv_av1_encode, x265_encode};
 
     /// The BT.2020 primaries and the D65 white point
@@ -858,8 +860,7 @@ mod tests {
         // a GPU encode writes the container's siting into its stream
         let nvenc = VideoEncode {
             encoder: VideoEncoder::Nvenc,
-            quality: 22,
-            preset: Some(Preset::Nvenc(NvencPreset::P7)),
+            settings: EncoderSettings::simple(22, Some(Preset::Nvenc(NvencPreset::P7))),
             ..x265_encode()
         };
         assert_eq!(
@@ -1087,7 +1088,7 @@ mod tests {
         written.width = 1;
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            preset: Some(Preset::SvtAv1(4)),
+            settings: EncoderSettings::simple(18, Some(Preset::SvtAv1(4))),
             ..x265_encode()
         };
 

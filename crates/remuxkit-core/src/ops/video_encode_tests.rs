@@ -17,9 +17,9 @@ use crate::probe::{
     HdrFormat, MediaInfo, RpuInfo, Track, TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction,
-    Hdr10Plus, HdrMetadataFiles, Intents, PeakSource, PictureCrop, Preset, Rational, RemuxSpec,
-    RpuSource, ScaleToFit, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
+    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, EncoderSettings,
+    Extraction, Hdr10Plus, HdrMetadataFiles, Intents, PeakSource, PictureCrop, Preset, Rational,
+    RemuxSpec, RpuSource, ScaleToFit, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
     VideoEncoder, VideoIntents,
 };
 use crate::static_hdr10::StaticHdr10;
@@ -459,11 +459,11 @@ fn the_mux_writes_the_static_values_of_a_gpu_encode_that_carries_nothing_dynamic
 #[test]
 fn the_static_values_of_nvencs_av1_are_written_by_the_mux() {
     let probe = static_film();
-    let nvenc_av1 = VideoEncode {
+    let mut nvenc_av1 = VideoEncode {
         codec: VideoCodec::Av1,
-        quality: 26,
         ..nvenc_encode()
     };
+    nvenc_av1.settings.set_quality(26);
 
     let graph = compiled(&encoding(&probe, &nvenc_av1), &probe);
     assert_eq!(steps(&graph), ["encode (remuxkit, ffmpeg)"]);
@@ -1123,8 +1123,7 @@ async fn dynamic_hdr_source(tools: &Tools, dir: &Path) -> (PathBuf, MediaInfo) {
 /// written to `destination`
 fn fast_av1_encoding(source: &Path, probe: &MediaInfo, destination: Destination) -> RemuxSpec {
     let fast = VideoEncode {
-        quality: 50,
-        preset: Some(Preset::SvtAv1(12)),
+        settings: EncoderSettings::simple(50, Some(Preset::SvtAv1(12))),
         ..svt_av1_encode()
     };
 

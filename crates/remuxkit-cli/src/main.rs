@@ -9,9 +9,9 @@ use std::sync::LazyLock;
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, NvencPreset,
-    PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM, ScaleToFit, TrackFlag,
-    TrackRef, TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, EncoderSettings, ExtractRef, FelUse,
+    Level6, NvencPreset, PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM,
+    ScaleToFit, TrackFlag, TrackRef, TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 use remuxkit_ffmpeg::LICENCE_LINES;
@@ -1232,12 +1232,10 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
     Ok(VideoEncode {
         codec,
         encoder: VideoEncoder::Cpu,
-        quality,
-        preset,
+        settings: EncoderSettings::simple(quality, preset),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     })
 }
 
@@ -1800,12 +1798,10 @@ mod tests {
             Encode::Video(VideoEncode {
                 codec,
                 encoder: VideoEncoder::Cpu,
-                quality,
-                preset,
+                settings: EncoderSettings::simple(quality, preset),
                 crop: None,
                 scale: None,
                 fel: None,
-                parallelism: None,
             })
         };
         let input = TrackRef::input;

@@ -1291,7 +1291,7 @@ mod tests {
             };
             let set = session.edits().spec.transform(track);
             set.and_then(spec::Intents::video_encode)
-                .map(|encode| (encode.encoder, encode.quality))
+                .and_then(|encode| Some((encode.encoder, encode.settings.quality()?)))
         };
         // the GPU's start is not the encoder's own
         let nvenc_on = |gpu: &str| {

@@ -6,8 +6,8 @@ use muxkit::{MatroskaFile, TrackEntry, id};
 use super::tests::{run_clean, whole_job_tools};
 use crate::probe;
 use crate::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Intents, Preset, RemuxSpec, TrackRef, TrackTransform,
-    VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+    AudioCodec, AudioEncode, AudioIntents, EncoderSettings, Intents, Preset, RemuxSpec, TrackRef,
+    TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::ffmpeg_to_file;
 use crate::tools::Tools;
@@ -107,12 +107,10 @@ async fn an_encode_of_a_quicktime_picture_is_shown_at_the_aspect_of_its_pasp() {
     let x265 = VideoEncode {
         codec: VideoCodec::Hevc,
         encoder: VideoEncoder::Cpu,
-        quality: 30,
-        preset: Some(Preset::X265(X265Preset::UltraFast)),
+        settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::UltraFast))),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     };
     let intents = Intents::Video(VideoIntents {
         encode: Some(x265),

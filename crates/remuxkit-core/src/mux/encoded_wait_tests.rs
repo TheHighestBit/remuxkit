@@ -18,7 +18,7 @@ use super::encoded_tests::{
 use super::tests;
 use super::{Mux, Source, mux};
 use crate::dovi::{Carry, StreamFormat, plain_carry};
-use crate::spec::{AudioCodec, Hdr10Plus, Preset, VideoEncode, X265Preset};
+use crate::spec::{AudioCodec, EncoderSettings, Hdr10Plus, Preset, VideoEncode, X265Preset};
 use crate::testing::{self, Element, cluster, ffmpeg_to_file, matroska, simple_block};
 
 /// The top-level elements of the Segment of the finished Matroska file
@@ -369,7 +369,7 @@ fn a_mux_fails_where_more_than_its_bound_waits_for_an_encode() {
     let input = ffmpeg_to_file(dir.path(), "in.mkv", &args);
     let probe = testing::probed(&input);
     let medium = VideoEncode {
-        preset: Some(Preset::X265(X265Preset::Medium)),
+        settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::Medium))),
         ..ultrafast()
     };
     let x265 = picture_run(&probe, 0, &medium);

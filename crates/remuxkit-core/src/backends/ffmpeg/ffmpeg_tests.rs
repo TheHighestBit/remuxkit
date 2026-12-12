@@ -10,7 +10,9 @@ use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
 use crate::dovi::{self, IvfReader, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV};
 use crate::probe::{Hdr10Info, VideoTrack};
-use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
+use crate::spec::{
+    AudioCodec, EncoderSettings, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder,
+};
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::{
     self, Element, PQ_COLOUR, float_element, hevc_source, muxed_matroska_tracks, nvenc_encode,
@@ -633,12 +635,10 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
     let encode = VideoEncode {
         codec,
         encoder: VideoEncoder::Cpu,
-        quality: 30,
-        preset: Some(VideoEncoder::Cpu.presets(codec)[0]),
+        settings: EncoderSettings::simple(30, Some(VideoEncoder::Cpu.presets(codec)[0])),
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     };
 
     EncodedTrack::Video {
@@ -728,13 +728,14 @@ fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
 
     // SVT-AV1 names the level it runs at on stderr, whatever ffmpeg's log
     // level. ffmpeg would only warn of a level SVT-AV1 did not take
-    let EncodedTrack::Video { encode, .. } = fast_encode(VideoCodec::Av1, video) else {
+    let EncodedTrack::Video {
+        encode: mut level_1,
+        ..
+    } = fast_encode(VideoCodec::Av1, video)
+    else {
         unreachable!("a video encode")
     };
-    let level_1 = VideoEncode {
-        parallelism: Some(1),
-        ..encode
-    };
+    level_1.settings.set_parallelism(Some(1));
     let mut args: Vec<String> = ["-v", "warning", "-i", utf8(&source), "-map", "0:v:0"]
         .map(str::to_owned)
         .into();
@@ -762,7 +763,7 @@ fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
             .join(format!("lp{}.mkv", parallelism.unwrap_or(0)));
         let mut track = fast_encode(VideoCodec::Av1, video);
         if let EncodedTrack::Video { encode, .. } = &mut track {
-            encode.parallelism = parallelism;
+            encode.settings.set_parallelism(parallelism);
         }
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,

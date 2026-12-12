@@ -11,14 +11,7 @@ pub struct VideoEncode {
     /// What encodes the picture
     #[serde(default)]
     pub encoder: VideoEncoder,
-    /// The encoder's quality setting. [`VideoEncoder::quality_scale`] gives
-    /// its scale
-    #[serde(alias = "crf")]
-    pub quality: u8,
-    /// How long the encoder spends on a frame. `None` for an encoder
-    /// without presets
-    #[serde(default)]
-    pub preset: Option<Preset>,
+    pub settings: EncoderSettings,
     /// The rows and columns cut off the source picture
     #[serde(default)]
     pub crop: Option<PictureCrop>,
@@ -29,12 +22,94 @@ pub struct VideoEncode {
     /// takes the track's default
     #[serde(default)]
     pub fel: Option<FelUse>,
-    /// SVT-AV1's level of parallelism, one of [`SVT_AV1_PARALLELISM`]. A
-    /// higher level encodes faster and takes more memory. The stream is the
-    /// same at every level. `None` leaves the level to SVT-AV1, and is the
-    /// only value for any other encoder
-    #[serde(default)]
-    pub parallelism: Option<u8>,
+}
+
+/// What an encode tells its encoder beside the picture
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderSettings {
+    /// A quality, a preset and a level of parallelism. remuxkit sets what
+    /// else the encoder is told, by [`starting_parameters`]
+    Simple {
+        /// The encoder's quality setting. [`VideoEncoder::quality_scale`]
+        /// gives its scale
+        quality: u8,
+        /// How long the encoder spends on a frame. `None` for an encoder
+        /// without presets
+        #[serde(default)]
+        preset: Option<Preset>,
+        /// SVT-AV1's level of parallelism, one of [`SVT_AV1_PARALLELISM`].
+        /// A higher level encodes faster and takes more memory. The stream
+        /// is the same at every level. `None` leaves the level to SVT-AV1,
+        /// and is the only value for any other encoder
+        #[serde(default)]
+        parallelism: Option<u8>,
+    },
+    /// Every parameter the encoder is given. The list holds the quality
+    /// and the preset too. An empty list runs the encoder at its defaults
+    Expert(EncoderParameters),
+}
+
+impl EncoderSettings {
+    /// A simple setting at `quality` and `preset`, its level of
+    /// parallelism left to the encoder
+    pub fn simple(quality: u8, preset: Option<Preset>) -> EncoderSettings {
+        EncoderSettings::Simple {
+            quality,
+            preset,
+            parallelism: None,
+        }
+    }
+
+    /// The quality of a simple setting
+    pub fn quality(&self) -> Option<u8> {
+        match self {
+            EncoderSettings::Simple { quality, .. } => Some(*quality),
+            _ => None,
+        }
+    }
+
+    /// The preset of a simple setting. `None` too for an encoder without
+    /// presets
+    pub fn preset(&self) -> Option<Preset> {
+        match self {
+            EncoderSettings::Simple { preset, .. } => *preset,
+            _ => None,
+        }
+    }
+
+    /// The level of parallelism of a simple setting. `None` too where the
+    /// level is left to the encoder
+    pub fn parallelism(&self) -> Option<u8> {
+        match self {
+            EncoderSettings::Simple { parallelism, .. } => *parallelism,
+            _ => None,
+        }
+    }
+
+    /// Sets the quality of a simple setting. An expert setting stays as it
+    /// is
+    pub fn set_quality(&mut self, to: u8) {
+        if let EncoderSettings::Simple { quality, .. } = self {
+            *quality = to;
+        }
+    }
+
+    /// Sets the preset of a simple setting. An expert setting stays as it
+    /// is
+    pub fn set_preset(&mut self, to: Option<Preset>) {
+        if let EncoderSettings::Simple { preset, .. } = self {
+            *preset = to;
+        }
+    }
+
+    /// Sets the level of parallelism of a simple setting. An expert setting
+    /// stays as it is
+    pub fn set_parallelism(&mut self, to: Option<u8>) {
+        if let EncoderSettings::Simple { parallelism, .. } = self {
+            *parallelism = to;
+        }
+    }
 }
 
 impl VideoEncode {
@@ -54,13 +129,14 @@ impl VideoEncode {
 
     /// The parameters the encode gives its encoder
     pub fn parameters(&self) -> EncoderParameters {
-        starting_parameters(
-            self.codec,
-            self.encoder,
-            self.quality,
-            self.preset,
-            self.parallelism,
-        )
+        match &self.settings {
+            EncoderSettings::Simple {
+                quality,
+                preset,
+                parallelism,
+            } => starting_parameters(self.codec, self.encoder, *quality, *preset, *parallelism),
+            EncoderSettings::Expert(parameters) => parameters.clone(),
+        }
     }
 
     /// The encoder of the encode, with the codec it encodes into
@@ -708,36 +784,35 @@ impl ScaleToFit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::Parameter;
 
     fn encode(crop: Option<PictureCrop>, scale: Option<ScaleToFit>) -> VideoEncode {
         VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            quality: 18,
-            preset: Some(Preset::X265(X265Preset::Slow)),
+            settings: EncoderSettings::simple(18, Some(Preset::X265(X265Preset::Slow))),
             crop,
             scale,
             fel: None,
-            parallelism: None,
         }
     }
 
     #[test]
-    fn an_encode_reads_crf_as_quality_and_a_preset_in_its_encoders_form() {
+    fn an_encode_reads_its_settings_by_their_kind_and_a_preset_in_its_encoders_form() {
         let read = |json| serde_json::from_str::<VideoEncode>(json).unwrap();
-        let hevc = read(r#"{"codec": "hevc", "crf": 18, "preset": "slow"}"#);
+        let hevc =
+            read(r#"{"codec": "hevc", "settings": {"simple": {"quality": 18, "preset": "slow"}}}"#);
         assert_eq!(hevc, encode(None, None));
 
         let av1 = read(
-            r#"{"codec": "av1", "crf": 28, "preset": 6,
+            r#"{"codec": "av1", "settings": {"simple": {"quality": 28, "preset": 6}},
                 "crop": {"left": 0, "right": 2, "top": 276, "bottom": 278},
                 "scale": {"width": 1920, "height": 1080}}"#,
         );
         let expected = VideoEncode {
             codec: VideoCodec::Av1,
             encoder: VideoEncoder::Cpu,
-            quality: 28,
-            preset: Some(Preset::SvtAv1(6)),
+            settings: EncoderSettings::simple(28, Some(Preset::SvtAv1(6))),
             crop: Some(PictureCrop {
                 left: 0,
                 right: 2,
@@ -749,23 +824,71 @@ mod tests {
                 height: 1080,
             }),
             fel: None,
-            parallelism: None,
         };
         assert_eq!(av1, expected);
 
         let written = serde_json::to_value(av1).unwrap();
         assert_eq!(written["codec"], "av1");
-        assert_eq!(written["preset"], 6);
+        assert_eq!(written["settings"]["simple"]["preset"], 6);
         let written = serde_json::to_value(hevc).unwrap();
-        assert_eq!(written["preset"], "slow");
-        assert_eq!(written["quality"], 18);
+        assert_eq!(written["settings"]["simple"]["preset"], "slow");
+        assert_eq!(written["settings"]["simple"]["quality"], 18);
         assert_eq!(written["encoder"], "cpu");
 
-        let nvenc = read(r#"{"codec": "hevc", "encoder": "nvenc", "quality": 22, "preset": "p7"}"#);
+        let nvenc = read(
+            r#"{"codec": "hevc", "encoder": "nvenc",
+                "settings": {"simple": {"quality": 22, "preset": "p7"}}}"#,
+        );
         assert_eq!(nvenc.encoder, VideoEncoder::Nvenc);
-        assert_eq!(nvenc.preset, Some(Preset::Nvenc(NvencPreset::P7)));
-        let vulkan = read(r#"{"codec": "hevc", "encoder": "vulkan", "quality": 16}"#);
-        assert_eq!((vulkan.quality, vulkan.preset), (16, None));
+        let p7 = Some(Preset::Nvenc(NvencPreset::P7));
+        assert_eq!(nvenc.settings, EncoderSettings::simple(22, p7));
+        let vulkan = read(
+            r#"{"codec": "hevc", "encoder": "vulkan", "settings": {"simple": {"quality": 16}}}"#,
+        );
+        assert_eq!(vulkan.settings, EncoderSettings::simple(16, None));
+    }
+
+    #[test]
+    fn an_expert_setting_reads_and_writes_its_parameters_in_their_order() {
+        let read = |json: &str| serde_json::from_str::<VideoEncode>(json).unwrap();
+        let expert = read(
+            r#"{"codec": "hevc", "settings": {"expert": [
+                {"name": "crf", "value": "17"}, {"name": "sao", "value": "0"}]}}"#,
+        );
+        let parameters = vec![Parameter::new("crf", "17"), Parameter::new("sao", "0")];
+        let parameters = EncoderParameters::new(parameters);
+        assert_eq!(expert.settings, EncoderSettings::Expert(parameters.clone()));
+        // the list is all the encoder is told
+        assert_eq!(expert.parameters(), parameters);
+        assert_eq!(read(&serde_json::to_string(&expert).unwrap()), expert);
+
+        // an expert setting has no quality, preset or level of its own, and
+        // a set of one changes nothing
+        let mut set = expert.settings.clone();
+        set.set_quality(20);
+        set.set_preset(Some(Preset::X265(X265Preset::Slow)));
+        set.set_parallelism(Some(3));
+        assert_eq!(set, expert.settings);
+        let read_back = (set.quality(), set.preset(), set.parallelism());
+        assert_eq!(read_back, (None, None, None));
+    }
+
+    #[test]
+    fn a_simple_setting_gives_and_takes_its_quality_preset_and_parallelism() {
+        let mut settings = EncoderSettings::simple(25, Some(Preset::SvtAv1(4)));
+        assert_eq!(settings.quality(), Some(25));
+        assert_eq!(settings.preset(), Some(Preset::SvtAv1(4)));
+        assert_eq!(settings.parallelism(), None);
+
+        settings.set_quality(30);
+        settings.set_preset(Some(Preset::SvtAv1(6)));
+        settings.set_parallelism(Some(3));
+        let set = EncoderSettings::Simple {
+            quality: 30,
+            preset: Some(Preset::SvtAv1(6)),
+            parallelism: Some(3),
+        };
+        assert_eq!(settings, set);
     }
 
     #[test]

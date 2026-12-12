@@ -8,8 +8,8 @@ use crate::error::Error;
 use crate::job::{self, JobError, JobEvent, JobOutcome, Verification};
 use crate::probe::{self, MediaInfo};
 use crate::spec::{
-    Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoIntents,
-    X265Preset,
+    EncoderSettings, Intents, Preset, RemuxSpec, TrackRef, TrackTransform, VideoCodec, VideoEncode,
+    VideoIntents, X265Preset,
 };
 use crate::testing::{plan_context, x265_encode};
 use crate::tools::{DecodeOn, ToolProgram};
@@ -87,8 +87,7 @@ fn fast_hevc_encoding(probe: &MediaInfo, source: &Path, output: &Path) -> RemuxS
         track: VIDEO,
         intents: Intents::Video(VideoIntents {
             encode: Some(VideoEncode {
-                quality: 30,
-                preset: Some(Preset::X265(X265Preset::UltraFast)),
+                settings: EncoderSettings::simple(30, Some(Preset::X265(X265Preset::UltraFast))),
                 ..x265_encode()
             }),
             ..VideoIntents::default()

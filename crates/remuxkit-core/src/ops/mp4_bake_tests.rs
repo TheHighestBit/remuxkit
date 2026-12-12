@@ -21,8 +21,8 @@ use crate::probe::{
     self, BitstreamInfo, ContainerCrop, Enhancement, MediaInfo, Mp4Answer, Mp4Refusal, Rational,
 };
 use crate::spec::{
-    DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus, Intents, Offer, Preset, RemuxSpec,
-    SpecError, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
+    DolbyVision, DvTarget, EncoderSettings, Extraction, FelUse, Hdr10Plus, Intents, Offer, Preset,
+    RemuxSpec, SpecError, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
     bake_measures_hdr10plus, offers,
 };
 use crate::testing::{Mp4EditShapes, ffmpeg_to_file, plan_context, x265_encode};
@@ -439,7 +439,10 @@ async fn an_mp4_bake_runs_through_a_whole_job_on_each_shape_of_edit_list() {
             track: VIDEO,
             intents: Intents::Video(VideoIntents {
                 encode: Some(VideoEncode {
-                    preset: Some(Preset::X265(X265Preset::UltraFast)),
+                    settings: EncoderSettings::simple(
+                        18,
+                        Some(Preset::X265(X265Preset::UltraFast)),
+                    ),
                     fel: Some(FelUse::Composed),
                     ..x265_encode()
                 }),

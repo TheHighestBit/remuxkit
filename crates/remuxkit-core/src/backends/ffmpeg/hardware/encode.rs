@@ -14,7 +14,7 @@ use crate::backends::ffmpeg::log::LogLine;
 use crate::backends::ffmpeg::video_encoder_args::{
     ENCODE_DEVICE, device_args, encoder_args, gpu_frame_filters,
 };
-use crate::spec::{QualityScale, VideoCodec, VideoEncode, VideoEncoder};
+use crate::spec::{EncoderSettings, QualityScale, VideoCodec, VideoEncode, VideoEncoder};
 use crate::tools::{
     DeviceCodec, Devices, EncodeDevice, RefusedCodec, RefusedDecodeGpu, RefusedEncode, ToolProgram,
 };
@@ -622,12 +622,14 @@ fn trial_args(
     let encode = VideoEncode {
         codec,
         encoder,
-        quality: encoder.quality_scale(codec).start,
-        preset: encoder.default_preset(codec),
+        settings: EncoderSettings::Simple {
+            quality: encoder.quality_scale(codec).start,
+            preset: encoder.default_preset(codec),
+            parallelism: None,
+        },
         crop: None,
         scale: None,
         fel: None,
-        parallelism: None,
     };
     // AMF picks its own level for a frame no player reads
     let mut encoding = encoder_args(&encode, ten_bit, None, 0);
