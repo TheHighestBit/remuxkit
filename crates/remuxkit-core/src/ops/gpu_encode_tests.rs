@@ -25,8 +25,9 @@ use crate::static_hdr10::StaticHdr10;
 use crate::static_hdr10::tests::P3_1000;
 use crate::testing::av1::{DecodedStaticHdr10, av1_units, dav1d_static_hdr10};
 use crate::testing::{
-    PQ_COLOUR, dev_tools, gpu_av1_decoders, gpu_av1_encoders, gpu_encoders, gpu_lock, hevc_source,
-    nvenc_encode, pq_source, pq_static_values, set_track_entry_fields,
+    PQ_COLOUR, dev_tools, expert_encode, gpu_av1_decoders, gpu_av1_encoders, gpu_encoders,
+    gpu_lock, hevc_source, key_frame_count, nvenc_encode, pq_source, pq_static_values,
+    set_track_entry_fields,
 };
 use crate::tools::{ToolProgram, Tools};
 
@@ -380,6 +381,69 @@ fn gpu_a_profile_7_source_is_baked_on_each_gpu_encoder() {
             assert_rpus_at_8_1(&baked, &case);
         }
     }
+}
+
+/// Runs on a GPU, where `REMUXKIT_GPU_ENCODERS` names NVENC. NVENC is
+/// given an expert setting's parameters in a plain encode and in a bake.
+/// A keyframe interval of 6 frames gives the plain source's 48 frames
+/// eight key frames, and the baked source's 12 frames two. Each job names
+/// NVENC and verifies clean
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_nvenc_runs_with_the_parameters_of_an_expert_setting_in_an_encode_and_in_a_bake() {
+    if !gpu_encoders().contains(&VideoEncoder::Nvenc) {
+        eprintln!("REMUXKIT_GPU_ENCODERS does not name nvenc, so nothing is encoded");
+        return;
+    }
+
+    let _gpu = gpu_lock();
+    let tools = dev_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = gpu_test_runtime();
+    let probed = |file: &Path| runtime.block_on(probe::probe_with(&tools, file)).unwrap();
+    let line = [
+        ("preset", "p4"),
+        ("rc", "constqp"),
+        ("qp", "24"),
+        ("bf", "0"),
+        ("g", "6"),
+    ];
+    let nvenc = expert_encode(&encode_on(VideoEncoder::Nvenc, VideoCodec::Hevc), &line);
+
+    let plain = dir.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let source = hdr10_source(&tools, &plain, false);
+    let probe = probed(&source);
+    let output = plain.join("out.mkv");
+    let spec = encoding(&probe, &source, &output, &nvenc);
+    let (events, report) = run_job(&runtime, &tools, &spec, "a plain encode");
+    assert_ran_clean_on(VideoEncoder::Nvenc, &events, &report, "a plain encode");
+    assert_eq!(key_frame_count(&output), 8);
+
+    let baked = dir.path().join("baked");
+    std::fs::create_dir(&baked).unwrap();
+    let written = DualLayerSource::write_sized(&tools.ffmpeg, &baked, TRIAL_SIZE);
+    let source = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
+    let probe = probed(&source);
+    let output = baked.join("out.mkv");
+    let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
+    spec.transforms = vec![TrackTransform {
+        track: VIDEO,
+        intents: Intents::Video(VideoIntents {
+            encode: Some(VideoEncode {
+                fel: Some(FelUse::Composed),
+                ..nvenc
+            }),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        }),
+    }];
+    let (events, report) = run_job(&runtime, &tools, &spec, "a bake");
+    assert_ran_clean_on(VideoEncoder::Nvenc, &events, &report, "a bake");
+    assert_eq!(key_frame_count(&output), 2);
 }
 
 /// Runs on a GPU. `REMUXKIT_GPU_AV1_ENCODERS` names the encoders whose AV1

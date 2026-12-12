@@ -33,6 +33,8 @@ mod edit_in_place;
 #[cfg(test)]
 mod edit_in_place_tests;
 pub(crate) mod encode;
+#[cfg(test)]
+mod expert_encode_tests;
 pub mod extract;
 #[cfg(test)]
 mod gpu_av1_bake_tests;

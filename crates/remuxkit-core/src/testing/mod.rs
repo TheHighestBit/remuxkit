@@ -38,7 +38,8 @@ use crate::probe::{
     VideoTrack,
 };
 use crate::spec::{
-    EncoderSettings, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    EncoderParameters, EncoderSettings, NvencPreset, Parameter, Preset, VideoCodec, VideoEncode,
+    VideoEncoder, X265Preset,
 };
 use crate::tools::{DecodeOn, LinkedTool, ToolProgram, Tools};
 
@@ -874,6 +875,29 @@ pub fn green_mile_in_ivf() -> MediaInfo {
     ivf.container.format = Some("ivf".to_owned());
 
     ivf
+}
+
+/// `encode` with an expert setting of `parameters`, each a name and its
+/// value
+pub fn expert_encode(encode: &VideoEncode, parameters: &[(&str, &str)]) -> VideoEncode {
+    let parameters = (parameters.iter()).map(|(name, value)| Parameter::new(*name, *value));
+
+    VideoEncode {
+        settings: EncoderSettings::Expert(EncoderParameters::new(parameters.collect())),
+        ..encode.clone()
+    }
+}
+
+/// How many key frames ffprobe counts in the video of `file`
+pub fn key_frame_count(file: &Path) -> usize {
+    let file = file.to_str().expect("a temporary path is UTF-8");
+    let video = ["-v", "error", "-select_streams", "v:0"];
+    let flags = ["-show_entries", "packet=flags", "-of", "csv=p=0", file];
+    let (packets, _) = run_tool(&ffprobe(), &[&video[..], &flags].concat());
+
+    (packets.lines())
+        .filter(|flags| flags.starts_with('K'))
+        .count()
 }
 
 /// An x265 encode at CRF 18 with the `slow` preset. The picture is
