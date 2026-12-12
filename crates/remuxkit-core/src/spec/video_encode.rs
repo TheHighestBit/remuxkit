@@ -447,8 +447,7 @@ impl VideoEncoder {
 
         match (self, codec) {
             (VideoEncoder::Cpu, VideoCodec::Hevc) => lower_keeps_more("CRF", 0..=51, 18),
-            // ffmpeg reads a CRF of 0 as no CRF. SVT-AV1 then encodes at its
-            // default CRF
+            // SVT-AV1's CRF starts at 1
             (VideoEncoder::Cpu, VideoCodec::Av1) => lower_keeps_more("CRF", 1..=63, 25),
             // a GPU encoder's start keeps as much of the picture as x265
             // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
@@ -592,7 +591,7 @@ pub enum Preset {
     Nvenc(NvencPreset),
 }
 
-/// The value of ffmpeg's `-preset`: `slow`, `6`, `p7`
+/// The value of the encoder's `preset` parameter: `slow`, `6`, `p7`
 impl std::fmt::Display for Preset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

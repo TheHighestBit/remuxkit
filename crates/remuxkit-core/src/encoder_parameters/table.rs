@@ -117,18 +117,51 @@ mod tests {
         assert_eq!(every_table().len(), TABLES.len());
     }
 
-    /// A table describes the library the binary links. A bump of a pinned
-    /// version fails here until the table is gone over
+    /// A table describes the library its encoder comes from, at the version
+    /// the binary links. A GPU encoder comes from ffmpeg. A bump of a
+    /// pinned version fails here until the table is gone over
     #[test]
-    fn a_table_is_made_for_the_linked_version_of_its_library() {
+    fn a_table_is_made_for_the_linked_version_of_its_encoders_library() {
         for table in every_table() {
+            let library = match (table.encoder, table.codec) {
+                (VideoEncoder::Cpu, VideoCodec::Hevc) => "x265",
+                (VideoEncoder::Cpu, VideoCodec::Av1) => "SVT-AV1-HDR",
+                _ => "ffmpeg",
+            };
+            let linked = (remuxkit_ffmpeg::LIBRARY_VERSIONS.iter())
+                .find(|(name, _)| *name == library)
+                .copied();
             let made_for = (table.library.as_str(), table.version.as_str());
-            assert!(
-                remuxkit_ffmpeg::LIBRARY_VERSIONS.contains(&made_for),
-                "{:?} {:?}: {made_for:?}",
+            assert_eq!(
+                Some(made_for),
+                linked,
+                "{:?} {:?}",
                 table.codec,
                 table.encoder
             );
+        }
+    }
+
+    /// A GPU encoder has no option that holds a library's own parameters.
+    /// An entry that reached one would leave its parameter out of the
+    /// arguments
+    #[test]
+    fn every_parameter_of_a_gpu_encoder_is_an_ffmpeg_option() {
+        for table in every_table() {
+            if !table.encoder.on_gpu() {
+                continue;
+            }
+
+            for entry in &table.parameters {
+                assert_eq!(
+                    entry.reaches,
+                    Reach::Ffmpeg,
+                    "{:?} {:?}: {}",
+                    table.codec,
+                    table.encoder,
+                    entry.name
+                );
+            }
         }
     }
 

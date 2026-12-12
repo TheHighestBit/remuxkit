@@ -66,7 +66,7 @@ fn baked_to_8_1() -> Option<DolbyVision> {
 /// x265 writes the parameters it ran with into its stream. An encode with
 /// an expert setting runs through a whole job and verifies clean. Its
 /// stream names the setting's parameters, the value with a colon among
-/// them. `ultrafast` is the one x265 preset with three B-frames
+/// them. x265 without a preset writes four B-frames, and `ultrafast` three
 #[tokio::test]
 async fn x265_runs_with_the_parameters_of_an_expert_setting_a_value_with_a_colon_too() {
     let tools = whole_job_tools();

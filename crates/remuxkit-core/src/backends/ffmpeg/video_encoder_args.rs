@@ -928,8 +928,10 @@ mod tests {
         assert_eq!(hevc_level(17000, 17000, film), None);
     }
 
+    /// The builders read an encode's parameters and never the kind of
+    /// setting that holds them
     #[test]
-    fn a_simple_setting_and_its_starting_parameters_give_the_same_arguments() {
+    fn the_arguments_do_not_depend_on_the_kind_of_setting_that_holds_the_parameters() {
         for codec in VideoCodec::ALL {
             for encoder in VideoEncoder::ALL {
                 let simple = VideoEncode {

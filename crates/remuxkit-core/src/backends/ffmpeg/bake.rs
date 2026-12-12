@@ -23,7 +23,7 @@ const ENCODED_PIXEL_FORMAT: &str = "yuv420p10le";
 /// frames of the track's whole coded picture, so the container's crop is
 /// still on them. ffmpeg takes it off, then crops and scales the picture
 /// as `encode` asks, and dithers it to 10 bits. The encoder of `encode`
-/// encodes the picture at its quality and preset. x265 and SVT-AV1 write
+/// encodes the picture with the encode's parameters. x265 and SVT-AV1 write
 /// `hdr10` into their streams. A GPU encoder takes the picture as P010. A
 /// later pass writes `hdr10` into a GPU encoder's stream, HEVC or AV1. The
 /// raw frames are given the frame rate of `source`. The mux reads the frame
