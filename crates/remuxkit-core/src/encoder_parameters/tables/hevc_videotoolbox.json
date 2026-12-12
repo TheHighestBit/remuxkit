@@ -3,15 +3,153 @@
   "encoder": "videotoolbox",
   "library": "ffmpeg",
   "version": "9.1",
+  "groups": [
+    {
+      "id": "rate",
+      "title": "Rate control"
+    },
+    {
+      "id": "frames",
+      "title": "Frame types"
+    },
+    {
+      "id": "speed",
+      "title": "Speed and tuning"
+    },
+    {
+      "id": "stream",
+      "title": "Stream"
+    },
+    {
+      "id": "colour",
+      "title": "Colour"
+    }
+  ],
   "parameters": [
     {
       "name": "q",
+      "group": "rate",
       "reaches": "ffmpeg",
       "option_of": "program",
-      "state": "open"
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 100.0
+      },
+      "state": "open",
+      "description": "The quality the encoder aims for, from 0 to 100, in place of a bit rate. A higher number keeps more of the picture and makes a larger file. `b` goes unused while it is set."
+    },
+    {
+      "name": "b",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "the encoder picks the rate",
+      "state": "open",
+      "description": "The average bit rate the encoder aims for, in bits a second. It goes unused when `q` or `global_quality` is set. At 0 the encoder picks the rate."
+    },
+    {
+      "name": "maxrate",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "no cap",
+      "state": "open",
+      "description": "The most bits any one second of the stream may take, given in bits a second. It caps the rate beside `q` as well as beside `b`. At 0 there is no cap."
+    },
+    {
+      "name": "constant_bit_rate",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "When on, the encoder holds the bit rate constant at `b` in place of averaging it. It goes unused when `q` or `global_quality` is set. Where the system lacks it, as before macOS 13, the encoder fails to open."
+    },
+    {
+      "name": "global_quality",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_says": "no quality target",
+      "state": "open",
+      "description": "Above 0, the encoder aims for a quality of this number out of 100 in place of a bit rate, unless `q` is set. A higher number keeps more of the picture and makes a larger file. A number above 100 counts as 100."
+    },
+    {
+      "name": "qmin",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 69
+      },
+      "default": "-1",
+      "default_says": "the encoder's own",
+      "state": "open",
+      "description": "The lowest quantiser the encoder may give any frame. Raising it can make the easiest frames coarser and smaller. Only a number of 0 or more reaches the encoder."
+    },
+    {
+      "name": "qmax",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1024
+      },
+      "default": "-1",
+      "default_says": "the encoder's own",
+      "state": "open",
+      "description": "The highest quantiser the encoder may give any frame. Lowering it can keep more of the hardest frames and make them larger. Only a number of 0 or more reaches the encoder."
+    },
+    {
+      "name": "alpha_quality",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 1.0
+      },
+      "default": "0",
+      "default_says": "no transparency channel",
+      "state": "open",
+      "description": "The quality a transparency channel is encoded at, from 0 to 1. It counts only above 0 and for frames that carry transparency. The frames remuxkit hands the encoder carry none."
+    },
+    {
+      "name": "g",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "12",
+      "state": "open",
+      "description": "The most frames from one keyframe to the next. A higher number can make a smaller file. At 0 or below the encoder decides the spacing."
     },
     {
       "name": "bf",
+      "group": "frames",
       "reaches": "ffmpeg",
       "option_of": "every_encoder",
       "type": {
@@ -19,30 +157,122 @@
         "min": -1
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Above 0, the encoder may reorder frames and use B-frames. It decides how many, or whether to use any: the number itself goes unused. At 0 or below there are none."
     },
     {
-      "name": "g",
+      "name": "max_ref_frames",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "the encoder decides",
+      "state": "open",
+      "description": "The most frames the encoder keeps for other frames to refer to. Only a number below what the profile and level allow changes anything."
+    },
+    {
+      "name": "flags",
+      "group": "frames",
       "reaches": "ffmpeg",
       "option_of": "every_encoder",
       "type": {
-        "kind": "whole"
+        "kind": "flags",
+        "values": [
+          {
+            "value": "low_delay",
+            "says": "a low-latency rate control with no reordered frames, needing `b` above 0"
+          },
+          {
+            "value": "cgop",
+            "says": "closed groups of pictures"
+          }
+        ]
       },
-      "default": "12",
-      "state": "open"
+      "default": "0",
+      "state": "open",
+      "description": "Switches ffmpeg has for every encoder, given as values to add or take away. A line may set the ones listed here."
+    },
+    {
+      "name": "prio_speed",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "default_says": "the encoder decides",
+      "state": "open",
+      "description": "When on, the encoder puts speed before the picture. When off, it puts the picture first. A system without it ignores it."
+    },
+    {
+      "name": "spatial_aq",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "default_says": "the encoder decides",
+      "state": "open",
+      "description": "At 1, the encoder varies the quantiser from one part of the picture to another, at its default strength. At 0 it does not. A system without it ignores it."
+    },
+    {
+      "name": "realtime",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Tells the encoder whether it must keep pace with real time, as for a live capture. The encoder decides what it changes for that."
+    },
+    {
+      "name": "power_efficient",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "default_says": "the encoder decides",
+      "state": "open",
+      "description": "At 1, the encoder works to use less power. The encoder decides what that changes. A system without it ignores it."
     },
     {
       "name": "allow_sw",
+      "group": "speed",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
       "state": "owned",
+      "description": "Whether the system may use Apple's software encoder where the hardware one is busy or cannot take the picture.",
+      "reason": "remuxkit refuses Apple's software encoder"
+    },
+    {
+      "name": "require_sw",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "owned",
+      "description": "Makes the encode run on Apple's software encoder, with the hardware one turned off.",
       "reason": "remuxkit refuses Apple's software encoder"
     },
     {
       "name": "profile",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "choice",
@@ -57,114 +287,451 @@
           },
           {
             "value": "main42210",
-            "number": 4
+            "number": 4,
+            "says": "Main 4:2:2 10"
           },
           {
             "value": "rext",
-            "number": 4
+            "number": 4,
+            "says": "the same as `main42210`"
           }
         ]
       },
       "default": "-99",
+      "default_says": "Main 10 for 10-bit frames, the encoder's choice for 8-bit",
       "state": "owned",
+      "description": "The HEVC profile the stream is written in.",
       "reason": "remuxkit sets the profile from the picture's bit depth"
     },
     {
-      "name": "alpha_quality",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "decimal",
-        "min": 0.0,
-        "max": 1.0
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "constant_bit_rate",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "require_sw",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "realtime",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
       "name": "frames_before",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
-      "state": "open"
+      "state": "open",
+      "description": "Tells the encoder that other frames will come before its first frame, as when the stream is joined to an earlier one. The encoder decides what it changes for that. A system without it ignores it."
     },
     {
       "name": "frames_after",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
-      "state": "open"
+      "state": "open",
+      "description": "Tells the encoder that other frames will follow its last frame, as when the stream is joined to a later one. The encoder decides what it changes for that. A system without it ignores it."
     },
     {
-      "name": "prio_speed",
+      "name": "aspect",
+      "group": "stream",
       "reaches": "ffmpeg",
+      "option_of": "program",
       "type": {
-        "kind": "switch"
+        "kind": "text"
       },
-      "default": "auto",
-      "state": "open"
+      "default": "0/1",
+      "state": "owned",
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
+      "reason": "remuxkit keeps the picture's own pixel shape"
     },
     {
-      "name": "power_efficient",
+      "name": "color_primaries",
+      "group": "colour",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 1
+        "kind": "choice",
+        "values": [
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "film",
+            "number": 8
+          },
+          {
+            "value": "bt2020",
+            "number": 9
+          },
+          {
+            "value": "smpte428",
+            "number": 10
+          },
+          {
+            "value": "smpte428_1",
+            "number": 10
+          },
+          {
+            "value": "smpte431",
+            "number": 11
+          },
+          {
+            "value": "smpte432",
+            "number": 12
+          },
+          {
+            "value": "jedec-p22",
+            "number": 22
+          },
+          {
+            "value": "ebu3213",
+            "number": 22
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          }
+        ]
       },
-      "default": "-1",
-      "state": "open"
+      "default": "unknown",
+      "state": "owned",
+      "description": "The colour primaries the stream declares.",
+      "reason": "the encoder takes the colour primaries from the source's frames"
     },
     {
-      "name": "spatial_aq",
+      "name": "color_trc",
+      "group": "colour",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 1
+        "kind": "choice",
+        "values": [
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "gamma22",
+            "number": 4
+          },
+          {
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "gamma28",
+            "number": 5
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "linear",
+            "number": 8
+          },
+          {
+            "value": "log100",
+            "number": 9
+          },
+          {
+            "value": "log316",
+            "number": 10
+          },
+          {
+            "value": "iec61966-2-4",
+            "number": 11
+          },
+          {
+            "value": "bt1361e",
+            "number": 12
+          },
+          {
+            "value": "iec61966-2-1",
+            "number": 13
+          },
+          {
+            "value": "bt2020-10",
+            "number": 14
+          },
+          {
+            "value": "bt2020-12",
+            "number": 15
+          },
+          {
+            "value": "smpte2084",
+            "number": 16
+          },
+          {
+            "value": "smpte428",
+            "number": 17
+          },
+          {
+            "value": "arib-std-b67",
+            "number": 18
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          },
+          {
+            "value": "log",
+            "number": 9
+          },
+          {
+            "value": "log_sqrt",
+            "number": 10
+          },
+          {
+            "value": "iec61966_2_4",
+            "number": 11
+          },
+          {
+            "value": "bt1361",
+            "number": 12
+          },
+          {
+            "value": "iec61966_2_1",
+            "number": 13
+          },
+          {
+            "value": "bt2020_10bit",
+            "number": 14
+          },
+          {
+            "value": "bt2020_12bit",
+            "number": 15
+          },
+          {
+            "value": "smpte428_1",
+            "number": 17
+          }
+        ]
       },
-      "default": "-1",
-      "state": "open"
+      "default": "unknown",
+      "state": "owned",
+      "description": "The transfer characteristics the stream declares.",
+      "reason": "the encoder takes the transfer characteristics from the source's frames"
     },
     {
-      "name": "max_ref_frames",
+      "name": "colorspace",
+      "group": "colour",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
-        "kind": "whole",
-        "min": 0
+        "kind": "choice",
+        "values": [
+          {
+            "value": "rgb",
+            "number": 0
+          },
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "fcc",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "ycgco",
+            "number": 8
+          },
+          {
+            "value": "bt2020nc",
+            "number": 9
+          },
+          {
+            "value": "bt2020c",
+            "number": 10
+          },
+          {
+            "value": "smpte2085",
+            "number": 11
+          },
+          {
+            "value": "chroma-derived-nc",
+            "number": 12
+          },
+          {
+            "value": "chroma-derived-c",
+            "number": 13
+          },
+          {
+            "value": "ictcp",
+            "number": 14
+          },
+          {
+            "value": "ipt-c2",
+            "number": 15
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          },
+          {
+            "value": "ycocg",
+            "number": 8
+          },
+          {
+            "value": "ycgco-re",
+            "number": 16
+          },
+          {
+            "value": "ycgco-ro",
+            "number": 17
+          },
+          {
+            "value": "bt2020_ncl",
+            "number": 9
+          },
+          {
+            "value": "bt2020_cl",
+            "number": 10
+          }
+        ]
       },
-      "default": "0",
-      "state": "open"
+      "default": "unknown",
+      "state": "owned",
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
+      "reason": "remuxkit keeps the source's matrix coefficients"
+    },
+    {
+      "name": "color_range",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "tv",
+            "number": 1
+          },
+          {
+            "value": "pc",
+            "number": 2
+          },
+          {
+            "value": "unspecified",
+            "number": 0
+          },
+          {
+            "value": "mpeg",
+            "number": 1
+          },
+          {
+            "value": "jpeg",
+            "number": 2
+          },
+          {
+            "value": "limited",
+            "number": 1
+          },
+          {
+            "value": "full",
+            "number": 2
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
+      "reason": "remuxkit keeps the source's range"
+    },
+    {
+      "name": "chroma_sample_location",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "left",
+            "number": 1
+          },
+          {
+            "value": "center",
+            "number": 2
+          },
+          {
+            "value": "topleft",
+            "number": 3
+          },
+          {
+            "value": "top",
+            "number": 4
+          },
+          {
+            "value": "bottomleft",
+            "number": 5
+          },
+          {
+            "value": "bottom",
+            "number": 6
+          },
+          {
+            "value": "unspecified",
+            "number": 0
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "Where the chroma samples sit, as the stream declares it.",
+      "reason": "remuxkit sets the chroma siting from the source"
     }
   ]
 }

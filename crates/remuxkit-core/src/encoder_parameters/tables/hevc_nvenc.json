@@ -3,63 +3,61 @@
   "encoder": "nvenc",
   "library": "ffmpeg",
   "version": "9.1",
-  "parameters": [
+  "groups": [
     {
-      "name": "tune",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "choice",
-        "values": [
-          {
-            "value": "hq",
-            "number": 1
-          },
-          {
-            "value": "uhq",
-            "number": 5
-          },
-          {
-            "value": "ll",
-            "number": 2
-          },
-          {
-            "value": "ull",
-            "number": 3
-          },
-          {
-            "value": "lossless",
-            "number": 4
-          }
-        ]
-      },
-      "default": "hq",
-      "state": "open"
+      "id": "rate",
+      "title": "Rate control"
     },
     {
+      "id": "frames",
+      "title": "Frame types"
+    },
+    {
+      "id": "speed",
+      "title": "Speed and tuning"
+    },
+    {
+      "id": "stream",
+      "title": "Stream"
+    },
+    {
+      "id": "colour",
+      "title": "Colour"
+    }
+  ],
+  "parameters": [
+    {
       "name": "rc",
+      "group": "rate",
       "reaches": "ffmpeg",
       "type": {
         "kind": "choice",
         "values": [
           {
             "value": "constqp",
-            "number": 0
+            "number": 0,
+            "says": "a fixed quantiser for each frame type"
           },
           {
             "value": "vbr",
-            "number": 1
+            "number": 1,
+            "says": "a variable bit rate around `b`, or the quality of `cq`"
           },
           {
             "value": "cbr",
-            "number": 2
+            "number": 2,
+            "says": "a constant bit rate at `b`"
           }
         ]
       },
       "default": "-1",
-      "state": "open"
+      "default_says": "`constqp` given `qp`, else `vbr`",
+      "state": "open",
+      "description": "How the encoder controls the bit rate: a fixed quantiser, a variable rate or a constant one. `tune` `lossless` codes every frame at a quantiser of 0, whatever this says."
     },
     {
       "name": "cq",
+      "group": "rate",
       "reaches": "ffmpeg",
       "type": {
         "kind": "decimal",
@@ -67,10 +65,27 @@
         "max": 51.0
       },
       "default": "0",
-      "state": "open"
+      "default_says": "no target, `b` sets the rate",
+      "state": "open",
+      "description": "The quality `vbr` aims at in place of a bit rate. A lower number keeps more of the picture and makes a larger file. Above 0, `b` and `bufsize` go unused and `maxrate` alone caps the rate."
+    },
+    {
+      "name": "qp",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "The quantiser of P-frames in `constqp`, the mode it selects when `rc` is unset. B-frames and I-frames take it scaled by `b_qfactor` and `i_qfactor`. A lower number keeps more of the picture and makes a larger file."
     },
     {
       "name": "b",
+      "group": "rate",
       "reaches": "ffmpeg",
       "option_of": "every_encoder",
       "type": {
@@ -78,25 +93,488 @@
         "min": 0
       },
       "default": "2M",
-      "state": "open"
+      "state": "open",
+      "description": "The average bit rate, in bits a second, that `vbr` and `cbr` aim at. With `cq` above 0 it goes unused."
+    },
+    {
+      "name": "maxrate",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "The peak bit rate, in bits a second, for `vbr` and `cbr`. With `cq` above 0 it is the only cap on the rate."
+    },
+    {
+      "name": "bufsize",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_says": "twice `b`",
+      "state": "open",
+      "description": "The size of the rate buffer, in bits, that `vbr` and `cbr` work within. With `cq` above 0 it goes unused."
+    },
+    {
+      "name": "qmin",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "default_says": "the driver's own",
+      "state": "open",
+      "description": "The lowest quantiser `vbr` may use on any frame. It goes unused in `constqp` and `cbr`."
+    },
+    {
+      "name": "qmax",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "default_says": "the driver's own",
+      "state": "open",
+      "description": "The highest quantiser `vbr` may use on any frame. It counts only beside `qmin`, and goes unused in `constqp` and `cbr`."
+    },
+    {
+      "name": "rc-lookahead",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "How many frames ahead the rate control looks before it codes a frame. ffmpeg cuts it to what `surfaces` and `delay` leave room for. `no-scenecut`, `b_adapt` and `lookahead_level` count only while it is on."
+    },
+    {
+      "name": "lookahead_level",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "auto",
+            "number": 15,
+            "says": "the driver's choice"
+          },
+          {
+            "value": "0",
+            "number": 0
+          },
+          {
+            "value": "1",
+            "number": 1
+          },
+          {
+            "value": "2",
+            "number": 2
+          },
+          {
+            "value": "3",
+            "number": 3
+          }
+        ]
+      },
+      "default": "-1",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "How thorough the lookahead is, from `0` to `3`. A higher level can keep more of the picture and is slower. It counts only while `rc-lookahead` is on."
+    },
+    {
+      "name": "spatial-aq",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Varies the quantiser within each frame by the detail of each area. `aq-strength` sets how far."
+    },
+    {
+      "name": "aq-strength",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 15
+      },
+      "default": "8",
+      "state": "open",
+      "description": "How far `spatial-aq` varies the quantiser, from 1, gentle, to 15, strong. It does nothing without `spatial-aq`."
+    },
+    {
+      "name": "temporal-aq",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Varies the quantiser of each area by how it changes from frame to frame."
+    },
+    {
+      "name": "init_qpP",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "default_says": "from `qmin` and `qmax`, else 26",
+      "state": "open",
+      "description": "The quantiser `vbr` starts P-frames at. In `constqp` it takes the place of `qp`."
+    },
+    {
+      "name": "init_qpI",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "default_says": "`init_qpP` scaled by `i_qfactor`",
+      "state": "open",
+      "description": "The quantiser `vbr` starts I-frames at. In `constqp`, with `init_qpP` and `init_qpB` set too, it is the I-frame quantiser."
+    },
+    {
+      "name": "init_qpB",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "default_says": "`init_qpP` scaled by `b_qfactor`",
+      "state": "open",
+      "description": "The quantiser `vbr` starts B-frames at. In `constqp`, with `init_qpP` and `init_qpI` set too, it is the B-frame quantiser."
+    },
+    {
+      "name": "b_qfactor",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.25",
+      "state": "open",
+      "description": "B-frames take the P-frame quantiser times this number, plus `b_qoffset`, in `constqp` and at the start of `vbr`. At 0 they take the P-frame quantiser itself, and the sign is ignored. A number further from 0 makes B-frames coarser and the file smaller."
+    },
+    {
+      "name": "b_qoffset",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.25",
+      "state": "open",
+      "description": "Added to the P-frame quantiser times `b_qfactor` to give the B-frame quantiser, in `constqp` and at the start of `vbr`. It counts only while `b_qfactor` is not 0. A higher number makes B-frames coarser and the file smaller."
+    },
+    {
+      "name": "i_qfactor",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "-0.8",
+      "state": "open",
+      "description": "I-frames take the P-frame quantiser times this number, plus `i_qoffset`, in `constqp` and at the start of `vbr`. At 0 they take the P-frame quantiser itself, and the sign is ignored. A number further from 0 makes I-frames coarser and the file smaller."
+    },
+    {
+      "name": "i_qoffset",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Added to the P-frame quantiser times `i_qfactor` to give the I-frame quantiser, in `constqp` and at the start of `vbr`. It counts only while `i_qfactor` is not 0. A lower number makes I-frames finer and the file larger."
+    },
+    {
+      "name": "qp_cb_offset",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -12,
+        "max": 12
+      },
+      "default": "0",
+      "state": "open",
+      "description": "An offset added to the quantiser of the Cb chroma plane. A negative number keeps more colour detail and makes a larger file."
+    },
+    {
+      "name": "qp_cr_offset",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -12,
+        "max": 12
+      },
+      "default": "0",
+      "state": "open",
+      "description": "An offset added to the quantiser of the Cr chroma plane. A negative number keeps more colour detail and makes a larger file."
+    },
+    {
+      "name": "strict_gop",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Holds each group of pictures to its share of the bit rate, so the rate swings less from one group to the next."
+    },
+    {
+      "name": "cbr_padding",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "In `cbr`, fills the stream with filler data so its bit rate never falls below `b`. It makes the file larger where the picture needs fewer bits."
+    },
+    {
+      "name": "ldkfs",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "default_says": "the driver's own",
+      "state": "open",
+      "description": "The ratio of an I-frame's bits to a P-frame's in `cbr` with a rate buffer of a single frame. A higher number lets an I-frame at a scene cut grow larger."
+    },
+    {
+      "name": "g",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-1",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "The number of frames from one IDR frame to the next. A higher number makes a smaller file. At 0 or 1 every frame is an I-frame."
+    },
+    {
+      "name": "bf",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "The most B-frames in a row between two I- or P-frames. At 0 there are none. A number above what the GPU offers stops the encoder from opening."
+    },
+    {
+      "name": "b_ref_mode",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "disabled",
+            "number": 0
+          },
+          {
+            "value": "each",
+            "number": 1
+          },
+          {
+            "value": "middle",
+            "number": 2,
+            "says": "half of the B-frames"
+          }
+        ]
+      },
+      "default": "-1",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "Whether B-frames serve as references for other frames."
+    },
+    {
+      "name": "refs",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_says": "the driver's choice",
+      "state": "open",
+      "description": "How many reference frames each of the two reference lists holds."
+    },
+    {
+      "name": "no-scenecut",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Stops the lookahead from putting an I-frame at each scene cut. It counts only while `rc-lookahead` is on."
+    },
+    {
+      "name": "b_adapt",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "true",
+      "state": "open",
+      "description": "Lets the lookahead decide where B-frames go. Off, they keep a fixed pattern. It counts only while `rc-lookahead` is on."
+    },
+    {
+      "name": "forced-idr",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Codes a frame that ffmpeg forces to be a keyframe as an IDR frame. Off, such a frame is an I-frame that is not an IDR frame."
+    },
+    {
+      "name": "dpb_size",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "the driver's choice",
+      "state": "open",
+      "description": "The most reference frames the decoded picture buffer may hold. A number too small for the B-frames in use stops the job."
+    },
+    {
+      "name": "nonref_p",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Lets the encoder code some P-frames that no other frame refers to."
+    },
+    {
+      "name": "zerolatency",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Codes the stream with no reordering delay, so each frame can be shown as soon as it is decoded. With B-frames in use, the encode fails as it starts."
+    },
+    {
+      "name": "unidir_b",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Lets B-frames refer to two earlier frames, for `tune` `ll` and `ull`. Where ordinary B-frames are in use it does nothing."
+    },
+    {
+      "name": "intra-refresh",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Refreshes the picture a part at a time over each `g` frames, in place of IDR frames. Only the first frame is an IDR frame."
+    },
+    {
+      "name": "single-slice-intra-refresh",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Keeps each frame in a single slice during `intra-refresh`. It turns `intra-refresh` on too."
     },
     {
       "name": "preset",
+      "group": "speed",
       "reaches": "ffmpeg",
       "type": {
         "kind": "choice",
         "values": [
           {
             "value": "slow",
-            "number": 0
+            "number": 0,
+            "says": "an old name for `p7` with `multipass` `fullres`"
           },
           {
             "value": "medium",
-            "number": 1
+            "number": 1,
+            "says": "an old name for `p4` with one pass"
           },
           {
             "value": "fast",
-            "number": 2
+            "number": 2,
+            "says": "an old name for `p1` with one pass"
           },
           {
             "value": "p1",
@@ -129,20 +607,233 @@
         ]
       },
       "default": "p4",
-      "state": "open"
+      "state": "open",
+      "description": "How much work the encoder does on each frame, from `p1`, the fastest, to `p7`, the slowest. A slower preset keeps more of the picture at a given size."
     },
     {
-      "name": "s12m_tc",
+      "name": "tune",
+      "group": "speed",
       "reaches": "ffmpeg",
       "type": {
-        "kind": "switch"
+        "kind": "choice",
+        "values": [
+          {
+            "value": "hq",
+            "number": 1,
+            "says": "high quality"
+          },
+          {
+            "value": "uhq",
+            "number": 5,
+            "says": "ultra high quality"
+          },
+          {
+            "value": "ll",
+            "number": 2,
+            "says": "low latency"
+          },
+          {
+            "value": "ull",
+            "number": 3,
+            "says": "ultra-low latency"
+          },
+          {
+            "value": "lossless",
+            "number": 4
+          }
+        ]
       },
-      "default": "true",
+      "default": "hq",
+      "state": "open",
+      "description": "The goal the driver tunes the encode for. The driver decides what each goal changes. `lossless` codes every frame at a quantiser of 0, whatever `rc` says."
+    },
+    {
+      "name": "multipass",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "disabled",
+            "number": 0
+          },
+          {
+            "value": "qres",
+            "number": 1,
+            "says": "the first pass at a quarter of the picture's size"
+          },
+          {
+            "value": "fullres",
+            "number": 2,
+            "says": "the first pass at full size"
+          }
+        ]
+      },
+      "default": "disabled",
+      "state": "open",
+      "description": "Has the encoder take two passes over each frame within the one run. It is slower than one pass. The old presets `slow`, `medium` and `fast` override it."
+    },
+    {
+      "name": "tf_level",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "number": 0,
+            "says": "off"
+          },
+          {
+            "value": "4",
+            "number": 4
+          }
+        ]
+      },
+      "default": "-1",
+      "default_says": "the preset's own",
+      "state": "open",
+      "description": "How strongly the encoder filters each picture with its neighbouring frames before coding it. It needs `bf` at 4 or more."
+    },
+    {
+      "name": "weighted_pred",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 1
+      },
+      "default": "0",
+      "default_says": "off",
+      "state": "open",
+      "description": "Weighted prediction, for fades and other changes of brightness. The driver takes it only on a stream without B-frames."
+    },
+    {
+      "name": "split_encode_mode",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "disabled",
+            "number": 15
+          },
+          {
+            "value": "auto",
+            "number": 0,
+            "says": "on or off by `preset`, `tune` and the picture's size"
+          },
+          {
+            "value": "forced",
+            "number": 1,
+            "says": "on, with the driver's count of strips"
+          },
+          {
+            "value": "2",
+            "number": 2,
+            "says": "two strips, given two or more encoder units"
+          },
+          {
+            "value": "3",
+            "number": 3,
+            "says": "three strips, given three or more encoder units"
+          },
+          {
+            "value": "4",
+            "number": 4,
+            "says": "four strips, given four or more encoder units"
+          }
+        ]
+      },
+      "default": "auto",
+      "state": "open",
+      "description": "Splits each frame into horizontal strips, coded at once on several of the GPU's encoder units."
+    },
+    {
+      "name": "surfaces",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 64
+      },
+      "default": "0",
+      "default_says": "enough for `bf` and `rc-lookahead`",
+      "state": "open",
+      "description": "How many frames the encoder holds in the GPU's memory at once. ffmpeg raises it where `bf` or `rc-lookahead` need more."
+    },
+    {
+      "name": "delay",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "INT_MAX",
+      "default_says": "as many as `surfaces` allows",
+      "state": "open",
+      "description": "How many frames ffmpeg hands the encoder before it waits for the first one back, held below `surfaces`. A small number can turn `rc-lookahead` off."
+    },
+    {
+      "name": "gpu",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -2,
+        "values": [
+          {
+            "value": "any",
+            "number": -1,
+            "says": "the first one that works"
+          },
+          {
+            "value": "list",
+            "number": -2,
+            "says": "lists the devices and stops"
+          }
+        ]
+      },
+      "default": "any",
       "state": "owned",
-      "reason": "a time code SEI stops remuxkit from writing the colour into the stream"
+      "description": "Which GPU encodes, counted from 0.",
+      "reason": "remuxkit picks the device that encodes"
+    },
+    {
+      "name": "rgb_mode",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "yuv420",
+            "number": 1
+          },
+          {
+            "value": "yuv444",
+            "number": 2
+          },
+          {
+            "value": "disabled",
+            "number": 0,
+            "says": "RGB frames stop the encode"
+          }
+        ]
+      },
+      "default": "yuv420",
+      "state": "open",
+      "description": "How the encoder takes packed RGB frames: as 4:2:0, as 4:4:4, or not at all. YUV frames pass untouched."
     },
     {
       "name": "profile",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "choice",
@@ -157,27 +848,32 @@
           },
           {
             "value": "rext",
-            "number": 2
+            "number": 2,
+            "says": "range extensions"
           },
           {
             "value": "mv",
-            "number": 3
+            "number": 3,
+            "says": "multiview, for stereo 3D"
           }
         ]
       },
       "default": "main",
       "state": "owned",
+      "description": "The HEVC profile the stream is written in.",
       "reason": "remuxkit sets the profile from the picture's bit depth"
     },
     {
       "name": "level",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "choice",
         "values": [
           {
             "value": "auto",
-            "number": 0
+            "number": 0,
+            "says": "the driver's choice"
           },
           {
             "value": "1",
@@ -258,10 +954,12 @@
         ]
       },
       "default": "auto",
-      "state": "open"
+      "state": "open",
+      "description": "The level the encoder holds the stream to and writes into it."
     },
     {
       "name": "tier",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "choice",
@@ -277,523 +975,533 @@
         ]
       },
       "default": "main",
-      "state": "open"
-    },
-    {
-      "name": "rc-lookahead",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 0
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "surfaces",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 0,
-        "max": 64
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "gpu",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "choice",
-        "values": [
-          {
-            "value": "any",
-            "number": -1
-          },
-          {
-            "value": "list",
-            "number": -2
-          }
-        ]
-      },
-      "default": "any",
-      "state": "open"
-    },
-    {
-      "name": "rgb_mode",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "choice",
-        "values": [
-          {
-            "value": "yuv420",
-            "number": 1
-          },
-          {
-            "value": "yuv444",
-            "number": 2
-          },
-          {
-            "value": "disabled",
-            "number": 0
-          }
-        ]
-      },
-      "default": "yuv420",
-      "state": "open"
-    },
-    {
-      "name": "delay",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 0
-      },
-      "default": "INT_MAX",
-      "state": "open"
-    },
-    {
-      "name": "no-scenecut",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "forced-idr",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "b_adapt",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "true",
-      "state": "open"
-    },
-    {
-      "name": "spatial-aq",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "temporal-aq",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "zerolatency",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "nonref_p",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "strict_gop",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "aq-strength",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 1,
-        "max": 15
-      },
-      "default": "8",
-      "state": "open"
-    },
-    {
-      "name": "aud",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "bluray-compat",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "init_qpP",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 51
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "init_qpB",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 51
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "init_qpI",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 51
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "qp",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 51
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "qp_cb_offset",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -12,
-        "max": 12
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "qp_cr_offset",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -12,
-        "max": 12
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "qmin",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 51
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "qmax",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": -1,
-        "max": 51
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "weighted_pred",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 0,
-        "max": 1
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "b_ref_mode",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "choice",
-        "values": [
-          {
-            "value": "disabled",
-            "number": 0
-          },
-          {
-            "value": "each",
-            "number": 1
-          },
-          {
-            "value": "middle",
-            "number": 2
-          }
-        ]
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "a53cc",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "true",
-      "state": "open"
-    },
-    {
-      "name": "dpb_size",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 0
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "multipass",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "choice",
-        "values": [
-          {
-            "value": "disabled",
-            "number": 0
-          },
-          {
-            "value": "qres",
-            "number": 1
-          },
-          {
-            "value": "fullres",
-            "number": 2
-          }
-        ]
-      },
-      "default": "disabled",
-      "state": "open"
+      "state": "open",
+      "description": "The tier the stream is held to and declares. The `high` tier allows higher bit rates at each level."
     },
     {
       "name": "highbitdepth",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "ldkfs",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "whole",
-        "min": 0,
-        "max": 255
-      },
-      "default": "0",
-      "state": "open"
+      "state": "owned",
+      "description": "Codes 8-bit frames as a 10-bit stream.",
+      "reason": "remuxkit keeps the source's bit depth"
     },
     {
       "name": "extra_sei",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "true",
-      "state": "open"
+      "state": "open",
+      "description": "Lets the encoder copy data the frames carry into the stream as SEI messages. Off, `a53cc` and `udu_sei` do nothing. The static HDR10 values are written either way."
+    },
+    {
+      "name": "a53cc",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "true",
+      "state": "open",
+      "description": "Copies the closed captions the frames carry into the stream. It needs `extra_sei`."
     },
     {
       "name": "udu_sei",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
-      "state": "open"
+      "state": "open",
+      "description": "Copies the unregistered user data SEI messages the frames carry into the stream. It needs `extra_sei`. On a source that x265 encoded with its record of settings, the encode fails as it starts."
     },
     {
-      "name": "intra-refresh",
+      "name": "s12m_tc",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
-      "default": "false",
-      "state": "open"
+      "default": "true",
+      "state": "owned",
+      "description": "Copies the SMPTE time code the frames carry into the stream.",
+      "reason": "a time code SEI stops remuxkit from writing the colour into the stream"
     },
     {
-      "name": "single-slice-intra-refresh",
+      "name": "aud",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
-      "state": "open"
+      "state": "open",
+      "description": "Puts an access unit delimiter at the start of each frame in the stream."
+    },
+    {
+      "name": "bluray-compat",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Shapes the stream for Blu-ray's limits. It turns on `aud` and holds `bf` to 3 at most. It replaces `level` and `tier` with 5.1 and `high`, and sets `dpb_size` from `refs`, up to 6."
+    },
+    {
+      "name": "slices",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "one slice",
+      "state": "open",
+      "description": "How many slices each frame is cut into. It goes unused when `max_slice_size` is above 0."
     },
     {
       "name": "max_slice_size",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "whole",
         "min": 0
       },
       "default": "0",
-      "state": "open"
+      "default_says": "no limit",
+      "state": "open",
+      "description": "The most bytes a slice may take. Above 0, it replaces `slices`."
     },
     {
       "name": "constrained-encoding",
+      "group": "stream",
       "reaches": "ffmpeg",
       "type": {
         "kind": "switch"
       },
       "default": "false",
-      "state": "open"
+      "state": "open",
+      "description": "Turns on constrained-frame coding. In a constrained frame each slice is coded apart from the others."
     },
     {
-      "name": "cbr_padding",
+      "name": "aspect",
+      "group": "stream",
       "reaches": "ffmpeg",
+      "option_of": "program",
       "type": {
-        "kind": "switch"
+        "kind": "text"
       },
-      "default": "false",
-      "state": "open"
+      "default": "0/1",
+      "state": "owned",
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
+      "reason": "remuxkit keeps the picture's own pixel shape"
     },
     {
-      "name": "tf_level",
+      "name": "color_primaries",
+      "group": "colour",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [
           {
-            "value": "0",
-            "number": 0
-          },
-          {
-            "value": "4",
-            "number": 4
-          }
-        ]
-      },
-      "default": "-1",
-      "state": "open"
-    },
-    {
-      "name": "lookahead_level",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "choice",
-        "values": [
-          {
-            "value": "auto",
-            "number": 15
-          },
-          {
-            "value": "0",
-            "number": 0
-          },
-          {
-            "value": "1",
+            "value": "bt709",
             "number": 1
           },
           {
-            "value": "2",
+            "value": "unknown",
             "number": 2
           },
           {
-            "value": "3",
-            "number": 3
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "film",
+            "number": 8
+          },
+          {
+            "value": "bt2020",
+            "number": 9
+          },
+          {
+            "value": "smpte428",
+            "number": 10
+          },
+          {
+            "value": "smpte428_1",
+            "number": 10
+          },
+          {
+            "value": "smpte431",
+            "number": 11
+          },
+          {
+            "value": "smpte432",
+            "number": 12
+          },
+          {
+            "value": "jedec-p22",
+            "number": 22
+          },
+          {
+            "value": "ebu3213",
+            "number": 22
+          },
+          {
+            "value": "unspecified",
+            "number": 2
           }
         ]
       },
-      "default": "-1",
-      "state": "open"
+      "default": "unknown",
+      "state": "owned",
+      "description": "The colour primaries the stream declares.",
+      "reason": "the encoder takes the colour primaries from the source's frames"
     },
     {
-      "name": "unidir_b",
+      "name": "color_trc",
+      "group": "colour",
       "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "split_encode_mode",
-      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [
           {
-            "value": "disabled",
-            "number": 15
-          },
-          {
-            "value": "auto",
-            "number": 0
-          },
-          {
-            "value": "forced",
+            "value": "bt709",
             "number": 1
           },
           {
-            "value": "2",
+            "value": "unknown",
             "number": 2
           },
           {
-            "value": "3",
-            "number": 3
+            "value": "gamma22",
+            "number": 4
           },
           {
-            "value": "4",
+            "value": "bt470m",
             "number": 4
+          },
+          {
+            "value": "gamma28",
+            "number": 5
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "linear",
+            "number": 8
+          },
+          {
+            "value": "log100",
+            "number": 9
+          },
+          {
+            "value": "log316",
+            "number": 10
+          },
+          {
+            "value": "iec61966-2-4",
+            "number": 11
+          },
+          {
+            "value": "bt1361e",
+            "number": 12
+          },
+          {
+            "value": "iec61966-2-1",
+            "number": 13
+          },
+          {
+            "value": "bt2020-10",
+            "number": 14
+          },
+          {
+            "value": "bt2020-12",
+            "number": 15
+          },
+          {
+            "value": "smpte2084",
+            "number": 16
+          },
+          {
+            "value": "smpte428",
+            "number": 17
+          },
+          {
+            "value": "arib-std-b67",
+            "number": 18
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          },
+          {
+            "value": "log",
+            "number": 9
+          },
+          {
+            "value": "log_sqrt",
+            "number": 10
+          },
+          {
+            "value": "iec61966_2_4",
+            "number": 11
+          },
+          {
+            "value": "bt1361",
+            "number": 12
+          },
+          {
+            "value": "iec61966_2_1",
+            "number": 13
+          },
+          {
+            "value": "bt2020_10bit",
+            "number": 14
+          },
+          {
+            "value": "bt2020_12bit",
+            "number": 15
+          },
+          {
+            "value": "smpte428_1",
+            "number": 17
           }
         ]
       },
-      "default": "auto",
-      "state": "open"
+      "default": "unknown",
+      "state": "owned",
+      "description": "The transfer characteristics the stream declares.",
+      "reason": "the encoder takes the transfer characteristics from the source's frames"
+    },
+    {
+      "name": "colorspace",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "rgb",
+            "number": 0
+          },
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "fcc",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "ycgco",
+            "number": 8
+          },
+          {
+            "value": "bt2020nc",
+            "number": 9
+          },
+          {
+            "value": "bt2020c",
+            "number": 10
+          },
+          {
+            "value": "smpte2085",
+            "number": 11
+          },
+          {
+            "value": "chroma-derived-nc",
+            "number": 12
+          },
+          {
+            "value": "chroma-derived-c",
+            "number": 13
+          },
+          {
+            "value": "ictcp",
+            "number": 14
+          },
+          {
+            "value": "ipt-c2",
+            "number": 15
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          },
+          {
+            "value": "ycocg",
+            "number": 8
+          },
+          {
+            "value": "ycgco-re",
+            "number": 16
+          },
+          {
+            "value": "ycgco-ro",
+            "number": 17
+          },
+          {
+            "value": "bt2020_ncl",
+            "number": 9
+          },
+          {
+            "value": "bt2020_cl",
+            "number": 10
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
+      "reason": "remuxkit keeps the source's matrix coefficients"
+    },
+    {
+      "name": "color_range",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "tv",
+            "number": 1
+          },
+          {
+            "value": "pc",
+            "number": 2
+          },
+          {
+            "value": "unspecified",
+            "number": 0
+          },
+          {
+            "value": "mpeg",
+            "number": 1
+          },
+          {
+            "value": "jpeg",
+            "number": 2
+          },
+          {
+            "value": "limited",
+            "number": 1
+          },
+          {
+            "value": "full",
+            "number": 2
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
+      "reason": "remuxkit keeps the source's range"
+    },
+    {
+      "name": "chroma_sample_location",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "left",
+            "number": 1
+          },
+          {
+            "value": "center",
+            "number": 2
+          },
+          {
+            "value": "topleft",
+            "number": 3
+          },
+          {
+            "value": "top",
+            "number": 4
+          },
+          {
+            "value": "bottomleft",
+            "number": 5
+          },
+          {
+            "value": "bottom",
+            "number": 6
+          },
+          {
+            "value": "unspecified",
+            "number": 0
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "Where the chroma samples sit, as the stream declares it.",
+      "reason": "remuxkit sets the chroma siting from the source"
     }
   ]
 }

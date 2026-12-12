@@ -52,7 +52,8 @@ APPLIES = r"[A-Z.]{11}"
 OPTION = re.compile(rf"^  -(\S+)\s+<(\w+)>\s+{APPLIES} ?(.*)$")
 NAMED_VALUE = re.compile(rf"^     (\S+)\s+(?:(-?\d+)\s+)?{APPLIES}(?: .*)?$")
 RANGE = re.compile(r"\(from (\S+) to (\S+)\)")
-DEFAULT = re.compile(r"\(default (.*)\)$")
+# A help text may hold a `(default …)` of its own. ffmpeg's is the last
+DEFAULT = re.compile(r".*\(default (.*)\)$")
 ENTRY_KEYS = [
     "name",
     "other_names",
@@ -79,9 +80,9 @@ def listed_options(listing):
         if found := OPTION.match(line):
             name, ffmpeg_type, rest = found.groups()
             current = {"ffmpeg_type": ffmpeg_type, "values": []}
-            if span := RANGE.search(rest):
-                current["range"] = (span[1], span[2])
-            if default := DEFAULT.search(rest):
+            if spans := RANGE.findall(rest):
+                current["range"] = spans[-1]
+            if default := DEFAULT.match(rest):
                 current["default"] = default[1]
             options[name] = current
         elif current is not None and (found := NAMED_VALUE.match(line)):
