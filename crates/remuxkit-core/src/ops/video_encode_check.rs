@@ -142,10 +142,10 @@ pub(super) fn check(
     // the siting declares none
     let stream_siting = match &written.av1_in_band {
         Some(in_band) => {
-            let expected = encode_siting(*encode, source).unwrap_or("unspecified");
+            let expected = encode_siting(encode, source).unwrap_or("unspecified");
             Some((expected, av1_siting_name(in_band.chroma_sample_position)))
         }
-        None => (encode_siting(*encode, source).zip(written.bitstream.as_ref())).map(
+        None => (encode_siting(encode, source).zip(written.bitstream.as_ref())).map(
             |(expected, frame)| {
                 let actual = (frame.chroma_location.as_deref())
                     .filter(|siting| is_known_siting(siting))
@@ -660,19 +660,19 @@ mod tests {
     }
 
     fn lines(
-        encode: VideoEncode,
+        encode: &VideoEncode,
         source: &VideoTrack,
         written: &VideoTrack,
         moved_secs: Option<f64>,
     ) -> Vec<String> {
-        let found = check(&encode, source, written, moved_secs);
+        let found = check(encode, source, written, moved_secs);
 
         found.iter().map(ToString::to_string).collect()
     }
 
     /// What `check` reports of `written`, kept in a container as the
     /// encode `encode` makes of `source()`
-    fn kept(encode: VideoEncode, written: &VideoTrack) -> Vec<String> {
+    fn kept(encode: &VideoEncode, written: &VideoTrack) -> Vec<String> {
         lines(encode, &source(), written, Some(0.0))
     }
 
@@ -681,7 +681,7 @@ mod tests {
     fn divergence_of(edit: impl Fn(&mut VideoTrack)) -> String {
         let mut written = source();
         edit(&mut written);
-        let mut found = kept(x265_encode(), &written);
+        let mut found = kept(&x265_encode(), &written);
         assert_eq!(found.len(), 1, "{found:?}");
 
         found.remove(0)
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn an_encode_that_keeps_its_source_s_picture_and_times_is_clean() {
-        assert_eq!(kept(x265_encode(), &source()), Vec::<String>::new());
+        assert_eq!(kept(&x265_encode(), &source()), Vec::<String>::new());
 
         // a full-range picture is named in two ways
         let mut full_range = source();
@@ -697,7 +697,7 @@ mod tests {
         let mut written = source();
         written.pix_fmt = Some("yuv420p".to_owned());
         assert_eq!(
-            lines(x265_encode(), &full_range, &written, Some(0.0)),
+            lines(&x265_encode(), &full_range, &written, Some(0.0)),
             Vec::<String>::new()
         );
 
@@ -711,7 +711,7 @@ mod tests {
         unknown.hdr10 = None;
         unknown.common.frames = None;
         unknown.common.start_secs = None;
-        assert_eq!(kept(x265_encode(), &unknown), Vec::<String>::new());
+        assert_eq!(kept(&x265_encode(), &unknown), Vec::<String>::new());
     }
 
     #[test]
@@ -720,7 +720,7 @@ mod tests {
         bare.hdr10 = None;
         bare.bitstream = Some(encoded_frame());
         assert_eq!(
-            kept(x265_encode(), &bare),
+            kept(&x265_encode(), &bare),
             [
                 "MaxCLL: expected 1000, got (none)",
                 "MaxFALL: expected 400, got (none)",
@@ -735,7 +735,7 @@ mod tests {
         let mut half_lit = source();
         half_lit.hdr10.as_mut().unwrap().max_fall = None;
         assert_eq!(
-            kept(x265_encode(), &half_lit),
+            kept(&x265_encode(), &half_lit),
             ["MaxFALL: expected 400, got (none)"]
         );
 
@@ -745,11 +745,11 @@ mod tests {
         let mut written = source();
         written.hdr10.as_mut().unwrap().max_cll = Some(0);
         assert_eq!(
-            lines(x265_encode(), &unknown_light, &written, Some(0.0)),
+            lines(&x265_encode(), &unknown_light, &written, Some(0.0)),
             Vec::<String>::new()
         );
         assert_eq!(
-            kept(x265_encode(), &written),
+            kept(&x265_encode(), &written),
             ["MaxCLL: expected 1000, got (none)"]
         );
     }
@@ -766,7 +766,7 @@ mod tests {
         values.mastering_primaries = None;
         (values.min_luminance, values.max_luminance) = (None, None);
         assert_eq!(
-            lines(x265_encode(), &swapped, &written, Some(0.0)),
+            lines(&x265_encode(), &swapped, &written, Some(0.0)),
             Vec::<String>::new()
         );
 
@@ -775,7 +775,7 @@ mod tests {
         let mut unprimaried = source();
         unprimaried.hdr10.as_mut().unwrap().mastering_primaries = None;
         assert_eq!(
-            lines(x265_encode(), &unprimaried, &written, Some(0.0)),
+            lines(&x265_encode(), &unprimaried, &written, Some(0.0)),
             Vec::<String>::new()
         );
     }
@@ -787,7 +787,7 @@ mod tests {
             let mut written = source();
             let values = written.hdr10.as_mut().unwrap();
             values.mastering_primaries.as_mut().unwrap().white_point.0 = x;
-            kept(x265_encode(), &written)
+            kept(&x265_encode(), &written)
         };
         assert_eq!(with_white_x(0.31268), Vec::<String>::new());
         assert_eq!(
@@ -811,14 +811,14 @@ mod tests {
         let mut written = source();
         written.bitstream = Some(encoded_frame());
         assert_eq!(
-            lines(x265_encode(), &framed, &written, Some(0.0)),
+            lines(&x265_encode(), &framed, &written, Some(0.0)),
             ["static HDR10 in the stream: expected present, got (none)"]
         );
 
         // the probe did not read the written first frame
         written.bitstream = None;
         assert_eq!(
-            lines(x265_encode(), &framed, &written, Some(0.0)),
+            lines(&x265_encode(), &framed, &written, Some(0.0)),
             Vec::<String>::new()
         );
     }
@@ -834,7 +834,7 @@ mod tests {
             video
         };
         assert_eq!(
-            lines(x265_encode(), &sited("topleft"), &sited("left"), Some(0.0)),
+            lines(&x265_encode(), &sited("topleft"), &sited("left"), Some(0.0)),
             ["chroma siting in the stream: expected topleft, got left"]
         );
 
@@ -851,7 +851,7 @@ mod tests {
         let mut written = sited("topleft");
         (written.width, written.height) = (1920, 1080);
         assert_eq!(
-            lines(scaled, &sited("left"), &written, Some(0.0)),
+            lines(&scaled, &sited("left"), &written, Some(0.0)),
             Vec::<String>::new()
         );
 
@@ -863,11 +863,11 @@ mod tests {
             ..x265_encode()
         };
         assert_eq!(
-            lines(nvenc, &sited("left"), &sited("topleft"), Some(0.0)),
+            lines(&nvenc, &sited("left"), &sited("topleft"), Some(0.0)),
             Vec::<String>::new()
         );
         assert_eq!(
-            lines(nvenc, &sited("left"), &sited("left"), Some(0.0)),
+            lines(&nvenc, &sited("left"), &sited("left"), Some(0.0)),
             ["chroma siting in the stream: expected topleft, got left"]
         );
     }
@@ -903,7 +903,7 @@ mod tests {
 
     #[test]
     fn an_av1_stream_s_own_siting_and_static_values_are_checked_beside_the_container_s() {
-        let checked = |in_band| kept(qsv_av1_encode(), &av1_written(in_band));
+        let checked = |in_band| kept(&qsv_av1_encode(), &av1_written(in_band));
         assert_eq!(checked(faithful()), Vec::<String>::new());
 
         // av1_qsv writes no siting without av1_metadata. The container and
@@ -979,7 +979,7 @@ mod tests {
         let mut half_lit = source();
         half_lit.hdr10.as_mut().unwrap().max_fall = None;
         assert_eq!(
-            lines(qsv_av1_encode(), &half_lit, &av1_written(unlit), Some(0.0)),
+            lines(&qsv_av1_encode(), &half_lit, &av1_written(unlit), Some(0.0)),
             Vec::<String>::new()
         );
     }
@@ -1006,7 +1006,7 @@ mod tests {
             ..faithful()
         };
         assert_eq!(
-            kept(qsv_av1_encode(), &av1_written(zero_filled)),
+            kept(&qsv_av1_encode(), &av1_written(zero_filled)),
             [format!(
                 "mastering display primaries in the stream: expected R(0.708, 0.292) \
                  G(0.17, 0.797) B(0.131, 0.046) WP(0.3127, 0.329), got {ZEROS_NAMED}"
@@ -1023,7 +1023,7 @@ mod tests {
         let unprimaried = lacking(|values| values.mastering_primaries = None);
         assert_eq!(
             lines(
-                qsv_av1_encode(),
+                &qsv_av1_encode(),
                 &unprimaried,
                 &av1_written(zero_filled),
                 Some(0.0)
@@ -1036,7 +1036,7 @@ mod tests {
         let floorless = lacking(|values| values.min_luminance = None);
         assert_eq!(
             lines(
-                qsv_av1_encode(),
+                &qsv_av1_encode(),
                 &floorless,
                 &av1_written(faithful()),
                 Some(0.0)
@@ -1058,7 +1058,7 @@ mod tests {
             ..BitstreamInfo::default()
         });
         assert_eq!(
-            lines(qsv_av1_encode(), &source(), &written, None),
+            lines(&qsv_av1_encode(), &source(), &written, None),
             ["chroma siting in the stream: expected topleft, got left"]
         );
     }
@@ -1069,7 +1069,7 @@ mod tests {
         let mut written = av1_written(faithful());
         written.av1_in_band = None;
         assert_eq!(
-            kept(qsv_av1_encode(), &written),
+            kept(&qsv_av1_encode(), &written),
             ["siting and static HDR10 in the stream: expected readable, got (unreadable)"]
         );
     }
@@ -1091,7 +1091,7 @@ mod tests {
             ..x265_encode()
         };
 
-        assert_eq!(kept(av1, &written), ["codec: expected av1, got vorbis"]);
+        assert_eq!(kept(&av1, &written), ["codec: expected av1, got vorbis"]);
     }
 
     #[test]
@@ -1111,11 +1111,11 @@ mod tests {
         };
         let mut written = source();
         (written.width, written.height) = (1920, 804);
-        assert_eq!(kept(cropped, &written), Vec::<String>::new());
+        assert_eq!(kept(&cropped, &written), Vec::<String>::new());
 
         (written.width, written.height) = (1920, 800);
         assert_eq!(
-            kept(cropped, &written),
+            kept(&cropped, &written),
             ["picture size: expected 1920x804, got 1920x800"]
         );
 
@@ -1123,7 +1123,7 @@ mod tests {
         (written.width, written.height) = (1920, 804);
         written.sample_aspect = Some(Rational { num: 4, den: 3 });
         assert_eq!(
-            kept(cropped, &written),
+            kept(&cropped, &written),
             ["display aspect: expected 2.388, got 3.184"]
         );
 
@@ -1138,7 +1138,7 @@ mod tests {
         let mut written = source();
         (written.width, written.height) = (3840, 1600);
         assert_eq!(
-            lines(x265_encode(), &letterboxed, &written, Some(0.0)),
+            lines(&x265_encode(), &letterboxed, &written, Some(0.0)),
             Vec::<String>::new()
         );
     }
@@ -1187,7 +1187,7 @@ mod tests {
         // AV1 stores 0.005 nits as 82/16384
         let mut written = source();
         written.hdr10.as_mut().unwrap().min_luminance = Some(0.005_004_882_812_5);
-        assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
+        assert_eq!(kept(&x265_encode(), &written), Vec::<String>::new());
 
         // a floor of 0.0001 nits is 1.6 of AV1's steps. AV1 stores it as 2
         // steps, which passes. 4 steps are more than one step off
@@ -1196,7 +1196,7 @@ mod tests {
         let floor_of = |steps: f64| {
             let mut written = dark.clone();
             written.hdr10.as_mut().unwrap().min_luminance = Some(steps * AV1_FLOOR_STEP);
-            lines(x265_encode(), &dark, &written, Some(0.0))
+            lines(&x265_encode(), &dark, &written, Some(0.0))
         };
 
         assert_eq!(floor_of(2.0), Vec::<String>::new());
@@ -1215,7 +1215,7 @@ mod tests {
             ..encoded_frame()
         });
         assert_eq!(
-            kept(x265_encode(), &written),
+            kept(&x265_encode(), &written),
             ["MaxCLL: expected 1000, got 300"]
         );
 
@@ -1231,7 +1231,7 @@ mod tests {
             hdr10: Some(light_level),
             ..encoded_frame()
         });
-        assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
+        assert_eq!(kept(&x265_encode(), &written), Vec::<String>::new());
     }
 
     #[test]
@@ -1240,7 +1240,7 @@ mod tests {
         let encoded_at = |source: &VideoTrack, written_rate| {
             let mut written = source.clone();
             written.frame_rate = written_rate;
-            lines(x265_encode(), source, &written, Some(0.0))
+            lines(&x265_encode(), source, &written, Some(0.0))
         };
 
         // a recording in Matroska that declares no frame duration. ffmpeg
@@ -1268,7 +1268,7 @@ mod tests {
         let framed = |frames: u64| {
             let mut written = source();
             written.common.frames = Some(frames);
-            kept(x265_encode(), &written)
+            kept(&x265_encode(), &written)
         };
         assert_eq!(framed(984), Vec::<String>::new());
         assert_eq!(framed(983), ["frames: expected 1000, got 983"]);
@@ -1287,7 +1287,7 @@ mod tests {
             let mut written = source();
             written.common.frames = Some(991);
             written.common.start_secs = Some(0.083 + late_secs);
-            kept(x265_encode(), &written)
+            kept(&x265_encode(), &written)
         };
         assert_eq!(cut(0.292), Vec::<String>::new());
         assert_eq!(cut(0.5), ["start: expected 0.083 s, got 0.583 s"]);
@@ -1301,7 +1301,7 @@ mod tests {
         let mut moved = source();
         moved.common.start_secs = Some(0.0);
         assert_eq!(
-            lines(x265_encode(), &source(), &moved, Some(-0.083)),
+            lines(&x265_encode(), &source(), &moved, Some(-0.083)),
             Vec::<String>::new()
         );
     }
@@ -1314,13 +1314,13 @@ mod tests {
         bare.common.duration_secs = Some(1.0);
         bare.common.start_secs = Some(5.0);
         assert_eq!(
-            lines(x265_encode(), &source(), &bare, None),
+            lines(&x265_encode(), &source(), &bare, None),
             Vec::<String>::new()
         );
 
         (bare.bit_depth, bare.profile) = (Some(8), Some("Main".to_owned()));
         assert_eq!(
-            lines(x265_encode(), &source(), &bare, None),
+            lines(&x265_encode(), &source(), &bare, None),
             ["bit depth: expected 10, got 8"]
         );
     }

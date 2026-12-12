@@ -196,7 +196,7 @@ fn keeps_the_channels_of_every_layout_a_codec_takes() {
             EncodeOutput::Scratch {
                 path: &scratch,
                 offset_micros: 0,
-                tracks: vec![track],
+                tracks: vec![track.clone()],
             },
             EncodeOutput::Extraction {
                 path: &extracted,
@@ -686,7 +686,7 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
             offset_micros: 83_000,
-            tracks: vec![track],
+            tracks: vec![track.clone()],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
         assert_eq!(
@@ -738,8 +738,8 @@ fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
     let mut args: Vec<String> = ["-v", "warning", "-i", utf8(&source), "-map", "0:v:0"]
         .map(str::to_owned)
         .into();
-    args.extend(video_encoder_args::encoder_args(level_1, true, None, 0));
-    let params = video_encoder_args::cpu_encoder_params(level_1, Some(P3_1000_HDR10), 0);
+    args.extend(video_encoder_args::encoder_args(&level_1, true, None, 0));
+    let params = video_encoder_args::cpu_encoder_params(&level_1, Some(P3_1000_HDR10), 0);
     args.extend(params.into_iter().flatten());
     let ivf = dir.path().join("lp1.ivf");
     args.extend(["-f", "ivf", utf8(&ivf)].map(str::to_owned));
@@ -961,7 +961,7 @@ fn encodes_a_video_and_an_audio_track_into_one_output() {
         let outputs = [EncodeOutput::Scratch {
             path: &scratch,
             offset_micros: 0,
-            tracks: vec![fast_encode(codec, video), flac],
+            tracks: vec![fast_encode(codec, video), flac.clone()],
         }];
         run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
 
@@ -1040,7 +1040,7 @@ fn writes_the_sources_siting_into_a_gpu_encodes_stream() {
             chroma_location: Some("topleft".to_owned()),
             ..video.clone()
         };
-        let options = video_encoder_args::stream_metadata_args(nvenc_encode(), &source, None, 0);
+        let options = video_encoder_args::stream_metadata_args(&nvenc_encode(), &source, None, 0);
         let sited = dir.path().join(format!("sited.{extension}"));
         let mut args = vec!["-v", "error", "-y", "-i", utf8(&unsited), "-map", "0:0"];
         args.extend(["-c:v:0", "copy"]);

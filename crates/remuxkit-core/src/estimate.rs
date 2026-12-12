@@ -116,7 +116,7 @@ fn encoded<'a>(
             probe.track_size(common)
         };
 
-        Some((replaced, encoded_size(encode, common, probe)))
+        Some((replaced, encoded_size(&encode, common, probe)))
     })
 }
 
@@ -124,7 +124,7 @@ fn encoded<'a>(
 /// it. It is the encode's bitrate times the track's length. It is `None`
 /// when the encode has no bitrate or the length is unknown. A lossless
 /// audio encode has no bitrate, and neither has a video encode
-pub fn encoded_size(encode: Encode, common: &TrackCommon, probe: &MediaInfo) -> Option<u64> {
+pub fn encoded_size(encode: &Encode, common: &TrackCommon, probe: &MediaInfo) -> Option<u64> {
     let Encode::Audio(audio) = encode else {
         return None;
     };

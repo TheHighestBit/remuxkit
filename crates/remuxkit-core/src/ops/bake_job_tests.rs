@@ -88,11 +88,11 @@ async fn a_bake_into_av1_runs_through_a_whole_job_kept_and_extracted() {
         preset: Some(Preset::SvtAv1(12)),
         ..svt_av1_encode()
     };
-    let by_default = bakes_fel(encode, video, &probe.container);
+    let by_default = bakes_fel(&encode, video, &probe.container);
     assert!(by_default, "the FEL brightens the picture");
     let baked_as = |target, hdr10plus| {
         Intents::Video(VideoIntents {
-            encode: Some(encode),
+            encode: Some(encode.clone()),
             dolby_vision: Some(DolbyVision {
                 target,
                 ..DolbyVision::default()

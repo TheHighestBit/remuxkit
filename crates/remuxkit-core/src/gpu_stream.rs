@@ -72,7 +72,7 @@ pub(crate) struct GpuStreamPatch {
 /// expects. `None` when the encode needs nothing written
 pub(crate) fn gpu_stream_patch(
     video: &VideoTrack,
-    encode: VideoEncode,
+    encode: &VideoEncode,
     written_values: Option<Hdr10Info>,
 ) -> Option<GpuStreamPatch> {
     if !encode.encoder.on_gpu() {
@@ -156,7 +156,7 @@ pub(crate) mod tests {
 
     /// The patch of an encode of `video` by `encode`, whose frames carry
     /// the source's own static values
-    fn patch_of(video: &VideoTrack, encode: VideoEncode) -> Option<GpuStreamPatch> {
+    fn patch_of(video: &VideoTrack, encode: &VideoEncode) -> Option<GpuStreamPatch> {
         gpu_stream_patch(video, encode, None)
     }
 
@@ -178,25 +178,25 @@ pub(crate) mod tests {
     fn a_gpu_encode_of_hevc_takes_the_sources_static_values() {
         let video = sited_picture(Some(P3_1000_PROBED));
         let nvenc = nvenc_encode();
-        let patch = patch_of(&video, nvenc).unwrap();
+        let patch = patch_of(&video, &nvenc).unwrap();
         assert_eq!(patch.static_hdr10, Some(P3_1000_HDR10));
         // hevc_metadata writes NVENC's siting
         assert_eq!(patch.sps_colour, None);
 
         // x265 writes its own
-        assert_eq!(patch_of(&video, x265_encode()), None);
+        assert_eq!(patch_of(&video, &x265_encode()), None);
 
         // a source without static values has none to write
-        assert_eq!(patch_of(&sited_picture(None), nvenc), None);
+        assert_eq!(patch_of(&sited_picture(None), &nvenc), None);
         let empty = Some(Hdr10Info::default());
-        assert_eq!(patch_of(&sited_picture(empty), nvenc), None);
+        assert_eq!(patch_of(&sited_picture(empty), &nvenc), None);
 
         // a bake's values, or L6's, take the place of the source's
         let written = Hdr10Info {
             max_cll: Some(800),
             ..P3_1000_PROBED
         };
-        let patch = gpu_stream_patch(&video, nvenc, Some(written)).unwrap();
+        let patch = gpu_stream_patch(&video, &nvenc, Some(written)).unwrap();
         assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(written)));
     }
 
@@ -207,14 +207,14 @@ pub(crate) mod tests {
             ..nvenc_encode()
         };
         let video = sited_picture(Some(P3_1000_PROBED));
-        assert_eq!(patch_of(&video, nvenc_av1), Some(P3_1000_PATCH));
+        assert_eq!(patch_of(&video, &nvenc_av1), Some(P3_1000_PATCH));
 
         // a display ffmpeg would not hand an encoder whole is left out
         let floorless = Hdr10Info {
             min_luminance: None,
             ..P3_1000_PROBED
         };
-        let patch = patch_of(&sited_picture(Some(floorless)), nvenc_av1).unwrap();
+        let patch = patch_of(&sited_picture(Some(floorless)), &nvenc_av1).unwrap();
         let light_alone = StaticHdr10 {
             mastering_display: None,
             ..P3_1000_HDR10
@@ -222,14 +222,14 @@ pub(crate) mod tests {
         assert_eq!(patch.static_hdr10, Some(light_alone));
 
         // a source without static values has none to write
-        assert_eq!(patch_of(&sited_picture(None), nvenc_av1), None);
+        assert_eq!(patch_of(&sited_picture(None), &nvenc_av1), None);
 
         // a bake's values, or L6's, take the place of the source's
         let written = Hdr10Info {
             max_cll: Some(800),
             ..P3_1000_PROBED
         };
-        let patch = gpu_stream_patch(&video, nvenc_av1, Some(written)).unwrap();
+        let patch = gpu_stream_patch(&video, &nvenc_av1, Some(written)).unwrap();
         assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(written)));
     }
 
@@ -238,11 +238,11 @@ pub(crate) mod tests {
         let video = sited_picture(Some(P3_1000_PROBED));
         let qsv_av1 = qsv_av1_encode();
         // the encoder writes the frames' own values
-        assert_eq!(patch_of(&video, qsv_av1), None);
+        assert_eq!(patch_of(&video, &qsv_av1), None);
 
         // a bake's values, or L6's, go into the stream. av1_metadata writes
         // the siting
-        let patch = gpu_stream_patch(&video, qsv_av1, Some(P3_1000_PROBED));
+        let patch = gpu_stream_patch(&video, &qsv_av1, Some(P3_1000_PROBED));
         assert_eq!(patch, Some(P3_1000_PATCH));
 
         // a display ffmpeg would not hand an encoder whole is left out
@@ -250,7 +250,7 @@ pub(crate) mod tests {
             min_luminance: None,
             ..P3_1000_PROBED
         };
-        let patch = gpu_stream_patch(&video, qsv_av1, Some(floorless)).unwrap();
+        let patch = gpu_stream_patch(&video, &qsv_av1, Some(floorless)).unwrap();
         let light_alone = StaticHdr10 {
             mastering_display: None,
             ..P3_1000_HDR10
@@ -261,12 +261,12 @@ pub(crate) mod tests {
             max_fall: None,
             ..floorless
         };
-        assert_eq!(gpu_stream_patch(&video, qsv_av1, Some(unlit)), None);
+        assert_eq!(gpu_stream_patch(&video, &qsv_av1, Some(unlit)), None);
 
         // SVT-AV1 writes the values itself
         let svt_av1 = svt_av1_encode();
         assert_eq!(
-            gpu_stream_patch(&video, svt_av1, Some(P3_1000_PROBED)),
+            gpu_stream_patch(&video, &svt_av1, Some(P3_1000_PROBED)),
             None
         );
     }
@@ -274,7 +274,7 @@ pub(crate) mod tests {
     #[test]
     fn an_amf_encode_takes_the_sources_siting_and_its_undeclared_colour_as_unspecified() {
         let amf = amf_encode();
-        assert_eq!(patch_of(&sited_picture(None), amf), Some(TOPLEFT_PATCH));
+        assert_eq!(patch_of(&sited_picture(None), &amf), Some(TOPLEFT_PATCH));
 
         let undeclared = VideoTrack {
             color: ColorInfo::default(),
@@ -285,7 +285,7 @@ pub(crate) mod tests {
             siting: None,
             ..CENTER_UNSPECIFIED
         };
-        let patch = patch_of(&undeclared, amf).unwrap();
+        let patch = patch_of(&undeclared, &amf).unwrap();
         assert_eq!(patch.sps_colour, Some(unspecified));
 
         // a declared transfer stays the encoder's
@@ -296,7 +296,7 @@ pub(crate) mod tests {
             },
             ..undeclared
         };
-        let patch = patch_of(&transfer_alone, amf).unwrap();
+        let patch = patch_of(&transfer_alone, &amf).unwrap();
         let unspecified = UnspecifiedColour {
             transfer: false,
             ..unspecified.unspecified

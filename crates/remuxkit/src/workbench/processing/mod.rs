@@ -194,11 +194,11 @@ pub(super) fn edited<'p>(
     };
     let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(..));
     let picks_encoder = matches!(edit, VideoEdit::EncodeOn(..));
-    let encode_before = video.encode;
+    let encode_before = video.encode.clone();
     let allowed_before = encode_allows_metadata_changes(probed, Some(&video), &probe.container);
     // the output's codec, whose targets leave out MEL in AV1. The Dolby
     // Vision edits leave the encode as it is
-    let codec_before = output_codec(probed, encode_before);
+    let codec_before = output_codec(probed, encode_before.as_ref());
 
     match edit {
         VideoEdit::Encode(on) => {
@@ -206,7 +206,7 @@ pub(super) fn edited<'p>(
         }
         VideoEdit::EncodeOn(pick, shown_start) => with_encode(&mut video, |encode| {
             if encode.encoder != pick.encoder || !pick.encodes(encode.codec) {
-                *encode = video_encode::restart_at_encoder(*encode, &pick);
+                *encode = video_encode::restart_at_encoder(encode, &pick);
             } else if let Some(start) = pick.quality_start(encode.codec)
                 && Some(start) != shown_start
             {
@@ -218,7 +218,7 @@ pub(super) fn edited<'p>(
         VideoEdit::Codec(codec, quality_start) => with_encode(&mut video, |encode| {
             // a pick of the codec that is set keeps its quality and preset
             if encode.codec != codec {
-                *encode = video_encode::restart_at_codec(*encode, codec, quality_start);
+                *encode = video_encode::restart_at_codec(encode, codec, quality_start);
             }
         }),
         VideoEdit::Quality(quality) => with_encode(&mut video, |encode| encode.quality = quality),
@@ -388,8 +388,9 @@ pub(super) fn edited<'p>(
 
     // a picked encoder without the encode's codec restarts the encode at
     // HEVC. The Dolby Vision set then follows it as it follows a new encode
-    let codec_of = |encode: Option<VideoEncode>| encode.map(|encode| encode.codec);
-    let restarts_codec = picks_encoder && codec_of(encode_before) != codec_of(video.encode);
+    let codec_of = |encode: Option<&VideoEncode>| encode.map(|encode| encode.codec);
+    let restarts_codec =
+        picks_encoder && codec_of(encode_before.as_ref()) != codec_of(video.encode.as_ref());
     // a bake that starts on an MP4 track the carry refuses lets the
     // metadata change again. The Dolby Vision set then follows the encode
     // as it follows a new one
@@ -406,7 +407,7 @@ pub(super) fn edited<'p>(
         starts_encode || restarts_codec || reopens_metadata,
         into_webm,
     );
-    match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
+    match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before.as_ref());
     // the pane leaves out the sections beside an encode that keeps the
     // metadata from changing, and their sets go with them
     if !allowed {
@@ -427,12 +428,15 @@ fn match_hdr10plus_to_bake(
     video: &mut VideoIntents,
     probed: &VideoTrack,
     container: &ContainerInfo,
-    encode_before: Option<VideoEncode>,
+    encode_before: Option<&VideoEncode>,
 ) {
-    let bake_measures = |encode: Option<VideoEncode>| {
+    let bake_measures = |encode: Option<&VideoEncode>| {
         encode.is_some_and(|encode| bake_measures_hdr10plus(encode, probed, container))
     };
-    match (bake_measures(encode_before), bake_measures(video.encode)) {
+    match (
+        bake_measures(encode_before),
+        bake_measures(video.encode.as_ref()),
+    ) {
         (false, true) if video.hdr10plus.is_none() => video.hdr10plus = Some(Hdr10Plus::Measured),
         (true, false) if video.hdr10plus == Some(Hdr10Plus::Measured) => video.hdr10plus = None,
         _ => {}
@@ -517,7 +521,7 @@ fn offered_targets(
     files: &HdrMetadataFiles,
     into_webm: bool,
 ) -> Vec<DvTarget> {
-    let codec = output_codec(probed, video.and_then(|set| set.encode));
+    let codec = output_codec(probed, video.and_then(|set| set.encode.as_ref()));
     let mut targets = written_stream_targets(probed, source, files, codec);
     targets.retain(|&target| {
         !encode_rules_out(source, target, probed, video, container, into_webm)
@@ -546,7 +550,7 @@ fn dolby_vision_facts(
     let set = video.and_then(|v| v.dolby_vision.clone());
     let set = set.unwrap_or_default();
     let (rpu, start_profile) = starting_rpu(&set, probed, files);
-    let codec = output_codec(probed, video.and_then(|v| v.encode));
+    let codec = output_codec(probed, video.and_then(|v| v.encode.as_ref()));
     let offered = offered_targets(probed, video, &set.source, container, files, into_webm);
     let kept_as = kept_rpus(&set, probed, files, codec);
     let name = |target: DvTarget| target.output_name(start_profile, codec, probed);
@@ -829,7 +833,7 @@ pub fn processing<'a>(
             && offers_encode
         {
             let encode = spec.transform(track).and_then(Intents::video_encode);
-            pickers = pickers.push(encode_on_picker(focus, track, encode, encode_on));
+            pickers = pickers.push(encode_on_picker(focus, track, encode.as_ref(), encode_on));
         }
 
         body = body.push(panel(section(pickers, true)));
@@ -1402,7 +1406,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             );
             let fel_default = fel_default_of(track, probe);
             if !encode_allows_metadata_changes(probed, video, &probe.container) {
-                let encode = video.and_then(|v| v.encode);
+                let encode = video.and_then(|v| v.encode.as_ref());
                 let bake_only =
                     |default| dolby_vision::bake_only_view(track, &facts, encode, default, focus);
 
@@ -1702,7 +1706,7 @@ mod tests {
 
     /// The FEL use of the encode `video` holds
     fn fel_use(video: &VideoIntents) -> Option<FelUse> {
-        video.encode.and_then(|encode| encode.fel)
+        video.encode.as_ref().and_then(|encode| encode.fel)
     }
 
     /// The source and the target of the set `video` holds
@@ -2650,7 +2654,7 @@ mod tests {
         };
         let on_gpu = apply(Some(av1), VideoEdit::EncodeOn(vulkan, None));
         assert_eq!(
-            on_gpu.encode.map(|encode| encode.codec),
+            on_gpu.encode.as_ref().map(|encode| encode.codec),
             Some(VideoCodec::Hevc)
         );
         assert_eq!(source_and_target(&on_gpu), converted);
@@ -3049,7 +3053,7 @@ mod tests {
             gpu: Some("GPU".to_owned()),
             codecs: vec![(VideoCodec::Hevc, hevc_start)],
         };
-        let quality = |video: &VideoIntents| video.encode.map(|encode| encode.quality);
+        let quality = |video: &VideoIntents| video.encode.as_ref().map(|encode| encode.quality);
         // VA-API on an Intel GPU starts at Quick Sync's ICQ
         let encoded = apply(None, VideoEdit::Encode(true));
         let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(14), None));
@@ -3076,7 +3080,7 @@ mod tests {
         // each GPU starts away from NVENC's own starts, 22 and 27
         let blackwell = nvenc("RTX 5060", &[(VideoCodec::Hevc, 24), (VideoCodec::Av1, 30)]);
         let ampere = nvenc("RTX 3090", &[(VideoCodec::Hevc, 23)]);
-        let encode = |video: &VideoIntents| video.encode.map(|e| (e.codec, e.quality));
+        let encode = |video: &VideoIntents| video.encode.as_ref().map(|e| (e.codec, e.quality));
 
         // AV1 starts at the GPU's start of AV1
         let encoded = apply(None, VideoEdit::Encode(true));
@@ -3106,7 +3110,7 @@ mod tests {
             VideoEdit::Scale(Some(hd)),
         ];
         let video = (edits.into_iter()).fold(None, |video, edit| Some(apply(video, edit)));
-        let encode = video.as_ref().and_then(|video| video.encode);
+        let encode = video.as_ref().and_then(|video| video.encode.as_ref());
         let crop = encode.and_then(|encode| encode.crop);
         assert_eq!(crop.map(PictureCrop::offsets), Some([0, 0, 276, 276]));
         assert_eq!(encode.and_then(|encode| encode.scale), Some(hd));
@@ -3121,7 +3125,7 @@ mod tests {
 
     #[test]
     fn a_typed_size_is_the_box_the_picture_is_scaled_down_to_fit_in() {
-        let scale = |video: &VideoIntents| video.encode.and_then(|encode| encode.scale);
+        let scale = |video: &VideoIntents| video.encode.as_ref().and_then(|encode| encode.scale);
         let fit = |width, height| Some(ScaleToFit { width, height });
 
         // the fixture's picture is 1920 by 1080, and a field that was not
@@ -3143,7 +3147,8 @@ mod tests {
     fn the_parallelism_picker_sets_svt_av1_s_level_or_leaves_it_to_svt_av1() {
         let encoded = apply(None, VideoEdit::Encode(true));
         let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1, None));
-        let level = |video: &VideoIntents| video.encode.and_then(|encode| encode.parallelism);
+        let level =
+            |video: &VideoIntents| video.encode.as_ref().and_then(|encode| encode.parallelism);
         let set = apply(Some(av1), VideoEdit::Parallelism(Some(3)));
         assert_eq!(level(&set), Some(3));
         let auto = apply(Some(set), VideoEdit::Parallelism(None));

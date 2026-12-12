@@ -1202,7 +1202,7 @@ impl RemuxSpec {
                         continue;
                     };
                     let into_webm = self.keeps_in_webm(track);
-                    if let Some(encode) = set.encode {
+                    if let Some(encode) = &set.encode {
                         let blockers =
                             video_encode_blockers(track, set, encode, video, container, into_webm);
                         errors.extend(blockers);
@@ -1286,7 +1286,7 @@ impl RemuxSpec {
                     let refused_by_webm = (set.dolby_vision.as_ref())
                         .is_some_and(|dv| webm_rules_out(dv.target, video, Some(set), into_webm));
                     let encoded = set.encode.is_some();
-                    let codec = output_codec(video, set.encode);
+                    let codec = output_codec(video, set.encode.as_ref());
                     if refused_by_webm {
                         errors.push(SpecError::DolbyVisionInWebm { track });
                         continue;
@@ -1320,7 +1320,7 @@ impl RemuxSpec {
                         }
                         // an encode's L5 offsets lie in the encoded picture
                         let (shown_width, shown_height) = video.shown_size();
-                        let frame = match set.encode {
+                        let frame = match &set.encode {
                             Some(encode) => encode.picture_size(shown_width, shown_height),
                             None => (video.width, video.height),
                         };

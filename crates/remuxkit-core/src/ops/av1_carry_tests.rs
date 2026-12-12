@@ -67,7 +67,7 @@ fn the_mux_carries_the_metadata_of_an_av1_track_into_either_codec() {
     ];
     for (encode, record) in encodes {
         let case = format!("{:?} into {}", encode.encoder, encode.codec);
-        let graph = compiled(&encoding(&probe, encode), &probe);
+        let graph = compiled(&encoding(&probe, &encode), &probe);
         let encoded = the_encode(&graph);
         let carry = encoded.carry.as_ref().expect("a carry");
         assert_eq!(carry.source_codec, VideoCodec::Av1, "{case}");

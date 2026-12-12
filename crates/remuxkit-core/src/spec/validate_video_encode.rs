@@ -15,7 +15,7 @@ use crate::probe::{ContainerInfo, VideoTrack};
 pub(super) fn video_encode_blockers(
     track: TrackRef,
     set: &VideoIntents,
-    encode: VideoEncode,
+    encode: &VideoEncode,
     video: &VideoTrack,
     container: &ContainerInfo,
     into_webm: bool,
@@ -29,7 +29,7 @@ pub(super) fn video_encode_blockers(
         scale,
         fel: _,
         parallelism: _,
-    } = encode;
+    } = *encode;
     let mut errors = Vec::new();
 
     if !encodes_video_of(container) {
@@ -131,7 +131,7 @@ pub(super) fn video_encode_blockers(
 /// What stops the encoder of `encode` from taking the picture of the
 /// video `track`, the encode's quality, its preset or its level of
 /// parallelism. The encoder must encode the codec
-fn encoder_blockers(track: TrackRef, encode: VideoEncode, video: &VideoTrack) -> Vec<SpecError> {
+fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -> Vec<SpecError> {
     let VideoEncode {
         codec,
         encoder,
@@ -139,7 +139,7 @@ fn encoder_blockers(track: TrackRef, encode: VideoEncode, video: &VideoTrack) ->
         preset,
         parallelism,
         ..
-    } = encode;
+    } = *encode;
     let mut errors = Vec::new();
 
     let untaken = video
@@ -203,7 +203,7 @@ fn encoder_blockers(track: TrackRef, encode: VideoEncode, video: &VideoTrack) ->
 /// file the track is in
 fn bake_blockers(
     track: TrackRef,
-    encode: VideoEncode,
+    encode: &VideoEncode,
     source: &RpuSource,
     target: DvTarget,
     video: &VideoTrack,
@@ -246,7 +246,7 @@ fn bake_blockers(
 /// encode beside a GPU encoder is allowed
 pub(super) fn mixed_gpu_encoders(spec: &RemuxSpec) -> Option<SpecError> {
     let gpu_encodes = spec.transforms.iter().filter_map(|t| {
-        let encoder = t.intents.video()?.encode?.codec_encoder();
+        let encoder = t.intents.video()?.encode.as_ref()?.codec_encoder();
         encoder.on_gpu().then_some((t.track, encoder))
     });
     let mut encodes: Vec<(TrackRef, CodecEncoder)> = gpu_encodes.collect();

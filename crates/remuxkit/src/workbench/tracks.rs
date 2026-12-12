@@ -65,9 +65,12 @@ pub(super) fn tracks<'a>(
         let mut row = match (track, derived) {
             (Track::Audio(a), Some(_)) => derived_row(a, selection, audio_encode),
             (Track::Audio(a), None) => audio_row(a, selection),
-            (Track::Video(v), _) => {
-                video_row(v, &sources[source].container, selection, video_encode)
-            }
+            (Track::Video(v), _) => video_row(
+                v,
+                &sources[source].container,
+                selection,
+                video_encode.as_ref(),
+            ),
             (Track::Subtitle(s), _) => subtitle_row(s, selection),
             (Track::Other { codec_type, .. }, _) => TrackRow {
                 title: Some(codec_type.clone()),
@@ -201,9 +204,9 @@ pub(super) fn output_bytes(
     let intents = r.and_then(|r| spec.transform(r));
     if r.is_some_and(TrackRef::is_derived) {
         let encode = intents.and_then(Intents::audio_encode)?;
-        encoded_size(Encode::Audio(encode), common, source)
+        encoded_size(&Encode::Audio(encode), common, source)
     } else if let Some(encode) = intents.and_then(Intents::video_encode) {
-        encoded_size(Encode::Video(encode), common, source)
+        encoded_size(&Encode::Video(encode), common, source)
     } else {
         source.track_size(common)
     }

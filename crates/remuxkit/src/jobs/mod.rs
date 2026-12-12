@@ -261,7 +261,7 @@ fn queued_on(spec: &RemuxSpec, tools: &Tools) -> Vec<String> {
         DecodeOn::Gpu(gpu) => gpu,
     };
     let encoders: BTreeSet<VideoEncoder> = (videos.iter())
-        .filter_map(|video| video.encode)
+        .filter_map(|video| video.encode.as_ref())
         .map(|encode| encode.encoder)
         .collect();
     let encode_on = encoders.into_iter().map(|encoder| {

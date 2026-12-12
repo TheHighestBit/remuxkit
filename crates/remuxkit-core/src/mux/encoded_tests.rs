@@ -141,10 +141,10 @@ pub(super) fn ultrafast() -> VideoEncode {
 
 /// The run of an ffmpeg fed stream `id` of `probe`, a picture, that
 /// encodes it by `encode` and writes it on its stdout
-pub(super) fn picture_run(probe: &MediaInfo, id: u64, encode: VideoEncode) -> EncodeRun {
+pub(super) fn picture_run(probe: &MediaInfo, id: u64, encode: &VideoEncode) -> EncodeRun {
     let made = EncodedTrack::Video {
         stream: 0,
-        encode,
+        encode: encode.clone(),
         source: probe.video(id).unwrap(),
         written_hdr10: None,
         first_frame_shift_nanos: 0,
@@ -399,7 +399,7 @@ fn a_derived_encode_keeps_its_fed_track_whole() {
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 2, 2, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let mut derived = encoding(0, 1, &input, x265);
     if let Source::Encoded(encoding) = &mut derived {
         encoding.derived = vec![1];
@@ -429,7 +429,7 @@ fn a_picture_encode_holds_what_ffmpeg_encodes_of_the_picture() {
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 2, 2, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let own = dir.path().join("own.mkv");
     own_encode(&x265, &input, 0, &own);
     let job = job(
@@ -538,7 +538,7 @@ fn the_patch_of_a_gpu_encode_goes_into_the_encoded_frames() {
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 1, 1, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let own = dir.path().join("own.mkv");
     own_encode(&x265, &input, 0, &own);
     let mut source = encoding(0, 1, &input, x265);
@@ -579,7 +579,7 @@ fn the_metadata_of_a_carried_encode_is_the_sources_byte_for_byte() {
     write_real_source(&ffmpeg, dir.path(), &[]);
     let source = at("source.mkv");
     let probe = testing::probed(&source);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let carry = Carry {
         encoded: None,
         output: None,
@@ -612,7 +612,7 @@ fn the_tap_of_an_encoded_picture_holds_the_outputs_track() {
     let at = |name: &str| dir.path().join(name);
     let input = picture_and_sound(dir.path(), 1, 1, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let encoded = MuxedTrack {
         tap: Some(at("encoded.hevc")),
         ..track(1, 1, "0", ENCODED_UID)
@@ -787,7 +787,7 @@ fn a_fallback_from_a_hardware_decoder_is_told_once() {
     ];
     let input = ffmpeg_to_file(dir.path(), "in.mkv", &args);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let mut job = job(
         dir.path(),
         vec![

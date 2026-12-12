@@ -732,7 +732,7 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
         };
         let set = spec.transform(track).and_then(Intents::video);
         // a copy keeps the track's metadata
-        let Some(encode) = set.and_then(|set| set.encode) else {
+        let Some(encode) = set.and_then(|set| set.encode.as_ref()) else {
             continue;
         };
 
@@ -829,7 +829,7 @@ fn av1_hdr10plus_without_mastering_display(spec: &RemuxSpec, probes: &[MediaInfo
             continue;
         };
 
-        let hdr10plus_into_av1 = match set.encode {
+        let hdr10plus_into_av1 = match &set.encode {
             Some(encode) => {
                 encode.codec == VideoCodec::Av1
                     && carries_hdr10plus(video, Some(set), &probe.container)
@@ -879,7 +879,7 @@ fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         let loses_no_fel = |encode| {
             bakes_fel(encode, video, &probe.container) || video.rpu.is_none_or(|rpu| !rpu.el_units)
         };
-        if set.encode.is_some_and(loses_no_fel) || !fel_expands_brightness(video) {
+        if set.encode.as_ref().is_some_and(loses_no_fel) || !fel_expands_brightness(video) {
             continue;
         }
 
@@ -1425,7 +1425,8 @@ mod tests {
 
         use crate::probe::{BitstreamInfo, DvProfile, Hdr10Info};
         use crate::spec::{
-            Destination, DolbyVision, Extraction, Hdr10Plus, TrackTransform, VideoIntents,
+            Destination, DolbyVision, Extraction, Hdr10Plus, TrackTransform, VideoEncode,
+            VideoIntents,
         };
         use crate::static_hdr10::tests::{LEVEL6_1000, P3_1000_PROBED, P3_D65};
         use crate::testing::{
@@ -1461,8 +1462,8 @@ mod tests {
                 .filter(without_display)
                 .collect::<Vec<_>>()
         };
-        let encoded = |encode| VideoIntents {
-            encode: Some(encode),
+        let encoded = |encode: &VideoEncode| VideoIntents {
+            encode: Some(encode.clone()),
             ..VideoIntents::default()
         };
 
@@ -1470,14 +1471,14 @@ mod tests {
             track: TrackRef::input(0),
         };
         assert_eq!(
-            found(&hdr10plus(false), encoded(svt_av1)),
+            found(&hdr10plus(false), encoded(&svt_av1)),
             from_ref(&warned)
         );
-        assert_eq!(found(&hdr10plus(true), encoded(svt_av1)), []);
-        assert_eq!(found(&hdr10plus(false), encoded(x265_encode())), []);
+        assert_eq!(found(&hdr10plus(true), encoded(&svt_av1)), []);
+        assert_eq!(found(&hdr10plus(false), encoded(&x265_encode())), []);
         let dropped = VideoIntents {
             hdr10plus: Some(Hdr10Plus::Drop),
-            ..encoded(svt_av1)
+            ..encoded(&svt_av1)
         };
         assert_eq!(found(&hdr10plus(false), dropped), []);
 
@@ -1544,7 +1545,7 @@ mod tests {
                 ..DolbyVision::default()
             }),
             hdr10plus: Some(Hdr10Plus::Measured),
-            ..encoded(svt_av1)
+            ..encoded(&svt_av1)
         };
         assert_eq!(found(&fel(Some(P3_D65)), baked_to_81.clone()), []);
         // an L6 floor of 0 is a floor of 0 nits, where the track gives none
@@ -1586,18 +1587,18 @@ mod tests {
             }
             matroska_info(vec![track])
         };
-        assert_eq!(found(&p81(Some(P3_D65)), encoded(svt_av1)), []);
-        assert_eq!(found(&p81(None), encoded(svt_av1)), from_ref(&warned));
+        assert_eq!(found(&p81(Some(P3_D65)), encoded(&svt_av1)), []);
+        assert_eq!(found(&p81(None), encoded(&svt_av1)), from_ref(&warned));
         // an L6 floor of 0 is a floor of 0 nits
         let mut black_floor = p81(Some(P3_D65));
         if let Track::Video(video) = &mut black_floor.tracks[0] {
             let level6 = video.rpu.as_mut().unwrap().level6.as_mut().unwrap();
             level6.min_display_mastering_luminance = 0;
         }
-        assert_eq!(found(&black_floor, encoded(svt_av1)), []);
+        assert_eq!(found(&black_floor, encoded(&svt_av1)), []);
         // a pass writes L6's display into a GPU's AV1. Neither the track nor
         // L6 gives one without the track's primaries
-        let qsv_av1 = encoded(qsv_av1_encode());
+        let qsv_av1 = encoded(&qsv_av1_encode());
         assert_eq!(found(&p81(Some(P3_D65)), qsv_av1.clone()), []);
         assert_eq!(found(&p81(None), qsv_av1), from_ref(&warned));
         let removed = VideoIntents {
@@ -1605,7 +1606,7 @@ mod tests {
                 target: DvTarget::Removed,
                 ..DolbyVision::default()
             }),
-            ..encoded(svt_av1)
+            ..encoded(&svt_av1)
         };
         assert_eq!(found(&p81(Some(P3_D65)), removed), from_ref(&warned));
     }

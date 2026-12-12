@@ -65,7 +65,7 @@ impl<'a> Encodes<'a> {
                 Encode::Video(encode) => {
                     let source = probe.video(track.id)?;
                     // a bake runs its own encode
-                    if bakes_fel(encode, source, &probe.container) {
+                    if bakes_fel(&encode, source, &probe.container) {
                         return None;
                     }
 
@@ -155,7 +155,7 @@ pub(crate) fn add(
     let is_video = |made: &EncodedTrack| matches!(made, EncodedTrack::Video { .. });
     let mut read_alone = Vec::new();
     let mut written_by_ffmpeg = Vec::new();
-    for &(path, track, made) in &extracted {
+    for (path, track, made) in extracted {
         match is_video(&made) && read_by_a_pass.contains(&track) {
             true => read_alone.push((track, made)),
             false => written_by_ffmpeg.push((path, track, made)),
@@ -182,13 +182,16 @@ pub(crate) fn add(
         outputs.push(EncodeOutput::Scratch {
             path,
             offset_micros: *offset_micros,
-            tracks: encodes.iter().map(|(_, made)| *made).collect(),
+            tracks: encodes.iter().map(|(_, made)| made.clone()).collect(),
         });
         tracks.push(encodes.iter().map(|(track, _)| *track).collect());
     }
 
     for (path, track, made) in &written_by_ffmpeg {
-        outputs.push(EncodeOutput::Extraction { path, track: *made });
+        outputs.push(EncodeOutput::Extraction {
+            path,
+            track: made.clone(),
+        });
         tracks.push(vec![*track]);
     }
 

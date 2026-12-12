@@ -50,8 +50,8 @@ const BAKED_VALUES: Hdr10Info = Hdr10Info {
 };
 
 /// `spec` with the encode of the video set to `encode`
-fn encoded_with(mut spec: RemuxSpec, encode: VideoEncode) -> RemuxSpec {
-    edit_video_intents(&mut spec, |set| set.encode = Some(encode));
+fn encoded_with(mut spec: RemuxSpec, encode: &VideoEncode) -> RemuxSpec {
+    edit_video_intents(&mut spec, |set| set.encode = Some(encode.clone()));
     spec
 }
 
@@ -259,22 +259,22 @@ fn the_route_of_each_shape_of_a_bake_job() {
         ),
         (
             "HEVC on NVENC, no Dolby Vision",
-            encoded_with(baking(&film, DvTarget::Removed, None), nvenc_encode()),
+            encoded_with(baking(&film, DvTarget::Removed, None), &nvenc_encode()),
             one(&film),
         ),
         (
             "HEVC on NVENC at 8.1",
-            encoded_with(baking(&film, DvTarget::Profile81, None), nvenc_encode()),
+            encoded_with(baking(&film, DvTarget::Profile81, None), &nvenc_encode()),
             one(&film),
         ),
         (
             "AV1, no Dolby Vision",
-            encoded_with(baking(&film, DvTarget::Removed, None), svt_av1_encode()),
+            encoded_with(baking(&film, DvTarget::Removed, None), &svt_av1_encode()),
             one(&film),
         ),
         (
             "AV1 at 10.1",
-            encoded_with(baking(&film, DvTarget::Profile81, None), svt_av1_encode()),
+            encoded_with(baking(&film, DvTarget::Profile81, None), &svt_av1_encode()),
             one(&film),
         ),
         (
@@ -305,7 +305,7 @@ fn the_route_of_each_shape_of_a_bake_job() {
         (
             "AV1 kept and extracted, no Dolby Vision",
             extracting(
-                encoded_with(baking(&rated, DvTarget::Removed, None), svt_av1_encode()),
+                encoded_with(baking(&rated, DvTarget::Removed, None), &svt_av1_encode()),
                 vec![Extraction::track(VIDEO, "out.ivf")],
             ),
             one(&rated),
@@ -313,7 +313,7 @@ fn the_route_of_each_shape_of_a_bake_job() {
         (
             "AV1 kept and extracted at 10.1",
             extracting(
-                encoded_with(baking(&rated, DvTarget::Profile81, None), svt_av1_encode()),
+                encoded_with(baking(&rated, DvTarget::Profile81, None), &svt_av1_encode()),
                 vec![Extraction::track(VIDEO, "out.ivf")],
             ),
             one(&rated),
@@ -374,7 +374,7 @@ fn the_route_of_each_shape_of_a_bake_job() {
     insta::assert_snapshot!("bake-routes", out);
 
     // the snapshot is one text for every platform, so this case stays out
-    let on_quick_sync = encoded_with(baking(&film, DvTarget::Profile81, None), qsv_av1_encode());
+    let on_quick_sync = encoded_with(baking(&film, DvTarget::Profile81, None), &qsv_av1_encode());
     let expected = match VideoEncoder::Qsv.offers(VideoCodec::Av1) {
         true => "bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond",
         false => "refused: track 0: Quick Sync does not encode AV1 here",
@@ -493,7 +493,7 @@ fn a_bake_the_mux_does_not_change_writes_the_extraction_the_mux_reads() {
     assert_eq!(the_baking(&graph).stream.path(), Path::new("out.hevc"));
 
     let rated = rated_film();
-    let mut spec = encoded_with(baking(&rated, DvTarget::Removed, None), svt_av1_encode());
+    let mut spec = encoded_with(baking(&rated, DvTarget::Removed, None), &svt_av1_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "out.ivf")];
     let graph = compiled(&spec, &rated);
     assert_eq!(steps(&graph), ["bake (ffmpeg)", "remux (remuxkit)"]);
@@ -523,7 +523,7 @@ fn a_bake_the_mux_does_not_change_writes_the_extraction_the_mux_reads() {
 #[test]
 fn a_bake_the_mux_changes_is_extracted_by_the_tap_of_its_track() {
     let rated = rated_film();
-    let mut spec = encoded_with(baking(&rated, DvTarget::Profile81, None), svt_av1_encode());
+    let mut spec = encoded_with(baking(&rated, DvTarget::Profile81, None), &svt_av1_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "out.ivf")];
     let graph = compiled(&spec, &rated);
     assert_eq!(steps(&graph), BAKED_AND_CARRIED);
@@ -538,7 +538,7 @@ fn a_bake_the_mux_changes_is_extracted_by_the_tap_of_its_track() {
     assert_eq!(graph[order[1]].writes, paths(&["out.mkv", "out.ivf"]));
 
     let probe = film();
-    let mut spec = encoded_with(baking(&probe, DvTarget::Removed, None), nvenc_encode());
+    let mut spec = encoded_with(baking(&probe, DvTarget::Removed, None), &nvenc_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "out.hevc")];
     let graph = compiled(&spec, &probe);
     assert_eq!(steps(&graph), ["bake (ffmpeg)", "encode (remuxkit)"]);
@@ -559,7 +559,7 @@ fn a_bake_the_mux_changes_is_extracted_by_the_tap_of_its_track() {
         (header.max_content_light, header.max_frame_light) = (None, None);
         (header.min_luminance, header.max_luminance) = (None, None);
     });
-    let mut spec = encoded_with(baking(&unvalued, DvTarget::Removed, None), nvenc_encode());
+    let mut spec = encoded_with(baking(&unvalued, DvTarget::Removed, None), &nvenc_encode());
     edit_video_intents(&mut spec, |set| {
         set.encode.as_mut().unwrap().fel = Some(FelUse::Composed);
     });
@@ -758,13 +758,13 @@ fn a_baked_picture_of_a_matroska_file_is_shown_at_the_shape_of_its_pixels() {
             bottom: 140,
         });
     });
-    let aspect = |encode: VideoEncode| {
+    let aspect = |encode: &VideoEncode| {
         let spec = encoded_with(baking(&cropped, DvTarget::Profile81, None), encode);
         the_baking(&compiled(&spec, &cropped)).shown_aspect
     };
     let x265 = crate::testing::x265_encode();
     // 3840 by 1880 pixels of 4:3 are 15360 by 5640
-    assert_eq!(aspect(x265), Some((128, 47)));
+    assert_eq!(aspect(&x265), Some((128, 47)));
     // 3800 by 1880 pixels of 4:3 are 15200 by 5640, scaled or not
     let columns = crate::spec::PictureCrop {
         left: 20,
@@ -776,7 +776,7 @@ fn a_baked_picture_of_a_matroska_file_is_shown_at_the_shape_of_its_pixels() {
         crop: Some(columns),
         ..x265
     };
-    assert_eq!(aspect(cropped_encode), Some((380, 141)));
+    assert_eq!(aspect(&cropped_encode), Some((380, 141)));
     let scaled = VideoEncode {
         scale: Some(crate::spec::ScaleToFit {
             width: 1920,
@@ -784,7 +784,7 @@ fn a_baked_picture_of_a_matroska_file_is_shown_at_the_shape_of_its_pixels() {
         }),
         ..cropped_encode
     };
-    assert_eq!(aspect(scaled), Some((380, 141)));
+    assert_eq!(aspect(&scaled), Some((380, 141)));
 }
 
 /// The mux after a bake is titled as the mux after an encode is. One that
@@ -820,7 +820,7 @@ fn the_mux_after_a_bake_is_titled_as_the_mux_after_an_encode() {
             "encode (remuxkit, dolby_vision)"
         )
     );
-    let patched = encoded_with(baking(&probe, DvTarget::Removed, None), nvenc_encode());
+    let patched = encoded_with(baking(&probe, DvTarget::Removed, None), &nvenc_encode());
     assert_eq!(
         info_of(&patched, from_ref(&probe)),
         titled(
@@ -930,7 +930,7 @@ fn two_bakes_are_read_in_the_order_of_their_tracks() {
 fn a_bake_on_a_gpu_asks_the_mux_for_no_gpu_encoder() {
     let probe = film();
     let second_film = matroska_info(vec![video(0)]);
-    let mut spec = encoded_with(baking(&probe, DvTarget::Removed, None), nvenc_encode());
+    let mut spec = encoded_with(baking(&probe, DvTarget::Removed, None), &nvenc_encode());
     spec.add_extra("second.mkv".into(), &second_film).unwrap();
     spec.transforms.push(TrackTransform {
         track: TrackRef::new(1, 0),

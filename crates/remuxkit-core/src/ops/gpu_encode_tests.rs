@@ -182,12 +182,12 @@ fn encode_on(encoder: VideoEncoder, codec: VideoCodec) -> VideoEncode {
 
 /// The job that keeps `source` whole in `output`, its video encoded with
 /// `encode`
-fn encoding(probe: &MediaInfo, source: &Path, output: &Path, encode: VideoEncode) -> RemuxSpec {
+fn encoding(probe: &MediaInfo, source: &Path, output: &Path, encode: &VideoEncode) -> RemuxSpec {
     let mut spec = RemuxSpec::keeping_all(probe, source, output);
     spec.transforms = vec![TrackTransform {
         track: VIDEO,
         intents: Intents::Video(VideoIntents {
-            encode: Some(encode),
+            encode: Some(encode.clone()),
             ..VideoIntents::default()
         }),
     }];
@@ -273,7 +273,7 @@ fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_beside_its_sound_syn
             let case = format!("{encoder:?} {route}");
             let output = dir.path().join(format!("{encoder:?}-{route}.mkv"));
             let encode = encode_on(encoder, VideoCodec::Hevc);
-            let spec = encoding(&probe, &source, &output, encode);
+            let spec = encoding(&probe, &source, &output, &encode);
             let spec = if synced {
                 with_the_audio_synced(spec)
             } else {
@@ -316,7 +316,7 @@ fn gpu_an_av1_source_is_decoded_on_the_gpu_and_encoded_on_each_gpu_encoder() {
                 .path()
                 .join(format!("{encoder:?}-av1-source-{route}.mkv"));
             let encode = encode_on(encoder, VideoCodec::Hevc);
-            let spec = encoding(&probe, &source, &output, encode);
+            let spec = encoding(&probe, &source, &output, &encode);
             let spec = if synced {
                 with_the_audio_synced(spec)
             } else {
@@ -413,7 +413,7 @@ fn gpu_a_dolby_vision_source_is_encoded_to_av1_on_each_gpu_encoder_beside_its_so
             let case = format!("{encoder:?} into AV1 {route}");
             let output = dir.path().join(format!("{encoder:?}-av1-{route}.mkv"));
             let encode = encode_on(encoder, VideoCodec::Av1);
-            let spec = encoding(&probe, &source, &output, encode);
+            let spec = encoding(&probe, &source, &output, &encode);
             let spec = if synced {
                 with_the_audio_synced(spec)
             } else {
@@ -470,7 +470,7 @@ fn gpu_a_profile_7_source_is_baked_into_av1_on_each_gpu_encoder() {
         };
         let baked_as = |target, hdr10plus| {
             Intents::Video(VideoIntents {
-                encode: Some(encode),
+                encode: Some(encode.clone()),
                 dolby_vision: Some(DolbyVision {
                     target,
                     ..DolbyVision::default()
@@ -561,7 +561,7 @@ fn gpu_an_hdr10_source_is_encoded_to_av1_on_each_gpu_encoder() {
                 let case = format!("{encoder:?} {route}, the values in the {values}");
                 let output = source_dir.join(format!("{encoder:?}-{route}.mkv"));
                 let encode = encode_on(encoder, VideoCodec::Av1);
-                let spec = encoding(&probe, &source, &output, encode);
+                let spec = encoding(&probe, &source, &output, &encode);
                 let spec = if synced {
                     with_the_audio_synced(spec)
                 } else {
@@ -641,7 +641,7 @@ fn gpu_an_av1_source_carries_its_metadata_on_each_gpu_encoder_beside_its_sound_s
     let hevc = dolby_vision_source(&tools, dir.path(), &[PQ_COLOUR]);
     let hevc_probe = runtime.block_on(probe::probe_with(&tools, &hevc)).unwrap();
     let source = dir.path().join("av1-source.mkv");
-    let made = encoding(&hevc_probe, &hevc, &source, fast_encode(VideoCodec::Av1));
+    let made = encoding(&hevc_probe, &hevc, &source, &fast_encode(VideoCodec::Av1));
     let (events, report) = run_job(&runtime, &tools, &made, "the AV1 source");
     assert_eq!(report.outcome, JobOutcome::Success, "{events:?}");
     let probe = runtime
@@ -658,7 +658,7 @@ fn gpu_an_av1_source_carries_its_metadata_on_each_gpu_encoder_beside_its_sound_s
         for (route, synced) in [("plain", false), ("synced", true)] {
             let case = format!("{encoder:?}-{codec}-{route}");
             let output = dir.path().join(format!("{case}.mkv"));
-            let spec = encoding(&probe, &source, &output, encode_on(encoder, codec));
+            let spec = encoding(&probe, &source, &output, &encode_on(encoder, codec));
             let spec = if synced {
                 with_the_audio_synced(spec)
             } else {

@@ -54,11 +54,11 @@ fn sound_encode(track: TrackRef, codec: AudioCodec, bitrate_kbps: Option<u32>) -
 }
 
 /// The encode of the video track `track` with `encode`
-fn picture_encode(track: TrackRef, encode: VideoEncode) -> TrackTransform {
+fn picture_encode(track: TrackRef, encode: &VideoEncode) -> TrackTransform {
     TrackTransform {
         track,
         intents: Intents::Video(VideoIntents {
-            encode: Some(encode),
+            encode: Some(encode.clone()),
             ..VideoIntents::default()
         }),
     }
@@ -311,7 +311,7 @@ fn quick_syncs_av1_is_rewrapped_by_a_second_ffmpeg() {
     let probe = matroska_info(vec![hdr10(0), audio(1)]);
     let context = plan_context(&probe);
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-    spec.transforms = vec![picture_encode(VIDEO, qsv_av1_encode())];
+    spec.transforms = vec![picture_encode(VIDEO, &qsv_av1_encode())];
     let graph = compiled(&spec, &context);
 
     assert_eq!(labels(&graph), ["encode (remuxkit, ffmpeg)"]);
@@ -501,7 +501,7 @@ fn a_kept_picture_encode_is_extracted_by_the_tap_of_its_track() {
     let plain = matroska_info(vec![video(0), audio(1)]);
     for (case, probe, carried) in [("plain", plain, false), ("carried", film(), true)] {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.transforms = vec![picture_encode(VIDEO, x265_encode())];
+        spec.transforms = vec![picture_encode(VIDEO, &x265_encode())];
         spec.extracts = vec![Extraction::track(VIDEO, "in.hevc")];
         let graph = compiled(&spec, &plan_context(&probe));
         let order = graph.order().unwrap();
@@ -538,7 +538,7 @@ fn an_mp4_files_track_is_fed_by_the_mux() {
             FIRST_AUDIO,
             sound_encode(FIRST_AUDIO, AudioCodec::Flac, None),
         ),
-        (VIDEO, picture_encode(VIDEO, x265_encode())),
+        (VIDEO, picture_encode(VIDEO, &x265_encode())),
     ] {
         let mut spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
         spec.transforms = vec![transform];
@@ -574,7 +574,7 @@ fn the_plan_gives_an_mp4_files_encoded_picture_the_aspect_of_its_probe() {
             crop,
             ..x265_encode()
         };
-        spec.transforms = vec![picture_encode(VIDEO, encode)];
+        spec.transforms = vec![picture_encode(VIDEO, &encode)];
         let graph = compiled(&spec, &plan_context(probe));
         let encoding = the_mux(&graph).encodings().next().map(|e| e.shown_aspect);
         encoding.expect("one encode")
@@ -609,7 +609,7 @@ fn a_picture_encode_only_extracted_leaves_the_sound_encode_with_the_mux() {
     spec.select_tracks(&[VIDEO, FIRST_AUDIO]).unwrap();
     let of_the_extra = TrackRef::new(1, 0);
     spec.transforms = vec![
-        picture_encode(of_the_extra, x265_encode()),
+        picture_encode(of_the_extra, &x265_encode()),
         sound_encode(FIRST_AUDIO, AudioCodec::Flac, None),
     ];
     spec.extracts = vec![Extraction::track(of_the_extra, "extra.hevc")];
@@ -715,7 +715,7 @@ fn only_a_picture_encode_that_is_only_extracted_keeps_its_own_step() {
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
     spec.select_tracks(&[FIRST_AUDIO]).unwrap();
     spec.transforms = vec![
-        picture_encode(VIDEO, x265_encode()),
+        picture_encode(VIDEO, &x265_encode()),
         sound_encode(FIRST_AUDIO, AudioCodec::Flac, None),
     ];
     spec.extracts = vec![Extraction::track(VIDEO, "in.hevc")];
@@ -1047,7 +1047,7 @@ fn the_jobs_whose_encodes_the_mux_does_not_run() {
     mp4_extracted.add_extra("extra.mp4".into(), &mp4).unwrap();
     mp4_extracted.select_tracks(&[VIDEO, FIRST_AUDIO]).unwrap();
     let of_the_extra = TrackRef::new(1, 0);
-    mp4_extracted.transforms = vec![picture_encode(of_the_extra, x265_encode())];
+    mp4_extracted.transforms = vec![picture_encode(of_the_extra, &x265_encode())];
     mp4_extracted.extracts = vec![Extraction::track(of_the_extra, "extra.hevc")];
 
     let unnumbered_track = |track| NotForTheMuxer::Track {
@@ -1106,7 +1106,7 @@ fn the_jobs_whose_encodes_the_mux_does_not_run() {
 fn a_mux_that_encodes_is_titled_for_its_work_and_decodes_its_fed_videos() {
     let probe = film();
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-    spec.transforms = vec![picture_encode(VIDEO, x265_encode())];
+    spec.transforms = vec![picture_encode(VIDEO, &x265_encode())];
     let graph = compiled(&spec, &plan_context(&probe));
     let order = graph.order().unwrap();
     let step = &graph[order[0]].step;
@@ -1142,7 +1142,7 @@ fn verify_expects_the_uid_the_plan_gives_each_encoded_track() {
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
     spec.keep_derived(derived, from_ref(&probe)).unwrap();
     spec.transforms = vec![
-        picture_encode(VIDEO, x265_encode()),
+        picture_encode(VIDEO, &x265_encode()),
         sound_encode(derived, AudioCodec::Ac3, Some(640)),
     ];
     let context = plan_context(&probe);
@@ -1286,8 +1286,8 @@ fn a_cpu_encode_beside_a_gpu_encode_of_another_file_is_the_muxs() {
     let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
     spec.add_extra("second.mkv".into(), &second_film).unwrap();
     spec.transforms = vec![
-        picture_encode(VIDEO, nvenc_encode()),
-        picture_encode(TrackRef::new(1, 0), x265_encode()),
+        picture_encode(VIDEO, &nvenc_encode()),
+        picture_encode(TrackRef::new(1, 0), &x265_encode()),
     ];
     let graph = compiled(&spec, &context_of(&[probe, second_film]));
     assert_eq!(the_mux(&graph).encodings().count(), 2);
@@ -1307,7 +1307,7 @@ fn the_tap_of_a_kept_av1_encode_is_given_its_sources_declared_frame_rate() {
         });
         (video.common.frames, video.common.duration_secs) = (Some(1000), Some(41.708));
     }
-    let rate_of = |encode: VideoEncode, extracted: bool| {
+    let rate_of = |encode: &VideoEncode, extracted: bool| {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.transforms = vec![picture_encode(VIDEO, encode)];
         if extracted {
@@ -1318,7 +1318,7 @@ fn the_tap_of_a_kept_av1_encode_is_given_its_sources_declared_frame_rate() {
         encodings.next().expect("an encode").ivf_rate
     };
 
-    assert_eq!(rate_of(svt_av1_encode(), true), Some((24000, 1001)));
-    assert_eq!(rate_of(svt_av1_encode(), false), None);
-    assert_eq!(rate_of(x265_encode(), true), None);
+    assert_eq!(rate_of(&svt_av1_encode(), true), Some((24000, 1001)));
+    assert_eq!(rate_of(&svt_av1_encode(), false), None);
+    assert_eq!(rate_of(&x265_encode(), true), None);
 }

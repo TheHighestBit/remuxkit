@@ -630,7 +630,7 @@ fn trial_args(
         parallelism: None,
     };
     // AMF picks its own level for a frame no player reads
-    let mut encoding = encoder_args(encode, ten_bit, None, 0);
+    let mut encoding = encoder_args(&encode, ten_bit, None, 0);
     if !with_profile && let Some(at) = encoding.iter().position(|arg| arg == "-profile:v:0") {
         encoding.drain(at..at + 2);
     }

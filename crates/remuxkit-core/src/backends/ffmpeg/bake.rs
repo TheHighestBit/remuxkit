@@ -33,7 +33,7 @@ const ENCODED_PIXEL_FORMAT: &str = "yuv420p10le";
 /// With `measured`, ffmpeg also writes the dithered picture's frames on
 /// stdout in YUV4MPEG2, for the HDR10+ measurement
 pub(crate) fn bake_args(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     source: &VideoTrack,
     hdr10: StaticHdr10,
     measured: bool,
@@ -144,7 +144,7 @@ fn colour_args(source: &VideoTrack) -> Vec<String> {
 }
 
 /// The filters of the encode of a baked track, in the order they run
-fn bake_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
+fn bake_filters(encode: &VideoEncode, source: &VideoTrack) -> Vec<String> {
     let mut filters = Vec::new();
     // the encode's crop and scale are in pixels of the picture without the
     // container's crop
@@ -197,7 +197,7 @@ pub(crate) mod tests {
     fn the_raw_frames_take_the_sources_colour_and_x265_its_hdr10() {
         let encode = x265(18, X265Preset::Slow);
         let output = Path::new("baked.hevc");
-        let args = bake_args(encode, &disc_picture(), P3_1000_HDR10, false, output);
+        let args = bake_args(&encode, &disc_picture(), P3_1000_HDR10, false, output);
 
         #[rustfmt::skip]
         assert_eq!(
@@ -225,7 +225,7 @@ pub(crate) mod tests {
     fn an_av1_bake_encodes_with_svt_av1_into_ivf_with_its_hdr10() {
         let encode = svt_av1_encode();
         let output = Path::new("baked.ivf");
-        let args = bake_args(encode, &disc_picture(), P3_1000_HDR10, false, output);
+        let args = bake_args(&encode, &disc_picture(), P3_1000_HDR10, false, output);
         let args = strs(&args);
         let input_end = args.iter().position(|arg| *arg == "pipe:0").unwrap() + 1;
 
@@ -245,7 +245,7 @@ pub(crate) mod tests {
         );
 
         let no_hdr10 = StaticHdr10::default();
-        let args = bake_args(encode, &disc_picture(), no_hdr10, false, output);
+        let args = bake_args(&encode, &disc_picture(), no_hdr10, false, output);
         assert!(!strs(&args).contains(&"-svtav1-params:v:0"));
     }
 
@@ -270,7 +270,7 @@ pub(crate) mod tests {
         };
         let encode = x265(18, X265Preset::Slow);
         let no_hdr10 = StaticHdr10::default();
-        let args = bake_args(encode, &tagged_stream, no_hdr10, false, Path::new("b"));
+        let args = bake_args(&encode, &tagged_stream, no_hdr10, false, Path::new("b"));
         let args = strs(&args);
         let input_end = args.iter().position(|arg| *arg == "-i").unwrap();
 
@@ -289,7 +289,7 @@ pub(crate) mod tests {
     fn a_measured_bake_splits_its_picture_to_the_encode_and_to_stdout() {
         let encode = x265(18, X265Preset::Slow);
         let no_hdr10 = StaticHdr10::default();
-        let args = bake_args(encode, &disc_picture(), no_hdr10, true, Path::new("b"));
+        let args = bake_args(&encode, &disc_picture(), no_hdr10, true, Path::new("b"));
         let args = strs(&args);
         let output_end = args.iter().position(|arg| *arg == "file:b").unwrap() + 1;
         let graph_start = (args.iter()).position(|arg| *arg == "-filter_complex");
@@ -320,7 +320,7 @@ pub(crate) mod tests {
     fn a_gpu_bake_takes_its_encoders_block_and_p010_frames() {
         let output = Path::new("baked.hevc");
         let args = bake_args(
-            nvenc_encode(),
+            &nvenc_encode(),
             &disc_picture(),
             P3_1000_HDR10,
             false,
@@ -357,7 +357,7 @@ pub(crate) mod tests {
             ..nvenc_encode()
         };
         let filters_of = |source: &VideoTrack| {
-            let args = bake_args(videotoolbox, source, P3_1000_HDR10, false, Path::new("b"));
+            let args = bake_args(&videotoolbox, source, P3_1000_HDR10, false, Path::new("b"));
             let args = strs(&args);
             let at = args.iter().position(|arg| *arg == "-bsf:v:0").unwrap() + 1;
             args[at].to_owned()
@@ -388,7 +388,13 @@ pub(crate) mod tests {
             preset: None,
             ..nvenc_encode()
         };
-        let args = bake_args(vulkan, &disc_picture(), P3_1000_HDR10, true, Path::new("b"));
+        let args = bake_args(
+            &vulkan,
+            &disc_picture(),
+            P3_1000_HDR10,
+            true,
+            Path::new("b"),
+        );
         let args = strs(&args);
         let graph_at = args
             .iter()
@@ -405,7 +411,7 @@ pub(crate) mod tests {
 
         // AMF takes its frames in system memory
         let args = bake_args(
-            amf_encode(),
+            &amf_encode(),
             &disc_picture(),
             P3_1000_HDR10,
             true,
@@ -423,7 +429,7 @@ pub(crate) mod tests {
     #[test]
     fn an_amf_bake_leaves_its_stream_to_the_pass() {
         let args = bake_args(
-            amf_encode(),
+            &amf_encode(),
             &disc_picture(),
             P3_1000_HDR10,
             false,
@@ -466,7 +472,7 @@ pub(crate) mod tests {
         };
 
         assert_eq!(
-            bake_filters(encode, &letterboxed),
+            bake_filters(&encode, &letterboxed),
             [
                 "crop=3840:1600:0:280",
                 "crop=3360:1600:240:0",

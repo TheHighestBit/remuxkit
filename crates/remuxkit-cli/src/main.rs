@@ -812,7 +812,7 @@ impl EncodeOpts {
         self.encode
             .iter()
             .filter_map(|(track, encode)| match encode {
-                Encode::Video(encode) => Some((*track, *encode)),
+                Encode::Video(encode) => Some((*track, encode.clone())),
                 Encode::Audio(_) => None,
             })
     }

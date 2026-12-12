@@ -322,7 +322,7 @@ fn an_mp4_picture_encode_holds_the_frames_of_its_plain_remux_in_each_shape() {
         let encoded = at(&format!("encoded-{n}.mkv"));
         let probe = testing::probed(&shape.file);
         let carry = fed_carry(&dir, &shape.file, shape.number);
-        let x265 = picture_run(&probe, 0, ultrafast());
+        let x265 = picture_run(&probe, 0, &ultrafast());
         let job = encoded_job(&shape.file, shape.number, &encoded, x265, Some(carry));
         let warnings = run(&job).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(warnings, Vec::<String>::new(), "{name}");

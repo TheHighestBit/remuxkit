@@ -69,7 +69,7 @@ pub(crate) enum EncodeOutput<'a> {
 }
 
 /// One encode of a source track
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum EncodedTrack<'a> {
     Audio {
         /// ffmpeg's index of the source track in the input
@@ -99,19 +99,20 @@ pub(crate) enum EncodedTrack<'a> {
 
 impl<'a> EncodedTrack<'a> {
     /// The encode, reading its track as stream `stream` of the input
-    pub(crate) fn reading_stream(mut self, stream: u64) -> EncodedTrack<'a> {
+    pub(crate) fn reading_stream(&self, stream: u64) -> EncodedTrack<'a> {
+        let mut track = self.clone();
         let (EncodedTrack::Audio { stream: index, .. } | EncodedTrack::Video { stream: index, .. }) =
-            &mut self;
+            &mut track;
         *index = stream;
 
-        self
+        track
     }
 
     /// The encode the track was asked for
     pub(crate) fn encode(&self) -> Encode {
         match *self {
             EncodedTrack::Audio { encode, .. } => Encode::Audio(encode),
-            EncodedTrack::Video { encode, .. } => Encode::Video(encode),
+            EncodedTrack::Video { ref encode, .. } => Encode::Video(encode.clone()),
         }
     }
 
@@ -325,7 +326,7 @@ fn track_args(track: &EncodedTrack, n: usize, output: &EncodeOutput) -> Vec<Stri
         } => audio_args(stream, encode, source, n),
         EncodedTrack::Video {
             stream,
-            encode,
+            ref encode,
             source,
             written_hdr10,
             first_frame_shift_nanos,
@@ -432,7 +433,7 @@ fn flac_block_size(channels: u32, bits: u32) -> u32 {
 /// of those times once it is written (`dovi::FfmpegIvf`)
 fn video_args(
     stream: u64,
-    encode: VideoEncode,
+    encode: &VideoEncode,
     source: &VideoTrack,
     written_hdr10: Option<StaticHdr10>,
     shift_nanos: i64,
@@ -486,7 +487,7 @@ fn first_frame_shift_filter(nanos: i64) -> Option<String> {
 /// crop and the scale are in pixels of the picture as the container shows
 /// it. ffmpeg takes a container's own crop off the
 /// picture it decodes
-fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
+fn video_filters(encode: &VideoEncode, source: &VideoTrack) -> Vec<String> {
     let mut filters: Vec<String> = container_colour_filter(source).into_iter().collect();
     let (crop, scale) = crop_and_scale(encode, source);
     filters.extend(crop);
@@ -509,7 +510,7 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
 /// gives its stream `written_hdr10`. Any other encode loses a display that
 /// is not whole (`half_display_filter`)
 fn static_side_data_filter(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     source: &VideoTrack,
     written_hdr10: Option<StaticHdr10>,
 ) -> Option<String> {
@@ -528,7 +529,7 @@ fn static_side_data_filter(
 /// would write the frames' values into its av1C. That av1C would disagree
 /// with the frames the pass writes. ffmpeg's track entry of the encode then
 /// holds no light level
-pub(crate) fn frames_lose_static_side_data(encode: VideoEncode) -> bool {
+pub(crate) fn frames_lose_static_side_data(encode: &VideoEncode) -> bool {
     encode.codec == VideoCodec::Av1 && encode.encoder.on_gpu()
 }
 
@@ -569,7 +570,7 @@ pub(crate) fn whole_mastering_display(values: Hdr10Info) -> Option<MasteringDisp
 /// as the container shows it. `None` for a crop or a scale the encode
 /// leaves out
 pub(super) fn crop_and_scale(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     source: &VideoTrack,
 ) -> (Option<String>, Option<(u32, u32)>) {
     let (shown_width, shown_height) = source.shown_size();
@@ -636,7 +637,7 @@ pub(crate) fn is_known_siting(siting: &str) -> bool {
 /// encode is given the source's siting. A frame a GPU decoded has lost
 /// it. `None` when the source's siting is unknown. `None` too for an AV1
 /// encode of a siting AV1 has no value for
-pub(crate) fn encode_siting(encode: VideoEncode, source: &VideoTrack) -> Option<&str> {
+pub(crate) fn encode_siting<'a>(encode: &VideoEncode, source: &'a VideoTrack) -> Option<&'a str> {
     let siting = known_siting(source)?;
 
     match encode.codec {
@@ -664,7 +665,7 @@ pub(crate) fn decodes_full_range(source: &VideoTrack) -> bool {
 /// off first, with the filter ffmpeg's command line puts there
 /// (`ffmpeg_filter.c:1903-1912`)
 pub(crate) fn measure_filters(
-    encode: Option<VideoEncode>,
+    encode: Option<&VideoEncode>,
     source: &VideoTrack,
     container: &ContainerInfo,
 ) -> Vec<String> {
@@ -874,7 +875,7 @@ pub(crate) mod tests {
         let vulkan = scaled_vulkan_encode();
         let encoded = |stream| EncodedTrack::Video {
             stream,
-            encode: vulkan,
+            encode: vulkan.clone(),
             source: &source,
             written_hdr10: None,
             first_frame_shift_nanos: 0,
@@ -915,14 +916,14 @@ pub(crate) mod tests {
             ..ContainerInfo::default()
         };
         assert_eq!(
-            measure_filters(Some(vulkan), &source, &matroska),
+            measure_filters(Some(&vulkan), &source, &matroska),
             ["zscale=1920:1080:filter=spline36:chromalin=topleft:chromal=topleft"]
         );
         let unscaled = VideoEncode {
             scale: None,
             ..vulkan
         };
-        assert!(measure_filters(Some(unscaled), &source, &matroska).is_empty());
+        assert!(measure_filters(Some(&unscaled), &source, &matroska).is_empty());
     }
 
     /// ffmpeg's decode of a Matroska feed takes the track's crop off. An MP4
@@ -949,8 +950,8 @@ pub(crate) mod tests {
         let encode = x265(18, X265Preset::Slow);
 
         let crop = "crop=w=iw-2-4:h=ih-140-140:x=2:y=140";
-        assert_eq!(measure_filters(Some(encode), &source, &mp4), [crop]);
-        assert!(measure_filters(Some(encode), &source, &matroska).is_empty());
+        assert_eq!(measure_filters(Some(&encode), &source, &mp4), [crop]);
+        assert!(measure_filters(Some(&encode), &source, &matroska).is_empty());
         // a measurement of the track itself reads the picture the output's
         // copy of the MP4 shows, which holds no crop
         assert!(measure_filters(None, &source, &mp4).is_empty());
@@ -960,20 +961,20 @@ pub(crate) mod tests {
     fn the_stream_of_every_encode_declares_the_sources_siting() {
         let source = topleft_picture();
         let x265 = x265(18, X265Preset::Slow);
-        assert_eq!(encode_siting(x265, &source), Some("topleft"));
+        assert_eq!(encode_siting(&x265, &source), Some("topleft"));
 
         // AV1 has no value for a center siting
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
             ..x265
         };
-        assert_eq!(encode_siting(av1, &source), Some("topleft"));
+        assert_eq!(encode_siting(&av1, &source), Some("topleft"));
         let center = VideoTrack {
             chroma_location: Some("center".to_owned()),
             ..source
         };
-        assert_eq!(encode_siting(av1, &center), None);
-        assert_eq!(encode_siting(x265, &center), Some("center"));
+        assert_eq!(encode_siting(&av1, &center), None);
+        assert_eq!(encode_siting(&x265, &center), Some("center"));
 
         // an AV1 stream declares its siting by number
         let names = [0, 1, 2, 3].map(av1_siting_name);
@@ -1022,7 +1023,7 @@ pub(crate) mod tests {
         let encodes = [svt_av1, x265(18, X265Preset::Slow)];
         let cases = halves
             .into_iter()
-            .flat_map(|half| encodes.map(|encode| (half, encode)));
+            .flat_map(|half| encodes.iter().map(move |encode| (half, encode)));
         for (half, encode) in cases {
             assert_eq!(whole_mastering_display(half), None, "{half:?}");
             let half = source(half);
@@ -1082,7 +1083,7 @@ pub(crate) mod tests {
             EncodeOutput::Scratch {
                 path: Path::new("scratch.mkv"),
                 offset_micros: 0,
-                tracks: vec![flac, av1, ac3],
+                tracks: vec![flac, av1.clone(), ac3],
             },
             EncodeOutput::Extraction {
                 path: Path::new("out.ivf"),
@@ -1114,10 +1115,10 @@ pub(crate) mod tests {
     #[test]
     fn a_video_extraction_is_written_in_its_codecs_own_format() {
         let picture = uhd_picture();
-        let extraction_of = |encode| {
+        let extraction_of = |encode: &VideoEncode| {
             muxer(&EncodedTrack::Video {
                 stream: 0,
-                encode,
+                encode: encode.clone(),
                 source: &picture,
                 written_hdr10: None,
                 first_frame_shift_nanos: 0,
@@ -1130,8 +1131,8 @@ pub(crate) mod tests {
             ..hevc
         };
 
-        assert_eq!(extraction_of(hevc), "hevc");
-        assert_eq!(extraction_of(av1), "ivf");
+        assert_eq!(extraction_of(&hevc), "hevc");
+        assert_eq!(extraction_of(&av1), "ivf");
     }
 
     #[test]
@@ -1142,7 +1143,7 @@ pub(crate) mod tests {
                 scale,
                 ..x265(18, X265Preset::Slow)
             };
-            video_filters(encode, source)
+            video_filters(&encode, source)
         };
         let scope = PictureCrop {
             left: 0,
@@ -1252,7 +1253,7 @@ pub(crate) mod tests {
             ..x265(18, X265Preset::Slow)
         };
         assert_eq!(
-            video_filters(cropped, &source),
+            video_filters(&cropped, &source),
             [params, "crop=3840:1608:0:276"]
         );
 
@@ -1283,7 +1284,7 @@ pub(crate) mod tests {
             },
             EncodeOutput::Extraction {
                 path: Path::new("-out.flac"),
-                track: flac,
+                track: flac.clone(),
             },
         ];
         let args = encode_args(&EncodeInput::File(Path::new("a:in.mkv")), &outputs);
@@ -1313,7 +1314,7 @@ pub(crate) mod tests {
             let outputs = [EncodeOutput::Scratch {
                 path: Path::new("scratch.mka"),
                 offset_micros,
-                tracks: vec![flac],
+                tracks: vec![flac.clone()],
             }];
             let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
             let args = strs(&args);
@@ -1332,7 +1333,9 @@ pub(crate) mod tests {
         let ac3 = source("ac3", 2, "stereo", 48_000);
         let opus = encoded(0, encoding(AudioCodec::Opus, Some(128)), &ac3);
         let outputs = [
-            EncodeOutput::Stdout { tracks: vec![opus] },
+            EncodeOutput::Stdout {
+                tracks: vec![opus.clone()],
+            },
             EncodeOutput::Extraction {
                 path: Path::new("out.opus"),
                 track: opus,
@@ -1355,15 +1358,15 @@ pub(crate) mod tests {
     fn quick_syncs_av1_on_stdout_is_written_as_nut_and_rewrapped_into_matroska() {
         let picture = uhd_picture();
         let qsv_av1 = crate::testing::qsv_av1_encode();
-        let encoded = |encode| EncodedTrack::Video {
+        let encoded = |encode: &VideoEncode| EncodedTrack::Video {
             stream: 0,
-            encode,
+            encode: encode.clone(),
             source: &picture,
             written_hdr10: None,
             first_frame_shift_nanos: 0,
         };
         let outputs = [EncodeOutput::Stdout {
-            tracks: vec![encoded(qsv_av1)],
+            tracks: vec![encoded(&qsv_av1)],
         }];
         let args = strs(&encode_args(&EncodeInput::Feed, &outputs)).join(" ");
         assert!(
@@ -1373,21 +1376,21 @@ pub(crate) mod tests {
         // the stream's siting and colour are written before the rewrap
         assert!(args.contains("-bsf:v:0 av1_metadata="), "{args}");
 
-        let rewrap = stdout_rewrap_args(&[encoded(qsv_av1)]).unwrap();
+        let rewrap = stdout_rewrap_args(&[encoded(&qsv_av1)]).unwrap();
         assert_eq!(
             strs(&rewrap).join(" "),
             "-copyts -f nut -i pipe:0 -map 0 -c copy -map_metadata -1 -f matroska pipe:1"
         );
         // each other encoder writes its header when it opens
-        let software = encoded(x265(18, X265Preset::Slow));
-        assert_eq!(stdout_rewrap_args(&[software]), None);
+        let software = encoded(&x265(18, X265Preset::Slow));
+        assert_eq!(stdout_rewrap_args(std::slice::from_ref(&software)), None);
         let qsv_hevc = VideoEncode {
             codec: VideoCodec::Hevc,
             ..qsv_av1
         };
-        assert_eq!(stdout_rewrap_args(&[encoded(qsv_hevc)]), None);
+        assert_eq!(stdout_rewrap_args(&[encoded(&qsv_hevc)]), None);
         // a stream of two encodes is rewrapped when one of them needs it
-        assert!(stdout_rewrap_args(&[software, encoded(qsv_av1)]).is_some());
+        assert!(stdout_rewrap_args(&[software, encoded(&qsv_av1)]).is_some());
     }
 
     #[test]
@@ -1399,7 +1402,7 @@ pub(crate) mod tests {
             let output = EncodeOutput::Scratch {
                 path: Path::new("scratch.mka"),
                 offset_micros: 0,
-                tracks: vec![track],
+                tracks: vec![track.clone()],
             };
             track_args(&track, 0, &output).split_off(skipped)
         };

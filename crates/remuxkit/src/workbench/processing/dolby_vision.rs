@@ -306,7 +306,7 @@ const FALL: Id = Id::new("processing.dolby_vision.fall");
 /// `default` is the FEL use of an encode whose `fel` is `None`
 fn bake_fel_row<'a>(
     track: TrackRef,
-    encode: Option<VideoEncode>,
+    encode: Option<&VideoEncode>,
     default: FelUse,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -334,7 +334,7 @@ fn bake_fel_row<'a>(
 pub(super) fn bake_only_view<'a>(
     track: TrackRef,
     facts: &Facts,
-    encode: Option<VideoEncode>,
+    encode: Option<&VideoEncode>,
     default: FelUse,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -423,7 +423,7 @@ pub(super) fn view<'a>(
     )
     .hint(TargetChoice::hint);
     body = body.push(super::labelled("Profile", None, target));
-    let encode = video.and_then(|v| v.encode);
+    let encode = video.and_then(|v| v.encode.as_ref());
     body = body.extend(fel_default.map(|default| bake_fel_row(track, encode, default, focus)));
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {

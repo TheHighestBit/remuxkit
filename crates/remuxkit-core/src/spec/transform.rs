@@ -68,7 +68,7 @@ impl Intents {
     pub fn encode(&self) -> Option<Encode> {
         match self {
             Intents::Audio(audio) => audio.encode.map(Encode::Audio),
-            Intents::Video(video) => video.encode.map(Encode::Video),
+            Intents::Video(video) => video.encode.clone().map(Encode::Video),
             Intents::Subtitle(_) => None,
         }
     }
@@ -83,7 +83,7 @@ impl Intents {
 
     /// The encode the set asks for, when the track is a video track
     pub fn video_encode(&self) -> Option<VideoEncode> {
-        self.video().and_then(|video| video.encode)
+        self.video().and_then(|video| video.encode.clone())
     }
 
     /// The timestamp correction the set asks for, whatever the kind.
@@ -139,7 +139,7 @@ impl Intents {
 }
 
 /// The encode a set of intents asks for, of an audio or a video track
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Encode {
     Audio(AudioEncode),
     Video(VideoEncode),
@@ -147,7 +147,7 @@ pub enum Encode {
 
 impl Encode {
     /// The Matroska codec id of the encoded track
-    pub fn codec_id(self) -> &'static str {
+    pub fn codec_id(&self) -> &'static str {
         match self {
             Encode::Audio(encode) => encode.codec.codec_id(),
             Encode::Video(encode) => encode.codec.codec_id(),
@@ -155,7 +155,7 @@ impl Encode {
     }
 
     /// The name ffprobe reports the encoded track by
-    pub fn probe_name(self) -> &'static str {
+    pub fn probe_name(&self) -> &'static str {
         match self {
             Encode::Audio(encode) => encode.codec.probe_name(),
             Encode::Video(encode) => encode.codec.probe_name(),
@@ -1238,7 +1238,7 @@ pub(crate) fn mp4_carry_refusal(
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
 ) -> Option<Mp4Refusal> {
-    let encode = intents.and_then(|set| set.encode)?;
+    let encode = intents.and_then(|set| set.encode.as_ref())?;
     if !container.is_mp4() || bakes_both_layers(encode, video, container) {
         return None;
     }
@@ -1285,7 +1285,7 @@ pub fn encode_rules_out(
     container: &ContainerInfo,
     into_webm: bool,
 ) -> bool {
-    let Some((set, encode)) = intents.and_then(|set| Some((set, set.encode?))) else {
+    let Some((set, encode)) = intents.and_then(|set| Some((set, set.encode.as_ref()?))) else {
         return false;
     };
     if bakes_fel(encode, video, container) {
@@ -1313,7 +1313,7 @@ pub fn webm_rules_out(
     intents: Option<&VideoIntents>,
     into_webm: bool,
 ) -> bool {
-    let codec = output_codec(video, intents.and_then(|set| set.encode));
+    let codec = output_codec(video, intents.and_then(|set| set.encode.as_ref()));
 
     into_webm && codec == Some(VideoCodec::Av1) && target != DvTarget::Removed
 }
@@ -1463,7 +1463,7 @@ pub(crate) fn unread_hdr10plus_version(video: &VideoTrack) -> Option<u8> {
 /// The codec of the output's copy of `video`: the encode's, else the
 /// track's own. `None` for a track of a codec remuxkit does not encode to,
 /// without an encode
-pub fn output_codec(video: &VideoTrack, encode: Option<VideoEncode>) -> Option<VideoCodec> {
+pub fn output_codec(video: &VideoTrack, encode: Option<&VideoEncode>) -> Option<VideoCodec> {
     encode
         .map(|encode| encode.codec)
         .or_else(|| VideoCodec::of(video))
@@ -2958,25 +2958,25 @@ mod tests {
         let audio = Intents::of(TrackKind::Audio).with_audio_encode(Some(ac3));
         let video = Intents::Video(VideoIntents {
             hdr10plus: Some(Hdr10Plus::Drop),
-            encode: Some(av1),
+            encode: Some(av1.clone()),
             ..VideoIntents::default()
         });
 
         assert_eq!(audio.encode(), Some(Encode::Audio(ac3)));
-        assert_eq!(video.encode(), Some(Encode::Video(av1)));
+        assert_eq!(video.encode(), Some(Encode::Video(av1.clone())));
         assert_eq!(
             (audio.audio_encode(), audio.video_encode()),
             (Some(ac3), None)
         );
         assert_eq!(
             (video.audio_encode(), video.video_encode()),
-            (None, Some(av1))
+            (None, Some(av1.clone()))
         );
         assert_eq!(Intents::of(TrackKind::Subtitle).encode(), None);
 
-        let named = |encode: Encode| (encode.codec_id(), encode.probe_name());
-        assert_eq!(named(Encode::Audio(ac3)), ("A_AC3", "ac3"));
-        assert_eq!(named(Encode::Video(av1)), ("V_AV1", "av1"));
+        let named = |encode: &Encode| (encode.codec_id(), encode.probe_name());
+        assert_eq!(named(&Encode::Audio(ac3)), ("A_AC3", "ac3"));
+        assert_eq!(named(&Encode::Video(av1)), ("V_AV1", "av1"));
 
         // a set without its encode keeps its other intents
         let dropped = Intents::Video(VideoIntents {

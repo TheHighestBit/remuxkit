@@ -503,7 +503,8 @@ mod tests {
             parallelism: None,
         };
         let output = dir.join("baked.hevc");
-        let mut encode_args = bake_args(encode, &probed_source(), P3_1000_HDR10, measured, &output);
+        let mut encode_args =
+            bake_args(&encode, &probed_source(), P3_1000_HDR10, measured, &output);
         let params = encode_args.iter().position(|arg| arg == "-x265-params:v:0");
         encode_args[params.unwrap() + 1].push(":lossless=1");
 

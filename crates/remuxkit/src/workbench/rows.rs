@@ -220,7 +220,7 @@ pub(super) fn video_row<'a>(
     v: &'a VideoTrack,
     container: &ContainerInfo,
     selection: Option<&'a TrackSelection>,
-    encode: Option<VideoEncode>,
+    encode: Option<&VideoEncode>,
 ) -> TrackRow<'a> {
     let facts = match encode {
         Some(encode) => {
@@ -229,7 +229,7 @@ pub(super) fn video_row<'a>(
             vec![
                 encode.codec.to_string(),
                 format!("{width}×{height}"),
-                quality_label(&encode),
+                quality_label(encode),
             ]
         }
         None => {
@@ -880,7 +880,7 @@ mod tests {
             ..x265_encode()
         };
 
-        let encoded = video_row(&source, &container, None, Some(encode));
+        let encoded = video_row(&source, &container, None, Some(&encode));
         assert_eq!(encoded.format, "HEVC · 3840×1608 · crf 18");
         let kept = video_row(&source, &container, None, None);
         assert!(kept.format.starts_with("HEVC · 3840×2160"));

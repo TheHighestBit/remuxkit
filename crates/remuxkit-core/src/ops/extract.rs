@@ -290,7 +290,7 @@ pub(crate) fn mp4_extraction_delay_nanos(
     let first_frame = match spec.transform(track).and_then(Intents::video_encode) {
         None => reader_start,
         Some(_) if spec.new_file_keeps(track) => return None,
-        Some(encode) if baked(encode) => reader_start,
+        Some(encode) if baked(&encode) => reader_start,
         Some(_) if transform::pass_reads_encode(spec, context, track) => {
             ffmpeg_first_frame_nanos(common, container)
         }

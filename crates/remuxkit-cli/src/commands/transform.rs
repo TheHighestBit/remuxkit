@@ -237,7 +237,7 @@ pub(super) fn add_video_transforms(
             .and_then(|probe| Some((probe.video(track.id)?, &probe.container)));
         let probed = source_video.map(|(video, _)| video);
         let target = match of(&opts.dolby_vision, track) {
-            Some(named) => Some(named_target(track, named, probed, encode)?),
+            Some(named) => Some(named_target(track, named, probed, encode.as_ref())?),
             None => None,
         };
         let edited = source != RpuSource::Track
@@ -252,7 +252,7 @@ pub(super) fn add_video_transforms(
             level6,
             cm_version: cm29.then_some(CmVersion::V29),
         });
-        let bake_measures = match (encode, source_video) {
+        let bake_measures = match (&encode, source_video) {
             (Some(encode), Some((video, container))) => {
                 bake_measures_hdr10plus(encode, video, container)
             }
@@ -286,7 +286,7 @@ fn named_target(
     track: TrackRef,
     named: DvTargetName,
     probed: Option<&VideoTrack>,
-    encode: Option<VideoEncode>,
+    encode: Option<&VideoEncode>,
 ) -> anyhow::Result<DvTarget> {
     // a track that is not video, or of a codec remuxkit does not write, is
     // validate's to refuse
@@ -323,7 +323,7 @@ pub(super) fn resolve_named_targets(
         let (Some(video), Intents::Video(set)) = (probed, &mut transform.intents) else {
             continue;
         };
-        let codec = output_codec(video, set.encode);
+        let codec = output_codec(video, set.encode.as_ref());
         if let (Some(dv), Some(codec)) = (&mut set.dolby_vision, codec) {
             dv.target = target_for_named_profile(dv, video, files, codec, written_into);
         }

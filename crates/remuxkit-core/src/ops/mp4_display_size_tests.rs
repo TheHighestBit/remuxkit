@@ -139,7 +139,7 @@ async fn an_encode_of_an_mp4_picture_keeps_the_aspect_of_its_plain_remux() {
         spec.transforms = vec![TrackTransform {
             track: TrackRef::input(0),
             intents: Intents::Video(VideoIntents {
-                encode: Some(x265),
+                encode: Some(x265.clone()),
                 ..VideoIntents::default()
             }),
         }];

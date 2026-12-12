@@ -70,7 +70,7 @@ impl Baked {
         video: &VideoTrack,
         container: &ContainerInfo,
         moved_nanos: i64,
-        encode: VideoEncode,
+        encode: &VideoEncode,
         written_level6: Option<Level6>,
         measured: Option<MeasuredPicture>,
     ) -> Baked {
@@ -79,7 +79,7 @@ impl Baked {
             // validate refuses a bake of any other file
             source_format: StreamFormat::of(container).unwrap_or(StreamFormat::Raw),
             moved_nanos,
-            encode,
+            encode: encode.clone(),
             written_level6,
             measured,
         }
@@ -154,7 +154,7 @@ impl Baked {
             moved_nanos: self.moved_nanos,
             name,
             size: (self.video.width as usize, self.video.height as usize),
-            encode_args: bake_args(self.encode, &self.video, hdr10, measures, &stream),
+            encode_args: bake_args(&self.encode, &self.video, hdr10, measures, &stream),
             timestamps: timestamps.clone(),
             ivf,
             hdr10plus_measurement: measurement,

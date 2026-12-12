@@ -179,7 +179,7 @@ fn job_keeping(probe: &MediaInfo, kept: &[TrackRef], encoded: &[TrackRef]) -> Re
     };
     let intents = |track: TrackRef| match probe.video(track.id) {
         Some(_) => Intents::Video(VideoIntents {
-            encode: Some(x265),
+            encode: Some(x265.clone()),
             ..VideoIntents::default()
         }),
         None => Intents::Audio(AudioIntents {
@@ -575,7 +575,7 @@ fn a_track_the_output_leaves_out_takes_no_part_in_the_move() {
 fn a_matroska_source_keeps_its_start_in_the_encode_and_the_carry() {
     let mut probe = film();
     let carry_start = |probe: &MediaInfo| {
-        let mut spec = encoding(probe, x265_encode());
+        let mut spec = encoding(probe, &x265_encode());
         spec.destination = Destination::Untouched;
         spec.tracks.clear();
         spec.extracts = vec![Extraction::track(VIDEO, "out.hevc")];

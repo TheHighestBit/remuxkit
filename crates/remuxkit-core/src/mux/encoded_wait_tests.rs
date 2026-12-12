@@ -93,7 +93,7 @@ fn a_picture_encode_whose_entry_comes_after_the_sound_decides_the_cue_points() {
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 1, 3, 1);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let job = job(
         dir.path(),
         vec![
@@ -130,7 +130,7 @@ fn of_two_pictures_the_first_decides_the_clusters_where_the_second_is_encoded() 
     ];
     let input = ffmpeg_to_file(dir.path(), "in.mkv", &args);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 1, ultrafast());
+    let x265 = picture_run(&probe, 1, &ultrafast());
     let job = job(
         dir.path(),
         vec![
@@ -232,7 +232,7 @@ fn a_picture_that_ends_30_s_before_the_sound_is_waited_for_to_the_end() {
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 1, 31, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let job = job(
         dir.path(),
         vec![
@@ -265,7 +265,7 @@ fn an_encode_is_let_go_once_what_waits_behind_it_passes_a_quarter_of_the_bound()
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 1, 31, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let job = Mux {
         // 30 s of the sound are 720 kB, more than a quarter of this
         most_held_bytes: 1 << 20,
@@ -305,7 +305,7 @@ fn a_packet_fed_to_another_encode_does_not_wait_behind_an_encode() {
     let dir = tempfile::tempdir().unwrap();
     let input = picture_and_sound(dir.path(), 1, 31, 0);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let flac = sound_run(&probe, 1, AudioCodec::Flac);
     let job = Mux {
         // 30 s of the sound are 720 kB, more than a quarter of this
@@ -372,7 +372,7 @@ fn a_mux_fails_where_more_than_its_bound_waits_for_an_encode() {
         preset: Some(Preset::X265(X265Preset::Medium)),
         ..ultrafast()
     };
-    let x265 = picture_run(&probe, 0, medium);
+    let x265 = picture_run(&probe, 0, &medium);
     let job = Mux {
         most_held_bytes: 64 << 10,
         ..job(
@@ -406,7 +406,7 @@ fn the_pictures_read_ahead_for_an_encode_are_not_held() {
     ];
     let input = ffmpeg_to_file(dir.path(), "in.mkv", &args);
     let probe = testing::probed(&input);
-    let x265 = picture_run(&probe, 0, ultrafast());
+    let x265 = picture_run(&probe, 0, &ultrafast());
     let job = Mux {
         most_held_bytes: 64 << 10,
         ..job(
@@ -548,7 +548,7 @@ fn a_carry_that_holds_frames_keeps_the_sound_waiting() {
     for (name, carry) in [("plain", None), ("file", Some(from_the_file))] {
         let out = at(name);
         fs::create_dir(&out).unwrap();
-        let mut fed = encoding(0, 1, &input, picture_run(&probe, 0, ultrafast()));
+        let mut fed = encoding(0, 1, &input, picture_run(&probe, 0, &ultrafast()));
         if let Source::Encoded(encoding) = &mut fed {
             encoding.carry = carry;
         }

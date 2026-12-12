@@ -83,7 +83,7 @@ impl std::fmt::Display for EncodeOnPick {
 pub(super) fn encode_on_picker<'a>(
     focus: &Focus,
     track: TrackRef,
-    encode: Option<VideoEncode>,
+    encode: Option<&VideoEncode>,
     facts: EncodeOnFacts<'_>,
 ) -> Element<'a, Message> {
     let encoder = encode.map_or(facts.starts_on, |encode| encode.encoder);

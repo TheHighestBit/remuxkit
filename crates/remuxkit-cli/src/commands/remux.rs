@@ -1494,9 +1494,9 @@ mod tests {
         // the fixture is P8.1
         let info = fixture("green-mile");
         let video = TrackRef::input(0);
-        let built = |encode: Option<VideoEncode>, name: &str| {
+        let built = |encode: Option<&VideoEncode>, name: &str| {
             let mut opts = remux_opts();
-            opts.encode.encode = Vec::from_iter(encode.map(|e| (video, Encode::Video(e))));
+            opts.encode.encode = Vec::from_iter(encode.map(|e| (video, Encode::Video(e.clone()))));
             let named = parse_dolby_vision(&format!("0:{name}")).unwrap();
             opts.dolby_vision.dolby_vision = vec![named];
             build_spec(
@@ -1509,11 +1509,11 @@ mod tests {
 
         // each family is refused for an output of the other codec
         assert!(built(None, "10.1").is_err());
-        assert!(built(Some(hevc_at_22()), "10.4").is_err());
-        assert!(built(Some(svt_av1_encode()), "8.1").is_err());
-        assert!(built(Some(svt_av1_encode()), "8.1-mapped").is_err());
+        assert!(built(Some(&hevc_at_22()), "10.4").is_err());
+        assert!(built(Some(&svt_av1_encode()), "8.1").is_err());
+        assert!(built(Some(&svt_av1_encode()), "8.1-mapped").is_err());
         for both in ["none", "mel"] {
-            assert!(built(Some(svt_av1_encode()), both).is_ok(), "{both}");
+            assert!(built(Some(&svt_av1_encode()), both).is_ok(), "{both}");
         }
 
         // the track's own RPUs come out as 10.1 in AV1, so 10.1 keeps them
@@ -1526,7 +1526,7 @@ mod tests {
             let set = spec.transform(video).and_then(Intents::video);
             set.and_then(|set| Some(set.dolby_vision.as_ref()?.target))
         };
-        let spec = resolved(built(Some(svt_av1_encode()), "10.1").unwrap(), &context);
+        let spec = resolved(built(Some(&svt_av1_encode()), "10.1").unwrap(), &context);
         assert_eq!(spec.validate(&context), Ok(()));
         assert_eq!(target(&spec), Some(DvTarget::Keep));
 
@@ -1606,7 +1606,7 @@ mod tests {
         for (encode, target, codec) in encodes {
             for (route, synced) in [("", false), ("-sync", true)] {
                 let mut opts = remux_opts();
-                opts.encode.encode = vec![(video, Encode::Video(encode))];
+                opts.encode.encode = vec![(video, Encode::Video(encode.clone()))];
                 opts.dolby_vision.dolby_vision =
                     Vec::from_iter(target.map(|target| parse_dolby_vision(target).unwrap()));
                 opts.dolby_vision.dv_active_area = vec![(video, [0, 0, 276, 276])];
@@ -2059,7 +2059,7 @@ mod tests {
         let flac = (TrackRef::input(1), encode(AudioCodec::Flac, None));
 
         let mut opts = remux_opts();
-        opts.encode.encode = vec![flac, flac];
+        opts.encode.encode = vec![flac.clone(), flac.clone()];
         assert_eq!(error(&opts), "--encode: track 1 is listed twice");
 
         // a video encode and an audio encode of one track are two encodes
@@ -2113,7 +2113,7 @@ mod tests {
             height: 1080,
         };
         let mut opts = remux_opts();
-        opts.encode.encode = vec![(video, Encode::Video(x265))];
+        opts.encode.encode = vec![(video, Encode::Video(x265.clone()))];
         opts.encode.crop = vec![(video, Crop::Offsets(crop))];
         opts.encode.scale = vec![(video, scale)];
         opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
@@ -2177,7 +2177,7 @@ mod tests {
             parallelism: None,
         };
         let mut opts = remux_opts();
-        opts.encode.encode = vec![(video, Encode::Video(x265))];
+        opts.encode.encode = vec![(video, Encode::Video(x265.clone()))];
         opts.encode.fel = vec![(video, FelUse::Composed)];
         opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
 

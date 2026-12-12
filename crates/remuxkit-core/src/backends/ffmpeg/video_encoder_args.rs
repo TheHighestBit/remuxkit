@@ -83,7 +83,7 @@ const HEVC_LEVELS: [(u8, u64, u64); 13] = [
 /// level of the encoded picture, from [`encode_level`]. Only AMF is given
 /// `level`
 pub(super) fn encoder_args(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     ten_bit: bool,
     level: Option<u8>,
     n: usize,
@@ -94,7 +94,7 @@ pub(super) fn encoder_args(
         quality,
         preset,
         ..
-    } = encode;
+    } = *encode;
     // the plan compiles a spec before validate refuses an encoder without
     // the codec. The CPU's encoder of the codec then goes into arguments
     // that no job runs
@@ -202,7 +202,7 @@ pub(super) fn encoder_rpus_off(encoder: VideoEncoder, n: usize) -> Vec<String> {
 /// stream's last such option alone, so every parameter goes in one. A GPU's
 /// encoder takes no such option. `None` when there is no parameter to hand
 pub(super) fn cpu_encoder_params(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     hdr10: Option<StaticHdr10>,
     n: usize,
 ) -> Option<[String; 2]> {
@@ -211,7 +211,7 @@ pub(super) fn cpu_encoder_params(
         encoder,
         parallelism,
         ..
-    } = encode;
+    } = *encode;
     if encoder.on_gpu() {
         return None;
     }
@@ -323,7 +323,7 @@ pub(super) fn gpu_frame_filters(encoder: VideoEncoder, ten_bit: bool) -> Vec<Str
 /// parameter sets. An encode that reads a file gives none. Its Matroska
 /// file states the track's frame rate
 pub(super) fn stream_metadata_args(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     source: &VideoTrack,
     given_frame_rate: Option<Rational>,
     n: usize,
@@ -389,7 +389,7 @@ pub(super) fn stream_metadata_args(
 /// Whether the stream of `encode` goes through `hevc_metadata`. `true` for
 /// a GPU encode of HEVC, but AMF's. AMF's extradata holds its SPS ahead of
 /// its VPS. The filter fails to read that extradata
-pub(crate) fn goes_through_hevc_metadata(encode: VideoEncode) -> bool {
+pub(crate) fn goes_through_hevc_metadata(encode: &VideoEncode) -> bool {
     let encoder = encode.encoder;
 
     encode.codec == VideoCodec::Hevc && encoder.on_gpu() && encoder != VideoEncoder::Amf
@@ -414,7 +414,7 @@ pub(super) fn device_args(encoder: VideoEncoder, init: &[String]) -> Vec<OsStrin
 /// The level's largest bit rate is not checked. Without a VBV, nothing
 /// keeps an encode's bit rate under it. `None` when the frame rate is
 /// unknown, and for a picture past level 6.2
-pub(super) fn encode_level(encode: VideoEncode, source: &VideoTrack) -> Option<u8> {
+pub(super) fn encode_level(encode: &VideoEncode, source: &VideoTrack) -> Option<u8> {
     let (width, height) = source.shown_size();
     let (width, height) = encode.picture_size(width, height);
     let frame_rate = source.frame_rate?.to_f64()?;
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn each_encoder_takes_its_quality_and_preset_its_own_way() {
         let args = |encoder, quality, preset| {
-            encoder_args(hevc_encode(encoder, quality, preset), true, None, 0)
+            encoder_args(&hevc_encode(encoder, quality, preset), true, None, 0)
         };
         let slow = Some(Preset::X265(X265Preset::Slow));
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
@@ -587,7 +587,7 @@ mod tests {
 
         // the encode's place among the output's video encodes tags each
         // argument
-        let second = encoder_args(hevc_encode(VideoEncoder::Qsv, 20, None), true, None, 1);
+        let second = encoder_args(&hevc_encode(VideoEncoder::Qsv, 20, None), true, None, 1);
         assert_eq!(second[..2], ["-c:v:1", "hevc_qsv"]);
     }
 
@@ -626,7 +626,7 @@ mod tests {
             Some(Preset::Nvenc(NvencPreset::P7)),
         );
         let profile = |ten_bit| {
-            let args = encoder_args(nvenc, ten_bit, None, 0);
+            let args = encoder_args(&nvenc, ten_bit, None, 0);
             let at = args.iter().position(|arg| arg == "-profile:v:0").unwrap();
             args[at + 1].clone()
         };
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn an_encode_writes_the_sources_siting_and_a_gpu_encode_its_undeclared_colour() {
         let args = |encoder, source: &VideoTrack, n| {
-            stream_metadata_args(hevc_encode(encoder, 22, None), source, None, n)
+            stream_metadata_args(&hevc_encode(encoder, 22, None), source, None, n)
         };
         let topleft = declared_picture(Some("topleft"));
         assert_eq!(
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn a_gpu_encode_of_av1_writes_its_siting_and_undeclared_colour_through_av1_metadata() {
         let args = |encoder, source: &VideoTrack| {
-            stream_metadata_args(av1_encode(encoder, 18, None), source, None, 0)
+            stream_metadata_args(&av1_encode(encoder, 18, None), source, None, 0)
         };
         let qsv = VideoEncoder::Qsv;
         assert_eq!(
@@ -779,7 +779,7 @@ mod tests {
     fn videotoolboxs_own_rpus_are_taken_out_of_its_stream() {
         let encode = hevc_encode(VideoEncoder::VideoToolbox, 70, None);
         assert_eq!(
-            stream_metadata_args(encode, &declared_picture(Some("topleft")), None, 0),
+            stream_metadata_args(&encode, &declared_picture(Some("topleft")), None, 0),
             [
                 "-chroma_sample_location:v:0",
                 "topleft",
@@ -788,7 +788,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            stream_metadata_args(encode, &declared_picture(None), None, 0),
+            stream_metadata_args(&encode, &declared_picture(None), None, 0),
             ["-bsf:v:0", "filter_units=remove_types=62"]
         );
     }
@@ -800,7 +800,7 @@ mod tests {
             den: 1001,
         });
         let args = |encoder, source: &VideoTrack| {
-            stream_metadata_args(hevc_encode(encoder, 22, None), source, film_rate, 0)
+            stream_metadata_args(&hevc_encode(encoder, 22, None), source, film_rate, 0)
         };
         let videotoolbox = VideoEncoder::VideoToolbox;
         assert_eq!(
@@ -850,9 +850,9 @@ mod tests {
             parallelism,
             ..av1_encode(VideoEncoder::Cpu, 25, preset_4)
         };
-        let params = |encode, hdr10| cpu_encoder_params(encode, hdr10, 0);
+        let params = |encode: &VideoEncode, hdr10| cpu_encoder_params(encode, hdr10, 0);
         let option = |value: &str| Some(["-svtav1-params:v:0".to_owned(), value.to_owned()]);
-        assert_eq!(params(svt_av1(Some(3)), None), option("lp=3"));
+        assert_eq!(params(&svt_av1(Some(3)), None), option("lp=3"));
         // the static values go in the same option, since ffmpeg keeps the
         // last one alone
         let light_alone = StaticHdr10 {
@@ -860,19 +860,19 @@ mod tests {
             ..P3_1000_HDR10
         };
         assert_eq!(
-            params(svt_av1(Some(3)), Some(light_alone)),
+            params(&svt_av1(Some(3)), Some(light_alone)),
             option("lp=3:content-light=1000,400")
         );
         // without a level, SVT-AV1 picks its own. The option names the
         // encode's stream
-        assert_eq!(params(svt_av1(None), None), None);
+        assert_eq!(params(&svt_av1(None), None), None);
         let light_level = ["-svtav1-params:v:1", "content-light=1000,400"];
         assert_eq!(
-            cpu_encoder_params(svt_av1(None), Some(light_alone), 1),
+            cpu_encoder_params(&svt_av1(None), Some(light_alone), 1),
             Some(light_level.map(str::to_owned))
         );
         // `encoder_args` leaves SVT-AV1's parameters to `cpu_encoder_params`
-        let picking = encoder_args(svt_av1(Some(3)), true, None, 0);
+        let picking = encoder_args(&svt_av1(Some(3)), true, None, 0);
         assert!(
             !picking.iter().any(|arg| arg.starts_with("-svtav1-params")),
             "{picking:?}"
@@ -880,21 +880,21 @@ mod tests {
 
         // a GPU's encoder takes no such option
         let qsv = av1_encode(VideoEncoder::Qsv, 17, None);
-        assert_eq!(params(qsv, Some(P3_1000_HDR10)), None);
+        assert_eq!(params(&qsv, Some(P3_1000_HDR10)), None);
     }
 
     #[test]
     fn an_encoder_without_the_codec_gets_arguments_no_job_runs() {
         // validate refuses it after the plan compiles it
         let av1_on_amf = av1_encode(VideoEncoder::Amf, 17, None);
-        let args = encoder_args(av1_on_amf, true, None, 0);
+        let args = encoder_args(&av1_on_amf, true, None, 0);
         assert_eq!(args[..2], ["-c:v:0", "libsvtav1"]);
     }
 
     #[test]
     fn each_gpu_encoder_of_av1_takes_its_own_arguments_and_no_profile() {
         let args = |encoder, quality, preset, ten_bit| {
-            encoder_args(av1_encode(encoder, quality, preset), ten_bit, None, 0)
+            encoder_args(&av1_encode(encoder, quality, preset), ten_bit, None, 0)
         };
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
 
@@ -931,7 +931,7 @@ mod tests {
         );
 
         // VA-API's HEVC keeps the mode the driver picks
-        let hevc = encoder_args(hevc_encode(VideoEncoder::Vaapi, 17, None), true, None, 0);
+        let hevc = encoder_args(&hevc_encode(VideoEncoder::Vaapi, 17, None), true, None, 0);
         assert!(!hevc.iter().any(|arg| arg.starts_with("-rc_mode")));
     }
 
@@ -958,7 +958,7 @@ mod tests {
             ..uhd_picture()
         };
         let amf = hevc_encode(VideoEncoder::Amf, 17, None);
-        assert_eq!(encode_level(amf, &source), Some(150));
+        assert_eq!(encode_level(&amf, &source), Some(150));
         let full_hd = VideoEncode {
             scale: Some(ScaleToFit {
                 width: 1920,
@@ -966,18 +966,18 @@ mod tests {
             }),
             ..amf
         };
-        assert_eq!(encode_level(full_hd, &source), Some(120));
+        assert_eq!(encode_level(&full_hd, &source), Some(120));
         let unknown_rate = VideoTrack {
             frame_rate: None,
             ..source
         };
-        assert_eq!(encode_level(amf, &unknown_rate), None);
+        assert_eq!(encode_level(&amf, &unknown_rate), None);
 
-        let args = encoder_args(amf, true, Some(150), 0);
+        let args = encoder_args(&amf, true, Some(150), 0);
         assert!(args.windows(2).any(|pair| pair == ["-level:v:0", "150"]));
         // the other encoders choose a level that fits
         let nvenc = hevc_encode(VideoEncoder::Nvenc, 22, None);
-        let args = encoder_args(nvenc, true, Some(150), 0);
+        let args = encoder_args(&nvenc, true, Some(150), 0);
         assert!(!args.iter().any(|arg| arg.starts_with("-level")));
     }
 

@@ -122,12 +122,12 @@ fn edit_shapes(dir: &Path, source: &Path) -> Vec<EditShape> {
 /// The job that writes every track of `file`, whose probe is `probe`, into
 /// `output`, its video encoded by `encode`. Nothing else is asked of the
 /// video, so the encode carries what it can
-fn encoding(probe: &MediaInfo, file: &Path, output: &Path, encode: VideoEncode) -> RemuxSpec {
+fn encoding(probe: &MediaInfo, file: &Path, output: &Path, encode: &VideoEncode) -> RemuxSpec {
     let mut spec = RemuxSpec::keeping_all(probe, file, output);
     spec.transforms = vec![TrackTransform {
         track: VIDEO,
         intents: Intents::Video(VideoIntents {
-            encode: Some(encode),
+            encode: Some(encode.clone()),
             ..VideoIntents::default()
         }),
     }];
@@ -240,7 +240,7 @@ async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_e
         }
 
         let output = dir.path().join(format!("encoded-{n}.mkv"));
-        let spec = encoding(&probe, &shape.file, &output, fast_x265());
+        let spec = encoding(&probe, &shape.file, &output, &fast_x265());
         spec.validate(&plan_context(&probe)).unwrap();
         assert_eq!(loss_causes(&spec, &probe), [], "{name}");
         run_clean(&tools, &spec).await;
@@ -275,7 +275,7 @@ async fn an_mp4_encode_holds_the_frames_and_the_metadata_of_its_plain_remux_in_e
         preset: Some(Preset::SvtAv1(12)),
         ..svt_av1_encode()
     };
-    run_clean(&tools, &encoding(&probe, &primed, &output, fast_av1)).await;
+    run_clean(&tools, &encoding(&probe, &primed, &output, &fast_av1)).await;
     let written = probe::probe_with(&tools, &output).await.unwrap();
     assert_record_10_1(&written, &output, "SVT-AV1 of an MP4");
     assert_carried_synthetic_metadata(&output);
@@ -297,7 +297,7 @@ async fn an_hevc_encode_of_an_av1_mp4_carries_its_metadata() {
     assert_eq!(carry, Some(Mp4Answer::Served));
 
     let output = dir.path().join("hevc.mkv");
-    let spec = encoding(&probe, &mp4, &output, fast_x265());
+    let spec = encoding(&probe, &mp4, &output, &fast_x265());
     assert_eq!(loss_causes(&spec, &probe), []);
     run_clean(&tools, &spec).await;
     let carried = extracted_metadata(&tools, &output, dir.path(), "carried").await;
@@ -340,7 +340,7 @@ async fn the_encode_of_an_mp4_video_before_0_is_carried_into_its_extraction() {
 
     let extracted = dir.path().join("encoded.hevc");
     let output = dir.path().join("audio.mkv");
-    let mut spec = encoding(&probe, &early, &output, fast_x265());
+    let mut spec = encoding(&probe, &early, &output, &fast_x265());
     spec.transforms.push(flac_audio());
     spec.select_tracks(&[TrackRef::input(1)]).unwrap();
     spec.extracts = vec![Extraction::track(VIDEO, &extracted)];
@@ -398,7 +398,7 @@ async fn a_carry_pairs_its_frames_beside_a_video_edited_from_its_media_start() {
     assert_eq!(probe.video(0).unwrap().common.start_secs, Some(0.0));
 
     let output = dir.path().join("encoded.mkv");
-    let mut spec = encoding(&probe, &file, &output, fast_x265());
+    let mut spec = encoding(&probe, &file, &output, &fast_x265());
     spec.transforms.push(TrackTransform {
         track: TrackRef::input(1),
         intents: Intents::Video(VideoIntents {

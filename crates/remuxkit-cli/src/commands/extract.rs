@@ -661,7 +661,7 @@ mod tests {
             parallelism: None,
         };
         let mut opts = extract_opts();
-        opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1))];
+        opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1.clone()))];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.ivf")]);

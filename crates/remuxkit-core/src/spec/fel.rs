@@ -108,7 +108,7 @@ pub(crate) fn default_fel_use(video: &VideoTrack, container: &ContainerInfo) -> 
 /// the file the track is in. The encode's own choice holds, else the
 /// track's default
 pub(crate) fn bakes_fel(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> bool {
@@ -122,7 +122,7 @@ pub(crate) fn bakes_fel(
 /// reads both of them. `container` is the file the track is in. An encode
 /// that asks a bake of a track without both layers is refused
 pub(crate) fn bakes_both_layers(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> bool {
@@ -138,7 +138,7 @@ pub(crate) fn bakes_both_layers(
 /// refused, so it measures nothing. A picture that cannot be measured for
 /// HDR10+ keeps the track's own. `container` is the file the track is in
 pub fn bake_measures_hdr10plus(
-    encode: VideoEncode,
+    encode: &VideoEncode,
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> bool {
@@ -299,22 +299,26 @@ mod tests {
             fel: Some(fel),
             ..x265
         };
-        assert!(bakes_fel(x265, &fel, &matroska));
-        assert!(!bakes_fel(x265, &precise, &matroska));
+        assert!(bakes_fel(&x265, &fel, &matroska));
+        assert!(!bakes_fel(&x265, &precise, &matroska));
         // an AV1 encode follows the same rule, on the CPU and on a GPU
-        assert!(bakes_fel(av1, &fel, &matroska));
-        assert!(!bakes_fel(av1, &precise, &matroska));
+        assert!(bakes_fel(&av1, &fel, &matroska));
+        assert!(!bakes_fel(&av1, &precise, &matroska));
         let qsv_av1 = VideoEncode {
             encoder: VideoEncoder::Qsv,
             ..av1
         };
-        assert!(bakes_fel(qsv_av1, &fel, &matroska));
+        assert!(bakes_fel(&qsv_av1, &fel, &matroska));
 
         // the encode's own choice holds, and validate refuses one that
         // cannot be baked
-        assert!(bakes_fel(choosing(FelUse::Composed), &precise, &matroska));
-        assert!(bakes_fel(choosing(FelUse::Composed), &rpu_alone, &matroska));
-        assert!(!bakes_fel(choosing(FelUse::BaseLayer), &fel, &matroska));
+        assert!(bakes_fel(&choosing(FelUse::Composed), &precise, &matroska));
+        assert!(bakes_fel(
+            &choosing(FelUse::Composed),
+            &rpu_alone,
+            &matroska
+        ));
+        assert!(!bakes_fel(&choosing(FelUse::BaseLayer), &fel, &matroska));
     }
 
     #[test]
@@ -330,29 +334,29 @@ mod tests {
         };
         let (fel, matroska) = fel_in_matroska(measurable_with_hdr10plus);
         let x265 = x265_encode();
-        assert!(bake_measures_hdr10plus(x265, &fel, &matroska));
+        assert!(bake_measures_hdr10plus(&x265, &fel, &matroska));
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
             ..x265
         };
-        assert!(bake_measures_hdr10plus(av1, &fel, &matroska));
+        assert!(bake_measures_hdr10plus(&av1, &fel, &matroska));
 
         let base_layer = VideoEncode {
             fel: Some(FelUse::BaseLayer),
             ..x265
         };
-        assert!(!bake_measures_hdr10plus(base_layer, &fel, &matroska));
+        assert!(!bake_measures_hdr10plus(&base_layer, &fel, &matroska));
         let (no_hdr10plus, _) = fel_in_matroska(|video| {
             measurable_with_hdr10plus(video);
             video.bitstream = None;
         });
-        assert!(!bake_measures_hdr10plus(x265, &no_hdr10plus, &matroska));
+        assert!(!bake_measures_hdr10plus(&x265, &no_hdr10plus, &matroska));
         // a picture that cannot be measured keeps its own HDR10+
         let (eight_bit, _) = fel_in_matroska(|video| {
             measurable_with_hdr10plus(video);
             video.pix_fmt = Some("yuv420p".to_owned());
         });
-        assert!(!bake_measures_hdr10plus(x265, &eight_bit, &matroska));
+        assert!(!bake_measures_hdr10plus(&x265, &eight_bit, &matroska));
 
         // the encode's own bake of a track without both layers is refused,
         // and measures nothing
@@ -360,19 +364,19 @@ mod tests {
             fel: Some(FelUse::Composed),
             ..x265
         };
-        assert!(bake_measures_hdr10plus(composed, &fel, &matroska));
+        assert!(bake_measures_hdr10plus(&composed, &fel, &matroska));
         let (rpu_alone, _) = fel_in_matroska(|video| {
             measurable_with_hdr10plus(video);
             video.rpu.as_mut().unwrap().el_units = false;
         });
-        assert!(!bake_measures_hdr10plus(composed, &rpu_alone, &matroska));
+        assert!(!bake_measures_hdr10plus(&composed, &rpu_alone, &matroska));
         let mp4 = as_mp4(matroska);
-        assert!(!bake_measures_hdr10plus(composed, &fel, &mp4));
+        assert!(!bake_measures_hdr10plus(&composed, &fel, &mp4));
 
         // an MP4 track that remuxkit's MP4 reader serves for the bake, by
         // default too
         let served = read_by_the_mp4_reader(&fel, mp4_bake_facts());
-        assert!(bake_measures_hdr10plus(x265, &served, &mp4));
+        assert!(bake_measures_hdr10plus(&x265, &served, &mp4));
     }
 
     #[test]

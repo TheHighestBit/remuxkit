@@ -23,7 +23,7 @@ pub(super) fn bakes(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> 
     let video = probe.and_then(|probe| Some((probe.video(track.id)?, &probe.container)));
 
     (encode.zip(video))
-        .is_some_and(|(encode, (video, container))| bakes_fel(encode, video, container))
+        .is_some_and(|(encode, (video, container))| bakes_fel(&encode, video, container))
 }
 
 /// The kept tracks of `spec` whose bakes the mux reads, in the output's
@@ -47,7 +47,7 @@ pub(crate) fn baked_tracks(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<TrackR
 /// extraction. A bake that neither changes writes its extraction itself
 pub(super) fn bake_changed_by_a_pass(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
     let set = spec.transform(track).and_then(Intents::video);
-    let encode = set.and_then(|set| set.encode);
+    let encode = set.and_then(|set| set.encode.as_ref());
     let (Some(encode), Some(video)) = (encode, probe.video(track.id)) else {
         return false;
     };
@@ -144,7 +144,7 @@ pub(super) fn baking(
         gpu_stream_patch,
         static_hdr10: bake.hdr10(),
         ivf_rate,
-        shown_aspect: encode.and_then(|encode| shown_aspect_of_encode(video, encode)),
+        shown_aspect: encode.and_then(|encode| shown_aspect_of_encode(video, &encode)),
     })
 }
 

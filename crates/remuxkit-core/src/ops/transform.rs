@@ -110,7 +110,7 @@ impl Hdr10PlusMeasure {
     fn of(
         video: &VideoTrack,
         container: &ContainerInfo,
-        encode: Option<VideoEncode>,
+        encode: Option<&VideoEncode>,
     ) -> Hdr10PlusMeasure {
         let size = (video.width as usize, video.height as usize);
 
@@ -235,7 +235,7 @@ impl Pass {
     /// MP4 file
     fn carry(
         set: &VideoIntents,
-        encode: VideoEncode,
+        encode: &VideoEncode,
         video: &VideoTrack,
         gpu_stream_patch: Option<GpuStreamPatch>,
         files: &HdrMetadataFiles,
@@ -611,7 +611,7 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
         true => kept_tracks_move_nanos(spec, probe, track.source),
         false => 0,
     };
-    let encode = set.and_then(|set| set.encode);
+    let encode = set.and_then(|set| set.encode.as_ref());
     let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
     let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
     let into_webm = spec.keeps_in_webm(track);
@@ -1296,7 +1296,7 @@ pub(crate) fn check(
         // the profile the RPUs say
         let expected = from.and_then(|p| dv.target.rpu_profile(p));
         // the profile the record names, which follows the output's codec
-        let codec = output_codec(source, set.encode);
+        let codec = output_codec(source, set.encode.as_ref());
         let recorded = from.and_then(|p| dv.target.output_profile(p, codec, source));
         let recorded = match codec {
             Some(VideoCodec::Hevc) if record_by_remuxkit => recorded.map(|profile| {
@@ -1339,7 +1339,8 @@ pub(crate) fn check(
 
         out.extend(rpu_check(dv, expected, video.rpu));
         // a baked picture is already mapped
-        let baked = (set.encode).is_some_and(|encode| bakes_fel(encode, source, source_container));
+        let baked =
+            (set.encode.as_ref()).is_some_and(|encode| bakes_fel(encode, source, source_container));
         if baked && video.rpu.is_some_and(|rpu| rpu.mapped) {
             out.push(diverged(
                 "RPU mapping",

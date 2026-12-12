@@ -5,7 +5,7 @@ use crate::backends::ffmpeg::Platform;
 use crate::probe::{ContainerInfo, TrackCommon, VideoTrack};
 
 /// The track encoded anew by ffmpeg
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoEncode {
     pub codec: VideoCodec,
     /// What encodes the picture

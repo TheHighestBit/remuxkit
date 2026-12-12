@@ -503,7 +503,7 @@ fn a_hardware_decode_of_av1_that_stops_fails_with_its_line_first() {
     let encode = x265_encode();
     let hevc = EncodedTrack::Video {
         stream: 0,
-        encode,
+        encode: encode.clone(),
         source: &source,
         written_hdr10: None,
         first_frame_shift_nanos: 0,
@@ -569,7 +569,7 @@ fn a_video_encode_that_leaves_out_leading_frames_warns_of_them() {
     let encode = x265_encode();
     let hevc = EncodedTrack::Video {
         stream: 0,
-        encode,
+        encode: encode.clone(),
         source: &source,
         written_hdr10: None,
         first_frame_shift_nanos: 0,

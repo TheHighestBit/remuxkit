@@ -384,7 +384,7 @@ fn shown_aspect(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> Option<
     let encode = spec.transform(track).and_then(Intents::video_encode)?;
     let video = probe.video(track.id).filter(|_| probe.container.is_mp4())?;
 
-    shown_aspect_of_encode(video, encode)
+    shown_aspect_of_encode(video, &encode)
 }
 
 /// The aspect that `encode` of `video` is shown at, a width over a height.
@@ -394,7 +394,7 @@ fn shown_aspect(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> Option<
 /// pixels no shape
 pub(super) fn shown_aspect_of_encode(
     video: &VideoTrack,
-    encode: VideoEncode,
+    encode: &VideoEncode,
 ) -> Option<(u64, u64)> {
     let pixel = video.sample_aspect?;
     let (width, height) = video.shown_size();
@@ -508,14 +508,14 @@ fn fed_encodings(
             .filter(|(_, track, _)| track.id == id);
         let made =
             (kept.clone().map(|(_, made)| made)).chain(extracted.clone().map(|(.., made)| made));
-        let decoded = (made.clone()).find_map(|made| reading_the_feed(*made).decoded_stream());
+        let decoded = (made.clone()).find_map(|made| reading_the_feed(made).decoded_stream());
         let video_encoders = made.filter_map(EncodedTrack::video_encoder);
         let encoder = CodecEncoder::of_step(video_encoders);
 
         let mut outputs = Vec::new();
         let mut tracks = Vec::new();
         let (kept_tracks, kept_encodes): (Vec<TrackRef>, Vec<EncodedTrack>) = kept
-            .map(|(track, made)| (*track, reading_the_feed(*made)))
+            .map(|(track, made)| (*track, reading_the_feed(made)))
             .unzip();
         let rewrap = stdout_rewrap_args(&kept_encodes);
         if !kept_tracks.is_empty() {
@@ -526,7 +526,7 @@ fn fed_encodings(
         }
 
         for (path, track, made) in extracted {
-            let made = reading_the_feed(*made);
+            let made = reading_the_feed(made);
             outputs.push(EncodeOutput::Extraction { path, track: made });
             tracks.push(vec![*track]);
         }
@@ -551,6 +551,6 @@ fn fed_encodings(
 
 /// The encode `made`, reading its track from the mux's feed. The feed
 /// holds one track. ffmpeg numbers that track 0
-fn reading_the_feed(made: EncodedTrack) -> EncodedTrack {
+fn reading_the_feed<'a>(made: &EncodedTrack<'a>) -> EncodedTrack<'a> {
     made.reading_stream(0)
 }

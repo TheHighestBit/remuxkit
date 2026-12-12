@@ -764,14 +764,14 @@ fn video_changes(
 ) -> Vec<TransformChange> {
     let mut changes = Vec::new();
 
-    if let Some(to) = set.encode {
+    if let Some(to) = &set.encode {
         let (width, height) = video.shown_size();
         let cropped = to.crop.map(|crop| crop.cropped_size(width, height));
         let unscaled = cropped.unwrap_or((width, height));
         let encoded = to.picture_size(width, height);
         changes.push(TransformChange::VideoEncode {
             from: video.common.codec.clone(),
-            to,
+            to: to.clone(),
             cropped,
             scaled: (encoded != unscaled).then_some(encoded),
             baked: bakes_fel(to, video, container),
@@ -797,7 +797,7 @@ fn video_changes(
 
         if let Some(profile) = profile {
             let from_layer = video.rpu.and_then(|r| r.enhancement);
-            let codec = output_codec(video, set.encode);
+            let codec = output_codec(video, set.encode.as_ref());
             let to = dv.target.output_profile(profile, codec, video);
             let to_layer = dv.target.enhancement(rpu.and_then(|r| r.enhancement));
             if (from, from_layer) != (to, to_layer) {
@@ -933,7 +933,7 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         let probe = &probes[track.source];
         let encode_size = |track: TrackRef| {
             let encode = spec.transform(track).and_then(Intents::encode);
-            encode.map(|encode| encoded_size(encode, common, probe))
+            encode.map(|encode| encoded_size(&encode, common, probe))
         };
         let file_size = encode_size(track).unwrap_or(size);
 
@@ -2349,8 +2349,8 @@ mod tests {
             }];
             changes(&s, &plan_context(&probe))
         };
-        let encoded = |encode: VideoEncode| VideoIntents {
-            encode: Some(encode),
+        let encoded = |encode: &VideoEncode| VideoIntents {
+            encode: Some(encode.clone()),
             ..VideoIntents::default()
         };
         let x265 = VideoEncode {
@@ -2364,7 +2364,7 @@ mod tests {
             parallelism: None,
         };
 
-        let plain = lines(encoded(x265));
+        let plain = lines(encoded(&x265));
         assert_eq!(
             plain[0].to_string(),
             "video #0 encode: hevc → hevc · crf 18 · slow"
@@ -2384,7 +2384,7 @@ mod tests {
             ..x265
         };
         assert_eq!(
-            lines(encoded(svt_av1))[0].to_string(),
+            lines(encoded(&svt_av1))[0].to_string(),
             "video #0 encode: hevc → av1 · crf 28 · preset 6"
         );
         // a level of parallelism follows the preset
@@ -2393,7 +2393,7 @@ mod tests {
             ..svt_av1
         };
         assert_eq!(
-            lines(encoded(parallel))[0].to_string(),
+            lines(encoded(&parallel))[0].to_string(),
             "video #0 encode: hevc → av1 · crf 28 · preset 6 · parallelism 3"
         );
 
@@ -2405,7 +2405,7 @@ mod tests {
             ..x265
         };
         assert_eq!(
-            lines(encoded(nvenc))[0].to_string(),
+            lines(encoded(&nvenc))[0].to_string(),
             "video #0 encode: hevc → hevc · NVENC · cq 22 · p7"
         );
         let vulkan = VideoEncode {
@@ -2415,7 +2415,7 @@ mod tests {
             ..x265
         };
         assert_eq!(
-            lines(encoded(vulkan))[0].to_string(),
+            lines(encoded(&vulkan))[0].to_string(),
             "video #0 encode: hevc → hevc · Vulkan · qp 16"
         );
 
@@ -2435,7 +2435,7 @@ mod tests {
             ..x265
         };
         assert_eq!(
-            lines(encoded(cropped))[0].to_string(),
+            lines(encoded(&cropped))[0].to_string(),
             "video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1608"
         );
         let scaled = VideoEncode {
@@ -2443,7 +2443,7 @@ mod tests {
             ..x265
         };
         assert_eq!(
-            lines(encoded(scaled))[0].to_string(),
+            lines(encoded(&scaled))[0].to_string(),
             "video #0 encode: hevc → hevc · crf 18 · slow · 1920×1080"
         );
         let both = VideoEncode {
@@ -2451,14 +2451,14 @@ mod tests {
             ..cropped
         };
         assert_eq!(
-            lines(encoded(both))[0].to_string(),
+            lines(encoded(&both))[0].to_string(),
             "video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1608 · 1920×804"
         );
 
         // an HDR10+ intent keeps its own line, after the encode's
         let from_json = VideoIntents {
             hdr10plus: Some(Hdr10Plus::File("other.json".into())),
-            ..encoded(x265)
+            ..encoded(&x265)
         };
         let printed: Vec<String> = lines(from_json).iter().map(ToString::to_string).collect();
         assert_eq!(
@@ -2810,13 +2810,13 @@ mod tests {
 
     #[test]
     fn the_dolby_vision_line_names_the_profile_of_the_outputs_codec() {
-        let encoded_to = |encode: VideoEncode, target: Option<DvTarget>| VideoIntents {
+        let encoded_to = |encode: &VideoEncode, target: Option<DvTarget>| VideoIntents {
             dolby_vision: target.map(|target| DolbyVision {
                 target,
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
-            encode: Some(encode),
+            encode: Some(encode.clone()),
         };
         // the profiles of each Dolby Vision line of `s`
         let profiles = |s: &RemuxSpec, probe: &MediaInfo| -> Vec<_> {
@@ -2852,9 +2852,9 @@ mod tests {
         // an AV1 encode with no Dolby Vision intent changes the profile the
         // record names. An HEVC encode changes nothing
         let plain = |probe, encode| into("out.mkv", probe, encoded_to(encode, None));
-        assert_eq!(plain(&single_layer, av1), [(Some(p81), p10(1))]);
-        assert_eq!(plain(&p5, av1), [(Some(DvProfile::P5), p10(0))]);
-        assert_eq!(plain(&single_layer, hevc), []);
+        assert_eq!(plain(&single_layer, &av1), [(Some(p81), p10(1))]);
+        assert_eq!(plain(&p5, &av1), [(Some(DvProfile::P5), p10(0))]);
+        assert_eq!(plain(&single_layer, &hevc), []);
 
         // a conversion names the profile of the output's codec
         let to_81 = |encode| {
@@ -2864,19 +2864,19 @@ mod tests {
                 encoded_to(encode, Some(DvTarget::Profile81)),
             )
         };
-        assert_eq!(to_81(av1), [(Some(DvProfile::P7), p10(1))]);
-        assert_eq!(to_81(hevc), [(Some(DvProfile::P7), Some(p81))]);
+        assert_eq!(to_81(&av1), [(Some(DvProfile::P7), p10(1))]);
+        assert_eq!(to_81(&hevc), [(Some(DvProfile::P7), Some(p81))]);
 
         // profile 7 RPUs stay P7 in AV1, which holds no enhancement layer,
         // so the lines are HEVC's. Validation refuses them
         for target in [None, Some(DvTarget::Mel)] {
             let lines = |encode| into("out.mkv", &fel, encoded_to(encode, target));
-            assert_eq!(lines(av1), lines(hevc), "{target:?}");
+            assert_eq!(lines(&av1), lines(&hevc), "{target:?}");
         }
 
         // an AV1 encode into WebM leaves the track's own RPUs out, as a
         // removal does
-        let webm = into("out.webm", &single_layer, encoded_to(av1, None));
+        let webm = into("out.webm", &single_layer, encoded_to(&av1, None));
         assert_eq!(webm, [(Some(p81), None)]);
     }
 

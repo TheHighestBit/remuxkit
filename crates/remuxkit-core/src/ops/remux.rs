@@ -372,7 +372,7 @@ pub(crate) fn verify(
             // a bake reads the track at remuxkit's MP4 reader's times, and
             // so does the mux. ffmpeg's encode of a file reads it at its own
             let common = &source.common;
-            let baked = video_encode
+            let baked = (video_encode.as_ref())
                 .is_some_and(|encode| bakes_fel(encode, source, &source_probe.container));
             let moved_secs = match baked || fed_by_the_reader {
                 true => baked_video_moved_secs(spec, probes, selected.source, common),

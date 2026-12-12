@@ -24,7 +24,8 @@ pub(crate) fn source_of_encode<'a>(
     into_webm: bool,
 ) -> Cow<'a, VideoTrack> {
     let mut encoded_from = described_source(intents, source, container, into_webm);
-    let baked = (intents.video_encode()).is_some_and(|encode| bakes_fel(encode, source, container));
+    let baked =
+        (intents.video_encode()).is_some_and(|encode| bakes_fel(&encode, source, container));
     let frames = match baked {
         true => source.common.frames,
         false => frames_ffmpeg_reads(&source.common, container),
@@ -51,7 +52,7 @@ fn described_source<'a>(
     into_webm: bool,
 ) -> Cow<'a, VideoTrack> {
     if let Some(encode) = intents.video_encode()
-        && bakes_fel(encode, source, container)
+        && bakes_fel(&encode, source, container)
     {
         let mut baked = source.clone();
         describe_as_baked(&mut baked, intents.video().and_then(written_level6));
@@ -89,7 +90,7 @@ pub(crate) fn level6_static_values(
     into_webm: bool,
 ) -> Option<Hdr10Info> {
     let set = intents.video()?;
-    let encode = set.encode?;
+    let encode = set.encode.as_ref()?;
     let own_rpus = (set.dolby_vision.as_ref()).is_none_or(|dv| dv.source == RpuSource::Track);
     let carried = own_rpus && carries_rpu(source, Some(set), container, into_webm);
     if !carried || bakes_fel(encode, source, container) {

@@ -190,7 +190,7 @@ fn an_mp4_fel_that_expands_brightness_is_baked_by_default_and_measured() {
     // the frontends set the measurement from it
     let video = probe.video(0).unwrap();
     assert!(bake_measures_hdr10plus(
-        x265_encode(),
+        &x265_encode(),
         video,
         &probe.container
     ));
