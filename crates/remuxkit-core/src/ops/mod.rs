@@ -87,6 +87,11 @@ mod mux_conversion_tests;
 mod mux_encodes;
 mod output_move;
 #[cfg(test)]
+mod parameter_trial_tests;
+mod parameter_trials;
+pub use crate::backends::ffmpeg::ParameterTrial;
+pub use parameter_trials::{TriedTrack, try_parameters};
+#[cfg(test)]
 mod output_move_tests;
 #[cfg(test)]
 mod parameter_sweep_tests;

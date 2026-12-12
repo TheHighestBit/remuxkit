@@ -7,12 +7,13 @@ use super::Step;
 use super::graph::{Graph, Node};
 use super::mux::MOST_HELD_BYTES;
 use crate::backends::ffmpeg::bake::bake_args;
+use crate::backends::ffmpeg::{TriedEncode, TriedOutput};
 use crate::dovi::{self, StreamFormat};
 use crate::fel::bake::{Bake, BakeMeasurement, BakedIvf};
 use crate::hdr10plus_measure::{MeasuredFiles, MeasuredPicture};
 use crate::mux::{BareHevc, IvfFile, Mux, MuxedChapters, MuxedTrack, Source};
 use crate::probe::{ContainerInfo, Hdr10Info, Level6, VideoTrack};
-use crate::spec::{Edit, VideoCodec, VideoEncode, VideoIntents};
+use crate::spec::{Edit, TrackRef, VideoCodec, VideoEncode, VideoIntents};
 use crate::static_hdr10::StaticHdr10;
 
 /// The Matroska number of the track that `BakeOutput::muxed` writes, its
@@ -88,6 +89,19 @@ impl Baked {
     /// The static HDR10 metadata of the baked track
     pub(crate) fn hdr10(&self) -> Hdr10Info {
         baked_hdr10(&self.video, self.written_level6)
+    }
+
+    /// The bake's encode as the trial of its parameters opens it. `track`
+    /// is the baked track
+    pub(crate) fn tried(&self, track: TrackRef) -> TriedEncode {
+        TriedEncode {
+            track,
+            encode: self.encode.clone(),
+            source: (*self.video).clone(),
+            output: TriedOutput::BareStream {
+                hdr10: StaticHdr10::from(self.hdr10()),
+            },
+        }
     }
 
     /// How the bake's encode is stored: a bare HEVC stream, or AV1 in IVF

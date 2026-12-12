@@ -5,8 +5,9 @@ use super::bake_tests::VIDEO;
 use super::gpu_encode_tests::{TRIAL_SIZE, encode_on, gpu_test_runtime};
 use super::tests::{dolby_vision_source_with_tone_by, whole_job_tools};
 use crate::encoder_parameters::{EntryState, ParameterTable, TableEntry, ValueKind, table_of};
+use crate::error::Error;
 use crate::fel::compose_track_tests::DualLayerSource;
-use crate::job::{self, JobOutcome, Verification};
+use crate::job::{self, JobError, JobOutcome, Verification};
 use crate::probe::{self, MediaInfo};
 use crate::spec::{
     DolbyVision, DvTarget, FelUse, Intents, RemuxSpec, TrackTransform, VideoCodec, VideoEncode,
@@ -76,7 +77,8 @@ const LEFT_OUT: &[(&str, &str)] = &[
     // x265 takes it with `keyint` at 1 alone, where it states an intra
     // profile that verify reports [measured]
     ("libx265", "cra-nal"),
-    // TODO: on a picture that is not PQ x265 turns it off with an error line, which the job counts as a decode error
+    // on a picture that is not PQ x265 turns it off with an error line,
+    // and the job ends with a warning of it [measured]
     ("libx265", "hdr10-opt"),
     ("libx265", "hdr-opt"),
     // turned off, the output holds no light level, as the line asks.
@@ -291,9 +293,9 @@ fn job_of(source: &Source, output: &Path, encode: &VideoEncode) -> RemuxSpec {
 enum Run {
     /// It succeeded without a warning and verified clean
     Clean,
-    /// The encoder refused the line as it opened. That is the encoder's
-    /// own answer to the line, given before a frame is encoded
-    RefusedAtOpen,
+    /// The trial of the line was refused, ahead of the job's first step.
+    /// That is the encoder's own answer to the line
+    RefusedByItsTrial,
     Fault(String),
 }
 
@@ -318,13 +320,9 @@ fn run(runtime: &tokio::runtime::Runtime, tools: &Tools, spec: &RemuxSpec) -> Ru
     };
 
     match report {
+        Err(Error::Job(JobError::ParameterTrial { .. })) => Run::RefusedByItsTrial,
         Err(error) => {
             let error = error.to_string();
-            // ffmpeg's own line for an encoder that did not open
-            if error.contains("Error while opening encoder") {
-                return Run::RefusedAtOpen;
-            }
-
             let start: Vec<&str> = error.split("; ").take(3).collect();
 
             Run::Fault(format!("the job failed: {}", start.join("; ")))
@@ -343,8 +341,8 @@ fn run(runtime: &tokio::runtime::Runtime, tools: &Tools, spec: &RemuxSpec) -> Ru
 /// `codec` through a job on each of `sources`, alone beside the
 /// parameters an encode starts with, at a value that is not its default.
 /// Returns a line for each run that did not succeed and verify clean, and
-/// for each parameter the table gives no value to try. A run the encoder
-/// refused as it opened is no such line: it is printed
+/// for each parameter the table gives no value to try. A run whose trial
+/// was refused is no such line: it is printed
 fn swept(
     runtime: &tokio::runtime::Runtime,
     tools: &Tools,
@@ -395,7 +393,9 @@ fn swept(
             let spec = job_of(source, &output, &encode);
             match run(runtime, tools, &spec) {
                 Run::Clean => {}
-                Run::RefusedAtOpen => refused.push(format!("{name}={value} on {}", source.name)),
+                Run::RefusedByItsTrial => {
+                    refused.push(format!("{name}={value} on {}", source.name))
+                }
                 Run::Fault(fault) => faults.push(format!(
                     "{ffmpeg_encoder} {name}={value} on {}: {fault}",
                     source.name
@@ -407,7 +407,7 @@ fn swept(
     }
 
     eprintln!(
-        "{ffmpeg_encoder} refused as it opened: {}",
+        "{ffmpeg_encoder} refused in the trial: {}",
         refused.join(", ")
     );
 

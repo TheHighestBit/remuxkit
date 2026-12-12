@@ -5,10 +5,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::Error;
 use crate::ops::graph::{Graph, anchor};
-use crate::ops::{self, StepContext, compile};
+use crate::ops::{self, ParameterTrial, StepContext, TriedTrack, compile};
 use crate::plan::PlanContext;
 use crate::probe::{self, MediaInfo};
-use crate::spec::{Destination, RemuxSpec, SpecError, muxer_refusal, same_path};
+use crate::spec::{Destination, RemuxSpec, SpecError, TrackRef, muxer_refusal, same_path};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -106,6 +106,19 @@ pub enum JobError {
     /// GPU tried
     #[error("the GPU to encode on: {reason}")]
     EncodeGpu { reason: String },
+
+    /// The trial of an encode's parameters was refused. The job runs it
+    /// before its first step
+    #[error(
+        "{encoder} refused the parameters of video #{track}{}",
+        error_list(reasons)
+    )]
+    ParameterTrial {
+        track: TrackRef,
+        /// The encoder as an error names it: `x265`, `NVENC`
+        encoder: &'static str,
+        reasons: Vec<String>,
+    },
 
     #[error("the measurement failed{}", error_list(errors))]
     Measure { errors: Vec<String> },
@@ -369,6 +382,25 @@ async fn drive(
     }
     let steps = order.iter().map(|&ix| &graph[ix].step);
     ops::check_decode_gpu(tools, steps, cancel).await?;
+    // a line the encoder refuses fails the job here, ahead of its files
+    let tried = tokio::select! {
+        tried = ops::try_parameters(tools, &staged, &context) => tried?,
+        _ = cancel.notified() => return Err(Error::Job(JobError::Cancelled)),
+    };
+    for TriedTrack {
+        track,
+        encoder,
+        trial,
+    } in tried
+    {
+        if let ParameterTrial::Refused { reasons } = trial {
+            return Err(Error::Job(JobError::ParameterTrial {
+                track,
+                encoder,
+                reasons,
+            }));
+        }
+    }
 
     // the job makes the folders of the files it writes, since ffmpeg and
     // the steps in process make none. A failed job takes away the folders

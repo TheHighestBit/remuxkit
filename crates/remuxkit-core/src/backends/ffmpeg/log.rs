@@ -121,6 +121,9 @@ pub(crate) struct Log {
     gpu_encoder_error_count: usize,
     /// The GPU encoder's last error line, without its contexts
     last_gpu_encoder_error: Option<String>,
+    /// The error lines that x265 and SVT-AV1 printed themselves, by the
+    /// encoder's name
+    library_errors: Vec<LibraryErrors>,
     /// The latest kept error line of each context, by the context's tag
     /// with its address
     latest_error_of: HashMap<String, String>,
@@ -141,6 +144,16 @@ pub(crate) struct Log {
     /// The first error line of ffmpeg's own AV1 decoder that says no
     /// hardware API decodes the stream, as the kept error lines hold it
     stopped_hardware_decode: Option<String>,
+}
+
+/// The error lines one of x265 and SVT-AV1 printed itself
+#[derive(Debug, PartialEq)]
+struct LibraryErrors {
+    /// The encoder's name: `x265`
+    encoder: &'static str,
+    count: usize,
+    /// The last of them, without its start
+    last: String,
 }
 
 impl Log {
@@ -216,6 +229,17 @@ impl Log {
             .find_map(|(start, encoder)| Some((encoder, line.strip_prefix(start)?)));
         if let Some((encoder, message)) = encoder_error {
             self.keep_error(format!("[{encoder}] {message}"));
+            match (self.library_errors.iter_mut()).find(|errors| errors.encoder == *encoder) {
+                Some(errors) => {
+                    errors.count += 1;
+                    errors.last = message.to_owned();
+                }
+                None => self.library_errors.push(LibraryErrors {
+                    encoder,
+                    count: 1,
+                    last: message.to_owned(),
+                }),
+            }
             return;
         }
 
@@ -241,6 +265,7 @@ impl Log {
                 self.latest_error_of.clear();
                 self.gpu_encoder_error_count = 0;
                 self.last_gpu_encoder_error = None;
+                self.library_errors.clear();
             }
             "error" | "fatal" | "panic" => {
                 if self.names_gpu_encoder(&contexts) {
@@ -357,14 +382,20 @@ impl Log {
 
     /// The warnings of a successful run that name no track
     pub(crate) fn trackless_warnings(&self) -> impl Iterator<Item = String> + '_ {
-        (self.concealed_warning().into_iter()).chain(self.gpu_encoder_errors_warning())
+        let of_libraries = (self.library_errors.iter())
+            .map(|errors| encoder_errors_warning(errors.encoder, errors.count, &errors.last));
+
+        (self.concealed_warning().into_iter())
+            .chain(self.gpu_encoder_errors_warning())
+            .chain(of_libraries)
     }
 
     /// The warning of a successful run that printed error lines other than
-    /// the GPU encoder's. Each such line is a decode error that ffmpeg
+    /// an encoder's. Each such line is a decode error that ffmpeg
     /// concealed. `None` when there was none
     pub(crate) fn concealed_warning(&self) -> Option<String> {
-        let count = (self.error_count - self.gpu_encoder_error_count) as u64;
+        let of_libraries: usize = self.library_errors.iter().map(|errors| errors.count).sum();
+        let count = (self.error_count - self.gpu_encoder_error_count - of_libraries) as u64;
         match self.copies {
             true => copy_errors_warning(count),
             false => concealed_errors_warning(count),
@@ -377,10 +408,11 @@ impl Log {
         let encoder = self.gpu_encoder?;
         let last = self.last_gpu_encoder_error.as_deref()?;
 
-        Some(match self.gpu_encoder_error_count {
-            1 => format!("{encoder} printed an error and went on: {last}"),
-            count => format!("{encoder} printed {count} errors and went on, the last: {last}"),
-        })
+        Some(encoder_errors_warning(
+            encoder,
+            self.gpu_encoder_error_count,
+            last,
+        ))
     }
 
     /// A warning for each track whose audio parameters changed mid-track
@@ -435,6 +467,15 @@ pub(crate) fn error_message(line: &str) -> String {
 /// line is told apart, the AV1 parser's among them
 pub(crate) fn names_only_null_context(line: &str) -> bool {
     LogLine::parse(line).is_some_and(|parsed| parsed.contexts == ["NULL"])
+}
+
+/// The warning of a successful run whose encoder `encoder` printed `count`
+/// error lines, `last` the last of them
+fn encoder_errors_warning(encoder: &str, count: usize, last: &str) -> String {
+    match count {
+        1 => format!("{encoder} printed an error and went on: {last}"),
+        count => format!("{encoder} printed {count} errors and went on, the last: {last}"),
+    }
 }
 
 /// The warning of `count` error lines a copy printed. `None` when it
@@ -725,6 +766,35 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
             [
                 "ffmpeg concealed 1 decode error",
                 "hevc_vulkan printed 2 errors and went on, the last: Frame dropped",
+            ]
+        );
+    }
+
+    /// x265 turns `hdr10-opt` off on a picture that is not PQ, with an
+    /// error line, and encodes
+    #[test]
+    fn an_error_line_x265_prints_itself_is_no_concealed_decode_error() {
+        let turned_off =
+            "x265 [error]: Recommended Settings for HDR10-opt: colour primaries should be BT.2020,";
+        let mut log = Log::of(Vec::new(), None);
+        log.read("[hevc @ 000002c1a34df800] [error] Could not find ref with POC 12");
+        log.read(turned_off);
+        assert_eq!(
+            log.warnings(),
+            [
+                "ffmpeg concealed 1 decode error",
+                "x265 printed an error and went on: Recommended Settings for HDR10-opt: colour primaries should be BT.2020,",
+            ]
+        );
+
+        log.read("x265 [error]: a second line");
+        log.read("Svt[error]: a line of the other encoder");
+        assert_eq!(
+            log.warnings(),
+            [
+                "ffmpeg concealed 1 decode error",
+                "x265 printed 2 errors and went on, the last: a second line",
+                "SVT-AV1 printed an error and went on: a line of the other encoder",
             ]
         );
     }

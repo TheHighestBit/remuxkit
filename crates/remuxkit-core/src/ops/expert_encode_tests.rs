@@ -18,7 +18,7 @@ use crate::tools::Tools;
 /// The job that writes `source`, probed as `probe`, into `output` with its
 /// video encoded by `encode`. `dolby_vision` is what the job does with the
 /// track's Dolby Vision
-fn encoding(
+pub(super) fn encoding(
     probe: &MediaInfo,
     source: &Path,
     output: &Path,
@@ -46,7 +46,7 @@ fn holds(file: &Path, text: &str) -> bool {
 }
 
 /// The profile 7 source of the bake tests, and its probe
-async fn dual_layer_source(tools: &Tools, dir: &Path) -> (PathBuf, MediaInfo) {
+pub(super) async fn dual_layer_source(tools: &Tools, dir: &Path) -> (PathBuf, MediaInfo) {
     let written = DualLayerSource::write(&tools.ffmpeg, dir);
     let source = rewritten_by_ffmpeg(&tools.ffmpeg, &written);
     let probe = probe::probe_with(tools, &source).await.unwrap();
@@ -56,7 +56,7 @@ async fn dual_layer_source(tools: &Tools, dir: &Path) -> (PathBuf, MediaInfo) {
 
 /// What a job that bakes the FEL does with the track's Dolby Vision: it
 /// writes the RPUs at 8.1
-fn baked_to_8_1() -> Option<DolbyVision> {
+pub(super) fn baked_to_8_1() -> Option<DolbyVision> {
     Some(DolbyVision {
         target: DvTarget::Profile81,
         ..DolbyVision::default()

@@ -1,0 +1,120 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use super::encode::Encodes;
+use super::mux_encodes::as_the_mux_feeds;
+use super::transform;
+use crate::backends::ffmpeg::{self, EncodedTrack, ParameterTrial, TriedEncode, TriedOutput};
+use crate::error::Error;
+use crate::job::JobError;
+use crate::plan::PlanContext;
+use crate::spec::{EncoderSettings, RemuxSpec, TrackRef, VideoEncode};
+use crate::tools::Tools;
+
+/// The trial of the parameters of one track's encode
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriedTrack {
+    pub track: TrackRef,
+    /// The encoder as a message names it: `x265`, `NVENC`
+    pub encoder: &'static str,
+    pub trial: ParameterTrial,
+}
+
+/// Each encode of `spec` whose parameters a line gives, as the job runs
+/// it. `context` holds the probe of each source. A track that is kept and
+/// extracted is encoded once
+pub(crate) fn tried_encodes(spec: &RemuxSpec, context: &PlanContext) -> Vec<TriedEncode> {
+    let context = &*as_the_mux_feeds(spec, context);
+    let mut tried: Vec<TriedEncode> = Vec::new();
+    for (source, probe) in context.sources.iter().enumerate() {
+        let Encodes { kept, extracted } = Encodes::of(spec, probe, source);
+        let extracted = (extracted.into_iter()).map(|(_, track, made)| (track, made));
+        for (track, made) in kept.into_iter().chain(extracted) {
+            let EncodedTrack::Video {
+                encode,
+                source,
+                written_hdr10,
+                ..
+            } = made
+            else {
+                continue;
+            };
+
+            tried.push(TriedEncode {
+                track,
+                encode,
+                source: source.clone(),
+                output: TriedOutput::Container { written_hdr10 },
+            });
+        }
+    }
+
+    let chains = transform::chains(spec, context);
+    let bakes = (chains.iter()).filter_map(|chain| Some(chain.bake.as_ref()?.tried(chain.track)));
+    tried.extend(bakes);
+
+    let mut seen: Vec<TrackRef> = Vec::new();
+    tried.retain(|tried| {
+        let given_by_a_line = matches!(tried.encode.settings, EncoderSettings::Expert(_));
+        let first = !seen.contains(&tried.track);
+        seen.push(tried.track);
+
+        given_by_a_line && first
+    });
+
+    tried
+}
+
+/// Sets its flag when it is dropped
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// Tries the parameters of each encode of `spec` that a line gives: the
+/// real encoder opens with them and encodes two frames. `context` holds
+/// the probe of each source. A GPU encoder runs on the GPU
+/// `Tools::encode_gpus` names for it. Empty for a spec without such an
+/// encode. The trials run one after another, off the async threads.
+/// Dropping the future stops the trial that runs.
+///
+/// Fails with `JobError::EncodeGpu` when no GPU encodes a track's codec
+pub async fn try_parameters(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    context: &PlanContext,
+) -> Result<Vec<TriedTrack>, Error> {
+    let encodes = tried_encodes(spec, context);
+    if encodes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tools = tools.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stops_the_trial = StopOnDrop(Arc::clone(&stop));
+    let trying = tokio::task::spawn_blocking(move || {
+        let try_one = |tried: &TriedEncode| {
+            let trial = ffmpeg::try_encode(&tools.ffmpeg, &tools.encode_gpus, tried, &stop)?;
+            let VideoEncode { encoder, codec, .. } = tried.encode;
+
+            Ok(TriedTrack {
+                track: tried.track,
+                encoder: encoder.codec_encoder_name(codec),
+                trial,
+            })
+        };
+
+        encodes.iter().map(try_one).collect()
+    });
+    // the trials return nothing only when one panicked
+    let tried: Result<Vec<TriedTrack>, JobError> = trying.await.unwrap_or_else(|_| {
+        Err(JobError::Encode {
+            errors: vec!["the trial of the encoder's parameters panicked".to_owned()],
+        })
+    });
+
+    tried.map_err(Error::Job)
+}

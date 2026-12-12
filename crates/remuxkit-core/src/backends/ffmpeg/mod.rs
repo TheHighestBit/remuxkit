@@ -10,6 +10,7 @@ mod ffmpeg_tests;
 mod first_frames;
 mod hardware;
 mod log;
+mod parameter_trial;
 mod pipe_args;
 mod video_encoder_args;
 
@@ -47,6 +48,8 @@ pub(crate) use log::{
     DecoderFallback, KEPT_ERRORS, Log, concealed_errors_warning, error_message,
     names_only_null_context,
 };
+pub use parameter_trial::ParameterTrial;
+pub(crate) use parameter_trial::{TriedEncode, TriedOutput, try_encode};
 pub(crate) use pipe_args::{PipedInput, PipedStream, matroska_file_args, matroska_pipe_args};
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 

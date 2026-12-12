@@ -53,6 +53,9 @@ pub(crate) enum EncodeInput<'a> {
     File(&'a Path),
     /// One track as a Matroska stream on stdin, which the mux feeds
     Feed,
+    /// The frames a lavfi graph makes. The trial of an encode's parameters
+    /// encodes them in place of the track's
+    Generated(&'a str),
 }
 
 /// One output of an encode run
@@ -202,6 +205,9 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             args.push("-copyts".into());
             args.extend(decoder.map(OsString::from));
             args.extend(["-f", "matroska", "-i", "pipe:0"].map(OsString::from));
+        }
+        EncodeInput::Generated(graph) => {
+            args.extend(["-f", "lavfi", "-i", graph].map(OsString::from));
         }
     }
 

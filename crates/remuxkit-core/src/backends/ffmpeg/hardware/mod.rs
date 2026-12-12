@@ -431,7 +431,7 @@ fn run_fed_probe(
 /// access violation. ffmpeg's own failures exit with 1 or a negative
 /// AVERROR, which none of these equals. On Unix a crash ends it by a
 /// signal
-fn ended_by_crash(status: ExitStatus) -> bool {
+pub(crate) fn ended_by_crash(status: ExitStatus) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{
