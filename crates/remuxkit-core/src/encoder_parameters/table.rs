@@ -12,6 +12,9 @@ pub struct ParameterTable {
     /// `remuxkit_ffmpeg::LIBRARY_VERSIONS`. A GPU encoder's is ffmpeg
     pub library: String,
     pub version: String,
+    /// The headings the parameters are listed under, in their order
+    #[serde(default)]
+    pub groups: Vec<Group>,
     pub parameters: Vec<TableEntry>,
 }
 
@@ -23,14 +26,88 @@ impl ParameterTable {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Group {
+    pub id: String,
+    pub title: String,
+}
+
+// TODO: the group and the kind of every entry, once each table is written
+// whole
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableEntry {
     pub name: String,
+    /// The id of the group the parameter is listed under
+    #[serde(default)]
+    pub group: Option<String>,
     pub reaches: Reach,
+    /// Whether the parameter is one of ffmpeg's options for every encoder.
+    /// ffmpeg's listing of the encoder's own options leaves those out
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default, rename = "type")]
+    pub kind: Option<ValueKind>,
+    /// The value the encoder takes when a line gives none, as a line
+    /// would give it
+    #[serde(default)]
+    pub default: Option<String>,
+    /// What the default comes to, where the value alone does not say it.
+    /// ffmpeg's `-1` often leaves the choice to the driver
+    #[serde(default)]
+    pub default_says: Option<String>,
     pub state: EntryState,
+    #[serde(default)]
+    pub description: Option<String>,
     /// Why a line cannot set the parameter, or when remuxkit sets it. An
     /// open entry has none
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// What the value of a parameter may be
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValueKind {
+    /// On or off
+    Switch,
+    /// A whole number from `min` to `max`, or one of `values` by its
+    /// name. The table sets no limit at an end it leaves out
+    Whole {
+        #[serde(default)]
+        min: Option<i64>,
+        #[serde(default)]
+        max: Option<i64>,
+        #[serde(default)]
+        values: Vec<NamedValue>,
+    },
+    /// A number with a fraction, from `min` to `max`
+    Decimal {
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+    },
+    /// One of `values`, by its name or by its number
+    Choice {
+        values: Vec<NamedValue>,
+    },
+    /// Any of `values` together
+    Flags {
+        values: Vec<NamedValue>,
+    },
+    Text,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedValue {
+    pub value: String,
+    /// The number ffmpeg takes in place of the name
+    #[serde(default)]
+    pub number: Option<i64>,
+    /// What the value means, where its name does not say it
+    #[serde(default)]
+    pub says: Option<String>,
 }
 
 /// How a parameter reaches its encoder
@@ -87,19 +164,34 @@ pub fn table_of(codec: VideoCodec, encoder: VideoEncoder) -> Option<&'static Par
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
 
     use super::*;
     use crate::spec::starting_parameters;
 
-    fn every_table() -> Vec<&'static ParameterTable> {
+    pub(crate) fn every_table() -> Vec<&'static ParameterTable> {
         let pairs = (VideoCodec::ALL.into_iter())
             .flat_map(|codec| VideoEncoder::ALL.map(|encoder| (codec, encoder)));
 
         pairs
             .filter_map(|(codec, encoder)| table_of(codec, encoder))
             .collect()
+    }
+
+    /// The tables that list every parameter of their encoder. Only such a
+    /// table has groups. The others list what an encode starts with
+    // TODO: every table, once each is written whole
+    pub(crate) fn whole_tables() -> Vec<&'static ParameterTable> {
+        let mut tables = every_table();
+        tables.retain(|table| !table.groups.is_empty());
+
+        tables
+    }
+
+    /// The table's codec and encoder and the entry's name, for a failure
+    fn place(table: &ParameterTable, entry: &TableEntry) -> String {
+        format!("{:?} {:?}: {}", table.codec, table.encoder, entry.name)
     }
 
     #[test]
@@ -198,6 +290,65 @@ mod tests {
                     "{codec:?} {encoder:?}: {}",
                     parameter.name
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_table_lists_each_entry_under_one_of_its_groups_with_its_kind_of_value() {
+        for table in whole_tables() {
+            let mut ids = HashSet::new();
+            for group in &table.groups {
+                assert!(ids.insert(group.id.as_str()), "{}", group.id);
+                assert!(!group.title.is_empty(), "{}", group.id);
+            }
+
+            let mut used = HashSet::new();
+            for entry in &table.parameters {
+                let group = entry.group.as_deref().unwrap_or_default();
+                assert!(ids.contains(group), "{}", place(table, entry));
+                used.insert(group);
+                assert!(entry.kind.is_some(), "{}", place(table, entry));
+            }
+            assert_eq!(used, ids, "{:?} {:?}", table.codec, table.encoder);
+        }
+    }
+
+    #[test]
+    fn a_whole_table_says_what_each_parameter_a_line_may_set_does() {
+        for table in whole_tables() {
+            for entry in &table.parameters {
+                let settable = matches!(entry.state, EntryState::Open | EntryState::FilledIn);
+                let described = (entry.description.as_deref()).is_some_and(|text| !text.is_empty());
+                assert!(described || !settable, "{}", place(table, entry));
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_runs_from_its_lower_end_to_its_higher_and_a_named_value_is_named_once() {
+        for table in whole_tables() {
+            for entry in &table.parameters {
+                let in_order = match entry.kind.as_ref().unwrap() {
+                    ValueKind::Whole { min, max, .. } => min.zip(*max).is_none_or(|(a, b)| a <= b),
+                    ValueKind::Decimal { min, max } => min.zip(*max).is_none_or(|(a, b)| a <= b),
+                    _ => true,
+                };
+                assert!(in_order, "{}", place(table, entry));
+
+                let values = match entry.kind.as_ref().unwrap() {
+                    ValueKind::Whole { values, .. } => &values[..],
+                    ValueKind::Choice { values } | ValueKind::Flags { values } => {
+                        assert!(!values.is_empty(), "{}", place(table, entry));
+                        &values[..]
+                    }
+                    _ => &[],
+                };
+                let mut names = HashSet::new();
+                for named in values {
+                    let once = names.insert(named.value.as_str());
+                    assert!(once, "{} {}", place(table, entry), named.value);
+                }
             }
         }
     }
