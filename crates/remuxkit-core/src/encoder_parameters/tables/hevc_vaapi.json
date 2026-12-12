@@ -7,13 +7,261 @@
     {
       "name": "global_quality",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
       "state": "open"
     },
     {
       "name": "profile",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 1
+          },
+          {
+            "value": "main10",
+            "number": 2
+          },
+          {
+            "value": "rext",
+            "number": 4
+          }
+        ]
+      },
+      "default": "-99",
       "state": "owned",
       "reason": "remuxkit sets the profile from the picture's bit depth"
+    },
+    {
+      "name": "idr_interval",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "b_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "async_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 64
+      },
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "low_power",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "rc_mode",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "auto",
+            "number": 0
+          },
+          {
+            "value": "CQP",
+            "number": 1
+          },
+          {
+            "value": "CBR",
+            "number": 2
+          },
+          {
+            "value": "VBR",
+            "number": 3
+          },
+          {
+            "value": "ICQ",
+            "number": 4
+          },
+          {
+            "value": "QVBR",
+            "number": 5
+          },
+          {
+            "value": "AVBR",
+            "number": 6
+          }
+        ]
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "blbrc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "qp",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 52
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "aud",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "tier",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 0
+          },
+          {
+            "value": "high",
+            "number": 1
+          }
+        ]
+      },
+      "default": "main",
+      "state": "open"
+    },
+    {
+      "name": "level",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "1",
+            "number": 30
+          },
+          {
+            "value": "2",
+            "number": 60
+          },
+          {
+            "value": "2.1",
+            "number": 63
+          },
+          {
+            "value": "3",
+            "number": 90
+          },
+          {
+            "value": "3.1",
+            "number": 93
+          },
+          {
+            "value": "4",
+            "number": 120
+          },
+          {
+            "value": "4.1",
+            "number": 123
+          },
+          {
+            "value": "5",
+            "number": 150
+          },
+          {
+            "value": "5.1",
+            "number": 153
+          },
+          {
+            "value": "5.2",
+            "number": 156
+          },
+          {
+            "value": "6",
+            "number": 180
+          },
+          {
+            "value": "6.1",
+            "number": 183
+          },
+          {
+            "value": "6.2",
+            "number": 186
+          }
+        ]
+      },
+      "default": "-99",
+      "state": "open"
+    },
+    {
+      "name": "sei",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "flags",
+        "values": [
+          {
+            "value": "hdr"
+          },
+          {
+            "value": "a53_cc"
+          }
+        ]
+      },
+      "default": "hdr+a53_cc",
+      "state": "open"
+    },
+    {
+      "name": "tiles",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
     }
   ]
 }

@@ -7,11 +7,237 @@
     {
       "name": "rc_mode",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "auto",
+            "number": 0
+          },
+          {
+            "value": "CQP",
+            "number": 1
+          },
+          {
+            "value": "CBR",
+            "number": 2
+          },
+          {
+            "value": "VBR",
+            "number": 3
+          },
+          {
+            "value": "ICQ",
+            "number": 4
+          },
+          {
+            "value": "QVBR",
+            "number": 5
+          },
+          {
+            "value": "AVBR",
+            "number": 6
+          }
+        ]
+      },
+      "default": "auto",
       "state": "open"
     },
     {
       "name": "global_quality",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "idr_interval",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "b_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "async_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 64
+      },
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "low_power",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "blbrc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 0
+          },
+          {
+            "value": "high",
+            "number": 1
+          },
+          {
+            "value": "professional",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-99",
+      "state": "open"
+    },
+    {
+      "name": "tier",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 0
+          },
+          {
+            "value": "high",
+            "number": 1
+          }
+        ]
+      },
+      "default": "main",
+      "state": "open"
+    },
+    {
+      "name": "level",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "2.0",
+            "number": 0
+          },
+          {
+            "value": "2.1",
+            "number": 1
+          },
+          {
+            "value": "3.0",
+            "number": 4
+          },
+          {
+            "value": "3.1",
+            "number": 5
+          },
+          {
+            "value": "4.0",
+            "number": 8
+          },
+          {
+            "value": "4.1",
+            "number": 9
+          },
+          {
+            "value": "5.0",
+            "number": 12
+          },
+          {
+            "value": "5.1",
+            "number": 13
+          },
+          {
+            "value": "5.2",
+            "number": 14
+          },
+          {
+            "value": "5.3",
+            "number": 15
+          },
+          {
+            "value": "6.0",
+            "number": 16
+          },
+          {
+            "value": "6.1",
+            "number": 17
+          },
+          {
+            "value": "6.2",
+            "number": 18
+          },
+          {
+            "value": "6.3",
+            "number": 19
+          }
+        ]
+      },
+      "default": "-99",
+      "state": "open"
+    },
+    {
+      "name": "tiles",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "tile_groups",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 4096
+      },
+      "default": "1",
       "state": "open"
     }
   ]

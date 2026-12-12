@@ -2,14 +2,21 @@
 
 Usage: python ci/encoders/extract.py HELPER [--source ARCHIVE] TABLE...
   HELPER            the bundle's remuxkit-ffmpeg-tool
-  --source ARCHIVE  the pinned ffmpeg archive. With it, a shared entry
-                    takes the default the encoder's source gives it
+  --source ARCHIVE  the pinned ffmpeg archive. With it, an entry of an
+                    option for every encoder takes the default the
+                    encoder's source gives it
   TABLE             a table of crates/remuxkit-core/src/encoder_parameters/
                     tables, named after its ffmpeg encoder
 
 It writes names, kinds, ranges, defaults and named values. It never
 changes a group, a state, a description, a reason or the words of a named
-value. It prints each entry it adds, removes or changes.
+value. It leaves an entry of another platform as it is, and an entry of
+the ffmpeg program's own, which no listing gives a kind. It prints each
+entry it adds, removes or changes.
+
+An encoder is listed by the bundle of each platform that links it. Where
+the listings differ, run this on each platform and give the entry its
+`platforms` by hand.
 """
 
 import argparse
@@ -24,6 +31,7 @@ from pathlib import Path
 # A table leaves such an end out
 LOWEST = {"INT_MIN", "I64_MIN", "-FLT_MAX", "-DBL_MAX"}
 HIGHEST = {"INT_MAX", "UINT32_MAX", "I64_MAX", "FLT_MAX", "DBL_MAX"}
+PLATFORM = {"win32": "windows", "linux": "linux", "darwin": "macos"}[sys.platform]
 WHOLE_TYPES = {"int", "int64", "uint64", "unsigned"}
 DECIMAL_TYPES = {"float", "double"}
 # The columns that say where an option applies, such as `E..V.......`
@@ -36,10 +44,11 @@ ENTRY_KEYS = [
     "name",
     "group",
     "reaches",
-    "shared",
+    "option_of",
     "type",
     "default",
     "default_says",
+    "platforms",
     "state",
     "description",
     "reason",
@@ -78,27 +87,34 @@ def section(listing, title):
     return "\n".join(lines[start:end])
 
 
+def is_exact(end):
+    """ffmpeg prints a large end rounded, as `2.68435e+08`. A table leaves
+    such an end out too"""
+    return "e+" not in end
+
+
 def ends(option, number):
     """The table's `min` and `max` of a listed range"""
     low, high = option["range"]
     made = {}
-    if low not in LOWEST:
+    if low not in LOWEST and is_exact(low):
         made["min"] = number(low)
-    if high not in HIGHEST:
+    if high not in HIGHEST and is_exact(high):
         made["max"] = number(high)
     return made
 
 
-def type_of(option, was, shared):
+def type_of(option, was, for_every_encoder):
     """The table's `type` of a listed option. `was` is the entry's type so
     far. Its words are kept, and its kind where ffmpeg's type allows it.
-    A shared entry keeps its own choice among the listed named values"""
+    An entry of an option for every encoder keeps its own choice among
+    the listed named values"""
     words = {value["value"]: value["says"] for value in was.get("values", []) if "says" in value}
     named = [
         {**value, **({"says": words[value["value"]]} if value["value"] in words else {})}
         for value in option["values"]
     ]
-    if shared and "values" in was:
+    if for_every_encoder and "values" in was:
         chosen = {value["value"] for value in was["values"]}
         named = [value for value in named if value["value"] in chosen]
     values = {"values": named} if named else {}
@@ -121,7 +137,8 @@ def type_of(option, was, shared):
 def brought_in_line(entry, option, default):
     """`entry` with the kind, range, named values and default of `option`"""
     made = dict(entry)
-    made["type"] = type_of(option, entry.get("type", {}), entry.get("shared", False))
+    for_every_encoder = entry.get("option_of") == "every_encoder"
+    made["type"] = type_of(option, entry.get("type", {}), for_every_encoder)
     made.pop("default", None)
     if default is not None:
         made["default"] = default
@@ -130,8 +147,8 @@ def brought_in_line(entry, option, default):
 
 
 def encoder_defaults(archive, encoder):
-    """The defaults `encoder` gives ffmpeg's shared options, from its
-    source in the pinned archive"""
+    """The defaults `encoder` gives ffmpeg's options for every encoder,
+    from its source in the pinned archive"""
     defined = re.compile(rf"\bff_{encoder}_encoder\s*=\s*\{{(.*?)^\}};", re.S | re.M)
     with tarfile.open(archive) as tar:
         for member in tar:
@@ -147,17 +164,21 @@ def encoder_defaults(archive, encoder):
     sys.exit(f"{archive} defines no ff_{encoder}_encoder")
 
 
-def bring_in_line(table, own, shared, defaults):
+def bring_in_line(table, own, for_every_encoder, defaults):
     """Changes `table` and returns what changed, a line each"""
     notes = []
     kept = []
     for entry in table["parameters"]:
         name = entry["name"]
-        if entry.get("shared"):
-            if name not in shared:
+        option_of = entry.get("option_of", "encoder")
+        if PLATFORM not in entry.get("platforms", [PLATFORM]) or option_of == "program":
+            kept.append(entry)
+            continue
+        if option_of == "every_encoder":
+            if name not in for_every_encoder:
                 notes.append(f"removed: {name}, which ffmpeg lists for no encoder")
                 continue
-            option = shared[name]
+            option = for_every_encoder[name]
             default = entry.get("default")
             if defaults is not None:
                 default = defaults.get(name, option.get("default"))
@@ -192,7 +213,7 @@ def main():
         command = [str(args.helper), "--run-ffmpeg", "-hide_banner", "-h", *asked]
         return subprocess.run(command, check=True, capture_output=True, text=True).stdout
 
-    shared = listed_options(section(listing("full"), "AVCodecContext AVOptions:"))
+    for_every_encoder = listed_options(section(listing("full"), "AVCodecContext AVOptions:"))
     for path in args.tables:
         encoder = path.stem
         text = listing(f"encoder={encoder}")
@@ -204,7 +225,7 @@ def main():
         own = listed_options(section(text, heading))
         defaults = encoder_defaults(args.source, encoder) if args.source else None
         table = json.loads(path.read_text(encoding="utf-8"))
-        notes = bring_in_line(table, own, shared, defaults)
+        notes = bring_in_line(table, own, for_every_encoder, defaults)
         written = json.dumps(table, indent=2, ensure_ascii=False) + "\n"
         path.write_text(written, encoding="utf-8", newline="\n")
         print(f"{encoder}: {len(notes)} entries differ")

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::table::tests::whole_tables;
-use super::table::{NamedValue, ParameterTable, TableEntry, ValueKind};
+use super::table::{NamedValue, OptionOf, ParameterTable, TableEntry, ValueKind};
 use crate::backends::ffmpeg::platform_gpu_encoders;
 use crate::testing::{ffmpeg, run_tool};
 
@@ -75,16 +75,18 @@ fn named(values: &[NamedValue]) -> Vec<(String, Option<i64>)> {
 }
 
 /// Whether a table's end of a range is the listed one. `limits` are the
-/// words ffmpeg prints for the end the table leaves out
+/// words ffmpeg prints for the end the table leaves out. A table also
+/// leaves out a large end that ffmpeg prints rounded, as `2.68435e+08`
 fn is_listed_end(table: Option<f64>, listed: &str, limits: &[&str]) -> bool {
     match table {
         Some(end) => listed.parse() == Ok(end),
-        None => limits.contains(&listed),
+        None => limits.contains(&listed) || listed.contains("e+"),
     }
 }
 
 /// What differs between an entry's kind of value and a listed option, or
-/// `None`. A shared entry may name fewer values than ffmpeg lists
+/// `None`. An entry of an option for every encoder may name fewer values
+/// than ffmpeg lists
 fn kind_difference(entry: &TableEntry, listed: &ListedOption) -> Option<String> {
     let ffmpeg_type = listed.ffmpeg_type.as_str();
     let whole = ["int", "int64", "uint64", "unsigned"].contains(&ffmpeg_type);
@@ -95,7 +97,7 @@ fn kind_difference(entry: &TableEntry, listed: &ListedOption) -> Option<String> 
     };
     let same_values = |values: &[NamedValue]| {
         let values = named(values);
-        if entry.shared {
+        if entry.option_of == OptionOf::EveryEncoder {
             values.iter().all(|value| listed.values.contains(value))
         } else {
             values == listed.values
@@ -131,8 +133,8 @@ fn ffmpeg_encoder(table: &ParameterTable) -> &'static str {
 }
 
 /// ffmpeg lists the options of an encoder that are the encoder's own. A
-/// whole table of a GPU encoder holds each of them, and nothing else that
-/// is not shared. Each has the listed kind, range, named values and
+/// whole table of a GPU encoder holds each of them, and no other entry of
+/// the encoder's own. Each has the listed kind, range, named values and
 /// default
 #[test]
 fn a_gpu_encoders_table_holds_the_encoders_own_options_as_ffmpeg_lists_them() {
@@ -148,7 +150,8 @@ fn a_gpu_encoders_table_holds_the_encoders_own_options_as_ffmpeg_lists_them() {
         let heading = listing.lines().find(|line| line.ends_with(" AVOptions:"));
         let listed = listed_options(&listing, heading.unwrap()).unwrap();
 
-        let own = (table.parameters.iter()).filter(|entry| !entry.shared);
+        let own = (table.parameters.iter())
+            .filter(|entry| entry.option_of == OptionOf::Encoder && entry.is_on_this_platform());
         let own: BTreeMap<&str, &TableEntry> =
             own.map(|entry| (entry.name.as_str(), entry)).collect();
         let listed_names: Vec<&str> = listed.keys().map(String::as_str).collect();
@@ -163,10 +166,12 @@ fn a_gpu_encoders_table_holds_the_encoders_own_options_as_ffmpeg_lists_them() {
     }
 }
 
-/// A shared entry is one of the options ffmpeg has for every encoder, for
-/// video encoding. No listing says which of them an encoder reads
+/// An entry of an option for every encoder is among the ones ffmpeg lists
+/// for video encoding. No listing says which of them an encoder reads. An
+/// entry of the program's own is among the options the program lists for
+/// one stream, ahead of every codec's
 #[test]
-fn a_shared_entry_is_one_of_ffmpegs_options_for_every_video_encoder() {
+fn an_entry_that_is_not_the_encoders_own_is_an_option_ffmpeg_lists_elsewhere() {
     let tables = linked_gpu_tables();
     if tables.is_empty() {
         return;
@@ -176,8 +181,19 @@ fn a_shared_entry_is_one_of_ffmpegs_options_for_every_video_encoder() {
     let listed = listed_options(&listing, "AVCodecContext AVOptions:").unwrap();
     for table in tables {
         let encoder = ffmpeg_encoder(table);
-        for entry in table.parameters.iter().filter(|entry| entry.shared) {
+        for entry in &table.parameters {
             let name = entry.name.as_str();
+            if entry.option_of == OptionOf::Program {
+                let per_stream = format!("-{name}[:<stream_spec>] ");
+                let of_the_program = (listing.lines())
+                    .take_while(|line| !line.ends_with(" AVOptions:"))
+                    .any(|line| line.starts_with(&per_stream));
+                assert!(of_the_program, "{encoder} {name}");
+            }
+            if entry.option_of != OptionOf::EveryEncoder {
+                continue;
+            }
+
             let option = (listed.get(name))
                 .unwrap_or_else(|| panic!("{encoder} {name}: ffmpeg lists it for every encoder"));
             let encodes_video = option.applies.starts_with('E') && option.applies.contains('V');

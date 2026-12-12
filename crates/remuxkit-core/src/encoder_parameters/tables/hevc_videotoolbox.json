@@ -7,29 +7,164 @@
     {
       "name": "q",
       "reaches": "ffmpeg",
+      "option_of": "program",
       "state": "open"
     },
     {
       "name": "bf",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "0",
       "state": "open"
     },
     {
       "name": "g",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "12",
       "state": "open"
     },
     {
       "name": "allow_sw",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
       "state": "owned",
       "reason": "remuxkit refuses Apple's software encoder"
     },
     {
       "name": "profile",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 1
+          },
+          {
+            "value": "main10",
+            "number": 2
+          },
+          {
+            "value": "main42210",
+            "number": 4
+          },
+          {
+            "value": "rext",
+            "number": 4
+          }
+        ]
+      },
+      "default": "-99",
       "state": "owned",
       "reason": "remuxkit sets the profile from the picture's bit depth"
+    },
+    {
+      "name": "alpha_quality",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 1.0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "constant_bit_rate",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "require_sw",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "realtime",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "frames_before",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "frames_after",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "prio_speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "power_efficient",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "spatial_aq",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_ref_frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
     }
   ]
 }

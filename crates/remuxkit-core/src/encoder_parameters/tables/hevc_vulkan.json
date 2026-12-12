@@ -82,7 +82,7 @@
       "name": "b",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole",
         "min": 0
@@ -95,7 +95,7 @@
       "name": "maxrate",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole",
         "min": 0
@@ -109,7 +109,7 @@
       "name": "bufsize",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole"
       },
@@ -122,7 +122,7 @@
       "name": "qmax",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole",
         "min": -1,
@@ -137,7 +137,7 @@
       "name": "qmin",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole",
         "min": -1,
@@ -152,7 +152,7 @@
       "name": "b_qfactor",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "decimal"
       },
@@ -164,7 +164,7 @@
       "name": "b_qoffset",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "decimal"
       },
@@ -176,7 +176,7 @@
       "name": "i_qfactor",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "decimal"
       },
@@ -188,7 +188,7 @@
       "name": "i_qoffset",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "decimal"
       },
@@ -200,7 +200,7 @@
       "name": "rc_init_occupancy",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole"
       },
@@ -213,7 +213,7 @@
       "name": "global_quality",
       "group": "rate",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole"
       },
@@ -225,7 +225,7 @@
       "name": "g",
       "group": "frames",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole"
       },
@@ -237,7 +237,7 @@
       "name": "bf",
       "group": "frames",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole",
         "min": -1
@@ -274,7 +274,7 @@
       "name": "refs",
       "group": "frames",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole"
       },
@@ -287,7 +287,7 @@
       "name": "flags",
       "group": "frames",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "flags",
         "values": [
@@ -566,7 +566,7 @@
       "name": "aspect",
       "group": "stream",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "program",
       "type": {
         "kind": "text"
       },
@@ -579,7 +579,7 @@
       "name": "color_primaries",
       "group": "colour",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [
@@ -654,7 +654,7 @@
       "name": "color_trc",
       "group": "colour",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [
@@ -781,7 +781,7 @@
       "name": "colorspace",
       "group": "colour",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [
@@ -880,7 +880,7 @@
       "name": "color_range",
       "group": "colour",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [
@@ -927,7 +927,7 @@
       "name": "chroma_sample_location",
       "group": "colour",
       "reaches": "ffmpeg",
-      "shared": true,
+      "option_of": "every_encoder",
       "type": {
         "kind": "choice",
         "values": [

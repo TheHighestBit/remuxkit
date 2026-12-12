@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use super::table::{EntryState, NamedValue, ParameterTable, TableEntry, ValueKind};
+use crate::backends::ffmpeg::Platform;
 use crate::spec::EncoderParameters;
 
 /// How alike a name must be to a name of the table to be offered in its
@@ -58,6 +59,19 @@ fn nearest_name(table: &ParameterTable, name: &str) -> Option<String> {
 }
 
 fn entry_problem(entry: &TableEntry, value: &str) -> Option<ParameterProblem> {
+    if !entry.is_on_this_platform() {
+        let names = (entry.platforms.iter().flatten()).map(|platform| match platform {
+            Platform::Windows => "Windows",
+            Platform::Linux => "Linux",
+            Platform::MacOs => "macOS",
+        });
+        let reason = format!(
+            "ffmpeg has it on {} only",
+            names.collect::<Vec<_>>().join(" and ")
+        );
+        return Some(ParameterProblem::Closed { reason });
+    }
+
     let settable = matches!(entry.state, EntryState::Open | EntryState::FilledIn);
     if !settable {
         let reason = entry.reason.clone().unwrap_or_default();
@@ -258,6 +272,9 @@ mod tests {
                  "type": {"kind": "text"}, "reason": "it writes a file"},
                 {"name": "views", "reaches": "ffmpeg", "state": "absent",
                  "type": {"kind": "whole"}, "reason": "this build has none"},
+                {"name": "pair", "reaches": "ffmpeg", "state": "open", "platforms": ["windows"]},
+                {"name": "lone", "reaches": "ffmpeg", "state": "open",
+                 "platforms": ["linux", "macos"]},
                 {"name": "bare", "reaches": "ffmpeg", "state": "open"}
             ]
         }"#;
@@ -339,6 +356,20 @@ mod tests {
             closed("views", "this build has none"),
         ];
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_parameter_of_another_platforms_ffmpeg_is_closed_here() {
+        let closed = |name: &str, reason: &str| {
+            let reason = reason.to_owned();
+
+            (name.to_owned(), ParameterProblem::Closed { reason })
+        };
+        let elsewhere = match Platform::current() {
+            Platform::Windows => closed("lone", "ffmpeg has it on Linux and macOS only"),
+            Platform::Linux | Platform::MacOs => closed("pair", "ffmpeg has it on Windows only"),
+        };
+        assert_eq!(problems(&[("pair", "1"), ("lone", "1")]), [elsewhere]);
     }
 
     #[test]

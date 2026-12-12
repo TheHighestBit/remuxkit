@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use crate::backends::ffmpeg::Platform;
 use crate::spec::{VideoCodec, VideoEncoder};
 
 /// The parameters of one encoder at the version remuxkit links
@@ -41,10 +42,8 @@ pub struct TableEntry {
     #[serde(default)]
     pub group: Option<String>,
     pub reaches: Reach,
-    /// Whether the parameter is one of ffmpeg's options for every encoder.
-    /// ffmpeg's listing of the encoder's own options leaves those out
     #[serde(default)]
-    pub shared: bool,
+    pub option_of: OptionOf,
     #[serde(default, rename = "type")]
     pub kind: Option<ValueKind>,
     /// The value the encoder takes when a line gives none, as a line
@@ -55,6 +54,10 @@ pub struct TableEntry {
     /// ffmpeg's `-1` often leaves the choice to the driver
     #[serde(default)]
     pub default_says: Option<String>,
+    /// The platforms whose ffmpeg has the parameter. `None` where every
+    /// platform that links the encoder has it
+    #[serde(default)]
+    pub(crate) platforms: Option<Vec<Platform>>,
     pub state: EntryState,
     #[serde(default)]
     pub description: Option<String>,
@@ -62,6 +65,16 @@ pub struct TableEntry {
     /// open entry has none
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+impl TableEntry {
+    /// Whether the ffmpeg of the platform remuxkit runs on has the
+    /// parameter
+    pub fn is_on_this_platform(&self) -> bool {
+        let platforms = self.platforms.as_deref();
+
+        platforms.is_none_or(|platforms| platforms.contains(&Platform::current()))
+    }
 }
 
 /// What the value of a parameter may be
@@ -119,6 +132,24 @@ pub enum Reach {
     Library,
     /// As an ffmpeg option of its own
     Ffmpeg,
+}
+
+/// Whose option a parameter is. It says which of ffmpeg's listings holds
+/// the parameter
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionOf {
+    /// The encoder's own, or its library's
+    #[default]
+    Encoder,
+    /// One that ffmpeg has for every encoder, such as `-g`, and this
+    /// encoder reads. The listing of the encoder's own options leaves it
+    /// out
+    EveryEncoder,
+    /// One of the ffmpeg program itself, such as `-q`. The program reads
+    /// it before any encoder does, and lists neither its kind nor its
+    /// range
+    Program,
 }
 
 /// What a line may do with a parameter

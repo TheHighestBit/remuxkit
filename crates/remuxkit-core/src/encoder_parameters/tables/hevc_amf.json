@@ -7,39 +7,741 @@
     {
       "name": "rc",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "cqp",
+            "number": 0
+          },
+          {
+            "value": "cbr",
+            "number": 3
+          },
+          {
+            "value": "vbr_peak",
+            "number": 2
+          },
+          {
+            "value": "vbr_latency",
+            "number": 1
+          },
+          {
+            "value": "qvbr",
+            "number": 4
+          },
+          {
+            "value": "hqvbr",
+            "number": 5
+          },
+          {
+            "value": "hqcbr",
+            "number": 6
+          }
+        ]
+      },
+      "default": "-1",
       "state": "open"
     },
     {
       "name": "qp_i",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
       "state": "open"
     },
     {
       "name": "qp_p",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
       "state": "open"
     },
     {
       "name": "quality",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "quality",
+            "number": 0
+          },
+          {
+            "value": "balanced",
+            "number": 5
+          },
+          {
+            "value": "speed",
+            "number": 10
+          },
+          {
+            "value": "high_quality",
+            "number": 15
+          }
+        ]
+      },
+      "default": "-1",
       "state": "open"
     },
     {
       "name": "g",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-1",
       "state": "open"
     },
     {
       "name": "level",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "auto",
+            "number": 0
+          },
+          {
+            "value": "1.0",
+            "number": 30
+          },
+          {
+            "value": "2.0",
+            "number": 60
+          },
+          {
+            "value": "2.1",
+            "number": 63
+          },
+          {
+            "value": "3.0",
+            "number": 90
+          },
+          {
+            "value": "3.1",
+            "number": 93
+          },
+          {
+            "value": "4.0",
+            "number": 120
+          },
+          {
+            "value": "4.1",
+            "number": 123
+          },
+          {
+            "value": "5.0",
+            "number": 150
+          },
+          {
+            "value": "5.1",
+            "number": 153
+          },
+          {
+            "value": "5.2",
+            "number": 156
+          },
+          {
+            "value": "6.0",
+            "number": 180
+          },
+          {
+            "value": "6.1",
+            "number": 183
+          },
+          {
+            "value": "6.2",
+            "number": 186
+          }
+        ]
+      },
+      "default": "auto) (from 0 to 186) (default auto",
       "state": "filled_in",
       "reason": "remuxkit gives the level of the encoded picture when the line gives none"
     },
     {
       "name": "profile",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 1
+          },
+          {
+            "value": "main10",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-1",
       "state": "owned",
       "reason": "remuxkit sets the profile from the picture's bit depth"
+    },
+    {
+      "name": "usage",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "transcoding",
+            "number": 0
+          },
+          {
+            "value": "ultralowlatency",
+            "number": 1
+          },
+          {
+            "value": "lowlatency",
+            "number": 2
+          },
+          {
+            "value": "webcam",
+            "number": 3
+          },
+          {
+            "value": "high_quality",
+            "number": 4
+          },
+          {
+            "value": "lowlatency_high_quality",
+            "number": 5
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "bitdepth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "8",
+            "number": 8
+          },
+          {
+            "value": "10",
+            "number": 10
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "profile_tier",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 0
+          },
+          {
+            "value": "high",
+            "number": 1
+          }
+        ]
+      },
+      "default": "main) (from -1 to 1) (default -1",
+      "state": "open"
+    },
+    {
+      "name": "preset",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "quality",
+            "number": 0
+          },
+          {
+            "value": "balanced",
+            "number": 5
+          },
+          {
+            "value": "speed",
+            "number": 10
+          },
+          {
+            "value": "high_quality",
+            "number": 15
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "latency",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "qvbr_quality_level",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "header_insertion_mode",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": 0
+          },
+          {
+            "value": "gop",
+            "number": 1
+          },
+          {
+            "value": "idr",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "async_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 42
+      },
+      "default": "16",
+      "state": "open"
+    },
+    {
+      "name": "high_motion_quality_boost_enable",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "gops_per_idr",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "preencode",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "vbaq",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "enforce_hrd",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "filler_data",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "max_au_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "min_qp_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_qp_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "min_qp_p",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_qp_p",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "skip_frame",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "me_half_pel",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "me_quarter_pel",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "forced_idr",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "qp_stats",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "aud",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "smart_access_video",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "preanalysis",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "pa_activity_type",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "y",
+            "number": 0
+          },
+          {
+            "value": "yuv",
+            "number": 1
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_scene_change_detection_enable",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "pa_scene_change_detection_sensitivity",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "low",
+            "number": 0
+          },
+          {
+            "value": "medium",
+            "number": 1
+          },
+          {
+            "value": "high",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_static_scene_detection_enable",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "pa_static_scene_detection_sensitivity",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "low",
+            "number": 0
+          },
+          {
+            "value": "medium",
+            "number": 1
+          },
+          {
+            "value": "high",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_initial_qp_after_scene_change",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_max_qp_before_force_skip",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_caq_strength",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "low",
+            "number": 0
+          },
+          {
+            "value": "medium",
+            "number": 1
+          },
+          {
+            "value": "high",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_frame_sad_enable",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "pa_ltr_enable",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "pa_lookahead_buffer_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 41
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_paq_mode",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": 0
+          },
+          {
+            "value": "caq",
+            "number": 1
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_taq_mode",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": 0
+          },
+          {
+            "value": "1",
+            "number": 1
+          },
+          {
+            "value": "2",
+            "number": 2
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "pa_high_motion_quality_boost_mode",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": 0
+          },
+          {
+            "value": "auto",
+            "number": 1
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
     }
   ]
 }

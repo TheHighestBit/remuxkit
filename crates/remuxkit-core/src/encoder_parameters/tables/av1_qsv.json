@@ -7,11 +7,231 @@
     {
       "name": "global_quality",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
       "state": "open"
     },
     {
       "name": "g",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "async_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1
+      },
+      "default": "4",
+      "state": "open"
+    },
+    {
+      "name": "preset",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "veryfast",
+            "number": 7
+          },
+          {
+            "value": "faster",
+            "number": 6
+          },
+          {
+            "value": "fast",
+            "number": 5
+          },
+          {
+            "value": "medium",
+            "number": 4
+          },
+          {
+            "value": "slow",
+            "number": 3
+          },
+          {
+            "value": "slower",
+            "number": 2
+          },
+          {
+            "value": "veryslow",
+            "number": 1
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "forced_idr",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "low_power",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "qsv_params",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "b_strategy",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "adaptive_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "adaptive_b",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "extbrc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "low_delay_brc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size_p",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "main",
+            "number": 1
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "open"
+    },
+    {
+      "name": "tile_cols",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 65535
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "tile_rows",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 65535
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "look_ahead_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 100
+      },
+      "default": "0",
       "state": "open"
     }
   ]

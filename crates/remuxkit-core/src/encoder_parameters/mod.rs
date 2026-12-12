@@ -7,5 +7,5 @@ mod table;
 pub use check::{ParameterProblem, parameter_problems};
 pub use line::{LineError, LineProblem, read_line, write_line};
 pub use table::{
-    EntryState, Group, NamedValue, ParameterTable, Reach, TableEntry, ValueKind, table_of,
+    EntryState, Group, NamedValue, OptionOf, ParameterTable, Reach, TableEntry, ValueKind, table_of,
 };

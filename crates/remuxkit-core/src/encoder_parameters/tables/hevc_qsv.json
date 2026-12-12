@@ -7,13 +7,656 @@
     {
       "name": "global_quality",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
       "state": "open"
     },
     {
       "name": "profile",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "main",
+            "number": 1
+          },
+          {
+            "value": "main10",
+            "number": 2
+          },
+          {
+            "value": "mainsp",
+            "number": 3
+          },
+          {
+            "value": "rext",
+            "number": 4
+          },
+          {
+            "value": "scc",
+            "number": 9
+          }
+        ]
+      },
+      "default": "unknown",
       "state": "owned",
       "reason": "remuxkit sets the profile from the picture's bit depth"
+    },
+    {
+      "name": "async_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 1
+      },
+      "default": "4",
+      "state": "open"
+    },
+    {
+      "name": "preset",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "veryfast",
+            "number": 7
+          },
+          {
+            "value": "faster",
+            "number": 6
+          },
+          {
+            "value": "fast",
+            "number": 5
+          },
+          {
+            "value": "medium",
+            "number": 4
+          },
+          {
+            "value": "slow",
+            "number": 3
+          },
+          {
+            "value": "slower",
+            "number": 2
+          },
+          {
+            "value": "veryslow",
+            "number": 1
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "forced_idr",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "low_power",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "qsv_params",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "rdo",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_frame_size_p",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_slice_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "mbbrc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "extbrc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "p_strategy",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 2
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "b_strategy",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "dblk_idc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 2
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "low_delay_brc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "max_qp_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "min_qp_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_qp_p",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "min_qp_p",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "max_qp_b",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "min_qp_b",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 51
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "adaptive_i",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "adaptive_b",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "scenario",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "displayremoting",
+            "number": 1
+          },
+          {
+            "value": "videoconference",
+            "number": 2
+          },
+          {
+            "value": "archive",
+            "number": 3
+          },
+          {
+            "value": "livestreaming",
+            "number": 4
+          },
+          {
+            "value": "cameracapture",
+            "number": 5
+          },
+          {
+            "value": "videosurveillance",
+            "number": 6
+          },
+          {
+            "value": "gamestreaming",
+            "number": 7
+          },
+          {
+            "value": "remotegaming",
+            "number": 8
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "open"
+    },
+    {
+      "name": "avbr_accuracy",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 65535
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "avbr_convergence",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 65535
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "skip_frame",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "no_skip",
+            "number": 0
+          },
+          {
+            "value": "insert_dummy",
+            "number": 1
+          },
+          {
+            "value": "insert_nothing",
+            "number": 2
+          },
+          {
+            "value": "brc_only",
+            "number": 3
+          }
+        ]
+      },
+      "default": "no_skip",
+      "state": "open"
+    },
+    {
+      "name": "dual_gfx",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "off",
+            "number": 0
+          },
+          {
+            "value": "on",
+            "number": 1
+          },
+          {
+            "value": "adaptive",
+            "number": 2
+          }
+        ]
+      },
+      "default": "off",
+      "platforms": [
+        "windows"
+      ],
+      "state": "open"
+    },
+    {
+      "name": "idr_interval",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "begin_only",
+            "number": -1
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "load_plugin",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": 0
+          },
+          {
+            "value": "hevc_sw",
+            "number": 1
+          },
+          {
+            "value": "hevc_hw",
+            "number": 2
+          }
+        ]
+      },
+      "default": "hevc_hw",
+      "state": "open"
+    },
+    {
+      "name": "load_plugins",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "default": "\"\"",
+      "state": "open"
+    },
+    {
+      "name": "look_ahead_depth",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 100
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "tier",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "main",
+            "number": 0
+          },
+          {
+            "value": "high",
+            "number": 256
+          }
+        ]
+      },
+      "default": "high",
+      "state": "open"
+    },
+    {
+      "name": "gpb",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "true",
+      "state": "open"
+    },
+    {
+      "name": "tile_cols",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 65535
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "tile_rows",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 65535
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "recovery_point_sei",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "aud",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "pic_timing_sei",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "true",
+      "state": "open"
+    },
+    {
+      "name": "transform_skip",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "int_ref_type",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": 0
+          },
+          {
+            "value": "vertical",
+            "number": 1
+          },
+          {
+            "value": "horizontal",
+            "number": 2
+          },
+          {
+            "value": "slice",
+            "number": 3
+          }
+        ]
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "int_ref_cycle_size",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 65535
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "int_ref_qp_delta",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -32768,
+        "max": 32767
+      },
+      "default": "-32768",
+      "state": "open"
+    },
+    {
+      "name": "int_ref_cycle_dist",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 32767
+      },
+      "default": "-1",
+      "state": "open"
     }
   ]
 }

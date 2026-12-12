@@ -52,7 +52,8 @@ const PROBE_POLL: Duration = Duration::from_millis(20);
 
 /// A platform remuxkit runs on. Each has its own GPU encoders, and offers
 /// its own codecs on them
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Platform {
     Windows,
     Linux,
