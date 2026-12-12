@@ -1,7 +1,7 @@
 """Lists the parameter names a pinned encoder library's parser takes.
 
 Usage: python ci/encoders/names.py LIBRARY ARCHIVE
-  LIBRARY  x265
+  LIBRARY  x265 or svt-av1, as ci/ffmpeg/pins.txt names it
   ARCHIVE  the library's pinned source archive, as build.sh keeps it in
            ci/ffmpeg/dl
 
@@ -17,9 +17,13 @@ in brackets.
 It leaves out a name the parser can never reach. x265 strips a leading
 `no` before it compares a name, so it never sees its own
 `no-tskip-fast`.
+
+SVT-AV1 keeps most of its names in tables of a name and a field. Two
+names of one field are two spellings of one parameter.
 """
 
 import argparse
+import gzip
 import hashlib
 import re
 import sys
@@ -32,11 +36,13 @@ TABLES = REPO / "crates" / "remuxkit-core" / "src" / "encoder_parameters" / "tab
 
 
 def pin(library):
-    """The version and SHA-256 that pins.txt gives `library`"""
+    """The version and SHA-256 that pins.txt gives `library`, and whether
+    it pins a commit. The hash of a commit's archive is of the tar inside
+    the gzip"""
     for line in PINS.read_text(encoding="utf-8").splitlines():
         fields = line.split()
         if fields[:1] == [library]:
-            return fields[1], fields[-1]
+            return fields[1], fields[-1], fields[2].startswith("git+")
     sys.exit(f"{PINS} pins no {library}")
 
 
@@ -70,7 +76,38 @@ def x265_names(archive):
     return parameters
 
 
-LIBRARIES = {"x265": ("libx265", x265_names)}
+def svt_av1_names(archive):
+    """Each parameter of SVT-AV1's parser: its spellings, and the build
+    setting it needs or `None`"""
+    source = source_file(archive, "/Source/Lib/Globals/enc_settings.c")
+    opening = r"svt_av1_enc_parse_parameter\(EbSvtAv1EncConfiguration\* config_struct,[^)]*\) \{\n#endif"
+    body = re.search(opening + r"(.*?^\})", source, re.S | re.M)[1]
+    compared = re.compile(r'strcmp\(name, "([^"]+)"\)|COLOR(?:_METADATA)?_OPT\("([^"]+)"')
+    row = re.compile(r'\{"([^"]+)", (&config_struct->[\w.]+)\}')
+    settings = []
+    parameters = []
+    by_field = {}
+    for line in body.splitlines():
+        if found := re.match(r"#\s*if(?:def)?\s+(.*)", line):
+            settings.append(found[1].strip())
+        elif re.match(r"#\s*endif", line):
+            settings.pop()
+        setting = settings[-1] if settings else None
+        if found := compared.search(line):
+            parameters.append(([found[1] or found[2]], setting))
+        elif found := row.search(line):
+            name, field = found.groups()
+            if field in by_field:
+                by_field[field].append(name)
+            else:
+                by_field[field] = [name]
+                parameters.append((by_field[field], setting))
+        elif line.lstrip().startswith("};"):
+            by_field = {}
+    return parameters
+
+
+LIBRARIES = {"x265": ("libx265", x265_names), "svt-av1": ("libsvtav1", svt_av1_names)}
 
 
 def main():
@@ -79,8 +116,9 @@ def main():
     parser.add_argument("archive", type=Path)
     args = parser.parse_args()
 
-    version, sha256 = pin(args.library)
-    found = hashlib.sha256(args.archive.read_bytes()).hexdigest()
+    version, sha256, of_a_commit = pin(args.library)
+    archive = args.archive.read_bytes()
+    found = hashlib.sha256(gzip.decompress(archive) if of_a_commit else archive).hexdigest()
     if found != sha256:
         sys.exit(f"{args.archive} is not the pinned {args.library} {version}: its SHA-256 is {found}")
 

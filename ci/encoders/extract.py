@@ -22,10 +22,14 @@ x265 and SVT-AV1 cannot list their own parameters. names.py writes each
 one's names into a listing beside its table. With that listing there,
 this gives the table an entry for each of the library's parameters, with
 its other names. It writes no kind and no default for those: they are
-read from the library's source by hand. A parameter the listing marks
-with a build setting is added as absent. ffmpeg's option of a name the
+read from the library's source by hand. ffmpeg's option of a name the
 library takes too is left out, since the library's parameter is the one
 a line sets.
+
+A parameter the listing marks with a build setting may be missing from
+the linked library. This gives the helper such a name in a run of one
+small frame, and adds the parameter as absent when ffmpeg answers that
+the library does not read it.
 """
 
 import argparse
@@ -197,9 +201,29 @@ def with_spellings(entry, spellings):
     return {**known, **{key: value for key, value in made.items() if key not in known}}
 
 
-def bring_in_line(table, own, for_every_encoder, defaults, library):
+# What ffmpeg prints for a parameter that the linked library lacks. The
+# last is its refusal of an x265 name that starts with `alpha`
+LACKING = [
+    "Unknown option: {name}.",
+    "Error parsing option {name}:",
+    "Alpha encoding was requested through an unsupported option",
+]
+
+
+def is_lacking(helper, encoder, name):
+    """Whether the linked library of `encoder` does not read `name`"""
+    option = {"libx265": "-x265-params", "libsvtav1": "-svtav1-params"}[encoder]
+    source = ["-f", "lavfi", "-i", "testsrc2=s=128x72:r=24", "-frames:v", "1"]
+    command = [str(helper), "--run-ffmpeg", "-hide_banner", "-v", "warning", *source]
+    command += ["-c:v", encoder, option, f"{name}=1", "-f", "null", "-"]
+    answer = subprocess.run(command, capture_output=True, text=True).stderr
+    return any(line.format(name=name) in answer for line in LACKING)
+
+
+def bring_in_line(table, own, for_every_encoder, defaults, library, lacks):
     """Changes `table` and returns what changed, a line each. `library` is
-    the encoder's library's parameters, or `None` for a GPU encoder"""
+    the encoder's library's parameters, or `None` for a GPU encoder.
+    `lacks` says whether the linked library does not read a name"""
     notes = []
     kept = []
     of_the_library = {name: spellings for spellings, _ in library or [] for name in spellings}
@@ -248,7 +272,7 @@ def bring_in_line(table, own, for_every_encoder, defaults, library):
         if spellings[0] in have:
             continue
         entry = {"name": spellings[0], "reaches": "library", "state": "open"}
-        if setting:
+        if setting and lacks(spellings[0]):
             entry["state"] = "absent"
             entry["reason"] = f"the linked {table['library']} is built without it"
         kept.append(with_spellings(entry, spellings))
@@ -282,7 +306,8 @@ def main():
         table = json.loads(path.read_text(encoding="utf-8"))
         names = path.with_name(f"{path.stem}.names.txt")
         library = library_parameters(names) if names.exists() else None
-        notes = bring_in_line(table, own, for_every_encoder, defaults, library)
+        lacks = lambda name: is_lacking(args.helper, encoder, name)
+        notes = bring_in_line(table, own, for_every_encoder, defaults, library, lacks)
         written = json.dumps(table, indent=2, ensure_ascii=False) + "\n"
         path.write_text(written, encoding="utf-8", newline="\n")
         print(f"{encoder}: {len(notes)} entries differ")

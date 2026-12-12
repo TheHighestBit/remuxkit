@@ -7,6 +7,11 @@
     {
       "name": "preset",
       "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": -128,
+        "max": 127
+      },
       "state": "open"
     },
     {
@@ -17,6 +22,11 @@
     {
       "name": "lp",
       "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
       "state": "open"
     },
     {
@@ -30,6 +40,1171 @@
       "reaches": "library",
       "state": "owned",
       "reason": "remuxkit writes the source's light level"
+    },
+    {
+      "name": "svtav1-params",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "dolbyvision",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "keyint",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "tbr",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "mbr",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "cqp",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "rc",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "profile",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "color-format",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "irefresh-type",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "sframe-mode",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "asm",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "pred-struct",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "color-primaries",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "transfer-characteristics",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "matrix-coefficients",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "color-range",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "chroma-sample-position",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "qindex-offsets",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "chroma-qindex-offsets",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "lambda-scale-factors",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "frame-resz-events",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "frame-resz-kf-denoms",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "frame-resz-denoms",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "sframe-posi",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "sframe-qp",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "sframe-qp-offset",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "w",
+      "other_names": [
+        "width"
+      ],
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "h",
+      "other_names": [
+        "height"
+      ],
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "q",
+      "other_names": [
+        "qp"
+      ],
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "film-grain",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hierarchical-levels",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "tier",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "level",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "fps-num",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "60000",
+      "state": "open"
+    },
+    {
+      "name": "fps-denom",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "1000",
+      "state": "open"
+    },
+    {
+      "name": "lookahead",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "scd",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "max-qp",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "63",
+      "state": "open"
+    },
+    {
+      "name": "min-qp",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "minsection-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "maxsection-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "2000",
+      "state": "open"
+    },
+    {
+      "name": "undershoot-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "overshoot-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "mbr-overshoot-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "50",
+      "state": "open"
+    },
+    {
+      "name": "max-intra-bitrate-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "300",
+      "state": "open"
+    },
+    {
+      "name": "max-inter-bitrate-pct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "recode-loop",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open"
+    },
+    {
+      "name": "enable-stat-report",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "scm",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "input-depth",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "10",
+      "state": "open"
+    },
+    {
+      "name": "forced-max-frame-width",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "forced-max-frame-height",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "aq-mode",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "superres-mode",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "state": "open"
+    },
+    {
+      "name": "superres-qthres",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "43",
+      "state": "open"
+    },
+    {
+      "name": "superres-kf-qthres",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "43",
+      "state": "open"
+    },
+    {
+      "name": "superres-denom",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "state": "open"
+    },
+    {
+      "name": "superres-kf-denom",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "state": "open"
+    },
+    {
+      "name": "tune",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "film-grain-denoise",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "noise",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "noise-chroma-from-luma",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-dlf",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "resize-mode",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "state": "open"
+    },
+    {
+      "name": "resize-denom",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "state": "open"
+    },
+    {
+      "name": "resize-kf-denom",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "state": "open"
+    },
+    {
+      "name": "qm-min",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "6",
+      "state": "open"
+    },
+    {
+      "name": "qm-max",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "10",
+      "state": "open"
+    },
+    {
+      "name": "chroma-qm-min",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "8",
+      "state": "open"
+    },
+    {
+      "name": "chroma-qm-max",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "15",
+      "state": "open"
+    },
+    {
+      "name": "use-fixed-qindex-offsets",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "startup-mg-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "variance-boost-strength",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "variance-octile",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "5",
+      "state": "open"
+    },
+    {
+      "name": "variance-boost-curve",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "fast-decode",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "luminance-qp-bias",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-tf",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "tf-strength",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "max-tx-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "64",
+      "state": "open"
+    },
+    {
+      "name": "roi-map-block-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "64",
+      "state": "open"
+    },
+    {
+      "name": "noise-norm-strength",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "kf-tf-strength",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "sharp-tx",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "tx-bias",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "complex-hvs",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "noise-adaptive-filtering",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "cdef-scaling",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 255
+      },
+      "default": "15",
+      "state": "open"
+    },
+    {
+      "name": "buf-initial-sz",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "600",
+      "state": "open"
+    },
+    {
+      "name": "buf-optimal-sz",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "600",
+      "state": "open"
+    },
+    {
+      "name": "buf-sz",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1000",
+      "state": "open"
+    },
+    {
+      "name": "qp-scale-compress-strength",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.0",
+      "state": "open"
+    },
+    {
+      "name": "ac-bias",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.0",
+      "state": "open"
+    },
+    {
+      "name": "key-frame-chroma-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "key-frame-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "luma-y-dc-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "chroma-u-dc-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "chroma-u-ac-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "chroma-v-dc-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "chroma-v-ac-qindex-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "pass",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-cdef",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "enable-restoration",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "enable-mfmv",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "intra-period",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-2",
+      "state": "open"
+    },
+    {
+      "name": "tile-rows",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "tile-columns",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "sframe-dist",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hbd-mds",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "noise-chroma",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "sharpness",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": -128,
+        "max": 127
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "startup-qp-offset",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": -128,
+        "max": 127
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "noise-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": -128,
+        "max": 127
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "enable-qmpsnr",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": -128,
+        "max": 127
+      },
+      "default": "-1",
+      "state": "open"
+    },
+    {
+      "name": "use-q-file",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-overlays",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-force-key-frames",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-qm",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "enable-dg",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "gop-constraint-rc",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "enable-variance-boost",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "lossless",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "avif",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "rtc",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "adaptive-film-grain",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "enable-kf-tf",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "enable-intrabc",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "alt-lambda-factors",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "alt-ssim-tuning",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
     }
   ]
 }

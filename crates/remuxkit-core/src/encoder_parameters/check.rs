@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::table::{EntryState, NamedValue, ParameterTable, Reach, TableEntry, ValueKind};
 use crate::backends::ffmpeg::Platform;
-use crate::spec::EncoderParameters;
+use crate::spec::{EncoderParameters, VideoCodec};
 
 /// How alike a name must be to a name of the table to be offered in its
 /// place, on Jaro-Winkler's scale of 0 to 1
@@ -92,12 +92,12 @@ fn entry_problem(
         return Some(ParameterProblem::NoValue);
     }
 
-    // TODO: SVT-AV1's own reading of a value, with its table
     let kind = entry.kind.as_ref()?;
-    let read_by_x265 = entry.reaches == Reach::Library && table.library == "x265";
-    let taken = match read_by_x265 {
-        true => x265_takes(kind, trimmed),
-        false => ffmpeg_takes(kind, entry.default.as_deref() == Some("auto"), trimmed),
+    let taken = match (entry.reaches, table.codec) {
+        (Reach::Ffmpeg, _) => ffmpeg_takes(kind, entry.default.as_deref() == Some("auto"), trimmed),
+        // x265 compares a switch's words as written, and SVT-AV1 in any case
+        (Reach::Library, VideoCodec::Hevc) => library_takes(kind, trimmed, false),
+        (Reach::Library, VideoCodec::Av1) => library_takes(kind, trimmed, true),
     };
 
     (!taken).then(|| ParameterProblem::Value {
@@ -141,16 +141,24 @@ fn ffmpeg_takes(kind: &ValueKind, takes_auto: bool, trimmed: &str) -> bool {
     }
 }
 
-/// Whether x265 reads `value` as a value of `kind`. ffmpeg hands a
-/// library's parameter over unread, so x265's own reading counts. It has
-/// three words each way for a switch, and no size letters after a number
-fn x265_takes(kind: &ValueKind, value: &str) -> bool {
+/// Whether x265 or SVT-AV1 reads `value` as a value of `kind`. ffmpeg
+/// hands a library's parameter over unread, so the library's own reading
+/// counts. Both have three words each way for a switch, and no size
+/// letters after a number. `words_in_any_case` takes `TRUE` for `true`
+fn library_takes(kind: &ValueKind, value: &str, words_in_any_case: bool) -> bool {
     let numbered = |values: &[NamedValue], number: f64| {
         (values.iter()).any(|named| named.number.map(|n| n as f64) == Some(number))
     };
 
     match kind {
-        ValueKind::Switch => ["1", "true", "yes", "0", "false", "no"].contains(&value),
+        ValueKind::Switch => {
+            let word = match words_in_any_case {
+                true => value.to_ascii_lowercase(),
+                false => value.to_owned(),
+            };
+
+            ["1", "0"].contains(&value) || ["true", "yes", "false", "no"].contains(&word.as_str())
+        }
         ValueKind::Whole { min, max, values } => {
             let (min, max) = (min.map(|end| end as f64), max.map(|end| end as f64));
             let in_range = |number: f64| is_within(number, min, max);
@@ -366,13 +374,14 @@ mod tests {
         }
     }
 
-    /// Whether x265 is given `value` for the parameter `name` of a
-    /// made-up table of its own. `through` reaches it as an ffmpeg option
-    fn x265_takes(name: &str, value: &str) -> bool {
+    /// Whether the CPU encoder of `codec` is given `value` for the
+    /// parameter `name` of a made-up table of its own. `through` reaches
+    /// it as an ffmpeg option
+    fn library_takes(codec: &str, name: &str, value: &str) -> bool {
         let json = r#"{
-            "codec": "hevc",
+            "codec": "CODEC",
             "encoder": "cpu",
-            "library": "x265",
+            "library": "made-up",
             "version": "1",
             "parameters": [
                 {"name": "smooth", "reaches": "library", "state": "open",
@@ -388,7 +397,7 @@ mod tests {
                  "type": {"kind": "whole", "min": 0}}
             ]
         }"#;
-        let table: ParameterTable = serde_json::from_str(json).unwrap();
+        let table: ParameterTable = serde_json::from_str(&json.replace("CODEC", codec)).unwrap();
         let line = EncoderParameters::new(vec![Parameter::new(name, value)]);
 
         match parameter_problems(&table, &line)[..] {
@@ -399,13 +408,20 @@ mod tests {
     }
 
     #[test]
-    fn x265_reads_its_own_parameters_values_in_its_own_way() {
+    fn a_library_reads_its_own_parameters_values_in_its_own_way() {
+        let x265_takes = |name: &str, value: &str| library_takes("hevc", name, value);
+        let svt_av1_takes = |name: &str, value: &str| library_takes("av1", name, value);
+
         for word in ["1", "true", "yes", "0", "false", "no"] {
             assert!(x265_takes("smooth", word), "{word}");
+            assert!(svt_av1_takes("smooth", word), "{word}");
         }
-        for word in ["on", "off", "auto", "TRUE", "y"] {
+        for word in ["on", "off", "auto", "y"] {
             assert!(!x265_takes("smooth", word), "{word}");
+            assert!(!svt_av1_takes("smooth", word), "{word}");
         }
+        assert!(!x265_takes("smooth", "TRUE") && svt_av1_takes("smooth", "TRUE"));
+        assert!(svt_av1_takes("depth", "0x10") && !svt_av1_takes("depth", "3k"));
 
         for number in ["3", "+3", "0x10", "010", " 3 "] {
             assert!(x265_takes("depth", number), "{number}");
