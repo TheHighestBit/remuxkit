@@ -53,4 +53,9 @@ pub(crate) struct Encoding {
     /// fed track at 0, so that the extraction holds each of its frames.
     /// `None` for every other encode
     pub(crate) read_alone: Option<ReadAlone>,
+    /// The line of the encoder's parameters, which the output holds as
+    /// the tag `ENCODER_SETTINGS` of the encoded track. `None` for x265,
+    /// whose stream holds a record of its settings, and for an audio
+    /// encode
+    pub(crate) settings_tag: Option<String>,
 }

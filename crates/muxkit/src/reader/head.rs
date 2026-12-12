@@ -8,7 +8,8 @@ use crate::ebml::{
 };
 use crate::read::DEFAULT_TIMESTAMP_SCALE;
 use crate::tags::{
-    TagEdits, named_tracks, of_tracks, retargeted, simple_tags_of_track, without_targets,
+    TagEdits, named_tracks, of_tracks, retargeted, simple_tags_of_track, without_simple_tags,
+    without_targets,
 };
 use crate::tracks::{write_chapter_child, write_retargeted_chapter_child};
 use crate::{Error, id, webm};
@@ -371,6 +372,22 @@ impl Tags {
     /// TrackUID the output changes
     pub fn retarget_track(&mut self, from: u64, to: u64) -> Result<(), Error> {
         self.data = retargeted(&self.data, from, to)?;
+
+        Ok(())
+    }
+
+    /// Removes each SimpleTag named one of `names` from each Tag that
+    /// names one of the tracks `uids`, for a track whose frames the output
+    /// writes anew: what such a tag says of the old frames, their encoder
+    /// for one, does not hold for the new. A SimpleTag inside another
+    /// stays. A Tag left with no SimpleTag is left out
+    pub fn remove_simple_tags_of_tracks(
+        &mut self,
+        names: &[&str],
+        uids: &[u64],
+    ) -> Result<(), Error> {
+        let uids: HashSet<u64> = uids.iter().copied().collect();
+        self.data = without_simple_tags(&self.data, names, &uids)?;
 
         Ok(())
     }

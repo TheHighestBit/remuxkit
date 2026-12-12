@@ -183,6 +183,7 @@ pub(super) fn encoding(
         ivf_rate: None,
         shown_aspect: None,
         read_alone: None,
+        settings_tag: None,
         run,
     }))
 }

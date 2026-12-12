@@ -307,6 +307,7 @@ pub(super) fn encodings(
                 ivf_rate: ivf_rate(spec, probe, ffmpeg.track),
                 shown_aspect: shown_aspect(spec, probe, ffmpeg.track),
                 read_alone: read_alone(spec, probe, ffmpeg.track),
+                settings_tag: ffmpeg.settings_tag,
             });
         }
     }
@@ -459,6 +460,9 @@ struct FedEncoding {
     decoded: Option<DecodedStream>,
     /// The bytes the zones of the kept encodes' lines take in their entries
     recorded_zones: u64,
+    /// The line of the kept video encode's parameters, for its track's tag
+    /// (`VideoEncode::settings_tag`)
+    settings_tag: Option<String>,
 }
 
 impl FedEncoding {
@@ -524,6 +528,7 @@ fn fed_encodings(
         let recorded_zones = (kept_encodes.iter())
             .map(EncodedTrack::recorded_zones_bytes)
             .sum();
+        let settings_tag = kept_encodes.iter().find_map(EncodedTrack::settings_tag);
         if !kept_tracks.is_empty() {
             outputs.push(EncodeOutput::Stdout {
                 tracks: kept_encodes,
@@ -550,6 +555,7 @@ fn fed_encodings(
             encoder,
             decoded,
             recorded_zones,
+            settings_tag,
         });
     }
 

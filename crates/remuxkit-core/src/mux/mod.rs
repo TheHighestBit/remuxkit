@@ -59,6 +59,7 @@ mod encoded_read_tests;
 mod encoded_tests;
 #[cfg(test)]
 mod encoded_wait_tests;
+mod encoder_tags;
 mod feed;
 mod flac_end_tags;
 #[cfg(test)]

@@ -8,6 +8,7 @@ use std::io::Cursor;
 use std::num::NonZeroU64;
 use std::time::{Duration, UNIX_EPOCH};
 
+use muxkit::testing::simple_tag;
 use muxkit::{
     Attachment, AttachmentData, ChapterUids, Edit, EntryEdits, Head, Language, MatroskaFile, Muxer,
     MuxerOptions, Packet, Tags, TimestampScale, TrackFlag, TrackNumber,
@@ -20,6 +21,8 @@ const TRACK_JOIN_BLOCKS: u32 = 0xE9;
 const TRACK_JOIN_UID: u32 = 0xED;
 const CHAPTER_TRACK: u32 = 0x8F;
 const CHAPTER_TRACK_UID: u32 = 0x89;
+const TAG: u32 = 0x7373;
+const TARGETS: u32 = 0x63C0;
 const TAG_ATTACHMENT_UID: u32 = 0x63C6;
 const TAG_EDITION_UID: u32 = 0x63C9;
 const FLAG_DEFAULT: u32 = 0x88;
@@ -423,6 +426,95 @@ fn a_tag_keeps_the_targets_the_file_still_has() {
             ("of every track".to_owned(), vec![track(0)]),
             ("of two tracks".to_owned(), vec![track(101)]),
             ("of the file".to_owned(), vec![]),
+        ]
+    );
+}
+
+/// The frames of a track may be written anew, as an encode writes them.
+/// What the track's tags say of the old frames under some names then no
+/// longer holds, and those SimpleTags go. A Tag left with none goes whole,
+/// since a Tag holds one or more (RFC 9559, 5.1.8.1.2). A Tag that names
+/// the track beside another loses them too. One of every track, of
+/// another track or of the file keeps its own. The first Tag starts with a
+/// CRC-32, which the oracle holds to its new data
+#[test]
+fn a_track_whose_frames_are_new_loses_the_simple_tags_named_for_it() {
+    let targets = |uids: &[u64]| -> Vec<Element> {
+        let uids = uids.iter().map(|uid| Element::uint(TAG_TRACK_UID, *uid));
+        uids.collect()
+    };
+    let of = |uids: &[u64], simple: &[(&str, &str)]| tag(targets(uids), simple);
+    let checked = Element::Checked(
+        TAG,
+        vec![
+            Element::Master(TARGETS, targets(&[101])),
+            simple_tag("ENCODER", "an old encoder"),
+            simple_tag("COMMENT", "of the video"),
+            simple_tag("ENCODER_SETTINGS", "its settings"),
+        ],
+    );
+    let all = Element::Master(
+        TAGS,
+        vec![
+            checked,
+            of(&[101], &[("ENCODER", "an old encoder")]),
+            of(&[102], &[("ENCODER", "of the audio")]),
+            of(
+                &[101, 102],
+                &[("ENCODER", "of both"), ("COMMENT", "of both")],
+            ),
+            of(&[0], &[("ENCODER", "of every track")]),
+            of(&[], &[("ENCODER", "of the file")]),
+        ],
+    );
+    let mut tags = Tags::from_source(&all.data()).unwrap();
+    let named = ["ENCODER", "ENCODER_SETTINGS"];
+    tags.remove_simple_tags_of_tracks(&named, &[101]).unwrap();
+
+    let source = source_of_three_tracks(false);
+    let reader = MatroskaFile::open(Cursor::new(&source[..])).unwrap();
+    let mut options = MuxerOptions::new("an app 1.0");
+    options.statistics = false;
+    let mut head = Head::new(options);
+    let video = head.add_track(reader.tracks()[0].clone()).unwrap();
+    let audio = head.add_track(reader.tracks()[1].clone()).unwrap();
+    head.add_tags(&tags);
+    let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
+    for (track, data) in [(video, &b"video"[..]), (audio, b"audio")] {
+        let mut frame = Packet::new(Duration::ZERO, data);
+        frame.keyframe = true;
+        muxer.write(track, &frame).unwrap();
+    }
+    let file = muxer.finish().unwrap().output.into_inner();
+
+    let document = valid(&file);
+    // the tracks a Tag names, and the name and the string of each of its
+    // SimpleTags
+    type Read = (Vec<u64>, Vec<(String, String)>);
+    let mut left: Vec<Read> = Vec::new();
+    for tag in document.first("Tags").unwrap().all("Tag") {
+        let targets = tag.child("Targets").unwrap().children.iter();
+        let uids = targets.filter(|target| target.name() == "TagTrackUID");
+        let simple = tag.all("SimpleTag").map(|simple| {
+            let name = simple.text_of("TagName", &file).unwrap();
+            (name, simple.text_of("TagString", &file).unwrap())
+        });
+        left.push((uids.map(|uid| uid.uint(&file)).collect(), simple.collect()));
+    }
+    let tag = |uids: &[u64], simple: &[(&str, &str)]| {
+        let simple = simple
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        (uids.to_vec(), simple.collect::<Vec<_>>())
+    };
+    assert_eq!(
+        left,
+        [
+            tag(&[101], &[("COMMENT", "of the video")]),
+            tag(&[102], &[("ENCODER", "of the audio")]),
+            tag(&[101, 102], &[("COMMENT", "of both")]),
+            tag(&[0], &[("ENCODER", "of every track")]),
+            tag(&[], &[("ENCODER", "of the file")]),
         ]
     );
 }

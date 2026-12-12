@@ -4,7 +4,8 @@ use std::time::{Duration, SystemTime};
 use super::Error;
 use super::chapters::ChapterUids;
 use super::ebml::{
-    Child, Header, children, crc_32_holds, read_uint, rebuild, write_master, write_uint,
+    Child, Header, children, crc_32_holds, first_child, read_uint, rebuild, write_master,
+    write_uint,
 };
 use super::id::{self, Id};
 
@@ -359,6 +360,65 @@ pub(super) fn of_tracks(tags: &[u8], uids: &HashSet<u64>) -> Result<Vec<u8>, Err
             false => {
                 write_tag_with_targets(&mut out, &tag, &|id, uid| goes(id, uid).then_some(uid))?
             }
+        }
+    }
+
+    Ok(out)
+}
+
+/// `tags`, Tag elements one after another, without each SimpleTag named
+/// one of `names` that a Tag naming one of the tracks `uids` holds itself.
+/// A SimpleTag inside another stays. A Tag left with no SimpleTag is left
+/// out, since a Tag holds one or more (RFC 9559, 5.1.8.1.2). A CRC-32
+/// that a changed Tag starts with is counted again. Every other Tag goes
+/// out byte for byte
+pub(super) fn without_simple_tags(
+    tags: &[u8],
+    names: &[&str],
+    uids: &HashSet<u64>,
+) -> Result<Vec<u8>, Error> {
+    let goes = |field: &Child| -> Result<bool, Error> {
+        if field.header.id != id::SIMPLE_TAG {
+            return Ok(false);
+        }
+
+        let name = first_child(field.data, id::TAG_NAME)?;
+        // a string ends at its first NUL (RFC 8794, 7.4)
+        let name = name.map(|name| {
+            name.data
+                .split(|byte| *byte == 0)
+                .next()
+                .unwrap_or_default()
+        });
+
+        Ok(name.is_some_and(|name| names.iter().any(|named| named.as_bytes() == name)))
+    };
+
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in children(tags)? {
+        let of_a_track = |(id, uid): &(Id, u64)| *id == id::TAG_TRACK_UID && uids.contains(uid);
+        if tag.header.id != id::TAG || !target_uids(tag.data)?.iter().any(of_a_track) {
+            out.extend_from_slice(tag.bytes);
+            continue;
+        }
+
+        let (mut gone, mut left) = (0, 0);
+        for field in children(tag.data)? {
+            match (field.header.id == id::SIMPLE_TAG, goes(&field)?) {
+                (_, true) => gone += 1,
+                (true, false) => left += 1,
+                (false, false) => {}
+            }
+        }
+        match (gone, left) {
+            (0, _) => out.extend_from_slice(tag.bytes),
+            (_, 0) => {}
+            _ => rebuild(&mut out, tag.header, tag.data, |out, field| {
+                if !goes(&field)? {
+                    out.extend_from_slice(field.bytes);
+                }
+                Ok(())
+            })?,
         }
     }
 

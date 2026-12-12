@@ -145,6 +145,7 @@ pub(super) fn baking(
         static_hdr10: bake.hdr10(),
         ivf_rate,
         shown_aspect: encode.and_then(|encode| shown_aspect_of_encode(video, &encode)),
+        settings_tag: bake.settings_tag(),
     })
 }
 

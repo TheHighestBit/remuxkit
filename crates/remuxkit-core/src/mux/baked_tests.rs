@@ -88,6 +88,7 @@ pub(super) fn baking(source: usize, number: u64, path: &Path, stream: BakedStrea
         static_hdr10: Hdr10Info::default(),
         ivf_rate: None,
         shown_aspect: None,
+        settings_tag: None,
     }
 }
 

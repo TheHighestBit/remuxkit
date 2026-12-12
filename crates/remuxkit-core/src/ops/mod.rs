@@ -34,6 +34,8 @@ mod edit_in_place;
 mod edit_in_place_tests;
 pub(crate) mod encode;
 #[cfg(test)]
+mod encoder_settings_tag_tests;
+#[cfg(test)]
 mod expert_encode_tests;
 pub mod extract;
 #[cfg(test)]

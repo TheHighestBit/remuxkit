@@ -216,6 +216,7 @@ pub(super) fn encoded_job(
         ivf_rate: None,
         shown_aspect: None,
         read_alone: None,
+        settings_tag: None,
         run,
     };
     let plain = plain_job(file, number, output);

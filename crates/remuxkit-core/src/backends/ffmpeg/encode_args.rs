@@ -144,6 +144,15 @@ impl<'a> EncodedTrack<'a> {
         zones.max().unwrap_or(0) * RECORDED_ZONE_BYTES
     }
 
+    /// The line the tag `ENCODER_SETTINGS` of the encoded track holds
+    /// (`VideoEncode::settings_tag`). `None` for an audio encode
+    pub(crate) fn settings_tag(&self) -> Option<String> {
+        match self {
+            EncodedTrack::Video { encode, .. } => encode.settings_tag(),
+            EncodedTrack::Audio { .. } => None,
+        }
+    }
+
     /// The encoder of a video encode. `None` for an audio encode
     pub(crate) fn video_encoder(&self) -> Option<CodecEncoder> {
         match self {

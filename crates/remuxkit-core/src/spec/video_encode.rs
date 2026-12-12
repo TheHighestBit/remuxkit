@@ -2,6 +2,7 @@ use std::ops::RangeInclusive;
 
 use super::{EncoderParameters, FelUse, VideoIntents, starting_parameters};
 use crate::backends::ffmpeg::Platform;
+use crate::encoder_parameters::{table_of, write_line};
 use crate::probe::{ContainerInfo, TrackCommon, VideoTrack};
 
 /// The track encoded anew by ffmpeg
@@ -137,6 +138,21 @@ impl VideoEncode {
             } => starting_parameters(self.codec, self.encoder, *quality, *preset, *parallelism),
             EncoderSettings::Expert(parameters) => parameters.clone(),
         }
+    }
+
+    /// The encode's parameters as a line of its encoder, for the tag
+    /// `ENCODER_SETTINGS` of the encoded track. `None` for x265, whose
+    /// stream holds a record of its settings, and for an encode that
+    /// gives its encoder no parameter
+    pub(crate) fn settings_tag(&self) -> Option<String> {
+        if (self.encoder, self.codec) == (VideoEncoder::Cpu, VideoCodec::Hevc) {
+            return None;
+        }
+
+        let table = table_of(self.codec, self.encoder)?;
+        let line = write_line(table, &self.parameters());
+
+        (!line.is_empty()).then_some(line)
     }
 
     /// The encoder of the encode, with the codec it encodes into
@@ -794,6 +810,33 @@ mod tests {
             scale,
             fel: None,
         }
+    }
+
+    /// x265 writes a record of its settings into its stream
+    #[test]
+    fn an_encodes_settings_tag_is_the_line_of_its_parameters_and_x265_has_none() {
+        use crate::testing::{expert_encode, nvenc_encode, svt_av1_encode, x265_encode};
+
+        let tag = |encode: &VideoEncode| encode.settings_tag();
+        assert_eq!(
+            tag(&svt_av1_encode()).as_deref(),
+            Some("--preset 4 --crf 25")
+        );
+        assert_eq!(
+            tag(&nvenc_encode()).as_deref(),
+            Some("-tune hq -rc vbr -cq 22 -b 0 -preset p7")
+        );
+        let line = [("cq", "20"), ("spatial-aq", "1"), ("g", "240")];
+        assert_eq!(
+            tag(&expert_encode(&nvenc_encode(), &line)).as_deref(),
+            Some("-cq 20 -spatial-aq 1 -g 240")
+        );
+        // an encoder at its defaults is given nothing
+        assert_eq!(tag(&expert_encode(&svt_av1_encode(), &[])), None);
+
+        assert_eq!(tag(&x265_encode()), None);
+        let line = [("preset", "slow"), ("crf", "18")];
+        assert_eq!(tag(&expert_encode(&x265_encode(), &line)), None);
     }
 
     #[test]

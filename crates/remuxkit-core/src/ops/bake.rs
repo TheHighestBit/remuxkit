@@ -91,6 +91,12 @@ impl Baked {
         baked_hdr10(&self.video, self.written_level6)
     }
 
+    /// The line the tag `ENCODER_SETTINGS` of the baked track holds
+    /// (`VideoEncode::settings_tag`)
+    pub(crate) fn settings_tag(&self) -> Option<String> {
+        self.encode.settings_tag()
+    }
+
     /// The bake's encode as the trial of its parameters opens it. `track`
     /// is the baked track
     pub(crate) fn tried(&self, track: TrackRef) -> TriedEncode {

@@ -65,4 +65,8 @@ pub(crate) struct Baking {
     /// `pasp` only where `tkhd` states none. `None` where the picture's own
     /// pixels give its shape
     pub(crate) shown_aspect: Option<(u64, u64)>,
+    /// The line of the encoder's parameters, which the output holds as
+    /// the tag `ENCODER_SETTINGS` of the baked track. `None` for x265,
+    /// whose stream holds a record of its settings
+    pub(crate) settings_tag: Option<String>,
 }

@@ -233,6 +233,16 @@ impl Mux {
         }
     }
 
+    /// The line the output holds as the tag `ENCODER_SETTINGS` of `track`,
+    /// where the track is an encode's or a bake's and has one
+    pub(super) fn settings_tag(&self, track: &MuxedTrack) -> Option<&str> {
+        match self.sources.get(track.source) {
+            Some(Source::Encoded(encoding)) => encoding.settings_tag.as_deref(),
+            Some(Source::Baked(baking)) => baking.settings_tag.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether `track` is read from the file at `source`, as it is or
     /// through an encode or a bake of a track of that file
     pub(super) fn takes_from(&self, track: &MuxedTrack, source: usize) -> bool {

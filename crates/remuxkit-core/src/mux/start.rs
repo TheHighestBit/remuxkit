@@ -11,6 +11,7 @@ use muxkit::{
 };
 
 use super::attachments::attachments;
+use super::encoder_tags::{OF_THE_ENCODER, settings_tag};
 use super::feed::fed_entry;
 use super::mp4;
 use super::piped::PipedFile;
@@ -464,6 +465,13 @@ pub(super) fn start<'a, 'w, 'p>(
         let changed = named.iter().filter(|(named, given)| named != given);
         changed.copied().collect()
     };
+    // the tracks whose frames an encode or a bake wrote, by the UIDs the
+    // output gives them
+    let encoded = job
+        .tracks
+        .iter()
+        .filter(|track| job.made_of(track.source).is_some());
+    let encoded: Vec<u64> = encoded.map(|track| track.uid).collect();
     // chapters that do not read whole are left out, and so is each tag
     // that does not, as the reader leaves out what it cannot read beside
     // the clusters
@@ -546,6 +554,7 @@ pub(super) fn start<'a, 'w, 'p>(
             for (from, to) in changed(&named) {
                 tag.retarget_track(from, to)?;
             }
+            tag.remove_simple_tags_of_tracks(&OF_THE_ENCODER, &encoded)?;
             if job.webm {
                 tag.retain_webm_elements()?;
             }
@@ -568,6 +577,7 @@ pub(super) fn start<'a, 'w, 'p>(
                 for (from, to) in changed(&named) {
                     of_tracks.retarget_track(from, to)?;
                 }
+                of_tracks.remove_simple_tags_of_tracks(&OF_THE_ENCODER, &encoded)?;
                 if job.webm {
                     of_tracks.retain_webm_elements()?;
                 }
@@ -584,6 +594,12 @@ pub(super) fn start<'a, 'w, 'p>(
                     ));
                 }
             }
+        }
+    }
+
+    for track in &job.tracks {
+        if let Some(settings) = job.settings_tag(track) {
+            head.add_tags(&settings_tag(track.uid, settings)?);
         }
     }
 
