@@ -94,6 +94,8 @@ pub(super) struct EncodedRead<'w> {
     mappings: Vec<BlockAdditionMapping>,
     /// The aspect the plan shows an encoded picture at
     shown_aspect: Option<(u64, u64)>,
+    /// The bytes the zones of an x265 line take in each entry
+    recorded_zones: u64,
     patch: Option<GpuStreamPatchInTheMux>,
     /// The packets that are back from ffmpeg, in its order, each with its
     /// track's number in ffmpeg's stream
@@ -153,6 +155,7 @@ impl<'w> EncodedRead<'w> {
             outputs: outputs_of(job, source, &encoding.derived),
             mappings,
             shown_aspect: encoding.shown_aspect,
+            recorded_zones: encoding.recorded_zones,
             patch: patch.map(|(patch, encoder)| GpuStreamPatchInTheMux::new(patch, encoder.codec)),
             ready: VecDeque::new(),
             given: PacketBuf::default(),
@@ -181,16 +184,17 @@ impl<'w> EncodedRead<'w> {
     /// The bytes the head keeps for the entry of each track the encode
     /// writes, by its place among the output's tracks. `picture` says
     /// whether the fed track is a picture: ffmpeg's entries of x265 tracks
-    /// take 2.6 to 2.9 KB, and of audio tracks 70 to 113 bytes. What the
-    /// entry takes of `fed`, the fed track's entry, the plan's edits and
-    /// the carry's mappings take their own bytes on top
-    /// (`bytes_beside_the_encode`)
+    /// take 2.6 to 2.9 KB, and of audio tracks 70 to 113 bytes. The zones
+    /// of an x265 line take their own bytes on top. So do what the entry
+    /// takes of `fed`, the fed track's entry, the plan's edits and the
+    /// carry's mappings (`bytes_beside_the_encode`)
     pub(super) fn rooms(
         &self,
         picture: bool,
         fed: &TrackEntry,
     ) -> Result<Vec<(usize, u64)>, MuxError> {
         let base: u64 = if picture { 8 * 1024 } else { 1024 };
+        let base = base + self.recorded_zones;
         let rooms = self.outputs.iter().map(|output| {
             let beside = bytes_beside_the_encode(fed, &output.edits, &self.mappings)?;
 

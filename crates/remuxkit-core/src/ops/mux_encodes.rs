@@ -303,6 +303,7 @@ pub(super) fn encodings(
                 carry,
                 gpu_stream_patch: ffmpeg.gpu_stream_patch,
                 run: ffmpeg.encode_run(),
+                recorded_zones: ffmpeg.recorded_zones,
                 ivf_rate: ivf_rate(spec, probe, ffmpeg.track),
                 shown_aspect: shown_aspect(spec, probe, ffmpeg.track),
                 read_alone: read_alone(spec, probe, ffmpeg.track),
@@ -456,6 +457,8 @@ struct FedEncoding {
     /// The fed track's stream, which a video encode decodes. `None` for an
     /// audio track
     decoded: Option<DecodedStream>,
+    /// The bytes the zones of the kept encodes' lines take in their entries
+    recorded_zones: u64,
 }
 
 impl FedEncoding {
@@ -518,6 +521,9 @@ fn fed_encodings(
             .map(|(track, made)| (*track, reading_the_feed(made)))
             .unzip();
         let rewrap = stdout_rewrap_args(&kept_encodes);
+        let recorded_zones = (kept_encodes.iter())
+            .map(EncodedTrack::recorded_zones_bytes)
+            .sum();
         if !kept_tracks.is_empty() {
             outputs.push(EncodeOutput::Stdout {
                 tracks: kept_encodes,
@@ -543,6 +549,7 @@ fn fed_encodings(
                 .map(|&(_, patch)| patch),
             encoder,
             decoded,
+            recorded_zones,
         });
     }
 

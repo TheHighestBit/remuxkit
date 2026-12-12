@@ -179,6 +179,7 @@ pub(super) fn encoding(
         derived: Vec::new(),
         carry: None,
         gpu_stream_patch: None,
+        recorded_zones: 0,
         ivf_rate: None,
         shown_aspect: None,
         read_alone: None,

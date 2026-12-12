@@ -212,6 +212,7 @@ pub(super) fn encoded_job(
         derived: Vec::new(),
         carry,
         gpu_stream_patch: None,
+        recorded_zones: 0,
         ivf_rate: None,
         shown_aspect: None,
         read_alone: None,

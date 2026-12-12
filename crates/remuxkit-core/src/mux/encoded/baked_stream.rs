@@ -45,6 +45,7 @@ impl<'w> EncodedRead<'w> {
             outputs: outputs_of(job, source, &[]),
             mappings,
             shown_aspect: baking.shown_aspect,
+            recorded_zones: 0,
             patch: (baking.gpu_stream_patch).map(|patch| GpuStreamPatchInTheMux::new(patch, codec)),
             ready: VecDeque::new(),
             given: PacketBuf::default(),

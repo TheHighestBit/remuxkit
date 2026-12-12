@@ -31,6 +31,9 @@ pub(crate) struct Encoding {
     pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
     /// The ffmpeg fed the track
     pub(crate) run: EncodeRun,
+    /// The bytes the zones of an x265 line take in the entry of each track
+    /// the encode writes. The head keeps them on top of an entry's room
+    pub(crate) recorded_zones: u64,
     /// The frame rate the fed track declares, a numerator and a
     /// denominator, for the tap of a kept AV1 encode. The tap's IVF file
     /// takes the rate that fits its frames' times, this one first, as the

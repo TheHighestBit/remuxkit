@@ -14,8 +14,14 @@ use crate::probe::{
 };
 use crate::spec::{
     AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
+    VideoEncoder,
 };
 use crate::static_hdr10::{MasteringDisplay, StaticHdr10};
+
+/// The most bytes one zone of a line takes in x265's record of its
+/// settings: ` zones: start-frame=0 end-frame=9 bitrate-factor=0.900000`,
+/// with each number at its longest
+const RECORDED_ZONE_BYTES: u64 = 128;
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
 /// `-chroma_sample_location` take the same names. A siting's index here is
@@ -114,6 +120,25 @@ impl<'a> EncodedTrack<'a> {
             EncodedTrack::Audio { encode, .. } => Encode::Audio(encode),
             EncodedTrack::Video { ref encode, .. } => Encode::Video(encode.clone()),
         }
+    }
+
+    /// The bytes the zones of the encode's line take in the track's entry.
+    /// x265 writes a record of its settings into the entry, and each zone
+    /// of the line is in it. 0 for an encode by another encoder
+    pub(crate) fn recorded_zones_bytes(&self) -> u64 {
+        let EncodedTrack::Video { encode, .. } = self else {
+            return 0;
+        };
+        if (encode.encoder, encode.codec) != (VideoEncoder::Cpu, VideoCodec::Hevc) {
+            return 0;
+        }
+
+        let parameters = encode.parameters();
+        let zones = (parameters.iter())
+            .filter(|parameter| parameter.name == "zones")
+            .map(|parameter| parameter.value.split('/').count() as u64);
+
+        zones.max().unwrap_or(0) * RECORDED_ZONE_BYTES
     }
 
     /// The encoder of a video encode. `None` for an audio encode
