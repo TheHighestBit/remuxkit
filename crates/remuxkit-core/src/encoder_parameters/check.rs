@@ -94,8 +94,7 @@ fn entry_problem(
 
     let kind = entry.kind.as_ref()?;
     let taken = match (entry.reaches, table.codec) {
-        (Reach::Ffmpeg, _) => ffmpeg_takes(kind, entry.default.as_deref() == Some("auto"), trimmed),
-        // x265 compares a switch's words as written, and SVT-AV1 in any case
+        (Reach::Ffmpeg, _) => ffmpeg_takes(kind, entry.default.as_deref() == Some("auto"), value),
         (Reach::Library, VideoCodec::Hevc) => library_takes(kind, trimmed, false),
         (Reach::Library, VideoCodec::Av1) => library_takes(kind, trimmed, true),
     };
@@ -107,10 +106,12 @@ fn entry_problem(
 }
 
 /// Whether ffmpeg reads `value` as a value of `kind`. `takes_auto` says
-/// that a switch has an `auto` setting
-fn ffmpeg_takes(kind: &ValueKind, takes_auto: bool, trimmed: &str) -> bool {
+/// that a switch has an `auto` setting. ffmpeg drops the spaces around a
+/// number or a name, and reads a switch's word with them
+fn ffmpeg_takes(kind: &ValueKind, takes_auto: bool, value: &str) -> bool {
+    let trimmed = value.trim();
     match kind {
-        ValueKind::Switch => is_switch_value(trimmed, takes_auto),
+        ValueKind::Switch => is_switch_value(value, takes_auto),
         ValueKind::Whole { min, max, values } => {
             let in_range = |number: f64| {
                 let (min, max) = (min.map(|end| end as f64), max.map(|end| end as f64));
@@ -144,15 +145,17 @@ fn ffmpeg_takes(kind: &ValueKind, takes_auto: bool, trimmed: &str) -> bool {
 /// Whether x265 or SVT-AV1 reads `value` as a value of `kind`. ffmpeg
 /// hands a library's parameter over unread, so the library's own reading
 /// counts. Both have three words each way for a switch, and no size
-/// letters after a number. `words_in_any_case` takes `TRUE` for `true`
-fn library_takes(kind: &ValueKind, value: &str, words_in_any_case: bool) -> bool {
+/// letters after a number. `svt_av1` says which of the two reads.
+/// SVT-AV1 takes a switch's words in any case, as `TRUE`. It compares
+/// the number of a named value as text, so `01` is no `1`
+fn library_takes(kind: &ValueKind, value: &str, svt_av1: bool) -> bool {
     let numbered = |values: &[NamedValue], number: f64| {
         (values.iter()).any(|named| named.number.map(|n| n as f64) == Some(number))
     };
 
     match kind {
         ValueKind::Switch => {
-            let word = match words_in_any_case {
+            let word = match svt_av1 {
                 true => value.to_ascii_lowercase(),
                 false => value.to_owned(),
             };
@@ -171,7 +174,9 @@ fn library_takes(kind: &ValueKind, value: &str, words_in_any_case: bool) -> bool
             number.is_some_and(|number| is_within(number, *min, *max))
         }
         ValueKind::Choice { values } => {
-            let by_number = c_whole_number(value).is_some_and(|number| numbered(values, number));
+            let as_written = |number: f64| !svt_av1 || number.to_string() == value;
+            let by_number = c_whole_number(value)
+                .is_some_and(|number| numbered(values, number) && as_written(number));
 
             is_named(values, value) || by_number
         }
@@ -243,25 +248,23 @@ fn number(text: &str) -> Option<f64> {
 }
 
 /// Whether ffmpeg reads `value` as a switch's. `auto` leaves the choice to
-/// the encoder, where the switch has such a setting
+/// the encoder, where the switch has such a setting. ffmpeg reads the
+/// other words in any case, and `auto` as written
 fn is_switch_value(value: &str, takes_auto: bool) -> bool {
     const WORDS: [&str; 14] = [
         "1", "true", "y", "yes", "enable", "enabled", "on", "0", "false", "n", "no", "disable",
         "disabled", "off",
     ];
-    let value = value.to_ascii_lowercase();
+    let word = value.to_ascii_lowercase();
 
-    WORDS.contains(&value.as_str()) || (takes_auto && value == "auto")
+    WORDS.contains(&word.as_str()) || (takes_auto && value == "auto")
 }
 
 /// Whether `value` joins names of `values` as ffmpeg reads flags: each
-/// after a `+` or a `-`, which the first may lack. A whole number sets the
-/// flags by their bits
+/// after a `+` or a `-`, which the first may lack. ffmpeg takes a whole
+/// number too, which sets the flags by their bits. That is refused, since
+/// it sets a flag the table leaves out as well
 fn is_flags_value(values: &[NamedValue], value: &str) -> bool {
-    if value.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-
     let names = value.strip_prefix(['+', '-']).unwrap_or(value);
 
     names.split(['+', '-']).all(|name| is_named(values, name))
@@ -439,6 +442,8 @@ mod tests {
 
         assert!(x265_takes("search", "hex") && x265_takes("search", "1"));
         assert!(!x265_takes("search", "star") && !x265_takes("search", "2"));
+        assert!(x265_takes("search", "01") && x265_takes("search", "0x1"));
+        assert!(svt_av1_takes("search", "1") && !svt_av1_takes("search", "01"));
 
         // ffmpeg reads an option of its own, whatever the library is
         assert!(x265_takes("through", "5M"));
@@ -582,12 +587,14 @@ mod tests {
 
     #[test]
     fn flags_join_the_tables_names_with_a_sign_before_each() {
-        for value in ["one", "+one", "-one", "one+two", "+one-two", "0", "3"] {
+        for value in ["one", "+one", "-one", "one+two", "+one-two"] {
             assert!(takes("parts", value), "{value}");
         }
         for value in ["three", "one+three", "one,two", "+", "one+", "one two"] {
             assert!(!takes("parts", value), "{value}");
         }
+        // a number sets by their bits the flags the table leaves out too
+        assert!(!takes("parts", "0") && !takes("parts", "3"));
     }
 
     #[test]
@@ -597,10 +604,11 @@ mod tests {
         ] {
             assert!(takes("fast", value), "{value}");
         }
-        for value in ["2", "auto", "-1", "maybe"] {
+        for value in ["2", "auto", "-1", "maybe", "1 ", " on"] {
             assert!(!takes("fast", value), "{value}");
         }
         assert!(takes("smart", "auto") && takes("smart", "1"));
+        assert!(!takes("smart", "AUTO") && !takes("smart", "Auto"));
     }
 
     #[test]

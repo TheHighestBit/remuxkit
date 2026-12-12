@@ -65,6 +65,7 @@ ENTRY_KEYS = [
     "default_says",
     "default_by_preset",
     "example",
+    "off",
     "platforms",
     "state",
     "description",

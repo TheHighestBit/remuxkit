@@ -54,6 +54,16 @@ const LIBRARY_OPTIONS: [&str; 2] = ["x265-params", "svtav1-params"];
 struct Token {
     text: String,
     at: usize,
+    /// Whether quotes held a part of it
+    quoted: bool,
+}
+
+impl Token {
+    /// Whether the part is the `/` that stands between two of the
+    /// settings x265 records
+    fn is_bar(&self) -> bool {
+        self.text == "/" && !self.quoted
+    }
 }
 
 /// The parts of `text` between its spaces and line breaks. A part in
@@ -72,9 +82,13 @@ fn tokens(text: &str) -> Result<Vec<Token>, LineError> {
                 let token = current.get_or_insert_with(|| Token {
                     text: String::new(),
                     at,
+                    quoted: false,
                 });
                 match c {
-                    '\'' | '"' => quote = Some((c, at)),
+                    '\'' | '"' => {
+                        quote = Some((c, at));
+                        token.quoted = true;
+                    }
                     _ => token.text.push(c),
                 }
             }
@@ -122,26 +136,42 @@ fn is_switch(table: &ParameterTable, name: &str) -> Option<bool> {
     Some(matches!(entry.kind, Some(ValueKind::Switch)))
 }
 
-/// The switch that the name `no-NAME` turns off. `None` when the table
-/// holds `name` itself, or holds `NAME` as something other than a switch
+/// The parameter that the name `no-NAME` turns off. `None` when the table
+/// holds `name` itself. `None` too when it holds `NAME` as something
+/// other than a switch, without a value that turns it off
 fn turned_off<'a>(table: &ParameterTable, name: &'a str) -> Option<&'a str> {
     let positive = name.strip_prefix("no-")?;
-    let own_name = table.entry(name).is_some();
+    if table.entry(name).is_some() {
+        return None;
+    }
 
-    (!own_name && is_switch(table, positive) != Some(false)).then_some(positive)
+    let turns_off = match table.entry(positive) {
+        Some(entry) => matches!(entry.kind, Some(ValueKind::Switch)) || entry.off.is_some(),
+        None => true,
+    };
+
+    turns_off.then_some(positive)
 }
 
 /// The parameter of a `name` with a value or without one, as a library
 /// reads it. A bare name turns a switch on. `no-NAME` turns `NAME` off,
-/// and with a value it turns `NAME` to the opposite of the value
+/// and with a value it turns a switch to the opposite of the value. A
+/// parameter that is no switch is turned off by the value its entry
+/// gives. A `no-NAME=0` names no value for one, and is left as written
 fn library_parameter(table: &ParameterTable, name: &str, value: Option<&str>) -> Parameter {
+    let as_written = || Parameter::new(name, value.unwrap_or("1"));
     let Some(positive) = turned_off(table, name) else {
-        return Parameter::new(name, value.unwrap_or("1"));
+        return as_written();
     };
 
     let on = ["0", "false", "no"].contains(&value.unwrap_or("1"));
+    let off = (table.entry(positive)).and_then(|entry| entry.off.as_deref());
 
-    Parameter::new(positive, if on { "1" } else { "0" })
+    match (off, on) {
+        (Some(off), false) => Parameter::new(positive, off),
+        (Some(_), true) => as_written(),
+        (None, _) => Parameter::new(positive, if on { "1" } else { "0" }),
+    }
 }
 
 /// Reads `text` as the parameters of a line for the encoder of `table`.
@@ -151,7 +181,7 @@ fn library_parameter(table: &ParameterTable, name: &str, value: Option<&str>) ->
 /// takes its value, is for [`super::parameter_problems`]
 pub fn read_line(table: &ParameterTable, text: &str) -> Result<EncoderParameters, LineError> {
     let tokens = tokens(text)?;
-    if tokens.iter().any(|token| token.text == "/") {
+    if tokens.iter().any(Token::is_bar) {
         return recorded_settings(table, &tokens);
     }
 
@@ -246,7 +276,7 @@ fn recorded_settings(
     tokens: &[Token],
 ) -> Result<EncoderParameters, LineError> {
     let mut parameters = Vec::new();
-    for setting in tokens.split(|token| token.text == "/") {
+    for setting in tokens.split(Token::is_bar) {
         let [token] = setting else {
             let Some(first) = setting.first() else {
                 continue;
@@ -278,10 +308,12 @@ fn recorded_settings(
 }
 
 /// `text` as one part of a line. Text with a space, a quote or nothing in
-/// it is put in quotes, in single ones but for a single quote itself
+/// it is put in quotes, in single ones but for a single quote itself. So
+/// is a lone `/`, which a line of recorded settings has between two
 fn quoted(text: &str) -> String {
-    let plain =
-        !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || "'\"".contains(c));
+    let plain = !text.is_empty()
+        && text != "/"
+        && !text.contains(|c: char| c.is_whitespace() || "'\"".contains(c));
     if plain {
         return text.to_owned();
     }
@@ -340,6 +372,8 @@ mod tests {
                   "type": {{"kind": "switch"}}}},
                 {{"name": "no-grain", "reaches": "library", "state": "open",
                   "type": {{"kind": "switch"}}}},
+                {{"name": "cut", "reaches": "library", "state": "open",
+                  "type": {{"kind": "text"}}, "off": "none"}},
                 {{"name": "speed", "reaches": "ffmpeg", "state": "open",
                   "type": {{"kind": "text"}}}},
                 {{"name": "gap", "reaches": "ffmpeg", "option_of": "every_encoder",
@@ -511,6 +545,25 @@ mod tests {
         assert_eq!(read(&x265(), text), list(&read_as));
     }
 
+    /// x265's program has `--no-scenecut`, whose parameter is a number
+    #[test]
+    fn no_before_a_parameter_that_is_no_switch_gives_it_the_value_that_turns_it_off() {
+        let text = "--no-cut -speed slow no-cut=1 no-cut=0 --no-cut --smooth";
+        let read_as = [
+            ("cut", "none"),
+            ("speed", "slow"),
+            ("cut", "none"),
+            ("no-cut", "0"),
+            ("cut", "none"),
+            ("smooth", "1"),
+        ];
+        assert_eq!(read(&x265(), text), list(&read_as));
+
+        let recorded = "strength=18 / no-cut / cut=3";
+        let read_as = [("strength", "18"), ("cut", "none"), ("cut", "3")];
+        assert_eq!(read(&x265(), recorded), list(&read_as));
+    }
+
     #[test]
     fn a_streams_recorded_settings_stand_between_slashes_and_keep_their_colons() {
         let text = "strength=18.0 / no-smooth / edges=-1:-1 /\n smooth / tone=3 / no-haze";
@@ -618,6 +671,8 @@ mod tests {
             ("edges", "it's \"so\""),
             ("edges", "-3:-3"),
             ("edges", "a=b"),
+            ("edges", "/"),
+            ("cut", "none"),
             ("tone", "0"),
             ("haze", "x\ty"),
             ("gap", "240"),

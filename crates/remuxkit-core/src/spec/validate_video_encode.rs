@@ -180,10 +180,7 @@ fn expert_settings_blockers(
     parameters: &EncoderParameters,
 ) -> Vec<SpecError> {
     let (codec, encoder) = (encode.codec, encode.encoder);
-    // a table without groups lists only what an encode starts with
-    // TODO: every table, once each is written whole
-    let whole = table_of(codec, encoder).filter(|table| !table.groups.is_empty());
-    let Some(table) = whole else {
+    let Some(table) = table_of(codec, encoder) else {
         return Vec::new();
     };
 

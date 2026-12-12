@@ -1116,7 +1116,7 @@
       "default": "-1",
       "default_says": "on, searched as the preset sets",
       "state": "open",
-      "description": "Turns the constrained directional enhancement filter, an in-loop filter, on or off. 0 is off and 1 is on. A number up to 10 also sets the search level for its strengths, in place of the preset's."
+      "description": "The constrained directional enhancement filter, an in-loop filter. -1 leaves its search level to the preset, 0 turns it off, and 1 to 10 set the level. SvtAv1EncApp's own `--enable-cdef` reads any number but 0 as -1."
     },
     {
       "name": "cdef-scaling",
@@ -2112,7 +2112,7 @@
       "default": "0",
       "default_says": "chosen by the encoder",
       "state": "open",
-      "description": "The AV1 level the stream declares, written as ten times the level: `51` for level 5.1. `93` declares a stream without level limits. Any number but 0, 20, 21, 30, 31, 40, 41, 50 to 53, 60 to 63 and 93 stops the encoder from opening."
+      "description": "The AV1 level the stream declares, written as ten times the level: `51` for level 5.1, where SvtAv1EncApp's own `--level` takes `5.1`. `93` declares a stream without level limits. Any number but 0, 20, 21, 30, 31, 40, 41, 50 to 53, 60 to 63 and 93 stops the encoder from opening."
     },
     {
       "name": "tier",

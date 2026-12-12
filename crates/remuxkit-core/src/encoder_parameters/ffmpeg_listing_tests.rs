@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::table::tests::whole_tables;
+use super::table::tests::every_table;
 use super::table::{NamedValue, OptionOf, ParameterTable, Reach, TableEntry, ValueKind};
 use crate::backends::ffmpeg::platform_gpu_encoders;
 use crate::spec::VideoEncoder;
@@ -104,7 +104,7 @@ fn kind_difference(entry: &TableEntry, listed: &ListedOption) -> Option<String> 
             values == listed.values
         }
     };
-    let kind = entry.kind.as_ref().expect("an entry of a whole table");
+    let kind = (entry.kind.as_ref()).expect("each entry of a table has its kind");
     let same = match kind {
         ValueKind::Switch => ffmpeg_type == "boolean",
         ValueKind::Whole { min, max, values } => {
@@ -121,11 +121,11 @@ fn kind_difference(entry: &TableEntry, listed: &ListedOption) -> Option<String> 
     (!same).then(|| format!("{kind:?} against {listed:?}"))
 }
 
-/// The whole tables of the encoders this platform's bundle links
+/// The tables of the encoders this platform's bundle links
 fn linked_tables() -> Vec<&'static ParameterTable> {
     let linked =
         |encoder: VideoEncoder| !encoder.on_gpu() || platform_gpu_encoders().contains(&encoder);
-    let mut tables = whole_tables();
+    let mut tables = every_table();
     tables.retain(|table| linked(table.encoder));
 
     tables
@@ -136,7 +136,7 @@ fn ffmpeg_encoder(table: &ParameterTable) -> &'static str {
 }
 
 /// ffmpeg lists the options of an encoder that are the encoder's own. A
-/// whole table holds each of them as an ffmpeg option, and no other of the
+/// table holds each of them as an ffmpeg option, and no other of the
 /// encoder's own. Each has the listed kind, range, named values and
 /// default. x265 and SVT-AV1 take some of the names as parameters of the
 /// library too, and a line sets those. Their tables hold the parameter

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::table::{EntryState, ParameterTable, Reach, TableEntry, ValueKind, table_of};
+use super::table::{
+    EntryState, NamedValue, ParameterTable, Reach, TableEntry, ValueKind, table_of,
+};
 use crate::spec::{VideoCodec, VideoEncoder};
 use crate::testing::{ffmpeg, ffmpeg_to_file};
 
@@ -201,19 +203,89 @@ fn a_default_by_preset_is_of_one_of_x265s_presets_and_differs_from_the_default()
     }
 }
 
-/// A value of the kind of `entry`, for a run that only has to read it.
-/// `None` for an entry whose kind is not written yet
-fn value_of_its_kind(entry: &TableEntry) -> Option<String> {
-    let default = entry.default.clone().filter(|default| default != "auto");
-    let value = match entry.kind.as_ref()? {
-        ValueKind::Switch => "1".to_owned(),
-        ValueKind::Whole { min, .. } => default.unwrap_or_else(|| min.unwrap_or(1).to_string()),
-        ValueKind::Decimal { min, .. } => default.unwrap_or_else(|| min.unwrap_or(1.0).to_string()),
-        ValueKind::Choice { values } | ValueKind::Flags { values } => values[0].value.clone(),
-        ValueKind::Text => (entry.example.clone().or(default)).unwrap_or_else(|| "1".to_owned()),
+/// The instruction sets that SVT-AV1's `asm` names on an Arm processor
+const ARM_SETS: [&str; 6] = ["neon", "crc32", "neon_dotprod", "neon_i8mm", "sve", "sve2"];
+
+/// The instruction sets that SVT-AV1's `asm` names on an x86 processor,
+/// and the numbers that only an x86 processor's sets reach
+const X86_SETS: [&str; 16] = [
+    "mmx",
+    "sse",
+    "sse2",
+    "sse3",
+    "ssse3",
+    "sse4_1",
+    "sse4_2",
+    "avx",
+    "avx2",
+    "avx512",
+    "avx512icl",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+];
+
+/// Whether `value` names an instruction set of a processor this build is
+/// not for. SVT-AV1 reads the names of its own processor only
+fn is_a_set_of_another_processor(library: &Library, name: &str, value: &str) -> bool {
+    let others = match cfg!(target_arch = "aarch64") {
+        true => &X86_SETS[..],
+        false => &ARM_SETS[..],
     };
 
-    Some(value)
+    library.ffmpeg_encoder == "libsvtav1" && name == "asm" && others.contains(&value)
+}
+
+/// The values of `entry` that its table names: each word of a switch, the
+/// ends of a range and its default, each named value and its number, a
+/// text's example, and the value that turns the parameter off. A whole
+/// number stands in where the table names none
+fn values_of_its_kind(entry: &TableEntry) -> Vec<String> {
+    let default = entry.default.clone().filter(|default| default != "auto");
+    let named = |values: &[NamedValue]| {
+        let names = values.iter().map(|value| value.value.clone());
+        let numbers = (values.iter()).filter_map(|value| Some(value.number?.to_string()));
+
+        names.chain(numbers).collect::<Vec<String>>()
+    };
+    let kind = (entry.kind.as_ref()).expect("each entry of a table has its kind");
+    let mut values = match kind {
+        ValueKind::Switch => ["1", "true", "yes", "0", "false", "no"]
+            .map(str::to_owned)
+            .to_vec(),
+        ValueKind::Whole { min, max, values } => {
+            let ends = [*min, *max].into_iter().flatten();
+            let in_range = |number: &i64| {
+                min.is_none_or(|min| *number >= min) && max.is_none_or(|max| *number <= max)
+            };
+            let default = default.and_then(|default| default.parse::<i64>().ok());
+            let numbers = ends.chain(default.filter(in_range));
+
+            (numbers.map(|number| number.to_string()))
+                .chain(named(values))
+                .collect()
+        }
+        ValueKind::Decimal { min, max } => {
+            let ends = [*min, *max].into_iter().flatten();
+            let in_range = |number: &f64| {
+                min.is_none_or(|min| *number >= min) && max.is_none_or(|max| *number <= max)
+            };
+            let default = default.and_then(|default| default.parse::<f64>().ok());
+            let numbers = ends.chain(default.filter(in_range));
+
+            numbers.map(|number| number.to_string()).collect()
+        }
+        ValueKind::Choice { values } | ValueKind::Flags { values } => named(values),
+        ValueKind::Text => entry.example.clone().or(default).into_iter().collect(),
+    };
+    values.extend(entry.off.clone());
+    if values.is_empty() {
+        values.push("1".to_owned());
+    }
+
+    values
 }
 
 /// What ffmpeg prints when it gives `library` the `parameters` for one
@@ -244,27 +316,42 @@ fn answer(library: &Library, parameters: &[(&str, String)]) -> String {
 }
 
 /// ffmpeg warns of a name a library does not have and of a value it does
-/// not read, and encodes without the parameter. The linked library must
-/// read every parameter of its table that is not absent, with a value of
-/// its kind. An entry whose kind is not written yet is left out
+/// not read, and encodes without the parameter. So the table check is the
+/// one gate for a value. The linked library must read every value the
+/// table names for a parameter that is not absent: a switch the parser
+/// reads as a number takes no `true`. Each run gives every parameter the
+/// next of its values, and leaves out one that has no more
 #[test]
-fn a_linked_library_reads_each_parameter_of_its_table_that_is_not_absent() {
+fn a_linked_library_reads_each_value_its_table_names_for_a_parameter() {
     for library in [X265, SVT_AV1] {
         let present =
             library_entries(library.table()).filter(|entry| entry.state != EntryState::Absent);
-        let parameters: Vec<(&str, String)> = present
-            .filter_map(|entry| Some((entry.name.as_str(), value_of_its_kind(entry)?)))
-            .collect();
-        let answer = answer(&library, &parameters);
+        let named: Vec<(&str, Vec<String>)> = present
+            .map(|entry| {
+                let name = entry.name.as_str();
+                let mut values = values_of_its_kind(entry);
+                values.retain(|value| !is_a_set_of_another_processor(&library, name, value));
 
-        let refused = |line: &&str| {
-            library
-                .refusals
-                .iter()
-                .any(|refusal| line.contains(refusal))
-        };
-        let refusals: Vec<&str> = answer.lines().filter(refused).collect();
-        assert_eq!(refusals, [""; 0], "{answer}");
+                (name, values)
+            })
+            .collect();
+        let most = named.iter().map(|(_, values)| values.len()).max().unwrap();
+
+        for run in 0..most {
+            let parameters: Vec<(&str, String)> = (named.iter())
+                .filter_map(|(name, values)| Some((*name, values.get(run)?.clone())))
+                .collect();
+            let answer = answer(&library, &parameters);
+
+            let refused = |line: &&str| {
+                library
+                    .refusals
+                    .iter()
+                    .any(|refusal| line.contains(refusal))
+            };
+            let refusals: Vec<&str> = answer.lines().filter(refused).collect();
+            assert_eq!(refusals, [""; 0], "run {run}: {answer}");
+        }
     }
 }
 

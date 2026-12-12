@@ -61,6 +61,8 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("libx265", "g", "48"),
     // x265 takes no fewer than one reference frame
     ("libx265", "refs", "4"),
+    // x265 turns 1 back into 0
+    ("libx265", "scale-factor", "2"),
     // the level beside the default is too low for the picture
     ("libsvtav1", "level", "40"),
 ];
@@ -212,10 +214,15 @@ fn value_off_the_default(entry: &TableEntry) -> Option<String> {
                 .map(|number| number.to_string())
         }
         ValueKind::Choice { values } => {
+            let named_default = (values.iter()).find(|value| Some(value.value.as_str()) == default);
+            let number_of_default = named_default.and_then(|value| value.number);
+            // two names of one number are one value
             let is_default = |value: &&crate::encoder_parameters::NamedValue| {
                 let number = value.number.map(|number| number.to_string());
 
-                Some(value.value.as_str()) == default || number.as_deref() == default
+                Some(value.value.as_str()) == default
+                    || number.as_deref() == default
+                    || (value.number.is_some() && value.number == number_of_default)
             };
 
             (values.iter().find(|value| !is_default(value))).map(|value| value.value.clone())

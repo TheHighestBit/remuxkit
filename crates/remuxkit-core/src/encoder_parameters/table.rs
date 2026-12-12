@@ -71,6 +71,11 @@ pub struct TableEntry {
     /// not give away
     #[serde(default)]
     pub example: Option<String>,
+    /// The value that turns the parameter off, where the encoder's own
+    /// program has a `--no-NAME` for a parameter that is no switch. x265
+    /// has `--no-scenecut`
+    #[serde(default)]
+    pub off: Option<String>,
     /// The platforms whose ffmpeg has the parameter. `None` where every
     /// platform that links the encoder has it
     #[serde(default)]
@@ -223,7 +228,8 @@ pub(super) mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::spec::starting_parameters;
+    use crate::encoder_parameters::{ParameterProblem, parameter_problems};
+    use crate::spec::{EncoderParameters, Parameter, starting_parameters};
 
     pub(crate) fn every_table() -> Vec<&'static ParameterTable> {
         let pairs = (VideoCodec::ALL.into_iter())
@@ -232,16 +238,6 @@ pub(super) mod tests {
         pairs
             .filter_map(|(codec, encoder)| table_of(codec, encoder))
             .collect()
-    }
-
-    /// The tables that list every parameter of their encoder. Only such a
-    /// table has groups. The others list what an encode starts with
-    // TODO: every table, once each is written whole
-    pub(crate) fn whole_tables() -> Vec<&'static ParameterTable> {
-        let mut tables = every_table();
-        tables.retain(|table| !table.groups.is_empty());
-
-        tables
     }
 
     /// The table's codec and encoder and the entry's name, for a failure
@@ -349,8 +345,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_whole_table_lists_each_entry_under_one_of_its_groups_with_its_kind_of_value() {
-        for table in whole_tables() {
+    fn a_table_lists_each_entry_under_one_of_its_groups_with_its_kind_of_value() {
+        for table in every_table() {
+            assert!(
+                !table.groups.is_empty(),
+                "{:?} {:?}",
+                table.codec,
+                table.encoder
+            );
             let mut ids = HashSet::new();
             for group in &table.groups {
                 assert!(ids.insert(group.id.as_str()), "{}", group.id);
@@ -368,9 +370,29 @@ pub(super) mod tests {
         }
     }
 
+    /// `--no-NAME` gives a parameter that is no switch the value its entry
+    /// has for it. The parameter has to take that value
     #[test]
-    fn a_whole_table_says_what_each_parameter_a_line_may_set_does() {
-        for table in whole_tables() {
+    fn a_value_that_turns_a_parameter_off_is_one_the_parameter_takes() {
+        for table in every_table() {
+            for entry in &table.parameters {
+                let Some(off) = &entry.off else {
+                    continue;
+                };
+
+                let is_switch = matches!(entry.kind, Some(ValueKind::Switch));
+                assert!(!is_switch, "{}", place(table, entry));
+                let line = EncoderParameters::new(vec![Parameter::new(&entry.name, off)]);
+                let refused = (parameter_problems(table, &line).iter())
+                    .any(|(_, problem)| matches!(problem, ParameterProblem::Value { .. }));
+                assert!(!refused, "{}", place(table, entry));
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_says_what_each_parameter_a_line_may_set_does() {
+        for table in every_table() {
             for entry in &table.parameters {
                 let settable = matches!(entry.state, EntryState::Open | EntryState::FilledIn);
                 let described = (entry.description.as_deref()).is_some_and(|text| !text.is_empty());
@@ -381,7 +403,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_range_runs_from_its_lower_end_to_its_higher_and_a_named_value_is_named_once() {
-        for table in whole_tables() {
+        for table in every_table() {
             for entry in &table.parameters {
                 let in_order = match entry.kind.as_ref().unwrap() {
                     ValueKind::Whole { min, max, .. } => min.zip(*max).is_none_or(|(a, b)| a <= b),
