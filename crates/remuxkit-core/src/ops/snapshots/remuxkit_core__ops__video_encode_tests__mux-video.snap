@@ -2,4 +2,4 @@
 source: crates/remuxkit-core/src/ops/video_encode_tests.rs
 expression: render(&graph)
 ---
-encode (remuxkit, ffmpeg): in.mkv -> out.mkv · tracks 1>1 2 · fed 1: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:v:0 libsvtav1 -crf:v:0 25 -preset:v:0 4 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -dolbyvision:v:0 0 -filter:v:0 setparams=color_trc=smpte2084 -map_metadata -1 -map_chapters -1 -f matroska pipe:1
+encode (remuxkit, ffmpeg): in.mkv -> out.mkv · tracks 1>1 2 · fed 1: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:v:0 libsvtav1 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -dolbyvision:v:0 0 -filter:v:0 setparams=color_trc=smpte2084 -svtav1-params:v:0 preset=4:crf=25 -map_metadata -1 -map_chapters -1 -f matroska pipe:1

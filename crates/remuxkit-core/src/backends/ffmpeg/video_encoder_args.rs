@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use hevc_parser::hevc::NAL_UNSPEC62;
 
 use super::encode_args::{av1_siting, encode_siting, h265_siting};
+use crate::encoder_parameters::{Reach, table_of};
 use crate::gpu_stream::{UNSPECIFIED_COLOUR, UnspecifiedColour};
 use crate::probe::{Rational, VideoTrack};
 use crate::spec::{CodecEncoder, VideoCodec, VideoEncode, VideoEncoder};
@@ -12,17 +13,6 @@ use crate::static_hdr10::{
 
 /// The name a GPU encode's run gives the device it encodes on
 pub(super) const ENCODE_DEVICE: &str = "enc";
-
-/// The keyframe interval, in frames, that AMF and VideoToolbox are given.
-/// AMF's own default is 30. VideoToolbox takes ffmpeg's default of 12.
-/// At 250, AMF's files came out 2 to 5 % smaller at the same QP
-const KEYFRAME_INTERVAL: &str = "250";
-
-/// The keyframe interval, in frames, that Quick Sync's AV1 is given. Left
-/// to choose, it takes the driver's, 248 on an Arrow Lake GPU. Pinned, it
-/// holds on every driver, and matches ffmpeg's default for Quick Sync's
-/// HEVC
-const QSV_AV1_KEYFRAME_INTERVAL: &str = "248";
 
 /// A bitstream filter that writes the siting and the undeclared colour
 /// values into a GPU encode's stream, with the names it gives them
@@ -75,26 +65,20 @@ const HEVC_LEVELS: [(u8, u64, u64); 13] = [
     (186, 35_651_584, 4_278_190_080),
 ];
 
-/// The arguments that pick the encoder of `encode` and set its quality, its
-/// preset and an HEVC profile. The encode is the output's `n`th video
-/// encode. [`cpu_encoder_params`] gives the CPU's encoder its own
-/// parameters.
+/// The arguments that pick the encoder of `encode` and give it the
+/// encode's parameters that are ffmpeg options. The encode is the output's
+/// `n`th video encode. [`cpu_encoder_params`] gives the CPU's encoder the
+/// parameters of its library.
 /// `ten_bit` says whether it encodes 10-bit frames. `level` is the HEVC
 /// level of the encoded picture, from [`encode_level`]. Only AMF is given
-/// `level`
+/// `level`, and only when the encode's parameters hold none
 pub(super) fn encoder_args(
     encode: &VideoEncode,
     ten_bit: bool,
     level: Option<u8>,
     n: usize,
 ) -> Vec<String> {
-    let VideoEncode {
-        codec,
-        encoder,
-        quality,
-        preset,
-        ..
-    } = *encode;
+    let (codec, encoder) = (encode.codec, encode.encoder);
     // the plan compiles a spec before validate refuses an encoder without
     // the codec. The CPU's encoder of the codec then goes into arguments
     // that no job runs
@@ -102,74 +86,18 @@ pub(super) fn encoder_args(
         .or_else(|| VideoEncoder::Cpu.ffmpeg_encoder(codec))
         .expect("the CPU encodes every codec");
     let stream_option = |name: &str, value: &str| [format!("-{name}:v:{n}"), value.to_owned()];
-    let quality = quality.to_string();
-    let quality = quality.as_str();
+    let parameters = encode.parameters();
 
     let mut args = vec![stream_option("c", ffmpeg_encoder)];
-    match (encoder, codec) {
-        (VideoEncoder::Cpu, _) => args.push(stream_option("crf", quality)),
-        // AQ stays off, as in the calibration against x265. `-s12m_tc 0`
-        // stops NVENC writing a time code SEI from the source's time codes.
-        // `hevc_metadata` fails to read that SEI
-        (VideoEncoder::Nvenc, _) => args.extend([
-            stream_option("tune", "hq"),
-            stream_option("rc", "vbr"),
-            stream_option("cq", quality),
-            stream_option("b", "0"),
-            stream_option("s12m_tc", "0"),
-        ]),
-        (VideoEncoder::Amf, _) => {
-            args.extend([
-                stream_option("rc", "cqp"),
-                stream_option("qp_i", quality),
-                stream_option("qp_p", quality),
-                stream_option("quality", "quality"),
-                stream_option("g", KEYFRAME_INTERVAL),
-            ]);
-            // left to choose, AMF wrote level 5.2 into a 4K stream of 24 frames a
-            // second. A television then showed neither the stream's Dolby
-            // Vision nor its HDR10+
-            if let Some(level) = level {
-                args.push(stream_option("level", &level.to_string()));
-            }
-        }
-        // without `-qp`, ffmpeg's Vulkan encode runs at the driver's lowest
-        // QP, whatever the log says. RADV before Mesa 26.1 takes its preset
-        // from `-tune`
-        (VideoEncoder::Vulkan, _) => args.extend([
-            stream_option("rc_mode", "cqp"),
-            stream_option("qp", quality),
-            stream_option("quality", "0"),
-            stream_option("tune", "hq"),
-        ]),
-        // without `-rc_mode` and `-qp`, VA-API reads `-global_quality` as
-        // an ICQ where the driver has ICQ, as Intel's does. Other drivers
-        // read it as a constant QP
-        (VideoEncoder::Vaapi | VideoEncoder::Qsv, VideoCodec::Hevc) => {
-            args.push(stream_option("global_quality", quality));
-        }
-        // a driver without ICQ then fails to open, rather than read the
-        // number as AV1's q-index of 0 to 255
-        (VideoEncoder::Vaapi, VideoCodec::Av1) => args.extend([
-            stream_option("rc_mode", "ICQ"),
-            stream_option("global_quality", quality),
-        ]),
-        (VideoEncoder::Qsv, VideoCodec::Av1) => args.extend([
-            stream_option("global_quality", quality),
-            stream_option("g", QSV_AV1_KEYFRAME_INTERVAL),
-        ]),
-        // without `-bf`, VideoToolbox writes I and P frames only.
-        // `-allow_sw 0` refuses Apple's software encoder
-        (VideoEncoder::VideoToolbox, _) => args.extend([
-            stream_option("q", quality),
-            stream_option("bf", "2"),
-            stream_option("allow_sw", "0"),
-            stream_option("g", KEYFRAME_INTERVAL),
-        ]),
+    // `-s12m_tc 0` stops NVENC writing a time code SEI from the source's
+    // time codes. `hevc_metadata` fails to read that SEI
+    if encoder == VideoEncoder::Nvenc {
+        args.push(stream_option("s12m_tc", "0"));
     }
 
-    if let Some(preset) = preset {
-        args.push(stream_option("preset", &preset.to_string()));
+    // `-allow_sw 0` refuses Apple's software encoder
+    if encoder == VideoEncoder::VideoToolbox {
+        args.push(stream_option("allow_sw", "0"));
     }
 
     // AMF labels a 10-bit stream Main without `-profile`. The other GPU
@@ -181,7 +109,34 @@ pub(super) fn encoder_args(
         args.push(stream_option("profile", profile));
     }
 
+    // left to choose, AMF wrote level 5.2 into a 4K stream of 24 frames a
+    // second. A television then showed neither the stream's Dolby Vision
+    // nor its HDR10+
+    if encoder == VideoEncoder::Amf
+        && parameters.value_of("level").is_none()
+        && let Some(level) = level
+    {
+        args.push(stream_option("level", &level.to_string()));
+    }
+
+    let ffmpeg_options = (parameters.iter())
+        .filter(|parameter| reach_of(codec, encoder, &parameter.name) == Reach::Ffmpeg);
+    args.extend(ffmpeg_options.map(|parameter| stream_option(&parameter.name, &parameter.value)));
+
     args.into_iter().flatten().collect()
+}
+
+/// How the parameter `name` reaches the encoder of `codec`. A name the
+/// encoder's table does not list reaches a CPU's encoder among its
+/// library's parameters, and a GPU's encoder as an ffmpeg option
+fn reach_of(codec: VideoCodec, encoder: VideoEncoder, name: &str) -> Reach {
+    let listed = table_of(codec, encoder).and_then(|table| table.entry(name));
+
+    match listed {
+        Some(entry) => entry.reaches,
+        None if encoder.on_gpu() => Reach::Ffmpeg,
+        None => Reach::Library,
+    }
 }
 
 /// The arguments that keep `encoder` from writing RPUs of its own into the
@@ -194,24 +149,20 @@ pub(super) fn encoder_rpus_off(encoder: VideoEncoder, n: usize) -> Vec<String> {
     }
 }
 
-/// The option that hands the CPU's encoder of `encode` its own parameters,
-/// and its value. The encode is the output's `n`th video encode. The
-/// parameters are SVT-AV1's level of parallelism, and the static HDR10
-/// values `hdr10` that the encoder writes. x265 writes the values as SEI.
-/// SVT-AV1 writes them as metadata OBUs in each key unit. ffmpeg keeps a
-/// stream's last such option alone, so every parameter goes in one. A GPU's
-/// encoder takes no such option. `None` when there is no parameter to hand
+/// The option that hands the CPU's encoder of `encode` its library's
+/// parameters, and its value. The encode is the output's `n`th video
+/// encode. The parameters are the encode's own, in their order, and then
+/// the static HDR10 values `hdr10` that the encoder writes. x265 writes the
+/// values as SEI. SVT-AV1 writes them as metadata OBUs in each key unit.
+/// ffmpeg keeps a stream's last such option alone, so every parameter goes
+/// in one. A GPU's encoder takes no such option. `None` when there is no
+/// parameter to hand
 pub(super) fn cpu_encoder_params(
     encode: &VideoEncode,
     hdr10: Option<StaticHdr10>,
     n: usize,
 ) -> Option<[String; 2]> {
-    let VideoEncode {
-        codec,
-        encoder,
-        parallelism,
-        ..
-    } = *encode;
+    let (codec, encoder) = (encode.codec, encode.encoder);
     if encoder.on_gpu() {
         return None;
     }
@@ -232,18 +183,34 @@ pub(super) fn cpu_encoder_params(
             "content-light",
         ),
     };
-    // ffmpeg's libsvtav1 has no option of its own for the level
-    let level = (parallelism.filter(|_| encoder.takes_parallelism(codec)))
-        .map(|level| format!("lp={level}"));
+    let parameters = encode.parameters();
+    let own = (parameters.iter())
+        .filter(|parameter| reach_of(codec, encoder, &parameter.name) == Reach::Library)
+        .map(|parameter| {
+            let value = escaped_library_value(&parameter.value);
+            format!("{}={value}", parameter.name)
+        });
     let display = display.map(|display| format!("{display_key}={display}"));
     let light_level = (hdr10.light_level)
         .map(|light| format!("{light_key}={},{}", light.max_cll, light.max_fall));
-    let params: Vec<String> = (level.into_iter())
-        .chain(display)
-        .chain(light_level)
-        .collect();
+    let params: Vec<String> = own.chain(display).chain(light_level).collect();
 
     (!params.is_empty()).then(|| [format!("{option}:v:{n}"), params.join(":")])
+}
+
+/// `value` as one parameter's value inside `-x265-params` or
+/// `-svtav1-params`. ffmpeg reads a `:` there as the end of a parameter, a
+/// `\` as an escape and a `'` as a quote. Each gets a `\` before it
+fn escaped_library_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, ':' | '\\' | '\'') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+
+    escaped
 }
 
 /// `display` in x265's form:
@@ -510,23 +477,30 @@ mod tests {
         let slow = Some(Preset::X265(X265Preset::Slow));
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
 
-        #[rustfmt::skip]
+        // x265's preset is an ffmpeg option, and its CRF one of its
+        // library's parameters
         assert_eq!(
             args(VideoEncoder::Cpu, 18, slow),
-            ["-c:v:0", "libx265", "-crf:v:0", "18", "-preset:v:0", "slow"]
+            ["-c:v:0", "libx265", "-preset:v:0", "slow"]
         );
+        let x265 = hevc_encode(VideoEncoder::Cpu, 18, slow);
+        let crf = ["-x265-params:v:0", "crf=18"].map(str::to_owned);
+        assert_eq!(cpu_encoder_params(&x265, None, 0), Some(crf));
+
+        // what remuxkit sets for itself comes ahead of the encode's
+        // parameters
         #[rustfmt::skip]
         assert_eq!(
             args(VideoEncoder::Nvenc, 22, p7),
             [
                 "-c:v:0", "hevc_nvenc",
+                "-s12m_tc:v:0", "0",
+                "-profile:v:0", "main10",
                 "-tune:v:0", "hq",
                 "-rc:v:0", "vbr",
                 "-cq:v:0", "22",
                 "-b:v:0", "0",
-                "-s12m_tc:v:0", "0",
                 "-preset:v:0", "p7",
-                "-profile:v:0", "main10",
             ]
         );
         #[rustfmt::skip]
@@ -534,24 +508,24 @@ mod tests {
             args(VideoEncoder::Amf, 17, None),
             [
                 "-c:v:0", "hevc_amf",
+                "-profile:v:0", "main10",
                 "-rc:v:0", "cqp",
                 "-qp_i:v:0", "17",
                 "-qp_p:v:0", "17",
                 "-quality:v:0", "quality",
                 "-g:v:0", "250",
-                "-profile:v:0", "main10",
             ]
         );
+        // the step gives a RADV GPU its `-quality`
         #[rustfmt::skip]
         assert_eq!(
             args(VideoEncoder::Vulkan, 16, None),
             [
                 "-c:v:0", "hevc_vulkan",
+                "-profile:v:0", "main10",
                 "-rc_mode:v:0", "cqp",
                 "-qp:v:0", "16",
-                "-quality:v:0", "0",
                 "-tune:v:0", "hq",
-                "-profile:v:0", "main10",
             ]
         );
         #[rustfmt::skip]
@@ -559,8 +533,8 @@ mod tests {
             args(VideoEncoder::Vaapi, 17, None),
             [
                 "-c:v:0", "hevc_vaapi",
-                "-global_quality:v:0", "17",
                 "-profile:v:0", "main10",
+                "-global_quality:v:0", "17",
             ]
         );
         #[rustfmt::skip]
@@ -568,8 +542,8 @@ mod tests {
             args(VideoEncoder::Qsv, 20, None),
             [
                 "-c:v:0", "hevc_qsv",
-                "-global_quality:v:0", "20",
                 "-profile:v:0", "main10",
+                "-global_quality:v:0", "20",
             ]
         );
         #[rustfmt::skip]
@@ -577,11 +551,11 @@ mod tests {
             args(VideoEncoder::VideoToolbox, 70, None),
             [
                 "-c:v:0", "hevc_videotoolbox",
+                "-allow_sw:v:0", "0",
+                "-profile:v:0", "main10",
                 "-q:v:0", "70",
                 "-bf:v:0", "2",
-                "-allow_sw:v:0", "0",
                 "-g:v:0", "250",
-                "-profile:v:0", "main10",
             ]
         );
 
@@ -844,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn svt_av1_takes_its_level_of_parallelism_among_its_own_options() {
+    fn svt_av1_takes_every_parameter_in_the_one_option_of_its_library() {
         let preset_4 = Some(Preset::SvtAv1(4));
         let svt_av1 = |parallelism| VideoEncode {
             parallelism,
@@ -852,7 +826,10 @@ mod tests {
         };
         let params = |encode: &VideoEncode, hdr10| cpu_encoder_params(encode, hdr10, 0);
         let option = |value: &str| Some(["-svtav1-params:v:0".to_owned(), value.to_owned()]);
-        assert_eq!(params(&svt_av1(Some(3)), None), option("lp=3"));
+        assert_eq!(
+            params(&svt_av1(Some(3)), None),
+            option("preset=4:crf=25:lp=3")
+        );
         // the static values go in the same option, since ffmpeg keeps the
         // last one alone
         let light_alone = StaticHdr10 {
@@ -861,22 +838,22 @@ mod tests {
         };
         assert_eq!(
             params(&svt_av1(Some(3)), Some(light_alone)),
-            option("lp=3:content-light=1000,400")
+            option("preset=4:crf=25:lp=3:content-light=1000,400")
         );
         // without a level, SVT-AV1 picks its own. The option names the
         // encode's stream
-        assert_eq!(params(&svt_av1(None), None), None);
-        let light_level = ["-svtav1-params:v:1", "content-light=1000,400"];
+        assert_eq!(params(&svt_av1(None), None), option("preset=4:crf=25"));
+        let light_level = [
+            "-svtav1-params:v:1",
+            "preset=4:crf=25:content-light=1000,400",
+        ];
         assert_eq!(
             cpu_encoder_params(&svt_av1(None), Some(light_alone), 1),
             Some(light_level.map(str::to_owned))
         );
         // `encoder_args` leaves SVT-AV1's parameters to `cpu_encoder_params`
         let picking = encoder_args(&svt_av1(Some(3)), true, None, 0);
-        assert!(
-            !picking.iter().any(|arg| arg.starts_with("-svtav1-params")),
-            "{picking:?}"
-        );
+        assert_eq!(picking, ["-c:v:0", "libsvtav1"]);
 
         // a GPU's encoder takes no such option
         let qsv = av1_encode(VideoEncoder::Qsv, 17, None);
@@ -912,11 +889,11 @@ mod tests {
             args(VideoEncoder::Nvenc, 27, p7, false),
             [
                 "-c:v:0", "av1_nvenc",
+                "-s12m_tc:v:0", "0",
                 "-tune:v:0", "hq",
                 "-rc:v:0", "vbr",
                 "-cq:v:0", "27",
                 "-b:v:0", "0",
-                "-s12m_tc:v:0", "0",
                 "-preset:v:0", "p7",
             ]
         );

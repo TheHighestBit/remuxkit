@@ -2,5 +2,5 @@
 source: crates/remuxkit-core/src/ops/video_encode_tests.rs
 expression: render(&graph)
 ---
-encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:0 -c:v:0 libsvtav1 -crf:v:0 25 -preset:v:0 4 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -dolbyvision:v:0 0 -filter:v:0 setparams=color_trc=smpte2084 -map_metadata -1 -map_chapters -1 -f matroska file:in.ivf.remuxkit-tmp.0.mkv
+encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:0 -c:v:0 libsvtav1 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -dolbyvision:v:0 0 -filter:v:0 setparams=color_trc=smpte2084 -svtav1-params:v:0 preset=4:crf=25 -map_metadata -1 -map_chapters -1 -f matroska file:in.ivf.remuxkit-tmp.0.mkv
 convert (dolby_vision): in.mkv track 1 + in.ivf.remuxkit-tmp.0.mkv track 1 -> in.ivf · None None

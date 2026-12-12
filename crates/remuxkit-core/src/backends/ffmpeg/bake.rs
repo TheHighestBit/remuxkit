@@ -209,13 +209,13 @@ pub(crate) mod tests {
                 "-colorspace", "bt2020nc", "-color_range", "tv",
                 "-chroma_sample_location", "topleft",
                 "-i", "pipe:0",
-                "-c:v:0", "libx265", "-crf:v:0", "18", "-preset:v:0", "slow",
+                "-c:v:0", "libx265", "-preset:v:0", "slow",
                 "-dolbyvision:v:0", "0",
                 "-filter:v", "zscale=dither=error_diffusion",
                 "-pix_fmt", "yuv420p10le",
                 "-x265-params:v:0",
-                "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)\
-                 L(10000000,50):max-cll=1000,400",
+                "crf=18:master-display=G(13250,34500)B(7500,3000)R(34000,16000)\
+                 WP(15635,16450)L(10000000,50):max-cll=1000,400",
                 "-f", "hevc", "file:baked.hevc",
             ]
         );
@@ -233,20 +233,22 @@ pub(crate) mod tests {
         assert_eq!(
             args[input_end..],
             [
-                "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
+                "-c:v:0", "libsvtav1",
                 "-dolbyvision:v:0", "0",
                 "-filter:v", "zscale=dither=error_diffusion",
                 "-pix_fmt", "yuv420p10le",
                 "-svtav1-params:v:0",
-                "mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)\
-                 L(1000,0.005):content-light=1000,400",
+                "preset=4:crf=25:mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)\
+                 WP(0.3127,0.329)L(1000,0.005):content-light=1000,400",
                 "-f", "ivf", "file:baked.ivf",
             ]
         );
 
         let no_hdr10 = StaticHdr10::default();
         let args = bake_args(&encode, &disc_picture(), no_hdr10, false, output);
-        assert!(!strs(&args).contains(&"-svtav1-params:v:0"));
+        let args = strs(&args);
+        let own = ["-svtav1-params:v:0", "preset=4:crf=25"];
+        assert!(args.windows(2).any(|pair| pair == own));
     }
 
     #[test]
@@ -282,7 +284,9 @@ pub(crate) mod tests {
                 "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
             ]
         );
-        assert!(!args.contains(&"-x265-params:v:0"));
+        // without static values, x265 is given the encode's parameters alone
+        let own = ["-x265-params:v:0", "crf=18"];
+        assert!(args.windows(2).any(|pair| pair == own));
     }
 
     #[test]
@@ -337,9 +341,9 @@ pub(crate) mod tests {
                 "-colorspace", "bt2020nc", "-color_range", "tv",
                 "-chroma_sample_location", "topleft",
                 "-i", "pipe:0",
-                "-c:v:0", "hevc_nvenc", "-tune:v:0", "hq", "-rc:v:0", "vbr", "-cq:v:0", "22",
-                "-b:v:0", "0", "-s12m_tc:v:0", "0", "-preset:v:0", "p7",
-                "-profile:v:0", "main10",
+                "-c:v:0", "hevc_nvenc", "-s12m_tc:v:0", "0", "-profile:v:0", "main10",
+                "-tune:v:0", "hq", "-rc:v:0", "vbr", "-cq:v:0", "22", "-b:v:0", "0",
+                "-preset:v:0", "p7",
                 "-filter:v", "zscale=dither=error_diffusion,format=yuv420p10le,format=p010le",
                 "-chroma_sample_location:v:0", "topleft",
                 "-bsf:v:0", "hevc_metadata=chroma_sample_loc_type=2",

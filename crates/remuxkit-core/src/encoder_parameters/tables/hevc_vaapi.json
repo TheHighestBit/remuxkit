@@ -1,0 +1,19 @@
+{
+  "codec": "hevc",
+  "encoder": "vaapi",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "global_quality",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "remuxkit sets the profile from the picture's bit depth"
+    }
+  ]
+}

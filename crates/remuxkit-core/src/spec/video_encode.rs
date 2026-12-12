@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use super::{FelUse, VideoIntents};
+use super::{EncoderParameters, FelUse, VideoIntents, starting_parameters};
 use crate::backends::ffmpeg::Platform;
 use crate::probe::{ContainerInfo, TrackCommon, VideoTrack};
 
@@ -50,6 +50,17 @@ impl VideoEncode {
             Some(scale) => scale.scaled_size(width, height),
             None => (width, height),
         }
+    }
+
+    /// The parameters the encode gives its encoder
+    pub fn parameters(&self) -> EncoderParameters {
+        starting_parameters(
+            self.codec,
+            self.encoder,
+            self.quality,
+            self.preset,
+            self.parallelism,
+        )
     }
 
     /// The encoder of the encode, with the codec it encodes into

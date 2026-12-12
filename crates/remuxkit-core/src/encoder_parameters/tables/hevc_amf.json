@@ -1,0 +1,45 @@
+{
+  "codec": "hevc",
+  "encoder": "amf",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "rc",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "qp_i",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "qp_p",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "quality",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "g",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "level",
+      "reaches": "ffmpeg",
+      "state": "filled_in",
+      "reason": "remuxkit gives the level of the encoded picture when the line gives none"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "remuxkit sets the profile from the picture's bit depth"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "codec": "hevc",
+  "encoder": "cpu",
+  "library": "x265",
+  "version": "4.3",
+  "parameters": [
+    {
+      "name": "preset",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "crf",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "master-display",
+      "reaches": "library",
+      "state": "owned",
+      "reason": "remuxkit writes the source's mastering display"
+    },
+    {
+      "name": "max-cll",
+      "reaches": "library",
+      "state": "owned",
+      "reason": "remuxkit writes the source's light level"
+    }
+  ]
+}

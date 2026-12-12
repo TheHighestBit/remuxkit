@@ -3,6 +3,7 @@ mod chapter_export_tests;
 mod chapters;
 #[cfg(test)]
 mod chapters_tests;
+mod encoder_parameters;
 mod fel;
 #[cfg(test)]
 mod ipt_picture_tests;
@@ -30,6 +31,7 @@ pub use chapters::{
     ChapterChange, ChapterPlan, ChapterRow, EditedRow, ListedChapters, MOST_MARKS, OutputChapters,
     clear_names, marks_every, name_by_number,
 };
+pub use encoder_parameters::{EncoderParameters, Parameter, starting_parameters};
 pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{
     bakes_both_layers, bakes_fel, default_fel_use, fel_expands_brightness, has_bakeable_layers,

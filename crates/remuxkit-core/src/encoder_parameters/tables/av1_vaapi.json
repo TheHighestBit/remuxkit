@@ -1,0 +1,18 @@
+{
+  "codec": "av1",
+  "encoder": "vaapi",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "rc_mode",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "global_quality",
+      "reaches": "ffmpeg",
+      "state": "open"
+    }
+  ]
+}

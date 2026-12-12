@@ -1,0 +1,35 @@
+{
+  "codec": "hevc",
+  "encoder": "videotoolbox",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "q",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "bf",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "g",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "allow_sw",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "remuxkit refuses Apple's software encoder"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "remuxkit sets the profile from the picture's bit depth"
+    }
+  ]
+}

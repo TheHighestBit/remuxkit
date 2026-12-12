@@ -1,0 +1,45 @@
+{
+  "codec": "hevc",
+  "encoder": "nvenc",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "tune",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "rc",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "cq",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "b",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "preset",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "s12m_tc",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "a time code SEI stops remuxkit from writing the colour into the stream"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "remuxkit sets the profile from the picture's bit depth"
+    }
+  ]
+}

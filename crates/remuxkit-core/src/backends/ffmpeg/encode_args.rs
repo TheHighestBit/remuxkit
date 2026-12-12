@@ -830,9 +830,9 @@ pub(crate) mod tests {
             strs(&args),
             [
                 "-drc_scale", "0", "-i", "file:in.mkv",
-                "-map", "0:0", "-c:v:0", "libx265", "-crf:v:0", "18", "-preset:v:0", "slow",
+                "-map", "0:0", "-c:v:0", "libx265", "-preset:v:0", "slow",
                 "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
-                "-dolbyvision:v:0", "0",
+                "-dolbyvision:v:0", "0", "-x265-params:v:0", "crf=18",
                 "-map_metadata", "-1", "-map_chapters", "-1",
                 "-output_ts_offset", "0.083", "-f", "matroska", "file:scratch.mkv",
             ]
@@ -889,8 +889,8 @@ pub(crate) mod tests {
         let video = |n: usize, stream: u64| {
             let zscale = "zscale=1920:1080:filter=spline36:chromalin=topleft:chromal=topleft";
             format!(
-                "-map 0:{stream} -c:v:{n} hevc_vulkan -rc_mode:v:{n} cqp -qp:v:{n} 16 \
-                 -quality:v:{n} 0 -tune:v:{n} hq -profile:v:{n} main10 \
+                "-map 0:{stream} -c:v:{n} hevc_vulkan -profile:v:{n} main10 \
+                 -rc_mode:v:{n} cqp -qp:v:{n} 16 -tune:v:{n} hq \
                  -fps_mode:v:{n} passthrough -enc_time_base:v:{n} demux \
                  -filter:v:{n} {zscale},format=p010le,hwupload \
                  -chroma_sample_location:v:{n} topleft \
@@ -1098,15 +1098,15 @@ pub(crate) mod tests {
                 "-drc_scale", "0", "-i", "file:in.mkv",
                 "-map", "0:1", "-c:a:0", "flac", "-frame_size:a:0", "1152",
                 // the output's first video encode, after an audio encode
-                "-map", "0:0", "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
+                "-map", "0:0", "-c:v:0", "libsvtav1",
                 "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
-                "-dolbyvision:v:0", "0",
+                "-dolbyvision:v:0", "0", "-svtav1-params:v:0", "preset=4:crf=25",
                 // its second audio encode, after a video encode
                 "-map", "0:1", "-c:a:1", "ac3", "-b:a:1", "640k",
                 "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "file:scratch.mkv",
-                "-map", "0:0", "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
+                "-map", "0:0", "-c:v:0", "libsvtav1",
                 "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
-                "-dolbyvision:v:0", "0",
+                "-dolbyvision:v:0", "0", "-svtav1-params:v:0", "preset=4:crf=25",
                 "-map_metadata", "-1", "-map_chapters", "-1", "-f", "ivf", "file:out.ivf",
             ]
         );

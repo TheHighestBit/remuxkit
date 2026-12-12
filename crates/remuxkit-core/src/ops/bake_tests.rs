@@ -623,8 +623,8 @@ fn a_bake_takes_its_hdr10_from_the_l6_the_spec_writes() {
         .iter()
         .map(|arg| arg.to_string_lossy())
         .collect();
-    let x265_params = args.iter().find(|arg| arg.starts_with("master-display="));
-    let x265_params = x265_params.expect("the bake's x265 parameters");
+    let option = args.iter().position(|arg| arg == "-x265-params:v:0");
+    let x265_params = &args[option.expect("the bake's x265 parameters") + 1];
     // x265 counts the luminances in units of 0.0001 nits: 2000 nits and
     // 0.0001 nits
     let hdr10 = "L(20000000,1):max-cll=1900,600";

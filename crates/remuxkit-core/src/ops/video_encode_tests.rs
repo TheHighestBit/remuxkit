@@ -642,15 +642,17 @@ fn an_av1_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none()
     };
     let svt_av1 = encoding(&probe, &svt_av1_encode());
 
-    // L6's luminances with the track's primaries. The light levels of the
-    // track's frames stay
+    // L6's luminances with the track's primaries, after the encode's own
+    // parameters. The light levels of the track's frames stay
     assert_eq!(
         encoder_params(&svt_av1, &probe, "-svtav1-params:v:0").as_deref(),
         Some(
-            "mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)\
-             L(1000,0.0001):content-light=1000,400"
+            "preset=4:crf=25:mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)\
+             WP(0.3127,0.329)L(1000,0.0001):content-light=1000,400"
         )
     );
+    // the encode's own parameters, with no static value beside them
+    let own_alone = Some("preset=4:crf=25".to_owned());
     // RPUs the encode leaves out give no L6
     let removed = keeping(
         &probe,
@@ -663,20 +665,23 @@ fn an_av1_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none()
             ..VideoIntents::default()
         },
     );
-    assert_eq!(encoder_params(&removed, &probe, "-svtav1-params:v:0"), None);
+    assert_eq!(
+        encoder_params(&removed, &probe, "-svtav1-params:v:0"),
+        own_alone
+    );
     let mut into_webm = svt_av1.clone();
     into_webm.destination = Destination::new_file("out.webm");
     into_webm.select_tracks(&[VIDEO]).unwrap();
     assert_eq!(
         encoder_params(&into_webm, &probe, "-svtav1-params:v:0"),
-        None
+        own_alone
     );
     // a track with a whole display keeps its own
     let mut mastered = probe.clone();
     edit_video(&mut mastered, with_static_values);
     let svt_av1_of_mastered = encoding(&mastered, &svt_av1_encode());
     let mastered_params = encoder_params(&svt_av1_of_mastered, &mastered, "-svtav1-params:v:0");
-    assert_eq!(mastered_params, None);
+    assert_eq!(mastered_params, own_alone);
 
     // verify expects the display L6 gives in the frames, and the source's
     // header
@@ -801,12 +806,13 @@ fn an_x265_encode_takes_its_mastering_display_from_l6_when_its_track_gives_none(
     let x265 = encoding(&probe, &x265_encode());
 
     // L6's luminances with the track's primaries, in x265's steps of 0.00002
-    // and 0.0001 nits. The light levels of the track's frames stay
+    // and 0.0001 nits, after the encode's own parameter. The light levels of
+    // the track's frames stay
     assert_eq!(
         encode_option(&compiled(&x265, &probe), "-x265-params:v:0").as_deref(),
         Some(
-            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)\
-             L(10000000,1):max-cll=1000,400"
+            "crf=18:master-display=G(13250,34500)B(7500,3000)R(34000,16000)\
+             WP(15635,16450)L(10000000,1):max-cll=1000,400"
         )
     );
     let from_level6 = Hdr10Info {

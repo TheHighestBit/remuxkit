@@ -23,26 +23,48 @@ pub(crate) struct StepEncoder {
     /// `CPU (x265)`, `VideoToolbox`. A step with two encoders goes by
     /// both: `VideoToolbox, CPU (x265)`
     pub(crate) name: String,
-    /// The quality level a Vulkan encode on the GPU runs at, in place of
-    /// the level its arguments give. `None` keeps their level
+    /// The quality level a Vulkan encode on the GPU runs at when its
+    /// arguments give none. `None` leaves such an encode at ffmpeg's
+    /// default, level 0
     pub(crate) vulkan_quality_level: Option<u8>,
 }
 
 impl StepEncoder {
-    /// `args`, an encode's arguments, with each `-quality:v:` value set to
-    /// `vulkan_quality_level`. Validate lets one GPU encoder run on a
-    /// file's video encodes. Each `-quality:v:` of a Vulkan step is then
-    /// Vulkan's
+    /// `args`, a run's arguments, with `-quality` at `vulkan_quality_level`
+    /// given to each Vulkan encode that has no `-quality` of its own. A
+    /// `-quality` among an encode's arguments is one its parameters gave,
+    /// and it stands. An encode's options follow its `-c:v:N` and each
+    /// names the same stream
     pub(crate) fn with_vulkan_quality_level(&self, args: &[OsString]) -> Vec<OsString> {
         let mut args = args.to_vec();
         let Some(level) = self.vulkan_quality_level else {
             return args;
         };
 
-        for at in 1..args.len() {
-            if args[at - 1].to_string_lossy().starts_with("-quality:v:") {
-                args[at] = level.to_string().into();
+        let vulkan_encoders: Vec<&str> = (VideoCodec::ALL.into_iter())
+            .filter_map(|codec| VideoEncoder::Vulkan.ffmpeg_encoder(codec))
+            .collect();
+        let encodes: Vec<(usize, String)> = (args.windows(2).enumerate())
+            .filter_map(|(at, pair)| {
+                let stream = pair[0].to_str()?.strip_prefix("-c:v:")?;
+                let on_vulkan = vulkan_encoders.contains(&pair[1].to_str()?);
+
+                on_vulkan.then(|| (at, stream.to_owned()))
+            })
+            .collect();
+        // the last encode first, so an insertion moves no encode still to
+        // come
+        for (at, stream) in encodes.into_iter().rev() {
+            let of_stream = format!(":v:{stream}");
+            let quality = format!("-quality{of_stream}");
+            let mut own_options = (args[at + 2..].chunks(2))
+                .map(|option| option[0].to_string_lossy().into_owned())
+                .take_while(|name| name.ends_with(&of_stream));
+            if own_options.any(|name| name == quality) {
+                continue;
             }
+
+            args.splice(at + 2..at + 2, [quality.into(), level.to_string().into()]);
         }
 
         args
@@ -229,8 +251,8 @@ fn codec_refusal(
 /// The Vulkan quality level of an encode on `gpu`. `passed` is what the
 /// GPU's trial read. RADV, from Mesa 26.1, takes level 0 as its fastest. A
 /// RADV GPU runs at its highest level, one less than its number of levels.
-/// Every other driver keeps level 0, as calibrated on NVIDIA's driver.
-/// `None` keeps the arguments' level
+/// Every other driver keeps ffmpeg's default of level 0, as calibrated on
+/// NVIDIA's driver. `None` for such a driver
 fn vulkan_quality_level(gpu: &ListedGpu, passed: PassedTrial) -> Option<u8> {
     let levels = passed.vulkan_quality_levels?;
 
@@ -401,26 +423,51 @@ mod tests {
             name: "RADV (Vulkan)".to_owned(),
             vulkan_quality_level: Some(3),
         };
-        let args = [
-            "-c:v:0",
-            "hevc_vulkan",
-            "-quality:v:0",
-            "0",
-            "-tune:v:0",
-            "hq",
-        ];
-        let args: Vec<OsString> = args.map(OsString::from).into();
+        let run = |args: &[&str]| -> Vec<OsString> {
+            let encoding = args.iter().map(OsString::from);
+            let output = ["-f", "matroska", "pipe:1"].map(OsString::from);
+
+            encoding.chain(output).collect()
+        };
+        // an encode without a level of its own gets the GPU's
+        let args = run(&["-c:v:0", "hevc_vulkan", "-tune:v:0", "hq"]);
+        #[rustfmt::skip]
         assert_eq!(
             encoder.with_vulkan_quality_level(&args),
             [
-                "-c:v:0",
-                "hevc_vulkan",
-                "-quality:v:0",
-                "3",
-                "-tune:v:0",
-                "hq"
+                "-c:v:0", "hevc_vulkan", "-quality:v:0", "3", "-tune:v:0", "hq",
+                "-f", "matroska", "pipe:1",
             ]
         );
+        // a level among the encode's own arguments stands
+        let own_level = run(&[
+            "-c:v:0",
+            "hevc_vulkan",
+            "-tune:v:0",
+            "hq",
+            "-quality:v:0",
+            "1",
+        ]);
+        assert_eq!(encoder.with_vulkan_quality_level(&own_level), own_level);
+        // each Vulkan encode of a run is filled by itself, and the CPU's
+        // encode beside them is left alone
+        #[rustfmt::skip]
+        let three = run(&[
+            "-c:v:0", "hevc_vulkan", "-quality:v:0", "1",
+            "-c:v:1", "libx265", "-preset:v:1", "slow",
+            "-c:v:2", "hevc_vulkan", "-tune:v:2", "hq",
+        ]);
+        #[rustfmt::skip]
+        assert_eq!(
+            encoder.with_vulkan_quality_level(&three),
+            [
+                "-c:v:0", "hevc_vulkan", "-quality:v:0", "1",
+                "-c:v:1", "libx265", "-preset:v:1", "slow",
+                "-c:v:2", "hevc_vulkan", "-quality:v:2", "3", "-tune:v:2", "hq",
+                "-f", "matroska", "pipe:1",
+            ]
+        );
+        // a GPU without a level of its own leaves ffmpeg's default
         let kept = StepEncoder {
             vulkan_quality_level: None,
             ..encoder

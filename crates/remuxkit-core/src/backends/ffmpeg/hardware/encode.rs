@@ -828,8 +828,8 @@ pub(super) mod tests {
             args(true),
             "-v level+verbose -init_hw_device vulkan=enc:1 -filter_hw_device enc \
              -f lavfi -i color=c=gray:s=640x384:d=0.04 -frames:v 1 \
-             -c:v:0 hevc_vulkan -rc_mode:v:0 cqp -qp:v:0 16 -quality:v:0 0 -tune:v:0 hq \
-             -profile:v:0 main10 -filter:v:0 format=p010le,hwupload -f null -"
+             -c:v:0 hevc_vulkan -profile:v:0 main10 -rc_mode:v:0 cqp -qp:v:0 16 \
+             -tune:v:0 hq -filter:v:0 format=p010le,hwupload -f null -"
         );
         assert!(!args(false).contains("-profile"));
 

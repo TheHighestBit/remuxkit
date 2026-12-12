@@ -1,0 +1,18 @@
+{
+  "codec": "av1",
+  "encoder": "qsv",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "global_quality",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "g",
+      "reaches": "ffmpeg",
+      "state": "open"
+    }
+  ]
+}

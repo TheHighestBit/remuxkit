@@ -1,0 +1,35 @@
+{
+  "codec": "av1",
+  "encoder": "cpu",
+  "library": "SVT-AV1-HDR",
+  "version": "4.3.1",
+  "parameters": [
+    {
+      "name": "preset",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "crf",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "lp",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "mastering-display",
+      "reaches": "library",
+      "state": "owned",
+      "reason": "remuxkit writes the source's mastering display"
+    },
+    {
+      "name": "content-light",
+      "reaches": "library",
+      "state": "owned",
+      "reason": "remuxkit writes the source's light level"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "codec": "hevc",
+  "encoder": "vulkan",
+  "library": "ffmpeg",
+  "version": "9.1",
+  "parameters": [
+    {
+      "name": "rc_mode",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "qp",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "tune",
+      "reaches": "ffmpeg",
+      "state": "open"
+    },
+    {
+      "name": "quality",
+      "reaches": "ffmpeg",
+      "state": "filled_in",
+      "reason": "on a RADV GPU remuxkit gives the driver's highest level when the line gives none"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "state": "owned",
+      "reason": "remuxkit sets the profile from the picture's bit depth"
+    }
+  ]
+}

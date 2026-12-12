@@ -11,6 +11,7 @@ pub mod changes;
 pub mod chapter_file;
 pub mod cover;
 pub(crate) mod dovi;
+pub mod encoder_parameters;
 pub mod error;
 pub mod estimate;
 pub(crate) mod extract;
