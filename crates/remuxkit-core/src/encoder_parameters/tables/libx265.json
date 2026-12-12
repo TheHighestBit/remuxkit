@@ -3,549 +3,642 @@
   "encoder": "cpu",
   "library": "x265",
   "version": "4.3",
+  "groups": [
+    {
+      "id": "rate",
+      "title": "Rate control"
+    },
+    {
+      "id": "frames",
+      "title": "Frame types"
+    },
+    {
+      "id": "analysis",
+      "title": "Analysis"
+    },
+    {
+      "id": "motion",
+      "title": "Motion search"
+    },
+    {
+      "id": "quantisation",
+      "title": "Quantisation"
+    },
+    {
+      "id": "filters",
+      "title": "Loop filters"
+    },
+    {
+      "id": "speed",
+      "title": "Speed and threads"
+    },
+    {
+      "id": "stream",
+      "title": "Stream"
+    },
+    {
+      "id": "colour",
+      "title": "Colour and HDR"
+    },
+    {
+      "id": "input",
+      "title": "Input"
+    },
+    {
+      "id": "reuse",
+      "title": "Passes and reuse"
+    },
+    {
+      "id": "logging",
+      "title": "Logging"
+    }
+  ],
   "parameters": [
     {
-      "name": "preset",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "text"
-      },
-      "state": "open"
-    },
-    {
       "name": "crf",
+      "group": "rate",
       "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "max": 51.0
+      },
       "default": "28",
-      "state": "open"
+      "state": "open",
+      "description": "A constant rate factor: the encode aims at one quality and lets the bit rate follow the picture. A lower number keeps more of the picture and makes a larger file. The last of `crf`, `qp` and `bitrate` on the line picks how the rate is controlled."
     },
     {
-      "name": "master-display",
+      "name": "bitrate",
+      "group": "rate",
       "reaches": "library",
-      "state": "owned",
-      "reason": "remuxkit writes the source's mastering display"
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "state": "open",
+      "description": "The average bit rate the encode aims at, in kilobits a second. Giving it switches the encode from `crf` to an average bit rate in a single pass."
     },
     {
-      "name": "max-cll",
+      "name": "qp",
+      "group": "rate",
       "reaches": "library",
-      "state": "owned",
-      "reason": "remuxkit writes the source's light level"
-    },
-    {
-      "name": "forced-idr",
-      "reaches": "ffmpeg",
       "type": {
-        "kind": "switch"
+        "kind": "whole",
+        "max": 51
       },
-      "default": "false",
-      "state": "open"
+      "state": "open",
+      "description": "A fixed quantiser for P-frames, with I- and B-frames set from it by `ipratio` and `pbratio`. A lower number keeps more of the picture and makes a larger file. At 0 every frame takes 0, and the encode is still not lossless."
     },
     {
-      "name": "tune",
+      "name": "b",
+      "group": "rate",
       "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
-        "kind": "text"
+        "kind": "whole",
+        "min": 0
       },
-      "state": "open"
+      "default": "0",
+      "state": "open",
+      "description": "The average bit rate in bits a second. Above 0 it sets `bitrate` to this number divided by 1000, and the encode aims at an average bit rate. A `crf`, `qp` or `bitrate` on the line wins over it."
     },
     {
-      "name": "profile",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "text"
-      },
-      "state": "open"
-    },
-    {
-      "name": "x265-stats",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "text"
-      },
-      "state": "open"
-    },
-    {
-      "name": "udu_sei",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "a53cc",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "false",
-      "state": "open"
-    },
-    {
-      "name": "x265-params",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "text"
-      },
-      "state": "open"
-    },
-    {
-      "name": "dolbyvision",
-      "reaches": "ffmpeg",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "auto",
-      "state": "open"
-    },
-    {
-      "name": "asm",
+      "name": "vbv-maxrate",
+      "group": "rate",
       "reaches": "library",
-      "state": "open"
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "no cap",
+      "state": "open",
+      "description": "The peak rate a decoder's buffer is filled at, in kilobits a second. It counts only with `vbv-bufsize` above 0. Under `crf` both must be given."
     },
     {
-      "name": "fps",
+      "name": "vbv-bufsize",
+      "group": "rate",
       "reaches": "library",
-      "default": "auto",
-      "state": "open"
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "no rate buffer",
+      "state": "open",
+      "description": "The size of a decoder's rate buffer, in kilobits. With `bitrate` it turns the buffer on alone, and under `crf` it needs `vbv-maxrate` as well. While the buffer is on, a frame pushed past quantiser 51 gets a strong extra noise reduction."
     },
     {
-      "name": "frame-threads",
+      "name": "maxrate",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open",
+      "description": "The peak bit rate in bits a second. It sets `vbv-maxrate` to this number divided by 1000. A `vbv-maxrate` on the line wins over it."
+    },
+    {
+      "name": "bufsize",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "The size of the rate buffer in bits. It sets `vbv-bufsize` to this number divided by 1000. A `vbv-bufsize` on the line wins over it."
+    },
+    {
+      "name": "vbv-init",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0
+      },
+      "default": "0.9",
+      "state": "open",
+      "description": "How full the rate buffer must be before decoding starts. Up to 1 it is a share of `vbv-bufsize`, and above 1 it is in kilobits. It also bounds how large a single frame may be."
+    },
+    {
+      "name": "rc_init_occupancy",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "How full the rate buffer starts, in bits. Above 1000, and with a rate buffer, it sets `vbv-init` to this number divided by 1000. A `vbv-init` on the line wins over it."
+    },
+    {
+      "name": "crf-max",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "max": 51.0
+      },
+      "default": "0",
+      "default_says": "no cap",
+      "state": "open",
+      "description": "The highest rate factor any frame may get under `crf`, and so a cap on its quantiser. With a rate buffer it can make the buffer run dry."
+    },
+    {
+      "name": "crf-min",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "max": 51.0
+      },
+      "default": "0",
+      "default_says": "no floor",
+      "state": "open",
+      "description": "The lowest rate factor any frame may get under `crf`. Easy frames then get no finer a quantiser than this."
+    },
+    {
+      "name": "qpmin",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 69
+      },
+      "default": "0",
+      "state": "open",
+      "description": "The lowest quantiser rate control may give any frame."
+    },
+    {
+      "name": "qpmax",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 69
+      },
+      "default": "69",
+      "state": "open",
+      "description": "The highest quantiser rate control may give any frame."
+    },
+    {
+      "name": "qmin",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 69
+      },
+      "default": "-1",
+      "state": "open",
+      "description": "The lowest quantiser of any frame. At 0 or above it sets `qpmin`. A `qpmin` on the line wins over it."
+    },
+    {
+      "name": "qmax",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole",
+        "min": -1,
+        "max": 1024
+      },
+      "default": "-1",
+      "state": "open",
+      "description": "The highest quantiser of any frame. At 0 or above it sets `qpmax`. A `qpmax` on the line wins over it."
+    },
+    {
+      "name": "qpstep",
+      "group": "rate",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
-      "default": "auto",
-      "state": "open"
+      "default": "4",
+      "state": "open",
+      "description": "The most rate control may move the quantiser from one frame to the next."
     },
     {
-      "name": "pmode",
-      "reaches": "library",
+      "name": "qdiff",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
-        "kind": "switch"
+        "kind": "whole"
       },
-      "default": "0",
-      "state": "open"
+      "default": "-1",
+      "state": "open",
+      "description": "The most the quantiser may move from one frame to the next. At 0 or above it sets `qpstep`. A `qpstep` on the line wins over it."
     },
     {
-      "name": "pme",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "level-idc",
+      "name": "ipratio",
       "other_names": [
-        "level"
+        "ip-factor"
       ],
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "high-tier",
+      "group": "rate",
       "reaches": "library",
       "type": {
-        "kind": "switch"
+        "kind": "decimal"
       },
-      "default": "1",
-      "state": "open"
+      "default": "1.4",
+      "state": "open",
+      "description": "How much finer I-frames are quantised than P-frames, as a ratio. A higher number gives I-frames a larger share of the bits."
     },
     {
-      "name": "allow-non-conformance",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "log-level",
+      "name": "pbratio",
       "other_names": [
-        "log"
+        "pb-factor"
       ],
+      "group": "rate",
       "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.3",
+      "state": "open",
+      "description": "How much coarser B-frames are quantised than P-frames, as a ratio. A higher number gives B-frames a smaller share of the bits."
+    },
+    {
+      "name": "i_qfactor",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "-1",
+      "state": "open",
+      "description": "At 0 or above it sets `ipratio` to this number, as it is. An `ipratio` on the line wins over it."
+    },
+    {
+      "name": "b_qfactor",
+      "group": "rate",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "-1",
+      "state": "open",
+      "description": "At 0 or above it sets `pbratio` to this number, as it is. A `pbratio` on the line wins over it."
+    },
+    {
+      "name": "qcomp",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.5,
+        "max": 1.0
+      },
+      "default": "0.6",
+      "state": "open",
+      "description": "How strongly the quantiser varies with each frame's complexity, as measured in the lookahead. At 1 it hardly varies, much like a fixed quantiser. Lower numbers give complex frames a coarser quantiser and simple ones a finer one."
+    },
+    {
+      "name": "qblur",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0.5",
+      "state": "open",
+      "description": "How much the quantiser is smoothed across neighbouring frames in time."
+    },
+    {
+      "name": "cplxblur",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "20",
+      "state": "open",
+      "description": "How much each frame's measured complexity is smoothed across neighbouring frames in time."
+    },
+    {
+      "name": "strict-cbr",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Holds an average bit rate much more tightly, at the cost of quality. It needs both `bitrate` and `vbv-bufsize`. Giving it at all sets `pbratio` to 1."
     },
     {
-      "name": "cu-stats",
+      "name": "const-vbv",
+      "group": "rate",
       "reaches": "library",
       "type": {
         "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "total-frames",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Makes the rate buffer's decisions the same from one run to the next. `tune` `grain` turns it on."
     },
     {
-      "name": "annexb",
+      "name": "rc-grain",
+      "group": "rate",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
-      "default": "1",
-      "state": "open"
+      "default": "0",
+      "state": "open",
+      "description": "A rate control for film grain. It keeps the quantiser steady within and across frames, so the grain does not pulse. `tune` `grain` turns it on along with the settings it is meant to go with."
     },
     {
-      "name": "repeat-headers",
+      "name": "sbrc",
+      "group": "rate",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
-      "default": "1",
-      "state": "open"
+      "default": "0",
+      "state": "open",
+      "description": "Segment-based rate control on top of a capped `crf`. Each segment is one `keyint` long, and the control holds its size in check. It is experimental."
     },
     {
-      "name": "wpp",
+      "name": "lossless",
+      "group": "rate",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
-      "default": "1",
-      "state": "open"
+      "default": "0",
+      "state": "open",
+      "description": "Codes every frame without loss, so the decoded picture matches the input bit for bit. Rate control and its parameters are ignored, and the file is very large."
     },
     {
-      "name": "ctu",
+      "name": "zones",
+      "group": "rate",
       "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "0,100,b=0.5",
+      "state": "open",
+      "description": "Stretches of frames with a rate of their own, joined by `/`. Each zone is a start frame, an end frame, and `q=` with a fixed quantiser or `b=` with a bit rate multiplier. Where zones overlap, the later one wins. More than about 500 zones with `b=` can crash the encoder."
+    },
+    {
+      "name": "vbv-end",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0
+      },
+      "default": "0",
+      "default_says": "no target",
+      "state": "open",
+      "description": "How full the rate buffer must be after the last frame: a share of `vbv-bufsize` up to 1, or kilobits above it. It is meant for parts of a film encoded apart and joined later."
+    },
+    {
+      "name": "vbv-end-fr-adj",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Where in the encode the quantiser starts steering towards `vbv-end`, as a share of all frames. A share above 0 needs the number of frames known in advance."
+    },
+    {
+      "name": "min-vbv-fullness",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 100.0
+      },
+      "default": "50",
+      "state": "open",
+      "description": "The least full the rate buffer is kept, in percent. A lower number compresses better and puts the buffer's limits at risk. It is experimental."
+    },
+    {
+      "name": "max-vbv-fullness",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 100.0
+      },
+      "default": "80",
+      "state": "open",
+      "description": "The fullest the rate buffer is kept, in percent. A higher number compresses better and puts the buffer's limits at risk. It is experimental."
+    },
+    {
+      "name": "frame-rc",
+      "group": "rate",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Readies rate control for a program that changes its target from frame to frame while encoding. ffmpeg makes no such change."
+    },
+    {
+      "name": "keyint",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": -1
+      },
+      "default": "250",
+      "state": "open",
+      "description": "The most frames from one keyframe to the next, or with `intra-refresh` from one sweep to the next. At -1 only the first frame is a keyframe. At 1 every frame is an I-frame, and the stream states an intra profile in place of Main or Main 10."
+    },
+    {
+      "name": "g",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
         "kind": "whole"
       },
-      "default": "64",
+      "default": "-1",
+      "state": "open",
+      "description": "The most frames from one keyframe to the next. At 0 or above it sets `keyint`, and 0 does what `keyint` does at 1. A `keyint` on the line wins over it."
+    },
+    {
+      "name": "min-keyint",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "auto",
+      "default_says": "a tenth of `keyint`, at most one second of frames",
+      "state": "open",
+      "description": "The fewest frames from one keyframe to the next. A scene cut later than this starts a new keyframe, and an earlier one gets an I- or P-frame. Equal to `keyint`, it makes the interval fixed."
+    },
+    {
+      "name": "keyint_min",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-1",
+      "state": "open",
+      "description": "The fewest frames from one keyframe to the next. Above 0 it sets `min-keyint`. A `min-keyint` on the line wins over it."
+    },
+    {
+      "name": "bframes",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 16
+      },
+      "default": "4",
       "default_by_preset": {
-        "ultrafast": "32",
-        "superfast": "32"
+        "ultrafast": "3",
+        "superfast": "3",
+        "slower": "8",
+        "veryslow": "8",
+        "placebo": "8"
       },
-      "state": "open"
+      "state": "open",
+      "description": "The most B-frames in a row. At 0 there are none. More B-frames cost more memory and much more lookahead work under `b-adapt` 2."
     },
     {
-      "name": "min-cu-size",
-      "reaches": "library",
+      "name": "bf",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": -1
       },
-      "default": "8",
-      "default_by_preset": {
-        "ultrafast": "16"
-      },
-      "state": "open"
+      "default": "-1",
+      "state": "open",
+      "description": "The most B-frames in a row. At 0 or above it sets `bframes`. A `bframes` on the line wins over it."
     },
     {
-      "name": "tu-intra-depth",
+      "name": "b-adapt",
+      "group": "frames",
       "reaches": "library",
       "type": {
-        "kind": "whole"
-      },
-      "default": "1",
-      "default_by_preset": {
-        "slower": "3",
-        "veryslow": "3",
-        "placebo": "4"
-      },
-      "state": "open"
-    },
-    {
-      "name": "tu-inter-depth",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "1",
-      "default_by_preset": {
-        "slower": "3",
-        "veryslow": "3",
-        "placebo": "4"
-      },
-      "state": "open"
-    },
-    {
-      "name": "max-tu-size",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "32",
-      "state": "open"
-    },
-    {
-      "name": "subme",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "a fixed pattern from `keyint` and `bframes`"
+          },
+          {
+            "value": "1",
+            "says": "a quick lookahead"
+          },
+          {
+            "value": "2",
+            "says": "a full trellis search"
+          }
+        ]
       },
       "default": "2",
       "default_by_preset": {
         "ultrafast": "0",
-        "superfast": "1",
-        "veryfast": "1",
-        "slow": "3",
-        "slower": "4",
-        "veryslow": "4",
-        "placebo": "5"
+        "superfast": "0",
+        "veryfast": "0",
+        "faster": "0",
+        "fast": "0"
       },
-      "state": "open"
+      "state": "open",
+      "description": "How hard the encoder works at placing B-frames."
     },
     {
-      "name": "merange",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "57",
-      "default_by_preset": {
-        "placebo": "92"
-      },
-      "state": "open"
-    },
-    {
-      "name": "rect",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "default_by_preset": {
-        "slow": "1",
-        "slower": "1",
-        "veryslow": "1",
-        "placebo": "1"
-      },
-      "state": "open"
-    },
-    {
-      "name": "amp",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "default_by_preset": {
-        "slower": "1",
-        "veryslow": "1",
-        "placebo": "1"
-      },
-      "state": "open"
-    },
-    {
-      "name": "max-merge",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "3",
-      "default_by_preset": {
-        "ultrafast": "2",
-        "superfast": "2",
-        "veryfast": "2",
-        "faster": "2",
-        "fast": "2",
-        "slower": "4",
-        "veryslow": "5",
-        "placebo": "5"
-      },
-      "state": "open"
-    },
-    {
-      "name": "temporal-mvp",
+      "name": "b-pyramid",
+      "group": "frames",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "1",
-      "state": "open"
+      "state": "open",
+      "description": "Lets B-frames serve as references for other frames where possible."
     },
     {
-      "name": "early-skip",
+      "name": "bframe-bias",
+      "group": "frames",
       "reaches": "library",
       "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "default_by_preset": {
-        "fast": "0",
-        "slow": "0",
-        "slower": "0",
-        "veryslow": "0",
-        "placebo": "0"
-      },
-      "state": "open"
-    },
-    {
-      "name": "rskip",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "1",
-      "default_by_preset": {
-        "placebo": "0"
-      },
-      "state": "open"
-    },
-    {
-      "name": "rdpenalty",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": -90,
+        "max": 100
       },
       "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "tskip",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "default_by_preset": {
-        "placebo": "1"
-      },
-      "state": "open"
-    },
-    {
-      "name": "tskip-fast",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "strong-intra-smoothing",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "lossless",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "cu-lossless",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "constrained-intra",
-      "other_names": [
-        "cip"
-      ],
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "fast-intra",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "default_by_preset": {
-        "ultrafast": "1",
-        "superfast": "1",
-        "veryfast": "1",
-        "faster": "1",
-        "fast": "1"
-      },
-      "state": "open"
-    },
-    {
-      "name": "open-gop",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "intra-refresh",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "lookahead-slices",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "auto",
-      "state": "open"
-    },
-    {
-      "name": "scenecut",
-      "reaches": "library",
-      "default": "40",
-      "default_by_preset": {
-        "ultrafast": "0"
-      },
-      "state": "open"
-    },
-    {
-      "name": "temporal-layers",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "keyint",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "250",
-      "state": "open"
-    },
-    {
-      "name": "min-keyint",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "auto",
-      "state": "open"
+      "state": "open",
+      "description": "A bias in the choice of frame types. A higher number makes B-frames more likely."
     },
     {
       "name": "rc-lookahead",
+      "group": "frames",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "max": 250
       },
       "default": "20",
       "default_by_preset": {
@@ -559,153 +652,218 @@
         "veryslow": "40",
         "placebo": "60"
       },
-      "state": "open"
+      "state": "open",
+      "description": "How many frames ahead the encoder looks to decide frame types and to steer `cutree`. A longer lookahead finds scene cuts better and adds delay. It must be longer than `bframes`."
     },
     {
-      "name": "bframes",
+      "name": "scenecut",
+      "group": "frames",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": 0
       },
-      "default": "4",
+      "default": "40",
       "default_by_preset": {
-        "ultrafast": "3",
-        "superfast": "3",
-        "slower": "8",
-        "veryslow": "8",
-        "placebo": "8"
+        "ultrafast": "0"
       },
-      "state": "open"
+      "state": "open",
+      "description": "How readily an I-frame is put in at a change of scene. A higher number puts in more of them. At 0 they come only at `keyint`."
     },
     {
-      "name": "bframe-bias",
+      "name": "scenecut-bias",
+      "group": "frames",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 100.0
       },
-      "default": "0",
-      "state": "open"
+      "default": "5",
+      "state": "open",
+      "description": "How close, in percent, a frame's inter cost must come to its intra cost to count as a scene cut. A higher number finds more scene cuts."
     },
     {
-      "name": "b-adapt",
-      "reaches": "library",
-      "default": "2",
-      "default_by_preset": {
-        "ultrafast": "0",
-        "superfast": "0",
-        "veryfast": "0",
-        "faster": "0",
-        "fast": "0"
-      },
-      "state": "open"
-    },
-    {
-      "name": "interlace",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "ref",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "3",
-      "default_by_preset": {
-        "ultrafast": "1",
-        "superfast": "1",
-        "veryfast": "2",
-        "faster": "2",
-        "slow": "4",
-        "slower": "5",
-        "veryslow": "5",
-        "placebo": "5"
-      },
-      "state": "open"
-    },
-    {
-      "name": "limit-refs",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "1",
-      "default_by_preset": {
-        "ultrafast": "0",
-        "superfast": "0",
-        "veryfast": "3",
-        "faster": "3",
-        "fast": "3",
-        "slow": "3",
-        "veryslow": "0",
-        "placebo": "0"
-      },
-      "state": "open"
-    },
-    {
-      "name": "limit-modes",
+      "name": "hist-scenecut",
+      "group": "frames",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "default_by_preset": {
-        "slow": "1",
-        "slower": "1"
-      },
-      "state": "open"
+      "state": "open",
+      "description": "Finds scene cuts by comparing the pictures' histograms, brightness and variance."
     },
     {
-      "name": "weightp",
+      "name": "open-gop",
+      "group": "frames",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "1",
-      "default_by_preset": {
-        "ultrafast": "0",
-        "superfast": "0"
-      },
-      "state": "open"
+      "state": "open",
+      "description": "Lets an I-frame that is not an IDR frame start a group of pictures. Turned off, every keyframe is an IDR frame and each group stands alone."
     },
     {
-      "name": "weightb",
+      "name": "radl",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "state": "open",
+      "description": "How many RADL frames come before each IDR frame in display order, at most `bframes`. It needs closed groups of pictures."
+    },
+    {
+      "name": "gop-lookahead",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "How many frames past `keyint` a group of pictures may run to end at a scene cut. It must stay below `rc-lookahead` less one run of B-frames."
+    },
+    {
+      "name": "intra-refresh",
+      "group": "frames",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "default_by_preset": {
-        "slower": "1",
-        "veryslow": "1",
-        "placebo": "1"
-      },
-      "state": "open"
+      "state": "open",
+      "description": "Replaces keyframes with a column of intra blocks that sweeps across the picture over several frames."
     },
     {
-      "name": "cbqpoffs",
+      "name": "fades",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Finds fade-ins and codes them as such."
+    },
+    {
+      "name": "temporal-layers",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 5
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Splits the frames into this many temporal layers, from 2 to 5. A decoder may drop the top layer and play the rest. With 3 to 5 layers the runs of B-frames are fixed at 3, 7 and 15."
+    },
+    {
+      "name": "cra-nal",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Marks every frame but the first as a CRA frame. It works only with `keyint` at 1, and with another the encoder crashes."
+    },
+    {
+      "name": "forced-idr",
+      "group": "frames",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Makes the keyframes ffmpeg is asked to force IDR frames, not plain I-frames."
+    },
+    {
+      "name": "force-flush",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "only when the input ends"
+          },
+          {
+            "value": "1",
+            "says": "every frame held, at once"
+          },
+          {
+            "value": "2",
+            "says": "the frames with a decided type"
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open",
+      "description": "When the encoder hands out the frames it holds. Flushing early can change the choice of frame types."
+    },
+    {
+      "name": "pic-struct",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 12
+      },
+      "state": "refused",
+      "description": "The picture structure each picture timing SEI states, from 0 to 12: a frame, a field, or a frame shown twice or three times.",
+      "reason": "remuxkit encodes whole frames, each shown once"
+    },
+    {
+      "name": "svt-hierarchical-level",
+      "group": "frames",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
-      "default": "0",
-      "state": "open"
+      "state": "absent",
+      "description": "How many levels SVT-HEVC's frame hierarchy has.",
+      "reason": "the linked x265 is built without it"
     },
     {
-      "name": "crqpoffs",
+      "name": "svt-base-layer-switch-mode",
+      "group": "frames",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
-      "default": "0",
-      "state": "open"
+      "state": "absent",
+      "description": "Whether SVT-HEVC's base layer uses B- or P-frames.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-pred-struct",
+      "group": "frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "absent",
+      "description": "SVT-HEVC's prediction structure: low delay or random access.",
+      "reason": "the linked x265 is built without it"
     },
     {
       "name": "rd",
+      "group": "analysis",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": 1,
+        "max": 6
       },
       "default": "3",
       "default_by_preset": {
@@ -719,32 +877,67 @@
         "veryslow": "6",
         "placebo": "6"
       },
-      "state": "open"
+      "state": "open",
+      "description": "How much rate-distortion analysis goes into mode decisions. A higher level is slower and in general makes a smaller file. Levels 4 and 6 are currently the same as 3 and 5."
     },
     {
-      "name": "rdoq",
-      "other_names": [
-        "rdoq-level"
-      ],
+      "name": "ctu",
+      "group": "analysis",
       "reaches": "library",
-      "default": "0",
-      "default_by_preset": {
-        "slow": "2",
-        "slower": "2",
-        "veryslow": "2",
-        "placebo": "2"
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "64"
+          },
+          {
+            "value": "32"
+          },
+          {
+            "value": "16"
+          }
+        ]
       },
-      "state": "open"
+      "default": "64",
+      "default_by_preset": {
+        "ultrafast": "32",
+        "superfast": "32"
+      },
+      "state": "open",
+      "description": "The largest coding unit, in pixels. A larger unit codes flat areas with fewer bits. A smaller one lets more rows be encoded at once."
     },
     {
-      "name": "psy-rd",
+      "name": "min-cu-size",
+      "group": "analysis",
       "reaches": "library",
-      "default": "2",
-      "state": "open"
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "32"
+          },
+          {
+            "value": "16"
+          },
+          {
+            "value": "8"
+          }
+        ]
+      },
+      "default": "8",
+      "default_by_preset": {
+        "ultrafast": "16"
+      },
+      "state": "open",
+      "description": "The smallest coding unit, in pixels. A larger minimum saves much analysis and makes a somewhat larger file."
     },
     {
-      "name": "psy-rdoq",
+      "name": "rect",
+      "group": "analysis",
       "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
       "default": "0",
       "default_by_preset": {
         "slow": "1",
@@ -752,31 +945,131 @@
         "veryslow": "1",
         "placebo": "1"
       },
-      "state": "open"
+      "state": "open",
+      "description": "Tries rectangular partitions, split in half across or down."
     },
     {
-      "name": "rd-refine",
+      "name": "amp",
+      "group": "analysis",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "default_by_preset": {
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open",
+      "description": "Tries asymmetric partitions, split three to one in four directions. It needs `rect`."
     },
     {
-      "name": "signhide",
+      "name": "limit-modes",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slow": "1",
+        "slower": "1"
+      },
+      "state": "open",
+      "description": "Skips partition modes that the costs of the four smaller blocks show to be unlikely. It speeds up `rect` and `amp` at a small cost in compression."
+    },
+    {
+      "name": "early-skip",
+      "group": "analysis",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "1",
       "default_by_preset": {
-        "ultrafast": "0"
+        "fast": "0",
+        "slow": "0",
+        "slower": "0",
+        "veryslow": "0",
+        "placebo": "0"
       },
-      "state": "open"
+      "state": "open",
+      "description": "Checks the merge candidates of the square partition first, and stops at that size when one leaves nothing to code."
+    },
+    {
+      "name": "rskip",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "off"
+          },
+          {
+            "value": "1",
+            "says": "by the neighbours' costs, or against the square inter mode at `rd` 5 and 6"
+          },
+          {
+            "value": "2",
+            "says": "by the density of edges in the block"
+          }
+        ]
+      },
+      "default": "1",
+      "default_by_preset": {
+        "placebo": "0"
+      },
+      "state": "open",
+      "description": "Stops splitting a coding unit early once a skip block is found. It is faster for a small loss. `tune` `grain` turns it off."
+    },
+    {
+      "name": "rskip-edge-threshold",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 100
+      },
+      "default": "5",
+      "state": "open",
+      "description": "With `rskip` at 2, splitting stops where a block's edge density in percent is below this. Lower numbers suit slow encodes, higher ones fast encodes."
+    },
+    {
+      "name": "splitrd-skip",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Skips the rate-distortion analysis of a split of an intra block once its parts cost more than the whole."
+    },
+    {
+      "name": "fast-intra",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "ultrafast": "1",
+        "superfast": "1",
+        "veryfast": "1",
+        "faster": "1",
+        "fast": "1"
+      },
+      "state": "open",
+      "description": "Searches the intra angles coarsely first, then near the best: 10 of the 33 angles in all. It applies at `rd` 4 and below."
     },
     {
       "name": "b-intra",
+      "group": "analysis",
       "reaches": "library",
       "type": {
         "kind": "switch"
@@ -790,24 +1083,461 @@
         "fast": "0",
         "slow": "0"
       },
-      "state": "open"
+      "state": "open",
+      "description": "Tries intra modes in B-frames."
     },
     {
-      "name": "lft",
+      "name": "tu-intra-depth",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 4
+      },
+      "default": "1",
+      "default_by_preset": {
+        "slower": "3",
+        "veryslow": "3",
+        "placebo": "4"
+      },
+      "state": "open",
+      "description": "How many levels further than its coding unit the transform of an intra block may split. At 1 it splits only where the coding unit does."
+    },
+    {
+      "name": "tu-inter-depth",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 4
+      },
+      "default": "1",
+      "default_by_preset": {
+        "slower": "3",
+        "veryslow": "3",
+        "placebo": "4"
+      },
+      "state": "open",
+      "description": "How many levels further than its coding unit the transform of an inter block may split. At 1 it splits only where the coding unit does, or once more for rectangular and asymmetric partitions."
+    },
+    {
+      "name": "limit-tu",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "off"
+          },
+          {
+            "value": "1",
+            "says": "by comparing the whole and split costs"
+          },
+          {
+            "value": "2",
+            "says": "by the depth of the first split part"
+          },
+          {
+            "value": "3",
+            "says": "by the neighbours' average depth"
+          },
+          {
+            "value": "4",
+            "says": "by the neighbours' depth, for the first part"
+          }
+        ]
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slower": "4"
+      },
+      "state": "open",
+      "description": "Stops the transforms of inter blocks from splitting further, early. It is faster for a small loss."
+    },
+    {
+      "name": "max-tu-size",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "32"
+          },
+          {
+            "value": "16"
+          },
+          {
+            "value": "8"
+          },
+          {
+            "value": "4"
+          }
+        ]
+      },
+      "default": "32",
+      "state": "open",
+      "description": "The largest transform, in pixels. A larger transform compresses the residual better and takes more computation."
+    },
+    {
+      "name": "rdpenalty",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "off"
+          },
+          {
+            "value": "1",
+            "says": "four times the bit cost"
+          },
+          {
+            "value": "2",
+            "says": "not tried at all"
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Discourages 32×32 transforms in intra blocks of P- and B-frames."
+    },
+    {
+      "name": "tskip",
+      "group": "analysis",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
-      "state": "open"
+      "default": "0",
+      "default_by_preset": {
+        "placebo": "1"
+      },
+      "state": "open",
+      "description": "Tries skipping the transform on 4×4 blocks, while still quantising them. It applies at `rd` 3 and up."
     },
     {
-      "name": "deblock",
+      "name": "tskip-fast",
+      "group": "analysis",
       "reaches": "library",
-      "default": "0:0",
-      "state": "open"
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Tries `tskip` only on 4×4 intra predictions, and on chroma only where luma used it."
     },
     {
-      "name": "sao",
+      "name": "cu-lossless",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Weighs coding each block without loss as one more choice. It applies at `rd` 3 and up."
+    },
+    {
+      "name": "rd-refine",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Measures the best partition at several quantisers to find the best rounding. It applies at `rd` 5 and 6."
+    },
+    {
+      "name": "dynamic-rd",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 4.0
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Raises the `rd` level where the rate buffer pulls quality down, from 0, off, to 4. Strength 1 is the fastest and 4 scores best on SSIM. It applies at `rd` 4 and below."
+    },
+    {
+      "name": "ssim-rd",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Decides modes by SSIM instead of the squared error. It applies at `rd` 3 and up, and turns `psy-rd` off."
+    },
+    {
+      "name": "psy-rd",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 5.0
+      },
+      "default": "2",
+      "state": "open",
+      "description": "Favours modes that keep the source's texture over blur, at some cost in size. It applies at `rd` 3 and up. Too high a number brings artefacts and raises the bit rate."
+    },
+    {
+      "name": "strong-intra-smoothing",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Smooths the edge samples of 32×32 intra blocks strongly, against banding and blocking in flat areas."
+    },
+    {
+      "name": "constrained-intra",
+      "other_names": [
+        "cip"
+      ],
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Predicts intra blocks in P- and B-frames only from intra-coded neighbours. It keeps errors in references from spreading."
+    },
+    {
+      "name": "lowpass-dct",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Uses a cheaper, approximate transform for 16×16 and 32×32 blocks. It is faster and loses a little compression. It is experimental."
+    },
+    {
+      "name": "scc",
+      "group": "analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "absent",
+      "description": "Screen content coding, with intra block copy.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "me",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "dia",
+            "number": 0,
+            "says": "diamond, the quickest"
+          },
+          {
+            "value": "hex",
+            "number": 1,
+            "says": "hexagon"
+          },
+          {
+            "value": "umh",
+            "number": 2,
+            "says": "uneven multi-hexagon"
+          },
+          {
+            "value": "star",
+            "number": 3,
+            "says": "a three-step star search"
+          },
+          {
+            "value": "sea",
+            "number": 4,
+            "says": "a quicker full search"
+          },
+          {
+            "value": "full",
+            "number": 5,
+            "says": "exhaustive, far slower and little better than `umh`"
+          }
+        ]
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "slow": "3",
+        "slower": "3",
+        "veryslow": "3",
+        "placebo": "3"
+      },
+      "state": "open",
+      "description": "How the encoder searches for motion. A method further down the list tries harder and is slower."
+    },
+    {
+      "name": "subme",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 7
+      },
+      "default": "2",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "1",
+        "veryfast": "1",
+        "slow": "3",
+        "slower": "4",
+        "veryslow": "4",
+        "placebo": "5"
+      },
+      "state": "open",
+      "description": "How much motion is refined below a whole pixel. A higher level searches more steps and is slower. From level 3 the chroma is weighed in the motion decisions too."
+    },
+    {
+      "name": "merange",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 32767
+      },
+      "default": "57",
+      "default_by_preset": {
+        "placebo": "92"
+      },
+      "state": "open",
+      "description": "How far motion is searched, in pixels. Past the default, a reference frame must be one more row of CTUs along before it can be used."
+    },
+    {
+      "name": "ref",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 16
+      },
+      "default": "3",
+      "default_by_preset": {
+        "ultrafast": "1",
+        "superfast": "1",
+        "veryfast": "2",
+        "faster": "2",
+        "slow": "4",
+        "slower": "5",
+        "veryslow": "5",
+        "placebo": "5"
+      },
+      "state": "open",
+      "description": "The most frames a frame may refer back to. More references cost more search time and generally compress better. Past HEVC's limit of 8 in all, the encode stops unless `allow-non-conformance` is on."
+    },
+    {
+      "name": "refs",
+      "group": "motion",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "-1",
+      "state": "open",
+      "description": "The most frames a frame may refer back to. At 0 or above it sets `ref`. A `ref` on the line wins over it."
+    },
+    {
+      "name": "limit-refs",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "no limit"
+          },
+          {
+            "value": "1",
+            "says": "by the references the four smaller blocks used"
+          },
+          {
+            "value": "2",
+            "says": "by the references the square partition chose"
+          },
+          {
+            "value": "3",
+            "says": "both"
+          }
+        ]
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0",
+        "veryfast": "3",
+        "faster": "3",
+        "fast": "3",
+        "slow": "3",
+        "veryslow": "0",
+        "placebo": "0"
+      },
+      "state": "open",
+      "description": "Limits the references searched to those that smaller blocks or the square partition chose. It is faster, and leaves room for a higher `ref`."
+    },
+    {
+      "name": "max-merge",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 5
+      },
+      "default": "3",
+      "default_by_preset": {
+        "ultrafast": "2",
+        "superfast": "2",
+        "veryfast": "2",
+        "faster": "2",
+        "fast": "2",
+        "slower": "4",
+        "veryslow": "5",
+        "placebo": "5"
+      },
+      "state": "open",
+      "description": "The most neighbouring blocks weighed as candidates to merge motion with. More candidates search more and cost a little more to signal."
+    },
+    {
+      "name": "temporal-mvp",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Predicts motion from the block in the same place in an earlier frame."
+    },
+    {
+      "name": "weightp",
+      "group": "motion",
       "reaches": "library",
       "type": {
         "kind": "switch"
@@ -817,252 +1547,2196 @@
         "ultrafast": "0",
         "superfast": "0"
       },
-      "state": "open"
+      "state": "open",
+      "description": "Weighted prediction in P-frames. It helps most where the light changes, such as in fades."
     },
     {
-      "name": "sao-non-deblock",
+      "name": "weightb",
+      "group": "motion",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "default_by_preset": {
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open",
+      "description": "Weighted prediction in B-frames."
     },
     {
-      "name": "ssim",
+      "name": "analyze-src-pics",
+      "group": "motion",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Searches motion in the source pictures instead of the encoded ones, so the search can run on its own."
     },
     {
-      "name": "psnr",
+      "name": "hme",
+      "group": "motion",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Searches motion in three steps: at a sixteenth, a quarter and the whole of the picture's size."
     },
     {
-      "name": "hash",
+      "name": "hme-search",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "hex,umh,umh",
+      "example": "dia,hex,umh",
+      "state": "open",
+      "description": "The search method of each step of `hme`: three values of `me` separated by commas, or one for all three."
+    },
+    {
+      "name": "hme-range",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "16,32,48",
+      "example": "16,32,64",
+      "state": "open",
+      "description": "How far each step of `hme` searches, in pixels: three numbers below 32768, separated by commas. Giving it turns `hme` on."
+    },
+    {
+      "name": "mcstf",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "A motion-compensated temporal filter that takes noise out before encoding. It filters every I- and P-frame, noisy or not, and helps the compression of noisy sources."
+    },
+    {
+      "name": "mcstf-ref-range",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 4
+      },
+      "default": "2",
+      "default_by_preset": {
+        "ultrafast": "1",
+        "superfast": "1",
+        "veryfast": "1",
+        "faster": "1",
+        "fast": "1",
+        "medium": "1"
+      },
+      "state": "open",
+      "description": "How many frames on each side `mcstf` filters with. More frames take out more noise and cost memory and time."
+    },
+    {
+      "name": "selective-mcstf",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Runs `mcstf` only on the groups of pictures that look noisy. It turns `mcstf` on."
+    },
+    {
+      "name": "svt-hme",
+      "group": "motion",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "absent",
+      "description": "Hierarchical motion search in SVT-HEVC.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-search-width",
+      "group": "motion",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
-      "default": "0",
-      "state": "open"
+      "state": "absent",
+      "description": "The width of SVT-HEVC's motion search area.",
+      "reason": "the linked x265 is built without it"
     },
     {
-      "name": "aud",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "info",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "b-pyramid",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "hrd",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "ipratio",
-      "other_names": [
-        "ip-factor"
-      ],
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "1.4",
-      "state": "open"
-    },
-    {
-      "name": "pbratio",
-      "other_names": [
-        "pb-factor"
-      ],
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "1.3",
-      "state": "open"
-    },
-    {
-      "name": "qcomp",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "0.6",
-      "state": "open"
-    },
-    {
-      "name": "qpstep",
+      "name": "svt-search-height",
+      "group": "motion",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
-      "default": "4",
-      "state": "open"
-    },
-    {
-      "name": "cplxblur",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "qblur",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
+      "state": "absent",
+      "description": "The height of SVT-HEVC's motion search area.",
+      "reason": "the linked x265 is built without it"
     },
     {
       "name": "aq-mode",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "off"
+          },
+          {
+            "value": "1",
+            "says": "by each block's complexity"
+          },
+          {
+            "value": "2",
+            "says": "as 1, with the strength set from the frame's variance"
+          },
+          {
+            "value": "3",
+            "says": "as 2, with a bias towards dark scenes"
+          },
+          {
+            "value": "4",
+            "says": "as 2, with edges weighed in"
+          }
+        ]
       },
       "default": "2",
       "default_by_preset": {
         "ultrafast": "1",
         "superfast": "1"
       },
-      "state": "open"
+      "state": "open",
+      "description": "Adaptive quantisation: within each frame, complex blocks get a coarser quantiser and flat ones a finer one. Mode 3 is meant against banding and blocking in 8-bit or low bit rate encodes."
     },
     {
       "name": "aq-strength",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "decimal"
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 3.0
       },
       "default": "1",
       "default_by_preset": {
         "ultrafast": "0",
         "superfast": "0"
       },
-      "state": "open"
+      "state": "open",
+      "description": "How far `aq-mode` moves the quantiser. At 0 adaptive quantisation is off. In modes 2 and 3 a high strength can swing the bit rate a long way."
     },
     {
-      "name": "vbv-maxrate",
+      "name": "cutree",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "switch"
       },
-      "state": "open"
+      "default": "1",
+      "state": "open",
+      "description": "Gives a finer quantiser to blocks that later frames refer to, from the lookahead's motion. It tends to keep backgrounds detailed at the expense of fast motion."
     },
     {
-      "name": "vbv-bufsize",
+      "name": "rdoq",
+      "other_names": [
+        "rdoq-level"
+      ],
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "off"
+          },
+          {
+            "value": "1",
+            "says": "for the rounding of each level, and lets `psy-rdoq` work"
+          },
+          {
+            "value": "2",
+            "says": "also to drop whole groups of coefficients"
+          }
+        ]
       },
-      "state": "open"
+      "default": "0",
+      "default_by_preset": {
+        "slow": "2",
+        "slower": "2",
+        "veryslow": "2",
+        "placebo": "2"
+      },
+      "state": "open",
+      "description": "How much rate-distortion analysis goes into quantisation."
     },
     {
-      "name": "vbv-init",
+      "name": "psy-rdoq",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "decimal"
+        "kind": "decimal",
+        "min": 0.0,
+        "max": 50.0
       },
-      "state": "open"
+      "default": "0",
+      "default_by_preset": {
+        "slow": "1",
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open",
+      "description": "Makes quantisation keep more of the picture's energy and fine detail, at the cost of metric scores. It applies with `rdoq` at 1 or 2. High numbers can double the bit rate and bring ringing."
     },
     {
-      "name": "crf-max",
+      "name": "signhide",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "decimal"
+        "kind": "switch"
       },
-      "state": "open"
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0"
+      },
+      "state": "open",
+      "description": "Leaves out the sign of one coefficient in each transform block for the decoder to infer. It saves bits for some extra analysis."
     },
     {
-      "name": "crf-min",
+      "name": "qg-size",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "decimal"
+        "kind": "choice",
+        "values": [
+          {
+            "value": "64"
+          },
+          {
+            "value": "32"
+          },
+          {
+            "value": "16"
+          },
+          {
+            "value": "8"
+          }
+        ]
       },
-      "state": "open"
+      "default": "32",
+      "state": "open",
+      "description": "The smallest block size, in pixels, at which the quantiser may change. It must lie between `min-cu-size` and `ctu`."
     },
     {
-      "name": "qpmax",
+      "name": "cbqpoffs",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": -12,
+        "max": 12
       },
-      "default": "69",
-      "state": "open"
+      "default": "0",
+      "state": "open",
+      "description": "An offset of the Cb quantiser from the luma one. A negative number spends more bits on the blue chroma."
     },
     {
-      "name": "bitrate",
+      "name": "crqpoffs",
+      "group": "quantisation",
       "reaches": "library",
-      "state": "open"
+      "type": {
+        "kind": "whole",
+        "min": -12,
+        "max": 12
+      },
+      "default": "0",
+      "state": "open",
+      "description": "An offset of the Cr quantiser from the luma one. A negative number spends more bits on the red chroma."
     },
     {
-      "name": "qp",
+      "name": "nr-intra",
+      "group": "quantisation",
       "reaches": "library",
-      "state": "open"
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 2000
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Noise reduction in intra blocks: an adaptive dead zone on the transform coefficients. A higher number takes out more noise, and 0 is off. With it on, the output differs with the number of `frame-threads`."
     },
     {
-      "name": "rc-grain",
+      "name": "nr-inter",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 2000
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Noise reduction in inter blocks: an adaptive dead zone on the transform coefficients. A higher number takes out more noise, and 0 is off. With it on, the output differs with the number of `frame-threads`."
+    },
+    {
+      "name": "aq-motion",
+      "group": "quantisation",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Gives a coarser quantiser to blocks moving more than the frame around them. It is experimental."
     },
     {
-      "name": "zones",
+      "name": "hevc-aq",
+      "group": "quantisation",
       "reaches": "library",
-      "state": "open"
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Another adaptive quantisation: it scales each coding unit's quantiser by its activity against the frame's average."
+    },
+    {
+      "name": "qp-adaptation-range",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 1.0,
+        "max": 6.0
+      },
+      "default": "1",
+      "state": "open",
+      "description": "The range of the quantiser changes a psycho-visual model may make."
+    },
+    {
+      "name": "opt-cu-delta-qp",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Pulls low quantisers of blocks up towards the frame's mean, so fewer changes of quantiser are signalled. It applies at `rd` 5 and 6."
+    },
+    {
+      "name": "scaling-list",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "default",
+            "says": "the lists HEVC defines"
+          },
+          {
+            "value": "off",
+            "says": "no lists"
+          }
+        ]
+      },
+      "default": "off",
+      "state": "open",
+      "description": "Scaling lists give the coefficients of each frequency a quantiser weight of their own. Custom lists come from a file and cannot be given."
+    },
+    {
+      "name": "lambda-file",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "lambda.txt",
+      "state": "refused",
+      "description": "A file of values to replace x265's lambda tables, for experiments with mode decisions.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "hdr10-opt",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Adjusts the luma and chroma quantisers of each block for HDR10. x265 turns it off unless the picture is 10-bit 4:2:0 with BT.2020 primaries and matrix and PQ transfer."
+    },
+    {
+      "name": "hdr-opt",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "An older name for `hdr10-opt`."
+    },
+    {
+      "name": "fovea-gaze",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "auto",
+      "default_says": "the picture's centre",
+      "example": "960,540",
+      "state": "open",
+      "description": "Where the viewer looks, in pixels from the top left, for foveated encoding. Blocks further from it get a coarser quantiser."
+    },
+    {
+      "name": "fovea-delta",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0",
+      "default_says": "off",
+      "state": "open",
+      "description": "How much coarser the quantiser gets at the edge of view, for foveated encoding. Numbers from 5 to 40 are meant."
+    },
+    {
+      "name": "fovea-sigma",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0",
+      "default_says": "95 pixels",
+      "state": "open",
+      "description": "How quickly the quantiser coarsens away from `fovea-gaze`, as a spread in pixels."
+    },
+    {
+      "name": "fovea-gaze-file",
+      "group": "quantisation",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "gaze.txt",
+      "state": "refused",
+      "description": "A file of gaze points, one for each frame. It overrides `fovea-gaze`.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "deblock",
+      "group": "filters",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "0:0",
+      "example": "-1,-1",
+      "state": "open",
+      "description": "The deblocking filter and its two strength offsets, tC and beta, each from -6 to 6. One number sets both, and `false` turns the filter off. Higher offsets filter more strongly."
+    },
+    {
+      "name": "sao",
+      "group": "filters",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0"
+      },
+      "state": "open",
+      "description": "Sample adaptive offset, a loop filter after deblocking that corrects edges and bands of brightness."
+    },
+    {
+      "name": "sao-non-deblock",
+      "group": "filters",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Lets SAO's analysis use pixels not yet deblocked. Turned off, it leaves out the right and bottom edges of each CTU."
+    },
+    {
+      "name": "limit-sao",
+      "group": "filters",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Cuts SAO's work short where the inter mode, neighbouring CTUs and the luma show it is not needed."
+    },
+    {
+      "name": "selective-sao",
+      "group": "filters",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "every frame while `sao` is on"
+          },
+          {
+            "value": "1",
+            "says": "I-frames"
+          },
+          {
+            "value": "2",
+            "says": "I- and P-frames"
+          },
+          {
+            "value": "3",
+            "says": "every reference frame"
+          },
+          {
+            "value": "4",
+            "says": "every frame"
+          }
+        ]
+      },
+      "default": "4",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0"
+      },
+      "state": "open",
+      "description": "Which frames SAO runs on."
+    },
+    {
+      "name": "lft",
+      "group": "filters",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "An older way to turn the deblocking filter on or off."
+    },
+    {
+      "name": "preset",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "example": "slow",
+      "state": "open",
+      "description": "The speed preset: `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium`, `slow`, `slower`, `veryslow` or `placebo`. A slower preset makes a smaller file at the same quality. The parameters on the line apply on top of it."
+    },
+    {
+      "name": "tune",
+      "group": "speed",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "example": "grain",
+      "state": "open",
+      "description": "Adjusts the preset for a kind of source or a measure: `psnr`, `ssim`, `grain`, `zerolatency`, `fastdecode` or `animation`. The parameters on the line apply on top of it."
+    },
+    {
+      "name": "frame-threads",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 16
+      },
+      "default": "auto",
+      "default_says": "a count from the machine's cores",
+      "state": "open",
+      "description": "How many frames are encoded at once. A single frame compresses slightly better and is much slower. More frames than needed only cost memory."
+    },
+    {
+      "name": "pools",
+      "other_names": [
+        "numa-pools"
+      ],
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "auto",
+      "default_says": "every core of every node",
+      "example": "4",
+      "state": "open",
+      "description": "How many worker threads each NUMA node gets, separated by commas. `+` is every core of a node, `-` none, and `none` leaves only frames encoded at once."
+    },
+    {
+      "name": "wpp",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Wavefront parallel processing: a row of CTUs starts once the row above is two CTUs ahead. It is several times more parallel for about 1% in size."
+    },
+    {
+      "name": "lookahead-slices",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 16
+      },
+      "default": "auto",
+      "default_says": "x265's count for the preset and the picture's height",
+      "state": "open",
+      "description": "How many slices each lookahead frame is cut into, each measured on a thread of its own. More slices are faster and make the choice of frame types less exact."
+    },
+    {
+      "name": "lookahead-threads",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0
+      },
+      "default": "0",
+      "default_says": "shared with the encoder",
+      "state": "open",
+      "description": "Threads kept for the lookahead alone, up to half of the machine's. Too many can starve the rest of the encode."
+    },
+    {
+      "name": "slices",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Cuts each frame into this many slices across its width, coded in parallel and decodable alone. It needs `wpp`, and it is experimental."
+    },
+    {
+      "name": "threaded-me",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Searches motion ahead of the frames on a thread pool of its own, at some cost in compression. It turns itself off below 32 cores and with a rate buffer. It is experimental."
+    },
+    {
+      "name": "pmode",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Spreads the mode analysis of each coding unit across worker threads. It is deprecated."
+    },
+    {
+      "name": "pme",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Spreads the motion search of each coding unit across worker threads. It is deprecated."
+    },
+    {
+      "name": "asm",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "auto",
+      "default_says": "every instruction set the processor has",
+      "example": "0",
+      "state": "open",
+      "description": "Which SIMD instruction sets x265 uses: a list of names separated by commas, or a number. At 0 or `false` it uses none. A set the processor lacks can crash the encode."
+    },
+    {
+      "name": "copy-pic",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "refused",
+      "description": "Copies each input picture into x265's own buffers. Turned off, x265 works in the program's buffers, and the program must keep them whole until the frame is out.",
+      "reason": "ffmpeg hands the encoder frames it has to copy"
+    },
+    {
+      "name": "svt",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "absent",
+      "description": "Hands the encode to the SVT-HEVC encoder.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-speed-control",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "absent",
+      "description": "Makes SVT-HEVC hold a real-time speed.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-preset-tuner",
+      "group": "speed",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "absent",
+      "description": "Picks one of SVT-HEVC's two slowest presets on top of `placebo`.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "profile",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "example": "main10",
+      "state": "open",
+      "description": "Holds the stream to an HEVC profile, such as `main10`, `main422-10` or `main444-10`. A profile that does not fit the bit depth or the chroma format stops the encoder from opening. An `-intra` profile makes every frame an I-frame."
+    },
+    {
+      "name": "level-idc",
+      "other_names": [
+        "level"
+      ],
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "found from the encode"
+          },
+          {
+            "value": "1",
+            "number": 10
+          },
+          {
+            "value": "2",
+            "number": 20
+          },
+          {
+            "value": "2.1",
+            "number": 21
+          },
+          {
+            "value": "3",
+            "number": 30
+          },
+          {
+            "value": "3.1",
+            "number": 31
+          },
+          {
+            "value": "4",
+            "number": 40
+          },
+          {
+            "value": "4.1",
+            "number": 41
+          },
+          {
+            "value": "5",
+            "number": 50
+          },
+          {
+            "value": "5.1",
+            "number": 51
+          },
+          {
+            "value": "5.2",
+            "number": 52
+          },
+          {
+            "value": "6",
+            "number": 60
+          },
+          {
+            "value": "6.1",
+            "number": 61
+          },
+          {
+            "value": "6.2",
+            "number": 62
+          },
+          {
+            "value": "6.3",
+            "number": 63
+          },
+          {
+            "value": "7",
+            "number": 70
+          },
+          {
+            "value": "7.1",
+            "number": 71
+          },
+          {
+            "value": "7.2",
+            "number": 72
+          },
+          {
+            "value": "8.5",
+            "number": 85
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open",
+      "description": "The decoder level the stream must fit, stated in it even when the encode needs less. The encoder holds the encode within the level, and under `crf` that turns on a rate buffer. A level the encode cannot meet stops it."
+    },
+    {
+      "name": "high-tier",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Lets the encode move to the high tier of `level-idc` where the main tier is not enough. Turned off, only the main tier is used."
+    },
+    {
+      "name": "allow-non-conformance",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Lets the encode go on past the level's limits, stating no profile and no level. Some decoders refuse such a stream."
+    },
+    {
+      "name": "uhd-bd",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "owned",
+      "description": "Holds the encode to the Ultra HD Blu-ray format: level 5.1, high tier, closed groups of pictures and square pixels, among others. Where the picture or the colour does not fit, x265 turns it off. It is highly experimental.",
+      "reason": "remuxkit keeps the source's pixel shape and chroma siting"
+    },
+    {
+      "name": "info",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Writes an SEI with the stream headers that names x265's version and the encode's settings."
+    },
+    {
+      "name": "hash",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "none"
+          },
+          {
+            "value": "1",
+            "says": "MD5"
+          },
+          {
+            "value": "2",
+            "says": "CRC"
+          },
+          {
+            "value": "3",
+            "says": "checksum"
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Writes a hash of each decoded picture into an SEI. A decoder can check its output against it."
+    },
+    {
+      "name": "hrd",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Writes the parameters of the hypothetical reference decoder, in buffering period and picture timing SEI."
+    },
+    {
+      "name": "vui-hrd-info",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Writes the parameters of the hypothetical reference decoder into the video usability information, when `hrd` is on."
+    },
+    {
+      "name": "hrd-concat",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Marks the first keyframe's buffering period as a splice, for parts of a film encoded apart and joined later."
+    },
+    {
+      "name": "aud",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Puts an access unit delimiter before each frame."
+    },
+    {
+      "name": "eob",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "refused",
+      "description": "Ends the stream with an end of bitstream NAL unit.",
+      "reason": "ffmpeg fails on the end mark the encoder writes"
+    },
+    {
+      "name": "eos",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "refused",
+      "description": "Ends each coded video sequence with an end of sequence NAL unit.",
+      "reason": "ffmpeg fails on the end mark the encoder writes"
+    },
+    {
+      "name": "idr-recovery-sei",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Writes a recovery point SEI with each IDR frame."
+    },
+    {
+      "name": "single-sei",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Puts the SEI messages of a frame into one NAL unit, not one each."
+    },
+    {
+      "name": "log2-max-poc-lsb",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 4,
+        "max": 16
+      },
+      "default": "8",
+      "state": "open",
+      "description": "How many bits of the picture order count each slice header carries."
+    },
+    {
+      "name": "opt-qp-pps",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "States the starting quantiser in the picture parameter set from the last group of pictures, not as 26."
+    },
+    {
+      "name": "opt-ref-list-length-pps",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "States the lengths of the reference lists in the picture parameter set from the last group of pictures, not as 0."
+    },
+    {
+      "name": "max-ausize-factor",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal",
+        "min": 0.5,
+        "max": 1.0
+      },
+      "default": "1",
+      "state": "open",
+      "description": "The share of the largest frame size the standard allows that a frame may take."
+    },
+    {
+      "name": "overscan",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "show",
+            "says": "show the whole picture"
+          },
+          {
+            "value": "crop",
+            "says": "crop the overscan area"
+          },
+          {
+            "value": "unknown",
+            "says": "not stated"
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "open",
+      "description": "Whether a display should show or crop the overscan area at the picture's edges."
+    },
+    {
+      "name": "videoformat",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "component",
+            "number": 0
+          },
+          {
+            "value": "pal",
+            "number": 1
+          },
+          {
+            "value": "ntsc",
+            "number": 2
+          },
+          {
+            "value": "secam",
+            "number": 3
+          },
+          {
+            "value": "mac",
+            "number": 4
+          },
+          {
+            "value": "unknown",
+            "number": 5
+          }
+        ]
+      },
+      "default": "5",
+      "default_says": "unknown",
+      "state": "open",
+      "description": "The analogue format the video came from, as the stream states it."
+    },
+    {
+      "name": "display-window",
+      "other_names": [
+        "crop-rect"
+      ],
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "0,140,0,140",
+      "state": "owned",
+      "description": "A margin a decoder may crop away before display, such as black bars: offsets in pixels from the left, top, right and bottom. The coded picture keeps its size.",
+      "reason": "remuxkit keeps the picture's size"
+    },
+    {
+      "name": "sar",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "auto",
+      "default_says": "the source's pixel shape",
+      "example": "4:3",
+      "state": "owned",
+      "description": "The pixel shape the stream states, as width to height or as a number from HEVC's list.",
+      "reason": "remuxkit keeps the picture's own pixel shape"
+    },
+    {
+      "name": "aspect",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "option_of": "program",
+      "type": {
+        "kind": "text"
+      },
+      "default": "0/1",
+      "state": "owned",
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
+      "reason": "remuxkit keeps the picture's own pixel shape"
+    },
+    {
+      "name": "udu_sei",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Copies user data unregistered SEI messages from the frames into the stream."
+    },
+    {
+      "name": "a53cc",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open",
+      "description": "Copies closed captions from the frames into the stream."
+    },
+    {
+      "name": "repeat-headers",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "owned",
+      "description": "Writes the video, sequence and picture parameter sets again before every keyframe.",
+      "reason": "remuxkit keeps the parameter sets in the bare stream"
+    },
+    {
+      "name": "annexb",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "owned",
+      "description": "Puts a start code before each NAL unit. Turned off, each unit is led by its length.",
+      "reason": "remuxkit reads the bare stream by its start codes"
+    },
+    {
+      "name": "vui-timing-info",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "owned",
+      "description": "Writes the frame rate into the stream's video usability information.",
+      "reason": "remuxkit reads the frame rate from the bare stream"
+    },
+    {
+      "name": "x265-params",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "owned",
+      "description": "x265's parameters, as one list of names and values.",
+      "reason": "remuxkit hands the library its parameters through this option"
+    },
+    {
+      "name": "dolbyvision",
+      "group": "stream",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "owned",
+      "description": "Writes Dolby Vision RPUs from the frames' metadata into the stream.",
+      "reason": "remuxkit carries the source's Dolby Vision"
+    },
+    {
+      "name": "dolby-vision-profile",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "none"
+          },
+          {
+            "value": "5",
+            "number": 50
+          },
+          {
+            "value": "8.1",
+            "number": 81
+          },
+          {
+            "value": "8.2",
+            "number": 82
+          },
+          {
+            "value": "8.4",
+            "number": 84
+          }
+        ]
+      },
+      "default": "0",
+      "state": "owned",
+      "description": "The Dolby Vision profile the stream is made for.",
+      "reason": "remuxkit carries the source's Dolby Vision"
+    },
+    {
+      "name": "film-grain",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "grain.bin",
+      "state": "refused",
+      "description": "A file of film grain characteristics for the stream to signal.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "aom-film-grain",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "grain.tbl",
+      "state": "refused",
+      "description": "A file of film grain characteristics in the AOM form.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "nalu-file",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "sei.txt",
+      "state": "refused",
+      "description": "A text file of SEI messages to insert, listed by picture order.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "svt-fps-in-vps",
+      "group": "stream",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "absent",
+      "description": "Writes SVT-HEVC's timing into the video parameter set.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "master-display",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
+      "state": "owned",
+      "description": "The mastering display's primaries, white point and luminance, written in an SEI.",
+      "reason": "remuxkit writes the source's mastering display"
+    },
+    {
+      "name": "max-cll",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "1000,400",
+      "state": "owned",
+      "description": "The content's highest and highest frame-average light levels, written in an SEI.",
+      "reason": "remuxkit writes the source's light level"
+    },
+    {
+      "name": "cll",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open",
+      "description": "Writes the content light level SEI, with zeros where `max-cll` is not given. Turned off, the output carries no light levels, and the mastering display stays."
+    },
+    {
+      "name": "hdr10",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "owned",
+      "description": "Writes the HDR10 SEI messages even when their values are zero. It turns on by itself when `master-display` or `max-cll` is given.",
+      "reason": "remuxkit writes the source's static HDR10 values"
+    },
+    {
+      "name": "hdr",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "owned",
+      "description": "An older name for `hdr10`.",
+      "reason": "remuxkit writes the source's static HDR10 values"
+    },
+    {
+      "name": "colorprim",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "film",
+            "number": 8
+          },
+          {
+            "value": "bt2020",
+            "number": 9
+          },
+          {
+            "value": "smpte428",
+            "number": 10
+          },
+          {
+            "value": "smpte431",
+            "number": 11
+          },
+          {
+            "value": "smpte432",
+            "number": 12
+          }
+        ]
+      },
+      "default": "auto",
+      "default_says": "the frames' primaries",
+      "state": "owned",
+      "description": "The colour primaries the stream declares.",
+      "reason": "remuxkit keeps the source's colour primaries"
+    },
+    {
+      "name": "transfer",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "linear",
+            "number": 8
+          },
+          {
+            "value": "log100",
+            "number": 9
+          },
+          {
+            "value": "log316",
+            "number": 10
+          },
+          {
+            "value": "iec61966-2-4",
+            "number": 11
+          },
+          {
+            "value": "bt1361e",
+            "number": 12
+          },
+          {
+            "value": "iec61966-2-1",
+            "number": 13
+          },
+          {
+            "value": "bt2020-10",
+            "number": 14
+          },
+          {
+            "value": "bt2020-12",
+            "number": 15
+          },
+          {
+            "value": "smpte2084",
+            "number": 16
+          },
+          {
+            "value": "smpte428",
+            "number": 17
+          },
+          {
+            "value": "arib-std-b67",
+            "number": 18
+          }
+        ]
+      },
+      "default": "auto",
+      "default_says": "the frames' transfer characteristics",
+      "state": "owned",
+      "description": "The transfer characteristics the stream declares.",
+      "reason": "remuxkit keeps the source's transfer characteristics"
+    },
+    {
+      "name": "colormatrix",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "gbr",
+            "number": 0
+          },
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "fcc",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "ycgco",
+            "number": 8
+          },
+          {
+            "value": "bt2020nc",
+            "number": 9
+          },
+          {
+            "value": "bt2020c",
+            "number": 10
+          },
+          {
+            "value": "smpte2085",
+            "number": 11
+          },
+          {
+            "value": "chroma-derived-nc",
+            "number": 12
+          },
+          {
+            "value": "chroma-derived-c",
+            "number": 13
+          },
+          {
+            "value": "ictcp",
+            "number": 14
+          },
+          {
+            "value": "ipt-pq-c2",
+            "number": 15
+          }
+        ]
+      },
+      "default": "auto",
+      "default_says": "the frames' matrix coefficients",
+      "state": "owned",
+      "description": "The matrix coefficients the stream declares.",
+      "reason": "remuxkit keeps the source's matrix coefficients"
+    },
+    {
+      "name": "range",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "limited",
+            "number": 0
+          },
+          {
+            "value": "full",
+            "number": 1
+          }
+        ]
+      },
+      "default": "auto",
+      "default_says": "the frames' range",
+      "state": "owned",
+      "description": "Whether the stream declares full or limited range.",
+      "reason": "remuxkit keeps the source's range"
+    },
+    {
+      "name": "chromaloc",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 5
+      },
+      "default": "auto",
+      "default_says": "the source's chroma siting",
+      "state": "owned",
+      "description": "Where the chroma samples sit, as the stream declares it.",
+      "reason": "remuxkit sets the chroma siting from the source"
+    },
+    {
+      "name": "video-signal-type-preset",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "BT709_YCC",
+      "state": "owned",
+      "description": "A named set of primaries, transfer, matrix, range and chroma siting, with a mastering display after a colon for PQ. It wins over those parameters given one by one.",
+      "reason": "remuxkit keeps the source's colour and mastering display"
+    },
+    {
+      "name": "atc-sei",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "auto",
+      "default_says": "18 for an HLG source, else none",
+      "state": "owned",
+      "description": "Writes an alternative transfer characteristics SEI with this preferred transfer. HLG needs it.",
+      "reason": "remuxkit keeps the source's transfer characteristics"
+    },
+    {
+      "name": "dhdr10-info",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "metadata.json",
+      "state": "refused",
+      "description": "A JSON file of HDR10+ dynamic metadata to write into the stream as SEI.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "dhdr10-opt",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Writes the `dhdr10-info` metadata only with IDR frames and where it changes."
+    },
+    {
+      "name": "min-luma",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Clips the input's luma below this value."
+    },
+    {
+      "name": "max-luma",
+      "group": "colour",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "auto",
+      "default_says": "the highest value of the bit depth",
+      "state": "open",
+      "description": "Clips the input's luma above this value."
+    },
+    {
+      "name": "color_primaries",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "film",
+            "number": 8
+          },
+          {
+            "value": "bt2020",
+            "number": 9
+          },
+          {
+            "value": "smpte428",
+            "number": 10
+          },
+          {
+            "value": "smpte428_1",
+            "number": 10
+          },
+          {
+            "value": "smpte431",
+            "number": 11
+          },
+          {
+            "value": "smpte432",
+            "number": 12
+          },
+          {
+            "value": "jedec-p22",
+            "number": 22
+          },
+          {
+            "value": "ebu3213",
+            "number": 22
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "The colour primaries the stream declares.",
+      "reason": "the encoder takes the colour primaries from the source's frames"
+    },
+    {
+      "name": "color_trc",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "gamma22",
+            "number": 4
+          },
+          {
+            "value": "bt470m",
+            "number": 4
+          },
+          {
+            "value": "gamma28",
+            "number": 5
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "linear",
+            "number": 8
+          },
+          {
+            "value": "log100",
+            "number": 9
+          },
+          {
+            "value": "log316",
+            "number": 10
+          },
+          {
+            "value": "iec61966-2-4",
+            "number": 11
+          },
+          {
+            "value": "bt1361e",
+            "number": 12
+          },
+          {
+            "value": "iec61966-2-1",
+            "number": 13
+          },
+          {
+            "value": "bt2020-10",
+            "number": 14
+          },
+          {
+            "value": "bt2020-12",
+            "number": 15
+          },
+          {
+            "value": "smpte2084",
+            "number": 16
+          },
+          {
+            "value": "smpte428",
+            "number": 17
+          },
+          {
+            "value": "arib-std-b67",
+            "number": 18
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          },
+          {
+            "value": "log",
+            "number": 9
+          },
+          {
+            "value": "log_sqrt",
+            "number": 10
+          },
+          {
+            "value": "iec61966_2_4",
+            "number": 11
+          },
+          {
+            "value": "bt1361",
+            "number": 12
+          },
+          {
+            "value": "iec61966_2_1",
+            "number": 13
+          },
+          {
+            "value": "bt2020_10bit",
+            "number": 14
+          },
+          {
+            "value": "bt2020_12bit",
+            "number": 15
+          },
+          {
+            "value": "smpte428_1",
+            "number": 17
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "The transfer characteristics the stream declares.",
+      "reason": "the encoder takes the transfer characteristics from the source's frames"
+    },
+    {
+      "name": "colorspace",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "rgb",
+            "number": 0
+          },
+          {
+            "value": "bt709",
+            "number": 1
+          },
+          {
+            "value": "unknown",
+            "number": 2
+          },
+          {
+            "value": "fcc",
+            "number": 4
+          },
+          {
+            "value": "bt470bg",
+            "number": 5
+          },
+          {
+            "value": "smpte170m",
+            "number": 6
+          },
+          {
+            "value": "smpte240m",
+            "number": 7
+          },
+          {
+            "value": "ycgco",
+            "number": 8
+          },
+          {
+            "value": "bt2020nc",
+            "number": 9
+          },
+          {
+            "value": "bt2020c",
+            "number": 10
+          },
+          {
+            "value": "smpte2085",
+            "number": 11
+          },
+          {
+            "value": "chroma-derived-nc",
+            "number": 12
+          },
+          {
+            "value": "chroma-derived-c",
+            "number": 13
+          },
+          {
+            "value": "ictcp",
+            "number": 14
+          },
+          {
+            "value": "ipt-c2",
+            "number": 15
+          },
+          {
+            "value": "unspecified",
+            "number": 2
+          },
+          {
+            "value": "ycocg",
+            "number": 8
+          },
+          {
+            "value": "ycgco-re",
+            "number": 16
+          },
+          {
+            "value": "ycgco-ro",
+            "number": 17
+          },
+          {
+            "value": "bt2020_ncl",
+            "number": 9
+          },
+          {
+            "value": "bt2020_cl",
+            "number": 10
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
+      "reason": "remuxkit keeps the source's matrix coefficients"
+    },
+    {
+      "name": "color_range",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "tv",
+            "number": 1
+          },
+          {
+            "value": "pc",
+            "number": 2
+          },
+          {
+            "value": "unspecified",
+            "number": 0
+          },
+          {
+            "value": "mpeg",
+            "number": 1
+          },
+          {
+            "value": "jpeg",
+            "number": 2
+          },
+          {
+            "value": "limited",
+            "number": 1
+          },
+          {
+            "value": "full",
+            "number": 2
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
+      "reason": "remuxkit keeps the source's range"
+    },
+    {
+      "name": "chroma_sample_location",
+      "group": "colour",
+      "reaches": "ffmpeg",
+      "option_of": "every_encoder",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "unknown",
+            "number": 0
+          },
+          {
+            "value": "left",
+            "number": 1
+          },
+          {
+            "value": "center",
+            "number": 2
+          },
+          {
+            "value": "topleft",
+            "number": 3
+          },
+          {
+            "value": "top",
+            "number": 4
+          },
+          {
+            "value": "bottomleft",
+            "number": 5
+          },
+          {
+            "value": "bottom",
+            "number": 6
+          },
+          {
+            "value": "unspecified",
+            "number": 0
+          }
+        ]
+      },
+      "default": "unknown",
+      "state": "owned",
+      "description": "Where the chroma samples sit, as the stream declares it.",
+      "reason": "remuxkit sets the chroma siting from the source"
     },
     {
       "name": "input-res",
+      "group": "input",
       "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
       "default": "auto",
-      "state": "open"
+      "default_says": "the picture's size",
+      "example": "1920x1080",
+      "state": "owned",
+      "description": "The picture's width and height.",
+      "reason": "remuxkit gives the encoder the picture's size"
+    },
+    {
+      "name": "fps",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "default": "auto",
+      "default_says": "the source's frame rate",
+      "example": "24000/1001",
+      "state": "owned",
+      "description": "The frame rate, as a fraction or a number.",
+      "reason": "remuxkit gives the encoder the source's frame rate"
     },
     {
       "name": "input-csp",
+      "group": "input",
       "reaches": "library",
       "type": {
         "kind": "choice",
         "values": [
           {
             "value": "i400",
-            "number": 0
+            "number": 0,
+            "says": "monochrome"
           },
           {
             "value": "i420",
@@ -1086,76 +3760,355 @@
           }
         ]
       },
-      "default": "1",
-      "state": "open"
+      "default": "auto",
+      "default_says": "the frames' chroma format",
+      "state": "owned",
+      "description": "The chroma format of the input and of the stream.",
+      "reason": "remuxkit gives the encoder the picture's chroma format"
     },
     {
-      "name": "me",
+      "name": "interlace",
+      "group": "input",
       "reaches": "library",
       "type": {
         "kind": "choice",
         "values": [
           {
-            "value": "dia",
-            "number": 0
+            "value": "prog",
+            "number": 0,
+            "says": "progressive"
           },
           {
-            "value": "hex",
-            "number": 1
+            "value": "tff",
+            "number": 1,
+            "says": "top field first"
           },
           {
-            "value": "umh",
-            "number": 2
-          },
-          {
-            "value": "star",
-            "number": 3
-          },
-          {
-            "value": "sea",
-            "number": 4
-          },
-          {
-            "value": "full",
-            "number": 5
+            "value": "bff",
+            "number": 2,
+            "says": "bottom field first"
           }
         ]
       },
-      "default": "1",
-      "default_by_preset": {
-        "ultrafast": "0",
-        "slow": "3",
-        "slower": "3",
-        "veryslow": "3",
-        "placebo": "3"
-      },
-      "state": "open"
+      "default": "0",
+      "state": "refused",
+      "description": "Encodes the input as separate fields, in the order given.",
+      "reason": "remuxkit encodes whole frames, each shown once"
     },
     {
-      "name": "cutree",
+      "name": "field",
+      "group": "input",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
-      "default": "1",
-      "state": "open"
+      "default": "0",
+      "state": "refused",
+      "description": "Field coding of interlaced input.",
+      "reason": "remuxkit encodes whole frames, each shown once"
+    },
+    {
+      "name": "total-frames",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_says": "not given",
+      "state": "refused",
+      "description": "How many frames the encode will have. Rate control can use it, and a count of 1 states a still picture profile.",
+      "reason": "remuxkit keeps one frame out for each frame in"
+    },
+    {
+      "name": "frame-dup",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "refused",
+      "description": "Replaces two or three nearly identical frames with one, marked to be shown that many times.",
+      "reason": "remuxkit keeps one frame out for each frame in"
+    },
+    {
+      "name": "dup-threshold",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 1,
+        "max": 99
+      },
+      "default": "70",
+      "state": "open",
+      "description": "How alike frames must be, in percent, for `frame-dup` to merge them."
+    },
+    {
+      "name": "chunk-start",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_says": "off",
+      "state": "refused",
+      "description": "The first frame of a chunk. The frames before it are encoded and left out of the stream.",
+      "reason": "remuxkit keeps one frame out for each frame in"
+    },
+    {
+      "name": "chunk-end",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_says": "off",
+      "state": "refused",
+      "description": "The last frame of a chunk. The frames after it inform the lookahead and are not encoded.",
+      "reason": "remuxkit keeps one frame out for each frame in"
+    },
+    {
+      "name": "input-depth",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "absent",
+      "description": "The bit depth of SVT-HEVC's input.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-compressed-ten-bit-format",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "absent",
+      "description": "Takes 10-bit input in SVT-HEVC's compressed form.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "alpha",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "absent",
+      "description": "Encodes an alpha channel as a second layer.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "format",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "absent",
+      "description": "How the two views of a multiview input are laid out.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "num-views",
+      "group": "input",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "absent",
+      "description": "How many views a multiview encode has.",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "pass",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "1",
+            "says": "the first pass, writing the statistics"
+          },
+          {
+            "value": "2",
+            "says": "the last pass, reading them"
+          },
+          {
+            "value": "3",
+            "says": "a middle pass, reading and rewriting them"
+          }
+        ]
+      },
+      "state": "refused",
+      "description": "The pass of a multi-pass encode. Each pass after the first reads a file of statistics from the one before.",
+      "reason": "the encode is a single run"
+    },
+    {
+      "name": "stats",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "x265.log",
+      "state": "refused",
+      "description": "The name of the statistics file a multi-pass encode writes and reads.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "x265-stats",
+      "group": "reuse",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "refused",
+      "description": "The name of the statistics file of a two-pass encode, handed to x265 as `stats`.",
+      "reason": "the job reads and writes no file beside its own"
     },
     {
       "name": "slow-firstpass",
+      "group": "reuse",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
-      "state": "open"
+      "default": "1",
+      "state": "open",
+      "description": "Runs the first pass of a multi-pass encode with the full settings. Turned off, that pass uses quick settings, and the later passes come out a little worse."
     },
     {
-      "name": "strict-cbr",
+      "name": "multi-pass-opt-analysis",
+      "group": "reuse",
       "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Keeps each CTU's analysis from the first pass of a multi-pass encode and reuses it in the next one, to skip work."
+    },
+    {
+      "name": "multi-pass-opt-distortion",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Keeps each CTU's distortion from the first pass of a multi-pass encode. The next pass gives a CTU with more distortion a finer quantiser."
+    },
+    {
+      "name": "multi-pass-opt-rps",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "In a multi-pass encode, stores the most used sets of reference pictures in the sequence parameter set."
+    },
+    {
+      "name": "vbv-live-multi-pass",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "refused",
+      "description": "In the second pass of a multi-pass encode, adjusts each frame's quantiser to how full the rate buffer is at that moment. It needs a rate buffer and is experimental.",
+      "reason": "the encode is a single run"
+    },
+    {
+      "name": "scenecut-aware-qp",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "off"
+          },
+          {
+            "value": "1",
+            "says": "the frames after a scene cut"
+          },
+          {
+            "value": "2",
+            "says": "the frames before a scene cut"
+          },
+          {
+            "value": "3",
+            "says": "the frames on both sides"
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Raises the quantiser of inter frames just around a scene cut, to spend fewer bits there. It works only in the second pass of a multi-pass encode."
+    },
+    {
+      "name": "masking-strength",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "500,5,6",
+      "state": "open",
+      "description": "For `scenecut-aware-qp`: how long the stretch around a scene cut lasts, in milliseconds, and how far the quantiser of referenced and other frames rises in it. It takes three numbers for each side, or six windows of three."
+    },
+    {
+      "name": "analysis-save",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "analysis.dat",
+      "state": "refused",
+      "description": "Writes each frame's analysis to a file, for a later encode of the same source to reuse.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "analysis-load",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "analysis.dat",
+      "state": "refused",
+      "description": "Reads the analysis an earlier encode of the same source wrote, to skip work.",
+      "reason": "the job reads and writes no file beside its own"
+    },
+    {
+      "name": "analysis-reuse-file",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "text"
+      },
+      "example": "analysis.dat",
+      "state": "refused",
+      "description": "The file `multi-pass-opt-analysis` and `multi-pass-opt-distortion` keep their data in.",
+      "reason": "the job reads and writes no file beside its own"
     },
     {
       "name": "analysis-reuse-mode",
+      "group": "reuse",
       "reaches": "library",
       "type": {
         "kind": "choice",
@@ -1174,996 +4127,266 @@
           }
         ]
       },
-      "state": "open"
-    },
-    {
-      "name": "sar",
-      "reaches": "library",
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "overscan",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "videoformat",
-      "reaches": "library",
-      "default": "5",
-      "state": "open"
-    },
-    {
-      "name": "range",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "colorprim",
-      "reaches": "library",
-      "default": "2",
-      "state": "open"
-    },
-    {
-      "name": "transfer",
-      "reaches": "library",
-      "default": "2",
-      "state": "open"
-    },
-    {
-      "name": "colormatrix",
-      "reaches": "library",
-      "default": "2",
-      "state": "open"
-    },
-    {
-      "name": "chromaloc",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "display-window",
-      "other_names": [
-        "crop-rect"
-      ],
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "nr-intra",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "nr-inter",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "pass",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "stats",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "scaling-list",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "pools",
-      "other_names": [
-        "numa-pools"
-      ],
-      "reaches": "library",
-      "default": "auto",
-      "state": "open"
-    },
-    {
-      "name": "lambda-file",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "analysis-reuse-file",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "qg-size",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "32",
-      "state": "open"
-    },
-    {
-      "name": "min-luma",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "max-luma",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "1023",
-      "state": "open"
-    },
-    {
-      "name": "uhd-bd",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "csv",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "csv-log-level",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "qpmin",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "analyze-src-pics",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "log2-max-poc-lsb",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "8",
-      "state": "open"
-    },
-    {
-      "name": "vui-timing-info",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "vui-hrd-info",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "slices",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "limit-tu",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "default_by_preset": {
-        "slower": "4"
-      },
-      "state": "open"
-    },
-    {
-      "name": "opt-qp-pps",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "opt-ref-list-length-pps",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "multi-pass-opt-rps",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "scenecut-bias",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "0.05",
-      "state": "open"
-    },
-    {
-      "name": "hist-scenecut",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "rskip-edge-threshold",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "lookahead-threads",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "opt-cu-delta-qp",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "multi-pass-opt-analysis",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "multi-pass-opt-distortion",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "aq-motion",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "dynamic-rd",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "cra-nal",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
+      "default": "off",
+      "state": "open",
+      "description": "An older way to save or load an analysis. x265 still reads the value and no longer acts on it."
     },
     {
       "name": "analysis-reuse-level",
+      "group": "reuse",
       "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Sets `analysis-save-reuse-level` and `analysis-load-reuse-level` together. It is kept from older versions."
     },
     {
       "name": "analysis-save-reuse-level",
+      "group": "reuse",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "How much analysis `analysis-save` writes, from 1 to 10. A higher level saves more and makes the loading encode faster."
     },
     {
       "name": "analysis-load-reuse-level",
+      "group": "reuse",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
       "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "ssim-rd",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "hdr",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "hdr10",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "hdr-opt",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "hdr10-opt",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "limit-sao",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "dhdr10-info",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "dhdr10-opt",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "idr-recovery-sei",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "const-vbv",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "ctu-info",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "How much of the saved analysis `analysis-load` reuses, from 1 to 10. A higher level reuses more and is faster."
     },
     {
       "name": "scale-factor",
+      "group": "reuse",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "max": 2
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "How many times smaller the picture was in the earlier encode, for reusing its analysis across sizes."
     },
     {
       "name": "refine-intra",
+      "group": "reuse",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": 0,
+        "max": 4
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "How much a loading encode reworks the intra blocks of the saved analysis. At 0 it takes them as they are, and at 4 it analyses them afresh."
     },
     {
       "name": "refine-inter",
+      "group": "reuse",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "whole",
+        "min": 0,
+        "max": 3
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "How much a loading encode reworks the inter blocks of the saved analysis. At 0 it takes them as they are, and at 3 it analyses them afresh at the saved depths."
     },
     {
       "name": "refine-mv",
+      "group": "reuse",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
       "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "force-flush",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "splitrd-skip",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "lowpass-dct",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "vbv-end",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "vbv-end-fr-adj",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "copy-pic",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "refine-analysis-type",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "gop-lookahead",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "analysis-save",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "analysis-load",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "radl",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "max-ausize-factor",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "dynamic-refine",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "single-sei",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "atc-sei",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "pic-struct",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "chunk-start",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "chunk-end",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "nalu-file",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "dolby-vision-profile",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "hrd-concat",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
+      "state": "open",
+      "description": "How widely a loading encode searches around motion vectors scaled up from a smaller picture's analysis, from 1 to 3."
     },
     {
       "name": "refine-ctu-distortion",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "whole",
+        "min": 0,
+        "max": 1
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Saves each CTU's distortion with the analysis, or reads it back and evens it out across frames."
+    },
+    {
+      "name": "dynamic-refine",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open",
+      "description": "Lets a loading encode pick its `refine-inter` level from the picture as it goes."
+    },
+    {
+      "name": "refine-analysis-type",
+      "group": "reuse",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "off"
+          },
+          {
+            "value": "avc",
+            "says": "from an H.264 encode"
+          },
+          {
+            "value": "hevc",
+            "says": "from an HEVC encode"
+          }
+        ]
+      },
+      "default": "off",
+      "state": "refused",
+      "description": "Reuses analysis from an earlier encode that the program hands over with each picture.",
+      "reason": "the encode reuses no saved analysis"
+    },
+    {
+      "name": "ctu-info",
+      "group": "reuse",
       "reaches": "library",
       "type": {
         "kind": "whole"
       },
       "default": "0",
-      "state": "open"
+      "state": "refused",
+      "description": "Takes information about each CTU from the program while encoding, and forces partitions, quantisers or modes from it. Without that information the encoder waits for ever.",
+      "reason": "the encode reuses no saved analysis"
     },
     {
-      "name": "hevc-aq",
+      "name": "log-level",
+      "other_names": [
+        "log"
+      ],
+      "group": "logging",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "none",
+            "number": -1
+          },
+          {
+            "value": "error",
+            "number": 0
+          },
+          {
+            "value": "warning",
+            "number": 1
+          },
+          {
+            "value": "info",
+            "number": 2
+          },
+          {
+            "value": "debug",
+            "number": 3,
+            "says": "adds each frame's quantiser, scores and bit rate"
+          },
+          {
+            "value": "full",
+            "number": 4,
+            "says": "adds hashes and weights"
+          }
+        ]
+      },
+      "default": "auto",
+      "default_says": "follows ffmpeg's own log level",
+      "state": "owned",
+      "description": "How much x265 writes to the log.",
+      "reason": "remuxkit reads x265's own log lines"
+    },
+    {
+      "name": "psnr",
+      "group": "logging",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Measures PSNR and writes it to the log. The figures are fair to compare only with `tune` `psnr`."
     },
     {
-      "name": "qp-adaptation-range",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "default": "1",
-      "state": "open"
-    },
-    {
-      "name": "svt",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-hme",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-search-width",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-search-height",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-compressed-ten-bit-format",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-speed-control",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "input-depth",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-preset-tuner",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-hierarchical-level",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-base-layer-switch-mode",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-pred-struct",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "svt-fps-in-vps",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "selective-sao",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "4",
-      "default_by_preset": {
-        "ultrafast": "0",
-        "superfast": "0"
-      },
-      "state": "open"
-    },
-    {
-      "name": "fades",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "scenecut-aware-qp",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "masking-strength",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "field",
-      "reaches": "library",
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "cll",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0,0",
-      "state": "open"
-    },
-    {
-      "name": "frame-dup",
+      "name": "ssim",
+      "group": "logging",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
+      "state": "open",
+      "description": "Measures SSIM and writes it to the log. The figures are fair to compare only with `tune` `ssim`."
     },
     {
-      "name": "dup-threshold",
+      "name": "csv",
+      "group": "logging",
       "reaches": "library",
       "type": {
-        "kind": "whole"
+        "kind": "text"
       },
-      "state": "open"
+      "example": "x265.csv",
+      "state": "refused",
+      "description": "Writes the encode's statistics to a CSV file.",
+      "reason": "the job reads and writes no file beside its own"
     },
     {
-      "name": "hme",
+      "name": "csv-log-level",
+      "group": "logging",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "0",
+            "says": "a summary"
+          },
+          {
+            "value": "1",
+            "says": "a line for each frame"
+          },
+          {
+            "value": "2",
+            "says": "a line for each frame, with timings"
+          }
+        ]
+      },
+      "default": "0",
+      "state": "open",
+      "description": "How much `csv` writes."
+    },
+    {
+      "name": "cu-stats",
+      "group": "logging",
       "reaches": "library",
       "type": {
         "kind": "switch"
       },
       "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "hme-search",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "hme-range",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "vbv-live-multi-pass",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "min-vbv-fullness",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "max-vbv-fullness",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "video-signal-type-preset",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "eob",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "eos",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "film-grain",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "aom-film-grain",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "mcstf",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "mcstf-ref-range",
-      "reaches": "library",
-      "type": {
-        "kind": "whole"
-      },
-      "state": "open"
-    },
-    {
-      "name": "selective-mcstf",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "sbrc",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "alpha",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "format",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "num-views",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "scc",
-      "reaches": "library",
-      "state": "absent",
-      "reason": "the linked x265 is built without it"
-    },
-    {
-      "name": "frame-rc",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "default": "0",
-      "state": "open"
-    },
-    {
-      "name": "threaded-me",
-      "reaches": "library",
-      "type": {
-        "kind": "switch"
-      },
-      "state": "open"
-    },
-    {
-      "name": "fovea-gaze",
-      "reaches": "library",
-      "state": "open"
-    },
-    {
-      "name": "fovea-delta",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "fovea-sigma",
-      "reaches": "library",
-      "type": {
-        "kind": "decimal"
-      },
-      "state": "open"
-    },
-    {
-      "name": "fovea-gaze-file",
-      "reaches": "library",
-      "state": "open"
+      "state": "open",
+      "description": "An old parameter for statistics of the coding units. x265 only warns that it is deprecated."
     }
   ]
 }
