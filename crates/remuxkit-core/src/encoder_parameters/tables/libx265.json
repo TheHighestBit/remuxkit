@@ -7,11 +7,15 @@
     {
       "name": "preset",
       "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
       "state": "open"
     },
     {
       "name": "crf",
       "reaches": "library",
+      "default": "28",
       "state": "open"
     },
     {
@@ -25,6 +29,2141 @@
       "reaches": "library",
       "state": "owned",
       "reason": "remuxkit writes the source's light level"
+    },
+    {
+      "name": "forced-idr",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "tune",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "profile",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "x265-stats",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "udu_sei",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "a53cc",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "false",
+      "state": "open"
+    },
+    {
+      "name": "x265-params",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "text"
+      },
+      "state": "open"
+    },
+    {
+      "name": "dolbyvision",
+      "reaches": "ffmpeg",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "asm",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "fps",
+      "reaches": "library",
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "frame-threads",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "pmode",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "pme",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "level-idc",
+      "other_names": [
+        "level"
+      ],
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "high-tier",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "allow-non-conformance",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "log-level",
+      "other_names": [
+        "log"
+      ],
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "cu-stats",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "total-frames",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "annexb",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "repeat-headers",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "wpp",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "ctu",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "64",
+      "default_by_preset": {
+        "ultrafast": "32",
+        "superfast": "32"
+      },
+      "state": "open"
+    },
+    {
+      "name": "min-cu-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "8",
+      "default_by_preset": {
+        "ultrafast": "16"
+      },
+      "state": "open"
+    },
+    {
+      "name": "tu-intra-depth",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "slower": "3",
+        "veryslow": "3",
+        "placebo": "4"
+      },
+      "state": "open"
+    },
+    {
+      "name": "tu-inter-depth",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "slower": "3",
+        "veryslow": "3",
+        "placebo": "4"
+      },
+      "state": "open"
+    },
+    {
+      "name": "max-tu-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "32",
+      "state": "open"
+    },
+    {
+      "name": "subme",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "2",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "1",
+        "veryfast": "1",
+        "slow": "3",
+        "slower": "4",
+        "veryslow": "4",
+        "placebo": "5"
+      },
+      "state": "open"
+    },
+    {
+      "name": "merange",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "57",
+      "default_by_preset": {
+        "placebo": "92"
+      },
+      "state": "open"
+    },
+    {
+      "name": "rect",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slow": "1",
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "amp",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "max-merge",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "3",
+      "default_by_preset": {
+        "ultrafast": "2",
+        "superfast": "2",
+        "veryfast": "2",
+        "faster": "2",
+        "fast": "2",
+        "slower": "4",
+        "veryslow": "5",
+        "placebo": "5"
+      },
+      "state": "open"
+    },
+    {
+      "name": "temporal-mvp",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "early-skip",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "fast": "0",
+        "slow": "0",
+        "slower": "0",
+        "veryslow": "0",
+        "placebo": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "rskip",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "placebo": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "rdpenalty",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "tskip",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "placebo": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "tskip-fast",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "strong-intra-smoothing",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "lossless",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "cu-lossless",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "constrained-intra",
+      "other_names": [
+        "cip"
+      ],
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "fast-intra",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "ultrafast": "1",
+        "superfast": "1",
+        "veryfast": "1",
+        "faster": "1",
+        "fast": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "open-gop",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "intra-refresh",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "lookahead-slices",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "scenecut",
+      "reaches": "library",
+      "default": "40",
+      "default_by_preset": {
+        "ultrafast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "temporal-layers",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "keyint",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "250",
+      "state": "open"
+    },
+    {
+      "name": "min-keyint",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "rc-lookahead",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "20",
+      "default_by_preset": {
+        "ultrafast": "5",
+        "superfast": "10",
+        "veryfast": "15",
+        "faster": "15",
+        "fast": "15",
+        "slow": "25",
+        "slower": "40",
+        "veryslow": "40",
+        "placebo": "60"
+      },
+      "state": "open"
+    },
+    {
+      "name": "bframes",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "4",
+      "default_by_preset": {
+        "ultrafast": "3",
+        "superfast": "3",
+        "slower": "8",
+        "veryslow": "8",
+        "placebo": "8"
+      },
+      "state": "open"
+    },
+    {
+      "name": "bframe-bias",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "b-adapt",
+      "reaches": "library",
+      "default": "2",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0",
+        "veryfast": "0",
+        "faster": "0",
+        "fast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "interlace",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "ref",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "3",
+      "default_by_preset": {
+        "ultrafast": "1",
+        "superfast": "1",
+        "veryfast": "2",
+        "faster": "2",
+        "slow": "4",
+        "slower": "5",
+        "veryslow": "5",
+        "placebo": "5"
+      },
+      "state": "open"
+    },
+    {
+      "name": "limit-refs",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0",
+        "veryfast": "3",
+        "faster": "3",
+        "fast": "3",
+        "slow": "3",
+        "veryslow": "0",
+        "placebo": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "limit-modes",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slow": "1",
+        "slower": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "weightp",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "weightb",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "cbqpoffs",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "crqpoffs",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "rd",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "3",
+      "default_by_preset": {
+        "ultrafast": "2",
+        "superfast": "2",
+        "veryfast": "2",
+        "faster": "2",
+        "fast": "2",
+        "slow": "4",
+        "slower": "6",
+        "veryslow": "6",
+        "placebo": "6"
+      },
+      "state": "open"
+    },
+    {
+      "name": "rdoq",
+      "other_names": [
+        "rdoq-level"
+      ],
+      "reaches": "library",
+      "default": "0",
+      "default_by_preset": {
+        "slow": "2",
+        "slower": "2",
+        "veryslow": "2",
+        "placebo": "2"
+      },
+      "state": "open"
+    },
+    {
+      "name": "psy-rd",
+      "reaches": "library",
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "psy-rdoq",
+      "reaches": "library",
+      "default": "0",
+      "default_by_preset": {
+        "slow": "1",
+        "slower": "1",
+        "veryslow": "1",
+        "placebo": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "rd-refine",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "signhide",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "b-intra",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0",
+        "veryfast": "0",
+        "faster": "0",
+        "fast": "0",
+        "slow": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "lft",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "deblock",
+      "reaches": "library",
+      "default": "0:0",
+      "state": "open"
+    },
+    {
+      "name": "sao",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "sao-non-deblock",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "ssim",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "psnr",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hash",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "aud",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "info",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "b-pyramid",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "hrd",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "ipratio",
+      "other_names": [
+        "ip-factor"
+      ],
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.4",
+      "state": "open"
+    },
+    {
+      "name": "pbratio",
+      "other_names": [
+        "pb-factor"
+      ],
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1.3",
+      "state": "open"
+    },
+    {
+      "name": "qcomp",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0.6",
+      "state": "open"
+    },
+    {
+      "name": "qpstep",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "4",
+      "state": "open"
+    },
+    {
+      "name": "cplxblur",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "qblur",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "aq-mode",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "2",
+      "default_by_preset": {
+        "ultrafast": "1",
+        "superfast": "1"
+      },
+      "state": "open"
+    },
+    {
+      "name": "aq-strength",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "vbv-maxrate",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "vbv-bufsize",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "vbv-init",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "crf-max",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "crf-min",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "qpmax",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "69",
+      "state": "open"
+    },
+    {
+      "name": "bitrate",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "qp",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "rc-grain",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "zones",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "input-res",
+      "reaches": "library",
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "input-csp",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "i400",
+            "number": 0
+          },
+          {
+            "value": "i420",
+            "number": 1
+          },
+          {
+            "value": "i422",
+            "number": 2
+          },
+          {
+            "value": "i444",
+            "number": 3
+          },
+          {
+            "value": "nv12",
+            "number": 4
+          },
+          {
+            "value": "nv16",
+            "number": 5
+          }
+        ]
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "me",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "dia",
+            "number": 0
+          },
+          {
+            "value": "hex",
+            "number": 1
+          },
+          {
+            "value": "umh",
+            "number": 2
+          },
+          {
+            "value": "star",
+            "number": 3
+          },
+          {
+            "value": "sea",
+            "number": 4
+          },
+          {
+            "value": "full",
+            "number": 5
+          }
+        ]
+      },
+      "default": "1",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "slow": "3",
+        "slower": "3",
+        "veryslow": "3",
+        "placebo": "3"
+      },
+      "state": "open"
+    },
+    {
+      "name": "cutree",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "slow-firstpass",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "strict-cbr",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "analysis-reuse-mode",
+      "reaches": "library",
+      "type": {
+        "kind": "choice",
+        "values": [
+          {
+            "value": "off",
+            "number": 0
+          },
+          {
+            "value": "save",
+            "number": 1
+          },
+          {
+            "value": "load",
+            "number": 2
+          }
+        ]
+      },
+      "state": "open"
+    },
+    {
+      "name": "sar",
+      "reaches": "library",
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "overscan",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "videoformat",
+      "reaches": "library",
+      "default": "5",
+      "state": "open"
+    },
+    {
+      "name": "range",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "colorprim",
+      "reaches": "library",
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "transfer",
+      "reaches": "library",
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "colormatrix",
+      "reaches": "library",
+      "default": "2",
+      "state": "open"
+    },
+    {
+      "name": "chromaloc",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "display-window",
+      "other_names": [
+        "crop-rect"
+      ],
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "nr-intra",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "nr-inter",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "pass",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "stats",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "scaling-list",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "pools",
+      "other_names": [
+        "numa-pools"
+      ],
+      "reaches": "library",
+      "default": "auto",
+      "state": "open"
+    },
+    {
+      "name": "lambda-file",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "analysis-reuse-file",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "qg-size",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "32",
+      "state": "open"
+    },
+    {
+      "name": "min-luma",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "max-luma",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1023",
+      "state": "open"
+    },
+    {
+      "name": "uhd-bd",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "csv",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "csv-log-level",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "qpmin",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "analyze-src-pics",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "log2-max-poc-lsb",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "8",
+      "state": "open"
+    },
+    {
+      "name": "vui-timing-info",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "vui-hrd-info",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "slices",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "limit-tu",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "default_by_preset": {
+        "slower": "4"
+      },
+      "state": "open"
+    },
+    {
+      "name": "opt-qp-pps",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "opt-ref-list-length-pps",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "multi-pass-opt-rps",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "scenecut-bias",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0.05",
+      "state": "open"
+    },
+    {
+      "name": "hist-scenecut",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "rskip-edge-threshold",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "lookahead-threads",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "opt-cu-delta-qp",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "multi-pass-opt-analysis",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "multi-pass-opt-distortion",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "aq-motion",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "dynamic-rd",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "cra-nal",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "analysis-reuse-level",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "analysis-save-reuse-level",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "analysis-load-reuse-level",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "ssim-rd",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hdr",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "hdr10",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hdr-opt",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "hdr10-opt",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "limit-sao",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "dhdr10-info",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "dhdr10-opt",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "idr-recovery-sei",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "const-vbv",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "ctu-info",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "scale-factor",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "refine-intra",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "refine-inter",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "refine-mv",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "force-flush",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "splitrd-skip",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "lowpass-dct",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "vbv-end",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "vbv-end-fr-adj",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "copy-pic",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "refine-analysis-type",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "gop-lookahead",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "analysis-save",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "analysis-load",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "radl",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "max-ausize-factor",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "dynamic-refine",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "single-sei",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "atc-sei",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "pic-struct",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "chunk-start",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "chunk-end",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "nalu-file",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "dolby-vision-profile",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "hrd-concat",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "refine-ctu-distortion",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hevc-aq",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "qp-adaptation-range",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "default": "1",
+      "state": "open"
+    },
+    {
+      "name": "svt",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-hme",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-search-width",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-search-height",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-compressed-ten-bit-format",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-speed-control",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "input-depth",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-preset-tuner",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-hierarchical-level",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-base-layer-switch-mode",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-pred-struct",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "svt-fps-in-vps",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "selective-sao",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "4",
+      "default_by_preset": {
+        "ultrafast": "0",
+        "superfast": "0"
+      },
+      "state": "open"
+    },
+    {
+      "name": "fades",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "scenecut-aware-qp",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "masking-strength",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "field",
+      "reaches": "library",
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "cll",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0,0",
+      "state": "open"
+    },
+    {
+      "name": "frame-dup",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "dup-threshold",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "hme",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "hme-search",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "hme-range",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "vbv-live-multi-pass",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "min-vbv-fullness",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "max-vbv-fullness",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "video-signal-type-preset",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "eob",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "eos",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "film-grain",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "aom-film-grain",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "mcstf",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "mcstf-ref-range",
+      "reaches": "library",
+      "type": {
+        "kind": "whole"
+      },
+      "state": "open"
+    },
+    {
+      "name": "selective-mcstf",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "sbrc",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "alpha",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "format",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "num-views",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "scc",
+      "reaches": "library",
+      "state": "absent",
+      "reason": "the linked x265 is built without it"
+    },
+    {
+      "name": "frame-rc",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "default": "0",
+      "state": "open"
+    },
+    {
+      "name": "threaded-me",
+      "reaches": "library",
+      "type": {
+        "kind": "switch"
+      },
+      "state": "open"
+    },
+    {
+      "name": "fovea-gaze",
+      "reaches": "library",
+      "state": "open"
+    },
+    {
+      "name": "fovea-delta",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "fovea-sigma",
+      "reaches": "library",
+      "type": {
+        "kind": "decimal"
+      },
+      "state": "open"
+    },
+    {
+      "name": "fovea-gaze-file",
+      "reaches": "library",
+      "state": "open"
     }
   ]
 }

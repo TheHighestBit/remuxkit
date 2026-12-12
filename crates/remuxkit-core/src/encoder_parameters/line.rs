@@ -1,4 +1,4 @@
-use super::table::{ParameterTable, ValueKind};
+use super::table::{OptionOf, ParameterTable, ValueKind};
 use crate::spec::{EncoderParameters, Parameter, VideoCodec, VideoEncoder};
 
 /// Why a line of parameters does not read
@@ -293,12 +293,17 @@ fn quoted(text: &str) -> String {
 
 /// `parameters` as a line of the encoder of `table`, which [`read_line`]
 /// reads back into the same parameters. x265 and SVT-AV1 get the options
-/// of their own programs, and a GPU encoder ffmpeg's
+/// of their own programs, and a GPU encoder ffmpeg's. An option that
+/// ffmpeg has for every encoder, or for itself, is written as ffmpeg's in
+/// every line: x265's program has no `--g`
 pub fn write_line(table: &ParameterTable, parameters: &EncoderParameters) -> String {
     let form = line_form(table);
     let written = parameters.iter().map(|parameter| {
         let (name, value) = (quoted(&parameter.name), quoted(&parameter.value));
+        let entry = table.entry(&parameter.name);
+        let of_ffmpeg_alone = entry.is_some_and(|entry| entry.option_of != OptionOf::Encoder);
         match form {
+            _ if of_ffmpeg_alone => format!("-{name} {value}"),
             LineForm::Ffmpeg => format!("-{name} {value}"),
             LineForm::SvtAv1 => format!("--{name} {value}"),
             LineForm::X265 if is_switch(table, &parameter.name) == Some(true) => {
@@ -336,7 +341,9 @@ mod tests {
                 {{"name": "no-grain", "reaches": "library", "state": "open",
                   "type": {{"kind": "switch"}}}},
                 {{"name": "speed", "reaches": "ffmpeg", "state": "open",
-                  "type": {{"kind": "text"}}}}
+                  "type": {{"kind": "text"}}}},
+                {{"name": "gap", "reaches": "ffmpeg", "option_of": "every_encoder",
+                  "state": "open", "type": {{"kind": "whole"}}}}
             ]
         }}"#
         );
@@ -581,6 +588,23 @@ mod tests {
     }
 
     #[test]
+    fn an_option_ffmpeg_has_for_every_encoder_is_written_as_ffmpegs_in_every_form() {
+        let parameters = list(&[("strength", "18"), ("gap", "240"), ("smooth", "1")]);
+        assert_eq!(
+            write_line(&x265(), &parameters),
+            "--strength 18 -gap 240 --smooth"
+        );
+        assert_eq!(
+            write_line(&svt_av1(), &parameters),
+            "--strength 18 -gap 240 --smooth 1"
+        );
+        assert_eq!(
+            write_line(&gpu(), &parameters),
+            "-strength 18 -gap 240 -smooth 1"
+        );
+    }
+
+    #[test]
     fn a_written_line_reads_back_into_the_same_parameters() {
         let parameters = list(&[
             ("speed", "slow"),
@@ -596,6 +620,8 @@ mod tests {
             ("edges", "a=b"),
             ("tone", "0"),
             ("haze", "x\ty"),
+            ("gap", "240"),
+            ("gap", "-1"),
         ]);
         for table in [x265(), svt_av1(), gpu()] {
             let line = write_line(&table, &parameters);

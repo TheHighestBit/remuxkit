@@ -1,6 +1,8 @@
 mod check;
 #[cfg(test)]
 mod ffmpeg_listing_tests;
+#[cfg(test)]
+mod library_tables_tests;
 mod line;
 mod table;
 

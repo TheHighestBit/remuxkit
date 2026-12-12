@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::table::{EntryState, NamedValue, ParameterTable, TableEntry, ValueKind};
+use super::table::{EntryState, NamedValue, ParameterTable, Reach, TableEntry, ValueKind};
 use crate::backends::ffmpeg::Platform;
 use crate::spec::EncoderParameters;
 
@@ -26,8 +26,9 @@ pub enum ParameterProblem {
 }
 
 /// Each parameter of `parameters` that the encoder of `table` cannot be
-/// given, by its name, in the line's order. A name the line gives several
-/// times is named once
+/// given, by the name the line calls it, in the line's order. A parameter
+/// the line gives several times is named once, at its second place. It
+/// counts under any of its names
 pub fn parameter_problems(
     table: &ParameterTable,
     parameters: &EncoderParameters,
@@ -36,10 +37,12 @@ pub fn parameter_problems(
     let mut problems = Vec::new();
     for parameter in parameters.iter() {
         let name = parameter.name.as_str();
-        let problem = if !seen.insert(name) {
-            repeated.insert(name).then_some(ParameterProblem::Twice)
-        } else if let Some(entry) = table.entry(name) {
-            entry_problem(entry, &parameter.value)
+        let entry = table.entry(name);
+        let own_name = entry.map_or(name, |entry| entry.name.as_str());
+        let problem = if !seen.insert(own_name) {
+            repeated.insert(own_name).then_some(ParameterProblem::Twice)
+        } else if let Some(entry) = entry {
+            entry_problem(table, entry, &parameter.value)
         } else {
             Some(ParameterProblem::Unknown {
                 nearest: nearest_name(table, name),
@@ -58,7 +61,11 @@ fn nearest_name(table: &ParameterTable, name: &str) -> Option<String> {
     (likeness(&nearest) >= NEAR_ENOUGH).then(|| nearest.name.clone())
 }
 
-fn entry_problem(entry: &TableEntry, value: &str) -> Option<ParameterProblem> {
+fn entry_problem(
+    table: &ParameterTable,
+    entry: &TableEntry,
+    value: &str,
+) -> Option<ParameterProblem> {
     if !entry.is_on_this_platform() {
         let names = (entry.platforms.iter().flatten()).map(|platform| match platform {
             Platform::Windows => "Windows",
@@ -85,11 +92,25 @@ fn entry_problem(entry: &TableEntry, value: &str) -> Option<ParameterProblem> {
         return Some(ParameterProblem::NoValue);
     }
 
-    // TODO: a library's own words for a switch and its own form of a
-    // number, with x265's and SVT-AV1's tables
+    // TODO: SVT-AV1's own reading of a value, with its table
     let kind = entry.kind.as_ref()?;
-    let taken = match kind {
-        ValueKind::Switch => is_switch_value(trimmed, entry.default.as_deref() == Some("auto")),
+    let read_by_x265 = entry.reaches == Reach::Library && table.library == "x265";
+    let taken = match read_by_x265 {
+        true => x265_takes(kind, trimmed),
+        false => ffmpeg_takes(kind, entry.default.as_deref() == Some("auto"), trimmed),
+    };
+
+    (!taken).then(|| ParameterProblem::Value {
+        value: value.to_owned(),
+        takes: kind.takes(),
+    })
+}
+
+/// Whether ffmpeg reads `value` as a value of `kind`. `takes_auto` says
+/// that a switch has an `auto` setting
+fn ffmpeg_takes(kind: &ValueKind, takes_auto: bool, trimmed: &str) -> bool {
+    match kind {
+        ValueKind::Switch => is_switch_value(trimmed, takes_auto),
         ValueKind::Whole { min, max, values } => {
             let in_range = |number: f64| {
                 let (min, max) = (min.map(|end| end as f64), max.map(|end| end as f64));
@@ -117,12 +138,60 @@ fn entry_problem(entry: &TableEntry, value: &str) -> Option<ParameterProblem> {
         }
         ValueKind::Flags { values } => is_flags_value(values, trimmed),
         ValueKind::Text => true,
+    }
+}
+
+/// Whether x265 reads `value` as a value of `kind`. ffmpeg hands a
+/// library's parameter over unread, so x265's own reading counts. It has
+/// three words each way for a switch, and no size letters after a number
+fn x265_takes(kind: &ValueKind, value: &str) -> bool {
+    let numbered = |values: &[NamedValue], number: f64| {
+        (values.iter()).any(|named| named.number.map(|n| n as f64) == Some(number))
     };
 
-    (!taken).then(|| ParameterProblem::Value {
-        value: value.to_owned(),
-        takes: kind.takes(),
-    })
+    match kind {
+        ValueKind::Switch => ["1", "true", "yes", "0", "false", "no"].contains(&value),
+        ValueKind::Whole { min, max, values } => {
+            let (min, max) = (min.map(|end| end as f64), max.map(|end| end as f64));
+            let in_range = |number: f64| is_within(number, min, max);
+
+            is_named(values, value) || c_whole_number(value).is_some_and(in_range)
+        }
+        ValueKind::Decimal { min, max } => {
+            let number = value.parse().ok().filter(|number: &f64| number.is_finite());
+
+            number.is_some_and(|number| is_within(number, *min, *max))
+        }
+        ValueKind::Choice { values } => {
+            let by_number = c_whole_number(value).is_some_and(|number| numbered(values, number));
+
+            is_named(values, value) || by_number
+        }
+        ValueKind::Flags { .. } | ValueKind::Text => true,
+    }
+}
+
+/// The whole number that C's `strtol` reads from all of `text` at base 0:
+/// decimal digits, hexadecimal ones after `0x`, or octal ones after a `0`
+fn c_whole_number(text: &str) -> Option<f64> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (-1.0, digits),
+        None => (1.0, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let hexadecimal = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"));
+    let (radix, digits) = match hexadecimal {
+        Some(digits) => (16, digits),
+        None if digits.len() > 1 && digits.starts_with('0') => (8, &digits[1..]),
+        None => (10, digits),
+    };
+    let all_digits = !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix));
+    let number = u64::from_str_radix(digits, radix)
+        .ok()
+        .filter(|_| all_digits)?;
+
+    Some(sign * number as f64)
 }
 
 fn is_named(values: &[NamedValue], value: &str) -> bool {
@@ -262,8 +331,8 @@ mod tests {
                  "type": {"kind": "switch"}},
                 {"name": "smart", "reaches": "ffmpeg", "state": "open", "default": "auto",
                  "type": {"kind": "switch"}},
-                {"name": "note", "reaches": "ffmpeg", "state": "open",
-                 "type": {"kind": "text"}},
+                {"name": "note", "other_names": ["remark"], "reaches": "ffmpeg",
+                 "state": "open", "type": {"kind": "text"}},
                 {"name": "level", "reaches": "ffmpeg", "state": "filled_in",
                  "type": {"kind": "whole", "min": 0, "max": 9}, "reason": "filled"},
                 {"name": "profile", "reaches": "ffmpeg", "state": "owned",
@@ -295,6 +364,68 @@ mod tests {
             [(_, ParameterProblem::Value { .. })] => false,
             ref other => panic!("{name}={value}: {other:?}"),
         }
+    }
+
+    /// Whether x265 is given `value` for the parameter `name` of a
+    /// made-up table of its own. `through` reaches it as an ffmpeg option
+    fn x265_takes(name: &str, value: &str) -> bool {
+        let json = r#"{
+            "codec": "hevc",
+            "encoder": "cpu",
+            "library": "x265",
+            "version": "1",
+            "parameters": [
+                {"name": "smooth", "reaches": "library", "state": "open",
+                 "type": {"kind": "switch"}},
+                {"name": "depth", "reaches": "library", "state": "open",
+                 "type": {"kind": "whole", "min": 1, "max": 16}},
+                {"name": "factor", "reaches": "library", "state": "open",
+                 "type": {"kind": "decimal", "min": 0, "max": 51}},
+                {"name": "search", "reaches": "library", "state": "open",
+                 "type": {"kind": "choice", "values": [
+                     {"value": "dia", "number": 0}, {"value": "hex", "number": 1}]}},
+                {"name": "through", "reaches": "ffmpeg", "state": "open",
+                 "type": {"kind": "whole", "min": 0}}
+            ]
+        }"#;
+        let table: ParameterTable = serde_json::from_str(json).unwrap();
+        let line = EncoderParameters::new(vec![Parameter::new(name, value)]);
+
+        match parameter_problems(&table, &line)[..] {
+            [] => true,
+            [(_, ParameterProblem::Value { .. })] => false,
+            ref other => panic!("{name}={value}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn x265_reads_its_own_parameters_values_in_its_own_way() {
+        for word in ["1", "true", "yes", "0", "false", "no"] {
+            assert!(x265_takes("smooth", word), "{word}");
+        }
+        for word in ["on", "off", "auto", "TRUE", "y"] {
+            assert!(!x265_takes("smooth", word), "{word}");
+        }
+
+        for number in ["3", "+3", "0x10", "010", " 3 "] {
+            assert!(x265_takes("depth", number), "{number}");
+        }
+        for number in ["0", "17", "0x11", "3.0", "3k", "three", "0x", "-"] {
+            assert!(!x265_takes("depth", number), "{number}");
+        }
+
+        for number in ["18", "18.5", "1e1", ".5"] {
+            assert!(x265_takes("factor", number), "{number}");
+        }
+        for number in ["18,5", "5M", "52", "-1", "inf", "6/5"] {
+            assert!(!x265_takes("factor", number), "{number}");
+        }
+
+        assert!(x265_takes("search", "hex") && x265_takes("search", "1"));
+        assert!(!x265_takes("search", "star") && !x265_takes("search", "2"));
+
+        // ffmpeg reads an option of its own, whatever the library is
+        assert!(x265_takes("through", "5M"));
     }
 
     #[test]
@@ -339,6 +470,17 @@ mod tests {
         assert_eq!(
             problems(&line),
             [("depth".to_owned(), ParameterProblem::Twice)]
+        );
+    }
+
+    #[test]
+    fn a_parameter_goes_by_its_other_names_too_and_counts_once_under_all_of_them() {
+        assert_eq!(problems(&[("remark", "a b")]), []);
+
+        let line = [("remark", "a"), ("fast", "1"), ("note", "b")];
+        assert_eq!(
+            problems(&line),
+            [("note".to_owned(), ParameterProblem::Twice)]
         );
     }
 

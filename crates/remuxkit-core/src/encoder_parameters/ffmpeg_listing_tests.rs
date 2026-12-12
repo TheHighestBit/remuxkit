@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::table::tests::whole_tables;
-use super::table::{NamedValue, OptionOf, ParameterTable, TableEntry, ValueKind};
+use super::table::{NamedValue, OptionOf, ParameterTable, Reach, TableEntry, ValueKind};
 use crate::backends::ffmpeg::platform_gpu_encoders;
+use crate::spec::VideoEncoder;
 use crate::testing::{ffmpeg, run_tool};
 
 /// The ends ffmpeg prints for a range that runs to the limit of its type.
@@ -120,10 +121,12 @@ fn kind_difference(entry: &TableEntry, listed: &ListedOption) -> Option<String> 
     (!same).then(|| format!("{kind:?} against {listed:?}"))
 }
 
-/// The whole tables of the GPU encoders this platform's bundle links
-fn linked_gpu_tables() -> Vec<&'static ParameterTable> {
+/// The whole tables of the encoders this platform's bundle links
+fn linked_tables() -> Vec<&'static ParameterTable> {
+    let linked =
+        |encoder: VideoEncoder| !encoder.on_gpu() || platform_gpu_encoders().contains(&encoder);
     let mut tables = whole_tables();
-    tables.retain(|table| platform_gpu_encoders().contains(&table.encoder));
+    tables.retain(|table| linked(table.encoder));
 
     tables
 }
@@ -133,12 +136,14 @@ fn ffmpeg_encoder(table: &ParameterTable) -> &'static str {
 }
 
 /// ffmpeg lists the options of an encoder that are the encoder's own. A
-/// whole table of a GPU encoder holds each of them, and no other entry of
-/// the encoder's own. Each has the listed kind, range, named values and
-/// default
+/// whole table holds each of them as an ffmpeg option, and no other of the
+/// encoder's own. Each has the listed kind, range, named values and
+/// default. x265 and SVT-AV1 take some of the names as parameters of the
+/// library too, and a line sets those. Their tables hold the parameter
+/// alone
 #[test]
-fn a_gpu_encoders_table_holds_the_encoders_own_options_as_ffmpeg_lists_them() {
-    for table in linked_gpu_tables() {
+fn a_table_holds_its_encoders_own_ffmpeg_options_as_ffmpeg_lists_them() {
+    for table in linked_tables() {
         let encoder = ffmpeg_encoder(table);
         let (listing, _) = run_tool(
             &ffmpeg(),
@@ -148,10 +153,16 @@ fn a_gpu_encoders_table_holds_the_encoders_own_options_as_ffmpeg_lists_them() {
         assert!(linked, "the bundle links {encoder}: {listing}");
         // the heading names the encoder's class, `hevc_qsv encoder` for one
         let heading = listing.lines().find(|line| line.ends_with(" AVOptions:"));
-        let listed = listed_options(&listing, heading.unwrap()).unwrap();
+        let mut listed = listed_options(&listing, heading.unwrap()).unwrap();
+        let of_the_library =
+            |name: &str| (table.entry(name)).is_some_and(|entry| entry.reaches == Reach::Library);
+        listed.retain(|name, _| !of_the_library(name));
 
-        let own = (table.parameters.iter())
-            .filter(|entry| entry.option_of == OptionOf::Encoder && entry.is_on_this_platform());
+        let own = (table.parameters.iter()).filter(|entry| {
+            let of_ffmpeg = entry.reaches == Reach::Ffmpeg && entry.option_of == OptionOf::Encoder;
+
+            of_ffmpeg && entry.is_on_this_platform()
+        });
         let own: BTreeMap<&str, &TableEntry> =
             own.map(|entry| (entry.name.as_str(), entry)).collect();
         let listed_names: Vec<&str> = listed.keys().map(String::as_str).collect();
@@ -172,7 +183,7 @@ fn a_gpu_encoders_table_holds_the_encoders_own_options_as_ffmpeg_lists_them() {
 /// one stream, ahead of every codec's
 #[test]
 fn an_entry_that_is_not_the_encoders_own_is_an_option_ffmpeg_lists_elsewhere() {
-    let tables = linked_gpu_tables();
+    let tables = linked_tables();
     if tables.is_empty() {
         return;
     }

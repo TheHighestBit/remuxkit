@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use crate::backends::ffmpeg::Platform;
@@ -20,8 +21,12 @@ pub struct ParameterTable {
 }
 
 impl ParameterTable {
+    /// The entry of the parameter that a line calls `name`. A line may
+    /// call a parameter by any of its names
     pub fn entry(&self, name: &str) -> Option<&TableEntry> {
-        self.parameters.iter().find(|entry| entry.name == name)
+        let is_called = |entry: &&TableEntry| entry.names().any(|own| own == name);
+
+        self.parameters.iter().find(is_called)
     }
 }
 
@@ -38,6 +43,10 @@ pub struct Group {
 #[serde(deny_unknown_fields)]
 pub struct TableEntry {
     pub name: String,
+    /// The other spellings the encoder reads the parameter by. x265 takes
+    /// `level` for `level-idc`
+    #[serde(default)]
+    pub other_names: Vec<String>,
     /// The id of the group the parameter is listed under
     #[serde(default)]
     pub group: Option<String>,
@@ -54,6 +63,14 @@ pub struct TableEntry {
     /// ffmpeg's `-1` often leaves the choice to the driver
     #[serde(default)]
     pub default_says: Option<String>,
+    /// The default under each of the encoder's presets that changes it,
+    /// by the preset's name
+    #[serde(default)]
+    pub default_by_preset: BTreeMap<String, String>,
+    /// A value the parameter takes, for a text whose form the name does
+    /// not give away
+    #[serde(default)]
+    pub example: Option<String>,
     /// The platforms whose ffmpeg has the parameter. `None` where every
     /// platform that links the encoder has it
     #[serde(default)]
@@ -68,6 +85,13 @@ pub struct TableEntry {
 }
 
 impl TableEntry {
+    /// The name and the other names, the name first
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.name)
+            .chain(&self.other_names)
+            .map(String::as_str)
+    }
+
     /// Whether the ffmpeg of the platform remuxkit runs on has the
     /// parameter
     pub fn is_on_this_platform(&self) -> bool {
@@ -289,16 +313,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_table_lists_a_name_once() {
+    fn a_table_lists_a_name_once_other_names_too() {
         for table in every_table() {
             let mut seen = HashSet::new();
-            for entry in &table.parameters {
+            for name in table.parameters.iter().flat_map(TableEntry::names) {
                 assert!(
-                    seen.insert(&entry.name),
-                    "{:?} {:?}: {}",
+                    seen.insert(name),
+                    "{:?} {:?}: {name}",
                     table.codec,
-                    table.encoder,
-                    entry.name
+                    table.encoder
                 );
             }
         }

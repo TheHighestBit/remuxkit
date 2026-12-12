@@ -1,4 +1,4 @@
-"""Brings a GPU encoder's parameter table in line with the linked ffmpeg.
+"""Brings an encoder's parameter table in line with the linked ffmpeg.
 
 Usage: python ci/encoders/extract.py HELPER [--source ARCHIVE] TABLE...
   HELPER            the bundle's remuxkit-ffmpeg-tool
@@ -17,6 +17,15 @@ entry it adds, removes or changes.
 An encoder is listed by the bundle of each platform that links it. Where
 the listings differ, run this on each platform and give the entry its
 `platforms` by hand.
+
+x265 and SVT-AV1 cannot list their own parameters. names.py writes each
+one's names into a listing beside its table. With that listing there,
+this gives the table an entry for each of the library's parameters, with
+its other names. It writes no kind and no default for those: they are
+read from the library's source by hand. A parameter the listing marks
+with a build setting is added as absent. ffmpeg's option of a name the
+library takes too is left out, since the library's parameter is the one
+a line sets.
 """
 
 import argparse
@@ -42,12 +51,15 @@ RANGE = re.compile(r"\(from (\S+) to (\S+)\)")
 DEFAULT = re.compile(r"\(default (.*)\)$")
 ENTRY_KEYS = [
     "name",
+    "other_names",
     "group",
     "reaches",
     "option_of",
     "type",
     "default",
     "default_says",
+    "default_by_preset",
+    "example",
     "platforms",
     "state",
     "description",
@@ -164,15 +176,48 @@ def encoder_defaults(archive, encoder):
     sys.exit(f"{archive} defines no ff_{encoder}_encoder")
 
 
-def bring_in_line(table, own, for_every_encoder, defaults):
-    """Changes `table` and returns what changed, a line each"""
+def library_parameters(listing):
+    """The parameters of a listing by names.py: each one's spellings, and
+    the build setting it needs or `None`"""
+    parameters = []
+    for line in listing.read_text(encoding="utf-8").splitlines()[1:]:
+        setting = re.search(r" \[(.+)\]$", line)
+        spellings = (line[: setting.start()] if setting else line).split()
+        parameters.append((spellings, setting[1] if setting else None))
+    return parameters
+
+
+def with_spellings(entry, spellings):
+    """`entry` with every spelling but its own name as its other names"""
+    made = {key: value for key, value in entry.items() if key != "other_names"}
+    others = [name for name in spellings if name != entry["name"]]
+    if others:
+        made["other_names"] = others
+    known = {key: made[key] for key in ENTRY_KEYS if key in made}
+    return {**known, **{key: value for key, value in made.items() if key not in known}}
+
+
+def bring_in_line(table, own, for_every_encoder, defaults, library):
+    """Changes `table` and returns what changed, a line each. `library` is
+    the encoder's library's parameters, or `None` for a GPU encoder"""
     notes = []
     kept = []
+    of_the_library = {name: spellings for spellings, _ in library or [] for name in spellings}
+    own = {name: option for name, option in own.items() if name not in of_the_library}
     for entry in table["parameters"]:
         name = entry["name"]
         option_of = entry.get("option_of", "encoder")
         if PLATFORM not in entry.get("platforms", [PLATFORM]) or option_of == "program":
             kept.append(entry)
+            continue
+        if entry["reaches"] == "library":
+            if name not in of_the_library:
+                notes.append(f"removed: {name}, which the library does not take")
+                continue
+            made = with_spellings(entry, of_the_library[name])
+            if made != entry:
+                notes.append(f"changed: {name}")
+            kept.append(made)
             continue
         if option_of == "every_encoder":
             if name not in for_every_encoder:
@@ -198,6 +243,16 @@ def bring_in_line(table, own, for_every_encoder, defaults):
             entry = {"name": name, "reaches": "ffmpeg", "state": "open"}
             kept.append(brought_in_line(entry, option, option.get("default")))
             notes.append(f"added: {name}")
+    have = {name for entry in kept for name in [entry["name"], *entry.get("other_names", [])]}
+    for spellings, setting in library or []:
+        if spellings[0] in have:
+            continue
+        entry = {"name": spellings[0], "reaches": "library", "state": "open"}
+        if setting:
+            entry["state"] = "absent"
+            entry["reason"] = f"the linked {table['library']} is built without it"
+        kept.append(with_spellings(entry, spellings))
+        notes.append(f"added: {spellings[0]}")
     table["parameters"] = kept
     return notes
 
@@ -225,7 +280,9 @@ def main():
         own = listed_options(section(text, heading))
         defaults = encoder_defaults(args.source, encoder) if args.source else None
         table = json.loads(path.read_text(encoding="utf-8"))
-        notes = bring_in_line(table, own, for_every_encoder, defaults)
+        names = path.with_name(f"{path.stem}.names.txt")
+        library = library_parameters(names) if names.exists() else None
+        notes = bring_in_line(table, own, for_every_encoder, defaults, library)
         written = json.dumps(table, indent=2, ensure_ascii=False) + "\n"
         path.write_text(written, encoding="utf-8", newline="\n")
         print(f"{encoder}: {len(notes)} entries differ")

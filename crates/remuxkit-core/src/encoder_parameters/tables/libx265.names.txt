@@ -1,0 +1,231 @@
+x265 4.3 83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121
+asm
+fps
+frame-threads
+pmode
+pme
+level-idc level
+high-tier
+allow-non-conformance
+log-level log
+cu-stats
+total-frames
+annexb
+repeat-headers
+wpp
+ctu
+min-cu-size
+tu-intra-depth
+tu-inter-depth
+max-tu-size
+subme
+merange
+rect
+amp
+max-merge
+temporal-mvp
+early-skip
+rskip
+rdpenalty
+tskip
+tskip-fast
+strong-intra-smoothing
+lossless
+cu-lossless
+constrained-intra cip
+fast-intra
+open-gop
+intra-refresh
+lookahead-slices
+scenecut
+temporal-layers
+keyint
+min-keyint
+rc-lookahead
+bframes
+bframe-bias
+b-adapt
+interlace
+ref
+limit-refs
+limit-modes
+weightp
+weightb
+cbqpoffs
+crqpoffs
+rd
+rdoq rdoq-level
+psy-rd
+psy-rdoq
+rd-refine
+signhide
+b-intra
+lft
+deblock
+sao
+sao-non-deblock
+ssim
+psnr
+hash
+aud
+info
+b-pyramid
+hrd
+ipratio ip-factor
+pbratio pb-factor
+qcomp
+qpstep
+cplxblur
+qblur
+aq-mode
+aq-strength
+vbv-maxrate
+vbv-bufsize
+vbv-init
+crf-max
+crf-min
+qpmax
+crf
+bitrate
+qp
+rc-grain
+zones
+input-res
+input-csp
+me
+cutree
+slow-firstpass
+strict-cbr
+analysis-reuse-mode
+sar
+overscan
+videoformat
+range
+colorprim
+transfer
+colormatrix
+chromaloc
+display-window crop-rect
+nr-intra
+nr-inter
+pass
+stats
+scaling-list
+pools numa-pools
+lambda-file
+analysis-reuse-file
+qg-size
+master-display
+max-cll
+min-luma
+max-luma
+uhd-bd
+csv
+csv-log-level
+qpmin
+analyze-src-pics
+log2-max-poc-lsb
+vui-timing-info
+vui-hrd-info
+slices
+limit-tu
+opt-qp-pps
+opt-ref-list-length-pps
+multi-pass-opt-rps
+scenecut-bias
+hist-scenecut
+rskip-edge-threshold
+lookahead-threads
+opt-cu-delta-qp
+multi-pass-opt-analysis
+multi-pass-opt-distortion
+aq-motion
+dynamic-rd
+cra-nal
+analysis-reuse-level
+analysis-save-reuse-level
+analysis-load-reuse-level
+ssim-rd
+hdr
+hdr10
+hdr-opt
+hdr10-opt
+limit-sao
+dhdr10-info
+dhdr10-opt
+idr-recovery-sei
+const-vbv
+ctu-info
+scale-factor
+refine-intra
+refine-inter
+refine-mv
+force-flush
+splitrd-skip
+lowpass-dct
+vbv-end
+vbv-end-fr-adj
+copy-pic
+refine-analysis-type
+gop-lookahead
+analysis-save
+analysis-load
+radl
+max-ausize-factor
+dynamic-refine
+single-sei
+atc-sei
+pic-struct
+chunk-start
+chunk-end
+nalu-file
+dolby-vision-profile
+hrd-concat
+refine-ctu-distortion
+hevc-aq
+qp-adaptation-range
+svt [SVT_HEVC]
+svt-hme [SVT_HEVC]
+svt-search-width [SVT_HEVC]
+svt-search-height [SVT_HEVC]
+svt-compressed-ten-bit-format [SVT_HEVC]
+svt-speed-control [SVT_HEVC]
+input-depth [SVT_HEVC]
+svt-preset-tuner [SVT_HEVC]
+svt-hierarchical-level [SVT_HEVC]
+svt-base-layer-switch-mode [SVT_HEVC]
+svt-pred-struct [SVT_HEVC]
+svt-fps-in-vps [SVT_HEVC]
+selective-sao
+fades
+scenecut-aware-qp
+masking-strength
+field
+cll
+frame-dup
+dup-threshold
+hme
+hme-search
+hme-range
+vbv-live-multi-pass
+min-vbv-fullness
+max-vbv-fullness
+video-signal-type-preset
+eob
+eos
+film-grain
+aom-film-grain
+mcstf
+mcstf-ref-range
+selective-mcstf
+sbrc
+alpha [ENABLE_ALPHA]
+format [ENABLE_MULTIVIEW]
+num-views [ENABLE_MULTIVIEW]
+scc [ENABLE_SCC_EXT]
+frame-rc
+threaded-me
+fovea-gaze
+fovea-delta
+fovea-sigma
+fovea-gaze-file
