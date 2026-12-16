@@ -67,7 +67,7 @@ impl App {
                 self.dialog_open = false;
                 self.open_all(paths)
             }
-            Message::Found(paths) => self.open_files(paths),
+            Message::Found(paths) => self.open_files(paths, false),
             Message::DragOver(over) => {
                 self.drag_over = over;
                 Task::none()
@@ -1012,7 +1012,8 @@ impl App {
     }
 
     /// Open user-given paths: files are opened, directories are walked in
-    /// the background and stream back as [`Message::Found`] batches
+    /// the background and stream back as [`Message::Found`] batches.
+    /// The first of the given files is selected
     pub(super) fn open_all(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
         let (dirs, files): (Vec<_>, Vec<_>) = paths
             .into_iter()
@@ -1020,21 +1021,24 @@ impl App {
             .map(|p| std::path::absolute(&p).unwrap_or(p))
             .partition(|p| p.is_dir());
 
-        let mut tasks = vec![self.open_files(files)];
+        let mut tasks = vec![self.open_files(files, true)];
         if !dirs.is_empty() {
             tasks.push(walk(dirs));
         }
         Task::batch(tasks)
     }
 
-    fn open_files(&mut self, files: Vec<PathBuf>) -> Task<Message> {
+    /// `select_first` selects the first of `files`. Otherwise one is
+    /// selected only when none was
+    fn open_files(&mut self, files: Vec<PathBuf>, select_first: bool) -> Task<Message> {
         let mut tasks = Vec::new();
-        for path in files {
+        for (i, path) in files.into_iter().enumerate() {
             let (id, needs_probe) = self.files.open(path.clone());
-            // the first file opens in a page's place
-            if self.active.is_none() {
+            // a selected file opens in a page's place
+            if self.active.is_none() || (select_first && i == 0) {
                 self.active = Some(id);
                 tasks.push(self.close_page());
+                tasks.push(self.load_covers(id));
             }
 
             if needs_probe {
