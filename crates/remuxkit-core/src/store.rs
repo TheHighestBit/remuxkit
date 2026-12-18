@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,9 +60,27 @@ pub enum StoreError {
         known: u32,
     },
 
-    /// The file that was there before the save is still whole
-    #[error("`{}` cannot be saved: {cause}", path.display())]
-    Write { path: PathBuf, cause: io::Error },
+    /// The file that was there before the save is still whole. One that
+    /// did not read may have been moved aside before the save failed, and
+    /// `moved_aside` is then where it is
+    #[error("`{}` cannot be saved: {cause}{}", path.display(), now_at(moved_aside.as_deref()))]
+    Write {
+        path: PathBuf,
+        cause: io::Error,
+        moved_aside: Option<PathBuf>,
+    },
+}
+
+/// What a failed save says of the file that it moved to `moved_aside`
+fn now_at(moved_aside: Option<&Path>) -> String {
+    let Some(aside) = moved_aside else {
+        return String::new();
+    };
+
+    format!(
+        ". The file that was there did not read. It is now `{}`",
+        aside.display()
+    )
 }
 
 /// What an update left in the store
@@ -99,16 +118,21 @@ impl Store {
 
     /// The file of the document of kind `T`, whether it is there or not
     pub fn path_of<T: Document>(&self) -> PathBuf {
-        self.folder.join(format!("{}.json", T::NAME))
+        self.folder.join(file_name::<T>())
     }
 
     /// The document of kind `T` as it was last saved. One that was never
-    /// saved reads as its default. A read makes no folder and no file
+    /// saved reads as its default. So does one whose folder is not there,
+    /// or is a file. A read makes no folder and no file
     pub fn read<T: Document>(&self) -> Result<T, StoreError> {
         let path = self.path_of::<T>();
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+            // Windows gives the first for a folder that is a file, and
+            // Linux and macOS the second
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {
+                return Ok(T::default());
+            }
             Err(cause) => return Err(StoreError::Read { path, cause }),
         };
 
@@ -117,9 +141,9 @@ impl Store {
 
     /// Reads the document of kind `T` anew, applies `change` and saves the
     /// result. So a save keeps what another running remuxkit saved before
-    /// it. A file that does not read is moved aside first, and `change`
-    /// then starts from the default. A file of a newer version fails the
-    /// update and stays as it is.
+    /// it. For a file that does not read, `change` starts from the default,
+    /// and the file is moved aside once the new one is written. A file of a
+    /// newer version fails the update and stays as it is.
     ///
     /// The save writes a new file beside the old one and renames it over
     /// the old one. A save that fails leaves the old file whole
@@ -127,20 +151,31 @@ impl Store {
         &self,
         change: impl FnOnce(&mut T),
     ) -> Result<Updated<T>, StoreError> {
-        let (mut document, moved_aside) = match self.read::<T>() {
-            Ok(document) => (document, None),
-            Err(StoreError::Damaged { path, .. }) => {
-                let aside = self.move_aside::<T>(&path);
-                let aside = aside.map_err(|cause| StoreError::Write { path, cause })?;
-
-                (T::default(), Some(aside))
-            }
+        let path = self.path_of::<T>();
+        let (mut document, unread) = match self.read::<T>() {
+            Ok(document) => (document, false),
+            Err(StoreError::Damaged { .. }) => (T::default(), true),
             Err(error) => return Err(error),
         };
         change(&mut document);
-        let path = self.path_of::<T>();
-        self.save(&document, &path)
-            .map_err(|cause| StoreError::Write { path, cause })?;
+        let not_saved = |cause, moved_aside| StoreError::Write {
+            path: path.clone(),
+            cause,
+            moved_aside,
+        };
+
+        let new = self.write_new_file(&document);
+        let new = new.map_err(|cause| not_saved(cause, None))?;
+        let moved_aside = match unread {
+            true => {
+                let aside = self.move_aside::<T>(&path);
+                Some(aside.map_err(|cause| not_saved(cause, None))?)
+            }
+            false => None,
+        };
+        if let Err(cause) = rename_over_the_document::<T>(new) {
+            return Err(not_saved(cause, moved_aside));
+        }
 
         Ok(Updated {
             document,
@@ -166,11 +201,13 @@ impl Store {
         }
     }
 
-    /// Writes `document` to a new file in the store's folder, has the
-    /// system put it on the disk, and renames it to `path`. Makes the
-    /// folder first. On Windows a refused rename is tried again, up to
-    /// `RENAME_TRIES` times
-    fn save<T: Document>(&self, document: &T, path: &Path) -> io::Result<()> {
+    /// Writes `document` to a new file in the store's folder, and has the
+    /// system put it on the disk. Makes the folder first
+    fn write_new_file<T: Document>(&self, document: &T) -> io::Result<tempfile::NamedTempFile> {
+        debug_assert!(
+            !serde_json::to_value(document).is_ok_and(|fields| fields.get("version").is_some()),
+            "the store writes `version` itself, so a document has no field of that name"
+        );
         let versioned = Versioned {
             version: T::VERSION,
             document,
@@ -179,25 +216,42 @@ impl Store {
         text.push('\n');
 
         fs::create_dir_all(&self.folder)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.folder)?;
-        file.write_all(text.as_bytes())?;
-        file.as_file().sync_all()?;
+        // tempfile renames by the path it is given. Windows takes a path of
+        // 260 characters or more only in the form `canonicalize` gives. A
+        // drive that has no such form keeps the path as it is
+        let folder = fs::canonicalize(&self.folder).unwrap_or_else(|_| self.folder.clone());
+        let mut new = tempfile::NamedTempFile::new_in(folder)?;
+        new.write_all(text.as_bytes())?;
+        new.as_file().sync_all()?;
 
-        let mut tries = 1;
-        loop {
-            let failed = match file.persist(path) {
-                Ok(_) => return Ok(()),
-                Err(failed) => failed,
-            };
-            let held = cfg!(windows) && failed.error.kind() == io::ErrorKind::PermissionDenied;
-            if !held || tries == RENAME_TRIES {
-                return Err(failed.error);
-            }
+        Ok(new)
+    }
+}
 
-            file = failed.file;
-            tries += 1;
-            thread::sleep(RENAME_PAUSE);
+/// The name of the file of the document of kind `T`
+fn file_name<T: Document>() -> String {
+    format!("{}.json", T::NAME)
+}
+
+/// Renames `new`, a new file in the store's folder, over the file of the
+/// document of kind `T`. On Windows a refused rename is tried again, up to
+/// `RENAME_TRIES` times. A rename that fails removes `new`
+fn rename_over_the_document<T: Document>(mut new: tempfile::NamedTempFile) -> io::Result<()> {
+    let path = new.path().with_file_name(file_name::<T>());
+    let mut tries = 1;
+    loop {
+        let failed = match new.persist(&path) {
+            Ok(_) => return Ok(()),
+            Err(failed) => failed,
+        };
+        let held = cfg!(windows) && failed.error.kind() == io::ErrorKind::PermissionDenied;
+        if !held || tries == RENAME_TRIES {
+            return Err(failed.error);
         }
+
+        new = failed.file;
+        tries += 1;
+        thread::sleep(RENAME_PAUSE);
     }
 }
 
@@ -214,6 +268,8 @@ struct Versioned<'a, T> {
 /// `path`, hold. The version is read on its own first, since a newer
 /// file's other fields may not read
 fn parse<T: Document>(bytes: &[u8], path: PathBuf) -> Result<T, StoreError> {
+    // an editor on Windows may put a byte-order mark ahead of the text
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let fields: Result<serde_json::Map<String, serde_json::Value>, _> =
         serde_json::from_slice(bytes);
     let mut fields = match fields {
@@ -223,10 +279,15 @@ fn parse<T: Document>(bytes: &[u8], path: PathBuf) -> Result<T, StoreError> {
             return Err(StoreError::Damaged { path, cause });
         }
     };
-    let version = fields.remove("version");
-    let Some(found) = version.as_ref().and_then(serde_json::Value::as_u64) else {
-        let cause = "it has no version number".to_owned();
-        return Err(StoreError::Damaged { path, cause });
+    let found = match fields.remove("version") {
+        Some(version) => version
+            .as_u64()
+            .ok_or_else(|| format!("its version, {version}, is not a whole number from 0 up")),
+        None => Err("it has no version number".to_owned()),
+    };
+    let found = match found {
+        Ok(found) => found,
+        Err(cause) => return Err(StoreError::Damaged { path, cause }),
     };
     if found > u64::from(T::VERSION) {
         let known = T::VERSION;
@@ -383,26 +444,26 @@ mod tests {
 
     #[test]
     fn a_file_that_does_not_read_is_reported_with_the_cause_and_left_alone() {
+        // each with a part of its cause. The rest of a cause is the JSON
+        // reader's own wording
         let damaged = [
-            ("", "EOF while parsing a value at line 1 column 0"),
-            (
-                "{\"version\": 2, \"books\": [",
-                "EOF while parsing a list at line 1 column 25",
-            ),
-            (
-                "[]",
-                "invalid type: sequence, expected a map at line 1 column 0",
-            ),
-            ("{\"books\": []}", "it has no version number"),
+            ("", ""),
+            ("{\"version\": 2, \"books\": [", ""),
+            ("[]", ""),
+            ("{\"books\": []}", ": it has no version number"),
             (
                 "{\"version\": \"2\", \"books\": []}",
-                "it has no version number",
+                ": its version, \"2\", is not a whole number from 0 up",
+            ),
+            (
+                "{\"version\": -2, \"books\": []}",
+                ": its version, -2, is not a whole number from 0 up",
             ),
             (
                 "{\"version\": 2, \"books\": [\"first\", 7]}",
-                "books[1]: invalid type: integer `7`, expected a string",
+                ": books[1]: ",
             ),
-            ("{\"version\": 2}", "missing field `books`"),
+            ("{\"version\": 2}", "`books`"),
         ];
         for (content, cause) in damaged {
             let parent = tempfile::tempdir().unwrap();
@@ -412,14 +473,43 @@ mod tests {
             fs::write(&path, content).unwrap();
 
             let error = store.read::<Shelf>().unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("`{}` does not read: {cause}", path.display()),
-                "{content}"
-            );
+            assert!(matches!(error, StoreError::Damaged { .. }), "{error:?}");
+            let error = error.to_string();
+            let says = format!("`{}` does not read: ", path.display());
+            assert!(error.starts_with(&says), "{content}: {error}");
+            assert!(error.contains(cause), "{content}: {error}");
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
             assert_eq!(files_of(&store), ["shelf.json"]);
         }
+    }
+
+    #[test]
+    fn a_file_with_a_byte_order_mark_reads() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = store_in(&parent);
+        fs::create_dir(store.folder()).unwrap();
+        fs::write(
+            store.path_of::<Shelf>(),
+            "\u{feff}{\"version\": 2, \"books\": [\"first\"]}",
+        )
+        .unwrap();
+
+        assert_eq!(store.read::<Shelf>().unwrap(), shelf(&["first"]));
+        let updated = store.update(add("second")).unwrap();
+        assert_eq!(updated.moved_aside, None);
+    }
+
+    #[test]
+    fn a_folder_with_a_path_past_260_characters_holds_a_document() {
+        let parent = tempfile::tempdir().unwrap();
+        let long = ["a", "b", "c"].map(|letter| letter.repeat(100));
+        let folder: PathBuf = long.iter().collect();
+        let store = Store::at(parent.path().join(folder));
+
+        store.update(add("first")).unwrap();
+        store.update(add("second")).unwrap();
+        assert_eq!(store.read::<Shelf>().unwrap(), shelf(&["first", "second"]));
+        assert_eq!(files_of(&store), ["shelf.json"]);
     }
 
     #[test]
@@ -455,6 +545,57 @@ mod tests {
         assert_eq!(store.read::<Shelf>().unwrap(), shelf(&["second"]));
     }
 
+    /// A document that no JSON file holds, since a JSON object's keys are
+    /// strings
+    #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+    struct Pairs {
+        pairs: std::collections::BTreeMap<(u8, u8), u8>,
+    }
+
+    impl Document for Pairs {
+        const NAME: &'static str = "pairs";
+        const VERSION: u32 = 1;
+    }
+
+    #[test]
+    fn an_update_that_saves_nothing_leaves_a_file_that_does_not_read_where_it_is() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = store_in(&parent);
+        let path = store.path_of::<Pairs>();
+        fs::create_dir(store.folder()).unwrap();
+        fs::write(&path, "not pairs").unwrap();
+
+        let unwritable = |pairs: &mut Pairs| {
+            pairs.pairs.insert((1, 2), 3);
+        };
+        let error = store.update(unwritable).unwrap_err();
+        let StoreError::Write { moved_aside, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(moved_aside, None);
+        assert_eq!(files_of(&store), ["pairs.json"]);
+
+        let panics = |_: &mut Pairs| panic!("a change that fails");
+        let update = std::panic::AssertUnwindSafe(|| store.update(panics));
+        assert!(std::panic::catch_unwind(update).is_err());
+        assert_eq!(files_of(&store), ["pairs.json"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not pairs");
+    }
+
+    #[test]
+    fn a_failed_save_says_where_a_file_it_moved_aside_is() {
+        let moved = StoreError::Write {
+            path: "state/shelf.json".into(),
+            cause: io::Error::other("the disk is full"),
+            moved_aside: Some("state/shelf.unreadable-1.json".into()),
+        };
+        assert_eq!(
+            moved.to_string(),
+            "`state/shelf.json` cannot be saved: the disk is full. The file that was there did \
+             not read. It is now `state/shelf.unreadable-1.json`"
+        );
+    }
+
     #[test]
     fn a_file_of_a_newer_version_is_neither_read_nor_written() {
         let parent = tempfile::tempdir().unwrap();
@@ -482,6 +623,7 @@ mod tests {
         fs::write(&in_the_way, "a file where the folder would be").unwrap();
         let store = Store::at(in_the_way.join("inside"));
 
+        assert_eq!(store.read::<Shelf>().unwrap(), Shelf::default());
         let error = store.update(add("first")).unwrap_err();
         assert!(matches!(error, StoreError::Write { .. }), "{error:?}");
     }
@@ -516,6 +658,26 @@ mod tests {
         assert_eq!(store.read::<Shelf>().unwrap(), shelf(&["first", "second"]));
     }
 
+    /// Windows refuses the rename while another program has the file open,
+    /// as a virus scanner has for a moment
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_for_a_program_that_holds_the_file_for_a_moment() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = store_in(&parent);
+        store.update(add("first")).unwrap();
+        let held = fs::File::open(store.path_of::<Shelf>()).unwrap();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+
+        store.update(add("second")).unwrap();
+        holder.join().unwrap();
+        assert_eq!(store.read::<Shelf>().unwrap(), shelf(&["first", "second"]));
+        assert_eq!(files_of(&store), ["shelf.json"]);
+    }
+
     #[test]
     fn the_named_folder_holds_over_the_platforms() {
         let platform = || Some(PathBuf::from("platform"));
@@ -537,12 +699,17 @@ mod tests {
 
     #[test]
     fn the_platforms_folder_is_remuxkits_own_among_the_users_settings() {
-        let folder = platform_folder().unwrap();
-        assert!(folder.is_absolute(), "{folder:?}");
-        assert!(folder.ends_with("remuxkit"), "{folder:?}");
-        if cfg!(target_os = "macos") {
-            let own = "Library/Application Support/remuxkit";
-            assert!(folder.ends_with(own), "{folder:?}");
-        }
+        let named = |variable: &str| env::var_os(variable).map(PathBuf::from);
+        let home = || named("HOME").unwrap();
+        let settings = if cfg!(windows) {
+            named("APPDATA").unwrap()
+        } else if cfg!(target_os = "macos") {
+            home().join("Library/Application Support")
+        } else {
+            let set = named("XDG_CONFIG_HOME").filter(|set| set.is_absolute());
+            set.unwrap_or_else(|| home().join(".config"))
+        };
+
+        assert_eq!(platform_folder().unwrap(), settings.join("remuxkit"));
     }
 }

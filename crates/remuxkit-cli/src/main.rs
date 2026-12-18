@@ -169,7 +169,7 @@ enum Cli {
     /// track's `--encoder-set` gives it to an encode. Each encoder has its
     /// own sets. They are kept in `encoder-sets.json`, in remuxkit's folder
     /// among your settings or in the folder that the environment variable
-    /// `REMUXKIT_CONFIG_DIR` names. The app's saved sets are the same ones.
+    /// `REMUXKIT_CONFIG_DIR` names.
     #[command(after_help = ENCODER_SETS_EXAMPLES)]
     EncoderSets {
         #[command(subcommand)]
@@ -196,8 +196,8 @@ enum SetsAction {
         #[arg(value_parser = parse_video_codec)]
         codec: VideoCodec,
 
-        /// The parameters, as `--encoder-params` takes them after its
-        /// `ID:`
+        /// The parameters as one argument, in quotes. They are written
+        /// as `--encoder-params` takes them after its `ID:`
         #[arg(allow_hyphen_values = true)]
         line: String,
 
@@ -1376,8 +1376,9 @@ fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
 /// `--encoder` later. It also fills a missing preset with that encoder's
 /// default preset. Whether the encoder takes the quality and the preset is
 /// validate's to say. Without `settings` the encode has an expert setting
-/// of no parameter. `add_video_transforms` reads the track's
-/// `--encoder-params` into it, and refuses the encode without one
+/// of no parameter. `add_video_transforms` puts the parameters of the
+/// track's `--encoder-params` or `--encoder-set` into it, and refuses the
+/// encode without either
 fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncode, String> {
     let encode = |settings| VideoEncode {
         codec,
@@ -2028,7 +2029,8 @@ mod tests {
             Ok((input(0), encode(VideoCodec::Av1, 99, slow)))
         );
 
-        // the codec alone waits for the track's `--encoder-params`
+        // the codec alone waits for the track's `--encoder-params` or
+        // `--encoder-set`
         let of_a_line = VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,

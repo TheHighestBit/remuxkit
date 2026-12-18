@@ -109,8 +109,8 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
 /// transform. A video encode gets the track's `--crop`, `--scale`, `--fel`,
-/// `--encoder`, and its `--parallelism` or its `--encoder-params`
-/// (`video_encode_of`). When an encode bakes the FEL of a track with HDR10+
+/// `--encoder`, and its `--parallelism`, its `--encoder-params` or its
+/// `--encoder-set` (`video_encode_of`). When an encode bakes the FEL of a track with HDR10+
 /// of its own, new HDR10+ is measured from the composed picture. An HDR10+
 /// CLI option of the track holds over that. `probes` holds the probe of
 /// each source, the input's first
@@ -347,6 +347,9 @@ fn video_settings_of(
     let level = of(&encodes.parallelism, track);
     let line = of(&encodes.encoder_params, track);
     let set = of(&encodes.encoder_set, track);
+    // validate refuses an encoder without the codec. So a line or a set for
+    // one is left unread here
+    let table = table_of(codec, encoder);
     // the CLI option that gives the parameters, what it holds them in, and
     // the parameters
     let parameters = match (line, set) {
@@ -354,24 +357,27 @@ fn video_settings_of(
             "--encoder-set: track {track} has --encoder-params too. A track takes its parameters from one of the two"
         ),
         (Some(line), None) => {
-            let parameters = match table_of(codec, encoder) {
+            let parameters = match table {
                 Some(table) => read_line(table, &line).map_err(|error| {
                     let unread = unread_line(&line, &error);
                     anyhow::anyhow!("--encoder-params: track {track}: {unread}")
                 })?,
-                // validate refuses an encoder without the codec
                 None => EncoderParameters::default(),
             };
 
             Some(("--encoder-params", "line", parameters))
         }
         (None, Some(name)) => {
-            let Some(set) = encodes.saved_sets.find(codec, encoder, &name) else {
-                let missing = missing_set(&encodes.saved_sets, codec, encoder, &name);
-                anyhow::bail!("--encoder-set: track {track}: {missing}");
+            let parameters = match (encodes.saved_sets.find(codec, encoder, &name), table) {
+                (Some(set), _) => set.parameters.clone(),
+                (None, Some(_)) => {
+                    let missing = missing_set(&encodes.saved_sets, codec, encoder, &name);
+                    anyhow::bail!("--encoder-set: track {track}: {missing}");
+                }
+                (None, None) => EncoderParameters::default(),
             };
 
-            Some(("--encoder-set", "set", set.parameters.clone()))
+            Some(("--encoder-set", "set", parameters))
         }
         (None, None) => None,
     };

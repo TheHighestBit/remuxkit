@@ -1,33 +1,23 @@
-use std::path::PathBuf;
-
 use remuxkit_core::encoder_parameters::{SavedSet, SavedSets, read_line, table_of, write_line};
 use remuxkit_core::spec::{VideoCodec, VideoEncoder};
-use remuxkit_core::store::{Store, StoreError};
+use remuxkit_core::store::Store;
 
 use super::transform::{missing_set, owner_of_sets, unread_line};
 use crate::SetsAction;
-use crate::theme::{BOLD, Theme, WARN};
+use crate::theme::{BOLD, Theme};
 
 /// Before a set's name in a listing
 const NAME_INDENT: &str = "  ";
 
-/// What a save left
-#[derive(Debug)]
-struct Saved {
-    /// What the save says of itself
-    said: String,
-    /// Where the store's file went, when it did not read
-    moved_aside: Option<PathBuf>,
-}
-
-/// List the saved sets of the user's store, or do `action` to them
+/// List the saved sets of the user's store, or do `action` to them. A
+/// store whose file does not read fails each of the three, and the file
+/// stays as it is
 pub(crate) fn run(action: Option<SetsAction>) -> anyhow::Result<()> {
     let store = Store::open()?;
-    let th = Theme::detect();
     match action {
         None => {
             let sets: SavedSets = store.read()?;
-            anstream::print!("{}", render(&sets, &th));
+            anstream::print!("{}", render(&sets, &Theme::detect()));
         }
         Some(SetsAction::Save {
             name,
@@ -37,13 +27,7 @@ pub(crate) fn run(action: Option<SetsAction>) -> anyhow::Result<()> {
             replace,
         }) => {
             let saved = save(&store, &name, codec, encoder, &line, replace)?;
-            if let Some(aside) = saved.moved_aside {
-                let unread = store.path_of::<SavedSets>();
-                let (unread, aside) = (unread.display(), aside.display());
-                let warning = format!("! `{unread}` did not read. It is now `{aside}`");
-                anstream::println!("{}", th.paint(WARN, warning));
-            }
-            anstream::println!("{}", saved.said);
+            anstream::println!("{saved}");
         }
         Some(SetsAction::Remove {
             name,
@@ -94,9 +78,9 @@ fn line_of(set: &SavedSet) -> String {
 }
 
 /// Saves `line` in `store` as the set named `name` of `encoder` for
-/// `codec`. A set of that name is saved over only with `replace`. Whether
-/// the encoder takes the line's parameters is asked when an encode uses the
-/// set
+/// `codec`, and says so. A set of that name is saved over only with
+/// `replace`. Whether the encoder takes the line's parameters is asked when
+/// an encode uses the set
 fn save(
     store: &Store,
     name: &str,
@@ -104,7 +88,7 @@ fn save(
     encoder: VideoEncoder,
     line: &str,
     replace: bool,
-) -> anyhow::Result<Saved> {
+) -> anyhow::Result<String> {
     let Some(table) = table_of(codec, encoder) else {
         anyhow::bail!("{} does not encode {codec} in remuxkit", encoder.label());
     };
@@ -115,27 +99,20 @@ fn save(
     };
     let owner = owner_of_sets(codec, encoder);
     let name = set.name.clone();
-    let held = match store.read::<SavedSets>() {
-        Ok(sets) => sets.find(codec, encoder, &name).is_some(),
-        // the update moves the file aside and starts a new one
-        Err(StoreError::Damaged { .. }) => false,
-        Err(error) => return Err(error.into()),
-    };
+    // an update moves a file that does not read aside. This read fails on
+    // one first, so the sets in it stay where the user looks for them
+    let held = store.read::<SavedSets>()?;
     anyhow::ensure!(
-        replace || !held,
+        replace || held.find(codec, encoder, &name).is_none(),
         "{owner} has a saved set \"{name}\" already. --replace saves over it"
     );
 
     let mut saved_over = false;
-    let updated = store.update::<SavedSets>(|sets| saved_over = sets.save(set).is_some())?;
-    let said = match saved_over {
+    store.update::<SavedSets>(|sets| saved_over = sets.save(set).is_some())?;
+
+    Ok(match saved_over {
         true => format!("{owner}: saved over the set \"{name}\""),
         false => format!("{owner}: saved the set \"{name}\""),
-    };
-
-    Ok(Saved {
-        said,
-        moved_aside: updated.moved_aside,
     })
 }
 
@@ -182,11 +159,8 @@ mod tests {
     }
 
     /// What a save says, or why it fails
-    fn said(saved: anyhow::Result<Saved>) -> String {
-        match saved {
-            Ok(saved) => saved.said,
-            Err(error) => error.to_string(),
-        }
+    fn said(saved: anyhow::Result<String>) -> String {
+        saved.unwrap_or_else(|error| error.to_string())
     }
 
     #[test]
@@ -260,7 +234,7 @@ NVENC for AV1
     #[test]
     fn a_save_or_a_removal_that_cannot_be_done_says_why_and_writes_nothing() {
         let (_dir, store) = store();
-        let failed = |saved: anyhow::Result<Saved>| saved.unwrap_err().to_string();
+        let failed = |saved: anyhow::Result<String>| saved.unwrap_err().to_string();
 
         let unread = save(&store, "film", HEVC, CPU, "--preset slow --crf", false);
         assert_eq!(
@@ -291,19 +265,28 @@ NVENC for AV1
     }
 
     #[test]
-    fn a_save_moves_a_file_that_does_not_read_aside_and_a_removal_leaves_it() {
+    fn a_file_that_does_not_read_fails_a_save_and_a_removal_and_stays_as_it_is() {
         let (_dir, store) = store();
         let file = store.path_of::<SavedSets>();
         std::fs::create_dir_all(store.folder()).unwrap();
-        std::fs::write(&file, "not a document").unwrap();
+        // one set this remuxkit cannot read, beside one it can
+        let content = r#"{"version": 1, "sets": [
+            {"name": "film", "codec": "hevc", "encoder": "cpu", "saved_with": "x265 4.3",
+             "parameters": [{"name": "crf", "value": "17"}]},
+            {"name": "new", "codec": "hevc", "encoder": "unheard-of", "saved_with": "",
+             "parameters": []}]}"#;
+        std::fs::write(&file, content).unwrap();
+        let says = format!("`{}` does not read: sets[1].encoder: ", file.display());
 
-        let refused = remove(&store, "film", HEVC, CPU).unwrap_err();
-        assert!(refused.to_string().contains("does not read"), "{refused}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a document");
+        let removed = remove(&store, "film", HEVC, CPU).unwrap_err();
+        assert!(removed.to_string().starts_with(&says), "{removed}");
+        for replace in [false, true] {
+            let saved = save(&store, "other", HEVC, CPU, "--crf 20", replace).unwrap_err();
+            assert!(saved.to_string().starts_with(&says), "{saved}");
+        }
 
-        let saved = save(&store, "film", HEVC, CPU, "--crf 17", false).unwrap();
-        let aside = saved.moved_aside.unwrap();
-        assert_eq!(std::fs::read_to_string(aside).unwrap(), "not a document");
-        assert_eq!(listed(&store), "x265\n  film · --crf 17\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        let files: Vec<_> = std::fs::read_dir(store.folder()).unwrap().collect();
+        assert_eq!(files.len(), 1, "{files:?}");
     }
 }

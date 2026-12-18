@@ -222,3 +222,45 @@ fn a_set_saved_in_the_folder_the_environment_names_gives_a_job_its_parameters() 
         "No saved sets. `encoder-sets save` saves one.\n"
     );
 }
+
+#[test]
+fn a_store_that_does_not_read_stops_what_asks_it_for_sets_and_stays_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = write_clip(dir.path());
+    let store = dir.path().join("settings");
+    let file = store.join("encoder-sets.json");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(&file, "not sets").unwrap();
+    let output = dir.path().join("out.mkv");
+    let (clip, output) = (clip.to_str().unwrap(), output.to_str().unwrap());
+    let job = [
+        "remux",
+        clip,
+        "-o",
+        output,
+        "--encode",
+        "0:hevc",
+        "--dry-run",
+    ];
+
+    // a job that takes no set leaves the store alone
+    let with_a_line = [&job[..], &["--encoder-params", NOTED_LINE]].concat();
+    let ran = run_with_store(&store, &with_a_line);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+
+    let with_a_set = [&job[..], &["--encoder-set", "0:quick"]].concat();
+    let asking: [&[&str]; 4] = [
+        &with_a_set,
+        &["encoder-sets"],
+        &["encoder-sets", "save", "quick", "hevc", "--crf 30"],
+        &["encoder-sets", "remove", "quick", "hevc"],
+    ];
+    for command in asking {
+        let ran = run_with_store(&store, command);
+        assert_eq!(ran.code, Some(1), "{command:?}: {}", ran.stdout);
+        assert!(ran.stderr.contains("does not read"), "{}", ran.stderr);
+    }
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "not sets");
+    assert_eq!(names_in(&store), ["encoder-sets.json"]);
+}

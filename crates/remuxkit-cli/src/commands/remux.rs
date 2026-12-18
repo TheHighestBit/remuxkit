@@ -71,10 +71,10 @@ pub(crate) async fn run(
 }
 
 /// Print the plan, or run it. `sources` holds one probe per source, the
-/// input's first. The encoder of each `--encoder-params` is tried with its
-/// line first, once validate has nothing against the job. What the
-/// encoder says of a line it takes is printed with the warnings. A line
-/// it refuses stops the job
+/// input's first. The encoder of each `--encoder-params` and of each
+/// `--encoder-set` is tried with its parameters first, once validate has
+/// nothing against the job. What the encoder says of parameters it takes
+/// is printed with the warnings. Parameters it refuses stop the job
 pub(super) async fn finish(
     tools: &Tools,
     mut spec: RemuxSpec,
@@ -2567,7 +2567,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_for_an_encoder_without_the_codec_is_left_to_validate() {
+    fn a_line_or_a_set_for_an_encoder_without_the_codec_is_left_to_validate() {
         let info = fixture("green-mile");
         let video = TrackRef::input(0);
         let av1 = VideoEncode {
@@ -2577,18 +2577,24 @@ mod tests {
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(av1))];
         opts.encode.encoder = vec![(video, VideoEncoder::Amf)];
-        opts.encode.encoder_params = vec![(video, "-qp_i 20".to_owned())];
-        let spec = build_spec(
-            from_ref(&info),
-            "in.mkv".into(),
-            Some("out.mkv".into()),
-            &opts,
-        )
-        .unwrap();
+        let errors_of = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            );
+            let errors = spec.unwrap().validate(&plan_context(&info)).unwrap_err();
 
-        let errors = spec.validate(&plan_context(&info)).unwrap_err();
-        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-        assert_eq!(errors, ["track 0: AMF does not encode AV1 here"]);
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+
+        opts.encode.encoder_params = vec![(video, "-qp_i 20".to_owned())];
+        assert_eq!(errors_of(&opts), ["track 0: AMF does not encode AV1 here"]);
+
+        opts.encode.encoder_params.clear();
+        opts.encode.encoder_set = vec![(video, "film".to_owned())];
+        assert_eq!(errors_of(&opts), ["track 0: AMF does not encode AV1 here"]);
     }
 
     /// The sets `film` and `anime` of x265, and the set `film` of NVENC's

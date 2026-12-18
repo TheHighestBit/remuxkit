@@ -41,9 +41,10 @@ impl SavedSet {
     }
 
     /// Whether the set is the one named `name` among the sets of `encoder`
-    /// for `codec`. Spaces at the ends of `name` do not count
+    /// for `codec`. Spaces at the ends of either name do not count. A
+    /// person may have written the set's name into the file with some
     fn is_named(&self, codec: VideoCodec, encoder: VideoEncoder, name: &str) -> bool {
-        (self.codec, self.encoder, self.name.as_str()) == (codec, encoder, name.trim())
+        (self.codec, self.encoder, self.name.trim()) == (codec, encoder, name.trim())
     }
 }
 
@@ -177,6 +178,23 @@ mod tests {
         // the other encoder's set of that name stays
         let on_the_gpu = sets.find(HEVC, NVENC, "film").unwrap();
         assert_eq!(on_the_gpu.parameters.value_of("cq"), Some("22"));
+    }
+
+    #[test]
+    fn a_name_written_into_the_file_with_spaces_at_its_ends_is_found_without_them() {
+        let spaced = SavedSet {
+            name: " film ".to_owned(),
+            ..set("film", CPU, "--crf 17")
+        };
+        let mut sets = SavedSets::default();
+        sets.save(spaced.clone());
+
+        assert_eq!(sets.find(HEVC, CPU, "film"), Some(&spaced));
+        let replaced = sets.save(set("film", CPU, "--crf 19"));
+        assert_eq!(replaced, Some(spaced.clone()));
+        sets.save(spaced.clone());
+        assert_eq!(sets.remove(HEVC, CPU, "film"), Some(spaced));
+        assert_eq!(names(sets.iter()), [""; 0]);
     }
 
     #[test]
