@@ -56,6 +56,8 @@ h264-reader = "0.10"
 # The version dolby_vision pulls. The read checks the CRC-16 that ends a
 # FLAC frame
 crc = "3.4.0"
+# Names the folder each platform keeps a user's settings in
+etcetera = "0.11.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }
