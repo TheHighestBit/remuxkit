@@ -1,17 +1,18 @@
 use std::path::Path;
 
+use super::av1_conversion_tests::video_of;
 use super::bake_tests::VIDEO;
 use super::expert_encode_tests::{baked_to_8_1, dual_layer_source, encoding};
 use super::gpu_encode_tests::{TRIAL_SIZE, encode_on, gpu_test_runtime};
-use super::tests::whole_job_tools;
+use super::tests::{run_clean, whole_job_tools};
 use super::{ParameterTrial, TriedTrack, try_parameters};
 use crate::error::Error;
 use crate::job::{self, JobError, JobEvent};
-use crate::probe::{self, MediaInfo};
+use crate::probe::{self, MediaInfo, Rational};
 use crate::spec::{FelUse, VideoCodec, VideoEncode};
 use crate::testing::{
-    dev_tools, expert_encode, gpu_encoders, gpu_lock, hevc_source, plan_context, pq_source,
-    svt_av1_encode, x265_encode,
+    dev_tools, expert_encode, ffmpeg_to_file, gpu_encoders, gpu_lock, hevc_source, plan_context,
+    pq_source, svt_av1_encode, x265_encode,
 };
 use crate::tools::Tools;
 
@@ -145,6 +146,36 @@ async fn the_trials_frames_state_the_colour_of_the_source() {
     let probe = probe::probe_with(&tools, &sdr).await.unwrap();
     let said = notes(trial_of(&tools, &probe, &sdr, encode).await);
     assert!(warned(said.clone()), "{said:?}");
+}
+
+/// ffprobe reads thousands of frames a second for a track whose frames lie
+/// off every frame rate. ffmpeg encodes such a track at its average rate.
+/// SVT-AV1 opens at up to 480 frames a second
+#[tokio::test]
+async fn a_line_runs_on_a_track_of_a_variable_frame_rate() {
+    let tools = whole_job_tools();
+    let dir = tempfile::tempdir().unwrap();
+    // one frame in seven is left out, and each of the rest comes up to 28
+    // ms late
+    let picture = "testsrc2=size=128x72:rate=30:duration=4,select='not(eq(mod(n\\,7)\\,3))',\
+                   settb=1/1000,setpts='PTS+floor(random(0)*29)',format=yuv420p";
+    let source = ffmpeg_to_file(
+        dir.path(),
+        "in.mp4",
+        &[
+            &["-f", "lavfi", "-i", picture][..],
+            &["-fps_mode", "passthrough", "-enc_time_base", "1:1000"],
+            &["-c:v", "libsvtav1", "-preset", "12"],
+        ]
+        .concat(),
+    );
+    let probe = probe::probe_with(&tools, &source).await.unwrap();
+    let read_rate = video_of(&probe).frame_rate.and_then(Rational::to_f64);
+    assert!(read_rate.is_some_and(|rate| rate > 480.0), "{read_rate:?}");
+
+    let encode = expert_encode(&svt_av1_encode(), &[("preset", "12")]);
+    let output = dir.path().join("out.mkv");
+    run_clean(&tools, &encoding(&probe, &source, &output, encode, None)).await;
 }
 
 /// Without Annex B's start codes x265 opens, and ffmpeg's Matroska writer

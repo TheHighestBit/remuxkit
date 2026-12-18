@@ -1,6 +1,7 @@
 use super::encode::{LENGTH_SLACK_SECS, START_SLACK_SECS, length_bounds};
 use crate::backends::ffmpeg::{
-    MOST_REORDERED_FRAMES, av1_siting_name, encode_siting, is_known_siting, whole_mastering_display,
+    MOST_REORDERED_FRAMES, av1_siting_name, encode_siting, is_encoded_at_its_frame_rate,
+    is_known_siting, whole_mastering_display,
 };
 use crate::job::Divergence;
 use crate::probe::{Av1InBand, ColourValue, Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
@@ -18,10 +19,6 @@ const DISPLAY_ASPECT_SLACK: f64 = 0.01;
 /// How far an encoded track's frame rate may be from its source's, in
 /// frames a second
 pub(super) const FRAME_RATE_SLACK: f64 = 0.005;
-
-/// How far a track's average frame rate may be from its frame rate, as a
-/// share of it, while ffmpeg still encodes the track at its frame rate
-const AVERAGE_FRAME_RATE_SLACK: f64 = 0.1;
 
 /// How far a mastering display's luminance may be from its source's, as
 /// a share of it. AV1 stores the two luminances in other units than HEVC
@@ -230,22 +227,6 @@ pub(super) fn check(
     }
 
     out
-}
-
-/// Whether ffmpeg encodes `source` at the frame rate the probe reads for
-/// it. ffmpeg does while the track's average frame rate is within
-/// `AVERAGE_FRAME_RATE_SLACK` of that rate (`av_guess_frame_rate`). A track
-/// of a variable frame rate is past it. ffprobe reads 1000 frames a second
-/// for such a track in Matroska when it declares no frame duration. ffmpeg
-/// then encodes at the average of the frames it reads first, or at the
-/// rate the stream codes. The probe knows neither rate, so such a track
-/// has no frame rate to check. A track without an average rate is encoded
-/// at its frame rate
-fn is_encoded_at_its_frame_rate(source: &VideoTrack) -> bool {
-    let rates = (source.frame_rate.and_then(Rational::to_f64))
-        .zip(source.average_frame_rate.and_then(Rational::to_f64));
-
-    rates.is_none_or(|(own, average)| (average / own - 1.0).abs() <= AVERAGE_FRAME_RATE_SLACK)
 }
 
 /// How long the frames last that `written` has fewer than `source`, in

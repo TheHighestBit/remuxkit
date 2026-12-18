@@ -47,6 +47,11 @@ const COMPANIONS: &[(&str, &str, Parameters)] = &[
             ("vbv-bufsize", "4000"),
         ],
     ),
+    // SVT-AV1 takes a bit rate in `vbr` and `cbr` alone
+    ("libsvtav1", "tbr", &[("rc", "vbr")]),
+    ("libsvtav1", "b", &[("rc", "vbr")]),
+    // SVT-AV1 holds a GOP to the bit rate in `vbr` alone
+    ("libsvtav1", "gop-constraint-rc", &[("rc", "vbr")]),
 ];
 
 /// The value the sweep gives a parameter in place of the one it would
@@ -66,6 +71,8 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("libx265", "scale-factor", "2"),
     // the level beside the default is too low for the picture
     ("libsvtav1", "level", "40"),
+    // ffmpeg warns of a bit rate of 1
+    ("libsvtav1", "b", "2M"),
 ];
 
 /// The parameters the sweep does not run: the table's ffmpeg encoder and
@@ -84,6 +91,23 @@ const LEFT_OUT: &[(&str, &str)] = &[
     // turned off, the output holds no light level, as the line asks.
     // Verify reports the source's as lost [measured]
     ("libx265", "cll"),
+];
+
+/// The parameters an encoder refuses on a source of the sweep, in the
+/// trial ahead of the job: the table's ffmpeg encoder, the parameter, and
+/// a part of the encoder's reason. Any other refusal is a fault of the
+/// sweep, and so is a parameter of these that no trial refuses
+const REFUSED: &[(&str, &str, &str)] = &[
+    // SVT-AV1 encodes 4:2:0 alone, and each profile but `main` holds more
+    ("libsvtav1", "profile", "requires 4:4:4 color format"),
+    // an RTX 3090 cuts no HEVC slices by their size [measured]
+    (
+        "hevc_nvenc",
+        "max_slice_size",
+        "Byte based slice encoding is not supported",
+    ),
+    // an integrated Radeon refuses it on a 10-bit picture [measured]
+    ("hevc_amf", "preanalysis", "encoder->Init() failed"),
 ];
 
 /// A source the sweep encodes
@@ -294,8 +318,8 @@ enum Run {
     /// It succeeded without a warning and verified clean
     Clean,
     /// The trial of the line was refused, ahead of the job's first step.
-    /// That is the encoder's own answer to the line
-    RefusedByItsTrial,
+    /// It holds the trial's reasons
+    RefusedByItsTrial(Vec<String>),
     Fault(String),
 }
 
@@ -320,7 +344,9 @@ fn run(runtime: &tokio::runtime::Runtime, tools: &Tools, spec: &RemuxSpec) -> Ru
     };
 
     match report {
-        Err(Error::Job(JobError::ParameterTrial { .. })) => Run::RefusedByItsTrial,
+        Err(Error::Job(JobError::ParameterTrial { reasons, .. })) => {
+            Run::RefusedByItsTrial(reasons)
+        }
         Err(error) => {
             let error = error.to_string();
             let start: Vec<&str> = error.split("; ").take(3).collect();
@@ -342,7 +368,8 @@ fn run(runtime: &tokio::runtime::Runtime, tools: &Tools, spec: &RemuxSpec) -> Ru
 /// parameters an encode starts with, at a value that is not its default.
 /// Returns a line for each run that did not succeed and verify clean, and
 /// for each parameter the table gives no value to try. A run whose trial
-/// was refused is no such line: it is printed
+/// was refused for the reason `REFUSED` gives is no such line: it is
+/// printed. A parameter of `REFUSED` that no trial refused is such a line
 fn swept(
     runtime: &tokio::runtime::Runtime,
     tools: &Tools,
@@ -388,21 +415,43 @@ fn swept(
             .collect();
         let encode = expert_encode(&started, &line);
 
+        let expected = (REFUSED.iter())
+            .find(|(table, parameter, _)| of_this((table, parameter)))
+            .map(|(_, _, reason)| *reason);
+        let mut was_refused = false;
         for source in sources {
             let output = dir.join(format!("{ffmpeg_encoder}-{index}-{}.mkv", source.has_fel));
             let spec = job_of(source, &output, &encode);
-            match run(runtime, tools, &spec) {
-                Run::Clean => {}
-                Run::RefusedByItsTrial => {
-                    refused.push(format!("{name}={value} on {}", source.name))
+            let fault = match run(runtime, tools, &spec) {
+                Run::Clean => None,
+                Run::RefusedByItsTrial(reasons) => {
+                    let is_expected = expected
+                        .is_some_and(|part| reasons.iter().any(|reason| reason.contains(part)));
+                    was_refused |= is_expected;
+                    match is_expected {
+                        true => {
+                            refused.push(format!("{name}={value} on {}", source.name));
+                            None
+                        }
+                        false => Some(format!("refused in the trial: {}", reasons.join("; "))),
+                    }
                 }
-                Run::Fault(fault) => faults.push(format!(
+                Run::Fault(fault) => Some(fault),
+            };
+            if let Some(fault) = fault {
+                faults.push(format!(
                     "{ffmpeg_encoder} {name}={value} on {}: {fault}",
                     source.name
-                )),
+                ));
             }
 
             let _ = std::fs::remove_file(&output);
+        }
+
+        if expected.is_some() && !was_refused {
+            faults.push(format!(
+                "{ffmpeg_encoder} {name}={value}: no trial refused it"
+            ));
         }
     }
 
@@ -417,7 +466,7 @@ fn swept(
 /// Each parameter a line may set in x265's table runs through a job
 /// alone, at a value that is not its default: on an 8-bit SDR source, on a
 /// source with Dolby Vision and HDR10+, and in a bake of a FEL. Each job
-/// succeeds and verifies clean
+/// succeeds and verifies clean, but for the parameters of `REFUSED`
 #[test]
 #[ignore = "runs several hundred encodes"]
 fn each_parameter_a_line_may_set_in_x265s_table_runs_through_a_job() {
@@ -434,7 +483,7 @@ fn each_parameter_a_line_may_set_in_x265s_table_runs_through_a_job() {
 /// Each parameter a line may set in SVT-AV1's table runs through a job
 /// alone, at a value that is not its default: on an 8-bit SDR source, on a
 /// source with Dolby Vision and HDR10+, and in a bake of a FEL. Each job
-/// succeeds and verifies clean
+/// succeeds and verifies clean, but for the parameters of `REFUSED`
 #[test]
 #[ignore = "runs several hundred encodes"]
 fn each_parameter_a_line_may_set_in_svt_av1s_table_runs_through_a_job() {
@@ -453,7 +502,7 @@ fn each_parameter_a_line_may_set_in_svt_av1s_table_runs_through_a_job() {
 /// parameter a line may set in the table of each runs through a job
 /// alone, at a value that is not its default: on an 8-bit SDR source, on a
 /// source with Dolby Vision and HDR10+, and in a bake of a FEL. Each job
-/// succeeds and verifies clean
+/// succeeds and verifies clean, but for the parameters of `REFUSED`
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_each_parameter_a_line_may_set_in_a_gpu_encoders_table_runs_through_a_job() {

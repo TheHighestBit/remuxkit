@@ -57,6 +57,7 @@ use super::{Job, JobHandle, pump, spawn_child};
 use crate::dovi::StreamFormat;
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
+use crate::probe::{Rational, VideoTrack};
 use crate::spec::{TrackRef, VideoCodec};
 use crate::tools::{ToolProgram, Tools};
 
@@ -111,6 +112,36 @@ const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 /// A stream that starts on an open GOP has at most as many leading
 /// frames that no decoder can show
 pub(crate) const MOST_REORDERED_FRAMES: u64 = 16;
+
+/// How far a track's average frame rate may be from its frame rate, as a
+/// share of it, while ffmpeg still encodes the track at its frame rate
+const AVERAGE_FRAME_RATE_SLACK: f64 = 0.1;
+
+/// Whether ffmpeg encodes `source` at the frame rate the probe reads for
+/// it. ffmpeg does while the track's average frame rate is within
+/// `AVERAGE_FRAME_RATE_SLACK` of that rate (`av_guess_frame_rate`). A track
+/// of a variable frame rate is past it. ffprobe reads 1000 frames a second
+/// for such a track in Matroska when it declares no frame duration. ffmpeg
+/// then encodes at the average of the frames it reads first, or at the
+/// rate the stream codes. The probe knows neither rate, so such a track
+/// has no frame rate to check. A track without an average rate is encoded
+/// at its frame rate
+pub(crate) fn is_encoded_at_its_frame_rate(source: &VideoTrack) -> bool {
+    let rates = (source.frame_rate.and_then(Rational::to_f64))
+        .zip(source.average_frame_rate.and_then(Rational::to_f64));
+
+    rates.is_none_or(|(own, average)| (average / own - 1.0).abs() <= AVERAGE_FRAME_RATE_SLACK)
+}
+
+/// The frame rate ffmpeg encodes `source` at, as near as the probe knows
+/// it. That is the average rate of a track ffmpeg does not encode at its
+/// frame rate. `None` for a track without a frame rate
+pub(crate) fn encoded_frame_rate(source: &VideoTrack) -> Option<Rational> {
+    match is_encoded_at_its_frame_rate(source) {
+        true => source.frame_rate,
+        false => source.average_frame_rate,
+    }
+}
 
 /// `path` as a `file:` URL. Bare, ffmpeg would take a leading `-` for an
 /// option, and `name:` for a protocol it lacks

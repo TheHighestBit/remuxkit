@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::bake::bake_args;
 use super::encode_args::{EncodeInput, EncodeOutput, EncodedTrack, encode_args, known_siting};
+use super::encoded_frame_rate;
 use super::hardware::{ended_by_crash, step_encoder};
 use super::log::{LogLine, error_message};
 use crate::backends::blocking_spawn_child;
@@ -107,9 +108,9 @@ pub enum ParameterTrial {
 }
 
 /// Opens the encoder of `tried` with the encode's own arguments, and
-/// encodes two black frames. The frames have the size, the format, the
-/// frame rate and the colour of the source's. The output is of the kind
-/// the job writes, and is thrown away. A GPU encoder runs on the GPU
+/// encodes two black frames. The frames have the size, the format and the
+/// colour of the source's, and the frame rate ffmpeg encodes the source
+/// at. The output is of the kind the job writes, and is thrown away. A GPU encoder runs on the GPU
 /// `encode_gpus` names for it, as the job's step picks it.
 ///
 /// The trial is refused when ffmpeg fails, and when ffmpeg says that it
@@ -143,7 +144,7 @@ pub(crate) fn try_encode(
         .args(TRIAL_GLOBAL)
         .args(&resolved.device_args)
         .args(args);
-    let ended = match run(command, fed_bytes, cancel) {
+    let ended = match run(command, fed_bytes, cancel, TRIAL_TIMEOUT) {
         Ok(ended) => ended,
         Err(Stopped::Cancelled) => return Err(JobError::Cancelled),
         Err(Stopped::TimedOut) => {
@@ -203,12 +204,14 @@ fn bake_trial_args(tried: &TriedEncode, hdr10: StaticHdr10, stream: &Path) -> Ve
 
 /// The lavfi graph of the frames a trial encodes in place of the decoded
 /// frames of `source`. They are black. They have the size ffmpeg decodes
-/// the track to, the track's pixel format and its frame rate. They state
-/// the colour and the siting the track declares. x265 turns `hdr10-opt`
-/// off on frames that state no colour
+/// the track to, the track's pixel format and the frame rate ffmpeg encodes
+/// it at. ffprobe reads a frame rate in the thousands for a track of a
+/// variable frame rate, and SVT-AV1 opens at up to 480 frames a second.
+/// The frames state the colour and the siting the track declares. x265
+/// turns `hdr10-opt` off on frames that state no colour
 fn generated_frames(source: &VideoTrack) -> String {
     let (width, height) = source.shown_size();
-    let rate = (source.frame_rate).filter(|rate| rate.num > 0 && rate.den > 0);
+    let rate = encoded_frame_rate(source).filter(|rate| rate.num > 0 && rate.den > 0);
     let rate = rate.map(|rate| format!(":r={rate}")).unwrap_or_default();
     let format = source.pix_fmt.as_deref().unwrap_or(UNKNOWN_PIXEL_FORMAT);
     let colour = [
@@ -267,12 +270,12 @@ struct Ended {
 
 /// Runs `command`, a trial's ffmpeg, and reads its log. Its stdin gets
 /// `fed_bytes` bytes of zeros, the samples of frames. Its stdout is thrown
-/// away. The run stops once `cancel` is set, and once it outlasts
-/// `TRIAL_TIMEOUT`
+/// away. The run stops once `cancel` is set, and once it outlasts `limit`
 fn run(
     mut command: std::process::Command,
     fed_bytes: u64,
     cancel: &AtomicBool,
+    limit: Duration,
 ) -> Result<Ended, Stopped> {
     let stdin = match fed_bytes {
         0 => Stdio::null(),
@@ -309,10 +312,13 @@ fn run(
 
     let started = Instant::now();
     let stopped = loop {
+        if cancel.load(Relaxed) {
+            break Err(Stopped::Cancelled);
+        }
+
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if cancel.load(Relaxed) => break Err(Stopped::Cancelled),
-            Ok(None) if started.elapsed() > TRIAL_TIMEOUT => break Err(Stopped::TimedOut),
+            Ok(None) if started.elapsed() > limit => break Err(Stopped::TimedOut),
             Ok(None) => thread::sleep(TRIAL_POLL),
             // a wait that fails stops ffmpeg too, rather than leave it
             // running
@@ -473,6 +479,7 @@ mod tests {
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Rational};
     use crate::spec::X265Preset;
     use crate::static_hdr10::tests::P3_1000_HDR10;
+    use crate::testing::ffmpeg;
 
     const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -544,6 +551,25 @@ mod tests {
             generated_frames(&unknown),
             "color=black:s=3840x2160,trim=end_frame=2,format=yuv420p10le"
         );
+    }
+
+    #[test]
+    fn the_frames_of_a_track_of_a_variable_frame_rate_run_at_its_average_rate() {
+        let rate = |num, den| Some(Rational { num, den });
+        let recording = VideoTrack {
+            frame_rate: rate(16000, 1),
+            average_frame_rate: rate(2997, 100),
+            ..pq_picture()
+        };
+        assert!(generated_frames(&recording).starts_with("color=black:s=3840x2160:r=2997/100,"));
+
+        // an average rate within a tenth of the frame rate is not the
+        // rate of the encode
+        let film = VideoTrack {
+            average_frame_rate: rate(2397, 100),
+            ..pq_picture()
+        };
+        assert!(generated_frames(&film).starts_with("color=black:s=3840x2160:r=24000/1001,"));
     }
 
     #[test]
@@ -721,6 +747,40 @@ Svt[warn]: Non-RTC M10+ are meant for automation tooling usage.
                 "[hevc_metadata] vps_max_num_reorder_pics[i] out of range: 2, but must be in [0,1].",
             ])
         );
+    }
+
+    #[test]
+    fn a_trial_ends_as_cancelled_once_its_job_is() {
+        let tried = TriedEncode {
+            track: VIDEO,
+            encode: x265(18, X265Preset::Slow),
+            source: pq_picture(),
+            output: TriedOutput::Container {
+                written_hdr10: None,
+            },
+        };
+        let cancel = AtomicBool::new(true);
+        let ended = try_encode(&ffmpeg(), &BTreeMap::new(), &tried, &cancel);
+        assert!(matches!(ended, Err(JobError::Cancelled)), "{ended:?}");
+    }
+
+    #[test]
+    fn a_run_that_outlasts_its_limit_is_stopped() {
+        let mut command = ffmpeg().blocking_command();
+        // frames without an end
+        let endless = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=16x16",
+            "-f",
+            "null",
+            "-",
+        ];
+        command.args(TRIAL_GLOBAL).args(endless);
+        let cancel = AtomicBool::new(false);
+        let stopped = run(command, 0, &cancel, Duration::from_millis(100));
+        assert!(matches!(stopped, Err(Stopped::TimedOut)));
     }
 
     #[test]
