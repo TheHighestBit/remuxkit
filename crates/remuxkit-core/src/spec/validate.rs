@@ -21,7 +21,7 @@ use muxkit::encoding::unread_encoding;
 use crate::changes::{Change, changes};
 use crate::chapter_file::ChapterFileFormat;
 use crate::dovi;
-use crate::encoder_parameters::{ParameterProblem, table_of};
+use crate::encoder_parameters::{ParameterProblem, ParameterTable, table_of};
 use crate::languages::{LanguageTag, TagError};
 use crate::ops::piped_subtitles::irregular_text_lines;
 use crate::ops::{self, FileRefusal, NewFileWriter, NotForTheMuxer, TrackRefusal};
@@ -783,13 +783,10 @@ fn parameter_problem(
     match problem {
         ParameterProblem::Unknown { nearest } => {
             let table = table_of(codec, encoder);
-            let version = table.map_or("", |table| table.version.as_str());
-            let made_by = match encoder.ffmpeg_encoder(codec) {
-                Some(ffmpeg_encoder) if encoder.on_gpu() => {
-                    format!("{ffmpeg_encoder} of ffmpeg {version}")
-                }
-                _ => format!("{} {version}", encoder.codec_encoder_name(codec)),
-            };
+            let made_by = table.map_or_else(
+                || encoder.codec_encoder_name(codec).to_owned(),
+                ParameterTable::made_by,
+            );
             let nearest = nearest.as_ref();
             let offered = nearest.map_or_else(String::new, |nearest| {
                 format!("; the nearest is \"{nearest}\"")

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use remuxkit_core::encoder_parameters::{read_line, table_of};
+use remuxkit_core::encoder_parameters::{LineError, read_line, table_of};
 use remuxkit_core::probe::{self, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode,
@@ -23,9 +23,8 @@ pub(super) async fn detect_crops(
     paths: &[PathBuf],
     encodes: &mut EncodeOpts,
 ) -> anyhow::Result<()> {
-    require_video_encodes(encodes)?;
-
     // before a detection, which takes a while
+    check_video_encodes(encodes)?;
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     let mut crops = Vec::with_capacity(encodes.crop.len());
     for &(track, crop) in &encodes.crop {
@@ -142,13 +141,7 @@ pub(super) fn add_video_transforms(
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
     twice("--fel", encodes.fel.iter().map(|(t, _)| *t))?;
-    twice("--encoder", encodes.encoder.iter().map(|(t, _)| *t))?;
-    twice("--parallelism", encodes.parallelism.iter().map(|(t, _)| *t))?;
-    twice(
-        "--encoder-params",
-        encodes.encoder_params.iter().map(|(t, _)| *t),
-    )?;
-    require_video_encodes(encodes)?;
+    check_video_encodes(encodes)?;
 
     let mut tracks = opts.tracks();
     for (track, _) in encodes.video_encodes() {
@@ -281,23 +274,61 @@ pub(super) fn add_video_transforms(
     Ok(())
 }
 
+/// Fails where the CLI options of a video encode do not go together: a
+/// track with two `--encode`, `--encoder`, `--parallelism` or
+/// `--encoder-params`, one of them without a video `--encode`, and what
+/// `video_settings_of` refuses. It needs no probe, so it runs ahead of a
+/// crop detection
+fn check_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
+    twice("--encode", encodes.encode.iter().map(|(t, _)| *t))?;
+    twice("--encoder", encodes.encoder.iter().map(|(t, _)| *t))?;
+    twice("--parallelism", encodes.parallelism.iter().map(|(t, _)| *t))?;
+    twice(
+        "--encoder-params",
+        encodes.encoder_params.iter().map(|(t, _)| *t),
+    )?;
+    require_video_encodes(encodes)?;
+    for (track, given) in encodes.video_encodes() {
+        video_settings_of(track, &given, encodes)?;
+    }
+
+    Ok(())
+}
+
 /// The video encode of `track` with what the track's other CLI options
 /// give it. `given` is the encode as its `--encode` reads, and `crop` the
-/// track's crop. The track's `--encoder-params` gives the encode every
-/// parameter of its encoder, so its `--encode` names the codec alone.
-/// Without that line the `--encode` holds a quality, and an encode without
-/// a preset takes its encoder's default preset. Whether the encoder takes
-/// the line's parameters is validate's to say
+/// track's crop
 fn video_encode_of(
     track: TrackRef,
     given: VideoEncode,
     encodes: &EncodeOpts,
     crop: Option<PictureCrop>,
 ) -> anyhow::Result<VideoEncode> {
+    Ok(VideoEncode {
+        encoder: of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu),
+        settings: video_settings_of(track, &given, encodes)?,
+        crop,
+        scale: of(&encodes.scale, track),
+        fel: of(&encodes.fel, track),
+        ..given
+    })
+}
+
+/// The settings of the video encode of `track`. `given` is the encode as
+/// its `--encode` reads. The track's `--encoder-params` gives the encode
+/// every parameter of its encoder, so its `--encode` names the codec
+/// alone. Without that line the `--encode` holds a quality, and an encode
+/// without a preset takes its encoder's default preset. Whether the
+/// encoder takes the line's parameters is validate's to say
+fn video_settings_of(
+    track: TrackRef,
+    given: &VideoEncode,
+    encodes: &EncodeOpts,
+) -> anyhow::Result<EncoderSettings> {
     let codec = given.codec;
     let encoder = of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu);
     let level = of(&encodes.parallelism, track);
-    let settings = match (given.settings, of(&encodes.encoder_params, track)) {
+    let settings = match (given.settings.clone(), of(&encodes.encoder_params, track)) {
         (EncoderSettings::Simple { .. }, Some(_)) => anyhow::bail!(
             "--encoder-params: track {track} has a quality in its --encode. The line holds the quality and the preset, so the --encode names the codec alone: --encode {track}:{}",
             codec.probe_name()
@@ -312,8 +343,10 @@ fn video_encode_of(
                 "--parallelism: track {track} has --encoder-params, whose line holds every parameter of the encoder"
             );
             let parameters = match table_of(codec, encoder) {
-                Some(table) => read_line(table, &line)
-                    .map_err(|error| anyhow::anyhow!("--encoder-params: track {track}: {error}"))?,
+                Some(table) => read_line(table, &line).map_err(|error| {
+                    let unread = unread_line(&line, &error);
+                    anyhow::anyhow!("--encoder-params: track {track}: {unread}")
+                })?,
                 // validate refuses an encoder without the codec
                 None => EncoderParameters::default(),
             };
@@ -329,14 +362,17 @@ fn video_encode_of(
         }
     };
 
-    Ok(VideoEncode {
-        encoder,
-        settings,
-        crop,
-        scale: of(&encodes.scale, track),
-        fel: of(&encodes.fel, track),
-        ..given
-    })
+    Ok(settings)
+}
+
+/// Why `line` does not read, with the place in it where the part that
+/// does not read starts: `a quote is never closed, at character 35 of the
+/// line`
+pub(super) fn unread_line(line: &str, error: &LineError) -> String {
+    let before = line.char_indices().take_while(|(at, _)| *at < error.at);
+    let character = before.count() + 1;
+
+    format!("{error}, at character {character} of the line")
 }
 
 /// The target `named` asks of `track`. `probed` is the track as the probe

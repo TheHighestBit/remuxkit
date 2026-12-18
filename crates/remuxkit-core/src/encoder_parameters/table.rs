@@ -28,6 +28,21 @@ impl ParameterTable {
 
         self.parameters.iter().find(is_called)
     }
+
+    /// The encoder the table describes, with its version, as a message
+    /// names it: `x265 4.3`, `hevc_nvenc of ffmpeg 9.1`
+    pub fn made_by(&self) -> String {
+        let ParameterTable {
+            library, version, ..
+        } = self;
+
+        match self.encoder.ffmpeg_encoder(self.codec) {
+            Some(ffmpeg_encoder) if self.encoder.on_gpu() => {
+                format!("{ffmpeg_encoder} of {library} {version}")
+            }
+            _ => format!("{library} {version}"),
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

@@ -1,5 +1,5 @@
 use remuxkit_core::encoder_parameters::{
-    EntryState, Group, NamedValue, ParameterTable, TableEntry, ValueKind, table_of,
+    EntryState, Group, NamedValue, ParameterTable, TableEntry, ValueKind, read_line, table_of,
 };
 use remuxkit_core::spec::{NvencPreset, VideoCodec, VideoEncoder, X265Preset};
 
@@ -29,8 +29,8 @@ struct ListedTable<'a> {
 }
 
 /// Print the parameters of the table of `encoder` for `codec`. `text`
-/// keeps the ones whose name or description holds it. `json` prints them
-/// as JSON
+/// keeps the ones that hold it (`kept_entries`). `json` prints them as
+/// JSON
 pub(crate) fn run(
     codec: VideoCodec,
     encoder: VideoEncoder,
@@ -50,7 +50,8 @@ pub(crate) fn run(
             groups: &table.groups,
             parameters: kept,
         };
-        println!("{}", serde_json::to_string_pretty(&listed)?);
+        let json = serde_json::to_string_pretty(&listed)?;
+        crate::print_to_a_reader_that_may_stop(&format!("{json}\n"))?;
 
         return Ok(());
     }
@@ -62,39 +63,44 @@ pub(crate) fn run(
     Ok(())
 }
 
-/// The parameters of `table` whose name or description holds `text`, in
-/// any case. Every parameter without a `text`
+/// The parameters of `table` that hold `text`, in any case. A parameter
+/// holds it in one of its names, in the option that turns it off, in its
+/// description, or in a value it takes by name and what that value means.
+/// The dashes a line writes ahead of a name do not count, so `--no-sao`
+/// finds `sao`. Every parameter without a `text`
 fn kept_entries<'a>(table: &'a ParameterTable, text: Option<&str>) -> Vec<&'a TableEntry> {
     let Some(text) = text else {
         return table.parameters.iter().collect();
     };
-    let text = text.to_lowercase();
+    let text = text.trim_start_matches('-').to_lowercase();
     let holds = |entry: &&TableEntry| {
-        let described = entry.description.as_deref().unwrap_or_default();
+        let off_option = off_option(table, entry).map(|(option, _)| option);
+        let of_values = named_values(entry)
+            .iter()
+            .flat_map(|named| [Some(named.value.as_str()), named.says.as_deref()]);
+        let mut held = (entry.names().map(Some))
+            .chain([off_option.as_deref(), entry.description.as_deref()])
+            .chain(of_values)
+            .flatten();
 
-        entry
-            .names()
-            .any(|name| name.to_lowercase().contains(&text))
-            || described.to_lowercase().contains(&text)
+        held.any(|held| held.to_lowercase().contains(&text))
     };
 
     table.parameters.iter().filter(holds).collect()
 }
 
-/// The encoder of `table` with its version: `x265 4.3`, `NVENC of ffmpeg
-/// 9.1`
-fn made_by(table: &ParameterTable) -> String {
-    let ParameterTable {
-        encoder,
-        library,
-        version,
-        ..
-    } = table;
+/// The option of the encoder's own program that turns the parameter
+/// `entry` off, such as `--no-sao`, and the value it stands for. `None`
+/// for a parameter that a line turns off by a value alone
+fn off_option(table: &ParameterTable, entry: &TableEntry) -> Option<(String, String)> {
+    let option = format!("--no-{}", entry.name);
+    let read = read_line(table, &option).ok()?;
+    let mut read = read.iter();
+    let (Some(parameter), None) = (read.next(), read.next()) else {
+        return None;
+    };
 
-    match encoder.on_gpu() {
-        true => format!("{} of {library} {version}", encoder.label()),
-        false => format!("{library} {version}"),
-    }
+    (parameter.name == entry.name).then(|| (option, parameter.value.clone()))
 }
 
 /// The listing of `kept`, parameters of `table`, under the table's
@@ -107,7 +113,7 @@ fn render(
     width: usize,
     th: &Theme,
 ) -> String {
-    let made_by = made_by(table);
+    let made_by = table.made_by();
     let codec = table.codec;
     if let (true, Some(text)) = (kept.is_empty(), text) {
         return format!("No {codec} parameter of {made_by} holds \"{text}\".\n");
@@ -130,24 +136,30 @@ fn render(
         out.push('\n');
         out.push_str(&super::remux::label(th, &group.title));
         for entry in of_group {
-            out.push_str(&render_entry(entry, width, th));
+            out.push_str(&render_entry(table, entry, width, th));
         }
     }
 
     out
 }
 
-/// A parameter's lines: its names, what its value may be and its default,
-/// then what it does. A named value the table explains follows, and each
-/// preset's own default. A parameter a line cannot set ends with the
-/// reason
-fn render_entry(entry: &TableEntry, width: usize, th: &Theme) -> String {
+/// The lines of `entry`, a parameter of `table`: its names, what its
+/// value may be and its default, then what it does. A switch that the
+/// encoder's own program takes without a value is shown as that program
+/// writes it. A named value the table explains follows, and each preset's
+/// own default. A parameter a line cannot set ends with the reason
+fn render_entry(table: &ParameterTable, entry: &TableEntry, width: usize, th: &Theme) -> String {
     let names: Vec<&str> = entry.names().collect();
     let mut facts = Vec::new();
     if let Some(kind) = &entry.kind {
         let example = entry.example.as_deref();
         let such_as = example.map_or_else(String::new, |example| format!(", such as {example}"));
-        facts.push(format!("{}{such_as}", kind.takes()));
+        let written = match (off_option(table, entry), kind) {
+            (Some((off, _)), ValueKind::Switch) => format!(", as --{} or {off}", entry.name),
+            (Some((off, value)), _) => format!(", or {off} for {value}"),
+            (None, _) => String::new(),
+        };
+        facts.push(format!("{}{such_as}{written}", kind.takes()));
     }
     if let Some(default) = &entry.default {
         let says = entry.default_says.as_deref();
@@ -168,8 +180,10 @@ fn render_entry(entry: &TableEntry, width: usize, th: &Theme) -> String {
     if let Some(description) = &entry.description {
         lines.extend(wrapped(description, BODY_INDENT, BODY_INDENT, width));
     }
-    for named in explained_values(entry) {
-        let says = named.says.as_deref().unwrap_or_default();
+    for named in named_values(entry) {
+        let Some(says) = &named.says else {
+            continue;
+        };
         let line = format!("{}: {says}", named.value);
         let under = format!("{BODY_INDENT}    ");
         lines.extend(wrapped(&line, &format!("{BODY_INDENT}  "), &under, width));
@@ -197,17 +211,13 @@ fn render_entry(entry: &TableEntry, width: usize, th: &Theme) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The values of `entry` whose meaning the table words
-fn explained_values(entry: &TableEntry) -> Vec<&NamedValue> {
-    let values = match &entry.kind {
-        Some(ValueKind::Whole { values, .. }) => &values[..],
-        Some(ValueKind::Choice { values } | ValueKind::Flags { values }) => &values[..],
+/// The values `entry` takes by name
+fn named_values(entry: &TableEntry) -> &[NamedValue] {
+    match &entry.kind {
+        Some(ValueKind::Whole { values, .. }) => values,
+        Some(ValueKind::Choice { values } | ValueKind::Flags { values }) => values,
         _ => &[],
-    };
-
-    (values.iter())
-        .filter(|named| named.says.is_some())
-        .collect()
+    }
 }
 
 /// Where `preset` stands among its encoder's presets, the fastest of
@@ -267,6 +277,12 @@ mod tests {
                 {"name": "zones", "group": "rate", "reaches": "library", "state": "open",
                  "example": "0,99,q=30", "type": {"kind": "text"},
                  "description": "Ranges of frames with a quality of their own."},
+                {"name": "smooth", "group": "frames", "reaches": "library", "state": "open",
+                 "default": "1", "type": {"kind": "switch"},
+                 "description": "Evens out the edges of blocks."},
+                {"name": "cut", "group": "frames", "reaches": "library", "state": "open",
+                 "default": "40", "off": "0", "type": {"kind": "whole", "min": 0},
+                 "description": "How eagerly a new scene starts."},
                 {"name": "size", "group": "stream", "reaches": "library", "state": "owned",
                  "type": {"kind": "text"}, "reason": "remuxkit keeps the picture's size",
                  "description": "The picture's width and height."}
@@ -286,7 +302,7 @@ mod tests {
     #[test]
     fn a_listing_has_each_parameter_under_its_heading_in_the_tables_order() {
         let expected = "\
-made-up 1.2 · HEVC · 4 parameters
+made-up 1.2 · HEVC · 6 parameters
 
 Rate control:
   mode · one of steady, capped · default steady (what most encodes want)
@@ -300,6 +316,10 @@ Frame types:
       How many frames the encoder looks ahead. More frames take more
       memory and find more scene changes before they come.
       default by preset: ultrafast 1, medium 4, slow 8
+  smooth · 1 or 0, as --smooth or --no-smooth · default 1
+      Evens out the edges of blocks.
+  cut · a whole number of 0 or more, or --no-cut for 0 · default 40
+      How eagerly a new scene starts.
 
 Stream:
   size · a text
@@ -309,15 +329,28 @@ Stream:
         assert_eq!(listed(None, 72), expected);
     }
 
+    /// The names of the parameters that the made-up table keeps by `text`
+    fn kept_by(text: &str) -> Vec<String> {
+        let table = table();
+        let kept = kept_entries(&table, Some(text));
+
+        kept.iter().map(|entry| entry.name.clone()).collect()
+    }
+
     #[test]
-    fn a_text_keeps_the_parameters_whose_name_or_description_holds_it() {
+    fn a_text_keeps_the_parameters_that_hold_it() {
         let by_another_name = listed(Some("DEEP"), 100);
-        assert!(by_another_name.starts_with("made-up 1.2 · HEVC · 1 of 4 parameters\n"));
+        assert!(by_another_name.starts_with("made-up 1.2 · HEVC · 1 of 6 parameters\n"));
         assert!(by_another_name.contains("\nFrame types:\n  depth, deep · "));
         assert!(!by_another_name.contains("Rate control"));
 
-        let by_description = listed(Some("picture's width"), 100);
-        assert!(by_description.contains("\nStream:\n  size · a text\n"));
+        assert_eq!(kept_by("picture's width"), ["size"], "a description");
+        assert_eq!(kept_by("--zones"), ["zones"], "a name as a line writes it");
+        assert_eq!(kept_by("--no-smooth"), ["smooth"], "a switch turned off");
+        assert_eq!(kept_by("no-cut"), ["cut"], "the option that turns it off");
+        assert_eq!(kept_by("capped"), ["mode"], "a value it takes by name");
+        assert_eq!(kept_by("same quality"), ["mode"], "what a value means");
+        assert_eq!(kept_by("no-depth"), [""; 0], "no option turns it off");
 
         assert_eq!(
             listed(Some("grain"), 100),
@@ -326,9 +359,14 @@ Stream:
     }
 
     #[test]
-    fn a_gpu_encoders_listing_names_the_ffmpeg_it_is_of() {
+    fn a_gpu_encoders_listing_names_its_ffmpeg_encoder_and_takes_a_switch_by_value() {
         let table = table_of(VideoCodec::Hevc, VideoEncoder::Nvenc).unwrap();
-        assert_eq!(made_by(table), format!("NVENC of ffmpeg {}", table.version));
+        let kept = kept_entries(table, Some("aud"));
+        let listed = render(table, &kept, Some("aud"), 100, &Theme::plain());
+
+        let heading = format!("hevc_nvenc of ffmpeg {} · HEVC · ", table.version);
+        assert!(listed.starts_with(&heading), "{listed}");
+        assert!(listed.contains("\n  aud · 1 or 0 · default "), "{listed}");
     }
 
     #[test]

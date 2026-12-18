@@ -107,24 +107,20 @@ pub(super) async fn finish(
         // not run
         let trials = tried.as_deref().unwrap_or_default();
         anstream::print!("{}", render_plan(spec, &plan, trials, &th));
-        let refused = tried?.iter().any(|tried| tried.refusal().is_some());
-        return if plan.errors.is_empty() && !refused {
-            Ok(())
-        } else {
-            Err(Reported.into())
+        return match blockers(&plan, &tried?).is_empty() {
+            true => Ok(()),
+            false => Err(Reported.into()),
         };
     }
 
     let tried = tried?;
-    let refused = tried.iter().find_map(TriedTrack::refusal);
-    if !plan.errors.is_empty() {
-        let mut lines: Vec<String> = plan.errors.iter().map(|e| format!("  ! {e}")).collect();
+    let blockers = blockers(&plan, &tried);
+    if !blockers.is_empty() {
+        let mut lines: Vec<String> = blockers.iter().map(|b| format!("  ! {b}")).collect();
         lines.extend(hint(spec, &plan.errors).map(|h| format!("  {h}")));
         anyhow::bail!("cannot run:\n{}", lines.join("\n"));
     }
-    if let Some(refused) = refused {
-        anyhow::bail!("cannot run:\n  ! {refused}");
-    }
+
     let said = tried.iter().flat_map(TriedTrack::notes);
     let warnings = (plan.warnings.iter().map(ToString::to_string)).chain(said);
     for warning in warnings {
@@ -132,6 +128,16 @@ pub(super) async fn finish(
     }
 
     execute(tools, spec, &context.sources[0], &plan, &th).await
+}
+
+/// What keeps a job from starting: the errors of its `plan`, then the
+/// refusal of each encoder that was tried with its line
+fn blockers(plan: &Plan, tried: &[TriedTrack]) -> Vec<String> {
+    let refused = tried.iter().filter_map(TriedTrack::refusal);
+
+    (plan.errors.iter().map(ToString::to_string))
+        .chain(refused.map(|refused| refused.to_string()))
+        .collect()
 }
 
 /// The plan of `spec` as a dry run prints it. `tried` holds the trial of
@@ -208,10 +214,7 @@ pub(super) fn render_plan(
         out.push('\n');
     }
 
-    let refused = tried.iter().filter_map(TriedTrack::refusal);
-    let blockers: Vec<String> = (plan.errors.iter().map(ToString::to_string))
-        .chain(refused.map(|refused| refused.to_string()))
-        .collect();
+    let blockers = blockers(plan, tried);
     if !blockers.is_empty() {
         out.push('\n');
         out.push_str(&label(th, "Cannot run"));
@@ -2467,14 +2470,22 @@ mod tests {
             (VideoEncoder::Cpu, Some(own_options.to_owned()))
         );
 
-        // a GPU encoder's line is ffmpeg's options, read by that encoder's
-        // table
+        // a GPU encoder's line is ffmpeg's options
         let ffmpeg_options = "-preset p7 -rc vbr -cq 22";
         opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
         opts.encode.encoder_params = vec![(video, ffmpeg_options.to_owned())];
         assert_eq!(
             line_of(&spec_of(&opts)),
             (VideoEncoder::Nvenc, Some(ffmpeg_options.to_owned()))
+        );
+
+        // the line is read by the table of the track's encoder. NVENC's
+        // `aud` takes a value. x265's is a switch, and would leave the 1
+        // behind as a parameter of its own
+        opts.encode.encoder_params = vec![(video, "--aud 1".to_owned())];
+        assert_eq!(
+            line_of(&spec_of(&opts)),
+            (VideoEncoder::Nvenc, Some("-aud 1".to_owned()))
         );
     }
 
@@ -2510,14 +2521,27 @@ mod tests {
         );
         opts.encode.parallelism.clear();
 
-        opts.encode.encoder_params = line("--crf");
+        // a line that does not read, with the place
+        opts.encode.encoder_params = line("--preset slow --crf");
         assert_eq!(
             refusal(&opts),
-            "--encoder-params: track 0: \"crf\" needs a value after it"
+            "--encoder-params: track 0: \"crf\" needs a value after it, at character 15 of \
+             the line"
+        );
+        opts.encode.encoder_params = line("--crf 17 --zones '0,9,q=30 --no-sao");
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-params: track 0: a quote is never closed, at character 18 of the line"
         );
 
         opts.encode.encoder_params = [line("--crf 17"), line("--crf 18")].concat();
         assert_eq!(refusal(&opts), "--encoder-params: track 0 is listed twice");
+
+        // a second --encode is named as that, whatever the two hold
+        opts.encode.encoder_params = line("--crf 17");
+        let twice = [hevc_of_a_line(), hevc_at_22()].map(|encode| (video, Encode::Video(encode)));
+        opts.encode.encode = twice.to_vec();
+        assert_eq!(refusal(&opts), "--encode: track 0 is listed twice");
 
         opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
         opts.encode.encoder_params = line("--crf 17");
@@ -2529,6 +2553,55 @@ mod tests {
 
         opts.encode.encode.clear();
         assert_eq!(refusal(&opts), "--encoder-params: track 0 has no --encode");
+
+        let audio = TrackRef::input(1);
+        opts.encode.encode = vec![(audio, encode(AudioCodec::Opus, Some(256)))];
+        opts.encode.encoder_params = vec![(audio, "--crf 17".to_owned())];
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-params: track 1 has an audio --encode"
+        );
+    }
+
+    #[test]
+    fn a_line_for_an_encoder_without_the_codec_is_left_to_validate() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            ..hevc_of_a_line()
+        };
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(av1))];
+        opts.encode.encoder = vec![(video, VideoEncoder::Amf)];
+        opts.encode.encoder_params = vec![(video, "-qp_i 20".to_owned())];
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+
+        let errors = spec.validate(&plan_context(&info)).unwrap_err();
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(errors, ["track 0: AMF does not encode AV1 here"]);
+    }
+
+    #[tokio::test]
+    async fn a_video_encode_without_its_settings_is_refused_ahead_of_a_crop_detection() {
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+        opts.encode.crop = vec![(video, Crop::Detect)];
+
+        // the detection never runs, so the tools are not asked for
+        let refused = detect_crops(&dev_tools(), &[], &[], &mut opts.encode).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.starts_with("--encode: track 0 has no quality."),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -2590,13 +2663,21 @@ mod tests {
         );
         assert!(!rendered.contains("Cannot run"), "{rendered}");
 
+        // each refused track is named
         let reasons = vec!["a reason of the encoder's".to_owned()];
         let refused = tried(ParameterTrial::Refused { reasons });
-        let rendered = render_plan(&spec, &planned, &[refused], &Theme::plain());
+        let other = TriedTrack {
+            track: TrackRef::input(5),
+            encoder: "SVT-AV1",
+            trial: ParameterTrial::Refused {
+                reasons: vec!["another".to_owned()],
+            },
+        };
+        let rendered = render_plan(&spec, &planned, &[refused, other], &Theme::plain());
         assert!(
             rendered.ends_with(
                 "\nCannot run:\n  ! x265 refused the parameters of video #0: a reason of the \
-                 encoder's\n"
+                 encoder's\n  ! SVT-AV1 refused the parameters of video #5: another\n"
             ),
             "{rendered}"
         );

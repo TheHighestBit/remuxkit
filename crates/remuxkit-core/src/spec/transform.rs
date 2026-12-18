@@ -215,9 +215,9 @@ pub fn kbps_label(kbps: u32) -> String {
     format!("{kbps} kbps")
 }
 
-/// An encode's quality setting as the plan and the row show it, such as
-/// `crf 18` or `cq 22`. The word is the encoder's own. An expert setting
-/// shows as `custom`
+/// An encode's quality setting as a track's row shows it, such as `crf 18`
+/// or `cq 22`. The word is the encoder's own. An expert setting shows as
+/// `custom`. The plan shows that setting's line in its place
 pub fn quality_label(encode: &VideoEncode) -> String {
     let word = encode.encoder.quality_scale(encode.codec).word;
 

@@ -1603,21 +1603,18 @@ async fn run() -> anyhow::Result<()> {
             apply_color(color);
             commands::parameters::run(codec, encoder, text.as_deref(), json)?;
         }
-        Cli::Licences => print_licences()?,
+        Cli::Licences => print_to_a_reader_that_may_stop(remuxkit_ffmpeg::NOTICES)?,
     }
 
     Ok(())
 }
 
-/// Prints the notices. A reader that stops early, such as `head`, is not
-/// an error
-fn print_licences() -> std::io::Result<()> {
+/// Prints `text`. A reader that stops early, such as `head`, is not an
+/// error
+pub(crate) fn print_to_a_reader_that_may_stop(text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    match std::io::stdout()
-        .lock()
-        .write_all(remuxkit_ffmpeg::NOTICES.as_bytes())
-    {
+    match std::io::stdout().lock().write_all(text.as_bytes()) {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     }
