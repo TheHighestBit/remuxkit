@@ -32,6 +32,7 @@ pub(crate) async fn run(
     mut opts: RemuxOpts,
 ) -> anyhow::Result<()> {
     let adds = added_files(&path, &opts.add)?;
+    super::transform::read_saved_sets(&mut opts.encode)?;
     let probing = progress::spinner("Probing input…");
     let mut probes = vec![probe::probe_with(tools, &path).await?];
     if !adds.is_empty() {
@@ -820,6 +821,7 @@ mod tests {
     use crate::commands::transform::{detect_crops, resolve_named_targets};
     use crate::theme::Theme;
     use crate::{Crop, parse_dolby_vision};
+    use remuxkit_core::encoder_parameters::{SavedSet, SavedSets, read_line, table_of};
     use remuxkit_core::ops::ParameterTrial;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::{
@@ -2509,7 +2511,8 @@ mod tests {
         assert_eq!(
             refusal(&opts),
             "--encode: track 0 has no quality. A video track takes ID:hevc,QUALITY or \
-             ID:hevc,QUALITY,PRESET, or its encoder's parameters with --encoder-params"
+             ID:hevc,QUALITY,PRESET, or its encoder's parameters with --encoder-params or \
+             --encoder-set"
         );
 
         opts.encode.encoder_params = line("--crf 17");
@@ -2586,6 +2589,115 @@ mod tests {
         let errors = spec.validate(&plan_context(&info)).unwrap_err();
         let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(errors, ["track 0: AMF does not encode AV1 here"]);
+    }
+
+    /// The sets `film` and `anime` of x265, and the set `film` of NVENC's
+    /// HEVC encoder
+    fn saved_sets() -> SavedSets {
+        let set = |name: &str, encoder: VideoEncoder, line: &str| {
+            let table = table_of(VideoCodec::Hevc, encoder).unwrap();
+            let parameters = read_line(table, line).unwrap();
+
+            SavedSet::new(name, table, parameters).unwrap()
+        };
+        let mut sets = SavedSets::default();
+        sets.save(set("film", VideoEncoder::Cpu, "--preset slower --crf 17"));
+        sets.save(set("anime", VideoEncoder::Cpu, "--crf 19 --no-sao"));
+        sets.save(set("film", VideoEncoder::Nvenc, "-preset p7 -cq 22"));
+
+        sets
+    }
+
+    #[test]
+    fn a_saved_set_of_the_tracks_encoder_gives_the_encode_its_parameters() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.saved_sets = saved_sets();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+        opts.encode.encoder_set = vec![(video, "film".to_owned())];
+        let line_of = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            );
+            let encode = spec.unwrap().transforms[0].intents.video_encode();
+
+            encode.unwrap().expert_line()
+        };
+
+        assert_eq!(line_of(&opts).as_deref(), Some("--preset slower --crf 17"));
+
+        // each encoder has its own set of a name
+        opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
+        assert_eq!(line_of(&opts).as_deref(), Some("-preset p7 -cq 22"));
+    }
+
+    #[test]
+    fn a_saved_set_is_refused_where_a_line_of_parameters_is_and_when_it_is_not_there() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let refusal = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            );
+            spec.unwrap_err().to_string()
+        };
+        let named = |name: &str| vec![(video, name.to_owned())];
+        let mut opts = remux_opts();
+        opts.encode.saved_sets = saved_sets();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+
+        opts.encode.encoder_set = named("grain");
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-set: track 0: x265 has no saved set \"grain\". Its sets are \"film\", \
+             \"anime\""
+        );
+
+        // a set of another encoder is no set of the track's
+        opts.encode.encoder_set = named("anime");
+        opts.encode.encoder = vec![(video, VideoEncoder::Amf)];
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-set: track 0: AMF for HEVC has no saved sets"
+        );
+        opts.encode.encoder.clear();
+
+        opts.encode.encoder_params = named("--crf 17");
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-set: track 0 has --encoder-params too. A track takes its parameters from \
+             one of the two"
+        );
+        opts.encode.encoder_params.clear();
+
+        opts.encode.parallelism = vec![(video, 3)];
+        assert_eq!(
+            refusal(&opts),
+            "--parallelism: track 0 has --encoder-set, whose set holds every parameter of the \
+             encoder"
+        );
+        opts.encode.parallelism.clear();
+
+        opts.encode.encoder_set = [named("film"), named("anime")].concat();
+        assert_eq!(refusal(&opts), "--encoder-set: track 0 is listed twice");
+
+        opts.encode.encoder_set = named("film");
+        opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-set: track 0 has a quality in its --encode. The set holds the quality and \
+             the preset, so the --encode names the codec alone: --encode 0:hevc"
+        );
+
+        opts.encode.encode.clear();
+        assert_eq!(refusal(&opts), "--encoder-set: track 0 has no --encode");
     }
 
     #[tokio::test]

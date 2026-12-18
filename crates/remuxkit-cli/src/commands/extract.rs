@@ -16,6 +16,7 @@ use crate::{ExtractItem, ExtractOpts, progress};
 /// Probe, detect the crops `--crop ID:detect` asks for, build the
 /// extract-only spec, and run it
 pub(crate) async fn run(tools: &Tools, path: PathBuf, mut opts: ExtractOpts) -> anyhow::Result<()> {
+    super::transform::read_saved_sets(&mut opts.encode)?;
     let probing = progress::spinner("Probing input…");
     let probes = vec![probe::probe_with(tools, &path).await?];
     probing.finish_and_clear();

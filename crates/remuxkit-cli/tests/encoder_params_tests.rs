@@ -52,8 +52,18 @@ impl Ran {
 }
 
 fn run(args: &[&str]) -> Ran {
-    let output = Command::new(CLI)
+    ran(Command::new(CLI).args(args))
+}
+
+/// Runs the CLI with `store` as the folder it keeps its state in
+fn run_with_store(store: &Path, args: &[&str]) -> Ran {
+    ran(Command::new(CLI)
         .args(args)
+        .env("REMUXKIT_CONFIG_DIR", store))
+}
+
+fn ran(cli: &mut Command) -> Ran {
+    let output = cli
         .args(["--color", "never"])
         .stdin(Stdio::null())
         .output()
@@ -159,4 +169,56 @@ fn an_extraction_takes_a_line_and_tries_it() {
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     assert_eq!(ran.count_of(NOTE), 1, "{}\n{}", ran.stdout, ran.stderr);
     assert_eq!(names_in(Path::new(into)), ["clip.hevc"]);
+}
+
+#[test]
+fn a_set_saved_in_the_folder_the_environment_names_gives_a_job_its_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = write_clip(dir.path());
+    let store = dir.path().join("settings");
+    let output = dir.path().join("out.mkv");
+    let into = dir.path().join("extracted");
+    let (clip, output) = (clip.to_str().unwrap(), output.to_str().unwrap());
+    let with_the_set = [
+        "--encode",
+        "0:hevc",
+        "--encoder-set",
+        "0:quick",
+        "--dry-run",
+    ];
+    let remux = [&["remux", clip, "-o", output], &with_the_set[..]].concat();
+    let extract = ["extract", clip, "--dir", into.to_str().unwrap()];
+    let extract = [&extract[..], &with_the_set[..]].concat();
+
+    let unsaved = run_with_store(&store, &remux);
+    assert_eq!(unsaved.code, Some(1), "{}", unsaved.stdout);
+    let no_sets = "--encoder-set: track 0: x265 has no saved sets";
+    assert!(unsaved.stderr.contains(no_sets), "{}", unsaved.stderr);
+    assert!(!store.exists(), "a read made the folder");
+
+    // the line is one argument that starts with a dash
+    let line = "--preset ultrafast --crf 30 --rd-refine";
+    let saved = run_with_store(&store, &["encoder-sets", "save", "quick", "hevc", line]);
+    assert_eq!(saved.code, Some(0), "{}", saved.stderr);
+    assert_eq!(saved.stdout, "x265: saved the set \"quick\"\n");
+    assert_eq!(names_in(&store), ["encoder-sets.json"]);
+    let listed = run_with_store(&store, &["encoder-sets"]);
+    assert_eq!(listed.stdout, format!("x265\n  quick · {line}\n"));
+
+    let change = format!("  video #0 encode: mpeg4 → hevc · {line}\n");
+    for job in [&remux, &extract] {
+        let dry = run_with_store(&store, job);
+        assert_eq!(dry.code, Some(0), "{}", dry.stderr);
+        assert!(dry.stdout.contains(&change), "{}", dry.stdout);
+        assert_eq!(dry.count_of(NOTE), 1, "{}", dry.stdout);
+    }
+
+    let removed = run_with_store(&store, &["encoder-sets", "remove", "quick", "hevc"]);
+    assert_eq!(removed.code, Some(0), "{}", removed.stderr);
+    assert_eq!(removed.stdout, "x265: removed the set \"quick\"\n");
+    let listed = run_with_store(&store, &["encoder-sets"]);
+    assert_eq!(
+        listed.stdout,
+        "No saved sets. `encoder-sets save` saves one.\n"
+    );
 }

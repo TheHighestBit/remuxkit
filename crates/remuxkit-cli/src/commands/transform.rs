@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
-use remuxkit_core::encoder_parameters::{LineError, read_line, table_of};
+use remuxkit_core::encoder_parameters::{LineError, SavedSets, read_line, table_of};
 use remuxkit_core::probe::{self, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode,
     EncoderParameters, EncoderSettings, Hdr10Plus, HdrMetadataFiles, Intents, PeakSource,
-    PictureCrop, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
-    VideoEncoder, VideoIntents, WrittenInto, bake_measures_hdr10plus, output_codec,
+    PictureCrop, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoCodec,
+    VideoEncode, VideoEncoder, VideoIntents, WrittenInto, bake_measures_hdr10plus, output_codec,
     target_for_named_profile,
 };
+use remuxkit_core::store::Store;
 use remuxkit_core::tools::Tools;
 
 use crate::{Crop, DolbyVisionOpts, DvTargetName, EncodeOpts, dolby_vision_targets, progress};
@@ -66,8 +67,8 @@ pub(super) async fn detect_crops(
 }
 
 /// Fails for a `--crop`, a `--scale`, a `--fel`, an `--encoder`, a
-/// `--parallelism` or an `--encoder-params` of a track without a video
-/// `--encode`
+/// `--parallelism`, an `--encoder-params` or an `--encoder-set` of a track
+/// without a video `--encode`
 fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
     let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
     let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
@@ -81,12 +82,17 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
         .encoder_params
         .iter()
         .map(|(t, _)| ("--encoder-params", *t));
+    let sets = encodes
+        .encoder_set
+        .iter()
+        .map(|(t, _)| ("--encoder-set", *t));
     let named = crops
         .chain(scales)
         .chain(fel_uses)
         .chain(encoders)
         .chain(levels)
-        .chain(lines);
+        .chain(lines)
+        .chain(sets);
     for (cli_option, track) in named {
         match of(&encodes.encode, track) {
             Some(Encode::Video(_)) => {}
@@ -274,11 +280,21 @@ pub(super) fn add_video_transforms(
     Ok(())
 }
 
+/// Reads the saved sets from the store into `encodes`, for a job with an
+/// `--encoder-set`. Another job leaves the store alone
+pub(super) fn read_saved_sets(encodes: &mut EncodeOpts) -> anyhow::Result<()> {
+    if !encodes.encoder_set.is_empty() {
+        encodes.saved_sets = Store::open()?.read()?;
+    }
+
+    Ok(())
+}
+
 /// Fails where the CLI options of a video encode do not go together: a
-/// track with two `--encode`, `--encoder`, `--parallelism` or
-/// `--encoder-params`, one of them without a video `--encode`, and what
-/// `video_settings_of` refuses. It needs no probe, so it runs ahead of a
-/// crop detection
+/// track with two `--encode`, `--encoder`, `--parallelism`,
+/// `--encoder-params` or `--encoder-set`, one of them without a video
+/// `--encode`, and what `video_settings_of` refuses. It needs no probe,
+/// so it runs ahead of a crop detection
 fn check_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
     twice("--encode", encodes.encode.iter().map(|(t, _)| *t))?;
     twice("--encoder", encodes.encoder.iter().map(|(t, _)| *t))?;
@@ -287,6 +303,7 @@ fn check_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
         "--encoder-params",
         encodes.encoder_params.iter().map(|(t, _)| *t),
     )?;
+    twice("--encoder-set", encodes.encoder_set.iter().map(|(t, _)| *t))?;
     require_video_encodes(encodes)?;
     for (track, given) in encodes.video_encodes() {
         video_settings_of(track, &given, encodes)?;
@@ -315,11 +332,11 @@ fn video_encode_of(
 }
 
 /// The settings of the video encode of `track`. `given` is the encode as
-/// its `--encode` reads. The track's `--encoder-params` gives the encode
-/// every parameter of its encoder, so its `--encode` names the codec
-/// alone. Without that line the `--encode` holds a quality, and an encode
-/// without a preset takes its encoder's default preset. Whether the
-/// encoder takes the line's parameters is validate's to say
+/// its `--encode` reads. The track's `--encoder-params` or `--encoder-set`
+/// gives the encode every parameter of its encoder, so its `--encode`
+/// names the codec alone. Without either the `--encode` holds a quality,
+/// and an encode without a preset takes its encoder's default preset.
+/// Whether the encoder takes the parameters is validate's to say
 fn video_settings_of(
     track: TrackRef,
     given: &VideoEncode,
@@ -328,20 +345,15 @@ fn video_settings_of(
     let codec = given.codec;
     let encoder = of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu);
     let level = of(&encodes.parallelism, track);
-    let settings = match (given.settings.clone(), of(&encodes.encoder_params, track)) {
-        (EncoderSettings::Simple { .. }, Some(_)) => anyhow::bail!(
-            "--encoder-params: track {track} has a quality in its --encode. The line holds the quality and the preset, so the --encode names the codec alone: --encode {track}:{}",
-            codec.probe_name()
+    let line = of(&encodes.encoder_params, track);
+    let set = of(&encodes.encoder_set, track);
+    // the CLI option that gives the parameters, what it holds them in, and
+    // the parameters
+    let parameters = match (line, set) {
+        (Some(_), Some(_)) => anyhow::bail!(
+            "--encoder-set: track {track} has --encoder-params too. A track takes its parameters from one of the two"
         ),
-        (EncoderSettings::Expert(_), None) => anyhow::bail!(
-            "--encode: track {track} has no quality. A video track takes ID:{codec},QUALITY or ID:{codec},QUALITY,PRESET, or its encoder's parameters with --encoder-params",
-            codec = codec.probe_name()
-        ),
-        (EncoderSettings::Expert(_), Some(line)) => {
-            anyhow::ensure!(
-                level.is_none(),
-                "--parallelism: track {track} has --encoder-params, whose line holds every parameter of the encoder"
-            );
+        (Some(line), None) => {
             let parameters = match table_of(codec, encoder) {
                 Some(table) => read_line(table, &line).map_err(|error| {
                     let unread = unread_line(&line, &error);
@@ -350,6 +362,33 @@ fn video_settings_of(
                 // validate refuses an encoder without the codec
                 None => EncoderParameters::default(),
             };
+
+            Some(("--encoder-params", "line", parameters))
+        }
+        (None, Some(name)) => {
+            let Some(set) = encodes.saved_sets.find(codec, encoder, &name) else {
+                let missing = missing_set(&encodes.saved_sets, codec, encoder, &name);
+                anyhow::bail!("--encoder-set: track {track}: {missing}");
+            };
+
+            Some(("--encoder-set", "set", set.parameters.clone()))
+        }
+        (None, None) => None,
+    };
+
+    let codec_name = codec.probe_name();
+    let settings = match (given.settings.clone(), parameters) {
+        (EncoderSettings::Simple { .. }, Some((cli_option, holder, _))) => anyhow::bail!(
+            "{cli_option}: track {track} has a quality in its --encode. The {holder} holds the quality and the preset, so the --encode names the codec alone: --encode {track}:{codec_name}"
+        ),
+        (EncoderSettings::Expert(_), None) => anyhow::bail!(
+            "--encode: track {track} has no quality. A video track takes ID:{codec_name},QUALITY or ID:{codec_name},QUALITY,PRESET, or its encoder's parameters with --encoder-params or --encoder-set"
+        ),
+        (EncoderSettings::Expert(_), Some((cli_option, holder, parameters))) => {
+            anyhow::ensure!(
+                level.is_none(),
+                "--parallelism: track {track} has {cli_option}, whose {holder} holds every parameter of the encoder"
+            );
 
             EncoderSettings::Expert(parameters)
         }
@@ -363,6 +402,38 @@ fn video_settings_of(
     };
 
     Ok(settings)
+}
+
+/// How a message about saved sets names the encoder `encoder` of `codec`:
+/// `x265`, `NVENC for AV1`. A GPU encoder has sets for each codec it
+/// writes
+pub(super) fn owner_of_sets(codec: VideoCodec, encoder: VideoEncoder) -> String {
+    let name = encoder.codec_encoder_name(codec);
+    match encoder.on_gpu() {
+        true => format!("{name} for {codec}"),
+        false => name.to_owned(),
+    }
+}
+
+/// That `sets` hold no set named `name` for `encoder` of `codec`, with the
+/// names of the sets that encoder has
+pub(super) fn missing_set(
+    sets: &SavedSets,
+    codec: VideoCodec,
+    encoder: VideoEncoder,
+    name: &str,
+) -> String {
+    let owner = owner_of_sets(codec, encoder);
+    let held: Vec<String> = (sets.of(codec, encoder))
+        .map(|set| format!("\"{}\"", set.name))
+        .collect();
+    match held.is_empty() {
+        true => format!("{owner} has no saved sets"),
+        false => format!(
+            "{owner} has no saved set \"{name}\". Its sets are {}",
+            held.join(", ")
+        ),
+    }
 }
 
 /// Why `line` does not read, with the place in it where the part that

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use clap::Parser;
+use remuxkit_core::encoder_parameters::SavedSets;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
     AudioCodec, AudioEncode, Downmix, DvTarget, Encode, EncoderParameters, EncoderSettings,
@@ -162,9 +163,67 @@ enum Cli {
         color: ColorMode,
     },
 
+    /// List the saved sets of encoder parameters, save one or remove one
+    ///
+    /// A saved set is a line of an encoder's parameters under a name. A
+    /// track's `--encoder-set` gives it to an encode. Each encoder has its
+    /// own sets. They are kept in `encoder-sets.json`, in remuxkit's folder
+    /// among your settings or in the folder that the environment variable
+    /// `REMUXKIT_CONFIG_DIR` names. The app's saved sets are the same ones.
+    #[command(after_help = ENCODER_SETS_EXAMPLES)]
+    EncoderSets {
+        #[command(subcommand)]
+        action: Option<SetsAction>,
+
+        /// When to color the output
+        #[arg(long, value_enum, default_value_t = ColorMode::Auto, global = true)]
+        color: ColorMode,
+    },
+
     /// Print remuxkit's licence and the notices of what its binaries link
     /// and embed
     Licences,
+}
+
+#[derive(clap::Subcommand)]
+enum SetsAction {
+    /// Save a line of parameters as a set of its encoder
+    Save {
+        /// The name to save the set under
+        name: String,
+
+        /// The codec the encoder writes: `hevc` or `av1`
+        #[arg(value_parser = parse_video_codec)]
+        codec: VideoCodec,
+
+        /// The parameters, as `--encoder-params` takes them after its
+        /// `ID:`
+        #[arg(allow_hyphen_values = true)]
+        line: String,
+
+        /// The encoder the set is for: `cpu`, `nvenc`, `amf`, `vulkan`,
+        /// `vaapi`, `qsv` or `videotoolbox`
+        #[arg(long, value_parser = parse_encoder_name, default_value = "cpu", value_name = "ENCODER")]
+        encoder: VideoEncoder,
+
+        /// Save over the encoder's set of that name
+        #[arg(long)]
+        replace: bool,
+    },
+
+    /// Remove a set
+    Remove {
+        /// The set's name
+        name: String,
+
+        /// The codec of the set's encoder: `hevc` or `av1`
+        #[arg(value_parser = parse_video_codec)]
+        codec: VideoCodec,
+
+        /// The encoder the set is for
+        #[arg(long, value_parser = parse_encoder_name, default_value = "cpu", value_name = "ENCODER")]
+        encoder: VideoEncoder,
+    },
 }
 
 /// What decodes a video track, and the GPU each GPU encoder runs on
@@ -498,6 +557,11 @@ impl RemuxOpts {
             .encoder_params
             .iter()
             .map(|(t, _)| ("--encoder-params", *t));
+        let sets = self
+            .encode
+            .encoder_set
+            .iter()
+            .map(|(t, _)| ("--encoder-set", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -520,6 +584,7 @@ impl RemuxOpts {
             .chain(encoders)
             .chain(levels)
             .chain(lines)
+            .chain(sets)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -785,8 +850,8 @@ struct EncodeOpts {
     /// `p7`: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
     /// preset, x265 encodes at `slow`, SVT-AV1 at 4 and NVENC at `p7`.
     /// The other GPU encoders take no preset. A video track whose
-    /// `--encoder-params` gives the encoder its parameters takes `ID:CODEC`
-    /// alone.
+    /// `--encoder-params` or `--encoder-set` gives the encoder its
+    /// parameters takes `ID:CODEC` alone.
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,
 
@@ -826,6 +891,21 @@ struct EncodeOpts {
     /// yours to judge.
     #[arg(long = "encoder-params", value_parser = parse_ref_value, value_name = "ID:LINE")]
     encoder_params: Vec<(TrackRef, String)>,
+
+    /// A saved set of parameters for the encoder of a video track's
+    /// `--encode`, as `ID:NAME` (repeatable)
+    ///
+    /// The set stands in for the line of `--encoder-params`. So the
+    /// track's `--encode` names the codec alone: `--encode 0:hevc
+    /// --encoder-set 0:film`. It is one of the sets of the track's encoder.
+    /// `encoder-sets save` saves a set, and `encoder-sets` lists them.
+    #[arg(long = "encoder-set", value_parser = parse_ref_value, value_name = "ID:NAME")]
+    encoder_set: Vec<(TrackRef, String)>,
+
+    /// The saved sets, read from the store for a job with an
+    /// `--encoder-set`
+    #[arg(skip)]
+    saved_sets: SavedSets,
 
     /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
     /// or `ID:5.1` (repeatable)
@@ -1012,6 +1092,18 @@ const EXTRACT_EXAMPLES: &str = "Examples:
 
   The video encoded to AV1, as an IVF file beside the input:
       remuxkit-cli extract in.mkv --encode 0:av1,28";
+
+const ENCODER_SETS_EXAMPLES: &str = "Examples:
+  Save a line for x265 as the set `film`, and encode a video with it:
+      remuxkit-cli encoder-sets save film hevc \"--preset slower --crf 17 --no-sao\"
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc --encoder-set 0:film
+
+  Save a set for NVENC's AV1 encoder, over the one of that name:
+      remuxkit-cli encoder-sets save fast av1 \"-preset p4 -cq 30\" --encoder nvenc --replace
+
+  List the sets, and remove one:
+      remuxkit-cli encoder-sets
+      remuxkit-cli encoder-sets remove film hevc";
 
 const PARAMETERS_EXAMPLES: &str = "Examples:
   Every parameter of x265:
@@ -1602,6 +1694,10 @@ async fn run() -> anyhow::Result<()> {
         } => {
             apply_color(color);
             commands::parameters::run(codec, encoder, text.as_deref(), json)?;
+        }
+        Cli::EncoderSets { action, color } => {
+            apply_color(color);
+            commands::encoder_sets::run(action)?;
         }
         Cli::Licences => print_to_a_reader_that_may_stop(remuxkit_ffmpeg::NOTICES)?,
     }
