@@ -5,7 +5,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::Error;
 use crate::ops::graph::{Graph, anchor};
-use crate::ops::{self, ParameterTrial, StepContext, TriedTrack, compile};
+use crate::ops::{self, StepContext, TriedTrack, compile};
 use crate::plan::PlanContext;
 use crate::probe::{self, MediaInfo};
 use crate::spec::{Destination, RemuxSpec, SpecError, TrackRef, muxer_refusal, same_path};
@@ -387,19 +387,8 @@ async fn drive(
         tried = ops::try_parameters(tools, &staged, &context) => tried?,
         _ = cancel.notified() => return Err(Error::Job(JobError::Cancelled)),
     };
-    for TriedTrack {
-        track,
-        encoder,
-        trial,
-    } in tried
-    {
-        if let ParameterTrial::Refused { reasons } = trial {
-            return Err(Error::Job(JobError::ParameterTrial {
-                track,
-                encoder,
-                reasons,
-            }));
-        }
+    if let Some(refused) = tried.iter().find_map(TriedTrack::refusal) {
+        return Err(Error::Job(refused));
     }
 
     // the job makes the folders of the files it writes, since ffmpeg and

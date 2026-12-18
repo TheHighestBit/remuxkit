@@ -400,7 +400,12 @@ mod tests {
         opts.items = vec![(track(2), Some("in.mkv".into()))];
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
 
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&green)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(
             out.contains("Cannot run:\n  ! an extraction to `in.mkv` collides"),
             "got: {out}"
@@ -577,7 +582,12 @@ mod tests {
         let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.hevc")]);
         assert_eq!(spec.validate(&plan_context(&clip)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&clip)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&clip)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-transformers-extract-dolby-vision", rendered);
 
         // a listed item keeps its path
@@ -621,7 +631,12 @@ mod tests {
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.eac3")]);
         assert_eq!(spec.validate(&plan_context(&green)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&green)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract-encode", rendered);
 
         // a listed item keeps its path, and the downmix is set on the encode
@@ -668,7 +683,12 @@ mod tests {
             (spec.transform(TrackRef::input(0))).and_then(Intents::video_encode),
             Some(av1)
         );
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&green)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract-video-encode", rendered);
     }
 
@@ -693,7 +713,12 @@ mod tests {
         // Quick Sync's AV1 is offered on Windows alone
         let validated = spec.validate(&plan_context(&green));
         assert_eq!(validated.is_ok(), cfg!(windows), "{validated:?}");
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&green)),
+            &[],
+            &Theme::plain(),
+        );
         // off Windows the plan also says why it cannot run
         if cfg!(windows) {
             insta::assert_snapshot!("dry-run-green-mile-extract-gpu-av1-encode", rendered);
@@ -921,6 +946,7 @@ mod tests {
         let rendered = render_plan(
             &spec,
             &plan(&spec, &plan_context(&lantern)),
+            &[],
             &Theme::plain(),
         );
         insta::assert_snapshot!("dry-run-lantern-extract-attachment", rendered);
@@ -933,7 +959,12 @@ mod tests {
         opts.items = vec![(track(2), None), (track(4), Some("eng.sup".into()))];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&green)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract", rendered);
     }
 
@@ -945,7 +976,12 @@ mod tests {
         opts.dir = Some("subs".into());
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&green)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract-subtitles", rendered);
     }
 
@@ -966,7 +1002,12 @@ mod tests {
             ]
         );
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-extract-metadata", rendered);
 
         // an IVF file hands its metadata to the pass, and no track to the
@@ -989,7 +1030,12 @@ mod tests {
         let spec = build_spec(from_ref(&av1), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.ivf")]);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-extract-converted", rendered);
     }
 
@@ -1017,7 +1063,12 @@ mod tests {
             let spec = build_spec(from_ref(&av1), "in.mkv".into(), &opts).unwrap();
             assert_eq!(paths(&spec), [Path::new("in.rpu.bin"), Path::new(path)]);
             assert_eq!(spec.validate(&plan_context(&av1)), Ok(()), "{codec}");
-            let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+            let rendered = render_plan(
+                &spec,
+                &plan(&spec, &plan_context(&av1)),
+                &[],
+                &Theme::plain(),
+            );
             let snapshot = format!("dry-run-green-mile-av1-extract-encode-{codec}");
             insta::assert_snapshot!(snapshot, rendered);
         }
@@ -1034,7 +1085,12 @@ mod tests {
         let spec = build_spec(from_ref(&p10_0), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.rpu.bin")]);
         assert_eq!(spec.validate(&plan_context(&p10_0)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&p10_0)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&p10_0)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-p10-0-extract-rpu", rendered);
 
         // the stream beside it would keep the IPT picture
@@ -1061,7 +1117,12 @@ mod tests {
         assert_eq!(paths(&spec), [Path::new("movies/in.0.ivf")]);
         assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
         let spec = build_spec(from_ref(&ivf), "in.ivf".into(), &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&ivf)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&ivf)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-ivf-extract-converted", rendered);
 
         // an AV1 stream of OBUs has no frame times

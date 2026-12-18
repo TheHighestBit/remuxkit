@@ -128,6 +128,18 @@ impl VideoEncode {
         }
     }
 
+    /// The line of an expert setting: its parameters as the encoder's
+    /// table writes them. `None` for a simple setting, and for an encoder
+    /// that has no table for the codec
+    pub fn expert_line(&self) -> Option<String> {
+        let EncoderSettings::Expert(parameters) = &self.settings else {
+            return None;
+        };
+        let table = table_of(self.codec, self.encoder)?;
+
+        Some(write_line(table, parameters))
+    }
+
     /// The parameters the encode gives its encoder
     pub fn parameters(&self) -> EncoderParameters {
         match &self.settings {

@@ -7,6 +7,7 @@ use indicatif::ProgressBar;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, JobReport, Verification};
+use remuxkit_core::ops::{TriedTrack, try_parameters};
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, StepInfo, StepState, plan};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo, SourceChapters};
@@ -69,7 +70,10 @@ pub(crate) async fn run(
 }
 
 /// Print the plan, or run it. `sources` holds one probe per source, the
-/// input's first
+/// input's first. The encoder of each `--encoder-params` is tried with its
+/// line first, once validate has nothing against the job. What the
+/// encoder says of a line it takes is printed with the warnings. A line
+/// it refuses stops the job
 pub(super) async fn finish(
     tools: &Tools,
     mut spec: RemuxSpec,
@@ -88,28 +92,57 @@ pub(super) async fn finish(
     };
     let plan = plan(spec, &context);
     let th = Theme::detect();
+    let tried = match plan.errors.is_empty() {
+        true => {
+            let trying = progress::spinner("Trying the encoder's parameters…");
+            let tried = try_parameters(tools, spec, &context).await;
+            trying.finish_and_clear();
+
+            tried
+        }
+        false => Ok(Vec::new()),
+    };
     if dry_run {
-        anstream::print!("{}", render_plan(spec, &plan, &th));
-        return if plan.errors.is_empty() {
+        // the plan is printed ahead of the error of a trial that could
+        // not run
+        let trials = tried.as_deref().unwrap_or_default();
+        anstream::print!("{}", render_plan(spec, &plan, trials, &th));
+        let refused = tried?.iter().any(|tried| tried.refusal().is_some());
+        return if plan.errors.is_empty() && !refused {
             Ok(())
         } else {
             Err(Reported.into())
         };
     }
 
+    let tried = tried?;
+    let refused = tried.iter().find_map(TriedTrack::refusal);
     if !plan.errors.is_empty() {
         let mut lines: Vec<String> = plan.errors.iter().map(|e| format!("  ! {e}")).collect();
         lines.extend(hint(spec, &plan.errors).map(|h| format!("  {h}")));
         anyhow::bail!("cannot run:\n{}", lines.join("\n"));
     }
-    for w in &plan.warnings {
-        anstream::println!("{}", th.paint(WARN, format!("! {w}")));
+    if let Some(refused) = refused {
+        anyhow::bail!("cannot run:\n  ! {refused}");
+    }
+    let said = tried.iter().flat_map(TriedTrack::notes);
+    let warnings = (plan.warnings.iter().map(ToString::to_string)).chain(said);
+    for warning in warnings {
+        anstream::println!("{}", th.paint(WARN, format!("! {warning}")));
     }
 
     execute(tools, spec, &context.sources[0], &plan, &th).await
 }
 
-pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
+/// The plan of `spec` as a dry run prints it. `tried` holds the trial of
+/// each encode whose parameters a line gives. What an encoder said of its
+/// line follows the plan's warnings, and a refusal the plan's blockers
+pub(super) fn render_plan(
+    spec: &RemuxSpec,
+    plan: &Plan,
+    tried: &[TriedTrack],
+    th: &Theme,
+) -> String {
     let mut out = String::new();
 
     // the letters the change lines address an added file's tracks by
@@ -137,10 +170,14 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
         }
     }
 
-    if !plan.warnings.is_empty() {
+    let said = tried.iter().flat_map(TriedTrack::notes);
+    let warnings: Vec<String> = (plan.warnings.iter().map(ToString::to_string))
+        .chain(said)
+        .collect();
+    if !warnings.is_empty() {
         out.push('\n');
         out.push_str(&label(th, "Warnings"));
-        for w in &plan.warnings {
+        for w in &warnings {
             out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {w}"))));
         }
     }
@@ -171,11 +208,15 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
         out.push('\n');
     }
 
-    if !plan.errors.is_empty() {
+    let refused = tried.iter().filter_map(TriedTrack::refusal);
+    let blockers: Vec<String> = (plan.errors.iter().map(ToString::to_string))
+        .chain(refused.map(|refused| refused.to_string()))
+        .collect();
+    if !blockers.is_empty() {
         out.push('\n');
         out.push_str(&label(th, "Cannot run"));
-        for e in &plan.errors {
-            out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {e}"))));
+        for blocker in &blockers {
+            out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {blocker}"))));
         }
         if let Some(h) = hint(spec, &plan.errors) {
             out.push_str(&format!("{}\n", th.paint(DIM, format!("  {h}"))));
@@ -776,6 +817,7 @@ mod tests {
     use crate::commands::transform::{detect_crops, resolve_named_targets};
     use crate::theme::Theme;
     use crate::{Crop, parse_dolby_vision};
+    use remuxkit_core::ops::ParameterTrial;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::{
         CodedHeaders, DvProfile, HdrFormat, HdrMetadataFile, Mp4Answer, Mp4Facts, Mp4Refusal,
@@ -783,9 +825,9 @@ mod tests {
     };
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
-        EncoderSettings, ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, KeptRpus, NvencPreset,
-        PeakSource, PictureCrop, Preset, RpuSource, ScaleToFit, TrackSync, TrackTransform,
-        VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+        EncoderParameters, EncoderSettings, ExtractRef, Extraction, FelUse, Hdr10Plus, Intents,
+        KeptRpus, NvencPreset, PeakSource, PictureCrop, Preset, RpuSource, ScaleToFit, TrackSync,
+        TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         dev_tools, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0, info,
@@ -1109,7 +1151,12 @@ mod tests {
         opts.cover = vec![png_file(&dir, "art.png", 600, 900)];
 
         let spec = lantern_spec(&opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-lantern-cover-swap", rendered);
 
         // the same swap applies in place
@@ -1156,7 +1203,12 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile", rendered);
     }
 
@@ -1208,7 +1260,12 @@ mod tests {
         )
         .unwrap();
 
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(out.starts_with("No changes"), "got: {out}");
         assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
     }
@@ -1237,7 +1294,12 @@ mod tests {
         opts.names = vec![(TrackRef::input(2), "Kommentar".to_owned())];
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-in-place", rendered);
     }
 
@@ -1249,7 +1311,12 @@ mod tests {
         opts.keep = Some([0, 1].map(TrackRef::input).to_vec());
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(out.contains("needs a full remux"), "got: {out}");
         assert!(
             !out.contains("Estimate"),
@@ -1408,6 +1475,7 @@ mod tests {
                     ..PlanContext::default()
                 },
             ),
+            &[],
             &Theme::plain(),
         );
         insta::assert_snapshot!("dry-run-green-mile-with-extra", rendered);
@@ -1432,7 +1500,12 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract-dropped", rendered);
     }
 
@@ -1450,7 +1523,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-transformers-dolby-vision", rendered);
     }
 
@@ -1564,14 +1642,24 @@ mod tests {
 
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change", rendered);
 
         // the step that converts the track moves a synced track too
         opts.sync = vec![(TrackRef::input(1), shift(250))];
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change-sync", rendered);
     }
 
@@ -1583,14 +1671,24 @@ mod tests {
 
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-measure", rendered);
 
         // the step that converts the track moves a synced track too
         opts.sync = vec![(TrackRef::input(1), shift(250))];
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-measure-sync", rendered);
     }
 
@@ -1620,7 +1718,7 @@ mod tests {
                 let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
                 assert_eq!(dolby_vision.map(|dv| dv.target), Some(DvTarget::Keep));
                 let plan = plan(&spec, &plan_context(&av1));
-                let rendered = render_plan(&spec, &plan, &Theme::plain());
+                let rendered = render_plan(&spec, &plan, &[], &Theme::plain());
                 let snapshot = format!("dry-run-green-mile-av1-encode-{codec}{route}");
                 insta::assert_snapshot!(snapshot, rendered);
             }
@@ -1671,7 +1769,12 @@ mod tests {
 
         let spec = av1_spec(&opts);
         assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&av1)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change-extract", rendered);
     }
 
@@ -1690,7 +1793,12 @@ mod tests {
         let output = Some("out.mkv".into());
         let spec = build_spec(from_ref(&ivf), "in.ivf".into(), output, &opts).unwrap();
         assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&ivf)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&ivf)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-ivf-muxed-and-converted", rendered);
     }
 
@@ -1705,7 +1813,12 @@ mod tests {
         let output = Some("out.mkv".into());
         let spec = build_spec(from_ref(&ivf), "in.ivf".into(), output, &remux_opts()).unwrap();
         assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&ivf)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&ivf)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-av1-ivf-muxed-alone", rendered);
     }
 
@@ -1741,7 +1854,7 @@ mod tests {
             );
             let planned = plan(&spec, &context);
             assert_eq!(planned.errors, [], "{codec}");
-            let rendered = render_plan(&spec, &planned, &Theme::plain());
+            let rendered = render_plan(&spec, &planned, &[], &Theme::plain());
             let snapshot = format!("dry-run-green-mile-unrecorded-{codec}-recorded");
             insta::assert_snapshot!(snapshot, rendered);
         }
@@ -1770,14 +1883,14 @@ mod tests {
             rpus: 8,
         };
         assert_eq!(converted.errors, [refused]);
-        let rendered = render_plan(&spec, &converted, &Theme::plain());
+        let rendered = render_plan(&spec, &converted, &[], &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-p10-0-converted", rendered);
 
         // removed, the picture shows in wrong colours, which a warning says
         let spec = with_target("0:none");
         let removed = plan(&spec, &plan_context(&p10_0));
         assert_eq!(removed.errors, []);
-        let rendered = render_plan(&spec, &removed, &Theme::plain());
+        let rendered = render_plan(&spec, &removed, &[], &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-p10-0-removed", rendered);
     }
 
@@ -1810,7 +1923,7 @@ mod tests {
             let spec = with_opts(&opts);
             let removed = plan(&spec, &plan_context(&probe));
             assert_eq!(removed.errors, [], "{profile}");
-            let rendered = render_plan(&spec, &removed, &Theme::plain());
+            let rendered = render_plan(&spec, &removed, &[], &Theme::plain());
             let snapshot = format!("dry-run-green-mile-{profile}-removed-for-webm");
             insta::assert_snapshot!(snapshot, rendered);
         }
@@ -1887,7 +2000,12 @@ mod tests {
             ]
         );
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-sync", rendered);
     }
 
@@ -1904,7 +2022,12 @@ mod tests {
                 &opts,
             )
             .unwrap();
-            let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+            let rendered = render_plan(
+                &spec,
+                &plan(&spec, &plan_context(&info)),
+                &[],
+                &Theme::plain(),
+            );
             (spec, rendered)
         };
 
@@ -1944,7 +2067,12 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(
             out.contains(
                 "Cannot run:\n  ! track 4: the sync is 0 ms with no stretch, so it moves nothing"
@@ -2039,7 +2167,12 @@ mod tests {
         );
         assert_eq!(spec.transforms.len(), 3);
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-encode", rendered);
     }
 
@@ -2142,7 +2275,12 @@ mod tests {
             "the encode, its crop, its scale and the conversion are one transform"
         );
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-transformers-video-encode", rendered);
     }
 
@@ -2191,7 +2329,12 @@ mod tests {
             })
         );
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-transformers-baked", rendered);
     }
 
@@ -2270,6 +2413,195 @@ mod tests {
         assert_eq!(parallelism(&opts), Some(3));
     }
 
+    /// `--encode 0:hevc` as it is parsed: on the CPU, its parameters left to
+    /// the track's `--encoder-params`
+    fn hevc_of_a_line() -> VideoEncode {
+        VideoEncode {
+            settings: EncoderSettings::Expert(EncoderParameters::default()),
+            ..hevc_at_22()
+        }
+    }
+
+    #[test]
+    fn a_line_of_parameters_goes_into_the_tracks_encode_in_place_of_a_quality() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+        let spec_of = |opts: &RemuxOpts| {
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap()
+        };
+        let line_of = |spec: &RemuxSpec| {
+            let encode = spec.transforms[0].intents.video_encode().unwrap();
+            (encode.encoder, encode.expert_line())
+        };
+
+        // x265 reads a line of its own program's options
+        let own_options = "--preset slower --crf 17 --no-sao";
+        opts.encode.encoder_params = vec![(video, own_options.to_owned())];
+        let spec = spec_of(&opts);
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        assert_eq!(
+            line_of(&spec),
+            (VideoEncoder::Cpu, Some(own_options.to_owned()))
+        );
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
+        let change = format!("  video #0 encode: hevc → hevc · {own_options}\n");
+        assert!(rendered.contains(&change), "{rendered}");
+
+        // and the same parameters joined by colons
+        opts.encode.encoder_params = vec![(video, "preset=slower:crf=17:no-sao".to_owned())];
+        assert_eq!(
+            line_of(&spec_of(&opts)),
+            (VideoEncoder::Cpu, Some(own_options.to_owned()))
+        );
+
+        // a GPU encoder's line is ffmpeg's options, read by that encoder's
+        // table
+        let ffmpeg_options = "-preset p7 -rc vbr -cq 22";
+        opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
+        opts.encode.encoder_params = vec![(video, ffmpeg_options.to_owned())];
+        assert_eq!(
+            line_of(&spec_of(&opts)),
+            (VideoEncoder::Nvenc, Some(ffmpeg_options.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_video_encode_takes_a_quality_or_a_line_of_parameters_and_not_both() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let refusal = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            );
+            spec.unwrap_err().to_string()
+        };
+        let line = |text: &str| vec![(video, text.to_owned())];
+
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+        assert_eq!(
+            refusal(&opts),
+            "--encode: track 0 has no quality. A video track takes ID:hevc,QUALITY or \
+             ID:hevc,QUALITY,PRESET, or its encoder's parameters with --encoder-params"
+        );
+
+        opts.encode.encoder_params = line("--crf 17");
+        opts.encode.parallelism = vec![(video, 3)];
+        assert_eq!(
+            refusal(&opts),
+            "--parallelism: track 0 has --encoder-params, whose line holds every parameter of \
+             the encoder"
+        );
+        opts.encode.parallelism.clear();
+
+        opts.encode.encoder_params = line("--crf");
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-params: track 0: \"crf\" needs a value after it"
+        );
+
+        opts.encode.encoder_params = [line("--crf 17"), line("--crf 18")].concat();
+        assert_eq!(refusal(&opts), "--encoder-params: track 0 is listed twice");
+
+        opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
+        opts.encode.encoder_params = line("--crf 17");
+        assert_eq!(
+            refusal(&opts),
+            "--encoder-params: track 0 has a quality in its --encode. The line holds the quality \
+             and the preset, so the --encode names the codec alone: --encode 0:hevc"
+        );
+
+        opts.encode.encode.clear();
+        assert_eq!(refusal(&opts), "--encoder-params: track 0 has no --encode");
+    }
+
+    #[test]
+    fn dry_run_reports_a_parameter_the_encoders_table_does_not_have() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+        opts.encode.encoder_params = vec![(video, "--crf 17 --aq-mod 3".to_owned())];
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
+        let (_, cannot_run) = rendered.split_once("\nCannot run:\n").expect(&rendered);
+        assert!(
+            cannot_run.contains(" has no parameter \"aq-mod\"; the nearest is \"aq-mode\"\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn dry_run_prints_what_an_encoder_says_of_its_line_and_a_line_it_refuses() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
+        opts.encode.encoder_params = vec![(video, "--crf 17".to_owned())];
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        let planned = plan(&spec, &plan_context(&info));
+        let tried = |trial| TriedTrack {
+            track: video,
+            encoder: "x265",
+            trial,
+        };
+
+        let notes = vec!["a note of the encoder's".to_owned()];
+        let passed = tried(ParameterTrial::Passed { notes });
+        let rendered = render_plan(&spec, &planned, &[passed], &Theme::plain());
+        let (_, warnings) = rendered.split_once("\nWarnings:\n").expect(&rendered);
+        assert!(
+            warnings.contains("  ! x265 on video #0: a note of the encoder's\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Cannot run"), "{rendered}");
+
+        let reasons = vec!["a reason of the encoder's".to_owned()];
+        let refused = tried(ParameterTrial::Refused { reasons });
+        let rendered = render_plan(&spec, &planned, &[refused], &Theme::plain());
+        assert!(
+            rendered.ends_with(
+                "\nCannot run:\n  ! x265 refused the parameters of video #0: a reason of the \
+                 encoder's\n"
+            ),
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn dry_run_renders_a_gpu_encode_with_static_values_beside_a_sync() {
         let info = fixture("green-mile");
@@ -2290,7 +2622,12 @@ mod tests {
         .unwrap();
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-gpu-encode", rendered);
     }
 
@@ -2322,7 +2659,12 @@ mod tests {
 
         // Quick Sync writes the static values into AV1 itself. The carry
         // writes the Dolby Vision, as profile 10
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(!rendered.contains("write hdr10"), "{rendered}");
         // off Windows the plan also says why it cannot run
         if cfg!(windows) {
@@ -2354,7 +2696,12 @@ mod tests {
         .unwrap();
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-transformers-gpu-baked", rendered);
     }
 
@@ -2525,7 +2872,12 @@ mod tests {
             "right after its source track"
         );
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-derived", rendered);
     }
 
@@ -2596,7 +2948,12 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(
             out.contains("Cannot run:\n  ! track 2: AC-3 is not written at 700 kbps"),
             "got: {out}"
@@ -2640,7 +2997,12 @@ mod tests {
         opts.extract = vec![(ExtractRef::Track(TrackRef::input(2)), None)];
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(
             out.contains(
                 "! no changes to apply in place\n  the extractions alone are the `extract` command"
@@ -2726,7 +3088,12 @@ mod tests {
         let frame = probed.bitstream.as_mut().expect("its first frame was read");
         frame.hdr10plus_version = Some(1);
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&info)),
+            &[],
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-expanse-dv-generate-extract-metadata", rendered);
     }
 
@@ -2865,7 +3232,12 @@ mod tests {
         }
         let spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
 
-        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&mp4)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, &plan_context(&mp4)),
+            &[],
+            &Theme::plain(),
+        );
         assert!(
             rendered.contains("No changes but the tracks left out."),
             "{rendered}"

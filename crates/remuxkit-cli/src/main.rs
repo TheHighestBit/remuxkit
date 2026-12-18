@@ -9,9 +9,10 @@ use std::sync::LazyLock;
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, EncoderSettings, ExtractRef, FelUse,
-    Level6, NvencPreset, PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM,
-    ScaleToFit, TrackFlag, TrackRef, TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, EncoderParameters, EncoderSettings,
+    ExtractRef, FelUse, Level6, NvencPreset, PeakSource, PictureCrop, Preset, Rational,
+    SVT_AV1_PARALLELISM, ScaleToFit, TrackFlag, TrackRef, TrackSync, VideoCodec, VideoEncode,
+    VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 use remuxkit_ffmpeg::LICENCE_LINES;
@@ -124,6 +125,37 @@ enum Cli {
     Devices {
         #[command(flatten)]
         tools: ToolArgs,
+
+        /// When to color the output
+        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        color: ColorMode,
+    },
+
+    /// List the parameters an encoder takes in `--encoder-params`
+    ///
+    /// Each parameter comes with what its value may be, its default and
+    /// what it does, under the headings of its encoder. The list is made
+    /// for the exact version of the encoder that remuxkit links. A
+    /// parameter that remuxkit sets from the job is listed with the reason
+    /// a line cannot set it.
+    #[command(after_help = PARAMETERS_EXAMPLES)]
+    Parameters {
+        /// The codec the encoder writes: `hevc` or `av1`
+        #[arg(value_parser = parse_video_codec)]
+        codec: VideoCodec,
+
+        /// Keep the parameters whose name or description holds this text
+        text: Option<String>,
+
+        /// The encoder whose parameters to list: `cpu`, `nvenc`, `amf`,
+        /// `vulkan`, `vaapi`, `qsv` or `videotoolbox`. `cpu` is x265 for
+        /// HEVC and SVT-AV1 for AV1
+        #[arg(long, value_parser = parse_encoder_name, default_value = "cpu", value_name = "ENCODER")]
+        encoder: VideoEncoder,
+
+        /// Print the parameters as JSON
+        #[arg(long)]
+        json: bool,
 
         /// When to color the output
         #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
@@ -461,6 +493,11 @@ impl RemuxOpts {
             .parallelism
             .iter()
             .map(|(t, _)| ("--parallelism", *t));
+        let lines = self
+            .encode
+            .encoder_params
+            .iter()
+            .map(|(t, _)| ("--encoder-params", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -482,6 +519,7 @@ impl RemuxOpts {
             .chain(fel_uses)
             .chain(encoders)
             .chain(levels)
+            .chain(lines)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -746,7 +784,9 @@ struct EncodeOpts {
     /// x265's names, an SVT-AV1 number from 0 to 13, or NVENC's `p1` to
     /// `p7`: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
     /// preset, x265 encodes at `slow`, SVT-AV1 at 4 and NVENC at `p7`.
-    /// The other GPU encoders take no preset.
+    /// The other GPU encoders take no preset. A video track whose
+    /// `--encoder-params` gives the encoder its parameters takes `ID:CODEC`
+    /// alone.
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,
 
@@ -765,6 +805,27 @@ struct EncodeOpts {
     /// level from the CPU's threads (repeatable)
     #[arg(long = "parallelism", value_parser = parse_parallelism, value_name = "ID:LEVEL")]
     parallelism: Vec<(TrackRef, u8)>,
+
+    /// Every parameter the encoder of a video track's `--encode` is given,
+    /// as `ID:LINE` (repeatable)
+    ///
+    /// The line holds the quality and the preset too. So the track's
+    /// `--encode` names the codec alone, and the track takes no
+    /// `--parallelism`: `--encode 0:hevc --encoder-params "0:--preset slower
+    /// --crf 17 --no-sao"`. x265 and SVT-AV1 take the options of their own
+    /// programs, or their parameters as `name=value` joined by colons:
+    /// `--encoder-params 0:preset=slower:crf=17:no-sao`. A GPU encoder takes
+    /// ffmpeg's options: `--encoder-params "0:-preset p7 -rc vbr -cq 22"`.
+    /// The `parameters` command lists what each encoder takes.
+    ///
+    /// remuxkit sets the picture's size, its frame rate, its colour and its
+    /// HDR metadata itself, and refuses a line that sets one of them. Before
+    /// the job starts, the encoder is opened with the line and encodes two
+    /// frames. A line it refuses, or a parameter of the line it would run
+    /// without, stops the job there. What the line does to the picture is
+    /// yours to judge.
+    #[arg(long = "encoder-params", value_parser = parse_ref_value, value_name = "ID:LINE")]
+    encoder_params: Vec<(TrackRef, String)>,
 
     /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
     /// or `ID:5.1` (repeatable)
@@ -922,7 +983,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1
 
   Encode a Dolby Vision video to AV1, as profile 10.1:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,28 --dolby-vision 0:10.1";
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,28 --dolby-vision 0:10.1
+
+  Encode the video with x265 on parameters of your own (`remuxkit-cli parameters hevc` lists them):
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc --encoder-params \"0:--preset slower --crf 17 --no-sao\"";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -948,6 +1012,16 @@ const EXTRACT_EXAMPLES: &str = "Examples:
 
   The video encoded to AV1, as an IVF file beside the input:
       remuxkit-cli extract in.mkv --encode 0:av1,28";
+
+const PARAMETERS_EXAMPLES: &str = "Examples:
+  Every parameter of x265:
+      remuxkit-cli parameters hevc
+
+  SVT-AV1's parameters that have to do with film grain:
+      remuxkit-cli parameters av1 grain
+
+  NVENC's HEVC parameters, as JSON:
+      remuxkit-cli parameters hevc --encoder nvenc --json";
 
 /// "cpu" or "CPU" -> Cpu, "RTX" -> Gpu("RTX"). macOS refuses a GPU's
 /// name, since VideoToolbox picks the GPU there
@@ -1209,9 +1283,24 @@ fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
 /// and an optional preset. `add_video_transforms` sets the track's
 /// `--encoder` later. It also fills a missing preset with that encoder's
 /// default preset. Whether the encoder takes the quality and the preset is
-/// validate's to say
+/// validate's to say. Without `settings` the encode has an expert setting
+/// of no parameter. `add_video_transforms` reads the track's
+/// `--encoder-params` into it, and refuses the encode without one
 fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncode, String> {
+    let encode = |settings| VideoEncode {
+        codec,
+        encoder: VideoEncoder::Cpu,
+        settings,
+        crop: None,
+        scale: None,
+        fel: None,
+    };
     let (quality, preset) = match settings {
+        [] => {
+            return Ok(encode(
+                EncoderSettings::Expert(EncoderParameters::default()),
+            ));
+        }
         [quality] => (*quality, None),
         [quality, preset] => (*quality, Some(*preset)),
         _ => {
@@ -1229,14 +1318,7 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
         })?;
     let preset = preset.map(parse_preset).transpose()?;
 
-    Ok(VideoEncode {
-        codec,
-        encoder: VideoEncoder::Cpu,
-        settings: EncoderSettings::simple(quality, preset),
-        crop: None,
-        scale: None,
-        fel: None,
-    })
+    Ok(encode(EncoderSettings::simple(quality, preset)))
 }
 
 /// "slow" -> x265's `slow`; "6" -> SVT-AV1's 6; "p7" -> NVENC's `p7`
@@ -1254,6 +1336,13 @@ fn parse_preset(s: &str) -> Result<Preset, String> {
                 "`{s}` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, SVT-AV1's are 0 to 13, and NVENC's are p1 to p7"
             )
         })
+}
+
+/// "hevc" -> HEVC, by ffprobe's name of the codec
+fn parse_video_codec(s: &str) -> Result<VideoCodec, String> {
+    (VideoCodec::ALL.into_iter())
+        .find(|codec| codec.probe_name() == s)
+        .ok_or_else(|| format!("`{s}` is not a video codec; the video codecs are hevc and av1"))
 }
 
 /// "nvenc" -> NVENC, by `VideoEncoder::name`
@@ -1503,6 +1592,16 @@ async fn run() -> anyhow::Result<()> {
             apply_color(color);
             let tools = tools.verified().await?;
             commands::devices::run(&tools).await;
+        }
+        Cli::Parameters {
+            codec,
+            text,
+            encoder,
+            json,
+            color,
+        } => {
+            apply_color(color);
+            commands::parameters::run(codec, encoder, text.as_deref(), json)?;
         }
         Cli::Licences => print_licences()?,
     }
@@ -1836,8 +1935,21 @@ mod tests {
             Ok((input(0), encode(VideoCodec::Av1, 99, slow)))
         );
 
+        // the codec alone waits for the track's `--encoder-params`
+        let of_a_line = VideoEncode {
+            codec: VideoCodec::Hevc,
+            encoder: VideoEncoder::Cpu,
+            settings: EncoderSettings::Expert(EncoderParameters::default()),
+            crop: None,
+            scale: None,
+            fel: None,
+        };
         assert_eq!(
             parse_encode("0:hevc"),
+            Ok((input(0), Encode::Video(of_a_line)))
+        );
+        assert_eq!(
+            parse_encode("0:hevc,18,slow,more"),
             Err(
                 "`hevc` takes a quality and an optional preset, as ID:hevc,QUALITY or ID:hevc,QUALITY,PRESET"
                     .to_owned()

@@ -5,7 +5,7 @@ use crate::backends::ffmpeg::Platform;
 use crate::spec::{VideoCodec, VideoEncoder};
 
 /// The parameters of one encoder at the version remuxkit links
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterTable {
     pub codec: VideoCodec,
@@ -15,7 +15,7 @@ pub struct ParameterTable {
     pub library: String,
     pub version: String,
     /// The headings the parameters are listed under, in their order
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
     pub parameters: Vec<TableEntry>,
 }
@@ -30,7 +30,7 @@ impl ParameterTable {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub id: String,
@@ -39,53 +39,53 @@ pub struct Group {
 
 // TODO: the group and the kind of every entry, once each table is written
 // whole
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableEntry {
     pub name: String,
     /// The other spellings the encoder reads the parameter by. x265 takes
     /// `level` for `level-idc`
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_names: Vec<String>,
     /// The id of the group the parameter is listed under
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     pub reaches: Reach,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "OptionOf::is_the_encoders")]
     pub option_of: OptionOf,
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<ValueKind>,
     /// The value the encoder takes when a line gives none, as a line
     /// would give it
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     /// What the default comes to, where the value alone does not say it.
     /// ffmpeg's `-1` often leaves the choice to the driver
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_says: Option<String>,
     /// The default under each of the encoder's presets that changes it,
     /// by the preset's name
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub default_by_preset: BTreeMap<String, String>,
     /// A value the parameter takes, for a text whose form the name does
     /// not give away
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub example: Option<String>,
     /// The value that turns the parameter off, where the encoder's own
     /// program has a `--no-NAME` for a parameter that is no switch. x265
     /// has `--no-scenecut`
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off: Option<String>,
     /// The platforms whose ffmpeg has the parameter. `None` where every
     /// platform that links the encoder has it
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) platforms: Option<Vec<Platform>>,
     pub state: EntryState,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Why a line cannot set the parameter, or when remuxkit sets it. An
     /// open entry has none
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -104,10 +104,29 @@ impl TableEntry {
 
         platforms.is_none_or(|platforms| platforms.contains(&Platform::current()))
     }
+
+    /// Why a line cannot set the parameter. `None` for a parameter a line
+    /// may set on the platform remuxkit runs on
+    pub fn closed_because(&self) -> Option<String> {
+        if !self.is_on_this_platform() {
+            let names = (self.platforms.iter().flatten()).map(|platform| match platform {
+                Platform::Windows => "Windows",
+                Platform::Linux => "Linux",
+                Platform::MacOs => "macOS",
+            });
+            let names: Vec<&str> = names.collect();
+
+            return Some(format!("ffmpeg has it on {} only", names.join(" and ")));
+        }
+
+        let settable = matches!(self.state, EntryState::Open | EntryState::FilledIn);
+
+        (!settable).then(|| self.reason.clone().unwrap_or_default())
+    }
 }
 
 /// What the value of a parameter may be
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ValueKind {
     /// On or off
@@ -115,18 +134,18 @@ pub enum ValueKind {
     /// A whole number from `min` to `max`, or one of `values` by its
     /// name. The table sets no limit at an end it leaves out
     Whole {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         min: Option<i64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<i64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         values: Vec<NamedValue>,
     },
     /// A number with a fraction, from `min` to `max`
     Decimal {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         min: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<f64>,
     },
     /// One of `values`, by its name or by its number
@@ -140,20 +159,20 @@ pub enum ValueKind {
     Text,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedValue {
     pub value: String,
     /// The number ffmpeg takes in place of the name
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<i64>,
     /// What the value means, where its name does not say it
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub says: Option<String>,
 }
 
 /// How a parameter reaches its encoder
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reach {
     /// Inside the ffmpeg option that holds a library's own parameters,
@@ -165,7 +184,7 @@ pub enum Reach {
 
 /// Whose option a parameter is. It says which of ffmpeg's listings holds
 /// the parameter
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionOf {
     /// The encoder's own, or its library's
@@ -181,8 +200,14 @@ pub enum OptionOf {
     Program,
 }
 
+impl OptionOf {
+    fn is_the_encoders(&self) -> bool {
+        *self == OptionOf::Encoder
+    }
+}
+
 /// What a line may do with a parameter
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryState {
     /// A line may set it

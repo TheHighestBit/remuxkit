@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
+use remuxkit_core::encoder_parameters::{read_line, table_of};
 use remuxkit_core::probe::{self, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
-    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode, Hdr10Plus,
-    HdrMetadataFiles, Intents, PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync,
-    TrackTransform, VideoEncode, VideoEncoder, VideoIntents, WrittenInto, bake_measures_hdr10plus,
-    output_codec, target_for_named_profile,
+    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode,
+    EncoderParameters, EncoderSettings, Hdr10Plus, HdrMetadataFiles, Intents, PeakSource,
+    PictureCrop, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
+    VideoEncoder, VideoIntents, WrittenInto, bake_measures_hdr10plus, output_codec,
+    target_for_named_profile,
 };
 use remuxkit_core::tools::Tools;
 
@@ -64,8 +66,9 @@ pub(super) async fn detect_crops(
     Ok(())
 }
 
-/// Fails for a `--crop`, a `--scale`, a `--fel`, an `--encoder` or a
-/// `--parallelism` of a track without a video `--encode`
+/// Fails for a `--crop`, a `--scale`, a `--fel`, an `--encoder`, a
+/// `--parallelism` or an `--encoder-params` of a track without a video
+/// `--encode`
 fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
     let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
     let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
@@ -75,11 +78,16 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
         .parallelism
         .iter()
         .map(|(t, _)| ("--parallelism", *t));
+    let lines = encodes
+        .encoder_params
+        .iter()
+        .map(|(t, _)| ("--encoder-params", *t));
     let named = crops
         .chain(scales)
         .chain(fel_uses)
         .chain(encoders)
-        .chain(levels);
+        .chain(levels)
+        .chain(lines);
     for (cli_option, track) in named {
         match of(&encodes.encode, track) {
             Some(Encode::Video(_)) => {}
@@ -96,11 +104,11 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
 /// transform. A video encode gets the track's `--crop`, `--scale`, `--fel`,
-/// `--encoder` and `--parallelism`. An encode without a preset takes its
-/// encoder's default preset. When an encode bakes the FEL of a track with HDR10+ of its own,
-/// new HDR10+ is measured from the composed picture. An HDR10+ CLI option
-/// of the track holds over that. `probes` holds the probe of each source,
-/// the input's first
+/// `--encoder`, and its `--parallelism` or its `--encoder-params`
+/// (`video_encode_of`). When an encode bakes the FEL of a track with HDR10+
+/// of its own, new HDR10+ is measured from the composed picture. An HDR10+
+/// CLI option of the track holds over that. `probes` holds the probe of
+/// each source, the input's first
 pub(super) fn add_video_transforms(
     spec: &mut RemuxSpec,
     probes: &[MediaInfo],
@@ -136,6 +144,10 @@ pub(super) fn add_video_transforms(
     twice("--fel", encodes.fel.iter().map(|(t, _)| *t))?;
     twice("--encoder", encodes.encoder.iter().map(|(t, _)| *t))?;
     twice("--parallelism", encodes.parallelism.iter().map(|(t, _)| *t))?;
+    twice(
+        "--encoder-params",
+        encodes.encoder_params.iter().map(|(t, _)| *t),
+    )?;
     require_video_encodes(encodes)?;
 
     let mut tracks = opts.tracks();
@@ -219,23 +231,10 @@ pub(super) fn add_video_transforms(
             }
             None => None,
         };
-        let encode = encodes.video_encodes().find(|(t, _)| *t == track);
-        let encode = encode.map(|(_, encode)| {
-            let encoder = of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu);
-            let mut settings = encode.settings.clone();
-            let preset = settings.preset();
-            settings.set_preset(preset.or_else(|| encoder.default_preset(encode.codec)));
-            settings.set_parallelism(of(&encodes.parallelism, track));
-
-            VideoEncode {
-                encoder,
-                settings,
-                crop,
-                scale: of(&encodes.scale, track),
-                fel: of(&encodes.fel, track),
-                ..encode
-            }
-        });
+        let encode = match encodes.video_encodes().find(|(t, _)| *t == track) {
+            Some((_, given)) => Some(video_encode_of(track, given, encodes, crop)?),
+            None => None,
+        };
         let source_video = probes
             .get(track.source)
             .and_then(|probe| Some((probe.video(track.id)?, &probe.container)));
@@ -280,6 +279,64 @@ pub(super) fn add_video_transforms(
     }
 
     Ok(())
+}
+
+/// The video encode of `track` with what the track's other CLI options
+/// give it. `given` is the encode as its `--encode` reads, and `crop` the
+/// track's crop. The track's `--encoder-params` gives the encode every
+/// parameter of its encoder, so its `--encode` names the codec alone.
+/// Without that line the `--encode` holds a quality, and an encode without
+/// a preset takes its encoder's default preset. Whether the encoder takes
+/// the line's parameters is validate's to say
+fn video_encode_of(
+    track: TrackRef,
+    given: VideoEncode,
+    encodes: &EncodeOpts,
+    crop: Option<PictureCrop>,
+) -> anyhow::Result<VideoEncode> {
+    let codec = given.codec;
+    let encoder = of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu);
+    let level = of(&encodes.parallelism, track);
+    let settings = match (given.settings, of(&encodes.encoder_params, track)) {
+        (EncoderSettings::Simple { .. }, Some(_)) => anyhow::bail!(
+            "--encoder-params: track {track} has a quality in its --encode. The line holds the quality and the preset, so the --encode names the codec alone: --encode {track}:{}",
+            codec.probe_name()
+        ),
+        (EncoderSettings::Expert(_), None) => anyhow::bail!(
+            "--encode: track {track} has no quality. A video track takes ID:{codec},QUALITY or ID:{codec},QUALITY,PRESET, or its encoder's parameters with --encoder-params",
+            codec = codec.probe_name()
+        ),
+        (EncoderSettings::Expert(_), Some(line)) => {
+            anyhow::ensure!(
+                level.is_none(),
+                "--parallelism: track {track} has --encoder-params, whose line holds every parameter of the encoder"
+            );
+            let parameters = match table_of(codec, encoder) {
+                Some(table) => read_line(table, &line)
+                    .map_err(|error| anyhow::anyhow!("--encoder-params: track {track}: {error}"))?,
+                // validate refuses an encoder without the codec
+                None => EncoderParameters::default(),
+            };
+
+            EncoderSettings::Expert(parameters)
+        }
+        (mut settings @ EncoderSettings::Simple { .. }, None) => {
+            let preset = settings.preset();
+            settings.set_preset(preset.or_else(|| encoder.default_preset(codec)));
+            settings.set_parallelism(level);
+
+            settings
+        }
+    };
+
+    Ok(VideoEncode {
+        encoder,
+        settings,
+        crop,
+        scale: of(&encodes.scale, track),
+        fel: of(&encodes.fel, track),
+        ..given
+    })
 }
 
 /// The target `named` asks of `track`. `probed` is the track as the probe

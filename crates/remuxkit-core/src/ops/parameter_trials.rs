@@ -20,6 +20,35 @@ pub struct TriedTrack {
     pub trial: ParameterTrial,
 }
 
+impl TriedTrack {
+    /// The error of a job whose trial of the track was refused. `None` for
+    /// a trial that passed
+    pub fn refusal(&self) -> Option<JobError> {
+        match &self.trial {
+            ParameterTrial::Refused { reasons } => Some(JobError::ParameterTrial {
+                track: self.track,
+                encoder: self.encoder,
+                reasons: reasons.clone(),
+            }),
+            ParameterTrial::Passed { .. } => None,
+        }
+    }
+
+    /// What the encoder said of the parameters as it took them, a line
+    /// for each: `x265 on video #0: --rd-refine disabled, requires RD
+    /// level > 4 and adaptive quant`. Empty for a trial that was refused
+    pub fn notes(&self) -> Vec<String> {
+        let ParameterTrial::Passed { notes } = &self.trial else {
+            return Vec::new();
+        };
+        let TriedTrack { track, encoder, .. } = self;
+
+        (notes.iter())
+            .map(|note| format!("{encoder} on video #{track}: {note}"))
+            .collect()
+    }
+}
+
 /// Each encode of `spec` whose parameters a line gives, as the job runs
 /// it. `context` holds the probe of each source. A track that is kept and
 /// extracted is encoded once

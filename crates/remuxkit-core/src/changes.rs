@@ -563,8 +563,7 @@ impl TransformChange {
                     |line, encoder| line.joiner(" · ").quiet(encoder),
                 )
                 .joiner(" · ")
-                // TODO: an expert setting's line in place of `custom`
-                .quiet(quality_label(to))
+                .quiet(settings_label(to))
                 .maybe(to.settings.preset(), |line, preset| {
                     line.joiner(" · ").quiet(preset_label(preset))
                 })
@@ -682,6 +681,16 @@ pub fn cm(dm_version: u8) -> String {
         _ => "v2.9",
     }
     .to_owned()
+}
+
+/// An encode's settings as its change line names them: the quality of a
+/// simple setting, such as `crf 18`, and the line of an expert one
+fn settings_label(encode: &VideoEncode) -> String {
+    match encode.expert_line() {
+        Some(line) if line.is_empty() => "no parameters".to_owned(),
+        Some(line) => line,
+        None => quality_label(encode),
+    }
 }
 
 /// A preset as a change line names it: `slow`, `preset 6`, `p7`
@@ -1222,8 +1231,8 @@ mod tests {
     use crate::probe::{HdrFormat, HdrMetadataFile, RpuInfo, Track};
     use crate::spec::{
         ActiveArea, AttachmentSelection, ChapterPlan, ChapterRow, CmVersion, DolbyVision, DvTarget,
-        EncoderParameters, EncoderSettings, Hdr10Plus, PeakSource, RpuSource, SubtitleIntents,
-        TrackSync, TrackTransform, VideoEncoder, VideoIntents,
+        EncoderSettings, Hdr10Plus, PeakSource, RpuSource, SubtitleIntents, TrackSync,
+        TrackTransform, VideoEncoder, VideoIntents,
     };
     use crate::testing::{
         as_av1_track, attachment, audio, hdr10, info, matroska_info, numbered_chapters,
@@ -2336,6 +2345,7 @@ mod tests {
     #[test]
     fn a_video_encode_line_names_its_encoder_quality_preset_and_the_sizes_it_makes() {
         use crate::spec::{NvencPreset, PictureCrop, ScaleToFit, VideoCodec, X265Preset};
+        use crate::testing::expert_encode;
         let mut probe = info(vec![hdr10(0)]);
         probe.container.format = Some("matroska,webm".to_owned());
         let Track::Video(video) = &mut probe.tracks[0] else {
@@ -2455,14 +2465,17 @@ mod tests {
             "video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1608 · 1920×804"
         );
 
-        // an expert setting has no quality and no preset to name
-        let expert = VideoEncode {
-            settings: EncoderSettings::Expert(EncoderParameters::default()),
-            ..x265.clone()
-        };
+        // an expert setting's line stands for the quality and the preset
+        let line = [("preset", "slower"), ("crf", "17"), ("sao", "0")];
+        let expert = expert_encode(&x265, &line);
         assert_eq!(
             lines(encoded(&expert))[0].to_string(),
-            "video #0 encode: hevc → hevc · custom"
+            "video #0 encode: hevc → hevc · --preset slower --crf 17 --no-sao"
+        );
+        let at_the_defaults = expert_encode(&x265, &[]);
+        assert_eq!(
+            lines(encoded(&at_the_defaults))[0].to_string(),
+            "video #0 encode: hevc → hevc · no parameters"
         );
 
         // an HDR10+ intent keeps its own line, after the encode's

@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
-use super::table::{EntryState, NamedValue, ParameterTable, Reach, TableEntry, ValueKind};
-use crate::backends::ffmpeg::Platform;
+use super::table::{NamedValue, ParameterTable, Reach, TableEntry, ValueKind};
 use crate::spec::{EncoderParameters, VideoCodec};
 
 /// How alike a name must be to a name of the table to be offered in its
@@ -66,22 +65,7 @@ fn entry_problem(
     entry: &TableEntry,
     value: &str,
 ) -> Option<ParameterProblem> {
-    if !entry.is_on_this_platform() {
-        let names = (entry.platforms.iter().flatten()).map(|platform| match platform {
-            Platform::Windows => "Windows",
-            Platform::Linux => "Linux",
-            Platform::MacOs => "macOS",
-        });
-        let reason = format!(
-            "ffmpeg has it on {} only",
-            names.collect::<Vec<_>>().join(" and ")
-        );
-        return Some(ParameterProblem::Closed { reason });
-    }
-
-    let settable = matches!(entry.state, EntryState::Open | EntryState::FilledIn);
-    if !settable {
-        let reason = entry.reason.clone().unwrap_or_default();
+    if let Some(reason) = entry.closed_because() {
         return Some(ParameterProblem::Closed { reason });
     }
 
@@ -313,6 +297,7 @@ impl ValueKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::ffmpeg::Platform;
     use crate::spec::Parameter;
 
     fn table() -> ParameterTable {
