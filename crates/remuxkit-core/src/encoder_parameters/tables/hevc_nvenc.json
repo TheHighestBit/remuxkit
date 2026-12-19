@@ -802,8 +802,7 @@
       },
       "default": "any",
       "state": "owned",
-      "description": "Which GPU encodes, counted from 0.",
-      "reason": "remuxkit picks the device that encodes"
+      "description": "Which GPU encodes, counted from 0."
     },
     {
       "name": "rgb_mode",
@@ -860,8 +859,7 @@
       },
       "default": "main",
       "state": "owned",
-      "description": "The HEVC profile the stream is written in.",
-      "reason": "remuxkit sets the profile from the picture's bit depth"
+      "description": "The HEVC profile the stream is written in."
     },
     {
       "name": "level",
@@ -987,8 +985,7 @@
       },
       "default": "false",
       "state": "owned",
-      "description": "Codes 8-bit frames as a 10-bit stream.",
-      "reason": "remuxkit keeps the source's bit depth"
+      "description": "Codes 8-bit frames as a 10-bit stream."
     },
     {
       "name": "extra_sei",
@@ -1032,8 +1029,7 @@
       },
       "default": "true",
       "state": "owned",
-      "description": "Copies the SMPTE time code the frames carry into the stream.",
-      "reason": "a time code SEI stops remuxkit from writing the colour into the stream"
+      "description": "Copies the SMPTE time code the frames carry into the stream."
     },
     {
       "name": "aud",
@@ -1105,8 +1101,7 @@
       },
       "default": "0/1",
       "state": "owned",
-      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
-      "reason": "remuxkit keeps the picture's own pixel shape"
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states."
     },
     {
       "name": "color_primaries",
@@ -1180,8 +1175,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The colour primaries the stream declares.",
-      "reason": "the encoder takes the colour primaries from the source's frames"
+      "description": "The colour primaries the stream declares."
     },
     {
       "name": "color_trc",
@@ -1307,8 +1301,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The transfer characteristics the stream declares.",
-      "reason": "the encoder takes the transfer characteristics from the source's frames"
+      "description": "The transfer characteristics the stream declares."
     },
     {
       "name": "colorspace",
@@ -1406,8 +1399,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's matrix coefficients"
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "color_range",
@@ -1453,8 +1445,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's range"
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "chroma_sample_location",
@@ -1500,8 +1491,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Where the chroma samples sit, as the stream declares it.",
-      "reason": "remuxkit sets the chroma siting from the source"
+      "description": "Where the chroma samples sit, as the stream declares it."
     }
   ]
 }

@@ -255,8 +255,7 @@
       },
       "default": "false",
       "state": "owned",
-      "description": "Whether the system may use Apple's software encoder where the hardware one is busy or cannot take the picture.",
-      "reason": "remuxkit refuses Apple's software encoder"
+      "description": "Whether the system may use Apple's software encoder where the hardware one is busy or cannot take the picture."
     },
     {
       "name": "require_sw",
@@ -267,8 +266,7 @@
       },
       "default": "false",
       "state": "owned",
-      "description": "Makes the encode run on Apple's software encoder, with the hardware one turned off.",
-      "reason": "remuxkit refuses Apple's software encoder"
+      "description": "Makes the encode run on Apple's software encoder, with the hardware one turned off."
     },
     {
       "name": "profile",
@@ -300,8 +298,7 @@
       "default": "-99",
       "default_says": "Main 10 for 10-bit frames, the encoder's choice for 8-bit",
       "state": "owned",
-      "description": "The HEVC profile the stream is written in.",
-      "reason": "remuxkit sets the profile from the picture's bit depth"
+      "description": "The HEVC profile the stream is written in."
     },
     {
       "name": "frames_before",
@@ -335,8 +332,7 @@
       },
       "default": "0/1",
       "state": "owned",
-      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
-      "reason": "remuxkit keeps the picture's own pixel shape"
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states."
     },
     {
       "name": "color_primaries",
@@ -410,8 +406,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The colour primaries the stream declares.",
-      "reason": "the encoder takes the colour primaries from the source's frames"
+      "description": "The colour primaries the stream declares."
     },
     {
       "name": "color_trc",
@@ -537,8 +532,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The transfer characteristics the stream declares.",
-      "reason": "the encoder takes the transfer characteristics from the source's frames"
+      "description": "The transfer characteristics the stream declares."
     },
     {
       "name": "colorspace",
@@ -636,8 +630,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's matrix coefficients"
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "color_range",
@@ -683,8 +676,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's range"
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "chroma_sample_location",
@@ -730,8 +722,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Where the chroma samples sit, as the stream declares it.",
-      "reason": "remuxkit sets the chroma siting from the source"
+      "description": "Where the chroma samples sit, as the stream declares it."
     }
   ]
 }

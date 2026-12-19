@@ -98,8 +98,9 @@ pub struct TableEntry {
     pub state: EntryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Why a line cannot set the parameter, or when remuxkit sets it. An
-    /// open entry has none
+    /// Why a line cannot set a refused or an absent parameter, or when
+    /// remuxkit fills one in. An open entry has none. An owned entry has
+    /// none either: every owned parameter gives `OWNED_BECAUSE`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -134,11 +135,19 @@ impl TableEntry {
             return Some(format!("ffmpeg has it on {} only", names.join(" and ")));
         }
 
-        let settable = matches!(self.state, EntryState::Open | EntryState::FilledIn);
-
-        (!settable).then(|| self.reason.clone().unwrap_or_default())
+        match self.state {
+            EntryState::Open | EntryState::FilledIn => None,
+            EntryState::Owned => Some(OWNED_BECAUSE.to_owned()),
+            EntryState::Refused | EntryState::Absent => {
+                Some(self.reason.clone().unwrap_or_default())
+            }
+        }
     }
 }
+
+/// Why a line cannot set a parameter remuxkit sets from the job. The rest
+/// of the job relies on the value remuxkit gives
+const OWNED_BECAUSE: &str = "remuxkit sets it";
 
 /// What the value of a parameter may be
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -469,14 +478,16 @@ pub(super) mod tests {
         }
     }
 
-    /// Only an entry a line cannot freely set says why
+    /// An open entry has nothing to say, and every owned entry says the
+    /// same
     #[test]
-    fn an_entry_gives_a_reason_unless_it_is_open() {
+    fn an_entry_gives_a_reason_unless_it_is_open_or_owned() {
         for table in every_table() {
             for entry in &table.parameters {
+                let says_why = !matches!(entry.state, EntryState::Open | EntryState::Owned);
                 assert_eq!(
                     entry.reason.is_some(),
-                    entry.state != EntryState::Open,
+                    says_why,
                     "{:?} {:?}: {}",
                     table.codec,
                     table.encoder,

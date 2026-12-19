@@ -284,7 +284,7 @@ mod tests {
                  "default": "40", "off": "0", "type": {"kind": "whole", "min": 0},
                  "description": "How eagerly a new scene starts."},
                 {"name": "size", "group": "stream", "reaches": "library", "state": "owned",
-                 "type": {"kind": "text"}, "reason": "remuxkit keeps the picture's size",
+                 "type": {"kind": "text"},
                  "description": "The picture's width and height."}
             ]
         }"#;
@@ -324,7 +324,7 @@ Frame types:
 Stream:
   size · a text
       The picture's width and height.
-      cannot be set: remuxkit keeps the picture's size
+      cannot be set: remuxkit sets it
 ";
         assert_eq!(listed(None, 72), expected);
     }

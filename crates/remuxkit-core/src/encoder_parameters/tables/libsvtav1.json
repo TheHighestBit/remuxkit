@@ -1465,8 +1465,7 @@
       },
       "default": "0",
       "state": "owned",
-      "description": "Reference scaling: frames are coded, and come out of the decoder, at a smaller size than the picture's.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "Reference scaling: frames are coded, and come out of the decoder, at a smaller size than the picture's."
     },
     {
       "name": "resize-denom",
@@ -1479,8 +1478,7 @@
       },
       "default": "8",
       "state": "owned",
-      "description": "The scale of `resize-mode` 1: frames are coded at 8 divided by this number of the picture's size.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The scale of `resize-mode` 1: frames are coded at 8 divided by this number of the picture's size."
     },
     {
       "name": "resize-kf-denom",
@@ -1493,8 +1491,7 @@
       },
       "default": "8",
       "state": "owned",
-      "description": "The keyframe scale of `resize-mode` 1: keyframes are coded at 8 divided by this number of the picture's size.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The keyframe scale of `resize-mode` 1: keyframes are coded at 8 divided by this number of the picture's size."
     },
     {
       "name": "frame-resz-events",
@@ -1505,8 +1502,7 @@
       },
       "example": "5,10,15",
       "state": "owned",
-      "description": "The frame numbers, counted from 0, where `resize-mode` 4 changes the coded size.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The frame numbers, counted from 0, where `resize-mode` 4 changes the coded size."
     },
     {
       "name": "frame-resz-kf-denoms",
@@ -1517,8 +1513,7 @@
       },
       "example": "8,10,12",
       "state": "owned",
-      "description": "The keyframe scale of each `frame-resz-events` frame, each from 8 to 16.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The keyframe scale of each `frame-resz-events` frame, each from 8 to 16."
     },
     {
       "name": "frame-resz-denoms",
@@ -1529,8 +1524,7 @@
       },
       "example": "16,14,12",
       "state": "owned",
-      "description": "The scale of each `frame-resz-events` frame, each from 8 to 16.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The scale of each `frame-resz-events` frame, each from 8 to 16."
     },
     {
       "name": "tune",
@@ -2147,8 +2141,7 @@
       "default": "0",
       "default_says": "the picture's width",
       "state": "owned",
-      "description": "The largest frame width the sequence header declares, in place of the picture's own. A number below the picture's width stops the encoder from opening.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The largest frame width the sequence header declares, in place of the picture's own. A number below the picture's width stops the encoder from opening."
     },
     {
       "name": "forced-max-frame-height",
@@ -2162,8 +2155,7 @@
       "default": "0",
       "default_says": "the picture's height",
       "state": "owned",
-      "description": "The largest frame height the sequence header declares, in place of the picture's own. A number below the picture's height stops the encoder from opening.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "The largest frame height the sequence header declares, in place of the picture's own. A number below the picture's height stops the encoder from opening."
     },
     {
       "name": "avif",
@@ -2186,8 +2178,7 @@
         "kind": "text"
       },
       "state": "owned",
-      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
-      "reason": "remuxkit keeps the picture's own pixel shape"
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states."
     },
     {
       "name": "color-primaries",
@@ -2245,8 +2236,7 @@
       "default": "auto",
       "default_says": "the source's",
       "state": "owned",
-      "description": "The colour primaries the stream declares.",
-      "reason": "remuxkit keeps the source's colour primaries"
+      "description": "The colour primaries the stream declares."
     },
     {
       "name": "transfer-characteristics",
@@ -2324,8 +2314,7 @@
       "default": "auto",
       "default_says": "the source's",
       "state": "owned",
-      "description": "The transfer characteristics the stream declares.",
-      "reason": "remuxkit keeps the source's transfer characteristics"
+      "description": "The transfer characteristics the stream declares."
     },
     {
       "name": "matrix-coefficients",
@@ -2391,8 +2380,7 @@
       "default": "auto",
       "default_says": "the source's",
       "state": "owned",
-      "description": "The matrix coefficients the stream declares.",
-      "reason": "remuxkit keeps the source's matrix coefficients"
+      "description": "The matrix coefficients the stream declares."
     },
     {
       "name": "color-range",
@@ -2414,8 +2402,7 @@
       "default": "auto",
       "default_says": "the source's",
       "state": "owned",
-      "description": "Whether the stream declares full or studio range.",
-      "reason": "remuxkit keeps the source's range"
+      "description": "Whether the stream declares full or studio range."
     },
     {
       "name": "chroma-sample-position",
@@ -2449,8 +2436,7 @@
       "default": "auto",
       "default_says": "the source's",
       "state": "owned",
-      "description": "Where the chroma samples sit, as the stream declares it.",
-      "reason": "remuxkit sets the chroma siting from the source"
+      "description": "Where the chroma samples sit, as the stream declares it."
     },
     {
       "name": "mastering-display",
@@ -2463,8 +2449,7 @@
       "default_says": "the source's, where it has one",
       "example": "G(0.2649,0.6900)B(0.1500,0.0600)R(0.6800,0.3200)WP(0.3127,0.3290)L(1000.0,1)",
       "state": "owned",
-      "description": "The mastering display's primaries, white point and light range. The stream carries them as static HDR10 values.",
-      "reason": "remuxkit writes the source's mastering display"
+      "description": "The mastering display's primaries, white point and light range. The stream carries them as static HDR10 values."
     },
     {
       "name": "content-light",
@@ -2477,8 +2462,7 @@
       "default_says": "the source's, where it has one",
       "example": "1000,400",
       "state": "owned",
-      "description": "The content light level: the brightest pixel and the brightest frame average, in nits. The stream carries them as static HDR10 values.",
-      "reason": "remuxkit writes the source's light level"
+      "description": "The content light level: the brightest pixel and the brightest frame average, in nits. The stream carries them as static HDR10 values."
     },
     {
       "name": "dolbyvision",
@@ -2489,8 +2473,7 @@
       },
       "default": "auto",
       "state": "owned",
-      "description": "Whether ffmpeg writes the frames' Dolby Vision RPUs into the stream.",
-      "reason": "remuxkit carries the source's Dolby Vision"
+      "description": "Whether ffmpeg writes the frames' Dolby Vision RPUs into the stream."
     },
     {
       "name": "color_primaries",
@@ -2564,8 +2547,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The colour primaries the stream declares.",
-      "reason": "the encoder takes the colour primaries from the source's frames"
+      "description": "The colour primaries the stream declares."
     },
     {
       "name": "color_trc",
@@ -2691,8 +2673,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The transfer characteristics the stream declares.",
-      "reason": "the encoder takes the transfer characteristics from the source's frames"
+      "description": "The transfer characteristics the stream declares."
     },
     {
       "name": "colorspace",
@@ -2790,8 +2771,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's matrix coefficients"
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "color_range",
@@ -2837,8 +2817,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's range"
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "chroma_sample_location",
@@ -2884,8 +2863,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Where the chroma samples sit, as the stream declares it.",
-      "reason": "remuxkit sets the chroma siting from the source"
+      "description": "Where the chroma samples sit, as the stream declares it."
     },
     {
       "name": "w",
@@ -2901,8 +2879,7 @@
       "default": "auto",
       "default_says": "the picture's width",
       "state": "owned",
-      "description": "The width of the pictures the encoder takes.",
-      "reason": "ffmpeg's wrapper sets the width from the picture"
+      "description": "The width of the pictures the encoder takes."
     },
     {
       "name": "h",
@@ -2918,8 +2895,7 @@
       "default": "auto",
       "default_says": "the picture's height",
       "state": "owned",
-      "description": "The height of the pictures the encoder takes.",
-      "reason": "ffmpeg's wrapper sets the height from the picture"
+      "description": "The height of the pictures the encoder takes."
     },
     {
       "name": "input-depth",
@@ -2939,8 +2915,7 @@
       "default": "auto",
       "default_says": "the picture's bit depth",
       "state": "owned",
-      "description": "The bit depth of the pictures and of the stream.",
-      "reason": "ffmpeg's wrapper sets the bit depth from the picture"
+      "description": "The bit depth of the pictures and of the stream."
     },
     {
       "name": "color-format",
@@ -2974,8 +2949,7 @@
       "default": "auto",
       "default_says": "the picture's chroma format",
       "state": "owned",
-      "description": "The chroma format of the pictures and of the stream.",
-      "reason": "ffmpeg's wrapper sets the chroma format from the picture"
+      "description": "The chroma format of the pictures and of the stream."
     },
     {
       "name": "fps-num",
@@ -2988,8 +2962,7 @@
       "default": "auto",
       "default_says": "the job's frame rate",
       "state": "owned",
-      "description": "The numerator of the frame rate.",
-      "reason": "remuxkit sets the frame rate from the job"
+      "description": "The numerator of the frame rate."
     },
     {
       "name": "fps-denom",
@@ -3002,8 +2975,7 @@
       "default": "auto",
       "default_says": "the job's frame rate",
       "state": "owned",
-      "description": "The denominator of the frame rate.",
-      "reason": "remuxkit sets the frame rate from the job"
+      "description": "The denominator of the frame rate."
     },
     {
       "name": "pass",
@@ -3039,8 +3011,7 @@
         "kind": "text"
       },
       "state": "owned",
-      "description": "A colon-separated list of the library's parameters, as names and values.",
-      "reason": "remuxkit hands the library its parameters through this option"
+      "description": "A colon-separated list of the library's parameters, as names and values."
     }
   ]
 }

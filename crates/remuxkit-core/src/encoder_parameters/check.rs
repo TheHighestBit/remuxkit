@@ -332,7 +332,7 @@ mod tests {
                 {"name": "level", "reaches": "ffmpeg", "state": "filled_in",
                  "type": {"kind": "whole", "min": 0, "max": 9}, "reason": "filled"},
                 {"name": "profile", "reaches": "ffmpeg", "state": "owned",
-                 "type": {"kind": "whole"}, "reason": "the depth decides it"},
+                 "type": {"kind": "whole"}},
                 {"name": "stats", "reaches": "ffmpeg", "state": "refused",
                  "type": {"kind": "text"}, "reason": "it writes a file"},
                 {"name": "views", "reaches": "ffmpeg", "state": "absent",
@@ -491,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owned_a_refused_and_an_absent_parameter_give_the_tables_reason() {
+    fn an_owned_parameter_is_remuxkits_and_a_refused_or_absent_one_gives_the_tables_reason() {
         let closed = |name: &str, reason: &str| {
             let reason = reason.to_owned();
 
@@ -499,7 +499,7 @@ mod tests {
         };
         let found = problems(&[("profile", "1"), ("stats", "a.log"), ("views", "")]);
         let expected = [
-            closed("profile", "the depth decides it"),
+            closed("profile", "remuxkit sets it"),
             closed("stats", "it writes a file"),
             closed("views", "this build has none"),
         ];

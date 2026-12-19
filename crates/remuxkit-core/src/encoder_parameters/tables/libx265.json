@@ -2512,8 +2512,7 @@
       },
       "default": "0",
       "state": "owned",
-      "description": "Holds the encode to the Ultra HD Blu-ray format: level 5.1, high tier, closed groups of pictures and square pixels, among others. Where the picture or the colour does not fit, x265 turns it off. It is highly experimental.",
-      "reason": "remuxkit keeps the source's pixel shape and chroma siting"
+      "description": "Holds the encode to the Ultra HD Blu-ray format: level 5.1, high tier, closed groups of pictures and square pixels, among others. Where the picture or the colour does not fit, x265 turns it off. It is highly experimental."
     },
     {
       "name": "info",
@@ -2768,8 +2767,7 @@
       },
       "example": "0,140,0,140",
       "state": "owned",
-      "description": "A margin a decoder may crop away before display, such as black bars: offsets in pixels from the left, top, right and bottom. The coded picture keeps its size.",
-      "reason": "remuxkit keeps the picture's size"
+      "description": "A margin a decoder may crop away before display, such as black bars: offsets in pixels from the left, top, right and bottom. The coded picture keeps its size."
     },
     {
       "name": "sar",
@@ -2782,8 +2780,7 @@
       "default_says": "the source's pixel shape",
       "example": "4:3",
       "state": "owned",
-      "description": "The pixel shape the stream states, as width to height or as a number from HEVC's list.",
-      "reason": "remuxkit keeps the picture's own pixel shape"
+      "description": "The pixel shape the stream states, as width to height or as a number from HEVC's list."
     },
     {
       "name": "aspect",
@@ -2795,8 +2792,7 @@
       },
       "default": "0/1",
       "state": "owned",
-      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states.",
-      "reason": "remuxkit keeps the picture's own pixel shape"
+      "description": "The picture's display aspect ratio, from which ffmpeg works out the pixel shape the stream states."
     },
     {
       "name": "udu_sei",
@@ -2829,8 +2825,7 @@
       },
       "default": "1",
       "state": "owned",
-      "description": "Writes the video, sequence and picture parameter sets again before every keyframe.",
-      "reason": "remuxkit keeps the parameter sets in the bare stream"
+      "description": "Writes the video, sequence and picture parameter sets again before every keyframe."
     },
     {
       "name": "annexb",
@@ -2841,8 +2836,7 @@
       },
       "default": "1",
       "state": "owned",
-      "description": "Puts a start code before each NAL unit. Turned off, each unit is led by its length.",
-      "reason": "remuxkit reads the bare stream by its start codes"
+      "description": "Puts a start code before each NAL unit. Turned off, each unit is led by its length."
     },
     {
       "name": "vui-timing-info",
@@ -2853,8 +2847,7 @@
       },
       "default": "1",
       "state": "owned",
-      "description": "Writes the frame rate into the stream's video usability information.",
-      "reason": "remuxkit reads the frame rate from the bare stream"
+      "description": "Writes the frame rate into the stream's video usability information."
     },
     {
       "name": "x265-params",
@@ -2864,8 +2857,7 @@
         "kind": "text"
       },
       "state": "owned",
-      "description": "x265's parameters, as one list of names and values.",
-      "reason": "remuxkit hands the library its parameters through this option"
+      "description": "x265's parameters, as one list of names and values."
     },
     {
       "name": "dolbyvision",
@@ -2876,8 +2868,7 @@
       },
       "default": "auto",
       "state": "owned",
-      "description": "Writes Dolby Vision RPUs from the frames' metadata into the stream.",
-      "reason": "remuxkit carries the source's Dolby Vision"
+      "description": "Writes Dolby Vision RPUs from the frames' metadata into the stream."
     },
     {
       "name": "dolby-vision-profile",
@@ -2910,8 +2901,7 @@
       },
       "default": "0",
       "state": "owned",
-      "description": "The Dolby Vision profile the stream is made for.",
-      "reason": "remuxkit carries the source's Dolby Vision"
+      "description": "The Dolby Vision profile the stream is made for."
     },
     {
       "name": "film-grain",
@@ -2969,8 +2959,7 @@
       },
       "example": "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
       "state": "owned",
-      "description": "The mastering display's primaries, white point and luminance, written in an SEI.",
-      "reason": "remuxkit writes the source's mastering display"
+      "description": "The mastering display's primaries, white point and luminance, written in an SEI."
     },
     {
       "name": "max-cll",
@@ -2981,8 +2970,7 @@
       },
       "example": "1000,400",
       "state": "owned",
-      "description": "The content's highest and highest frame-average light levels, written in an SEI.",
-      "reason": "remuxkit writes the source's light level"
+      "description": "The content's highest and highest frame-average light levels, written in an SEI."
     },
     {
       "name": "cll",
@@ -3004,8 +2992,7 @@
       },
       "default": "0",
       "state": "owned",
-      "description": "Writes the HDR10 SEI messages even when their values are zero. It turns on by itself when `master-display` or `max-cll` is given.",
-      "reason": "remuxkit writes the source's static HDR10 values"
+      "description": "Writes the HDR10 SEI messages even when their values are zero. It turns on by itself when `master-display` or `max-cll` is given."
     },
     {
       "name": "hdr",
@@ -3016,8 +3003,7 @@
       },
       "default": "0",
       "state": "owned",
-      "description": "An older name for `hdr10`.",
-      "reason": "remuxkit writes the source's static HDR10 values"
+      "description": "An older name for `hdr10`."
     },
     {
       "name": "colorprim",
@@ -3075,8 +3061,7 @@
       "default": "auto",
       "default_says": "the frames' primaries",
       "state": "owned",
-      "description": "The colour primaries the stream declares.",
-      "reason": "remuxkit keeps the source's colour primaries"
+      "description": "The colour primaries the stream declares."
     },
     {
       "name": "transfer",
@@ -3158,8 +3143,7 @@
       "default": "auto",
       "default_says": "the frames' transfer characteristics",
       "state": "owned",
-      "description": "The transfer characteristics the stream declares.",
-      "reason": "remuxkit keeps the source's transfer characteristics"
+      "description": "The transfer characteristics the stream declares."
     },
     {
       "name": "colormatrix",
@@ -3233,8 +3217,7 @@
       "default": "auto",
       "default_says": "the frames' matrix coefficients",
       "state": "owned",
-      "description": "The matrix coefficients the stream declares.",
-      "reason": "remuxkit keeps the source's matrix coefficients"
+      "description": "The matrix coefficients the stream declares."
     },
     {
       "name": "range",
@@ -3256,8 +3239,7 @@
       "default": "auto",
       "default_says": "the frames' range",
       "state": "owned",
-      "description": "Whether the stream declares full or limited range.",
-      "reason": "remuxkit keeps the source's range"
+      "description": "Whether the stream declares full or limited range."
     },
     {
       "name": "chromaloc",
@@ -3271,8 +3253,7 @@
       "default": "auto",
       "default_says": "the source's chroma siting",
       "state": "owned",
-      "description": "Where the chroma samples sit, as the stream declares it.",
-      "reason": "remuxkit sets the chroma siting from the source"
+      "description": "Where the chroma samples sit, as the stream declares it."
     },
     {
       "name": "video-signal-type-preset",
@@ -3283,8 +3264,7 @@
       },
       "example": "BT709_YCC",
       "state": "owned",
-      "description": "A named set of primaries, transfer, matrix, range and chroma siting, with a mastering display after a colon for PQ. It wins over those parameters given one by one.",
-      "reason": "remuxkit keeps the source's colour and mastering display"
+      "description": "A named set of primaries, transfer, matrix, range and chroma siting, with a mastering display after a colon for PQ. It wins over those parameters given one by one."
     },
     {
       "name": "atc-sei",
@@ -3296,8 +3276,7 @@
       "default": "auto",
       "default_says": "18 for an HLG source, else none",
       "state": "owned",
-      "description": "Writes an alternative transfer characteristics SEI with this preferred transfer. HLG needs it.",
-      "reason": "remuxkit keeps the source's transfer characteristics"
+      "description": "Writes an alternative transfer characteristics SEI with this preferred transfer. HLG needs it."
     },
     {
       "name": "dhdr10-info",
@@ -3417,8 +3396,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The colour primaries the stream declares.",
-      "reason": "the encoder takes the colour primaries from the source's frames"
+      "description": "The colour primaries the stream declares."
     },
     {
       "name": "color_trc",
@@ -3544,8 +3522,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The transfer characteristics the stream declares.",
-      "reason": "the encoder takes the transfer characteristics from the source's frames"
+      "description": "The transfer characteristics the stream declares."
     },
     {
       "name": "colorspace",
@@ -3643,8 +3620,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's matrix coefficients"
+      "description": "The matrix coefficients the stream declares. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "color_range",
@@ -3690,8 +3666,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first.",
-      "reason": "remuxkit keeps the source's range"
+      "description": "Whether the stream declares full or limited range. A value other than the frames' makes ffmpeg convert the picture to it first."
     },
     {
       "name": "chroma_sample_location",
@@ -3737,8 +3712,7 @@
       },
       "default": "unknown",
       "state": "owned",
-      "description": "Where the chroma samples sit, as the stream declares it.",
-      "reason": "remuxkit sets the chroma siting from the source"
+      "description": "Where the chroma samples sit, as the stream declares it."
     },
     {
       "name": "input-res",
@@ -3751,8 +3725,7 @@
       "default_says": "the picture's size",
       "example": "1920x1080",
       "state": "owned",
-      "description": "The picture's width and height.",
-      "reason": "remuxkit gives the encoder the picture's size"
+      "description": "The picture's width and height."
     },
     {
       "name": "fps",
@@ -3765,8 +3738,7 @@
       "default_says": "the source's frame rate",
       "example": "24000/1001",
       "state": "owned",
-      "description": "The frame rate, as a fraction or a number.",
-      "reason": "remuxkit gives the encoder the source's frame rate"
+      "description": "The frame rate, as a fraction or a number."
     },
     {
       "name": "input-csp",
@@ -3805,8 +3777,7 @@
       "default": "auto",
       "default_says": "the frames' chroma format",
       "state": "owned",
-      "description": "The chroma format of the input and of the stream.",
-      "reason": "remuxkit gives the encoder the picture's chroma format"
+      "description": "The chroma format of the input and of the stream."
     },
     {
       "name": "interlace",
@@ -4358,8 +4329,7 @@
       "default": "auto",
       "default_says": "follows ffmpeg's own log level",
       "state": "owned",
-      "description": "How much x265 writes to the log.",
-      "reason": "remuxkit reads x265's own log lines"
+      "description": "How much x265 writes to the log."
     },
     {
       "name": "psnr",
