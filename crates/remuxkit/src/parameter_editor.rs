@@ -328,6 +328,11 @@ impl Page {
         }
     }
 
+    /// Whether the page shows the field of the name to save the line under
+    pub fn asks_for_a_name(&self) -> bool {
+        matches!(self.asked, Some(Asked::Name(_)))
+    }
+
     /// The stop the focus goes to from the stop `held`, now that the page
     /// asks whether to save over a set. Enter in the field of the name
     /// asked, and the focus goes to the button that takes the question

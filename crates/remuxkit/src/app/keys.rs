@@ -183,6 +183,12 @@ fn stop_key(key: &Key, modifiers: Modifiers) -> bool {
         )
 }
 
+/// Asks for the window's stops, to give the focus to the field of a saved
+/// set's name (`App::on_enter_set_name`)
+pub(super) fn enter_set_name() -> Task<Message> {
+    operate(stops()).map(Message::EnterSetName)
+}
+
 impl App {
     /// A key the window got. `captured` is set when a widget took it, as
     /// a stop takes Enter and a field its typing
@@ -432,7 +438,11 @@ impl App {
         if let Some(Page::Parameters(page)) = &mut self.page
             && let Some(left) = page.leave_sets()
         {
-            return left.map(Message::ParameterEditor);
+            let left = left.map(Message::ParameterEditor);
+            // the field of the name took the typing
+            let to_the_name = page.asks_for_a_name().then(enter_set_name);
+
+            return Task::batch([left].into_iter().chain(to_the_name));
         }
 
         // the next takes back a search
@@ -606,6 +616,19 @@ impl App {
                 .chain(operation::select_all(parameter_editor::SEARCH)),
             None => Task::none(),
         }
+    }
+
+    /// A question whether to save over a set gave way to the field of the
+    /// set's name, which took the typing. The focus goes to that field,
+    /// and shows as it did. A button that kept the focus would take Enter
+    /// and Space along with the field
+    pub(super) fn on_enter_set_name(&mut self, walk: StopWalk) -> Task<Message> {
+        let field = (walk.stops.iter()).find(|s| s.id == parameter_editor::SET_NAME);
+        if let Some(field) = field {
+            self.focus = Focus::on(field, self.focus.seen);
+        }
+
+        Task::none()
     }
 
     /// PROCESSING opened from the keys. The focus goes to its first

@@ -1,6 +1,7 @@
 use iced::Task;
 use remuxkit_core::spec::TrackRef;
 
+use super::keys::enter_set_name;
 use super::update::editing;
 use super::{App, Message, Page};
 use crate::files::Probe;
@@ -49,6 +50,7 @@ impl App {
             self.focus.place = self.focus.place.saturating_sub(1);
         }
 
+        let leaves_sets = matches!(message, parameter_editor::Message::LeaveSets);
         // the page names the set, and the store keeps it or lets it go
         let held = &self.saved_sets;
         let stored = match &message {
@@ -71,8 +73,11 @@ impl App {
             self.focus.at = to;
             self.focus.place += 1;
         }
+        // a question taken back gave way to the field of the name, which
+        // took the typing
+        let to_the_name = (leaves_sets && page.asks_for_a_name()).then(enter_set_name);
 
-        Task::batch([shown].into_iter().chain(stored))
+        Task::batch([shown].into_iter().chain(stored).chain(to_the_name))
     }
 
     /// Closes the page of an encode's parameters, and opens PROCESSING of
@@ -1416,6 +1421,41 @@ mod tests {
             (&parameter_editor::LEAVE_SETS, 4),
             "the next Enter takes the question back"
         );
+    }
+
+    #[test]
+    fn the_focus_follows_the_typing_to_the_field_of_a_sets_name() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let drawn = |id, kind, place| DrawnStop {
+            id,
+            area: Area::Workbench,
+            kind,
+            place,
+        };
+        let field = drawn(parameter_editor::SET_NAME, StopKind::Field, 3);
+        let leave = drawn(parameter_editor::LEAVE_SETS, StopKind::Control, 5);
+        let walk = |stops| StopWalk {
+            stops,
+            typing: true,
+        };
+        let focus = |app: &App| (app.focus.at.clone(), app.focus.place, app.focus.seen);
+
+        // a press of the pointer left the focus on the button that took
+        // the question back
+        app.focus = Focus::on(&leave, Seen::Placed);
+        let _ = app.on_enter_set_name(walk(vec![field.clone(), leave.clone()]));
+        assert_eq!(focus(&app), (parameter_editor::SET_NAME, 3, Seen::Placed));
+
+        // a focus that hid stays hidden
+        app.focus = Focus::table(Seen::Hidden);
+        let _ = app.on_enter_set_name(walk(vec![field, leave.clone()]));
+        assert_eq!(focus(&app), (parameter_editor::SET_NAME, 3, Seen::Hidden));
+
+        // without the field the focus stays
+        app.focus = Focus::on(&leave, Seen::Shown);
+        let _ = app.on_enter_set_name(walk(vec![leave]));
+        assert_eq!(app.focus.at, parameter_editor::LEAVE_SETS);
     }
 
     #[test]

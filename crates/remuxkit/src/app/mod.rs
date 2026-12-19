@@ -219,6 +219,9 @@ pub enum Message {
     /// The keys asked for the field that searches an encoder's parameters,
     /// with the window's stops as drawn
     EnterSearch(StopWalk),
+    /// A question whether to save over a set gave way to the field of the
+    /// set's name, with the window's stops as drawn
+    EnterSetName(StopWalk),
 }
 
 #[derive(Debug, Clone)]
