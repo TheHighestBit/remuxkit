@@ -263,14 +263,8 @@ pub fn view<'a>(page: &'a Page, trial: Option<&LineTrial>, focus: &Focus) -> Ele
         field: &page.line,
         standing: page.line.standing(page.track, trial),
     };
-    let (line, strips) = workbench::line_view(
-        line,
-        subject.encoder.on_gpu(),
-        (Area::Workbench, LINE),
-        focus,
-        Message::Line,
-        None,
-    );
+    let (line, strips) =
+        workbench::line_view(line, (Area::Workbench, LINE), focus, Message::Line, None);
     let line = column![line].extend(strips).spacing(6);
     let top = column![title, container(line).padding([0.0, TITLE_PADDING[1]])].spacing(9);
 

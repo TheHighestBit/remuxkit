@@ -581,12 +581,10 @@ fn mode_bar<'a>(
 /// it, and a warning strip holds each thing said. A spinner stands beside
 /// the name while the
 /// encoder is open with the line. It does not show while the trial waits
-/// for the typing to end. `on_gpu` says whether a GPU encodes, whose line
-/// is ffmpeg's options. The keys reach the field as the stop `stop`.
+/// for the typing to end. The keys reach the field as the stop `stop`.
 /// `beside_name` stands at the end of the name's row
 pub(crate) fn line_view<'a, Message: Clone + 'a>(
     line: ShownLine<'a>,
-    on_gpu: bool,
     stop: (FocusArea, Id),
     focus: &Focus,
     on_action: impl Fn(text_editor::Action) -> Message + 'a,
@@ -609,11 +607,7 @@ pub(crate) fn line_view<'a, Message: Clone + 'a>(
     let pinned = focus.rings(&id);
     let field = focus.editor(area, id, editor);
     let field = widgets::problems_under(field, problems, pinned);
-    let hint = match on_gpu {
-        true => "every parameter the encoder is given · ffmpeg's options: -rc vbr -cq 22",
-        false => "every parameter the encoder is given · the options of its own program: --crf 18",
-    };
-    let name = widgets::hinted(super::control_name("Parameters"), hint);
+    let name = super::control_name("Parameters");
     let trying = matches!(standing, LineStanding::Trying).then(|| widgets::spinner(10.0, true));
     let name = row![name].extend(trying).spacing(6).align_y(Center);
     let name = row![container(name).width(Fill)]
@@ -713,11 +707,9 @@ pub(super) fn view<'a>(
         let editor = widgets::glyph_button(theme::icon::SLIDERS)
             .on_press(Message::OpenParameterEditor(track));
         let editor = focus.control(FocusArea::Right, EDITOR, editor);
-        let editor = widgets::hinted(editor, "every parameter, with what it does");
 
         line_view(
             line,
-            encode.encoder.on_gpu(),
             (FocusArea::Right, LINE),
             focus,
             move |action| Message::EncoderLine(track, action),
