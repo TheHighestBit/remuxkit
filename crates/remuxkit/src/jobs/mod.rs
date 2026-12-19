@@ -164,13 +164,7 @@ pub fn view<'a>(
 
 /// The pane without a job to show
 fn nothing_to_run<'a>() -> Element<'a, Message> {
-    container(
-        text("Nothing to run")
-            .size(theme::text::SMALL)
-            .style(theme::text::dim),
-    )
-    .center(Fill)
-    .into()
+    widgets::nothing_here(theme::icon::PLAY, "Nothing to run", None)
 }
 
 /// The pane until the probe is done
