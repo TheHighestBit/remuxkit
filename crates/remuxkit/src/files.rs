@@ -417,7 +417,18 @@ impl Session {
         self.edits.sync_destination_and_dolby_vision(&self.context);
         self.edits.drop_stale_typed_lines();
         self.plan = plan(&self.edits.spec, &self.context);
-        self.plan.errors.extend(self.edits.unread_line_errors());
+        // the encode of a line that does not read holds the parameters of
+        // the line that read last. What the table has against those is of
+        // text the field no longer holds
+        let unread = self.edits.unread_line_errors();
+        let of_an_unread_line = |error: &SpecError| match error {
+            SpecError::EncoderParameter { track, .. } => (unread.iter()).any(
+                |unread| matches!(unread, SpecError::EncoderLine { track: of, .. } if of == track),
+            ),
+            _ => false,
+        };
+        self.plan.errors.retain(|error| !of_an_unread_line(error));
+        self.plan.errors.extend(unread);
     }
 }
 

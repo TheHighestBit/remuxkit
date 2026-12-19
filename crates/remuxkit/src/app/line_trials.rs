@@ -324,6 +324,37 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_does_not_read_holds_the_job_with_that_reason_alone() {
+        fn held(app: &App, id: FileId) -> Vec<String> {
+            let Probe::Ready(session) = &file(app, id).probe else {
+                unreachable!()
+            };
+
+            (session.plan().errors.iter())
+                .map(ToString::to_string)
+                .collect()
+        }
+
+        let (mut app, id) = app_with_a_line();
+        // x265 has no such parameter
+        type_line(&mut app, "--crf 18 --aq-mod 3");
+        let of_the_name = held(&app, id);
+        assert_eq!(of_the_name.len(), 1, "{of_the_name:?}");
+        assert!(of_the_name[0].contains("\"aq-mod\""), "{of_the_name:?}");
+
+        // the encode keeps the parameters that read last, and the name
+        // among them is no longer in the field
+        type_line(&mut app, "--crf 18 --aq-mode");
+        let unread = held(&app, id);
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert!(unread[0].contains("do not read"), "{unread:?}");
+        assert!(!unread[0].contains("\"aq-mod\""), "{unread:?}");
+
+        type_line(&mut app, "--crf 18 --aq-mode 3");
+        assert_eq!(held(&app, id), [""; 0]);
+    }
+
+    #[test]
     fn a_trial_that_did_not_run_to_its_end_holds_no_job() {
         let (mut app, id) = app_with_a_line();
         let first = turn(&app, id).unwrap();
