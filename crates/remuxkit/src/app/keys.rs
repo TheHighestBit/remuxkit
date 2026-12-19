@@ -37,6 +37,8 @@ enum Shortcut {
     NextFile,
     /// Ctrl+Shift+Tab and Ctrl+PageUp: the file before
     PreviousFile,
+    /// Ctrl+F: the field that searches an encoder's parameters
+    Search,
 }
 
 /// A list of files the keys reach
@@ -91,8 +93,8 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
-/// The shortcut `key` is. Apply and Add files take Cmd on macOS. The file
-/// keys take Ctrl everywhere, since macOS keeps Cmd+Tab for itself
+/// The shortcut `key` is. Apply, Add files and Search take Cmd on macOS.
+/// The file keys take Ctrl everywhere, since macOS keeps Cmd+Tab for itself
 fn shortcut_for_key(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
     if modifiers.alt() {
         return None;
@@ -103,6 +105,9 @@ fn shortcut_for_key(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
         Key::Named(Named::Enter) if command && !shift => Some(Shortcut::Apply),
         Key::Character(c) if command && !shift && c.eq_ignore_ascii_case("o") => {
             Some(Shortcut::AddFiles)
+        }
+        Key::Character(c) if command && !shift && c.eq_ignore_ascii_case("f") => {
+            Some(Shortcut::Search)
         }
         Key::Named(Named::Tab) if control && shift => Some(Shortcut::PreviousFile),
         Key::Named(Named::Tab) if control => Some(Shortcut::NextFile),
@@ -590,6 +595,19 @@ impl App {
         }
     }
 
+    /// The keys asked for the field that searches an encoder's
+    /// parameters. The focus goes to it, and what it holds is selected, so
+    /// typing replaces it
+    pub(super) fn on_enter_search(&mut self, walk: StopWalk) -> Task<Message> {
+        let search = (walk.stops.iter()).find(|s| s.id == parameter_editor::SEARCH);
+        match search {
+            Some(search) => self
+                .move_to(search.clone())
+                .chain(operation::select_all(parameter_editor::SEARCH)),
+            None => Task::none(),
+        }
+    }
+
     /// PROCESSING opened from the keys. The focus goes to its first
     /// control after `back`
     pub(super) fn on_enter_processing(&mut self, walk: StopWalk) -> Task<Message> {
@@ -688,6 +706,11 @@ impl App {
                 Some(_) | None => Task::none(),
             },
             Shortcut::AddFiles => self.handle(Message::AddFiles),
+            // only the page of an encode's parameters has the field
+            Shortcut::Search => match self.page {
+                Some(Page::Parameters(_)) => operate(stops()).map(Message::EnterSearch),
+                _ => Task::none(),
+            },
             Shortcut::NextFile | Shortcut::PreviousFile => {
                 let files: Vec<FileId> = self.files.iter().map(|f| f.id).collect();
                 let n = files.len();
@@ -1037,6 +1060,26 @@ mod tests {
         let entry = workbench::Message::Language(track, workbench::Entry::bare("fr"));
         let _ = app.update(Message::Workbench(entry));
         assert_eq!(at(&app), (TABLE, Seen::Shown));
+    }
+
+    #[test]
+    fn command_f_is_the_search_of_an_encoders_parameters() {
+        // the command key is Cmd on macOS and Ctrl elsewhere
+        let f = Key::Character("f".into());
+        assert_eq!(
+            shortcut_for_key(&f, Modifiers::COMMAND),
+            Some(Shortcut::Search)
+        );
+        assert_eq!(
+            shortcut_for_key(&Key::Character("F".into()), Modifiers::COMMAND),
+            Some(Shortcut::Search),
+            "with caps lock on"
+        );
+        assert_eq!(shortcut_for_key(&f, Modifiers::empty()), None);
+        assert_eq!(
+            shortcut_for_key(&f, Modifiers::COMMAND | Modifiers::SHIFT),
+            None
+        );
     }
 
     #[test]

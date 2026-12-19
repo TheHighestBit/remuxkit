@@ -1110,7 +1110,7 @@ mod tests {
             kind,
             place,
         };
-        let search = iced::widget::Id::new("search");
+        let search = parameter_editor::SEARCH;
 
         StopWalk {
             stops: vec![
@@ -1228,6 +1228,18 @@ mod tests {
         // Tab stops at the list
         press(&mut app, Named::Tab);
         assert_eq!(app.focus.at, parameter_editor::GROUPS);
+    }
+
+    #[test]
+    fn the_keys_that_ask_for_the_search_get_its_field() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        focus_on(&mut app, 3);
+        app.focus.seen = Seen::Hidden;
+
+        let _ = app.on_enter_search(stops_of_the_page());
+        assert_eq!(app.focus.at, parameter_editor::SEARCH);
+        assert_eq!(app.focus.seen, Seen::Shown);
     }
 
     #[test]

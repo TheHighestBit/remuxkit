@@ -40,6 +40,13 @@ const ADD_FILES: Press = if cfg!(target_os = "macos") {
     "ctrl O"
 };
 
+/// The press that goes to the field that searches an encoder's parameters
+const SEARCH: Press = if cfg!(target_os = "macos") {
+    "cmd F"
+} else {
+    "ctrl F"
+};
+
 /// One keycap's text: a key, or a key with the modifiers held for it
 type Press = &'static str;
 
@@ -109,6 +116,7 @@ const WINDOW: Group = (
 const PARAMETERS: Group = (
     "PARAMETERS",
     &[
+        (&[SEARCH], "search"),
         (&["↑", "↓"], "another group, on the list of groups"),
         (&["home", "end"], "the first, the last group"),
     ],

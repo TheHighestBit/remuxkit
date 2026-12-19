@@ -32,7 +32,7 @@ pub const LINE: Id = Id::new("parameter_editor.line");
 /// The scrollable of the open group's parameters
 const SCROLL: &str = "parameter_editor.scroll";
 /// The stop of the field that searches the encoder's parameters
-const SEARCH: Id = Id::new("parameter_editor.search");
+pub const SEARCH: Id = Id::new("parameter_editor.search");
 /// The stop of the list of groups. Its keys change the entry whose
 /// parameters the rows are of
 pub const GROUPS: Id = Id::new("parameter_editor.groups");

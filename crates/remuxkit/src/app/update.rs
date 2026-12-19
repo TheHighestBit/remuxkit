@@ -55,6 +55,7 @@ impl App {
             },
             Message::ParameterEditor(message) => self.on_parameter_editor(message),
             Message::EnterPage(stops) => self.on_enter_page(stops),
+            Message::EnterSearch(stops) => self.on_enter_search(stops),
             Message::ToolsChecked(result) => {
                 self.tools_check = Some(result);
                 Task::none()

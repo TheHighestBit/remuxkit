@@ -216,6 +216,9 @@ pub enum Message {
     ParameterEditor(parameter_editor::Message),
     /// A page opened from the keys, with the window's stops as drawn
     EnterPage(StopWalk),
+    /// The keys asked for the field that searches an encoder's parameters,
+    /// with the window's stops as drawn
+    EnterSearch(StopWalk),
 }
 
 #[derive(Debug, Clone)]
