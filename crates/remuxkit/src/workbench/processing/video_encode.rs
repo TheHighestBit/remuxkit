@@ -1,6 +1,7 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, text, text_editor, text_input};
 use iced::{Center, Fill, Shrink};
+use remuxkit_core::encoder_parameters::{SavedSet, SavedSets};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
@@ -14,7 +15,7 @@ use super::{EncodeOnPick, Side, VideoEdit, fact, number, number_input};
 use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial, describe};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
-use crate::widgets;
+use crate::widgets::{self, Picker};
 use crate::workbench::Message;
 use crate::workbench::labels::codec_label;
 
@@ -109,6 +110,21 @@ impl LineField {
         self.reads
     }
 
+    /// The set among `sets`, of the sets of the line's encoder, whose
+    /// parameters the line gives. `None` for a line that does not read
+    pub(crate) fn saved_set<'s>(&self, sets: &'s SavedSets) -> Option<&'s SavedSet> {
+        if !self.reads {
+            return None;
+        }
+        let LineSubject {
+            codec,
+            encoder,
+            parameters,
+        } = &self.shows;
+
+        (sets.of(*codec, *encoder)).find(|set| set.parameters == *parameters)
+    }
+
     /// How the line of `track` stands. `trial` is the trial of the file's
     /// lines. What the field itself has against its text comes before the
     /// trial's word
@@ -126,6 +142,50 @@ impl LineField {
 pub(crate) struct ShownLine<'a> {
     pub(crate) field: &'a LineField,
     pub(crate) standing: LineStanding,
+}
+
+/// What the encode section shows of an encode in expert mode
+#[derive(Debug)]
+pub(super) struct ExpertFacts<'a, 's> {
+    pub(super) line: ShownLine<'a>,
+    /// The saved sets of every encoder
+    pub(super) saved_sets: &'s SavedSets,
+}
+
+/// A saved set as a picker of saved sets lists it, by its name
+#[derive(Debug, Clone)]
+pub(crate) struct Listed(SavedSet);
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Listed) -> bool {
+        self.0.name == other.0.name
+    }
+}
+
+impl std::fmt::Display for Listed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.name)
+    }
+}
+
+/// The picker of the saved sets of the encoder of `field`'s line, among
+/// `sets`. It shows a set while the line gives that set's parameters, and
+/// says `none` else. An encoder without sets has the picker too, and its
+/// list is empty. The keys reach the picker as the stop `stop`
+pub(crate) fn saved_picker<'a, 'f, Message>(
+    field: &LineField,
+    sets: &SavedSets,
+    stop: (FocusArea, Id),
+    focus: &'f Focus,
+    on_pick: impl Fn(SavedSet) -> Message + 'a,
+) -> Picker<'a, 'f, Listed, Message> {
+    let LineSubject { codec, encoder, .. } = field.subject();
+    let listed = (sets.of(*codec, *encoder).cloned().map(Listed)).collect();
+    let shown = field.saved_set(sets).cloned().map(Listed);
+
+    widgets::picker(focus, stop, listed, shown, move |Listed(set)| on_pick(set))
+        .placeholder("none")
+        .without_steps()
 }
 
 /// The field of the line of the encode of `track` in `edits`. `None` for
@@ -402,6 +462,7 @@ const SIMPLE: Id = Id::new("processing.video_encode.simple");
 const EXPERT: Id = Id::new("processing.video_encode.expert");
 const LINE: Id = Id::new("processing.video_encode.line");
 const EDITOR: Id = Id::new("processing.video_encode.editor");
+const SAVED: Id = Id::new("processing.video_encode.saved");
 const DETECT: Id = Id::new("processing.video_encode.detect");
 const LEFT: Id = Id::new("processing.video_encode.left");
 const RIGHT: Id = Id::new("processing.video_encode.right");
@@ -628,9 +689,10 @@ pub(crate) fn line_view<'a, Message: Clone + 'a>(
 
 /// The encode section of a video track: its switch, then the codec, the
 /// bar of its two modes, the quality, the preset, SVT-AV1's parallelism,
-/// the crop and the size. In expert mode the field `line` of the line of
-/// parameters takes the place of the quality, the preset and the
-/// parallelism.
+/// the crop and the size. In expert mode the field of the line of
+/// parameters and the picker of the encoder's saved sets, both of
+/// `expert`, take the place of the quality, the preset and the
+/// parallelism. A pick of a set becomes the line.
 /// `device` is the GPU and the encoder a job encodes on. The quality field
 /// is on the device's scale. The codec picker lists the device's codecs.
 /// Each codec the device refuses is in the list too, greyed out, with the
@@ -643,7 +705,7 @@ pub(super) fn view<'a>(
     intents: Option<&Intents>,
     device: Option<&EncodeDevice>,
     detection: Option<&CropDetection>,
-    line: Option<ShownLine<'a>>,
+    expert: Option<ExpertFacts<'a, '_>>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
@@ -702,14 +764,21 @@ pub(super) fn view<'a>(
     let scale = device_scale.cloned().unwrap_or(encoder_scale);
     let simple = matches!(encode.settings, EncoderSettings::Simple { .. });
     let modes = mode_bar(track, !simple, start_here, focus);
-    let line = line.filter(|_| !simple);
-    let line = line.map(|line| {
+    let expert = expert.filter(|_| !simple);
+    let saved = expert.as_ref().map(|expert| {
+        let stop = (FocusArea::Right, SAVED);
+        let take = move |set| Message::TakeSet(track, set);
+        let picker = saved_picker(expert.line.field, expert.saved_sets, stop, focus, take);
+
+        super::labelled("Saved", None, picker)
+    });
+    let line = expert.map(|expert| {
         let editor = widgets::glyph_button(theme::icon::SLIDERS)
             .on_press(Message::OpenParameterEditor(track));
         let editor = focus.control(FocusArea::Right, EDITOR, editor);
 
         line_view(
-            line,
+            expert.line,
             (FocusArea::Right, LINE),
             focus,
             move |action| Message::EncoderLine(track, action),
@@ -794,6 +863,7 @@ pub(super) fn view<'a>(
         .extend(parallelism)
         .extend(line)
         .extend(line_strips)
+        .extend(saved)
         .push(super::labelled("Crop", crop_hint, detection_line))
         .push(crop_sides)
         .extend(failure)

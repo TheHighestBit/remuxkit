@@ -367,16 +367,9 @@ impl Page {
     /// Makes the parameters of `set` the line, and reads the line into
     /// `edits`. A set of another encoder changes nothing
     fn take(&mut self, set: &SavedSet, edits: &mut Edits) {
-        let (codec, encoder) = encoder_of(&self.line);
-        let Some(table) = table_of(codec, encoder) else {
-            return;
-        };
-        if (set.codec, set.encoder) != (codec, encoder) {
-            return;
+        if workbench::take_set(edits, self.track, &mut self.line, set) {
+            self.last_set = Some(set.name.clone());
         }
-
-        self.rewrite(write_line(table, &set.parameters), edits);
-        self.last_set = Some(set.name.clone());
     }
 
     /// Makes `line` the whole text of the line's field, and reads it into
@@ -596,22 +589,6 @@ pub fn view<'a>(
         .into()
 }
 
-/// A saved set as the picker of the saved sets lists it, by its name
-#[derive(Debug, Clone)]
-struct Listed(SavedSet);
-
-impl PartialEq for Listed {
-    fn eq(&self, other: &Listed) -> bool {
-        self.0.name == other.0.name
-    }
-}
-
-impl fmt::Display for Listed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.name)
-    }
-}
-
 /// The saved sets of the page's encoder, in a row under the line. The row
 /// holds the picker of the sets (`set_picking`). While the page asks for a
 /// name it holds the field of the name (`set_naming`). While the page asks
@@ -619,8 +596,6 @@ impl fmt::Display for Listed {
 /// (`set_question`). A strip under the row says why the store could not be
 /// read or changed
 fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Element<'a, Message>> {
-    let subject = page.line.subject();
-    let own: Vec<&SavedSet> = (saved.sets.of(subject.codec, subject.encoder)).collect();
     let name = text("Saved")
         .size(theme::text::SMALL)
         .style(theme::text::dim);
@@ -632,7 +607,7 @@ fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Elemen
         Some(Asked::Removal(name)) => {
             set_question(name, ("remove", Message::RemoveSet, REMOVE_SET), focus)
         }
-        None => set_picking(page, &own, focus),
+        None => set_picking(page, saved.sets, focus),
     };
     let sets = row![name].extend(controls).spacing(8).align_y(Center);
     let problem = (saved.problem).map(|problem| widgets::strip(problem.to_owned(), |t| t.danger));
@@ -694,28 +669,18 @@ fn set_question<'a>(
     ]
 }
 
-/// The picker of `own`, the encoder's sets, then a button that asks for a
-/// name to save the line under. A pick becomes the line. The picker shows
-/// a set while the line gives that set's parameters, and a button that
-/// asks whether to remove the set then stands last. The picker says `none`
-/// while the line is no saved set, and for an encoder without sets too. A
-/// line that does not read is not saved
-fn set_picking<'a>(page: &'a Page, own: &[&SavedSet], focus: &Focus) -> Vec<Element<'a, Message>> {
-    let subject = page.line.subject();
+/// The picker of the encoder's sets among `sets`, then a button that asks
+/// for a name to save the line under. A pick becomes the line. A button
+/// that asks whether to remove a set stands last while the line gives that
+/// set's parameters. A line that does not read is not saved
+fn set_picking<'a>(page: &'a Page, sets: &SavedSets, focus: &Focus) -> Vec<Element<'a, Message>> {
     let reads = page.line.reads();
-    let is_the_line = |set: &&SavedSet| reads && set.parameters == subject.parameters;
-    let chosen = own.iter().copied().find(is_the_line);
-    let listed = own.iter().map(|set| Listed((*set).clone())).collect();
-    let shown = chosen.map(|set| Listed(set.clone()));
     let stop = (Area::Workbench, SAVED);
-    let take = |Listed(set)| Message::TakeSet(set);
-    let picker = widgets::picker(focus, stop, listed, shown, take)
-        .placeholder("none")
-        .without_steps();
+    let picker = workbench::saved_picker(&page.line, sets, stop, focus, Message::TakeSet);
     let name_set =
         widgets::glyph_button(theme::icon::SAVE).on_press_maybe(reads.then_some(Message::NameSet));
     let name_set = focus.control_if(reads, Area::Workbench, NAME_SET, name_set);
-    let ask_to_remove = chosen.map(|set| {
+    let ask_to_remove = page.line.saved_set(sets).map(|set| {
         let ask = widgets::glyph_button(theme::icon::TRASH)
             .on_press(Message::AskToRemoveSet(set.name.clone()));
 

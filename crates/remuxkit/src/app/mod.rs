@@ -456,16 +456,13 @@ impl App {
                     encode_gpus: &self.tools.encode_gpus,
                     starts_on: self.workbench.encode_starts_on(),
                 };
-                workbench::processing(
-                    pane,
-                    context,
-                    edits,
-                    checks,
+                let picks = workbench::PickFacts {
                     decode_on,
                     encode_on,
-                    &self.focus,
-                )
-                .map(Message::Workbench)
+                    saved_sets: &self.saved_sets,
+                };
+                workbench::processing(pane, context, edits, checks, picks, &self.focus)
+                    .map(Message::Workbench)
             }
             _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };

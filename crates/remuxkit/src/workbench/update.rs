@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use iced::Task;
 use iced::widget::{operation, text_editor};
 use remuxkit_core::changes::{Change, TransformChange};
 use remuxkit_core::chapter_file::ChapterFile;
 use remuxkit_core::cover::{cover_name, cover_slot};
-use remuxkit_core::encoder_parameters::{read_line, table_of};
+use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of, write_line};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
     attachment_path, chapters_path, derived_path, extension, extraction_refusal, metadata_path,
@@ -186,6 +187,43 @@ pub fn edit_line(
         field,
         action,
     );
+}
+
+/// Makes the parameters of `set` the whole text of `field`, the field of
+/// the line of `track`, and so the line of the track's encode. A set of
+/// another encoder than the encode's changes nothing. Returns whether the
+/// set became the line
+fn take_set_as_line(
+    spec: &mut RemuxSpec,
+    typed_lines: &mut Vec<(TrackRef, TypedLine)>,
+    track: TrackRef,
+    field: &mut LineField,
+    set: &SavedSet,
+) -> bool {
+    let subject = field.subject();
+    if (set.codec, set.encoder) != (subject.codec, subject.encoder) {
+        return false;
+    }
+    let Some(table) = table_of(set.codec, set.encoder) else {
+        return false;
+    };
+
+    let line = text_editor::Edit::Paste(Arc::new(write_line(table, &set.parameters)));
+    for action in [
+        text_editor::Action::SelectAll,
+        text_editor::Action::Edit(line),
+    ] {
+        type_in_line(spec, typed_lines, track, field, action);
+    }
+
+    true
+}
+
+/// Makes the parameters of `set` the line of `track` in `field`, a field
+/// that no pane holds, as `Message::TakeSet` does it in the pane's.
+/// Returns whether the set became the line
+pub fn take_set(edits: &mut Edits, track: TrackRef, field: &mut LineField, set: &SavedSet) -> bool {
+    take_set_as_line(&mut edits.spec, &mut edits.typed_lines, track, field, set)
 }
 
 /// Forgets each line of parameters that was typed for an encode the edits
@@ -464,6 +502,14 @@ fn apply(
             };
 
             type_in_line(spec, typed_lines, track, field, action);
+        }
+        Message::TakeSet(track, set) => {
+            let pane = state.pane_in(Scope::Track(track));
+            let Some(field) = pane.and_then(|pane| pane.line.as_mut()) else {
+                return Task::none();
+            };
+
+            take_set_as_line(spec, typed_lines, track, field, &set);
         }
         Message::AudioEdit(track, edit) => {
             let source = sources.get(track.source).and_then(|p| p.audio(track.id));
@@ -1476,11 +1522,14 @@ mod tests {
     use remuxkit_core::probe::{Attachment, BitstreamInfo, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, AudioIntents, ChapterChange, Destination, DolbyVision, DvTarget,
-        ListedChapters, Offer, Preset, SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
+        ListedChapters, Offer, Preset, SpecError, TrackSync, VideoCodec, VideoEncoder,
+        VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         self, dolby_vision_7, info, jpeg_file, mp4_extraction_facts, png_file, subtitle,
     };
+
+    use remuxkit_core::encoder_parameters::SavedSets;
 
     use super::*;
     use crate::workbench::processing::{AudioEdit, Shared, SyncField, VideoEdit};
@@ -4382,6 +4431,110 @@ mod tests {
         assert_eq!(line.as_deref(), Some("--preset slow --crf 22"));
         let shown = line_field_of(&b).map(|(text, _)| text);
         assert_eq!(shown, line);
+    }
+
+    /// A set of `line` for the CPU's encoder of `codec`, under `name`
+    fn saved_set(name: &str, codec: VideoCodec, line: &str) -> SavedSet {
+        let table = table_of(codec, VideoEncoder::Cpu).unwrap();
+        let parameters = read_line(table, line).unwrap();
+
+        SavedSet::new(name, table, parameters).unwrap()
+    }
+
+    /// A bench whose pane shows track 0, with an HEVC encode in expert
+    /// mode
+    fn bench_with_a_line() -> Bench {
+        let mut b = Bench::new(vec![info(vec![testing::hdr10(0), audio(1, true)])]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        b.send(Message::Processing(Some(Scope::Track(input(0)))));
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+
+        b
+    }
+
+    #[test]
+    fn a_set_picked_in_the_pane_becomes_the_line() {
+        let mut b = bench_with_a_line();
+        type_line(&mut b, "--crf 20 --bogus 1");
+        let line = "--preset slower --crf 17 --no-sao";
+
+        b.send(Message::TakeSet(
+            input(0),
+            saved_set("grain", VideoCodec::Hevc, line),
+        ));
+
+        assert_eq!(video_encode_of(&b).expert_line().as_deref(), Some(line));
+        assert_eq!(line_field_of(&b), Some((line.to_owned(), Vec::new())));
+    }
+
+    #[test]
+    fn a_set_picked_in_the_pane_takes_the_place_of_a_line_that_does_not_read() {
+        let mut b = bench_with_a_line();
+        type_line(&mut b, "--crf");
+        assert_eq!(b.edits.unread_line_errors().len(), 1);
+
+        b.send(Message::TakeSet(
+            input(0),
+            saved_set("grain", VideoCodec::Hevc, "--crf 17"),
+        ));
+
+        assert_eq!(b.edits.unread_line_errors().len(), 0);
+        assert_eq!(line_field_of(&b), Some(("--crf 17".to_owned(), Vec::new())));
+    }
+
+    #[test]
+    fn a_set_of_another_encoder_picked_in_the_pane_changes_no_line() {
+        let mut b = bench_with_a_line();
+        type_line(&mut b, "--crf 20");
+
+        b.send(Message::TakeSet(
+            input(0),
+            saved_set("grain", VideoCodec::Av1, "--crf 30"),
+        ));
+
+        assert_eq!(
+            video_encode_of(&b).expert_line().as_deref(),
+            Some("--crf 20")
+        );
+        assert_eq!(line_field_of(&b), Some(("--crf 20".to_owned(), Vec::new())));
+    }
+
+    #[test]
+    fn the_line_is_a_saved_set_while_it_gives_that_sets_parameters() {
+        let mut b = bench_with_a_line();
+        let mut sets = SavedSets::default();
+        sets.save(saved_set("grain", VideoCodec::Hevc, "--crf 17 --no-sao"));
+        sets.save(saved_set(
+            "fast",
+            VideoCodec::Hevc,
+            "--preset fast --crf 22",
+        ));
+        // SVT-AV1's set is not offered to x265
+        sets.save(saved_set("other", VideoCodec::Av1, "--crf 20"));
+        let named = |b: &Bench| {
+            let field = b.state.pane().and_then(|pane| pane.line.as_ref()).unwrap();
+
+            field.saved_set(&sets).map(|set| set.name.clone())
+        };
+
+        type_line(&mut b, "--crf 20");
+        assert_eq!(named(&b), None);
+
+        type_line(&mut b, "--preset fast --crf 22");
+        assert_eq!(named(&b).as_deref(), Some("fast"));
+
+        // the parameters count, however the line is typed
+        type_line(&mut b, "--crf   17 --no-sao");
+        assert_eq!(named(&b).as_deref(), Some("grain"));
+
+        type_line(&mut b, "--crf 17 --no-sao --aq-mode 3");
+        assert_eq!(named(&b), None);
+
+        // a line that does not read holds the parameters that read last
+        type_line(&mut b, "--crf 17 --no-sao");
+        type_line(&mut b, "--crf 17 --no-sao --aq-mode");
+        assert_eq!(named(&b), None);
     }
 
     #[test]

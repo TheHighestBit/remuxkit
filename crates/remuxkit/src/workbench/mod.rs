@@ -6,6 +6,7 @@ use iced::widget::{
     Id, column, combo_box, container, operation, responsive, space, text, text_editor,
 };
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
+use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection, VideoEncoder};
@@ -43,15 +44,15 @@ pub use processing::Side;
 pub(crate) use processing::encode_on_label;
 use processing::{AudioEdit, Pane, SyncField};
 pub use processing::{
-    BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, VideoEdit,
-    processing,
+    BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, PickFacts,
+    VideoEdit, processing,
 };
-pub(crate) use processing::{LineField, ShownLine, line_field, line_view};
+pub(crate) use processing::{LineField, ShownLine, line_field, line_view, saved_picker};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{
     add, attach, borrow, edit_line, has_edit_behind, import_chapters, match_dolby_vision_to_webm,
-    offers, probed_track, reset, reset_all, update,
+    offers, probed_track, reset, reset_all, take_set, update,
 };
 
 /// A field of a row that takes typing
@@ -375,6 +376,9 @@ pub enum Message {
     /// What the keys or the pointer did in the field of a video encode's
     /// line of parameters
     EncoderLine(TrackRef, text_editor::Action),
+    /// Make the parameters of this saved set the line of parameters of
+    /// the track's video encode
+    TakeSet(TrackRef, SavedSet),
     /// Show every parameter of the encoder of the track's encode. The app
     /// opens the page
     OpenParameterEditor(TrackRef),

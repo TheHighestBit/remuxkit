@@ -8,6 +8,7 @@ use iced::widget::{
 };
 use iced::{Center, Fill, Right, Shrink};
 use remuxkit_core::changes::dolby_vision_change;
+use remuxkit_core::encoder_parameters::SavedSets;
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
@@ -47,7 +48,7 @@ use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
-pub(crate) use video_encode::{LineField, ShownLine, line_field, line_view};
+pub(crate) use video_encode::{LineField, ShownLine, line_field, line_view, saved_picker};
 
 /// The stop of `‹ back`
 pub const BACK: Id = Id::new("processing.back");
@@ -795,6 +796,15 @@ pub struct CheckFacts<'a> {
     pub line_trial: Option<&'a LineTrial>,
 }
 
+/// What the app holds for every file, and the pane's pickers offer
+#[derive(Debug, Clone, Copy)]
+pub struct PickFacts<'a> {
+    pub decode_on: DecodeOnFacts<'a>,
+    pub encode_on: EncodeOnFacts<'a>,
+    /// The saved sets of every encoder, as the store last gave them
+    pub saved_sets: &'a SavedSets,
+}
+
 /// The right pane while a track or a class is being edited: `‹ back · #0
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
 /// every transform it is offered, in one frame. A video pane ends with the
@@ -805,14 +815,18 @@ pub fn processing<'a>(
     context: &'a PlanContext,
     edits: &'a Edits,
     checks: CheckFacts<'_>,
-    decode_on: DecodeOnFacts<'_>,
-    encode_on: EncodeOnFacts<'_>,
+    picks: PickFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let CheckFacts {
         crop_detections,
         line_trial,
     } = checks;
+    let PickFacts {
+        decode_on,
+        encode_on,
+        saved_sets,
+    } = picks;
     let PlanContext { sources, files, .. } = context;
     let spec = &edits.spec;
     let tracks = pane.scope.tracks(spec);
@@ -863,6 +877,7 @@ pub fn processing<'a>(
         encode_on,
         line: pane.line.as_ref(),
         line_trial,
+        saved_sets,
         focus,
     };
     let mut sections: Vec<Element<'_, Message>> = offered
@@ -1249,6 +1264,8 @@ struct SectionInputs<'a, 's> {
     line: Option<&'a LineField>,
     /// The trial of the file's lines of parameters
     line_trial: Option<&'s LineTrial>,
+    /// The saved sets of every encoder
+    saved_sets: &'s SavedSets,
     /// Where the keys go, for the sections' stops
     focus: &'s Focus,
 }
@@ -1272,6 +1289,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         encode_on,
         line,
         line_trial,
+        saved_sets,
         focus,
     } = inputs;
     let track = match pane.scope {
@@ -1360,11 +1378,14 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             let detection = crop_detections.get(&track);
             let encode = intents.and_then(Intents::video_encode);
             let device = encode.and_then(|encode| picked_device(encode_on, encode.encoder));
-            let line = line.map(|field| video_encode::ShownLine {
-                field,
-                standing: field.standing(track, line_trial),
+            let expert = line.map(|field| video_encode::ExpertFacts {
+                line: video_encode::ShownLine {
+                    field,
+                    standing: field.standing(track, line_trial),
+                },
+                saved_sets,
             });
-            video_encode::view(track, probed, intents, device, detection, line, focus)
+            video_encode::view(track, probed, intents, device, detection, expert, focus)
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
@@ -1506,6 +1527,7 @@ mod tests {
             let pane = Pane::new(Scope::Track(track()));
             let gpus = std::collections::BTreeMap::new();
             let (detections, focus) = (HashMap::new(), Focus::default());
+            let saved_sets = SavedSets::default();
             let inputs = SectionInputs {
                 pane: &pane,
                 spec: &spec,
@@ -1522,6 +1544,7 @@ mod tests {
                 },
                 line: None,
                 line_trial: None,
+                saved_sets: &saved_sets,
                 focus: &focus,
             };
             let metadata = |offer: &Offer| {
