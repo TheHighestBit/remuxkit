@@ -25,6 +25,9 @@ pub const DETAILS_TEXT: Id = Id::new("focus.details_text");
 pub enum Area {
     Rail,
     Workbench,
+    /// A list at the side of a page in the workbench's place, which picks
+    /// what the page shows. The arrows of the page's controls pass it by
+    PageList,
     /// The jobs pane, or PROCESSING in its place
     Right,
     Queue,
@@ -211,14 +214,25 @@ impl Focus {
 }
 
 /// The move a key makes from the stop `here`, if it moves the focus. ↑
-/// and ↓ move in the right pane and out of a field. Elsewhere the lists
+/// and ↓ move in the right pane and out of a field. With `in_page` set
+/// they move among the controls of the page in the workbench's place too,
+/// which the page of an encode's parameters asks for. Elsewhere the lists
 /// take them
-pub fn focus_move(key: &Key, modifiers: Modifiers, here: Option<&DrawnStop>) -> Option<FocusMove> {
+pub fn focus_move(
+    key: &Key,
+    modifiers: Modifiers,
+    here: Option<&DrawnStop>,
+    in_page: bool,
+) -> Option<FocusMove> {
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return None;
     }
 
-    let arrows = here.is_some_and(|s| s.area == Area::Right || s.kind == StopKind::Field);
+    let arrows = here.is_some_and(|s| {
+        let of_a_page = in_page && s.area == Area::Workbench && s.kind != StopKind::Region;
+
+        s.area == Area::Right || s.kind == StopKind::Field || of_a_page
+    });
     match key.as_ref() {
         Key::Named(Named::Tab) => Some(FocusMove::Window {
             forward: !modifiers.shift(),
@@ -367,25 +381,49 @@ mod tests {
         let down = Key::Named(Named::ArrowDown);
         let right = drawn(id("a"), Area::Right, 0);
         assert_eq!(
-            focus_move(&down, none, Some(&right)),
+            focus_move(&down, none, Some(&right), false),
             Some(FocusMove::Area { forward: true })
         );
-        assert_eq!(focus_move(&down, none, Some(&stops()[0])), None);
+        assert_eq!(focus_move(&down, none, Some(&stops()[0]), false), None);
         let title = DrawnStop {
             kind: StopKind::Field,
             ..drawn(id("title"), Area::Workbench, 0)
         };
         assert_eq!(
-            focus_move(&down, none, Some(&title)),
+            focus_move(&down, none, Some(&title), false),
             Some(FocusMove::Area { forward: true })
         );
         assert_eq!(
-            focus_move(&Key::Named(Named::Tab), Modifiers::SHIFT, None),
+            focus_move(&Key::Named(Named::Tab), Modifiers::SHIFT, None, false),
             Some(FocusMove::Window { forward: false })
         );
         assert_eq!(
-            focus_move(&Key::Named(Named::Tab), Modifiers::CTRL, None),
+            focus_move(&Key::Named(Named::Tab), Modifiers::CTRL, None, false),
             None
         );
+    }
+
+    #[test]
+    fn the_arrows_move_among_the_controls_of_a_page() {
+        let none = Modifiers::empty();
+        let down = Key::Named(Named::ArrowDown);
+        let control = drawn(id("a"), Area::Workbench, 0);
+        assert_eq!(focus_move(&down, none, Some(&control), false), None);
+        assert_eq!(
+            focus_move(&down, none, Some(&control), true),
+            Some(FocusMove::Area { forward: true })
+        );
+
+        // a text and a list take the arrows themselves
+        let text = DrawnStop {
+            kind: StopKind::Region,
+            ..drawn(id("text"), Area::Workbench, 1)
+        };
+        let list = DrawnStop {
+            kind: StopKind::Region,
+            ..drawn(id("list"), Area::PageList, 0)
+        };
+        assert_eq!(focus_move(&down, none, Some(&text), true), None);
+        assert_eq!(focus_move(&down, none, Some(&list), true), None);
     }
 }

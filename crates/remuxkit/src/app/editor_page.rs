@@ -42,6 +42,13 @@ impl App {
             return Task::none();
         };
 
+        // the stop that held the focus stood one place after the stop it
+        // goes to
+        if let Some(to) = parameter_editor::stop_after(&message, &self.focus.at) {
+            self.focus.at = to;
+            self.focus.place = self.focus.place.saturating_sub(1);
+        }
+
         // the page names the set, and the store keeps it or lets it go
         let held = &self.saved_sets;
         let stored = match &message {
@@ -127,7 +134,7 @@ impl App {
     /// Gives the focus to the table when it was in a page that closed
     fn leave_closed_page(&mut self) -> Task<Message> {
         match self.focus.area {
-            Area::Workbench => self.focus_table(self.focus.seen),
+            Area::Workbench | Area::PageList => self.focus_table(self.focus.seen),
             _ => Task::none(),
         }
     }
@@ -150,7 +157,9 @@ mod tests {
     use super::super::KeyPress;
     use super::*;
     use crate::files::FileId;
+    use crate::focus::{Focus, Seen};
     use crate::jobs;
+    use crate::widgets::stop::{DrawnStop, StopKind, StopWalk};
     use crate::workbench::VideoEdit;
 
     const TRACK: TrackRef = TrackRef::input(0);
@@ -1089,6 +1098,156 @@ mod tests {
 
         let _ = app.on_key(escape(), false);
         assert!(app.page.is_none());
+    }
+
+    /// The page's stops as the keys of these tests meet them: the field
+    /// that searches, the list of groups, and the control and the take-out
+    /// of the row of `crf`
+    fn stops_of_the_page() -> StopWalk {
+        let drawn = |id, area, kind, place| DrawnStop {
+            id,
+            area,
+            kind,
+            place,
+        };
+        let search = iced::widget::Id::new("search");
+
+        StopWalk {
+            stops: vec![
+                drawn(search, Area::Workbench, StopKind::Field, 0),
+                drawn(
+                    parameter_editor::GROUPS,
+                    Area::PageList,
+                    StopKind::Region,
+                    0,
+                ),
+                drawn(
+                    parameter_editor::control_stop_of("crf"),
+                    Area::Workbench,
+                    StopKind::Field,
+                    1,
+                ),
+                drawn(
+                    parameter_editor::take_out_stop("crf"),
+                    Area::Workbench,
+                    StopKind::Control,
+                    2,
+                ),
+            ],
+            typing: false,
+        }
+    }
+
+    /// Puts the focus of the keys on the stop at `place` of
+    /// `stops_of_the_page`, and shows it
+    fn focus_on(app: &mut App, place: usize) {
+        app.focus = Focus::on(&stops_of_the_page().stops[place], Seen::Shown);
+    }
+
+    fn press(app: &mut App, key: Named) {
+        let _ = app.on_key_among_stops(Key::Named(key), Modifiers::empty(), stops_of_the_page());
+    }
+
+    #[test]
+    fn the_arrows_show_another_group_while_the_keys_are_on_the_list_of_groups() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        focus_on(&mut app, 1);
+        let open = |app: &App| editor(app).expect("the page stays open").open_group();
+        assert_eq!(open(&app), Some("Rate control"));
+
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(open(&app), Some("Frame types"));
+        assert_eq!(app.focus.at, parameter_editor::GROUPS, "the focus stays");
+
+        press(&mut app, Named::End);
+        assert_eq!(open(&app), Some("Logging"));
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(open(&app), Some("Logging"), "the list's end holds");
+
+        // `Changed` is the first entry, and lists what the line gives
+        press(&mut app, Named::Home);
+        assert_eq!(open(&app), None);
+        assert_eq!(listed(&app), ["preset", "crf"]);
+        press(&mut app, Named::ArrowUp);
+        assert_eq!(listed(&app), ["preset", "crf"]);
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(open(&app), Some("Rate control"));
+    }
+
+    #[test]
+    fn a_key_on_the_list_of_groups_ends_a_search_at_the_group_open_before_it() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        in_editor(&mut app, parameter_editor::Message::ShowGroup(2));
+        search(&mut app, "crf");
+        focus_on(&mut app, 1);
+
+        press(&mut app, Named::ArrowDown);
+        let page = editor(&app).expect("the page stays open");
+        assert_eq!(page.searched(), "");
+        assert_eq!(page.open_group(), Some("Analysis"));
+
+        press(&mut app, Named::ArrowDown);
+        let page = editor(&app).expect("the page stays open");
+        assert_eq!(page.open_group(), Some("Motion search"));
+    }
+
+    #[test]
+    fn a_hidden_focus_on_the_list_of_groups_only_shows_at_the_first_key() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        focus_on(&mut app, 1);
+        app.focus.seen = Seen::Hidden;
+
+        press(&mut app, Named::ArrowDown);
+        let page = editor(&app).expect("the page stays open");
+        assert_eq!(page.open_group(), Some("Rate control"));
+        assert_eq!(app.focus.seen, Seen::Shown);
+    }
+
+    #[test]
+    fn the_arrows_of_the_pages_controls_pass_the_list_of_groups_by() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let stops = stops_of_the_page().stops;
+
+        focus_on(&mut app, 0);
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(
+            app.focus.at, stops[2].id,
+            "from the search to the first row"
+        );
+
+        press(&mut app, Named::ArrowDown);
+        assert_eq!(app.focus.at, stops[3].id, "a button takes the arrows too");
+        press(&mut app, Named::ArrowUp);
+        press(&mut app, Named::ArrowUp);
+        assert_eq!(app.focus.at, stops[0].id);
+
+        // Tab stops at the list
+        press(&mut app, Named::Tab);
+        assert_eq!(app.focus.at, parameter_editor::GROUPS);
+    }
+
+    #[test]
+    fn the_focus_goes_to_a_rows_control_once_its_take_out_is_pressed() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        focus_on(&mut app, 3);
+
+        set_on_row(&mut app, "crf", "");
+        assert_eq!(given(&app, id, "crf"), None);
+        let control = &stops_of_the_page().stops[2];
+        assert_eq!(
+            (&app.focus.at, app.focus.place),
+            (&control.id, control.place)
+        );
+
+        // a field that is cleared keeps the focus
+        set_on_row(&mut app, "crf", "20");
+        set_on_row(&mut app, "crf", "");
+        assert_eq!(app.focus.at, control.id);
     }
 
     #[test]

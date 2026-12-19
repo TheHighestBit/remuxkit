@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::{fmt, iter};
 
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable::RelativeOffset;
 use iced::widget::text::{Rich, Span, Wrapping};
 use iced::widget::text_editor::{Action, Edit, Motion};
@@ -31,8 +33,9 @@ pub const LINE: Id = Id::new("parameter_editor.line");
 const SCROLL: &str = "parameter_editor.scroll";
 /// The stop of the field that searches the encoder's parameters
 const SEARCH: Id = Id::new("parameter_editor.search");
-/// The stop of the entry that lists the parameters the line gives
-const CHANGED: Id = Id::new("parameter_editor.changed");
+/// The stop of the list of groups. Its keys change the entry whose
+/// parameters the rows are of
+pub const GROUPS: Id = Id::new("parameter_editor.groups");
 /// The stop of the picker of the encoder's saved sets
 const SAVED: Id = Id::new("parameter_editor.saved");
 /// The stop of the button that asks for a name to save the line under
@@ -53,7 +56,10 @@ const REPLACE_SET: Id = Id::new("parameter_editor.replace_set");
 /// saved set
 const LEAVE_SETS: Id = Id::new("parameter_editor.leave_sets");
 
-const GROUPS_WIDTH: f32 = 180.0;
+const GROUPS_WIDTH: f32 = 188.0;
+/// Right of the entries of the list of groups, for the scroller of a list
+/// taller than its room
+const GROUPS_SCROLLER_ROOM: f32 = 8.0;
 /// Between a parameter's row and the line that parts it from the next
 const ROW_GAP: f32 = 2.0;
 /// Around what a parameter's row holds
@@ -103,6 +109,49 @@ enum Shown {
     Changed,
 }
 
+impl Shown {
+    /// The place of its entry in the list of groups. `Changed` is first
+    fn place(self) -> usize {
+        match self {
+            Shown::Changed => 0,
+            Shown::Group(group) => group + 1,
+        }
+    }
+
+    /// What the entry at `place` in the list of groups shows
+    fn at(place: usize) -> Shown {
+        match place.checked_sub(1) {
+            Some(group) => Shown::Group(group),
+            None => Shown::Changed,
+        }
+    }
+}
+
+/// A key of the list of groups
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupsKey {
+    Up,
+    Down,
+    /// Home
+    First,
+    /// End
+    Last,
+}
+
+pub fn groups_key(key: &Key, modifiers: Modifiers) -> Option<GroupsKey> {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+
+    match key.as_ref() {
+        Key::Named(Named::ArrowUp) => Some(GroupsKey::Up),
+        Key::Named(Named::ArrowDown) => Some(GroupsKey::Down),
+        Key::Named(Named::Home) => Some(GroupsKey::First),
+        Key::Named(Named::End) => Some(GroupsKey::Last),
+        _ => None,
+    }
+}
+
 /// What the page asks before it changes the saved sets. Nothing is saved
 /// or removed without an answer
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +171,8 @@ pub enum Message {
     ShowGroup(usize),
     /// Show the parameters the line gives, and search for nothing
     ShowChanged,
+    /// A key of the list of groups, which shows another entry's parameters
+    GroupsKey(GroupsKey),
     /// Show the parameters this text matches
     Search(String),
     /// What the keys or the pointer did in the field of the line
@@ -288,6 +339,7 @@ impl Page {
                 self.search.clear();
                 operation::snap_to(SCROLL, RelativeOffset::START)
             }
+            Message::GroupsKey(key) => self.move_in_groups(key),
             Message::Search(text) => {
                 self.search = text;
                 operation::snap_to(SCROLL, RelativeOffset::START)
@@ -342,6 +394,35 @@ impl Page {
             // the app closes the page
             Message::Close => Task::none(),
         }
+    }
+
+    /// Shows the parameters of another entry of the list of groups, as a
+    /// press on that entry does. ↑ and ↓ go to the entry before and the
+    /// one after. While a search lists its matches no entry is open, and
+    /// they open the entry that was open before the search
+    fn move_in_groups(&mut self, key: GroupsKey) -> Task<Message> {
+        let (codec, encoder) = self.encoder();
+        let last = table_of(codec, encoder).map_or(0, |table| table.groups.len());
+        let searches = !self.search.trim().is_empty();
+        let at = self.shown.place();
+        let to = match key {
+            GroupsKey::First => 0,
+            GroupsKey::Last => last,
+            GroupsKey::Up | GroupsKey::Down if searches => at,
+            GroupsKey::Up => at.saturating_sub(1),
+            GroupsKey::Down => (at + 1).min(last),
+        };
+        if to == at && !searches {
+            return Task::none();
+        }
+
+        self.shown = Shown::at(to);
+        self.search.clear();
+
+        Task::batch([
+            operation::snap_to(SCROLL, RelativeOffset::START),
+            widgets::reveal(group_entry_id(self.shown)),
+        ])
     }
 
     /// Adds the parameter `name` to the end of the line, at the value
@@ -927,15 +1008,22 @@ fn set_picking<'a>(page: &'a Page, sets: &SavedSets, focus: &Focus) -> Vec<Eleme
         .collect()
 }
 
+/// The container of the entry of the list of groups that shows `shown`,
+/// which the list scrolls into view
+fn group_entry_id(shown: Shown) -> Id {
+    Id::from(format!("parameter_editor.group.{}", shown.place()))
+}
+
 /// One entry of the list of groups: `title`, with `count`, how many
 /// parameters it lists. A press sends `on_press`. `is_open` marks the entry
-/// whose parameters the rows are of. `lists_changes` is set for `Changed`,
-/// which is in the edit colour, so it stands apart from the groups. A group
-/// with a count of 0 is dim
+/// whose parameters the rows are of, and `ringed` that it shows the focus
+/// of the list. `lists_changes` is set for `Changed`, which is in the edit
+/// colour, so it stands apart from the groups. A group with a count of 0
+/// is dim
 fn group_entry<'a>(
     title: &'a str,
     count: usize,
-    is_open: bool,
+    (is_open, ringed): (bool, bool),
     lists_changes: bool,
     on_press: Message,
 ) -> Button<'a, Message, theme::Theme> {
@@ -960,37 +1048,57 @@ fn group_entry<'a>(
         .on_press(on_press)
         .width(Fill)
         .padding([6, 10])
-        .style(theme::button::rail_row(is_open, false))
+        .style(theme::button::rail_row(is_open, ringed))
 }
 
-/// `Changed`, which lists the `changed` parameters the line gives, then
-/// the groups of `table`, each with how many parameters a line may set in
-/// it. `open` is what the rows are of. It is `None` while a search lists
-/// its matches
+/// The list of groups: `Changed`, which lists the `changed` parameters the
+/// line gives, then the groups of `table`, each with how many parameters a
+/// line may set in it. `open` is what the rows are of. It is `None` while
+/// a search lists its matches. The list is one stop of the keys, and its
+/// open entry shows the focus. With no entry open the list shows it
 fn groups<'a>(
     table: &'static ParameterTable,
     open: Option<Shown>,
     changed: usize,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let is_open = open == Some(Shown::Changed);
-    let entry = group_entry("Changed", changed, is_open, true, Message::ShowChanged);
-    let mut entries = column![focus.control(Area::Workbench, CHANGED, entry)].spacing(2);
+    let rings = focus.rings(&GROUPS);
+    let look = |shown: Shown| {
+        let is_open = open == Some(shown);
+
+        (is_open, is_open && rings)
+    };
+    let look_of_changed = look(Shown::Changed);
+    let entry = group_entry(
+        "Changed",
+        changed,
+        look_of_changed,
+        true,
+        Message::ShowChanged,
+    );
+    let mut entries = column![container(entry).id(group_entry_id(Shown::Changed))].spacing(2);
     for (i, group) in table.groups.iter().enumerate() {
+        let shown = Shown::Group(i);
         let count = settable(table, &group.id).count();
-        let is_open = open == Some(Shown::Group(i));
-        let entry = group_entry(&group.title, count, is_open, false, Message::ShowGroup(i));
-        let id = Id::from(format!("parameter_editor.group.{i}"));
-        entries = entries.push(focus.control(Area::Workbench, id, entry));
+        let entry = group_entry(
+            &group.title,
+            count,
+            look(shown),
+            false,
+            Message::ShowGroup(i),
+        );
+        entries = entries.push(container(entry).id(group_entry_id(shown)));
     }
 
-    scrollable(entries)
+    // the scroller floats over the room right of the entries
+    let list = scrollable(entries.padding(padding::right(GROUPS_SCROLLER_ROOM)))
         .direction(scrollable::Direction::Vertical(
             theme::scrollable::thin_scrollbar(),
         ))
         .width(Fill)
-        .height(Fill)
-        .into()
+        .height(Fill);
+
+    focus.region(Area::PageList, GROUPS, open.is_none(), list)
 }
 
 /// What the rows show of the line
@@ -1051,7 +1159,6 @@ fn parameters<'a>(
 /// without a control, and show the values of the text that read last. The
 /// row of a parameter a line cannot set is dim and without a control too.
 /// It says why in the default's place
-// TODO: the rows as stops of the keys
 fn parameter<'a>(
     entry: &'static TableEntry,
     line: &Given<'a>,
@@ -1128,9 +1235,8 @@ fn parameter<'a>(
         Some(_) => {
             let take_out = widgets::glyph_button(theme::icon::RESET)
                 .on_press(Message::Set(&entry.name, String::new()));
-            let id = Id::from(format!("parameter_editor.take_out.{}", entry.name));
 
-            focus.control(Area::Workbench, id, take_out)
+            focus.control(Area::Workbench, take_out_stop(&entry.name), take_out)
         }
         None => space().into(),
     };
@@ -1203,7 +1309,29 @@ fn refusal<'a>(reason: &str, given: bool) -> Element<'a, Message> {
 
 /// The stop of the control of the parameter `entry`
 fn control_stop(entry: &TableEntry) -> Id {
-    Id::from(format!("parameter_editor.value.{}", entry.name))
+    control_stop_of(&entry.name)
+}
+
+/// The stop of the control on the row of the parameter `name`
+pub fn control_stop_of(name: &str) -> Id {
+    Id::from(format!("parameter_editor.value.{name}"))
+}
+
+/// The stop of the button that takes the parameter `name` out of the line
+pub fn take_out_stop(name: &str) -> Id {
+    Id::from(format!("parameter_editor.take_out.{name}"))
+}
+
+/// The stop the focus goes to from the stop `held` once `message` is
+/// handled. The button that takes a parameter out of the line is gone
+/// after its press, and the focus goes to the control of its row
+pub fn stop_after(message: &Message, held: &Id) -> Option<Id> {
+    let Message::Set(name, value) = message else {
+        return None;
+    };
+    let took_out = value.is_empty() && *held == take_out_stop(name);
+
+    took_out.then(|| control_stop_of(name))
 }
 
 /// The control that holds the value of the parameter `entry` on its row:

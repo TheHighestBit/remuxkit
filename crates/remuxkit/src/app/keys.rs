@@ -236,7 +236,9 @@ impl App {
             self.focus.place = drawn[here].place;
         }
 
-        let step = focus_move(&key, modifiers, here.map(|i| &drawn[i]));
+        // the arrows move among the controls of an encode's parameters
+        let in_page = matches!(self.page, Some(Page::Parameters(_)));
+        let step = focus_move(&key, modifiers, here.map(|i| &drawn[i]), in_page);
         // a field that takes the typing lets Tab leave it, and the arrows
         // too when it is a stop of its own
         let in_field = here.is_some_and(|i| drawn[i].kind == StopKind::Field);
@@ -305,6 +307,20 @@ impl App {
                 text if text == KEYBINDS_TEXT => keybinds::scroll(key),
                 _ => track_details::scroll(key),
             };
+        }
+
+        if self.focus.holds(&parameter_editor::GROUPS) {
+            let Some(key) = parameter_editor::groups_key(&key, modifiers) else {
+                return Task::none();
+            };
+            if self.focus.seen == Seen::Hidden {
+                return self.show_focus(drawn);
+            }
+
+            self.focus.seen = Seen::Shown;
+            let key = parameter_editor::Message::GroupsKey(key);
+
+            return self.handle(Message::ParameterEditor(key));
         }
 
         if self.focus.on_table() {
@@ -556,7 +572,8 @@ impl App {
 
     /// Closes the page. A focus in it goes to the table
     pub(super) fn close_page(&mut self) -> Task<Message> {
-        if self.page.take().is_none() || self.focus.area != Area::Workbench {
+        let in_page = matches!(self.focus.area, Area::Workbench | Area::PageList);
+        if self.page.take().is_none() || !in_page {
             return Task::none();
         }
 

@@ -51,7 +51,7 @@ type Group = (&'static str, &'static [Binding]);
 
 /// The groups, a column at a time. A narrow pane puts the second column
 /// under the first
-const COLUMNS: &[&[Group]] = &[&[TABLE, CHAPTERS], &[WINDOW, RAIL_AND_QUEUE]];
+const COLUMNS: &[&[Group]] = &[&[TABLE, CHAPTERS], &[WINDOW, RAIL_AND_QUEUE, PARAMETERS]];
 
 const TABLE: Group = (
     "TABLE",
@@ -92,7 +92,10 @@ const WINDOW: Group = (
     &[
         (&["tab"], "the next control"),
         (&["shift tab"], "the control before"),
-        (&["↑", "↓"], "the controls of processing and the job"),
+        (
+            &["↑", "↓"],
+            "the controls of processing, the job and the parameters",
+        ),
         (&["←", "→"], "a picker's next choice"),
         (&["enter", "space"], "press, or open a picker's list"),
         (&["esc"], "back, then hide the focus"),
@@ -100,6 +103,14 @@ const WINDOW: Group = (
         (&[ADD_FILES], "add files"),
         (&["ctrl tab", "ctrl page ↓"], "the next file"),
         (&["ctrl shift tab", "ctrl page ↑"], "the file before"),
+    ],
+);
+
+const PARAMETERS: Group = (
+    "PARAMETERS",
+    &[
+        (&["↑", "↓"], "another group, on the list of groups"),
+        (&["home", "end"], "the first, the last group"),
     ],
 );
 
