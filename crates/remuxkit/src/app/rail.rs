@@ -144,9 +144,9 @@ impl App {
     }
 
     /// Under a hairline at the rail's foot: remuxkit and the libraries with
-    /// their versions, a spinner while the tools are checked, and why the
-    /// tools cannot be used. Under them, `keybinds` and `licences` open
-    /// their pages
+    /// their versions. Once the check of the tools has failed, why the
+    /// tools cannot be used stands in their place. Under them, `keybinds`
+    /// and `licences` open their pages
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = |s: &str| {
             widgets::selectable_mono(s.to_owned())
@@ -155,11 +155,7 @@ impl App {
                 .style(theme::text::dim)
         };
         let status: Element<'_, Message> = match &self.tools_check {
-            None => row![widgets::spinner(10.0, true), line("checking tools…")]
-                .spacing(6)
-                .align_y(Center)
-                .into(),
-            Some(Ok(())) => line(&version_lines()).into(),
+            None | Some(Ok(())) => line(&version_lines()).into(),
             Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
         };
         let page = |label, message| {
