@@ -74,7 +74,8 @@ fn take_typed_line(
 
 /// Keeps what the encode of `track` held for its encoder when an edit
 /// takes it to another encoder, to another codec or into its other mode,
-/// and brings back what was kept for where it goes. `before` and `after`
+/// and brings back what was kept for where it goes. An edit that takes
+/// the encode away keeps what it held too. `before` and `after`
 /// are the encode on the two sides of the edit. Simple mode keeps the
 /// quality, the preset and the parallelism. Expert mode keeps the line as
 /// it was typed, and none for a line no one typed, so the line then
@@ -86,12 +87,12 @@ fn keep_settings_by_encoder(
     before: Option<&VideoEncode>,
     after: Option<&mut VideoEncode>,
 ) {
-    let (Some(before), Some(after)) = (before, after) else {
+    let Some(before) = before else {
         return;
     };
     let expert = |encode: &VideoEncode| matches!(encode.settings, EncoderSettings::Expert { .. });
     let place = |encode: &VideoEncode| (encode.codec, encode.encoder, expert(encode));
-    if place(before) == place(after) {
+    if (after.as_deref()).is_some_and(|after| place(before) == place(after)) {
         return;
     }
 
@@ -119,6 +120,9 @@ fn keep_settings_by_encoder(
         None => kept_settings[at].simple = Some(before.settings.clone()),
     }
 
+    let Some(after) = after else {
+        return;
+    };
     let entered = kept_settings
         .iter()
         .find(|kept| of(after.codec, after.encoder)(kept));
@@ -4421,6 +4425,26 @@ mod tests {
         b.send(video_edit(VideoEdit::Encode(true)));
         b.send(video_edit(VideoEdit::Expert(true, None)));
         assert_eq!((line(&b), shown(&b)), (typed_last.clone(), typed_last));
+    }
+
+    #[test]
+    fn an_encode_switched_off_and_on_gets_the_line_typed_last_back_in_expert_mode() {
+        let mut b = bench_with_a_line();
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        let shown = |b: &Bench| line_field_of(b).map(|(text, _)| text);
+        type_line(&mut b, "--crf 18");
+        b.send(video_edit(VideoEdit::Expert(false, None)));
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        type_line(&mut b, "--crf 22");
+
+        b.send(video_edit(VideoEdit::Encode(false)));
+        b.send(video_edit(VideoEdit::Encode(true)));
+        assert_eq!(shown(&b), None, "an encode starts in simple mode");
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+
+        let typed_last = Some("--crf 22".to_owned());
+        assert_eq!(video_encode_of(&b).expert_line(), typed_last);
+        assert_eq!(shown(&b), typed_last);
     }
 
     #[test]
