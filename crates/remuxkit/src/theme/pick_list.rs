@@ -1,5 +1,5 @@
-use iced::border;
 use iced::widget::pick_list::{Catalog, Status, Style, StyleFn};
+use iced::{Border, border};
 
 use super::{CONTROL_RADIUS, Theme};
 
@@ -30,4 +30,9 @@ pub fn field(theme: &Theme, status: Status) -> Style {
         background: theme.bg.into(),
         border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
     }
+}
+
+/// The border of a picker while its list is open
+pub fn open_border(theme: &Theme) -> Border {
+    field(theme, Status::Opened { is_hovered: false }).border
 }

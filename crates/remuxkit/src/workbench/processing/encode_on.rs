@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use iced::widget::{Id, column};
+use iced::widget::Id;
 use remuxkit_core::spec::{TrackRef, VideoCodec, VideoEncode, VideoEncoder};
-use remuxkit_core::tools::{Devices, EncodeDevice};
+use remuxkit_core::tools::{Devices, EncodeDevice, RefusedEncode};
 
 use crate::focus::Focus;
 use crate::theme::Element;
@@ -78,8 +78,8 @@ impl std::fmt::Display for EncodeOnPick {
 
 /// The picker of what `track` encodes on. It shows the encoder of `encode`
 /// on its GPU. With the encode off, it shows the encoder an encode starts
-/// on. Each refusal that a driver or a runtime may lift shows in a warning
-/// strip below the picker, with the reason in its tooltip
+/// on. Each GPU and encoder whose refusal a driver or a runtime may lift is
+/// in the list too, greyed out, with the reason beside it
 pub(super) fn encode_on_picker<'a>(
     focus: &Focus,
     track: TrackRef,
@@ -92,38 +92,56 @@ pub(super) fn encode_on_picker<'a>(
     let shown_start = encode.and_then(|encode| shown.as_ref()?.quality_start(encode.codec));
     // a pick sets the encoder's GPU for every file. Stepping with ←/→ would
     // set it for each entry passed
+    let refused: Vec<RefusedEncode> = listed_refusals(facts.devices).cloned().collect();
     let list = super::picker(focus, ENCODE_ON, choices, shown, move |pick| {
         Message::PickEncodeOn(track, pick, shown_start)
     })
     .placeholder(encoder.label())
+    .refused(move |pick| refusal_of(&refused, pick))
     .without_steps();
-
-    let refused = (facts.devices.iter())
-        .flat_map(|devices| &devices.refused)
-        .filter(|refusal| refusal.encoder_fits_gpu)
-        .map(|refusal| {
-            let label = encode_on_label(refusal.gpu.as_deref(), refusal.encoder);
-            super::refusal_line(label, refusal.reason.clone())
-        });
-
-    let control = column![list].extend(super::refusals(refused)).spacing(6);
 
     super::labelled_above(
         "Encode on",
         "a GPU encodes many times faster · it needs more bytes for the same picture",
-        control,
+        list,
     )
 }
 
 /// The entries of the `Encode on` picker. `CPU` comes first, then each GPU
-/// and encoder whose trial passed, in the survey's order. Only `CPU` shows
-/// while the survey runs
+/// and encoder whose trial passed, in the survey's order. Each one that
+/// `listed_refusals` gives comes last. Only `CPU` shows while the survey
+/// runs
 fn encode_on_choices(devices: Option<&Devices>) -> Vec<EncodeOnPick> {
     let passed = (devices.iter())
         .flat_map(|devices| &devices.encode)
         .map(EncodeOnPick::of);
+    let refused = listed_refusals(devices).map(|refusal| EncodeOnPick {
+        encoder: refusal.encoder,
+        gpu: refusal.gpu.clone(),
+        codecs: Vec::new(),
+    });
 
-    std::iter::once(EncodeOnPick::CPU).chain(passed).collect()
+    (std::iter::once(EncodeOnPick::CPU).chain(passed))
+        .chain(refused)
+        .collect()
+}
+
+/// The refusals the picker lists: each GPU and encoder that cannot encode
+/// here, where a driver or a runtime may lift the refusal. NVENC on an AMD
+/// GPU is left out
+fn listed_refusals(devices: Option<&Devices>) -> impl Iterator<Item = &RefusedEncode> {
+    (devices.into_iter())
+        .flat_map(|devices| &devices.refused)
+        .filter(|refusal| refusal.encoder_fits_gpu)
+}
+
+/// Why the encoder of `pick` cannot encode on its GPU, among `refused`.
+/// `None` for an entry that encodes
+fn refusal_of(refused: &[RefusedEncode], pick: &EncodeOnPick) -> Option<String> {
+    let refusal =
+        (refused.iter()).find(|refusal| refusal.encoder == pick.encoder && refusal.gpu == pick.gpu);
+
+    refusal.map(|refusal| refusal.reason.clone())
 }
 
 /// How the picker names a GPU and an encoder: `NVIDIA GeForce RTX 3090 ·
@@ -225,6 +243,41 @@ mod tests {
             ..Devices::default()
         };
         assert_eq!(labels(Some(&mac)), ["CPU", "VideoToolbox"]);
+    }
+
+    #[test]
+    fn a_refusal_a_driver_may_lift_is_listed_last_with_its_reason() {
+        let refused = |gpu: &str, encoder, reason: &str, encoder_fits_gpu| RefusedEncode {
+            gpu: Some(gpu.to_owned()),
+            encoder,
+            reason: reason.to_owned(),
+            encoder_fits_gpu,
+        };
+        let devices = Devices {
+            refused: vec![
+                refused("GPU B", VideoEncoder::Nvenc, "another vendor's", false),
+                refused("GPU C", VideoEncoder::Vulkan, "an old driver", true),
+            ],
+            ..two_gpus()
+        };
+
+        let choices = encode_on_choices(Some(&devices));
+        let listed: Vec<RefusedEncode> = listed_refusals(Some(&devices)).cloned().collect();
+        let entries: Vec<(String, Option<String>)> = (choices.iter())
+            .map(|pick| (pick.to_string(), refusal_of(&listed, pick)))
+            .collect();
+        let entry =
+            |label: &str, reason: Option<&str>| (label.to_owned(), reason.map(str::to_owned));
+        assert_eq!(
+            entries,
+            [
+                entry("CPU", None),
+                entry("GPU A · Vulkan", None),
+                entry("GPU B · NVENC", None),
+                entry("GPU B · Vulkan", None),
+                entry("GPU C · Vulkan", Some("an old driver")),
+            ]
+        );
     }
 
     #[test]

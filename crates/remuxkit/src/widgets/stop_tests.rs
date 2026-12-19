@@ -5,7 +5,7 @@ use iced::advanced::{Shell, mouse};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::widget::{button, pick_list, text, text_input, toggler};
-use iced::{Event, Font, Pixels, Point, Rectangle, Renderer, Size};
+use iced::{Event, Font, Pixels, Point, Rectangle, Renderer, Size, Vector};
 
 use super::stop::{Choices, StopFlags, StopKind, picker_stop, stop};
 use crate::focus::Area;
@@ -99,11 +99,97 @@ impl<M: 'static> Lone<M> {
         self.key(named, Modifiers::empty())
     }
 
+    /// The messages `event` sends with the pointer at `at`, handed on as
+    /// the window does. The stop's open list gets it first. The stop gets
+    /// it unless the list took it, and without the pointer where the list
+    /// has it
+    fn window_event(&mut self, event: &Event, at: Point) -> Vec<M> {
+        let cursor = mouse::Cursor::Available(at);
+        let mut messages = Vec::new();
+        let (took_it, has_pointer) = self.list_event(event, cursor, &mut messages);
+        if took_it {
+            return messages;
+        }
+
+        let cursor = match has_pointer {
+            true => mouse::Cursor::Unavailable,
+            false => cursor,
+        };
+        messages.extend(self.update(event, cursor).0);
+
+        messages
+    }
+
+    /// Hands `event` to the stop's open list, which sends `messages`.
+    /// Returns whether the list took the event, and whether it has the
+    /// pointer. Both are false while the list is closed
+    fn list_event(
+        &mut self,
+        event: &Event,
+        cursor: mouse::Cursor,
+        messages: &mut Vec<M>,
+    ) -> (bool, bool) {
+        let viewport = Rectangle::with_size(WINDOW);
+        let list = self.element.as_widget_mut().overlay(
+            &mut self.tree,
+            Layout::new(&self.node),
+            &self.renderer,
+            &viewport,
+            Vector::ZERO,
+        );
+        let Some(mut list) = list else {
+            return (false, false);
+        };
+
+        let node = list.as_overlay_mut().layout(&self.renderer, WINDOW);
+        let mut shell = Shell::new(messages);
+        list.as_overlay_mut().update(
+            event,
+            Layout::new(&node),
+            cursor,
+            &self.renderer,
+            &mut clipboard::Null,
+            &mut shell,
+        );
+        let interaction =
+            (list.as_overlay()).mouse_interaction(Layout::new(&node), cursor, &self.renderer);
+
+        (
+            shell.is_event_captured(),
+            interaction != mouse::Interaction::None,
+        )
+    }
+
+    /// The middle of row `row` of the stop's open list, which has `count`
+    /// rows. `None` while the list is closed
+    fn row_middle(&mut self, row: usize, count: usize) -> Option<Point> {
+        let viewport = Rectangle::with_size(WINDOW);
+        let mut list = self.element.as_widget_mut().overlay(
+            &mut self.tree,
+            Layout::new(&self.node),
+            &self.renderer,
+            &viewport,
+            Vector::ZERO,
+        )?;
+        let node = list.as_overlay_mut().layout(&self.renderer, WINDOW);
+        let rows = Layout::new(&node).children().next()?;
+        let rows = rows.children().next()?.bounds();
+        let height = rows.height / count as f32;
+
+        Some(Point::new(
+            rows.center_x(),
+            rows.y + height * (row as f32 + 0.5),
+        ))
+    }
+
     /// Builds the stop again, as the window does after its messages
     fn redraw(&mut self) {
         self.element.as_widget().diff(&mut self.tree);
     }
 }
+
+/// The window a stop's list opens in
+const WINDOW: Size = Size::new(400.0, 400.0);
 
 fn flags(holds: bool) -> StopFlags {
     StopFlags {
@@ -183,6 +269,7 @@ fn a_picker_steps_opens_marks_and_picks() {
         chosen: Some(0),
         opens_dialog: vec![false, true, false],
         hints: Vec::new(),
+        refused: Vec::new(),
         steps: true,
         on_pick: Box::new(|index| index),
     };
@@ -230,6 +317,7 @@ fn a_picker_without_steps_picks_from_its_open_list_alone() {
         chosen: Some(0),
         opens_dialog: vec![false, false],
         hints: Vec::new(),
+        refused: Vec::new(),
         steps: false,
         on_pick: Box::new(|index| index),
     };
@@ -266,6 +354,7 @@ fn ctrl_wheel_steps_only_a_picker_that_steps() {
             chosen: Some(0),
             opens_dialog: vec![false, false],
             hints: Vec::new(),
+            refused: Vec::new(),
             steps,
             on_pick: Box::new(|index| index),
         };
@@ -278,4 +367,79 @@ fn ctrl_wheel_steps_only_a_picker_that_steps() {
     assert_eq!(wheeled(true), (vec![1], true));
     // the pane under the list scrolls instead
     assert_eq!(wheeled(false), (vec![], false));
+}
+
+/// A picker of `a`, `b` and `c` that shows `a`, where `b` cannot be
+/// picked. It sends the place of a picked choice
+fn picker_that_refuses_b(holds: bool) -> Lone<usize> {
+    let choices = Choices {
+        labels: vec!["a".into(), "b".into(), "c".into()],
+        chosen: Some(0),
+        opens_dialog: vec![false; 3],
+        hints: Vec::new(),
+        refused: vec![None, Some("an old driver".to_owned()), None],
+        steps: true,
+        on_pick: Box::new(|index| index),
+    };
+    let id = Id::new("picker");
+
+    Lone::new(picker_stop(
+        id,
+        Area::Right,
+        flags(holds),
+        text("a"),
+        choices,
+    ))
+}
+
+#[test]
+fn the_keys_pass_over_a_choice_that_cannot_be_picked_and_never_pick_it() {
+    let mut picker = picker_that_refuses_b(true);
+    assert_eq!(picker.press(Named::ArrowRight), (vec![2], true));
+    assert_eq!(picker.command_wheel(), (vec![2], true));
+
+    assert_eq!(picker.press(Named::Enter), (vec![], true), "opens");
+    assert_eq!(picker.press(Named::ArrowDown), (vec![], true), "marks b");
+    assert_eq!(picker.press(Named::Enter), (vec![], true), "picks nothing");
+    assert_eq!(
+        picker.press(Named::ArrowDown),
+        (vec![], true),
+        "the list is still open, and the mark moves on"
+    );
+    assert_eq!(picker.press(Named::Enter), (vec![2], true));
+}
+
+#[test]
+fn a_press_opens_a_pickers_list_and_a_press_on_a_choice_picks_it() {
+    let mut picker = picker_that_refuses_b(false);
+    let on_picker = picker.node.bounds().center();
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let nothing: [usize; 0] = [];
+    assert_eq!(picker.window_event(&press, on_picker), nothing, "opens");
+
+    // the focus reaches the stop two builds of the window after the press
+    let moved = Event::Mouse(mouse::Event::CursorMoved {
+        position: on_picker,
+    });
+    picker.redraw();
+    picker.window_event(&moved, on_picker);
+    let on_c = picker.row_middle(2, 3).expect("the list stays open");
+    assert_eq!(picker.window_event(&press, on_c), [2]);
+    assert_eq!(picker.row_middle(0, 3), None, "the pick closes the list");
+
+    picker.window_event(&press, on_picker);
+    let on_b = picker.row_middle(1, 3).expect("the list is open again");
+    assert_eq!(
+        picker.window_event(&press, on_b),
+        nothing,
+        "b is not picked"
+    );
+    assert!(picker.row_middle(1, 3).is_some(), "and the list stays open");
+
+    picker.window_event(&press, on_picker);
+    assert_eq!(
+        picker.row_middle(0, 3),
+        None,
+        "a press on the picker closes it"
+    );
 }

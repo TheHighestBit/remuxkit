@@ -1119,8 +1119,8 @@ fn control_name<'a>(name: &'static str) -> text::Text<'a, Theme> {
 }
 
 /// A picker as wide as its line. The keys reach it as stop `id`, and pick
-/// from `options` as its list does. A label wider than the picker is cut
-/// with an ellipsis, in the picker and in its lists. iced's pick list would
+/// from `options` as the pointer does. A label wider than the picker is cut
+/// with an ellipsis, in the picker and in its list. iced's pick list would
 /// wrap it onto a second line
 fn picker<'a, 'f, T>(
     focus: &'f Focus,
@@ -1138,9 +1138,14 @@ fn picker<'a, 'f, T>(
         placeholder: None,
         opens_dialog: |_| false,
         hint: None,
+        refused: None,
         steps: true,
     }
 }
+
+/// Why an option of a picker cannot be picked. `None` for an option that
+/// can
+type Refusal<'a, T> = Rc<dyn Fn(&T) -> Option<String> + 'a>;
 
 /// A pick list's settings until `Element::from` builds the pick list and
 /// its stop
@@ -1157,6 +1162,10 @@ struct Picker<'a, 'f, T> {
     /// What an option does. The open list shows it beside the option.
     /// `None` for a picker without hints
     hint: Option<fn(&T) -> &'static str>,
+    /// Why an option cannot be picked. The open list greys such an option
+    /// out and shows the reason beside it. `None` for a picker whose every
+    /// option can be picked
+    refused: Option<Refusal<'a, T>>,
     /// Whether ←/→ step through the options
     steps: bool,
 }
@@ -1179,6 +1188,15 @@ impl<'a, T> Picker<'a, '_, T> {
     fn hint(self, hint: fn(&T) -> &'static str) -> Self {
         Picker {
             hint: Some(hint),
+            ..self
+        }
+    }
+
+    /// `refused` gives the reason an option cannot be picked, and `None`
+    /// for an option that can
+    fn refused(self, refused: impl Fn(&T) -> Option<String> + 'a) -> Self {
+        Picker {
+            refused: Some(Rc::new(refused)),
             ..self
         }
     }
@@ -1207,6 +1225,7 @@ where
             placeholder,
             opens_dialog,
             hint,
+            refused,
             steps,
         } = picker;
         let focus = focus.clone();
@@ -1228,6 +1247,9 @@ where
                     .and_then(|chosen| options.iter().position(|o| o == chosen)),
                 opens_dialog: options.iter().map(opens_dialog).collect(),
                 hints: hint.map_or_else(Vec::new, |hint| options.iter().map(hint).collect()),
+                refused: (refused.as_ref()).map_or_else(Vec::new, |refused| {
+                    options.iter().map(|option| refused(option)).collect()
+                }),
                 steps,
                 on_pick: {
                     let (options, on_pick) = (options.clone(), on_pick.clone());

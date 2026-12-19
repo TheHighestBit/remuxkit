@@ -574,9 +574,10 @@ fn line_view<'a>(
 /// parameters takes the place of the quality, the preset and the
 /// parallelism.
 /// `device` is the GPU and the encoder a job encodes on. The quality field
-/// is on the device's scale. The codec picker lists the device's codecs,
-/// and each codec the device refuses shows in a warning strip below the
-/// picker. Without a `device`, the scale and the codecs come from the encoder. `detection` is the
+/// is on the device's scale. The codec picker lists the device's codecs.
+/// Each codec the device refuses is in the list too, greyed out, with the
+/// reason beside it. Without a `device`, the scale and the codecs come
+/// from the encoder. `detection` is the
 /// track's crop detection that is running, or that ended without a crop
 pub(super) fn view<'a>(
     track: TrackRef,
@@ -602,11 +603,15 @@ pub(super) fn view<'a>(
         return super::section(header, false);
     };
 
-    // a codec or a preset set outside its picker is listed too, so the
-    // picker shows it
+    // a codec the device refuses is listed too, greyed out. So is a codec
+    // or a preset set outside its picker, so the picker shows it
+    let refused_codecs = device.map_or_else(Vec::new, |device| device.refused_codecs.clone());
     let mut codecs = offered_codecs(encode.encoder, device);
-    if !codecs.contains(&encode.codec) {
-        codecs.push(encode.codec);
+    let unlisted = (refused_codecs.iter().map(|refusal| refusal.codec)).chain([encode.codec]);
+    for codec in unlisted {
+        if !codecs.contains(&codec) {
+            codecs.push(codec);
+        }
     }
 
     let mut presets = offered_presets(encode.encoder, encode.codec);
@@ -624,10 +629,14 @@ pub(super) fn view<'a>(
         let start = entry.as_ref().and_then(|entry| entry.quality_start(codec));
         edit(VideoEdit::Codec(codec, start))
     })
-    .hint(codec_hint);
-    let refused = (device.iter())
-        .flat_map(|device| &device.refused_codecs)
-        .map(|refusal| super::refusal_line(refusal.codec.to_string(), refusal.reason.clone()));
+    .hint(codec_hint)
+    .refused(move |codec| {
+        let refusal = refused_codecs
+            .iter()
+            .find(|refusal| refusal.codec == *codec);
+
+        refusal.map(|refusal| refusal.reason.clone())
+    });
     let encoder_scale = encode.encoder.quality_scale(encode.codec);
     // a codec the device does not encode keeps the encoder's own scale.
     // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
@@ -707,7 +716,6 @@ pub(super) fn view<'a>(
     );
     let size_hint = Some("scales the picture down until it fits in the box · it keeps its shape");
     let body = column![header, super::labelled("Codec", None, codec)]
-        .extend(super::refusals(refused).map(super::indented))
         .push(modes)
         .extend(quality)
         .extend(preset)

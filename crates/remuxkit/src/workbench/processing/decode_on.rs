@@ -24,7 +24,12 @@ pub struct DecodeOnFacts<'a> {
 struct DecodeOnChoice {
     /// How the picker names the entry
     label: String,
+    /// What a pick of the entry decodes on. The platform's own decoder
+    /// has no pick of its own. Its entry is never picked, and holds
+    /// `DecodeOn::Default`
     decode_on: DecodeOn,
+    /// Why the entry cannot be picked. `None` for an entry that decodes
+    refused: Option<String>,
 }
 
 impl std::fmt::Display for DecodeOnChoice {
@@ -35,10 +40,10 @@ impl std::fmt::Display for DecodeOnChoice {
 
 /// The picker of what decodes measured, encoded and baked tracks, and of
 /// what measures HDR10+. Each codec that the picked entry does not decode
-/// shows in a warning strip below the picker. So does each GPU whose
-/// decode is refused.
-/// So does the platform's own decoder where the CPU decodes a codec in its
-/// place. The tooltip of each gives the reason
+/// shows in a warning strip below the picker, with the reason in its
+/// tooltip. A GPU whose decode is refused is in the list, greyed out, with
+/// the reason beside it. So is the platform's own decoder where the CPU
+/// decodes a codec in its place
 pub(super) fn decode_on_picker<'a>(
     focus: &Focus,
     facts: DecodeOnFacts<'_>,
@@ -47,20 +52,14 @@ pub(super) fn decode_on_picker<'a>(
     let shown = shown_choice(&choices, facts.picked);
     let list = super::picker(focus, DECODE_ON, choices, shown, |choice| {
         Message::PickDecodeOn(choice.decode_on)
-    });
+    })
+    .refused(|choice| choice.refused.clone());
 
     let elsewhere = (facts.devices.iter())
         .flat_map(|devices| codecs_decoded_elsewhere(devices, facts.picked))
         .map(|(label, reason)| super::refusal_line(label, reason));
-    let refused_gpus = (facts.devices.iter())
-        .flat_map(|devices| &devices.refused_decode_gpus)
-        .map(|refused| super::refusal_line(refused.label(), reasons(&refused.refused_codecs)));
-    let refused_platform = (facts.devices)
-        .and_then(platform_refusal)
-        .map(|reason| super::refusal_line(platform_decoder_name().to_owned(), reason));
-    let refused = elsewhere.chain(refused_gpus).chain(refused_platform);
 
-    let control = column![list].extend(super::refusals(refused)).spacing(6);
+    let control = column![list].extend(super::refusals(elsewhere)).spacing(6);
 
     super::labelled_above(
         "Decode on",
@@ -164,11 +163,17 @@ fn shown_choice(choices: &[DecodeOnChoice], picked: &DecodeOn) -> Option<DecodeO
 /// Its label names what `default_entry` decodes on. It reads `automatic`
 /// while the survey runs. `CPU` comes second, then the GPUs that do not
 /// decode by default. Where the CPU is the default entry, it has no entry
-/// of its own
+/// of its own. The entries that cannot be picked come last: each GPU whose
+/// decode is refused, then the platform's own decoder where
+/// `platform_refusal` gives a reason
 fn decode_on_choices(devices: Option<&Devices>) -> Vec<DecodeOnChoice> {
     let default = devices.map(default_entry);
     let default_label = default.map_or_else(|| "automatic".to_owned(), decoder_label);
-    let choice = |label, decode_on| DecodeOnChoice { label, decode_on };
+    let choice = |label, decode_on| DecodeOnChoice {
+        label,
+        decode_on,
+        refused: None,
+    };
     let mut choices = vec![choice(default_label, DecodeOn::Default)];
     if default != Some(DefaultDecoder::Cpu) {
         choices.push(choice("CPU".to_owned(), DecodeOn::Cpu));
@@ -178,12 +183,25 @@ fn decode_on_choices(devices: Option<&Devices>) -> Vec<DecodeOnChoice> {
     let others = listed.iter().filter(|gpu| !gpu.decodes_by_default);
     choices.extend(others.map(|gpu| choice(gpu.label(), DecodeOn::Gpu(gpu.name.clone()))));
 
+    let refused_gpus = devices.map_or(&[][..], |devices| &devices.refused_decode_gpus);
+    choices.extend(refused_gpus.iter().map(|gpu| DecodeOnChoice {
+        label: gpu.label(),
+        decode_on: DecodeOn::Gpu(gpu.name.clone()),
+        refused: Some(reasons(&gpu.refused_codecs)),
+    }));
+    let refused_platform = devices.and_then(platform_refusal);
+    choices.extend(refused_platform.map(|reason| DecodeOnChoice {
+        label: platform_decoder_name().to_owned(),
+        decode_on: DecodeOn::Default,
+        refused: Some(reason),
+    }));
+
     choices
 }
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::tools::{DecodeGpu, PlatformDecoder};
+    use remuxkit_core::tools::{DecodeGpu, PlatformDecoder, RefusedDecodeGpu};
 
     use super::*;
 
@@ -223,10 +241,20 @@ mod tests {
         }
     }
 
-    /// The labels of the entries of the picker of `devices`
+    /// The labels of the entries of the picker of `devices` that can be
+    /// picked
     fn labels(devices: Option<&Devices>) -> Vec<String> {
         (decode_on_choices(devices).iter())
+            .filter(|choice| choice.refused.is_none())
             .map(ToString::to_string)
+            .collect()
+    }
+
+    /// The entries of the picker of `devices` that cannot be picked, each
+    /// with its reason
+    fn refused_entries(devices: &Devices) -> Vec<(String, String)> {
+        (decode_on_choices(Some(devices)).into_iter())
+            .filter_map(|choice| Some((choice.label, choice.refused?)))
             .collect()
     }
 
@@ -247,6 +275,7 @@ mod tests {
         );
 
         // the default entry decodes by default, whatever it is named
+        assert_eq!(refused_entries(&gpus), []);
         let picks: Vec<DecodeOn> = (decode_on_choices(Some(&gpus)).into_iter())
             .map(|choice| choice.decode_on)
             .collect();
@@ -265,13 +294,14 @@ mod tests {
         let without_libva = devices_without_libva(&[]);
         let choices = decode_on_choices(Some(&without_libva));
         let entries: Vec<(&str, &DecodeOn)> = (choices.iter())
+            .filter(|choice| choice.refused.is_none())
             .map(|choice| (choice.label.as_str(), &choice.decode_on))
             .collect();
         assert_eq!(entries, [("CPU", &DecodeOn::Default)]);
-        assert_eq!(
-            platform_refusal(&without_libva).as_deref(),
-            Some("libva-drm.so.2 is not installed")
-        );
+        // the platform's own decoder is listed with why it is passed over
+        let platform = platform_decoder_name().to_owned();
+        let no_libva = "libva-drm.so.2 is not installed".to_owned();
+        assert_eq!(refused_entries(&without_libva), [(platform, no_libva)]);
 
         let integrated = devices_without_libva(&[decode_gpu("Integrated GPU", false)]);
         assert_eq!(
@@ -283,7 +313,35 @@ mod tests {
         // own entry
         let discrete = devices_without_libva(&[decode_gpu("Discrete GPU", true)]);
         assert_eq!(labels(Some(&discrete)), ["Discrete GPU (Vulkan)", "CPU"]);
-        assert_eq!(platform_refusal(&discrete), None);
+        assert_eq!(refused_entries(&discrete), []);
+    }
+
+    #[test]
+    fn a_gpu_whose_decode_is_refused_is_listed_with_the_reason_of_each_codec() {
+        let refused = |codec, reason: &str| RefusedCodec {
+            codec,
+            reason: reason.to_owned(),
+        };
+        let with_old_gpu = Devices {
+            refused_decode_gpus: vec![RefusedDecodeGpu {
+                name: "Old GPU".to_owned(),
+                refused_codecs: vec![
+                    refused(VideoCodec::Hevc, "gave wrong frames"),
+                    refused(VideoCodec::Av1, "has no decoder"),
+                ],
+            }],
+            ..devices(&[decode_gpu("Discrete GPU", true)])
+        };
+
+        assert_eq!(
+            labels(Some(&with_old_gpu)),
+            ["Discrete GPU (Vulkan)", "CPU"]
+        );
+        let reasons = "HEVC: gave wrong frames · AV1: has no decoder".to_owned();
+        assert_eq!(
+            refused_entries(&with_old_gpu),
+            [("Old GPU (Vulkan)".to_owned(), reasons)]
+        );
     }
 
     #[test]

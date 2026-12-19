@@ -7,17 +7,18 @@ use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers};
-use iced::widget::overlay::menu;
 use iced::{Color, Event, Length, Rectangle, Renderer, Size, Vector, touch};
 
 use super::press::press_at_middle;
 use crate::focus::Area;
 use crate::theme::{self, Element, Theme};
 
+mod list;
 mod picker;
 
+use list::{ListTree, OpenList};
 pub use picker::Choices;
-use picker::{Choice, OpensBelow, Picker, picker_key};
+use picker::{Choice, Picker};
 
 /// How long a press counts as the last one. A press that a menu took
 /// reaches no stop. An older press must not count in its place
@@ -32,7 +33,8 @@ pub enum StopKind {
     /// focus. Enter gives that focus back after Escape took it
     Field,
     /// A pick list. ←/→ step through the choices of a list that steps.
-    /// Enter, Space and Alt+↓ open its list for ↑/↓
+    /// Enter, Space, Alt+↓ and a press open its list for ↑/↓ and the
+    /// pointer
     Picker,
     /// A part of the window with keys of its own, which the app routes. It
     /// draws its ring only with `StopFlags::region_ring`, since its rows
@@ -92,7 +94,9 @@ pub fn stop<'a, Message: 'a>(
 }
 
 /// A pick list that the keys can reach as stop `id`. `choices` are the
-/// list's, in its order
+/// list's, in its order. The stop opens a list of its own for the pointer
+/// and the keys alike. `list` shows the chosen one, and its own list never
+/// opens
 pub fn picker_stop<'a, Message: 'a>(
     id: Id,
     area: Area,
@@ -105,12 +109,11 @@ pub fn picker_stop<'a, Message: 'a>(
         chosen,
         opens_dialog,
         hints,
+        refused,
         steps,
         on_pick,
     } = choices;
-    let options = (labels.into_iter().enumerate())
-        .map(|(index, label)| Choice { index, label })
-        .collect();
+    let options = (labels.into_iter()).map(|label| Choice { label }).collect();
 
     Element::new(Stop {
         id,
@@ -123,9 +126,9 @@ pub fn picker_stop<'a, Message: 'a>(
             chosen,
             opens_dialog,
             hints,
+            refused,
             steps,
             on_pick,
-            menu_class: <Theme as menu::Catalog>::default(),
         }),
     })
 }
@@ -153,10 +156,22 @@ struct State {
     open: bool,
     /// The choice its list marks
     marked: Option<usize>,
+    /// A key moved the mark last, and not the pointer
+    marked_by_keys: bool,
+    /// A press opened the list, and has not given the stop the focus yet.
+    /// A press hides the focus in the next build of the window, and places
+    /// it on the stop in the one after
+    awaits_focus: bool,
+    /// A press opened the list, and the window is not built again yet
+    opened_since_built: bool,
+    /// How far the open list is scrolled, as it was last drawn
+    scrolled: f32,
+    list: ListTree,
+    /// The modifier keys held
+    modifiers: Modifiers,
     /// Set when a key that moves the focus reached the stop. The stop takes
     /// no keys until the window is built again
     moving: bool,
-    menu: menu::State,
 }
 
 /// What a stop hands a walk
@@ -230,6 +245,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         }
 
         state.moving = false;
+        state.opened_since_built = false;
 
         tree.diff_children(std::slice::from_ref(&self.content));
     }
@@ -295,17 +311,44 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+        if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
+            state.modifiers = *modifiers;
+        }
+
         if let Event::Mouse(mouse::Event::ButtonPressed(_))
         | Event::Touch(touch::Event::FingerPressed { .. }) = event
         {
-            state.pressed_at = cursor.is_over(layout.bounds()).then(Instant::now);
+            let on_stop = cursor.is_over(layout.bounds());
+            state.pressed_at = on_stop.then(Instant::now);
             // a press outside the stop's own list closes it
-            state.open = false;
+            let was_open = std::mem::take(&mut state.open);
+            let opens = !matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(
+                    mouse::Button::Right | mouse::Button::Middle
+                ))
+            );
+            if let Some(picker) = self.picker.as_ref().filter(|_| on_stop && opens) {
+                // the pick list under the stop never sees the press, so its
+                // own list stays shut
+                state.open = !was_open && !picker.options.is_empty();
+                state.marked = picker.chosen;
+                state.marked_by_keys = false;
+                state.awaits_focus = state.open;
+                state.opened_since_built = state.open;
+                shell.capture_event();
+                shell.request_redraw();
+                return;
+            }
         }
 
-        // a list opened by the keys stays open only while they reach it
-        if !self.flags.takes_keys {
-            state.open = false;
+        // an open list stays open only while the keys reach the stop, or
+        // while it awaits the focus its press brings
+        match self.flags.takes_keys {
+            true if state.opened_since_built => {}
+            true => state.awaits_focus = false,
+            false if state.awaits_focus => {}
+            false => state.open = false,
         }
 
         let key = match event {
@@ -361,26 +404,6 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
                     return;
                 }
                 StopKind::Picker => {
-                    let escape = key.as_ref() == Key::Named(Named::Escape);
-                    if picker_key(key, modifiers, true).is_some()
-                        && self.close_pointer_list(tree, layout, renderer, clipboard, viewport)
-                    {
-                        let state = tree.state.downcast_mut::<State>();
-                        // Escape closes that list. Another key carries on in
-                        // the keys' own list, which Enter and Space open
-                        if !escape {
-                            state.open = true;
-                            state.marked = self.picker.as_ref().and_then(|p| p.chosen).or(Some(0));
-                        }
-
-                        if escape || enter || space {
-                            shell.capture_event();
-                            shell.request_redraw();
-                            return;
-                        }
-                    }
-
-                    let state = tree.state.downcast_mut::<State>();
                     if self.pick_by_key(state, key, modifiers, repeat, shell) {
                         shell.capture_event();
                         return;
@@ -390,9 +413,23 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
             }
         }
 
-        // a closed pick list steps through its options on Ctrl+wheel
-        let wheel = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }));
-        if wheel && self.picker.as_ref().is_some_and(|picker| !picker.steps) {
+        // a closed pick list steps through its choices on Ctrl+wheel. The
+        // pick list under the stop never sees the wheel, since its own step
+        // would reach a choice that cannot be picked
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && let Some(picker) = &self.picker
+        {
+            let (mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. }) =
+                *delta;
+            let steps = picker.steps && !state.open && state.modifiers.command();
+            if steps && cursor.is_over(layout.bounds()) && y != 0.0 {
+                if let Some(to) = picker.stepped(y < 0.0) {
+                    shell.publish((picker.on_pick)(to));
+                }
+
+                shell.capture_event();
+            }
+
             return;
         }
 
@@ -439,7 +476,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
     }
 
     /// The ring stands just outside the control. A field has no ring while
-    /// it takes the typing. Its own focus shows then
+    /// it takes the typing. Its own focus shows then. A pick list whose
+    /// list is open has the border of an open one
     fn draw(
         &self,
         tree: &Tree,
@@ -460,7 +498,17 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
             viewport,
         );
 
-        let typing = tree.state.downcast_ref::<State>().typing;
+        let state = tree.state.downcast_ref::<State>();
+        if self.picker.is_some() && state.open {
+            let quad = renderer::Quad {
+                bounds: layout.bounds(),
+                border: theme::pick_list::open_border(theme),
+                ..renderer::Quad::default()
+            };
+            renderer.fill_quad(quad, Color::TRANSPARENT);
+        }
+
+        let typing = state.typing;
         let ringed = match self.kind {
             StopKind::Control | StopKind::Picker => self.flags.ring,
             StopKind::Field => self.flags.ring && !typing,
@@ -476,9 +524,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         }
     }
 
-    /// A pick list's own list while the keys opened it, else the content's
-    /// overlay. A pick list's list opens below it wherever it fits there.
-    /// The hints of its choices show beside it
+    /// A pick list's own list while it is open. Any other stop has its
+    /// content's overlay
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,
@@ -490,34 +537,17 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         let Tree {
             state, children, ..
         } = tree;
-        let state = state.downcast_mut::<State>();
-        let (list, picker, marked) = match &self.picker {
-            Some(picker) if state.open && self.flags.takes_keys => {
-                let marked = state.marked;
-                let list = Self::keys_list(picker, state, layout, viewport, translation);
-                (list, picker, marked)
-            }
-            picker => {
-                let content = self.content.as_widget_mut();
-                let overlay =
-                    content.overlay(&mut children[0], layout, renderer, viewport, translation);
-                let Some(picker) = picker else {
-                    return overlay;
-                };
+        let Some(picker) = &self.picker else {
+            let content = self.content.as_widget_mut();
 
-                (overlay?, picker, None)
-            }
+            return content.overlay(&mut children[0], layout, renderer, viewport, translation);
         };
-        let choices = picker.options.len();
 
-        Some(OpensBelow::wrap(
-            list,
-            layout,
-            translation,
-            choices,
-            &picker.hints,
-            marked,
-        ))
+        let state = state.downcast_mut::<State>();
+
+        state
+            .open
+            .then(|| OpenList::of(picker, state, layout, translation))
     }
 }
 
