@@ -153,7 +153,10 @@ pub fn view<'a>(
             &edits.spec,
             plan,
             edits.spec.in_place_possible(session.context()),
-            file.picks.iter().any(|p| p.failure.is_none()) || file.detecting_crop(),
+            file.picks.iter().any(|p| p.failure.is_none())
+                || file.detecting_crop()
+                || file.trying_lines(),
+            file.line_refusals(),
             focus,
         ),
     }
@@ -185,11 +188,16 @@ fn probing<'a>(busy: bool) -> Element<'a, Message> {
     .into()
 }
 
+/// The pane of a file without a job: the output, the changes, the plan and
+/// Apply. Apply waits while `probing` holds. `line_refusals` are the lines
+/// of parameters their encoders refused. They keep the job from running as
+/// the plan's errors do
 fn preview<'a>(
     spec: &'a RemuxSpec,
     plan: &'a Plan,
     can_in_place: bool,
     probing: bool,
+    line_refusals: Vec<String>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let mut pane = column![
@@ -199,11 +207,14 @@ fn preview<'a>(
     ]
     .spacing(18);
 
-    if !plan.errors.is_empty() {
-        pane = pane.push(blockers(&plan.errors));
+    let ready = plan.errors.is_empty() && line_refusals.is_empty() && !probing;
+    let blocked_by: Vec<String> = (plan.errors.iter().map(SpecError::to_string))
+        .chain(line_refusals)
+        .collect();
+    if !blocked_by.is_empty() {
+        pane = pane.push(blockers(blocked_by));
     }
 
-    let ready = plan.errors.is_empty() && !probing;
     let remux = widgets::action("Apply")
         .on_press_maybe(ready.then_some(Message::Remux))
         .style(theme::button::primary);
@@ -411,7 +422,8 @@ fn finished<'a>(
     // a refused job's error already names its blockers
     let refused = matches!(result, Err(Error::InvalidSpec { .. }));
     if retry && !refused && !plan.errors.is_empty() {
-        pane = pane.push(blockers(&plan.errors));
+        let reasons = plan.errors.iter().map(SpecError::to_string).collect();
+        pane = pane.push(blockers(reasons));
     }
 
     pane.push(actions).into()
@@ -942,11 +954,15 @@ fn parts<'a>(c: &Change, nested: bool) -> Parts<'a> {
     (verb, subject, detail)
 }
 
-/// Why the job cannot run yet
-fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
-    column(errors.iter().map(|e| strip(e.to_string(), |t| t.danger)))
-        .spacing(STRIP_GAP)
-        .into()
+/// Why the job cannot run yet, a strip for each reason
+fn blockers<'a>(reasons: Vec<String>) -> Element<'a, Message> {
+    column(
+        reasons
+            .into_iter()
+            .map(|reason| strip(reason, |t| t.danger)),
+    )
+    .spacing(STRIP_GAP)
+    .into()
 }
 
 /// The plan's steps. The output's size stands on the workbench's map

@@ -92,7 +92,7 @@ mod output_move;
 mod parameter_trial_tests;
 mod parameter_trials;
 pub use crate::backends::ffmpeg::ParameterTrial;
-pub use parameter_trials::{TriedTrack, try_parameters};
+pub use parameter_trials::{TriedParameters, TriedTrack, try_parameters};
 #[cfg(test)]
 mod output_move_tests;
 #[cfg(test)]

@@ -639,6 +639,8 @@ impl App {
                     )
                     || file.picks.iter().any(|p| p.failure.is_none())
                     || file.detecting_crop()
+                    || file.trying_lines()
+                    || !file.line_refusals().is_empty()
                 {
                     return Task::none();
                 }
@@ -791,6 +793,11 @@ impl App {
                     }
                 }
 
+                Task::none()
+            }
+            Message::LineStill(id, turn) => self.on_line_still(id, turn),
+            Message::LinesTried(id, turn, tried) => {
+                self.on_lines_tried(id, turn, tried);
                 Task::none()
             }
             Message::Tick => Task::none(),

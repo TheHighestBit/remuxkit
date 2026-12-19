@@ -641,7 +641,7 @@ impl Track {
 }
 
 /// Shared fields between different track types
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TrackCommon {
     pub index: u32,
     pub codec: String,
@@ -790,7 +790,7 @@ impl TrackCommon {
 }
 
 /// Stream element classified as a video track
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct VideoTrack {
     pub common: TrackCommon,
     pub width: u32,

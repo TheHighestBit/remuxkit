@@ -7,6 +7,7 @@ use remuxkit_core::changes::{Change, changes};
 use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
+use remuxkit_core::ops::{TriedParameters, TriedTrack};
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
@@ -157,6 +158,107 @@ pub struct FileEntry {
     /// The crop detections of the file's video tracks that are running,
     /// or that ended without a crop
     pub crop_detections: HashMap<TrackRef, CropDetection>,
+    /// The trial of the parameters of the file's encodes that a line
+    /// gives. `None` while no encode has a line to try, while the plan has
+    /// an error, and while the file has a job
+    pub line_trial: Option<LineTrial>,
+    /// How many trials the file has had. A trial's turn is its number
+    pub line_trial_turns: u64,
+}
+
+/// A trial of the parameters of a file's encodes that a line gives. The
+/// real encoder opens with each line
+#[derive(Debug)]
+pub struct LineTrial {
+    /// What the trial tries. The trial stands for the file's edits while
+    /// they give these
+    pub tries: TriedParameters,
+    /// The trial's number among the file's. A timer or a result that names
+    /// another turn belongs to a trial that was replaced
+    pub turn: u64,
+    pub state: LineTrialState,
+}
+
+#[derive(Debug)]
+pub enum LineTrialState {
+    /// The edits changed a moment ago. The trial starts once they have
+    /// been still
+    Waiting,
+    /// The trial runs. Dropping the handle stops it
+    Running {
+        _stops_when_dropped: iced::task::Handle,
+    },
+    /// What each encoder made of its line
+    Done(Vec<TriedTrack>),
+    /// The trial did not run to its end. It says nothing of the lines, and
+    /// holds no job. The job tries them itself before its first step
+    Failed(Arc<Error>),
+}
+
+/// How a line of parameters stands with a job, as its field shows it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineStanding {
+    /// Nothing is said of the line as it stands. A trial that waits for
+    /// the edits to be still has tried nothing yet
+    Quiet,
+    /// The encoder is open with the line as it stands
+    Trying,
+    /// The encoder took the line, and these are said of it. Each is a
+    /// sentence that names who says it
+    Noted(Vec<String>),
+    /// The line's text keeps a job from running, for these reasons. It
+    /// does not read, or the encoder's table has something against it
+    Refused(Vec<String>),
+    /// The encoder refused the line in its trial. The sentence is the
+    /// error of a job that runs with the line: who refused, and why
+    RefusedByEncoder(String),
+}
+
+impl LineTrial {
+    /// Whether the trial has yet to end
+    pub fn is_trying(&self) -> bool {
+        matches!(
+            self.state,
+            LineTrialState::Waiting | LineTrialState::Running { .. }
+        )
+    }
+
+    /// Why a job of these edits cannot run: the refusal of each line its
+    /// encoder refused, as a job's error words it. Empty for every other
+    /// trial
+    pub fn refusals(&self) -> Vec<String> {
+        match &self.state {
+            LineTrialState::Done(tried) => (tried.iter())
+                .filter_map(TriedTrack::refusal)
+                .map(|refusal| refusal.to_string())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// How the trial leaves the line of `track`. The encoder's notes are
+    /// worded as `TriedTrack::notes` words them. A trial that did not run
+    /// to its end gives its error as a note
+    pub fn at_line(&self, track: TrackRef) -> LineStanding {
+        let tried = match &self.state {
+            LineTrialState::Waiting => return LineStanding::Quiet,
+            LineTrialState::Running { .. } => return LineStanding::Trying,
+            LineTrialState::Failed(error) => return LineStanding::Noted(vec![error.to_string()]),
+            LineTrialState::Done(tried) => tried.iter().find(|tried| tried.track == track),
+        };
+
+        let Some(tried) = tried else {
+            return LineStanding::Quiet;
+        };
+        if let Some(refusal) = tried.refusal() {
+            return LineStanding::RefusedByEncoder(refusal.to_string());
+        }
+
+        match tried.notes() {
+            notes if notes.is_empty() => LineStanding::Quiet,
+            notes => LineStanding::Noted(notes),
+        }
+    }
 }
 
 /// A crop detection of a video track, until one finds a crop. A found
@@ -700,6 +802,17 @@ impl FileEntry {
         };
     }
 
+    /// Whether the trial of the file's lines has yet to end
+    pub fn trying_lines(&self) -> bool {
+        self.line_trial.as_ref().is_some_and(LineTrial::is_trying)
+    }
+
+    /// Why the encoders refuse the file's lines. Empty unless a trial
+    /// ended with a refusal
+    pub fn line_refusals(&self) -> Vec<String> {
+        (self.line_trial.as_ref()).map_or_else(Vec::new, LineTrial::refusals)
+    }
+
     /// Whether a crop detection of one of the file's tracks is running
     pub fn detecting_crop(&self) -> bool {
         let mut detections = self.crop_detections.values();
@@ -765,6 +878,8 @@ impl Files {
             job: None,
             picks: Vec::new(),
             crop_detections: HashMap::new(),
+            line_trial: None,
+            line_trial_turns: 0,
         });
         (id, true)
     }

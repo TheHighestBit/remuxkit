@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -8,7 +9,7 @@ use crate::backends::ffmpeg::{self, EncodedTrack, ParameterTrial, TriedEncode, T
 use crate::error::Error;
 use crate::job::JobError;
 use crate::plan::PlanContext;
-use crate::spec::{EncoderSettings, RemuxSpec, TrackRef, VideoEncode};
+use crate::spec::{EncoderSettings, RemuxSpec, TrackRef, VideoEncode, VideoEncoder};
 use crate::tools::Tools;
 
 /// The trial of the parameters of one track's encode
@@ -46,6 +47,38 @@ impl TriedTrack {
         (notes.iter())
             .map(|note| format!("{encoder} on video #{track}: {note}"))
             .collect()
+    }
+}
+
+/// What `try_parameters` tries for a spec: each encode whose parameters a
+/// line gives, as the job runs it, and the GPU each of their encoders runs
+/// on. The result of a trial holds for every spec whose `TriedParameters`
+/// equal the ones tried. A front end keeps a result by them, and tries
+/// again only when they change
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriedParameters {
+    encodes: Vec<TriedEncode>,
+    gpus: BTreeMap<VideoEncoder, String>,
+}
+
+impl TriedParameters {
+    /// What a trial of `spec` tries. `context` holds the probe of each
+    /// source. `tools` names the GPU of each encoder
+    pub fn of(tools: &Tools, spec: &RemuxSpec, context: &PlanContext) -> TriedParameters {
+        let encodes = tried_encodes(spec, context);
+        let tried =
+            |encoder: &VideoEncoder| (encodes.iter()).any(|tried| tried.encode.encoder == *encoder);
+        let gpus = (tools.encode_gpus.iter())
+            .filter(|(encoder, _)| tried(encoder))
+            .map(|(encoder, gpu)| (*encoder, gpu.clone()))
+            .collect();
+
+        TriedParameters { encodes, gpus }
+    }
+
+    /// Whether no encode has a line to try
+    pub fn is_empty(&self) -> bool {
+        self.encodes.is_empty()
     }
 }
 

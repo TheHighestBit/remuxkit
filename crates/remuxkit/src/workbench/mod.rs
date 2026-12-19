@@ -43,7 +43,8 @@ pub use processing::Side;
 pub(crate) use processing::encode_on_label;
 use processing::{AudioEdit, Pane, SyncField};
 pub use processing::{
-    BACK, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, VideoEdit, processing,
+    BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, VideoEdit,
+    processing,
 };
 use skeleton::skeleton;
 use tracks::tracks;

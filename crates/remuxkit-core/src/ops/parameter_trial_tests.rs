@@ -5,11 +5,11 @@ use super::bake_tests::VIDEO;
 use super::expert_encode_tests::{baked_to_8_1, dual_layer_source, encoding};
 use super::gpu_encode_tests::{TRIAL_SIZE, encode_on, gpu_test_runtime};
 use super::tests::{run_clean, whole_job_tools};
-use super::{ParameterTrial, TriedTrack, try_parameters};
+use super::{ParameterTrial, TriedParameters, TriedTrack, try_parameters};
 use crate::error::Error;
 use crate::job::{self, JobError, JobEvent};
 use crate::probe::{self, MediaInfo, Rational};
-use crate::spec::{FelUse, VideoCodec, VideoEncode};
+use crate::spec::{FelUse, ScaleToFit, VideoCodec, VideoEncode, VideoEncoder};
 use crate::testing::{
     dev_tools, expert_encode, ffmpeg_to_file, gpu_encoders, gpu_lock, hevc_source, plan_context,
     pq_source, svt_av1_encode, x265_encode,
@@ -63,6 +63,50 @@ async fn a_line_x265_takes_passes_with_what_x265_says_of_it() {
     let said = notes(trial_of(&tools, &probe, &source, encode).await);
     let turned_off = "--rd-refine disabled, requires RD level > 4 and adaptive quant";
     assert!(said.iter().any(|note| note == turned_off), "{said:?}");
+}
+
+/// A front end tries a line again only when what a trial reads changed
+#[tokio::test]
+async fn what_a_trial_tries_changes_with_the_line_the_picture_and_the_gpu_alone() {
+    let mut tools = whole_job_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.mkv");
+    hevc_source(&tools.ffmpeg, &[], &[], &source);
+    let probe = probe::probe_with(&tools, &source).await.unwrap();
+    let context = plan_context(&probe);
+    let spec_of = |encode| encoding(&probe, &source, Path::new("out.mkv"), encode, None);
+
+    let line = expert_encode(&x265_encode(), &[("crf", "30")]);
+    let spec = spec_of(line.clone());
+    let tried = TriedParameters::of(&tools, &spec, &context);
+    assert!(!tried.is_empty());
+    assert!(TriedParameters::of(&tools, &spec_of(x265_encode()), &context).is_empty());
+
+    let elsewhere = Path::new("elsewhere.mkv");
+    let renamed = encoding(&probe, &source, elsewhere, line.clone(), None);
+    assert_eq!(TriedParameters::of(&tools, &renamed, &context), tried);
+
+    let other_line = spec_of(expert_encode(&x265_encode(), &[("crf", "31")]));
+    assert_ne!(TriedParameters::of(&tools, &other_line, &context), tried);
+    let scale = Some(ScaleToFit {
+        width: 64,
+        height: 36,
+    });
+    let scaled = spec_of(VideoEncode { scale, ..line });
+    assert_ne!(TriedParameters::of(&tools, &scaled, &context), tried);
+
+    // the GPU picked for an encoder matters to that encoder's lines alone
+    let nvenc = VideoEncode {
+        encoder: VideoEncoder::Nvenc,
+        ..x265_encode()
+    };
+    let on_nvenc = spec_of(expert_encode(&nvenc, &[("cq", "30")]));
+    let on_its_default_gpu = TriedParameters::of(&tools, &on_nvenc, &context);
+    let picked = "GPU B".to_owned();
+    tools.encode_gpus.insert(VideoEncoder::Nvenc, picked);
+    let on_the_picked_gpu = TriedParameters::of(&tools, &on_nvenc, &context);
+    assert_ne!(on_the_picked_gpu, on_its_default_gpu);
+    assert_eq!(TriedParameters::of(&tools, &spec, &context), tried);
 }
 
 /// An encode whose settings are no line has no trial

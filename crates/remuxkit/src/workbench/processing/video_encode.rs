@@ -11,7 +11,7 @@ use remuxkit_core::spec::{
 use remuxkit_core::tools::EncodeDevice;
 
 use super::{EncodeOnPick, Side, VideoEdit, fact, number, number_input};
-use crate::files::{CropDetection, Edits, LineSubject, describe};
+use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial, describe};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets;
@@ -94,6 +94,24 @@ impl LineField {
     pub(crate) fn now_shows(&mut self, subject: LineSubject) {
         self.shows = subject;
     }
+
+    /// How the line of `track` stands. `trial` is the trial of the file's
+    /// lines. What the field itself has against its text comes before the
+    /// trial's word
+    pub(super) fn standing(&self, track: TrackRef, trial: Option<&LineTrial>) -> LineStanding {
+        if !self.problems.is_empty() {
+            return LineStanding::Refused(self.problems.clone());
+        }
+
+        trial.map_or(LineStanding::Quiet, |trial| trial.at_line(track))
+    }
+}
+
+/// The field of an encode's line of parameters, and how the line stands
+#[derive(Debug)]
+pub(super) struct ShownLine<'a> {
+    pub(super) field: &'a LineField,
+    pub(super) standing: LineStanding,
 }
 
 /// The field of the line of the encode of `track` in `edits`. `None` for
@@ -535,37 +553,57 @@ fn mode_bar<'a>(
 }
 
 /// The field of an encode's line of parameters under its name, for
-/// `track`. The field is red while a job cannot run with its text. Why
-/// shows in a box under it while the pointer rests on it, and while the
-/// keys have the focus on it. `on_gpu` says whether a GPU encodes, whose
-/// line is ffmpeg's options
+/// `track`, and the strips that go under it. The field is red while a job
+/// cannot run with its text. Where the text does not read, or the
+/// encoder's table has something against it, the reasons show in a box
+/// under the field while the pointer rests on it, and while the keys have
+/// the focus on it. Where the encoder refused the line in the trial, a
+/// danger strip says so, with the encoder's reasons. The field takes the
+/// warning colour while the encoder took the line with something to say of
+/// it, and a warning strip holds each thing said. A spinner stands beside
+/// the name while the
+/// encoder is open with the line. It does not show while the trial waits
+/// for the typing to end. `on_gpu` says whether a GPU encodes, whose line
+/// is ffmpeg's options
 fn line_view<'a>(
     track: TrackRef,
-    line: &'a LineField,
+    line: ShownLine<'a>,
     on_gpu: bool,
     focus: &Focus,
-) -> Element<'a, Message> {
-    let look: fn(&theme::Theme, text_editor::Status) -> text_editor::Style =
-        match line.problems.is_empty() {
-            true => theme::text_editor::field,
-            false => theme::text_editor::refused_field,
-        };
-    let editor = text_editor(&line.content)
+) -> (Element<'a, Message>, Vec<Element<'a, Message>>) {
+    let ShownLine { field, standing } = line;
+    let editor = text_editor(&field.content)
         .on_action(move |action| Message::EncoderLine(track, action))
         .font(theme::font::MONO)
         .size(theme::text::MONO)
         .wrapping(Wrapping::WordOrGlyph)
         .padding([4, 6])
         .height(Shrink)
-        .style(look);
+        .style(theme::text_editor::line(&standing));
+    let problems: &[String] = match &standing {
+        LineStanding::Refused(problems) => problems,
+        _ => &[],
+    };
     let field = focus.editor(FocusArea::Right, LINE, editor);
-    let field = widgets::problems_under(field, &line.problems, focus.rings(&LINE));
+    let field = widgets::problems_under(field, problems, focus.rings(&LINE));
     let hint = match on_gpu {
         true => "every parameter the encoder is given · ffmpeg's options: -rc vbr -cq 22",
         false => "every parameter the encoder is given · the options of its own program: --crf 18",
     };
+    let name = widgets::hinted(super::control_name("Parameters"), hint);
+    let trying = matches!(standing, LineStanding::Trying).then(|| widgets::spinner(10.0, true));
+    let name = row![name].extend(trying).spacing(6).align_y(Center);
+    let strips = match standing {
+        LineStanding::RefusedByEncoder(refusal) => vec![widgets::strip(refusal, |t| t.danger)],
+        LineStanding::Noted(notes) => {
+            let strip = |note| widgets::strip(note, |t| t.warning);
 
-    super::labelled_above("Parameters", hint, field)
+            notes.into_iter().map(strip).collect()
+        }
+        _ => Vec::new(),
+    };
+
+    (column![name, field].spacing(4).into(), strips)
 }
 
 /// The encode section of a video track: its switch, then the codec, the
@@ -585,7 +623,7 @@ pub(super) fn view<'a>(
     intents: Option<&Intents>,
     device: Option<&EncodeDevice>,
     detection: Option<&CropDetection>,
-    line: Option<&'a LineField>,
+    line: Option<ShownLine<'a>>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
@@ -646,6 +684,8 @@ pub(super) fn view<'a>(
     let modes = mode_bar(track, !simple, start_here, focus);
     let line = line.filter(|_| !simple);
     let line = line.map(|line| line_view(track, line, encode.encoder.on_gpu(), focus));
+    let (line, line_strips) = line.unzip();
+    let line_strips = line_strips.unwrap_or_default();
     let quality = encode.settings.quality().map(|current| {
         let on_quality = move |quality| edit(VideoEdit::Quality(quality));
         let field = quality_field(focus, current, &scale, on_quality);
@@ -721,6 +761,7 @@ pub(super) fn view<'a>(
         .extend(preset)
         .extend(parallelism)
         .extend(line)
+        .extend(line_strips)
         .push(super::labelled("Crop", crop_hint, detection_line))
         .push(crop_sides)
         .extend(failure)

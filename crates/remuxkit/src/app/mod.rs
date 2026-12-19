@@ -10,6 +10,7 @@ use iced::{Event, Fill, Padding, Size, Subscription, Task, event, mouse, padding
 use remuxkit_core::chapter_file::{ChapterFile, ChapterFileError};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
+use remuxkit_core::ops::TriedTrack;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec;
 use remuxkit_core::tools::{Devices, Tools};
@@ -28,6 +29,7 @@ use crate::workbench;
 
 mod dialogs;
 mod keys;
+mod line_trials;
 mod panes;
 mod rail;
 mod update;
@@ -155,6 +157,11 @@ pub enum Message {
         PathBuf,
         Result<Option<spec::PictureCrop>, Arc<Error>>,
     ),
+    /// The file's edits have been still since its trial of this turn was
+    /// due
+    LineStill(FileId, u64),
+    /// What the file's trial of this turn made of its lines
+    LinesTried(FileId, u64, Result<Vec<TriedTrack>, Arc<Error>>),
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
@@ -271,6 +278,7 @@ impl App {
         let processing = self.workbench.processing();
         self.before_message(&message);
         let task = self.handle(message);
+        let task = Task::batch([task, self.sync_line_trials()]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {
@@ -403,10 +411,15 @@ impl App {
                 Some(FileEntry {
                     probe: Probe::Ready(session),
                     crop_detections,
+                    line_trial,
                     ..
                 }),
             ) => {
                 let (context, edits) = (session.context(), session.edits());
+                let checks = workbench::CheckFacts {
+                    crop_detections,
+                    line_trial: line_trial.as_ref(),
+                };
                 let decode_on = workbench::DecodeOnFacts {
                     devices: self.devices.as_ref(),
                     picked: &self.tools.decode_on,
@@ -420,7 +433,7 @@ impl App {
                     pane,
                     context,
                     edits,
-                    crop_detections,
+                    checks,
                     decode_on,
                     encode_on,
                     &self.focus,

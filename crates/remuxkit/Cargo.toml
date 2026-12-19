@@ -17,7 +17,7 @@ remuxkit-ffmpeg = { version = "0.0.0", path = "../remuxkit-ffmpeg" }
 rfd = "0.18"
 # wraps the few lines of the notices wider than the licences view's text
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 # the window's drop target, which reads a dropped path of more than 260

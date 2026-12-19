@@ -87,7 +87,7 @@ pub(crate) enum TriedOutput {
 }
 
 /// An encode of a job whose parameters a line gives
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TriedEncode {
     pub(crate) track: TrackRef,
     pub(crate) encode: VideoEncode,

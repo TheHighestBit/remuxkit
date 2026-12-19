@@ -24,7 +24,7 @@ use remuxkit_core::spec::{
 
 use super::Message;
 use super::rows::extract_pill;
-use crate::files::{CropDetection, Edits, short_name};
+use crate::files::{CropDetection, Edits, LineTrial, short_name};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::stop::Choices;
@@ -788,21 +788,34 @@ impl Pane {
     }
 }
 
+/// What the app checks of the file while its pane is edited
+#[derive(Debug, Clone, Copy)]
+pub struct CheckFacts<'a> {
+    /// The file's crop detections that are running, or that ended without
+    /// a crop, by track
+    pub crop_detections: &'a HashMap<TrackRef, CropDetection>,
+    /// The trial of the file's lines of parameters
+    pub line_trial: Option<&'a LineTrial>,
+}
+
 /// The right pane while a track or a class is being edited: `‹ back · #0
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
-/// every transform it is offered, in one frame. `crop_detections` holds
-/// the file's crop detections, by track. A video pane ends with the
+/// every transform it is offered, in one frame. A video pane ends with the
 /// `Decode on` picker in a frame of its own. The pane of a video track that
 /// is offered an encode also has the `Encode on` picker in that frame
 pub fn processing<'a>(
     pane: &'a Pane,
     context: &'a PlanContext,
     edits: &'a Edits,
-    crop_detections: &HashMap<TrackRef, CropDetection>,
+    checks: CheckFacts<'_>,
     decode_on: DecodeOnFacts<'_>,
     encode_on: EncodeOnFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
+    let CheckFacts {
+        crop_detections,
+        line_trial,
+    } = checks;
     let PlanContext { sources, files, .. } = context;
     let spec = &edits.spec;
     let tracks = pane.scope.tracks(spec);
@@ -852,6 +865,7 @@ pub fn processing<'a>(
         crop_detections,
         encode_on,
         line: pane.line.as_ref(),
+        line_trial,
         focus,
     };
     let mut sections: Vec<Element<'_, Message>> = offered
@@ -1415,6 +1429,8 @@ struct SectionInputs<'a, 's> {
     /// The field of the line of parameters of the track's encode, in
     /// expert mode
     line: Option<&'a LineField>,
+    /// The trial of the file's lines of parameters
+    line_trial: Option<&'s LineTrial>,
     /// Where the keys go, for the sections' stops
     focus: &'s Focus,
 }
@@ -1437,6 +1453,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         crop_detections,
         encode_on,
         line,
+        line_trial,
         focus,
     } = inputs;
     let track = match pane.scope {
@@ -1525,6 +1542,10 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             let detection = crop_detections.get(&track);
             let encode = intents.and_then(Intents::video_encode);
             let device = encode.and_then(|encode| picked_device(encode_on, encode.encoder));
+            let line = line.map(|field| video_encode::ShownLine {
+                field,
+                standing: field.standing(track, line_trial),
+            });
             video_encode::view(track, probed, intents, device, detection, line, focus)
         }
         Offer::TrackSync { kind } => {
@@ -1682,6 +1703,7 @@ mod tests {
                     starts_on: VideoEncoder::Cpu,
                 },
                 line: None,
+                line_trial: None,
                 focus: &focus,
             };
             let metadata = |offer: &Offer| {
