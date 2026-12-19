@@ -97,11 +97,15 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
 
 /// An outlined action that takes something of the user's away for good:
 /// the removal of a saved set, a save over one. Its word is in the danger
-/// colour
+/// colour while it takes a press
 pub fn destructive(theme: &Theme, status: Status) -> Style {
-    Style {
-        text_color: theme.danger_text,
-        ..secondary(theme, status)
+    let outlined = secondary(theme, status);
+    match status {
+        Status::Disabled => outlined,
+        _ => Style {
+            text_color: theme.danger_text,
+            ..outlined
+        },
     }
 }
 

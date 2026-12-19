@@ -689,6 +689,46 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_two_sets_hold_is_the_set_it_last_came_from_or_was_saved_as() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        let same = "--crf 17 --no-sao";
+        let hevc = VideoCodec::Hevc;
+        let (first, second) = (set("first", hevc, same), set("second", hevc, same));
+        hold(&mut app, vec![first.clone(), second.clone()]);
+        let named = |app: &App| {
+            let shown = editor(app).unwrap().set_shown(&app.saved_sets);
+            let in_the_changes = named_in_the_changes(app, id).0;
+
+            (shown.map(str::to_owned), in_the_changes)
+        };
+        let both = |name: &str| (Some(name.to_owned()), Some(name.to_owned()));
+
+        // a line that was typed is the first of them
+        type_line(&mut app, same);
+        assert_eq!(named(&app), both("first"));
+
+        in_editor(&mut app, parameter_editor::Message::TakeSet(second));
+        assert_eq!(named(&app), both("second"));
+        in_editor(&mut app, parameter_editor::Message::TakeSet(first.clone()));
+        assert_eq!(named(&app), both("first"));
+
+        // the store answers a save with the sets it holds now
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let typed = parameter_editor::Message::SetNameTyped("third".to_owned());
+        in_editor(&mut app, typed);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        let third = set("third", hevc, same);
+        let second = set("second", hevc, same);
+        hold(&mut app, vec![first.clone(), second.clone(), third]);
+        assert_eq!(named(&app), both("third"));
+
+        // a set that is gone leaves the line to the first that holds it
+        hold(&mut app, vec![first, second]);
+        assert_eq!(named(&app), both("first"));
+    }
+
+    #[test]
     fn the_changes_follow_the_sets_the_app_holds() {
         let (mut app, id) = app_with_a_line();
         open_editor(&mut app);

@@ -78,6 +78,13 @@ const AFTER_CONTROL_GAP: f32 = 4.0;
 /// The width of the picker of the saved sets, and of the field of a set's
 /// name in its place
 const SAVED_WIDTH: f32 = 260.0;
+/// Between two parts of the row of the saved sets
+const SETS_GAP: f32 = 8.0;
+/// The width of the name in a question about a saved set. It is the room
+/// of the picker and of the buttons after it. So the button that goes
+/// ahead stands right of every button whose press asks, and a second press
+/// in the same place answers nothing
+const ASKED_NAME_WIDTH: f32 = SAVED_WIDTH + 72.0;
 
 /// Every parameter of the encoder of one track's encode, shown in the
 /// workbench's place
@@ -400,6 +407,7 @@ impl Page {
             Message::SaveSet => {
                 if let Some(set) = self.set_to_save(held) {
                     // the app keeps the set in the store
+                    edits.note_last_set(self.track, &set);
                     self.last_set = Some(set.name);
                     self.asked = None;
                 } else if let Some(set) = self.named_set() {
@@ -699,6 +707,13 @@ impl Page {
         let given = given_to(entry, &self.line.subject().parameters)?;
 
         value_meant(values, given).map(|meant| meant.value.as_str())
+    }
+
+    /// The name of the set among `sets` that the picker of the saved sets
+    /// shows as the line's
+    #[cfg(test)]
+    pub fn set_shown<'s>(&self, sets: &'s SavedSets) -> Option<&'s str> {
+        (self.line.saved_set(sets)).map(|set| set.name.as_str())
     }
 
     /// What the row of the parameter `name` says of its default
@@ -1030,14 +1045,21 @@ fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Elemen
     let controls = match &page.asked {
         Some(Asked::Name(typed)) => set_naming(page, typed, focus),
         Some(Asked::Replacement(name)) => {
-            set_question(name, ("replace", Message::SaveSet, REPLACE_SET), focus)
+            let replace = page.named_set().map(|_| Message::SaveSet);
+
+            set_question(name, ("replace", replace, REPLACE_SET), focus)
         }
         Some(Asked::Removal(name)) => {
-            set_question(name, ("remove", Message::RemoveSet, REMOVE_SET), focus)
+            let remove = Some(Message::RemoveSet);
+
+            set_question(name, ("remove", remove, REMOVE_SET), focus)
         }
         None => set_picking(page, saved.sets, focus),
     };
-    let sets = row![name].extend(controls).spacing(8).align_y(Center);
+    let sets = row![name]
+        .extend(controls)
+        .spacing(SETS_GAP)
+        .align_y(Center);
     let problem = (saved.problem).map(|problem| widgets::strip(problem.to_owned(), |t| t.danger));
 
     iter::once(sets.into()).chain(problem).collect()
@@ -1072,10 +1094,12 @@ fn set_naming<'a>(page: &'a Page, typed: &'a str, focus: &Focus) -> Vec<Element<
 /// What the page asks before it saves over the saved set `name` or
 /// removes it: the name, where the picker showed it, then a button that
 /// goes ahead and one that takes the question back. `answer` is the word
-/// on the button that goes ahead, what it sends, and its stop
+/// on the button that goes ahead, what it sends, and its stop. The button
+/// takes no press while it has nothing to send. Both buttons stand right
+/// of where the buttons beside the picker were
 fn set_question<'a>(
     name: &'a str,
-    answer: (&'static str, Message, Id),
+    answer: (&'static str, Option<Message>, Id),
     focus: &Focus,
 ) -> Vec<Element<'a, Message>> {
     let (word, go_ahead, stop) = answer;
@@ -1084,15 +1108,16 @@ fn set_question<'a>(
     let name = widgets::mono(cut.unwrap_or_else(|| name.to_owned())).wrapping(Wrapping::None);
     let name = container(name)
         .padding(theme::PICKER_PADDING)
-        .width(SAVED_WIDTH);
+        .width(ASKED_NAME_WIDTH);
+    let goes_ahead = go_ahead.is_some();
     let go_ahead = widgets::small_button(word)
-        .on_press(go_ahead)
+        .on_press_maybe(go_ahead)
         .style(theme::button::destructive);
     let leave = widgets::close().on_press(Message::LeaveSets);
 
     vec![
         name.into(),
-        focus.control(Area::Workbench, stop, go_ahead),
+        focus.control_if(goes_ahead, Area::Workbench, stop, go_ahead),
         focus.control(Area::Workbench, LEAVE_SETS, leave),
     ]
 }

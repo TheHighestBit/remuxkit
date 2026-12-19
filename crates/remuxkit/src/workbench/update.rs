@@ -25,7 +25,7 @@ use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
 use super::processing::{self, LineField, Pane, Scope, VideoEdit};
 use super::{Message, RowField, State, scroll};
-use crate::files::{Edits, KeptSettings, LineSubject, TypedLine};
+use crate::files::{Edits, KeptSettings, LineSubject, TypedLine, note_last_set};
 use crate::widgets::reveal;
 
 pub fn update(
@@ -220,10 +220,16 @@ fn take_set_as_line(
 }
 
 /// Makes the parameters of `set` the line of `track` in `field`, a field
-/// that no pane holds, as `Message::TakeSet` does it in the pane's.
-/// Returns whether the set became the line
+/// that no pane holds, as `Message::TakeSet` does it in the pane's. The
+/// edits note the set as the one the line came from. Returns whether the
+/// set became the line
 pub fn take_set(edits: &mut Edits, track: TrackRef, field: &mut LineField, set: &SavedSet) -> bool {
-    take_set_as_line(&mut edits.spec, &mut edits.typed_lines, track, field, set)
+    let taken = take_set_as_line(&mut edits.spec, &mut edits.typed_lines, track, field, set);
+    if taken {
+        edits.note_last_set(track, set);
+    }
+
+    taken
 }
 
 /// Forgets each line of parameters that was typed for an encode the edits
@@ -276,6 +282,7 @@ fn apply(
         kept_in_webm,
         typed_lines,
         kept_settings,
+        last_sets,
         ..
     } = edits;
     // the field lost focus
@@ -509,7 +516,9 @@ fn apply(
                 return Task::none();
             };
 
-            take_set_as_line(spec, typed_lines, track, field, &set);
+            if take_set_as_line(spec, typed_lines, track, field, &set) {
+                note_last_set(last_sets, track, &set);
+            }
         }
         Message::AudioEdit(track, edit) => {
             let source = sources.get(track.source).and_then(|p| p.audio(track.id));
@@ -4498,6 +4507,31 @@ mod tests {
             Some("--crf 20")
         );
         assert_eq!(line_field_of(&b), Some(("--crf 20".to_owned(), Vec::new())));
+    }
+
+    #[test]
+    fn a_set_picked_in_the_pane_is_the_lines_set_among_sets_of_the_same_parameters() {
+        let mut b = bench_with_a_line();
+        let mut sets = SavedSets::default();
+        let (first, second) = ("first", "second");
+        sets.save(saved_set(first, VideoCodec::Hevc, "--crf 17"));
+        sets.save(saved_set(second, VideoCodec::Hevc, "--crf 17"));
+        let named = |b: &Bench| {
+            let field = b.state.pane().and_then(|pane| pane.line.as_ref()).unwrap();
+
+            field.saved_set(&sets).map(|set| set.name.clone())
+        };
+
+        type_line(&mut b, "--crf 17");
+        assert_eq!(named(&b).as_deref(), Some(first), "a typed line");
+
+        let picked = saved_set(second, VideoCodec::Hevc, "--crf 17");
+        b.send(Message::TakeSet(input(0), picked));
+        assert_eq!(named(&b).as_deref(), Some(second));
+
+        // a set of other parameters is no longer the line's
+        type_line(&mut b, "--crf 18");
+        assert_eq!(named(&b), None);
     }
 
     #[test]

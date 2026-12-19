@@ -72,6 +72,9 @@ pub(crate) struct LineField {
     problems: Vec<String>,
     /// Whether the text reads as a line
     reads: bool,
+    /// The name of the saved set the line last came from, or was last
+    /// saved as, when the field last followed the edits
+    last_set: Option<String>,
 }
 
 impl LineField {
@@ -111,9 +114,13 @@ impl LineField {
     }
 
     /// The set among `sets`, of the sets of the line's encoder, whose
-    /// parameters the line gives. `None` for a line that does not read
+    /// parameters the line gives. Where several sets hold them, it is the
+    /// set the line last came from or was saved as, or else the first.
+    /// `None` for a line that does not read
     pub(crate) fn saved_set<'s>(&self, sets: &'s SavedSets) -> Option<&'s SavedSet> {
-        self.shows.saved_set(sets).filter(|_| self.reads)
+        let last = self.last_set.as_deref();
+
+        self.shows.saved_set(sets, last).filter(|_| self.reads)
     }
 
     /// How the line of `track` stands. `trial` is the trial of the file's
@@ -213,11 +220,14 @@ pub(crate) fn line_field(
         None => expert_parameter_problems(&encode),
     };
 
+    let last_set = edits.last_set(track, &subject).map(str::to_owned);
+
     Some(LineField {
         content,
         shows: subject,
         problems,
         reads,
+        last_set,
     })
 }
 

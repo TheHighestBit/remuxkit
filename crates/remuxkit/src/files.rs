@@ -473,10 +473,54 @@ impl LineSubject {
     }
 
     /// The set among `sets`, of the sets of the subject's encoder, whose
-    /// parameters are the subject's
-    pub fn saved_set<'s>(&self, sets: &'s SavedSets) -> Option<&'s SavedSet> {
-        (sets.of(self.codec, self.encoder)).find(|set| set.parameters == self.parameters)
+    /// parameters are the subject's. Where several sets hold them, it is
+    /// the set named `last`, or else the first
+    pub fn saved_set<'s>(&self, sets: &'s SavedSets, last: Option<&str>) -> Option<&'s SavedSet> {
+        let holds = |set: &&SavedSet| set.parameters == self.parameters;
+        let of_last = last.and_then(|last| sets.find(self.codec, self.encoder, last));
+
+        (of_last.filter(holds)).or_else(|| sets.of(self.codec, self.encoder).find(holds))
     }
+}
+
+/// The saved set that a track's line last came from, or was last saved
+/// as, for one encoder
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSet {
+    pub track: TrackRef,
+    pub codec: VideoCodec,
+    pub encoder: VideoEncoder,
+    pub name: String,
+}
+
+/// Notes in `last_sets` that the line of `track` came from `set`, or was
+/// saved as it
+pub fn note_last_set(last_sets: &mut Vec<LastSet>, track: TrackRef, set: &SavedSet) {
+    let SavedSet { codec, encoder, .. } = *set;
+    last_sets.retain(|last| (last.track, last.codec, last.encoder) != (track, codec, encoder));
+    last_sets.push(LastSet {
+        track,
+        codec,
+        encoder,
+        name: set.name.clone(),
+    });
+}
+
+/// The name in `last_sets` for the line of `track` and the encoder of
+/// `subject`
+fn last_set<'a>(
+    last_sets: &'a [LastSet],
+    track: TrackRef,
+    subject: &LineSubject,
+) -> Option<&'a str> {
+    let of_the_line = |last: &&LastSet| {
+        (last.track, last.codec, last.encoder) == (track, subject.codec, subject.encoder)
+    };
+
+    last_sets
+        .iter()
+        .find(of_the_line)
+        .map(|last| last.name.as_str())
 }
 
 /// A line of parameters as it was typed
@@ -537,6 +581,10 @@ pub struct Edits {
     pub typed_lines: Vec<(TrackRef, TypedLine)>,
     /// What each track's encode held for the encoders it has left
     pub kept_settings: Vec<KeptSettings>,
+    /// The saved set that each track's line last came from, or was last
+    /// saved as, by encoder. A line whose parameters several sets hold is
+    /// that one
+    pub last_sets: Vec<LastSet>,
 }
 
 impl Edits {
@@ -557,7 +605,19 @@ impl Edits {
             kept_in_webm,
             typed_lines: Vec::new(),
             kept_settings: Vec::new(),
+            last_sets: Vec::new(),
         }
+    }
+
+    /// The name of the saved set that the line of `track` last came from,
+    /// or was last saved as, for the encoder of `subject`
+    pub fn last_set(&self, track: TrackRef, subject: &LineSubject) -> Option<&str> {
+        last_set(&self.last_sets, track, subject)
+    }
+
+    /// Notes that the line of `track` came from `set`, or was saved as it
+    pub fn note_last_set(&mut self, track: TrackRef, set: &SavedSet) {
+        note_last_set(&mut self.last_sets, track, set);
     }
 
     /// The line typed last for the encode of `track`
@@ -578,7 +638,9 @@ impl Edits {
 
     /// Gives each video encode whose line is one of `sets` the name of
     /// that set, and takes the name from each whose line is none of them.
-    /// A line that does not read is no set. Returns whether a name changed
+    /// A line that several sets hold is the one it last came from or was
+    /// saved as (`LineSubject::saved_set`). A line that does not read is
+    /// no set. Returns whether a name changed
     pub fn name_saved_sets(&mut self, sets: &SavedSets) -> bool {
         let mut changed = false;
         for transform in &mut self.spec.transforms {
@@ -596,7 +658,8 @@ impl Edits {
             let unread = self.typed_lines.iter().any(|(of, typed)| {
                 *of == track && typed.stands_for == subject && typed.problem.is_some()
             });
-            let set = subject.saved_set(sets).filter(|_| !unread);
+            let last = last_set(&self.last_sets, track, &subject);
+            let set = subject.saved_set(sets, last).filter(|_| !unread);
             let name = set.map(|set| set.name.trim().to_owned());
             if encode.settings.saved_set() != name.as_deref() {
                 encode.settings.set_saved_set(name);
