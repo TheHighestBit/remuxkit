@@ -15,6 +15,22 @@ impl Catalog for Theme {
     }
 }
 
+/// The switch of a parameter of an encoder's line. It is faint while the
+/// line leaves the parameter out, as it then shows the default
+pub fn parameter(given: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let style = switch(theme, status);
+        match given {
+            true => style,
+            false => Style {
+                background: style.background.scale_alpha(0.45),
+                foreground: style.foreground.scale_alpha(0.6),
+                ..style
+            },
+        }
+    }
+}
+
 /// A transform's on/off switch. It is in the edit colour while on and in
 /// the border colour while off
 pub fn switch(theme: &Theme, status: Status) -> Style {

@@ -34,6 +34,22 @@ pub fn field(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// The field of a parameter of an encoder's line. Its border is in the
+/// danger colour, with the focus too, while the encoder's table refuses
+/// the value
+pub fn parameter(refused: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let style = field(theme, status);
+        match (refused, status) {
+            (false, _) | (true, Status::Disabled) => style,
+            (true, _) => Style {
+                border: style.border.color(theme.danger),
+                ..style
+            },
+        }
+    }
+}
+
 /// A field whose text is entered once the typing ends: a chapter's time.
 /// Its border is in the warning colour while the text does not read
 pub fn entered(reads: bool) -> impl Fn(&Theme, Status) -> Style {

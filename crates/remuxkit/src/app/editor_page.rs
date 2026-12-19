@@ -171,6 +171,12 @@ mod tests {
         in_editor(app, parameter_editor::Message::Add(name));
     }
 
+    /// Gives the parameter `name` the value `value` on its row in the page
+    fn set_on_row(app: &mut App, name: &'static str, value: &str) {
+        let set = parameter_editor::Message::Set(name, value.to_owned());
+        in_editor(app, set);
+    }
+
     /// Types `typed` where the cursor of the page's field is
     fn type_in(app: &mut App, typed: &str) {
         for typed in typed.chars() {
@@ -330,6 +336,129 @@ mod tests {
         type_line(&mut app, "--preset slow --crf");
         press_row(&mut app, "aq-mode");
         assert_eq!(line(&app), "--preset slow --crf");
+    }
+
+    #[test]
+    fn a_press_adds_nothing_the_line_gives_under_another_of_its_names() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --ip-factor 1.2");
+
+        press_row(&mut app, "ipratio");
+        assert_eq!(line(&app), "--crf 18 --ip-factor 1.2");
+    }
+
+    #[test]
+    fn a_value_set_on_a_row_goes_where_the_line_has_the_parameter() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --preset slow");
+
+        set_on_row(&mut app, "crf", "21.5");
+        assert_eq!(line(&app), "--crf 21.5 --preset slow");
+        assert_eq!(given(&app, id, "crf").as_deref(), Some("21.5"));
+    }
+
+    #[test]
+    fn a_value_set_on_the_row_of_a_parameter_the_line_leaves_out_goes_to_the_lines_end() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --preset slow");
+
+        set_on_row(&mut app, "aq-mode", "3");
+        assert_eq!(line(&app), "--crf 18 --preset slow --aq-mode 3");
+        assert_eq!(given(&app, id, "aq-mode").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn a_value_set_on_a_row_writes_the_whole_line_as_the_encoders_own_program_takes_it() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf=18   --preset slow");
+
+        set_on_row(&mut app, "aq-mode", "3");
+        assert_eq!(line(&app), "--crf 18 --preset slow --aq-mode 3");
+    }
+
+    #[test]
+    fn a_switch_set_on_a_row_is_written_as_x265_takes_a_switch() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18");
+
+        set_on_row(&mut app, "cutree", "0");
+        assert_eq!(line(&app), "--crf 18 --no-cutree");
+        assert_eq!(given(&app, id, "cutree").as_deref(), Some("0"));
+
+        set_on_row(&mut app, "cutree", "1");
+        assert_eq!(line(&app), "--crf 18 --cutree");
+        assert_eq!(given(&app, id, "cutree").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn an_empty_value_set_on_a_row_takes_the_parameter_out_of_the_line() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --preset slow");
+
+        set_on_row(&mut app, "crf", "");
+        assert_eq!(line(&app), "--preset slow");
+        assert_eq!(given(&app, id, "crf"), None);
+
+        set_on_row(&mut app, "preset", "");
+        assert_eq!(line(&app), "", "the last parameter leaves an empty line");
+        assert_eq!(given(&app, id, "preset"), None);
+    }
+
+    #[test]
+    fn a_row_sets_a_parameter_under_the_name_the_line_calls_it() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --ip-factor 1.2");
+
+        set_on_row(&mut app, "ipratio", "1.5");
+        assert_eq!(line(&app), "--crf 18 --ip-factor 1.5");
+        assert_eq!(given(&app, id, "ip-factor").as_deref(), Some("1.5"));
+
+        set_on_row(&mut app, "ipratio", "");
+        assert_eq!(line(&app), "--crf 18");
+    }
+
+    #[test]
+    fn a_value_set_on_a_row_leaves_the_parameter_in_the_line_once() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --preset slow --crf 20");
+
+        set_on_row(&mut app, "crf", "22");
+        assert_eq!(line(&app), "--crf 22 --preset slow");
+    }
+
+    #[test]
+    fn a_value_the_table_refuses_goes_from_a_row_into_the_line_all_the_same() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18");
+
+        set_on_row(&mut app, "aq-mode", "9");
+        assert_eq!(line(&app), "--crf 18 --aq-mode 9");
+        assert_eq!(given(&app, id, "aq-mode").as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn a_row_sets_nothing_in_a_line_that_does_not_read() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18");
+        type_line(&mut app, "--crf 18 --preset");
+
+        set_on_row(&mut app, "aq-mode", "3");
+        assert_eq!(line(&app), "--crf 18 --preset");
+        assert_eq!(given(&app, id, "aq-mode"), None);
+
+        set_on_row(&mut app, "crf", "");
+        assert_eq!(line(&app), "--crf 18 --preset");
+        assert_eq!(given(&app, id, "crf").as_deref(), Some("18"));
     }
 
     #[test]

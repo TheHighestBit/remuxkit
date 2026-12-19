@@ -3,8 +3,8 @@ use super::validate::parameter_problem;
 use super::video_encode::chroma_halved;
 use super::{
     CodecEncoder, DvTarget, EncoderParameters, EncoderSettings, Preset, RemuxSpec, RpuSource,
-    SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec, VideoEncode, VideoIntents, bakes_fel,
-    carries_hdr10plus, encode_carries_own_rpus, encode_rules_out, encodes_video_of,
+    SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+    bakes_fel, carries_hdr10plus, encode_carries_own_rpus, encode_rules_out, encodes_video_of,
     has_bakeable_layers, has_mel, implied_dolby_vision, is_pq, is_wide_gamut, mp4_bake_refusal,
 };
 use crate::backends::ffmpeg::decodes_full_range;
@@ -181,14 +181,28 @@ pub fn expert_parameter_problems(encode: &VideoEncode) -> Vec<String> {
     let EncoderSettings::Expert(parameters) = &encode.settings else {
         return Vec::new();
     };
-    let (codec, encoder) = (encode.codec, encode.encoder);
+    let problems = worded_parameter_problems(encode.codec, encode.encoder, parameters);
+
+    (problems.into_iter()).map(|(_, problem)| problem).collect()
+}
+
+/// What the table of `encoder` for `codec` has against `parameters`: each
+/// parameter it cannot be given, by the name `parameters` call it, with a
+/// sentence that says why. Empty for an encoder without a table
+pub fn worded_parameter_problems(
+    codec: VideoCodec,
+    encoder: VideoEncoder,
+    parameters: &EncoderParameters,
+) -> Vec<(String, String)> {
     let Some(table) = table_of(codec, encoder) else {
         return Vec::new();
     };
 
-    let problems = parameter_problems(table, parameters);
-    let worded =
-        (problems.iter()).map(|(name, problem)| parameter_problem(encoder, codec, name, problem));
+    let worded = (parameter_problems(table, parameters).into_iter()).map(|(name, problem)| {
+        let problem = parameter_problem(encoder, codec, &name, &problem);
+
+        (name, problem)
+    });
 
     worded.collect()
 }

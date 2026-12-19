@@ -1,6 +1,6 @@
 use std::slice::from_ref;
 
-use crate::encoder_parameters::ParameterProblem;
+use crate::encoder_parameters::{ParameterProblem, table_of};
 use crate::plan::PlanContext;
 use crate::probe::{
     BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
@@ -8,10 +8,10 @@ use crate::probe::{
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, EncoderParameters, EncoderSettings, Extraction,
-    FelUse, Hdr10Plus, HdrMetadataFiles, Intents, KeptRpus, NvencPreset, PeakSource, PictureCrop,
-    Preset, RemuxSpec, RpuSource, ScaleToFit, SpecError, TrackRef, TrackSync, TrackTransform,
-    VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
-    encode_allows_metadata_changes,
+    FelUse, Hdr10Plus, HdrMetadataFiles, Intents, KeptRpus, NvencPreset, Parameter, PeakSource,
+    PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, SpecError, TrackRef, TrackSync,
+    TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+    encode_allows_metadata_changes, worded_parameter_problems,
 };
 use crate::testing::{
     as_av1_track, audio, brighter_fel, dolby_vision_7, expert_encode, hdr10, matroska_info,
@@ -452,6 +452,29 @@ fn an_expert_setting_is_refused_each_parameter_its_encoders_table_does_not_take(
         refused(&pq(), encoded(&expert_encode(&vulkan(24), &taken))),
         []
     );
+}
+
+#[test]
+fn each_refused_parameter_is_worded_under_the_name_it_was_given_by() {
+    let parameters = EncoderParameters::new(vec![
+        Parameter::new("crf", "18"),
+        Parameter::new("rdoq-level", "5"),
+        Parameter::new("zzz", "1"),
+    ]);
+
+    let problems = worded_parameter_problems(VideoCodec::Hevc, VideoEncoder::Cpu, &parameters);
+
+    let x265 = table_of(VideoCodec::Hevc, VideoEncoder::Cpu)
+        .unwrap()
+        .made_by();
+    let expected = [
+        (
+            "rdoq-level".to_owned(),
+            "\"rdoq-level\" takes one of 0, 1, 2, not \"5\"".to_owned(),
+        ),
+        ("zzz".to_owned(), format!("{x265} has no parameter \"zzz\"")),
+    ];
+    assert_eq!(problems, expected);
 }
 
 #[test]
