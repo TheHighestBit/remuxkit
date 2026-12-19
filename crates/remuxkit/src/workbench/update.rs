@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use iced::Task;
-use iced::widget::operation;
+use iced::widget::{operation, text_editor};
 use remuxkit_core::changes::{Change, TransformChange};
 use remuxkit_core::chapter_file::ChapterFile;
 use remuxkit_core::cover::{cover_name, cover_slot};
@@ -22,7 +22,7 @@ use remuxkit_core::spec::{
 
 use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
-use super::processing::{self, Pane, Scope, VideoEdit};
+use super::processing::{self, LineField, Pane, Scope, VideoEdit};
 use super::{Message, RowField, State, scroll};
 use crate::files::{Edits, KeptSettings, LineSubject, TypedLine};
 use crate::widgets::reveal;
@@ -142,6 +142,50 @@ fn keep_settings_by_encoder(
         ) => after.settings = simple,
         _ => {}
     }
+}
+
+/// Does `action` in `field`, the field of the line of `track`. Text that
+/// the action changed is read as the line of the track's encode
+/// (`take_typed_line`)
+fn type_in_line(
+    spec: &mut RemuxSpec,
+    typed_lines: &mut Vec<(TrackRef, TypedLine)>,
+    track: TrackRef,
+    field: &mut LineField,
+    action: text_editor::Action,
+) {
+    if !field.perform(action) {
+        return;
+    }
+    let Some(Intents::Video(mut video)) = spec.transform(track).cloned() else {
+        return;
+    };
+    let Some(encode) = video.encode.as_mut() else {
+        return;
+    };
+
+    take_typed_line(typed_lines, track, encode, field.text());
+    if let Some(subject) = LineSubject::of_encode(encode) {
+        field.now_shows(subject);
+    }
+    set_intents(spec, track, Intents::Video(video));
+}
+
+/// Does `action` in `field`, a field of the line of `track` that no pane
+/// holds, as `Message::EncoderLine` does it in the pane's
+pub fn edit_line(
+    edits: &mut Edits,
+    track: TrackRef,
+    field: &mut LineField,
+    action: text_editor::Action,
+) {
+    type_in_line(
+        &mut edits.spec,
+        &mut edits.typed_lines,
+        track,
+        field,
+        action,
+    );
 }
 
 /// Forgets each line of parameters that was typed for an encode the edits
@@ -418,21 +462,8 @@ fn apply(
             let Some(field) = pane.and_then(|pane| pane.line.as_mut()) else {
                 return Task::none();
             };
-            if !field.perform(action) {
-                return Task::none();
-            }
-            let Some(Intents::Video(mut video)) = spec.transform(track).cloned() else {
-                return Task::none();
-            };
-            let Some(encode) = video.encode.as_mut() else {
-                return Task::none();
-            };
 
-            take_typed_line(typed_lines, track, encode, field.text());
-            if let Some(subject) = LineSubject::of_encode(encode) {
-                field.now_shows(subject);
-            }
-            set_intents(spec, track, Intents::Video(video));
+            type_in_line(spec, typed_lines, track, field, action);
         }
         Message::AudioEdit(track, edit) => {
             let source = sources.get(track.source).and_then(|p| p.audio(track.id));
@@ -698,7 +729,7 @@ fn apply(
         Message::Hover(track, entered) => state.hover(track, entered),
         Message::PointerLeftMap => state.clear_hover(),
         // the app opens the page
-        Message::Details(_) => {}
+        Message::Details(_) | Message::OpenParameterEditor(_) => {}
     }
 
     keep_unextracted_derived(spec, parked, order, sources);

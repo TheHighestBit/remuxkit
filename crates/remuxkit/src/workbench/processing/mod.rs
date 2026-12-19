@@ -50,7 +50,7 @@ use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
-pub(crate) use video_encode::LineField;
+pub(crate) use video_encode::{LineField, ShownLine, line_field, line_view};
 
 /// The stop of `‹ back`
 pub const BACK: Id = Id::new("processing.back");

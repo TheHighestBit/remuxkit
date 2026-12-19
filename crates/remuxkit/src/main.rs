@@ -8,6 +8,7 @@ mod focus;
 mod jobs;
 mod keybinds;
 mod licences;
+mod parameter_editor;
 mod theme;
 mod track_details;
 mod widgets;

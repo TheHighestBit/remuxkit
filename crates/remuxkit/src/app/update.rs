@@ -53,6 +53,7 @@ impl App {
                 Some(Page::TrackDetails(page)) => page.update(message).map(Message::TrackDetails),
                 _ => Task::none(),
             },
+            Message::ParameterEditor(message) => self.on_parameter_editor(message),
             Message::EnterPage(stops) => self.on_enter_page(stops),
             Message::ToolsChecked(result) => {
                 self.tools_check = Some(result);
@@ -170,6 +171,9 @@ impl App {
                 // controls takes it there
                 let pointed = self.move_table_cursor(workbench::Message::Details(track));
                 Task::batch([pointed, self.open_details(track)])
+            }
+            Message::Workbench(workbench::Message::OpenParameterEditor(track)) => {
+                self.open_parameter_editor(track)
             }
             Message::Workbench(workbench::Message::AddAttachment) => {
                 self.pick_for_active(pick_attachments, Message::AttachmentsPicked)
@@ -1166,7 +1170,7 @@ fn cancel(file: &mut FileEntry) {
 }
 
 /// The active file's session, while no job holds it
-fn editing(files: &mut Files, active: Option<FileId>) -> Option<&mut Session> {
+pub(super) fn editing(files: &mut Files, active: Option<FileId>) -> Option<&mut Session> {
     let file = files.get_mut(active?)?;
     if file.job.is_some() {
         return None;

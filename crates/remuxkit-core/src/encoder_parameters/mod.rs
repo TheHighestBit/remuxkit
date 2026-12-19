@@ -8,7 +8,7 @@ mod saved_sets;
 mod table;
 
 pub use check::{ParameterProblem, parameter_problems};
-pub use line::{LineError, LineProblem, read_line, write_line};
+pub use line::{LineError, LineProblem, read_line, write_line, write_name};
 pub use saved_sets::{SavedSet, SavedSets};
 pub use table::{
     EntryState, Group, NamedValue, OptionOf, ParameterTable, Reach, TableEntry, ValueKind, table_of,

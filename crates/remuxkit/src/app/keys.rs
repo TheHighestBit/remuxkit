@@ -20,6 +20,7 @@ use crate::focus::{
 use crate::jobs;
 use crate::keybinds;
 use crate::licences;
+use crate::parameter_editor;
 use crate::track_details;
 use crate::widgets::reveal;
 use crate::widgets::stop::{DrawnStop, StopKind, StopWalk, pressed, stops};
@@ -405,8 +406,10 @@ impl App {
             Seen::Hidden => Seen::Hidden,
             Seen::Shown | Seen::Placed => Seen::Shown,
         };
-        if self.page.take().is_some() {
-            return self.focus_table(seen_after);
+        if let Some(page) = self.page.take() {
+            let pane = self.reopen_pane_of(&page);
+
+            return Task::batch([pane, self.focus_table(seen_after)]);
         }
 
         if self.workbench.pane().is_some() {
@@ -476,11 +479,12 @@ impl App {
 
     /// Opens `page`, which closes PROCESSING. A page that is open already
     /// stays as it was scrolled. A track's details take the place of the
-    /// details open, which may be another track's. Opened from the keys,
-    /// the page takes the focus to its text
+    /// details open, which may be another track's, and so do an encode's
+    /// parameters. Opened from the keys, the page takes the focus to its
+    /// text, or to the field of its line
     pub(super) fn open_page(&mut self, page: Page) -> Task<Message> {
         let kind = mem::discriminant(&page);
-        let replaces = matches!(page, Page::TrackDetails(_));
+        let replaces = matches!(page, Page::TrackDetails(_) | Page::Parameters(_));
         if replaces || self.page.as_ref().map(mem::discriminant) != Some(kind) {
             self.page = Some(page);
         }
@@ -519,9 +523,15 @@ impl App {
         self.open_page(Page::TrackDetails(page))
     }
 
-    /// A page opened from the keys. The focus goes to its text
+    /// A page opened from the keys. The focus goes to its text, or to the
+    /// field of its line
     pub(super) fn on_enter_page(&mut self, walk: StopWalk) -> Task<Message> {
-        let texts = [LICENCES_TEXT, KEYBINDS_TEXT, DETAILS_TEXT];
+        let texts = [
+            LICENCES_TEXT,
+            KEYBINDS_TEXT,
+            DETAILS_TEXT,
+            parameter_editor::LINE,
+        ];
         let text = (walk.stops.iter()).find(|s| texts.contains(&s.id));
         match text {
             Some(text) => self.move_to(text.clone()),
@@ -540,7 +550,7 @@ impl App {
 
     /// Gives the focus to the table. A focus that shows shows on the
     /// table's cursor
-    fn focus_table(&mut self, seen: Seen) -> Task<Message> {
+    pub(super) fn focus_table(&mut self, seen: Seen) -> Task<Message> {
         self.focus = Focus::table(seen);
         match seen {
             Seen::Shown => self.handle(Message::Workbench(workbench::Message::PlaceCursor)),

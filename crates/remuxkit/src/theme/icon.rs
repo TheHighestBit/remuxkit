@@ -31,6 +31,7 @@ pub const COPY_PLUS: char = '\u{e3fd}';
 pub const FOLDER_PLUS: char = '\u{e0d9}';
 pub const FILM: char = '\u{e0d0}';
 pub const INFO: char = '\u{e0f9}';
+pub const SLIDERS: char = '\u{e29a}';
 /// A device or codec that a refusal rules out
 pub const REFUSED: char = '\u{e051}';
 

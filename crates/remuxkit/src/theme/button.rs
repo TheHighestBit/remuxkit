@@ -148,8 +148,8 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
-/// A row in the file rail, the queue or the licences' list; the active one
-/// is raised
+/// A row in the file rail, the queue, the licences' list or the editor of
+/// an encoder's parameters; the active one is raised
 pub fn rail_row(active: bool, ringed: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);

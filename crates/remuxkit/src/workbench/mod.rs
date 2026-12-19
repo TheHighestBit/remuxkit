@@ -46,11 +46,12 @@ pub use processing::{
     BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, VideoEdit,
     processing,
 };
+pub(crate) use processing::{LineField, ShownLine, line_field, line_view};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{
-    add, attach, borrow, has_edit_behind, import_chapters, match_dolby_vision_to_webm, offers,
-    probed_track, reset, reset_all, update,
+    add, attach, borrow, edit_line, has_edit_behind, import_chapters, match_dolby_vision_to_webm,
+    offers, probed_track, reset, reset_all, update,
 };
 
 /// A field of a row that takes typing
@@ -374,6 +375,9 @@ pub enum Message {
     /// What the keys or the pointer did in the field of a video encode's
     /// line of parameters
     EncoderLine(TrackRef, text_editor::Action),
+    /// Show every parameter of the encoder of the track's encode. The app
+    /// opens the page
+    OpenParameterEditor(TrackRef),
     /// One control of an audio track's encode section says what it now
     /// holds
     AudioEdit(TrackRef, AudioEdit),

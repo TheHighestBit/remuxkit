@@ -22,12 +22,14 @@ use crate::focus::{Focus, Seen};
 use crate::jobs;
 use crate::keybinds;
 use crate::licences;
+use crate::parameter_editor;
 use crate::theme::{self, Element, Theme};
 use crate::track_details;
 use crate::widgets::stop::{DrawnStop, StopWalk};
 use crate::workbench;
 
 mod dialogs;
+mod editor_page;
 mod keys;
 mod line_trials;
 mod panes;
@@ -104,6 +106,7 @@ enum Page {
     Licences(licences::State),
     Keybinds,
     TrackDetails(track_details::Page),
+    Parameters(parameter_editor::Page),
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +203,7 @@ pub enum Message {
     /// The keybinds' ×
     CloseKeybinds,
     TrackDetails(track_details::Message),
+    ParameterEditor(parameter_editor::Message),
     /// A page opened from the keys, with the window's stops as drawn
     EnterPage(StopWalk),
 }
@@ -278,7 +282,7 @@ impl App {
         let processing = self.workbench.processing();
         self.before_message(&message);
         let task = self.handle(message);
-        let task = Task::batch([task, self.sync_line_trials()]);
+        let task = Task::batch([task, self.sync_line_trials(), self.sync_parameter_editor()]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {
@@ -385,6 +389,11 @@ impl App {
             Some(Page::Keybinds) => keybinds::view(&self.focus, Message::CloseKeybinds),
             Some(Page::TrackDetails(page)) => {
                 track_details::view(page, &self.focus).map(Message::TrackDetails)
+            }
+            Some(Page::Parameters(page)) => {
+                let trial = self.active_file().and_then(|file| file.line_trial.as_ref());
+
+                parameter_editor::view(page, trial, &self.focus).map(Message::ParameterEditor)
             }
             None => workbench::view(
                 self.active_file(),

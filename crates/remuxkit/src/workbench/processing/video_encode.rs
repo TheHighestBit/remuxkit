@@ -69,6 +69,8 @@ pub(crate) struct LineField {
     /// why it does not read, or what the encoder's table has against its
     /// parameters
     problems: Vec<String>,
+    /// Whether the text reads as a line
+    reads: bool,
 }
 
 impl LineField {
@@ -95,10 +97,22 @@ impl LineField {
         self.shows = subject;
     }
 
+    /// What the text stands for. Its parameters are those of the text
+    /// while the text reads, else those of the text that read last
+    pub(crate) fn subject(&self) -> &LineSubject {
+        &self.shows
+    }
+
+    /// Whether the text read as a line when the field last followed the
+    /// edits
+    pub(crate) fn reads(&self) -> bool {
+        self.reads
+    }
+
     /// How the line of `track` stands. `trial` is the trial of the file's
     /// lines. What the field itself has against its text comes before the
     /// trial's word
-    pub(super) fn standing(&self, track: TrackRef, trial: Option<&LineTrial>) -> LineStanding {
+    pub(crate) fn standing(&self, track: TrackRef, trial: Option<&LineTrial>) -> LineStanding {
         if !self.problems.is_empty() {
             return LineStanding::Refused(self.problems.clone());
         }
@@ -109,9 +123,9 @@ impl LineField {
 
 /// The field of an encode's line of parameters, and how the line stands
 #[derive(Debug)]
-pub(super) struct ShownLine<'a> {
-    pub(super) field: &'a LineField,
-    pub(super) standing: LineStanding,
+pub(crate) struct ShownLine<'a> {
+    pub(crate) field: &'a LineField,
+    pub(crate) standing: LineStanding,
 }
 
 /// The field of the line of the encode of `track` in `edits`. `None` for
@@ -119,7 +133,7 @@ pub(super) struct ShownLine<'a> {
 /// stays while its text stands for the encode, so what is typed and the
 /// cursor stay in place. A new field holds the line as it was typed for
 /// the encode, else the encode's parameters as a line
-pub(super) fn line_field(
+pub(crate) fn line_field(
     field: Option<LineField>,
     edits: &Edits,
     track: TrackRef,
@@ -141,7 +155,9 @@ pub(super) fn line_field(
             text_editor::Content::with_text(&text)
         }
     };
-    let problems = match typed.and_then(|typed| typed.problem.clone()) {
+    let unread = typed.and_then(|typed| typed.problem.clone());
+    let reads = unread.is_none();
+    let problems = match unread {
         Some(unread) => vec![unread],
         None => expert_parameter_problems(&encode),
     };
@@ -150,6 +166,7 @@ pub(super) fn line_field(
         content,
         shows: subject,
         problems,
+        reads,
     })
 }
 
@@ -384,6 +401,7 @@ const PARALLELISM: Id = Id::new("processing.video_encode.parallelism");
 const SIMPLE: Id = Id::new("processing.video_encode.simple");
 const EXPERT: Id = Id::new("processing.video_encode.expert");
 const LINE: Id = Id::new("processing.video_encode.line");
+const EDITOR: Id = Id::new("processing.video_encode.editor");
 const DETECT: Id = Id::new("processing.video_encode.detect");
 const LEFT: Id = Id::new("processing.video_encode.left");
 const RIGHT: Id = Id::new("processing.video_encode.right");
@@ -552,8 +570,8 @@ fn mode_bar<'a>(
         .into()
 }
 
-/// The field of an encode's line of parameters under its name, for
-/// `track`, and the strips that go under it. The field is red while a job
+/// The field of an encode's line of parameters under its name, and the
+/// strips that go under it. The field is red while a job
 /// cannot run with its text. Where the text does not read, or the
 /// encoder's table has something against it, the reasons show in a box
 /// under the field while the pointer rests on it, and while the keys have
@@ -564,16 +582,20 @@ fn mode_bar<'a>(
 /// the name while the
 /// encoder is open with the line. It does not show while the trial waits
 /// for the typing to end. `on_gpu` says whether a GPU encodes, whose line
-/// is ffmpeg's options
-fn line_view<'a>(
-    track: TrackRef,
+/// is ffmpeg's options. The keys reach the field as the stop `stop`.
+/// `beside_name` stands at the end of the name's row
+pub(crate) fn line_view<'a, Message: Clone + 'a>(
     line: ShownLine<'a>,
     on_gpu: bool,
+    stop: (FocusArea, Id),
     focus: &Focus,
+    on_action: impl Fn(text_editor::Action) -> Message + 'a,
+    beside_name: Option<Element<'a, Message>>,
 ) -> (Element<'a, Message>, Vec<Element<'a, Message>>) {
     let ShownLine { field, standing } = line;
+    let (area, id) = stop;
     let editor = text_editor(&field.content)
-        .on_action(move |action| Message::EncoderLine(track, action))
+        .on_action(on_action)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
         .wrapping(Wrapping::WordOrGlyph)
@@ -584,8 +606,9 @@ fn line_view<'a>(
         LineStanding::Refused(problems) => problems,
         _ => &[],
     };
-    let field = focus.editor(FocusArea::Right, LINE, editor);
-    let field = widgets::problems_under(field, problems, focus.rings(&LINE));
+    let pinned = focus.rings(&id);
+    let field = focus.editor(area, id, editor);
+    let field = widgets::problems_under(field, problems, pinned);
     let hint = match on_gpu {
         true => "every parameter the encoder is given · ffmpeg's options: -rc vbr -cq 22",
         false => "every parameter the encoder is given · the options of its own program: --crf 18",
@@ -593,6 +616,9 @@ fn line_view<'a>(
     let name = widgets::hinted(super::control_name("Parameters"), hint);
     let trying = matches!(standing, LineStanding::Trying).then(|| widgets::spinner(10.0, true));
     let name = row![name].extend(trying).spacing(6).align_y(Center);
+    let name = row![container(name).width(Fill)]
+        .extend(beside_name)
+        .align_y(Center);
     let strips = match standing {
         LineStanding::RefusedByEncoder(refusal) => vec![widgets::strip(refusal, |t| t.danger)],
         LineStanding::Noted(notes) => {
@@ -683,7 +709,21 @@ pub(super) fn view<'a>(
     let simple = matches!(encode.settings, EncoderSettings::Simple { .. });
     let modes = mode_bar(track, !simple, start_here, focus);
     let line = line.filter(|_| !simple);
-    let line = line.map(|line| line_view(track, line, encode.encoder.on_gpu(), focus));
+    let line = line.map(|line| {
+        let editor = widgets::glyph_button(theme::icon::SLIDERS)
+            .on_press(Message::OpenParameterEditor(track));
+        let editor = focus.control(FocusArea::Right, EDITOR, editor);
+        let editor = widgets::hinted(editor, "every parameter, with what it does");
+
+        line_view(
+            line,
+            encode.encoder.on_gpu(),
+            (FocusArea::Right, LINE),
+            focus,
+            move |action| Message::EncoderLine(track, action),
+            Some(editor),
+        )
+    });
     let (line, line_strips) = line.unzip();
     let line_strips = line_strips.unwrap_or_default();
     let quality = encode.settings.quality().map(|current| {

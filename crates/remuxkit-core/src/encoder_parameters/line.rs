@@ -332,8 +332,7 @@ pub fn write_line(table: &ParameterTable, parameters: &EncoderParameters) -> Str
     let form = line_form(table);
     let written = parameters.iter().map(|parameter| {
         let (name, value) = (quoted(&parameter.name), quoted(&parameter.value));
-        let entry = table.entry(&parameter.name);
-        let of_ffmpeg_alone = entry.is_some_and(|entry| entry.option_of != OptionOf::Encoder);
+        let of_ffmpeg_alone = is_ffmpegs_alone(table, &parameter.name);
         match form {
             _ if of_ffmpeg_alone => format!("-{name} {value}"),
             LineForm::Ffmpeg => format!("-{name} {value}"),
@@ -350,6 +349,26 @@ pub fn write_line(table: &ParameterTable, parameters: &EncoderParameters) -> Str
     });
 
     written.collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `name` is an option that ffmpeg has for every encoder, or for
+/// itself. Every line gives such an option as ffmpeg's
+fn is_ffmpegs_alone(table: &ParameterTable, name: &str) -> bool {
+    let entry = table.entry(name);
+
+    entry.is_some_and(|entry| entry.option_of != OptionOf::Encoder)
+}
+
+/// The parameter `name` as a line of the encoder of `table` names it,
+/// ahead of its value: `--crf` in a line of x265 or SVT-AV1, `-rc` in a
+/// GPU encoder's
+pub fn write_name(table: &ParameterTable, name: &str) -> String {
+    let of_ffmpeg_alone = is_ffmpegs_alone(table, name);
+    let name = quoted(name);
+    match line_form(table) {
+        LineForm::X265 | LineForm::SvtAv1 if !of_ffmpeg_alone => format!("--{name}"),
+        _ => format!("-{name}"),
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +657,16 @@ mod tests {
             write_line(&gpu(), &parameters),
             "-speed slow -strength 18 -smooth 1 -smooth 0 -smooth true -edges -1:-1 -tone 1"
         );
+    }
+
+    #[test]
+    fn a_parameter_is_named_in_the_form_of_its_encoder() {
+        assert_eq!(write_name(&x265(), "strength"), "--strength");
+        assert_eq!(write_name(&svt_av1(), "strength"), "--strength");
+        assert_eq!(write_name(&gpu(), "strength"), "-strength");
+        // ffmpeg has it for every encoder
+        assert_eq!(write_name(&x265(), "gap"), "-gap");
+        assert_eq!(write_name(&svt_av1(), "gap"), "-gap");
     }
 
     #[test]
