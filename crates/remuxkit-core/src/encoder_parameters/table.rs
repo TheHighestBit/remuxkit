@@ -147,7 +147,7 @@ impl TableEntry {
 
 /// Why a line cannot set a parameter remuxkit sets from the job. The rest
 /// of the job relies on the value remuxkit gives
-const OWNED_BECAUSE: &str = "remuxkit sets it";
+const OWNED_BECAUSE: &str = "managed by remuxkit";
 
 /// What the value of a parameter may be
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

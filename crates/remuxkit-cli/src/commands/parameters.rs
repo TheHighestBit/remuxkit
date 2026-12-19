@@ -324,7 +324,7 @@ Frame types:
 Stream:
   size · a text
       The picture's width and height.
-      cannot be set: remuxkit sets it
+      cannot be set: managed by remuxkit
 ";
         assert_eq!(listed(None, 72), expected);
     }

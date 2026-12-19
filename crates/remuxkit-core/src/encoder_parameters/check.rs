@@ -499,7 +499,7 @@ mod tests {
         };
         let found = problems(&[("profile", "1"), ("stats", "a.log"), ("views", "")]);
         let expected = [
-            closed("profile", "remuxkit sets it"),
+            closed("profile", "managed by remuxkit"),
             closed("stats", "it writes a file"),
             closed("views", "this build has none"),
         ];
