@@ -30,7 +30,8 @@ pub enum StopKind {
     /// A button or a switch. Enter and Space press it
     Control,
     /// A text field. The field takes the typing while it has iced's own
-    /// focus. Enter gives that focus back after Escape took it
+    /// focus. Enter ends the typing, once the field saw the key. In a
+    /// field without the typing, Enter gives it back
     Field,
     /// A pick list. ←/→ step through the choices of a list that steps.
     /// Enter, Space, Alt+↓ and a press open its list for ↑/↓ and the
@@ -379,18 +380,26 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
                     shell.capture_event();
                     return;
                 }
-                // Enter gives the field the typing, or takes it back
-                StopKind::Field if plain && enter => {
+                // Enter gives the field the typing, or takes it back. A
+                // field that submits on Enter sees the key before its
+                // typing ends. Shift+Enter is the field's alone
+                StopKind::Field if plain && enter && !modifiers.shift() => {
                     if !repeat {
                         let child = &mut tree.children[0];
                         let content = self.content.as_widget_mut();
                         match state.typing {
-                            true => content.operate(
-                                child,
-                                layout,
-                                renderer,
-                                &mut focusable::unfocus::<()>(),
-                            ),
+                            true => {
+                                content.update(
+                                    child, event, layout, cursor, renderer, clipboard, shell,
+                                    viewport,
+                                );
+                                content.operate(
+                                    child,
+                                    layout,
+                                    renderer,
+                                    &mut focusable::unfocus::<()>(),
+                                );
+                            }
                             false => content.operate(
                                 child,
                                 layout,

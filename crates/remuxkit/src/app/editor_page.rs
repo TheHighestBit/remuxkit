@@ -66,6 +66,11 @@ impl App {
         let shown = session
             .edit(|_, edits| page.update(message, edits, held))
             .map(Message::ParameterEditor);
+        // the button stands one place after the field of the name
+        if let Some(to) = page.stop_once_asked(&self.focus.at) {
+            self.focus.at = to;
+            self.focus.place += 1;
+        }
 
         Task::batch([shown].into_iter().chain(stored))
     }
@@ -1378,6 +1383,39 @@ mod tests {
         let _ = app.on_enter_search(stops_of_the_page());
         assert_eq!(app.focus.at, parameter_editor::SEARCH);
         assert_eq!(app.focus.seen, Seen::Shown);
+    }
+
+    #[test]
+    fn a_save_from_the_field_of_a_name_in_use_asks_with_the_focus_on_the_way_back() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        hold(&mut app, vec![set("grain", VideoCodec::Hevc, "--crf 17")]);
+        let field_of_the_name = DrawnStop {
+            id: parameter_editor::SET_NAME,
+            area: Area::Workbench,
+            kind: StopKind::Field,
+            place: 3,
+        };
+
+        // a name no set has is saved, and the focus stays
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        app.focus = Focus::on(&field_of_the_name, Seen::Shown);
+        let typed = parameter_editor::Message::SetNameTyped("film".to_owned());
+        in_editor(&mut app, typed);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        assert_eq!(app.focus.at, parameter_editor::SET_NAME);
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let typed = parameter_editor::Message::SetNameTyped("grain".to_owned());
+        in_editor(&mut app, typed);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        let page = editor(&app).unwrap();
+        assert_eq!(page.set_to_replace(), Some("grain"));
+        assert_eq!(
+            (&app.focus.at, app.focus.place),
+            (&parameter_editor::LEAVE_SETS, 4),
+            "the next Enter takes the question back"
+        );
     }
 
     #[test]

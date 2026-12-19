@@ -298,6 +298,26 @@ fn a_picker_with_nothing_chosen_steps_from_the_choice_it_shows() {
 }
 
 #[test]
+fn enter_in_a_field_that_submits_does_so_and_ends_the_typing() {
+    let id = Id::new("field");
+    let input = text_input("", "")
+        .id(id.clone())
+        .on_input(|typed| typed)
+        .on_submit("submitted".to_owned());
+    let mut field = Lone::new(stop(id, Area::Right, StopKind::Field, flags(true), input));
+    assert_eq!(field.press(Named::Enter), (vec![], true), "the typing");
+
+    let submitted = vec!["submitted".to_owned()];
+    assert_eq!(field.press(Named::Enter), (submitted.clone(), true));
+    assert_eq!(field.type_char("4"), (vec![], false), "the typing ended");
+
+    // Shift+Enter is the field's alone, and the typing goes on
+    assert_eq!(field.press(Named::Enter), (vec![], true));
+    assert_eq!(field.key(Named::Enter, Modifiers::SHIFT), (submitted, true));
+    assert_eq!(field.type_char("4"), (vec!["4".to_owned()], true));
+}
+
+#[test]
 fn a_picker_steps_opens_marks_and_picks() {
     let choices = Choices {
         labels: vec!["a".into(), "file…".into(), "c".into()],

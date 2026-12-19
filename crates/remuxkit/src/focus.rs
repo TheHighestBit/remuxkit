@@ -1,7 +1,7 @@
 use iced::advanced::text::highlighter::PlainText;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{Id, TextEditor, TextInput};
+use iced::widget::{Id, TextEditor, TextInput, text_editor};
 
 use crate::theme::{Element, Theme};
 use crate::widgets::stop::{Choices, DrawnStop, StopFlags, StopKind, picker_stop, stop};
@@ -169,7 +169,8 @@ impl Focus {
     }
 
     /// A text field in `area` whose text wraps over rows. Its editor takes
-    /// the id `id`, which the keys give the typing to
+    /// the id `id`, which the keys give the typing to. Shift+Enter starts a
+    /// new row of its text (`key_in_editor`)
     pub fn editor<'a, Message: Clone + 'a>(
         &self,
         area: Area,
@@ -178,7 +179,8 @@ impl Focus {
     ) -> Element<'a, Message> {
         let id = id.into();
         let flags = self.flags(&id, true);
-        stop(id.clone(), area, StopKind::Field, flags, editor.id(id))
+        let editor = editor.key_binding(key_in_editor).id(id.clone());
+        stop(id, area, StopKind::Field, flags, editor)
     }
 
     /// A pick list in `area`, which the keys pick from by `choices`
@@ -211,6 +213,20 @@ impl Focus {
         };
         stop(id, area, StopKind::Region, flags, content)
     }
+}
+
+/// What a key does in a text field whose text wraps over rows. Shift+Enter
+/// starts a new row. Enter alone is left to the field's stop, which ends
+/// the typing. Enter with another key held is left to the app, whose
+/// shortcut it may be. Every other key does what iced's editor does with it
+fn key_in_editor<Message>(press: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
+    if press.key.as_ref() == Key::Named(Named::Enter) {
+        let starts_row = press.modifiers == Modifiers::SHIFT;
+
+        return starts_row.then_some(text_editor::Binding::Enter);
+    }
+
+    text_editor::Binding::from_key_press(press)
 }
 
 /// The move a key makes from the stop `here`, if it moves the focus. ↑
@@ -310,6 +326,8 @@ pub fn stand_in<'a>(stops: &'a [DrawnStop], focus: &Focus) -> Option<&'a DrawnSt
 
 #[cfg(test)]
 mod tests {
+    use iced::keyboard::key::{NativeCode, Physical};
+
     use super::*;
 
     fn drawn(id: Id, area: Area, place: usize) -> DrawnStop {
@@ -400,6 +418,37 @@ mod tests {
         assert_eq!(
             focus_move(&Key::Named(Named::Tab), Modifiers::CTRL, None, false),
             None
+        );
+    }
+
+    #[test]
+    fn only_shift_enter_starts_a_new_row_of_an_editors_text() {
+        let binding = |key: Key, modifiers| {
+            key_in_editor::<()>(text_editor::KeyPress {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                modifiers,
+                text: None,
+                status: text_editor::Status::Focused { is_hovered: false },
+            })
+        };
+        let enter = || Key::Named(Named::Enter);
+
+        assert_eq!(
+            binding(enter(), Modifiers::SHIFT),
+            Some(text_editor::Binding::Enter)
+        );
+        assert_eq!(binding(enter(), Modifiers::empty()), None, "the stop's");
+        assert_eq!(binding(enter(), Modifiers::COMMAND), None, "the app's");
+        assert_eq!(
+            binding(enter(), Modifiers::COMMAND | Modifiers::SHIFT),
+            None
+        );
+        assert_eq!(
+            binding(Key::Named(Named::Backspace), Modifiers::empty()),
+            Some(text_editor::Binding::Backspace),
+            "any other key as iced's editor takes it"
         );
     }
 

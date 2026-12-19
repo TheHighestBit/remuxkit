@@ -44,7 +44,7 @@ const NAME_SET: Id = Id::new("parameter_editor.name_set");
 /// parameters the line gives
 const ASK_TO_REMOVE_SET: Id = Id::new("parameter_editor.ask_to_remove_set");
 /// The stop of the field of a set's name
-const SET_NAME: Id = Id::new("parameter_editor.set_name");
+pub const SET_NAME: Id = Id::new("parameter_editor.set_name");
 /// The stop of the button that saves the line under the typed name
 const SAVE_SET: Id = Id::new("parameter_editor.save_set");
 /// The stop of the button that removes the saved set that was asked about
@@ -54,7 +54,7 @@ const REMOVE_SET: Id = Id::new("parameter_editor.remove_set");
 const REPLACE_SET: Id = Id::new("parameter_editor.replace_set");
 /// The stop of the button that takes back what the page asks about a
 /// saved set
-const LEAVE_SETS: Id = Id::new("parameter_editor.leave_sets");
+pub const LEAVE_SETS: Id = Id::new("parameter_editor.leave_sets");
 
 const GROUPS_WIDTH: f32 = 188.0;
 /// Right of the entries of the list of groups, for the scroller of a list
@@ -326,6 +326,16 @@ impl Page {
             Some(Asked::Removal(name)) => Some(name),
             _ => None,
         }
+    }
+
+    /// The stop the focus goes to from the stop `held`, now that the page
+    /// asks whether to save over a set. Enter in the field of the name
+    /// asked, and the focus goes to the button that takes the question
+    /// back. So another Enter does not save over the set
+    pub fn stop_once_asked(&self, held: &Id) -> Option<Id> {
+        let asks = matches!(self.asked, Some(Asked::Replacement(_)));
+
+        (asks && *held == SET_NAME).then_some(LEAVE_SETS)
     }
 
     /// Searches for nothing any more. Returns whether the page searched
