@@ -6,6 +6,7 @@ use super::{App, Message, Page};
 use crate::files::Probe;
 use crate::focus::Area;
 use crate::parameter_editor;
+use crate::saved_sets;
 use crate::workbench::{self, Scope};
 
 impl App {
@@ -41,9 +42,25 @@ impl App {
             return Task::none();
         };
 
-        session
-            .edit(|_, edits| page.update(message, edits))
-            .map(Message::ParameterEditor)
+        // the page names the set, and the store keeps it or lets it go
+        let held = &self.saved_sets;
+        let stored = match &message {
+            parameter_editor::Message::SaveSet => page
+                .set_to_save(held)
+                .map(|set| Task::perform(saved_sets::save(set), Message::SavedSets)),
+            parameter_editor::Message::RemoveSet => page.set_to_remove().map(|name| {
+                let (codec, encoder) = page.encoder();
+                let removed = saved_sets::remove(codec, encoder, name.to_owned());
+
+                Task::perform(removed, Message::SavedSets)
+            }),
+            _ => None,
+        };
+        let shown = session
+            .edit(|_, edits| page.update(message, edits, held))
+            .map(Message::ParameterEditor);
+
+        Task::batch([shown].into_iter().chain(stored))
     }
 
     /// Closes the page of an encode's parameters, and opens PROCESSING of
@@ -108,8 +125,9 @@ mod tests {
     use iced::keyboard::key::Named;
     use iced::keyboard::{Key, Modifiers};
     use iced::widget::text_editor::{Action, Edit};
+    use remuxkit_core::encoder_parameters::{SavedSet, SavedSets, read_line, table_of};
     use remuxkit_core::ops::{ParameterTrial, TriedTrack};
-    use remuxkit_core::spec::{EncoderSettings, Intents, VideoEncode};
+    use remuxkit_core::spec::{EncoderSettings, Intents, VideoCodec, VideoEncode, VideoEncoder};
     use remuxkit_core::testing::{hdr10, numbered_matroska_info};
     use remuxkit_core::tools::Tools;
 
@@ -175,6 +193,28 @@ mod tests {
     fn set_on_row(app: &mut App, name: &'static str, value: &str) {
         let set = parameter_editor::Message::Set(name, value.to_owned());
         in_editor(app, set);
+    }
+
+    /// A set of `line` for the CPU's encoder of `codec`, under `name`
+    fn set(name: &str, codec: VideoCodec, line: &str) -> SavedSet {
+        let table = table_of(codec, VideoEncoder::Cpu).unwrap();
+        let parameters = read_line(table, line).unwrap();
+
+        SavedSet::new(name, table, parameters).unwrap()
+    }
+
+    /// Makes `sets` the app's saved sets, as a read of the store does
+    fn hold(app: &mut App, sets: Vec<SavedSet>) {
+        let mut held = SavedSets::default();
+        for set in sets {
+            held.save(set);
+        }
+        let _ = app.update(Message::SavedSets(Ok(held)));
+    }
+
+    /// The name that the page's field of a set's name holds
+    fn typed_set_name(app: &App) -> Option<&str> {
+        editor(app).expect("the page is open").typed_set_name()
     }
 
     /// Types `typed` where the cursor of the page's field is
@@ -459,6 +499,239 @@ mod tests {
         set_on_row(&mut app, "crf", "");
         assert_eq!(line(&app), "--crf 18 --preset");
         assert_eq!(given(&app, id, "crf").as_deref(), Some("18"));
+    }
+
+    #[test]
+    fn a_picked_set_becomes_the_line() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        let grain = set(
+            "grain",
+            VideoCodec::Hevc,
+            "--preset slower --crf 17 --no-sao",
+        );
+
+        in_editor(&mut app, parameter_editor::Message::TakeSet(grain));
+
+        assert_eq!(line(&app), "--preset slower --crf 17 --no-sao");
+        assert_eq!(given(&app, id, "crf").as_deref(), Some("17"));
+        assert_eq!(given(&app, id, "sao").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn a_set_of_another_encoder_changes_no_line() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18");
+        let of_svt_av1 = set("film", VideoCodec::Av1, "--crf 30");
+
+        in_editor(&mut app, parameter_editor::Message::TakeSet(of_svt_av1));
+        assert_eq!(line(&app), "--crf 18");
+    }
+
+    #[test]
+    fn the_line_is_saved_under_the_name_that_was_typed() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 17 --no-sao");
+        assert_eq!(typed_set_name(&app), None);
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        assert_eq!(typed_set_name(&app), Some(""));
+        let name = parameter_editor::Message::SetNameTyped(" grain ".to_owned());
+        in_editor(&mut app, name);
+
+        let named = editor(&app).unwrap().set_to_save(&app.saved_sets);
+        assert_eq!(
+            named,
+            Some(set("grain", VideoCodec::Hevc, "--crf 17 --no-sao"))
+        );
+
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        assert_eq!(typed_set_name(&app), None, "a saved line asks no name");
+    }
+
+    #[test]
+    fn nothing_is_saved_without_a_name_nor_from_a_line_that_does_not_read() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 17");
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let spaces = parameter_editor::Message::SetNameTyped("  ".to_owned());
+        in_editor(&mut app, spaces);
+        assert_eq!(editor(&app).unwrap().set_to_save(&app.saved_sets), None);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        assert_eq!(typed_set_name(&app), Some("  "), "the name is still asked");
+
+        let name = parameter_editor::Message::SetNameTyped("grain".to_owned());
+        in_editor(&mut app, name);
+        type_line(&mut app, "--crf 17 --preset");
+        assert_eq!(editor(&app).unwrap().set_to_save(&app.saved_sets), None);
+    }
+
+    #[test]
+    fn a_save_under_a_name_in_use_asks_before_it_replaces_the_set() {
+        let (mut app, _) = app_with_a_line();
+        hold(&mut app, vec![set("grain", VideoCodec::Hevc, "--crf 17")]);
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 19");
+        let to_save = |app: &App| editor(app).unwrap().set_to_save(&app.saved_sets);
+        let to_replace = |app: &App| editor(app).unwrap().set_to_replace().map(str::to_owned);
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let name = parameter_editor::Message::SetNameTyped("grain".to_owned());
+        in_editor(&mut app, name);
+        assert_eq!(to_save(&app), None, "nothing is saved over a set unasked");
+
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        assert_eq!(to_replace(&app).as_deref(), Some("grain"));
+        assert_eq!(
+            to_save(&app),
+            Some(set("grain", VideoCodec::Hevc, "--crf 19"))
+        );
+
+        in_editor(&mut app, parameter_editor::Message::LeaveSets);
+        assert_eq!(to_replace(&app), None);
+        assert_eq!(typed_set_name(&app), Some("grain"), "back at the name");
+        assert_eq!(to_save(&app), None);
+
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        assert_eq!(to_replace(&app), None, "the second press saved");
+        assert_eq!(typed_set_name(&app), None);
+    }
+
+    #[test]
+    fn a_name_in_use_by_another_encoders_set_is_saved_without_a_question() {
+        let (mut app, _) = app_with_a_line();
+        hold(&mut app, vec![set("grain", VideoCodec::Av1, "--crf 30")]);
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 19");
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let name = parameter_editor::Message::SetNameTyped("grain".to_owned());
+        in_editor(&mut app, name);
+
+        let named = editor(&app).unwrap().set_to_save(&app.saved_sets);
+        assert_eq!(named, Some(set("grain", VideoCodec::Hevc, "--crf 19")));
+    }
+
+    #[test]
+    fn a_name_is_asked_starting_at_the_set_the_line_came_from() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let grain = set("grain", VideoCodec::Hevc, "--crf 17");
+        in_editor(&mut app, parameter_editor::Message::TakeSet(grain));
+        set_on_row(&mut app, "crf", "19");
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        assert_eq!(typed_set_name(&app), Some("grain"));
+
+        in_editor(&mut app, parameter_editor::Message::LeaveSets);
+        assert_eq!(typed_set_name(&app), None);
+    }
+
+    #[test]
+    fn a_name_is_asked_empty_once_the_set_the_line_came_from_is_removed() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let grain = set("grain", VideoCodec::Hevc, "--crf 17");
+        in_editor(&mut app, parameter_editor::Message::TakeSet(grain));
+
+        let ask = parameter_editor::Message::AskToRemoveSet("grain".to_owned());
+        in_editor(&mut app, ask);
+        in_editor(&mut app, parameter_editor::Message::RemoveSet);
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        assert_eq!(typed_set_name(&app), Some(""));
+    }
+
+    #[test]
+    fn a_set_is_removed_only_after_the_page_asked_and_was_told_to() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let to_remove = |app: &App| editor(app).unwrap().set_to_remove().map(str::to_owned);
+        assert_eq!(to_remove(&app), None);
+
+        in_editor(&mut app, parameter_editor::Message::RemoveSet);
+        assert_eq!(to_remove(&app), None, "nothing was asked about");
+
+        let ask = parameter_editor::Message::AskToRemoveSet("grain".to_owned());
+        in_editor(&mut app, ask.clone());
+        assert_eq!(to_remove(&app).as_deref(), Some("grain"));
+
+        in_editor(&mut app, parameter_editor::Message::LeaveSets);
+        assert_eq!(to_remove(&app), None, "the question was taken back");
+
+        in_editor(&mut app, ask);
+        in_editor(&mut app, parameter_editor::Message::RemoveSet);
+        assert_eq!(to_remove(&app), None, "the page asks once for a removal");
+    }
+
+    #[test]
+    fn another_encoder_asks_a_name_from_nothing() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let grain = set("grain", VideoCodec::Hevc, "--crf 17");
+        in_editor(&mut app, parameter_editor::Message::TakeSet(grain));
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+
+        let av1 = VideoEdit::Codec(VideoCodec::Av1, None);
+        send(&mut app, workbench::Message::VideoEdit(TRACK, av1));
+        assert_eq!(typed_set_name(&app), None, "x265's set is not SVT-AV1's");
+
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        assert_eq!(typed_set_name(&app), Some(""));
+    }
+
+    #[test]
+    fn escape_takes_back_what_the_page_asks_of_a_set_before_it_closes_the_editor() {
+        let (mut app, _) = app_with_a_line();
+        hold(&mut app, vec![set("grain", VideoCodec::Hevc, "--crf 17")]);
+        open_editor(&mut app);
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let name = parameter_editor::Message::SetNameTyped("grain".to_owned());
+        in_editor(&mut app, name);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        assert_eq!(editor(&app).unwrap().set_to_replace(), Some("grain"));
+        let escape = || KeyPress {
+            key: Key::Named(Named::Escape),
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        };
+
+        let _ = app.on_key(escape(), false);
+        assert_eq!(typed_set_name(&app), Some("grain"), "back at the name");
+
+        let _ = app.on_key(escape(), false);
+        assert_eq!(typed_set_name(&app), None);
+
+        let ask = parameter_editor::Message::AskToRemoveSet("grain".to_owned());
+        in_editor(&mut app, ask);
+        let _ = app.on_key(escape(), false);
+        assert_eq!(editor(&app).unwrap().set_to_remove(), None);
+
+        let _ = app.on_key(escape(), false);
+        assert!(app.page.is_none());
+    }
+
+    #[test]
+    fn the_app_holds_the_sets_the_store_gave_and_why_it_gave_none() {
+        let (mut app, _) = app_with_a_line();
+        let grain = set("grain", VideoCodec::Hevc, "--crf 17");
+        hold(&mut app, vec![grain.clone()]);
+        assert_eq!(app.saved_sets.iter().collect::<Vec<_>>(), [&grain]);
+        assert_eq!(app.saved_sets_problem, None);
+
+        let _ = app.update(Message::SavedSets(Err("the file does not read".to_owned())));
+        assert_eq!(app.saved_sets.iter().collect::<Vec<_>>(), [&grain]);
+        assert_eq!(
+            app.saved_sets_problem.as_deref(),
+            Some("the file does not read")
+        );
+
+        hold(&mut app, Vec::new());
+        assert_eq!(app.saved_sets_problem, None, "a read that worked clears it");
     }
 
     #[test]

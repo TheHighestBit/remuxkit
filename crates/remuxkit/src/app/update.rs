@@ -59,6 +59,16 @@ impl App {
                 self.tools_check = Some(result);
                 Task::none()
             }
+            Message::SavedSets(held) => {
+                match held {
+                    Ok(sets) => {
+                        self.saved_sets = sets;
+                        self.saved_sets_problem = None;
+                    }
+                    Err(problem) => self.saved_sets_problem = Some(problem),
+                }
+                Task::none()
+            }
             Message::DevicesSurveyed(devices) => {
                 self.devices = Some(devices);
                 Task::none()

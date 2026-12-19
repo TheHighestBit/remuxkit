@@ -32,6 +32,8 @@ pub const FOLDER_PLUS: char = '\u{e0d9}';
 pub const FILM: char = '\u{e0d0}';
 pub const INFO: char = '\u{e0f9}';
 pub const SLIDERS: char = '\u{e29a}';
+pub const SAVE: char = '\u{e14d}';
+pub const TRASH: char = '\u{e18e}';
 /// A device or codec that a refusal rules out
 pub const REFUSED: char = '\u{e051}';
 

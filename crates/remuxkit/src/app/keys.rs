@@ -406,6 +406,14 @@ impl App {
             Seen::Hidden => Seen::Hidden,
             Seen::Shown | Seen::Placed => Seen::Shown,
         };
+        // the first Escape takes back what the page asks about a saved
+        // set, and leaves the page open
+        if let Some(Page::Parameters(page)) = &mut self.page
+            && let Some(left) = page.leave_sets()
+        {
+            return left.map(Message::ParameterEditor);
+        }
+
         if let Some(page) = self.page.take() {
             let pane = self.reopen_pane_of(&page);
 

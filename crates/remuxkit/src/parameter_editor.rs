@@ -10,8 +10,8 @@ use iced::widget::{
 };
 use iced::{Center, Fill, Font, Right, Task, padding};
 use remuxkit_core::encoder_parameters::{
-    Group, NamedValue, ParameterTable, TableEntry, ValueKind, parameter_problems, table_of,
-    write_line, write_name,
+    Group, NamedValue, ParameterTable, SavedSet, SavedSets, TableEntry, ValueKind,
+    parameter_problems, table_of, write_line, write_name,
 };
 use remuxkit_core::spec::{
     EncoderParameters, Parameter, TrackRef, VideoCodec, VideoEncoder, worded_parameter_problems,
@@ -29,6 +29,25 @@ const CLOSE: Id = Id::new("parameter_editor.close");
 pub const LINE: Id = Id::new("parameter_editor.line");
 /// The scrollable of the open group's parameters
 const SCROLL: &str = "parameter_editor.scroll";
+/// The stop of the picker of the encoder's saved sets
+const SAVED: Id = Id::new("parameter_editor.saved");
+/// The stop of the button that asks for a name to save the line under
+const NAME_SET: Id = Id::new("parameter_editor.name_set");
+/// The stop of the button that asks whether to remove the saved set whose
+/// parameters the line gives
+const ASK_TO_REMOVE_SET: Id = Id::new("parameter_editor.ask_to_remove_set");
+/// The stop of the field of a set's name
+const SET_NAME: Id = Id::new("parameter_editor.set_name");
+/// The stop of the button that saves the line under the typed name
+const SAVE_SET: Id = Id::new("parameter_editor.save_set");
+/// The stop of the button that removes the saved set that was asked about
+const REMOVE_SET: Id = Id::new("parameter_editor.remove_set");
+/// The stop of the button that saves the line over the saved set that was
+/// asked about
+const REPLACE_SET: Id = Id::new("parameter_editor.replace_set");
+/// The stop of the button that takes back what the page asks about a
+/// saved set
+const LEAVE_SETS: Id = Id::new("parameter_editor.leave_sets");
 
 const GROUPS_WIDTH: f32 = 180.0;
 /// Between a parameter's row and the line that parts it from the next
@@ -46,6 +65,9 @@ const CONTROL_HEIGHT: f32 = 26.0;
 const AFTER_CONTROL_WIDTH: f32 = 22.0;
 /// Between a row's control and what stands after it
 const AFTER_CONTROL_GAP: f32 = 4.0;
+/// The width of the picker of the saved sets, and of the field of a set's
+/// name in its place
+const SAVED_WIDTH: f32 = 260.0;
 
 /// Every parameter of the encoder of one track's encode, shown in the
 /// workbench's place
@@ -58,6 +80,23 @@ pub struct Page {
     line: LineField,
     /// The group whose parameters show, by its place in the table
     group: usize,
+    /// What the page asks before it changes the saved sets
+    asked: Option<Asked>,
+    /// The name of the saved set the line last came from, or was last
+    /// saved as. The field of a set's name starts at it
+    last_set: Option<String>,
+}
+
+/// What the page asks before it changes the saved sets. Nothing is saved
+/// or removed without an answer
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    /// The name to save the line under, as typed so far
+    Name(String),
+    /// Whether to save the line over the saved set of this name
+    Replacement(String),
+    /// Whether to remove the saved set of this name
+    Removal(String),
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +110,24 @@ pub enum Message {
     /// Give the parameter of this name this value in the line. An empty
     /// value takes the parameter out of the line
     Set(&'static str, String),
+    /// Make the parameters of this saved set the line
+    TakeSet(SavedSet),
+    /// Ask for the name to save the line under
+    NameSet,
+    SetNameTyped(String),
+    /// Save the line under the typed name. A name that one of the
+    /// encoder's sets has is asked about first, and the next `SaveSet`
+    /// saves over that set. The app keeps the set in the store
+    SaveSet,
+    /// Ask whether to remove the saved set of this name
+    AskToRemoveSet(String),
+    /// Remove the saved set that was asked about. The app takes it out of
+    /// the store
+    RemoveSet,
+    /// Take back what the page asks about a saved set. Nothing is saved
+    /// or removed. A question whether to save over a set gives way to
+    /// the field of the name
+    LeaveSets,
 }
 
 impl Page {
@@ -86,6 +143,8 @@ impl Page {
             track,
             line,
             group,
+            asked: None,
+            last_set: None,
         })
     }
 
@@ -99,28 +158,92 @@ impl Page {
 
     /// The page as it follows the encode of its track in `edits`. The
     /// field keeps its text and its cursor while the text stands for the
-    /// encode. Another encoder's parameters show from their first group.
-    /// `None` once the encode is in expert mode no longer
+    /// encode. Another encoder's parameters show from their first group,
+    /// and its sets are other sets, so nothing is asked of them and no
+    /// name is kept. `None` once the encode is in expert mode no longer
     pub fn following(self, edits: &Edits) -> Option<Page> {
         let before = encoder_of(&self.line);
         let line = workbench::line_field(Some(self.line), edits, self.track)?;
         let (codec, encoder) = encoder_of(&line);
         let table = table_of(codec, encoder)?;
-        let group = match before == (codec, encoder) {
-            true => self.group,
-            false => first_group(table),
-        };
+        if before != (codec, encoder) {
+            return Some(Page {
+                line,
+                group: first_group(table),
+                asked: None,
+                last_set: None,
+                ..self
+            });
+        }
 
-        Some(Page {
-            line,
-            group,
-            ..self
-        })
+        Some(Page { line, ..self })
+    }
+
+    /// The encoder whose parameters the page shows
+    pub fn encoder(&self) -> (VideoCodec, VideoEncoder) {
+        encoder_of(&self.line)
+    }
+
+    /// The saved set that a `SaveSet` keeps now: the line under the typed
+    /// name, where the encoder has no set of that name among `held`, or
+    /// the line under the name the page asked whether to save over.
+    /// `None` for a name in use that was not asked about yet. `None` too
+    /// while no name is held, for a name of spaces alone, and for a line
+    /// that does not read
+    pub fn set_to_save(&self, held: &SavedSets) -> Option<SavedSet> {
+        let set = self.named_set()?;
+        let in_use = held.find(set.codec, set.encoder, &set.name).is_some();
+        let asked = matches!(self.asked, Some(Asked::Replacement(_)));
+
+        (asked || !in_use).then_some(set)
+    }
+
+    /// The line as a saved set under the name the page holds: the name
+    /// that is typed, or the one it asked whether to save over. `None`
+    /// for a name of spaces alone, and for a line that does not read
+    fn named_set(&self) -> Option<SavedSet> {
+        let (Some(Asked::Name(name)) | Some(Asked::Replacement(name))) = &self.asked else {
+            return None;
+        };
+        if !self.line.reads() {
+            return None;
+        }
+        let subject = self.line.subject();
+        let table = table_of(subject.codec, subject.encoder)?;
+
+        SavedSet::new(name, table, subject.parameters.clone())
+    }
+
+    /// The name of the saved set the page asks whether to remove
+    pub fn set_to_remove(&self) -> Option<&str> {
+        match &self.asked {
+            Some(Asked::Removal(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Takes back what the page asks about a saved set. A question
+    /// whether to save over a set gives way to the field of the name,
+    /// which takes the typing. `None` when the page asked nothing
+    pub fn leave_sets(&mut self) -> Option<Task<Message>> {
+        match self.asked.take()? {
+            Asked::Replacement(name) => {
+                self.asked = Some(Asked::Name(name));
+                Some(operation::focus(SET_NAME))
+            }
+            Asked::Name(_) | Asked::Removal(_) => Some(Task::none()),
+        }
     }
 
     /// Does what `message` says. Text typed in the field is read into
-    /// `edits` as the line of the track's encode
-    pub fn update(&mut self, message: Message, edits: &mut Edits) -> Task<Message> {
+    /// `edits` as the line of the track's encode. `held` are the saved
+    /// sets as the store last gave them
+    pub fn update(
+        &mut self,
+        message: Message,
+        edits: &mut Edits,
+        held: &SavedSets,
+    ) -> Task<Message> {
         match message {
             Message::ShowGroup(group) => {
                 self.group = group;
@@ -135,6 +258,44 @@ impl Page {
                 self.set(name, &value, edits);
                 Task::none()
             }
+            Message::TakeSet(set) => {
+                self.take(&set, edits);
+                Task::none()
+            }
+            Message::NameSet => {
+                let name = self.last_set.clone().unwrap_or_default();
+                self.asked = Some(Asked::Name(name));
+                operation::focus(SET_NAME).chain(operation::select_all(SET_NAME))
+            }
+            Message::SetNameTyped(name) => {
+                if let Some(Asked::Name(typed)) = &mut self.asked {
+                    *typed = name;
+                }
+                Task::none()
+            }
+            Message::SaveSet => {
+                if let Some(set) = self.set_to_save(held) {
+                    // the app keeps the set in the store
+                    self.last_set = Some(set.name);
+                    self.asked = None;
+                } else if let Some(set) = self.named_set() {
+                    self.asked = Some(Asked::Replacement(set.name));
+                }
+                Task::none()
+            }
+            Message::AskToRemoveSet(name) => {
+                self.asked = Some(Asked::Removal(name));
+                Task::none()
+            }
+            // the app takes the set out of the store
+            Message::RemoveSet => {
+                let is_removal = |asked: &mut Asked| matches!(asked, Asked::Removal(_));
+                if let Some(Asked::Removal(name)) = self.asked.take_if(is_removal) {
+                    self.last_set.take_if(|last| *last == name);
+                }
+                Task::none()
+            }
+            Message::LeaveSets => self.leave_sets().unwrap_or_else(Task::none),
             // the app closes the page
             Message::Close => Task::none(),
         }
@@ -200,9 +361,48 @@ impl Page {
             return;
         }
 
-        let line = Edit::Paste(Arc::new(write_line(table, &parameters)));
+        self.rewrite(write_line(table, &parameters), edits);
+    }
+
+    /// Makes the parameters of `set` the line, and reads the line into
+    /// `edits`. A set of another encoder changes nothing
+    fn take(&mut self, set: &SavedSet, edits: &mut Edits) {
+        let (codec, encoder) = encoder_of(&self.line);
+        let Some(table) = table_of(codec, encoder) else {
+            return;
+        };
+        if (set.codec, set.encoder) != (codec, encoder) {
+            return;
+        }
+
+        self.rewrite(write_line(table, &set.parameters), edits);
+        self.last_set = Some(set.name.clone());
+    }
+
+    /// Makes `line` the whole text of the line's field, and reads it into
+    /// `edits`
+    fn rewrite(&mut self, line: String, edits: &mut Edits) {
+        let line = Edit::Paste(Arc::new(line));
         for action in [Action::SelectAll, Action::Edit(line)] {
             workbench::edit_line(edits, self.track, &mut self.line, action);
+        }
+    }
+
+    /// The name that is typed for the line as a saved set
+    #[cfg(test)]
+    pub fn typed_set_name(&self) -> Option<&str> {
+        match &self.asked {
+            Some(Asked::Name(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The name of the saved set the page asks whether to save over
+    #[cfg(test)]
+    pub fn set_to_replace(&self) -> Option<&str> {
+        match &self.asked {
+            Some(Asked::Replacement(name)) => Some(name),
+            _ => None,
         }
     }
 
@@ -328,10 +528,25 @@ fn first_group(table: &ParameterTable) -> usize {
     table.groups.iter().position(has_rows).unwrap_or(0)
 }
 
-/// `page` with the line's field on top, the groups on the left, and the
-/// open group's parameters beside them. `trial` is the trial of the file's
-/// lines
-pub fn view<'a>(page: &'a Page, trial: Option<&LineTrial>, focus: &Focus) -> Element<'a, Message> {
+/// What the page shows of the saved sets
+#[derive(Debug, Clone, Copy)]
+pub struct Saved<'a> {
+    /// Every encoder's sets, as the store last gave them
+    pub sets: &'a SavedSets,
+    /// Why the store could not be read or changed, the last time either
+    /// was tried
+    pub problem: Option<&'a str>,
+}
+
+/// `page` with the line's field on top, the saved sets under it, the
+/// groups on the left, and the open group's parameters beside them.
+/// `trial` is the trial of the file's lines
+pub fn view<'a>(
+    page: &'a Page,
+    trial: Option<&LineTrial>,
+    saved: Saved<'a>,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let subject = page.line.subject();
     let Some(table) = table_of(subject.codec, subject.encoder) else {
         return space().into();
@@ -358,7 +573,10 @@ pub fn view<'a>(page: &'a Page, trial: Option<&LineTrial>, focus: &Focus) -> Ele
     };
     let (line, strips) =
         workbench::line_view(line, (Area::Workbench, LINE), focus, Message::Line, None);
-    let line = column![line].extend(strips).spacing(6);
+    let line = column![line]
+        .extend(strips)
+        .extend(saved_sets(page, saved, focus))
+        .spacing(6);
     let top = column![title, container(line).padding([0.0, TITLE_PADDING[1]])].spacing(9);
 
     let given = Given {
@@ -376,6 +594,138 @@ pub fn view<'a>(page: &'a Page, trial: Option<&LineTrial>, focus: &Focus) -> Ele
         .spacing(14)
         .padding(padding::bottom(14).left(SIDE).right(SIDE))
         .into()
+}
+
+/// A saved set as the picker of the saved sets lists it, by its name
+#[derive(Debug, Clone)]
+struct Listed(SavedSet);
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Listed) -> bool {
+        self.0.name == other.0.name
+    }
+}
+
+impl fmt::Display for Listed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.name)
+    }
+}
+
+/// The saved sets of the page's encoder, in a row under the line. The row
+/// holds the picker of the sets (`set_picking`). While the page asks for a
+/// name it holds the field of the name (`set_naming`). While the page asks
+/// whether to save over a set, or to remove one, it holds that question
+/// (`set_question`). A strip under the row says why the store could not be
+/// read or changed
+fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Element<'a, Message>> {
+    let subject = page.line.subject();
+    let own: Vec<&SavedSet> = (saved.sets.of(subject.codec, subject.encoder)).collect();
+    let name = text("Saved")
+        .size(theme::text::SMALL)
+        .style(theme::text::dim);
+    let controls = match &page.asked {
+        Some(Asked::Name(typed)) => set_naming(page, typed, focus),
+        Some(Asked::Replacement(name)) => {
+            set_question(name, ("replace", Message::SaveSet, REPLACE_SET), focus)
+        }
+        Some(Asked::Removal(name)) => {
+            set_question(name, ("remove", Message::RemoveSet, REMOVE_SET), focus)
+        }
+        None => set_picking(page, &own, focus),
+    };
+    let sets = row![name].extend(controls).spacing(8).align_y(Center);
+    let problem = (saved.problem).map(|problem| widgets::strip(problem.to_owned(), |t| t.danger));
+
+    iter::once(sets.into()).chain(problem).collect()
+}
+
+/// The field of the name to save the line under, which holds `typed`,
+/// then a button that saves and one that takes the question back. The
+/// button takes no press for a name of spaces alone, nor for a line that
+/// does not read. Enter in the field saves as the button does
+fn set_naming<'a>(page: &'a Page, typed: &'a str, focus: &Focus) -> Vec<Element<'a, Message>> {
+    let save = page.named_set().map(|_| Message::SaveSet);
+    let field = text_input("name", typed)
+        .on_input(Message::SetNameTyped)
+        .on_submit(Message::SaveSet)
+        .font(theme::font::MONO)
+        .size(theme::text::MONO)
+        .padding([4, 6])
+        .style(theme::text_input::field);
+    let field = focus.field(Area::Workbench, SET_NAME, field);
+    let save = widgets::small_button("save")
+        .on_press_maybe(save)
+        .style(theme::button::secondary);
+    let leave = widgets::close().on_press(Message::LeaveSets);
+
+    vec![
+        container(field).width(SAVED_WIDTH).into(),
+        focus.control(Area::Workbench, SAVE_SET, save),
+        focus.control(Area::Workbench, LEAVE_SETS, leave),
+    ]
+}
+
+/// What the page asks before it saves over the saved set `name` or
+/// removes it: the name, where the picker showed it, then a button that
+/// goes ahead and one that takes the question back. `answer` is the word
+/// on the button that goes ahead, what it sends, and its stop
+fn set_question<'a>(
+    name: &'a str,
+    answer: (&'static str, Message, Id),
+    focus: &Focus,
+) -> Vec<Element<'a, Message>> {
+    let (word, go_ahead, stop) = answer;
+    let room = SAVED_WIDTH - theme::PICKER_PADDING.x();
+    let cut = widgets::cut_mono(name, room, theme::text::MONO);
+    let name = widgets::mono(cut.unwrap_or_else(|| name.to_owned())).wrapping(Wrapping::None);
+    let name = container(name)
+        .padding(theme::PICKER_PADDING)
+        .width(SAVED_WIDTH);
+    let go_ahead = widgets::small_button(word)
+        .on_press(go_ahead)
+        .style(theme::button::destructive);
+    let leave = widgets::close().on_press(Message::LeaveSets);
+
+    vec![
+        name.into(),
+        focus.control(Area::Workbench, stop, go_ahead),
+        focus.control(Area::Workbench, LEAVE_SETS, leave),
+    ]
+}
+
+/// The picker of `own`, the encoder's sets, then a button that asks for a
+/// name to save the line under. A pick becomes the line. The picker shows
+/// a set while the line gives that set's parameters, and a button that
+/// asks whether to remove the set then stands last. The picker says `none`
+/// while the line is no saved set, and for an encoder without sets too. A
+/// line that does not read is not saved
+fn set_picking<'a>(page: &'a Page, own: &[&SavedSet], focus: &Focus) -> Vec<Element<'a, Message>> {
+    let subject = page.line.subject();
+    let reads = page.line.reads();
+    let is_the_line = |set: &&SavedSet| reads && set.parameters == subject.parameters;
+    let chosen = own.iter().copied().find(is_the_line);
+    let listed = own.iter().map(|set| Listed((*set).clone())).collect();
+    let shown = chosen.map(|set| Listed(set.clone()));
+    let stop = (Area::Workbench, SAVED);
+    let take = |Listed(set)| Message::TakeSet(set);
+    let picker = widgets::picker(focus, stop, listed, shown, take)
+        .placeholder("none")
+        .without_steps();
+    let name_set =
+        widgets::glyph_button(theme::icon::SAVE).on_press_maybe(reads.then_some(Message::NameSet));
+    let name_set = focus.control_if(reads, Area::Workbench, NAME_SET, name_set);
+    let ask_to_remove = chosen.map(|set| {
+        let ask = widgets::glyph_button(theme::icon::TRASH)
+            .on_press(Message::AskToRemoveSet(set.name.clone()));
+
+        focus.control(Area::Workbench, ASK_TO_REMOVE_SET, ask)
+    });
+
+    [container(picker).width(SAVED_WIDTH).into(), name_set]
+        .into_iter()
+        .chain(ask_to_remove)
+        .collect()
 }
 
 /// The groups of `table` with how many parameters each lists. A group

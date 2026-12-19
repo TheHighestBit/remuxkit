@@ -8,6 +8,7 @@ use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::{Event, Fill, Padding, Size, Subscription, Task, event, mouse, padding, touch, window};
 use remuxkit_core::chapter_file::{ChapterFile, ChapterFileError};
+use remuxkit_core::encoder_parameters::SavedSets;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::ops::TriedTrack;
@@ -23,6 +24,7 @@ use crate::jobs;
 use crate::keybinds;
 use crate::licences;
 use crate::parameter_editor;
+use crate::saved_sets;
 use crate::theme::{self, Element, Theme};
 use crate::track_details;
 use crate::widgets::stop::{DrawnStop, StopWalk};
@@ -97,6 +99,11 @@ pub struct App {
     page: Option<Page>,
     covers: Covers,
     focus: Focus,
+    /// The saved sets as the store last gave them
+    saved_sets: SavedSets,
+    /// Why the store's saved sets could not be read or changed, the last
+    /// time either was tried
+    saved_sets_problem: Option<String>,
 }
 
 /// A page in the workbench's place. The rail's footer opens the licences
@@ -112,6 +119,9 @@ enum Page {
 #[derive(Debug, Clone)]
 pub enum Message {
     ToolsChecked(Result<(), Arc<Error>>),
+    /// The saved sets as the store holds them after a read, a save or a
+    /// removal
+    SavedSets(saved_sets::Held),
     DevicesSurveyed(Devices),
     AddFiles,
     /// The dialog closed with these paths, or none if the user cancelled
@@ -237,7 +247,8 @@ impl App {
         // files given on the command line ("Open with…")
         // does not work on mac when launced via finder
         let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
-        (app, Task::batch([check, survey, open]))
+        let sets = Task::perform(saved_sets::read(), Message::SavedSets);
+        (app, Task::batch([check, survey, open, sets]))
     }
 
     fn new(tools: Tools) -> App {
@@ -275,6 +286,8 @@ impl App {
             page: None,
             covers: Covers::default(),
             focus: Focus::default(),
+            saved_sets: SavedSets::default(),
+            saved_sets_problem: None,
         }
     }
 
@@ -392,8 +405,13 @@ impl App {
             }
             Some(Page::Parameters(page)) => {
                 let trial = self.active_file().and_then(|file| file.line_trial.as_ref());
+                let saved = parameter_editor::Saved {
+                    sets: &self.saved_sets,
+                    problem: self.saved_sets_problem.as_deref(),
+                };
 
-                parameter_editor::view(page, trial, &self.focus).map(Message::ParameterEditor)
+                parameter_editor::view(page, trial, saved, &self.focus)
+                    .map(Message::ParameterEditor)
             }
             None => workbench::view(
                 self.active_file(),

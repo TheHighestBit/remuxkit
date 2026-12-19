@@ -95,6 +95,16 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// An outlined action that takes something of the user's away for good:
+/// the removal of a saved set, a save over one. Its word is in the danger
+/// colour
+pub fn destructive(theme: &Theme, status: Status) -> Style {
+    Style {
+        text_color: theme.danger_text,
+        ..secondary(theme, status)
+    }
+}
+
 /// One of the ways a section works, which stand side by side in a
 /// `container::segments`. The way in use is raised
 pub fn segment(chosen: bool) -> impl Fn(&Theme, Status) -> Style {
