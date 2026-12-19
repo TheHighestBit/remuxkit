@@ -220,6 +220,13 @@ mod tests {
         in_editor(app, set);
     }
 
+    /// Leaves `text` in the field on the row of the parameter `name`, as
+    /// a key in the field does
+    fn type_on_row(app: &mut App, name: &'static str, text: &str) {
+        let typed = parameter_editor::Message::Typed(name, text.to_owned());
+        in_editor(app, typed);
+    }
+
     /// A set of `line` for the CPU's encoder of `codec`, under `name`
     fn set(name: &str, codec: VideoCodec, line: &str) -> SavedSet {
         let table = table_of(codec, VideoEncoder::Cpu).unwrap();
@@ -392,6 +399,23 @@ mod tests {
     }
 
     #[test]
+    fn a_press_on_a_row_writes_a_line_of_recorded_settings_as_options_first() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "crf=18 / no-sao");
+
+        press_row(&mut app, "aq-mode");
+        assert_eq!(line(&app), "--crf 18 --no-sao --aq-mode 2");
+        assert_eq!(given(&app, id, "sao").as_deref(), Some("0"));
+        assert_eq!(given(&app, id, "aq-mode").as_deref(), Some("2"));
+
+        // options stay as they were typed
+        type_line(&mut app, "--crf=18");
+        press_row(&mut app, "aq-mode");
+        assert_eq!(line(&app), "--crf=18 --aq-mode 2");
+    }
+
+    #[test]
     fn a_press_adds_nothing_the_line_gives_and_nothing_to_a_line_that_does_not_read() {
         let (mut app, _) = app_with_a_line();
         open_editor(&mut app);
@@ -475,6 +499,75 @@ mod tests {
         set_on_row(&mut app, "preset", "");
         assert_eq!(line(&app), "", "the last parameter leaves an empty line");
         assert_eq!(given(&app, id, "preset"), None);
+    }
+
+    #[test]
+    fn a_field_that_is_emptied_keeps_its_row_and_puts_what_is_typed_next_back_in_its_place() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--ip-factor 1.3 --bframes 8");
+        in_editor(&mut app, parameter_editor::Message::ShowChanged);
+
+        type_on_row(&mut app, "ipratio", "1");
+        type_on_row(&mut app, "ipratio", "");
+        assert_eq!(line(&app), "--bframes 8", "the line is without it");
+        assert_eq!(given(&app, id, "ip-factor"), None);
+        assert_eq!(listed(&app), ["ipratio", "bframes"], "its row stays");
+
+        type_on_row(&mut app, "ipratio", "2");
+        assert_eq!(line(&app), "--ip-factor 2 --bframes 8");
+        assert_eq!(listed(&app), ["ipratio", "bframes"]);
+
+        // the last parameter of a line goes back to its end
+        type_on_row(&mut app, "bframes", "");
+        assert_eq!(listed(&app), ["ipratio", "bframes"]);
+        type_on_row(&mut app, "bframes", "4");
+        assert_eq!(line(&app), "--ip-factor 2 --bframes 4");
+    }
+
+    #[test]
+    fn the_row_of_an_emptied_field_goes_with_the_next_thing_done_elsewhere() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 18 --bframes 8");
+        in_editor(&mut app, parameter_editor::Message::ShowChanged);
+
+        type_on_row(&mut app, "crf", "");
+        assert_eq!(listed(&app), ["crf", "bframes"]);
+        set_on_row(&mut app, "bframes", "4");
+        assert_eq!(listed(&app), ["bframes"]);
+
+        // what is typed then goes to the line's end, as for any parameter
+        // the line leaves out
+        type_on_row(&mut app, "crf", "20");
+        assert_eq!(line(&app), "--bframes 4 --crf 20");
+    }
+
+    #[test]
+    fn a_picker_shows_the_value_of_a_name_before_the_value_of_that_number() {
+        let (mut app, _) = app_with_a_line();
+        let av1 = VideoEdit::Codec(VideoCodec::Av1, None);
+        send(&mut app, workbench::Message::VideoEdit(TRACK, av1));
+        let nvenc = workbench::EncodeOnPick {
+            encoder: VideoEncoder::Nvenc,
+            gpu: Some("GPU".to_owned()),
+            codecs: vec![(VideoCodec::Hevc, 22), (VideoCodec::Av1, 30)],
+        };
+        let on_nvenc = VideoEdit::EncodeOn(nvenc, None);
+        send(&mut app, workbench::Message::VideoEdit(TRACK, on_nvenc));
+        let expert = VideoEdit::Expert(true, None);
+        send(&mut app, workbench::Message::VideoEdit(TRACK, expert));
+        open_editor(&mut app);
+        let picked = |app: &App| editor(app).unwrap().value_picked_for("level");
+
+        // NVENC's AV1 level `3` has the number 4, and its level `4` the
+        // number 8
+        type_line(&mut app, "-level 4");
+        assert_eq!(picked(&app), Some("4"));
+        type_line(&mut app, "-level 9");
+        assert_eq!(picked(&app), Some("4.1"), "a number that is no name");
+        type_line(&mut app, "-level 24");
+        assert_eq!(picked(&app), Some("auto"));
     }
 
     #[test]
@@ -908,8 +1001,13 @@ mod tests {
         assert!(at("merange") < at("bframes"), "then a name it starts");
         assert!(at("bframes") < at("subme"), "the rest in the table's order");
 
-        search(&mut app, "level");
-        assert_eq!(listed(&app)[0], "level-idc", "a second name counts alike");
+        // no part of `constrained-intra` is `cip`, its second name
+        search(&mut app, "cip");
+        assert_eq!(
+            listed(&app)[0],
+            "constrained-intra",
+            "a second name counts alike"
+        );
 
         search(&mut app, "no-sao");
         assert_eq!(listed(&app)[0], "sao", "a switch by its name after `no-`");
@@ -926,9 +1024,9 @@ mod tests {
         search(&mut app, "  --AQ_Mode ");
         assert_eq!(listed(&app)[0], "aq-mode");
 
-        // x265 takes `level` for `level-idc`
-        search(&mut app, "level");
-        assert!(listed(&app).contains(&"level-idc"));
+        // x265 takes `ip-factor` for `ipratio`
+        search(&mut app, "--ip-factor");
+        assert_eq!(listed(&app), ["ipratio"]);
 
         search(&mut app, "no parameter is called this");
         assert_eq!(listed(&app), [""; 0]);

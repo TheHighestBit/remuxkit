@@ -7,13 +7,13 @@ use iced::widget::scrollable::RelativeOffset;
 use iced::widget::text::{Rich, Span, Wrapping};
 use iced::widget::text_editor::{Action, Edit, Motion};
 use iced::widget::{
-    Button, Column, Id, button, column, container, operation, rich_text, row, scrollable, space,
+    Button, Id, button, column, container, keyed, operation, rich_text, row, scrollable, space,
     span, stack, text, text_editor, text_input, toggler,
 };
 use iced::{Center, Fill, Font, Right, Task, padding};
 use remuxkit_core::encoder_parameters::{
     EntryState, Group, NamedValue, ParameterTable, SavedSet, SavedSets, TableEntry, ValueKind,
-    parameter_problems, table_of, write_line, write_name,
+    is_line_of_recorded_settings, parameter_problems, table_of, write_line, write_name,
 };
 use remuxkit_core::spec::{
     EncoderParameters, Parameter, TrackRef, VideoCodec, VideoEncoder, worded_parameter_problems,
@@ -98,6 +98,23 @@ pub struct Page {
     /// The name of the saved set the line last came from, or was last
     /// saved as. The field of a set's name starts at it
     last_set: Option<String>,
+    /// The parameter that its emptied field took out of the line. It goes
+    /// with the next thing done that is not typed in that field
+    emptied: Option<Emptied>,
+}
+
+/// A parameter that the field on its row took out of the line, once the
+/// last character of its value was deleted. Its row stays in `Changed`.
+/// What is typed in the field next puts the parameter back as the line had
+/// it
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Emptied {
+    /// The table's name of the parameter
+    name: &'static str,
+    /// The name the line called it
+    called: String,
+    /// Its place among the line's parameters
+    place: usize,
 }
 
 /// Which of the encoder's parameters the rows are of
@@ -182,6 +199,11 @@ pub enum Message {
     /// Give the parameter of this name this value in the line. An empty
     /// value takes the parameter out of the line
     Set(&'static str, String),
+    /// The field of the parameter of this name holds this text after a
+    /// key. The text is the parameter's value in the line. Empty text
+    /// takes the parameter out of the line, and its row stays for what is
+    /// typed next
+    Typed(&'static str, String),
     /// Make the parameters of this saved set the line
     TakeSet(SavedSet),
     /// Ask for the name to save the line under
@@ -218,6 +240,7 @@ impl Page {
             search: String::new(),
             asked: None,
             last_set: None,
+            emptied: None,
         })
     }
 
@@ -247,6 +270,7 @@ impl Page {
                 search: String::new(),
                 asked: None,
                 last_set: None,
+                emptied: None,
                 ..self
             });
         }
@@ -328,6 +352,7 @@ impl Page {
         edits: &mut Edits,
         held: &SavedSets,
     ) -> Task<Message> {
+        let emptied = self.emptied.take();
         match message {
             Message::ShowGroup(group) => {
                 self.shown = Shown::Group(group);
@@ -350,7 +375,11 @@ impl Page {
             }
             Message::Add(name) => self.add(name, edits),
             Message::Set(name, value) => {
-                self.set(name, &value, edits);
+                self.set(name, &value, None, edits);
+                Task::none()
+            }
+            Message::Typed(name, typed) => {
+                self.type_value(name, &typed, emptied, edits);
                 Task::none()
             }
             Message::TakeSet(set) => {
@@ -428,8 +457,10 @@ impl Page {
     /// Adds the parameter `name` to the end of the line, at the value
     /// `added_to_a_line` gives, and reads the line into `edits`. The value
     /// is selected, so typing replaces it, and the field takes the
-    /// typing. Nothing is added to a line that does not read, nor a
-    /// parameter the line gives or cannot set
+    /// typing. The text before it stays as typed. A line of the settings
+    /// x265 records in a stream is written anew first, in the form of
+    /// x265's own program. Nothing is added to a line that does not read,
+    /// nor a parameter the line gives or cannot set
     fn add(&mut self, name: &str, edits: &mut Edits) -> Task<Message> {
         let (codec, encoder) = encoder_of(&self.line);
         let Some(table) = table_of(codec, encoder) else {
@@ -441,6 +472,12 @@ impl Page {
         let given = given_to(entry, &self.line.subject().parameters);
         if !self.line.reads() || given.is_some() || entry.closed_because().is_some() {
             return Task::none();
+        }
+
+        // a line of recorded settings reads no option after a setting
+        if is_line_of_recorded_settings(&self.line.text()) {
+            let as_options = write_line(table, &self.line.subject().parameters);
+            self.rewrite(as_options, edits);
         }
 
         let preset = table.preset_of(&self.line.subject().parameters);
@@ -463,11 +500,12 @@ impl Page {
 
     /// Gives the parameter `name` the value `value` in the line, and reads
     /// the line into `edits`. An empty value takes the parameter out. The
-    /// parameter keeps its place in the line, and one the line left out
-    /// goes to its end. The whole line is written anew, in the form of
-    /// the encoder's own program. Nothing changes in a line that does not
-    /// read. A parameter a line cannot set is only taken out
-    fn set(&mut self, name: &str, value: &str, edits: &mut Edits) {
+    /// parameter keeps its place in the line. One the line left out goes
+    /// to its end, or back where `back` says the line had it. The whole
+    /// line is written anew, in the form of the encoder's own program.
+    /// Nothing changes in a line that does not read. A parameter a line
+    /// cannot set is only taken out
+    fn set(&mut self, name: &str, value: &str, back: Option<&Emptied>, edits: &mut Edits) {
         let (codec, encoder) = encoder_of(&self.line);
         let Some(table) = table_of(codec, encoder) else {
             return;
@@ -481,12 +519,49 @@ impl Page {
         }
 
         let given = &self.line.subject().parameters;
-        let parameters = with_value(entry, given, value);
+        let parameters = with_value(entry, given, value, back);
         if parameters == *given {
             return;
         }
 
         self.rewrite(write_line(table, &parameters), edits);
+    }
+
+    /// Makes `typed` the value of the parameter `name` in the line, as
+    /// the field on its row holds it after a key. Empty text takes the
+    /// parameter out of the line. The page keeps where the line had it,
+    /// so its row stays in `Changed`, and what is typed next puts it back
+    /// there under the name the line called it. `emptied` is the parameter
+    /// the page kept so before this key
+    fn type_value(
+        &mut self,
+        name: &'static str,
+        typed: &str,
+        emptied: Option<Emptied>,
+        edits: &mut Edits,
+    ) {
+        let emptied = emptied.filter(|emptied| emptied.name == name);
+        if !typed.is_empty() {
+            self.set(name, typed, emptied.as_ref(), edits);
+            return;
+        }
+
+        let (codec, encoder) = encoder_of(&self.line);
+        let Some(entry) = table_of(codec, encoder).and_then(|table| table.entry(name)) else {
+            return;
+        };
+        let given = &self.line.subject().parameters;
+        let held = (given.iter().enumerate())
+            .find(|(_, parameter)| is_called(entry, &parameter.name))
+            .map(|(place, parameter)| Emptied {
+                name,
+                called: parameter.name.clone(),
+                place,
+            });
+        self.set(name, "", None, edits);
+
+        let taken_out = given_to(entry, &self.line.subject().parameters).is_none();
+        self.emptied = held.or(emptied).filter(|_| taken_out);
     }
 
     /// Makes the parameters of `set` the line, and reads the line into
@@ -532,8 +607,10 @@ impl Page {
     /// The parameters of `table` that the rows are of, in the rows'
     /// order. A search lists what it matches (`matches_of`). Else the rows
     /// are of a group, or of the parameters the line gives, in the line's
-    /// order. A group lists the parameters a line may set, then those it
-    /// cannot, each in the table's order
+    /// order. A parameter that its emptied field took out of the line
+    /// keeps its row among those, where the line had it. A group lists the
+    /// parameters a line may set, then those it cannot, each in the
+    /// table's order
     fn listed(&self, table: &'static ParameterTable) -> Vec<&'static TableEntry> {
         let search = self.search.trim();
         if !search.is_empty() {
@@ -550,15 +627,30 @@ impl Page {
                 settable(table, id).chain(closed(table, id)).collect()
             }
             Shown::Changed => {
+                let emptied = self.emptied.as_ref().and_then(|emptied| {
+                    let entry = rows_of(table).find(|entry| entry.name == emptied.name)?;
+
+                    Some((emptied.place, entry))
+                });
                 let mut listed: Vec<&'static TableEntry> = Vec::new();
-                for given in self.line.subject().parameters.iter() {
-                    let entry = rows_of(table).find(|entry| is_called(entry, &given.name));
-                    // a line may give a parameter twice
-                    if let Some(entry) = entry
-                        && !listed.iter().any(|held| held.name == entry.name)
-                    {
+                // a line may give a parameter twice
+                let mut list = |entry: &'static TableEntry| {
+                    if !listed.iter().any(|held| held.name == entry.name) {
                         listed.push(entry);
                     }
+                };
+                for (place, given) in self.line.subject().parameters.iter().enumerate() {
+                    if let Some((_, emptied)) = emptied.filter(|(at, _)| *at == place) {
+                        list(emptied);
+                    }
+                    if let Some(entry) = rows_of(table).find(|entry| is_called(entry, &given.name))
+                    {
+                        list(entry);
+                    }
+                }
+                // the line ended with it
+                if let Some((_, emptied)) = emptied {
+                    list(emptied);
                 }
 
                 listed
@@ -595,6 +687,20 @@ impl Page {
             .collect()
     }
 
+    /// The value that the picker on the row of the parameter `name` shows
+    /// as the line's
+    #[cfg(test)]
+    pub fn value_picked_for(&self, name: &str) -> Option<&'static str> {
+        let (codec, encoder) = encoder_of(&self.line);
+        let entry = table_of(codec, encoder)?.entry(name)?;
+        let Some(ValueKind::Choice { values }) = &entry.kind else {
+            return None;
+        };
+        let given = given_to(entry, &self.line.subject().parameters)?;
+
+        value_meant(values, given).map(|meant| meant.value.as_str())
+    }
+
     /// What the row of the parameter `name` says of its default
     #[cfg(test)]
     pub fn default_shown_for(&self, name: &str) -> Option<String> {
@@ -629,11 +735,13 @@ fn given_to<'a>(entry: &TableEntry, given: &'a EncoderParameters) -> Option<&'a 
 /// `given` with the parameter `entry` at `value`, and without it for no
 /// `value`. The parameter keeps the place and the name that `given` has it
 /// at first, and is dropped where `given` holds it again. A parameter that
-/// `given` does not hold goes to the end, under the table's name
+/// `given` does not hold goes to the end, under the table's name. With
+/// `back` it goes to the place and under the name a line had it before
 fn with_value(
     entry: &TableEntry,
     given: &EncoderParameters,
     value: Option<&str>,
+    back: Option<&Emptied>,
 ) -> EncoderParameters {
     let first = (given.iter()).position(|parameter| is_called(entry, &parameter.name));
     let mut parameters = Vec::new();
@@ -646,8 +754,13 @@ fn with_value(
             (true, _) => {}
         }
     }
-    if let (None, Some(value)) = (first, value) {
-        parameters.push(Parameter::new(&entry.name, value));
+    match (first, value, back) {
+        (None, Some(value), Some(back)) => {
+            let place = back.place.min(parameters.len());
+            parameters.insert(place, Parameter::new(&back.called, value));
+        }
+        (None, Some(value), None) => parameters.push(Parameter::new(&entry.name, value)),
+        _ => {}
     }
 
     EncoderParameters::new(parameters)
@@ -1125,6 +1238,18 @@ impl Given<'_> {
     }
 }
 
+/// What a part of the list of rows is of. The list tells its parts apart
+/// by it, so a field keeps the typing only while its row is of the same
+/// parameter. A row that goes hands nothing to the row that takes its
+/// place
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowsPart {
+    /// The row of the parameter of this name
+    Row(&'static str),
+    /// The line above the row of the parameter of this name
+    LineAbove(&'static str),
+}
+
 /// The parameters `listed`, a row each, with a line between two rows.
 /// `given` is what the rows show of the line
 fn parameters<'a>(
@@ -1132,12 +1257,15 @@ fn parameters<'a>(
     given: &Given<'a>,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let mut rows = Column::new().spacing(ROW_GAP);
+    let mut rows: keyed::Column<'a, RowsPart, Message, theme::Theme> =
+        keyed::Column::new().spacing(ROW_GAP);
     for (i, entry) in listed.into_iter().enumerate() {
+        let name: &'static str = &entry.name;
         if i > 0 {
-            rows = rows.push(widgets::hairline(|t| t.border_subtle));
+            let line = widgets::hairline(|t| t.border_subtle);
+            rows = rows.push(RowsPart::LineAbove(name), line);
         }
-        rows = rows.push(parameter(entry, given, focus));
+        rows = rows.push(RowsPart::Row(name), parameter(entry, given, focus));
     }
 
     scrollable(rows.padding(padding::right(12)))
@@ -1410,7 +1538,8 @@ impl fmt::Display for Offered {
 /// The picker of the parameter `entry`, which takes one of `values`. Its
 /// open list says beside a value what the value means. It shows the value
 /// the line gives. While the line leaves the parameter out it shows
-/// `default`, dim. `None` for a value that is none of `values`
+/// `default`, dim, and ←/→ step from it. `None` for a value that is none
+/// of `values`
 fn choice<'a>(
     entry: &'static TableEntry,
     values: &'static [NamedValue],
@@ -1418,16 +1547,7 @@ fn choice<'a>(
     default: Option<&'static str>,
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
-    // a line may give a value by the number ffmpeg takes in the name's place
-    let named = |value: &str| {
-        let is_value = |offered: &&NamedValue| {
-            let number = offered.number.map(|number| number.to_string());
-
-            offered.value == value || number.as_deref() == Some(value)
-        };
-
-        values.iter().find(is_value).map(Offered)
-    };
+    let named = |value: &str| value_meant(values, value).map(Offered);
     let chosen = match given {
         Some(given) => Some(named(given)?),
         None => None,
@@ -1439,10 +1559,15 @@ fn choice<'a>(
         Message::Set(name, picked.value.clone())
     })
     .hint(|Offered(offered)| offered.says.as_deref().map(plain).unwrap_or_default());
-    let default = default.map(|default| {
-        let named: Option<&'static str> = named(default).map(|Offered(named)| named.value.as_str());
-
-        named.unwrap_or(default)
+    // ←/→ step from the default the picker shows
+    let default_value = default.and_then(named);
+    let picker = match default_value {
+        Some(default_value) => picker.steps_from(default_value),
+        None => picker,
+    };
+    let default = default.map(|default| match default_value {
+        Some(Offered(named)) => named.value.as_str(),
+        None => default,
     });
 
     Some(match default {
@@ -1451,10 +1576,26 @@ fn choice<'a>(
     })
 }
 
+/// The one of `values` that a line means by `text`: the value of that
+/// name, or else the value of that number, which ffmpeg takes in the
+/// name's place. The name comes first, since one value's number can be
+/// another value's name
+fn value_meant<'a>(values: &'a [NamedValue], text: &str) -> Option<&'a NamedValue> {
+    let is_numbered = |offered: &&NamedValue| {
+        let number = offered.number.map(|number| number.to_string());
+
+        number.as_deref() == Some(text)
+    };
+    let named = values.iter().find(|offered| offered.value == text);
+
+    named.or_else(|| values.iter().find(is_numbered))
+}
+
 /// The field of the parameter `entry`, for a number or for text. It holds
 /// the value the line gives. While the line leaves the parameter out it
 /// is empty over `default`, dim. What is typed goes into the line, and
-/// a cleared field takes the parameter out. The field is in the danger
+/// a cleared field takes the parameter out, to put it back with what is
+/// typed next. The field is in the danger
 /// colour for a value the table refuses. The reasons, in `problems`, show
 /// in a box under it while the pointer rests on it, and while the keys
 /// have the focus on it
@@ -1468,7 +1609,7 @@ fn field<'a>(
     let name: &'static str = &entry.name;
     let id = control_stop(entry);
     let input = text_input(default.unwrap_or(""), given.unwrap_or(""))
-        .on_input(move |typed| Message::Set(name, typed))
+        .on_input(move |typed| Message::Typed(name, typed))
         .font(theme::font::MONO)
         .size(theme::text::MONO)
         .padding([4, 6])

@@ -307,6 +307,13 @@ fn recorded_settings(
     Ok(EncoderParameters::new(parameters))
 }
 
+/// Whether `text` is a line of the settings x265 records in a stream, with
+/// a `/` between two settings. Such a line reads no option of a program
+/// after a setting
+pub fn is_line_of_recorded_settings(text: &str) -> bool {
+    tokens(text).is_ok_and(|tokens| tokens.iter().any(Token::is_bar))
+}
+
 /// `text` as one part of a line. Text with a space, a quote or nothing in
 /// it is put in quotes, in single ones but for a single quote itself. So
 /// is a lone `/`, which a line of recorded settings has between two
@@ -602,6 +609,18 @@ mod tests {
                 LineProblem::SeveralSettings("smooth edges=2".to_owned())
             )
         );
+    }
+
+    #[test]
+    fn a_line_with_a_slash_between_two_parts_is_one_of_recorded_settings() {
+        assert!(is_line_of_recorded_settings("strength=18 / no-smooth"));
+        assert!(is_line_of_recorded_settings("strength=18 /"));
+
+        assert!(!is_line_of_recorded_settings("--strength 18 --no-smooth"));
+        assert!(!is_line_of_recorded_settings(""));
+        // a slash inside a part, or in quotes, is a value
+        assert!(!is_line_of_recorded_settings("--edges a/b --speed '/'"));
+        assert!(!is_line_of_recorded_settings("--edges 'a / b"), "no line");
     }
 
     #[test]

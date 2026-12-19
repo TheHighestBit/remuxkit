@@ -107,6 +107,7 @@ pub fn picker_stop<'a, Message: 'a>(
     let Choices {
         labels,
         chosen,
+        steps_from,
         opens_dialog,
         hints,
         refused,
@@ -124,6 +125,7 @@ pub fn picker_stop<'a, Message: 'a>(
         picker: Some(Picker {
             options,
             chosen,
+            steps_from,
             opens_dialog,
             hints,
             refused,

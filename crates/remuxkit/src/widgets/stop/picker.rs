@@ -10,6 +10,9 @@ pub struct Choices<'a, Message> {
     /// Each choice as the list shows it
     pub labels: Vec<String>,
     pub chosen: Option<usize>,
+    /// The choice the list shows in the chosen one's place while none is
+    /// chosen. ←/→ and Ctrl+wheel step from it then
+    pub steps_from: Option<usize>,
     /// The choices that open a file dialog. ←/→ pass over them
     pub opens_dialog: Vec<bool>,
     /// What each choice does, one hint per choice, in the list's order.
@@ -39,6 +42,8 @@ pub(super) struct Choice {
 pub(super) struct Picker<'a, Message> {
     pub(super) options: Vec<Choice>,
     pub(super) chosen: Option<usize>,
+    /// The choice a step starts from while none is chosen
+    pub(super) steps_from: Option<usize>,
     /// The choices that open a file dialog
     pub(super) opens_dialog: Vec<bool>,
     /// What each choice does, in the list's order. An empty hint shows
@@ -71,9 +76,9 @@ impl<Message> Picker<'_, Message> {
         self.refusal(index).or_else(hint)
     }
 
-    /// The choice `forward` steps to from the chosen one. A step passes
-    /// over a choice that opens a dialog, and over one that cannot be
-    /// picked
+    /// The choice `forward` steps to from the chosen one, or from
+    /// `steps_from` while none is chosen. A step passes over a choice that
+    /// opens a dialog, and over one that cannot be picked
     pub(super) fn stepped(&self, forward: bool) -> Option<usize> {
         let passed_over: Vec<bool> = (0..self.options.len())
             .map(|index| {
@@ -83,7 +88,7 @@ impl<Message> Picker<'_, Message> {
             })
             .collect();
 
-        stepped(&passed_over, self.chosen, forward)
+        stepped(&passed_over, self.chosen.or(self.steps_from), forward)
     }
 }
 

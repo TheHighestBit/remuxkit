@@ -263,10 +263,46 @@ fn enter_gives_a_field_its_typing_back() {
 }
 
 #[test]
+fn a_picker_with_nothing_chosen_steps_from_the_choice_it_shows() {
+    let choices = |steps_from| Choices {
+        labels: vec!["a".into(), "b".into(), "c".into()],
+        chosen: None,
+        steps_from,
+        opens_dialog: Vec::new(),
+        hints: Vec::new(),
+        refused: Vec::new(),
+        steps: true,
+        on_pick: Box::new(|index| index),
+    };
+    let picker = |steps_from| {
+        let id = Id::new("picker");
+        Lone::new(picker_stop(
+            id,
+            Area::Right,
+            flags(true),
+            text("b"),
+            choices(steps_from),
+        ))
+    };
+
+    assert_eq!(picker(Some(1)).press(Named::ArrowRight), (vec![2], true));
+    assert_eq!(picker(Some(1)).press(Named::ArrowLeft), (vec![0], true));
+    assert_eq!(
+        picker(Some(2)).press(Named::ArrowRight),
+        (vec![], true),
+        "nothing past the last"
+    );
+    // a picker that shows no choice steps from either end
+    assert_eq!(picker(None).press(Named::ArrowRight), (vec![0], true));
+    assert_eq!(picker(None).press(Named::ArrowLeft), (vec![2], true));
+}
+
+#[test]
 fn a_picker_steps_opens_marks_and_picks() {
     let choices = Choices {
         labels: vec!["a".into(), "file…".into(), "c".into()],
         chosen: Some(0),
+        steps_from: None,
         opens_dialog: vec![false, true, false],
         hints: Vec::new(),
         refused: Vec::new(),
@@ -315,6 +351,7 @@ fn a_picker_without_steps_picks_from_its_open_list_alone() {
     let choices = Choices {
         labels: vec!["a".into(), "b".into()],
         chosen: Some(0),
+        steps_from: None,
         opens_dialog: vec![false, false],
         hints: Vec::new(),
         refused: Vec::new(),
@@ -352,6 +389,7 @@ fn ctrl_wheel_steps_only_a_picker_that_steps() {
         let choices = Choices {
             labels: vec!["a".into(), "b".into()],
             chosen: Some(0),
+            steps_from: None,
             opens_dialog: vec![false, false],
             hints: Vec::new(),
             refused: Vec::new(),
@@ -375,6 +413,7 @@ fn picker_that_refuses_b(holds: bool) -> Lone<usize> {
     let choices = Choices {
         labels: vec!["a".into(), "b".into(), "c".into()],
         chosen: Some(0),
+        steps_from: None,
         opens_dialog: vec![false; 3],
         hints: Vec::new(),
         refused: vec![None, Some("an old driver".to_owned()), None],

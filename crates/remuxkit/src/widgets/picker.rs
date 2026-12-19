@@ -33,6 +33,7 @@ pub fn picker<'a, 'f, T, Message>(
         chosen,
         on_pick: Rc::new(on_pick),
         placeholder: None,
+        steps_from: None,
         opens_dialog: |_| false,
         hint: None,
         refused: None,
@@ -57,6 +58,8 @@ pub struct Picker<'a, 'f, T, Message> {
     on_pick: Rc<dyn Fn(T) -> Message + 'a>,
     /// What shows while no option is chosen
     placeholder: Option<&'a str>,
+    /// The option that ←/→ and Ctrl+wheel step from while none is chosen
+    steps_from: Option<T>,
     /// The options that open a file dialog. The arrows step over them
     opens_dialog: fn(&T) -> bool,
     /// What an option does. The open list shows it beside the option.
@@ -74,6 +77,15 @@ impl<'a, T, Message> Picker<'a, '_, T, Message> {
     pub fn placeholder(self, placeholder: &'a str) -> Self {
         Picker {
             placeholder: Some(placeholder),
+            ..self
+        }
+    }
+
+    /// While no option is chosen, ←/→ and Ctrl+wheel step from `option`,
+    /// the one the picker shows in the chosen one's place
+    pub fn steps_from(self, option: T) -> Self {
+        Picker {
+            steps_from: Some(option),
             ..self
         }
     }
@@ -126,6 +138,7 @@ where
             chosen,
             on_pick,
             placeholder,
+            steps_from,
             opens_dialog,
             hint,
             refused,
@@ -148,6 +161,8 @@ where
                 labels: (fitted_options.iter()).map(|f| f.label.clone()).collect(),
                 chosen: (chosen.as_ref())
                     .and_then(|chosen| options.iter().position(|o| o == chosen)),
+                steps_from: (steps_from.as_ref())
+                    .and_then(|from| options.iter().position(|o| o == from)),
                 opens_dialog: options.iter().map(opens_dialog).collect(),
                 hints: (hint.as_ref()).map_or_else(Vec::new, |hint| {
                     options.iter().map(|option| hint(option)).collect()
