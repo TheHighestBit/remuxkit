@@ -166,7 +166,7 @@ fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -
             *preset,
             *parallelism,
         )),
-        EncoderSettings::Expert(parameters) => {
+        EncoderSettings::Expert { parameters, .. } => {
             errors.extend(expert_settings_blockers(track, encode, parameters));
         }
     }
@@ -178,7 +178,7 @@ fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -
 /// its expert setting, a sentence for each, without the track. Empty for a
 /// simple setting, and for an encoder without a table
 pub fn expert_parameter_problems(encode: &VideoEncode) -> Vec<String> {
-    let EncoderSettings::Expert(parameters) = &encode.settings else {
+    let EncoderSettings::Expert { parameters, .. } = &encode.settings else {
         return Vec::new();
     };
     let problems = worded_parameter_problems(encode.codec, encode.encoder, parameters);

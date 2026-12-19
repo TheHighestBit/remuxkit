@@ -883,7 +883,7 @@ pub fn expert_encode(encode: &VideoEncode, parameters: &[(&str, &str)]) -> Video
     let parameters = (parameters.iter()).map(|(name, value)| Parameter::new(*name, *value));
 
     VideoEncode {
-        settings: EncoderSettings::Expert(EncoderParameters::new(parameters.collect())),
+        settings: EncoderSettings::expert(EncoderParameters::new(parameters.collect())),
         ..encode.clone()
     }
 }

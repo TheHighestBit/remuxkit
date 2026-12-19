@@ -117,12 +117,16 @@ pub(crate) fn tried_encodes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Trie
 
     let mut seen: Vec<TrackRef> = Vec::new();
     tried.retain(|tried| {
-        let given_by_a_line = matches!(tried.encode.settings, EncoderSettings::Expert(_));
+        let given_by_a_line = matches!(tried.encode.settings, EncoderSettings::Expert { .. });
         let first = !seen.contains(&tried.track);
         seen.push(tried.track);
 
         given_by_a_line && first
     });
+    // the name of a saved set is no part of what the encoder is tried with
+    for tried in &mut tried {
+        tried.encode.settings.set_saved_set(None);
+    }
 
     tried
 }

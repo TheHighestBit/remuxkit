@@ -57,7 +57,7 @@ fn take_typed_line(
 
     let problem = match read_line(table, &text) {
         Ok(parameters) => {
-            encode.settings = EncoderSettings::Expert(parameters);
+            encode.settings = EncoderSettings::expert(parameters);
             None
         }
         Err(error) => Some(error.to_string()),
@@ -89,7 +89,7 @@ fn keep_settings_by_encoder(
     let (Some(before), Some(after)) = (before, after) else {
         return;
     };
-    let expert = |encode: &VideoEncode| matches!(encode.settings, EncoderSettings::Expert(_));
+    let expert = |encode: &VideoEncode| matches!(encode.settings, EncoderSettings::Expert { .. });
     let place = |encode: &VideoEncode| (encode.codec, encode.encoder, expert(encode));
     if place(before) == place(after) {
         return;

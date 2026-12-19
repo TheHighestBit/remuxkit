@@ -235,12 +235,12 @@ pub(super) fn edited<'p>(
             });
         }
         VideoEdit::Expert(on, quality_start) => with_encode(&mut video, |encode| {
-            if matches!(encode.settings, EncoderSettings::Expert(_)) == on {
+            if matches!(encode.settings, EncoderSettings::Expert { .. }) == on {
                 return;
             }
 
             encode.settings = match on {
-                true => EncoderSettings::Expert(encode.parameters()),
+                true => EncoderSettings::expert(encode.parameters()),
                 false => video_encode::starting_settings(encode, quality_start),
             };
         }),

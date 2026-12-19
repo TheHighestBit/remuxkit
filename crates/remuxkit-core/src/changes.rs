@@ -684,8 +684,13 @@ pub fn cm(dm_version: u8) -> String {
 }
 
 /// An encode's settings as its change line names them: the quality of a
-/// simple setting, such as `crf 18`, and the line of an expert one
+/// simple setting, such as `crf 18`, and the line of an expert one. The
+/// name of a saved set stands in quotes in the place of its line
 fn settings_label(encode: &VideoEncode) -> String {
+    if let Some(name) = encode.settings.saved_set() {
+        return format!("\"{name}\"");
+    }
+
     match encode.expert_line() {
         Some(line) if line.is_empty() => "no parameters".to_owned(),
         Some(line) => line,
@@ -2476,6 +2481,14 @@ mod tests {
         assert_eq!(
             lines(encoded(&at_the_defaults))[0].to_string(),
             "video #0 encode: hevc → hevc · no parameters"
+        );
+        // the name of a saved set stands for its line
+        let mut of_a_set = expert.clone();
+        let name = Some("grain, level 5.1".to_owned());
+        of_a_set.settings.set_saved_set(name);
+        assert_eq!(
+            lines(encoded(&of_a_set))[0].to_string(),
+            "video #0 encode: hevc → hevc · \"grain, level 5.1\""
         );
 
         // an HDR10+ intent keeps its own line, after the encode's

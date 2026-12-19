@@ -52,8 +52,8 @@ pub(super) fn starting_settings(
 /// `restarted`, in expert mode when `before` was. Its line is then the
 /// one its settings start at
 fn in_the_mode_of(before: &VideoEncode, mut restarted: VideoEncode) -> VideoEncode {
-    if matches!(before.settings, EncoderSettings::Expert(_)) {
-        restarted.settings = EncoderSettings::Expert(restarted.parameters());
+    if matches!(before.settings, EncoderSettings::Expert { .. }) {
+        restarted.settings = EncoderSettings::expert(restarted.parameters());
     }
 
     restarted
@@ -113,16 +113,7 @@ impl LineField {
     /// The set among `sets`, of the sets of the line's encoder, whose
     /// parameters the line gives. `None` for a line that does not read
     pub(crate) fn saved_set<'s>(&self, sets: &'s SavedSets) -> Option<&'s SavedSet> {
-        if !self.reads {
-            return None;
-        }
-        let LineSubject {
-            codec,
-            encoder,
-            parameters,
-        } = &self.shows;
-
-        (sets.of(*codec, *encoder)).find(|set| set.parameters == *parameters)
+        self.shows.saved_set(sets).filter(|_| self.reads)
     }
 
     /// How the line of `track` stands. `trial` is the trial of the file's

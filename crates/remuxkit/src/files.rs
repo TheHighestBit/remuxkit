@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use remuxkit_core::changes::{Change, changes};
+use remuxkit_core::encoder_parameters::{SavedSet, SavedSets};
 use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
@@ -411,6 +412,14 @@ impl Session {
         result
     }
 
+    /// Names the saved sets among `sets` that the lines of the encodes
+    /// are (`Edits::name_saved_sets`), and replans when a name changed
+    pub fn name_saved_sets(&mut self, sets: &SavedSets) {
+        if self.edits.name_saved_sets(sets) {
+            self.refresh();
+        }
+    }
+
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
@@ -454,13 +463,19 @@ impl LineSubject {
     /// not in expert mode
     pub fn of_encode(encode: &VideoEncode) -> Option<LineSubject> {
         match &encode.settings {
-            EncoderSettings::Expert(parameters) => Some(LineSubject {
+            EncoderSettings::Expert { parameters, .. } => Some(LineSubject {
                 codec: encode.codec,
                 encoder: encode.encoder,
                 parameters: parameters.clone(),
             }),
             EncoderSettings::Simple { .. } => None,
         }
+    }
+
+    /// The set among `sets`, of the sets of the subject's encoder, whose
+    /// parameters are the subject's
+    pub fn saved_set<'s>(&self, sets: &'s SavedSets) -> Option<&'s SavedSet> {
+        (sets.of(self.codec, self.encoder)).find(|set| set.parameters == self.parameters)
     }
 }
 
@@ -559,6 +574,37 @@ impl Edits {
         self.typed_lines.retain(|(track, line)| {
             LineSubject::of(spec, *track).as_ref() == Some(&line.stands_for)
         });
+    }
+
+    /// Gives each video encode whose line is one of `sets` the name of
+    /// that set, and takes the name from each whose line is none of them.
+    /// A line that does not read is no set. Returns whether a name changed
+    pub fn name_saved_sets(&mut self, sets: &SavedSets) -> bool {
+        let mut changed = false;
+        for transform in &mut self.spec.transforms {
+            let Intents::Video(video) = &mut transform.intents else {
+                continue;
+            };
+            let Some(encode) = video.encode.as_mut() else {
+                continue;
+            };
+            let Some(subject) = LineSubject::of_encode(encode) else {
+                continue;
+            };
+
+            let track = transform.track;
+            let unread = self.typed_lines.iter().any(|(of, typed)| {
+                *of == track && typed.stands_for == subject && typed.problem.is_some()
+            });
+            let set = subject.saved_set(sets).filter(|_| !unread);
+            let name = set.map(|set| set.name.trim().to_owned());
+            if encode.settings.saved_set() != name.as_deref() {
+                encode.settings.set_saved_set(name);
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     /// What holds the job back for each typed line that does not read

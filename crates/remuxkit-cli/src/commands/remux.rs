@@ -2422,7 +2422,7 @@ mod tests {
     /// the track's `--encoder-params`
     fn hevc_of_a_line() -> VideoEncode {
         VideoEncode {
-            settings: EncoderSettings::Expert(EncoderParameters::default()),
+            settings: EncoderSettings::expert(EncoderParameters::default()),
             ..hevc_at_22()
         }
     }
@@ -2621,7 +2621,8 @@ mod tests {
         opts.encode.saved_sets = saved_sets();
         opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
         opts.encode.encoder_set = vec![(video, "film".to_owned())];
-        let line_of = |opts: &RemuxOpts| {
+        // the encode's line, and the saved set it names
+        let encode_of = |opts: &RemuxOpts| {
             let spec = build_spec(
                 from_ref(&info),
                 "in.mkv".into(),
@@ -2629,15 +2630,25 @@ mod tests {
                 opts,
             );
             let encode = spec.unwrap().transforms[0].intents.video_encode();
+            let encode = encode.unwrap();
+            let saved_set = encode.settings.saved_set().map(str::to_owned);
 
-            encode.unwrap().expert_line()
+            (encode.expert_line().unwrap(), saved_set)
         };
+        let film = Some("film".to_owned());
 
-        assert_eq!(line_of(&opts).as_deref(), Some("--preset slower --crf 17"));
+        let x265 = ("--preset slower --crf 17".to_owned(), film.clone());
+        assert_eq!(encode_of(&opts), x265);
 
         // each encoder has its own set of a name
         opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
-        assert_eq!(line_of(&opts).as_deref(), Some("-preset p7 -cq 22"));
+        assert_eq!(encode_of(&opts), ("-preset p7 -cq 22".to_owned(), film));
+
+        // a line of parameters names no set, though a set holds the same
+        opts.encode.encoder = Vec::new();
+        opts.encode.encoder_set = Vec::new();
+        opts.encode.encoder_params = vec![(video, "--preset slower --crf 17".to_owned())];
+        assert_eq!(encode_of(&opts), (x265.0, None));
     }
 
     #[test]

@@ -295,6 +295,7 @@ impl App {
         let processing = self.workbench.processing();
         self.before_message(&message);
         let task = self.handle(message);
+        self.sync_saved_set_names();
         let task = Task::batch([task, self.sync_line_trials(), self.sync_parameter_editor()]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags

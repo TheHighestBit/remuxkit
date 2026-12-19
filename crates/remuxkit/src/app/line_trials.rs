@@ -23,7 +23,7 @@ fn tried_by(tools: &Tools, file: &FileEntry) -> Option<TriedParameters> {
     let spec = &session.edits().spec;
     let has_a_line = spec.transforms.iter().any(|transform| {
         (transform.intents.video_encode())
-            .is_some_and(|encode| matches!(encode.settings, EncoderSettings::Expert(_)))
+            .is_some_and(|encode| matches!(encode.settings, EncoderSettings::Expert { .. }))
     });
     if !has_a_line || file.job.is_some() || !session.plan().errors.is_empty() {
         return None;

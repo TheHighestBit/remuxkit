@@ -1391,7 +1391,7 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
     let (quality, preset) = match settings {
         [] => {
             return Ok(encode(
-                EncoderSettings::Expert(EncoderParameters::default()),
+                EncoderSettings::expert(EncoderParameters::default()),
             ));
         }
         [quality] => (*quality, None),
@@ -2034,7 +2034,7 @@ mod tests {
         let of_a_line = VideoEncode {
             codec: VideoCodec::Hevc,
             encoder: VideoEncoder::Cpu,
-            settings: EncoderSettings::Expert(EncoderParameters::default()),
+            settings: EncoderSettings::expert(EncoderParameters::default()),
             crop: None,
             scale: None,
             fel: None,

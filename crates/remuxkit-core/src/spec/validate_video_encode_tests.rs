@@ -394,7 +394,7 @@ fn a_preset_is_one_of_its_encoders_own() {
 #[test]
 fn an_expert_setting_is_not_held_to_a_quality_or_a_preset() {
     let expert = |encode: VideoEncode| VideoEncode {
-        settings: EncoderSettings::Expert(EncoderParameters::default()),
+        settings: EncoderSettings::expert(EncoderParameters::default()),
         ..encode
     };
     // in a simple setting, x265 needs a preset and NVENC a CQ in its range

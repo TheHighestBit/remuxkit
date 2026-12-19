@@ -351,8 +351,8 @@ fn video_settings_of(
     // one is left unread here
     let table = table_of(codec, encoder);
     // the CLI option that gives the parameters, what it holds them in, and
-    // the parameters
-    let parameters = match (line, set) {
+    // the expert setting of the parameters
+    let given_parameters = match (line, set) {
         (Some(_), Some(_)) => anyhow::bail!(
             "--encoder-set: track {track} has --encoder-params too. A track takes its parameters from one of the two"
         ),
@@ -363,38 +363,45 @@ fn video_settings_of(
                 None => EncoderParameters::default(),
             };
 
-            Some(("--encoder-params", "line", parameters))
+            Some((
+                "--encoder-params",
+                "line",
+                EncoderSettings::expert(parameters),
+            ))
         }
         (None, Some(name)) => {
-            let parameters = match (encodes.saved_sets.find(codec, encoder, &name), table) {
-                (Some(set), _) => set.parameters.clone(),
+            let expert = match (encodes.saved_sets.find(codec, encoder, &name), table) {
+                (Some(set), _) => EncoderSettings::Expert {
+                    parameters: set.parameters.clone(),
+                    saved_set: Some(set.name.trim().to_owned()),
+                },
                 (None, Some(_)) => {
                     let missing = missing_set(&encodes.saved_sets, codec, encoder, &name);
                     anyhow::bail!("--encoder-set: track {track}: {missing}");
                 }
-                (None, None) => EncoderParameters::default(),
+                (None, None) => EncoderSettings::expert(EncoderParameters::default()),
             };
 
-            Some(("--encoder-set", "set", parameters))
+            Some(("--encoder-set", "set", expert))
         }
         (None, None) => None,
     };
 
     let codec_name = codec.probe_name();
-    let settings = match (given.settings.clone(), parameters) {
+    let settings = match (given.settings.clone(), given_parameters) {
         (EncoderSettings::Simple { .. }, Some((cli_option, holder, _))) => anyhow::bail!(
             "{cli_option}: track {track} has a quality in its --encode. The {holder} holds the quality and the preset, so the --encode names the codec alone: --encode {track}:{codec_name}"
         ),
-        (EncoderSettings::Expert(_), None) => anyhow::bail!(
+        (EncoderSettings::Expert { .. }, None) => anyhow::bail!(
             "--encode: track {track} has no quality. A video track takes ID:{codec_name},QUALITY or ID:{codec_name},QUALITY,PRESET, or its encoder's parameters with --encoder-params or --encoder-set"
         ),
-        (EncoderSettings::Expert(_), Some((cli_option, holder, parameters))) => {
+        (EncoderSettings::Expert { .. }, Some((cli_option, holder, expert))) => {
             anyhow::ensure!(
                 level.is_none(),
                 "--parallelism: track {track} has {cli_option}, whose {holder} holds every parameter of the encoder"
             );
 
-            EncoderSettings::Expert(parameters)
+            expert
         }
         (mut settings @ EncoderSettings::Simple { .. }, None) => {
             let preset = settings.preset();

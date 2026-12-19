@@ -48,7 +48,14 @@ pub enum EncoderSettings {
     },
     /// Every parameter the encoder is given. The list holds the quality
     /// and the preset too. An empty list runs the encoder at its defaults
-    Expert(EncoderParameters),
+    Expert {
+        parameters: EncoderParameters,
+        /// The name of the saved set the parameters are those of. A change
+        /// line shows it in the place of the parameters. Nothing reads a
+        /// set by it
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_set: Option<String>,
+    },
 }
 
 impl EncoderSettings {
@@ -59,6 +66,32 @@ impl EncoderSettings {
             quality,
             preset,
             parallelism: None,
+        }
+    }
+
+    /// An expert setting of `parameters`, which are no saved set's
+    pub fn expert(parameters: EncoderParameters) -> EncoderSettings {
+        EncoderSettings::Expert {
+            parameters,
+            saved_set: None,
+        }
+    }
+
+    /// The name of the saved set that an expert setting's parameters are
+    /// those of
+    pub fn saved_set(&self) -> Option<&str> {
+        match self {
+            EncoderSettings::Expert { saved_set, .. } => saved_set.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Names the saved set that an expert setting's parameters are those
+    /// of. `None` is for parameters that are no saved set's. A simple
+    /// setting stays as it is
+    pub fn set_saved_set(&mut self, to: Option<String>) {
+        if let EncoderSettings::Expert { saved_set, .. } = self {
+            *saved_set = to;
         }
     }
 
@@ -132,7 +165,7 @@ impl VideoEncode {
     /// table writes them. `None` for a simple setting, and for an encoder
     /// that has no table for the codec
     pub fn expert_line(&self) -> Option<String> {
-        let EncoderSettings::Expert(parameters) = &self.settings else {
+        let EncoderSettings::Expert { parameters, .. } = &self.settings else {
             return None;
         };
         let table = table_of(self.codec, self.encoder)?;
@@ -148,7 +181,7 @@ impl VideoEncode {
                 preset,
                 parallelism,
             } => starting_parameters(self.codec, self.encoder, *quality, *preset, *parallelism),
-            EncoderSettings::Expert(parameters) => parameters.clone(),
+            EncoderSettings::Expert { parameters, .. } => parameters.clone(),
         }
     }
 
@@ -906,15 +939,25 @@ mod tests {
     fn an_expert_setting_reads_and_writes_its_parameters_in_their_order() {
         let read = |json: &str| serde_json::from_str::<VideoEncode>(json).unwrap();
         let expert = read(
-            r#"{"codec": "hevc", "settings": {"expert": [
-                {"name": "crf", "value": "17"}, {"name": "sao", "value": "0"}]}}"#,
+            r#"{"codec": "hevc", "settings": {"expert": {"parameters": [
+                {"name": "crf", "value": "17"}, {"name": "sao", "value": "0"}]}}}"#,
         );
         let parameters = vec![Parameter::new("crf", "17"), Parameter::new("sao", "0")];
         let parameters = EncoderParameters::new(parameters);
-        assert_eq!(expert.settings, EncoderSettings::Expert(parameters.clone()));
+        assert_eq!(expert.settings, EncoderSettings::expert(parameters.clone()));
         // the list is all the encoder is told
         assert_eq!(expert.parameters(), parameters);
         assert_eq!(read(&serde_json::to_string(&expert).unwrap()), expert);
+
+        // the name of a saved set is kept beside the list, and is no part
+        // of what the encoder is told
+        let mut of_a_set = expert.clone();
+        of_a_set.settings.set_saved_set(Some("grain".to_owned()));
+        assert_eq!(of_a_set.settings.saved_set(), Some("grain"));
+        assert_eq!(of_a_set.parameters(), parameters);
+        assert_eq!(of_a_set.settings_tag(), expert.settings_tag());
+        assert_eq!(read(&serde_json::to_string(&of_a_set).unwrap()), of_a_set);
+        assert_eq!(expert.settings.saved_set(), None);
 
         // an expert setting has no quality, preset or level of its own, and
         // a set of one changes nothing

@@ -947,7 +947,7 @@ mod tests {
                     fel: None,
                 };
                 let expert = VideoEncode {
-                    settings: EncoderSettings::Expert(simple.parameters()),
+                    settings: EncoderSettings::expert(simple.parameters()),
                     ..simple.clone()
                 };
                 for ten_bit in [true, false] {

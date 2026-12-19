@@ -85,6 +85,22 @@ impl App {
         self.handle(Message::Workbench(workbench::Message::Processing(pane)))
     }
 
+    /// Brings the names of saved sets in each file's encodes in step with
+    /// the lines of the encodes and the sets the app holds
+    /// (`Edits::name_saved_sets`). A file with a job keeps the names its
+    /// job was queued with
+    pub(super) fn sync_saved_set_names(&mut self) {
+        let sets = &self.saved_sets;
+        for file in self.files.iter_mut() {
+            if file.job.is_some() {
+                continue;
+            }
+            if let Probe::Ready(session) = &mut file.probe {
+                session.name_saved_sets(sets);
+            }
+        }
+    }
+
     /// Makes the page of an encode's parameters follow the edits of its
     /// file. The page closes once the file is no longer the open one,
     /// takes no edits, or holds no encode in expert mode for the track
@@ -249,7 +265,9 @@ mod tests {
     /// The value the encode's line gives the parameter `name`
     fn given(app: &App, id: FileId, name: &str) -> Option<String> {
         match encode(app, id)?.settings {
-            EncoderSettings::Expert(parameters) => parameters.value_of(name).map(str::to_owned),
+            EncoderSettings::Expert { parameters, .. } => {
+                parameters.value_of(name).map(str::to_owned)
+            }
             EncoderSettings::Simple { .. } => None,
         }
     }
@@ -516,6 +534,96 @@ mod tests {
         assert_eq!(line(&app), "--preset slower --crf 17 --no-sao");
         assert_eq!(given(&app, id, "crf").as_deref(), Some("17"));
         assert_eq!(given(&app, id, "sao").as_deref(), Some("0"));
+    }
+
+    /// The name of the saved set the file's encode holds, and the line of
+    /// the encode in the list of the file's changes
+    fn named_in_the_changes(app: &App, id: FileId) -> (Option<String>, String) {
+        let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
+            panic!("the file is probed");
+        };
+        let name = encode(app, id)
+            .unwrap()
+            .settings
+            .saved_set()
+            .map(str::to_owned);
+        let changes = &session.plan().changes;
+        let of_the_encode = changes
+            .iter()
+            .find(|change| change.to_string().contains("encode"));
+
+        (name, of_the_encode.unwrap().to_string())
+    }
+
+    #[test]
+    fn the_changes_name_the_saved_set_while_the_line_is_that_set() {
+        let (mut app, id) = app_with_a_line();
+        let grain = set("grain, level 5.1", VideoCodec::Hevc, "--crf 17 --no-sao");
+        hold(&mut app, vec![grain.clone()]);
+        open_editor(&mut app);
+        let in_quotes = "video #0 encode: hevc → hevc · \"grain, level 5.1\"";
+        let as_a_line = |line: &str| format!("video #0 encode: hevc → hevc · {line}");
+
+        in_editor(&mut app, parameter_editor::Message::TakeSet(grain));
+        let named = Some("grain, level 5.1".to_owned());
+        assert_eq!(
+            named_in_the_changes(&app, id),
+            (named.clone(), in_quotes.to_owned())
+        );
+
+        // another line is the user's own
+        type_line(&mut app, "--crf 18 --no-sao");
+        let own = (None, as_a_line("--crf 18 --no-sao"));
+        assert_eq!(named_in_the_changes(&app, id), own);
+
+        // the set's parameters typed again are the set
+        type_line(&mut app, "--crf   17 --no-sao");
+        assert_eq!(named_in_the_changes(&app, id).0, named);
+
+        // a line that does not read is no set, though the encode still
+        // holds the parameters that read last
+        type_line(&mut app, "--crf 17 --no-sao --aq-mode");
+        assert_eq!(named_in_the_changes(&app, id).0, None);
+    }
+
+    #[test]
+    fn the_changes_follow_the_sets_the_app_holds() {
+        let (mut app, id) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 17 --no-sao");
+        assert_eq!(named_in_the_changes(&app, id).0, None);
+
+        // the line was saved under a name
+        hold(
+            &mut app,
+            vec![set("grain", VideoCodec::Hevc, "--crf 17 --no-sao")],
+        );
+        assert_eq!(named_in_the_changes(&app, id).0.as_deref(), Some("grain"));
+
+        // the set was saved over with another line
+        hold(&mut app, vec![set("grain", VideoCodec::Hevc, "--crf 19")]);
+        let own = "video #0 encode: hevc → hevc · --crf 17 --no-sao";
+        assert_eq!(named_in_the_changes(&app, id), (None, own.to_owned()));
+
+        // SVT-AV1's set of the same parameters is not x265's
+        hold(&mut app, vec![set("other", VideoCodec::Av1, "--crf 17")]);
+        type_line(&mut app, "--crf 17");
+        assert_eq!(named_in_the_changes(&app, id).0, None);
+    }
+
+    #[test]
+    fn a_file_with_a_job_keeps_the_name_it_was_queued_with() {
+        let (mut app, id) = app_with_a_line();
+        let grain = set("grain", VideoCodec::Hevc, "--crf 17 --no-sao");
+        hold(&mut app, vec![grain.clone()]);
+        send(&mut app, workbench::Message::TakeSet(TRACK, grain));
+        assert_eq!(named_in_the_changes(&app, id).0.as_deref(), Some("grain"));
+
+        let queued = crate::files::JobState::Queued(Tools::default());
+        app.files.get_mut(id).unwrap().job = Some(queued);
+        hold(&mut app, Vec::new());
+
+        assert_eq!(named_in_the_changes(&app, id).0.as_deref(), Some("grain"));
     }
 
     #[test]

@@ -205,11 +205,13 @@ fn a_set_saved_in_the_folder_the_environment_names_gives_a_job_its_parameters() 
     let listed = run_with_store(&store, &["encoder-sets"]);
     assert_eq!(listed.stdout, format!("x265\n  quick · {line}\n"));
 
-    let change = format!("  video #0 encode: mpeg4 → hevc · {line}\n");
+    // the change names the set in the place of its line. The encoder's
+    // note is of a parameter of the set
+    let change = "  video #0 encode: mpeg4 → hevc · \"quick\"\n";
     for job in [&remux, &extract] {
         let dry = run_with_store(&store, job);
         assert_eq!(dry.code, Some(0), "{}", dry.stderr);
-        assert!(dry.stdout.contains(&change), "{}", dry.stdout);
+        assert!(dry.stdout.contains(change), "{}", dry.stdout);
         assert_eq!(dry.count_of(NOTE), 1, "{}", dry.stdout);
     }
 
