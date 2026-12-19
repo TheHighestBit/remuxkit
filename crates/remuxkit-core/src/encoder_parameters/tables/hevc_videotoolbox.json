@@ -183,7 +183,7 @@
         "values": [
           {
             "value": "low_delay",
-            "says": "a low-latency rate control with no reordered frames, needing `b` above 0"
+            "says": "a low-latency rate control with no reordered frames, needing `b` above 0 and no `q`"
           },
           {
             "value": "cgop",

@@ -73,6 +73,10 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("libsvtav1", "level", "40"),
     // ffmpeg warns of a bit rate of 1
     ("libsvtav1", "b", "2M"),
+    // on an Arm processor SVT-AV1 has no plain C code for some of its
+    // routines, and `c` stops it as it starts [measured]
+    #[cfg(target_arch = "aarch64")]
+    ("libsvtav1", "asm", "neon"),
 ];
 
 /// The parameters the sweep does not run: the table's ffmpeg encoder and
@@ -108,6 +112,13 @@ const REFUSED: &[(&str, &str, &str)] = &[
     ),
     // an integrated Radeon refuses it on a 10-bit picture [measured]
     ("hevc_amf", "preanalysis", "encoder->Init() failed"),
+    // VideoToolbox takes `low_delay` beside a bit rate and no `q`, and the
+    // line of the sweep starts with a `q` [measured]
+    (
+        "hevc_videotoolbox",
+        "flags",
+        "Doesn't support automatic bitrate in low_delay mode",
+    ),
 ];
 
 /// A source the sweep encodes
