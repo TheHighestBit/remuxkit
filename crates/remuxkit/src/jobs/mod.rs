@@ -798,18 +798,22 @@ fn output_section<'a>(
     section.into()
 }
 
-/// The plan's changes of `spec`, each with its `↺` while `editable`
+/// The plan's changes of `spec`, each with its `↺` while `editable`. A
+/// plan without a change says so in the middle of the section's room
 fn changes_section<'a>(
     changes: &'a [Change],
     spec: &RemuxSpec,
     editable: bool,
     focus: &Focus,
 ) -> iced::widget::Column<'a, Message, Theme> {
-    let mut header = heading(match changes.len() {
-        0 => "CHANGES".to_owned(),
-        n => format!("CHANGES · {n}"),
-    });
-    if editable && !changes.is_empty() {
+    if changes.is_empty() {
+        let none = widgets::nothing_here(theme::icon::EQUAL, "No changes", None);
+
+        return column![none];
+    }
+
+    let mut header = heading(format!("CHANGES · {}", changes.len()));
+    if editable {
         let reset_all = widgets::small_button("reset all")
             .on_press(Message::ResetAll)
             .style(theme::button::secondary);
@@ -819,40 +823,30 @@ fn changes_section<'a>(
                 .push(focus.control(Area::Right, RESET_ALL, reset_all));
     }
 
-    let body: Element<'a, Message> = if changes.is_empty() {
-        text("none — the output matches the source")
-            .size(theme::text::SMALL)
-            .style(theme::text::dim)
-            .wrapping(Wrapping::WordOrGlyph)
-            .into()
-    } else {
-        // consecutive changes on one track share its subject
-        let mut previous = None;
-        let mut lines: Vec<Element<'a, Message>> = changes
-            .iter()
-            .enumerate()
-            .flat_map(|(index, c)| {
-                let track = c.track();
-                let nested = track.is_some() && track == previous;
-                previous = track;
-                // the ↺ keeps its place in the list as lines come and go. A
-                // line the output's container gives has no edit to take back
-                let undoable = editable && has_edit_behind(spec, c);
-                let reset = undoable.then(|| (focus, reset_id(index)));
-                [change_line(c, nested, reset), hairline(|t| t.border_subtle)]
-            })
-            .collect();
-        lines.pop();
+    // consecutive changes on one track share its subject
+    let mut previous = None;
+    let mut lines: Vec<Element<'a, Message>> = changes
+        .iter()
+        .enumerate()
+        .flat_map(|(index, c)| {
+            let track = c.track();
+            let nested = track.is_some() && track == previous;
+            previous = track;
+            // the ↺ keeps its place in the list as lines come and go. A
+            // line the output's container gives has no edit to take back
+            let undoable = editable && has_edit_behind(spec, c);
+            let reset = undoable.then(|| (focus, reset_id(index)));
+            [change_line(c, nested, reset), hairline(|t| t.border_subtle)]
+        })
+        .collect();
+    lines.pop();
 
-        // the lines end in their ↺, so the scrollbar keeps a lane of its own
-        scrollable(column(lines))
-            .direction(scrollable::Direction::Vertical(
-                theme::scrollable::thin_scrollbar().spacing(4),
-            ))
-            .into()
-    };
+    // the lines end in their ↺, so the scrollbar keeps a lane of its own
+    let lines = scrollable(column(lines)).direction(scrollable::Direction::Vertical(
+        theme::scrollable::thin_scrollbar().spacing(4),
+    ));
 
-    column![header, body].spacing(SECTION_GAP)
+    column![header, lines].spacing(SECTION_GAP)
 }
 
 /// One change as glyph · subject · detail, and its `↺`, which undoes the

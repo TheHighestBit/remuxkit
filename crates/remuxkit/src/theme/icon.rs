@@ -34,6 +34,7 @@ pub const INFO: char = '\u{e0f9}';
 pub const SLIDERS: char = '\u{e29a}';
 pub const SAVE: char = '\u{e14d}';
 pub const TRASH: char = '\u{e18e}';
+pub const EQUAL: char = '\u{e1bd}';
 /// A device or codec that a refusal rules out
 pub const REFUSED: char = '\u{e051}';
 

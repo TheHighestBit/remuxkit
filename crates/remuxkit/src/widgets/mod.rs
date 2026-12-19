@@ -372,6 +372,39 @@ pub fn strip_with<'a, Message: 'a>(
         .into()
 }
 
+/// The glyph over the words of [`nothing_here`]
+const NOTHING_GLYPH: f32 = 28.0;
+
+/// What a pane or a list shows while it has nothing of its own to show:
+/// `glyph` over `title`, in the middle of the room. `hint` is a small line
+/// under the title that says what to do
+pub fn nothing_here<'a, Message: 'a>(
+    glyph: char,
+    title: &'a str,
+    hint: Option<&'a str>,
+) -> Element<'a, Message> {
+    let title = text(title)
+        .font(theme::font::UI_MEDIUM)
+        .style(theme::text::soft);
+    let mut words = column![title].spacing(6).align_x(Center);
+    if let Some(hint) = hint {
+        let hint = text(hint)
+            .size(theme::text::SMALL)
+            .style(theme::text::dim)
+            .wrapping(Wrapping::WordOrGlyph)
+            .align_x(Center);
+        words = words.push(hint);
+    }
+
+    let glyph = theme::icon::glyph(glyph)
+        .size(NOTHING_GLYPH)
+        .style(theme::text::dim);
+
+    container(column![glyph, words].spacing(12).align_x(Center))
+        .center(Fill)
+        .into()
+}
+
 /// The line between rows
 pub fn hairline<'a, Message: 'a>(color: fn(&Theme) -> Color) -> Element<'a, Message> {
     container(space())

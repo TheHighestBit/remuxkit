@@ -2,10 +2,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::{
-    Id, column, combo_box, container, operation, responsive, space, text, text_editor,
-};
-use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
+use iced::widget::{Id, column, combo_box, container, operation, responsive, space, text_editor};
+use iced::{Event, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
@@ -465,8 +463,6 @@ const TRACKS: &str = "workbench.tracks";
 
 /// The pane's side padding, where the table's rows bring their own
 pub const SIDE: f32 = 18.0;
-/// The film over the empty pane's words
-const EMPTY_GLYPH: f32 = 28.0;
 /// Inside the title box, so a name shown in its place sits where the
 /// box's text does
 pub const TITLE_PADDING: [f32; 2] = [4.0, 9.0];
@@ -486,23 +482,11 @@ pub fn view<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let Some(file) = file else {
-        let words = column![
-            text("No file open")
-                .font(theme::font::UI_MEDIUM)
-                .style(theme::text::soft),
-            text("Drop video files anywhere on the window, or use the card on the left")
-                .size(theme::text::SMALL)
-                .style(theme::text::dim),
-        ]
-        .spacing(6)
-        .align_x(Center);
-        let film = theme::icon::glyph(theme::icon::FILM)
-            .size(EMPTY_GLYPH)
-            .style(theme::text::dim);
-
-        return container(column![film, words].spacing(12).align_x(Center))
-            .center(Fill)
-            .into();
+        return widgets::nothing_here(
+            theme::icon::FILM,
+            "No file open",
+            Some("Drop video files anywhere on the window, or use the card on the left"),
+        );
     };
 
     match &file.probe {
