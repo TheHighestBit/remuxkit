@@ -1,4 +1,5 @@
 use super::transform::is_interlaced;
+use super::validate::parameter_problem;
 use super::video_encode::chroma_halved;
 use super::{
     CodecEncoder, DvTarget, EncoderParameters, EncoderSettings, Preset, RemuxSpec, RpuSource,
@@ -171,6 +172,25 @@ fn encoder_blockers(track: TrackRef, encode: &VideoEncode, video: &VideoTrack) -
     }
 
     errors
+}
+
+/// What the table of the encoder of `encode` has against the parameters of
+/// its expert setting, a sentence for each, without the track. Empty for a
+/// simple setting, and for an encoder without a table
+pub fn expert_parameter_problems(encode: &VideoEncode) -> Vec<String> {
+    let EncoderSettings::Expert(parameters) = &encode.settings else {
+        return Vec::new();
+    };
+    let (codec, encoder) = (encode.codec, encode.encoder);
+    let Some(table) = table_of(codec, encoder) else {
+        return Vec::new();
+    };
+
+    let problems = parameter_problems(table, parameters);
+    let worded =
+        (problems.iter()).map(|(name, problem)| parameter_problem(encoder, codec, name, problem));
+
+    worded.collect()
 }
 
 /// What the table of the encoder of `encode` has against `parameters`

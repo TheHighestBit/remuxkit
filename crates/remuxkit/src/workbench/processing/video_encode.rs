@@ -1,15 +1,17 @@
-use iced::Center;
-use iced::widget::{Id, column, row, text, text_input};
+use iced::widget::text::Wrapping;
+use iced::widget::{Id, button, column, container, row, text, text_editor, text_input};
+use iced::{Center, Fill, Shrink};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
     EncoderSettings, Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,
     ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    expert_parameter_problems,
 };
 use remuxkit_core::tools::EncodeDevice;
 
 use super::{EncodeOnPick, Side, VideoEdit, fact, number, number_input};
-use crate::files::{CropDetection, describe};
+use crate::files::{CropDetection, Edits, LineSubject, describe};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets;
@@ -37,6 +39,102 @@ fn starting_encode_to(
     }
 }
 
+/// The settings the quality, the preset and the parallelism start
+/// `encode` at, as `starting_encode_to` has them
+pub(super) fn starting_settings(
+    encode: &VideoEncode,
+    quality_start: Option<u8>,
+) -> EncoderSettings {
+    starting_encode_to(encode.codec, encode.encoder, quality_start).settings
+}
+
+/// `restarted`, in expert mode when `before` was. Its line is then the
+/// one its settings start at
+fn in_the_mode_of(before: &VideoEncode, mut restarted: VideoEncode) -> VideoEncode {
+    if matches!(before.settings, EncoderSettings::Expert(_)) {
+        restarted.settings = EncoderSettings::Expert(restarted.parameters());
+    }
+
+    restarted
+}
+
+/// The field of an encode's line of parameters
+#[derive(Debug)]
+pub(crate) struct LineField {
+    content: text_editor::Content,
+    /// What the text stands for: the encode it was written from, or the
+    /// encode it last read into
+    shows: LineSubject,
+    /// What keeps a job from running with the text, a sentence for each:
+    /// why it does not read, or what the encoder's table has against its
+    /// parameters
+    problems: Vec<String>,
+}
+
+impl LineField {
+    pub(crate) fn text(&self) -> String {
+        self.content.text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    /// Does `action` in the field. Returns whether it changed the text
+    pub(crate) fn perform(&mut self, action: text_editor::Action) -> bool {
+        let changes_the_text = action.is_edit();
+        self.content.perform(action);
+
+        changes_the_text
+    }
+
+    /// Notes that the text now stands for `subject`, the encode it was
+    /// read into
+    pub(crate) fn now_shows(&mut self, subject: LineSubject) {
+        self.shows = subject;
+    }
+}
+
+/// The field of the line of the encode of `track` in `edits`. `None` for
+/// an encode that is not in expert mode. `field` is the pane's own. It
+/// stays while its text stands for the encode, so what is typed and the
+/// cursor stay in place. A new field holds the line as it was typed for
+/// the encode, else the encode's parameters as a line
+pub(super) fn line_field(
+    field: Option<LineField>,
+    edits: &Edits,
+    track: TrackRef,
+) -> Option<LineField> {
+    let encode = edits
+        .spec
+        .transform(track)
+        .and_then(Intents::video_encode)?;
+    let subject = LineSubject::of_encode(&encode)?;
+    let typed = edits.typed_line(track);
+    let typed = typed.filter(|typed| typed.stands_for == subject);
+    let content = match field.filter(|field| field.shows == subject) {
+        Some(field) => field.content,
+        None => {
+            let text = match typed {
+                Some(typed) => typed.text.clone(),
+                None => encode.expert_line()?,
+            };
+            text_editor::Content::with_text(&text)
+        }
+    };
+    let problems = match typed.and_then(|typed| typed.problem.clone()) {
+        Some(unread) => vec![unread],
+        None => expert_parameter_problems(&encode),
+    };
+
+    Some(LineField {
+        content,
+        shows: subject,
+        problems,
+    })
+}
+
 /// The encode the switch starts a track at, on the `Encode on` entry
 /// `pick`. It is HEVC, at the entry's start of HEVC, else at the encoder's
 /// start
@@ -58,13 +156,14 @@ pub(super) fn restart_at_encoder(encode: &VideoEncode, pick: &EncodeOnPick) -> V
         &restart_at_codec(encode, VideoCodec::Hevc, None)
     };
     let quality_start = pick.quality_start(encode.codec);
-
-    VideoEncode {
+    let restarted = VideoEncode {
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel,
         ..starting_encode_to(encode.codec, pick.encoder, quality_start)
-    }
+    };
+
+    in_the_mode_of(encode, restarted)
 }
 
 /// `encode` with `codec` picked. The quality goes back to `quality_start`,
@@ -78,12 +177,14 @@ pub(super) fn restart_at_codec(
     codec: VideoCodec,
     quality_start: Option<u8>,
 ) -> VideoEncode {
-    VideoEncode {
+    let restarted = VideoEncode {
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel,
         ..starting_encode_to(codec, encode.encoder, quality_start)
-    }
+    };
+
+    in_the_mode_of(encode, restarted)
 }
 
 /// An entry of the parallelism picker: a level of SVT-AV1's, or `None` for
@@ -262,6 +363,9 @@ const CODEC: Id = Id::new("processing.video_encode.codec");
 const QUALITY: Id = Id::new("processing.video_encode.quality");
 const PRESET: Id = Id::new("processing.video_encode.preset");
 const PARALLELISM: Id = Id::new("processing.video_encode.parallelism");
+const SIMPLE: Id = Id::new("processing.video_encode.simple");
+const EXPERT: Id = Id::new("processing.video_encode.expert");
+const LINE: Id = Id::new("processing.video_encode.line");
 const DETECT: Id = Id::new("processing.video_encode.detect");
 const LEFT: Id = Id::new("processing.video_encode.left");
 const RIGHT: Id = Id::new("processing.video_encode.right");
@@ -389,8 +493,86 @@ fn codec_hint(codec: &VideoCodec) -> &'static str {
     }
 }
 
+/// The two modes of an encode side by side, for `track`: Simple, with
+/// the quality and the preset, and Expert, with the line of parameters.
+/// The mode in use is raised. `quality_start` is the number a press hands
+/// on (`VideoEdit::Expert`)
+fn mode_bar<'a>(
+    track: TrackRef,
+    expert: bool,
+    quality_start: Option<u8>,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let mode = |id: Id, name: &'static str, is_expert: bool| {
+        let in_use = expert == is_expert;
+        let font = match in_use {
+            true => theme::font::UI_SEMIBOLD,
+            false => theme::font::UI,
+        };
+        let name = text(name)
+            .font(font)
+            .width(Fill)
+            .align_x(iced::alignment::Horizontal::Center);
+        let press = button(name)
+            .width(Fill)
+            .padding([4, 8])
+            .style(theme::button::segment(in_use))
+            .on_press(Message::VideoEdit(
+                track,
+                VideoEdit::Expert(is_expert, quality_start),
+            ));
+
+        focus.control(FocusArea::Right, id, press)
+    };
+    let simple = mode(SIMPLE, "Simple", false);
+    let expert = mode(EXPERT, "Expert", true);
+
+    container(row![simple, expert].spacing(2))
+        .padding(2)
+        .width(Fill)
+        .style(theme::container::segments)
+        .into()
+}
+
+/// The field of an encode's line of parameters under its name, for
+/// `track`. The field is red while a job cannot run with its text. Why
+/// shows in a box under it while the pointer rests on it, and while the
+/// keys have the focus on it. `on_gpu` says whether a GPU encodes, whose
+/// line is ffmpeg's options
+fn line_view<'a>(
+    track: TrackRef,
+    line: &'a LineField,
+    on_gpu: bool,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let look: fn(&theme::Theme, text_editor::Status) -> text_editor::Style =
+        match line.problems.is_empty() {
+            true => theme::text_editor::field,
+            false => theme::text_editor::refused_field,
+        };
+    let editor = text_editor(&line.content)
+        .on_action(move |action| Message::EncoderLine(track, action))
+        .font(theme::font::MONO)
+        .size(theme::text::MONO)
+        .wrapping(Wrapping::WordOrGlyph)
+        .padding([4, 6])
+        .height(Shrink)
+        .style(look);
+    let field = focus.editor(FocusArea::Right, LINE, editor);
+    let field = widgets::problems_under(field, &line.problems, focus.rings(&LINE));
+    let hint = match on_gpu {
+        true => "every parameter the encoder is given · ffmpeg's options: -rc vbr -cq 22",
+        false => "every parameter the encoder is given · the options of its own program: --crf 18",
+    };
+
+    super::labelled_above("Parameters", hint, field)
+}
+
 /// The encode section of a video track: its switch, then the codec, the
-/// quality, the preset, SVT-AV1's parallelism, the crop and the size.
+/// bar of its two modes, the quality, the preset, SVT-AV1's parallelism,
+/// the crop and the size. In expert mode the field `line` of the line of
+/// parameters takes the place of the quality, the preset and the
+/// parallelism.
 /// `device` is the GPU and the encoder a job encodes on. The quality field
 /// is on the device's scale. The codec picker lists the device's codecs,
 /// and each codec the device refuses shows in a warning strip below the
@@ -402,6 +584,7 @@ pub(super) fn view<'a>(
     intents: Option<&Intents>,
     device: Option<&EncodeDevice>,
     detection: Option<&CropDetection>,
+    line: Option<&'a LineField>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
@@ -436,6 +619,7 @@ pub(super) fn view<'a>(
     // a picked codec starts at its start on the device's scale. The picker
     // outlives `device`, so it holds the device's entry
     let entry = device.map(EncodeOnPick::of);
+    let start_here = (entry.as_ref()).and_then(|entry| entry.quality_start(encode.codec));
     let codec = super::picker(focus, CODEC, codecs, Some(encode.codec), move |codec| {
         let start = entry.as_ref().and_then(|entry| entry.quality_start(codec));
         edit(VideoEdit::Codec(codec, start))
@@ -449,8 +633,10 @@ pub(super) fn view<'a>(
     // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
     let device_scale = device.and_then(|device| device.quality_scale(encode.codec));
     let scale = device_scale.cloned().unwrap_or(encoder_scale);
-    // TODO: an expert setting's line in place of the three controls
     let simple = matches!(encode.settings, EncoderSettings::Simple { .. });
+    let modes = mode_bar(track, !simple, start_here, focus);
+    let line = line.filter(|_| !simple);
+    let line = line.map(|line| line_view(track, line, encode.encoder.on_gpu(), focus));
     let quality = encode.settings.quality().map(|current| {
         let on_quality = move |quality| edit(VideoEdit::Quality(quality));
         let field = quality_field(focus, current, &scale, on_quality);
@@ -522,9 +708,11 @@ pub(super) fn view<'a>(
     let size_hint = Some("scales the picture down until it fits in the box · it keeps its shape");
     let body = column![header, super::labelled("Codec", None, codec)]
         .extend(super::refusals(refused).map(super::indented))
+        .push(modes)
         .extend(quality)
         .extend(preset)
         .extend(parallelism)
+        .extend(line)
         .push(super::labelled("Crop", crop_hint, detection_line))
         .push(crop_sides)
         .extend(failure)

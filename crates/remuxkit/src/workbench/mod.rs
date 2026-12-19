@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::{Id, column, combo_box, container, operation, responsive, space, text};
+use iced::widget::{
+    Id, column, combo_box, container, operation, responsive, space, text, text_editor,
+};
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
@@ -368,6 +370,9 @@ pub enum Message {
     PickEncodeOn(TrackRef, EncodeOnPick, Option<u8>),
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
+    /// What the keys or the pointer did in the field of a video encode's
+    /// line of parameters
+    EncoderLine(TrackRef, text_editor::Action),
     /// One control of an audio track's encode section says what it now
     /// holds
     AudioEdit(TrackRef, AudioEdit),

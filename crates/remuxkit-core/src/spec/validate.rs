@@ -505,6 +505,13 @@ pub enum SpecError {
         problem: ParameterProblem,
     },
 
+    /// A line of parameters that does not read, which a front end holds
+    /// while it is typed. `problem` says why. validate never gives this,
+    /// since a spec holds parameters and no line. The front end adds it to
+    /// its plan's errors, so the job waits for a line that reads
+    #[error("track {track}: the encoder's parameters do not read: {problem}")]
+    EncoderLine { track: TrackRef, problem: String },
+
     #[error("track {track}: {} does not encode {codec} here", encoder.codec_encoder_name(*codec))]
     EncodeEncoderCodec {
         track: TrackRef,
@@ -774,7 +781,7 @@ fn quality_problem(encoder: VideoEncoder, codec: VideoCodec, quality: u8) -> Str
 
 /// What is wrong with the parameter `name` that an expert setting gives
 /// `encoder` for `codec`
-fn parameter_problem(
+pub(super) fn parameter_problem(
     encoder: VideoEncoder,
     codec: VideoCodec,
     name: &str,

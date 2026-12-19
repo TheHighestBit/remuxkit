@@ -9,6 +9,7 @@ pub mod progress_bar;
 pub mod scrollable;
 pub mod sortable;
 pub mod text;
+pub mod text_editor;
 pub mod text_input;
 pub mod toggler;
 

@@ -9,13 +9,12 @@ mod spinner;
 pub mod stop;
 #[cfg(test)]
 mod stop_tests;
-
-use std::time::Duration;
+mod tip;
 
 use iced::advanced::text::{Paragraph as _, Renderer as TextRenderer, Text};
 use iced::advanced::{Renderer as _, renderer};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::widget::{Button, button, container, row, space, stack, text, tooltip};
+use iced::widget::{Button, button, column, container, row, space, text};
 use iced::{
     Center, Color, Fill, Font, Padding, Rectangle, Renderer, Shrink, Size, Vector, alignment,
 };
@@ -107,6 +106,30 @@ pub fn hinted<'a, Message: 'a>(
     hint: impl Into<String>,
 ) -> Element<'a, Message> {
     floating(body.into(), hint_box(hint))
+}
+
+/// `body` with `problems` in a tooltip's box under it, one to a line. The
+/// box shows while the pointer rests on `body`, and for as long as `pinned`
+/// holds. Nothing shows without a problem
+pub fn problems_under<'a, Message: 'a>(
+    body: impl Into<Element<'a, Message>>,
+    problems: &[String],
+    pinned: bool,
+) -> Element<'a, Message> {
+    let tip = (!problems.is_empty()).then(|| {
+        let lines = problems.iter().map(|problem| {
+            let line = text(problem.clone())
+                .size(theme::text::SMALL)
+                .wrapping(Wrapping::WordOrGlyph)
+                .style(theme::text::color(|t| t.danger_text));
+
+            line.into()
+        });
+
+        tip_box(container(column(lines).spacing(4)).max_width(HINT_WIDTH))
+    });
+
+    tip::tip_under(body.into(), tip, pinned, TIP_GAP, shadow_room())
 }
 
 /// A hint's words in a tooltip's box. The words wrap at [`HINT_WIDTH`]
@@ -201,22 +224,11 @@ fn floating<'a, Message: 'a>(
     body: Element<'a, Message>,
     tip: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    // a stack draws each child after its first in a layer of its own. In a
-    // shared layer, the list's text is drawn over the tooltip's box. The
-    // layer must clip to the stack, since the tooltip draws it in an endless
-    // viewport, and a layer that large loses its text. The stack leaves room
-    // for the box's shadow
-    let room = shadow_room();
-    let tip = stack![container(tip).padding(room)]
-        .push_under(space())
-        .clip(true);
-
-    tooltip(body, tip, tooltip::Position::Bottom)
-        .gap(4.0 - room)
-        .padding(0)
-        .delay(Duration::from_millis(200))
-        .into()
+    tip::tip_under(body, Some(tip), false, TIP_GAP, shadow_room())
 }
+
+/// Between a body and the tooltip's box under it
+const TIP_GAP: f32 = 4.0;
 
 /// A mono value at the row size
 pub fn mono<'a>(s: String) -> text::Text<'a, Theme> {

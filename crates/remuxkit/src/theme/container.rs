@@ -150,6 +150,14 @@ pub fn focus_ring(theme: &Theme) -> Border {
         .color(theme.accent)
 }
 
+/// The well that holds the ways a section works side by side, each a
+/// `button::segment`
+pub fn segments(theme: &Theme) -> Style {
+    Style::default()
+        .background(theme.bg)
+        .border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
+}
+
 /// An attachment's cover slot while no cover has loaded
 pub fn slot(theme: &Theme) -> Style {
     Style::default().border(border::rounded(CONTROL_RADIUS).width(1).color(theme.border))

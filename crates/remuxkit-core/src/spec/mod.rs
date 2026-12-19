@@ -54,6 +54,7 @@ pub(crate) use transform::{
 };
 pub(crate) use validate::muxer_refusal;
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
+pub use validate_video_encode::expert_parameter_problems;
 pub(crate) use video_encode::{CodecEncoder, container_refuses_encode, encodes_video_of};
 pub use video_encode::{
     EncoderSettings, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,

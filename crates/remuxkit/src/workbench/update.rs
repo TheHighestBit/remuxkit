@@ -5,6 +5,7 @@ use iced::widget::operation;
 use remuxkit_core::changes::{Change, TransformChange};
 use remuxkit_core::chapter_file::ChapterFile;
 use remuxkit_core::cover::{cover_name, cover_slot};
+use remuxkit_core::encoder_parameters::{read_line, table_of};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
     attachment_path, chapters_path, derived_path, extension, extraction_refusal, metadata_path,
@@ -14,19 +15,147 @@ use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, ChapterPlan, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag,
-    TrackRef, TrackSelection, TrackTransform, VideoIntents, encode_allows_metadata_changes,
-    kept_values, same_path, webm_rules_out,
+    AttachmentSelection, ChapterPlan, Edit, EncoderSettings, ExtractRef, Extraction, Intents,
+    RemuxSpec, TrackFlag, TrackRef, TrackSelection, TrackTransform, VideoEncode, VideoIntents,
+    encode_allows_metadata_changes, kept_values, same_path, webm_rules_out,
 };
 
 use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
 use super::processing::{self, Pane, Scope, VideoEdit};
 use super::{Message, RowField, State, scroll};
-use crate::files::Edits;
+use crate::files::{Edits, KeptSettings, LineSubject, TypedLine};
 use crate::widgets::reveal;
 
 pub fn update(
+    state: &mut State,
+    edits: &mut Edits,
+    context: &PlanContext,
+    message: Message,
+) -> Task<Message> {
+    let task = apply(state, edits, context, message);
+    follow_the_encoder_lines(state, edits);
+
+    task
+}
+
+/// Reads `text` as the line of `encode`, the encode of `track` in expert
+/// mode. A line that reads becomes the encode's parameters. `typed_lines`
+/// then holds the text for the track, with why it does not read when it
+/// does not
+fn take_typed_line(
+    typed_lines: &mut Vec<(TrackRef, TypedLine)>,
+    track: TrackRef,
+    encode: &mut VideoEncode,
+    text: String,
+) {
+    typed_lines.retain(|(of, _)| *of != track);
+    let Some(table) = table_of(encode.codec, encode.encoder) else {
+        return;
+    };
+
+    let problem = match read_line(table, &text) {
+        Ok(parameters) => {
+            encode.settings = EncoderSettings::Expert(parameters);
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(stands_for) = LineSubject::of_encode(encode) {
+        let line = TypedLine {
+            text,
+            problem,
+            stands_for,
+        };
+        typed_lines.push((track, line));
+    }
+}
+
+/// Keeps what the encode of `track` held for its encoder when an edit
+/// takes it to another encoder, to another codec or into its other mode,
+/// and brings back what was kept for where it goes. `before` and `after`
+/// are the encode on the two sides of the edit. Simple mode keeps the
+/// quality, the preset and the parallelism. Expert mode keeps the line as
+/// it was typed, and none for a line no one typed, so the line then
+/// starts as the controls are
+fn keep_settings_by_encoder(
+    kept_settings: &mut Vec<KeptSettings>,
+    typed_lines: &mut Vec<(TrackRef, TypedLine)>,
+    track: TrackRef,
+    before: Option<&VideoEncode>,
+    after: Option<&mut VideoEncode>,
+) {
+    let (Some(before), Some(after)) = (before, after) else {
+        return;
+    };
+    let expert = |encode: &VideoEncode| matches!(encode.settings, EncoderSettings::Expert(_));
+    let place = |encode: &VideoEncode| (encode.codec, encode.encoder, expert(encode));
+    if place(before) == place(after) {
+        return;
+    }
+
+    let of = |codec, encoder| {
+        move |kept: &KeptSettings| (kept.track, kept.codec, kept.encoder) == (track, codec, encoder)
+    };
+    let left = of(before.codec, before.encoder);
+    let at = kept_settings.iter().position(left).unwrap_or_else(|| {
+        kept_settings.push(KeptSettings {
+            track,
+            codec: before.codec,
+            encoder: before.encoder,
+            simple: None,
+            line: None,
+        });
+        kept_settings.len() - 1
+    });
+    match LineSubject::of_encode(before) {
+        Some(subject) => {
+            let typed = typed_lines
+                .iter()
+                .find(|(of, line)| *of == track && line.stands_for == subject);
+            kept_settings[at].line = typed.map(|(_, line)| line.text.clone());
+        }
+        None => kept_settings[at].simple = Some(before.settings.clone()),
+    }
+
+    let entered = kept_settings
+        .iter()
+        .find(|kept| of(after.codec, after.encoder)(kept));
+    let Some(entered) = entered.cloned() else {
+        return;
+    };
+    match (expert(after), entered) {
+        (
+            true,
+            KeptSettings {
+                line: Some(line), ..
+            },
+        ) => {
+            take_typed_line(typed_lines, track, after, line);
+        }
+        (
+            false,
+            KeptSettings {
+                simple: Some(simple),
+                ..
+            },
+        ) => after.settings = simple,
+        _ => {}
+    }
+}
+
+/// Forgets each line of parameters that was typed for an encode the edits
+/// no longer hold, and makes the pane's field show the line of the encode
+/// they hold now
+fn follow_the_encoder_lines(state: &mut State, edits: &mut Edits) {
+    edits.drop_stale_typed_lines();
+    if let Some(pane) = state.processing.as_mut() {
+        pane.follow_the_line(edits);
+    }
+}
+
+/// Does what `message` says to `state` and to `edits`
+fn apply(
     state: &mut State,
     edits: &mut Edits,
     context: &PlanContext,
@@ -63,6 +192,8 @@ pub fn update(
         dv_by_encode,
         dv_parked_for_webm,
         kept_in_webm,
+        typed_lines,
+        kept_settings,
         ..
     } = edits;
     // the field lost focus
@@ -217,6 +348,7 @@ pub fn update(
                 let intents = Intents::Video(video.clone());
                 probe_as_the_job_reads(spec, context, track, Some(&intents))
             };
+            let encode_before = current.and_then(Intents::video_encode);
             let mut intents = processing::edited(
                 current,
                 track,
@@ -226,6 +358,15 @@ pub fn update(
                 starts_on,
                 into_webm,
             );
+            if let Intents::Video(video) = &mut intents {
+                keep_settings_by_encoder(
+                    kept_settings,
+                    typed_lines,
+                    track,
+                    encode_before.as_ref(),
+                    video.encode.as_mut(),
+                );
+            }
             let made = dv_by_encode.iter().position(|(t, _)| *t == track);
             match (&edit, made) {
                 // the set goes with the encode that made it
@@ -271,6 +412,27 @@ pub fn update(
                 drop_extraction(spec, ExtractRef::Rpu(track));
                 drop_extraction(spec, ExtractRef::Hdr10Plus(track));
             }
+        }
+        Message::EncoderLine(track, action) => {
+            let pane = state.pane_in(Scope::Track(track));
+            let Some(field) = pane.and_then(|pane| pane.line.as_mut()) else {
+                return Task::none();
+            };
+            if !field.perform(action) {
+                return Task::none();
+            }
+            let Some(Intents::Video(mut video)) = spec.transform(track).cloned() else {
+                return Task::none();
+            };
+            let Some(encode) = video.encode.as_mut() else {
+                return Task::none();
+            };
+
+            take_typed_line(typed_lines, track, encode, field.text());
+            if let Some(subject) = LineSubject::of_encode(encode) {
+                field.now_shows(subject);
+            }
+            set_intents(spec, track, Intents::Video(video));
         }
         Message::AudioEdit(track, edit) => {
             let source = sources.get(track.source).and_then(|p| p.audio(track.id));
@@ -705,6 +867,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
 
     keep_unextracted_derived(spec, parked, order, sources);
     state.close_missing(order);
+    follow_the_encoder_lines(state, edits);
 }
 
 /// Whether `change` has an edit of `spec` behind it for `reset` to take
@@ -882,6 +1045,8 @@ pub fn reset_all(state: &mut State, edits: &mut Edits, sources: &mut Vec<MediaIn
     if let Some(pane) = state.processing.as_mut() {
         pane.drafts = Default::default();
     }
+
+    follow_the_encoder_lines(state, edits);
 }
 
 /// Borrow every `kind` track of `path`, probed as `info`, as kept rows at
@@ -4016,6 +4181,176 @@ mod tests {
         assert_eq!(set, Some(DvTarget::Removed));
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.webm"));
         assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+    }
+
+    /// Types `text` over the whole line of parameters of track 0
+    fn type_line(b: &mut Bench, text: &str) {
+        use iced::widget::text_editor::{Action, Edit};
+
+        let paste = Edit::Paste(std::sync::Arc::new(text.to_owned()));
+        b.send(Message::EncoderLine(input(0), Action::SelectAll));
+        b.send(Message::EncoderLine(input(0), Action::Edit(paste)));
+    }
+
+    /// The encode of track 0
+    fn video_encode_of(b: &Bench) -> VideoEncode {
+        let transform = b.edits.spec.transform(input(0));
+
+        transform.and_then(Intents::video_encode).unwrap()
+    }
+
+    /// The text the field of the line of parameters shows, and what keeps
+    /// a job from running with it
+    fn line_field_of(b: &Bench) -> Option<(String, Vec<String>)> {
+        let field = b.state.pane().and_then(|pane| pane.line.as_ref())?;
+
+        Some((field.text(), field.problems().to_vec()))
+    }
+
+    #[test]
+    fn expert_mode_gives_the_encode_a_line_in_place_of_its_controls() {
+        let mut b = Bench::new(vec![info(vec![testing::hdr10(0), audio(1, true)])]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        // the line a job runs with, the text the field shows, and what
+        // the field holds against the text
+        let line = |b: &Bench| video_encode_of(b).expert_line();
+        let shown = |b: &Bench| line_field_of(b).map(|(text, _)| text);
+        let problems = |b: &Bench| line_field_of(b).map_or_else(Vec::new, |(_, held)| held);
+        let held = |b: &Bench| {
+            let errors = b.edits.unread_line_errors();
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        let pane = Message::Processing(Some(Scope::Track(input(0))));
+        b.send(pane.clone());
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Quality(22)));
+        assert_eq!((line(&b), shown(&b)), (None, None));
+
+        // the line starts as the controls were
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        let started = Some("--preset slow --crf 22".to_owned());
+        assert_eq!((line(&b), shown(&b)), (started.clone(), started));
+
+        let typed = "--preset slower   --crf 17 --no-sao";
+        type_line(&mut b, typed);
+        let read = Some("--preset slower --crf 17 --no-sao".to_owned());
+        assert_eq!(line(&b), read);
+        assert_eq!(shown(&b).as_deref(), Some(typed), "as it was typed");
+        assert_eq!(problems(&b), [""; 0]);
+        // a press of the mode in use changes nothing
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        assert_eq!(
+            (line(&b), shown(&b).as_deref()),
+            (read.clone(), Some(typed))
+        );
+
+        // a line that does not read stays in the field. The job keeps the
+        // line that read last, and waits
+        type_line(&mut b, "--preset slower --crf");
+        let unread = "\"crf\" needs a value after it";
+        assert_eq!(line(&b), read);
+        assert_eq!(shown(&b).as_deref(), Some("--preset slower --crf"));
+        assert_eq!(problems(&b), [unread]);
+        assert_eq!(
+            held(&b),
+            [format!(
+                "track 0: the encoder's parameters do not read: {unread}"
+            )]
+        );
+        // a pane opened again shows what was typed
+        b.send(Message::Processing(None));
+        b.send(pane.clone());
+        assert_eq!(shown(&b).as_deref(), Some("--preset slower --crf"));
+        assert_eq!(problems(&b), [unread]);
+
+        // the field holds what the encoder's table has against a line that
+        // reads. Validation holds the job
+        type_line(&mut b, "--crf 20 --bogus 1");
+        assert_eq!(line(&b).as_deref(), Some("--crf 20 --bogus 1"));
+        assert_eq!(held(&b), [""; 0]);
+        let refused = problems(&b);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with("x265 4.3 has no parameter \"bogus\""));
+        assert!(b.edits.spec.validate(&b.context).is_err());
+
+        type_line(&mut b, "--crf 20");
+        assert_eq!(line(&b).as_deref(), Some("--crf 20"));
+        assert_eq!(problems(&b), [""; 0]);
+
+        // Simple brings the controls back as they were, and Expert the
+        // line as it was typed
+        b.send(video_edit(VideoEdit::Expert(false, Some(30))));
+        let slow = Some(Preset::X265(X265Preset::Slow));
+        assert_eq!(
+            video_encode_of(&b).settings,
+            EncoderSettings::simple(22, slow)
+        );
+        assert_eq!(shown(&b), None);
+        b.send(video_edit(VideoEdit::Quality(23)));
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        let typed_last = Some("--crf 20".to_owned());
+        assert_eq!(
+            (line(&b), shown(&b)),
+            (typed_last.clone(), typed_last.clone())
+        );
+
+        // another codec starts at its own line, in expert mode still
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        let av1 = Some("--preset 4 --crf 25".to_owned());
+        assert_eq!((line(&b), shown(&b)), (av1.clone(), av1.clone()));
+        // each codec's line comes back with the codec, a line that does not
+        // read too
+        type_line(&mut b, "--crf");
+        assert_eq!(held(&b).len(), 1);
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Hevc, None)));
+        assert_eq!(
+            (line(&b), shown(&b)),
+            (typed_last.clone(), typed_last.clone())
+        );
+        assert_eq!(held(&b), [""; 0]);
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        assert_eq!((line(&b), shown(&b).as_deref()), (av1, Some("--crf")));
+        assert_eq!(held(&b).len(), 1);
+
+        // the reset of the encode's line in the Jobs pane takes the encode,
+        // its field and a line that does not read
+        let lines = changes(&b.edits.spec, &b.context);
+        let of_the_encode = |change: &&Change| {
+            matches!(
+                change,
+                Change::Transform {
+                    change: TransformChange::VideoEncode { .. },
+                    ..
+                }
+            )
+        };
+        let encode_line = lines.iter().find(of_the_encode).unwrap().clone();
+        b.reset(&encode_line);
+        assert_eq!(b.edits.spec.transform(input(0)), None);
+        assert_eq!((shown(&b), held(&b).len()), (None, 0));
+        // a line typed for an encoder is kept while the file is open
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        assert_eq!((line(&b), shown(&b)), (typed_last.clone(), typed_last));
+    }
+
+    #[test]
+    fn a_line_no_one_typed_follows_the_controls() {
+        let mut b = Bench::new(vec![info(vec![testing::hdr10(0), audio(1, true)])]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        b.send(Message::Processing(Some(Scope::Track(input(0)))));
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        let line = video_encode_of(&b).expert_line();
+        assert_eq!(line.as_deref(), Some("--preset slow --crf 18"));
+
+        b.send(video_edit(VideoEdit::Expert(false, None)));
+        b.send(video_edit(VideoEdit::Quality(22)));
+        b.send(video_edit(VideoEdit::Expert(true, None)));
+        let line = video_encode_of(&b).expert_line();
+        assert_eq!(line.as_deref(), Some("--preset slow --crf 22"));
+        let shown = line_field_of(&b).map(|(text, _)| text);
+        assert_eq!(shown, line);
     }
 
     #[test]

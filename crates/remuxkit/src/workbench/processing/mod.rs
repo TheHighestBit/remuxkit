@@ -14,12 +14,12 @@ use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
-    Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSelection, VideoCodec, VideoEncode, VideoIntents, WrittenInto, bake_measures_hdr10plus,
-    carries_hdr10plus, carries_rpu, class_offers, encode_allows_metadata_changes, encode_rules_out,
-    ipt_picture, kept_rpus, offers, output_codec, starting_rpu, webm_rules_out,
-    written_stream_targets,
+    ActiveArea, CmVersion, DolbyVision, DvTarget, EncoderSettings, ExtractRef, FelUse, Hdr10Plus,
+    HdrMetadataFiles, Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource,
+    ScaleToFit, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoIntents, WrittenInto,
+    bake_measures_hdr10plus, carries_hdr10plus, carries_rpu, class_offers,
+    encode_allows_metadata_changes, encode_rules_out, ipt_picture, kept_rpus, offers, output_codec,
+    starting_rpu, webm_rules_out, written_stream_targets,
 };
 
 use super::Message;
@@ -50,6 +50,7 @@ use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
+pub(crate) use video_encode::LineField;
 
 /// The stop of `‹ back`
 pub const BACK: Id = Id::new("processing.back");
@@ -71,6 +72,12 @@ pub enum VideoEdit {
     Preset(Preset),
     /// The encode's parallelism picker. `None` is SVT-AV1's own pick
     Parallelism(Option<u8>),
+    /// A press in the bar of the encode's two modes: `true` for Expert,
+    /// `false` for Simple. Simple starts the quality, the preset and the
+    /// parallelism again. The number is the quality start of the encode's
+    /// codec on the GPU the encode runs on, and `None` for the encoder's
+    /// own start. A press of the mode in use changes nothing
+    Expert(bool, Option<u8>),
     /// One field of the encode's crop
     CropSide(Side, u16),
     /// What a crop detection found. `None` is a picture without bars
@@ -229,6 +236,16 @@ pub(super) fn edited<'p>(
                 encode.settings.set_preset(Some(preset))
             });
         }
+        VideoEdit::Expert(on, quality_start) => with_encode(&mut video, |encode| {
+            if matches!(encode.settings, EncoderSettings::Expert(_)) == on {
+                return;
+            }
+
+            encode.settings = match on {
+                true => EncoderSettings::Expert(encode.parameters()),
+                false => video_encode::starting_settings(encode, quality_start),
+            };
+        }),
         // a pick still in flight when the encoder or the codec changed is
         // dropped, so no level is left that the encode refuses
         VideoEdit::Parallelism(level) => with_encode(&mut video, |encode| {
@@ -747,6 +764,9 @@ pub(super) fn class_wide(spec: &RemuxSpec, sources: &[MediaInfo], kind: TrackKin
 pub struct Pane {
     pub(super) scope: Scope,
     pub(super) drafts: Drafts,
+    /// The field of the line of parameters, while the pane's track has an
+    /// encode in expert mode
+    pub(super) line: Option<LineField>,
 }
 
 impl Pane {
@@ -754,7 +774,17 @@ impl Pane {
         Pane {
             scope,
             drafts: Drafts::default(),
+            line: None,
         }
+    }
+
+    /// Makes the field of the line follow the encode of the pane's track
+    /// in `edits` (`video_encode::line_field`)
+    pub(super) fn follow_the_line(&mut self, edits: &Edits) {
+        self.line = match self.scope {
+            Scope::Track(track) => video_encode::line_field(self.line.take(), edits, track),
+            Scope::Class(_) => None,
+        };
     }
 }
 
@@ -765,7 +795,7 @@ impl Pane {
 /// `Decode on` picker in a frame of its own. The pane of a video track that
 /// is offered an encode also has the `Encode on` picker in that frame
 pub fn processing<'a>(
-    pane: &Pane,
+    pane: &'a Pane,
     context: &'a PlanContext,
     edits: &'a Edits,
     crop_detections: &HashMap<TrackRef, CropDetection>,
@@ -821,6 +851,7 @@ pub fn processing<'a>(
         files,
         crop_detections,
         encode_on,
+        line: pane.line.as_ref(),
         focus,
     };
     let mut sections: Vec<Element<'_, Message>> = offered
@@ -1359,6 +1390,9 @@ struct SectionInputs<'a, 's> {
     /// The survey's devices and the GPU picked for each encoder. The encode
     /// section finds its device in them
     encode_on: EncodeOnFacts<'s>,
+    /// The field of the line of parameters of the track's encode, in
+    /// expert mode
+    line: Option<&'a LineField>,
     /// Where the keys go, for the sections' stops
     focus: &'s Focus,
 }
@@ -1380,6 +1414,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         files,
         crop_detections,
         encode_on,
+        line,
         focus,
     } = inputs;
     let track = match pane.scope {
@@ -1468,7 +1503,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             let detection = crop_detections.get(&track);
             let encode = intents.and_then(Intents::video_encode);
             let device = encode.and_then(|encode| picked_device(encode_on, encode.encoder));
-            video_encode::view(track, probed, intents, device, detection, focus)
+            video_encode::view(track, probed, intents, device, detection, line, focus)
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
@@ -1624,6 +1659,7 @@ mod tests {
                     encode_gpus: &gpus,
                     starts_on: VideoEncoder::Cpu,
                 },
+                line: None,
                 focus: &focus,
             };
             let metadata = |offer: &Offer| {

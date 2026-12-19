@@ -1,6 +1,7 @@
+use iced::advanced::text::highlighter::PlainText;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{Id, TextInput};
+use iced::widget::{Id, TextEditor, TextInput};
 
 use crate::theme::{Element, Theme};
 use crate::widgets::stop::{Choices, DrawnStop, StopFlags, StopKind, picker_stop, stop};
@@ -162,6 +163,19 @@ impl Focus {
         let id = id.into();
         let flags = self.flags(&id, true);
         stop(id.clone(), area, StopKind::Field, flags, input.id(id))
+    }
+
+    /// A text field in `area` whose text wraps over rows. Its editor takes
+    /// the id `id`, which the keys give the typing to
+    pub fn editor<'a, Message: Clone + 'a>(
+        &self,
+        area: Area,
+        id: impl Into<Id>,
+        editor: TextEditor<'a, PlainText, Message, Theme>,
+    ) -> Element<'a, Message> {
+        let id = id.into();
+        let flags = self.flags(&id, true);
+        stop(id.clone(), area, StopKind::Field, flags, editor.id(id))
     }
 
     /// A pick list in `area`, which the keys pick from by `choices`

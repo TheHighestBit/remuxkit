@@ -95,6 +95,25 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// One of the ways a section works, which stand side by side in a
+/// `container::segments`. The way in use is raised
+pub fn segment(chosen: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let (background, text_color, border_color) = match (chosen, status) {
+            (true, _) => (Some(theme.surface_raised), theme.text, theme.border),
+            (false, Status::Hovered | Status::Pressed) => (None, theme.text, Color::TRANSPARENT),
+            (false, _) => (None, theme.text_dim, Color::TRANSPARENT),
+        };
+
+        Style {
+            background: background.map(Into::into),
+            text_color,
+            border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
+            ..Style::default()
+        }
+    }
+}
+
 /// A field that opens a file dialog. Its border is the accent while
 /// pressed, as a typed field's is while it has the focus
 pub fn field(theme: &Theme, status: Status) -> Style {

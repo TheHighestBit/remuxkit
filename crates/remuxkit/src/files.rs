@@ -10,7 +10,8 @@ use remuxkit_core::job::JobReport;
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    Destination, DolbyVision, ExtractRef, RemuxSpec, TrackRef, TrackSelection,
+    Destination, DolbyVision, EncoderParameters, EncoderSettings, ExtractRef, Intents, RemuxSpec,
+    SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder,
 };
 use remuxkit_core::tools::Tools;
 
@@ -312,8 +313,67 @@ impl Session {
     /// output now exists.
     pub fn refresh(&mut self) {
         self.edits.sync_destination_and_dolby_vision(&self.context);
+        self.edits.drop_stale_typed_lines();
         self.plan = plan(&self.edits.spec, &self.context);
+        self.plan.errors.extend(self.edits.unread_line_errors());
     }
+}
+
+/// What a line of parameters is for: a track's encoder, and the parameters
+/// the spec holds for it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSubject {
+    pub codec: VideoCodec,
+    pub encoder: VideoEncoder,
+    pub parameters: EncoderParameters,
+}
+
+impl LineSubject {
+    /// The subject of the line of `track` in `spec`. `None` for a track
+    /// whose encode is not in expert mode
+    pub fn of(spec: &RemuxSpec, track: TrackRef) -> Option<LineSubject> {
+        let encode = spec.transform(track).and_then(Intents::video_encode)?;
+
+        LineSubject::of_encode(&encode)
+    }
+
+    /// The subject of the line of `encode`. `None` for an encode that is
+    /// not in expert mode
+    pub fn of_encode(encode: &VideoEncode) -> Option<LineSubject> {
+        match &encode.settings {
+            EncoderSettings::Expert(parameters) => Some(LineSubject {
+                codec: encode.codec,
+                encoder: encode.encoder,
+                parameters: parameters.clone(),
+            }),
+            EncoderSettings::Simple { .. } => None,
+        }
+    }
+}
+
+/// A line of parameters as it was typed
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedLine {
+    pub text: String,
+    /// Why the line does not read. `None` for a line that reads
+    pub problem: Option<String>,
+    /// The encode the text stands for. It holds the line's parameters when
+    /// the line reads, else those of the line that read last. A line is
+    /// forgotten once its track's encode is another
+    pub stands_for: LineSubject,
+}
+
+/// What a track's encode held for one encoder when the encode left it. It
+/// comes back when the encode does
+#[derive(Debug, Clone)]
+pub struct KeptSettings {
+    pub track: TrackRef,
+    pub codec: VideoCodec,
+    pub encoder: VideoEncoder,
+    /// The quality, the preset and the parallelism
+    pub simple: Option<EncoderSettings>,
+    /// The line as it was typed. `None` when none was typed
+    pub line: Option<String>,
 }
 
 /// What the user has done to a file
@@ -343,6 +403,12 @@ pub struct Edits {
     /// The tracks the container keeps in a WebM file, as of the last
     /// refresh (`Edits::keeps_in_webm`)
     pub kept_in_webm: Vec<TrackRef>,
+    /// The line of parameters typed last for each track's encode. The spec
+    /// keeps the parameters of the line as it last read, and the plan
+    /// holds the job back for a line that does not read
+    pub typed_lines: Vec<(TrackRef, TypedLine)>,
+    /// What each track's encode held for the encoders it has left
+    pub kept_settings: Vec<KeptSettings>,
 }
 
 impl Edits {
@@ -361,7 +427,35 @@ impl Edits {
             dv_by_encode: Vec::new(),
             dv_parked_for_webm: Vec::new(),
             kept_in_webm,
+            typed_lines: Vec::new(),
+            kept_settings: Vec::new(),
         }
+    }
+
+    /// The line typed last for the encode of `track`
+    pub fn typed_line(&self, track: TrackRef) -> Option<&TypedLine> {
+        let held = self.typed_lines.iter().find(|(of, _)| *of == track);
+
+        held.map(|(_, line)| line)
+    }
+
+    /// Forgets each typed line whose track's encode is no longer the one
+    /// it stands for
+    pub fn drop_stale_typed_lines(&mut self) {
+        let spec = &self.spec;
+        self.typed_lines.retain(|(track, line)| {
+            LineSubject::of(spec, *track).as_ref() == Some(&line.stands_for)
+        });
+    }
+
+    /// What holds the job back for each typed line that does not read
+    pub fn unread_line_errors(&self) -> Vec<SpecError> {
+        let errors = self.typed_lines.iter().filter_map(|(track, line)| {
+            let (track, problem) = (*track, line.problem.clone()?);
+            Some(SpecError::EncoderLine { track, problem })
+        });
+
+        errors.collect()
     }
 
     /// Makes the destination and the Dolby Vision sets follow the edits:
