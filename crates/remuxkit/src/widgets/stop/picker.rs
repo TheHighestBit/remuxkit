@@ -13,8 +13,8 @@ pub struct Choices<'a, Message> {
     /// The choices that open a file dialog. ←/→ pass over them
     pub opens_dialog: Vec<bool>,
     /// What each choice does, one hint per choice, in the list's order.
-    /// Empty for a list without hints
-    pub hints: Vec<&'static str>,
+    /// An empty hint shows nothing. Empty for a list without hints
+    pub hints: Vec<String>,
     /// Why a choice cannot be picked, one entry per choice, in the list's
     /// order. `None` for a choice that can. Empty for a list whose every
     /// choice can. The open list greys such a choice out and says why
@@ -41,9 +41,9 @@ pub(super) struct Picker<'a, Message> {
     pub(super) chosen: Option<usize>,
     /// The choices that open a file dialog
     pub(super) opens_dialog: Vec<bool>,
-    /// What each choice does, in the list's order. Empty for a list
-    /// without hints
-    pub(super) hints: Vec<&'static str>,
+    /// What each choice does, in the list's order. An empty hint shows
+    /// nothing. Empty for a list without hints
+    pub(super) hints: Vec<String>,
     /// Why each choice cannot be picked, in the list's order. Empty for a
     /// list whose every choice can
     pub(super) refused: Vec<Option<String>>,
@@ -62,7 +62,11 @@ impl<Message> Picker<'_, Message> {
     /// What the open list says beside the choice at `index`: why it cannot
     /// be picked, else what it does
     pub(super) fn note(&self, index: usize) -> Option<&str> {
-        let hint = || self.hints.get(index).copied();
+        let hint = || {
+            let hint = self.hints.get(index)?;
+
+            (!hint.is_empty()).then_some(hint.as_str())
+        };
 
         self.refusal(index).or_else(hint)
     }

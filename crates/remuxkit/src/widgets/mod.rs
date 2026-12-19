@@ -1,6 +1,7 @@
 mod cover;
 mod inert;
 mod lead;
+mod picker;
 mod press;
 mod reveal;
 mod selectable;
@@ -22,6 +23,7 @@ use iced::{
 pub use cover::cover;
 pub use inert::inert;
 pub use lead::{lead, lead_width};
+pub use picker::{Picker, picker};
 pub use press::press_when;
 pub use reveal::reveal;
 pub use selectable::{Selectable, selectable};
