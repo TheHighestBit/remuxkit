@@ -49,7 +49,7 @@
       },
       "default": "35",
       "state": "open",
-      "description": "A constant quality level, from 0 to 70 in quarter steps. It sets `rc` to `crf` and `aq-mode` to 2. A lower number keeps more of the picture and makes a larger file."
+      "description": "A constant quality level, from 0 to 70 in steps of 0.25. It sets `rc` to `crf` and `aq-mode` to 2. A lower number keeps more of the picture and makes a larger file."
     },
     {
       "name": "rc",
@@ -100,7 +100,7 @@
       },
       "default": "35",
       "state": "open",
-      "description": "The quantiser level of `rc` at `crf` or `cqp`, in whole steps up to 63. `crf` and `cqp` set the same level in quarter steps. A lower number keeps more of the picture and makes a larger file."
+      "description": "The quantiser level of `rc` at `crf` or `cqp`, in whole steps up to 63. `crf` and `cqp` set the same level in steps of 0.25. A lower number keeps more of the picture and makes a larger file."
     },
     {
       "name": "cqp",
@@ -112,7 +112,7 @@
         "max": 70.0
       },
       "state": "open",
-      "description": "A constant quantiser, from 0 to 70 in quarter steps. It sets `rc` to `cqp` and `aq-mode` to 0. A lower number keeps more of the picture and makes a larger file."
+      "description": "A constant quantiser, from 0 to 70 in steps of 0.25. It sets `rc` to `cqp` and `aq-mode` to 0. A lower number keeps more of the picture and makes a larger file."
     },
     {
       "name": "tbr",
