@@ -2,7 +2,7 @@ use remuxkit_core::encoder_parameters::{SavedSet, SavedSets, read_line, table_of
 use remuxkit_core::spec::{VideoCodec, VideoEncoder};
 use remuxkit_core::store::Store;
 
-use super::transform::{missing_set, owner_of_sets, unread_line};
+use super::transform::{missing_set, owner_of_sets};
 use crate::SetsAction;
 use crate::theme::{BOLD, Theme};
 
@@ -92,8 +92,7 @@ fn save(
     let Some(table) = table_of(codec, encoder) else {
         anyhow::bail!("{} does not encode {codec} in remuxkit", encoder.label());
     };
-    let parameters =
-        read_line(table, line).map_err(|error| anyhow::anyhow!(unread_line(line, &error)))?;
+    let parameters = read_line(table, line).map_err(|error| anyhow::anyhow!(error))?;
     let Some(set) = SavedSet::new(name, table, parameters) else {
         anyhow::bail!("a saved set needs a name");
     };
@@ -237,10 +236,7 @@ NVENC for AV1
         let failed = |saved: anyhow::Result<String>| saved.unwrap_err().to_string();
 
         let unread = save(&store, "film", HEVC, CPU, "--preset slow --crf", false);
-        assert_eq!(
-            failed(unread),
-            "\"crf\" needs a value after it, at character 15 of the line"
-        );
+        assert_eq!(failed(unread), "\"crf\" needs a value after it");
         let nameless = save(&store, "  ", HEVC, CPU, "--crf 17", false);
         assert_eq!(failed(nameless), "a saved set needs a name");
         let no_encoder = save(&store, "film", AV1, VideoEncoder::VideoToolbox, "", false);

@@ -2524,17 +2524,16 @@ mod tests {
         );
         opts.encode.parallelism.clear();
 
-        // a line that does not read, with the place
+        // a line that does not read
         opts.encode.encoder_params = line("--preset slow --crf");
         assert_eq!(
             refusal(&opts),
-            "--encoder-params: track 0: \"crf\" needs a value after it, at character 15 of \
-             the line"
+            "--encoder-params: track 0: \"crf\" needs a value after it"
         );
         opts.encode.encoder_params = line("--crf 17 --zones '0,9,q=30 --no-sao");
         assert_eq!(
             refusal(&opts),
-            "--encoder-params: track 0: a quote is never closed, at character 18 of the line"
+            "--encoder-params: track 0: a quote is never closed"
         );
 
         opts.encode.encoder_params = [line("--crf 17"), line("--crf 18")].concat();

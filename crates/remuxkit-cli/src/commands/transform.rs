@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use remuxkit_core::encoder_parameters::{LineError, SavedSets, read_line, table_of};
+use remuxkit_core::encoder_parameters::{SavedSets, read_line, table_of};
 use remuxkit_core::probe::{self, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode,
@@ -358,10 +358,8 @@ fn video_settings_of(
         ),
         (Some(line), None) => {
             let parameters = match table {
-                Some(table) => read_line(table, &line).map_err(|error| {
-                    let unread = unread_line(&line, &error);
-                    anyhow::anyhow!("--encoder-params: track {track}: {unread}")
-                })?,
+                Some(table) => read_line(table, &line)
+                    .map_err(|error| anyhow::anyhow!("--encoder-params: track {track}: {error}"))?,
                 None => EncoderParameters::default(),
             };
 
@@ -440,16 +438,6 @@ pub(super) fn missing_set(
             held.join(", ")
         ),
     }
-}
-
-/// Why `line` does not read, with the place in it where the part that
-/// does not read starts: `a quote is never closed, at character 35 of the
-/// line`
-pub(super) fn unread_line(line: &str, error: &LineError) -> String {
-    let before = line.char_indices().take_while(|(at, _)| *at < error.at);
-    let character = before.count() + 1;
-
-    format!("{error}, at character {character} of the line")
 }
 
 /// The target `named` asks of `track`. `probed` is the track as the probe
