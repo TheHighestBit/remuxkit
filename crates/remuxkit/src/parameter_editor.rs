@@ -5,8 +5,8 @@ use iced::widget::scrollable::RelativeOffset;
 use iced::widget::text::{Rich, Span, Wrapping};
 use iced::widget::text_editor::{Action, Edit, Motion};
 use iced::widget::{
-    Column, Id, button, column, container, operation, rich_text, row, scrollable, space, span,
-    stack, text, text_editor, text_input, toggler,
+    Button, Column, Id, button, column, container, operation, rich_text, row, scrollable, space,
+    span, stack, text, text_editor, text_input, toggler,
 };
 use iced::{Center, Fill, Font, Right, Task, padding};
 use remuxkit_core::encoder_parameters::{
@@ -29,6 +29,10 @@ const CLOSE: Id = Id::new("parameter_editor.close");
 pub const LINE: Id = Id::new("parameter_editor.line");
 /// The scrollable of the open group's parameters
 const SCROLL: &str = "parameter_editor.scroll";
+/// The stop of the field that searches the encoder's parameters
+const SEARCH: Id = Id::new("parameter_editor.search");
+/// The stop of the entry that lists the parameters the line gives
+const CHANGED: Id = Id::new("parameter_editor.changed");
 /// The stop of the picker of the encoder's saved sets
 const SAVED: Id = Id::new("parameter_editor.saved");
 /// The stop of the button that asks for a name to save the line under
@@ -78,13 +82,25 @@ pub struct Page {
     /// The field of the encode's line. It holds the line that the pane's
     /// field held
     line: LineField,
-    /// The group whose parameters show, by its place in the table
-    group: usize,
+    /// Which parameters the rows are of while nothing is searched for
+    shown: Shown,
+    /// What is searched for. While it holds more than spaces, the rows
+    /// are of the parameters it matches
+    search: String,
     /// What the page asks before it changes the saved sets
     asked: Option<Asked>,
     /// The name of the saved set the line last came from, or was last
     /// saved as. The field of a set's name starts at it
     last_set: Option<String>,
+}
+
+/// Which of the encoder's parameters the rows are of
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Those of one group, by its place in the table
+    Group(usize),
+    /// Those the line gives
+    Changed,
 }
 
 /// What the page asks before it changes the saved sets. Nothing is saved
@@ -102,7 +118,12 @@ enum Asked {
 #[derive(Debug, Clone)]
 pub enum Message {
     Close,
+    /// Show the parameters of this group, and search for nothing
     ShowGroup(usize),
+    /// Show the parameters the line gives, and search for nothing
+    ShowChanged,
+    /// Show the parameters this text matches
+    Search(String),
     /// What the keys or the pointer did in the field of the line
     Line(text_editor::Action),
     /// Add the parameter of this name to the end of the line
@@ -142,7 +163,8 @@ impl Page {
             file,
             track,
             line,
-            group,
+            shown: Shown::Group(group),
+            search: String::new(),
             asked: None,
             last_set: None,
         })
@@ -158,9 +180,10 @@ impl Page {
 
     /// The page as it follows the encode of its track in `edits`. The
     /// field keeps its text and its cursor while the text stands for the
-    /// encode. Another encoder's parameters show from their first group,
-    /// and its sets are other sets, so nothing is asked of them and no
-    /// name is kept. `None` once the encode is in expert mode no longer
+    /// encode. Another encoder's parameters show from their first group
+    /// with nothing searched for. Its sets are other sets, so nothing is
+    /// asked of them and no name is kept. `None` once the encode is in
+    /// expert mode no longer
     pub fn following(self, edits: &Edits) -> Option<Page> {
         let before = encoder_of(&self.line);
         let line = workbench::line_field(Some(self.line), edits, self.track)?;
@@ -169,7 +192,8 @@ impl Page {
         if before != (codec, encoder) {
             return Some(Page {
                 line,
-                group: first_group(table),
+                shown: Shown::Group(first_group(table)),
+                search: String::new(),
                 asked: None,
                 last_set: None,
                 ..self
@@ -222,6 +246,15 @@ impl Page {
         }
     }
 
+    /// Searches for nothing any more. Returns whether the page searched
+    /// for something
+    pub fn leave_search(&mut self) -> bool {
+        let searched = !self.search.trim().is_empty();
+        self.search.clear();
+
+        searched
+    }
+
     /// Takes back what the page asks about a saved set. A question
     /// whether to save over a set gives way to the field of the name,
     /// which takes the typing. `None` when the page asked nothing
@@ -246,7 +279,17 @@ impl Page {
     ) -> Task<Message> {
         match message {
             Message::ShowGroup(group) => {
-                self.group = group;
+                self.shown = Shown::Group(group);
+                self.search.clear();
+                operation::snap_to(SCROLL, RelativeOffset::START)
+            }
+            Message::ShowChanged => {
+                self.shown = Shown::Changed;
+                self.search.clear();
+                operation::snap_to(SCROLL, RelativeOffset::START)
+            }
+            Message::Search(text) => {
+                self.search = text;
                 operation::snap_to(SCROLL, RelativeOffset::START)
             }
             Message::Line(action) => {
@@ -404,13 +447,69 @@ impl Page {
         self.line.text()
     }
 
+    /// The parameters of `table` that the rows are of, in the rows'
+    /// order. A search lists what it matches (`matches_of`). Else the rows
+    /// are of a group, in the table's order, or of the parameters the line
+    /// gives, in the line's order
+    fn listed(&self, table: &'static ParameterTable) -> Vec<&'static TableEntry> {
+        let search = self.search.trim();
+        if !search.is_empty() {
+            return matches_of(table, search);
+        }
+
+        match self.shown {
+            Shown::Group(group) => {
+                let id = table
+                    .groups
+                    .get(group)
+                    .map_or("", |group| group.id.as_str());
+
+                settable(table, id).collect()
+            }
+            Shown::Changed => {
+                let mut listed: Vec<&'static TableEntry> = Vec::new();
+                for given in self.line.subject().parameters.iter() {
+                    let entry = rows_of(table).find(|entry| is_called(entry, &given.name));
+                    // a line may give a parameter twice
+                    if let Some(entry) = entry
+                        && !listed.iter().any(|held| held.name == entry.name)
+                    {
+                        listed.push(entry);
+                    }
+                }
+
+                listed
+            }
+        }
+    }
+
     /// The title of the group whose parameters show
     #[cfg(test)]
     pub fn open_group(&self) -> Option<&'static str> {
+        let Shown::Group(group) = self.shown else {
+            return None;
+        };
         let (codec, encoder) = encoder_of(&self.line);
-        let group = table_of(codec, encoder)?.groups.get(self.group)?;
+        let group = table_of(codec, encoder)?.groups.get(group)?;
 
         Some(group.title.as_str())
+    }
+
+    /// What the page searches for
+    #[cfg(test)]
+    pub fn searched(&self) -> &str {
+        &self.search
+    }
+
+    /// The names of the parameters the rows are of, in the rows' order
+    #[cfg(test)]
+    pub fn listed_names(&self) -> Vec<&'static str> {
+        let (codec, encoder) = encoder_of(&self.line);
+        let table = table_of(codec, encoder).expect("the page is of a table");
+
+        (self.listed(table).into_iter())
+            .map(|entry| entry.name.as_str())
+            .collect()
     }
 }
 
@@ -463,16 +562,99 @@ fn with_value(
 
 /// The parameters of the group `id` that a line may set, in the table's
 /// order
-// TODO: the parameters a line cannot set, as dim rows with their reasons
 fn settable<'a>(
     table: &'a ParameterTable,
     id: &'a str,
 ) -> impl Iterator<Item = &'a TableEntry> + 'a {
-    let in_group = move |entry: &&TableEntry| entry.group.as_deref() == Some(id);
+    rows_of(table).filter(move |entry| entry.group.as_deref() == Some(id))
+}
+
+/// The parameters of `table` that have a row in one of its groups: those
+/// a line may set, in the table's order
+// TODO: the parameters a line cannot set, as dim rows with their reasons
+fn rows_of(table: &ParameterTable) -> impl Iterator<Item = &TableEntry> {
+    let has_group = |entry: &&TableEntry| {
+        let listed = |group: &Group| Some(group.id.as_str()) == entry.group.as_deref();
+
+        table.groups.iter().any(listed)
+    };
 
     (table.parameters.iter())
-        .filter(in_group)
+        .filter(has_group)
         .filter(|entry| entry.closed_because().is_none())
+}
+
+/// `text` as a search compares it: in lower case, with `_` as `-`
+fn compared(text: &str) -> String {
+    text.to_lowercase().replace('_', "-")
+}
+
+/// How a search matches a parameter, the closest match first
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    /// The search is one of its names
+    WholeName,
+    /// One of its names starts with the search
+    StartOfName,
+    /// One of its names holds the search further in
+    PartOfName,
+    /// Its description holds the search, and none of its names does
+    Description,
+}
+
+impl Match {
+    /// How `searched` matches the name `own`
+    fn of_name(own: &str, searched: &str) -> Option<Match> {
+        if own == searched {
+            Some(Match::WholeName)
+        } else if own.starts_with(searched) {
+            Some(Match::StartOfName)
+        } else if own.contains(searched) {
+            Some(Match::PartOfName)
+        } else {
+            None
+        }
+    }
+}
+
+/// The parameters of `table` that `search` matches, among those with a
+/// row. The closest matches come first, as [`Match`] orders them. Those
+/// that match alike keep the table's order. Upper and lower case are the
+/// same, and so are `-` and `_`. Dashes before a name do not count, so a
+/// parameter is found as a line writes it. A switch is found by its name
+/// after `no-` too
+fn matches_of(table: &'static ParameterTable, search: &str) -> Vec<&'static TableEntry> {
+    let search = compared(search);
+    let name = Some(search.trim_start_matches('-')).filter(|name| !name.is_empty());
+    let match_of = |entry: &TableEntry| {
+        let is_switch = matches!(entry.kind, Some(ValueKind::Switch));
+        let switched_off = name
+            .and_then(|name| name.strip_prefix("no-"))
+            .filter(|rest| is_switch && !rest.is_empty());
+        let by_name = |own: &str| {
+            let own = compared(own);
+
+            (name.into_iter().chain(switched_off))
+                .filter_map(|searched| Match::of_name(&own, searched))
+                .min()
+        };
+        let is_described = || {
+            let description = entry.description.as_deref().map(compared);
+
+            description.is_some_and(|description| description.contains(&search))
+        };
+
+        (entry.names().filter_map(by_name).min())
+            .or_else(|| is_described().then_some(Match::Description))
+    };
+
+    let mut matches: Vec<(Match, &'static TableEntry)> = rows_of(table)
+        .filter_map(|entry| Some((match_of(entry)?, entry)))
+        .collect();
+    // a stable sort, so equal matches stay in the table's order
+    matches.sort_by_key(|(closeness, _)| *closeness);
+
+    matches.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// The value a line starts the parameter `entry` at when a press on its
@@ -548,7 +730,7 @@ pub fn view<'a>(
     let close = widgets::close().on_press(Message::Close).padding([1, 3]);
     let heading = column![
         widgets::pane_title(table.made_by()),
-        text(format!("parameters of #{} video", page.track))
+        text(format!("Parameters of #{} video", page.track))
             .size(theme::text::SMALL)
             .style(theme::text::dim),
     ]
@@ -577,11 +759,25 @@ pub fn view<'a>(
         reads: page.line.reads(),
         problems: worded_parameter_problems(subject.codec, subject.encoder, &subject.parameters),
     };
-    let body = row![
-        groups(table, page.group, focus),
-        parameters(table, page.group, &given, focus),
-    ]
-    .spacing(14);
+    let searches = !page.search.trim().is_empty();
+    let open = (!searches).then_some(page.shown);
+    let changed = rows_of(table).filter(|entry| given_to(entry, given.parameters).is_some());
+    let search = text_input("Search", &page.search)
+        .on_input(Message::Search)
+        .size(theme::text::SMALL)
+        .padding([4, 6])
+        .style(theme::text_input::field);
+    let search = focus.field(Area::Workbench, SEARCH, search);
+    let left = column![search, groups(table, open, changed.count(), focus)]
+        .spacing(8)
+        .width(GROUPS_WIDTH);
+    let listed = page.listed(table);
+    let rows = match (listed.is_empty(), searches) {
+        (false, _) => parameters(listed, &given, focus),
+        (true, true) => widgets::nothing_here(theme::icon::SEARCH_X, "No match", None),
+        (true, false) => widgets::nothing_here(theme::icon::SLIDERS, "Nothing set", None),
+    };
+    let body = row![left, rows].spacing(14);
 
     column![top, widgets::hairline(|t| t.border_subtle), body]
         .spacing(14)
@@ -621,7 +817,7 @@ fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Elemen
 /// does not read. Enter in the field saves as the button does
 fn set_naming<'a>(page: &'a Page, typed: &'a str, focus: &Focus) -> Vec<Element<'a, Message>> {
     let save = page.named_set().map(|_| Message::SaveSet);
-    let field = text_input("name", typed)
+    let field = text_input("Name", typed)
         .on_input(Message::SetNameTyped)
         .on_submit(Message::SaveSet)
         .font(theme::font::MONO)
@@ -693,32 +889,61 @@ fn set_picking<'a>(page: &'a Page, sets: &SavedSets, focus: &Focus) -> Vec<Eleme
         .collect()
 }
 
-/// The groups of `table` with how many parameters each lists. A group
-/// with none is left out
-fn groups<'a>(table: &'static ParameterTable, open: usize, focus: &Focus) -> Element<'a, Message> {
-    let mut entries = column![].spacing(2);
+/// One entry of the list of groups: `title`, with `count`, how many
+/// parameters it lists. A press sends `on_press`. `is_open` marks the entry
+/// whose parameters the rows are of. `lists_changes` is set for `Changed`,
+/// which is in the edit colour, so it stands apart from the groups
+fn group_entry<'a>(
+    title: &'a str,
+    count: usize,
+    is_open: bool,
+    lists_changes: bool,
+    on_press: Message,
+) -> Button<'a, Message, theme::Theme> {
+    type Ink = fn(&theme::Theme) -> text::Style;
+    let (title_ink, count_ink): (Ink, Ink) = match lists_changes {
+        true => (theme::text::edited, theme::text::edited),
+        false => (theme::text::name(is_open), theme::text::dim),
+    };
+    let title = text(title)
+        .font(theme::font::row_title(is_open))
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(title_ink);
+    let count = text(count.to_string())
+        .size(theme::text::SMALL)
+        .style(count_ink);
+    let entry = row![container(title).width(Fill), count]
+        .spacing(8)
+        .align_y(Center);
+
+    button(entry)
+        .on_press(on_press)
+        .width(Fill)
+        .padding([6, 10])
+        .style(theme::button::rail_row(is_open, false))
+}
+
+/// `Changed`, which lists the `changed` parameters the line gives, then
+/// the groups of `table` with how many parameters each lists. A group with
+/// none is left out. `open` is what the rows are of. It is `None` while a
+/// search lists its matches
+fn groups<'a>(
+    table: &'static ParameterTable,
+    open: Option<Shown>,
+    changed: usize,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let is_open = open == Some(Shown::Changed);
+    let entry = group_entry("Changed", changed, is_open, true, Message::ShowChanged);
+    let mut entries = column![focus.control(Area::Workbench, CHANGED, entry)].spacing(2);
     for (i, group) in table.groups.iter().enumerate() {
         let count = settable(table, &group.id).count();
         if count == 0 {
             continue;
         }
 
-        let is_open = i == open;
-        let title = text(group.title.as_str())
-            .font(theme::font::row_title(is_open))
-            .wrapping(Wrapping::WordOrGlyph)
-            .style(theme::text::name(is_open));
-        let count = text(count.to_string())
-            .size(theme::text::SMALL)
-            .style(theme::text::dim);
-        let entry = row![container(title).width(Fill), count]
-            .spacing(8)
-            .align_y(Center);
-        let entry = button(entry)
-            .on_press(Message::ShowGroup(i))
-            .width(Fill)
-            .padding([6, 10])
-            .style(theme::button::rail_row(is_open, false));
+        let is_open = open == Some(Shown::Group(i));
+        let entry = group_entry(&group.title, count, is_open, false, Message::ShowGroup(i));
         let id = Id::from(format!("parameter_editor.group.{i}"));
         entries = entries.push(focus.control(Area::Workbench, id, entry));
     }
@@ -727,7 +952,7 @@ fn groups<'a>(table: &'static ParameterTable, open: usize, focus: &Focus) -> Ele
         .direction(scrollable::Direction::Vertical(
             theme::scrollable::thin_scrollbar(),
         ))
-        .width(GROUPS_WIDTH)
+        .width(Fill)
         .height(Fill)
         .into()
 }
@@ -754,20 +979,15 @@ impl Given<'_> {
     }
 }
 
-/// The parameters of the group at `group` in `table`, a row each, with a
-/// line between two rows. `given` is what the rows show of the line
+/// The parameters `listed`, a row each, with a line between two rows.
+/// `given` is what the rows show of the line
 fn parameters<'a>(
-    table: &'static ParameterTable,
-    group: usize,
+    listed: Vec<&'static TableEntry>,
     given: &Given<'a>,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let id = table
-        .groups
-        .get(group)
-        .map_or("", |group| group.id.as_str());
     let mut rows = Column::new().spacing(ROW_GAP);
-    for (i, entry) in settable(table, id).enumerate() {
+    for (i, entry) in listed.into_iter().enumerate() {
         if i > 0 {
             rows = rows.push(widgets::hairline(|t| t.border_subtle));
         }
@@ -836,7 +1056,7 @@ fn parameter<'a>(
             .into()
     });
     let default = entry.default.as_deref().map(|default| {
-        let default = format!("default `{}`", shown_value(entry, default));
+        let default = format!("Default `{}`", shown_value(entry, default));
         let default = match &entry.default_says {
             Some(says) => format!("{default} · {says}"),
             None => default,

@@ -161,7 +161,7 @@ impl std::fmt::Display for Listed {
 
 /// The picker of the saved sets of the encoder of `field`'s line, among
 /// `sets`. It shows a set while the line gives that set's parameters, and
-/// says `none` else. An encoder without sets has the picker too, and its
+/// says `None` else. An encoder without sets has the picker too, and its
 /// list is empty. The keys reach the picker as the stop `stop`
 pub(crate) fn saved_picker<'a, 'f, Message>(
     field: &LineField,
@@ -175,7 +175,7 @@ pub(crate) fn saved_picker<'a, 'f, Message>(
     let shown = field.saved_set(sets).cloned().map(Listed);
 
     widgets::picker(focus, stop, listed, shown, move |Listed(set)| on_pick(set))
-        .placeholder("none")
+        .placeholder("None")
         .without_steps()
 }
 

@@ -414,6 +414,13 @@ impl App {
             return left.map(Message::ParameterEditor);
         }
 
+        // the next takes back a search
+        if let Some(Page::Parameters(page)) = &mut self.page
+            && page.leave_search()
+        {
+            return Task::none();
+        }
+
         if let Some(page) = self.page.take() {
             let pane = self.reopen_pane_of(&page);
 

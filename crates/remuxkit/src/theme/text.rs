@@ -81,7 +81,8 @@ fn ink(theme: &Theme) -> Style {
     }
 }
 
-fn edited(theme: &Theme) -> Style {
+/// What the user changed, in the edit colour
+pub fn edited(theme: &Theme) -> Style {
     Style {
         color: Some(theme.accent_alt),
     }

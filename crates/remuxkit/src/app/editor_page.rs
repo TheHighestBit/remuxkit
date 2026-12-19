@@ -793,6 +793,22 @@ mod tests {
     }
 
     #[test]
+    fn another_encoder_is_searched_for_nothing() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        search(&mut app, "crf");
+        in_editor(&mut app, parameter_editor::Message::ShowChanged);
+        search(&mut app, "sao");
+
+        let av1 = VideoEdit::Codec(VideoCodec::Av1, None);
+        send(&mut app, workbench::Message::VideoEdit(TRACK, av1));
+
+        let page = editor(&app).expect("the page stays open");
+        assert_eq!(page.searched(), "");
+        assert!(page.open_group().is_some(), "a group's rows show");
+    }
+
+    #[test]
     fn escape_takes_back_what_the_page_asks_of_a_set_before_it_closes_the_editor() {
         let (mut app, _) = app_with_a_line();
         hold(&mut app, vec![set("grain", VideoCodec::Hevc, "--crf 17")]);
@@ -840,6 +856,130 @@ mod tests {
 
         hold(&mut app, Vec::new());
         assert_eq!(app.saved_sets_problem, None, "a read that worked clears it");
+    }
+
+    /// Searches the page's parameters for `text`
+    fn search(app: &mut App, text: &str) {
+        in_editor(app, parameter_editor::Message::Search(text.to_owned()));
+    }
+
+    /// The names of the parameters the page's rows are of
+    fn listed(app: &App) -> Vec<&'static str> {
+        editor(app).expect("the page is open").listed_names()
+    }
+
+    #[test]
+    fn a_search_lists_what_it_matches_by_name_before_what_it_matches_by_description() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+
+        search(&mut app, "crf");
+
+        let names = listed(&app);
+        let by_name = names.iter().take_while(|name| name.contains("crf")).count();
+        assert_eq!(names[..by_name], ["crf", "crf-max", "crf-min"]);
+        let described = &names[by_name..];
+        assert!(described.contains(&"vbv-maxrate"), "{described:?}");
+        assert!(!described.iter().any(|name| name.contains("crf")));
+        let page = editor(&app).unwrap();
+        assert_eq!(page.open_group(), Some("Rate control"), "kept for later");
+    }
+
+    #[test]
+    fn a_search_lists_the_closest_name_first() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+
+        // x265's table has `bframes` before `me`, and `me` before `subme`
+        search(&mut app, "me");
+
+        let names = listed(&app);
+        let at = |name: &str| names.iter().position(|listed| *listed == name).unwrap();
+        assert_eq!(at("me"), 0, "the name itself");
+        assert!(at("merange") < at("bframes"), "then a name it starts");
+        assert!(at("bframes") < at("subme"), "the rest in the table's order");
+
+        search(&mut app, "level");
+        assert_eq!(listed(&app)[0], "level-idc", "a second name counts alike");
+
+        search(&mut app, "no-sao");
+        assert_eq!(listed(&app)[0], "sao", "a switch by its name after `no-`");
+    }
+
+    #[test]
+    fn a_search_finds_a_parameter_as_a_line_writes_it_and_by_its_second_name() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+
+        search(&mut app, "--no-sao");
+        assert!(listed(&app).starts_with(&["sao"]), "{:?}", listed(&app));
+
+        search(&mut app, "  --AQ_Mode ");
+        assert_eq!(listed(&app)[0], "aq-mode");
+
+        // x265 takes `level` for `level-idc`
+        search(&mut app, "level");
+        assert!(listed(&app).contains(&"level-idc"));
+
+        search(&mut app, "no parameter is called this");
+        assert_eq!(listed(&app), [""; 0]);
+
+        // spaces alone search for nothing
+        search(&mut app, "   ");
+        assert_eq!(listed(&app)[0], "crf", "the open group's rows");
+    }
+
+    #[test]
+    fn a_press_on_a_group_ends_the_search() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        in_editor(&mut app, parameter_editor::Message::ShowGroup(2));
+        let of_the_group = listed(&app);
+
+        search(&mut app, "crf");
+        assert_ne!(listed(&app), of_the_group);
+        in_editor(&mut app, parameter_editor::Message::ShowGroup(2));
+
+        let page = editor(&app).unwrap();
+        assert_eq!((page.searched(), listed(&app)), ("", of_the_group));
+    }
+
+    #[test]
+    fn changed_lists_the_parameters_the_line_gives() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--no-sao --crf 17 --preset slower");
+        search(&mut app, "crf");
+
+        in_editor(&mut app, parameter_editor::Message::ShowChanged);
+        let page = editor(&app).unwrap();
+        assert_eq!((page.searched(), page.open_group()), ("", None));
+        assert_eq!(listed(&app), ["sao", "crf", "preset"], "as the line");
+
+        // the list follows the line. A parameter given twice has one row
+        type_line(&mut app, "--crf 17 --crf 19");
+        assert_eq!(listed(&app), ["crf"]);
+        set_on_row(&mut app, "crf", "");
+        assert_eq!(listed(&app), [""; 0]);
+    }
+
+    #[test]
+    fn escape_ends_a_search_before_it_closes_the_editor() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        search(&mut app, "crf");
+        let escape = || KeyPress {
+            key: Key::Named(Named::Escape),
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        };
+
+        let _ = app.on_key(escape(), false);
+        let page = editor(&app).expect("the page stays open");
+        assert_eq!(page.searched(), "");
+
+        let _ = app.on_key(escape(), false);
+        assert!(app.page.is_none());
     }
 
     #[test]
