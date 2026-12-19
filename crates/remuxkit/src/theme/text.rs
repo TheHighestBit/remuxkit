@@ -121,6 +121,12 @@ pub fn danger(theme: &Theme) -> Style {
     }
 }
 
+/// Why a parameter cannot be set. It is in the danger colour while a line
+/// `gives` the parameter all the same, and `text_dim` else
+pub fn refusal(gives: bool) -> fn(&Theme) -> Style {
+    if gives { danger } else { dim }
+}
+
 /// Text in one of the theme's colours, e.g. `color(|t| t.video)`
 pub fn color(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
     move |theme| Style {

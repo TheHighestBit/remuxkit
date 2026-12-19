@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use crate::backends::ffmpeg::Platform;
-use crate::spec::{VideoCodec, VideoEncoder};
+use crate::spec::{EncoderParameters, VideoCodec, VideoEncoder, X265Preset};
 
 /// The parameters of one encoder at the version remuxkit links
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -42,6 +42,18 @@ impl ParameterTable {
             }
             _ => format!("{library} {version}"),
         }
+    }
+
+    /// The preset that `parameters`, a line of the table's encoder, give
+    /// it, by the name the defaults of the table's entries go by. x265
+    /// takes a preset by its number too, the fastest being 0
+    pub fn preset_of<'a>(&self, parameters: &'a EncoderParameters) -> Option<&'a str> {
+        let given = parameters.value_of("preset")?;
+        let is_x265 = (self.codec, self.encoder) == (VideoCodec::Hevc, VideoEncoder::Cpu);
+        let numbered = given.parse::<usize>().ok().filter(|_| is_x265);
+        let named = numbered.and_then(|place| Some(X265Preset::ALL.get(place)?.name()));
+
+        Some(named.unwrap_or(given))
     }
 }
 
@@ -111,6 +123,15 @@ impl TableEntry {
         std::iter::once(&self.name)
             .chain(&self.other_names)
             .map(String::as_str)
+    }
+
+    /// The value the encoder takes when a line gives the parameter none,
+    /// under the preset `preset` of the line. It is the default, or the
+    /// one the preset changes it to
+    pub fn default_under(&self, preset: Option<&str>) -> Option<&str> {
+        let of_the_preset = preset.and_then(|preset| self.default_by_preset.get(preset));
+
+        of_the_preset.or(self.default.as_ref()).map(String::as_str)
     }
 
     /// Whether the ffmpeg of the platform remuxkit runs on has the
@@ -495,5 +516,33 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_default_of_x265_follows_the_preset_a_line_gives() {
+        let table = table_of(VideoCodec::Hevc, VideoEncoder::Cpu).unwrap();
+        let bframes = table.entry("bframes").unwrap();
+        let line = |preset: &str| EncoderParameters::new(vec![Parameter::new("preset", preset)]);
+        let under = |preset: &str| bframes.default_under(table.preset_of(&line(preset)));
+
+        assert_eq!(bframes.default_under(None), Some("4"));
+        assert_eq!(under("slower"), Some("8"));
+        assert_eq!(under("7"), Some("8"), "x265 takes 7 for `slower`");
+        assert_eq!(under("medium"), Some("4"), "a preset that leaves it alone");
+        assert_eq!(under("quick"), Some("4"), "none of x265's presets");
+        assert_eq!(table.preset_of(&EncoderParameters::default()), None);
+
+        let crf = table.entry("crf").unwrap();
+        assert_eq!(crf.default_under(Some("slower")), Some("28"));
+        let without_a_default = table.entry("preset").unwrap();
+        assert_eq!(without_a_default.default_under(Some("slower")), None);
+    }
+
+    #[test]
+    fn the_preset_of_another_encoder_is_the_value_its_line_gives() {
+        let table = table_of(VideoCodec::Av1, VideoEncoder::Cpu).unwrap();
+        let line = EncoderParameters::new(vec![Parameter::new("preset", "7")]);
+
+        assert_eq!(table.preset_of(&line), Some("7"));
     }
 }

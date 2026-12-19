@@ -963,6 +963,115 @@ mod tests {
         assert_eq!(listed(&app), [""; 0]);
     }
 
+    /// Shows the rows of the group of x265's table with this title
+    fn show_group(app: &mut App, title: &str) {
+        let table = table_of(VideoCodec::Hevc, VideoEncoder::Cpu).unwrap();
+        let group = table.groups.iter().position(|group| group.title == title);
+        let shown = parameter_editor::Message::ShowGroup(group.expect("x265 has the group"));
+        in_editor(app, shown);
+    }
+
+    /// Whether a line of x265 cannot set the parameter `name`
+    fn is_closed(name: &str) -> bool {
+        let table = table_of(VideoCodec::Hevc, VideoEncoder::Cpu).unwrap();
+
+        table.entry(name).unwrap().closed_because().is_some()
+    }
+
+    #[test]
+    fn a_row_says_the_default_under_the_lines_preset() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let shown = |app: &App, name: &str| editor(app).unwrap().default_shown_for(name);
+
+        type_line(&mut app, "--crf 17");
+        assert_eq!(shown(&app, "bframes").as_deref(), Some("Default `4`"));
+
+        type_line(&mut app, "--preset slower --crf 17");
+        let of_the_preset = Some("Default `8` · preset `slower`");
+        assert_eq!(shown(&app, "bframes").as_deref(), of_the_preset);
+        assert_eq!(shown(&app, "crf").as_deref(), Some("Default `28`"));
+
+        // x265 takes 7 for `slower`
+        type_line(&mut app, "--preset 7");
+        assert_eq!(shown(&app, "bframes").as_deref(), of_the_preset);
+
+        // `medium` leaves the default as it is
+        type_line(&mut app, "--preset medium");
+        assert_eq!(shown(&app, "bframes").as_deref(), Some("Default `4`"));
+    }
+
+    #[test]
+    fn a_press_adds_a_parameter_at_its_default_under_the_lines_preset() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+
+        type_line(&mut app, "--preset slower");
+        press_row(&mut app, "bframes");
+        assert_eq!(line(&app), "--preset slower --bframes 8");
+
+        // `b-adapt` is 2 unless the preset is a fast one
+        type_line(&mut app, "--preset ultrafast");
+        press_row(&mut app, "b-adapt");
+        assert_eq!(line(&app), "--preset ultrafast --b-adapt 0");
+    }
+
+    #[test]
+    fn a_group_lists_the_parameters_a_line_cannot_set_after_those_it_can() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+
+        show_group(&mut app, "Colour and HDR");
+
+        let names = listed(&app);
+        let closed: Vec<bool> = names.iter().map(|name| is_closed(name)).collect();
+        assert!(names.contains(&"master-display"), "{names:?}");
+        assert!(closed.contains(&false), "{names:?}");
+        assert!(closed.is_sorted(), "{names:?}");
+    }
+
+    #[test]
+    fn a_search_finds_a_parameter_a_line_cannot_set_and_a_press_adds_none() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        let before = line(&app);
+
+        search(&mut app, "master-display");
+        assert_eq!(listed(&app)[0], "master-display");
+        press_row(&mut app, "master-display");
+        assert_eq!(line(&app), before);
+
+        // x265's table has `analysis-save`, which a line cannot set, before
+        // `analysis-reuse-mode`. Of names that match alike, those a line
+        // may set come first
+        search(&mut app, "analysis");
+        let names = listed(&app);
+        let starting: Vec<&str> = (names.iter().copied())
+            .take_while(|name| name.starts_with("analysis"))
+            .collect();
+        let closed: Vec<bool> = starting.iter().map(|name| is_closed(name)).collect();
+        assert!(closed.contains(&true) && closed.contains(&false));
+        assert!(closed.is_sorted(), "{starting:?}");
+    }
+
+    #[test]
+    fn changed_lists_a_parameter_the_line_cannot_set_and_its_row_takes_it_out() {
+        let (mut app, _) = app_with_a_line();
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 17 --repeat-headers");
+        assert!(is_closed("repeat-headers"));
+
+        in_editor(&mut app, parameter_editor::Message::ShowChanged);
+        assert_eq!(listed(&app), ["crf", "repeat-headers"]);
+
+        // the row sets no value
+        set_on_row(&mut app, "repeat-headers", "0");
+        assert_eq!(line(&app), "--crf 17 --repeat-headers");
+        set_on_row(&mut app, "repeat-headers", "");
+        assert_eq!(line(&app), "--crf 17");
+        assert_eq!(listed(&app), ["crf"]);
+    }
+
     #[test]
     fn escape_ends_a_search_before_it_closes_the_editor() {
         let (mut app, _) = app_with_a_line();

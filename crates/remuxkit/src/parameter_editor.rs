@@ -10,7 +10,7 @@ use iced::widget::{
 };
 use iced::{Center, Fill, Font, Right, Task, padding};
 use remuxkit_core::encoder_parameters::{
-    Group, NamedValue, ParameterTable, SavedSet, SavedSets, TableEntry, ValueKind,
+    EntryState, Group, NamedValue, ParameterTable, SavedSet, SavedSets, TableEntry, ValueKind,
     parameter_problems, table_of, write_line, write_name,
 };
 use remuxkit_core::spec::{
@@ -362,7 +362,8 @@ impl Page {
             return Task::none();
         }
 
-        let (added, typed_over) = added_to_a_line(table, entry);
+        let preset = table.preset_of(&self.line.subject().parameters);
+        let (added, typed_over) = added_to_a_line(table, entry, preset);
         let line = self.line.text();
         let gap = match line.is_empty() || line.ends_with(char::is_whitespace) {
             true => "",
@@ -384,7 +385,7 @@ impl Page {
     /// parameter keeps its place in the line, and one the line left out
     /// goes to its end. The whole line is written anew, in the form of
     /// the encoder's own program. Nothing changes in a line that does not
-    /// read, nor for a parameter a line cannot set
+    /// read. A parameter a line cannot set is only taken out
     fn set(&mut self, name: &str, value: &str, edits: &mut Edits) {
         let (codec, encoder) = encoder_of(&self.line);
         let Some(table) = table_of(codec, encoder) else {
@@ -393,12 +394,12 @@ impl Page {
         let Some(entry) = table.entry(name) else {
             return;
         };
-        if !self.line.reads() || entry.closed_because().is_some() {
+        let value = Some(value).filter(|value| !value.is_empty());
+        if !self.line.reads() || (value.is_some() && entry.closed_because().is_some()) {
             return;
         }
 
         let given = &self.line.subject().parameters;
-        let value = Some(value).filter(|value| !value.is_empty());
         let parameters = with_value(entry, given, value);
         if parameters == *given {
             return;
@@ -449,8 +450,9 @@ impl Page {
 
     /// The parameters of `table` that the rows are of, in the rows'
     /// order. A search lists what it matches (`matches_of`). Else the rows
-    /// are of a group, in the table's order, or of the parameters the line
-    /// gives, in the line's order
+    /// are of a group, or of the parameters the line gives, in the line's
+    /// order. A group lists the parameters a line may set, then those it
+    /// cannot, each in the table's order
     fn listed(&self, table: &'static ParameterTable) -> Vec<&'static TableEntry> {
         let search = self.search.trim();
         if !search.is_empty() {
@@ -464,7 +466,7 @@ impl Page {
                     .get(group)
                     .map_or("", |group| group.id.as_str());
 
-                settable(table, id).collect()
+                settable(table, id).chain(closed(table, id)).collect()
             }
             Shown::Changed => {
                 let mut listed: Vec<&'static TableEntry> = Vec::new();
@@ -510,6 +512,16 @@ impl Page {
         (self.listed(table).into_iter())
             .map(|entry| entry.name.as_str())
             .collect()
+    }
+
+    /// What the row of the parameter `name` says of its default
+    #[cfg(test)]
+    pub fn default_shown_for(&self, name: &str) -> Option<String> {
+        let (codec, encoder) = encoder_of(&self.line);
+        let table = table_of(codec, encoder).expect("the page is of a table");
+        let preset = table.preset_of(&self.line.subject().parameters);
+
+        default_line(table.entry(name)?, preset)
     }
 }
 
@@ -566,12 +578,25 @@ fn settable<'a>(
     table: &'a ParameterTable,
     id: &'a str,
 ) -> impl Iterator<Item = &'a TableEntry> + 'a {
-    rows_of(table).filter(move |entry| entry.group.as_deref() == Some(id))
+    let is_settable = move |entry: &&TableEntry| {
+        entry.group.as_deref() == Some(id) && entry.closed_because().is_none()
+    };
+
+    rows_of(table).filter(is_settable)
 }
 
-/// The parameters of `table` that have a row in one of its groups: those
-/// a line may set, in the table's order
-// TODO: the parameters a line cannot set, as dim rows with their reasons
+/// The parameters of the group `id` that a line cannot set, in the table's
+/// order
+fn closed<'a>(table: &'a ParameterTable, id: &'a str) -> impl Iterator<Item = &'a TableEntry> + 'a {
+    let is_closed = move |entry: &&TableEntry| {
+        entry.group.as_deref() == Some(id) && entry.closed_because().is_some()
+    };
+
+    rows_of(table).filter(is_closed)
+}
+
+/// The parameters of `table` that have a row, in the table's order: those
+/// listed under one of its groups, whether a line may set them or not
 fn rows_of(table: &ParameterTable) -> impl Iterator<Item = &TableEntry> {
     let has_group = |entry: &&TableEntry| {
         let listed = |group: &Group| Some(group.id.as_str()) == entry.group.as_deref();
@@ -579,9 +604,7 @@ fn rows_of(table: &ParameterTable) -> impl Iterator<Item = &TableEntry> {
         table.groups.iter().any(listed)
     };
 
-    (table.parameters.iter())
-        .filter(has_group)
-        .filter(|entry| entry.closed_because().is_none())
+    table.parameters.iter().filter(has_group)
 }
 
 /// `text` as a search compares it: in lower case, with `_` as `-`
@@ -618,8 +641,9 @@ impl Match {
 }
 
 /// The parameters of `table` that `search` matches, among those with a
-/// row. The closest matches come first, as [`Match`] orders them. Those
-/// that match alike keep the table's order. Upper and lower case are the
+/// row. The closest matches come first, as [`Match`] orders them. Among
+/// those that match alike, the parameters a line may set come first, and
+/// each kind keeps the table's order. Upper and lower case are the
 /// same, and so are `-` and `_`. Dashes before a name do not count, so a
 /// parameter is found as a line writes it. A switch is found by its name
 /// after `no-` too
@@ -652,25 +676,34 @@ fn matches_of(table: &'static ParameterTable, search: &str) -> Vec<&'static Tabl
         .filter_map(|entry| Some((match_of(entry)?, entry)))
         .collect();
     // a stable sort, so equal matches stay in the table's order
-    matches.sort_by_key(|(closeness, _)| *closeness);
+    matches.sort_by_cached_key(|(closeness, entry)| {
+        let is_closed = entry.closed_because().is_some();
+
+        (*closeness, is_closed)
+    });
 
     matches.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// The value a line starts the parameter `entry` at when a press on its
-/// row adds it. It is the default, where a line may give the default. A
-/// switch starts turned the other way than its default: at its default it
-/// changes nothing, and x265's line has no value to type over. `None`
-/// where the table has no default, or one that only the encoder picks,
-/// such as `auto`
-fn starting_value(table: &ParameterTable, entry: &TableEntry) -> Option<String> {
+/// row adds it. It is the default under `preset`, the line's preset, where
+/// a line may give the default. A switch starts turned the other way than
+/// its default: at its default it changes nothing, and x265's line has no
+/// value to type over. `None` where the table has no default, or one that
+/// only the encoder picks, such as `auto`
+fn starting_value(
+    table: &ParameterTable,
+    entry: &TableEntry,
+    preset: Option<&str>,
+) -> Option<String> {
+    let default = entry.default_under(preset);
     if matches!(entry.kind, Some(ValueKind::Switch)) {
-        let on_by_default = matches!(entry.default.as_deref(), Some("1" | "true"));
+        let on_by_default = matches!(default, Some("1" | "true"));
 
         return Some(if on_by_default { "0" } else { "1" }.to_owned());
     }
 
-    let default = entry.default.clone()?;
+    let default = default?.to_owned();
     let alone = EncoderParameters::new(vec![Parameter::new(&entry.name, &default)]);
 
     parameter_problems(table, &alone)
@@ -680,10 +713,14 @@ fn starting_value(table: &ParameterTable, entry: &TableEntry) -> Option<String> 
 
 /// What a press on the row of `entry` adds to a line of the encoder of
 /// `table`, and how many of its last characters are a value to type over.
-/// A parameter without a starting value is added by its name alone, for
-/// its value to be typed after it
-fn added_to_a_line(table: &ParameterTable, entry: &TableEntry) -> (String, usize) {
-    let Some(value) = starting_value(table, entry) else {
+/// `preset` is the line's preset. A parameter without a starting value is
+/// added by its name alone, for its value to be typed after it
+fn added_to_a_line(
+    table: &ParameterTable,
+    entry: &TableEntry,
+    preset: Option<&str>,
+) -> (String, usize) {
+    let Some(value) = starting_value(table, entry, preset) else {
         return (format!("{} ", write_name(table, &entry.name)), 0);
     };
 
@@ -757,6 +794,7 @@ pub fn view<'a>(
     let given = Given {
         parameters: &subject.parameters,
         reads: page.line.reads(),
+        preset: table.preset_of(&subject.parameters),
         problems: worded_parameter_problems(subject.codec, subject.encoder, &subject.parameters),
     };
     let searches = !page.search.trim().is_empty();
@@ -892,7 +930,8 @@ fn set_picking<'a>(page: &'a Page, sets: &SavedSets, focus: &Focus) -> Vec<Eleme
 /// One entry of the list of groups: `title`, with `count`, how many
 /// parameters it lists. A press sends `on_press`. `is_open` marks the entry
 /// whose parameters the rows are of. `lists_changes` is set for `Changed`,
-/// which is in the edit colour, so it stands apart from the groups
+/// which is in the edit colour, so it stands apart from the groups. A group
+/// with a count of 0 is dim
 fn group_entry<'a>(
     title: &'a str,
     count: usize,
@@ -901,9 +940,10 @@ fn group_entry<'a>(
     on_press: Message,
 ) -> Button<'a, Message, theme::Theme> {
     type Ink = fn(&theme::Theme) -> text::Style;
-    let (title_ink, count_ink): (Ink, Ink) = match lists_changes {
-        true => (theme::text::edited, theme::text::edited),
-        false => (theme::text::name(is_open), theme::text::dim),
+    let (title_ink, count_ink): (Ink, Ink) = match (lists_changes, count) {
+        (true, _) => (theme::text::edited, theme::text::edited),
+        (false, 0) => (theme::text::dim, theme::text::dim),
+        (false, _) => (theme::text::name(is_open), theme::text::dim),
     };
     let title = text(title)
         .font(theme::font::row_title(is_open))
@@ -924,9 +964,9 @@ fn group_entry<'a>(
 }
 
 /// `Changed`, which lists the `changed` parameters the line gives, then
-/// the groups of `table` with how many parameters each lists. A group with
-/// none is left out. `open` is what the rows are of. It is `None` while a
-/// search lists its matches
+/// the groups of `table`, each with how many parameters a line may set in
+/// it. `open` is what the rows are of. It is `None` while a search lists
+/// its matches
 fn groups<'a>(
     table: &'static ParameterTable,
     open: Option<Shown>,
@@ -938,10 +978,6 @@ fn groups<'a>(
     let mut entries = column![focus.control(Area::Workbench, CHANGED, entry)].spacing(2);
     for (i, group) in table.groups.iter().enumerate() {
         let count = settable(table, &group.id).count();
-        if count == 0 {
-            continue;
-        }
-
         let is_open = open == Some(Shown::Group(i));
         let entry = group_entry(&group.title, count, is_open, false, Message::ShowGroup(i));
         let id = Id::from(format!("parameter_editor.group.{i}"));
@@ -964,6 +1000,8 @@ struct Given<'a> {
     parameters: &'a EncoderParameters,
     /// Whether the line's text reads
     reads: bool,
+    /// The preset the line gives, by the name the table's defaults go by
+    preset: Option<&'a str>,
     /// Each parameter that the encoder's table refuses, by the name the
     /// line calls it, with the reason
     problems: Vec<(String, String)>,
@@ -1005,12 +1043,14 @@ fn parameters<'a>(
 }
 
 /// One parameter: its name, a control that holds its value, what it does,
-/// and its default. `line` is what the rows show of the line. The control
-/// sets the parameter in the line. After the control stands a button that
-/// takes the parameter out of the line. A press on the row of a parameter
-/// the line leaves out adds it to the line. A line that does not read
-/// takes no parameter. Its rows are dim, without a control, and show the
-/// values of the text that read last
+/// and its default under the line's preset. `line` is what the rows show
+/// of the line. The control sets the parameter in the line. After the
+/// control stands a button that takes the parameter out of the line. A
+/// press on the row of a parameter the line leaves out adds it to the
+/// line. A line that does not read takes no parameter. Its rows are dim,
+/// without a control, and show the values of the text that read last. The
+/// row of a parameter a line cannot set is dim and without a control too.
+/// It says why in the default's place
 // TODO: the rows as stops of the keys
 fn parameter<'a>(
     entry: &'static TableEntry,
@@ -1019,8 +1059,10 @@ fn parameter<'a>(
 ) -> Element<'a, Message> {
     let given = given_to(entry, line.parameters);
     let reads = line.reads;
-    let addable = reads && given.is_none();
-    let ink = |ink: fn(&theme::Theme) -> text::Style| match reads {
+    let closed = why_closed(entry);
+    let settable = reads && closed.is_none();
+    let addable = settable && given.is_none();
+    let ink = |ink: fn(&theme::Theme) -> text::Style| match settable {
         true => ink,
         false => theme::text::dim,
     };
@@ -1055,19 +1097,20 @@ fn parameter<'a>(
             .style(ink(theme::text::soft))
             .into()
     });
-    let default = entry.default.as_deref().map(|default| {
-        let default = format!("Default `{}`", shown_value(entry, default));
-        let default = match &entry.default_says {
-            Some(says) => format!("{default} · {says}"),
-            None => default,
-        };
+    let default = entry.default_under(line.preset);
+    let last_line: Option<Element<'a, Message>> = match &closed {
+        Some(reason) => Some(refusal(reason, given.is_some())),
+        None => default_line(entry, line.preset).map(|default| {
+            prose(&default, theme::text::MICRO)
+                .style(theme::text::dim)
+                .into()
+        }),
+    };
 
-        prose(&default, theme::text::MICRO)
-            .style(theme::text::dim)
-            .into()
-    });
-
-    let row = column![head].extend(description).extend(default).spacing(3);
+    let row = column![head]
+        .extend(description)
+        .extend(last_line)
+        .spacing(3);
     let row = button(row)
         .on_press_maybe(addable.then_some(Message::Add(&entry.name)))
         .width(Fill)
@@ -1077,7 +1120,10 @@ fn parameter<'a>(
         return row.into();
     }
 
-    let control = control(entry, given, &line.problems_of(entry), focus);
+    let control = match closed {
+        Some(_) => space().into(),
+        None => control(entry, given, default, &line.problems_of(entry), focus),
+    };
     let take_out: Element<'a, Message> = match given {
         Some(_) => {
             let take_out = widgets::glyph_button(theme::icon::RESET)
@@ -1103,6 +1149,58 @@ fn parameter<'a>(
     stack![row, controls].into()
 }
 
+/// The last line of the row of the parameter `entry`: its default under
+/// `preset`, the line's preset. It names the preset that changes the
+/// default. `None` for a parameter without a default
+fn default_line(entry: &TableEntry, preset: Option<&str>) -> Option<String> {
+    let default = entry.default_under(preset)?;
+    let default = format!("Default `{}`", shown_value(entry, default));
+    let changing = preset.filter(|preset| entry.default_by_preset.contains_key(*preset));
+
+    Some(match (changing, &entry.default_says) {
+        (Some(preset), _) => format!("{default} · preset `{preset}`"),
+        (None, Some(says)) => format!("{default} · {says}"),
+        (None, None) => default,
+    })
+}
+
+/// Why a line cannot set the parameter `entry`, as its row says it. `None`
+/// for a parameter a line may set. What core says of every parameter
+/// remuxkit sets is a label here, with a capital. A table's own reason is
+/// a sentence, and stays as written
+fn why_closed(entry: &TableEntry) -> Option<String> {
+    let reason = entry.closed_because()?;
+    let is_managed = entry.state == EntryState::Owned && entry.is_on_this_platform();
+
+    Some(match is_managed {
+        true => capitalised(&reason),
+        false => reason,
+    })
+}
+
+/// `words` with a capital for their first letter
+fn capitalised(words: &str) -> String {
+    let mut letters = words.chars();
+    let first = letters.next().map(char::to_uppercase);
+
+    first.into_iter().flatten().chain(letters).collect()
+}
+
+/// Why a line cannot set a parameter, as the last line of its row.
+/// `given` says that the line gives the parameter all the same
+fn refusal<'a>(reason: &str, given: bool) -> Element<'a, Message> {
+    let ink = theme::text::refusal(given);
+    let glyph = theme::icon::glyph(theme::icon::REFUSED)
+        .size(theme::text::MICRO)
+        .style(ink);
+    let reason = text(reason.to_owned())
+        .size(theme::text::MICRO)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(ink);
+
+    row![glyph, reason].spacing(5).align_y(Center).into()
+}
+
 /// The stop of the control of the parameter `entry`
 fn control_stop(entry: &TableEntry) -> Id {
     Id::from(format!("parameter_editor.value.{}", entry.name))
@@ -1110,24 +1208,26 @@ fn control_stop(entry: &TableEntry) -> Id {
 
 /// The control that holds the value of the parameter `entry` on its row:
 /// a switch, a picker for one of several values, a field for a number or
-/// for text. `given` is the value the line gives the parameter. A value
+/// for text. `given` is the value the line gives the parameter, and
+/// `default` the one the encoder takes when the line gives none. A value
 /// that the table refuses, with its reasons in `problems`, gets a field in
 /// the danger colour. So does a value that the switch or the picker
 /// cannot show
 fn control<'a>(
     entry: &'static TableEntry,
     given: Option<&'a str>,
+    default: Option<&'static str>,
     problems: &[String],
     focus: &Focus,
 ) -> Element<'a, Message> {
     let of_kind = match &entry.kind {
         _ if !problems.is_empty() => None,
-        Some(ValueKind::Switch) => switch(entry, given, focus),
-        Some(ValueKind::Choice { values }) => choice(entry, values, given, focus),
+        Some(ValueKind::Switch) => switch(entry, given, default, focus),
+        Some(ValueKind::Choice { values }) => choice(entry, values, given, default, focus),
         _ => None,
     };
 
-    of_kind.unwrap_or_else(|| field(entry, given, problems, focus))
+    of_kind.unwrap_or_else(|| field(entry, given, default, problems, focus))
 }
 
 /// Whether the value of a switch turns it on. `None` for a value that is
@@ -1141,16 +1241,17 @@ fn turns_on(value: &str) -> Option<bool> {
 }
 
 /// The switch of the parameter `entry`. It shows the value the line
-/// gives, else the default, faint. A parameter without a default shows
-/// off. `None` for a value that is neither on nor off
+/// gives, else `default`, faint. A parameter without a default shows off.
+/// `None` for a value that is neither on nor off
 fn switch<'a>(
     entry: &'static TableEntry,
     given: Option<&str>,
+    default: Option<&str>,
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
     let on = match given {
         Some(given) => turns_on(given)?,
-        None => (entry.default.as_deref().and_then(turns_on)).unwrap_or(false),
+        None => default.and_then(turns_on).unwrap_or(false),
     };
     let name: &'static str = &entry.name;
     let value = |on| if on { "1" } else { "0" };
@@ -1180,12 +1281,13 @@ impl fmt::Display for Offered {
 
 /// The picker of the parameter `entry`, which takes one of `values`. Its
 /// open list says beside a value what the value means. It shows the value
-/// the line gives. While the line leaves the parameter out it shows the
-/// default, dim. `None` for a value that is none of `values`
+/// the line gives. While the line leaves the parameter out it shows
+/// `default`, dim. `None` for a value that is none of `values`
 fn choice<'a>(
     entry: &'static TableEntry,
     values: &'static [NamedValue],
     given: Option<&str>,
+    default: Option<&'static str>,
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
     // a line may give a value by the number ffmpeg takes in the name's place
@@ -1209,7 +1311,7 @@ fn choice<'a>(
         Message::Set(name, picked.value.clone())
     })
     .hint(|Offered(offered)| offered.says.as_deref().map(plain).unwrap_or_default());
-    let default = entry.default.as_deref().map(|default| {
+    let default = default.map(|default| {
         let named: Option<&'static str> = named(default).map(|Offered(named)| named.value.as_str());
 
         named.unwrap_or(default)
@@ -1223,7 +1325,7 @@ fn choice<'a>(
 
 /// The field of the parameter `entry`, for a number or for text. It holds
 /// the value the line gives. While the line leaves the parameter out it
-/// is empty over the default, dim. What is typed goes into the line, and
+/// is empty over `default`, dim. What is typed goes into the line, and
 /// a cleared field takes the parameter out. The field is in the danger
 /// colour for a value the table refuses. The reasons, in `problems`, show
 /// in a box under it while the pointer rests on it, and while the keys
@@ -1231,13 +1333,13 @@ fn choice<'a>(
 fn field<'a>(
     entry: &'static TableEntry,
     given: Option<&str>,
+    default: Option<&str>,
     problems: &[String],
     focus: &Focus,
 ) -> Element<'a, Message> {
     let name: &'static str = &entry.name;
     let id = control_stop(entry);
-    let default = entry.default.as_deref().unwrap_or("");
-    let input = text_input(default, given.unwrap_or(""))
+    let input = text_input(default.unwrap_or(""), given.unwrap_or(""))
         .on_input(move |typed| Message::Set(name, typed))
         .font(theme::font::MONO)
         .size(theme::text::MONO)
