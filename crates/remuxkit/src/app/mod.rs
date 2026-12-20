@@ -309,7 +309,7 @@ impl App {
             Some(Probe::Ready(session)) => workbench::file_tags(&session.context().sources),
             _ => Vec::new(),
         };
-        let editing = self.active_file().is_some_and(|f| f.job.is_none());
+        let editing = self.active_file().is_some_and(|f| !f.held_by_job());
         self.workbench.set_file(self.active, editing, tags);
         // after the file is set, which closes PROCESSING when a job starts
         let task = self.after_processing_changed(processing, task);

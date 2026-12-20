@@ -22,7 +22,8 @@ use super::rail::ADD_FILES;
 use super::{App, JobUpdate, Message, Page};
 use crate::covers;
 use crate::files::{
-    self, CropDetection, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
+    self, CropDetection, EditableSession, FileEntry, FileId, Files, JobState, Pick, PickFailure,
+    Probe, Run,
 };
 use crate::focus::{Area, Focus, RAIL};
 use crate::jobs;
@@ -325,7 +326,11 @@ impl App {
                 Task::none()
             }
             Message::Workbench(workbench::Message::PickDecodeOn(decode_on)) => {
-                self.tools.decode_on = decode_on;
+                if self.tools.decode_on != decode_on {
+                    self.tools.decode_on = decode_on;
+                    self.close_report();
+                }
+
                 Task::none()
             }
             Message::Workbench(workbench::Message::DetectCrop(track)) => {
@@ -557,8 +562,10 @@ impl App {
                 // the GPU is the machine's, so it holds for every file
                 if let workbench::Message::PickEncodeOn(_, pick, _) = &message
                     && let Some(gpu) = &pick.gpu
+                    && self.tools.encode_gpus.get(&pick.encoder) != Some(gpu)
                 {
                     self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
+                    self.close_report();
                 }
 
                 match editing(&mut self.files, self.active) {
@@ -649,10 +656,7 @@ impl App {
                     return Task::none();
                 };
                 if !session.plan().errors.is_empty()
-                    || matches!(
-                        file.job,
-                        Some(JobState::Queued(_) | JobState::Running { .. })
-                    )
+                    || file.held_by_job()
                     || file.picks.iter().any(|p| p.failure.is_none())
                     || file.detecting_crop()
                     || file.trying_lines()
@@ -708,23 +712,8 @@ impl App {
 
                 Task::none()
             }
-            Message::Jobs(jobs::Message::EditAsNew) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && matches!(
-                        file.job,
-                        Some(JobState::Done { .. } | JobState::Failed { .. })
-                    )
-                {
-                    // a dialog's consent was to replace the files as they
-                    // were then, before the run wrote over them
-                    let written = matches!(file.job, Some(JobState::Done { .. }));
-                    file.job = None;
-                    if written && let Probe::Ready(session) = &mut file.probe {
-                        session.edit(|_, edits| edits.spec.replace.clear());
-                    }
-                    refresh_plan(file);
-                }
-
+            Message::Jobs(jobs::Message::CloseReport) => {
+                self.close_report();
                 Task::none()
             }
             Message::Job(id, update) => {
@@ -767,6 +756,11 @@ impl App {
                             // workbench shows is stale
                             let reprobe = run.spec.in_place();
                             file.job = Some(JobState::Done { run, report, took });
+                            // a dialog's consent was to replace the files as
+                            // they were then, before the run wrote over them
+                            if let Probe::Ready(session) = &mut file.probe {
+                                session.edit(|_, edits| edits.spec.replace.clear());
+                            }
 
                             let settled = self.settle(id, reprobe);
                             return Task::batch([settled, self.request_attention()]);
@@ -822,12 +816,7 @@ impl App {
                 window::latest().and_then(|id| window::request_user_attention(id, None))
             }
             Message::CloseRequested => {
-                let busy = self.files.iter().any(|file| {
-                    matches!(
-                        file.job,
-                        Some(JobState::Queued(_) | JobState::Running { .. })
-                    )
-                });
+                let busy = self.files.iter().any(FileEntry::held_by_job);
                 if busy {
                     return self.dialog(confirm_quit, Message::QuitConfirmed);
                 }
@@ -969,6 +958,19 @@ impl App {
         window::latest().and_then(|id| {
             window::request_user_attention(id, Some(window::UserAttention::Informational))
         })
+    }
+
+    /// Takes the report of the active file's last job away. A picked GPU
+    /// does so too: the next job runs on it, and the report is of one that
+    /// did not
+    fn close_report(&mut self) {
+        if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+            && file.job.is_some()
+            && !file.held_by_job()
+        {
+            file.job = None;
+            refresh_plan(file);
+        }
     }
 
     /// After a job: the source is probed afresh when the job may have
@@ -1182,16 +1184,8 @@ fn cancel(file: &mut FileEntry) {
 }
 
 /// The active file's session, while no job holds it
-pub(super) fn editing(files: &mut Files, active: Option<FileId>) -> Option<&mut Session> {
-    let file = files.get_mut(active?)?;
-    if file.job.is_some() {
-        return None;
-    }
-
-    match &mut file.probe {
-        Probe::Ready(session) => Some(session),
-        _ => None,
-    }
+pub(super) fn editing(files: &mut Files, active: Option<FileId>) -> Option<EditableSession<'_>> {
+    files.get_mut(active?)?.editable()
 }
 
 /// Once the job finishes the output now exists so the plan's validation is stale
@@ -1300,6 +1294,7 @@ mod tests {
     use super::*;
     use crate::app::panes::Pane;
     use crate::covers::CoverKey;
+    use crate::files::Session;
 
     #[test]
     fn an_encode_on_pick_sets_what_an_encode_starts_on_and_a_queued_job_keeps_its_picks() {
@@ -2112,14 +2107,102 @@ mod tests {
             file.job
         );
 
-        let _ = app.handle(Message::Jobs(jobs::Message::EditAsNew));
+        let _ = app.handle(Message::Jobs(jobs::Message::CloseReport));
         assert!(
             app.files.get(id).unwrap().job.is_some(),
             "only the active file leaves its report"
         );
         app.active = Some(id);
-        let _ = app.handle(Message::Jobs(jobs::Message::EditAsNew));
+        let _ = app.handle(Message::Jobs(jobs::Message::CloseReport));
         assert!(app.files.get(id).unwrap().job.is_none());
+    }
+
+    #[test]
+    fn a_report_stays_until_the_first_edit() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        app.active = Some(id);
+        let probe = info(vec![audio(0), audio(1)]);
+        let mut spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+        spec.replace.push("out.mkv".into());
+        let file = app.files.get_mut(id).unwrap();
+        file.probe = Probe::ready(probe, Path::new("a.mkv"));
+        if let Some(session) = file.editable() {
+            session.edit(|_, edits| edits.spec = spec.clone());
+        }
+        file.job = Some(JobState::Running {
+            run: Run {
+                spec,
+                warnings: Vec::new(),
+                steps: plan::JobSteps::new(Vec::new()),
+            },
+            started: Instant::now(),
+            canceller: None,
+            cancelling: false,
+        });
+        let first = spec::TrackRef::input(0);
+        let toggle = Message::Workbench(workbench::Message::Toggle(first));
+        let edited = |app: &App| match &app.files.get(id).unwrap().probe {
+            Probe::Ready(session) => session.edits().spec.clone(),
+            _ => unreachable!(),
+        };
+
+        let _ = app.update(toggle.clone());
+        assert_eq!(edited(&app).tracks.len(), 2, "running: it takes no edits");
+
+        let report = Arc::new(job::JobReport {
+            outcome: JobOutcome::Success,
+            verification: job::Verification::Clean,
+            output: None,
+            extracted: Vec::new(),
+        });
+        let _ = app.update(Message::Job(id, JobUpdate::Finished(report)));
+        assert_eq!(
+            edited(&app).replace,
+            Vec::<PathBuf>::new(),
+            "the consent was to replace the file as it was before the run"
+        );
+
+        // PROCESSING opens over the report, and looking edits nothing
+        let pane = workbench::Scope::Track(first);
+        let _ = app.update(Message::Workbench(workbench::Message::Processing(Some(
+            pane,
+        ))));
+        assert_eq!(app.workbench.processing(), Some(pane));
+        let reported = |app: &App| {
+            let job = &app.files.get(id).unwrap().job;
+            matches!(job, Some(JobState::Done { .. }))
+        };
+        assert!(reported(&app));
+        let _ = app.update(Message::Workbench(workbench::Message::Processing(None)));
+        assert!(reported(&app), "back on the report");
+
+        let _ = app.update(toggle);
+        assert_eq!(edited(&app).tracks.len(), 1);
+        assert!(app.files.get(id).unwrap().job.is_none());
+    }
+
+    #[test]
+    fn another_device_takes_the_report_away_and_the_same_one_does_not() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        app.active = Some(id);
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
+        let pick = |decode_on| Message::Workbench(workbench::Message::PickDecodeOn(decode_on));
+
+        app.files.get_mut(id).unwrap().job = Some(crate::files::failed_job());
+        let _ = app.update(pick(DecodeOn::Default));
+        assert!(app.files.get(id).unwrap().job.is_some(), "the one in use");
+        let _ = app.update(pick(DecodeOn::Cpu));
+        assert!(app.files.get(id).unwrap().job.is_none());
+
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
+        let _ = app.update(pick(DecodeOn::Default));
+        assert!(
+            app.files.get(id).unwrap().job.is_some(),
+            "a queued job stays"
+        );
     }
 
     #[test]

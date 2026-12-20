@@ -120,7 +120,7 @@ impl App {
 mod tests {
     use std::path::Path;
 
-    use iced::widget::text_editor::{Action, Edit};
+    use iced::widget::text_editor::{Action, Edit, Motion};
     use remuxkit_core::job::JobError;
     use remuxkit_core::ops::ParameterTrial;
     use remuxkit_core::spec::TrackRef;
@@ -355,6 +355,23 @@ mod tests {
 
         type_line(&mut app, "--crf 18 --aq-mode 3");
         assert_eq!(held(&app, id), [""; 0]);
+    }
+
+    /// A line that does not read leaves the spec as it was. It is an edit
+    /// all the same, and a key that changes no text is none
+    #[test]
+    fn a_line_typed_over_a_report_takes_the_report_away() {
+        let (mut app, id) = app_with_a_line();
+        app.files.get_mut(id).unwrap().job = Some(crate::files::failed_job());
+
+        let to_the_start = Action::Move(Motion::DocumentStart);
+        for action in [to_the_start, Action::Edit(Edit::Backspace)] {
+            send(&mut app, workbench::Message::EncoderLine(TRACK, action));
+        }
+        assert!(file(&app, id).job.is_some(), "there is no text to remove");
+
+        type_line(&mut app, "--crf 18 --aq-mode");
+        assert!(file(&app, id).job.is_none());
     }
 
     #[test]

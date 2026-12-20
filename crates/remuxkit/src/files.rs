@@ -150,7 +150,8 @@ pub struct FileEntry {
     pub id: FileId,
     pub path: PathBuf,
     pub probe: Probe,
-    /// The latest job for this file; a new run replaces it
+    /// The latest job for this file. A new run replaces it. The first edit
+    /// after it ended takes it away
     pub job: Option<JobState>,
     /// Files picked for a section that are not among the sources: probing,
     /// or failed and waiting to be dismissed. Just a temporary type until
@@ -438,6 +439,38 @@ impl Session {
         };
         self.plan.errors.retain(|error| !of_an_unread_line(error));
         self.plan.errors.extend(unread);
+    }
+}
+
+/// The session of a file that no job holds, beside the report of the file's
+/// last job
+pub struct EditableSession<'a> {
+    session: &'a mut Session,
+    /// The job that ended. `None` for a file without a report
+    report: &'a mut Option<JobState>,
+}
+
+impl EditableSession<'_> {
+    pub fn context(&self) -> &PlanContext {
+        self.session.context()
+    }
+
+    pub fn edits(&self) -> &Edits {
+        self.session.edits()
+    }
+
+    /// Does [`Session::edit`]. A changed spec or a changed line of
+    /// parameters takes the report away, since the report is of the job
+    /// before the change
+    pub fn edit<R>(self, edit: impl FnOnce(&mut PlanContext, &mut Edits) -> R) -> R {
+        let job_of = |edits: &Edits| (edits.spec.clone(), edits.typed_lines.clone());
+        let before = (self.report.is_some()).then(|| job_of(self.session.edits()));
+        let result = self.session.edit(edit);
+        if before.is_some_and(|before| before != job_of(self.session.edits())) {
+            *self.report = None;
+        }
+
+        result
     }
 }
 
@@ -913,6 +946,31 @@ fn elide(name: &str, max: usize) -> String {
 }
 
 impl FileEntry {
+    /// Whether a job that waits or runs holds the file. The file then takes
+    /// no edits. A job that ended holds nothing
+    pub fn held_by_job(&self) -> bool {
+        matches!(
+            self.job,
+            Some(JobState::Queued(_) | JobState::Running { .. })
+        )
+    }
+
+    /// The session to edit. `None` while a job holds the file, and while
+    /// the file has no probe
+    pub fn editable(&mut self) -> Option<EditableSession<'_>> {
+        if self.held_by_job() {
+            return None;
+        }
+
+        match &mut self.probe {
+            Probe::Ready(session) => Some(EditableSession {
+                session,
+                report: &mut self.job,
+            }),
+            _ => None,
+        }
+    }
+
     /// Replaces what is known of `track`'s crop detection. `None` forgets
     /// the detection
     pub fn set_crop_detection(&mut self, track: TrackRef, detection: Option<CropDetection>) {
@@ -1026,6 +1084,23 @@ impl Files {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut FileEntry> {
         self.entries.iter_mut()
+    }
+}
+
+/// A job that failed, of a spec that keeps nothing
+#[cfg(test)]
+pub fn failed_job() -> JobState {
+    use remuxkit_core::job::JobError;
+    use remuxkit_core::testing::info;
+
+    JobState::Failed {
+        run: Run {
+            spec: RemuxSpec::keeping_all(&info(Vec::new()), "a.mkv", "out.mkv"),
+            warnings: Vec::new(),
+            steps: JobSteps::new(Vec::new()),
+        },
+        error: Arc::new(Error::Job(JobError::Cancelled)),
+        took: Duration::ZERO,
     }
 }
 

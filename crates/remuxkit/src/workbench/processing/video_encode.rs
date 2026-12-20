@@ -89,10 +89,10 @@ impl LineField {
 
     /// Does `action` in the field. Returns whether it changed the text
     pub(crate) fn perform(&mut self, action: text_editor::Action) -> bool {
-        let changes_the_text = action.is_edit();
+        let before = action.is_edit().then(|| self.text());
         self.content.perform(action);
 
-        changes_the_text
+        before.is_some_and(|before| before != self.text())
     }
 
     /// Notes that the text now stands for `subject`, the encode it was

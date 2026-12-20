@@ -127,7 +127,8 @@ impl App {
             return Task::none();
         };
 
-        let file = (self.active_file()).filter(|file| file.id == page.file() && file.job.is_none());
+        let file =
+            (self.active_file()).filter(|file| file.id == page.file() && !file.held_by_job());
         let edits = file.and_then(|file| match &file.probe {
             Probe::Ready(session) => Some(session.edits()),
             _ => None,

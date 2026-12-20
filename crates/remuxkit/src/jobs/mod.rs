@@ -54,7 +54,7 @@ const DEQUEUE: Id = Id::new("jobs.dequeue");
 const CANCEL: Id = Id::new("jobs.cancel");
 const OPEN_FOLDER: Id = Id::new("jobs.open_folder");
 const RETRY: Id = Id::new("jobs.retry");
-const EDIT_AS_NEW: Id = Id::new("jobs.edit_as_new");
+const CLOSE_REPORT: Id = Id::new("jobs.close_report");
 
 /// The stop of the `↺` of the change at `index` in CHANGES
 fn reset_id(index: usize) -> Id {
@@ -84,8 +84,8 @@ pub enum Message {
     Dequeue,
     /// Show the last run's target in the file manager
     OpenFolder,
-    /// Back to editing, with the spec as it is
-    EditAsNew,
+    /// The report's `×`: back to the output, the changes and Apply
+    CloseReport,
     /// A QUEUE row: show that file
     Select(FileId),
     /// Pause the job queue, running job continues
@@ -114,6 +114,9 @@ pub fn view<'a>(
         Probe::Ready(session) => session,
     };
     let (edits, plan) = (session.edits(), session.plan());
+    let waiting = file.picks.iter().any(|p| p.failure.is_none())
+        || file.detecting_crop()
+        || file.trying_lines();
 
     match &file.job {
         Some(JobState::Running {
@@ -144,18 +147,18 @@ pub fn view<'a>(
         }
         Some(JobState::Queued(tools)) => queued(&edits.spec, plan, tools, focus),
         Some(JobState::Done { run, report, took }) => {
-            finished(session, run, Ok(report.as_ref()), *took, palette, focus)
+            let result = Ok(report.as_ref());
+            finished(session, run, result, *took, waiting, palette, focus)
         }
         Some(JobState::Failed { run, error, took }) => {
-            finished(session, run, Err(error.as_ref()), *took, palette, focus)
+            let result = Err(error.as_ref());
+            finished(session, run, result, *took, waiting, palette, focus)
         }
         None => preview(
             &edits.spec,
             plan,
             edits.spec.in_place_possible(session.context()),
-            file.picks.iter().any(|p| p.failure.is_none())
-                || file.detecting_crop()
-                || file.trying_lines(),
+            waiting,
             file.line_refusals(),
             focus,
         ),
@@ -183,14 +186,14 @@ fn probing<'a>(busy: bool) -> Element<'a, Message> {
 }
 
 /// The pane of a file without a job: the output, the changes, the plan and
-/// Apply. Apply waits while `probing` holds. `line_refusals` are the lines
+/// Apply. Apply waits while `waiting` holds. `line_refusals` are the lines
 /// of parameters their encoders refused. They keep the job from running as
 /// the plan's errors do
 fn preview<'a>(
     spec: &'a RemuxSpec,
     plan: &'a Plan,
     can_in_place: bool,
-    probing: bool,
+    waiting: bool,
     line_refusals: Vec<String>,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -201,7 +204,7 @@ fn preview<'a>(
     ]
     .spacing(18);
 
-    let ready = plan.errors.is_empty() && line_refusals.is_empty() && !probing;
+    let ready = plan.errors.is_empty() && line_refusals.is_empty() && !waiting;
     let blocked_by: Vec<String> = (plan.errors.iter().map(SpecError::to_string))
         .chain(line_refusals)
         .collect();
@@ -279,12 +282,14 @@ fn queued_on(spec: &RemuxSpec, tools: &Tools) -> Vec<String> {
         .collect()
 }
 
-/// The last run's report. `session` is the file's, as it is edited now
+/// The last run's report, until the first edit or its `×`. `session` is the
+/// file's, as it is now. Retry waits while `waiting` holds
 fn finished<'a>(
     session: &'a Session,
     run: &'a Run,
     result: Result<&'a JobReport, &'a Error>,
     took: Duration,
+    waiting: bool,
     palette: &Theme,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -352,8 +357,11 @@ fn finished<'a>(
         }
     }
 
-    let result_section =
-        column![heading("RESULT".to_owned()), headline, facts_grid(facts)].spacing(SECTION_GAP);
+    let close = widgets::close().on_press(Message::CloseReport);
+    let result_heading = heading("RESULT".to_owned())
+        .push(space().width(Fill))
+        .push(focus.control(Area::Right, CLOSE_REPORT, close));
+    let result_section = column![result_heading, headline, facts_grid(facts)].spacing(SECTION_GAP);
     let steps_section =
         column![heading("STEPS".to_owned()), finished_steps(run, result)].spacing(SECTION_GAP);
 
@@ -388,23 +396,14 @@ fn finished<'a>(
     let open_folder = widgets::action("Open folder")
         .on_press(Message::OpenFolder)
         .style(theme::button::secondary);
-    let mut secondary = row![focus.control(Area::Right, OPEN_FOLDER, open_folder)].spacing(6);
+    let mut actions = row![focus.control(Area::Right, OPEN_FOLDER, open_folder)].spacing(6);
     if retry {
-        let ready = plan.errors.is_empty();
+        let ready = plan.errors.is_empty() && !waiting;
         let retry = widgets::action("Retry")
             .on_press_maybe(ready.then_some(Message::Remux))
             .style(theme::button::secondary);
-        secondary = secondary.push(focus.control_if(ready, Area::Right, RETRY, retry));
+        actions = actions.push(focus.control_if(ready, Area::Right, RETRY, retry));
     }
-
-    let edit_as_new = widgets::action("Edit as new job")
-        .on_press(Message::EditAsNew)
-        .style(theme::button::primary);
-    let actions = column![
-        secondary,
-        focus.control(Area::Right, EDIT_AS_NEW, edit_as_new),
-    ]
-    .spacing(6);
 
     let mut pane = column![
         output_section(&run.spec, false, false, focus),

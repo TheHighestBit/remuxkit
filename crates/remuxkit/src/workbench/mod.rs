@@ -521,7 +521,12 @@ pub fn view<'a>(
         Probe::Ready(session) => {
             let context = session.context();
             let (sources, edits, plan) = (&context.sources, session.edits(), session.plan());
-            let locked = file.job.is_some();
+            let held = match &file.job {
+                Some(JobState::Queued(_)) => Some("Job queued. Remove it from the queue to edit."),
+                Some(JobState::Running { .. }) => Some("Job running."),
+                Some(JobState::Done { .. } | JobState::Failed { .. }) | None => None,
+            };
+            let locked = held.is_some();
             let header = column![
                 header(file, &sources[0], &edits.spec, locked, focus),
                 output_map(sources, edits, &plan.estimate, state, locked),
@@ -542,14 +547,7 @@ pub fn view<'a>(
 
             // while a job holds the file, its tracks show through the cover
             // and only scroll
-            if let Some(job) = &file.job {
-                let line = match job {
-                    JobState::Queued(_) => "Job queued. Remove it from the queue to edit.",
-                    JobState::Running { .. } => "Job running.",
-                    JobState::Done { .. } => "Job finished. Edit as a new job.",
-                    JobState::Failed { .. } => "Job failed. Edit as a new job.",
-                };
-
+            if let Some(line) = held {
                 let table = widgets::cover(line, widgets::inert(table));
                 let table = focus.region(Area::Workbench, TABLE, false, table);
                 return column![header, table].into();
