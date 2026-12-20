@@ -1284,7 +1284,7 @@ async fn a_damaged_frame_of_a_converted_track_goes_out_as_the_source_has_it() {
     );
     assert_eq!(steps_announced(&events), [0], "one step");
     let warned = |event: &JobEvent| match event {
-        JobEvent::Warning(warning) => warning.starts_with("track 0: 1 frame whose NAL unit"),
+        JobEvent::Warning(warning) => warning.starts_with("track 0: 1 damaged frame"),
         _ => false,
     };
     assert_eq!(events.iter().filter(|e| warned(e)).count(), 1, "{events:?}");

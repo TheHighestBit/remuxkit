@@ -7,8 +7,8 @@ Changes:
   extract audio #1 · in.en.eac3 · 1.0 GiB
 
 Warnings:
-  ! audio #1 carries Dolby Atmos: encoding it to eac3 drops the objects
-  ! audio #1 has 8 channels: encoding it to eac3 downmixes it to 6
+  ! audio #1: loses its Dolby Atmos
+  ! audio #1: downmixed from 8 channels to 6 (encoder limit)
 
 Steps:
   1. encode

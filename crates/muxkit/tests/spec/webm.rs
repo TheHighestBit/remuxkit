@@ -320,7 +320,7 @@ fn a_webm_files_ticks_are_milliseconds() {
     };
     assert!(asked(1_000_000).is_ok());
     let refused = asked(100_000).unwrap_err().to_string();
-    assert!(refused.contains("milliseconds"), "{refused}");
+    assert!(refused.contains("TimestampScale of 1 ms"), "{refused}");
 }
 
 /// "All absolute (block + cluster) timecodes MUST be monotonically
@@ -343,7 +343,7 @@ fn a_webm_files_blocks_never_go_back() {
         "{refused:?}"
     );
     let refused = refused.to_string();
-    assert!(refused.contains("never go back"), "{refused}");
+    assert!(refused.contains("which WebM does not allow"), "{refused}");
 
     // 40.4 ms and 40.3 ms are both written at 40
     let after = |micros: u64, frame: &'static [u8]| {

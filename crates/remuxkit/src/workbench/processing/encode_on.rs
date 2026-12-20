@@ -102,7 +102,7 @@ pub(super) fn encode_on_picker<'a>(
 
     super::labelled_above(
         "Encode on",
-        "a GPU encodes many times faster · it needs more bytes for the same picture",
+        "GPU is much faster, CPU makes smaller files at the same quality",
         list,
     )
 }

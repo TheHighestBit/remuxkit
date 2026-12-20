@@ -4,13 +4,13 @@ use crate::spec::{EncoderParameters, Parameter, VideoCodec, VideoEncoder};
 /// Why a line of parameters does not read
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LineProblem {
-    #[error("a quote is never closed")]
+    #[error("unclosed quote")]
     OpenQuote,
-    #[error("\"{0}\" needs a value after it")]
+    #[error("\"{0}\" needs a value")]
     NoValue(String),
-    #[error("\"{0}\" is an option of another stream than the video")]
+    #[error("\"{0}\" is not a video option")]
     OtherStream(String),
-    #[error("\"{0}\" names no parameter")]
+    #[error("\"{0}\" has no parameter name")]
     NoName(String),
     /// Between two `/` of a stream's recorded settings
     #[error("\"{0}\" is more than one setting between two \"/\"")]

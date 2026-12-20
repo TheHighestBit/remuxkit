@@ -112,14 +112,14 @@ fn an_encodes_read_fails_at_a_stream_that_does_not_fit_the_plan() {
 
     assert_eq!(
         message(vec![Returned::Packet(1, packet_at(0, b"a"))]),
-        "the encode of audio #1 wrote a packet of its track 1 ahead of the track's entry"
+        "the encode of audio #1 wrote a packet of its track 1 before the track's entry"
     );
     assert_eq!(
         message(vec![
             Returned::Entries(vec![opus_entry(1), opus_entry(2)]),
             Returned::Packet(2, packet_at(0, b"a")),
         ]),
-        "the encode of audio #1 wrote a packet of its track 2, which the output does not take"
+        "the encode of audio #1 wrote a packet of an unexpected track 2"
     );
     assert_eq!(
         message(vec![Returned::Entries(vec![opus_entry(2)])]),

@@ -44,7 +44,7 @@ pub(crate) async fn run(
         let format = probe.container.format.as_deref().unwrap_or_default();
         anyhow::ensure!(
             format != "image2" && !format.ends_with("_pipe"),
-            "--add: `{}` is a picture; --cover or --attach stores it as an attachment",
+            "--add: `{}` is a picture, use --cover or --attach",
             extra.display()
         );
         probes.push(probe);
@@ -60,7 +60,7 @@ pub(crate) async fn run(
         .filter(|ext| !ext.is_empty());
     if let Some(ext) = named.filter(|ext| !matroska.contains(&ext.as_str())) {
         let th = Theme::detect();
-        let line = format!("! the output is a Matroska file, though `.{ext}` names another format");
+        let line = format!("! the output is Matroska, not `.{ext}`");
         anstream::println!("{}", th.paint(WARN, line));
     }
 
@@ -167,7 +167,7 @@ pub(super) fn render_plan(
 
     let leaves_out = (plan.warnings.iter()).any(|w| matches!(w, Warning::Mp4TrackLeftOut { .. }));
     if plan.changes.is_empty() && leaves_out {
-        out.push_str("No changes but the tracks left out.\n");
+        out.push_str("No changes except the tracks left out.\n");
     } else if plan.changes.is_empty() {
         out.push_str("No changes: the output would match the source.\n");
     } else {
@@ -236,9 +236,9 @@ fn hint(spec: &RemuxSpec, errors: &[SpecError]) -> Option<&'static str> {
         |e: &SpecError| matches!(e, SpecError::OutputExists | SpecError::ExtractExists { .. });
 
     if errors.contains(&SpecError::InPlaceNothingToDo) && !spec.extracts.is_empty() {
-        Some("the extractions alone are the `extract` command")
+        Some("use the `extract` command for extractions alone")
     } else if errors.iter().any(exists) {
-        Some("--overwrite replaces what exists")
+        Some("use --overwrite to replace existing files")
     } else {
         None
     }
@@ -261,11 +261,11 @@ fn listed_chapters(opts: &RemuxOpts, input: &MediaInfo) -> anyhow::Result<Option
             let secs = input.container.duration_secs;
             let length = secs.and_then(|secs| Duration::try_from_secs_f64(secs).ok());
             let Some((secs, length)) = secs.zip(length) else {
-                anyhow::bail!("--generate-chapters: the input does not say how long it is");
+                anyhow::bail!("--generate-chapters: the input has no duration");
             };
             let Some(marks) = marks_every(minutes, length) else {
                 anyhow::bail!(
-                    "--generate-chapters: the input says it is {} long, which makes more than \
+                    "--generate-chapters: the input is {} long, which makes more than \
                      {MOST_MARKS} chapters",
                     format_duration(secs)
                 );
@@ -285,8 +285,7 @@ fn listed_chapters(opts: &RemuxOpts, input: &MediaInfo) -> anyhow::Result<Option
         (None, chapters) => match chapters.rows() {
             Some(rows) => rows,
             None => anyhow::bail!(
-                "--chapter-names: the input's chapters are more than a list of times and names, \
-                 and such chapters are kept or dropped whole"
+                "--chapter-names: the input's chapters can only be kept or dropped as a whole"
             ),
         },
     };
@@ -339,7 +338,7 @@ fn build_spec(
         for track in keep {
             anyhow::ensure!(
                 track.source < probes.len(),
-                "--keep: track {track}: there is no --add file {}",
+                "--keep: track {track}: no added file {}",
                 TrackRef::source_label(track.source)
             );
         }
@@ -363,7 +362,7 @@ fn build_spec(
             .find(|t| spec.track(**t).is_some_and(|t| t.kind == kind));
         if let Some(earlier) = earlier {
             anyhow::bail!(
-                "--default: tracks {earlier} and {track} are both {kind}; a class has one default"
+                "--default: only one {kind} track can be the default, got {earlier} and {track}"
             );
         }
 
@@ -429,7 +428,7 @@ fn build_spec(
     for id in &opts.drop_attachments {
         anyhow::ensure!(
             probes[0].attachments.iter().any(|a| a.id == *id),
-            "--drop-attachment: attachment {id} does not exist in the input"
+            "--drop-attachment: attachment {id} does not exist"
         );
 
         spec.attachments
@@ -450,7 +449,7 @@ fn build_spec(
             !spec
                 .attached_files()
                 .any(|(p, n)| cover_slot(&attachment_name(p, n)) == slot),
-            "--cover: `{}` would be a second {name}; one cover per orientation",
+            "--cover: `{}` would be a second {name}, only one per orientation",
             path.display()
         );
         let kept_cover = probes[0].attachments.iter().find(|a| {
@@ -459,11 +458,9 @@ fn build_spec(
         });
         if let Some(a) = kept_cover {
             anyhow::bail!(
-                "--cover: the input keeps its own cover as attachment {} `{}`; --drop-attachment {} makes way for `{}`",
-                a.id,
+                "--cover: the input already has a cover (`{}`), drop it with --drop-attachment {}",
                 a.filename.as_deref().unwrap_or_default(),
-                a.id,
-                path.display()
+                a.id
             );
         }
 
@@ -502,7 +499,7 @@ fn added_files(input: &Path, add: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     for path in add {
         anyhow::ensure!(
             !same_path(input, path),
-            "--add: `{}` is the input; its tracks are already kept",
+            "--add: `{}` is the input",
             path.display()
         );
     }
@@ -534,7 +531,7 @@ fn kept<'a>(
         let probe = probes.get(track.source);
         anyhow::ensure!(
             probe.is_some(),
-            "{cli_option}: track {track}: there is no --add file {letter}"
+            "{cli_option}: track {track}: no added file {letter}"
         );
         anyhow::ensure!(
             track.is_derived() || probe.and_then(|p| p.track(track.id)).is_some(),
@@ -543,7 +540,7 @@ fn kept<'a>(
     }
 
     spec.track_mut(track)
-        .with_context(|| format!("{cli_option}: track {track} is not among the kept tracks"))
+        .with_context(|| format!("{cli_option}: track {track} is not kept"))
 }
 
 /// Run the plan with a bar per step, then print the report
@@ -636,7 +633,7 @@ async fn execute(
 
                 if steps.verifying() {
                     status.finish_and_clear();
-                    anstream::println!("The {noun} itself is complete; only verification was skipped.");
+                    anstream::println!("The {noun} is complete, only verification was skipped.");
                     anyhow::bail!("interrupted while verifying the {what}");
                 }
 
@@ -648,7 +645,7 @@ async fn execute(
                 let line = if killable {
                     "cancelling…"
                 } else {
-                    "cancelling; a started edit still finishes…"
+                    "cancelling, a started edit still finishes…"
                 };
                 step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
             }
@@ -693,7 +690,7 @@ async fn execute(
             anstream::println!();
             anstream::println!(
                 "{}",
-                th.paint(WARN, format!("! the {what} {diverge} from the spec:"))
+                th.paint(WARN, format!("! the {what} {diverge} from the plan:"))
             );
             for d in divergences {
                 anstream::println!("{}", th.paint(WARN, format!("  ! {d}")));
@@ -1133,7 +1130,7 @@ mod tests {
         opts.cover = vec![png_file(&dir, "a.png", 600, 900)];
         let err = lantern_spec(&opts).unwrap_err();
         assert!(
-            err.to_string().contains("--drop-attachment 1 makes way"),
+            err.to_string().contains("drop it with --drop-attachment 1"),
             "got: {err}"
         );
 
@@ -2052,9 +2049,7 @@ mod tests {
             stretch: Some("25/23.976".parse().unwrap()),
         });
         assert!(
-            rendered.contains(
-                "Cannot run:\n  ! track 1: audio can only be shifted; a stretch changes its timestamps but not the speed of its sound"
-            ),
+            rendered.contains("Cannot run:\n  ! track 1: audio can only be shifted, not stretched"),
             "got: {rendered}"
         );
     }
@@ -2079,9 +2074,7 @@ mod tests {
             &Theme::plain(),
         );
         assert!(
-            out.contains(
-                "Cannot run:\n  ! track 4: the sync is 0 ms with no stretch, so it moves nothing"
-            ),
+            out.contains("Cannot run:\n  ! track 4: the sync changes nothing"),
             "got: {out}"
         );
     }
@@ -2106,7 +2099,7 @@ mod tests {
 
         assert_eq!(
             error(vec![(input(0), shift(250))], None),
-            "--sync: track 0 is video; only audio and subtitle tracks are synced"
+            "--sync: track 0 is video, only audio and subtitles can be synced"
         );
         assert_eq!(
             error(vec![(input(99), shift(250))], None),
@@ -2125,7 +2118,7 @@ mod tests {
                 vec![(input(5), shift(250))],
                 Some([0, 1, 4].map(input).to_vec())
             ),
-            "--sync: track 5 is not among the kept tracks"
+            "--sync: track 5 is not kept"
         );
     }
 
@@ -2510,17 +2503,15 @@ mod tests {
         opts.encode.encode = vec![(video, Encode::Video(hevc_of_a_line()))];
         assert_eq!(
             refusal(&opts),
-            "--encode: track 0 has no quality. A video track takes ID:hevc,QUALITY or \
-             ID:hevc,QUALITY,PRESET, or its encoder's parameters with --encoder-params or \
-             --encoder-set"
+            "--encode: track 0 has no quality, expected ID:hevc,QUALITY[,PRESET], \
+             --encoder-params or --encoder-set"
         );
 
         opts.encode.encoder_params = line("--crf 17");
         opts.encode.parallelism = vec![(video, 3)];
         assert_eq!(
             refusal(&opts),
-            "--parallelism: track 0 has --encoder-params, whose line holds every parameter of \
-             the encoder"
+            "--parallelism: track 0 also has --encoder-params, use only one"
         );
         opts.encode.parallelism.clear();
 
@@ -2528,13 +2519,10 @@ mod tests {
         opts.encode.encoder_params = line("--preset slow --crf");
         assert_eq!(
             refusal(&opts),
-            "--encoder-params: track 0: \"crf\" needs a value after it"
+            "--encoder-params: track 0: \"crf\" needs a value"
         );
         opts.encode.encoder_params = line("--crf 17 --zones '0,9,q=30 --no-sao");
-        assert_eq!(
-            refusal(&opts),
-            "--encoder-params: track 0: a quote is never closed"
-        );
+        assert_eq!(refusal(&opts), "--encoder-params: track 0: unclosed quote");
 
         opts.encode.encoder_params = [line("--crf 17"), line("--crf 18")].concat();
         assert_eq!(refusal(&opts), "--encoder-params: track 0 is listed twice");
@@ -2549,8 +2537,7 @@ mod tests {
         opts.encode.encoder_params = line("--crf 17");
         assert_eq!(
             refusal(&opts),
-            "--encoder-params: track 0 has a quality in its --encode. The line holds the quality \
-             and the preset, so the --encode names the codec alone: --encode 0:hevc"
+            "--encoder-params: track 0 already has a quality, use --encode 0:hevc"
         );
 
         opts.encode.encode.clear();
@@ -2589,11 +2576,17 @@ mod tests {
         };
 
         opts.encode.encoder_params = vec![(video, "-qp_i 20".to_owned())];
-        assert_eq!(errors_of(&opts), ["track 0: AMF does not encode AV1 here"]);
+        assert_eq!(
+            errors_of(&opts),
+            ["track 0 cannot be encoded: AV1 with AMF is not supported here"]
+        );
 
         opts.encode.encoder_params.clear();
         opts.encode.encoder_set = vec![(video, "film".to_owned())];
-        assert_eq!(errors_of(&opts), ["track 0: AMF does not encode AV1 here"]);
+        assert_eq!(
+            errors_of(&opts),
+            ["track 0 cannot be encoded: AV1 with AMF is not supported here"]
+        );
     }
 
     /// The sets `film` and `anime` of x265, and the set `film` of NVENC's
@@ -2672,8 +2665,7 @@ mod tests {
         opts.encode.encoder_set = named("grain");
         assert_eq!(
             refusal(&opts),
-            "--encoder-set: track 0: x265 has no saved set \"grain\". Its sets are \"film\", \
-             \"anime\""
+            "--encoder-set: track 0: x265 has no saved set \"grain\", only \"film\", \"anime\""
         );
 
         // a set of another encoder is no set of the track's
@@ -2688,16 +2680,14 @@ mod tests {
         opts.encode.encoder_params = named("--crf 17");
         assert_eq!(
             refusal(&opts),
-            "--encoder-set: track 0 has --encoder-params too. A track takes its parameters from \
-             one of the two"
+            "--encoder-set: track 0 also has --encoder-params, use only one"
         );
         opts.encode.encoder_params.clear();
 
         opts.encode.parallelism = vec![(video, 3)];
         assert_eq!(
             refusal(&opts),
-            "--parallelism: track 0 has --encoder-set, whose set holds every parameter of the \
-             encoder"
+            "--parallelism: track 0 also has --encoder-set, use only one"
         );
         opts.encode.parallelism.clear();
 
@@ -2708,8 +2698,7 @@ mod tests {
         opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
         assert_eq!(
             refusal(&opts),
-            "--encoder-set: track 0 has a quality in its --encode. The set holds the quality and \
-             the preset, so the --encode names the codec alone: --encode 0:hevc"
+            "--encoder-set: track 0 already has a quality, use --encode 0:hevc"
         );
 
         opts.encode.encode.clear();
@@ -2727,7 +2716,7 @@ mod tests {
         let refused = detect_crops(&dev_tools(), &[], &[], &mut opts.encode).await;
         let refused = refused.unwrap_err().to_string();
         assert!(
-            refused.starts_with("--encode: track 0 has no quality."),
+            refused.starts_with("--encode: track 0 has no quality,"),
             "{refused}"
         );
     }
@@ -2755,7 +2744,7 @@ mod tests {
         );
         let (_, cannot_run) = rendered.split_once("\nCannot run:\n").expect(&rendered);
         assert!(
-            cannot_run.contains(" has no parameter \"aq-mod\"; the nearest is \"aq-mode\"\n"),
+            cannot_run.contains(" has no parameter \"aq-mod\", the nearest is \"aq-mode\"\n"),
             "{rendered}"
         );
     }
@@ -3115,7 +3104,7 @@ mod tests {
         opts.encode.encode = vec![(unknown, encode(AudioCodec::Ac3, Some(640)))];
         assert_eq!(
             error(&opts),
-            "--encode: track 99.1 is derived from track 99, which does not exist"
+            "--encode: track 99.1 is a copy of track 99, which does not exist"
         );
 
         // with its encode, the other CLI options find it
@@ -3164,7 +3153,7 @@ mod tests {
             &Theme::plain(),
         );
         assert!(
-            out.contains("Cannot run:\n  ! track 2: AC-3 is not written at 700 kbps"),
+            out.contains("Cannot run:\n  ! track 2: AC-3 cannot be encoded at 700 kbps"),
             "got: {out}"
         );
     }
@@ -3214,7 +3203,7 @@ mod tests {
         );
         assert!(
             out.contains(
-                "! no changes to apply in place\n  the extractions alone are the `extract` command"
+                "! no changes to apply in place\n  use the `extract` command for extractions alone"
             ),
             "got: {out}"
         );
@@ -3448,10 +3437,13 @@ mod tests {
             &Theme::plain(),
         );
         assert!(
-            rendered.contains("No changes but the tracks left out."),
+            rendered.contains("No changes except the tracks left out."),
             "{rendered}"
         );
         assert!(!rendered.contains("would match the source"), "{rendered}");
-        assert!(rendered.contains("is left out"), "{rendered}");
+        assert!(
+            rendered.contains("left out, unsupported format"),
+            "{rendered}"
+        );
     }
 }

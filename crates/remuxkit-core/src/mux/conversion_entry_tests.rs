@@ -220,7 +220,8 @@ fn a_laced_block_of_a_converted_hevc_track_fails_by_name() {
         let holds = conversion.rpu_in.is_some();
         match run_converting(&job, &converted_at(0, conversion)) {
             Err(MuxError::Failed(reason)) => {
-                assert!(reason.contains("track 0 has a laced block"), "{reason}");
+                let says = "track 0 has a block with several frames";
+                assert!(reason.contains(says), "{reason}");
             }
             other => panic!("holding frames: {holds}: {other:?}"),
         }

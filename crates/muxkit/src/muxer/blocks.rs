@@ -246,7 +246,7 @@ fn lacing_of(frames: &Frames) -> Result<(Lacing, usize), Error> {
     }
     if count == 0 || count > MOST_LACED_FRAMES {
         return Err(Error::Format(format!(
-            "a lace of {count} frames, where a lace holds 1 to {MOST_LACED_FRAMES}"
+            "a lace of {count} frames, not 1 to {MOST_LACED_FRAMES}"
         )));
     }
 

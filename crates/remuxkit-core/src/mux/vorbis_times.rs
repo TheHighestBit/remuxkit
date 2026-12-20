@@ -36,7 +36,7 @@ impl VorbisTimes {
     pub(super) fn count(&mut self, packet: &[u8], counted: u64) -> Result<u64, String> {
         let Some(block) = self.headers.block_size(packet) else {
             return Err(format!(
-                "the block size of a Vorbis packet does not read, after {counted} samples"
+                "the block size of a Vorbis packet cannot be read, after {counted} samples"
             ));
         };
 

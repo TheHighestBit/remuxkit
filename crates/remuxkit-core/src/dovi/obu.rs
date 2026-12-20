@@ -84,7 +84,7 @@ impl<'a> Av1c<'a> {
             config_obus @ ..,
         ] = av1c
         else {
-            return Err("the codec private data is no av1C".to_owned());
+            return Err("the codec private data is not an av1C".to_owned());
         };
         let tier = match fields & AV1C_TIER {
             0 => Tier::Main,
@@ -272,7 +272,7 @@ impl SequenceHeader {
     /// the frames alone. No encoder of remuxkit's writes either
     pub(crate) fn in_encoded_av1c(av1c: &[u8]) -> Result<SequenceHeader, String> {
         if Av1c::read(av1c)?.holds_dynamic_metadata()? {
-            let held = "the encode's av1C holds a Dolby Vision RPU or HDR10+ metadata";
+            let held = "the encode's av1C has a Dolby Vision RPU or HDR10+ metadata";
             return Err(held.to_owned());
         }
 

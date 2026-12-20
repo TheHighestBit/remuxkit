@@ -98,13 +98,13 @@ pub enum JobError {
 
     /// `Tools::decode_on` names a GPU that does not decode a step's sources
     /// here. The job checks it before its first step
-    #[error("the GPU to decode on: {reason}")]
+    #[error("cannot decode on the GPU: {reason}")]
     DecodeGpu { reason: String },
 
     /// The step's GPU encoder opened on no GPU here, or not on the GPU
     /// `Tools::encode_gpus` names for it. `reason` holds the error of each
     /// GPU tried
-    #[error("the GPU to encode on: {reason}")]
+    #[error("cannot encode on the GPU: {reason}")]
     EncodeGpu { reason: String },
 
     /// The trial of an encode's parameters was refused. The job runs it
@@ -127,7 +127,7 @@ pub enum JobError {
     #[error("the measurement could not read or write a file")]
     MeasureIo(#[source] std::io::Error),
 
-    #[error("failed to read the tool's output")]
+    #[error("the tool's output cannot be read")]
     Io(#[from] std::io::Error),
 
     #[error("could not create the folder `{}`", path.display())]
@@ -138,7 +138,7 @@ pub enum JobError {
     },
 
     #[error(
-        "`{}` exists: another run is writing it, or a stopped run left it. Delete it once no run is",
+        "found leftover `{}`: please delete it if no other job is using it",
         path.display()
     )]
     StagingTaken { path: PathBuf },
@@ -253,7 +253,7 @@ impl RunningJob {
 
         done.await.unwrap_or_else(|_| {
             Err(Error::Job(JobError::Io(std::io::Error::other(
-                "the job driver vanished",
+                "the job stopped unexpectedly",
             ))))
         })
     }

@@ -1336,7 +1336,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 ExtractRef::Rpu(track),
                 carries_rpu(probed, video, &probe.container, into_webm),
                 Message::ExtractRpu(track),
-                "also write the RPUs the output carries to an RPU file",
+                "also writes the output's RPUs to a file",
             );
             dolby_vision::view(track, facts, intents, files, pill, fel_default, focus)
         }
@@ -1363,7 +1363,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 ExtractRef::Hdr10Plus(track),
                 facts.carried,
                 Message::ExtractHdr10Plus(track),
-                "also write the HDR10+ the output carries to an HDR10+ JSON",
+                "also writes the output's HDR10+ to a JSON file",
             );
             hdr10plus::view(track, facts, intents, files, pill, focus)
         }

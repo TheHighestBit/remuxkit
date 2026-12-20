@@ -402,7 +402,7 @@ fn a_field_that_a_bare_stream_ends_with_is_left_out_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let job = job_of_stream(dir.path(), &stream);
 
-    let warning = "track 0: the stream ends with one field of a frame, which is left out";
+    let warning = "track 0: a lone field at the end is left out";
     assert_eq!(run(&job).unwrap(), [warning]);
 
     let (entry, blocks) = written(&job);
@@ -546,8 +546,7 @@ fn the_frames_that_wait_behind_an_i_or_p_frame_are_held_to_the_jobs_most() {
 
     job.most_held_bytes -= 1;
     let failed = run(&job).unwrap_err().to_string();
-    let behind = run_bytes - frames[0].len();
-    let says = format!("{behind} bytes of frames wait behind the frame of packet 2 of ffmpeg's");
+    let says = format!("more than {} bytes of frames wait", job.most_held_bytes);
     assert!(failed.contains(&says), "{failed}");
 }
 

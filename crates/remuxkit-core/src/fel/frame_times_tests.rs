@@ -175,7 +175,7 @@ fn each_line_that_no_times_file_holds_fails_with_its_number() {
     let message = read_text(dir.path(), &after_header(&["0", "x"]));
     assert_eq!(
         message.unwrap_err().to_string(),
-        "line 3 of the times file holds no time"
+        "line 3 of the times file has no time"
     );
 }
 

@@ -485,7 +485,7 @@ pub fn view<'a>(
         return widgets::nothing_here(
             theme::icon::FILM,
             "No file open",
-            Some("Drop video files anywhere on the window, or use the card on the left"),
+            Some("Drop video files on the window or click the card on the left"),
         );
     };
 
@@ -544,11 +544,10 @@ pub fn view<'a>(
             // and only scroll
             if let Some(job) = &file.job {
                 let line = match job {
-                    JobState::Queued(_) => "Tracks are locked while the job is queued",
-                    JobState::Running { .. } => "Tracks are locked while the job is running",
-                    JobState::Done { .. } | JobState::Failed { .. } => {
-                        "Tracks are locked. Edit as a new job to unlock them."
-                    }
+                    JobState::Queued(_) => "Job queued. Remove it from the queue to edit.",
+                    JobState::Running { .. } => "Job running.",
+                    JobState::Done { .. } => "Job finished. Edit as a new job.",
+                    JobState::Failed { .. } => "Job failed. Edit as a new job.",
                 };
 
                 let table = widgets::cover(line, widgets::inert(table));

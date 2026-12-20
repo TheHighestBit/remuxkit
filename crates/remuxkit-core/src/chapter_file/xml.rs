@@ -323,7 +323,7 @@ fn refuse_deep_nesting(text: &str) -> Result<(), ChapterFileError> {
         };
 
         if tag.starts_with("<!") && declares {
-            let reason = "its DOCTYPE declares entities or elements, and those are not read";
+            let reason = "entities and elements in a DOCTYPE are not supported";
 
             return Err(ChapterFileError::Xml(reason.to_owned()));
         }

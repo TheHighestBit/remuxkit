@@ -616,7 +616,7 @@ fn a_file_whose_frames_change_length_fails() {
     match run(&job) {
         Err(MuxError::Failed(reason)) => {
             assert!(
-                reason.contains("frames do not follow its frame length"),
+                reason.contains("the source's frames are not 1536 samples"),
                 "{reason}"
             );
         }

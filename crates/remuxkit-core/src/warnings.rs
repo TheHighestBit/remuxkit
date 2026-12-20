@@ -21,7 +21,7 @@ use crate::spec::{
     RemuxSpec, RpuSource, SpecError, TrackRef, TrackSelection, VideoCodec, VideoIntents,
     attachment_name, bakes_fel, carries_hdr10plus, carries_rpu, container_refuses_encode,
     encode_carries_dynamic_metadata, fel_expands_brightness, has_dolby_vision, has_hdr10plus,
-    ipt_picture, mp4_carry_refusal, unread_hdr10plus_version,
+    ipt_picture, unread_hdr10plus_version,
 };
 use crate::time_rounding::nearest_signed_millis;
 
@@ -68,7 +68,6 @@ pub enum Warning {
     SpatialLost {
         track: TrackRef,
         spatial: SpatialAudio,
-        to: AudioCodec,
     },
     /// An audio track with more channels than the encoder writes, which
     /// the encode mixes down to fit
@@ -79,11 +78,7 @@ pub enum Warning {
     },
     /// An AC-3 or E-AC-3 track that tells a receiver to play it quieter,
     /// encoded to a codec that cannot carry that information
-    DialnormLost {
-        track: TrackRef,
-        dialnorm: i8,
-        to: AudioCodec,
-    },
+    DialnormLost { track: TrackRef, dialnorm: i8 },
     /// A video track whose Dolby Vision or HDR10+ the output leaves out.
     /// An encode may not carry them across. A WebM file holds no Dolby
     /// Vision record
@@ -100,9 +95,8 @@ pub enum Warning {
     /// brighter than the base layer
     BrighterFelDropped { track: TrackRef },
     /// A P5 or P10.0 track written without its Dolby Vision. Its picture is
-    /// IPT, which shows in wrong colours without it. `picture` is the
-    /// track's profile
-    IptPictureLosesDolbyVision { track: TrackRef, picture: DvProfile },
+    /// IPT, which shows in wrong colours without it
+    IptPictureLosesDolbyVision { track: TrackRef },
     /// A kept track of a Matroska file whose frames are stored under an
     /// encoding remuxkit's reader does not undo, in a file its muxer
     /// writes. The output holds the track as it is stored, where every
@@ -159,12 +153,11 @@ pub enum Warning {
 /// Why an encode leaves a track's dynamic HDR metadata behind
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataLossCause {
-    /// The pass reads the metadata only out of an HEVC or AV1 track of a
-    /// Matroska or an MP4 file
-    UnreadSource,
-    /// remuxkit's MP4 reader does not serve the track for the carry. The
-    /// refusal says why
-    Mp4CarryRefused(Mp4Refusal),
+    /// The pass does not carry the metadata across the encode. It reads it
+    /// only out of an HEVC or AV1 track of a Matroska file, or of an MP4
+    /// file that remuxkit's MP4 reader serves for the carry. It finds
+    /// HDR10+ at application version 1 alone
+    NotCarried,
     /// The output is a WebM file, which holds no Dolby Vision record. An
     /// encode leaves the track's own RPUs out of it too
     Webm,
@@ -172,9 +165,6 @@ pub enum MetadataLossCause {
     /// it. The encode is carried once, so its extraction leaves the track's
     /// own RPUs out too
     WebmAndItsExtraction,
-    /// The track's HDR10+ is at this application version. The pass finds
-    /// version 1 alone
-    Hdr10PlusVersion(u8),
 }
 
 /// The dynamic HDR metadata a video track has
@@ -273,47 +263,42 @@ impl Warning {
                 format_duration(*secs),
                 format_duration(*input_secs)
             ),
-            Warning::NoDefaultAudio => {
-                "no kept track is the default, so a player picks one by its own rule".to_owned()
-            }
+            Warning::NoDefaultAudio => "no default track".to_owned(),
             Warning::KeptEncoded { encoding, .. } => {
-                format!("{encoding}, which remuxkit does not undo: the output holds it as it is stored")
+                let encoding = encoding.strip_prefix("is ").unwrap_or(encoding);
+                format!("{encoding}, copied as it is")
             }
             Warning::CoverNaming { .. } => {
-                "not named cover.* or cover_land.*: players will not show it as cover art"
+                "players only show cover.jpg, cover.png, cover_land.jpg and cover_land.png"
                     .to_owned()
             }
-            Warning::NameClash { .. } => {
-                "attached again under this name: the output carries both, or one when the files are the same".to_owned()
-            }
+            Warning::NameClash { .. } => "another attachment has the same name".to_owned(),
             Warning::ChapterPastEnd { end_nanos, .. } => format!(
-                "starts after the input's end at {}",
+                "starts after the end of the input ({})",
                 format_chapter_time(*end_nanos)
             ),
             // both codecs in ffprobe's names
+            Warning::LossyAgain { from, to, .. } if from == to.probe_name() => {
+                format!("encoding a lossy codec {from} again")
+            }
             Warning::LossyAgain { from, to, .. } => format!(
-                "is already lossy {from}: encoding it to {} lowers its quality further",
+                "encoding a lossy codec {from} to another lossy codec {}",
                 to.probe_name()
             ),
-            Warning::SpatialLost { spatial, to, .. } => {
+            Warning::SpatialLost { spatial, .. } => {
                 let spatial = match spatial {
                     SpatialAudio::Atmos { .. } => "Dolby Atmos",
                     SpatialAudio::DtsX => "DTS:X",
                     SpatialAudio::None => "spatial audio",
                 };
-                format!(
-                    "carries {spatial}: encoding it to {} drops the objects",
-                    to.probe_name()
-                )
+                format!("loses its {spatial}")
             }
             Warning::Downmixed { channels, to, .. } => format!(
-                "has {channels} channels: encoding it to {} downmixes it to {}",
-                to.probe_name(),
+                "downmixed from {channels} channels to {} (encoder limit)",
                 to.max_channels()
             ),
-            Warning::DialnormLost { dialnorm, to, .. } => format!(
-                "has a dialnorm of {dialnorm} dB: encoding it to {} plays it {} dB louder on a receiver that applies dialnorm",
-                to.probe_name(),
+            Warning::DialnormLost { dialnorm, .. } => format!(
+                "may play {} dB louder (loses its dialnorm)",
                 i16::from(*dialnorm) + 31
             ),
             Warning::DynamicMetadataLost { lost, cause, .. } => {
@@ -324,55 +309,36 @@ impl Warning {
                     }
                     _ => names.concat(),
                 };
-                let them = if names.len() == 1 { "it" } else { "them" };
-                let webm = "a WebM file holds no Dolby Vision record";
-                let (beside, reason) = match cause {
-                    MetadataLossCause::UnreadSource => (
-                        "",
-                        format!(
-                            "an encode carries {them} only from an HEVC or AV1 track of a Matroska or an MP4 file"
-                        ),
-                    ),
-                    MetadataLossCause::Mp4CarryRefused(refusal) => {
-                        (" across the encode", refusal.to_string())
+                let webm = match cause {
+                    MetadataLossCause::NotCarried => "",
+                    MetadataLossCause::Webm => " (not supported in WebM)",
+                    MetadataLossCause::WebmAndItsExtraction => {
+                        ", also in its extraction (not supported in WebM)"
                     }
-                    MetadataLossCause::Webm => ("", webm.to_owned()),
-                    MetadataLossCause::WebmAndItsExtraction => (
-                        ", in its extraction too",
-                        format!("{webm}, and the two share one encode"),
-                    ),
-                    MetadataLossCause::Hdr10PlusVersion(version) => (
-                        "",
-                        format!("it is at application version {version}, and only version 1 is read"),
-                    ),
                 };
 
-                format!("loses its {list}{beside}: {reason}")
+                format!("loses its {list}{webm}")
             }
             Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. } => {
-                "writes HDR10+ into AV1 without a mastering display, which HDR10+ in AV1 asks for"
-                    .to_owned()
+                "has no mastering display, HDR10+ in AV1 should have one".to_owned()
             }
             Warning::BrighterFelDropped { .. } => {
                 "loses its FEL, which carries extra brightness information".to_owned()
             }
-            Warning::IptPictureLosesDolbyVision { picture, .. } => format!(
-                "loses its Dolby Vision: its {} picture is IPT, which shows in wrong colours without it",
-                crate::changes::profile(*picture)
-            ),
-            Warning::Mp4TrackLeftOut { reason, .. } => format!("{reason}, and is left out"),
+            Warning::IptPictureLosesDolbyVision { .. } => {
+                "loses its Dolby Vision, colours will be wrong".to_owned()
+            }
+            Warning::Mp4TrackLeftOut { reason, .. } => format!("left out, {reason}"),
             Warning::Mp4ExtractionRefused { refusal, .. } => {
                 format!("cannot be extracted: {refusal}")
             }
             Warning::Mp4ExtractionMovedByFfprobe { .. } => {
-                "is extracted with times moved by ffprobe's starts, which can differ from a remux's: remuxkit's MP4 reader does not time every track of the file".to_owned()
+                "the extracted times may differ from a remux's".to_owned()
             }
-            Warning::Mp4ExtractionDelayed { millis, .. } => format!(
-                "is extracted {millis} ms later than the output's tracks: its file starts at 0 to keep its first frames"
-            ),
-            Warning::TextReadAsWindows1252 { .. } => {
-                "is not UTF-8 text: read as Windows-1252".to_owned()
+            Warning::Mp4ExtractionDelayed { millis, .. } => {
+                format!("extracted {millis} ms later than the output's tracks")
             }
+            Warning::TextReadAsWindows1252 { .. } => "not UTF-8, read as Windows-1252".to_owned(),
             Warning::IrregularTextLine { line, .. } => line.to_string(),
         }
     }
@@ -387,11 +353,11 @@ impl fmt::Display for Warning {
             | Warning::Mp4ExtractionRefused { track, kind, .. }
             | Warning::Mp4ExtractionMovedByFfprobe { track, kind }
             | Warning::Mp4ExtractionDelayed { track, kind, .. } => {
-                write!(f, "{kind} #{track} {}", self.detail())
+                write!(f, "{kind} #{track}: {}", self.detail())
             }
             Warning::NoDefaultAudio => write!(f, "{}: {}", TrackKind::Audio, self.detail()),
             Warning::CoverNaming { id, filename } | Warning::NameClash { id, filename } => {
-                write!(f, "attachment #{id} · {filename} {}", self.detail())
+                write!(f, "attachment #{id} ({filename}): {}", self.detail())
             }
             Warning::ChapterPastEnd {
                 number,
@@ -399,27 +365,27 @@ impl fmt::Display for Warning {
                 ..
             } => {
                 let start = format_chapter_time(*start_nanos);
-                write!(f, "chapter {number} · {start} {}", self.detail())
+                write!(f, "chapter {number} ({start}): {}", self.detail())
             }
             Warning::LossyAgain { track, .. }
             | Warning::SpatialLost { track, .. }
             | Warning::Downmixed { track, .. }
             | Warning::DialnormLost { track, .. } => {
-                write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
+                write!(f, "{} #{track}: {}", TrackKind::Audio, self.detail())
             }
             Warning::DynamicMetadataLost { track, .. }
             | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
             | Warning::BrighterFelDropped { track }
             | Warning::IptPictureLosesDolbyVision { track, .. } => {
-                write!(f, "{} #{track} {}", TrackKind::Video, self.detail())
+                write!(f, "{} #{track}: {}", TrackKind::Video, self.detail())
             }
             Warning::TextReadAsWindows1252 { track } => {
-                write!(f, "{} #{track} {}", TrackKind::Subtitle, self.detail())
+                write!(f, "{} #{track}: {}", TrackKind::Subtitle, self.detail())
             }
             Warning::IrregularTextLine { track, file, .. } => {
                 write!(
                     f,
-                    "{} #{track} · {file} {}",
+                    "{} #{track} ({file}): {}",
                     TrackKind::Subtitle,
                     self.detail()
                 )
@@ -679,7 +645,6 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
             out.push(Warning::SpatialLost {
                 track: t.track,
                 spatial: audio.spatial.clone(),
-                to: encode.codec,
             });
         }
         if let (None, Some(_), Some(channels)) = (
@@ -701,7 +666,6 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
             out.push(Warning::DialnormLost {
                 track: t.track,
                 dialnorm,
-                to: encode.codec,
             });
         }
     }
@@ -712,9 +676,8 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 /// The Dolby Vision and the HDR10+ each video track the output keeps or
 /// encodes leaves behind. The pass carries them across an encode only from
 /// an HEVC or AV1 track of a Matroska file, or of an MP4 file that
-/// remuxkit's MP4 reader serves for the carry. The warning of an MP4 track
-/// names the reader's refusal. The track's HDR format and its first frame
-/// say what it has. A WebM file holds no Dolby Vision record, so an
+/// remuxkit's MP4 reader serves for the carry. The track's HDR format and
+/// its first frame say what it has. A WebM file holds no Dolby Vision record, so an
 /// encode leaves the track's own RPUs out of one,
 /// and out of the encode's extraction beside it. Validation refuses a copy
 /// with Dolby Vision into one. An encode carries the track's own HDR10+
@@ -742,8 +705,7 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
         }
 
         let profile = video.hdr.dolby_vision_profile();
-        let ipt_warned =
-            ipt_picture_losing_dolby_vision(spec, track, set, video, &probe.container).is_some();
+        let ipt_warned = ipt_picture_loses_dolby_vision(spec, track, set, video, &probe.container);
         let has = DynamicMetadata {
             dolby_vision: has_dolby_vision(video) && !ipt_warned,
             enhancement_layer: profile == Some(DvProfile::P7)
@@ -754,10 +716,6 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
             out.push(Warning::DynamicMetadataLost { track, lost, cause });
         };
         if !encode_carries_dynamic_metadata(video, set, &probe.container) {
-            let cause = match mp4_carry_refusal(video, set, &probe.container) {
-                Some(refusal) => MetadataLossCause::Mp4CarryRefused(refusal),
-                None => MetadataLossCause::UnreadSource,
-            };
             // a removal the set asks for is no loss
             let removes_rpus = (set.and_then(|set| set.dolby_vision.as_ref()))
                 .is_some_and(|dv| dv.target == DvTarget::Removed);
@@ -768,7 +726,7 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
                 hdr10plus: has.hdr10plus && !drops_hdr10plus,
             };
             if lost.dolby_vision || lost.hdr10plus {
-                warn(lost, cause);
+                warn(lost, MetadataLossCause::NotCarried);
             }
             continue;
         }
@@ -792,15 +750,13 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
         }
 
         let hdr10plus_intent = set.and_then(|set| set.hdr10plus.as_ref());
-        if hdr10plus_intent.is_none()
-            && let Some(version) = unread_hdr10plus_version(video)
-        {
+        if hdr10plus_intent.is_none() && unread_hdr10plus_version(video).is_some() {
             let hdr10plus = DynamicMetadata {
                 dolby_vision: false,
                 enhancement_layer: false,
                 ..has
             };
-            warn(hdr10plus, MetadataLossCause::Hdr10PlusVersion(version));
+            warn(hdr10plus, MetadataLossCause::NotCarried);
         }
     }
 
@@ -907,34 +863,31 @@ fn ipt_pictures_losing_dolby_vision(spec: &RemuxSpec, probes: &[MediaInfo]) -> V
             continue;
         };
         let set = spec.transform(track).and_then(Intents::video);
-        if let Some(picture) =
-            ipt_picture_losing_dolby_vision(spec, track, set, video, &probe.container)
-        {
-            out.push(Warning::IptPictureLosesDolbyVision { track, picture });
+        if ipt_picture_loses_dolby_vision(spec, track, set, video, &probe.container) {
+            out.push(Warning::IptPictureLosesDolbyVision { track });
         }
     }
 
     out
 }
 
-/// The profile of `video` when its picture is IPT and the spec writes its
-/// stream without its Dolby Vision. Such a picture shows in wrong colours.
+/// Whether the picture of `video` is IPT and the spec writes its stream
+/// without its Dolby Vision. Such a picture shows in wrong colours.
 /// `set` holds the track's intents. `container` is the file the track is
 /// in. A removal leaves the RPUs out. So does an encode that does not carry
 /// them. Validation refuses a copy with them into WebM. RPUs from a file
 /// replace the track's own, so the stream keeps RPUs. Validation refuses
 /// an encode of a file whose video takes none (neither Matroska nor MP4),
 /// which loses nothing
-fn ipt_picture_losing_dolby_vision(
+fn ipt_picture_loses_dolby_vision(
     spec: &RemuxSpec,
     track: TrackRef,
     set: Option<&VideoIntents>,
     video: &VideoTrack,
     container: &ContainerInfo,
-) -> Option<DvProfile> {
-    let picture = ipt_picture(video)?;
-    if container_refuses_encode(set, container) {
-        return None;
+) -> bool {
+    if ipt_picture(video).is_none() || container_refuses_encode(set, container) {
+        return false;
     }
 
     let into_webm = spec.keeps_in_webm(track);
@@ -943,7 +896,7 @@ fn ipt_picture_losing_dolby_vision(
     let carried = carries_rpu(video, set, container, into_webm);
     let lost = changes_rpus && !carried;
 
-    (lost && spec.writes_stream(track)).then_some(picture)
+    lost && spec.writes_stream(track)
 }
 
 /// The tracks the spec keeps or transforms, each once
@@ -1041,10 +994,7 @@ mod tests {
 
         assert_eq!(
             warned(&probe),
-            [
-                "subtitle #2 is compressed with bzlib, which remuxkit does not undo: the output \
-                 holds it as it is stored"
-            ]
+            ["subtitle #2: compressed with bzlib, copied as it is"]
         );
         let mut of_another_format = probe.clone();
         of_another_format.container.format = Some("mpegts".to_owned());
@@ -1096,7 +1046,7 @@ mod tests {
         );
         assert_eq!(
             found[0].to_string(),
-            "audio #A0 runs 1:55:00, the input 2:00:00"
+            "audio #A0: runs 1:55:00, the input 2:00:00"
         );
         assert_eq!(found[0].attachment(), None);
 
@@ -1165,11 +1115,17 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "audio #1 carries Dolby Atmos: encoding it to eac3 drops the objects",
-                "audio #1 has 8 channels: encoding it to eac3 downmixes it to 6",
-                "audio #2 is already lossy ac3: encoding it to aac lowers its quality further",
+                "audio #1: loses its Dolby Atmos",
+                "audio #1: downmixed from 8 channels to 6 (encoder limit)",
+                "audio #2: encoding a lossy codec ac3 to another lossy codec aac",
             ],
             "TrueHD is lossless, and FLAC loses nothing more"
+        );
+        let mut same_codec = spec.clone();
+        same_codec.transforms = vec![encode(3, AudioCodec::Ac3, Some(192))];
+        assert_eq!(
+            found(&same_codec)[0].to_string(),
+            "audio #3: encoding a lossy codec ac3 again"
         );
         assert_eq!(
             found(&spec)[0].track(),
@@ -1315,7 +1271,7 @@ mod tests {
         let version_0 = matroska_info(vec![with_hdr10plus_at(0, hdr10(0))]);
         assert_eq!(
             losses_of_encode(&version_0, VideoCodec::Hevc),
-            loss(false, false, true, MetadataLossCause::Hdr10PlusVersion(0))
+            loss(false, false, true, MetadataLossCause::NotCarried)
         );
         let dropped = VideoIntents {
             hdr10plus: Some(Hdr10Plus::Drop),
@@ -1328,7 +1284,7 @@ mod tests {
         // serves for the carry. The mux feeds the reader's frames to the
         // encode a new file keeps, and the reader's refusal does not stand
         // there. It stands in a job that only extracts the encode, whose
-        // encode ffmpeg reads the file for. The warning names it there
+        // encode ffmpeg reads the file for
         let mut mp4 = plus;
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let with_carry = |carry| {
@@ -1351,20 +1307,10 @@ mod tests {
             spec.extracts = vec![Extraction::track(TrackRef::input(0), "in.hevc")];
             spec
         };
-        let refused_loss = loss(
-            false,
-            false,
-            true,
-            MetadataLossCause::Mp4CarryRefused(refusal),
-        );
+        let refused_loss = loss(false, false, true, MetadataLossCause::NotCarried);
         assert_eq!(losses(&extracted_alone(&fed), &fed), refused_loss);
         // a track the reader has no facts of is not served
-        let unread = loss(
-            false,
-            false,
-            true,
-            MetadataLossCause::Mp4CarryRefused(Mp4Refusal::NoTrack),
-        );
+        let unread = loss(false, false, true, MetadataLossCause::NotCarried);
         assert_eq!(losses(&extracted_alone(&mp4), &mp4), unread);
 
         let found = warnings(&extracted_alone(&fed), &plan_context(&fed));
@@ -1380,7 +1326,7 @@ mod tests {
         (common.codec, common.codec_id) = ("h264".to_owned(), Some("V_MPEG4/ISO/AVC".to_owned()));
         assert_eq!(
             losses_of_encode(&h264, VideoCodec::Hevc),
-            loss(false, false, true, MetadataLossCause::UnreadSource)
+            loss(false, false, true, MetadataLossCause::NotCarried)
         );
     }
 
@@ -1636,7 +1582,7 @@ mod tests {
         let to = |target| dv_pass(target, RpuSource::Track);
         let fel = matroska_info(vec![brighter_fel(0)]);
 
-        let dropped = ["video #0 loses its FEL, which carries extra brightness information"];
+        let dropped = ["video #0: loses its FEL, which carries extra brightness information"];
         assert_eq!(lines(&fel, to(DvTarget::Profile81)), dropped);
         assert_eq!(lines(&fel, to(DvTarget::Profile81Mapped)), dropped);
         assert_eq!(lines(&fel, to(DvTarget::Mel)), dropped);
@@ -1720,9 +1666,7 @@ mod tests {
 
         assert_eq!(
             lines(Some(-22), AudioCodec::Flac),
-            [
-                "audio #1 has a dialnorm of -22 dB: encoding it to flac plays it 9 dB louder on a receiver that applies dialnorm"
-            ]
+            ["audio #1: may play 9 dB louder (loses its dialnorm)"]
         );
         // AC-3 and E-AC-3 are written with it, and -31 changes nothing
         assert!(lines(Some(-22), AudioCodec::Ac3).is_empty());
@@ -1761,7 +1705,7 @@ mod tests {
         assert_eq!(found[0].attachment(), Some(1));
         assert_eq!(
             found[0].to_string(),
-            "attachment #1 · poster.jpg not named cover.* or cover_land.*: players will not show it as cover art"
+            "attachment #1 (poster.jpg): players only show cover.jpg, cover.png, cover_land.jpg and cover_land.png"
         );
 
         // a job that leaves the container alone carries no cover art
@@ -1812,7 +1756,7 @@ mod tests {
         assert_eq!(found[0].attachment(), Some(1));
         assert_eq!(
             found[0].to_string(),
-            "attachment #1 · cover.png attached again under this name: the output carries both, or one when the files are the same"
+            "attachment #1 (cover.png): another attachment has the same name"
         );
 
         // excluding the input's copy settles it
@@ -1856,7 +1800,7 @@ mod tests {
         );
         assert_eq!(
             found[0].to_string(),
-            "chapter 3 · 0:02:00.000 starts after the input's end at 0:01:40.000"
+            "chapter 3 (0:02:00.000): starts after the end of the input (0:01:40.000)"
         );
         assert_eq!(found[0].track(), None);
         assert_eq!(found[0].attachment(), None);

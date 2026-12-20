@@ -299,7 +299,7 @@ fn a_flac_file_whose_tags_state_another_length_is_cut_where_its_last_frame_ends(
         let warnings = run(&job).unwrap();
 
         assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
-        let cut = format!("{} bytes are left out", tags.len());
+        let cut = format!("the last {} bytes left out", tags.len());
         assert!(warnings[0].contains(&cut), "{name}: {warnings:?}");
         let (_, _, packets) = written(&job);
         let given: Vec<Given> = (packets.into_iter())

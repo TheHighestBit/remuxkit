@@ -230,7 +230,7 @@ impl<W: Write> PacketFeed<W> {
         let past_the_ticks = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "a time past what a feed's ticks hold",
+                "a time is too large for the feed",
             )
         };
         let time = ticks(packet.time.as_nanos(), scale);

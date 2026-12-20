@@ -82,7 +82,7 @@ fn a_measuring_child_refuses_a_spec_of_another_protocol() {
 
     assert_eq!(code, Some(1));
     let refusal = events[0]["failed"]["refused"].as_str().unwrap();
-    assert!(refusal.contains("Restart remuxkit"), "{refusal}");
+    assert!(refusal.contains("restart remuxkit"), "{refusal}");
 }
 
 /// Runs the linked ffmpeg with `args`, with errors alone in its log.

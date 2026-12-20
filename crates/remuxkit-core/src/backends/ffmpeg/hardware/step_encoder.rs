@@ -157,22 +157,20 @@ fn hardware_encoder(
     let CodecEncoder { encoder, codec } = codec_encoder;
     let label = encoder.label();
     if !platform.gpu_encoders().contains(&encoder) {
-        return Err(format!(
-            "remuxkit does not encode through {label} on this platform"
-        ));
+        return Err(format!("{label} is not supported on this platform"));
     }
 
     if let Some(reason) = libva_refusal(platform, encoder, missing_libva_reason()) {
-        return Err(format!("{label} does not encode {codec} here ({reason})"));
+        return Err(format!("{label} cannot encode {codec} here ({reason})"));
     }
 
     if encoder == VideoEncoder::VideoToolbox {
         // VideoToolbox's GPU is Apple's own, of no vendor the gate knows
         if let Some(reason) = codec_refusal(codec_encoder, platform, None) {
-            return Err(format!("{label} does not encode {codec} here ({reason})"));
+            return Err(format!("{label} cannot encode {codec} here ({reason})"));
         }
         trial(ffmpeg, encoder, codec, &[], cancel)
-            .map_err(|reason| format!("{label} does not encode {codec} here ({reason})"))?;
+            .map_err(|reason| format!("{label} cannot encode {codec} here ({reason})"))?;
         return Ok(StepEncoder {
             device_args: Vec::new(),
             name: label.to_owned(),
@@ -183,7 +181,7 @@ fn hardware_encoder(
     let listing = list_gpus(platform, ffmpeg, cancel);
     if listing.gpus.is_empty() {
         return Err(format!(
-            "no GPU encodes {codec} through {label} here. {NO_GPU_LISTED}"
+            "no GPU can encode {codec} with {label} ({NO_GPU_LISTED})"
         ));
     }
 
@@ -206,7 +204,7 @@ fn hardware_encoder(
         let Some(Candidate { init, .. }) = found else {
             return Err(match vulkan {
                 Some(_) => missing_device(platform).to_owned(),
-                None => format!("{label} does not run on it"),
+                None => format!("{label} does not support it"),
             });
         };
 
@@ -245,7 +243,7 @@ fn codec_refusal(
         VideoCodec::Av1 => av1_trial_allowed(encoder, platform, vendor_id),
     };
 
-    (!tried).then_some("remuxkit does not offer it on this GPU")
+    (!tried).then_some("not supported on this GPU")
 }
 
 /// The Vulkan quality level of an encode on `gpu`. `passed` is what the
@@ -304,10 +302,10 @@ fn passing_gpu<'a, T>(
             .filter(|&other| other != place)
             .find(|&other| run_trial(other).is_ok());
         let does =
-            passing_other.map_or_else(String::new, |other| format!(". {} does", gpus[other].name));
+            passing_other.map_or_else(String::new, |other| format!(", {} can", gpus[other].name));
 
         return Err(format!(
-            "{} does not encode {codec} through {label} ({reason}){does}",
+            "{} cannot encode {codec} with {label} ({reason}){does}",
             gpu.name
         ));
     }
@@ -321,8 +319,8 @@ fn passing_gpu<'a, T>(
     }
 
     Err(format!(
-        "no GPU encodes {codec} through {label} here. {}",
-        refused.join(". ")
+        "no GPU can encode {codec} with {label} ({})",
+        refused.join("; ")
     ))
 }
 
@@ -496,8 +494,8 @@ mod tests {
         assert_eq!(tried, [1, 0]);
         assert_eq!(
             refused.unwrap_err(),
-            "no GPU encodes HEVC through NVENC here. \
-             NVIDIA GeForce RTX 3090: refused on 1. AMD Radeon(TM) Graphics: refused on 0"
+            "no GPU can encode HEVC with NVENC (NVIDIA GeForce RTX 3090: refused on 1; AMD \
+             Radeon(TM) Graphics: refused on 0)"
         );
     }
 
@@ -520,20 +518,19 @@ mod tests {
         assert_eq!(tried, [1, 0]);
         assert_eq!(
             refused.unwrap_err(),
-            "NVIDIA GeForce RTX 3090 does not encode HEVC through Vulkan (refused on 1). \
-             AMD Radeon(TM) Graphics does"
+            "NVIDIA GeForce RTX 3090 cannot encode HEVC with Vulkan (refused on 1), AMD \
+             Radeon(TM) Graphics can"
         );
         // without a GPU that passes, the refusal names none
         assert_eq!(
             named("RTX 3090", None).0.unwrap_err(),
-            "NVIDIA GeForce RTX 3090 does not encode HEVC through Vulkan (refused on 1)"
+            "NVIDIA GeForce RTX 3090 cannot encode HEVC with Vulkan (refused on 1)"
         );
         let (unknown, tried) = named("Arc", Some(0));
         assert!(tried.is_empty());
         assert_eq!(
             unknown.unwrap_err(),
-            "no GPU is named \"Arc\". \
-             ffmpeg lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
+            "no GPU is named \"Arc\" (found AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090)"
         );
     }
 
@@ -548,7 +545,7 @@ mod tests {
         let nvidia = Some(NVIDIA_VENDOR_ID);
         assert_eq!(
             codec_refusal(qsv_av1, Platform::Windows, nvidia),
-            Some("remuxkit does not offer it on this GPU")
+            Some("not supported on this GPU")
         );
         // Quick Sync's AV1 is not offered on Linux
         assert!(codec_refusal(qsv_av1, Platform::Linux, intel).is_some());
@@ -575,8 +572,7 @@ mod tests {
         let (refused, _) = tried_on(&gpus, qsv_av1, &vendor_ids, None, None);
         assert_eq!(
             refused.unwrap_err(),
-            "no GPU encodes AV1 through Quick Sync here. Intel(R) Graphics: refused on 0. \
-             NVIDIA GeForce RTX 3090: remuxkit does not offer it on this GPU"
+            "no GPU can encode AV1 with Quick Sync (Intel(R) Graphics: refused on 0; NVIDIA GeForce RTX 3090: not supported on this GPU)"
         );
 
         // named, the RTX 3090 runs none either, and the Intel GPU passes
@@ -584,8 +580,7 @@ mod tests {
         assert_eq!(tried, [0]);
         assert_eq!(
             named.unwrap_err(),
-            "NVIDIA GeForce RTX 3090 does not encode AV1 through Quick Sync \
-             (remuxkit does not offer it on this GPU). Intel(R) Graphics does"
+            "NVIDIA GeForce RTX 3090 cannot encode AV1 with Quick Sync (not supported on this GPU), Intel(R) Graphics can"
         );
     }
 
@@ -631,11 +626,11 @@ mod tests {
         let (encoder, expected) = match Platform::current() {
             Platform::MacOs => (
                 VideoEncoder::VideoToolbox,
-                "VideoToolbox does not encode HEVC here (the trial did not finish)",
+                "VideoToolbox cannot encode HEVC here (the trial did not finish)",
             ),
             Platform::Windows | Platform::Linux => (
                 VideoEncoder::Nvenc,
-                "no GPU encodes HEVC through NVENC here. ffmpeg lists no GPU",
+                "no GPU can encode HEVC with NVENC (no GPU found)",
             ),
         };
         let encoder = hevc_on(encoder);

@@ -1,7 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("`{tool}` at `{}` is not usable", path.display())]
+    #[error("`{tool}` at `{}` cannot be used", path.display())]
     ToolUnavailable {
         tool: &'static str,
         path: std::path::PathBuf,
@@ -12,54 +12,54 @@ pub enum Error {
     /// The binary failed to start itself as a tool linked into it.
     /// `source` holds why, such as an antivirus block. It is `None` when the
     /// tool started and exited with a failure
-    #[error("the built-in `{tool}` does not start")]
+    #[error("the built-in `{tool}` cannot be started")]
     LinkedToolUnavailable {
         tool: &'static str,
         #[source]
         source: Option<std::io::Error>,
     },
 
-    #[error("Failed to probe `{}`", path.display())]
+    #[error("`{}` cannot be opened", path.display())]
     Probe {
         path: std::path::PathBuf,
         #[source]
         source: ProbeError,
     },
 
-    #[error("The GPU to decode on: {reason}")]
+    #[error("cannot decode on the GPU: {reason}")]
     DecodeGpu { reason: String },
 
     /// `Tools::encode_gpus` names a GPU that ffmpeg's Vulkan does not list
-    #[error("The GPU {} encodes on: {reason}", encoder.label())]
+    #[error("cannot encode with {}: {reason}", encoder.label())]
     EncodeGpu {
         encoder: crate::spec::VideoEncoder,
         reason: String,
     },
 
-    #[error("Failed to detect the crop of `{}`: {reason}", path.display())]
+    #[error("crop detection failed for `{}`: {reason}", path.display())]
     CropDetection {
         path: std::path::PathBuf,
         reason: String,
     },
 
-    #[error("Failed to launch {tool}")]
+    #[error("{tool} cannot be started")]
     JobSpawn {
         tool: &'static str,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("Invalid remux spec: {}", join(errors))]
+    #[error("the job cannot start: {}", join(errors))]
     InvalidSpec { errors: Vec<crate::spec::SpecError> },
 
     /// A bug in the planner, never a bad spec
-    #[error("Cannot order the job's steps: {cycle}")]
+    #[error("the job's steps cannot be ordered: {cycle}")]
     Compile { cycle: String },
 
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
 
-    #[error("Failed to move the finished {} into place; still at {}", plural(tmps.len()), listed(tmps))]
+    #[error("the finished {} could not be renamed, still at {}", plural(tmps.len()), listed(tmps))]
     Finalize {
         /// The staging paths the files stayed at
         tmps: Vec<std::path::PathBuf>,
@@ -81,7 +81,7 @@ fn listed(paths: &[std::path::PathBuf]) -> String {
 /// Why a file could not be probed
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
-    #[error("Failed to execute ffprobe")]
+    #[error("ffprobe cannot be started")]
     Spawn(#[source] std::io::Error),
 
     #[error("{}", exit_message(.code, .message))]
@@ -94,10 +94,10 @@ pub enum ProbeError {
         code: Option<AvError>,
     },
 
-    #[error("Failed to parse raw JSON output from ffprobe")]
+    #[error("ffprobe's output cannot be read")]
     Parse(#[source] serde_path_to_error::Error<serde_json::Error>),
 
-    #[error("{tool} gave no answer within {secs} seconds")]
+    #[error("{tool} did not answer in {secs} seconds")]
     Timeout { tool: &'static str, secs: u64 },
 
     #[error("it is a folder, not a file")]
@@ -125,9 +125,7 @@ impl AvError {
     /// Custom wording for the error code
     pub fn explain(self) -> Option<&'static str> {
         match self {
-            AvError::InvalidData => {
-                Some("ffprobe recognised no format: not a media file, or a damaged one")
-            }
+            AvError::InvalidData => Some("ffprobe: not a media file or a damaged one"),
             AvError::Other(_) => None,
         }
     }

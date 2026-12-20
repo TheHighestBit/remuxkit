@@ -1204,7 +1204,7 @@ fn a_warning_of_an_extras_read_names_its_file() {
         panic!("one warning of the cut, got {warnings:?}");
     };
     assert!(
-        warning.starts_with("extra.mka: the source ends inside an element at byte "),
+        warning.starts_with("extra.mka: the source is cut short at byte "),
         "{warning}"
     );
 }

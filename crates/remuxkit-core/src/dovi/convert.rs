@@ -459,8 +459,8 @@ impl<W: UnitWriter> Pass<W> {
     /// frame. The HEVC pass names what it puts before the first slice
     fn no_shown_frame_failure(&self) -> Failure {
         let put = match &self.injection {
-            Some(injection) if injection.writes_hdr10plus() => " to put its HDR10+ metadata before",
-            Some(injection) if injection.writes_rpus() => " to put its RPU before",
+            Some(injection) if injection.writes_hdr10plus() => " for its HDR10+",
+            Some(injection) if injection.writes_rpus() => " for its RPU",
             _ => "",
         };
 

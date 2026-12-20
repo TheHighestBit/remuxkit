@@ -72,8 +72,8 @@ impl fmt::Display for Uncarried {
         match self {
             Uncarried::WebVtt => write!(f, "WebVTT"),
             Uncarried::Ttml => write!(f, "TTML"),
-            Uncarried::SubtitleEntry(entry) => write!(f, "subtitles of a {entry} sample entry"),
-            Uncarried::Handler(handler) => write!(f, "a track of a {handler} handler"),
+            Uncarried::SubtitleEntry(entry) => write!(f, "{entry} subtitles"),
+            Uncarried::Handler(handler) => write!(f, "{handler} track"),
         }
     }
 }
@@ -99,12 +99,9 @@ impl fmt::Display for LeftOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LeftOut::Uncarried(uncarried) => {
-                write!(
-                    f,
-                    "is {uncarried}, which remuxkit does not carry into Matroska"
-                )
+                write!(f, "unsupported format ({uncarried})")
             }
-            LeftOut::NoSamples => write!(f, "has no samples to write"),
+            LeftOut::NoSamples => write!(f, "it has no samples"),
         }
     }
 }
@@ -161,15 +158,15 @@ impl From<Result<(), Mp4Refusal>> for Mp4Answer {
 pub enum Mp4Refusal {
     /// The reader reads none of the file's tracks. The file's own reason
     /// is `ContainerInfo::mp4_reader_failure`
-    #[error("remuxkit's MP4 reader does not read the file")]
+    #[error("the MP4 file cannot be read")]
     FileUnread,
     /// The file is fragmented. The reader gives its tracks to the muxer,
     /// and to no other feature
-    #[error("remuxkit's MP4 reader reads a fragmented file for a remux alone")]
+    #[error("the MP4 file is fragmented")]
     Fragmented,
     /// No track the reader reads has ffprobe's stream id as its `tkhd`
     /// track_ID
-    #[error("the file has no track of the stream's id")]
+    #[error("the file has no track with its id")]
     NoTrack,
     /// The reader takes none of the track's samples
     #[error(transparent)]
@@ -179,7 +176,7 @@ pub enum Mp4Refusal {
     Entry(EntryRefusal),
     /// The pass, the measure, the carry and the bake read HEVC and AV1
     /// video alone
-    #[error("the track is not HEVC or AV1 video")]
+    #[error("the track is not HEVC or AV1")]
     NotHevcOrAv1,
     /// ffmpeg's encode of the track would not keep the times the reader
     /// gives it
@@ -187,17 +184,17 @@ pub enum Mp4Refusal {
     CarryEdit(CarryEditRefusal),
     /// The track's `stts` gives fewer samples a duration than it holds.
     /// ffmpeg's encode keeps the samples the reader leaves out
-    #[error("the track's sample tables time fewer samples than they hold: {0}")]
+    #[error("the track's sample tables are incomplete ({0})")]
     FewerDurations(SampleCountMismatch),
     /// The bake reads a profile 7 track whose first access unit holds NAL
     /// units of the enhancement layer
-    #[error("the track's first access unit holds no enhancement layer of profile 7")]
+    #[error("the track's first frame has no profile 7 enhancement layer")]
     NoEnhancementLayer,
     /// A remux writes no track whose tables disagree on its sample count
-    #[error("the track's sample tables disagree: {0}")]
+    #[error("the track's sample tables disagree ({0})")]
     TablesDisagree(SampleCountMismatch),
     /// The reader gives no block of a track that the job encodes
-    #[error("the track has no samples to encode")]
+    #[error("the track has no samples")]
     NoSamples,
 }
 

@@ -429,8 +429,7 @@ impl<W: Write + Seek> Muxer<W> {
         let scale = match options.timestamp_scale {
             TimestampScale::Nanos(asked) if webm && asked.get() != MILLISECOND => {
                 return Err(Error::Format(format!(
-                    "a WebM file counts its times in milliseconds, and a TimestampScale of \
-                     {asked} ns was asked for"
+                    "WebM needs a TimestampScale of 1 ms, not {asked} ns"
                 )));
             }
             _ if webm => MILLISECOND,
@@ -602,18 +601,19 @@ impl<W: Write + Seek> Muxer<W> {
         self.sink.alive()?;
         let scale = self.info.timestamp_scale;
         let index = track.index();
-        let state = self.tracks.get(index).ok_or_else(|| {
-            Error::Format(format!("track {} is none of the output's", track.get()))
-        })?;
+        let state = self
+            .tracks
+            .get(index)
+            .ok_or_else(|| Error::Format(format!("track {} is not in the output", track.get())))?;
         if state.entry.is_none() {
             return Err(Error::Format(format!(
-                "track {} has a packet ahead of its entry",
+                "track {} has a packet before its entry",
                 track.get()
             )));
         }
 
         // a time is held to 2^63 ticks, which every reader counts to
-        let too_late = || Error::Format("a time past what the output's ticks hold".to_owned());
+        let too_late = || Error::Format("a time is too large for the output".to_owned());
         let time = ticks(packet.time.as_nanos(), scale).filter(|time| i64::try_from(*time).is_ok());
         let time = time.ok_or_else(too_late)?;
         // the table of the WebM guidelines lists each child of a BlockGroup
@@ -640,13 +640,13 @@ impl<W: Write + Seek> Muxer<W> {
             // Guidelines")
             if let Some(before) = self.last_ticks.filter(|before| time < *before) {
                 return Err(refused(format!(
-                    "has a block at {time} ms, after a block at {before} ms. The times of a \
-                     WebM file's blocks never go back"
+                    "has a block at {time} ms after a block at {before} ms, which WebM does not \
+                     allow"
                 )));
             }
             if packet.codec_state.is_some() {
                 return Err(refused(
-                    "has a block with a CodecState, which a WebM file does not hold".to_owned(),
+                    "has a block with a CodecState, which WebM does not support".to_owned(),
                 ));
             }
         }
@@ -887,9 +887,10 @@ impl<W: Write + Seek> Muxer<W> {
     ) -> Result<(), Error> {
         self.sink.alive()?;
         let index = track.index();
-        let state = self.tracks.get(index).ok_or_else(|| {
-            Error::Format(format!("track {} is none of the output's", track.get()))
-        })?;
+        let state = self
+            .tracks
+            .get(index)
+            .ok_or_else(|| Error::Format(format!("track {} is not in the output", track.get())))?;
         if self.webm {
             webm::fit_entry(&mut entry)?;
         }
@@ -911,7 +912,7 @@ impl<W: Write + Seek> Muxer<W> {
         let reserved_picture = state.entry.is_none() && state.kind == Kind::Video;
         if reserved_picture && Kind::of(&entry) != Kind::Video {
             return Err(Error::Format(format!(
-                "track {} was kept for a picture, and its entry is no video track's",
+                "track {} was kept for a picture, but its entry is not a video track",
                 track.get()
             )));
         }

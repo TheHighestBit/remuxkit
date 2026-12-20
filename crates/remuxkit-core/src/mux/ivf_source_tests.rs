@@ -625,11 +625,7 @@ fn a_frame_the_files_end_cuts_ends_the_track_with_a_warning() {
     for cut in [1, 7, 7 + 5] {
         let job = job_of(dir.path(), &whole[..whole.len() - cut]);
         let warnings = run(&job).unwrap();
-        assert_eq!(
-            warnings,
-            ["the source ends inside a frame. Its track ends there"],
-            "{cut}"
-        );
+        assert_eq!(warnings, ["the source is cut short"], "{cut}");
         assert_eq!(blocks(&job).len(), 2, "{cut}");
     }
 
@@ -663,26 +659,26 @@ fn a_file_that_does_not_read_as_ivf_of_av1_fails_by_name() {
     );
     assert_eq!(
         failure(&ivf(PICTURE, FILM, &[])),
-        "the IVF file holds no whole frame"
+        "the IVF file has no whole frame"
     );
     assert_eq!(
         failure(&ivf(PICTURE, FILM, &[(0, inter.clone())])),
-        "the IVF file's first frame holds no sequence header"
+        "the IVF file's first frame has no sequence header"
     );
     let delimited_alone = [(0, key.clone()), (1, delimiter())];
     let message = failure(&ivf(PICTURE, FILM, &delimited_alone));
-    assert_eq!(
-        message,
-        "frame 2 of the IVF file holds no OBU that a block keeps"
-    );
+    assert_eq!(message, "frame 2 of the IVF file has no OBU to write");
     let two_units = [key.clone(), inter.clone()].concat();
     let message = failure(&ivf(PICTURE, FILM, &[(0, two_units)]));
-    assert!(message.starts_with("frame 1 of the IVF file holds a temporal delimiter"));
+    assert_eq!(
+        message,
+        "frame 1 of the IVF file has more than one temporal unit"
+    );
     let back = [(5, key), (4, inter)];
     let message = failure(&ivf(PICTURE, FILM, &back));
-    assert!(
-        message.starts_with("frame 2 of the IVF file lies at or before"),
-        "{message}"
+    assert_eq!(
+        message,
+        "frame 2 of the IVF file is not later than the one before"
     );
 }
 

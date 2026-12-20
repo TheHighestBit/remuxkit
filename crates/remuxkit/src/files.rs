@@ -1373,7 +1373,7 @@ mod tests {
         );
         assert_eq!(
             exit(Some(AvError::InvalidData)).reason(kind, Path::new("subs.srt")),
-            "ffprobe recognised no format: not a media file, or a damaged one",
+            "ffprobe: not a media file or a damaged one",
             "the right kind of file: core's words"
         );
         assert_eq!(
@@ -1388,7 +1388,7 @@ mod tests {
         }));
         assert_eq!(
             spawn.reason(kind, Path::new("page.html")),
-            "Failed to execute ffprobe: boom"
+            "ffprobe cannot be started: boom"
         );
         assert_eq!(
             PickFailure::NoTracks.reason(TrackKind::Audio, Path::new("x.mkv")),

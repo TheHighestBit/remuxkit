@@ -117,12 +117,10 @@ enum Cli {
 
     /// List what this machine decodes and encodes on
     ///
-    /// Each GPU encoder is tried on each GPU with one frame of HEVC, then
-    /// of AV1 where remuxkit offers it. A codec a GPU refuses follows its
-    /// line, dimmed, with the reason. Each GPU's decode is tried on a short
-    /// 10-bit clip of each codec. `--decode-on` takes `cpu`, or any part of
-    /// one listed GPU's name. `--encode-gpu` takes an encoder and any part of a
-    /// listed GPU's name.
+    /// Each GPU is tried with a short clip of each codec remuxkit supports on
+    /// it. A codec it refuses is listed dimmed, with the reason. `--decode-on` takes `cpu`, or any
+    /// part of one listed GPU's name. `--encode-gpu` takes an encoder and any
+    /// part of a listed GPU's name.
     Devices {
         #[command(flatten)]
         tools: ToolArgs,
@@ -135,10 +133,8 @@ enum Cli {
     /// List the parameters an encoder takes in `--encoder-params`
     ///
     /// Each parameter comes with what its value may be, its default and
-    /// what it does, under the headings of its encoder. The list is made
-    /// for the exact version of the encoder that remuxkit links. A
-    /// parameter that remuxkit sets from the job is listed with the reason
-    /// a line cannot set it.
+    /// what it does. A parameter that a line cannot set is listed with the
+    /// reason.
     #[command(after_help = PARAMETERS_EXAMPLES)]
     Parameters {
         /// The codec the encoder writes: `hevc` or `av1`
@@ -229,29 +225,20 @@ enum SetsAction {
 /// What decodes a video track, and the GPU each GPU encoder runs on
 #[derive(clap::Args)]
 struct ToolArgs {
-    /// What decodes a track for a measurement, an encode or a bake. `cpu` is
-    /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
-    /// command lists the GPUs. By default the first discrete GPU decodes. A
-    /// GPU whose trial decodes a test clip into wrong frames is passed over.
-    /// So is a GPU that decodes no AV1, for an AV1 track. Direct3D 11 or
-    /// VA-API then decodes, else the CPU. `devices` shows what decodes each
-    /// codec, and why. A GPU named here that does not decode a track the
-    /// job decodes fails the job before its first step.
-    /// On macOS VideoToolbox picks the GPU, so the value can only be `cpu`.
-    /// An HDR10+ measurement runs on the GPU that decodes through Vulkan.
-    /// Through another API, or on the CPU, the first discrete GPU measures.
-    /// The CPU measures with `cpu`. It also measures in place of an
-    /// integrated GPU, unless the GPU is Apple's
+    /// What decodes a track for a measurement, an encode or a bake: `cpu`,
+    /// or any part of a GPU's name. The `devices` command lists the GPUs, and
+    /// shows what decodes each codec by default. A GPU named here that
+    /// cannot decode a track stops the job before it starts. HDR10+ is
+    /// measured on a discrete GPU or Apple's, else on the CPU. With `cpu`
+    /// the CPU measures too. On macOS VideoToolbox picks the GPU, so the
+    /// value can only be `cpu`
     #[arg(long, value_name = "cpu|NAME", value_parser = parse_decode_on)]
     decode_on: Option<DecodeOn>,
 
     /// The GPU a GPU encoder runs on, as `ENCODER:NAME`: `--encode-gpu
     /// nvenc:3090`. Any part of one GPU's name picks that GPU. The `devices`
-    /// command lists the encoders and the names. By default an encoder runs
-    /// on the GPU that `devices` marks `default`, and an AV1 encode on the
-    /// first GPU that encodes AV1, which may be another. On macOS
-    /// VideoToolbox picks the GPU, so macOS refuses `--encode-gpu`
-    /// (repeatable)
+    /// command lists the encoders and the names, and marks the default. Not
+    /// supported on macOS, where VideoToolbox picks the GPU (repeatable)
     #[arg(long, value_name = "ENCODER:NAME", value_parser = parse_encode_gpu)]
     encode_gpu: Vec<(VideoEncoder, String)>,
 }
@@ -865,9 +852,9 @@ struct EncodeOpts {
 
     /// SVT-AV1's level of parallelism for a track's `--encode` to AV1 on the
     /// CPU, as `ID:LEVEL` from 1 to 6: `--encode 0:av1,25,4 --parallelism
-    /// 0:2`. A lower level takes less memory and encodes slower. The stream
-    /// is the same at every level. Without `--parallelism`, SVT-AV1 picks a
-    /// level from the CPU's threads (repeatable)
+    /// 0:2`. A lower level takes less memory but encodes slower. Without
+    /// `--parallelism`, SVT-AV1 picks a level from the CPU's threads
+    /// (repeatable)
     #[arg(long = "parallelism", value_parser = parse_parallelism, value_name = "ID:LEVEL")]
     parallelism: Vec<(TrackRef, u8)>,
 
@@ -884,11 +871,9 @@ struct EncodeOpts {
     /// The `parameters` command lists what each encoder takes.
     ///
     /// remuxkit sets the picture's size, its frame rate, its colour and its
-    /// HDR metadata itself, and refuses a line that sets one of them. Before
-    /// the job starts, the encoder is opened with the line and encodes two
-    /// frames. A line it refuses, or a parameter of the line it would run
-    /// without, stops the job there. What the line does to the picture is
-    /// yours to judge.
+    /// HDR metadata itself, and refuses a line that sets one of them. The
+    /// line is tried before the job starts. A line the encoder refuses, or a
+    /// parameter it would ignore, stops the job.
     #[arg(long = "encoder-params", value_parser = parse_ref_value, value_name = "ID:LINE")]
     encoder_params: Vec<(TrackRef, String)>,
 
@@ -1123,7 +1108,7 @@ fn parse_decode_on(s: &str) -> Result<DecodeOn, String> {
     }
     if cfg!(target_os = "macos") {
         return Err(format!(
-            "`{s}` is not `cpu`; VideoToolbox picks the GPU on macOS"
+            "`{s}` is not `cpu`, VideoToolbox picks the GPU on macOS"
         ));
     }
     if s.trim().is_empty() {
@@ -1148,7 +1133,7 @@ fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
 fn parse_extract_item(s: &str) -> Result<ExtractItem, String> {
     // `3,10` is how remux's id lists read
     if s.contains(',') && !s.contains(':') {
-        return Err(format!("`{s}` is a list; give each id on its own"));
+        return Err(format!("`{s}` is a list, give each id on its own"));
     }
 
     let (track, path) = parse_optional_path(s)?;
@@ -1197,7 +1182,7 @@ fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DvTargetName), String> {
         "none" => (DvTarget::Removed, None),
         other => {
             return Err(format!(
-                "`{other}` is not a Dolby Vision target; an HEVC output takes {}, and an AV1 output {}",
+                "`{other}` is not a Dolby Vision target, HEVC takes {} and AV1 takes {}",
                 dolby_vision_targets(VideoCodec::Hevc),
                 dolby_vision_targets(VideoCodec::Av1)
             ));
@@ -1240,7 +1225,8 @@ fn parse_peak(s: &str) -> Result<(TrackRef, PeakSource), String> {
         .find(|p| p.to_string() == name)
         .ok_or_else(|| {
             format!(
-                "`{name}` is not a peak source; the sources are histogram, histogram99, max-scl, max-scl-luminance and brightest-block"
+                "`{name}` is not a peak source, expected histogram, histogram99, max-scl, \
+                 max-scl-luminance or brightest-block"
             )
         })?;
 
@@ -1335,7 +1321,7 @@ fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
     if let Some(codec) = video_codec {
         if id.is_derived() {
             return Err(format!(
-                "track {id} is derived, and only an audio encode adds a track"
+                "track {id} cannot be a copy, only audio can be encoded as one"
             ));
         }
 
@@ -1346,9 +1332,7 @@ fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
         .into_iter()
         .find(|codec| codec.probe_name() == name)
         .ok_or_else(|| {
-            format!(
-                "`{name}` is not a codec to encode to; the audio codecs are flac, opus, aac, eac3 and ac3, and the video codecs are hevc and av1"
-            )
+            format!("`{name}` is not a codec, expected flac, opus, aac, eac3, ac3, hevc or av1")
         })?;
     let bitrate_kbps = match settings[..] {
         [] => None,
@@ -1399,15 +1383,15 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
         _ => {
             let name = codec.probe_name();
             return Err(format!(
-                "`{name}` takes a quality and an optional preset, as ID:{name},QUALITY or ID:{name},QUALITY,PRESET"
+                "expected ID:{name},QUALITY or ID:{name},QUALITY,PRESET"
             ));
         }
     };
     let quality = quality
         .parse::<u8>()
         .map_err(|_| match quality.parse::<u64>() {
-            Ok(_) => format!("`{quality}` is past every encoder's quality scale"),
-            Err(_) => format!("`{quality}` is not a quality; a quality is a whole number"),
+            Ok(_) => format!("the quality `{quality}` is too high for every encoder"),
+            Err(_) => format!("the quality `{quality}` is not a whole number"),
         })?;
     let preset = preset.map(parse_preset).transpose()?;
 
@@ -1426,7 +1410,9 @@ fn parse_preset(s: &str) -> Result<Preset, String> {
         .or(nvenc.map(Preset::Nvenc))
         .ok_or_else(|| {
             format!(
-                "`{s}` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, SVT-AV1's are 0 to 13, and NVENC's are p1 to p7"
+                "`{s}` is not a preset, expected ultrafast, superfast, veryfast, faster, fast, \
+                 medium, slow, slower, veryslow or placebo for x265, 0 to 13 for SVT-AV1, or p1 \
+                 to p7 for NVENC"
             )
         })
 }
@@ -1435,7 +1421,7 @@ fn parse_preset(s: &str) -> Result<Preset, String> {
 fn parse_video_codec(s: &str) -> Result<VideoCodec, String> {
     (VideoCodec::ALL.into_iter())
         .find(|codec| codec.probe_name() == s)
-        .ok_or_else(|| format!("`{s}` is not a video codec; the video codecs are hevc and av1"))
+        .ok_or_else(|| format!("`{s}` is not a video codec, expected hevc or av1"))
 }
 
 /// "nvenc" -> NVENC, by `VideoEncoder::name`
@@ -1444,7 +1430,8 @@ fn parse_encoder_name(s: &str) -> Result<VideoEncoder, String> {
         .find(|encoder| encoder.name() == s)
         .ok_or_else(|| {
             format!(
-                "`{s}` is not an encoder; the encoders are cpu, nvenc, amf, vulkan, vaapi, qsv and videotoolbox"
+                "`{s}` is not an encoder, expected cpu, nvenc, amf, vulkan, vaapi, qsv or \
+                 videotoolbox"
             )
         })
 }
@@ -1460,7 +1447,7 @@ fn parse_parallelism(s: &str) -> Result<(TrackRef, u8), String> {
     let level = (level.parse::<u8>().ok())
         .filter(|level| SVT_AV1_PARALLELISM.contains(level))
         .ok_or_else(|| {
-            format!("`{level}` is not a level of parallelism; SVT-AV1's go from {first} to {last}")
+            format!("`{level}` is not a parallelism level, expected {first} to {last}")
         })?;
 
     Ok((id, level))
@@ -1486,7 +1473,7 @@ fn parse_encoder(s: &str) -> Result<(TrackRef, VideoEncoder), String> {
             None => String::new(),
         };
         return Err(format!(
-            "{} does not run on this platform; the encoders here are {listed}",
+            "{} is not supported on this platform, only {listed}",
             encoder.label()
         ));
     }
@@ -1506,7 +1493,7 @@ fn parse_encode_gpu(s: &str) -> Result<(VideoEncoder, String), String> {
         .ok_or_else(|| format!("expected ENCODER:NAME, got `{s}`"))?;
     let encoder = parse_encoder_name(encoder)?;
     match encoder {
-        VideoEncoder::Cpu => return Err("the CPU encodes on no GPU".to_owned()),
+        VideoEncoder::Cpu => return Err("the CPU encoder takes no GPU".to_owned()),
         VideoEncoder::VideoToolbox => return Err("VideoToolbox picks its own GPU".to_owned()),
         _ => {}
     }
@@ -1582,7 +1569,7 @@ fn parse_downmix(s: &str) -> Result<(TrackRef, Downmix), String> {
     let downmix = Downmix::ALL
         .into_iter()
         .find(|downmix| downmix.to_string() == layout)
-        .ok_or_else(|| format!("`{layout}` is not a downmix; the downmixes are 2.0 and 5.1"))?;
+        .ok_or_else(|| format!("`{layout}` is not a downmix, expected 2.0 or 5.1"))?;
 
     Ok((id, downmix))
 }
@@ -1966,8 +1953,7 @@ mod tests {
         assert_eq!(
             parse_encode("1:mp3,320"),
             Err(
-                "`mp3` is not a codec to encode to; the audio codecs are flac, opus, aac, eac3 and ac3, and the video codecs are hevc and av1"
-                    .to_owned()
+                "`mp3` is not a codec, expected flac, opus, aac, eac3, ac3, hevc or av1".to_owned()
             )
         );
         assert_eq!(
@@ -2045,29 +2031,28 @@ mod tests {
         );
         assert_eq!(
             parse_encode("0:hevc,18,slow,more"),
-            Err(
-                "`hevc` takes a quality and an optional preset, as ID:hevc,QUALITY or ID:hevc,QUALITY,PRESET"
-                    .to_owned()
-            )
+            Err("expected ID:hevc,QUALITY or ID:hevc,QUALITY,PRESET".to_owned())
         );
         assert_eq!(
             parse_encode("0:hevc,high"),
-            Err("`high` is not a quality; a quality is a whole number".to_owned())
+            Err("the quality `high` is not a whole number".to_owned())
         );
         assert_eq!(
             parse_encode("0:hevc,300"),
-            Err("`300` is past every encoder's quality scale".to_owned())
+            Err("the quality `300` is too high for every encoder".to_owned())
         );
         assert_eq!(
             parse_encode("0:hevc,18,snail"),
             Err(
-                "`snail` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, SVT-AV1's are 0 to 13, and NVENC's are p1 to p7"
+                "`snail` is not a preset, expected ultrafast, superfast, veryfast, faster, fast, \
+                 medium, slow, slower, veryslow or placebo for x265, 0 to 13 for SVT-AV1, or p1 \
+                 to p7 for NVENC"
                     .to_owned()
             )
         );
         assert_eq!(
             parse_encode("0.1:hevc,18"),
-            Err("track 0.1 is derived, and only an audio encode adds a track".to_owned())
+            Err("track 0.1 cannot be a copy, only audio can be encoded as one".to_owned())
         );
     }
 
@@ -2082,7 +2067,8 @@ mod tests {
         assert_eq!(
             parse_encoder("0:NVENC"),
             Err(
-                "`NVENC` is not an encoder; the encoders are cpu, nvenc, amf, vulkan, vaapi, qsv and videotoolbox"
+                "`NVENC` is not an encoder, expected cpu, nvenc, amf, vulkan, vaapi, qsv or \
+                 videotoolbox"
                     .to_owned()
             )
         );
@@ -2104,7 +2090,7 @@ mod tests {
         );
         assert_eq!(
             parse_encode_gpu("cpu:3090"),
-            Err("the CPU encodes on no GPU".to_owned())
+            Err("the CPU encoder takes no GPU".to_owned())
         );
         assert_eq!(
             parse_encode_gpu("videotoolbox:M3"),
@@ -2176,7 +2162,7 @@ mod tests {
         assert_eq!(parse_downmix("1:5.1"), Ok((input(1), Downmix::Surround51)));
         assert_eq!(
             parse_downmix("1:7.1"),
-            Err("`7.1` is not a downmix; the downmixes are 2.0 and 5.1".to_owned())
+            Err("`7.1` is not a downmix, expected 2.0 or 5.1".to_owned())
         );
         assert!(parse_downmix("1").is_err());
     }
@@ -2242,7 +2228,7 @@ mod tests {
         assert_eq!(parse_parallelism("2:6"), Ok((input(2), 6)));
         assert_eq!(
             parse_parallelism("0:7"),
-            Err("`7` is not a level of parallelism; SVT-AV1's go from 1 to 6".to_owned())
+            Err("`7` is not a parallelism level, expected 1 to 6".to_owned())
         );
         assert!(parse_parallelism("0:fast").is_err());
         assert!(parse_parallelism("3").is_err());
@@ -2256,7 +2242,7 @@ mod tests {
             .expect("no platform runs every encoder");
         let refused = parse_encoder(&format!("0:{}", elsewhere.name())).unwrap_err();
         assert!(refused.starts_with(&format!(
-            "{} does not run on this platform",
+            "{} is not supported on this platform",
             elsewhere.label()
         )));
         assert!(parse_encoder("0:cpu").is_ok());

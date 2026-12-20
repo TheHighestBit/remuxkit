@@ -108,7 +108,7 @@ fn the_entries_of_the_frames_left_out_at_a_streams_start_are_passed_over() {
 
         // a file of another count names its count and the stream's
         let (job, conversion) = bare_stream_writing(dir.path(), &units, &self::rpus(pictures + 1));
-        let expected = format!("{} RPUs for {pictures} frames", pictures + 1);
+        let expected = format!("{} RPUs, the stream has {pictures} frames", pictures + 1);
         match run_converting(&job, &converted_at(0, conversion)) {
             Err(MuxError::Failed(reason)) => assert!(reason.contains(&expected), "{reason}"),
             other => panic!("{other:?}"),
@@ -204,14 +204,14 @@ fn a_file_of_fewer_entries_than_the_frames_left_out_states_its_own_count() {
 
     for (count, held) in [(1, "1 RPU"), (2, "2 RPUs")] {
         let failure = failure_of(bare_stream_writing(dir.path(), &units, &rpus(count)));
-        let expected = format!("the RPU file holds {held} for more frames");
+        let expected = format!("the RPU file has {held}, the stream has more frames");
         assert!(failure.contains(&expected), "{failure}");
     }
     for (count, held) in [(1, "1 entry"), (2, "2 entries")] {
         let averages = &[100, 200][..count];
         let writing = bare_stream_writing_hdr10plus(dir.path(), &units, averages);
         let failure = failure_of(writing);
-        let expected = format!("the HDR10+ file holds {held} for more frames");
+        let expected = format!("the HDR10+ file has {held}, the stream has more frames");
         assert!(failure.contains(&expected), "{failure}");
     }
 }

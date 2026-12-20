@@ -281,7 +281,7 @@ fn extract_matroska_by(
             .find(|entry| entry.number() == Some(request.number))
             .ok_or_else(|| {
                 refused(match &tracks_left_out {
-                    Some(left_out) => format!("is not among the tracks that read: {left_out}"),
+                    Some(left_out) => format!("cannot be read: {left_out}"),
                     None => "is not in the file".to_owned(),
                 })
             })?;

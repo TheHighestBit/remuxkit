@@ -109,7 +109,7 @@ pub(crate) fn read_el_and_rpus(
             (None, Some(previous)) => previous.clone(),
             (None, None) => {
                 let missing = format!(
-                    "the first frame of {} carries no RPU, at {}",
+                    "the first frame of {} has no RPU, at {}",
                     track.name,
                     at(block.timestamp * tick)
                 );
@@ -120,7 +120,8 @@ pub(crate) fn read_el_and_rpus(
         // the EL decode would pair each later frame with the next one's EL
         if el_units.is_empty() {
             let missing = format!(
-                "the frame of {} at {} carries no EL, so the bake cannot compose it. An encode of the base layer alone can",
+                "the frame of {} at {} has no enhancement layer: encode the base layer alone \
+                 instead",
                 track.name,
                 at(block.timestamp * tick)
             );
@@ -192,8 +193,7 @@ fn read_rpu(nal: Nal, name: &str, timestamp: u64) -> Result<DoviRpu, Failure> {
             "the RPU of the frame of {name} at {timestamp} cannot be read: {e}"
         ))),
         Err(_) => Err(Failure::Stream(format!(
-            "the RPU of the frame of {name} at {timestamp} holds what the dolby_vision crate \
-             cannot read"
+            "the RPU of the frame of {name} at {timestamp} has unsupported content"
         ))),
     }
 }
@@ -312,7 +312,7 @@ mod tests {
             panic!("a stream failure");
         };
         assert!(
-            message.starts_with("the frame of video #0 at 0:00:00 carries no EL"),
+            message.starts_with("the frame of video #0 at 0:00:00 has no enhancement layer"),
             "{message}"
         );
         assert_eq!(units.try_iter().count(), 1, "the first frame's EL");

@@ -465,7 +465,7 @@ impl TrialLog {
             }
         }
         if reasons.is_empty() {
-            reasons.push("ffmpeg failed and said nothing".to_owned());
+            reasons.push("ffmpeg failed without a reason".to_owned());
         }
 
         ParameterTrial::Refused { reasons }
@@ -791,7 +791,7 @@ Svt[warn]: Non-RTC M10+ are meant for automation tooling usage.
         let silent = TrialLog::read("", "libx265");
         assert_eq!(
             silent.verdict(false, false),
-            refused(&["ffmpeg failed and said nothing"])
+            refused(&["ffmpeg failed without a reason"])
         );
     }
 }

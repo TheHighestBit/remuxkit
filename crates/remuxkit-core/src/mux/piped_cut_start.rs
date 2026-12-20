@@ -202,11 +202,6 @@ impl HeldStart {
     pub(super) fn take_warning(&mut self, label: &str) -> Option<String> {
         let warns = std::mem::take(&mut self.warns_of_a_dropped_packet);
 
-        warns.then(|| {
-            format!(
-                "track {label}: the source starts inside a frame, and that part of a frame is left \
-                 out"
-            )
-        })
+        warns.then(|| format!("track {label}: a partial frame at the start is left out"))
     }
 }

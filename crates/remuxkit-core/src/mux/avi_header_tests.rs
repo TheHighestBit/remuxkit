@@ -111,7 +111,7 @@ fn a_header_list_of_more_than_16_mib_fails_by_name() {
 
     assert_eq!(
         avi_streams(&path),
-        Err("its header list states 16777221 bytes".to_owned())
+        Err("its header list has a size of 16777221 bytes".to_owned())
     );
 }
 
@@ -145,7 +145,7 @@ fn the_chunks_ahead_of_the_header_list_are_passed_over_up_to_a_bound() {
     }
     assert_eq!(
         with_junk_ahead(257),
-        Err("it holds more than 256 chunks ahead of its header list".to_owned())
+        Err("it has more than 256 chunks before its header list".to_owned())
     );
 
     let mut form = b"AVI JUNK".to_vec();
@@ -154,7 +154,7 @@ fn the_chunks_ahead_of_the_header_list_are_passed_over_up_to_a_bound() {
     std::fs::write(&path, chunk(b"RIFF", &form)).unwrap();
     assert_eq!(
         avi_streams(&path),
-        Err("it holds more than 16 MiB of chunks ahead of its header list".to_owned())
+        Err("it has more than 16 MiB of chunks before its header list".to_owned())
     );
 }
 
@@ -166,10 +166,7 @@ fn a_riff_form_of_another_type_is_no_avi() {
     let path = dir.path().join("in.avi");
     std::fs::write(&path, chunk(b"RIFF", &form)).unwrap();
 
-    assert_eq!(
-        avi_streams(&path),
-        Err("it is no RIFF form of AVI".to_owned())
-    );
+    assert_eq!(avi_streams(&path), Err("it is not an AVI file".to_owned()));
 }
 
 /// The header list is the first list of type `hdrl` among the form's

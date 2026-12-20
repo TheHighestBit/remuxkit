@@ -314,10 +314,10 @@ fn a_file_ffmpeg_does_not_read_fails_the_job_with_ffmpegs_reason() {
     match run(&job) {
         Err(MuxError::Failed(reason)) => {
             assert!(
-                reason.starts_with("ffmpeg did not read the source: "),
+                reason.starts_with("ffmpeg cannot read the source: "),
                 "{reason}"
             );
-            assert!(reason.len() > "ffmpeg did not read the source: ".len());
+            assert!(reason.len() > "ffmpeg cannot read the source: ".len());
         }
         other => panic!("{other:?}"),
     }

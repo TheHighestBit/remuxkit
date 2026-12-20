@@ -337,8 +337,7 @@ fn an_avis_h264_with_an_order_count_of_type_1_fails_by_name() {
     match run(&h264_job(path)) {
         Err(MuxError::Failed(reason)) => assert_eq!(
             reason,
-            "track 0: the configuration record of its H.264 holds a unit that is an SPS of \
-             picture order count type 1, which remuxkit's framer does not read"
+            "track 0: its H.264 configuration record has a unit that is an SPS of picture order count type 1, which is not supported"
         ),
         other => panic!("{other:?}"),
     }

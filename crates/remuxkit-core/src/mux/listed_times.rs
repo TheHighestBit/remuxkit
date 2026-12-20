@@ -51,7 +51,7 @@ impl ListedTimes {
 
         listed.copied().ok_or_else(|| {
             MuxError::FrameTimes(format!(
-                "the stream holds more frames than the {} its times file lists",
+                "the stream has more frames than the {} its times file lists",
                 self.times.len()
             ))
         })
@@ -82,7 +82,7 @@ impl ListedTimes {
         }
 
         Err(MuxError::FrameTimes(format!(
-            "the times file lists {listed} frames, and the stream holds {frames}"
+            "the times file lists {listed} frames, but the stream has {frames}"
         )))
     }
 }

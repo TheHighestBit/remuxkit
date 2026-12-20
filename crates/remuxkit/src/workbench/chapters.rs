@@ -76,7 +76,7 @@ pub(super) fn chapters_section<'a>(
         ListedChapters::None => return group(0, None, Vec::new()),
         ListedChapters::Counted { editions, chapters } => {
             let in_editions = chapters_in_editions(chapters, editions);
-            let hint = format!("more than a list of times and names · {in_editions}");
+            let hint = format!("can only be kept or removed as a whole ({in_editions})");
             let label = Chip::new("unsupported format", |t| t.warning).tip(Some(hint));
             let label = chip(label, NAME_CHIP_PADDING);
 
@@ -161,7 +161,7 @@ fn section_top<'a>(
 
 /// The strip of a picked chapter file that did not read, with the reason
 fn refused_file<'a>(path: &Path, reason: &str) -> Element<'a, Message> {
-    let line = widgets::selectable(format!("{} · {reason}", files::short_name(path, 40)))
+    let line = widgets::selectable(format!("{}: {reason}", files::short_name(path, 40)))
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::danger)
@@ -215,7 +215,7 @@ fn list_buttons<'a>(
     let new = section_button(
         "new chapter",
         "new",
-        "a new chapter",
+        "new chapter",
         Some(Message::AddChapter),
         columns,
     );
@@ -233,14 +233,14 @@ fn list_buttons<'a>(
     let number = section_button(
         "number names",
         "number",
-        "name each chapter by its number",
+        "number chapter names",
         number,
         columns,
     );
     let clear = section_button(
         "clear names",
         "clear",
-        "leave each chapter without a name",
+        "clear chapter names",
         clear,
         columns,
     );

@@ -135,11 +135,11 @@ impl Generate {
         let summary = read.map_err(|e| failed(format!("the HDR10+ file cannot be read: {e}")))?;
 
         if frames.is_empty() {
-            return Err(failed("the HDR10+ file holds no frames"));
+            return Err(failed("the HDR10+ file has no frames"));
         }
         let Some(scenes) = scenes(&summary, frames.len()) else {
             return Err(failed(
-                "the HDR10+ file's scene summary does not cover its frames in order",
+                "the HDR10+ file's scenes do not cover its frames in order",
             ));
         };
 
@@ -593,7 +593,7 @@ mod tests {
         for text in broken {
             let failed = write(text);
             assert!(
-                matches!(failed, Err(Failure::Stream(ref m)) if m.contains("scene summary")),
+                matches!(failed, Err(Failure::Stream(ref m)) if m.contains("scenes do not cover")),
                 "got: {failed:?}"
             );
         }

@@ -101,9 +101,8 @@ pub(crate) fn presented(parser: &HevcParser, seen: &mut usize) -> Result<Vec<Pla
         .map(|frame| {
             if frame.first_slice.output_picture_number > i64::MAX as u64 {
                 return Err(Failure::Stream(format!(
-                    "frame {} in stream order has a picture order count below zero, which the \
-                     HEVC parser cannot put in display order. Mux the stream into Matroska \
-                     first, whose timestamps give the order",
+                    "frame {} in stream order has a negative picture order count: remux the \
+                     stream into Matroska first",
                     frame.decoded_number
                 )));
             }

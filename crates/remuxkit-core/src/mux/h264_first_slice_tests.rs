@@ -194,19 +194,15 @@ fn a_slice_of_an_unknown_pps_behind_a_unit_starts_a_picture_that_is_left_out() {
         (warnings, times_in_frames(&job))
     };
 
-    let left_out = |frames: u32| {
-        format!(
-            "{frames} frames at the stream's start refer to frames it does not hold, and are \
-             left out"
-        )
-    };
+    let left_out =
+        |frames: &str| format!("{frames} at the start left out (missing reference frames)");
     assert_eq!(
         behind(vec![sei]),
-        (vec![left_out(2)], vec![(2, true), (3, false)])
+        (vec![left_out("2 frames")], vec![(2, true), (3, false)])
     );
     assert_eq!(
         behind(vec![]),
-        (vec![left_out(1)], vec![(1, true), (2, false)])
+        (vec![left_out("1 frame")], vec![(1, true), (2, false)])
     );
 }
 

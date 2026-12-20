@@ -20,10 +20,10 @@ pub(super) fn of_baked_stream(label: &str, error: MuxError) -> MuxError {
     match error {
         MuxError::Cancelled => MuxError::Cancelled,
         MuxError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
-            MuxError::Failed(format!("the stream the bake of {label} wrote is not there"))
+            MuxError::Failed(format!("the bake of {label} wrote no stream"))
         }
         error => MuxError::Failed(format!(
-            "the stream the bake of {label} wrote does not read: {error}"
+            "the bake of {label} wrote a stream that cannot be read: {error}"
         )),
     }
 }
@@ -132,7 +132,7 @@ fn source_of_bake(
             Ok((entry.map_err(|error| of_source(job, source, error))?, None))
         }
         _ => Err(MuxError::Failed(format!(
-            "{} is baked from a file that the mux does not read",
+            "{} is baked from a file that cannot be read",
             baking.label
         ))),
     }

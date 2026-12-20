@@ -52,7 +52,7 @@ fn build_spec(
     let any_encode = !opts.encode.encode.is_empty();
     anyhow::ensure!(
         container.is_matroska() || container.is_mp4() || stream_for_the_pass || any_encode,
-        "`{}` is neither a Matroska nor an MP4 file",
+        "`{}` is not a Matroska or MP4 file",
         input.display()
     );
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, Destination::Untouched);
@@ -142,7 +142,7 @@ pub(super) fn add_extractions(
             ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
                 metadata_path(spec, &dir, *subject).with_context(|| {
                     format!(
-                        "track {track}: there is no added file {}",
+                        "track {track}: no added file {}",
                         TrackRef::source_label(track.source)
                     )
                 })?
@@ -182,7 +182,7 @@ fn attachment<'p>(
         })?;
     anyhow::ensure!(
         probes[0].container.extraction_reads_attachments(),
-        "attachment {id}: `{}` is neither a Matroska nor an MP4 file",
+        "attachment {id}: `{}` is not a Matroska or MP4 file",
         spec.input.display()
     );
 
@@ -202,7 +202,7 @@ fn extractable<'p>(
         .zip(probes.get(track.source))
         .with_context(|| {
             format!(
-                "track {track}: there is no added file {}",
+                "track {track}: no added file {}",
                 TrackRef::source_label(track.source)
             )
         })?;
@@ -237,7 +237,7 @@ fn extractable<'p>(
     );
     anyhow::ensure!(
         probe.container.is_matroska() || probe.container.is_mp4() || converted_stream || encoded,
-        "track {track}: `{}` is neither a Matroska nor an MP4 file",
+        "track {track}: `{}` is not a Matroska or MP4 file",
         source.display()
     );
 
@@ -408,7 +408,7 @@ mod tests {
             &Theme::plain(),
         );
         assert!(
-            out.contains("Cannot run:\n  ! an extraction to `in.mkv` collides"),
+            out.contains("Cannot run:\n  ! `in.mkv` is already used by the job"),
             "got: {out}"
         );
     }
@@ -493,8 +493,7 @@ mod tests {
         synthetic.container.format = Some("mpegts".to_owned());
         let err = build_spec(from_ref(&synthetic), "in.ts".into(), &opts).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("neither a Matroska nor an MP4 file"),
+            err.to_string().contains("is not a Matroska or MP4 file"),
             "got: {err}"
         );
 
@@ -528,8 +527,7 @@ mod tests {
         let mut opts = extract_opts();
         let err = build_spec(from_ref(&bare), "in.hevc".into(), &opts).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("neither a Matroska nor an MP4 file"),
+            err.to_string().contains("is not a Matroska or MP4 file"),
             "got: {err}"
         );
 

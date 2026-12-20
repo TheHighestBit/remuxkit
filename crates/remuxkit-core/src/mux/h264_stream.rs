@@ -73,7 +73,7 @@ pub(super) fn open_bare_h264<'w, 'a>(
 fn described(rules: &H264AccessUnits) -> Result<Described, MuxError> {
     let failed = |why: &str| MuxError::Failed(format!("the stream's {why}"));
     let sps =
-        (rules.first_keyframe_sps.as_ref()).ok_or_else(|| failed("first keyframe names no SPS"))?;
+        (rules.first_keyframe_sps.as_ref()).ok_or_else(|| failed("first keyframe has no SPS"))?;
     let frame_nanos = 2 * field_lasts(sps.field_nanos);
     let record = configuration_record(sps.profile, &rules.record_sets);
     let record =

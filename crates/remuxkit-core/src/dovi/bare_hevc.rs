@@ -354,7 +354,7 @@ mod tests {
 
             (nals(&out).len(), summary.rpus, summary.read_warnings)
         };
-        let cut = vec!["the stream ends inside a unit. The unit is left out".to_owned()];
+        let cut = vec!["the stream is cut short, its last unit is left out".to_owned()];
 
         assert_eq!(ended_by(&rpu), (4, 2, Vec::new()));
         // an RPU without its last bytes, and one of its header alone

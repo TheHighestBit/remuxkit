@@ -105,7 +105,7 @@ fn each_form_of_a_refusal_names_the_file_or_the_track_and_says_what_it_is() {
     };
     assert_eq!(
         file.to_string(),
-        "`in.rm` cannot be remuxed: remuxkit does not read its format (RealMedia)"
+        "`in.rm` cannot be remuxed: the format is not supported (RealMedia)"
     );
 
     let track = SpecError::TrackRefused {
@@ -117,7 +117,7 @@ fn each_form_of_a_refusal_names_the_file_or_the_track_and_says_what_it_is() {
     };
     assert_eq!(
         track.to_string(),
-        "track A1 cannot be remuxed: it is LPCM of a DVD in a program stream. Leave it out to run the job"
+        "track A1 cannot be remuxed: it is LPCM of a DVD in a program stream"
     );
 
     let encode = SpecError::EncodeRefused {

@@ -370,8 +370,7 @@ fn a_unit_between_the_slices_of_a_picture_fails_the_job_but_filler_data() {
         assert_eq!(
             failure(&job_of(dir.path(), &units)),
             format!(
-                "the unit at byte {at} of the stream is a slice of the picture ahead of the unit \
-                 before it, which remuxkit's framer does not read"
+                "the unit at byte {at} of the stream is a slice out of order, which is not supported"
             )
         );
     }
@@ -644,7 +643,7 @@ fn a_stream_that_starts_ahead_of_its_first_keyframe_leaves_those_frames_out() {
 
     assert_eq!(
         warnings,
-        ["2 frames at the stream's start refer to frames it does not hold, and are left out"]
+        ["2 frames at the start left out (missing reference frames)"]
     );
     let units: Vec<Vec<NalBuf>> = blocks(&job).into_iter().map(|block| block.units).collect();
     assert_eq!(
@@ -743,13 +742,7 @@ fn an_sei_whose_messages_do_not_read_stays_where_it_lies() {
 
     let warnings = run(&job).unwrap();
 
-    assert_eq!(
-        warnings,
-        [
-            "the stream ends with units of an access unit that has no picture. They are left \
-             out"
-        ]
-    );
+    assert_eq!(warnings, ["units without a picture at the end left out"]);
     let units: Vec<Vec<NalBuf>> = blocks(&job).into_iter().map(|block| block.units).collect();
     assert_eq!(
         units,
@@ -904,18 +897,18 @@ fn a_unit_the_framer_does_not_take_fails_the_job_by_name() {
     };
     assert_eq!(
         failed(of_type_1.nal()),
-        named("is an SPS of picture order count type 1, which remuxkit's framer does not read")
+        named("is an SPS of picture order count type 1, which is not supported")
     );
     for kind in [2, 3, 4] {
         assert_eq!(
             failed(unit(kind, 0)),
-            named("is a slice data partition, which remuxkit's framer does not read")
+            named("is a slice data partition, which is not supported")
         );
     }
     for kind in [15, 20, 21] {
         assert_eq!(
             failed(unit(kind, 0)),
-            named("is a unit of a second view or layer, which remuxkit's framer does not read")
+            named("is a unit of a second view or layer, which is not supported")
         );
     }
     assert_eq!(
@@ -924,7 +917,7 @@ fn a_unit_the_framer_does_not_take_fails_the_job_by_name() {
             frame_num: 1,
             ..H264Slice::default()
         })),
-        named("is a slice that names PPS 9, which the stream has not given")
+        named("is a slice of PPS 9, which is missing")
     );
 
     let fields = H264Sps {
@@ -947,8 +940,7 @@ fn a_unit_the_framer_does_not_take_fails_the_job_by_name() {
     assert_eq!(
         failure(&job_of(dir.path(), &units.concat())),
         format!(
-            "the unit at byte {start} of the stream is a slice of a field, and remuxkit's framer \
-             reads frames alone"
+            "the unit at byte {start} of the stream is a slice of a field, which is not supported"
         )
     );
 }
@@ -968,7 +960,7 @@ fn a_unit_the_framer_cannot_read_fails_the_job_or_ends_the_stream() {
         let warnings = run(&job).unwrap();
         assert_eq!(
             warnings,
-            ["the stream ends inside a unit. The unit is left out"]
+            ["the stream is cut short, its last unit is left out"]
         );
         assert_eq!(blocks(&job).len(), 2);
     }

@@ -9,7 +9,7 @@ use crate::theme::{DIM, Theme};
 
 /// Print what this machine decodes and encodes on, one entry per line
 pub(crate) async fn run(tools: &Tools) {
-    let surveying = progress::spinner("Trying each GPU's decode and encoders…");
+    let surveying = progress::spinner("Trying each GPU…");
     let devices = tools.devices().await;
     surveying.finish_and_clear();
 
@@ -269,7 +269,7 @@ mod tests {
     fn a_gpu_that_decodes_wrong_frames_follows_the_gpus_with_the_reason() {
         // its decode is refused, so the platform's own decoder decodes by
         // default
-        let wrong_frames = "decodes 10-bit frames other than the CPU's";
+        let wrong_frames = "decodes 10-bit frames wrong";
         let wrong = [RefusedDecodeGpu {
             name: "Intel(R) Graphics".to_owned(),
             refused_codecs: VideoCodec::ALL
@@ -411,8 +411,7 @@ mod tests {
             refused_codecs: Vec::new(),
             encodes_by_default: true,
         };
-        let old_runtime =
-            "this driver's VPL runtime 2.9 writes no HDR10 values into AV1. 2.11 and later do";
+        let old_runtime = "the driver's VPL runtime 2.9 is too old for HDR10 in AV1, needs 2.11";
         let iris = EncodeDevice {
             gpu: Some("Intel(R) Iris(R) Xe Graphics".to_owned()),
             codecs: vec![quick_sync(VideoCodec::Hevc)],

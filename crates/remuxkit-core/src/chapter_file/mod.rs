@@ -90,68 +90,61 @@ pub enum ChapterFileError {
     #[error("the file is larger than {} MiB", MOST_BYTES >> 20)]
     TooLarge,
 
-    #[error("the text is neither UTF-8 nor UTF-16 behind a byte order mark")]
+    #[error("the text is not UTF-8 or UTF-16 with a byte order mark")]
     Encoding,
 
     #[error(
-        "line {line} is neither the time of a chapter, as `CHAPTER01=00:00:00.000`, nor its \
-         name, as `CHAPTER01NAME=A name`"
+        "line {line} is not a chapter, expected `CHAPTER01=00:00:00.000` or `CHAPTER01NAME=A name`"
     )]
     NoChapterLine { line: usize },
 
-    #[error("line {line} states no time that reads as hours, minutes and seconds, `1:02:03.456`")]
+    #[error("line {line} has no valid time, expected `1:02:03.456`")]
     Time { line: usize },
 
-    #[error("line {line} names a chapter whose time is not on the line above it")]
+    #[error("line {line} is a name without a time on the line above")]
     NameWithoutTime { line: usize },
 
-    #[error("the name on line {line} holds a zero byte, which ends a name in a Matroska file")]
+    #[error("the name on line {line} contains a zero byte")]
     NameHoldsZero { line: usize },
 
-    #[error("the file states no chapter")]
+    #[error("the file has no chapters")]
     NoChapter,
 
-    #[error("the file is no XML that reads: {0}")]
+    #[error("the XML cannot be read: {0}")]
     Xml(String),
 
-    #[error("the root element of the XML is `<{name}>`, and chapters are a `<Chapters>`")]
+    #[error("the XML starts with `<{name}>`, not `<Chapters>`")]
     XmlRoot { name: String },
 
-    #[error("line {line}: a `<{inside}>` holds no `<{name}>`")]
+    #[error("line {line}: `<{name}>` is not supported inside `<{inside}>`")]
     XmlElement {
         line: usize,
         name: String,
         inside: String,
     },
 
-    #[error("line {line}: the attribute `{attribute}` of `<{name}>` is not read")]
+    #[error("line {line}: the attribute `{attribute}` of `<{name}>` is not supported")]
     XmlAttribute {
         line: usize,
         name: String,
         attribute: String,
     },
 
-    #[error("line {line}: `<{name}>` states no {expected}")]
+    #[error("line {line}: `<{name}>` has no valid {expected}")]
     XmlValue {
         line: usize,
         name: String,
         expected: &'static str,
     },
 
-    #[error(
-        "line {line}: `<{name}>` states its bytes as `{format}`, and they are read as `hex` or \
-         `ascii`"
-    )]
+    #[error("line {line}: `<{name}>` has the format `{format}`, expected `hex` or `ascii`")]
     XmlBinaryFormat {
         line: usize,
         name: String,
         format: String,
     },
 
-    #[error(
-        "line {line}: the elements lie more than {} deep inside each other",
-        xml::MOST_NESTED
-    )]
+    #[error("line {line}: more than {} nested elements", xml::MOST_NESTED)]
     XmlTooDeep { line: usize },
 
     #[error("{0}")]

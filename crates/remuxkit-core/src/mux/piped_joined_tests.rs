@@ -331,7 +331,7 @@ fn a_jump_of_6_s_is_closed_by_the_track_that_ends_last() {
     }
 
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    for said in ["jump 4.976 s ahead", "Track 2 pauses 0.016 s"] {
+    for said in ["jump 4.976 s ahead", "track 2 pauses 0.016 s"] {
         assert!(warnings[0].contains(said), "{said}: {warnings:?}");
     }
 }
@@ -594,7 +594,7 @@ fn a_track_past_the_bound_pauses_where_its_times_put_it() {
     assert_eq!(tracks[1][32], ms(12_500 - 7976));
     assert_eq!(tracks[1][33], ms(12_532 - 7976));
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[1].contains("pauses 2.500 s"), "{warnings:?}");
+    assert!(warnings[1].contains("a pause of 2.500 s"), "{warnings:?}");
 }
 
 /// The second track has 117 frames ahead of the jump, and ends at 4,744 ms.

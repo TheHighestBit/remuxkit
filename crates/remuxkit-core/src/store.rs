@@ -35,7 +35,7 @@ pub trait Document: Default + Serialize + DeserializeOwned {
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(
-        "This system names no folder for remuxkit's settings. The environment variable {} names one",
+        "no settings folder found: set the environment variable {}",
         FOLDER_VARIABLE
     )]
     NoFolder,
@@ -45,13 +45,13 @@ pub enum StoreError {
 
     /// The file is no JSON, or no document of its kind. `cause` says where
     /// the read stopped
-    #[error("`{}` does not read: {cause}", path.display())]
+    #[error("`{}` is damaged: {cause}", path.display())]
     Damaged { path: PathBuf, cause: String },
 
     /// The file's shape may be one this remuxkit cannot read, so it is
     /// neither read nor written
     #[error(
-        "`{}` was saved by a newer remuxkit. Its version is {found}, and this remuxkit reads up to version {known}",
+        "`{}` was saved by a newer remuxkit (version {found}, this one reads up to {known})",
         path.display()
     )]
     Newer {
@@ -77,10 +77,7 @@ fn now_at(moved_aside: Option<&Path>) -> String {
         return String::new();
     };
 
-    format!(
-        ". The file that was there did not read. It is now `{}`",
-        aside.display()
-    )
+    format!(" (the damaged old file is now `{}`)", aside.display())
 }
 
 /// What an update left in the store
@@ -282,7 +279,7 @@ fn parse<T: Document>(bytes: &[u8], path: PathBuf) -> Result<T, StoreError> {
     let found = match fields.remove("version") {
         Some(version) => version
             .as_u64()
-            .ok_or_else(|| format!("its version, {version}, is not a whole number from 0 up")),
+            .ok_or_else(|| format!("its version {version} is invalid")),
         None => Err("it has no version number".to_owned()),
     };
     let found = match found {
@@ -453,11 +450,11 @@ mod tests {
             ("{\"books\": []}", ": it has no version number"),
             (
                 "{\"version\": \"2\", \"books\": []}",
-                ": its version, \"2\", is not a whole number from 0 up",
+                ": its version \"2\" is invalid",
             ),
             (
                 "{\"version\": -2, \"books\": []}",
-                ": its version, -2, is not a whole number from 0 up",
+                ": its version -2 is invalid",
             ),
             (
                 "{\"version\": 2, \"books\": [\"first\", 7]}",
@@ -475,7 +472,7 @@ mod tests {
             let error = store.read::<Shelf>().unwrap_err();
             assert!(matches!(error, StoreError::Damaged { .. }), "{error:?}");
             let error = error.to_string();
-            let says = format!("`{}` does not read: ", path.display());
+            let says = format!("`{}` is damaged: ", path.display());
             assert!(error.starts_with(&says), "{content}: {error}");
             assert!(error.contains(cause), "{content}: {error}");
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
@@ -591,8 +588,7 @@ mod tests {
         };
         assert_eq!(
             moved.to_string(),
-            "`state/shelf.json` cannot be saved: the disk is full. The file that was there did \
-             not read. It is now `state/shelf.unreadable-1.json`"
+            "`state/shelf.json` cannot be saved: the disk is full (the damaged old file is now `state/shelf.unreadable-1.json`)"
         );
     }
 
@@ -607,7 +603,7 @@ mod tests {
         fs::write(&path, newer).unwrap();
 
         let says = format!(
-            "`{}` was saved by a newer remuxkit. Its version is 3, and this remuxkit reads up to version 2",
+            "`{}` was saved by a newer remuxkit (version 3, this one reads up to 2)",
             path.display()
         );
         assert_eq!(store.read::<Shelf>().unwrap_err().to_string(), says);

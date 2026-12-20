@@ -444,9 +444,7 @@ fn doc_type_version<R: Read + Seek>(
     // no bytes to hold a higher one
     if version.data.is_empty() {
         return Err(refused(
-            "the EBML header's DocTypeVersion has no data, so it cannot be raised in its own \
-             bytes"
-                .to_owned(),
+            "the EBML header's DocTypeVersion is empty and cannot be raised in place".to_owned(),
         ));
     }
     if read_uint(version.data)? >= NEWER_DOC_TYPE_VERSION {
@@ -477,8 +475,8 @@ fn doc_type_version<R: Read + Seek>(
     let at = ebml.data_at() + crc_at as u64;
     if !in_one_block(at, (end - crc_at) as u64) {
         return Err(refused(
-            "the EBML header's CRC-32 and its DocTypeVersion lie in two blocks of the drive, \
-             so a stop between them would leave a header that does not match its CRC-32"
+            "the EBML header cannot be changed safely in place: its CRC-32 and DocTypeVersion \
+             are in two blocks of the drive"
                 .to_owned(),
         ));
     }
@@ -649,8 +647,8 @@ fn attachments_with<R: Read + Seek>(
         };
         if searched {
             return Err(refused(format!(
-                "attachment {place} lies in Attachments no SeekHead lists, which an edit in \
-                 place leaves as they are"
+                "attachment {place} is in Attachments that no SeekHead lists, which cannot be \
+                 edited in place"
             )));
         }
 

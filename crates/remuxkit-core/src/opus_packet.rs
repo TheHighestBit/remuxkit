@@ -33,7 +33,7 @@ const OPUS_HEAD: &[u8] = b"OpusHead";
 /// more than 120 ms
 pub(crate) fn opus_packet_samples(packet: &[u8]) -> Result<u32, String> {
     let Some(&toc) = packet.first() else {
-        return Err("an Opus packet holds no bytes".to_owned());
+        return Err("an Opus packet is empty".to_owned());
     };
 
     let frame = FRAME_SAMPLES[usize::from(toc >> 3)];
@@ -43,8 +43,7 @@ pub(crate) fn opus_packet_samples(packet: &[u8]) -> Result<u32, String> {
         _ => {
             let Some(&count) = packet.get(1) else {
                 return Err(format!(
-                    "an Opus packet of frame count code {ANY_NUMBER_OF_FRAMES} has no byte that \
-                     counts its frames"
+                    "an Opus packet of frame count code {ANY_NUMBER_OF_FRAMES} has no frame count"
                 ));
             };
             u32::from(count & FRAME_COUNT)
@@ -53,8 +52,8 @@ pub(crate) fn opus_packet_samples(packet: &[u8]) -> Result<u32, String> {
     let samples = frame * frames;
     if frames == 0 || samples > MOST_PACKET_SAMPLES {
         return Err(format!(
-            "an Opus packet holds {frames} frames of {frame} samples, where a packet holds 1 to \
-             {MOST_PACKET_SAMPLES} samples"
+            "an Opus packet has {frames} frames of {frame} samples, not 1 to \
+             {MOST_PACKET_SAMPLES} samples in all"
         ));
     }
 

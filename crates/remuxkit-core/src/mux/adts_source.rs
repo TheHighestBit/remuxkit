@@ -120,14 +120,11 @@ impl<'w, 'a> AdtsTrack<'w, 'a> {
         };
         track.find_next(None)?;
         if track.next.is_none() {
-            return Err(MuxError::Failed(
-                "the source holds no ADTS frame".to_owned(),
-            ));
+            return Err(MuxError::Failed("the source has no ADTS frames".to_owned()));
         }
         if track.configuration.channel_configuration == 0 {
             return Err(MuxError::Failed(
-                "the source's ADTS header names no channel configuration, and leaves the \
-                 channels to a program config element in its frames"
+                "the source's ADTS header has no channel configuration, which is not supported"
                     .to_owned(),
             ));
         }
@@ -195,8 +192,7 @@ impl AdtsTrack<'_, '_> {
                     self.pass_over(at);
                     if header.raw_data_blocks > 1 {
                         return Err(MuxError::Failed(format!(
-                            "frame {} of the source holds {} raw data blocks of AAC, where a \
-                             Matroska block holds one",
+                            "frame {} of the source has {} AAC blocks, only one is supported",
                             self.frames + 1,
                             header.raw_data_blocks
                         )));
@@ -216,8 +212,8 @@ impl AdtsTrack<'_, '_> {
                 }
                 Found::Changed { header, .. } => {
                     return Err(MuxError::Failed(format!(
-                        "the source's AAC changes from {} to {} after frame {}, and one track \
-                         has one configuration",
+                        "the source's AAC changes from {} to {} after frame {}, which is not \
+                         supported",
                         described(self.configuration),
                         described(header.configuration),
                         self.frames
@@ -225,8 +221,7 @@ impl AdtsTrack<'_, '_> {
                 }
                 Found::CutShort { at } => {
                     self.pass_over(at);
-                    self.warnings
-                        .push("the source ends inside a frame. Its track ends there".to_owned());
+                    self.warnings.push("the source is cut short".to_owned());
                     self.end();
                     return Ok(());
                 }
@@ -327,9 +322,8 @@ impl AdtsTrack<'_, '_> {
         self.next = None;
         let passed_over = std::mem::take(&mut self.passed_over);
         if passed_over > 0 {
-            self.warnings.push(format!(
-                "{passed_over} bytes of the source hold no ADTS frame, and are left out"
-            ));
+            self.warnings
+                .push(format!("{passed_over} bytes without ADTS frames left out"));
         }
     }
 }
@@ -340,7 +334,7 @@ fn described(configuration: Configuration) -> String {
     let channels = match channels {
         Some(1) => "1 channel".to_owned(),
         Some(count) => format!("{count} channels"),
-        None => "channels a program config element names".to_owned(),
+        None => "unstated channels".to_owned(),
     };
 
     format!("{} Hz of {channels}", configuration.sampling_frequency())

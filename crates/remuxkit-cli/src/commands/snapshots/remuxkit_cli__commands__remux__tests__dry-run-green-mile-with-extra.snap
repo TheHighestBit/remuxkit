@@ -33,7 +33,7 @@ Changes:
   reorder tracks
 
 Warnings:
-  ! audio #A1 runs 2:29:13, the input 3:08:36
+  ! audio #A1: runs 2:29:13, the input 3:08:36
 
 Steps:
   1. remux

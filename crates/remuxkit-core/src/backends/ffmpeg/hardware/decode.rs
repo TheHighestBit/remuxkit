@@ -196,13 +196,10 @@ impl HardwareDecoder {
     }
 
     /// The warning for the track `name` once ffmpeg's software decoder took
-    /// over from this one: `video #0: NVIDIA GeForce RTX 3090 (Vulkan)
-    /// failed decoding it, so the CPU decoded it`
+    /// over from this one: `video #0: decoded on the CPU, NVIDIA GeForce
+    /// RTX 3090 (Vulkan) failed`
     pub(crate) fn fallback_warning(&self, name: &str) -> String {
-        format!(
-            "{name}: {} failed decoding it, so the CPU decoded it",
-            self.name
-        )
+        format!("{name}: decoded on the CPU, {} failed", self.name)
     }
 
     /// What a run says once ffmpeg's software decoder took over from this
@@ -385,7 +382,7 @@ pub(crate) fn hardware_decoder(
         match (refusal, gpu) {
             (None, _) => return Ok(Some(HardwareDecoder::vulkan(&chosen, &listed.gpus))),
             (Some((codec, reason)), Some(gpu)) => {
-                return Err(format!("{codec} on the GPU named {gpu:?}: {reason}"));
+                return Err(format!("{gpu:?} cannot decode {codec} ({reason})"));
             }
             // the platform's own decoder takes over
             (Some(_), None) => {}
@@ -411,9 +408,7 @@ fn listed_vulkan_gpu(
             let chosen = chosen_gpu(&listed.gpus, gpu)?.clone();
             Ok(Some((listed, chosen)))
         }
-        (None, Some(gpu)) => Err(format!(
-            "no GPU is named {gpu:?}. ffmpeg's Vulkan lists none"
-        )),
+        (None, Some(gpu)) => Err(format!("no GPU is named {gpu:?} (no Vulkan GPU found)")),
         (None, None) => Ok(None),
     }
 }

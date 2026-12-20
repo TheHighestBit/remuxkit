@@ -100,7 +100,7 @@ impl Extracts {
 
         if self.hdr10plus.payload(decoded as usize).is_some() {
             return Err(Failure::Stream(format!(
-                "frame {decoded} in stream order carries two HDR10+ messages"
+                "frame {decoded} in stream order has two HDR10+ messages"
             )));
         }
 
@@ -175,7 +175,7 @@ impl Extracts {
     /// The decode number of the access unit shown at each display number
     fn order(&self) -> Result<Vec<usize>, Failure> {
         if self.placed.is_empty() {
-            return Err(failed("the stream holds no frames"));
+            return Err(failed("the stream has no frames"));
         }
 
         let unordered = || failed("the frames could not be put in display order");
@@ -222,7 +222,7 @@ fn fill<'a>(
 
         // If even the first frame has no metadata, there is nothing we can do.
         let payload = last.ok_or_else(|| {
-            Failure::Stream(format!("the first frame in stream order carries no {what}"))
+            Failure::Stream(format!("the first frame in stream order has no {what}"))
         })?;
         filled.push(payload);
     }

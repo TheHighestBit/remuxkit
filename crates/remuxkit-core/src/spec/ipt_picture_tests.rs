@@ -435,11 +435,8 @@ fn encoded_alone(probe: &MediaInfo, codec: VideoCodec) -> RemuxSpec {
 
 #[test]
 fn an_ipt_picture_written_without_its_dolby_vision_warns_once() {
-    for (probe, routes, picture) in ipt_sources() {
-        let lost = Warning::IptPictureLosesDolbyVision {
-            track: VIDEO,
-            picture,
-        };
+    for (probe, routes, _) in ipt_sources() {
+        let lost = Warning::IptPictureLosesDolbyVision { track: VIDEO };
         for &route in routes {
             let removed = on_route(&probe, route, own(DvTarget::Removed));
             assert_eq!(
@@ -462,10 +459,7 @@ fn an_ipt_picture_written_without_its_dolby_vision_warns_once() {
     // an encode into WebM leaves the RPUs out without a removal. The IPT
     // picture's warning names that loss alone
     let probe = p10_0_av1();
-    let lost = [Warning::IptPictureLosesDolbyVision {
-        track: VIDEO,
-        picture: DvProfile::P10 { compat_id: 0 },
-    }];
+    let lost = [Warning::IptPictureLosesDolbyVision { track: VIDEO }];
     let mut encoded = encoded_alone(&probe, VideoCodec::Av1);
     assert_eq!(loss_warnings(&encoded, &probe), []);
     encoded.destination = Destination::new_file("out.webm");
@@ -481,10 +475,7 @@ fn an_ipt_picture_written_without_its_dolby_vision_warns_once() {
     // nothing reads the RPUs of an MP4 file into an encode
     let mut mp4 = p5_hevc();
     mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
-    let lost = Warning::IptPictureLosesDolbyVision {
-        track: VIDEO,
-        picture: DvProfile::P5,
-    };
+    let lost = Warning::IptPictureLosesDolbyVision { track: VIDEO };
     let encoded = encoded_alone(&mp4, VideoCodec::Hevc);
     assert_eq!(loss_warnings(&encoded, &mp4), [lost]);
 }

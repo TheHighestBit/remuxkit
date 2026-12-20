@@ -235,8 +235,7 @@ fn flac_codec_private(packets: &[Vec<u8>]) -> Result<Vec<u8>, muxkit::Error> {
     let stream_info = first.and_then(|first| first.get(OGG_FLAC_HEAD_BYTES..));
     let headers = flac_header_packets(packets);
     let (Some(stream_info), Some(headers)) = (stream_info, headers) else {
-        let reason = "the header packets of the Ogg file's FLAC stream do not read as FLAC's Ogg \
-                      mapping has them";
+        let reason = "the FLAC headers of the Ogg file cannot be read";
         return Err(muxkit::Error::Format(reason.to_owned()));
     };
 
@@ -274,7 +273,7 @@ impl OggTrack {
 
         let not_read = |error: std::io::Error| {
             muxkit::Error::Format(format!(
-                "the header packets of the Ogg file do not read: {error}"
+                "the headers of the Ogg file cannot be read: {error}"
             ))
         };
         let vorbis = match codec {
@@ -327,7 +326,7 @@ impl OggTrack {
             (None, OggCodec::Flac | OggCodec::Vorbis) => sampling_frequency_of(entry)?,
         };
         let Some(rate) = rate.filter(|rate| *rate > 0) else {
-            let reason = "the entry of the Ogg file's stream states no sampling frequency";
+            let reason = "the Ogg file's stream has no sample rate";
             return Err(muxkit::Error::Format(reason.to_owned()));
         };
 
@@ -393,7 +392,7 @@ impl OggTrack {
                 opus_packet_samples(frame).map_err(MuxError::Failed)?.into()
             }
             None => flac_frame_samples(frame).ok_or_else(|| {
-                let reason = format!("the header of FLAC frame {} does not read", self.packets);
+                let reason = format!("the header of FLAC frame {} cannot be read", self.packets);
                 MuxError::Failed(reason)
             })?,
         };
@@ -405,16 +404,14 @@ impl OggTrack {
         let off = packet.time.abs_diff(time);
         if self.codec == OggCodec::Opus && off > COUNT_HELD_TO {
             return Err(MuxError::Failed(format!(
-                "packet {} of the Ogg file lies at {:?} in ffmpeg's stream, where the samples of \
-                 the packets before it end at {time:?}. The file's granule positions step",
+                "packet {} of the Ogg file is at {:?}, expected {time:?}: the file's times jump",
                 self.packets, packet.time
             )));
         }
         if self.codec == OggCodec::Flac && off > FLAC_COUNT_HELD_TO {
             return Err(MuxError::Failed(format!(
-                "the Ogg file's pages count its FLAC stream from another start than its frames: \
-                 frame {} lies at {:?} in ffmpeg's stream, where the frames before it end at \
-                 {time:?}",
+                "the Ogg file's times do not match its FLAC frames: frame {} is at {:?}, \
+                 expected {time:?}",
                 self.packets, packet.time
             )));
         }
@@ -471,9 +468,8 @@ impl OggTrack {
         match self.packets == after_headers {
             true => Ok(()),
             false => Err(MuxError::Failed(format!(
-                "ffmpeg's stream gave {} packets of the Ogg file, where its pages end \
-                 {after_headers} after the stream's {} header packets",
-                self.packets, self.header_packets
+                "ffmpeg read {} packets of the Ogg file, expected {after_headers}",
+                self.packets
             ))),
         }
     }

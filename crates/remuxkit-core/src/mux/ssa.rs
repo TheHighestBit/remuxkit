@@ -142,7 +142,7 @@ pub(crate) fn first_event_field(header: &[u8]) -> Result<FirstEventField, String
 
     first_field_in_ffmpegs_order(&format[FORMAT.len()..]).ok_or_else(|| {
         format!(
-            "ffmpeg reads the script's events in another order of fields than its line `{}`",
+            "ffmpeg cannot read the script's events in the order of its line `{}`",
             String::from_utf8_lossy(format)
         )
     })

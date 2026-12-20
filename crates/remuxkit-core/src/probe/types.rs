@@ -531,12 +531,13 @@ impl ContainerInfo {
     /// every feature, and for a file that is no MP4
     pub fn mp4_reader_note(&self) -> Option<String> {
         if self.mp4_fragmented {
-            return Some(Mp4Refusal::Fragmented.to_string());
+            let note = "fragmented MP4: no extraction, no Dolby Vision or HDR10+ changes";
+            return Some(note.to_owned());
         }
 
         let reason = self.mp4_reader_failure.as_deref()?;
 
-        Some(format!("{}: {reason}", Mp4Refusal::FileUnread))
+        Some(format!("{} ({reason})", Mp4Refusal::FileUnread))
     }
 
     /// Whether the extraction reads the file's attachments. A Matroska

@@ -83,7 +83,7 @@ fn read_page_header(file: &mut impl Read) -> io::Result<Option<PageHeader>> {
     }
     // the capture pattern, then a stream_structure_version of 0
     if !header.starts_with(CAPTURE_PATTERN) || header[4] != 0 {
-        let reason = "bytes that are no Ogg page lie where a page starts";
+        let reason = "there is data that is not an Ogg page where a page starts";
         return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
     }
 
@@ -183,8 +183,8 @@ pub(crate) fn first_packets_of_file(
         bodies_read += page.body_bytes();
         if bodies_read > MOST_HEADER_PACKET_BYTES {
             let reason = format!(
-                "the first packets of the file's stream do not end in the first \
-                 {MOST_HEADER_PACKET_BYTES} bytes of its pages"
+                "the headers of the file's stream are larger than {MOST_HEADER_PACKET_BYTES} \
+                 bytes"
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
         }

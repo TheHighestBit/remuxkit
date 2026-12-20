@@ -34,9 +34,6 @@ const WITHOUT_EXTENSION: &str = "a picture of MPEG-2 without its coding extensio
 #[derive(Debug)]
 struct HeldFrame {
     bytes: Vec<u8>,
-    /// The packet of ffmpeg's stream that the frame starts in, counted from
-    /// 1
-    packet: u64,
     keyframe: bool,
     lasts: Duration,
     /// Where the frame is shown. `None` for an I or P frame, which is shown
@@ -53,8 +50,6 @@ struct HeldFrame {
 struct FirstField {
     picture: Picture,
     bytes: Vec<u8>,
-    /// The packet of ffmpeg's stream that holds the field
-    packet: u64,
     codec_state: Option<Vec<u8>>,
 }
 
@@ -113,7 +108,7 @@ pub(super) struct PicturesTimedByHeaders {
 /// stream. The packet holds what `holds` says
 fn failed_at(label: &str, number: u64, holds: impl std::fmt::Display) -> MuxError {
     MuxError::Failed(format!(
-        "track {label}: packet {number} of ffmpeg's stream holds {holds}"
+        "track {label}: packet {number} of ffmpeg's stream has {holds}"
     ))
 }
 
@@ -216,14 +211,9 @@ impl TrackTimes {
             return Ok(());
         }
 
-        let waiting = self.frames.iter().find(|frame| frame.time.is_none());
-        let behind = waiting_bytes - waiting.map_or(0, bytes_of);
-        let packet = waiting.map_or(self.packets, |frame| frame.packet);
-
         Err(MuxError::Failed(format!(
-            "track {label}: {behind} bytes of frames wait behind the frame of packet {packet} of \
-             ffmpeg's stream, which waits for the next I or P frame. The mux holds {} bytes at \
-             the most",
+            "track {label}: more than {} bytes of frames wait for the next I or P frame, too much \
+             to hold in memory",
             self.most_held
         )))
     }
@@ -249,7 +239,7 @@ impl TrackTimes {
         let headers = headers_of(bytes).map_err(|unread| self.failed(label, unread))?;
         self.sequence = headers.sequence.or(self.sequence);
         let Some(sequence) = self.sequence else {
-            return Err(self.failed(label, "a picture with no sequence header ahead of it"));
+            return Err(self.failed(label, "a picture without a sequence header before it"));
         };
         let codec_state = self.codec_state_of(&headers, bytes);
         let pictures = headers.pictures.iter().flatten();
@@ -271,7 +261,6 @@ impl TrackTimes {
             self.held -= first.bytes.len() as u64;
         }
         let fielded = first_field.is_some() || pictures.clone().any(Picture::is_a_field);
-        let packet = self.packets;
         match (headers.picture_count, headers.pictures, first_field) {
             (1, [Some(picture), None], None) if picture.is_a_field() => {
                 let bytes = self.buffer_of(bytes);
@@ -279,23 +268,22 @@ impl TrackTimes {
                 self.first_field = Some(FirstField {
                     picture,
                     bytes,
-                    packet,
                     codec_state,
                 });
             }
             (1, [Some(picture), None], None) => {
                 let frame = self.buffer_of(bytes);
-                self.place(picture, sequence, (frame, packet), codec_state);
+                self.place(picture, sequence, frame, codec_state);
             }
             (2, [Some(first), Some(second)], None) if pairs_with(&first, &second) => {
                 let frame = self.buffer_of(bytes);
-                self.place(first, sequence, (frame, packet), codec_state);
+                self.place(first, sequence, frame, codec_state);
             }
             (1, [Some(second), None], Some(first)) if pairs_with(&first.picture, &second) => {
                 let mut frame = first.bytes;
                 frame.extend_from_slice(bytes);
                 let codec_state = first.codec_state.or(codec_state);
-                self.place(first.picture, sequence, (frame, first.packet), codec_state);
+                self.place(first.picture, sequence, frame, codec_state);
             }
             (0, ..) => return Err(self.failed(label, "no picture")),
             _ if fielded => return Err(self.failed(label, "a field picture without its pair")),
@@ -305,9 +293,8 @@ impl TrackTimes {
         self.hold_within_the_most(label)
     }
 
-    /// Queues the frame of `bytes`, which starts in packet `packet` of
-    /// ffmpeg's stream, in the order frames are decoded in. Its first
-    /// picture is `picture`, of `sequence`. A B frame is shown when it is
+    /// Queues the frame of `bytes` in the order frames are decoded in. Its
+    /// first picture is `picture`, of `sequence`. A B frame is shown when it is
     /// decoded. An I or P frame is shown when the next I or P frame is
     /// decoded (ISO/IEC 13818-2, 6.1.1.11). Each frame is shown where the
     /// frame shown before it ends
@@ -315,14 +302,13 @@ impl TrackTimes {
         &mut self,
         picture: Picture,
         sequence: Sequence,
-        (bytes, packet): (Vec<u8>, u64),
+        bytes: Vec<u8>,
         codec_state: Option<Vec<u8>>,
     ) {
         let lasts = nanos_of_fields(fields_of(&picture, sequence), sequence);
         self.held += bytes.len() as u64;
         let mut frame = HeldFrame {
             bytes,
-            packet,
             keyframe: picture.coding == Coding::Intra,
             lasts,
             time: None,
@@ -369,7 +355,7 @@ impl TrackTimes {
         self.last_picture_left_out = self.without_extension.take().is_some();
         if self.bytes != self.file_length {
             return Err(MuxError::Failed(format!(
-                "track {label}: ffmpeg's stream holds {} of the source's {} bytes",
+                "track {label}: ffmpeg read {} of the source's {} bytes",
                 self.bytes, self.file_length
             )));
         }
@@ -436,8 +422,8 @@ impl PicturesTimedByHeaders {
 
             let Some(sequence_header) = sequence_header_of_file(path) else {
                 return Err(MuxError::Failed(format!(
-                    "track {label}: the first {HEAD_BYTES} bytes of the source hold no sequence \
-                     header ahead of a picture, where the plan read one"
+                    "track {label}: no sequence header before a picture in the first \
+                     {HEAD_BYTES} bytes of the source"
                 )));
             };
             entry.set_codec_private(Some(&sequence_header));
@@ -482,13 +468,12 @@ impl PicturesTimedByHeaders {
         for (track, label) in tracks.filter_map(|(track, label)| Some((track.as_mut()?, label))) {
             if std::mem::take(&mut track.lone_field_left_out) {
                 warnings.push(format!(
-                    "track {label}: the stream ends with one field of a frame, which is left out"
+                    "track {label}: a lone field at the end is left out"
                 ));
             }
             if std::mem::take(&mut track.last_picture_left_out) {
                 warnings.push(format!(
-                    "track {label}: the stream ends with a picture without its coding extension, \
-                     which is left out"
+                    "track {label}: an incomplete picture at the end is left out"
                 ));
             }
         }

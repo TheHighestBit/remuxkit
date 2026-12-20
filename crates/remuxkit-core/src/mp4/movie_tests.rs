@@ -359,13 +359,13 @@ fn a_track_whose_chunks_use_two_descriptions_or_a_missing_one_is_refused() {
     );
     assert_eq!(
         second_in_use.unwrap().to_string(),
-        "the track has 2 sample descriptions, and its chunks use 2 of them",
+        "the track uses 2 sample descriptions, only one is supported",
     );
     let missing = refusal(vec![3]);
     assert_eq!(missing, Some(Refusal::MissingSampleDescription(3)));
     assert_eq!(
         missing.unwrap().to_string(),
-        "the track's chunks use sample description 3, which it does not have",
+        "the track uses sample description 3, which it does not have",
     );
 }
 

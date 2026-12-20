@@ -144,11 +144,11 @@ pub(super) enum UnreadHeader {
 impl std::fmt::Display for UnreadHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UnreadHeader::Sequence => f.write_str("a sequence header that does not read"),
+            UnreadHeader::Sequence => f.write_str("a sequence header that cannot be read"),
             UnreadHeader::SequenceExtension => {
-                f.write_str("a sequence extension that does not read")
+                f.write_str("a sequence extension that cannot be read")
             }
-            UnreadHeader::Picture => f.write_str("a picture header that does not read"),
+            UnreadHeader::Picture => f.write_str("a picture header that cannot be read"),
             UnreadHeader::PictureCoding(coding) => {
                 write!(
                     f,
@@ -156,7 +156,7 @@ impl std::fmt::Display for UnreadHeader {
                 )
             }
             UnreadHeader::PictureCodingExtension => {
-                f.write_str("a picture coding extension that does not read")
+                f.write_str("a picture coding extension that cannot be read")
             }
         }
     }

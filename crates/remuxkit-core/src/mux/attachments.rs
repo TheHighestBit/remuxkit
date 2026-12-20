@@ -141,8 +141,8 @@ pub(super) fn attachments(
             true => font_media_type(stated),
             false => {
                 warnings.push(format!(
-                    "the attachment {name:?} has the media type {stated:?}, which no \
-                     FileMediaType holds. It is written as {UNTOLD_MEDIA_TYPE}"
+                    "the attachment {name:?} has an invalid media type {stated:?}, written as \
+                     {UNTOLD_MEDIA_TYPE}"
                 ));
                 UNTOLD_MEDIA_TYPE
             }

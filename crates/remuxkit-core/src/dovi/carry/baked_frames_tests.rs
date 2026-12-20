@@ -27,12 +27,12 @@ fn a_bakes_frame_of_no_source_frame_or_one_it_leaves_out_fails_by_the_bake() {
     write_files(&carry, &source, &[(0, &[AUD, IDR]), (999, &[AUD, TRAIL])]);
     assert_eq!(
         failure(&carry),
-        "the bake of video #0 holds a frame at 0:00:00.999 that the source does not have"
+        "the bake of video #0 has a frame at 0:00:00.999 that the source does not have"
     );
     write_files(&carry, &source, &[(0, &[AUD, IDR]), (80, &[AUD, TRAIL])]);
     assert_eq!(failure(&carry), "the bake of video #0 leaves out 1 frame");
     write_files(&carry, &source, &[]);
-    assert_eq!(failure(&carry), "the bake of video #0 holds no frame");
+    assert_eq!(failure(&carry), "the bake of video #0 has no frames");
 }
 
 /// A bake leaves out the frames before its first keyframe, and warns of

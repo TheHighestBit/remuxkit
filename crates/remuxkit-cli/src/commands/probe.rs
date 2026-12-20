@@ -581,7 +581,7 @@ mod tests {
         fragmented.container.mp4_reader_failure = None;
         fragmented.container.mp4_fragmented = true;
         let out = render(&fragmented, &Theme::plain());
-        let note = "! remuxkit's MP4 reader reads a fragmented file for a remux alone\n";
+        let note = "! fragmented MP4: no extraction, no Dolby Vision or HDR10+ changes\n";
         assert!(out.contains(note), "got: {out:?}");
         assert_eq!(out.matches(&note).count(), 1);
     }

@@ -136,11 +136,11 @@ fn plain_movie(body: Vec<u8>) -> Result<Vec<u8>, Mp4Error> {
         .take(size + 1)
         .read_to_end(&mut plain);
     if inflated.is_err() || plain.len() as u64 != size {
-        return Err(data_path.malformed("its data does not inflate to the size it states"));
+        return Err(data_path.malformed("its data does not decompress to its stated size"));
     }
 
     // what it holds is a whole `moov` box
-    let not_a_movie = || data_path.malformed("its data is no moov box");
+    let not_a_movie = || data_path.malformed("its data is not a moov box");
     let header = BoxHeader::parse(&plain).ok_or_else(not_a_movie)?;
     let whole = header.size_within(size, &data_path)?;
     if &header.kind.0 != b"moov" {

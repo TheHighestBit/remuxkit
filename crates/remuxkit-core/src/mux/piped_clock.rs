@@ -321,8 +321,8 @@ impl ClockJumps {
 
         let Some(frame) = track.frame else {
             return Err(MuxError::Failed(format!(
-                "the source's times of track {label} jump {:.3} s ahead after {:.3} s, and the \
-                 length of its frames is not known",
+                "the source's times of track {label} jump {:.3} s ahead after {:.3} s, and its \
+                 frame length is unknown",
                 (time - latest).as_secs_f64(),
                 latest.as_secs_f64()
             )));
@@ -653,9 +653,8 @@ impl ClockJumps {
                 counted => format!("{counted} more times"),
             };
             warnings.push(format!(
-                "the source's times jump ahead or step back {times}, and the output closes each \
-                 jump. A DVD title with several camera angles or story branches is stored so. \
-                 Its parts are written one after another"
+                "the source's times jump {times}, each jump is closed (normal for a DVD title with \
+                 several angles or branches)"
             ));
         }
 
@@ -669,13 +668,10 @@ impl ClockJumps {
         match *told {
             Told::Closed { jump } => self.closed_jump(jump, labels, steps_back),
             Told::LatePause { place, jump, pause } => format!(
-                "track {} has no packet within {} s after the jump at {:.3} s. Track {} \
-                 pauses {:.3} s at the join",
+                "track {}: a pause of {:.3} s at the jump at {:.3} s",
                 label(place),
-                HELD_PAST_A_JUMP.as_secs(),
-                self.output_at(jump),
-                label(place),
-                pause.as_secs_f64()
+                pause.as_secs_f64(),
+                self.output_at(jump)
             ),
             Told::LateStraightOn {
                 place,
@@ -686,13 +682,10 @@ impl ClockJumps {
                 let length = self.jumps[jump].length.unwrap_or_default();
                 let later = (passed + length).saturating_sub(own);
                 format!(
-                    "track {}'s packets after the jump at {:.3} s would lie before its own \
-                     end. Track {} goes straight on at the join. From there it lies {:.3} s \
-                     later against the other tracks than the source's times put it",
+                    "track {}: {:.3} s later than the other tracks after the jump at {:.3} s",
                     label(place),
-                    self.output_at(jump),
-                    label(place),
-                    later.as_secs_f64()
+                    later.as_secs_f64(),
+                    self.output_at(jump)
                 )
             }
         }
@@ -774,22 +767,15 @@ impl ClockJumps {
                 let pause = first.as_ref()?.own.checked_sub(length);
                 let pause = pause.filter(|pause| !pause.is_zero())?;
                 Some(format!(
-                    " Track {label} pauses {:.3} s at the join.",
+                    ", track {label} pauses {:.3} s",
                     pause.as_secs_f64()
                 ))
             })
             .collect();
-        let started = self
-            .tracks
-            .iter()
-            .filter(|track| track.held && track.latest.is_some());
-        let every_track_took_part = (started.count()) == jump.firsts.iter().flatten().count();
-        let pauses = match (pauses.is_empty(), every_track_took_part) {
-            (true, true) => " Each track goes straight on at the join".to_owned(),
-            (true, false) => String::new(),
-            (false, _) => pauses.concat().trim_end_matches('.').to_owned(),
-        };
 
-        format!("the source's times {how} at {at:.3} s, and the output closes the jump.{pauses}")
+        format!(
+            "the source's times {how} at {at:.3} s, the jump is closed{}",
+            pauses.concat()
+        )
     }
 }

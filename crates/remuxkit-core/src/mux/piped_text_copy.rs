@@ -56,7 +56,7 @@ impl Drop for WrittenTextCopy {
 pub(super) fn write_text_copy(source: &Path, copy: &TextCopy) -> Result<WrittenTextCopy, MuxError> {
     let file = std::fs::read(source)?;
     let read = text_for_ffmpeg(&file, copy.of)
-        .map_err(|line| MuxError::Failed(format!("the text {line}")))?;
+        .map_err(|line| MuxError::Failed(format!("the text cannot be used, {line}")))?;
     // a write that fails midway leaves a file, which the drop removes
     let written = WrittenTextCopy {
         path: copy.path.clone(),

@@ -406,10 +406,7 @@ fn a_file_cut_inside_its_mdat_keeps_the_samples_ahead_of_the_cut() {
     let cut = &whole[..whole.len() - 15];
     let job = job(written(dir.path(), "in.mov", cut), &[1]);
 
-    assert_eq!(
-        run(&job).unwrap(),
-        ["the source ends inside a sample. Its tracks end there"]
-    );
+    assert_eq!(run(&job).unwrap(), ["the source is cut short"]);
     let given: Vec<Vec<u8>> = of_track(&job, 1).into_iter().map(|b| b.bytes).collect();
     assert_eq!(given, [vec![0; 10], vec![1; 10]]);
 }

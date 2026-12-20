@@ -162,11 +162,9 @@ impl DolbyVisionRecord {
 /// Why a track has no Matroska entry
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EntryRefusal {
-    #[error("the track's sample entry is {0}, which remuxkit does not read")]
+    #[error("the track's format `{0}` is not supported")]
     UnknownEntry(FourCc),
-    #[error(
-        "the track's {entry} entry holds object type {object_type:#04x}, which remuxkit does not read"
-    )]
+    #[error("the track's format `{entry}` with object type {object_type:#04x} is not supported")]
     UnknownObjectType { entry: FourCc, object_type: u8 },
     #[error("the track is WebVTT")]
     WebVtt,
@@ -176,19 +174,19 @@ pub enum EntryRefusal {
     MissingBox { entry: FourCc, config: FourCc },
     #[error("the track's {0} box is cut short")]
     ShortBox(FourCc),
-    #[error("the track's esds names no decoder-specific info")]
+    #[error("the track's esds has no decoder info")]
     NoSpecificInfo,
     /// Matroska's 8-bit PCM is unsigned, and its wider PCM signed
-    #[error("the track holds {bits}-bit PCM of a sign Matroska has no ID for")]
+    #[error("the track is {bits}-bit PCM of a sign Matroska does not support")]
     UnmappedPcm { bits: u32 },
-    #[error("the track holds {bits}-bit floating-point PCM")]
+    #[error("the track is {bits}-bit float PCM, which is not supported")]
     UnmappedFloat { bits: u32 },
     #[error("the track's first frame has no {0} header")]
     NoFrameHeader(&'static str),
     /// QuickTime's sound entry of version 1 can count compressed audio in
     /// samples of one byte. mkvmerge reads such a track by chunks
     /// (`r_qtmp4.cpp:2823-2854`)
-    #[error("the track's samples are of one byte each, which remuxkit does not read as frames")]
+    #[error("the track's samples are one byte each, which is not supported")]
     OneByteSamples,
 }
 

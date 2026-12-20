@@ -82,17 +82,17 @@ impl AviH264 {
     /// states another [measured, mkvmerge v100]
     pub(super) fn new(entry: &mut TrackEntry, scale: u32, rate: u32) -> Result<AviH264, String> {
         let record = entry.codec_private().unwrap_or_default();
-        let (length_bytes, units) = units_of_record(record)
-            .ok_or("ffmpeg's entry of it holds no configuration record that reads")?;
+        let (length_bytes, units) =
+            units_of_record(record).ok_or("it has no readable configuration record")?;
         let mut rules = H264AccessUnits::default();
         for unit in &units {
-            rules.place(unit).map_err(|why| {
-                format!("the configuration record of its H.264 holds a unit that {why}")
-            })?;
+            rules
+                .place(unit)
+                .map_err(|why| format!("its H.264 configuration record has a unit that {why}"))?;
         }
         let first_sps = units.first().and_then(|sps| read_sps(sps));
         let facts = first_sps.as_ref().and_then(sps_facts);
-        let facts = facts.ok_or("its configuration record holds no SPS that reads")?;
+        let facts = facts.ok_or("its configuration record has no readable SPS")?;
         let record = configuration_record(facts.profile, &rules.record_sets)
             .ok_or("its sets do not fit a configuration record")?;
         let slot = nanos_of_slots(1, scale, rate);
@@ -147,15 +147,15 @@ impl AviH264 {
             let place = self
                 .rules
                 .place(unit)
-                .map_err(|why| format!("holds a unit that {why}"))?;
+                .map_err(|why| format!("has a unit that {why}"))?;
             let found = match place {
                 UnitPlace::Starts(found) | UnitPlace::Joins(found) => found,
                 UnitPlace::LeftOut => continue,
-                UnitPlace::Unread => return Err("holds a unit that cannot be read".to_owned()),
+                UnitPlace::Unread => return Err("has a unit that cannot be read".to_owned()),
             };
             if let Some(found) = found {
                 if picture.is_some() {
-                    return Err("holds two pictures".to_owned());
+                    return Err("has two pictures".to_owned());
                 }
                 if !found.ahead.is_empty() {
                     let rules = &self.rules;
@@ -166,7 +166,7 @@ impl AviH264 {
             units.push(unit);
         }
 
-        let picture = picture.ok_or("holds no picture")?;
+        let picture = picture.ok_or("has no picture")?;
         // the units of a block of the output stand behind lengths of four
         // bytes, as its configuration record states
         let mut frame = Vec::with_capacity(picture.ahead.len() + bytes.len() + 4 * units.len());

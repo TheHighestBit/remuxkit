@@ -154,19 +154,6 @@ fn rate_presets(encode: AudioEncode, source: &AudioTrack) -> Vec<u32> {
         .collect()
 }
 
-/// The hint of the audio codec picker's choice `codec`
-fn codec_hint(codec: &AudioCodec) -> &'static str {
-    match codec {
-        AudioCodec::Flac => "keeps every sample · makes the largest track",
-        AudioCodec::Opus => "makes the smallest track for the same sound · fewer players play it",
-        AudioCodec::Aac => {
-            "plays on most devices · smaller than AC-3 for the same sound · 5.1 at most"
-        }
-        AudioCodec::Eac3 => "plays on most devices · goes above AC-3's 640 kbps · 5.1 at most",
-        AudioCodec::Ac3 => "plays on nearly every device · 5.1 at most",
-    }
-}
-
 /// A rate as the rate picker shows it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Kbps(u32);
@@ -270,8 +257,7 @@ pub(super) fn view<'a>(
         AudioCodec::ALL.to_vec(),
         Some(encode.codec),
         move |codec| edit(AudioEdit::Codec(codec)),
-    )
-    .hint(codec_hint);
+    );
     let mut body = column![header, super::labelled("Codec", None, codec)].spacing(8);
 
     // a rate set outside the picker is listed too, so the picker shows it
@@ -286,8 +272,7 @@ pub(super) fn view<'a>(
             encode.bitrate_kbps.map(Kbps),
             move |Kbps(kbps)| edit(AudioEdit::Bitrate(kbps)),
         );
-        let hint = Some("more kbps keeps more of the sound and makes a larger track");
-        body = body.push(super::labelled("Bitrate", hint, rate));
+        body = body.push(super::labelled("Bitrate", None, rate));
     }
 
     let entry = |downmix| Channels {
@@ -308,9 +293,7 @@ pub(super) fn view<'a>(
             chosen,
             move |channels: Channels| edit(AudioEdit::Downmix(channels.downmix)),
         );
-        let hint = Some(
-            "mixes the sound down to fewer channels, such as stereo for headphones or TV speakers",
-        );
+        let hint = Some("mixes down to fewer channels");
         body = body.push(super::labelled("Channels", hint, mix));
     }
 

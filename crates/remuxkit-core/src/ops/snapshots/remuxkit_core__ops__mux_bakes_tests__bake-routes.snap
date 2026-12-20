@@ -17,12 +17,12 @@ AV1 kept and extracted, no Dolby Vision: bake (ffmpeg), remux (remuxkit) · time
 AV1 kept and extracted at 10.1: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond
 MP4, no Dolby Vision: bake (ffmpeg), remux (remuxkit) · times to the nanosecond
 MP4 at 8.1: bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond
-beside a track the muxer does not take: refused: track 1 cannot be remuxed: its entry in the file states no TrackNumber. Leave it out to run the job
-beside an encode the muxer does not take: refused: track 1 cannot be remuxed: its entry in the file states no TrackNumber. Leave it out to run the job
+beside a track the muxer does not take: refused: track 1 cannot be remuxed: it has no track number
+beside an encode the muxer does not take: refused: track 1 cannot be remuxed: it has no track number
 beside an encode of an ADTS file's track: bake (ffmpeg), encode (remuxkit, dolby_vision, ffmpeg) · times to the nanosecond
 only extracted: bake (ffmpeg), remux (remuxkit), convert (dolby_vision) · times to the nanosecond
 only extracted, beside a remux: bake (ffmpeg), remux (remuxkit), convert (dolby_vision), remux (remuxkit) · times to the nanosecond
 in place: bake (ffmpeg), remux (remuxkit), convert (dolby_vision), edit (remuxkit) · times to the nanosecond
-a fragmented MP4: refused: track 0 bakes its FEL, whose layers cannot be read: remuxkit's MP4 reader reads a fragmented file for a remux alone; track 0: its Dolby Vision and HDR10+ cannot be changed: remuxkit's MP4 reader reads a fragmented file for a remux alone
-a bare stream: refused: track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file; track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska or an MP4 file
-a transport stream: refused: track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file; track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska or an MP4 file; track 0: Dolby Vision and HDR10+ are changed only in a Matroska file, a bare HEVC stream, an IVF file or an MP4 file
+a fragmented MP4: refused: track 0 cannot be baked: the MP4 file is fragmented; track 0: Dolby Vision and HDR10+ cannot be changed: the MP4 file is fragmented
+a bare stream: refused: track 0 cannot be encoded: video can only be encoded from Matroska or MP4; track 0 cannot be baked: it must be profile 7 HEVC with its enhancement layer, in Matroska or MP4
+a transport stream: refused: track 0 cannot be encoded: video can only be encoded from Matroska or MP4; track 0 cannot be baked: it must be profile 7 HEVC with its enhancement layer, in Matroska or MP4; track 0: Dolby Vision and HDR10+ cannot be changed in the source's format, remux it to Matroska first

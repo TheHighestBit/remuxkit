@@ -283,8 +283,7 @@ fn a_header_of_no_size_takes_the_size_of_the_first_key_frame() {
         let keyless = vpx_ivf(fourcc(codec), (0, 0), THIRTY, &[(0, inter)]);
         assert_eq!(
             failure(&vpx_job(dir.path(), codec, &keyless, Some(THIRTY))),
-            "the IVF file's header states no picture size, and no key frame of the file states \
-             one"
+            "the IVF file has no picture size"
         );
     }
 }
@@ -364,15 +363,15 @@ fn a_frame_that_shows_no_picture_lies_at_the_time_of_the_frame_after_it() {
         (1, vp8_inter_frame(true)),
     ];
     let message = failure(&job_of(dir.path(), VpxCodec::Vp8, THIRTY, &shown_twice));
-    assert!(
-        message.starts_with("frame 3 of the IVF file lies at or before"),
-        "{message}"
+    assert_eq!(
+        message,
+        "frame 3 of the IVF file is not later than the one before"
     );
     let back = [(2, vp8_key_frame((64, 48))), (1, vp8_inter_frame(false))];
     let message = failure(&job_of(dir.path(), VpxCodec::Vp8, THIRTY, &back));
-    assert!(
-        message.starts_with("frame 2 of the IVF file lies at or before"),
-        "{message}"
+    assert_eq!(
+        message,
+        "frame 2 of the IVF file is not later than the one before"
     );
 }
 
@@ -455,11 +454,7 @@ fn a_frame_the_files_end_cuts_ends_the_track_with_a_warning() {
             Some(THIRTY),
         );
         let warnings = run(&job).unwrap();
-        assert_eq!(
-            warnings,
-            ["the source ends inside a frame. Its track ends there"],
-            "{cut}"
-        );
+        assert_eq!(warnings, ["the source is cut short"], "{cut}");
         assert_eq!(blocks(&job).len(), 2, "{cut}");
     }
 }
@@ -481,11 +476,11 @@ fn a_file_that_does_not_read_as_ivf_of_the_codec_fails_by_name() {
     let empty = vpx_ivf(b"VP80", PICTURE, THIRTY, &[]);
     assert_eq!(
         failure(&job_of_bytes(&empty, VpxCodec::Vp8)),
-        "the IVF file holds no whole frame"
+        "the IVF file has no whole frame"
     );
     let no_rate = vpx_ivf(b"VP80", PICTURE, (0, 1), &key);
     assert_eq!(
         failure(&job_of_bytes(&no_rate, VpxCodec::Vp8)),
-        "the IVF file's header names no frame rate"
+        "the IVF file has no frame rate"
     );
 }

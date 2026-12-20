@@ -188,7 +188,9 @@ fn a_vc1_frame_at_the_decode_time_of_the_frame_before_fails_the_read() {
     }
 
     let again = times.record_packet_time(0, at(80), "x");
-    assert!(matches!(again, Err(MuxError::Failed(reason)) if reason.contains("one decode time")));
+    assert!(
+        matches!(again, Err(MuxError::Failed(reason)) if reason.contains("the same decode time"))
+    );
     assert!(times.record_packet_time(1, at(80), "x").is_ok());
     assert!(times.record_packet_time(1, at(60), "x").is_ok());
 }
@@ -206,7 +208,9 @@ fn a_piped_vc1_track_with_two_frames_at_one_decode_time_fails_by_name() {
     let job = piped_job(path, -10_040_000_000, &[0, 1]);
 
     match run(&job) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains("one decode time"), "{reason}"),
+        Err(MuxError::Failed(reason)) => {
+            assert!(reason.contains("the same decode time"), "{reason}")
+        }
         other => panic!("{other:?}"),
     }
 }

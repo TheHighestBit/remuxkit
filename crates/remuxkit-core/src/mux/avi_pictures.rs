@@ -172,8 +172,7 @@ pub(super) fn lasts_between(
 fn as_video_for_windows(entry: &mut TrackEntry, stream: &AviStream) -> Result<(), String> {
     if stream.format.len() < BITMAPINFOHEADER_BYTES as usize {
         return Err(format!(
-            "the AVI's header states a format of {} bytes for it, less than a \
-             BITMAPINFOHEADER",
+            "its format header in the AVI file is too short ({} bytes)",
             stream.format.len()
         ));
     }
@@ -199,10 +198,10 @@ impl AviTrack {
         label: &str,
     ) -> Result<Self, String> {
         if &stream.kind != b"vids" {
-            return Err("the AVI's header states no picture for it".to_owned());
+            return Err("the AVI header does not list it as video".to_owned());
         }
         if stream.rate == 0 || stream.scale == 0 {
-            return Err("the AVI's header states no frame rate for it".to_owned());
+            return Err("the AVI header has no frame rate for it".to_owned());
         }
 
         let (h264, vops) = match picture {
@@ -331,7 +330,7 @@ impl AviPictures {
         let of_stream = |stream: u64| pictures.iter().find(|(of, _)| *of == stream);
         let header = match streams.iter().any(|stream| of_stream(*stream).is_some()) {
             true => avi_streams(path).map_err(|why| {
-                MuxError::Failed(format!("the source's AVI header does not read: {why}"))
+                MuxError::Failed(format!("the source's AVI header cannot be read: {why}"))
             })?,
             false => Vec::new(),
         };
@@ -346,9 +345,7 @@ impl AviPictures {
             let failed = |why: String| MuxError::Failed(format!("track {label}: {why}"));
             let index = usize::try_from(*stream).unwrap_or(usize::MAX);
             let Some(of_header) = header.get(index) else {
-                return Err(failed(
-                    "the AVI's header states no stream for it".to_owned(),
-                ));
+                return Err(failed("the AVI header does not list it".to_owned()));
             };
             let track = AviTrack::new(entry, *picture, of_header, label).map_err(failed)?;
             tracks.push(Some(track));
@@ -385,8 +382,7 @@ impl AviPictures {
         let label = holding.next().map_or("", |(track, _)| track.label.as_str());
 
         Err(MuxError::Failed(format!(
-            "track {label}: the H.264 frames from one keyframe to the next, and the other \
-             tracks' packets beside them, hold more than {} bytes, more than the mux holds",
+            "track {label}: more than {} bytes between two keyframes, too much to hold in memory",
             self.most_held
         )))
     }

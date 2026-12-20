@@ -109,7 +109,7 @@ impl JobHandle {
     pub(crate) async fn finished(&mut self) -> Result<JobOutcome, JobError> {
         (&mut self.outcome).await.unwrap_or_else(|_| {
             Err(JobError::Io(std::io::Error::other(
-                "the job driver vanished",
+                "the job stopped unexpectedly",
             )))
         })
     }

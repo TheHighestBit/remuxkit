@@ -237,7 +237,7 @@ fn the_pictures_left_out_ahead_of_the_first_keyframe_keep_their_listed_times() {
     };
     assert_eq!(
         reason,
-        "the stream holds more frames than the 49 its times file lists"
+        "the stream has more frames than the 49 its times file lists"
     );
 }
 
@@ -261,17 +261,17 @@ fn a_times_file_that_does_not_fit_its_stream_fails_by_name() {
 
     assert_eq!(
         failed(&film(48)),
-        "the stream holds more frames than the 48 its times file lists"
+        "the stream has more frames than the 48 its times file lists"
     );
     assert_eq!(
         failed(&film(52)),
-        "the times file lists 52 frames, and the stream holds 49"
+        "the times file lists 52 frames, but the stream has 49"
     );
     let mut falling = film(49);
     falling[7] = falling[6];
     assert_eq!(
         failed(&falling),
-        "line 9 of the times file holds a time no later than the time ahead of it"
+        "line 9 of the times file has a time that is not later than the one before"
     );
 
     let stream = dir.path().join("in.hevc");

@@ -245,7 +245,7 @@ pub(crate) fn fit_entry(entry: &mut TrackEntry) -> Result<(), Error> {
     let codec_id = codec_id.strip_suffix(b"\0").unwrap_or(codec_id);
     if !CODEC_IDS.contains(&codec_id) {
         return Err(Error::Format(format!(
-            "a WebM file holds no track of the codec {}",
+            "WebM does not support the codec {}",
             String::from_utf8_lossy(codec_id)
         )));
     }
@@ -255,7 +255,7 @@ pub(crate) fn fit_entry(entry: &mut TrackEntry) -> Result<(), Error> {
         let fields = children(encoding.data)?;
         if uint_child(&fields, id::CONTENT_ENCODING_TYPE)?.unwrap_or(0) == 0 {
             return Err(Error::Format(
-                "a WebM file holds no track whose frames are stored compressed".to_owned(),
+                "WebM does not support compressed frames".to_owned(),
             ));
         }
     }

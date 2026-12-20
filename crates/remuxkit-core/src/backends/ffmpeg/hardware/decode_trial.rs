@@ -50,7 +50,7 @@ const AV1_TRIAL_CLIP: TrialClip = TrialClip {
 
 /// Why a decoder whose trial gave other frames than the CPU's does not
 /// decode the trial's codec here. It follows the codec's name
-const WRONG_FRAMES: &str = "decodes 10-bit frames other than the CPU's";
+const WRONG_FRAMES: &str = "decodes 10-bit frames wrong";
 
 /// Why a decoder whose trial crashed ffmpeg does not decode the trial's
 /// codec here. It follows the codec's name

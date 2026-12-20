@@ -52,7 +52,7 @@ impl Adts {
     pub(super) fn of(track: &SourceTrack, codec_private: Option<&[u8]>) -> Result<Adts, String> {
         let sampling_index = sampling_index(track.sampling_frequency);
         if track.codec_id != "A_AAC" {
-            let unknown = || format!("is {}, an AAC id remuxkit does not know", track.codec_id);
+            let unknown = || format!("is {}, which is not supported", track.codec_id);
             let named = track
                 .codec_id
                 .strip_prefix("A_AAC/MPEG")
@@ -82,7 +82,7 @@ impl Adts {
             });
         }
 
-        let config = codec_private.ok_or("has no CodecPrivate, which A_AAC needs")?;
+        let config = codec_private.ok_or("has no CodecPrivate")?;
         let config = AudioConfig::parse(config)?;
         // a program config element names the channels in place of the
         // header's configuration
@@ -91,7 +91,7 @@ impl Adts {
             _ if config.program_config.is_some() => 0,
             7 | 9.. => {
                 return Err(format!(
-                    "is AAC of {channels} channels, which ADTS cannot carry"
+                    "is AAC with {channels} channels, which ADTS does not support"
                 ));
             }
             8 => 7,
@@ -159,7 +159,7 @@ impl AudioConfig {
 
         if !(1..=4).contains(&object_type) {
             return Err(format!(
-                "is AAC of object type {object_type}, which ADTS cannot carry"
+                "is AAC of object type {object_type}, which ADTS does not support"
             ));
         }
 
@@ -286,7 +286,7 @@ impl<W: Write> AdtsWriter<W> {
             return Err(ExtractError::Track {
                 track: self.label.clone(),
                 reason: format!(
-                    "has an AAC frame of {} bytes, more than ADTS holds",
+                    "has an AAC frame that is too large for ADTS ({} bytes)",
                     data.len()
                 ),
             });

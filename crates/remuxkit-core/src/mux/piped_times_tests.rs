@@ -292,10 +292,7 @@ fn a_file_whose_last_frame_has_no_time_ends_ahead_of_that_frame_with_a_warning()
 
     assert_eq!(
         run(&job).unwrap(),
-        [
-            "ffmpeg read the source to 40 ms before its end, where a frame has no time. Its \
-             tracks end there"
-        ]
+        ["the tracks end 40 ms before the source does, at a frame without a time"]
     );
 
     let times: Vec<Duration> = packets(&job).iter().map(|(_, time, _)| *time).collect();

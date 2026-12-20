@@ -134,7 +134,7 @@ impl SyncedPackets {
             0 => stretched_nanos(sync, lasts),
             _ => stretched_nanos(sync, of_a_frame * kept),
         });
-        let too_late = || "a synced time lies past what a file counts".to_owned();
+        let too_late = || "a synced time is too large to write".to_owned();
 
         let mut synced = *packet;
         synced.time = lasting(time).ok_or_else(too_late)?;

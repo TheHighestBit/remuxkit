@@ -133,8 +133,8 @@ pub enum Error {
     Format(String),
     /// A reader cannot give a block of the track of TrackNumber `number`,
     /// or a muxer cannot take a packet of the output's track `number`.
-    /// `reason` says what the track is or has, as `has data that does not
-    /// inflate`
+    /// `reason` says what the track is or has, as `has data that cannot be
+    /// decompressed`
     #[error("track {number} {reason}")]
     Track { number: u64, reason: String },
 }

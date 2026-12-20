@@ -87,7 +87,7 @@ impl Framing {
                 head if head.starts_with(b"OpusHead") => Framing::Opus {
                     head: head.to_vec(),
                 },
-                _ => return Err("has a CodecPrivate that is no OpusHead".to_owned()),
+                _ => return Err("has an invalid OpusHead".to_owned()),
             },
             "A_VORBIS" => Framing::Vorbis(Box::new(VorbisHeaders::parse(required()?)?)),
             "A_ALAC" => Framing::Alac(AlacConfig::parse(required()?)?),
@@ -109,7 +109,7 @@ impl Framing {
             codec_id if codec_id.starts_with("A_AAC") => {
                 Framing::Adts(Adts::of(track, codec_private.as_deref())?)
             }
-            codec_id => return Err(format!("is {codec_id}, which remuxkit does not extract")),
+            codec_id => return Err(format!("is {codec_id}, which is not supported")),
         };
 
         Ok(framing)
@@ -233,10 +233,11 @@ impl<W: Write + Seek> Writer<W> {
             Writer::Caf(writer) => writer.finish()?,
             Writer::Avc(writer) => {
                 if writer.cut_frames > 0 {
-                    warnings.push(format!(
-                        "track {label}: {} frames end in a NAL unit that runs past them, left out",
-                        writer.cut_frames
-                    ));
+                    let frames = match writer.cut_frames {
+                        1 => "1 damaged frame".to_owned(),
+                        count => format!("{count} damaged frames"),
+                    };
+                    warnings.push(format!("track {label}: the cut end of {frames} left out"));
                 }
 
                 writer.out
@@ -245,9 +246,12 @@ impl<W: Write + Seek> Writer<W> {
             Writer::Srt(writer) => writer.finish()?,
             Writer::Ssa(writer) => {
                 if writer.unordered > 0 {
+                    let lines = match writer.unordered {
+                        1 => "1 line".to_owned(),
+                        count => format!("{count} lines"),
+                    };
                     warnings.push(format!(
-                        "track {label}: {} lines whose ReadOrder is no number, left out",
-                        writer.unordered
+                        "track {label}: {lines} with an invalid ReadOrder left out"
                     ));
                 }
 

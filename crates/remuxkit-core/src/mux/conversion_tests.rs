@@ -890,7 +890,7 @@ fn a_pass_warns_of_a_dropped_rpu_and_fails_without_one() {
 
     std::fs::write(job.input(), p7_film(&|_| Vec::new())).unwrap();
     match run_converting(&job, &conversions) {
-        Err(MuxError::Failed(reason)) => assert_eq!(reason, "the stream carries no RPU"),
+        Err(MuxError::Failed(reason)) => assert_eq!(reason, "the stream has no RPUs"),
         other => panic!("{other:?}"),
     }
 }

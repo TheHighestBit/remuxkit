@@ -727,7 +727,7 @@ fn refuse_mapping(mapping: &RpuDataMapping) -> Result<(), String> {
 /// Fails naming the first field of `refused` that is set
 fn refused_field(refused: &[(bool, &str)]) -> Result<(), String> {
     match refused.iter().find(|(set, _)| *set) {
-        Some((_, field)) => Err(format!("the RPU's {field} is not composed")),
+        Some((_, field)) => Err(format!("the RPU's {field} is not supported")),
         None => Ok(()),
     }
 }

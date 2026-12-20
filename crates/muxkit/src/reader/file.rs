@@ -311,7 +311,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                 None => read_entries.push(entry),
                 Some(first) if first.data() == entry.data() => {}
                 Some(_) => {
-                    let reason = "an entry ahead of it has its TrackNumber";
+                    let reason = "an earlier entry has the same TrackNumber";
                     left_out(id::TRACK_ENTRY, at, reason.to_owned());
                 }
             }

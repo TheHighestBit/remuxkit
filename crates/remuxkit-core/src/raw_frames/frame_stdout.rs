@@ -407,7 +407,7 @@ fn read_line(stdout: &mut impl BufRead) -> Result<Option<String>, Failure> {
     if line.pop() != Some(b'\n') {
         let line = String::from_utf8_lossy(&line);
         return Err(Failure::Stream(format!(
-            "ffmpeg's frames hold a line {line:?} with no end"
+            "ffmpeg's frames have a line {line:?} with no end"
         )));
     }
 

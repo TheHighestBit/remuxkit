@@ -486,7 +486,7 @@ fn crop_detection<'a>(
     let detect = widgets::small_button("detect")
         .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
         .style(theme::button::secondary);
-    let detect = widgets::hinted(detect, "find the black bars");
+    let detect = widgets::hinted(detect, "finds the black bars");
     let detect = focus.control_if(!running, FocusArea::Right, DETECT, detect);
     let (state, failure) = match detection {
         Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
@@ -569,25 +569,8 @@ fn quality_field<'a>(
 /// keeps more of the picture
 fn quality_hint(scale: &QualityScale) -> &'static str {
     match scale.higher_keeps_more {
-        true => {
-            "the encoder's quality setting · a higher number keeps more of the picture and \
-             makes a larger file"
-        }
-        false => {
-            "the encoder's quality setting · a lower number keeps more of the picture and makes \
-             a larger file"
-        }
-    }
-}
-
-/// The hint of the video codec picker's choice `codec`
-fn codec_hint(codec: &VideoCodec) -> &'static str {
-    match codec {
-        VideoCodec::Hevc => "plays on more devices",
-        VideoCodec::Av1 => {
-            "makes a smaller file for the same picture · needs a newer player · fewer players \
-             play Dolby Vision in AV1"
-        }
+        true => "higher means better quality and a larger file",
+        false => "lower means better quality and a larger file",
     }
 }
 
@@ -750,7 +733,6 @@ pub(super) fn view<'a>(
         let start = entry.as_ref().and_then(|entry| entry.quality_start(codec));
         edit(VideoEdit::Codec(codec, start))
     })
-    .hint(codec_hint)
     .refused(move |codec| {
         let refusal = refused_codecs
             .iter()
@@ -799,8 +781,7 @@ pub(super) fn view<'a>(
         let picker = super::picker(focus, PRESET, presets, chosen, move |preset| {
             edit(VideoEdit::Preset(preset))
         });
-        let hint = "a slower preset keeps more of the picture for each byte, and takes longer · \
-                    the list runs from the fastest to the slowest";
+        let hint = "fastest first, best quality last";
 
         super::labelled("Preset", Some(hint), picker)
     });
@@ -808,8 +789,7 @@ pub(super) fn view<'a>(
         let chosen = Some(ParallelismChoice(encode.settings.parallelism()));
         let on_pick = move |ParallelismChoice(level)| edit(VideoEdit::Parallelism(level));
         let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick);
-        let hint = "a lower level takes less memory and encodes slower · the picture is the \
-                    same at every level · auto is SVT-AV1's own pick";
+        let hint = "lower takes less memory but encodes slower";
 
         super::labelled("Parallelism", Some(hint), picker)
     });
@@ -852,11 +832,8 @@ pub(super) fn view<'a>(
     .spacing(6)
     .align_y(Center);
 
-    let crop_hint = Some(
-        "cuts rows and columns off the picture, such as black bars · L, R, T and B are the \
-         pixels cut off each side, each an even number",
-    );
-    let size_hint = Some("scales the picture down until it fits in the box · it keeps its shape");
+    let crop_hint = Some("cuts pixels off each side, even numbers only");
+    let size_hint = Some("scales down to fit, keeps the aspect ratio");
     let body = column![header, super::labelled("Codec", None, codec)]
         .push(modes)
         .extend(quality)

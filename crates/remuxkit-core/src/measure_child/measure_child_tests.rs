@@ -498,7 +498,7 @@ fn a_spec_of_another_protocol_and_shape_is_refused_for_its_protocol() {
 
     let refusal = read_spec(&spec).unwrap_err();
 
-    assert!(refusal.contains("Restart remuxkit"), "{refusal}");
+    assert!(refusal.contains("restart remuxkit"), "{refusal}");
 }
 
 /// The protocol's lines, which an old parent and a new child must read

@@ -162,7 +162,7 @@ pub(crate) fn compose_track(
     // TODO: a bare profile 7 stream
     if !matches!(track.format, StreamFormat::Matroska | StreamFormat::Mp4) {
         let bare = format!(
-            "{} is a bare stream. Only a track of a Matroska or an MP4 file is composed",
+            "{} is a bare stream, only a track in Matroska or MP4 can be baked",
             track.name
         );
         return Err(Failure::Stream(bare).into());
@@ -225,7 +225,10 @@ pub(crate) fn compose_track(
     }
 
     let layers_differ = || -> DecodeFailure {
-        let differ = format!("the BL and the EL of {} hold different frames", track.name);
+        let differ = format!(
+            "the base and enhancement layers of {} have different frames",
+            track.name
+        );
         Failure::Stream(differ).into()
     };
     let unpaired = || -> DecodeFailure {
@@ -315,7 +318,7 @@ fn compose_frames(
         let (time, rpu) = rpus.take_earliest().ok_or(ComposeFailure::RpusEnded)?;
         let failed = |reason: String| ComposeFailure::Failed(Failure::Stream(reason));
         let mapping = (rpu.rpu_data_mapping.as_ref())
-            .ok_or_else(|| failed("the RPU carries no mapping".to_owned()))?;
+            .ok_or_else(|| failed("the RPU has no mapping".to_owned()))?;
         (composer.compose(&rpu.header, mapping, &bl, Some(&el), &mut out)).map_err(failed)?;
         frame(time, &out).map_err(ComposeFailure::Failed)?;
         count += 1;
@@ -377,7 +380,7 @@ impl Composer {
             None
         } else {
             let dequantization = (composition.dequantization.as_ref())
-                .ok_or("the RPU keeps the residual but carries no NLQ")?;
+                .ok_or("the RPU keeps the residual but has no NLQ")?;
             let upsampled = header.el_spatial_resampling_filter_flag;
             let (el_width, el_height) = if upsampled {
                 (self.width / 2, self.height / 2)

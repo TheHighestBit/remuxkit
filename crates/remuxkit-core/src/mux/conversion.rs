@@ -114,7 +114,7 @@ impl ConvertedTrack {
         let label = &self.label;
         let frame = packet.frames.only().ok_or_else(|| {
             MuxError::Failed(format!(
-                "track {label} has a laced block, and its conversion takes a frame a block"
+                "track {label} has a block with several frames, which cannot be converted"
             ))
         })?;
         let ended = || MuxError::Failed(format!("track {label} goes on after its pass ended"));
@@ -440,9 +440,8 @@ impl ConversionStage {
             .collect();
 
         Err(MuxError::Failed(format!(
-            "the source leaves frames out where it is cut short or damaged, and the frames of \
-             track {} after them would take the entries of others in the metadata files its \
-             conversion writes into them",
+            "the source is cut short or damaged, the metadata files no longer match the frames \
+             of track {}",
             labels.join(", ")
         )))
     }
@@ -624,14 +623,8 @@ fn give_back(
 /// lengths do not match their sizes, which went out as the source has them
 fn unconverted_frames_warning(label: &str, frames: u64) -> String {
     match frames {
-        1 => format!(
-            "track {label}: 1 frame whose NAL unit lengths do not match its size is written as \
-             the source has it, without the conversion"
-        ),
-        n => format!(
-            "track {label}: {n} frames whose NAL unit lengths do not match their sizes are \
-             written as the source has them, without the conversion"
-        ),
+        1 => format!("track {label}: 1 damaged frame is not converted, copied as it is"),
+        n => format!("track {label}: {n} damaged frames are not converted, copied as they are"),
     }
 }
 

@@ -28,7 +28,7 @@ use crate::tools::ToolProgram;
 use platform_devices::{PlatformDevice, missing_libva_reason, paired_devices, platform_devices};
 
 /// Why a GPU pick fails on a machine where ffmpeg finds no GPU
-const NO_GPU_LISTED: &str = "ffmpeg lists no GPU";
+const NO_GPU_LISTED: &str = "no GPU found";
 
 /// The extension a Vulkan GPU decodes HEVC with
 const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
@@ -239,14 +239,12 @@ fn chosen_gpu<'a>(gpus: &'a [ListedGpu], wanted: Option<&str>) -> Result<&'a Lis
         .collect();
     let Some(&first) = holding.first() else {
         let listed = joined_names(gpus);
-        return Err(format!("no GPU is named {wanted:?}. ffmpeg lists {listed}"));
+        return Err(format!("no GPU is named {wanted:?} (found {listed})"));
     };
     let twins = (holding.iter()).all(|gpu| twin_name(&gpu.name) == twin_name(&first.name));
     if !twins {
         let holding = joined_names(holding.iter().copied());
-        return Err(format!(
-            "{wanted:?} is part of the names of more than one GPU: {holding}"
-        ));
+        return Err(format!("{wanted:?} matches more than one GPU: {holding}"));
     }
 
     Ok(first)
@@ -283,7 +281,7 @@ pub(crate) fn unlisted_gpu(
     let listing = list_gpus(Platform::current(), ffmpeg, cancel);
     if listing.gpus.is_empty() {
         let reason = match missing_libva_reason() {
-            Some(libva) => format!("{NO_GPU_LISTED}. {libva}"),
+            Some(libva) => format!("{NO_GPU_LISTED} ({libva})"),
             None => NO_GPU_LISTED.to_owned(),
         };
         return Some((0, reason));
@@ -697,13 +695,13 @@ mod tests {
         assert_eq!(chosen_gpu(&similar, Some("GPU X1")).unwrap().index, 1);
         assert_eq!(
             chosen_gpu(&similar, Some("x1")).unwrap_err(),
-            "\"x1\" is part of the names of more than one GPU: GPU X1 Pro, GPU X1"
+            "\"x1\" matches more than one GPU: GPU X1 Pro, GPU X1"
         );
 
         let unknown = chosen_gpu(&integrated_first, Some("Arc")).unwrap_err();
         assert_eq!(
             unknown,
-            "no GPU is named \"Arc\". ffmpeg lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
+            "no GPU is named \"Arc\" (found AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090)"
         );
     }
 

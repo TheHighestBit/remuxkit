@@ -68,8 +68,11 @@ fn assert_agree(case: &str, (found, failure): (Option<u64>, Option<String>), pla
     match place {
         Some(place) => {
             let failure = failure.unwrap_or_default();
-            let expected = format!("frame {place} of the IVF file lies at or before");
-            assert!(failure.starts_with(&expected), "{case}: {failure}");
+            let expected = format!(
+                "frame {place} of the IVF file is not later than the one \
+                                    before"
+            );
+            assert_eq!(failure, expected, "{case}");
         }
         None => assert_eq!(failure, None, "{case}"),
     }

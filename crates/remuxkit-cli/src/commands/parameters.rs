@@ -38,7 +38,7 @@ pub(crate) fn run(
     json: bool,
 ) -> anyhow::Result<()> {
     let Some(table) = table_of(codec, encoder) else {
-        anyhow::bail!("{} does not encode {codec} in remuxkit", encoder.label());
+        anyhow::bail!("{codec} with {} is not supported", encoder.label());
     };
     let kept = kept_entries(table, text);
     if json {
@@ -116,7 +116,7 @@ fn render(
     let made_by = table.made_by();
     let codec = table.codec;
     if let (true, Some(text)) = (kept.is_empty(), text) {
-        return format!("No {codec} parameter of {made_by} holds \"{text}\".\n");
+        return format!("No {codec} parameter of {made_by} matches \"{text}\".\n");
     }
 
     let all = table.parameters.len();
@@ -354,7 +354,7 @@ Stream:
 
         assert_eq!(
             listed(Some("grain"), 100),
-            "No HEVC parameter of made-up 1.2 holds \"grain\".\n"
+            "No HEVC parameter of made-up 1.2 matches \"grain\".\n"
         );
     }
 

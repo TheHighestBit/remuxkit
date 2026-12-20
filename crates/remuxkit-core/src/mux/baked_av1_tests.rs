@@ -113,8 +113,8 @@ fn a_patched_av1_bake_whose_file_fits_no_rate_is_written_in_milliseconds_with_a_
     assert_eq!(
         run(&job).unwrap(),
         [
-            "the frames of tapped.ivf lie at no steady frame rate from 0:00:00.177 on: the file \
-             holds each frame's own time, which a mkvmerge mux of it does not read"
+            "tapped.ivf has no steady frame rate from 0:00:00.177 on, written with each \
+             frame's own time (mkvmerge does not read it)"
         ]
     );
     let mut reader = IvfReader::new(File::open(&tapped).unwrap()).unwrap();

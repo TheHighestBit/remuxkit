@@ -573,7 +573,6 @@ fn an_encode_of_a_profile_5_mp4_without_a_record_is_warned_of_where_the_carry_is
 
     let lost = Warning::IptPictureLosesDolbyVision {
         track: TrackRef::input(0),
-        picture: DvProfile::P5,
     };
     let spec = encoding_the_video(&info);
     assert!(!warnings(&spec, &plan_context(&info)).contains(&lost));
@@ -631,10 +630,7 @@ fn a_file_the_reader_refuses_keeps_opening_with_its_reason() {
     let reason = info.container.mp4_reader_failure.clone().unwrap();
     assert_eq!(reason, "moov: two tracks have track_ID 1");
     let note = info.container.mp4_reader_note().unwrap();
-    assert_eq!(
-        note,
-        format!("remuxkit's MP4 reader does not read the file: {reason}")
-    );
+    assert_eq!(note, format!("the MP4 file cannot be read ({reason})"));
     let video = common(&info.tracks[0]);
     assert_eq!((video.number, video.mp4), (None, None));
     let answer = video.mp4_answer(&info.container, Mp4Feature::Extraction);
@@ -661,8 +657,8 @@ fn a_fragmented_files_tracks_have_the_readers_facts_apart() {
     assert!(info.container.mp4_fragmented);
     assert_eq!(info.container.mp4_reader_failure, None);
     let note = info.container.mp4_reader_note();
-    let alone = "remuxkit's MP4 reader reads a fragmented file for a remux alone";
-    assert_eq!(note.as_deref(), Some(alone));
+    let refused = "fragmented MP4: no extraction, no Dolby Vision or HDR10+ changes";
+    assert_eq!(note.as_deref(), Some(refused));
     let audio = common(&info.tracks[0]);
     assert_eq!((audio.number, audio.mp4), (None, None));
     // each other feature of the reader is refused for the file
@@ -749,8 +745,5 @@ fn a_subt_track_of_an_entry_of_no_row_is_subtitles_of_that_entry() {
     let entry = Uncarried::SubtitleEntry(FourCc(*b"c608"));
     assert_eq!(text_facts.uncarried, Some(entry));
     let left_out = text_facts.left_out_of_a_remux().expect("left out");
-    assert_eq!(
-        left_out.to_string(),
-        "is subtitles of a c608 sample entry, which remuxkit does not carry into Matroska"
-    );
+    assert_eq!(left_out.to_string(), "unsupported format (c608 subtitles)");
 }

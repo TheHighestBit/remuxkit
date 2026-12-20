@@ -291,7 +291,7 @@ impl Mp4Blocks<'_> {
 /// move. Fails for a time before 0
 fn block_nanos(track_id: u32, time: i64) -> Result<u64, Failure> {
     u64::try_from(time)
-        .map_err(|_| Failure::Stream(format!("a block of track {track_id} lies before the start")))
+        .map_err(|_| Failure::Stream(format!("a block of track {track_id} is before the start")))
 }
 
 /// The failure of a read of an MP4 file

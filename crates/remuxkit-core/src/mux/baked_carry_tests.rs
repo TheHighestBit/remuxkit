@@ -139,7 +139,7 @@ fn a_baked_frame_of_no_source_frame_fails_the_mux() {
     let last = listed.last().unwrap() / 1_000_000;
     let at = format!("0:00:0{}.{:03}", last / 1000, last % 1000);
     let expected =
-        format!("the bake of video #0 holds a frame at {at} that the source does not have");
+        format!("the bake of video #0 has a frame at {at} that the source does not have");
     assert_eq!(reason, &expected);
 }
 

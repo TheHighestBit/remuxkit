@@ -54,8 +54,8 @@ const WRAP_REFERENCE_BELOW_THE_FIRST_TIME: u64 = 60 * TICKS_PER_SECOND;
 pub(super) const MOST_HELD_BYTES: u64 = 32 << 20;
 
 /// Why the feed stops where the times written ahead pass the clock's period
-const PAST_THE_PERIOD: &str = "the source's clock steps back so often that the times written \
-                               ahead pass the clock's period of 26.5 hours";
+const PAST_THE_PERIOD: &str = "the source's clock steps back too often, more than 26.5 hours in \
+                               all";
 
 /// The bytes read of the file at a time. 64 KiB writes fed ffmpeg's stdin
 /// faster than ffmpeg reads the file itself [measured]

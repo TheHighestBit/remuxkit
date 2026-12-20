@@ -126,7 +126,7 @@ pub(crate) const RPU_NAL_HEADER: [u8; 2] = [0x7C, 0x01];
 
 /// The warning of the reader of a bare stream that ends inside its last
 /// unit
-pub(crate) const ENDS_INSIDE_A_UNIT: &str = "the stream ends inside a unit. The unit is left out";
+pub(crate) const ENDS_INSIDE_A_UNIT: &str = "the stream is cut short, its last unit is left out";
 
 /// The header of a type 63 unit that wraps a unit of the enhancement
 /// layer: type 63, layer 0, temporal id 0
@@ -216,7 +216,7 @@ impl From<muxkit::Error> for Failure {
 /// `required` says whether it used them, and `summary` what it counted
 fn require_rpus(required: bool, summary: &convert::Summary) -> Result<(), Failure> {
     if required && summary.rpus == 0 {
-        return Err(Failure::Stream("the stream carries no RPU".to_owned()));
+        return Err(Failure::Stream("the stream has no RPUs".to_owned()));
     }
 
     Ok(())
@@ -454,7 +454,7 @@ fn decoder_model_warning(name: &str, summary: &convert::Summary) -> Option<Strin
 
     (grown > 0).then(|| {
         format!(
-            "{name}: {} grew, and the stream's decoder model counts metadata in a frame's size",
+            "{name}: {} may be larger than the stream's decoder model allows",
             plural(grown, ("frame", "frames"))
         )
     })

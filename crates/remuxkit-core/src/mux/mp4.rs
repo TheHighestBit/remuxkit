@@ -35,8 +35,8 @@ const TRUEHD: &str = "A_TRUEHD";
 
 /// What a mux says once of a fragmented file that ends inside a box, or
 /// holds a `moof` that does not read
-const ENDS_INSIDE_A_FRAGMENT: &str =
-    "the source ends inside a fragment. Its tracks end with the fragment before it";
+const ENDS_INSIDE_A_FRAGMENT: &str = "the source is cut short or damaged, nothing is read past \
+                                      the broken fragment";
 
 impl From<Mp4Error> for MuxError {
     fn from(error: Mp4Error) -> MuxError {
@@ -463,7 +463,7 @@ fn cut_short_or(
     match error {
         Mp4Error::SampleOutsideFile { .. } => {
             *cut_short = true;
-            warnings.push("the source ends inside a sample. Its tracks end there".to_owned());
+            warnings.push("the source is cut short".to_owned());
             Ok(())
         }
         Mp4Error::UnreadText { .. } => Err(MuxError::Failed(format!("{name} {UnreadText}"))),

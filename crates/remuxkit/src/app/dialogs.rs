@@ -13,7 +13,7 @@ pub(super) fn confirm_quit(parent: &dyn Window) -> impl Future<Output = bool> + 
     let asked = rfd::AsyncMessageDialog::new()
         .set_level(rfd::MessageLevel::Warning)
         .set_title("Quit remuxkit")
-        .set_description("A job is running or waiting. Quit and stop it?")
+        .set_description("A job is running or queued. Quit anyway?")
         .set_buttons(rfd::MessageButtons::YesNo)
         .set_parent(parent)
         .show();

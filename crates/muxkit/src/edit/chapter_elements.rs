@@ -45,8 +45,7 @@ impl FoundChapters {
         let mut all = layout.all(id::CHAPTERS);
         if listed.is_none() && all.any(|element| layout.is_searched(element)) {
             return Err(refused(
-                "the file has Chapters that only the search of its end found, which an edit \
-                 in place leaves as they are"
+                "the file has Chapters that no SeekHead lists, which cannot be edited in place"
                     .to_owned(),
             ));
         }

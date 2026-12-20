@@ -26,7 +26,7 @@ impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
         let invite = row![
             theme::icon::glyph(theme::icon::FOLDER_PLUS).size(theme::text::SMALL),
-            text("Drop files or folders here, or click to add")
+            text("Drop files or folders here or click to add")
                 .size(theme::text::SMALL)
                 .wrapping(Wrapping::WordOrGlyph),
         ]

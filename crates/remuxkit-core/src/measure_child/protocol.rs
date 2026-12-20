@@ -24,12 +24,11 @@ struct SpecProtocol {
 /// The spec in `json`. Fails with a message when it does not read, or when
 /// it is of another protocol
 pub(super) fn read_spec(json: &str) -> Result<MeasureSpec, String> {
-    let unreadable = |e| format!("the measuring child's spec does not read: {e}");
+    let unreadable = |e| format!("the measuring child's spec cannot be read: {e}");
     let SpecProtocol { protocol } = serde_json::from_str(json).map_err(unreadable)?;
     if protocol != PROTOCOL {
         return Err(format!(
-            "the measuring child speaks protocol {PROTOCOL}, and its spec {protocol}. Restart \
-             remuxkit"
+            "the measuring child has protocol {PROTOCOL}, not {protocol}: restart remuxkit"
         ));
     }
 

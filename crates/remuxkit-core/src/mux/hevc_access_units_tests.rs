@@ -400,7 +400,7 @@ fn a_stream_that_starts_at_a_cra_picture_leaves_out_its_rasl_pictures() {
 
     assert_eq!(
         warnings,
-        ["3 frames at the stream's start refer to frames it does not hold, and are left out"]
+        ["3 frames at the start left out (missing reference frames)"]
     );
     // counts 5, 6 and 7 left out, then 8, 9 and 10, then 11 to 14
     assert_eq!(
@@ -457,7 +457,7 @@ fn a_stream_that_starts_ahead_of_its_first_keyframe_leaves_those_frames_out() {
 
     assert_eq!(
         warnings,
-        ["3 frames at the stream's start refer to frames it does not hold, and are left out"]
+        ["3 frames at the start left out (missing reference frames)"]
     );
     assert_eq!(times_in_frames(&job), [(3, true), (4, false)]);
 }
@@ -584,10 +584,8 @@ fn a_unit_the_streams_end_cuts_is_left_out_and_the_picture_ahead_of_it_stays() {
     };
     let [sets, idr, p] = whole.clone();
     let blocks_of_whole = vec![[sets, idr].concat(), p];
-    let cut = "the stream ends inside a unit. The unit is left out".to_owned();
-    let unpictured =
-        "the stream ends with units of an access unit that has no picture. They are left out"
-            .to_owned();
+    let cut = "the stream is cut short, its last unit is left out".to_owned();
+    let unpictured = "units without a picture at the end left out".to_owned();
     let cut_alone = (vec![cut.clone()], blocks_of_whole.clone());
 
     // a picture's first slice cut ahead of its PPS's id
@@ -638,18 +636,14 @@ fn a_unit_the_framer_cannot_read_inside_the_stream_fails_the_job() {
     };
     assert_eq!(
         failed(of_pps_9),
-        format!(
-            "the unit at byte {start} of the stream is a slice that names PPS 9, which the \
-             stream has not given"
-        )
+        format!("the unit at byte {start} of the stream is a slice of PPS 9, which is missing")
     );
     let mut of_layer_1 = slice_of(TRAIL_R, 0, P_SLICE, 1, 1);
     of_layer_1[1] |= 1 << 3;
     assert_eq!(
         failed(of_layer_1),
         format!(
-            "the unit at byte {start} of the stream is a slice of layer 1, and the track holds \
-             pictures of one layer"
+            "the unit at byte {start} of the stream is a slice of layer 1, only one layer is supported"
         )
     );
 }
@@ -680,9 +674,7 @@ fn a_picture_whose_frames_last_another_time_than_the_first_keyframes_fails_the_j
     assert_eq!(
         failure(&job_of(dir.path(), &units)),
         format!(
-            "the unit at byte {at} of the stream is a slice that names an SPS whose frames last \
-             another time than those of the stream's first keyframe, which remuxkit's framer \
-             does not read"
+            "the unit at byte {at} of the stream is a slice of an SPS with another frame rate, which is not supported"
         )
     );
 

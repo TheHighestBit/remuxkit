@@ -131,82 +131,53 @@ impl IrregularLine {
         )
     }
 
-    /// The words that follow "has at line 7" of the line
+    /// The words that follow "line 7:" of the line
     fn words(self) -> Cow<'static, str> {
         let words = match self {
             IrregularLine::NothingWritten { of, why } => return Cow::Owned(why.words(of)),
-            IrregularLine::Utf16WithoutItsMark => {
-                "text in UTF-16 without its byte order mark, a NUL byte beside each letter"
-            }
-            IrregularLine::Nul => "a NUL byte: each NUL byte of the file is left out",
+            IrregularLine::Utf16WithoutItsMark => "UTF-16 text without a byte order mark",
+            IrregularLine::Nul => "NUL bytes, left out",
             IrregularLine::TimePastAnInt {
                 of: SubtitleText::SubRip,
-            } => "a timing line with a time too large for ffmpeg to read: its cue is left out",
+            } => "the cue has a time too large to read, left out",
             IrregularLine::TimePastAnInt {
                 of: SubtitleText::Script,
-            } => "an event with a time too large for ffmpeg to read: it is left out",
+            } => "the event has a time too large to read, left out",
             IrregularLine::LengthPastAnInt {
                 of: SubtitleText::SubRip,
-            } => {
-                "a timing line of a cue too long for ffmpeg to read: the cue is cut to 24 days \
-                 20 hours"
-            }
+            } => "the cue is too long, cut to 24 days 20 hours",
             IrregularLine::LengthPastAnInt {
                 of: SubtitleText::Script,
-            } => "an event too long for ffmpeg to read: it is cut to 248 days 13 hours",
+            } => "the event is too long, cut to 248 days 13 hours",
             IrregularLine::EventFieldsExchanged => {
-                "an event whose fields ffmpeg would read in another order than its Format line \
-                 names"
+                "the event's fields are in an order ffmpeg cannot read"
             }
             IrregularLine::FormatLineFfmpegCannotRead => {
-                "a Format line whose fields cannot be put into the order ffmpeg reads them in"
+                "the Format line's fields are in an order ffmpeg cannot read"
             }
-            IrregularLine::EventAheadOfTheFormatLine => {
-                "an event ahead of the Format line of the [Events] section"
-            }
+            IrregularLine::EventAheadOfTheFormatLine => "an event before the Format line",
             IrregularLine::CueJoinedToTheOneBefore => {
-                "a cue whose timing line ffmpeg does not read: the cue is joined to the cue \
-                 before it"
+                "the cue's timing cannot be read, joined to the cue before"
             }
-            IrregularLine::TimingLineOutOfPlace => {
-                "a timing line out of its place: ffmpeg starts a cue at it"
-            }
-            IrregularLine::TimingLineAtOtherTimes => {
-                "a timing line of an irregular form: its cue is written at the times ffmpeg reads"
-            }
-            IrregularLine::TextAheadOfTheFirstCue => {
-                "text ahead of the first timing line that ffmpeg reads: ffmpeg leaves it out"
-            }
+            IrregularLine::TimingLineOutOfPlace => "misplaced timing, read as a new cue",
+            IrregularLine::TimingLineAtOtherTimes => "irregular timing, read as ffmpeg reads it",
+            IrregularLine::TextAheadOfTheFirstCue => "text before the first cue, left out",
             IrregularLine::NumberInTheCueBefore => {
-                "a cue number that ffmpeg writes into the text of the cue before it"
+                "the cue's number ends up in the text of the cue before"
             }
             IrregularLine::CueEndsBeforeItStarts => {
-                "a timing line that ends before it starts: its cue lasts until the next cue starts"
+                "the cue ends before it starts, shown until the next cue"
             }
-            IrregularLine::LastCueEndsBeforeItStarts => {
-                "a timing line that ends before it starts: its cue is left out"
-            }
-            IrregularLine::CueStartsBefore0 => {
-                "a timing line that starts before 0: its cue is left out"
-            }
-            IrregularLine::EventOutsideTheEvents => {
-                "an event outside the [Events] section or ahead of its Format line: ffmpeg reads \
-                 it as an event"
-            }
-            IrregularLine::EventReadByFfmpegAlone => {
-                "an event line of an irregular form: the event is written as ffmpeg reads it"
-            }
-            IrregularLine::EventNotReadByFfmpeg => {
-                "an event line that ffmpeg does not read: the event is left out"
-            }
+            IrregularLine::LastCueEndsBeforeItStarts => "the cue ends before it starts, left out",
+            IrregularLine::CueStartsBefore0 => "the cue starts before 0, left out",
+            IrregularLine::EventOutsideTheEvents => "misplaced event, still read as an event",
+            IrregularLine::EventReadByFfmpegAlone => "irregular event, read as ffmpeg reads it",
+            IrregularLine::EventNotReadByFfmpeg => "the event cannot be read, left out",
             IrregularLine::SectionLineOfAnotherForm => {
-                "a section line of an irregular form: it is read as a line of the section before \
-                 it"
+                "irregular section line, read as part of the section before"
             }
-            IrregularLine::EventLastsNoTime => {
-                "an event that ends where or before it starts: it is left out"
-            }
-            IrregularLine::EventStartsBefore0 => "an event that starts before 0: it is left out",
+            IrregularLine::EventLastsNoTime => "the event has no duration, left out",
+            IrregularLine::EventStartsBefore0 => "the event starts before 0, left out",
         };
 
         Cow::Borrowed(words)
@@ -224,12 +195,11 @@ pub enum SubtitleText {
 }
 
 impl SubtitleText {
-    /// The file, one of its subtitles and a subtitle, as the words name
-    /// them
-    fn nouns(self) -> (&'static str, &'static str, &'static str) {
+    /// One of the file's subtitles, as the words name it
+    fn noun(self) -> &'static str {
         match self {
-            SubtitleText::SubRip => ("a SubRip file", "a cue", "cue"),
-            SubtitleText::Script => ("a script", "an event", "event"),
+            SubtitleText::SubRip => "cue",
+            SubtitleText::Script => "event",
         }
     }
 }
@@ -261,40 +231,28 @@ pub enum WhyNothingIsWritten {
 }
 
 impl WhyNothingIsWritten {
-    /// The words that follow "has at line 7" of the line of a file of `of`
+    /// The words that follow "line 7:" of the line of a file of `of`
     fn words(self, of: SubtitleText) -> String {
-        let (file, one, unit) = of.nouns();
-        let every = |what: &str| {
-            format!(
-                "the first {unit} of {file} whose every {unit} {what}, so nothing of it would \
-                 be written"
-            )
-        };
+        let unit = of.noun();
 
         match self {
-            WhyNothingIsWritten::NoneInTheFile => {
-                format!("the start of {file} without {one}, so nothing of it would be written")
+            WhyNothingIsWritten::NoneInTheFile => format!("the file has no {unit}s"),
+            WhyNothingIsWritten::NoneReadByFfmpeg => {
+                format!("ffmpeg can read no {unit} of the file")
             }
-            WhyNothingIsWritten::NoneReadByFfmpeg => format!(
-                "the first {unit} of {file} of which ffmpeg reads no {unit}, so nothing of it \
-                 would be written"
-            ),
-            WhyNothingIsWritten::EachStartsBefore0 => every("starts before 0"),
-            WhyNothingIsWritten::EachLastsNoTime => every("lasts no time"),
-            WhyNothingIsWritten::EachHoldsNoText => every("holds no text"),
+            WhyNothingIsWritten::EachStartsBefore0 => format!("every {unit} starts before 0"),
+            WhyNothingIsWritten::EachLastsNoTime => format!("no {unit} has a duration"),
+            WhyNothingIsWritten::EachHoldsNoText => format!("no {unit} has any text"),
             WhyNothingIsWritten::EachTimeTooLarge => {
-                every("has a time too large for ffmpeg to read")
+                format!("every {unit} has a time too large to read")
             }
-            WhyNothingIsWritten::EachLeftOut => every(
-                "starts before 0, lasts no time, holds no text or has a time too large for ffmpeg \
-                 to read",
-            ),
+            WhyNothingIsWritten::EachLeftOut => format!("no {unit} can be written"),
         }
     }
 }
 
 impl fmt::Display for IrregularTextLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "has at line {} {}", self.number, self.kind.words())
+        write!(f, "line {}: {}", self.number, self.kind.words())
     }
 }

@@ -161,7 +161,7 @@ impl HevcAccessUnits {
         let layer = layer_id(nal);
         if layer > 0 {
             return Err(format!(
-                "is a slice of layer {layer}, and the track holds pictures of one layer"
+                "is a slice of layer {layer}, only one layer is supported"
             ));
         }
         let Some(&flags) = nal.get(HEADER_BYTES) else {
@@ -197,9 +197,7 @@ impl HevcAccessUnits {
                 ahead: Vec::new(),
             },
             Err(SliceUnread::UnknownPps(id)) => {
-                return Err(format!(
-                    "is a slice that names PPS {id}, which the stream has not given"
-                ));
+                return Err(format!("is a slice of PPS {id}, which is missing"));
             }
         };
 
@@ -276,9 +274,7 @@ impl HevcAccessUnits {
         }
         if !left_out && frame_nanos != self.first_keyframe_frame_nanos {
             return Err(
-                "is a slice that names an SPS whose frames last another time than those of the \
-                 stream's first keyframe, which remuxkit's framer does not read"
-                    .to_owned(),
+                "is a slice of an SPS with another frame rate, which is not supported".to_owned(),
             );
         }
         self.keyframes += u64::from(keyframe);
@@ -331,8 +327,8 @@ impl HevcAccessUnits {
         }
 
         Err(
-            "is a Dolby Vision RPU, and the stream's frames up to its second keyframe hold no \
-             RPU that reads. The output would lose its Dolby Vision"
+            "is a Dolby Vision RPU, but no RPU up to the second keyframe can be read: the output \
+             would lose its Dolby Vision"
                 .to_owned(),
         )
     }

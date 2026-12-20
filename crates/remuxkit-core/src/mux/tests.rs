@@ -397,10 +397,7 @@ fn each_track_has_the_uid_of_the_plan() {
 
     job.tracks[1] = kept(2, 999);
     let refused = run(&job).unwrap_err().to_string();
-    assert_eq!(
-        refused,
-        "track 1 does not have the TrackUID it had when the job was planned"
-    );
+    assert_eq!(refused, "track 1 has changed since the job was planned");
 }
 
 #[test]
@@ -632,8 +629,8 @@ fn a_kept_attachment_with_a_media_type_no_element_holds_is_written_with_a_warnin
     assert_eq!(
         run(&job).unwrap(),
         [
-            "the attachment \"a.bin\" has the media type \"données/été\", which no \
-             FileMediaType holds. It is written as application/octet-stream"
+            "the attachment \"a.bin\" has an invalid media type \"données/été\", written as \
+             application/octet-stream"
         ]
     );
     let named = |name: &str, media_type: &str, data: &[u8]| {
@@ -773,7 +770,7 @@ fn a_frame_that_does_not_inflate_fails_the_mux_by_the_tracks_label() {
 
     let failed = run(&job).unwrap_err().to_string();
     assert!(
-        failed.starts_with("track 0 has data that does not inflate"),
+        failed.starts_with("track 0 has data that cannot be decompressed"),
         "{failed}"
     );
 }
@@ -826,10 +823,9 @@ fn what_does_not_read_is_left_out_with_a_warning() {
     assert_eq!(
         starts,
         [
-            "track 0 has ContentEncodings that cannot be read. The output holds it as it is \
-             stored",
-            "the source's chapters do not read, and are left out",
-            "a tag of the source does not read, and is left out",
+            "track 0 has ContentEncodings that cannot be read, copied as it is",
+            "the source's chapters cannot be read, left out",
+            "a tag of the source cannot be read, left out",
         ]
     );
     assert!(output(&job).chapters().is_none());
@@ -922,7 +918,7 @@ fn a_block_before_0_behind_a_later_cluster_is_written_at_0_with_a_warning() {
     let [warning] = &warnings[..] else {
         panic!("one warning of the block, got {warnings:?}");
     };
-    assert!(warning.starts_with("a block of track 2 lies 5ms before the source's start"));
+    assert!(warning.starts_with("a block of track 2 starts 5ms before the source"));
     let mut reader = output(&job);
     let mut times = Vec::new();
     while let Some((_, packet)) = reader.next_packet().unwrap() {
@@ -973,7 +969,7 @@ fn a_source_that_is_cut_short_is_written_as_far_as_it_reads_with_a_warning() {
     let [warning] = &warnings[..] else {
         panic!("one warning of the cut, got {warnings:?}");
     };
-    assert!(warning.starts_with("the source ends inside an element at byte "));
+    assert!(warning.starts_with("the source is cut short at byte "));
     let audio = frames(&job).iter().filter(|(track, _)| *track == 2).count();
     assert_eq!(audio, 399, "every cluster but the one that is cut");
 }

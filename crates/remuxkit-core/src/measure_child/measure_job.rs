@@ -92,8 +92,7 @@ fn measure_with_rerun<'a>(
         let (rerun_route, warning) = match &measured {
             Err(ChildStopped::Failed(ChildFailure::GpuLost(failure))) => {
                 let warning = format!(
-                    "{name}: the GPU could not measure the frames the decoder left on it \
-                     ({failure}), and the measurement ran again {UNSHARED}"
+                    "{name}: the GPU failed ({failure}), the measurement ran again {UNSHARED}"
                 );
                 (route.unshared(), warning)
             }
@@ -223,7 +222,7 @@ fn crash_rerun_warning(
     };
 
     format!(
-        "{name}: the measurement crashed {} ({exit}), and ran again {ran_again}",
+        "{name}: the measurement crashed {} ({exit}), ran again {ran_again}",
         crash_point(phase, frames)
     )
 }
@@ -305,8 +304,8 @@ mod tests {
 
         assert_eq!(
             warning,
-            "video #0: the measurement crashed after at least 300 frames (exit code 3), and ran \
-             again decoding and measuring on the CPU"
+            "video #0: the measurement crashed after at least 300 frames (exit code 3), ran again \
+             decoding and measuring on the CPU"
         );
     }
 
@@ -406,8 +405,8 @@ mod tests {
         assert_eq!(attempts, unshared);
         assert_eq!(
             measured.unwrap().warnings[0],
-            "video #0: the measurement crashed within its first 100 frames (exit code 3), and \
-             ran again with the frames passed through memory"
+            "video #0: the measurement crashed within its first 100 frames (exit code 3), ran \
+             again with the frames passed through memory"
         );
 
         let lost = ChildStopped::Failed(ChildFailure::GpuLost(
@@ -417,8 +416,8 @@ mod tests {
         assert_eq!(attempts, unshared);
         assert_eq!(
             measured.unwrap().warnings[0],
-            "video #0: the GPU could not measure the frames the decoder left on it (the GPU's \
-             device was lost), and the measurement ran again with the frames passed through memory"
+            "video #0: the GPU failed (the GPU's device was lost), the measurement ran again \
+             with the frames passed through memory"
         );
     }
 

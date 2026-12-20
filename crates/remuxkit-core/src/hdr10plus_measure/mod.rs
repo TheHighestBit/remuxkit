@@ -346,11 +346,9 @@ impl GpuFallback {
     fn warning(&self, name: &str) -> String {
         let failure = &self.failure;
         match self.first_cpu_frame {
-            0 => format!(
-                "{name}: the GPU did not measure the HDR10+ ({failure}), so the CPU measured it"
-            ),
+            0 => format!("{name}: HDR10+ measured on the CPU, the GPU failed ({failure})"),
             frame => format!(
-                "{name}: the GPU stopped measuring the HDR10+ at decoded frame {frame} ({failure}), so the CPU measured the rest"
+                "{name}: HDR10+ measured on the CPU from frame {frame} on, the GPU failed ({failure})"
             ),
         }
     }

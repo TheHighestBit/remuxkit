@@ -172,35 +172,35 @@ fn a_frame_past_the_entries_of_the_files_fails_wherever_it_is_shown() {
                 rpus: Files::rpus(7),
                 hdr10plus: None,
             },
-            "the RPU file holds 7 RPUs for more frames",
+            "the RPU file has 7 RPUs, the stream has more frames",
         ),
         (
             Files {
                 rpus: None,
                 hdr10plus: Files::hdr10plus(7),
             },
-            "the HDR10+ file holds 7 entries for more frames",
+            "the HDR10+ file has 7 entries, the stream has more frames",
         ),
         (
             Files {
                 rpus: Files::rpus(8),
                 hdr10plus: Files::hdr10plus(7),
             },
-            "the HDR10+ file holds 7 entries for more frames",
+            "the HDR10+ file has 7 entries, the stream has more frames",
         ),
         (
             Files {
                 rpus: Files::rpus(7),
                 hdr10plus: Files::hdr10plus(8),
             },
-            "the RPU file holds 7 RPUs for more frames",
+            "the RPU file has 7 RPUs, the stream has more frames",
         ),
         (
             Files {
                 rpus: Files::rpus(7),
                 hdr10plus: Files::hdr10plus(7),
             },
-            "the RPU file holds 7 RPUs for more frames",
+            "the RPU file has 7 RPUs, the stream has more frames",
         ),
     ];
     let last_frames: [Timed; 5] = [

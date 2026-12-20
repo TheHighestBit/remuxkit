@@ -40,22 +40,22 @@ const MAX_ATTACHED_FILE: u64 = 256 << 20;
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum SpecError {
-    #[error("track {track} does not exist in its source")]
+    #[error("track {track} does not exist")]
     UnknownTrack { track: TrackRef },
 
     #[error(
-        "track {track}: there is no added file {}",
+        "track {track}: no added file {}",
         TrackRef::source_label(track.source)
     )]
     UnknownSource { track: TrackRef },
 
-    #[error("track {track} is not part of the selection")]
+    #[error("track {track} is not selected")]
     NotSelected { track: TrackRef },
 
     #[error("track {track} is selected more than once")]
     DuplicateTrack { track: TrackRef },
 
-    #[error("track {track}: `{tag}` is not a language tag: {reason}")]
+    #[error("track {track}: invalid language `{tag}` ({reason})")]
     InvalidLanguage {
         track: TrackRef,
         tag: String,
@@ -63,8 +63,7 @@ pub enum SpecError {
     },
 
     #[error(
-        "track {track} was selected as {spec}, but the source has {probed}; \
-         the file has changed since it was probed"
+        "track {track} has changed since it was probed: selected as {spec}, source has {probed}"
     )]
     KindMismatch {
         track: TrackRef,
@@ -73,8 +72,7 @@ pub enum SpecError {
     },
 
     #[error(
-        "track {track} was selected with UID {spec}, but the source has UID {probed}; \
-         the file has changed since it was probed"
+        "track {track} has changed since it was probed: selected with UID {spec}, source has UID {probed}"
     )]
     UidMismatch {
         track: TrackRef,
@@ -85,26 +83,24 @@ pub enum SpecError {
     #[error("no tracks selected")]
     NoTracksSelected,
 
-    #[error("attachment {id} does not exist in the input")]
+    #[error("attachment {id} does not exist")]
     UnknownAttachment { id: u64 },
 
     #[error("attachment {id} is listed more than once")]
     DuplicateAttachment { id: u64 },
 
-    #[error("the chapter with UID {uid} does not exist in the input")]
+    #[error("the chapter with UID {uid} does not exist")]
     UnknownChapter { uid: u64 },
 
     #[error("the chapter with UID {uid} is listed more than once")]
     DuplicateChapter { uid: u64 },
 
     /// `row` counts the list's rows from 1
-    #[error("chapter {row} of the list starts later than a Matroska file can state")]
+    #[error("chapter {row} starts too late for a Matroska file")]
     ChapterTooLate { row: usize },
 
     /// `row` counts the list's rows from 1
-    #[error(
-        "the name of chapter {row} of the list holds a zero byte, which ends a name in a Matroska file"
-    )]
+    #[error("the name of chapter {row} contains a zero byte")]
     ChapterNameHoldsZero { row: usize },
 
     #[error("the chapter file `{}` cannot be used: {reason}", path.display())]
@@ -117,7 +113,7 @@ pub enum SpecError {
     AttachUnreadable { path: PathBuf, reason: &'static str },
 
     #[error(
-        "`{}` is {}, too large to attach: an attached file takes {} at most",
+        "`{}` is too large to attach: {}, at most {}",
         path.display(),
         crate::probe::display::format_size(*size),
         crate::probe::display::format_size(MAX_ATTACHED_FILE)
@@ -134,7 +130,7 @@ pub enum SpecError {
     /// that the output does not leave out (`ops::mux::track_refusal`). An
     /// encoded track and a derived track are refused where the mux cannot
     /// feed their encode
-    #[error("track {track} cannot be remuxed: {refusal}. Leave it out to run the job")]
+    #[error("track {track} cannot be remuxed: {refusal}")]
     TrackRefused {
         track: TrackRef,
         refusal: TrackRefusal,
@@ -152,14 +148,14 @@ pub enum SpecError {
     /// A new file whose every kept track the output leaves out
     /// (`ops::mux::left_out_of_the_output`). Such a file holds no track.
     /// `left_out` holds each kept track and why it is left out
-    #[error("nothing is left to write: {}", left_out_words(left_out))]
+    #[error("no tracks left to write: {}", left_out_words(left_out))]
     NothingLeftToWrite { left_out: Vec<(TrackRef, LeftOut)> },
 
     /// A SubRip file or a script of a kept track, with a line that would
     /// break the track that remuxkit's muxer writes of it
     /// (`IrregularLine::breaks_the_track`). `line` is the first such line
     #[error(
-        "`{}` {line}. Repair it in a subtitle editor, or leave it out of the job",
+        "`{}` cannot be used, {line}",
         path.display()
     )]
     BrokenSubtitleText {
@@ -170,25 +166,23 @@ pub enum SpecError {
     #[error("the output path is the input path")]
     OutputIsInput,
 
-    #[error("the output path is an existing directory, not a file")]
+    #[error("the output path is a folder")]
     OutputIsDirectory,
 
     #[error("the output file already exists")]
     OutputExists,
 
     /// Windows opens `file/` as `file`, so the job would replace it
-    #[error("`{}` ends in a separator, so it names a folder, not a file", path.display())]
+    #[error("`{}` names a folder, not a file", path.display())]
     PathNamesFolder { path: PathBuf },
 
     #[error("`{}` is read-only", path.display())]
     ReadOnly { path: PathBuf },
 
-    #[error(
-        "the input is the output's temporary staging path; the remux would overwrite its own input"
-    )]
+    #[error("the input is the job's own temporary file: choose another output")]
     InputIsStaging,
 
-    #[error("in-place editing only works on Matroska files")]
+    #[error("only Matroska files can be edited in place")]
     InPlaceNotMatroska,
 
     #[error("cannot edit in place: \"{change}\" needs a full remux")]
@@ -197,19 +191,19 @@ pub enum SpecError {
     #[error("no changes to apply in place")]
     InPlaceNothingToDo,
 
-    #[error("the spec changes the container, but its destination is untouched")]
+    #[error("the changes need an output file")]
     UntouchedWithEdits,
 
-    #[error("nothing to do: the container is untouched and nothing is extracted")]
+    #[error("nothing to do")]
     UntouchedNothingToDo,
 
-    #[error("{subject} is extracted more than once")]
+    #[error("{subject}: extracted more than once")]
     DuplicateExtraction { subject: ExtractRef },
 
     /// A track or an attachment of a file the extraction does not read. A
     /// refused track of an MP4 file takes `ExtractMp4Refused`, and its RPUs
     /// and HDR10+ take `ExtractMetadataMp4Refused`
-    #[error("{subject} cannot be extracted: its source is not a Matroska file")]
+    #[error("{subject} cannot be extracted from the source's format, remux it to Matroska first")]
     ExtractNotMatroska { subject: ExtractRef },
 
     /// A track of an MP4 file that remuxkit's MP4 reader does not serve
@@ -228,10 +222,10 @@ pub enum SpecError {
         refusal: Mp4Refusal,
     },
 
-    #[error("track {track} cannot be extracted: remuxkit has no output format for {codec_id}")]
+    #[error("track {track} cannot be extracted: {codec_id} is not supported")]
     ExtractUnsupported { track: TrackRef, codec_id: String },
 
-    #[error("track {track} cannot be extracted: remuxkit does not write {format}")]
+    #[error("track {track} cannot be extracted: {format} is not supported")]
     ExtractRefused {
         track: TrackRef,
         format: &'static str,
@@ -244,13 +238,13 @@ pub enum SpecError {
 
     /// A Matroska track whose entry has no TrackNumber, or one an earlier
     /// entry has
-    #[error("track {track} cannot be extracted: its entry has no TrackNumber of its own")]
+    #[error("track {track} cannot be extracted: it has no track number of its own")]
     ExtractUnnumbered { track: TrackRef },
 
-    #[error("an extraction to `{}` collides with another path of the job", path.display())]
+    #[error("`{}` is already used by the job", path.display())]
     ExtractPathClash { path: PathBuf },
 
-    #[error("the extraction path `{}` is an existing directory, not a file", path.display())]
+    #[error("the extraction path `{}` is a folder", path.display())]
     ExtractIsDirectory { path: PathBuf },
 
     #[error("`{}` already exists", path.display())]
@@ -259,28 +253,24 @@ pub enum SpecError {
     #[error("track {track} is transformed more than once")]
     DuplicateTransform { track: TrackRef },
 
-    #[error("track {track} is transformed, but the transform asks for nothing")]
+    #[error("track {track}: the transform changes nothing")]
     TransformEmpty { track: TrackRef },
 
     #[error("track {track} is not {} {kind} track", if *.kind == TrackKind::Audio { "an" } else { "a" })]
     TransformKind { track: TrackRef, kind: TrackKind },
 
-    #[error(
-        "track {track} is transformed, but it is not in the output and no extraction carries its transform"
-    )]
+    #[error("track {track} has changes, but is neither kept nor extracted with them")]
     TransformUnused { track: TrackRef },
 
     /// A track of a file the pass does not read
     #[error(
-        "track {track}: Dolby Vision and HDR10+ are changed only in a Matroska file, a bare HEVC stream, an IVF file or an MP4 file"
+        "track {track}: Dolby Vision and HDR10+ cannot be changed in the source's format, remux it to Matroska first"
     )]
     TransformContainerUnread { track: TrackRef },
 
     /// A track of an MP4 file that the job encodes, and that remuxkit's MP4
     /// reader does not serve for the carry
-    #[error(
-        "track {track}: its Dolby Vision and HDR10+ cannot be changed across its encode: {refusal}"
-    )]
+    #[error("track {track}: Dolby Vision and HDR10+ cannot be changed in an encode: {refusal}")]
     TransformMp4CarryRefused {
         track: TrackRef,
         refusal: Mp4Refusal,
@@ -288,7 +278,7 @@ pub enum SpecError {
 
     /// A track of an MP4 file that remuxkit's MP4 reader does not serve for
     /// the pass
-    #[error("track {track}: its Dolby Vision and HDR10+ cannot be changed: {refusal}")]
+    #[error("track {track}: Dolby Vision and HDR10+ cannot be changed: {refusal}")]
     TransformMp4Refused {
         track: TrackRef,
         refusal: Mp4Refusal,
@@ -297,22 +287,20 @@ pub enum SpecError {
     /// An AV1 stream of OBUs has no frame times. mkvmerge counts its frames
     /// at 25 fps
     #[error(
-        "track {track} is an AV1 stream of OBUs without frame times, so its Dolby Vision and HDR10+ are read and written only in an IVF file"
+        "track {track}: Dolby Vision and HDR10+ of a bare AV1 stream are only supported in IVF"
     )]
     ObuStreamWithoutTimes { track: TrackRef },
 
     /// Each layer of a scalable AV1 stream shows a frame of its own. The
     /// pass reads no unit of such a stream
-    #[error(
-        "track {track} is a scalable AV1 stream, whose Dolby Vision and HDR10+ are neither read nor written"
-    )]
+    #[error("track {track}: Dolby Vision and HDR10+ are not supported in scalable AV1")]
     ScalableAv1 { track: TrackRef },
 
     #[error("track {track} is {found}, not Dolby Vision")]
     NotDolbyVision { track: TrackRef, found: HdrFormat },
 
     #[error(
-        "track {track}: its Dolby Vision cannot {}",
+        "track {track}: Dolby Vision cannot {}",
         target_choices(*target, allowed, *codec, *kept)
     )]
     DolbyVisionTargetUnavailable {
@@ -329,61 +317,53 @@ pub enum SpecError {
 
     /// The track's RPUs are 8.1 already. `kept` is what the output names
     /// them
-    #[error(
-        "track {track} comes out as Dolby Vision {kept} with its RPUs kept, so it needs no conversion"
-    )]
+    #[error("track {track} comes out as Dolby Vision {kept} without a conversion")]
     DolbyVisionAlready81 { track: TrackRef, kept: KeptRpus },
 
-    #[error("track {track} drops its Dolby Vision, so there is nothing to edit")]
+    #[error("track {track}: Dolby Vision is removed, nothing to edit")]
     DolbyVisionRemovedExclusive { track: TrackRef },
 
     #[error("track {track}: the active area offsets leave no picture")]
     ActiveAreaExceedsFrame { track: TrackRef },
 
-    #[error("track {track} is CM v2.9 already")]
+    #[error("track {track} is already CM v2.9")]
     DolbyVisionCmAlready { track: TrackRef },
 
-    #[error("track {track}: Dolby Vision keeps the profile and has no edit, so it changes nothing")]
+    #[error("track {track}: the Dolby Vision settings change nothing")]
     DolbyVisionChangesNothing { track: TrackRef },
 
-    #[error("track {track} carries no HDR10+ metadata")]
+    #[error("track {track} has no HDR10+")]
     NoHdr10Plus { track: TrackRef },
 
-    #[error(
-        "track {track} is synced, but nothing carries it: only a remux into a new file applies a sync"
-    )]
+    #[error("track {track} cannot be synced: only tracks kept in a new file can be")]
     SyncNotCarried { track: TrackRef },
 
-    #[error("track {track} stretches by {stretch}, which is not a ratio between 1/10 and 10")]
+    #[error("track {track}: the stretch must be between 1/10 and 10, got {stretch}")]
     SyncStretchInvalid { track: TrackRef, stretch: Rational },
 
-    #[error(
-        "track {track}: the shift moves every frame before the start of the file, so none is left"
-    )]
+    #[error("track {track}: the shift moves the whole track before the start")]
     SyncEmptiesTrack { track: TrackRef },
 
     #[error("track {track}: the shift is longer than a day")]
     SyncShiftTooLong { track: TrackRef },
 
-    #[error("track {track}: the sync is 0 ms with no stretch, so it moves nothing")]
+    #[error("track {track}: the sync changes nothing")]
     SyncMovesNothing { track: TrackRef },
 
-    #[error(
-        "track {track}: audio can only be shifted; a stretch changes its timestamps but not the speed of its sound"
-    )]
+    #[error("track {track}: audio can only be shifted, not stretched")]
     SyncStretchesAudio { track: TrackRef },
 
-    #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
+    #[error("track {track} is marked as Dolby Vision, but has no RPUs")]
     DolbyVisionWithoutRpu { track: TrackRef },
 
     /// No bitrate given, or 0
-    #[error("track {track}: {codec} is lossy, so it needs a bitrate")]
+    #[error("track {track}: {codec} needs a bitrate")]
     EncodeNeedsBitrate { track: TrackRef, codec: AudioCodec },
 
-    #[error("track {track}: {codec} is lossless, so it takes no bitrate")]
+    #[error("track {track}: {codec} is lossless and takes no bitrate")]
     EncodeBitrateLossless { track: TrackRef, codec: AudioCodec },
 
-    #[error("track {track}: {codec} is not written at {kbps} kbps, only at {rates}")]
+    #[error("track {track}: {codec} cannot be encoded at {kbps} kbps, only at {rates}")]
     EncodeBitrate {
         track: TrackRef,
         codec: AudioCodec,
@@ -397,7 +377,7 @@ pub enum SpecError {
     /// new file. Nor does it feed a track the new file does not keep, where
     /// it does not run the job's encodes. ffmpeg's own read of such a file
     /// times its sound unlike the remux
-    #[error("track {track} cannot be encoded: its source is an {format} file")]
+    #[error("track {track} cannot be encoded: the source is an {format} file")]
     EncodeContainer {
         track: TrackRef,
         /// `MPEG-TS` or `MPEG-PS`
@@ -406,45 +386,37 @@ pub enum SpecError {
 
     /// The encoder would move the layout's channels, mix them or refuse
     /// them
-    #[error("track {track} is {layout}, which {codec} takes only through a downmix")]
+    #[error("track {track} is {layout}: {codec} needs a downmix")]
     EncodeLayout {
         track: TrackRef,
         codec: AudioCodec,
         layout: String,
     },
 
-    #[error(
-        "track {track} has float samples or more than 24 bits a sample, which FLAC cannot hold whole"
-    )]
+    #[error("track {track} cannot be encoded to FLAC: float or more than 24 bits per sample")]
     EncodeSampleFormat { track: TrackRef },
 
-    #[error(
-        "track {track}: a downmix to {downmix} needs more channels than the track's {channels}"
-    )]
+    #[error("track {track} cannot be downmixed to {downmix}: it has {channels} channels")]
     DownmixNotFewer {
         track: TrackRef,
         downmix: Downmix,
         channels: u32,
     },
 
-    #[error(
-        "track {track} cannot be encoded: a video track is encoded only from a Matroska or an MP4 file"
-    )]
+    #[error("track {track} cannot be encoded: video can only be encoded from Matroska or MP4")]
     EncodeVideoContainer { track: TrackRef },
 
-    #[error("track {track} is interlaced, and an encode does not deinterlace it")]
+    #[error("track {track} cannot be encoded: it is interlaced")]
     EncodeInterlaced { track: TrackRef },
 
     /// ffmpeg would turn the picture itself, and the sizes, the crop and
     /// verify count the picture as it is stored
-    #[error(
-        "track {track} is rotated or flipped by its container, and an encode does not keep that"
-    )]
+    #[error("track {track} cannot be encoded: it is rotated or flipped")]
     EncodeTurnedPicture { track: TrackRef },
 
     /// The encoder would convert the picture, or the picture is not YUV
     #[error(
-        "track {track} is {pix_fmt}, a picture {} does not take",
+        "track {track} cannot be encoded: {} does not support {pix_fmt}",
         encoder.codec_encoder_name(*codec)
     )]
     EncodePixelFormat {
@@ -456,7 +428,7 @@ pub enum SpecError {
 
     /// No GPU encode of a full-range picture was ever run
     #[error(
-        "track {track} is full range, a picture {} does not take",
+        "track {track} cannot be encoded: {} does not support full range",
         encoder.codec_encoder_name(*codec)
     )]
     EncodeFullRange {
@@ -509,10 +481,10 @@ pub enum SpecError {
     /// while it is typed. `problem` says why. validate never gives this,
     /// since a spec holds parameters and no line. The front end adds it to
     /// its plan's errors, so the job waits for a line that reads
-    #[error("track {track}: the encoder's parameters do not read: {problem}")]
+    #[error("track {track}: invalid encoder parameters ({problem})")]
     EncoderLine { track: TrackRef, problem: String },
 
-    #[error("track {track}: {} does not encode {codec} here", encoder.codec_encoder_name(*codec))]
+    #[error("track {track} cannot be encoded: {codec} with {} is not supported here", encoder.codec_encoder_name(*codec))]
     EncodeEncoderCodec {
         track: TrackRef,
         encoder: VideoEncoder,
@@ -524,7 +496,7 @@ pub enum SpecError {
     /// `encodes` holds each GPU encode of the job, with its encoder and its
     /// codec
     #[error(
-        "{}: a job's GPU encodes take one encoder and one codec",
+        "only one GPU encoder and codec per job: {}",
         gpu_encodes_words(encodes)
     )]
     EncodeEncodersMixed {
@@ -532,17 +504,17 @@ pub enum SpecError {
     },
 
     /// ffmpeg would round an odd offset without a warning
-    #[error("track {track}: each crop offset must be an even number")]
+    #[error("track {track}: crop offsets must be even numbers")]
     CropNotEven { track: TrackRef },
 
-    #[error("track {track}: the crop offsets leave no picture")]
+    #[error("track {track}: the crop leaves no picture")]
     CropExceedsFrame { track: TrackRef },
 
-    #[error("track {track}: the picture already fits the size it is scaled down to")]
+    #[error("track {track}: the picture already fits the chosen size")]
     ScaleNotSmaller { track: TrackRef },
 
     #[error(
-        "track {track} would be encoded at {width}×{height}, a size {} does not take",
+        "track {track} cannot be encoded: {} does not support {width}×{height}",
         encoder.codec_encoder_name(*codec)
     )]
     EncodePictureSize {
@@ -555,43 +527,39 @@ pub enum SpecError {
 
     /// ffmpeg rounds such a crop to whole chroma samples, and the picture
     /// comes out a pixel off
-    #[error(
-        "track {track} has a container crop of an odd number of pixels, which an encode rounds"
-    )]
+    #[error("track {track} cannot be encoded: its container crops an odd number of pixels")]
     EncodeOddContainerCrop { track: TrackRef },
 
     /// An IVF file has no field for the shape of a pixel, and neither has
     /// the AV1 stream in it
-    #[error(
-        "track {track} has pixels that are not square, and an extracted AV1 file does not keep their shape"
-    )]
+    #[error("track {track} cannot be extracted as AV1: its pixels are not square")]
     ExtractedAv1PixelShape { track: TrackRef },
 
     /// An IVF file counts its frames' times in frames of the rate its header
     /// names. mkvmerge reads that rate as the track's frame rate
     #[error(
-        "track {track} declares no frame rate, and an extracted AV1 file with its Dolby Vision or HDR10+ counts its frames' times in one"
+        "track {track} cannot be extracted as AV1 with Dolby Vision or HDR10+: it has no frame rate"
     )]
     ExtractedAv1FrameRate { track: TrackRef },
 
     /// A WebM file holds no HEVC. remuxkit's muxer writes WebM for the
     /// output's name
-    #[error("track {track} is encoded to HEVC, which a WebM file does not hold")]
+    #[error("track {track} cannot be encoded to HEVC: not supported in WebM")]
     EncodeHevcInWebm { track: TrackRef },
 
-    #[error("track {track} is {codec}, which a WebM file does not hold")]
+    #[error("track {track} is {codec}: not supported in WebM")]
     NotInWebm { track: TrackRef, codec: String },
 
     /// WebM has no ContentCompression, and remuxkit undoes zlib and header
     /// stripping alone. `encoding` says what the track is, as
     /// `is compressed with bzlib`
-    #[error("track {track} {encoding}, which a WebM file does not hold")]
+    #[error("track {track} {encoding}: not supported in WebM")]
     CompressedInWebm { track: TrackRef, encoding: String },
 
     /// The output would carry profile 7 RPUs, and an encode holds the
     /// base layer only. `codec` is the encode's
     #[error(
-        "track {track} is encoded, which drops its enhancement layer: convert its Dolby Vision to {} or remove it",
+        "track {track} cannot be encoded: choose what to do with its Dolby Vision (convert to {} or remove)",
         DvTarget::Profile81.name_in(Some(*codec))
     )]
     EncodeDropsEnhancementLayer { track: TrackRef, codec: VideoCodec },
@@ -602,71 +570,59 @@ pub enum SpecError {
     /// `BakeMp4Refused`. An MP4 track the reader has no facts of takes this
     /// error: a derived track
     #[error(
-        "track {track} bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska or an MP4 file"
+        "track {track} cannot be baked: it must be profile 7 HEVC with its enhancement layer, in Matroska or MP4"
     )]
     BakeWithoutLayers { track: TrackRef },
 
     /// A bake of a MEL would compose the base layer alone. The track's
     /// first RPU says which layer it holds
-    #[error(
-        "track {track} bakes its FEL, and its enhancement layer is a MEL, which holds nothing to bake"
-    )]
+    #[error("track {track} cannot be baked: its enhancement layer is MEL, not FEL")]
     BakeMel { track: TrackRef },
 
     /// A track of an MP4 file that the job bakes, and that remuxkit's MP4
     /// reader does not serve for the bake
-    #[error("track {track} bakes its FEL, whose layers cannot be read: {refusal}")]
+    #[error("track {track} cannot be baked: {refusal}")]
     BakeMp4Refused {
         track: TrackRef,
         refusal: Mp4Refusal,
     },
 
     /// The bake composes each frame by its own RPU
-    #[error(
-        "track {track} bakes its FEL, which needs the track's own RPUs, not RPUs from a file or generated ones"
-    )]
+    #[error("track {track} cannot be baked: it needs the track's own RPUs")]
     BakeForeignRpus { track: TrackRef },
 
     /// A baked track has one layer. Its picture is already mapped. `codec`
     /// is the encode's
     #[error(
-        "track {track} bakes its FEL into one layer: convert its Dolby Vision to {} or remove it",
+        "track {track} cannot be baked: choose what to do with its Dolby Vision (convert to {} or remove)",
         DvTarget::Profile81.name_in(Some(*codec))
     )]
     BakeDolbyVisionTarget { track: TrackRef, codec: VideoCodec },
 
     /// A WebM file holds no Dolby Vision record. Players find Dolby
     /// Vision by its record
-    #[error(
-        "track {track} goes into a WebM file, which holds no Dolby Vision record: remove its Dolby Vision or write Matroska"
-    )]
+    #[error("track {track}: Dolby Vision is not supported in WebM, remove it or write Matroska")]
     DolbyVisionInWebm { track: TrackRef },
 
     /// HDR10+ in AV1 requires PQ, BT.2020 primaries and the BT.2020 matrix
     /// (HDR10+ AV1 2.2.1)
-    #[error(
-        "track {track} is written as AV1, which takes HDR10+ only on a PQ picture with BT.2020 primaries and matrix"
-    )]
+    #[error("track {track}: HDR10+ in AV1 needs PQ and BT.2020")]
     Av1Hdr10PlusColour { track: TrackRef },
 
     /// The passes match HDR10+ at version 1 alone
-    #[error(
-        "track {track} carries HDR10+ at application version {version}, and only version 1 is read"
-    )]
+    #[error("track {track}: HDR10+ version {version} is not supported, only version 1")]
     Hdr10PlusVersion { track: TrackRef, version: u8 },
 
-    #[error("track {track} has no encode, so it would only repeat track {}", track.base())]
+    #[error("track {track} needs an encode: it is a copy of track {}", track.base())]
     DerivedWithoutEncode { track: TrackRef },
 
-    #[error(
-        "track {track} is derived from a {kind} track, and only an audio track has derived tracks"
-    )]
+    #[error("track {track} cannot be a copy: track {} is a {kind} track, not audio", track.base())]
     DerivedKind { track: TrackRef, kind: TrackKind },
 
-    #[error("track {track} is derived, so it has no UID yet, but its selection names one")]
+    #[error("track {track} is an encoded copy and cannot have a UID")]
     DerivedWithUid { track: TrackRef },
 
-    #[error("track {track} declares Dolby Vision, but its RPUs could not be read")]
+    #[error("track {track} is marked as Dolby Vision, but its RPUs could not be read")]
     DolbyVisionRpuUnread { track: TrackRef },
 
     #[error("track {track}: `{}` cannot be used: {reason}", path.display())]
@@ -676,28 +632,30 @@ pub enum SpecError {
         reason: String,
     },
 
-    #[error("track {track} has {frames} frames, but the RPU file holds {rpus}")]
+    #[error("track {track} has {frames} frames, but the RPU file has {rpus}")]
     RpuFileCount {
         track: TrackRef,
         rpus: u64,
         frames: u64,
     },
 
-    #[error("track {track} has {frames} frames, but the HDR10+ file holds {entries}")]
+    #[error("track {track} has {frames} frames, but the HDR10+ file has {entries}")]
     Hdr10PlusFileCount {
         track: TrackRef,
         entries: u64,
         frames: u64,
     },
 
-    #[error("track {track}: the RPU file is profile {profile}, which no PQ or HLG picture carries")]
+    #[error(
+        "track {track}: the RPU file is profile {profile}, which does not fit a PQ or HLG picture"
+    )]
     RpuFileProfile { track: TrackRef, profile: u8 },
 
     /// RPUs of another profile than 5 written over a P5 or P10.0 picture,
     /// in a stream the job writes. `picture` is the track's profile, and
     /// `rpus` the profile of the RPUs
     #[error(
-        "track {track} is Dolby Vision {}: its picture is IPT, which RPUs of profile {rpus} read as YCbCr",
+        "track {track} is Dolby Vision {}: it needs profile 5 RPUs, not profile {rpus}",
         crate::changes::profile(*picture)
     )]
     IptPictureNeedsProfile5 {
@@ -707,38 +665,34 @@ pub enum SpecError {
     },
 
     /// A track of a codec other than HEVC and AV1
-    #[error("track {track} is {codec}, not HEVC or AV1, so nothing can be written into its frames")]
+    #[error("track {track} is {codec}: Dolby Vision and HDR10+ need HEVC or AV1")]
     NotHevcOrAv1 { track: TrackRef, codec: String },
 
     /// ContentEncodings in the track's entry
     #[error(
-        "track {track} stores its frames compressed or encrypted, so its HDR metadata cannot be read or written"
+        "track {track}: Dolby Vision and HDR10+ cannot be read from compressed or encrypted frames"
     )]
     EncodedFrames { track: TrackRef },
 
-    #[error("track {track} is {found}: Dolby Vision can only be written onto a PQ or HLG picture")]
+    #[error("track {track} is {found}: Dolby Vision needs a PQ or HLG picture")]
     DolbyVisionNeedsHdr { track: TrackRef, found: HdrFormat },
 
-    #[error("track {track} is {found}: HDR10+ metadata can only be written onto a PQ picture")]
+    #[error("track {track} is {found}: HDR10+ needs a PQ picture")]
     Hdr10PlusNeedsPq { track: TrackRef, found: HdrFormat },
 
-    #[error("track {track} carries no HDR10+ metadata to generate Dolby Vision from")]
+    #[error("track {track} has no HDR10+ to generate Dolby Vision from")]
     NoHdr10PlusToGenerate { track: TrackRef },
 
-    #[error(
-        "track {track} has no mastering display luminance, so the generated RPU needs an L6 edit"
-    )]
+    #[error("track {track} has no mastering display values: set L6 to generate RPUs")]
     GeneratedWithoutLevel6 { track: TrackRef },
 
-    #[error("track {track}: a generated RPU needs an L6 mastering display peak above 0 nits")]
+    #[error("track {track}: the mastering display peak is 0 nits, set it in L6")]
     GeneratedLevel6WithoutPeak { track: TrackRef },
 
-    #[error(
-        "track {track}: the brightest-block peak needs Dolby Vision generated from a measurement"
-    )]
+    #[error("track {track}: the brightest-block peak needs measured HDR10+")]
     BrightestBlockWithoutMeasurement { track: TrackRef },
 
-    #[error("track {track} {blocker}")]
+    #[error("track {track} cannot be measured for HDR10+: {blocker}")]
     MeasureBlocked {
         track: TrackRef,
         blocker: MeasureBlocker,
@@ -747,18 +701,17 @@ pub enum SpecError {
     #[error("{subject} cannot be extracted: the track is {codec}, not HEVC or AV1")]
     ExtractNotHevcOrAv1 { subject: ExtractRef, codec: String },
 
-    #[error("{subject} cannot be extracted: the track carries none")]
+    #[error("{subject} cannot be extracted: the track has none")]
     NoneToExtract { subject: ExtractRef },
 
-    #[error("{subject} cannot be extracted: the output carries none")]
+    #[error("{subject} cannot be extracted: the output has none")]
     NothingToExtract { subject: ExtractRef },
 
-    #[error("the chapters cannot be extracted: there are none")]
+    #[error("there are no chapters to extract")]
     NoChaptersToExtract,
 
     #[error(
-        "the chapters cannot be written into `{}` as text: they are more than a list of times \
-         and names. A path that ends in `.xml` writes them as XML",
+        "the chapters are too complex for the text file `{}`: use an `.xml` path",
         path.display()
     )]
     ChaptersNotPlainForText { path: PathBuf },
@@ -773,7 +726,7 @@ fn quality_problem(encoder: VideoEncoder, codec: VideoCodec, quality: u8) -> Str
     let article = if scale.word == "ICQ" { "an" } else { "a" };
 
     format!(
-        "{} encodes at {article} {} of {start} to {end}, not {quality}",
+        "{} takes {article} {} from {start} to {end}, not {quality}",
         encoder.codec_encoder_name(codec),
         scale.word
     )
@@ -796,7 +749,7 @@ pub(super) fn parameter_problem(
             );
             let nearest = nearest.as_ref();
             let offered = nearest.map_or_else(String::new, |nearest| {
-                format!("; the nearest is \"{nearest}\"")
+                format!(", the nearest is \"{nearest}\"")
             });
 
             format!("{made_by} has no parameter \"{name}\"{offered}")
@@ -825,11 +778,11 @@ fn preset_problem(encoder: VideoEncoder, codec: VideoCodec, preset: Option<Prese
 fn parallelism_problem(encoder: VideoEncoder, codec: VideoCodec, level: u8) -> String {
     let name = encoder.codec_encoder_name(codec);
     if !encoder.takes_parallelism(codec) {
-        return format!("{name} takes no level of parallelism. SVT-AV1 alone does");
+        return format!("{name} has no parallelism levels");
     }
 
     let (first, last) = (SVT_AV1_PARALLELISM.start(), SVT_AV1_PARALLELISM.end());
-    format!("{name} has no level of parallelism {level}. Its levels go from {first} to {last}")
+    format!("{name} takes a parallelism level from {first} to {last}, not {level}")
 }
 
 impl RemuxSpec {
@@ -1586,8 +1539,8 @@ impl RemuxSpec {
     }
 }
 
-/// `become P8.1; it can keep its profile, or be dropped`. The targets take
-/// the names of a track of `codec`. `kept` is the RPUs kept, when the codec
+/// `become P8.1, only keep its profile or be removed`. The targets take the
+/// names of a track of `codec`. `kept` is the RPUs kept, when the codec
 /// changes their profile
 fn target_choices(
     target: DvTarget,
@@ -1598,15 +1551,15 @@ fn target_choices(
     let what = |t: DvTarget| match (t, kept) {
         (DvTarget::Keep, Some(kept)) => format!("keep its RPUs as {kept}"),
         (DvTarget::Keep, None) => "keep its profile".to_owned(),
-        (DvTarget::Removed, _) => "be dropped".to_owned(),
+        (DvTarget::Removed, _) => "be removed".to_owned(),
         (t, _) => format!("become {}", t.name_in(codec)),
     };
     let choices: Vec<String> = allowed.iter().map(|t| what(*t)).collect();
 
     match choices.split_last() {
         None => what(target),
-        Some((only, [])) => format!("{}; it can only {only}", what(target)),
-        Some((last, rest)) => format!("{}; it can {}, or {last}", what(target), rest.join(", ")),
+        Some((only, [])) => format!("{}, only {only}", what(target)),
+        Some((last, rest)) => format!("{}, only {} or {last}", what(target), rest.join(", ")),
     }
 }
 
@@ -1675,10 +1628,10 @@ fn nothing_left_to_write(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<SpecE
 /// The words of `NothingLeftToWrite`: each track and why it is left out
 fn left_out_words(left_out: &[(TrackRef, LeftOut)]) -> String {
     let words: Vec<String> = (left_out.iter())
-        .map(|(track, reason)| format!("track {track} {reason}"))
+        .map(|(track, reason)| format!("track {track} ({reason})"))
         .collect();
 
-    words.join("; ")
+    words.join(", ")
 }
 
 /// `track 0 to HEVC on NVENC and track A0 to HEVC on AMF`
@@ -1897,49 +1850,31 @@ fn in_place_blockers(spec: &RemuxSpec, context: &PlanContext) -> Vec<SpecError> 
 }
 
 /// Why the picture of a video track cannot be measured for HDR10+. Each
-/// message reads as the end of a sentence about the track
+/// message follows "track 0 cannot be measured for HDR10+:"
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum MeasureBlocker {
-    #[error("is {0}-bit: HDR10+ is measured only on a 10-bit picture")]
+    #[error("it is {0}-bit, not 10-bit")]
     BitDepth(u8),
 
     /// The chroma layout, such as `4:2:2`, or the pixel format when its
     /// layout is not known. `None` when the track has no pixel format
-    #[error(
-        "is {}: HDR10+ is measured only on a 4:2:0 picture",
-        .0.as_deref().unwrap_or("of an unknown pixel format")
-    )]
+    #[error("it is {}, not 4:2:0", .0.as_deref().unwrap_or("of an unknown pixel format"))]
     Subsampling(Option<String>),
 
     /// The matrix the track declares, or else the one its frames carry.
     /// `None` when neither names a known one
-    #[error(
-        "{}: HDR10+ is measured only with the BT.2020 non-constant matrix",
-        matrix_phrase(.0.as_deref())
-    )]
+    #[error("its matrix is {}, not bt2020nc", .0.as_deref().unwrap_or("unknown"))]
     Matrix(Option<String>),
 
-    #[error("is interlaced: HDR10+ is measured only on a progressive picture")]
+    #[error("it is interlaced")]
     Interlaced,
 
-    #[error("is turned by its container: the picture measured would not be the one shown")]
+    #[error("it is rotated or flipped")]
     Turned,
 
     /// The profile of a P5 or P10.0 track
-    #[error(
-        "is Dolby Vision {}: its picture is IPT, not HDR10",
-        crate::changes::profile(*.0)
-    )]
+    #[error("it is Dolby Vision {}", crate::changes::profile(*.0))]
     IptPicture(DvProfile),
-}
-
-/// How a message says which matrix a track has, such as `has the bt709
-/// matrix`
-fn matrix_phrase(matrix: Option<&str>) -> String {
-    match matrix {
-        Some(matrix) => format!("has the {matrix} matrix"),
-        None => "declares no matrix".to_owned(),
-    }
 }
 
 /// Why the picture of `video` cannot be measured for HDR10+. The transfer
@@ -2272,7 +2207,7 @@ fn checked_rpu_file(
     let (count, first) = match read(track, path, files)? {
         HdrMetadataFile::Rpu { count, first } => (*count, *first),
         HdrMetadataFile::Hdr10Plus { .. } => {
-            let reason = "the file holds HDR10+ metadata, not RPUs".to_owned();
+            let reason = "it holds HDR10+, not RPUs".to_owned();
             return Err(unreadable(track, path, reason));
         }
     };
@@ -2316,13 +2251,12 @@ fn checked_json(
             scenes_cover_frames,
         } => (*count, *scenes_cover_frames),
         HdrMetadataFile::Rpu { .. } => {
-            let reason = "the file holds RPUs, not HDR10+ metadata".to_owned();
+            let reason = "it holds RPUs, not HDR10+".to_owned();
             return Err(unreadable(track, path, reason));
         }
     };
     if generating && !scenes_cover_frames {
-        let reason = "its scene summary does not cover its frames in order, which generating needs"
-            .to_owned();
+        let reason = "its scenes do not cover its frames in order".to_owned();
         return Err(unreadable(track, path, reason));
     }
     match video.common.frames {
@@ -3613,7 +3547,7 @@ mod tests {
         };
         assert_eq!(
             refused.to_string(),
-            "track 0 is compressed with bzlib, which a WebM file does not hold"
+            "track 0 is compressed with bzlib: not supported in WebM"
         );
         assert_eq!(validated(&bzlib, "out.webm"), Err(vec![refused]));
         assert_eq!(validated(&bzlib, "out.mkv"), Ok(()));
@@ -4102,10 +4036,7 @@ mod tests {
                 codec: AudioCodec::Flac,
             }])
         );
-        assert_eq!(
-            lossy.to_string(),
-            "track 1: Opus is lossy, so it needs a bitrate"
-        );
+        assert_eq!(lossy.to_string(), "track 1: Opus needs a bitrate");
     }
 
     /// What validate says of `encode` on the audio track of `matroska`,
@@ -4198,7 +4129,7 @@ mod tests {
         assert_eq!(s.validate(&context), Err(vec![without.clone()]));
         assert_eq!(
             without.to_string(),
-            "track 1.1 has no encode, so it would only repeat track 1"
+            "track 1.1 needs an encode: it is a copy of track 1"
         );
 
         // a sync alone does not make a stream of its own
@@ -4232,7 +4163,7 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "track 2.1 is derived from a subtitle track, and only an audio track has derived tracks"
+            "track 2.1 cannot be a copy: track 2 is a subtitle track, not audio"
         );
     }
 
@@ -4249,7 +4180,7 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "track 1.1 is derived, so it has no UID yet, but its selection names one"
+            "track 1.1 is an encoded copy and cannot have a UID"
         );
     }
 
@@ -4308,7 +4239,7 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "track 1 cannot be remuxed: it is Blu-ray LPCM of 20 bits, which ffmpeg does not decode. Leave it out to run the job"
+            "track 1 cannot be remuxed: it is 20-bit Blu-ray LPCM, which ffmpeg does not decode"
         );
         s.tracks.retain(|track| track.id != 1);
         assert_eq!(s.validate(&plan_context(&twenty)), Ok(()));
@@ -4390,7 +4321,7 @@ mod tests {
         assert!(errors.contains(&refused), "{errors:?}");
         assert_eq!(
             refused.to_string(),
-            "track 1 cannot be encoded: its source is an MPEG-TS file"
+            "track 1 cannot be encoded: the source is an MPEG-TS file"
         );
     }
 
@@ -4452,7 +4383,7 @@ mod tests {
         );
         assert_eq!(
             refused(AudioCodec::Opus, "2.1").to_string(),
-            "track 1 is 2.1, which Opus takes only through a downmix"
+            "track 1 is 2.1: Opus needs a downmix"
         );
     }
 
@@ -4496,7 +4427,7 @@ mod tests {
         let off_table = encode_errors(surround(), ac3(600));
         assert_eq!(
             off_table[0].to_string(),
-            "track 1: AC-3 is not written at 600 kbps, only at 192, 224, 256, 320, 384, 448, 512, 576 or 640 kbps"
+            "track 1: AC-3 cannot be encoded at 600 kbps, only at 192, 224, 256, 320, 384, 448, 512, 576 or 640 kbps"
         );
         assert_eq!(off_table.len(), 1);
         assert_eq!(
@@ -4559,7 +4490,7 @@ mod tests {
         assert!(encode_errors(hexagonal, to_51).is_empty());
         assert_eq!(
             refused(2, Downmix::Stereo).to_string(),
-            "track 1: a downmix to 2.0 needs more channels than the track's 2"
+            "track 1 cannot be downmixed to 2.0: it has 2 channels"
         );
 
         // unknown channels are taken on trust
@@ -4677,10 +4608,10 @@ mod tests {
             with_dv(&probe, to_81(), &HdrMetadataFiles::new()),
             unreadable("the file was not read")
         );
-        let invalid = HdrMetadataFileError::Invalid("the file holds no RPU".to_owned());
+        let invalid = HdrMetadataFileError::Invalid("the file has no RPUs".to_owned());
         assert_eq!(
             with_dv(&probe, to_81(), &read(path, Err(invalid))),
-            unreadable("the file holds no RPU")
+            unreadable("the file has no RPUs")
         );
         let json = HdrMetadataFile::Hdr10Plus {
             count: 10,
@@ -4688,7 +4619,7 @@ mod tests {
         };
         assert_eq!(
             with_dv(&probe, to_81(), &read(path, Ok(json))),
-            unreadable("the file holds HDR10+ metadata, not RPUs")
+            unreadable("it holds HDR10+, not RPUs")
         );
         let short = read(path, Ok(rpu_file(9, 7, true)));
         assert_eq!(
@@ -4889,9 +4820,7 @@ mod tests {
             Err(vec![SpecError::HdrMetadataFileUnreadable {
                 track: video,
                 path: json.into(),
-                reason:
-                    "its scene summary does not cover its frames in order, which generating needs"
-                        .to_owned(),
+                reason: "its scenes do not cover its frames in order".to_owned(),
             }])
         );
         // the JSON serves a track whose frames carry none
@@ -4971,42 +4900,42 @@ mod tests {
 
         assert_eq!(
             message(|v| v.pix_fmt = Some("yuv420p12le".to_owned())),
-            "track 0 is 12-bit: HDR10+ is measured only on a 10-bit picture"
+            "track 0 cannot be measured for HDR10+: it is 12-bit, not 10-bit"
         );
         assert_eq!(
             message(|v| v.pix_fmt = Some("yuv420p".to_owned())),
-            "track 0 is 8-bit: HDR10+ is measured only on a 10-bit picture"
+            "track 0 cannot be measured for HDR10+: it is 8-bit, not 10-bit"
         );
         assert_eq!(
             message(|v| v.pix_fmt = Some("yuv444p10le".to_owned())),
-            "track 0 is 4:4:4: HDR10+ is measured only on a 4:2:0 picture"
+            "track 0 cannot be measured for HDR10+: it is 4:4:4, not 4:2:0"
         );
         assert_eq!(
             message(|v| v.pix_fmt = None),
-            "track 0 is of an unknown pixel format: HDR10+ is measured only on a 4:2:0 picture"
+            "track 0 cannot be measured for HDR10+: it is of an unknown pixel format, not 4:2:0"
         );
         assert_eq!(
             message(|v| v.color.matrix = Some("bt709".to_owned())),
-            "track 0 has the bt709 matrix: HDR10+ is measured only with the BT.2020 non-constant matrix"
+            "track 0 cannot be measured for HDR10+: its matrix is bt709, not bt2020nc"
         );
         assert_eq!(
             message(|v| v.color.matrix = None),
-            "track 0 declares no matrix: HDR10+ is measured only with the BT.2020 non-constant matrix"
+            "track 0 cannot be measured for HDR10+: its matrix is unknown, not bt2020nc"
         );
         assert_eq!(
             message(|v| v.bitstream = Some(BitstreamInfo {
                 interlaced: true,
                 ..BitstreamInfo::default()
             })),
-            "track 0 is interlaced: HDR10+ is measured only on a progressive picture"
+            "track 0 cannot be measured for HDR10+: it is interlaced"
         );
         assert_eq!(
             message(|v| v.turned_by_container = true),
-            "track 0 is turned by its container: the picture measured would not be the one shown"
+            "track 0 cannot be measured for HDR10+: it is rotated or flipped"
         );
         assert_eq!(
             message(|v| v.hdr = HdrFormat::DolbyVision(DvProfile::P5)),
-            "track 0 is Dolby Vision P5: its picture is IPT, not HDR10"
+            "track 0 cannot be measured for HDR10+: it is Dolby Vision P5"
         );
     }
 
@@ -5139,7 +5068,7 @@ mod tests {
         let rpus = read(json, Ok(rpu_file(10, 8, false)));
         assert_eq!(
             with_video(&pq(Some(10)), from_file(), &rpus),
-            unreadable("the file holds RPUs, not HDR10+ metadata")
+            unreadable("it holds RPUs, not HDR10+")
         );
         assert_eq!(
             with_video(&pq(Some(10)), from_file(), &entries(3)),

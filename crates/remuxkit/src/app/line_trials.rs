@@ -347,7 +347,10 @@ mod tests {
         type_line(&mut app, "--crf 18 --aq-mode");
         let unread = held(&app, id);
         assert_eq!(unread.len(), 1, "{unread:?}");
-        assert!(unread[0].contains("do not read"), "{unread:?}");
+        assert!(
+            unread[0].contains("invalid encoder parameters"),
+            "{unread:?}"
+        );
         assert!(!unread[0].contains("\"aq-mod\""), "{unread:?}");
 
         type_line(&mut app, "--crf 18 --aq-mode 3");

@@ -280,7 +280,7 @@ impl<I: Input> Clusters<I> {
     pub(super) fn enter_cluster(&mut self) -> Result<u64, Stop> {
         let header = self.header()?.ok_or(Stop::CutShort)?;
         if header.id != id::CLUSTER {
-            let reason = format!("element {:#x} lies where a Cluster should", header.id);
+            let reason = format!("element {:#x} is where a Cluster should be", header.id);
             return Err(Stop::Damaged(reason));
         }
 
@@ -290,7 +290,7 @@ impl<I: Input> Clusters<I> {
             left: header.size,
         };
         while cluster.timestamp.is_none() {
-            let no_timestamp = || Stop::Damaged("a Cluster's Timestamp is not found".to_owned());
+            let no_timestamp = || Stop::Damaged("a Cluster has no Timestamp".to_owned());
             if cluster.left == Some(0) {
                 return Err(no_timestamp());
             }
@@ -306,7 +306,7 @@ impl<I: Input> Clusters<I> {
                 id::TIMESTAMP => cluster.timestamp = Some(read_uint(self.small(size)?.get())?),
                 id::SIMPLE_BLOCK | id::BLOCK_GROUP => {
                     let Some(after_header) = self.input.mark()? else {
-                        let reason = "a block lies ahead of its cluster's Timestamp";
+                        let reason = "a block comes before its cluster's Timestamp";
                         return Err(Stop::Damaged(reason.to_owned()));
                     };
                     cluster.timestamp = Some(self.timestamp_ahead(size, behind)?);
@@ -331,7 +331,7 @@ impl<I: Input> Clusters<I> {
     /// and byte `to`, where a child of that cluster starts. Fails when `to`
     /// lies behind the walk, or past the cluster
     pub(super) fn pass_over_in_cluster_to(&mut self, to: u64) -> Result<(), Stop> {
-        let outside = || Stop::Damaged("a place in a Cluster lies outside of it".to_owned());
+        let outside = || Stop::Damaged("a position in a Cluster is outside of it".to_owned());
         let gap = to.checked_sub(self.at).ok_or_else(outside)?;
         let Some(cluster) = &mut self.cluster else {
             return Err(outside());
@@ -391,7 +391,7 @@ impl<I: Input> Clusters<I> {
                 left: None,
             });
             self.pending = Some((header, self.element_at));
-            let reason = "a block lies behind the end of its cluster";
+            let reason = "a block comes after the end of its cluster";
             return Err(Stop::Damaged(reason.to_owned()));
         }
 
@@ -447,7 +447,7 @@ impl<I: Input> Clusters<I> {
             Ok(Some(header)) if goes_on_at(header.id) => {
                 self.end = None;
                 self.pending = Some((header, at));
-                let reason = "an element of the Segment lies behind the Segment's end";
+                let reason = "an element of the Segment is past the Segment's end";
                 return Err(Stop::Damaged(reason.to_owned()));
             }
             Err(Stop::Io(error)) => return Err(Stop::Io(error)),
@@ -570,7 +570,7 @@ impl<I: Input> Clusters<I> {
     /// back fails
     fn timestamp_ahead(&mut self, size: u64, left: Option<u64>) -> Result<u64, Stop> {
         let Some(mark) = self.input.mark()? else {
-            let reason = "a block lies ahead of its cluster's Timestamp";
+            let reason = "a block comes before its cluster's Timestamp";
             return Err(Stop::Damaged(reason.to_owned()));
         };
 

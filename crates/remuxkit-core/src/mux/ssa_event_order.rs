@@ -70,7 +70,7 @@ impl fmt::Display for UnorderedScript {
         match self {
             UnorderedScript::FormatLine { reason, .. } => f.write_str(reason),
             UnorderedScript::EventAheadOfTheFormatLine { .. } => {
-                f.write_str("the script has an event ahead of the Format line of its events")
+                f.write_str("the script has an event before its Format line")
             }
         }
     }
@@ -193,7 +193,7 @@ impl EventFields<'_> {
         }
 
         Err(format!(
-            "ffmpeg cannot read the script's events as mkvmerge reads them by its line `{}`",
+            "ffmpeg cannot read the script's events in the order of its line `{}`",
             String::from_utf8_lossy(self.line)
         ))
     }

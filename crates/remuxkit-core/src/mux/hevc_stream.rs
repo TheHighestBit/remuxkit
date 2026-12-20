@@ -65,7 +65,7 @@ pub(super) fn open_bare_hevc<'w, 'a>(
 fn described(rules: &HevcAccessUnits, stream: &BareHevc) -> Result<Described, MuxError> {
     let failed = |why: &str| MuxError::Failed(format!("the stream's {why}"));
     let sps =
-        (rules.first_keyframe_sps.as_ref()).ok_or_else(|| failed("first keyframe names no SPS"))?;
+        (rules.first_keyframe_sps.as_ref()).ok_or_else(|| failed("first keyframe has no SPS"))?;
     let frame_nanos = frame_lasts(sps);
     let user_data: Vec<_> = rules.user_data.values().collect();
     let record = configuration_record(sps, &rules.sets, &user_data);
@@ -76,8 +76,7 @@ fn described(rules: &HevcAccessUnits, stream: &BareHevc) -> Result<Described, Mu
     if let Some(profile) = rules.rpu_profile {
         let dolby_vision = stream.dolby_vision_records.get(&profile).ok_or_else(|| {
             failed(&format!(
-                "first RPU names Dolby Vision profile {profile}, of which remuxkit writes no \
-                 record"
+                "first RPU is Dolby Vision profile {profile}, which is not supported"
             ))
         })?;
         mappings.push(dolby_vision.clone());

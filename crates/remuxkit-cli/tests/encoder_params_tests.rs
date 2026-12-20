@@ -260,7 +260,7 @@ fn a_store_that_does_not_read_stops_what_asks_it_for_sets_and_stays_as_it_is() {
     for command in asking {
         let ran = run_with_store(&store, command);
         assert_eq!(ran.code, Some(1), "{command:?}: {}", ran.stdout);
-        assert!(ran.stderr.contains("does not read"), "{}", ran.stderr);
+        assert!(ran.stderr.contains("is damaged"), "{}", ran.stderr);
     }
 
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "not sets");

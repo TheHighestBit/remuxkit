@@ -424,7 +424,7 @@ fn a_job_whose_every_kept_track_is_left_out_is_refused() {
     };
     assert_eq!(
         refused.to_string(),
-        "nothing is left to write: track 2 is TTML, which remuxkit does not carry into Matroska"
+        "no tracks left to write: track 2 (unsupported format (TTML))"
     );
     assert_eq!(
         spec.validate(&plan_context(&probe)),

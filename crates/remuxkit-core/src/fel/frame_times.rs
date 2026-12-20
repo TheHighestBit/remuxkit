@@ -25,13 +25,13 @@ pub(crate) enum FrameTimesError {
 pub(crate) enum LineFault {
     #[error("is not the file's header")]
     NoHeader,
-    #[error("holds no time")]
+    #[error("has no time")]
     NoTime,
-    #[error("holds a time below 0")]
+    #[error("has a time below 0")]
     BelowZero,
-    #[error("holds a time past the latest that 64 bits of nanoseconds count")]
+    #[error("has a time that is too large")]
     TooLate,
-    #[error("holds a time no later than the time ahead of it")]
+    #[error("has a time that is not later than the one before")]
     NotRising,
 }
 

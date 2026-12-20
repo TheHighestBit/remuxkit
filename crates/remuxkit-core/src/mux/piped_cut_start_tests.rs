@@ -226,8 +226,7 @@ fn ac3_that_starts_inside_a_frame_goes_out_at_the_streams_own_times() {
     let warnings = run(&job).unwrap();
 
     let left_out = AC3_FRAME_BYTES - CUT;
-    let expected =
-        format!("track 0: {left_out} bytes of the source hold no AC-3 frame, and are left out");
+    let expected = format!("track 0: {left_out} bytes without AC-3 frames left out");
     assert_eq!(warnings, [expected]);
     assert_eq!(of_track(&job, 1), at_their_count(&frames, 1, AC3_FRAME));
 }
@@ -322,8 +321,7 @@ fn aac_that_starts_inside_a_frame_goes_out_at_the_streams_own_times() {
 
     let warnings = run(&job).unwrap();
 
-    let expected =
-        "track 0: the source starts inside a frame, and that part of a frame is left out";
+    let expected = "track 0: a partial frame at the start is left out";
     assert_eq!(warnings, [expected]);
     assert_within_a_millisecond(&packets(&job), &frames, (1, 1024), 7);
 }
@@ -496,8 +494,7 @@ fn an_extension_substream_without_its_core_is_left_out_of_dts_with_a_core() {
     let warnings = run(&job).unwrap();
 
     let bytes = lone.len();
-    let expected =
-        format!("track 0: {bytes} bytes of the source hold no DTS frame, and are left out");
+    let expected = format!("track 0: {bytes} bytes without DTS frames left out");
     assert_eq!(warnings, [expected]);
     assert_within_a_millisecond(&packets(&job), &units, (1, 512), 0);
 }
@@ -758,8 +755,7 @@ fn bytes_between_the_frames_held_are_left_out() {
     let warnings = run(&job).unwrap();
 
     let left_out = AC3_FRAME_BYTES - CUT + 100;
-    let expected =
-        format!("track 0: {left_out} bytes of the source hold no AC-3 frame, and are left out");
+    let expected = format!("track 0: {left_out} bytes without AC-3 frames left out");
     assert_eq!(warnings, [expected]);
     assert_eq!(of_track(&job, 1), at_their_count(&frames, 1, AC3_FRAME));
 }

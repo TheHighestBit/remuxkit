@@ -50,11 +50,10 @@ fn written(dir: &std::path::Path, units: &[NalBuf]) -> Written {
     }
 }
 
-/// The warning of `frames` frames left out at the stream's start
-fn left_out(frames: u32) -> String {
-    format!(
-        "{frames} frames at the stream's start refer to frames it does not hold, and are left out"
-    )
+/// The warning of `frames`, such as "2 frames", left out at the stream's
+/// start
+fn left_out(frames: &str) -> String {
+    format!("{frames} at the start left out (missing reference frames)")
 }
 
 /// Pictures of a PPS that the stream never gives are left out, and keep
@@ -79,7 +78,7 @@ fn the_units_after_pictures_of_an_unknown_pps_stay_with_the_first_keyframe() {
         times,
     } = written(dir.path(), &units.concat());
 
-    assert_eq!(warnings, [left_out(2)]);
+    assert_eq!(warnings, [left_out("2 frames")]);
     assert_eq!(
         blocks,
         [[after, vec![idr(0, 2)]].concat(), vec![p(1, 2, 3)]]
@@ -96,7 +95,7 @@ fn the_units_after_pictures_of_an_unknown_pps_stay_with_the_first_keyframe() {
         blocks,
         times,
     } = written(dir.path(), &units.concat());
-    assert_eq!(warnings, [left_out(1)]);
+    assert_eq!(warnings, [left_out("1 frame")]);
     assert_eq!(
         blocks,
         [[sets(), vec![idr(0, 2)]].concat(), vec![p(1, 2, 3)]]
@@ -122,7 +121,7 @@ fn a_picture_of_an_unknown_pps_ends_the_recovery_point_ahead_of_it() {
         times,
     } = written(dir.path(), &units.concat());
 
-    assert_eq!(warnings, [left_out(2)]);
+    assert_eq!(warnings, [left_out("2 frames")]);
     assert_eq!(blocks, [vec![idr(0, 2)], vec![p(1, 2, 3)]]);
     assert_eq!(times, [(2, true), (3, false)]);
 }
@@ -147,7 +146,7 @@ fn a_pps_ahead_of_its_sps_ahead_of_the_first_keyframe_is_left_out() {
         times,
     } = written(dir.path(), &units.concat());
 
-    assert_eq!(warnings, [left_out(2)]);
+    assert_eq!(warnings, [left_out("2 frames")]);
     assert_eq!(
         blocks,
         [[sets(), vec![idr(0, 2)]].concat(), vec![pps, p(1, 2, 3)]]

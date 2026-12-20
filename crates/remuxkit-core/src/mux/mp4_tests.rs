@@ -918,10 +918,7 @@ fn a_cut_short_mp4_ends_its_tracks_with_a_warning() {
     let cut = &whole[..whole.len() - 1];
 
     let job = job(dir.path(), cut, &[1, 2]);
-    assert_eq!(
-        run(&job).unwrap(),
-        ["the source ends inside a sample. Its tracks end there"]
-    );
+    assert_eq!(run(&job).unwrap(), ["the source is cut short"]);
     let frames: Vec<String> = (packets(&job).into_iter())
         .map(|(_, _, frame)| frame)
         .collect();
@@ -1041,7 +1038,7 @@ fn an_mp4_that_ends_inside_a_fragment_gives_the_fragments_before_it() {
     let job = job(dir.path(), cut, &[1, 2]);
     assert_eq!(
         super::tests::run(&job).unwrap(),
-        ["the source ends inside a fragment. Its tracks end with the fragment before it"]
+        ["the source is cut short or damaged, nothing is read past the broken fragment"]
     );
     let frames: Vec<String> = (packets(&job).into_iter())
         .map(|(_, _, frame)| frame)

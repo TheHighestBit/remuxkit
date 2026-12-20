@@ -386,8 +386,7 @@ fn reading_out(job: &Mux, rpu_out: Option<PathBuf>, hdr10plus_out: Option<PathBu
 }
 
 /// The warning of one frame of track 0 written as its source has it
-const ONE_FRAME: &str = "track 0: 1 frame whose NAL unit lengths do not match its size is \
-                         written as the source has it, without the conversion";
+const ONE_FRAME: &str = "track 0: 1 damaged frame is not converted, copied as it is";
 
 /// A pass that writes an RPU file and an HDR10+ JSON out of the frames, of
 /// a track whose frames each hold an RPU of their own. A damaged frame
@@ -479,8 +478,7 @@ fn the_job_warns_of_a_tracks_damaged_frames_in_one_line() {
     let dir = tempfile::tempdir().unwrap();
     let rpu = rpu_nal("transformers");
     let own = |n: usize| units(n, &rpu);
-    let three = "track 0: 3 frames whose NAL unit lengths do not match their sizes are \
-                 written as the source has them, without the conversion";
+    let three = "track 0: 3 damaged frames are not converted, copied as they are";
     let cases: [(&[usize], &str); 2] = [(&[MIDDLE], ONE_FRAME), (&[1, 2, 6], three)];
 
     for (at, warned) in cases {

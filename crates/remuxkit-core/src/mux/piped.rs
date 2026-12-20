@@ -83,8 +83,7 @@ fn moved_past_the_steps(remuxing: &Remuxing, written: &WrittenAhead) -> i64 {
 /// (`ClockJumps`)
 fn stepped_back(latest: Duration, next: Duration) -> MuxError {
     MuxError::Failed(format!(
-        "the source's times step back after {:.3} s, and ffmpeg's stream puts what follows {:.0} s \
-         later",
+        "the source's times step back after {:.3} s, ffmpeg puts what follows {:.0} s later",
         latest.as_secs_f64(),
         (next - latest).as_secs_f64()
     ))
@@ -505,9 +504,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
             if let Some(met) = warnings.first() {
                 let reason = match met {
                     Warning::BeforeStart { by, .. } => {
-                        format!(
-                            "a packet lies {by:?} before 0, and a Matroska file has no time there"
-                        )
+                        format!("a packet starts {by:?} before 0")
                     }
                     other => other.to_string(),
                 };
@@ -849,7 +846,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         };
         let place = usize::try_from(number).unwrap_or(0).wrapping_sub(1);
         let Some(stream) = self.streams.get(place) else {
-            let reason = format!("ffmpeg's stream has a packet of a track {number}");
+            let reason = format!("ffmpeg's stream has a packet of an unexpected track {number}");
             return Err(MuxError::Failed(reason));
         };
         self.subtitle_times.record_packet_time(place, packet.time);
@@ -878,8 +875,7 @@ impl<'w, 'a> PipedFile<'w, 'a> {
         let mut warnings = Vec::new();
         if let Some(left) = self.ended_untimed.take() {
             warnings.push(format!(
-                "ffmpeg read the source to {} ms before its end, where a frame has no time. Its \
-                 tracks end there",
+                "the tracks end {} ms before the source does, at a frame without a time",
                 left.as_millis()
             ));
         }

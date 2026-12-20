@@ -353,7 +353,7 @@ fn a_frame_of_several_raw_data_blocks_fails_the_job_by_name() {
     let job = job_of(dir.path(), &[paired, frames[2].clone()].concat());
 
     match run(&job) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains("2 raw data blocks"), "{reason}"),
+        Err(MuxError::Failed(reason)) => assert!(reason.contains("2 AAC blocks"), "{reason}"),
         other => panic!("{other:?}"),
     }
 }
@@ -416,7 +416,7 @@ fn a_false_id3_marker_midway_is_left_out_and_the_job_says_so() {
 
         assert_eq!(
             warnings,
-            ["10 bytes of the source hold no ADTS frame, and are left out"],
+            ["10 bytes without ADTS frames left out"],
             "{claim}"
         );
         assert_frames_at_their_samples(&job, &frames, 7, 48000);
@@ -452,10 +452,7 @@ fn a_tag_that_the_files_end_cuts_is_left_out_and_the_job_says_so() {
 
     let warnings = run(&job).unwrap();
 
-    assert_eq!(
-        warnings,
-        ["110 bytes of the source hold no ADTS frame, and are left out"]
-    );
+    assert_eq!(warnings, ["110 bytes without ADTS frames left out"]);
     assert_frames_at_their_samples(&job, &frames, 7, 48000);
 }
 
@@ -471,10 +468,7 @@ fn bytes_that_hold_no_frame_are_left_out_and_the_job_says_so() {
 
     let warnings = run(&job).unwrap();
 
-    assert_eq!(
-        warnings,
-        ["100 bytes of the source hold no ADTS frame, and are left out"]
-    );
+    assert_eq!(warnings, ["100 bytes without ADTS frames left out"]);
     assert_frames_at_their_samples(&job, &frames, 7, 48000);
 }
 
@@ -489,10 +483,7 @@ fn a_file_cut_inside_its_last_frame_ends_with_the_frame_before() {
 
     let warnings = run(&job).unwrap();
 
-    assert_eq!(
-        warnings,
-        ["the source ends inside a frame. Its track ends there"]
-    );
+    assert_eq!(warnings, ["the source is cut short"]);
     assert_frames_at_their_samples(&job, &frames[..frames.len() - 1], 7, 48000);
 }
 

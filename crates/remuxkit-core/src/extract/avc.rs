@@ -41,7 +41,7 @@ impl AvcConfig {
     pub(super) fn parse(avcc: &[u8]) -> Result<AvcConfig, String> {
         if avcc.len() < 6 {
             return Err(format!(
-                "has an avcC of {} bytes, too short to hold one",
+                "has an avcC that is too short ({} bytes)",
                 avcc.len()
             ));
         }

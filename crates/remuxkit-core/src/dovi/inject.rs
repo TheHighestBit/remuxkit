@@ -42,7 +42,7 @@ impl FileNals {
     /// The failure of a frame past the file's last entry
     fn ran_out(&self) -> Failure {
         failed(&format!(
-            "{} holds {} for more frames",
+            "{} has {}, the stream has more frames",
             self.name,
             self.count()
         ))
@@ -55,7 +55,7 @@ impl FileNals {
         }
 
         Err(failed(&format!(
-            "{} holds {} for {}",
+            "{} has {}, the stream has {}",
             self.name,
             self.count(),
             plural(frames + self.passed_over, ("frame", "frames"))
@@ -98,7 +98,7 @@ fn read_hdr10plus(path: &Path) -> Result<FileNals, Failure> {
     })
     .map_err(|e| failed(&format!("the HDR10+ file cannot be read: {e}")))?;
     if file.nals.is_empty() {
-        return Err(failed("the HDR10+ file holds no frames"));
+        return Err(failed("the HDR10+ file has no frames"));
     }
 
     Ok(file)
@@ -280,7 +280,7 @@ impl Injection {
 
         if hdr10plus.is_some() && unit.slice.is_none() && !unit.as_source {
             return Err(failed(&format!(
-                "frame {} in stream order has no slice to put its HDR10+ metadata before",
+                "frame {} in stream order has no slice for its HDR10+",
                 self.first
             )));
         }
@@ -594,12 +594,12 @@ mod tests {
         assert!(with(3).is_ok());
         let short = with(2);
         assert!(
-            matches!(short, Err(Failure::Stream(ref m)) if m.contains("2 RPUs for more frames")),
+            matches!(short, Err(Failure::Stream(ref m)) if m.contains("2 RPUs, the stream has more frames")),
             "got: {short:?}"
         );
         let long = with(4);
         assert!(
-            matches!(long, Err(Failure::Stream(ref m)) if m.contains("4 RPUs for 3 frames")),
+            matches!(long, Err(Failure::Stream(ref m)) if m.contains("4 RPUs, the stream has 3 frames")),
             "got: {long:?}"
         );
 
@@ -615,12 +615,12 @@ mod tests {
         assert!(with(3).is_ok());
         let short = with(2);
         assert!(
-            matches!(short, Err(Failure::Stream(ref m)) if m.contains("2 entries for more frames")),
+            matches!(short, Err(Failure::Stream(ref m)) if m.contains("2 entries, the stream has more frames")),
             "got: {short:?}"
         );
         let long = with(4);
         assert!(
-            matches!(long, Err(Failure::Stream(ref m)) if m.contains("4 entries for 3 frames")),
+            matches!(long, Err(Failure::Stream(ref m)) if m.contains("4 entries, the stream has 3 frames")),
             "got: {long:?}"
         );
     }

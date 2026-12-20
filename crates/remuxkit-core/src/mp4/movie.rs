@@ -141,11 +141,11 @@ pub enum Refusal {
     Encrypted,
     /// A track of several sample descriptions whose chunks do not use one
     /// alone
-    #[error("the track has {count} sample descriptions, and its chunks use {used} of them")]
+    #[error("the track uses {used} sample descriptions, only one is supported")]
     SampleDescriptions { count: u32, used: u32 },
     /// A track of several sample descriptions whose chunks use one its
     /// `stsd` does not hold
-    #[error("the track's chunks use sample description {0}, which it does not have")]
+    #[error("the track uses sample description {0}, which it does not have")]
     MissingSampleDescription(u32),
     /// A dual-track Dolby Vision profile 7 file's enhancement layer, which
     /// names its base layer in `tref vdep`
@@ -156,21 +156,21 @@ pub enum Refusal {
     Edits(EditRefusal),
     /// A `tfdt` that lies before the end of the track's samples so far.
     /// Such a fragment holds frames twice, or out of order
-    #[error("a fragment of the track starts before the fragment ahead of it ends")]
+    #[error("two fragments of the track overlap")]
     FragmentOverlap,
     /// A `tfhd` or the `trex` names another sample description than the
     /// one the track's chunks use
     #[error("a fragment of the track uses sample description {0}")]
     FragmentDescription(u32),
-    #[error("the track's own sample tables disagree, and fragments follow them")]
+    #[error("the track's sample tables disagree, and fragments follow them")]
     FragmentsAfterMismatch,
     /// A fragment that decodes past the 292 years a time in nanoseconds
     /// counts
-    #[error("a fragment of the track decodes later than the reader counts")]
+    #[error("a fragment of the track has a time too large to read")]
     FragmentTime,
     /// More samples than a track holds, or more sizes or sync samples than
     /// the reader lists
-    #[error("the track's fragments hold more samples than the reader reads")]
+    #[error("the track's fragments have too many samples")]
     FragmentsTooLarge,
 }
 

@@ -620,7 +620,10 @@ fn a_stream_that_is_not_whole_fails_the_mux_by_the_track_the_bake_read() {
     let whole = fs::read(&stream).unwrap();
     fs::write(at("cut.hevc"), &whole[..whole.len() / 2]).unwrap();
 
-    let streams = [("gone.hevc", "not there"), ("empty.hevc", "does not read")];
+    let streams = [
+        ("gone.hevc", "wrote no stream"),
+        ("empty.hevc", "cannot be read"),
+    ];
     let streams = streams.into_iter().chain([("cut.hevc", "48 frames")]);
     for (name, said) in streams {
         let job = baked_alone(dir.path(), &input, at(name), times.clone());
@@ -737,7 +740,7 @@ fn a_baked_track_whose_uid_an_earlier_track_has_stops_the_mux() {
     );
 
     let expected = format!(
-        "track {} does not have the TrackUID it had when the job was planned",
+        "track {} has changed since the job was planned",
         baked(1).label
     );
     assert_eq!(failure(run(&job)), expected);

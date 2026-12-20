@@ -170,7 +170,7 @@ impl PipeLog {
         }
 
         if let Some(line) = &self.moved_at_a_step {
-            let reason = format!("the source's times step, and ffmpeg moved what follows: {line}");
+            let reason = format!("the source's times jump, ffmpeg moved what follows: {line}");
             return Some(MuxError::Failed(reason));
         }
 
@@ -297,7 +297,9 @@ impl Ffmpeg {
         }
 
         let mut child = blocking_spawn_child(&mut command).map_err(|error| {
-            MuxError::Failed(format!("ffmpeg did not start to read the source: {error}"))
+            MuxError::Failed(format!(
+                "ffmpeg could not be started to read the source: {error}"
+            ))
         })?;
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
@@ -410,8 +412,7 @@ impl Ffmpeg {
         let unfound = unfound.and_then(|stream| labels.find(|(of, _)| *of == stream));
         if let Some((_, label)) = unfound {
             return MuxError::Failed(format!(
-                "ffmpeg did not read the source: it found no track {label} in the part of the \
-                 source it reads to find the tracks. The track starts later in the source"
+                "ffmpeg cannot read the source: track {label} starts too late to be found"
             ));
         }
 
@@ -435,7 +436,7 @@ fn failed(log: &Log) -> MuxError {
         false => errors.join("; "),
     };
 
-    MuxError::Failed(format!("ffmpeg did not read the source: {reason}"))
+    MuxError::Failed(format!("ffmpeg cannot read the source: {reason}"))
 }
 
 impl Drop for Ffmpeg {

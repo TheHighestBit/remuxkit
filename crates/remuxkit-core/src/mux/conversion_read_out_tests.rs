@@ -602,7 +602,7 @@ fn a_source_cut_short_is_read_out_by_the_mux_with_a_warning() {
     let (summary, _) = dovi::convert(&beside, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(
         summary.read_warnings,
-        ["the stream ends inside a unit. The unit is left out"]
+        ["the stream is cut short, its last unit is left out"]
     );
     assert_entries(&beside, &of_the_stream.0, &of_the_stream.1);
     let jobs = [

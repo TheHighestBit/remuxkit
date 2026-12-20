@@ -181,21 +181,21 @@ fn a_times_file_that_does_not_fit_its_ivf_file_fails_by_name() {
 
     assert_eq!(
         failed(&whole, &film(47)),
-        "the stream holds more frames than the 47 its times file lists"
+        "the stream has more frames than the 47 its times file lists"
     );
     assert_eq!(
         failed(&whole, &film(50)),
-        "the times file lists 50 frames, and the stream holds 48"
+        "the times file lists 50 frames, but the stream has 48"
     );
     assert_eq!(
         failed(&whole[..whole.len() - 1], &film(48)),
-        "the times file lists 48 frames, and the stream holds 47"
+        "the times file lists 48 frames, but the stream has 47"
     );
     let mut falling = film(48);
     falling[30] = falling[29] - 1;
     assert_eq!(
         failed(&whole, &falling),
-        "line 32 of the times file holds a time no later than the time ahead of it"
+        "line 32 of the times file has a time that is not later than the one before"
     );
 
     let path = dir.path().join("in.ivf");

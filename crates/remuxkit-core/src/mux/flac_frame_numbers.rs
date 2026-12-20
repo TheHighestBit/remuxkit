@@ -78,7 +78,7 @@ impl FlacFrameNumbers {
     pub(super) fn hold(&mut self, frame: &[u8], samples: u64) -> Result<(), String> {
         let nth = self.frames;
         let Some(stated) = flac_frame_number(frame) else {
-            return Err(format!("the header of FLAC frame {nth} does not read"));
+            return Err(format!("the header of FLAC frame {nth} cannot be read"));
         };
         let expected = self.next.unwrap_or(match stated {
             FlacFrameNumber::Frame(_) => FlacFrameNumber::Frame(0),
@@ -86,8 +86,7 @@ impl FlacFrameNumbers {
         });
         if stated != expected {
             return Err(format!(
-                "FLAC frame {nth} states {stated}, where {expected} is next. A frame of the \
-                 stream is missing, or the stream does not start at its start"
+                "FLAC frame {nth} has {stated}, expected {expected}"
             ));
         }
 

@@ -6,7 +6,7 @@ Changes:
   video #0 Dolby Vision: P7 → P8.1
 
 Warnings:
-  ! video #0 loses its FEL, which carries extra brightness information
+  ! video #0: loses its FEL, which carries extra brightness information
 
 Steps:
   1. convert

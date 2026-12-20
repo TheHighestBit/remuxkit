@@ -302,8 +302,7 @@ fn a_track_whose_own_blocks_go_back_fails_a_webm_job_by_the_tracks_label() {
     };
     assert_eq!(
         why,
-        "track 2 has a block at 20 ms, after a block at 60 ms. The times of a WebM file's \
-         blocks never go back"
+        "track 2 has a block at 20 ms after a block at 60 ms, which WebM does not allow"
     );
 
     job.output = dir.path().join("out.mkv");
@@ -411,10 +410,7 @@ fn a_track_webm_does_not_hold_fails_the_mux_by_the_tracks_label() {
     let Err(MuxError::Failed(why)) = run(&job) else {
         panic!("an AC-3 track is no WebM file's");
     };
-    assert_eq!(
-        why,
-        "track 1: a WebM file holds no track of the codec A_AC3"
-    );
+    assert_eq!(why, "track 1: WebM does not support the codec A_AC3");
     assert!(!job.output.exists());
 }
 
@@ -617,8 +613,8 @@ fn a_webm_output_leaves_out_chapters_and_a_tag_that_do_not_read() {
     assert_eq!(
         starts,
         [
-            "the source's chapters do not read, and are left out",
-            "a tag of the source does not read, and is left out",
+            "the source's chapters cannot be read, left out",
+            "a tag of the source cannot be read, left out",
         ]
     );
     assert!(output(&job).chapters().is_none());

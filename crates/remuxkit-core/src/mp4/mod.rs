@@ -77,13 +77,13 @@ pub(crate) enum Mp4Error {
     Malformed { path: String, reason: String },
     #[error("the file has no moov box")]
     NoMovie,
-    #[error("the moov box takes {0} bytes, more than the reader reads")]
+    #[error("the moov box is too large ({0} bytes)")]
     MovieTooLarge(u64),
     #[error(transparent)]
     Refused(#[from] FileRefusal),
     #[error("a sample of track {track_id} at byte {offset} runs past the end of the file")]
     SampleOutsideFile { track_id: u32, offset: u64 },
-    #[error("a sample of track {track_id} takes {size} bytes, more than the reader reads")]
+    #[error("a sample of track {track_id} is too large ({size} bytes)")]
     SampleTooLarge { track_id: u32, size: u64 },
     #[error("track {track_id} {}", UnreadText)]
     UnreadText { track_id: u32 },
@@ -93,6 +93,6 @@ pub(crate) enum Mp4Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum FileRefusal {
     /// A `cmov` whose `dcom` names another compressor than zlib
-    #[error("the file's moov box is compressed, and not with zlib")]
+    #[error("the moov box has an unsupported compression")]
     CompressedMovie,
 }

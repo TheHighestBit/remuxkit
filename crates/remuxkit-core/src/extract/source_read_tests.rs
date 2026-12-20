@@ -307,9 +307,6 @@ fn an_entry_that_does_not_read_costs_its_track_alone_and_says_why() {
         &AtomicBool::new(false),
     );
     let lost = lost.unwrap_err().to_string();
-    assert!(
-        lost.starts_with("track 1 is not among the tracks that read"),
-        "{lost}"
-    );
+    assert!(lost.starts_with("track 1 cannot be read"), "{lost}");
     assert!(!dir.path().join("out.ac3").exists());
 }

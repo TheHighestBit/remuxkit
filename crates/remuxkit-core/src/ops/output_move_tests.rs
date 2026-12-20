@@ -788,7 +788,7 @@ fn a_job_of_no_new_file_moves_by_ffprobes_starts_where_the_reader_does_not_time_
     };
     assert_eq!(
         words.detail(),
-        "is extracted with times moved by ffprobe's starts, which can differ from a remux's: remuxkit's MP4 reader does not time every track of the file"
+        "the extracted times may differ from a remux's"
     );
 
     let mut remux = extracting(&untimed, Destination::new_file("out.mkv"));

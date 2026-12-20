@@ -186,8 +186,8 @@ fn is_device_of(device: &PlatformDevice, gpu: &ListedGpu) -> bool {
 /// no trial on a GPU without one
 pub(super) fn missing_device(platform: Platform) -> &'static str {
     match platform {
-        Platform::Windows => "Direct3D 11 lists no adapter of it",
-        Platform::Linux => "no render node of it opens VA-API",
+        Platform::Windows => "not found by Direct3D 11",
+        Platform::Linux => "not found by VA-API",
         Platform::MacOs => unreachable!("macOS runs no encoder of a platform device"),
     }
 }

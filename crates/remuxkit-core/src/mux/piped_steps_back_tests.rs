@@ -1056,7 +1056,7 @@ fn the_feed_stops_where_the_times_written_ahead_pass_the_clocks_period() {
     let stopped = feed_with_steps_written_ahead(Cursor::new(&past), &mut fed, &written);
 
     let reason = stopped.unwrap_err();
-    assert!(reason.contains("pass the clock's period"), "{reason}");
+    assert!(reason.contains("steps back too often"), "{reason}");
     assert!(fed.len() < stream(&back_and_forth(5)).len());
 }
 

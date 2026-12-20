@@ -57,8 +57,7 @@ const VPL_RUNTIME_LINE: &str = "Initialize MFX session: implementation version i
 /// The reason of Quick Sync's AV1 when its trial's log names no VPL
 /// runtime. Whether the runtime writes HDR10's static values into AV1 is
 /// then unknown
-const NO_VPL_RUNTIME: &str =
-    "the trial named no VPL runtime, so whether it writes HDR10 values into AV1 is unknown";
+const NO_VPL_RUNTIME: &str = "unknown VPL runtime, may not write HDR10 values into AV1";
 
 /// What a trial that passed read from its log
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -578,8 +577,8 @@ fn vpl_refusal(encoder: VideoEncoder, codec: VideoCodec, log: &str) -> Option<St
 
     ((major, minor) < (first_major, first_minor)).then(|| {
         format!(
-            "this driver's VPL runtime {major}.{minor} writes no HDR10 values into AV1. \
-             {first_major}.{first_minor} and later do"
+            "the driver's VPL runtime {major}.{minor} is too old for HDR10 in AV1, needs \
+             {first_major}.{first_minor}"
         )
     })
 }
@@ -880,9 +879,7 @@ pub(super) mod tests {
         let older = QSV_AV1_VERBOSE.replace("version is 2.16", "version is 2.9");
         assert_eq!(
             vpl_refusal(qsv, VideoCodec::Av1, &older).as_deref(),
-            Some(
-                "this driver's VPL runtime 2.9 writes no HDR10 values into AV1. 2.11 and later do"
-            )
+            Some("the driver's VPL runtime 2.9 is too old for HDR10 in AV1, needs 2.11")
         );
         let first = QSV_AV1_VERBOSE.replace("version is 2.16", "version is 2.11");
         assert_eq!(vpl_refusal(qsv, VideoCodec::Av1, &first), None);

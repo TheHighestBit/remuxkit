@@ -153,10 +153,7 @@ fn a_stream_cut_at_its_second_cra_picture_comes_out_without_its_rasl_pictures() 
     assert!(left_out > 0, "the CRA picture has RASL pictures");
     assert_eq!(
         warnings,
-        [format!(
-            "{left_out} frames at the stream's start refer to frames it does not hold, and are \
-             left out"
-        )]
+        ["1 frame at the start left out (missing reference frames)"]
     );
     assert_holds_the_streams_pictures(&job, &stream, left_out);
 }
@@ -193,8 +190,7 @@ fn a_run_of_more_bytes_than_the_mux_holds_fails_the_job() {
     };
     assert_eq!(
         reason,
-        "the stream's frames from one keyframe to the next hold more than 40 bytes, more than \
-         the mux holds"
+        "more than 40 bytes between two keyframes, too much to hold in memory"
     );
 }
 
@@ -223,8 +219,7 @@ fn a_unit_of_more_bytes_than_the_mux_holds_fails_the_job() {
     };
     assert_eq!(
         reason,
-        "the stream's frames from one keyframe to the next hold more than 1048576 bytes, more \
-         than the mux holds"
+        "more than 1048576 bytes between two keyframes, too much to hold in memory"
     );
 }
 
@@ -253,7 +248,7 @@ fn a_frame_whose_time_does_not_fit_fails_the_job() {
     };
     assert_eq!(
         reason,
-        "the stream's frame 5 in the order shown lies past the latest time a block holds"
+        "the stream's frame 5 in display order has a time too large to write"
     );
 }
 
@@ -305,7 +300,7 @@ fn bytes_ahead_of_the_first_start_code_are_left_out_with_a_warning() {
 
     assert_eq!(
         run(&job).unwrap(),
-        ["2 bytes ahead of the stream's first start code are left out"]
+        ["2 bytes before the first start code left out"]
     );
     assert_eq!(blocks(&job).len(), 2);
 }

@@ -229,8 +229,7 @@ fn a_run_or_a_unit_of_more_bytes_than_the_mux_holds_fails_the_job() {
     assert!(held_by(&run_of_seven, 1 << 20).is_ok());
     assert_eq!(
         reason(held_by(&run_of_seven, 40)),
-        "the stream's frames from one keyframe to the next hold more than 40 bytes, more than \
-         the mux holds"
+        "more than 40 bytes between two keyframes, too much to hold in memory"
     );
 
     let filler = h264_unit(H264_FILLER_DATA, &[0xFF; 3 << 19]);
@@ -238,8 +237,7 @@ fn a_run_or_a_unit_of_more_bytes_than_the_mux_holds_fails_the_job() {
     assert!(held_by(&with_filler, 8 << 20).is_ok());
     assert_eq!(
         reason(held_by(&with_filler, 1 << 20)),
-        "the stream's frames from one keyframe to the next hold more than 1048576 bytes, more \
-         than the mux holds"
+        "more than 1048576 bytes between two keyframes, too much to hold in memory"
     );
 }
 
@@ -265,7 +263,7 @@ fn a_frame_whose_time_does_not_fit_fails_the_job() {
     };
     assert_eq!(
         reason,
-        "the stream's frame 3 in the order shown lies past the latest time a block holds"
+        "the stream's frame 3 in display order has a time too large to write"
     );
 }
 
@@ -309,9 +307,7 @@ fn a_picture_whose_frames_last_another_time_than_the_first_keyframes_fails_the_j
         assert_eq!(
             failure(&job_of(dir.path(), &units)),
             format!(
-                "the unit at byte {at} of the stream is a slice that names an SPS whose frames \
-                 last another time than those of the stream's first keyframe, which \
-                 remuxkit's framer does not read"
+                "the unit at byte {at} of the stream is a slice of an SPS with another frame rate, which is not supported"
             )
         );
     }

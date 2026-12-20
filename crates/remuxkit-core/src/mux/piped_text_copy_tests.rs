@@ -392,10 +392,7 @@ fn the_copy_is_gone_after_a_failed_read() {
 
     match run(&job) {
         Err(MuxError::Failed(reason)) => {
-            assert!(
-                reason.contains("nothing of it would be written"),
-                "{reason}"
-            );
+            assert!(reason.contains("the file has no events"), "{reason}");
         }
         other => panic!("{other:?}"),
     }

@@ -63,7 +63,7 @@ pub(super) fn decode_on_picker<'a>(
 
     super::labelled_above(
         "Decode on",
-        "decodes measured, encoded and baked tracks · picks what measures HDR10+ · CPU is slower",
+        "used when encoding, baking or measuring HDR10+",
         control,
     )
 }
@@ -138,13 +138,13 @@ fn platform_refusal(devices: &Devices) -> Option<String> {
 }
 
 /// The reasons of `refused`, each after its codec: `HEVC: decodes 10-bit
-/// frames other than the CPU's`
+/// frames wrong`
 fn reasons(refused: &[RefusedCodec]) -> String {
     let reasons: Vec<String> = (refused.iter())
         .map(|refusal| format!("{}: {}", refusal.codec, refusal.reason))
         .collect();
 
-    reasons.join(" · ")
+    reasons.join("; ")
 }
 
 /// The entry of `choices` that shows `picked`. A pick of the CPU shows as
@@ -337,7 +337,7 @@ mod tests {
             labels(Some(&with_old_gpu)),
             ["Discrete GPU (Vulkan)", "CPU"]
         );
-        let reasons = "HEVC: gave wrong frames · AV1: has no decoder".to_owned();
+        let reasons = "HEVC: gave wrong frames; AV1: has no decoder".to_owned();
         assert_eq!(
             refused_entries(&with_old_gpu),
             [("Old GPU (Vulkan)".to_owned(), reasons)]

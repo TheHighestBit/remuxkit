@@ -390,8 +390,7 @@ impl H264AccessUnits {
         };
         if order_count_type(&sps).is_none() {
             return Err(
-                "is an SPS of picture order count type 1, which remuxkit's framer does not read"
-                    .to_owned(),
+                "is an SPS of picture order count type 1, which is not supported".to_owned(),
             );
         }
         let id = sps.seq_parameter_set_id.id();
@@ -438,9 +437,7 @@ impl H264AccessUnits {
         let reference = reference_idc(nal) != 0;
         let (of, first, at_the_first_macroblock) = match read_slice_head(&self.context, nal) {
             Ok(read) if read.header.field_pic != FieldPic::Frame => {
-                return Err(
-                    "is a slice of a field, and remuxkit's framer reads frames alone".to_owned(),
-                );
+                return Err("is a slice of a field, which is not supported".to_owned());
             }
             Ok(read) => {
                 let first = FirstSlice::of(&read, reference, self.keyframes == 0);
@@ -460,9 +457,7 @@ impl H264AccessUnits {
                 (SliceOf::UnknownSets { first_macroblock }, None, false)
             }
             Err(SliceUnread::UnknownPps(id)) => {
-                return Err(format!(
-                    "is a slice that names PPS {id}, which the stream has not given"
-                ));
+                return Err(format!("is a slice of PPS {id}, which is missing"));
             }
         };
 
@@ -474,11 +469,7 @@ impl H264AccessUnits {
         let behind_a_unit = first.is_none() && self.since_slice;
         let continues = continued && !repeats_the_first_macroblock && !behind_a_unit;
         if continues && self.since_slice {
-            return Err(
-                "is a slice of the picture ahead of the unit before it, which remuxkit's framer \
-                 does not read"
-                    .to_owned(),
-            );
+            return Err("is a slice out of order, which is not supported".to_owned());
         }
         self.since_slice = false;
         self.last_slice = Some(of);
@@ -516,9 +507,7 @@ impl H264AccessUnits {
         }
         if !left_out && first.field_nanos != self.first_keyframe_field_nanos {
             return Err(
-                "is a slice that names an SPS whose frames last another time than those of the \
-                 stream's first keyframe, which remuxkit's framer does not read"
-                    .to_owned(),
+                "is a slice of an SPS with another frame rate, which is not supported".to_owned(),
             );
         }
         let ahead = match keyframe && self.sets_changed {
@@ -568,16 +557,15 @@ impl AccessUnitRules for H264AccessUnits {
             // mkvmerge leaves out partitions B and C [measured], which
             // the output would lose
             CODED_SLICE_DATA_PARTITION_A..=CODED_SLICE_DATA_PARTITION_C => {
-                Err("is a slice data partition, which remuxkit's framer does not read".to_owned())
+                Err("is a slice data partition, which is not supported".to_owned())
             }
             // mkvmerge puts a second view's slices in the next picture's
             // block [measured]
             SUBSET_SEQUENCE_PARAMETER_SET
             | CODED_SLICE_EXTENSION
-            | CODED_SLICE_EXTENSION_FOR_A_DEPTH_VIEW_COMPONENT => Err(
-                "is a unit of a second view or layer, which remuxkit's framer does not read"
-                    .to_owned(),
-            ),
+            | CODED_SLICE_EXTENSION_FOR_A_DEPTH_VIEW_COMPONENT => {
+                Err("is a unit of a second view or layer, which is not supported".to_owned())
+            }
             SEQUENCE_PARAMETER_SET => self.sequence_set(nal),
             PICTURE_PARAMETER_SET => self.picture_set(nal),
             SUPPLEMENTAL_ENHANCEMENT_INFORMATION => {

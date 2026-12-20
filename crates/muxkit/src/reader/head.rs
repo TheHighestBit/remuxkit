@@ -117,7 +117,7 @@ impl SegmentInfo {
 fn scale(data: &[u8]) -> Result<u64, Error> {
     let untimed = |why: String| Error::Format(format!("{why}, so no block has a time"));
     let scale = read_uint(data)
-        .map_err(|error| untimed(format!("the TimestampScale does not read ({error})")))?;
+        .map_err(|error| untimed(format!("the TimestampScale cannot be read ({error})")))?;
 
     match scale {
         0 => Err(untimed("the TimestampScale is 0".to_owned())),

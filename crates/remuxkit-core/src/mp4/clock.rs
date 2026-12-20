@@ -449,11 +449,11 @@ fn kept_by_edit(
 /// reader gives it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CarryEditRefusal {
-    #[error("the track's edit list starts it after an empty edit")]
+    #[error("the track's edit list starts with an empty edit")]
     EmptyEdit,
-    #[error("the track's edit list does not start the media at its first frame")]
+    #[error("the track's edit list does not start at the first frame")]
     MovedStart,
-    #[error("the track's edit list ends before the media's last frame")]
+    #[error("the track's edit list ends before the last frame")]
     TrimmedEnd,
 }
 

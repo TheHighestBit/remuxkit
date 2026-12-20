@@ -209,7 +209,7 @@ fn a_video_is_encoded_only_from_a_matroska_or_an_mp4_file() {
     assert!(refused_from("hevc"), "a bare stream has no timestamps");
     assert_eq!(
         error.to_string(),
-        "track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file"
+        "track 0 cannot be encoded: video can only be encoded from Matroska or MP4"
     );
 }
 
@@ -272,7 +272,7 @@ fn a_picture_the_container_turns_is_not_encoded() {
     assert_eq!(refused(&turned, encoded(&svt_av1(30))), from_ref(&error));
     assert_eq!(
         error.to_string(),
-        "track 0 is rotated or flipped by its container, and an encode does not keep that"
+        "track 0 cannot be encoded: it is rotated or flipped"
     );
 }
 
@@ -289,7 +289,7 @@ fn an_interlaced_track_is_not_encoded() {
     assert_eq!(refused(&interlaced, encoded(&x265(18))), from_ref(&error));
     assert_eq!(
         error.to_string(),
-        "track 0 is interlaced, and an encode does not deinterlace it"
+        "track 0 cannot be encoded: it is interlaced"
     );
 }
 
@@ -323,7 +323,7 @@ fn an_encoder_takes_only_a_picture_it_does_not_convert() {
     }
     assert_eq!(
         deep_422.to_string(),
-        "track 0 is yuv422p10le, a picture SVT-AV1 does not take"
+        "track 0 cannot be encoded: SVT-AV1 does not support yuv422p10le"
     );
 }
 
@@ -348,7 +348,7 @@ fn a_crf_is_one_the_encoder_takes() {
 
     assert_eq!(
         over.to_string(),
-        "track 0: x265 encodes at a CRF of 0 to 51, not 52"
+        "track 0: x265 takes a CRF from 0 to 51, not 52"
     );
 }
 
@@ -498,7 +498,7 @@ fn a_refused_parameter_is_worded_by_what_is_wrong_with_it() {
     assert_eq!(
         said(&vulkan(24), "rc", unknown(Some("rc_mode"))),
         format!(
-            "track 0: hevc_vulkan of ffmpeg {ffmpeg} has no parameter \"rc\"; the nearest is \"rc_mode\""
+            "track 0: hevc_vulkan of ffmpeg {ffmpeg} has no parameter \"rc\", the nearest is \"rc_mode\""
         )
     );
     assert_eq!(
@@ -562,11 +562,11 @@ fn svt_av1_alone_takes_a_level_of_parallelism_from_1_to_6() {
 
     assert_eq!(
         past.to_string(),
-        "track 0: SVT-AV1 has no level of parallelism 7. Its levels go from 1 to 6"
+        "track 0: SVT-AV1 takes a parallelism level from 1 to 6, not 7"
     );
     assert_eq!(
         on_x265.to_string(),
-        "track 0: x265 takes no level of parallelism. SVT-AV1 alone does"
+        "track 0: x265 has no parallelism levels"
     );
 }
 
@@ -610,12 +610,9 @@ fn a_crop_has_even_offsets_that_leave_a_picture() {
 
     assert_eq!(
         odd.to_string(),
-        "track 0: each crop offset must be an even number"
+        "track 0: crop offsets must be even numbers"
     );
-    assert_eq!(
-        exceeds.to_string(),
-        "track 0: the crop offsets leave no picture"
-    );
+    assert_eq!(exceeds.to_string(), "track 0: the crop leaves no picture");
 }
 
 #[test]
@@ -655,7 +652,7 @@ fn x265_takes_no_odd_side_and_no_side_under_16_pixels() {
     assert_eq!(refused(&pq(), encoded(&four_rows)), [refuses(3840, 4)]);
     assert_eq!(
         refuses(3840, 4).to_string(),
-        "track 0 would be encoded at 3840×4, a size x265 does not take"
+        "track 0 cannot be encoded: x265 does not support 3840×4"
     );
 }
 
@@ -681,7 +678,7 @@ fn a_container_crop_of_an_odd_number_of_pixels_is_not_encoded() {
     assert_eq!(refused(&cropped(2), encoded(&x265(18))), []);
     assert_eq!(
         error.to_string(),
-        "track 0 has a container crop of an odd number of pixels, which an encode rounds"
+        "track 0 cannot be encoded: its container crops an odd number of pixels"
     );
 }
 
@@ -701,7 +698,7 @@ fn an_hevc_encode_is_not_kept_in_a_webm_file() {
     assert!(!into_webm(encoded(&svt_av1(30))).contains(&error));
     assert_eq!(
         error.to_string(),
-        "track 0 is encoded to HEVC, which a WebM file does not hold"
+        "track 0 cannot be encoded to HEVC: not supported in WebM"
     );
 }
 
@@ -734,7 +731,7 @@ fn a_scale_makes_the_cropped_picture_smaller() {
 
     assert_eq!(
         error.to_string(),
-        "track 0: the picture already fits the size it is scaled down to"
+        "track 0: the picture already fits the chosen size"
     );
 }
 
@@ -985,7 +982,7 @@ fn a_bake_composes_by_the_tracks_own_rpus() {
     assert_eq!(checked(&choosing(&x265(18), FelUse::BaseLayer)), Ok(()));
     assert_eq!(
         error.to_string(),
-        "track 0 bakes its FEL, which needs the track's own RPUs, not RPUs from a file or generated ones"
+        "track 0 cannot be baked: it needs the track's own RPUs"
     );
 }
 
@@ -1421,7 +1418,7 @@ fn an_extracted_av1_file_holds_square_pixels_only() {
     assert_eq!(extracting(&pq(), &svt_av1(30), "in.ivf"), []);
     assert_eq!(
         error.to_string(),
-        "track 0 has pixels that are not square, and an extracted AV1 file does not keep their shape"
+        "track 0 cannot be extracted as AV1: its pixels are not square"
     );
 }
 
@@ -1622,13 +1619,13 @@ fn a_gpu_encode_is_checked_on_its_encoders_own_scale_and_presets() {
 
     assert_eq!(
         outside.to_string(),
-        "track 0: NVENC encodes at a CQ of 1 to 51, not 60"
+        "track 0: NVENC takes a CQ from 1 to 51, not 60"
     );
     assert_eq!(missing.to_string(), "track 0: NVENC needs a preset");
     assert_eq!(foreign.to_string(), "track 0: Vulkan has no preset p7");
     assert_eq!(
         no_av1.to_string(),
-        "track 0: Vulkan does not encode AV1 here"
+        "track 0 cannot be encoded: AV1 with Vulkan is not supported here"
     );
 }
 
@@ -1664,15 +1661,15 @@ fn a_gpu_encode_takes_limited_range_4_2_0_up_to_8192_wide() {
 
     assert_eq!(
         format.to_string(),
-        "track 0 is yuv422p10le, a picture NVENC does not take"
+        "track 0 cannot be encoded: NVENC does not support yuv422p10le"
     );
     assert_eq!(
         full.to_string(),
-        "track 0 is full range, a picture NVENC does not take"
+        "track 0 cannot be encoded: NVENC does not support full range"
     );
     assert_eq!(
         size.to_string(),
-        "track 0 would be encoded at 9000×2160, a size NVENC does not take"
+        "track 0 cannot be encoded: NVENC does not support 9000×2160"
     );
 }
 
@@ -1718,8 +1715,8 @@ fn the_video_encodes_of_one_file_take_one_gpu_encoder_of_one_codec() {
     }
     assert_eq!(
         of_two_codecs.to_string(),
-        "track 0 to HEVC on Quick Sync and track 2 to AV1 on Quick Sync: a job's GPU encodes take \
-         one encoder and one codec"
+        "only one GPU encoder and codec per job: track 0 to HEVC on Quick Sync and track 2 to AV1 \
+         on Quick Sync"
     );
 }
 
@@ -1762,8 +1759,8 @@ fn the_video_encodes_of_two_files_take_one_gpu_encoder_of_one_codec() {
     assert_eq!(both(&x265(18), &amf), []);
     assert_eq!(
         mixed(VideoEncoder::Amf).to_string(),
-        "track 0 to HEVC on NVENC and track A0 to HEVC on AMF: a job's GPU encodes take one \
-         encoder and one codec"
+        "only one GPU encoder and codec per job: track 0 to HEVC on NVENC and track A0 to HEVC on \
+         AMF"
     );
 }
 
@@ -1840,6 +1837,6 @@ fn quick_syncs_av1_is_checked_on_its_own_scale_on_windows() {
     assert_eq!(refused(&pq(), av1(52)), from_ref(&outside));
     assert_eq!(
         outside.to_string(),
-        "track 0: Quick Sync encodes at an ICQ of 1 to 51, not 52"
+        "track 0: Quick Sync takes an ICQ from 1 to 51, not 52"
     );
 }

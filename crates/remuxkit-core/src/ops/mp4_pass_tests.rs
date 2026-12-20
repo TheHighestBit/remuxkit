@@ -336,7 +336,7 @@ fn the_carrys_refusals_of_an_edit_list_stand_only_where_the_mux_does_not_feed_th
         };
         let refused =
             |errors: &[SpecError]| errors.contains(&not_carried) || errors.contains(&not_passed);
-        let warned = vec![MetadataLossCause::Mp4CarryRefused(refusal)];
+        let warned = vec![MetadataLossCause::NotCarried];
 
         // fed by the mux
         let spec = converting(&probe, cropped.clone());

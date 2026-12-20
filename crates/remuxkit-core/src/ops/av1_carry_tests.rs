@@ -418,7 +418,7 @@ async fn an_av1_source_whose_hdr10plus_is_at_version_0_loses_it_to_a_plain_encod
     );
 
     let lost_at_version_0 = |warning: &Warning| {
-        let cause = MetadataLossCause::Hdr10PlusVersion(0);
+        let cause = MetadataLossCause::NotCarried;
         matches!(warning, Warning::DynamicMetadataLost { lost, cause: c, .. }
             if lost.hdr10plus && !lost.dolby_vision && *c == cause)
     };

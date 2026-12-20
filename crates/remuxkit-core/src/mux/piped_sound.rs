@@ -549,8 +549,7 @@ impl SoundClocks {
             // in its stream [measured]
             let stream_info = entry.codec_private().and_then(flac_stream_info);
             if flac_file && stream_info.is_some_and(|(_, _, rate)| rate == 0) {
-                let reason = "the source's STREAMINFO states a sample rate of 0, and ffmpeg's times \
-                              of its frames do not hold";
+                let reason = "the source has a sample rate of 0";
                 return Err(muxkit::Error::Format(reason.to_owned()));
             }
             let tta_file = counted && codec_id_of(entry) == b"A_TTA1";
@@ -627,9 +626,8 @@ impl SoundClocks {
         let at_written = framing.start_in_ffmpeg(*written, *ffmpeg_ticks);
         if time.abs_diff(at_written) > COUNT_HELD_TO {
             return Err(MuxError::Failed(format!(
-                "the source's frames do not follow its frame length of {} samples at {} Hz: \
-                 packet {written} lies at {time:?} in ffmpeg's stream, where that frame length \
-                 puts it at {at_written:?}",
+                "the source's frames are not {} samples at {} Hz: packet {written} is at \
+                 {time:?}, expected {at_written:?}",
                 framing.samples, framing.rate
             )));
         }
@@ -908,7 +906,7 @@ impl SoundClocks {
             let bytes = std::mem::take(left_out);
             let codec = codec.filter(|_| bytes > 0)?;
             Some(format!(
-                "track {label}: {bytes} bytes of the source hold no {} frame, and are left out",
+                "track {label}: {bytes} bytes without {} frames left out",
                 codec.name()
             ))
         });
@@ -925,8 +923,8 @@ impl SoundClocks {
                 count => format!("{count} packets"),
             };
             Some(format!(
-                "track {label}: {packets} of PCM lay over the PCM before, the first at {:.3} s. \
-                 The samples that lay over it are left out, {:.3} s in all",
+                "track {label}: {packets} overlapped the sound before, first at {:.3} s, {:.3} s \
+                 left out in all",
                 overlaps.first.as_secs_f64(),
                 overlaps.left_out.as_secs_f64()
             ))

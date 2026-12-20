@@ -215,7 +215,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         let reader = IvfReader::new(read).map_err(failed)?;
         if reader.header().rate == 0 && times.is_none() {
             return Err(MuxError::Failed(
-                "the IVF file's header names no frame rate".to_owned(),
+                "the IVF file has no frame rate".to_owned(),
             ));
         }
 
@@ -277,7 +277,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
         }
         if reader.header().rate == 0 {
             return Err(MuxError::Failed(
-                "the IVF file's header names no frame rate".to_owned(),
+                "the IVF file has no frame rate".to_owned(),
             ));
         }
 
@@ -295,9 +295,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             stated(header.height, key_size.map(|(_, height)| height)),
         ) else {
             return Err(MuxError::Failed(
-                "the IVF file's header states no picture size, and no key frame of the file \
-                 states one"
-                    .to_owned(),
+                "the IVF file has no picture size".to_owned(),
             ));
         };
         let codec_private = first_key.and_then(|facts| facts.vp9).map(vp9_codec_private);
@@ -342,7 +340,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
     /// and its bytes. Fails where the file holds none
     fn read_first_frame(&mut self) -> Result<(u64, TemporalUnitBuf), MuxError> {
         self.read_frame()?
-            .ok_or_else(|| MuxError::Failed("the IVF file holds no whole frame".to_owned()))
+            .ok_or_else(|| MuxError::Failed("the IVF file has no whole frame".to_owned()))
     }
 
     /// The next frame the file holds whole: its time in the header's steps
@@ -357,8 +355,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             // the read of a frame fails so on a file that ends inside it or
             // inside its header
             Err(Failure::Stream(_)) => {
-                self.warnings
-                    .push("the source ends inside a frame. Its track ends there".to_owned());
+                self.warnings.push("the source is cut short".to_owned());
                 Ok(None)
             }
             Err(failure) => Err(failed(failure)),
@@ -395,8 +392,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             Some(times) => times.time_of(place)?,
             None => self.clock.nanos(steps).ok_or_else(|| {
                 MuxError::Failed(format!(
-                    "the time of frame {frame} of the IVF file does not fit 64 bits of \
-                     nanoseconds"
+                    "frame {frame} of the IVF file has a time too large to write"
                 ))
             })?,
         };
@@ -409,8 +405,7 @@ impl<'w, 'a> IvfTrack<'w, 'a> {
             && !ivf_frame_follows(time, shown, ahead, ahead_shown)
         {
             return Err(MuxError::Failed(format!(
-                "frame {frame} of the IVF file lies at or before the time of the frame ahead \
-                 of it, and each frame of a track lies later than the frame ahead of it"
+                "frame {frame} of the IVF file is not later than the one before"
             )));
         }
 
@@ -609,7 +604,7 @@ fn block_of_unit(
     in_force: &mut Option<InForce>,
     out: &mut TemporalUnitBuf,
 ) -> Result<bool, String> {
-    let obus = obus(unit).map_err(|reason| format!("does not split into OBUs: {reason}"))?;
+    let obus = obus(unit).map_err(|reason| format!("cannot be split into OBUs: {reason}"))?;
     let mut keyframe = false;
     let mut own_sequence_header = false;
     for (index, obu) in obus.iter().enumerate() {
@@ -623,16 +618,12 @@ fn block_of_unit(
         match obu.obu_type() {
             OBU_TEMPORAL_DELIMITER if index == 0 => continue,
             OBU_TEMPORAL_DELIMITER => {
-                return Err(
-                    "holds a temporal delimiter past its start, and a block holds one \
-                            temporal unit"
-                        .to_owned(),
-                );
+                return Err("has more than one temporal unit".to_owned());
             }
             OBU_PADDING | OBU_REDUNDANT_FRAME_HEADER => continue,
             OBU_SEQUENCE_HEADER => {
                 let facts = sequence_facts(std::slice::from_ref(obu))
-                    .ok_or("holds a sequence header that cannot be read")?;
+                    .ok_or("has a sequence header that cannot be read")?;
                 *in_force = Some(InForce {
                     obu: obu.bytes.to_vec(),
                     facts,
@@ -661,7 +652,7 @@ fn block_of_unit(
         *out = ahead;
     }
     if out.is_empty() {
-        return Err("holds no OBU that a block keeps".to_owned());
+        return Err("has no OBU to write".to_owned());
     }
 
     Ok(keyframe)
@@ -669,7 +660,7 @@ fn block_of_unit(
 
 /// The OBUs of `bytes`, which a unit held whole
 fn obus_of(bytes: &[u8]) -> Result<Vec<ParsedObu<'_>>, String> {
-    obus(bytes).map_err(|reason| format!("does not split into OBUs: {reason}"))
+    obus(bytes).map_err(|reason| format!("cannot be split into OBUs: {reason}"))
 }
 
 /// Whether the frame header or frame `obu` is that of a key frame, with
@@ -686,7 +677,7 @@ fn is_key_frame_header(obu: &ParsedObu, facts: Option<SequenceFacts>) -> Result<
         return Ok(true);
     }
 
-    let first = *obu.payload().first().ok_or("holds an empty frame header")?;
+    let first = *obu.payload().first().ok_or("has an empty frame header")?;
     let frame_type = (first >> 5) & 0b11;
 
     Ok(first & SHOW_EXISTING_FRAME == 0 && frame_type == KEY_FRAME)
@@ -729,7 +720,7 @@ fn av1c_of_first_unit(unit: TemporalUnit) -> Result<(Vec<u8>, SequenceFacts), St
         match obu.obu_type() {
             OBU_SEQUENCE_HEADER => {
                 let facts = sequence_facts(std::slice::from_ref(obu)).ok_or(
-                    "the IVF file's first frame holds a sequence header that cannot be read",
+                    "the IVF file's first frame has a sequence header that cannot be read",
                 )?;
                 in_force = Some((obu.bytes.to_vec(), facts));
             }
@@ -739,7 +730,7 @@ fn av1c_of_first_unit(unit: TemporalUnit) -> Result<(Vec<u8>, SequenceFacts), St
         }
     }
     let Some((sequence_header, facts)) = in_force else {
-        return Err("the IVF file's first frame holds no sequence header".to_owned());
+        return Err("the IVF file's first frame has no sequence header".to_owned());
     };
 
     let av1c = [&av1c_fields(&facts)[..], &sequence_header, &metadata].concat();

@@ -21,8 +21,7 @@ fn a_frame_at_the_time_of_the_frame_ahead_of_it_fails_by_name() {
     let message = timed_failure(dir.path(), FILM, Some(FILM), &[0, 1, 1, 2]);
     assert_eq!(
         message,
-        "frame 3 of the IVF file lies at or before the time of the frame ahead of it, and \
-         each frame of a track lies later than the frame ahead of it"
+        "frame 3 of the IVF file is not later than the one before"
     );
 
     // steps of 0.1 ms
@@ -40,7 +39,7 @@ fn a_frame_whose_time_does_not_fit_fails_by_name() {
     let message = timed_failure(dir.path(), (1, u32::MAX), None, &[0, 5]);
     assert_eq!(
         message,
-        "the time of frame 2 of the IVF file does not fit 64 bits of nanoseconds"
+        "frame 2 of the IVF file has a time too large to write"
     );
 }
 
@@ -151,7 +150,7 @@ fn without_a_frame_rate_the_track_has_no_default_duration() {
     let Err(MuxError::Failed(reason)) = lasting((0, 1)) else {
         panic!("a header of no rate");
     };
-    assert_eq!(reason, "the IVF file's header names no frame rate");
+    assert_eq!(reason, "the IVF file has no frame rate");
 
     // 40 ms apart, then 33.4 ms, under a millisecond and under a nanosecond
     let own_times = [(0, None), (40, None), (80, None), (113, None), (147, None)];

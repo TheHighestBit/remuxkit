@@ -188,8 +188,7 @@ fn plan(path: &Path, edits: &InPlaceEdits, media_type: MediaTypeOf) -> Result<wr
     // stale entry, and brings Info back ahead of the clusters
     if !plan.steps.is_empty() && layout.all(id::CRC_32).next().is_some() {
         return Err(refused(
-            "the Segment has a CRC-32 of the whole file, which an edit in place does not \
-             compute"
+            "the Segment has a CRC-32 of the whole file, which cannot be edited in place"
                 .to_owned(),
         ));
     }

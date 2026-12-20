@@ -27,7 +27,7 @@ const SLICE_HEADER_BYTES: usize = 64;
 pub(super) fn hevc_record(hvcc: &[u8]) -> Result<Record, String> {
     if hvcc.len() < 23 {
         return Err(format!(
-            "has an hvcC of {} bytes, too short to hold one",
+            "has an hvcC that is too short ({} bytes)",
             hvcc.len()
         ));
     }

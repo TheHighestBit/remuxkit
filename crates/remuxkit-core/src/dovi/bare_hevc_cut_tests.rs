@@ -62,7 +62,7 @@ fn a_stream_cut_anywhere_in_its_last_units_gives_metadata_files_that_read() {
         assert!(copied.starts_with(copy_of), "{length} bytes: {copied}");
         assert_eq!(
             left_out,
-            "the stream ends inside a unit. The unit is left out"
+            "the stream is cut short, its last unit is left out"
         );
     }
 

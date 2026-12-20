@@ -64,16 +64,16 @@ const TABLE: Group = (
     "TABLE",
     &[
         (&["↑", "↓"], "move"),
-        (&["home", "end"], "first, last row"),
+        (&["home", "end"], "first or last row"),
         (&["page ↑", "page ↓"], "ten rows"),
         (&["alt ↑", "alt ↓"], "move the track"),
-        (&["space"], "keep or exclude, all on a group row"),
+        (&["space"], "keep or exclude a track"),
         (&["D", "F", "S"], "default, forced, SDH"),
         (
             &["V", "C", "O", "T"],
             "visual impaired, commentary, original, text descriptions",
         ),
-        (&["E"], "extract, all on a group row"),
+        (&["E"], "extract a track"),
         (&["L"], "language"),
         (&["A"], "add tracks or files"),
         (&["delete"], "remove an added track or file"),
@@ -88,28 +88,25 @@ const CHAPTERS: Group = (
     &[
         (&["enter"], "time"),
         (&["N"], "new chapter"),
-        (&["delete"], "remove, all on the group row"),
-        (&["M"], "number names, on the group row"),
-        (&["X"], "clear names, on the group row"),
+        (&["delete"], "remove a chapter"),
+        (&["M"], "number chapter names (group row)"),
+        (&["X"], "clear chapter names (group row)"),
     ],
 );
 
 const WINDOW: Group = (
     "WINDOW",
     &[
-        (&["tab"], "the next control"),
-        (&["shift tab"], "the control before"),
-        (
-            &["↑", "↓"],
-            "the controls of processing, the job and the parameters",
-        ),
-        (&["←", "→"], "a picker's next choice"),
-        (&["enter", "space"], "press, or open a picker's list"),
-        (&["esc"], "back, then hide the focus"),
+        (&["tab"], "next control"),
+        (&["shift tab"], "previous control"),
+        (&["↑", "↓"], "move between controls"),
+        (&["←", "→"], "change a picker's choice"),
+        (&["enter", "space"], "press or open a picker"),
+        (&["esc"], "go back or hide the focus"),
         (&[APPLY], "apply"),
         (&[ADD_FILES], "add files"),
-        (&["ctrl tab", "ctrl page ↓"], "the next file"),
-        (&["ctrl shift tab", "ctrl page ↑"], "the file before"),
+        (&["ctrl tab", "ctrl page ↓"], "next file"),
+        (&["ctrl shift tab", "ctrl page ↑"], "previous file"),
     ],
 );
 
@@ -117,18 +114,18 @@ const PARAMETERS: Group = (
     "PARAMETERS",
     &[
         (&[SEARCH], "search"),
-        (&["↑", "↓"], "another group, on the list of groups"),
-        (&["home", "end"], "the first, the last group"),
+        (&["↑", "↓"], "switch group"),
+        (&["home", "end"], "first or last group"),
     ],
 );
 
 const RAIL_AND_QUEUE: Group = (
     "RAIL AND QUEUE",
     &[
-        (&["↑", "↓"], "another file"),
-        (&["home", "end"], "the first, the last file"),
-        (&["delete"], "close the rail's file"),
-        (&["alt ↑", "alt ↓"], "move the queue's file"),
+        (&["↑", "↓"], "switch file"),
+        (&["home", "end"], "first or last file"),
+        (&["delete"], "close a file"),
+        (&["alt ↑", "alt ↓"], "move a queued file"),
     ],
 );
 

@@ -10,9 +10,9 @@ Changes:
   extract audio #3 · in.en.aac · 172.7 MiB
 
 Warnings:
-  ! audio #1 carries Dolby Atmos: encoding it to flac drops the objects
-  ! audio #2 is already lossy ac3: encoding it to opus lowers its quality further
-  ! audio #3 is already lossy ac3: encoding it to aac lowers its quality further
+  ! audio #1: loses its Dolby Atmos
+  ! audio #2: encoding a lossy codec ac3 to another lossy codec opus
+  ! audio #3: encoding a lossy codec ac3 to another lossy codec aac
 
 Steps:
   1. encode

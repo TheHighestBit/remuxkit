@@ -90,7 +90,7 @@ fn save(
     replace: bool,
 ) -> anyhow::Result<String> {
     let Some(table) = table_of(codec, encoder) else {
-        anyhow::bail!("{} does not encode {codec} in remuxkit", encoder.label());
+        anyhow::bail!("{codec} with {} is not supported", encoder.label());
     };
     let parameters = read_line(table, line).map_err(|error| anyhow::anyhow!(error))?;
     let Some(set) = SavedSet::new(name, table, parameters) else {
@@ -103,7 +103,7 @@ fn save(
     let held = store.read::<SavedSets>()?;
     anyhow::ensure!(
         replace || held.find(codec, encoder, &name).is_none(),
-        "{owner} has a saved set \"{name}\" already. --replace saves over it"
+        "{owner} already has a saved set \"{name}\", use --replace to save over it"
     );
 
     let mut saved_over = false;
@@ -212,7 +212,7 @@ NVENC for AV1
         let again = save(&store, "film", HEVC, CPU, "--crf 20", false);
         assert_eq!(
             said(again),
-            "x265 has a saved set \"film\" already. --replace saves over it"
+            "x265 already has a saved set \"film\", use --replace to save over it"
         );
         assert_eq!(listed(&store), "x265\n  film · --crf 17\n");
 
@@ -236,14 +236,11 @@ NVENC for AV1
         let failed = |saved: anyhow::Result<String>| saved.unwrap_err().to_string();
 
         let unread = save(&store, "film", HEVC, CPU, "--preset slow --crf", false);
-        assert_eq!(failed(unread), "\"crf\" needs a value after it");
+        assert_eq!(failed(unread), "\"crf\" needs a value");
         let nameless = save(&store, "  ", HEVC, CPU, "--crf 17", false);
         assert_eq!(failed(nameless), "a saved set needs a name");
         let no_encoder = save(&store, "film", AV1, VideoEncoder::VideoToolbox, "", false);
-        assert_eq!(
-            failed(no_encoder),
-            "VideoToolbox does not encode AV1 in remuxkit"
-        );
+        assert_eq!(failed(no_encoder), "AV1 with VideoToolbox is not supported");
 
         let none = remove(&store, "film", HEVC, CPU).unwrap_err();
         assert_eq!(none.to_string(), "x265 has no saved sets");
@@ -254,7 +251,7 @@ NVENC for AV1
         let other = remove(&store, "grain", HEVC, CPU).unwrap_err();
         assert_eq!(
             other.to_string(),
-            "x265 has no saved set \"grain\". Its sets are \"film\", \"anime\""
+            "x265 has no saved set \"grain\", only \"film\", \"anime\""
         );
         let of_another = remove(&store, "film", AV1, CPU).unwrap_err();
         assert_eq!(of_another.to_string(), "SVT-AV1 has no saved sets");
@@ -272,7 +269,7 @@ NVENC for AV1
             {"name": "new", "codec": "hevc", "encoder": "unheard-of", "saved_with": "",
              "parameters": []}]}"#;
         std::fs::write(&file, content).unwrap();
-        let says = format!("`{}` does not read: sets[1].encoder: ", file.display());
+        let says = format!("`{}` is damaged: sets[1].encoder: ", file.display());
 
         let removed = remove(&store, "film", HEVC, CPU).unwrap_err();
         assert!(removed.to_string().starts_with(&says), "{removed}");

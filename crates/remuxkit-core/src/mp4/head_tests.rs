@@ -443,7 +443,7 @@ fn a_moov_that_zlib_compressed_reads_as_the_plain_one() {
         let error = error_of(&wrong).to_string();
         assert_eq!(
             error,
-            "moov/cmov/cmvd: its data does not inflate to the size it states"
+            "moov/cmov/cmvd: its data does not decompress to its stated size"
         );
     }
     let too_large = with_compressed_moov(&plain, b"zlib", Some(u32::MAX));
@@ -453,6 +453,6 @@ fn a_moov_that_zlib_compressed_reads_as_the_plain_one() {
         with_compressed_moov_of(&plain, b"zlib", None, |_| mp4_box(b"free", &[0; 64]));
     assert_eq!(
         error_of(&of_another_box).to_string(),
-        "moov/cmov/cmvd: its data is no moov box"
+        "moov/cmov/cmvd: its data is not a moov box"
     );
 }

@@ -569,7 +569,7 @@ impl Carrying {
             let at = clock_text(time);
             return Err(Failure::Stream(match self.baked {
                 true => format!(
-                    "the bake of {} holds a frame at {at} that the source does not have",
+                    "the bake of {} has a frame at {at} that the source does not have",
                     self.name
                 ),
                 false => {
@@ -640,7 +640,7 @@ impl Carrying {
         };
         let Some(first_returned) = first_returned else {
             return Err(Failure::Stream(match self.baked {
-                true => format!("the bake of {} holds no frame", self.name),
+                true => format!("the bake of {} has no frames", self.name),
                 false => format!("the encode returned no frame of {}", self.name),
             }));
         };
@@ -757,7 +757,7 @@ fn write_unit<W: UnitWriter>(
     if let Some(message) = &metadata.hdr10plus {
         if slice.is_none() {
             return Err(Failure::Stream(format!(
-                "encoded frame {decoded} in stream order has no slice to put its HDR10+ metadata before"
+                "encoded frame {decoded} in stream order has no slice for its HDR10+"
             )));
         }
 

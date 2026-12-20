@@ -293,8 +293,8 @@ fn a_flac_streams_frames_lie_at_their_samples_and_its_header_is_the_codec_privat
 fn a_file_with_a_page_taken_out_fails() {
     let dir = tempfile::tempdir().unwrap();
     for (name, codec, rule) in [
-        ("hole.opus", "libopus", "granule positions step"),
-        ("hole.oga", "flac", "is next"),
+        ("hole.opus", "libopus", "times jump"),
+        ("hole.oga", "flac", "expected frame number"),
     ] {
         let path = ogg_tone(dir.path(), name, 48_000, 96_000, &["-c:a", codec]);
         let file = std::fs::read(&path).unwrap();
@@ -593,7 +593,10 @@ fn a_vorbis_file_whose_pipe_gives_a_packet_fewer_than_its_pages_end_fails() {
 
     match run(&ogg_job(path)) {
         Err(MuxError::Failed(reason)) => {
-            assert!(reason.contains("header packets"), "{reason}");
+            assert!(
+                reason.contains("packets of the Ogg file, expected"),
+                "{reason}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -841,10 +844,7 @@ fn a_flac_stream_that_does_not_start_at_frame_0_fails() {
 
     match run(&ogg_job(cut)) {
         Err(MuxError::Failed(reason)) => {
-            assert!(
-                reason.contains("FLAC frame 0 states frame number"),
-                "{reason}"
-            );
+            assert!(reason.contains("FLAC frame 0 has frame number"), "{reason}");
         }
         other => panic!("{other:?}"),
     }
@@ -861,7 +861,9 @@ fn a_flac_stream_whose_pages_count_from_another_start_fails() {
     move_granules(&path, 441_000);
 
     match run(&ogg_job(path)) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains("another start"), "{reason}"),
+        Err(MuxError::Failed(reason)) => {
+            assert!(reason.contains("do not match its FLAC frames"), "{reason}")
+        }
         other => panic!("{other:?}"),
     }
 }

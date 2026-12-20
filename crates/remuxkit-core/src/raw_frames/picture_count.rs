@@ -151,8 +151,8 @@ impl PictureCount {
             FirstLeading::Among | FirstLeading::Past => {
                 if rasl && let Some((at, irap)) = self.restart {
                     return Err(Failure::Stream(format!(
-                        "{name} has frames after a {irap} picture at frame {at} that cannot be \
-                         decoded. Measuring does not handle them"
+                        "{name} cannot be measured: the frames after a {irap} picture at frame \
+                         {at} cannot be decoded"
                     )));
                 }
 

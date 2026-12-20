@@ -487,7 +487,7 @@ fn an_rpu_that_the_streams_end_cuts_is_left_out_and_its_frame_stays() {
 
         (met, blocks(&job).pop().map(|block| block.units))
     };
-    let cut = "the stream ends inside a unit. The unit is left out".to_owned();
+    let cut = "the stream is cut short, its last unit is left out".to_owned();
 
     let whole = vec![second.clone(), rpu.clone()];
     assert_eq!(ended_by(&rpu), (Vec::new(), Some(whole)));
@@ -518,7 +518,7 @@ fn a_first_rpu_of_a_profile_without_a_record_fails_the_job() {
     };
     assert_eq!(
         reason,
-        "the stream's first RPU names Dolby Vision profile 8, of which remuxkit writes no record"
+        "the stream's first RPU is Dolby Vision profile 8, which is not supported"
     );
 }
 
@@ -554,9 +554,7 @@ fn an_rpu_after_an_entry_made_without_a_record_fails_the_job() {
     assert_eq!(
         reason,
         format!(
-            "the unit at byte {at} of the stream is a Dolby Vision RPU, and the stream's frames \
-             up to its second keyframe hold no RPU that reads. The output would lose its Dolby \
-             Vision"
+            "the unit at byte {at} of the stream is a Dolby Vision RPU, but no RPU up to the second keyframe can be read: the output would lose its Dolby Vision"
         )
     );
 }

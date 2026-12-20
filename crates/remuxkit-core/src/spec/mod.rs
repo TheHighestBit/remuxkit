@@ -49,8 +49,8 @@ pub use transform::{
 pub(crate) use transform::{
     carries_rpu_or_hdr10plus, drops_own_rpus_for_webm, encode_carries_dynamic_metadata,
     encode_carries_own_hdr10plus, encode_carries_own_rpus, gains_record, has_dolby_vision,
-    has_hdr10plus, implied_dolby_vision, is_hlg, is_pq, is_wide_gamut, mp4_carry_refusal,
-    rpu_of_source, rpus_without_record, transfer_is, unread_hdr10plus_version,
+    has_hdr10plus, implied_dolby_vision, is_hlg, is_pq, is_wide_gamut, rpu_of_source,
+    rpus_without_record, transfer_is, unread_hdr10plus_version,
 };
 pub(crate) use validate::muxer_refusal;
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
@@ -296,7 +296,7 @@ impl std::fmt::Display for ExtractRef {
             ExtractRef::Track(track) => write!(f, "track {track}"),
             ExtractRef::Attachment(id) => write!(f, "attachment {id}"),
             ExtractRef::Rpu(track) => write!(f, "the RPUs of track {track}"),
-            ExtractRef::Hdr10Plus(track) => write!(f, "the HDR10+ metadata of track {track}"),
+            ExtractRef::Hdr10Plus(track) => write!(f, "the HDR10+ of track {track}"),
             ExtractRef::Chapters => write!(f, "the chapters"),
         }
     }

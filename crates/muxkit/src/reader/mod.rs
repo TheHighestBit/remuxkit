@@ -55,17 +55,14 @@ pub enum Warning {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Warning::CutShort { at } => write!(
-                f,
-                "the source ends inside an element at byte {at}. Its tracks end there"
-            ),
+            Warning::CutShort { at } => write!(f, "the source is cut short at byte {at}"),
             Warning::Damaged {
                 at,
                 reason,
                 resumed_at: Some(next),
             } => write!(
                 f,
-                "the source is damaged at byte {at}: {reason}. The read goes on at byte {next}"
+                "the source is damaged at byte {at}, read on from byte {next}: {reason}"
             ),
             Warning::Damaged {
                 at,
@@ -73,23 +70,21 @@ impl fmt::Display for Warning {
                 resumed_at: None,
             } => write!(
                 f,
-                "the source is damaged at byte {at}: {reason}. Nothing behind it is read, and \
-                 the tracks end there"
+                "the source is damaged at byte {at}, the rest is left out: {reason}"
             ),
             Warning::DamagedSize { at, reason } => write!(
                 f,
-                "the source states a size that is damaged: {reason}. The read goes on at byte \
-                 {at}, and nothing is left out"
+                "the source has a damaged size, read on from byte {at} with nothing left out: \
+                 {reason}"
             ),
             Warning::LeftOut { id, at, reason } => write!(
                 f,
-                "the source's element {id:#x} at byte {at} does not read whole: {reason}. What \
-                 does not read of it is left out"
+                "the element {id:#x} at byte {at} is damaged, what cannot be read is left out: \
+                 {reason}"
             ),
             Warning::BeforeStart { track, by } => write!(
                 f,
-                "a block of track {track} lies {by:?} before the source's start, and is read \
-                 at 0"
+                "a block of track {track} starts {by:?} before the source, moved to 0"
             ),
         }
     }

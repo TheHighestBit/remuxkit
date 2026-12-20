@@ -525,7 +525,7 @@ impl CuedCluster {
 
     /// The track and time of the block at `relative`
     fn block(&self, input: &mut BufReader<File>, relative: u64) -> Result<(u64, u64), Error> {
-        let none = || Error::Format(format!("a cue names no block at {relative}"));
+        let none = || Error::Format(format!("a cue has no block at {relative}"));
         if relative >= self.size {
             return Err(none());
         }

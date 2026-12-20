@@ -303,7 +303,7 @@ impl<'w> EncodedRead<'w> {
                 match failure {
                     Some(failure) => Err(MuxError::Encode(failure)),
                     None => Err(MuxError::Failed(format!(
-                        "the encode of {} wrote a stream that does not read: {error}",
+                        "the encode of {} wrote a stream that cannot be read: {error}",
                         self.label
                     ))),
                 }
@@ -364,14 +364,13 @@ impl<'w> EncodedRead<'w> {
         self.returned_count += 1;
         let Some(output) = self.outputs.iter_mut().find(|o| o.in_stream == number) else {
             return Err(MuxError::Failed(format!(
-                "the encode of {} wrote a packet of its track {number}, which the output does \
-                 not take",
+                "the encode of {} wrote a packet of an unexpected track {number}",
                 self.label
             )));
         };
         if output.entry.is_none() {
             return Err(MuxError::Failed(format!(
-                "the encode of {} wrote a packet of its track {number} ahead of the track's entry",
+                "the encode of {} wrote a packet of its track {number} before the track's entry",
                 self.label
             )));
         }

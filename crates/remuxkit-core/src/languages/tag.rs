@@ -16,7 +16,7 @@ const EXTENSIONS: &[char] = &['t', 'u'];
 /// Why a tag is no BCP 47 tag of registered subtags
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum TagError {
-    #[error("must be written like a BCP 47 tag")]
+    #[error("not a BCP 47 tag")]
     Malformed,
 
     #[error("`{0}` is not an ISO 639 language")]

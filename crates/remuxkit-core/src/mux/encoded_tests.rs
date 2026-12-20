@@ -710,8 +710,7 @@ fn a_track_whose_compression_is_not_undone_cannot_be_encoded() {
     let failed = self::run(&job).unwrap_err().to_string();
     assert_eq!(
         failed,
-        "audio #0 is stored with a compression that remuxkit does not undo, so it cannot be \
-         encoded"
+        "audio #0 cannot be encoded: it is compressed with bzlib"
     );
 }
 
@@ -832,7 +831,7 @@ fn a_fallback_from_a_hardware_decoder_is_told_once() {
         .count();
     assert!(progress_after > 1, "{events:?}");
     let warned = (events.iter())
-        .any(|event| matches!(event, JobEvent::Warning(w) if w.ends_with("so the CPU decoded it")));
+        .any(|event| matches!(event, JobEvent::Warning(w) if w.contains("decoded on the CPU")));
     assert!(warned, "{events:?}");
 }
 

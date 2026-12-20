@@ -51,7 +51,7 @@ pub(crate) async fn detect_crop(
             .await
             .map_err(|_| {
                 let secs = TOOL_TIMEOUT.as_secs();
-                failed(format!("ffmpeg gave no answer within {secs} seconds"))
+                failed(format!("ffmpeg did not answer in {secs} seconds"))
             })?
             .map_err(|error| failed(format!("ffmpeg could not be started: {error}")))?;
         let log = String::from_utf8_lossy(&output.stderr);

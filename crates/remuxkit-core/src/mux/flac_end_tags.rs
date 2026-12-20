@@ -194,23 +194,14 @@ impl FlacEndTags {
     /// where the tags came off as long as they state
     pub(super) fn take_warning(&mut self, label: &str) -> Option<String> {
         let last_packet = self.to_tell.take()?;
-        let states = match self.kinds.len() {
-            1 => "states",
-            _ => "state",
-        };
         let tags = named(&self.kinds);
-        let bytes = self.bytes;
 
         Some(match last_packet {
             LastPacket::CutWhereTheFrameEnds(cut) => format!(
-                "track {label}: the source ends with {tags} that {states} {bytes} bytes, and its \
-                 last FLAC frame ends {cut} bytes before the file's end. Those {cut} bytes are \
-                 left out"
+                "track {label}: the last {cut} bytes left out, the source ends with {tags} of a \
+                 wrong length"
             ),
-            LastPacket::LeftOut => format!(
-                "track {label}: the source ends with {tags} that {states} {bytes} bytes. Its last \
-                 FLAC frame does not read. That frame is left out"
-            ),
+            LastPacket::LeftOut => format!("track {label}: the last frame is damaged, left out"),
         })
     }
 

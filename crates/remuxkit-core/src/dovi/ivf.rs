@@ -356,7 +356,7 @@ impl EmptySteps {
         let first = u64::try_from(millis(self.first)).unwrap_or(u64::MAX);
 
         format!(
-            "{} lacks {}, the first at {}: a mkvmerge mux of it puts its last frames {} ms early",
+            "{} is missing {} (first at {}), mkvmerge would put its last frames {} ms early",
             file_name_once_written(ivf),
             plural(self.count, ("frame", "frames")),
             clock_text(first),
@@ -476,7 +476,7 @@ impl IvfTiming {
             IvfTiming::Regular => None,
             IvfTiming::EmptySteps(empty) => Some(empty.warning(ivf)),
             IvfTiming::OwnTimes { unsteady_from } => Some(format!(
-                "{}, which a mkvmerge mux of it does not read",
+                "{} (mkvmerge does not read it)",
                 own_times_warning(ivf, *unsteady_from)
             )),
         }
@@ -498,8 +498,7 @@ impl IvfTiming {
 /// rate from `unsteady_from` nanoseconds on
 fn own_times_warning(ivf: &Path, unsteady_from: u64) -> String {
     format!(
-        "the frames of {} lie at no steady frame rate from {} on: the file holds each frame's own \
-         time",
+        "{} has no steady frame rate from {} on, written with each frame's own time",
         file_name_once_written(ivf),
         clock_text(nearest_millis(unsteady_from))
     )
@@ -534,7 +533,7 @@ pub(crate) fn retime_ivf_frames<F: Read + Write + Seek>(
         // a frame's header is its size, then its time
         let mut size = [0; 4];
         file.read_exact(&mut size).map_err(|error| {
-            let fewer = format!("the IVF file holds {frame} frames of {}", times.len());
+            let fewer = format!("the IVF file has {frame} frames of {}", times.len());
             eof_as_stream_failure(error, &fewer)
         })?;
         let steps = ivf_rate.steps(earliest, time);
@@ -545,7 +544,7 @@ pub(crate) fn retime_ivf_frames<F: Read + Write + Seek>(
 
     let mut past_the_last = [0; 1];
     if file.read(&mut past_the_last)? > 0 {
-        let more = format!("the IVF file holds more than {} frames", times.len());
+        let more = format!("the IVF file has more than {} frames", times.len());
         return Err(Failure::Stream(more));
     }
 
@@ -1597,8 +1596,8 @@ mod tests {
         );
         assert_eq!(
             warning(timing),
-            "the frames of out.ivf lie at no steady frame rate from 0:00:00.233 on: the file \
-             holds each frame's own time, which a mkvmerge mux of it does not read"
+            "out.ivf has no steady frame rate from 0:00:00.233 on, written with each \
+             frame's own time (mkvmerge does not read it)"
         );
 
         // 40 ms apart, then 1001/30 ms apart, then one 500 ms on
@@ -1631,7 +1630,7 @@ mod tests {
         assert_eq!(steps, [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(
             warning(timing),
-            "out.ivf lacks 1 frame, the first at 0:00:00.120: a mkvmerge mux of it puts its last \
+            "out.ivf is missing 1 frame (first at 0:00:00.120), mkvmerge would put its last \
              frames 40 ms early"
         );
         let (_, _, timing) = retimed(&pal[..3]);

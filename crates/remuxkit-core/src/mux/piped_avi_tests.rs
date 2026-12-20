@@ -628,7 +628,7 @@ fn a_picture_without_a_rate_or_a_frame_period_fails_by_name() {
 
         let reason = failure_of(picture_avi(dir.path(), picture, &head));
         assert!(reason.starts_with("track "), "{reason}");
-        assert!(reason.contains("states no frame rate for it"), "{reason}");
+        assert!(reason.contains("has no frame rate for it"), "{reason}");
     }
 }
 
@@ -642,10 +642,7 @@ fn a_picture_whose_format_is_shorter_than_a_bitmapinfoheader_fails_by_name() {
 
     let reason = failure_of(picture_avi(dir.path(), picture, &AviHead::default()));
     assert!(reason.starts_with("track "), "{reason}");
-    assert!(
-        reason.contains("states a format of 30 bytes for it, less than a BITMAPINFOHEADER"),
-        "{reason}"
-    );
+    assert!(reason.contains("is too short (30 bytes)"), "{reason}");
 }
 
 /// A stream list that runs past the header list ends it, and its stream is
@@ -662,7 +659,7 @@ fn a_stream_list_that_runs_past_the_header_list_is_not_read() {
     let reason = failure_of(picture_avi(dir.path(), mpeg4_stream(dir.path(), 0), &head));
     assert!(reason.starts_with("track "), "{reason}");
     assert!(
-        reason.contains("the AVI's header states no stream for it"),
+        reason.contains("the AVI header does not list it"),
         "{reason}"
     );
 }
@@ -781,7 +778,7 @@ fn a_stream_the_avis_header_states_as_sound_is_no_picture() {
     match run(&job) {
         Err(MuxError::Failed(reason)) => {
             assert!(reason.starts_with("track "), "{reason}");
-            assert!(reason.contains("states no picture for it"), "{reason}");
+            assert!(reason.contains("does not list it as video"), "{reason}");
         }
         other => panic!("{other:?}"),
     }

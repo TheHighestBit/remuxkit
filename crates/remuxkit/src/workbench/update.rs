@@ -4340,15 +4340,13 @@ mod tests {
         // a line that does not read stays in the field. The job keeps the
         // line that read last, and waits
         type_line(&mut b, "--preset slower --crf");
-        let unread = "\"crf\" needs a value after it";
+        let unread = "\"crf\" needs a value";
         assert_eq!(line(&b), read);
         assert_eq!(shown(&b).as_deref(), Some("--preset slower --crf"));
         assert_eq!(problems(&b), [unread]);
         assert_eq!(
             held(&b),
-            [format!(
-                "track 0: the encoder's parameters do not read: {unread}"
-            )]
+            [format!("track 0: invalid encoder parameters ({unread})")]
         );
         // a pane opened again shows what was typed
         b.send(Message::Processing(None));

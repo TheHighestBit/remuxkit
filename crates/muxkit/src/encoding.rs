@@ -208,10 +208,10 @@ fn inflate_onto(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     ZlibDecoder::new(data)
         .take(MOST_INFLATED_BYTES + 1)
         .read_to_end(out)
-        .map_err(|e| format!("has data that does not inflate: {e}"))?;
+        .map_err(|e| format!("has data that cannot be decompressed: {e}"))?;
     if (out.len() - start) as u64 > MOST_INFLATED_BYTES {
         return Err(format!(
-            "has data that inflates past {MOST_INFLATED_BYTES} bytes"
+            "has data that decompresses to more than {MOST_INFLATED_BYTES} bytes"
         ));
     }
 

@@ -176,28 +176,24 @@ pub(crate) fn spawn(
 /// The warning of an encode that left out the first `frames` frames of a
 /// track. `name` is the track as the message names it: `video #0`
 pub(crate) fn leading_frames_warning(name: &str, frames: u64) -> String {
-    let (frames, them) = match frames {
-        1 => ("1 frame".to_owned(), "it"),
-        n => (format!("{n} frames"), "them"),
+    let frames = match frames {
+        1 => "1 frame".to_owned(),
+        n => format!("{n} frames"),
     };
 
-    format!(
-        "{name}: {frames} before the first keyframe cannot be decoded, and the encode leaves {them} out"
-    )
+    format!("{name}: {frames} before the first keyframe left out")
 }
 
 /// The warning of a measurement whose decode left out the first `frames`
 /// frames of a track. `name` is the track as the message names it:
 /// `video #0`
 pub(crate) fn measured_leading_frames_warning(name: &str, frames: u64) -> String {
-    let (frames, take) = match frames {
-        1 => ("1 frame".to_owned(), "takes"),
-        n => (format!("{n} frames"), "take"),
+    let frames = match frames {
+        1 => "1 frame".to_owned(),
+        n => format!("{n} frames"),
     };
 
-    format!(
-        "{name}: {frames} before the first keyframe cannot be decoded, and {take} the HDR10+ measured for the first scene"
-    )
+    format!("{name}: {frames} before the first keyframe got the HDR10+ of the first scene")
 }
 
 /// The warning of a run that encoded fewer frames than the source track
@@ -625,7 +621,7 @@ progress=end
         };
 
         let mut job = run_with(484);
-        let warning = "video #0: 2 frames before the first keyframe cannot be decoded, and the encode leaves them out";
+        let warning = "video #0: 2 frames before the first keyframe left out";
         assert_eq!(
             drain(&mut job).await,
             [
@@ -647,7 +643,7 @@ progress=end
 
         assert_eq!(
             leading_frames_warning("video #1", 1),
-            "video #1: 1 frame before the first keyframe cannot be decoded, and the encode leaves it out"
+            "video #1: 1 frame before the first keyframe left out"
         );
     }
 
@@ -713,7 +709,7 @@ progress=end
                 JobEvent::Progress(1.0),
                 warning("ffmpeg concealed 1 decode error"),
                 warning(
-                    "audio #1 changes to 48000 Hz, 5.1(side) mid-track, and is converted to what it started as"
+                    "audio #1: changes to 48000 Hz, 5.1(side) mid-track, converted to its starting format"
                 ),
             ]
         );

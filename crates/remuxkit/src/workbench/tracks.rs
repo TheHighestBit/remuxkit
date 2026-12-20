@@ -221,15 +221,10 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
             .wrapping(Wrapping::None)
             .style(theme::text::dim)
     };
-    let out = label("OUT").width(OUT).center();
-    let out = widgets::hinted(
-        out,
-        "lit while the output keeps the track · a click on a row keeps or excludes it",
-    );
     let mut line = row![
         space().width(HANDLE),
         space().width(INFO),
-        out,
+        label("OUT").width(OUT).center(),
         label("NAME").width(Fill),
     ]
     .spacing(GAP)
@@ -244,24 +239,11 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
         );
     }
 
-    let flags = widgets::hinted(
-        label("FLAGS").width(FLAGS),
-        "what players pick a track by · D default · F forced · S SDH (hearing impaired) · \
-         ⋯ the rest",
-    );
-    let extract = widgets::hinted(
-        label("EXTRACT").width(EXTRACT).center(),
-        "also writes the track to a file of its own",
-    );
-    let op = widgets::hinted(
-        label("OP").width(OP).center(),
-        "processing: encode, sync, Dolby Vision and HDR10+",
-    );
     line = line
         .push(label("LANG").width(LANG))
-        .push(flags)
-        .push(extract)
-        .push(op);
+        .push(label("FLAGS").width(FLAGS))
+        .push(label("EXTRACT").width(EXTRACT).center())
+        .push(label("OP").width(OP).center());
     if columns.close {
         line = line.push(space().width(CLOSE));
     }
@@ -568,7 +550,7 @@ pub(super) fn header_action<'a>(
 /// A strip under the section's row for a pick that is not a source
 fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
     let line = widgets::selectable(format!(
-        "{} · {}",
+        "{}: {}",
         files::short_name(&pick.path, 40),
         failure.reason(pick.kind, &pick.path)
     ))

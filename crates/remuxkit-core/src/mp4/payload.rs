@@ -118,7 +118,7 @@ fn utf16_or_utf8(text: &[u8]) -> Option<String> {
 
 /// A QuickTime `text` sample's text that `quicktime_text` does not read
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("holds text in an encoding remuxkit does not read")]
+#[error("has text in an unsupported encoding")]
 pub(crate) struct UnreadText;
 
 /// The text of a QuickTime `text` sample as an `S_TEXT/UTF8` frame,

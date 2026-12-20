@@ -173,8 +173,7 @@ pub(super) fn start<'a, 'w, 'p>(
             if let Some((_, encode)) = fed.iter().find(|(fed, _)| *fed == number) {
                 let label = job.label_of_made(*encode);
                 return Err(MuxError::Failed(format!(
-                    "{label} is stored with a compression that remuxkit does not undo, so it cannot be \
-                     encoded"
+                    "{label} cannot be encoded: it {reason}"
                 )));
             }
             let planned = own.iter().find(|t| t.number == number);
@@ -191,10 +190,7 @@ pub(super) fn start<'a, 'w, 'p>(
                 .iter()
                 .any(|e| unread_encoding(e.kind, e.algorithm).is_some());
             if !named {
-                warnings.push(format!(
-                    "track {} {reason}. The output holds it as it is stored",
-                    track.label
-                ));
+                warnings.push(format!("track {} {reason}, copied as it is", track.label));
             }
         }
         file.keep_encodings(&as_stored);
@@ -233,7 +229,7 @@ pub(super) fn start<'a, 'w, 'p>(
             let number = number.map_err(|error| of_entry(track, error))?;
             if head.track_uid(number) != Some(track.uid) {
                 return Err(MuxError::Failed(format!(
-                    "track {} does not have the TrackUID it had when the job was planned",
+                    "track {} has changed since the job was planned",
                     track.label
                 )));
             }
@@ -293,7 +289,7 @@ pub(super) fn start<'a, 'w, 'p>(
             let number = number.map_err(|error| of_entry(track, error))?;
             if head.track_uid(number) != Some(track.uid) {
                 return Err(MuxError::Failed(format!(
-                    "track {} does not have the TrackUID it had when the job was planned",
+                    "track {} has changed since the job was planned",
                     track.label
                 )));
             }
@@ -385,7 +381,7 @@ pub(super) fn start<'a, 'w, 'p>(
         // verify expects the plan's UID of each track
         if head.track_uid(number) != Some(track.uid) {
             return Err(MuxError::Failed(format!(
-                "track {} does not have the TrackUID it had when the job was planned",
+                "track {} has changed since the job was planned",
                 track.label
             )));
         }
@@ -502,7 +498,7 @@ pub(super) fn start<'a, 'w, 'p>(
             }
             Err(error) => {
                 warnings.push(format!(
-                    "the list of chapters cannot be written, and the input's are kept: {error}"
+                    "the chapters cannot be written, the input's are kept: {error}"
                 ));
                 of_input
             }
@@ -533,7 +529,7 @@ pub(super) fn start<'a, 'w, 'p>(
                 head.set_chapters(chapters);
             }
             Err(error) => warnings.push(format!(
-                "the source's chapters do not read, and are left out: {error}"
+                "the source's chapters cannot be read, left out: {error}"
             )),
         }
     }
@@ -564,7 +560,7 @@ pub(super) fn start<'a, 'w, 'p>(
             Ok(tag) if tag.is_empty() => {}
             Ok(tag) => head.add_tags(&tag),
             Err(error) => warnings.push(format!(
-                "a tag of the source does not read, and is left out: {error}"
+                "a tag of the source cannot be read, left out: {error}"
             )),
         }
     }
@@ -589,7 +585,7 @@ pub(super) fn start<'a, 'w, 'p>(
                 Err(error) => {
                     let file = job.sources[source].path().file_name().unwrap_or_default();
                     warnings.push(format!(
-                        "a tag of {} does not read, and is left out: {error}",
+                        "a tag of {} cannot be read, left out: {error}",
                         file.to_string_lossy()
                     ));
                 }

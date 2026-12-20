@@ -423,9 +423,8 @@ impl Log {
                 Some(track) => format!("audio #{track}"),
                 None => format!("stream {stream}"),
             };
-            let warning = format!(
-                "{subject} changes to {to} mid-track, and is converted to what it started as"
-            );
+            let warning =
+                format!("{subject}: changes to {to} mid-track, converted to its starting format");
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
@@ -808,7 +807,7 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
         assert_eq!(
             turning.warnings(),
             [
-                "stream 0:0 changes to 44100 Hz, 5.1(side) mid-track, and is converted to what it started as"
+                "stream 0:0: changes to 44100 Hz, 5.1(side) mid-track, converted to its starting format"
             ]
         );
         // a stream that changes back and forth is named once
@@ -827,7 +826,7 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
         assert_eq!(
             both.warnings(),
             [
-                "audio #2 changes to 44100 Hz, 5.1(side) mid-track, and is converted to what it started as"
+                "audio #2: changes to 44100 Hz, 5.1(side) mid-track, converted to its starting format"
             ]
         );
 

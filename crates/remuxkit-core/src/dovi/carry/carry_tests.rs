@@ -505,9 +505,7 @@ fn the_frames_before_the_first_keyframe_that_never_return_are_a_warning() {
 
     assert_eq!(
         run(&carry).unwrap(),
-        [
-            "video #0: 2 frames before the first keyframe cannot be decoded, and the encode leaves them out"
-        ]
+        ["video #0: 2 frames before the first keyframe left out"]
     );
     assert_eq!(written_offsets(&carry), [(83, 0), (167, 0), (125, 0)]);
 
@@ -528,9 +526,7 @@ fn the_frames_before_the_first_keyframe_that_never_return_are_a_warning() {
     );
     assert_eq!(
         run(&carry).unwrap(),
-        [
-            "video #0: 1 frame before the first keyframe cannot be decoded, and the encode leaves it out"
-        ]
+        ["video #0: 1 frame before the first keyframe left out"]
     );
 }
 
@@ -691,7 +687,7 @@ fn a_metadata_file_gives_each_source_frame_its_entry_in_display_order() {
     // a file for another number of frames fails before the output
     let short = [&rpus[0], &rpus[1]].map(|rpu| &rpu[2..]);
     fs::write(carry.rpu_in.as_ref().unwrap(), annex_b(&short)).unwrap();
-    assert!(failure(&carry).contains("the RPU file holds 2 RPUs for"));
+    assert!(failure(&carry).contains("the RPU file has 2 RPUs, the stream has"));
 }
 
 #[test]
@@ -742,7 +738,7 @@ fn a_carry_that_was_asked_for_rpus_fails_on_a_source_without_them() {
     assert_eq!(written_units(&carry), expected);
 
     carry.dolby_vision = Some(DolbyVision::default());
-    assert_eq!(failure(&carry), "the stream carries no RPU");
+    assert_eq!(failure(&carry), "the stream has no RPUs");
 
     // a removal asks for none, as a WebM output's carry does
     carry.dolby_vision = Some(DolbyVision {

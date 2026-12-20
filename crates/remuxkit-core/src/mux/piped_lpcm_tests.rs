@@ -302,8 +302,8 @@ fn pcm_without(at: usize, left_out: usize) -> Vec<u8> {
 #[test]
 fn bluray_lpcm_that_overlaps_the_pcm_before_it_is_written_without_what_overlaps() {
     let cases: [(i64, usize, usize, &str, &str); 2] = [
-        (-180, 100, 96, "0.598 s", "0.002 s in all"),
-        (-270, 1, 144, "0.102 s", "0.003 s in all"),
+        (-180, 100, 96, "0.598 s", "0.002 s left out in all"),
+        (-270, 1, 144, "0.102 s", "0.003 s left out in all"),
     ];
     for (off, from, left_out, first, length) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -340,7 +340,10 @@ fn bluray_lpcm_that_overlaps_by_more_than_a_packet_leaves_out_whole_packets() {
 
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("2 packets"), "{warnings:?}");
-    assert!(warnings[0].ends_with("0.007 s in all"), "{warnings:?}");
+    assert!(
+        warnings[0].ends_with("0.007 s left out in all"),
+        "{warnings:?}"
+    );
     let pcm = pcm_of(&job);
     assert!(pcm == pcm_without(100 * PACKET_SAMPLES, PACKET_SAMPLES + 96));
 }

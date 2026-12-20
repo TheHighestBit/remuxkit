@@ -303,8 +303,8 @@ fn the_track_that_ends_last_closes_a_jump_and_the_others_pause_at_the_join() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     for said in [
         "jump 1.872 s ahead at 4.128 s",
-        "Track 0 pauses 0.128 s",
-        "Track 2 pauses 0.024 s",
+        "track 0 pauses 0.128 s",
+        "track 2 pauses 0.024 s",
     ] {
         assert!(warnings[0].contains(said), "{said}: {warnings:?}");
     }
@@ -330,7 +330,7 @@ fn a_picture_longer_than_its_sound_closes_the_jump_and_the_sound_pauses() {
     assert_eq!(lands(&jumps, 7000, sound[0]), ms(1040));
     let warnings = jumps.take_warnings(&labels(), &[]);
     assert!(
-        warnings[0].contains("Track 1 pauses 0.016 s"),
+        warnings[0].contains("track 1 pauses 0.016 s"),
         "{warnings:?}"
     );
 }
@@ -533,13 +533,13 @@ fn a_track_past_the_bound_pauses_or_goes_straight_on_from_its_own_end() {
     let (sound, warnings) = late(1024);
     assert_eq!(sound, [ms(3500), ms(3532)]);
     assert!(
-        warnings[1].contains("Track 1 pauses 2.476 s"),
+        warnings[1].contains("track 1: a pause of 2.476 s"),
         "{warnings:?}"
     );
 
     let (sound, warnings) = late(3552);
     assert_eq!(sound, [ms(3552), ms(3584)]);
-    assert!(warnings[1].contains("lies 0.052 s later"), "{warnings:?}");
+    assert!(warnings[1].contains("0.052 s later"), "{warnings:?}");
 }
 
 /// The picture after the jump starts with an open group of pictures. Its
@@ -637,10 +637,7 @@ fn a_step_back_of_the_clock_closes_as_a_jump_and_is_told_as_a_step_back() {
     assert_eq!(lands(&jumps, period + 71_024, after[0]), ms(101_024));
     let warnings = jumps.take_warnings(&labels(), &[]);
     assert!(warnings[0].contains("step back 30.000 s"), "{warnings:?}");
-    assert!(
-        warnings[0].contains("Each track goes straight on"),
-        "{warnings:?}"
-    );
+    assert!(!warnings[0].contains("pauses"), "{warnings:?}");
 }
 
 /// The step written ahead of the first test lies a period of the clock
@@ -790,7 +787,7 @@ fn a_jump_of_a_track_whose_frame_is_not_known_fails_by_name() {
     record(&mut jumps, 0, (0, 40, 2)).unwrap();
 
     match record(&mut jumps, 0, (5000, 40, 1)) {
-        Err(MuxError::Failed(reason)) => assert!(reason.contains("not known"), "{reason}"),
+        Err(MuxError::Failed(reason)) => assert!(reason.contains("is unknown"), "{reason}"),
         other => panic!("{other:?}"),
     }
 }
@@ -826,7 +823,7 @@ fn a_picture_of_the_old_part_after_the_jumps_first_packet_keeps_its_time() {
     assert_eq!(lands(&jumps, 6040, picture[0]), ms(4136));
     let warnings = jumps.take_warnings(&labels(), &[]);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    for said in ["jump 1.904 s ahead", "Track 0 pauses 0.136 s"] {
+    for said in ["jump 1.904 s ahead", "track 0 pauses 0.136 s"] {
         assert!(warnings[0].contains(said), "{said}: {warnings:?}");
     }
 }
@@ -857,7 +854,7 @@ fn a_track_silent_between_two_jumps_that_comes_first_after_the_second_opens_it()
     assert_eq!(lands(&jumps, 12_000, sound[0]), ms(8000));
     let warnings = jumps.take_warnings(&labels(), &[]);
     assert!(
-        warnings[1].contains("Track 0 pauses 4.000 s"),
+        warnings[1].contains("track 0 pauses 4.000 s"),
         "{warnings:?}"
     );
 }

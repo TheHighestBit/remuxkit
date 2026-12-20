@@ -77,8 +77,7 @@ impl DecodeTimes {
         };
         if let Some(before) = latest.filter(|before| time <= *before) {
             return Err(MuxError::Failed(format!(
-                "ffmpeg's stream has two frames of track {label} at one decode time, {:.3} s. \
-                 ffmpeg makes a VC-1 frame's decode time up where the source states none",
+                "two frames of track {label} have the same decode time, {:.3} s",
                 before.as_secs_f64()
             )));
         }

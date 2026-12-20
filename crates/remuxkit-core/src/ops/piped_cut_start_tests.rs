@@ -300,8 +300,8 @@ fn a_transport_streams_sound_that_starts_inside_a_frame_goes_out_at_its_own_time
     assert_eq!(
         warnings,
         [
-            "track 1: 468 bytes of the source hold no AC-3 frame, and are left out",
-            "track 2: the source starts inside a frame, and that part of a frame is left out",
+            "track 1: 468 bytes without AC-3 frames left out",
+            "track 2: a partial frame at the start is left out",
         ]
     );
     assert_at_their_own_times(&written(&mux, 1), &ac3, (0, 1536), (0, 0));
@@ -391,18 +391,15 @@ fn a_program_streams_dts_and_ac3_that_starts_inside_a_frame_go_out_at_their_own_
     };
     // the job names a track by its stream's index
     let mut expected = [
-        (
-            index_of("ac3"),
-            "468 bytes of the source hold no AC-3 frame".to_owned(),
-        ),
+        (index_of("ac3"), "468 bytes without AC-3 frames".to_owned()),
         (
             index_of("dts"),
-            format!("{dts_ahead} bytes of the source hold no DTS frame"),
+            format!("{dts_ahead} bytes without DTS frames"),
         ),
     ];
     expected.sort();
     let expected: Vec<String> = (expected.into_iter())
-        .map(|(track, text)| format!("track {track}: {text}, and are left out"))
+        .map(|(track, text)| format!("track {track}: {text} left out"))
         .collect();
     assert_eq!(warnings, expected);
     // the file starts with the DTS's first whole frame, 960 ticks of 90 kHz

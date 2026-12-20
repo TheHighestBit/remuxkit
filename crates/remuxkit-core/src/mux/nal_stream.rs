@@ -121,13 +121,13 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
         };
         track.read_a_run()?;
         if !track.run.has_a_run() {
-            return Err(MuxError::Failed("the stream holds no keyframe".to_owned()));
+            return Err(MuxError::Failed("the stream has no keyframe".to_owned()));
         }
 
         let ahead = track.units.bytes_ahead();
         if ahead > 0 {
             track.warnings.push(format!(
-                "{ahead} bytes ahead of the stream's first start code are left out"
+                "{ahead} bytes before the first start code left out"
             ));
         }
         // the frames left out at the stream's start are all read with its
@@ -135,18 +135,21 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
         let left_out = track.run.left_out();
         track.left_out_at_start = left_out;
         if left_out > 0 {
+            let frames = match left_out {
+                1 => "1 frame".to_owned(),
+                count => format!("{count} frames"),
+            };
             track.warnings.push(format!(
-                "{left_out} frames at the stream's start refer to frames it does not hold, and \
-                 are left out"
+                "{frames} at the start left out (missing reference frames)"
             ));
         }
         let described = describe(&track.rules)?;
         track.entry = described.entry;
         track.spacing = described.spacing;
         if described.lacks_a_frame_rate {
-            track.warnings.push(
-                "the stream states no frame rate, and is written at 25 frames a second".to_owned(),
-            );
+            track
+                .warnings
+                .push("the stream has no frame rate, written at 25 fps".to_owned());
         }
 
         Ok(track)
@@ -189,9 +192,7 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
 
         let at = read.at;
         let unit = self.run.end_unit(start).ok_or_else(|| {
-            MuxError::Failed(format!(
-                "the unit at byte {at} of the stream is longer than a block holds"
-            ))
+            MuxError::Failed(format!("the unit at byte {at} of the stream is too large"))
         })?;
         // the frame of such a unit stays, so the read leaves no frame out
         let at_the_end = read.end == UnitEnd::AtTheStreamsEnd;
@@ -249,8 +250,7 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
     /// The failure of a run of frames of more bytes than the reader holds
     fn held_too_much(&self) -> MuxError {
         MuxError::Failed(format!(
-            "the stream's frames from one keyframe to the next hold more than {} bytes, more \
-             than the mux holds",
+            "more than {} bytes between two keyframes, too much to hold in memory",
             self.most_held_bytes
         ))
     }
@@ -259,11 +259,8 @@ impl<'w, 'a, R: AccessUnitRules> NalStreamTrack<'w, 'a, R> {
     fn end(&mut self) {
         self.ended = true;
         if self.run.end_the_stream() {
-            self.warnings.push(
-                "the stream ends with units of an access unit that has no picture. They are \
-                 left out"
-                    .to_owned(),
-            );
+            self.warnings
+                .push("units without a picture at the end left out".to_owned());
         }
     }
 }
@@ -304,8 +301,7 @@ impl<R: AccessUnitRules> OneTrackFile for NalStreamTrack<'_, '_, R> {
             Some(times) => times.time_of(frame.shown)?,
             None => frame.shown.checked_mul(self.spacing).ok_or_else(|| {
                 MuxError::Failed(format!(
-                    "the stream's frame {} in the order shown lies past the latest time a block \
-                     holds",
+                    "the stream's frame {} in display order has a time too large to write",
                     frame.shown
                 ))
             })?,

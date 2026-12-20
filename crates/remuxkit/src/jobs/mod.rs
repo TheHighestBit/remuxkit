@@ -660,7 +660,7 @@ fn cancel_section<'a>(
             .center()
     };
     if !interruptible {
-        return caption("edits the source directly and cannot be cancelled").into();
+        return caption("an in-place edit cannot be cancelled").into();
     }
 
     let cancel = widgets::action(if cancelling {
@@ -673,7 +673,7 @@ fn cancel_section<'a>(
 
     column![
         focus.control_if(can_cancel, Area::Right, CANCEL, cancel),
-        caption("stops the job and removes the partial output")
+        caption("stops the job and removes any partial output")
     ]
     .spacing(6)
     .into()
@@ -725,7 +725,7 @@ fn output_section<'a>(
             widgets::small_button("in place")
                 .on_press(Message::InPlace(!spec.in_place()))
                 .style(theme::button::in_place(spec.in_place())),
-            "edit the source file instead of writing a copy",
+            "edits the source file in place",
         );
         header = header.push(focus.control(Area::Right, IN_PLACE, in_place));
     }
@@ -736,7 +736,7 @@ fn output_section<'a>(
             widgets::small_button("overwrite")
                 .on_press(Message::Overwrite(!spec.overwrite))
                 .style(theme::button::pill(spec.overwrite)),
-            "replace files already at the paths the job writes",
+            "replaces existing files",
         );
         header = header.push(focus.control(Area::Right, OVERWRITE, overwrite));
     }
@@ -772,7 +772,7 @@ fn output_section<'a>(
             );
     } else {
         target = target.push(
-            text("none — extractions only")
+            text("extractions only")
                 .size(theme::text::SMALL)
                 .style(theme::text::dim)
                 .wrapping(Wrapping::WordOrGlyph),
@@ -782,7 +782,7 @@ fn output_section<'a>(
     let mut section = column![header, target].spacing(SECTION_GAP);
     if spec.in_place() {
         section = section.push(
-            text("edits the source file directly — no copy is written")
+            text("edits the source file directly")
                 .size(theme::text::SMALL)
                 .style(theme::text::warning)
                 .wrapping(Wrapping::WordOrGlyph),

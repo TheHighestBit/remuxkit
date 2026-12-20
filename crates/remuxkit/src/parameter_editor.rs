@@ -1433,7 +1433,7 @@ fn default_line(entry: &TableEntry, preset: Option<&str>) -> Option<String> {
 
     Some(match (changing, &entry.default_says) {
         (Some(preset), _) => format!("{default} · preset `{preset}`"),
-        (None, Some(says)) => format!("{default} · {says}"),
+        (None, Some(says)) => format!("{default} ({says})"),
         (None, None) => default,
     })
 }

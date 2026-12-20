@@ -108,13 +108,12 @@ fn chapters_of(export: &ChapterExport) -> Result<Option<Chapters>, muxkit::Error
 /// so either means the output is not what the plan foretold
 pub(super) fn write(export: &ChapterExport) -> Result<Option<String>, muxkit::Error> {
     let Some(chapters) = chapters_of(export)? else {
-        let unwritten = "there are no chapters to extract, and the chapter file is left empty";
+        let unwritten = "there are no chapters to extract, the chapter file is empty";
 
         return Ok(Some(unwritten.to_owned()));
     };
     let Some(text) = chapter_file::written(&chapters, export.format) else {
-        let unwritten = "the chapters are more than a list of times and names, which the text \
-                         format cannot state, and the chapter file is left empty";
+        let unwritten = "the chapters are too complex for a text file, the chapter file is empty";
 
         return Ok(Some(unwritten.to_owned()));
     };

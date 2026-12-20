@@ -48,18 +48,19 @@ impl WavFormat {
     /// The format of `track`, a PCM track. Fails without a BitDepth, and
     /// for values the `fmt ` chunk cannot hold
     pub(super) fn of(track: &SourceTrack) -> Result<WavFormat, String> {
-        let bits = track.bit_depth.ok_or("has no BitDepth, which PCM needs")?;
+        let bits = track.bit_depth.ok_or("has no bit depth")?;
         let big_endian = track.codec_id == "A_PCM/INT/BIG";
         if big_endian && (bits == 0 || !bits.is_multiple_of(8)) {
             return Err(format!(
-                "has big-endian samples of {bits} bits, which remuxkit does not swap"
+                "has {bits}-bit big-endian samples, which are not supported"
             ));
         }
 
         let (channels, rate) = (track.channels, track.sampling_frequency as u64);
         let unfit = || {
             format!(
-                "has PCM of {channels} channels, {rate} Hz and {bits} bits, which WAV cannot hold"
+                "has PCM of {channels} channels, {rate} Hz and {bits} bits, which WAV does not \
+                 support"
             )
         };
         let product = u128::from(channels) * u128::from(rate) * u128::from(bits);
@@ -169,7 +170,7 @@ impl<W: Write + Seek> WavWriter<W> {
             return Err(ExtractError::Track {
                 track: self.label.clone(),
                 reason: format!(
-                    "has a frame of {} bytes, which is no whole number of samples",
+                    "has a frame of {} bytes, not a whole number of samples",
                     frame.data.len()
                 ),
             });

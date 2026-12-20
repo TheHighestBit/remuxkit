@@ -362,7 +362,7 @@ fn a_field_that_the_stream_ends_with_is_left_out_with_a_warning() {
     assert_eq!(durations(&given), [Some(Duration::from_millis(40)); 2]);
     let bytes: Vec<&[u8]> = given.iter().map(|given| &given.bytes[..]).collect();
     assert_eq!(bytes, [&packets[0][..], &packets[1][..]]);
-    let warning = "track 1: the stream ends with one field of a frame, which is left out";
+    let warning = "track 1: a lone field at the end is left out";
     assert_eq!(warnings, [warning]);
 }
 
@@ -430,7 +430,7 @@ fn a_picture_without_its_coding_extension_ahead_of_the_streams_end_fails_the_rea
         let failed = failure(read(packets));
 
         let says =
-            "packet 2 of ffmpeg's stream holds a picture of MPEG-2 without its coding extension";
+            "packet 2 of ffmpeg's stream has a picture of MPEG-2 without its coding extension";
         assert!(failed.contains(says), "{failed}");
     }
 }
@@ -525,9 +525,9 @@ fn a_run_of_eight_b_frames() -> Vec<Vec<u8>> {
 /// The frames that wait behind an I or P frame for the next one count
 /// toward the most bytes the read holds. A run of them that holds exactly
 /// that most goes out whole. One byte less fails the read by name, at the
-/// B frame that takes the run past it, and says how many bytes wait behind
-/// which frame. A frame that has its time does not count: the I frame
-/// ahead of the run, and the run itself once the P frame after it comes
+/// B frame that takes the run past it. A frame that has its time does not
+/// count: the I frame ahead of the run, and the run itself once the P frame
+/// after it comes
 #[test]
 fn the_frames_that_wait_for_an_i_or_p_frame_are_held_to_the_most_the_read_holds() {
     let packets = a_run_of_eight_b_frames();
@@ -541,11 +541,9 @@ fn the_frames_that_wait_for_an_i_or_p_frame_are_held_to_the_most_the_read_holds(
     let failed = failure(
         read_held_to(b"V_MPEG2", &file, &packets, most).map(|(entry, given, _)| (entry, given)),
     );
-    // the eight B frames behind the P frame of packet 2
-    let behind: usize = packets[2..10].iter().map(Vec::len).sum();
     let expected = format!(
-        "track 1: {behind} bytes of frames wait behind the frame of packet 2 of ffmpeg's \
-         stream, which waits for the next I or P frame. The mux holds {most} bytes at the most"
+        "track 1: more than {most} bytes of frames wait for the next I or P frame, too much to \
+         hold in memory"
     );
     assert_eq!(failed, expected);
 }
@@ -569,8 +567,8 @@ fn a_head_without_a_sequence_header_fails_the_read() {
     let failed = PicturesTimedByHeaders::new(&mut entries, &["1"], true, &path, length);
 
     let failed = failed.map(|_| ()).unwrap_err().to_string();
-    let expected = "track 1: the first 1048576 bytes of the source hold no sequence header ahead \
-                    of a picture, where the plan read one";
+    let expected = "track 1: no sequence header before a picture in the first 1048576 bytes of \
+                    the source";
     assert_eq!(failed, expected);
 }
 
@@ -608,7 +606,10 @@ fn a_packet_that_holds_no_frame_fails_the_read() {
     // a first packet without the sequence header that the file's head holds
     let file = [head.clone(), frame(0)].concat();
     let failed = failure(read_with(b"V_MPEG2", &file, &[frame(0)]));
-    assert!(failed.contains("no sequence header ahead"), "{failed}");
+    assert!(
+        failed.contains("without a sequence header before it"),
+        "{failed}"
+    );
 
     // a picture header cut short
     let cut = [head, frame(0)[..5].to_vec()].concat();

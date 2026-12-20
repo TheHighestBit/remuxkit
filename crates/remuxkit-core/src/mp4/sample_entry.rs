@@ -135,7 +135,7 @@ pub(super) fn parse_stsd(
     let mut entries = children(fields.rest(), path);
     let mut next_entry = |n: u32| match entries.next() {
         Some(entry) => entry,
-        None => Err(path.malformed(format!("it holds {n} of its {count} entries"))),
+        None => Err(path.malformed(format!("it has {n} of its {count} entries"))),
     };
     let one_named = match named {
         [one] if (1..=count).contains(one) => Some(*one),

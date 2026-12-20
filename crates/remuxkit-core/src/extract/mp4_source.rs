@@ -217,9 +217,7 @@ fn write_tracks(
             Ok(None) => break,
             // a file cut short ends its tracks where it ends
             Err(Mp4Error::SampleOutsideFile { offset, .. }) => {
-                warnings.push(format!(
-                    "the source ends inside a sample at byte {offset}. Its tracks end there"
-                ));
+                warnings.push(format!("the source is cut short at byte {offset}"));
                 break;
             }
             Err(Mp4Error::UnreadText { track_id }) => {

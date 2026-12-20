@@ -640,11 +640,11 @@ fn placed<'r, 's, 'a>(
 ) -> Result<PlacedRow<'r, 's, 'a>, Error> {
     let refused = |why: String| Err(Error::Format(why));
     let Ok(start) = u64::try_from(row.start.as_nanos()) else {
-        return refused("a chapter starts past what a ChapterTimeStart holds".to_owned());
+        return refused("a chapter starts too late".to_owned());
     };
 
     if row.name.contains('\0') {
-        return refused("a chapter's name holds a zero byte".to_owned());
+        return refused("a chapter's name contains a zero byte".to_owned());
     }
 
     let chapter = match row.uid {
@@ -652,12 +652,14 @@ fn placed<'r, 's, 'a>(
         Some(uid) => {
             let Some(chapter) = by_uid.get(&uid) else {
                 return refused(format!(
-                    "a row names the chapter of ChapterUID {uid}, and the source's list has none"
+                    "the source has no chapter with the ChapterUID {uid}"
                 ));
             };
 
             if !named.insert(uid) {
-                return refused(format!("two rows name the chapter of ChapterUID {uid}"));
+                return refused(format!(
+                    "two rows are the chapter with the ChapterUID {uid}"
+                ));
             }
 
             Some(*chapter)

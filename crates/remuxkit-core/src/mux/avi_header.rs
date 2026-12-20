@@ -83,7 +83,7 @@ fn stream_of(list: &[u8], frame_period: u32) -> Result<Option<AviStream>, String
             .find(|chunk| chunk.code == *code)
             .map(|chunk| chunk.data)
     };
-    let header = find(b"strh").ok_or("a stream list holds no stream header")?;
+    let header = find(b"strh").ok_or("a stream list has no stream header")?;
     let word = |at: usize| {
         let bytes = header
             .get(at..at + 4)
@@ -95,7 +95,7 @@ fn stream_of(list: &[u8], frame_period: u32) -> Result<Option<AviStream>, String
         return Ok(None);
     }
 
-    let format = find(b"strf").ok_or("a stream list holds no stream format")?;
+    let format = find(b"strf").ok_or("a stream list has no stream format")?;
     let (mut scale, mut rate) = (word(SCALE_AT)?, word(SCALE_AT + 4)?);
     if (scale == 0 || rate == 0) && frame_period > 0 {
         (scale, rate) = (frame_period, MICROSECONDS_A_SECOND);
@@ -120,16 +120,16 @@ fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
     for _ in 0..=MOST_CHUNKS_AHEAD {
         let mut head = [0; CHUNK_HEAD_BYTES];
         file.read_exact(&mut head)
-            .map_err(|_| "it holds no header list")?;
+            .map_err(|_| "it has no header list")?;
         let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         let mut skipped = u64::from(size) + u64::from(size % 2);
         if &head[..4] == b"LIST" {
             let mut kind = [0; 4];
             file.read_exact(&mut kind)
-                .map_err(|_| "it holds no header list")?;
+                .map_err(|_| "it has no header list")?;
             match &kind {
                 b"hdrl" if size > MOST_HEADER_BYTES => {
-                    return Err(format!("its header list states {size} bytes"));
+                    return Err(format!("its header list has a size of {size} bytes"));
                 }
                 b"hdrl" => {
                     let mut list = vec![0; (size as usize).saturating_sub(4)];
@@ -138,7 +138,7 @@ fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
 
                     return Ok(list);
                 }
-                b"movi" => return Err("it holds no header list ahead of its frames".to_owned()),
+                b"movi" => return Err("it has no header list before its frames".to_owned()),
                 _ => skipped = skipped.saturating_sub(4),
             }
         }
@@ -146,7 +146,7 @@ fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
         bytes_ahead += CHUNK_HEAD_BYTES as u64 + u64::from(size) + u64::from(size % 2);
         if bytes_ahead > MOST_BYTES_AHEAD {
             return Err(format!(
-                "it holds more than {} MiB of chunks ahead of its header list",
+                "it has more than {} MiB of chunks before its header list",
                 MOST_BYTES_AHEAD >> 20
             ));
         }
@@ -157,7 +157,7 @@ fn header_list(file: &mut (impl Read + Seek)) -> Result<Vec<u8>, String> {
     }
 
     Err(format!(
-        "it holds more than {MOST_CHUNKS_AHEAD} chunks ahead of its header list"
+        "it has more than {MOST_CHUNKS_AHEAD} chunks before its header list"
     ))
 }
 
@@ -175,9 +175,9 @@ pub(super) fn avi_streams(path: &Path) -> Result<Vec<AviStream>, String> {
 pub(super) fn avi_streams_of(file: &mut (impl Read + Seek)) -> Result<Vec<AviStream>, String> {
     let mut form = [0; 12];
     file.read_exact(&mut form)
-        .map_err(|_| "it is cut short ahead of its header list")?;
+        .map_err(|_| "it is cut short before its header list")?;
     if &form[..4] != b"RIFF" || &form[8..] != b"AVI " {
-        return Err("it is no RIFF form of AVI".to_owned());
+        return Err("it is not an AVI file".to_owned());
     }
 
     let list = header_list(file)?;

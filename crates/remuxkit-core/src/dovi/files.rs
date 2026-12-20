@@ -46,7 +46,7 @@ pub fn rpu_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileError> {
     let count = read_rpu_file(File::open(path)?, |_, rpu| {
         first.get_or_insert_with(|| describe(rpu));
     })?;
-    let first = first.ok_or_else(|| invalid("the file holds no RPU"))?;
+    let first = first.ok_or_else(|| invalid("the file has no RPUs"))?;
 
     Ok(HdrMetadataFile::Rpu { count, first })
 }
@@ -97,7 +97,7 @@ pub(super) fn read_rpu_file(
     }
 
     let Some(last) = body else {
-        return Err(invalid_rpu("the file holds no RPU"));
+        return Err(invalid_rpu("the file has no RPUs"));
     };
     end_rpu(last, zeros, count, &mut rpu)?;
 
@@ -119,7 +119,7 @@ fn end_rpu(
     }
 
     if body.starts_with(&RPU_NAL_HEADER) {
-        let reason = format!("{name} carries its NAL header, which an RPU file leaves out");
+        let reason = format!("{name} has a NAL header, which an RPU file should not have");
         return Err(RpuFileError::Invalid(reason));
     }
 
@@ -155,7 +155,7 @@ pub fn hdr10plus_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileErr
     })
     .map_err(|e| invalid(&e.to_string()))?;
     if count == 0 {
-        return Err(invalid("the file holds no frames"));
+        return Err(invalid("the file has no frames"));
     }
 
     Ok(HdrMetadataFile::Hdr10Plus {

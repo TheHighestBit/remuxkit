@@ -385,8 +385,8 @@ mod tests {
         assert_eq!((rate, steps), ((1000, 1), variable.to_vec()));
         assert_eq!(
             warning.unwrap(),
-            "the frames of out.ivf lie at no steady frame rate from 0:00:00.433 on: the file \
-             holds each frame's own time, which a mkvmerge mux of it does not read"
+            "out.ivf has no steady frame rate from 0:00:00.433 on, written with each \
+             frame's own time (mkvmerge does not read it)"
         );
         // mkvmerge reads the time of each frame of VP9
         let (rate, _, warning) = written("V_VP9", &variable, as_they_come);
@@ -394,7 +394,7 @@ mod tests {
         assert!(
             warning
                 .unwrap()
-                .ends_with("the file holds each frame's own time"),
+                .ends_with("written with each frame's own time"),
             "VP9"
         );
 

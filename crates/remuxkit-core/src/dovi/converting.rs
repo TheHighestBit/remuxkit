@@ -179,9 +179,8 @@ impl Converting {
         }
         if let Some((decoded, lacked)) = self.pass.unit_kept_as_source_without_metadata() {
             return Err(Failure::Stream(format!(
-                "track {}: frame {decoded} in stream order has NAL unit lengths that do not \
-                 match its size, and the units of it that can be read hold no {lacked} for the \
-                 file written out of the frames",
+                "track {}: frame {decoded} in stream order is damaged and has no readable \
+                 {lacked} to extract",
                 self.track
             )));
         }

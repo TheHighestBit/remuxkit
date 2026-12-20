@@ -40,7 +40,7 @@ pub(super) async fn detect_crops(
             Some((probe, path, probe.video(track.id)?))
         };
         let Some((probe, path, video)) = source_video() else {
-            anyhow::bail!("--crop: track {track} is not a video track of the job");
+            anyhow::bail!("--crop: track {track} is not a video track");
         };
         let duration = video.common.duration_secs.or(probe.container.duration_secs);
         let detecting = progress::spinner("Detecting the black bars…");
@@ -53,7 +53,8 @@ pub(super) async fn detect_crops(
                 let (shown_width, shown_height) = video.shown_size();
                 let (width, height) = offsets.cropped_size(shown_width, shown_height);
                 anstream::println!(
-                    "video #{track}: black bars found. --crop {track}:{left},{right},{top},{bottom} leaves {width}×{height}"
+                    "video #{track}: black bars found, --crop \
+                     {track}:{left},{right},{top},{bottom} leaves {width}×{height}"
                 );
                 crops.push((track, Crop::Offsets(offsets)));
             }
@@ -350,12 +351,12 @@ fn video_settings_of(
     // validate refuses an encoder without the codec. So a line or a set for
     // one is left unread here
     let table = table_of(codec, encoder);
-    // the CLI option that gives the parameters, what it holds them in, and
-    // the expert setting of the parameters
+    // the CLI option that gives the parameters, and the expert setting of
+    // the parameters
     let given_parameters = match (line, set) {
-        (Some(_), Some(_)) => anyhow::bail!(
-            "--encoder-set: track {track} has --encoder-params too. A track takes its parameters from one of the two"
-        ),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("--encoder-set: track {track} also has --encoder-params, use only one")
+        }
         (Some(line), None) => {
             let parameters = match table {
                 Some(table) => read_line(table, &line)
@@ -363,11 +364,7 @@ fn video_settings_of(
                 None => EncoderParameters::default(),
             };
 
-            Some((
-                "--encoder-params",
-                "line",
-                EncoderSettings::expert(parameters),
-            ))
+            Some(("--encoder-params", EncoderSettings::expert(parameters)))
         }
         (None, Some(name)) => {
             let expert = match (encodes.saved_sets.find(codec, encoder, &name), table) {
@@ -382,23 +379,24 @@ fn video_settings_of(
                 (None, None) => EncoderSettings::expert(EncoderParameters::default()),
             };
 
-            Some(("--encoder-set", "set", expert))
+            Some(("--encoder-set", expert))
         }
         (None, None) => None,
     };
 
     let codec_name = codec.probe_name();
     let settings = match (given.settings.clone(), given_parameters) {
-        (EncoderSettings::Simple { .. }, Some((cli_option, holder, _))) => anyhow::bail!(
-            "{cli_option}: track {track} has a quality in its --encode. The {holder} holds the quality and the preset, so the --encode names the codec alone: --encode {track}:{codec_name}"
+        (EncoderSettings::Simple { .. }, Some((cli_option, _))) => anyhow::bail!(
+            "{cli_option}: track {track} already has a quality, use --encode {track}:{codec_name}"
         ),
         (EncoderSettings::Expert { .. }, None) => anyhow::bail!(
-            "--encode: track {track} has no quality. A video track takes ID:{codec_name},QUALITY or ID:{codec_name},QUALITY,PRESET, or its encoder's parameters with --encoder-params or --encoder-set"
+            "--encode: track {track} has no quality, expected ID:{codec_name},QUALITY[,PRESET], \
+             --encoder-params or --encoder-set"
         ),
-        (EncoderSettings::Expert { .. }, Some((cli_option, holder, expert))) => {
+        (EncoderSettings::Expert { .. }, Some((cli_option, expert))) => {
             anyhow::ensure!(
                 level.is_none(),
-                "--parallelism: track {track} has {cli_option}, whose {holder} holds every parameter of the encoder"
+                "--parallelism: track {track} also has {cli_option}, use only one"
             );
 
             expert
@@ -441,7 +439,7 @@ pub(super) fn missing_set(
     match held.is_empty() {
         true => format!("{owner} has no saved sets"),
         false => format!(
-            "{owner} has no saved set \"{name}\". Its sets are {}",
+            "{owner} has no saved set \"{name}\", only {}",
             held.join(", ")
         ),
     }
@@ -464,7 +462,7 @@ fn named_target(
         && family != codec
     {
         anyhow::bail!(
-            "--dolby-vision: track {track} is written as {codec}, so its targets are {}",
+            "--dolby-vision: track {track} is written as {codec}, which takes {}",
             dolby_vision_targets(codec)
         );
     }
@@ -556,7 +554,7 @@ pub(super) fn keep_derived_tracks(
             // `add_audio_encodes`
             Ok(()) | Err(SpecError::DuplicateTrack { .. }) => {}
             Err(_) => anyhow::bail!(
-                "--encode: track {track} is derived from track {}, which does not exist",
+                "--encode: track {track} is a copy of track {}, which does not exist",
                 track.base()
             ),
         }
@@ -583,11 +581,11 @@ pub(super) fn add_syncs(
             .ok_or_else(|| anyhow::anyhow!("--sync: track {track} does not exist"))?;
         anyhow::ensure!(
             kind != TrackKind::Video,
-            "--sync: track {track} is video; only audio and subtitle tracks are synced"
+            "--sync: track {track} is video, only audio and subtitles can be synced"
         );
         anyhow::ensure!(
             spec.tracks.iter().any(|t| t.track_ref() == track),
-            "--sync: track {track} is not among the kept tracks"
+            "--sync: track {track} is not kept"
         );
 
         match spec.transforms.iter_mut().find(|t| t.track == track) {

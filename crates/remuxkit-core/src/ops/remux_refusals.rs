@@ -191,21 +191,21 @@ impl fmt::Display for FileRefusal {
         match self {
             FileRefusal::NoReader {
                 format: Some(format),
-            } => write!(f, "remuxkit does not read its format ({format})"),
+            } => write!(f, "the format is not supported ({format})"),
             FileRefusal::NoReader { format: None } => {
-                write!(f, "remuxkit does not read its format")
+                write!(f, "the format is not supported")
             }
-            FileRefusal::Mp4Unread { reason } => write!(f, "{}: {reason}", Mp4Refusal::FileUnread),
+            FileRefusal::Mp4Unread { reason } => write!(f, "{} ({reason})", Mp4Refusal::FileUnread),
             FileRefusal::MatroskaEntriesUnread => {
                 write!(
                     f,
-                    "it is a Matroska file whose header does not read to its end"
+                    "it is a Matroska file whose header cannot be read to the end"
                 )
             }
             FileRefusal::BareH264(refusal) => refusal.fmt(f),
             FileRefusal::BareHevcDolbyVision { profile } => write!(
                 f,
-                "it is a bare HEVC stream with Dolby Vision of profile {profile}"
+                "it is a bare HEVC stream with Dolby Vision profile {profile}"
             ),
             FileRefusal::Ivf(refusal) => refusal.fmt(f),
             FileRefusal::Piped(refusal) => refusal.fmt(f),
@@ -217,7 +217,10 @@ impl fmt::Display for BareH264Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BareH264Refusal::SpsUnread => {
-                write!(f, "it is a bare H.264 stream whose first SPS does not read")
+                write!(
+                    f,
+                    "it is a bare H.264 stream whose first SPS cannot be read"
+                )
             }
             BareH264Refusal::FieldsAllowed => {
                 write!(
@@ -227,7 +230,7 @@ impl fmt::Display for BareH264Refusal {
             }
             BareH264Refusal::PictureOrderType { order_type } => write!(
                 f,
-                "it is a bare H.264 stream that counts picture order by type {order_type}"
+                "it is a bare H.264 stream with picture order type {order_type}"
             ),
         }
     }
@@ -238,26 +241,25 @@ impl fmt::Display for IvfRefusal {
         match self {
             IvfRefusal::NoSequenceHeader => write!(
                 f,
-                "it is an IVF file of AV1 whose first frame holds no sequence header"
+                "it is an AV1 IVF file whose first frame has no sequence header"
             ),
             IvfRefusal::Untimed(IvfFramesUntimed::NoFrameRate) => {
-                write!(f, "it is an IVF file whose header states no frame rate")
+                write!(f, "it is an IVF file without a frame rate")
             }
             IvfRefusal::Untimed(IvfFramesUntimed::NoWholeFrame) => {
-                write!(f, "it is an IVF file that holds no whole frame")
+                write!(f, "it is an IVF file without a whole frame")
             }
-            IvfRefusal::FrameOutOfOrder { frame } => write!(
-                f,
-                "it is an IVF file whose frame {frame} lies at or before the time of the frame ahead of it, and both show a picture"
-            ),
+            IvfRefusal::FrameOutOfOrder { frame } => {
+                write!(
+                    f,
+                    "it is an IVF file whose frame {frame} is not later than the one before"
+                )
+            }
             IvfRefusal::FrameTimeTooLarge { frame } => write!(
                 f,
-                "it is an IVF file whose frame {frame} states a time too large to write"
+                "it is an IVF file whose frame {frame} has a time too large to write"
             ),
-            IvfRefusal::SizeUnstated => write!(
-                f,
-                "it is an IVF file whose header states no picture size, and whose first frame is no key frame that states one"
-            ),
+            IvfRefusal::SizeUnstated => write!(f, "it is an IVF file without a picture size"),
         }
     }
 }
@@ -267,21 +269,21 @@ impl fmt::Display for PipedFileRefusal {
         match self {
             PipedFileRefusal::EnhancementLayerTrack { kind } => write!(
                 f,
-                "it is {kind} whose Dolby Vision enhancement layer is a picture track of its own"
+                "it is {kind} with the Dolby Vision enhancement layer in a separate track"
             ),
             PipedFileRefusal::DolbyVisionWithoutRecord {
                 kind,
                 profile: Some(profile),
             } => write!(
                 f,
-                "it is {kind} with Dolby Vision of profile {profile}, and no record of it"
+                "it is {kind} with undeclared Dolby Vision profile {profile}"
             ),
             PipedFileRefusal::DolbyVisionWithoutRecord {
                 kind,
                 profile: None,
             } => write!(
                 f,
-                "it is {kind} with Dolby Vision of no profile that its first RPU names, and no record of it"
+                "it is {kind} with undeclared Dolby Vision of an unknown profile"
             ),
             PipedFileRefusal::WavPackCorrectionFile => {
                 write!(f, "it is a WavPack file with a correction file beside it")
@@ -292,17 +294,14 @@ impl fmt::Display for PipedFileRefusal {
             PipedFileRefusal::FlacEndTagUnsized => {
                 write!(
                     f,
-                    "it is a FLAC file that ends with a tag of no stated length"
+                    "it is a FLAC file that ends with a tag of unknown length"
                 )
             }
             PipedFileRefusal::FlacRateUnstated => {
-                write!(
-                    f,
-                    "it is a FLAC file whose header states a sample rate of 0"
-                )
+                write!(f, "it is a FLAC file with a sample rate of 0")
             }
             PipedFileRefusal::TrueHdWithAc3 => {
-                write!(f, "it is a TrueHD file with AC-3 frames among its units")
+                write!(f, "it is a TrueHD file with AC-3 frames in it")
             }
             PipedFileRefusal::Ogg(refusal) => refusal.fmt(f),
             PipedFileRefusal::MpegVideoNotAtAnIPicture { version } => write!(
@@ -323,22 +322,22 @@ impl fmt::Display for PipedFileRefusal {
 impl fmt::Display for OggRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OggRefusal::SeveralStreams => write!(f, "it is an Ogg file of more than one stream"),
-            OggRefusal::PagesUnread => write!(f, "it is an Ogg file whose pages do not read"),
+            OggRefusal::SeveralStreams => write!(f, "it is an Ogg file with more than one stream"),
+            OggRefusal::PagesUnread => write!(f, "it is an Ogg file whose pages cannot be read"),
             OggRefusal::MissingPage => write!(f, "it is an Ogg file with a page missing"),
             OggRefusal::ChapterComments => {
-                write!(f, "it is an Ogg file whose comments name chapters")
+                write!(f, "it is an Ogg file with chapters in its comments")
             }
             OggRefusal::OpusRateUnspecified => {
-                write!(f, "it is an Opus file whose header states no sample rate")
+                write!(f, "it is an Opus file without a sample rate")
             }
             OggRefusal::StartsLate => write!(f, "it is an Ogg file that starts after 0"),
             OggRefusal::StartsEarly => write!(f, "it is an Ogg file that starts before 0"),
-            OggRefusal::StartUnknown => write!(f, "it is an Ogg file whose start is not known"),
+            OggRefusal::StartUnknown => write!(f, "it is an Ogg file with an unknown start"),
             OggRefusal::CoverPicture => write!(f, "it is an Ogg file with a cover picture"),
             OggRefusal::LanguageNotACode { language } => write!(
                 f,
-                "it is an Ogg file whose LANGUAGE comment, `{language}`, is no language code in lowercase"
+                "it is an Ogg file whose LANGUAGE comment is not a lowercase language code (`{language}`)"
             ),
         }
     }
@@ -349,18 +348,17 @@ impl fmt::Display for TrackRefusal {
         match self {
             TrackRefusal::Mp4(refusal) => refusal.fmt(f),
             TrackRefusal::Unnumbered(Unnumbered::NoEntry) => {
-                write!(f, "the file's header holds no entry of it that reads")
+                write!(f, "its entry in the file cannot be read")
             }
             TrackRefusal::Unnumbered(Unnumbered::NoNumber) => {
-                write!(f, "its entry in the file states no TrackNumber")
+                write!(f, "it has no track number")
             }
-            TrackRefusal::Unnumbered(Unnumbered::NumberRepeated { number }) => write!(
-                f,
-                "the file gives its TrackNumber, {number}, to an earlier track too"
-            ),
+            TrackRefusal::Unnumbered(Unnumbered::NumberRepeated { number }) => {
+                write!(f, "an earlier track has the same track number ({number})")
+            }
             TrackRefusal::Unnumbered(Unnumbered::CodecDisagrees { codec_id }) => write!(
                 f,
-                "its entry names it `{codec_id}`, which is not the codec of its frames"
+                "the file lists it as `{codec_id}`, but its frames are another codec"
             ),
             TrackRefusal::Piped(refusal) => refusal.fmt(f),
         }
@@ -377,24 +375,23 @@ impl fmt::Display for PipedTrackRefusal {
                 write!(f, "it starts before 0, at {} s", seconds(*millis))
             }
             PipedTrackRefusal::FirstFrameUnread { codec } => {
-                write!(f, "it is {codec} whose first frame does not read")
+                write!(f, "it is {codec} whose first frame cannot be read")
             }
             PipedTrackRefusal::StartsInsideAFrame { kind } => {
-                write!(f, "it is sound whose first frame is cut, in {kind}")
+                write!(f, "it is audio in {kind} whose first frame is cut")
             }
             PipedTrackRefusal::BlurayLpcmUndecoded { bits: Some(bits) } => write!(
                 f,
-                "it is Blu-ray LPCM of {bits} bits, which ffmpeg does not decode"
+                "it is {bits}-bit Blu-ray LPCM, which ffmpeg does not decode"
             ),
-            PipedTrackRefusal::BlurayLpcmUndecoded { bits: None } => write!(
-                f,
-                "it is Blu-ray LPCM of a sample size that ffmpeg does not decode"
-            ),
+            PipedTrackRefusal::BlurayLpcmUndecoded { bits: None } => {
+                write!(f, "it is Blu-ray LPCM of an unknown sample size")
+            }
             PipedTrackRefusal::SampleRateUnknown => {
-                write!(f, "it is sound whose sample rate ffprobe does not find")
+                write!(f, "its sample rate is unknown")
             }
             PipedTrackRefusal::PictureSizeUnknown => {
-                write!(f, "it is a picture whose size ffprobe does not find")
+                write!(f, "its picture size is unknown")
             }
             PipedTrackRefusal::AviPicture(refusal) => refusal.fmt(f),
         }
@@ -404,29 +401,25 @@ impl fmt::Display for PipedTrackRefusal {
 impl fmt::Display for AviPictureRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AviPictureRefusal::HeaderListUnread => write!(
-                f,
-                "it is a picture of an AVI file whose header list does not read"
-            ),
-            AviPictureRefusal::NoStream => write!(
-                f,
-                "it is a picture of which the AVI file's header lists no stream"
-            ),
-            AviPictureRefusal::NotAPicture => write!(
-                f,
-                "it is a picture that the AVI file's header does not state as one"
-            ),
+            AviPictureRefusal::HeaderListUnread => {
+                write!(f, "it is video in an AVI file whose header cannot be read")
+            }
+            AviPictureRefusal::NoStream => {
+                write!(f, "it is video that the AVI header does not list")
+            }
+            AviPictureRefusal::NotAPicture => {
+                write!(f, "it is video that the AVI header lists as another type")
+            }
             AviPictureRefusal::NoFrameRate => {
-                write!(f, "it is a picture whose AVI header states no frame rate")
+                write!(f, "it is video in an AVI file without a frame rate")
             }
             AviPictureRefusal::FormatShort { bytes } => write!(
                 f,
-                "it is a picture whose AVI stream format holds {bytes} bytes, too few for a picture's header"
+                "it is video in an AVI file with a format header of only {bytes} bytes"
             ),
-            AviPictureRefusal::H264PictureOrderType1 => write!(
-                f,
-                "it is H.264 in an AVI file that counts picture order by type 1"
-            ),
+            AviPictureRefusal::H264PictureOrderType1 => {
+                write!(f, "it is H.264 in an AVI file with picture order type 1")
+            }
             AviPictureRefusal::H264FirstPictureAField => write!(
                 f,
                 "it is H.264 in an AVI file whose first picture is coded as a field"

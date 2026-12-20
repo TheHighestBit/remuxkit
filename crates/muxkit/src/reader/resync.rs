@@ -46,7 +46,7 @@ pub(crate) fn walk_to_first_cluster_mending<R: Read + Seek>(
         if at >= layout.segment_end() {
             let damaged = layout.segment.header.size.is_some() && at < len;
             if damaged && goes_on_at_what_starts_at(input, at)? {
-                let reason = "an element of the Segment lies behind the Segment's end";
+                let reason = "an element of the Segment is past the Segment's end";
                 warnings.push(Warning::DamagedSize {
                     at,
                     reason: reason.to_owned(),
