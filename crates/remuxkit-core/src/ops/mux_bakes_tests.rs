@@ -377,7 +377,7 @@ fn the_route_of_each_shape_of_a_bake_job() {
     let on_quick_sync = encoded_with(baking(&film, DvTarget::Profile81, None), &qsv_av1_encode());
     let expected = match VideoEncoder::Qsv.offers(VideoCodec::Av1) {
         true => "bake (ffmpeg), encode (remuxkit, dolby_vision) · times to the nanosecond",
-        false => "refused: track 0: Quick Sync does not encode AV1 here",
+        false => "refused: track 0 cannot be encoded: AV1 with Quick Sync is not supported here",
     };
     assert_eq!(route(&on_quick_sync, &one(&film)), expected);
 }

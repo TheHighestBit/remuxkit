@@ -2869,7 +2869,7 @@ mod tests {
             insta::assert_snapshot!("dry-run-green-mile-gpu-av1-encode", rendered);
         } else {
             assert!(
-                rendered.contains("Quick Sync does not encode AV1 here"),
+                rendered.contains("AV1 with Quick Sync is not supported here"),
                 "{rendered}"
             );
         }
