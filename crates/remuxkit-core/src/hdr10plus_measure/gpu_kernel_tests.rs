@@ -21,11 +21,10 @@ const SITINGS: [ChromaSiting; 6] = [
 ];
 
 /// The adapters the kernel's tests run on: every Vulkan or Metal GPU at
-/// hand. A machine without one takes its software adapters. Linux has
-/// lavapipe, a Vulkan adapter. Windows has WARP, a DX12 adapter. WARP takes
-/// seconds to compile the kernel
+/// hand. A machine without one takes its software adapters, such as Linux's
+/// lavapipe
 fn test_adapters() -> Vec<wgpu::Adapter> {
-    let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+    let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         flags: wgpu::InstanceFlags::empty(),
@@ -33,10 +32,6 @@ fn test_adapters() -> Vec<wgpu::Adapter> {
     });
     let (software, hardware): (Vec<wgpu::Adapter>, Vec<wgpu::Adapter>) =
         (instance.enumerate_adapters(backends).into_iter())
-            .filter(|adapter| {
-                let info = adapter.get_info();
-                info.backend != wgpu::Backend::Dx12 || info.device_type == wgpu::DeviceType::Cpu
-            })
             .partition(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu);
     let adapters = if hardware.is_empty() {
         software

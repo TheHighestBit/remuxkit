@@ -13,7 +13,7 @@
      Then run `ci\ffmpeg\msvc-env.bat`.
    - Linux: install the build tools (on Debian or Ubuntu,
      `sudo apt install build-essential nasm cmake ninja-build meson pkg-config autoconf automake libtool curl git xz-utils bzip2 python3`),
-     then run `bash ci/ffmpeg/build.sh`. If you want to build as the CI does it, install Docker and run `ci/ffmpeg/linux-docker.sh`
+     then run `bash ci/ffmpeg/build.sh`. To build the bundle that `fetch.sh` downloads, install Docker and run `ci/ffmpeg/linux-docker.sh`
      instead.
    - macOS: install the Command Line Tools (`xcode-select --install`) or
      Xcode, and `brew install cmake meson ninja pkgconf autoconf automake libtool`,

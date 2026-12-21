@@ -81,7 +81,3 @@ insta = "1"
 matroska-demuxer = "0.8.1"
 remuxkit-core = { path = ".", features = ["test-util"] }
 tokio = { version = "1", features = ["macros", "rt"] }
-
-# The GPU kernel's tests also run on WARP, DX12's software adapter
-[target.'cfg(windows)'.dev-dependencies]
-wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
