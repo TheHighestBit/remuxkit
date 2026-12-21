@@ -1,11 +1,9 @@
-# The prebuilt ffmpeg bundles, and the source of each.
-#
-# fetch.sh downloads the bundle of the id in pins.txt for a target. pack.sh
-# writes a bundle's archive and its source archive, and prints their lines.
-# Each bundle id has a release of its own in a public GitHub repository,
-# tagged ffmpeg-<bundle id>.
+# The prebuilt ffmpeg bundles that fetch.sh downloads. pack.sh prints a
+# bundle's line. Each bundle id has a release of its own, tagged
+# ffmpeg-<bundle id>, which holds the source of each bundle too.
 #
 #   <bundle id> <target> <url> <sha256>
-#       a target's bundle
-#   <bundle id> <target>-source <url> <sha256>
-#       the source of that bundle. fetch.sh fetches no bundle without one
+
+9.1-1 x86_64-pc-windows-msvc https://github.com/TheHighestBit/remuxkit/releases/download/ffmpeg-9.1-1/ffmpeg-bundle-9.1-1-x86_64-pc-windows-msvc.tar.xz 0403f88888c9f2df36271fed7602f664c437ea61a61013186e29f17d4cbd8782
+9.1-1 x86_64-unknown-linux-gnu https://github.com/TheHighestBit/remuxkit/releases/download/ffmpeg-9.1-1/ffmpeg-bundle-9.1-1-x86_64-unknown-linux-gnu.tar.xz 4a30f79f3848d03e0634e1673e0ba3671a9b46426492cf014801866a9924de6c
+9.1-1 aarch64-apple-darwin https://github.com/TheHighestBit/remuxkit/releases/download/ffmpeg-9.1-1/ffmpeg-bundle-9.1-1-aarch64-apple-darwin.tar.xz 18a1be027df0ca21ebc2a7209bab848909ac730805e5e786639ca55f44a6ddfe

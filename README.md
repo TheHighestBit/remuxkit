@@ -1,5 +1,4 @@
 # 1.0 blockers
-- Go over user facing strings.
 - Clean up CI pipeline.
 - Full test runs on all platforms and HW encoders.
 

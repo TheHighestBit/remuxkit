@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Packs an ffmpeg bundle and its source for a release, and prints their
-# lines for bundles.txt.
+# Packs an ffmpeg bundle and its source for a release, and prints the
+# bundle's line for bundles.txt.
 #
 # Usage: ci/ffmpeg/pack.sh [--repo OWNER/NAME] [--bundle DIR] [--out DIR]
 #   --repo OWNER/NAME  the public GitHub repository of the release, by
@@ -8,8 +8,9 @@
 #   --bundle DIR       the bundle, by default ffmpeg-bundle/<target>
 #   --out DIR          the archives' folder, by default target/ffmpeg-release
 #
-# The archives are assets of the release tagged ffmpeg-<bundle id>. The
-# printed lines go into bundles.txt once that release is published.
+# Both archives are assets of the release tagged ffmpeg-<bundle id>, since
+# the GPL asks for the source beside the bundle. The printed line goes into
+# bundles.txt once that release is published.
 #
 # The source archive holds the tarballs in dl/ that the bundle was built
 # from, and ci/ffmpeg/, whose build.sh --offline builds the bundle from
@@ -142,4 +143,3 @@ releases=https://github.com/$github_repo/releases/download/ffmpeg-$bundle_id
 echo "$out/$bundle_name.tar.xz"
 echo "$out/$source_name.tar"
 echo "$bundle_id $target $releases/$bundle_name.tar.xz $(sha256 "$out/$bundle_name.tar.xz")"
-echo "$bundle_id $target-source $releases/$source_name.tar $(sha256 "$out/$source_name.tar")"

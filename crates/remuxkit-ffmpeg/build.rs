@@ -259,7 +259,7 @@ fn how_to_make_bundle(target: &str, fetchable: bool) -> String {
             ""
         };
         format!(
-            "Fetch one with `bash ci/ffmpeg/fetch.sh --target {target}`{shell}, build one with \
+            "Fetch one with `bash ci/ffmpeg/fetch.sh`{shell}, build one with \
              {command}, or set REMUXKIT_FFMPEG_DIR to a bundle's folder."
         )
     } else {
