@@ -1192,6 +1192,12 @@ fn fixture_path(name: &str, file: &str) -> String {
     )
 }
 
+/// A clip of `tests/fixtures/dolby-vision`, or a file dovi_tool or
+/// hdr10plus_tool wrote of one, see the fixtures' README
+pub fn dolby_vision_fixture(file: &str) -> PathBuf {
+    fixture_path("dolby-vision", file).into()
+}
+
 /// A recorded fixture assembled as `probe_with` would from the live tools
 pub fn fixture(name: &str) -> MediaInfo {
     // the first RPU NAL is recorded for the Dolby Vision sources only

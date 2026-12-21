@@ -97,6 +97,53 @@ read them. Each was made with a full build of ffmpeg n8.1.2 (`ffmpeg
 | `open-gop.m2v`       | 25 frames of bare MPEG-2 at 25 Hz with B frames, in groups of 12 whose second and third are open | `-f lavfi -i testsrc2=size=64x48:rate=25 -frames:v 25 -c:v mpeg2video -bf 2 -g 12 -f mpeg2video open-gop.m2v` |
 | `mpeg1.m1v`          | 25 frames of bare MPEG-1 at 25 Hz with B frames                                             | `-f lavfi -i testsrc2=size=64x48:rate=25 -frames:v 25 -c:v mpeg1video -bf 2 -g 12 -f mpeg1video mpeg1.m1v` |
 
+## Dolby Vision clips
+
+`dolby-vision/` holds two clips, and what dovi_tool 2.3.4 and hdr10plus_tool
+1.7.2 write of them. The tests of `src/dovi/reference_tests.rs` hold
+remuxkit's files to the tools' byte for byte. `src/dovi/display_order.rs` and
+`tests/remux_e2e.rs` read the clips too. Each clip has 96 frames at
+24000/1001 of a generated picture of 256 by 144. The metadata in it comes
+from a real clip, a frame's for each frame, and has two scene cuts.
+
+| clip                | what it is                                                                        |
+| ------------------- | --------------------------------------------------------------------------------- |
+| `p7-fel.mkv`        | profile 7 with a FEL of 128 by 72, CM v2.9, closed GOPs of 24                      |
+| `p81-hdr10plus.mkv` | profile 8.1 with HDR10+ profile B, CM v4.0 with L2 trims and L9, open GOPs of 24   |
+
+The files beside a clip start with its name. This writes them again, with
+both tools in `tools/`:
+
+```
+cargo test -p remuxkit-core --lib record_the_goldens_with_dovi_tool -- --ignored
+```
+
+To run the same tests on a film, with the tools in `tools/`, set
+`REMUXKIT_DV_CLIP` to a Matroska file of profile 7, or
+`REMUXKIT_DV_HDR10PLUS_CLIP` to one with Dolby Vision in a single layer and
+HDR10+.
+
+The clips were made as follows, with the linked ffmpeg 9.1 and mkvmerge
+v100. `fel.bin` holds the RPUs of 96 frames of a profile 7 FEL clip.
+`mel.p81.bin` holds those of 96 frames of a profile 7 MEL clip, at 8.1, and
+`hdr10plus.json` the HDR10+ metadata of the same frames.
+
+```
+X265="keyint=24:min-keyint=24:bframes=3:b-adapt=0:scenecut=0:crf=51:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400:hdr10-opt=1"
+encode() { ffmpeg -f lavfi -i testsrc2=size=$2:rate=24000/1001 -frames:v 96 -pix_fmt yuv420p10le -c:v libx265 -preset ultrafast -x265-params "$X265:open-gop=$3" -f hevc $1; }
+
+encode bl.hevc 256x144 0
+encode el.hevc 128x72 0
+dovi_tool inject-rpu -i el.hevc --rpu-in fel.bin -o el-rpu.hevc
+dovi_tool mux --bl bl.hevc --el el-rpu.hevc -o p7.hevc
+mkvmerge -o p7-fel.mkv --default-duration 0:24000/1001p p7.hevc
+
+encode open.hevc 256x144 1
+hdr10plus_tool inject -i open.hevc -j hdr10plus.json -o plus.hevc
+dovi_tool inject-rpu -i plus.hevc --rpu-in mel.p81.bin -o p81.hevc
+mkvmerge -o p81-hdr10plus.mkv --default-duration 0:24000/1001p p81.hevc
+```
+
 ## Bare H.264
 
 `bare-h264/` holds bare H.264 streams, which the linked ffmpeg has no

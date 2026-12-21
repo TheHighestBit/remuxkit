@@ -132,7 +132,7 @@ mod tests {
     use super::super::source::Source;
     use super::super::writer::AnnexBWriter;
     use super::*;
-    use crate::testing::{Nal, Unit, matroska_hevc_timed};
+    use crate::testing::{Nal, Unit, dolby_vision_fixture, matroska_hevc_timed};
 
     const AUD: Nal = &[0x46, 0x01, 0x50];
     const IDR: Nal = &[0x26, 0x01, 0xAF];
@@ -275,20 +275,37 @@ mod tests {
         }
     }
 
-    /// Set `REMUXKIT_DV_CLIP` to a Matroska file to compare its timestamp
-    /// order with hevc_parser's order of the same stream written bare
+    /// The second clip's groups of pictures are open. Set
+    /// `REMUXKIT_DV_CLIP` to a Matroska file to test on it instead
     #[test]
     fn the_timestamps_give_the_order_hevc_parser_gives_the_bare_stream() {
-        let Ok(clip) = std::env::var("REMUXKIT_DV_CLIP") else {
-            return;
+        let clips = match std::env::var_os("REMUXKIT_DV_CLIP") {
+            Some(film) => vec![PathBuf::from(film)],
+            None => ["p7-fel.mkv", "p81-hdr10plus.mkv"]
+                .map(dolby_vision_fixture)
+                .to_vec(),
         };
-        let clip = PathBuf::from(clip);
+        for clip in clips {
+            let from_parser = displays(parsed_bare(&clip));
+            assert!(!from_parser.is_empty());
+            assert_eq!(
+                from_parser,
+                displays(by_timestamps(&clip)),
+                "{}",
+                clip.display()
+            );
+        }
+    }
+
+    /// The frames of the Matroska file `clip`, as hevc_parser numbers them in
+    /// its stream written bare
+    fn parsed_bare(clip: &Path) -> Vec<Placed> {
         let dir = tempfile::tempdir().unwrap();
         let bare = dir.path().join("bare.hevc");
         let out = AnnexBWriter(BufWriter::new(File::create(&bare).unwrap()));
         let pass = Pass::new(out, None, None);
         let (_, out) =
-            matroska::matroska(&clip, None, pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+            matroska::matroska(clip, None, pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         out.finish().unwrap();
 
         let mut parsed = Parsed {
@@ -299,8 +316,6 @@ mod tests {
         let mut reader = BufReader::with_capacity(CHUNK, File::open(&bare).unwrap());
         bare_hevc::split(&mut reader, &mut parsed, true).unwrap();
 
-        let from_parser = displays(parsed.placed);
-        assert!(!from_parser.is_empty());
-        assert_eq!(from_parser, displays(by_timestamps(&clip)));
+        parsed.placed
     }
 }

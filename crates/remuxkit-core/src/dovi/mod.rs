@@ -34,6 +34,8 @@ mod obu_static_hdr10_tests;
 mod obu_tests;
 mod probe;
 mod record;
+#[cfg(test)]
+mod reference_tests;
 mod rpu;
 mod sei;
 mod sequence_facts;
@@ -637,62 +639,6 @@ mod tests {
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         let out = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();
         assert_eq!(nals(&out).len(), 5);
-    }
-
-    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file to compare the
-    /// pass with dovi_tool in `tools/` byte for byte
-    #[test]
-    fn the_pass_writes_the_bytes_dovi_tool_writes() {
-        let Ok(clip) = std::env::var("REMUXKIT_DV_CLIP") else {
-            return;
-        };
-        let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools")
-            .join(format!("dovi_tool{}", std::env::consts::EXE_SUFFIX));
-        if !tool.is_file() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let reference = dir.path().join("reference.hevc");
-        let status = std::process::Command::new(&tool)
-            .args(["-m", "2", "convert", "--discard", "-i"])
-            .arg(&clip)
-            .arg("-o")
-            .arg(&reference)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "dovi_tool failed on {clip}");
-
-        let conversion = Conversion {
-            input: clip.into(),
-            format: StreamFormat::Matroska,
-            track: None,
-            moved_nanos: 0,
-            name: "video #0".to_owned(),
-            output: Some(dir.path().join("ours.hevc")),
-            output_format: StreamFormat::Raw,
-            mappings: MappingEdits::default(),
-            frame_rate: None,
-            picture: None,
-            dolby_vision: Some(DolbyVision {
-                target: DvTarget::Profile81,
-                ..DolbyVision::default()
-            }),
-            hdr10plus: None,
-            rpu_in: None,
-            hdr10plus_in: None,
-            rpu_out: None,
-            hdr10plus_out: None,
-            generate: None,
-            injects: false,
-        };
-        convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        let ours = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();
-        let theirs = std::fs::read(&reference).unwrap();
-        assert_eq!(ours.len(), theirs.len(), "the lengths differ");
-        assert!(ours == theirs, "the bytes differ");
     }
 
     #[test]

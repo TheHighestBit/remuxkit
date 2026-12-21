@@ -277,8 +277,7 @@ pub(super) fn hdr10plus_metadata(
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
 
     use super::super::{Conversion, StreamFormat, convert, rpu_info};
@@ -414,81 +413,6 @@ mod tests {
         assert!(
             matches!(failed, Err(Failure::Stream(ref m)) if m.contains("first frame")),
             "got: {failed:?}"
-        );
-    }
-
-    /// Set `REMUXKIT_DV_CLIP` to a Matroska file with Dolby Vision to compare
-    /// its RPU files with dovi_tool's in `tools/`: as the RPUs are, at 8.1,
-    /// and from the same stream written bare
-    #[test]
-    fn the_rpu_files_are_the_bytes_dovi_tool_writes() {
-        let Ok(clip) = std::env::var("REMUXKIT_DV_CLIP") else {
-            return;
-        };
-        let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools")
-            .join(format!("dovi_tool{}", std::env::consts::EXE_SUFFIX));
-        if !tool.is_file() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let clip = PathBuf::from(clip);
-
-        let reference = |mode: &[&str], name: &str| {
-            let path = dir.path().join(name);
-            let status = Command::new(&tool)
-                .args(mode)
-                .arg("extract-rpu")
-                .arg("-i")
-                .arg(&clip)
-                .arg("-o")
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "dovi_tool failed on {}", clip.display());
-            std::fs::read(path).unwrap()
-        };
-        let ours = |input: &Path, format: StreamFormat, dolby_vision: Option<DolbyVision>| {
-            let path = dir.path().join("ours.bin");
-            let mut conversion = reading(input.to_owned(), Some(path.clone()), None);
-            conversion.format = format;
-            conversion.dolby_vision = dolby_vision;
-            let (summary, _) = convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-            let written = std::fs::read(path).unwrap();
-
-            // dovi_tool leaves out the frames that repeat the one before
-            let kept: Vec<Nal> = nals(&written)
-                .into_iter()
-                .enumerate()
-                .filter(|(display, _)| !summary.repeated.rpus.contains(&(*display as u64)))
-                .map(|(_, rpu)| rpu)
-                .collect();
-            annex_b(&kept)
-        };
-
-        let as_is = reference(&[], "as-is.bin");
-        assert!(
-            ours(&clip, StreamFormat::Matroska, None) == as_is,
-            "the RPUs as they are differ"
-        );
-        let to81 = Some(DolbyVision {
-            target: DvTarget::Profile81,
-            ..DolbyVision::default()
-        });
-        assert!(
-            ours(&clip, StreamFormat::Matroska, to81) == reference(&["-m", "2"], "p81.bin"),
-            "the 8.1 RPUs differ"
-        );
-
-        let bare = dir.path().join("bare.hevc");
-        let mut writing = reading(clip.clone(), None, None);
-        writing.output = Some(bare.clone());
-        run(&writing).unwrap();
-        assert!(
-            ours(&bare, StreamFormat::Raw, None) == as_is,
-            "the RPUs of the bare stream differ"
         );
     }
 }

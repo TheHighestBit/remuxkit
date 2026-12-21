@@ -356,7 +356,6 @@ fn failed(error: impl Display) -> Failure {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
 
     use muxkit::MappingEdits;
@@ -653,104 +652,5 @@ mod tests {
             matches!(failed, Err(Failure::Stream(ref m)) if m.contains("do not match")),
             "got: {failed:?}"
         );
-    }
-
-    /// Set `REMUXKIT_DV_HDR10PLUS_CLIP` to a Matroska file with HDR10+ to
-    /// compare the RPU files with the ones `dovi_tool generate` in `tools/`
-    /// makes from the JSON the pass extracts, for each peak source. The JSON
-    /// is also generated from as a picked file
-    #[test]
-    fn the_rpu_files_are_the_bytes_dovi_tool_generate_writes() {
-        let Ok(clip) = std::env::var("REMUXKIT_DV_HDR10PLUS_CLIP") else {
-            return;
-        };
-        let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools")
-            .join(format!("dovi_tool{}", std::env::consts::EXE_SUFFIX));
-        if !tool.is_file() {
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name);
-        let clip = PathBuf::from(clip);
-        let json = path("metadata.json");
-        let mut extraction = reading(clip.clone());
-        extraction.hdr10plus_out = Some(json.clone());
-        run(&extraction).unwrap();
-
-        let sources = [
-            (PeakBrightnessSource::Histogram, "histogram", CmVersion::V40),
-            (
-                PeakBrightnessSource::Histogram99,
-                "histogram99",
-                CmVersion::V29,
-            ),
-            (PeakBrightnessSource::MaxScl, "max-scl", CmVersion::V40),
-            (
-                PeakBrightnessSource::MaxSclLuminance,
-                "max-scl-luminance",
-                CmVersion::V29,
-            ),
-        ];
-        for (peak, name, cm_version) in sources {
-            let config = path("config.json");
-            let level6 = serde_json::json!({
-                "max_display_mastering_luminance": LEVEL6.max_display_mastering_luminance,
-                "min_display_mastering_luminance": LEVEL6.min_display_mastering_luminance,
-                "max_content_light_level": LEVEL6.max_content_light_level,
-                "max_frame_average_light_level": LEVEL6.max_frame_average_light_level,
-            });
-            let version = format!("{cm_version:?}");
-            let settings = serde_json::json!({ "cm_version": version, "level6": level6 });
-            std::fs::write(&config, settings.to_string()).unwrap();
-
-            let theirs = path("theirs.bin");
-            let status = Command::new(&tool)
-                .arg("generate")
-                .arg("-j")
-                .arg(&config)
-                .arg("--hdr10plus-json")
-                .arg(&json)
-                .arg("--hdr10plus-peak-source")
-                .arg(name)
-                .arg("-o")
-                .arg(&theirs)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "dovi_tool failed with {name}");
-
-            let generate = Generate {
-                path: path("ours.bin"),
-                peak: ShotPeakSource::Hdr10Plus(peak),
-                measured_level1: None,
-                level6: LEVEL6,
-                cm_version,
-            };
-            generating(&clip, &generate).unwrap();
-            let ours = std::fs::read(&generate.path).unwrap();
-            let theirs = std::fs::read(&theirs).unwrap();
-            assert_eq!(
-                ours.len(),
-                theirs.len(),
-                "{name} {version}: the lengths differ"
-            );
-            assert!(ours == theirs, "{name} {version}: the bytes differ");
-
-            let picked = Generate {
-                path: path("picked.bin"),
-                ..generate
-            };
-            picked
-                .write_from_json(&json, &mut |_| {}, &AtomicBool::new(false))
-                .unwrap();
-            let ours = std::fs::read(&picked.path).unwrap();
-            assert!(
-                ours == theirs,
-                "{name} {version}: the bytes from the JSON differ"
-            );
-        }
     }
 }

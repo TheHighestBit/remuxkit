@@ -1214,6 +1214,76 @@ async fn a_matroska_input_converted_is_written_by_the_muxer_and_verifies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A profile 7 FEL clip with the RPUs of a film goes to 8.1 through the
+/// probe, the plan, remuxkit's muxer and verify, in one step. The output
+/// holds the NAL units dovi_tool writes of the clip at 8.1, in the packets
+/// of the source: each at its time, with its keyframe flag
+#[tokio::test]
+async fn a_profile_7_clip_goes_to_81_with_the_units_dovi_tool_writes() {
+    use muxkit::MatroskaFile;
+    use remuxkit_core::probe::{DvProfile, Enhancement, HdrFormat};
+    use remuxkit_core::spec::{DolbyVision, DvTarget};
+
+    let tools = verified_tools().await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mkv");
+    std::fs::copy(testing::dolby_vision_fixture("p7-fel.mkv"), &input).unwrap();
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let enhancement_of = |info: &MediaInfo| {
+        let video = info.video(0).expect("a video track");
+        let rpu = video.rpu.as_ref().expect("the track has RPUs");
+        (video.hdr, rpu.enhancement)
+    };
+    assert_eq!(
+        enhancement_of(&info),
+        (
+            HdrFormat::DolbyVision(DvProfile::P7),
+            Some(Enhancement::Fel)
+        )
+    );
+
+    let output = dir.path().join("out.mkv");
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    spec.transforms.push(TrackTransform {
+        track: TrackRef::input(0),
+        intents: Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        }),
+    });
+    run_in_one_step(&tools, &spec, "to 8.1").await;
+    let written = probe::probe_with(&tools, &output).await.unwrap();
+    assert_eq!(
+        enhancement_of(&written),
+        (HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }), None)
+    );
+
+    let packets = |path: &Path| {
+        let mut file = MatroskaFile::open(std::fs::File::open(path).unwrap()).unwrap();
+        let (mut places, mut units) = (Vec::new(), Vec::new());
+        while let Some((_, packet)) = file.next_packet().unwrap() {
+            places.push((packet.time, packet.keyframe));
+            let frame = packet.frames.iter().collect::<Vec<_>>().concat();
+            let mut rest = &frame[..];
+            while let Some((length, after)) = rest.split_first_chunk::<4>() {
+                let (unit, next) = after.split_at(u32::from_be_bytes(*length) as usize);
+                units.push(unit.to_vec());
+                rest = next;
+            }
+        }
+        (places, units)
+    };
+    let (source_places, _) = packets(&input);
+    let (places, units) = packets(&output);
+    assert_eq!(places.len(), 96);
+    assert_eq!(places, source_places);
+    let stream = std::fs::read(testing::dolby_vision_fixture("p7-fel.p81.hevc")).unwrap();
+    assert!(units == testing::nals(&stream), "the units at 8.1");
+}
+
 /// A Matroska input of PQ whose 21st frame's first NAL unit length runs
 /// past the frame. Its video takes its RPUs from a file, in one step of
 /// remuxkit's muxer. The damaged frame goes out as the source has it, and
