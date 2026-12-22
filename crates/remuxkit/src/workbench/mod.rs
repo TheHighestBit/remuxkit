@@ -45,7 +45,7 @@ pub(crate) use processing::encode_on_label;
 pub use processing::{
     AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
     ManyTrack, PickFacts, VideoEdit, decode_on_picker, peak_hint, processing, processing_of_many,
-    takes_encode,
+    takes_encode, target_hint,
 };
 pub(crate) use processing::{
     LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker,

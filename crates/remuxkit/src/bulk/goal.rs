@@ -6,7 +6,9 @@ use iced::widget::{Id, column, container, row, space, text, toggler};
 use iced::{Center, Fill, padding};
 use remuxkit_core::bulk::{DvGoal, DvOutcome, WhyNothing};
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{DvTarget, Intents, PeakSource, RpuSource};
+use remuxkit_core::spec::{
+    DvTarget, Intents, PeakSource, RpuSource, TrackSelection, output_codec, written_stream_targets,
+};
 
 use super::table::sessions;
 use super::{Message, video};
@@ -15,7 +17,7 @@ use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element, Section};
 use crate::widgets::{self, picker};
-use crate::workbench::{DecodeOnFacts, TITLE_PADDING, decode_on_picker, peak_hint};
+use crate::workbench::{DecodeOnFacts, TITLE_PADDING, decode_on_picker, peak_hint, target_hint};
 
 const GOAL: Id = Id::new("bulk.goal");
 const GEAR: Id = Id::new("bulk.video.gear");
@@ -33,11 +35,43 @@ enum GoalPick {
 }
 
 impl GoalPick {
-    const ALL: [GoalPick; 3] = [
-        GoalPick::Leave,
-        GoalPick::To(DvTarget::Profile81),
-        GoalPick::To(DvTarget::Removed),
-    ];
+    /// The picks for `files`, which hold `shown`. P8.1 is always offered,
+    /// and the targets that few tracks take only where one of the kept
+    /// tracks takes them
+    fn offered(files: &[&FileEntry], shown: Option<GoalPick>) -> Vec<GoalPick> {
+        let taken: Vec<DvTarget> = sessions(files)
+            .flat_map(|(_, session)| {
+                let context = session.context();
+                let edits = session.edits();
+                let tracks = edits.spec.tracks.iter().map(TrackSelection::track_ref);
+                let kept = tracks.filter(|track| !edits.left_out.contains(track));
+
+                kept.filter_map(|track| {
+                    let video = context.sources.get(track.source)?.video(track.id)?;
+                    let encode = edits.spec.transform(track).and_then(Intents::video_encode);
+                    let codec = output_codec(video, encode.as_ref());
+                    let own = &RpuSource::Track;
+
+                    Some(written_stream_targets(video, own, &context.files, codec))
+                })
+                .flatten()
+            })
+            .collect();
+        let few = [
+            DvTarget::Profile81Mapped,
+            DvTarget::Mel,
+            DvTarget::Profile84,
+        ];
+        let few = few
+            .into_iter()
+            .filter(|target| taken.contains(target) || shown == Some(GoalPick::To(*target)));
+
+        [GoalPick::Leave, GoalPick::To(DvTarget::Profile81)]
+            .into_iter()
+            .chain(few.map(GoalPick::To))
+            .chain([GoalPick::To(DvTarget::Removed)])
+            .collect()
+    }
 
     /// What the control holds for a file. `None` for a file whose Dolby
     /// Vision was edited alone
@@ -63,9 +97,11 @@ impl GoalPick {
         match self {
             GoalPick::Leave => "Every file keeps the Dolby Vision it came with",
             GoalPick::To(DvTarget::Removed) => "Files without Dolby Vision stay as they are",
-            GoalPick::To(_) => {
+            GoalPick::To(DvTarget::Profile81) => {
                 "Files that are P8.1 already, or have no Dolby Vision, stay as they are"
             }
+            // each says what it does, and the files it is not for stay
+            GoalPick::To(target) => target_hint(target, false, false),
         }
     }
 }
@@ -75,7 +111,7 @@ impl fmt::Display for GoalPick {
         f.write_str(match self {
             GoalPick::Leave => "Leave as it is",
             GoalPick::To(DvTarget::Removed) => "Remove",
-            GoalPick::To(_) => "P8.1",
+            GoalPick::To(target) => target.name_in(None),
         })
     }
 }
@@ -110,7 +146,7 @@ pub fn video_heading<'a>(
     let goal = picker(
         focus,
         (Area::Workbench, GOAL),
-        GoalPick::ALL.to_vec(),
+        GoalPick::offered(files, shown),
         shown,
         |pick| {
             Message::Goal(match pick {
@@ -380,6 +416,31 @@ mod tests {
 
         ask(&mut files, None);
         assert_eq!(shown_goal(&all(&files)), Some(GoalPick::Leave));
+    }
+
+    #[test]
+    fn a_target_that_few_tracks_take_is_offered_where_one_takes_it() {
+        let to = GoalPick::To;
+        let always = [
+            GoalPick::Leave,
+            to(DvTarget::Profile81),
+            to(DvTarget::Removed),
+        ];
+        let without = rail(&[vec![hdr10(0)]]);
+        assert_eq!(GoalPick::offered(&all(&without), None), always);
+
+        let mut files = rail(&[vec![hdr10(0)], vec![dolby_vision_7(0)]]);
+        let mel = to(DvTarget::Mel);
+        assert!(GoalPick::offered(&all(&files), None).contains(&mel));
+
+        // the pick stays in the list once no track takes it any more
+        let track = files.iter_mut().nth(1).unwrap();
+        track
+            .editable()
+            .unwrap()
+            .edit(|_, edits| edits.spec.tracks.clear());
+        assert_eq!(GoalPick::offered(&all(&files), None), always);
+        assert!(GoalPick::offered(&all(&files), Some(mel)).contains(&mel));
     }
 
     #[test]

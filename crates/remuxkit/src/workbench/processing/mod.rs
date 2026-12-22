@@ -38,7 +38,7 @@ mod sync;
 mod video_encode;
 
 pub use decode_on::{DecodeOnFacts, decode_on_picker};
-pub use dolby_vision::{Area, RpuSourceChoice, peak_hint};
+pub use dolby_vision::{Area, RpuSourceChoice, peak_hint, target_hint};
 pub use encode::AudioEdit;
 pub(super) use encode::{audio_edited, starting_derived_encode};
 pub(crate) use encode_on::encode_on_label;

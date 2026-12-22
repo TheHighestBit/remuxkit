@@ -161,7 +161,7 @@ impl TargetChoice {
 /// What `target` does to a track. `into_av1` says whether the output's
 /// codec is AV1, where the profiles are named P10. `ipt` says whether the
 /// track's picture is IPT, as a P5 track's is
-pub(super) fn target_hint(target: DvTarget, into_av1: bool, ipt: bool) -> &'static str {
+pub fn target_hint(target: DvTarget, into_av1: bool, ipt: bool) -> &'static str {
     match (target, into_av1, ipt) {
         (DvTarget::Keep, ..) => "No conversion",
         (DvTarget::Profile81, false, _) => "Most common Dolby Vision profile",
