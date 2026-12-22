@@ -413,7 +413,7 @@ impl App {
             }
         };
         // a list shows its open file
-        let shown = match (&to.id, self.active) {
+        let shown = match (&to.id, self.shown.file()) {
             (id, _) if *id == TABLE => {
                 self.handle(Message::Workbench(workbench::Message::PlaceCursor))
             }
@@ -673,7 +673,8 @@ impl App {
             FileList::Queue => self.lineup().iter().map(|f| f.id).collect(),
         };
         let at = self
-            .active
+            .shown
+            .file()
             .and_then(|active| files.iter().position(|f| *f == active));
         let last = files.len().saturating_sub(1);
         let to = match (key, at) {
@@ -691,7 +692,7 @@ impl App {
             return Task::batch([self.handle(Message::Select(file)), reveal(row)]);
         }
 
-        let Some(active) = self.active else {
+        let Some(active) = self.shown.file() else {
             return Task::none();
         };
 
@@ -699,7 +700,7 @@ impl App {
             // the file that takes its place comes into view
             (FileList::Rail, FileListKey::Remove) => {
                 let removed = self.handle(Message::Remove(active));
-                match self.active {
+                match self.shown.file() {
                     Some(file) => Task::batch([removed, reveal(rail_row_id(file))]),
                     None => removed,
                 }
@@ -738,7 +739,8 @@ impl App {
                 let files: Vec<FileId> = self.files.iter().map(|f| f.id).collect();
                 let n = files.len();
                 let at = self
-                    .active
+                    .shown
+                    .file()
                     .and_then(|active| files.iter().position(|f| *f == active));
                 // round the rail
                 let to = match (shortcut, at) {
@@ -768,6 +770,7 @@ mod tests {
     use remuxkit_core::tools::Tools;
 
     use super::*;
+    use crate::app::Shown;
     use crate::files::JobState;
 
     const APPLY: Id = Id::new("apply");
@@ -815,7 +818,7 @@ mod tests {
         let (id, _) = app.files.open("m/in.mkv".into());
         let probe = info(vec![audio(1), audio(2), audio(3)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         app.workbench.set_file(Some(id), true, Vec::new());
         app
     }
@@ -911,7 +914,7 @@ mod tests {
 
         press(&mut app, Named::Escape);
         assert!(app.page.is_none());
-        let file = app.active.unwrap();
+        let file = app.shown.file().unwrap();
         app.workbench.set_file(Some(file), false, Vec::new());
         assert!(details(&mut app).is_none(), "a job holds the file");
     }
@@ -1038,7 +1041,7 @@ mod tests {
     fn the_rails_keys_change_the_file_and_ctrl_tab_goes_round() {
         let mut app = with_file();
         let (second, _) = app.files.open("m/two.mkv".into());
-        let first = app.active.unwrap();
+        let first = app.shown.file().unwrap();
         app.focus = Focus::list(RAIL, Area::Rail, Seen::Shown);
         let mut rail = walk();
         let list = DrawnStop {
@@ -1050,12 +1053,12 @@ mod tests {
         rail.stops.insert(0, list);
         let down = Key::Named(Named::ArrowDown);
         let _ = app.on_key_among_stops(down, Modifiers::empty(), rail);
-        assert_eq!(app.active, Some(second));
+        assert_eq!(app.shown.file(), Some(second));
 
         let _ = app.run_shortcut(Shortcut::NextFile);
-        assert_eq!(app.active, Some(first), "round the rail");
+        assert_eq!(app.shown.file(), Some(first), "round the rail");
         let _ = app.run_shortcut(Shortcut::PreviousFile);
-        assert_eq!(app.active, Some(second));
+        assert_eq!(app.shown.file(), Some(second));
         let tab = Key::Named(Named::Tab);
         assert_eq!(
             shortcut_for_key(&tab, Modifiers::CTRL | Modifiers::SHIFT),
@@ -1120,7 +1123,7 @@ mod tests {
         );
 
         let mut app = with_file();
-        let id = app.active.unwrap();
+        let id = app.shown.file().unwrap();
         app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
         let _ = app.run_shortcut(Shortcut::Apply);
         assert!(app.queue.is_empty(), "a queued file is not queued again");

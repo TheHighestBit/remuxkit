@@ -15,10 +15,10 @@ impl App {
     /// track of the open file whose encode is in expert mode. The file
     /// must take edits
     pub(super) fn open_parameter_editor(&mut self, track: TrackRef) -> Task<Message> {
-        let Some(file) = self.active else {
+        let Some(file) = self.shown.file() else {
             return Task::none();
         };
-        let Some(session) = editing(&mut self.files, self.active) else {
+        let Some(session) = editing(&mut self.files, self.shown.file()) else {
             return Task::none();
         };
         let Some(page) = parameter_editor::Page::new(file, track, session.edits()) else {
@@ -39,7 +39,7 @@ impl App {
         let Some(Page::Parameters(page)) = &mut self.page else {
             return Task::none();
         };
-        let Some(session) = editing(&mut self.files, self.active) else {
+        let Some(session) = editing(&mut self.files, self.shown.file()) else {
             return Task::none();
         };
 
@@ -179,6 +179,7 @@ mod tests {
 
     use super::super::KeyPress;
     use super::*;
+    use crate::app::Shown;
     use crate::files::FileId;
     use crate::focus::{Focus, Seen};
     use crate::jobs;
@@ -194,7 +195,7 @@ mod tests {
         let (id, _) = app.files.open("m/in.mkv".into());
         let probe = numbered_matroska_info(vec![hdr10(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         app.paused = true;
         // the workbench takes the file with the first message, which
         // closes a pane opened before

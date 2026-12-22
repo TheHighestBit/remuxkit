@@ -91,7 +91,7 @@ pub struct App {
     queue_ratio: f32,
     /// The current job keep running but the next one starts waiting
     paused: bool,
-    active: Option<FileId>,
+    shown: Shown,
     /// Files are being dragged over the window
     drag_over: bool,
     /// The add-files dialog is showing
@@ -108,6 +108,25 @@ pub struct App {
     /// Why the store's saved sets could not be read or changed, the last
     /// time either was tried
     saved_sets_problem: Option<String>,
+}
+
+/// What the workbench and the pane beside it show
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// No file is open
+    Nothing,
+    File(FileId),
+}
+
+impl Shown {
+    /// The open file, which the messages of the workbench and of the jobs
+    /// pane are about
+    fn file(self) -> Option<FileId> {
+        match self {
+            Shown::Nothing => None,
+            Shown::File(file) => Some(file),
+        }
+    }
 }
 
 /// A page in the workbench's place. The rail's footer opens the licences
@@ -294,7 +313,7 @@ impl App {
             queue_split: None,
             queue_ratio: QUEUE_RATIO,
             paused: false,
-            active: None,
+            shown: Shown::Nothing,
             drag_over: false,
             dialog_open: false,
             closing: false,
@@ -321,7 +340,7 @@ impl App {
             _ => Vec::new(),
         };
         let editing = self.active_file().is_some_and(|f| !f.held_by_job());
-        self.workbench.set_file(self.active, editing, tags);
+        self.workbench.set_file(self.shown.file(), editing, tags);
         // after the file is set, which closes PROCESSING when a job starts
         let task = self.after_processing_changed(processing, task);
         self.workbench
@@ -376,7 +395,7 @@ impl App {
     }
 
     fn active_file(&self) -> Option<&FileEntry> {
-        self.files.get(self.active?)
+        self.files.get(self.shown.file()?)
     }
 
     /// Whether the single job slot is taken
@@ -496,7 +515,7 @@ impl App {
     fn queue_pane(&self) -> Element<'_, Message> {
         let queue = jobs::queue(
             &self.lineup(),
-            self.active,
+            self.shown.file(),
             self.paused,
             &self.theme,
             &self.focus,

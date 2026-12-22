@@ -127,6 +127,7 @@ mod tests {
     use remuxkit_core::testing::{hdr10, numbered_matroska_info};
 
     use super::*;
+    use crate::app::Shown;
     use crate::files::{JobState, LineStanding};
     use crate::jobs;
     use crate::workbench::{self, Scope, VideoEdit};
@@ -141,7 +142,7 @@ mod tests {
         let (id, _) = app.files.open("m/in.mkv".into());
         let probe = numbered_matroska_info(vec![hdr10(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         app.paused = true;
         // the workbench takes the file with the first message, which
         // closes a pane opened before

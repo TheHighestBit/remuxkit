@@ -19,7 +19,7 @@ use super::dialogs::{
     pick_hdr_file, pick_output,
 };
 use super::rail::ADD_FILES;
-use super::{App, JobUpdate, Message, Page};
+use super::{App, JobUpdate, Message, Page, Shown};
 use crate::covers;
 use crate::files::{
     self, CropDetection, EditableSession, FileEntry, FileId, Files, JobState, Pick, PickFailure,
@@ -106,14 +106,14 @@ impl App {
                         Err(e) => Probe::Failed(e),
                     };
                 }
-                if self.active == Some(id) {
+                if self.shown.file() == Some(id) {
                     return self.load_covers(id);
                 }
 
                 Task::none()
             }
             Message::Select(id) => {
-                self.active = Some(id);
+                self.shown = Shown::File(id);
                 let closed = self.close_page();
                 Task::batch([closed, self.load_covers(id)])
             }
@@ -127,7 +127,7 @@ impl App {
                 }
 
                 let mut closed = Task::none();
-                if self.active == Some(id) {
+                if self.shown.file() == Some(id) {
                     // the details are of the file's tracks
                     if matches!(self.page, Some(Page::TrackDetails(_))) {
                         closed = self.close_page();
@@ -135,12 +135,11 @@ impl App {
                     // the next file takes over, or the previous one at the end
                     let ids: Vec<FileId> = self.files.iter().map(|f| f.id).collect();
                     let at = ids.iter().position(|i| *i == id);
-                    self.active = at
-                        .and_then(|at| {
-                            ids.get(at + 1)
-                                .or_else(|| at.checked_sub(1).and_then(|p| ids.get(p)))
-                        })
-                        .copied();
+                    let next = at.and_then(|at| {
+                        ids.get(at + 1)
+                            .or_else(|| at.checked_sub(1).and_then(|p| ids.get(p)))
+                    });
+                    self.shown = next.map_or(Shown::Nothing, |next| Shown::File(*next));
                 }
                 self.queue.retain(|q| *q != id);
                 self.files.remove(id);
@@ -235,10 +234,10 @@ impl App {
                 Task::none()
             }
             Message::Workbench(workbench::Message::PickFile(track, purpose)) => {
-                if editing(&mut self.files, self.active).is_none() {
+                if editing(&mut self.files, self.shown.file()).is_none() {
                     return Task::none();
                 }
-                let Some(id) = self.active else {
+                let Some(id) = self.shown.file() else {
                     return Task::none();
                 };
 
@@ -283,10 +282,10 @@ impl App {
                 }
             }
             Message::Workbench(workbench::Message::ImportChapters) => {
-                if editing(&mut self.files, self.active).is_none() {
+                if editing(&mut self.files, self.shown.file()).is_none() {
                     return Task::none();
                 }
-                let Some(id) = self.active else {
+                let Some(id) = self.shown.file() else {
                     return Task::none();
                 };
 
@@ -319,7 +318,7 @@ impl App {
                 };
                 // the workbench shows the open file, which may be another
                 // by now
-                if self.active == Some(id) {
+                if self.shown.file() == Some(id) {
                     self.workbench.chapter_file_read(refused);
                 }
 
@@ -334,7 +333,7 @@ impl App {
                 self.keep_decode_on(decode_on)
             }
             Message::Workbench(workbench::Message::DetectCrop(track)) => {
-                let Some(id) = self.active else {
+                let Some(id) = self.shown.file() else {
                     return Task::none();
                 };
                 let Some(session) = editing(&mut self.files, Some(id)) else {
@@ -539,7 +538,7 @@ impl App {
                 Task::none()
             }
             Message::Workbench(workbench::Message::Dismiss(kind, path)) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
+                if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id)) {
                     file.picks.retain(|p| !(p.kind == kind && p.path == path));
                 }
 
@@ -554,7 +553,7 @@ impl App {
                 // how the track's last detection ended
                 use workbench::VideoEdit::{CropSide, Encode, Expert};
                 if let workbench::Message::VideoEdit(track, CropSide(..) | Encode(_)) = &message
-                    && let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
                 {
                     file.forget_ended_crop_detection(*track);
                 }
@@ -576,7 +575,7 @@ impl App {
                     _ => Task::none(),
                 };
 
-                let edited = match editing(&mut self.files, self.active) {
+                let edited = match editing(&mut self.files, self.shown.file()) {
                     Some(session) => session
                         .edit(|context, edits| {
                             workbench::update(&mut self.workbench, edits, context, message)
@@ -623,7 +622,7 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Reset(change)) => {
-                if let Some(session) = editing(&mut self.files, self.active) {
+                if let Some(session) = editing(&mut self.files, self.shown.file()) {
                     session.edit(|context, edits| {
                         workbench::reset(&mut self.workbench, edits, &context.sources, &change)
                     });
@@ -632,12 +631,12 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::ResetAll) => {
-                if let Some(session) = editing(&mut self.files, self.active) {
+                if let Some(session) = editing(&mut self.files, self.shown.file()) {
                     session.edit(|context, edits| {
                         workbench::reset_all(&mut self.workbench, edits, &mut context.sources)
                     });
                 }
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
+                if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id)) {
                     file.picks.retain(|p| p.failure.is_none());
                     file.crop_detections.clear();
                 }
@@ -645,21 +644,21 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Overwrite(set)) => {
-                if let Some(session) = editing(&mut self.files, self.active) {
+                if let Some(session) = editing(&mut self.files, self.shown.file()) {
                     session.edit(|_, edits| edits.spec.overwrite = set);
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::InPlace(set)) => {
-                if let Some(session) = editing(&mut self.files, self.active) {
+                if let Some(session) = editing(&mut self.files, self.shown.file()) {
                     session.edit(|_, edits| edits.set_in_place(set));
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::Remux) => {
-                let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) else {
+                let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id)) else {
                     return Task::none();
                 };
                 let Probe::Ready(session) = &file.probe else {
@@ -681,7 +680,7 @@ impl App {
                 self.pump()
             }
             Message::Jobs(jobs::Message::Dequeue) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
                     && matches!(file.job, Some(JobState::Queued(_)))
                 {
                     file.job = None;
@@ -706,7 +705,7 @@ impl App {
             }
             Message::Jobs(jobs::Message::Scroll(dy)) => jobs::scroll(dy).map(Message::Jobs),
             Message::Jobs(jobs::Message::Cancel) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
+                if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id)) {
                     cancel(file);
                 }
 
@@ -883,7 +882,7 @@ impl App {
     /// Moves the table's cursor in the open file as `message` asks. The
     /// message edits nothing, so the file needs no new plan
     fn move_table_cursor(&mut self, message: workbench::Message) -> Task<Message> {
-        let session = self.active.and_then(|id| self.files.get(id));
+        let session = self.shown.file().and_then(|id| self.files.get(id));
         match session.map(|file| &file.probe) {
             Some(Probe::Ready(session)) => {
                 let (edits, context) = (session.edits(), session.context());
@@ -904,10 +903,10 @@ impl App {
     where
         F: Future<Output = Vec<PathBuf>> + Send + 'static,
     {
-        if editing(&mut self.files, self.active).is_none() {
+        if editing(&mut self.files, self.shown.file()).is_none() {
             return Task::none();
         }
-        let Some(id) = self.active else {
+        let Some(id) = self.shown.file() else {
             return Task::none();
         };
 
@@ -974,7 +973,7 @@ impl App {
     /// does so too: the next job runs on it, and the report is of one that
     /// did not
     fn close_report(&mut self) {
-        if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+        if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
             && file.job.is_some()
             && !file.held_by_job()
         {
@@ -1070,8 +1069,8 @@ impl App {
         for (i, path) in files.into_iter().enumerate() {
             let (id, needs_probe) = self.files.open(path.clone());
             // a selected file opens in a page's place
-            if self.active.is_none() || (select_first && i == 0) {
-                self.active = Some(id);
+            if self.shown.file().is_none() || (select_first && i == 0) {
+                self.shown = Shown::File(id);
                 tasks.push(self.close_page());
                 tasks.push(self.load_covers(id));
             }
@@ -1313,7 +1312,7 @@ mod tests {
         // a video track is encoded only from a Matroska or an MP4 file
         let probe = numbered_matroska_info(vec![hdr10(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         // the queued job waits
         app.paused = true;
         let track = spec::TrackRef::input(0);
@@ -1425,7 +1424,7 @@ mod tests {
         let (id, _) = app.files.open("m/in.mkv".into());
         let probe = info(vec![hdr10(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let track = spec::TrackRef::input(0);
         let crop = |app: &App| {
             let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
@@ -1590,7 +1589,7 @@ mod tests {
         let (id, _) = app.files.open("m/in.mkv".into());
         let probe = extractable(info(vec![audio(0), audio(1)]));
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let spec = |app: &App| match &app.files.get(id).unwrap().probe {
             Probe::Ready(session) => session.edits().spec.clone(),
             _ => unreachable!(),
@@ -1671,7 +1670,7 @@ mod tests {
         cover.filename = Some("cover.jpg".to_owned());
         probe.attachments.push(cover);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let extracts = |app: &App| match &app.files.get(id).unwrap().probe {
             Probe::Ready(session) => session.edits().spec.extracts.clone(),
             _ => unreachable!(),
@@ -1727,15 +1726,15 @@ mod tests {
         let (c, _) = app.files.open("c.mkv".into());
         app.files.get_mut(b).unwrap().job = Some(JobState::Queued(Tools::default()));
         app.queue.push_back(b);
-        app.active = Some(b);
+        app.shown = Shown::File(b);
 
         let _ = app.handle(Message::Remove(b));
         assert!(app.files.get(b).is_none());
         assert!(app.queue.is_empty());
-        assert_eq!(app.active, Some(c), "the next file takes over");
+        assert_eq!(app.shown.file(), Some(c), "the next file takes over");
 
         let _ = app.handle(Message::Remove(c));
-        assert_eq!(app.active, Some(a), "at the end, the previous one");
+        assert_eq!(app.shown.file(), Some(a), "at the end, the previous one");
         assert!(app.files.open("b.mkv".into()).1, "the path is free again");
     }
 
@@ -2003,7 +2002,7 @@ mod tests {
     fn the_queue_pane_opens_with_the_lineup_and_closes_after() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         assert!(app.pane_of(Pane::Queue).is_none());
 
         app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
@@ -2122,7 +2121,7 @@ mod tests {
             app.files.get(id).unwrap().job.is_some(),
             "only the active file leaves its report"
         );
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let _ = app.handle(Message::Jobs(jobs::Message::CloseReport));
         assert!(app.files.get(id).unwrap().job.is_none());
     }
@@ -2131,7 +2130,7 @@ mod tests {
     fn a_report_stays_until_the_first_edit() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let probe = info(vec![audio(0), audio(1)]);
         let mut spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
         spec.replace.push("out.mkv".into());
@@ -2196,7 +2195,7 @@ mod tests {
     fn another_device_takes_the_report_away_and_the_same_one_does_not() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         let pick = |decode_on| Message::Workbench(workbench::Message::PickDecodeOn(decode_on));
@@ -2219,7 +2218,7 @@ mod tests {
     fn a_file_with_a_job_takes_no_edits() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let probe = info(vec![audio(0), audio(1)]);
         let file = app.files.get_mut(id).unwrap();
         file.probe = Probe::ready(probe, Path::new("a.mkv"));
@@ -2244,7 +2243,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         let probe = numbered_matroska_info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let kind = probe::TrackKind::Audio;
 
         // a pick still probing holds the job back
@@ -2380,7 +2379,7 @@ mod tests {
         };
 
         // the active file's probe starts the load
-        app.active = Some(a);
+        app.shown = Shown::File(a);
         let _ = app.handle(Message::Probed(a, Ok(with_cover(10))));
         assert!(!app.covers.claim(CoverKey::Uid(10)));
 
@@ -2445,7 +2444,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let kind = probe::TrackKind::Subtitle;
         let picked = |paths: &[&str]| {
             Message::ExtraPicked(id, kind, paths.iter().map(PathBuf::from).collect())
@@ -2500,7 +2499,7 @@ mod tests {
         let mut probe = info(vec![dolby_vision_7(0)]);
         probe.container.format = Some("matroska,webm".to_owned());
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
-        app.active = Some(id);
+        app.shown = Shown::File(id);
         let track = spec::TrackRef::input(0);
         let dolby_vision = |app: &App| {
             let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {

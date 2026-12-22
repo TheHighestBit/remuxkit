@@ -65,7 +65,7 @@ impl App {
     }
 
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
-        let active = self.active == Some(file.id);
+        let active = self.shown.file() == Some(file.id);
         // the job's state or the probe's in case no job is running
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Waiting, _) => ("waiting…".to_owned(), theme::text::dim),
