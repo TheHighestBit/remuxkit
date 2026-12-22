@@ -24,8 +24,11 @@ pub enum RowEdit {
 }
 
 impl RowEdit {
-    fn make(&self, tracks: &mut Tracks<'_>, track: TrackRef) {
+    fn make(&self, edits: &mut Edits, context: &PlanContext, track: TrackRef) {
+        let mut tracks = Tracks::of(edits, context);
         match self {
+            // a copy that is left out of the output is of no use
+            RowEdit::Keep(false) if track.is_derived() => workbench::remove_track(edits, track),
             RowEdit::Keep(keep) => tracks.keep(track, *keep),
             RowEdit::Flag(flag, set) => tracks.set_flag(track, *flag, *set),
             RowEdit::Language(tag) => tracks.set_language(track, tag.clone()),
@@ -151,13 +154,16 @@ pub fn names_differ(files: &Files, selected: &[FileId], key: &RowKey) -> bool {
     Common::of(names) == Some(Common::Mixed)
 }
 
-/// Every track of `kind` in `selected`. No file is unclear, since the edit
+/// Every track of `kind` in `selected` that is not left out. No file is unclear, since the edit
 /// is of all its tracks. A derived track goes with the track it is made from
 pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach {
     let tracks = |session: &Session| -> Vec<TrackRef> {
         let edits = session.edits();
         let all = edits.spec.tracks.iter().chain(&edits.parked);
-        let of_kind = all.filter(|track| track.kind == kind && !track.track_ref().is_derived());
+        let of_kind = all.filter(|track| {
+            let passed_by = edits.left_out.contains(&track.track_ref());
+            track.kind == kind && !track.track_ref().is_derived() && !passed_by
+        });
 
         of_kind.map(|track| track.track_ref()).collect()
     };
@@ -196,12 +202,12 @@ pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdi
                 !question.edit.sets_the_same(edit)
                     || !question.tracks.iter().any(|track| refs.contains(track))
             });
-            let mut tracks = Tracks::of(edits, context);
             if at_once {
-                refs.iter().for_each(|track| edit.make(&mut tracks, *track));
+                (refs.iter()).for_each(|track| edit.make(edits, context, *track));
                 return;
             }
 
+            let tracks = Tracks::of(edits, context);
             let was: Vec<_> = refs.iter().map(|track| edit.now(&tracks, *track)).collect();
             if was.iter().all(|now| now.as_ref() == Some(edit)) {
                 return;
@@ -371,9 +377,8 @@ impl Question {
 
     /// Makes the edit it is about
     fn make(&self, edits: &mut Edits, context: &PlanContext) {
-        let mut tracks = Tracks::of(edits, context);
         for track in &self.tracks {
-            self.edit.make(&mut tracks, *track);
+            self.edit.make(edits, context, *track);
         }
     }
 }
@@ -529,7 +534,7 @@ mod tests {
         let edit = |files: &mut Files, edit: RowEdit, track| {
             let session = files.iter_mut().last().unwrap().editable().unwrap();
             session.edit(|context, edits| {
-                edit.make(&mut Tracks::of(edits, context), TrackRef::input(track));
+                edit.make(edits, context, TrackRef::input(track));
             });
         };
         edit(&mut files, RowEdit::Language("ja".to_owned()), 3);

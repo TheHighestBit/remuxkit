@@ -1,6 +1,7 @@
 mod edits;
 mod fields;
 mod goal;
+mod languages;
 mod opened;
 mod order;
 mod outputs;
@@ -26,6 +27,7 @@ use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
 use fields::Fields;
+use languages::Filter;
 use order::Waiting;
 use undo::Undo;
 
@@ -56,6 +58,12 @@ pub enum Message {
     LanguageClosed,
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
+    /// Choose which languages of this kind of track go, or stop choosing
+    Languages(Option<TrackKind>),
+    /// Clear the language of this tag, or take it back
+    ToggleLanguage(String),
+    /// Exclude the tracks in the languages that were cleared
+    ExcludeLanguages,
     /// Take the last edit back
     Undo,
     /// Put every file back as it came
@@ -96,6 +104,7 @@ impl Message {
             Message::Goal(_)
             | Message::Edit(..)
             | Message::ResetAll
+            | Message::ExcludeLanguages
             | Message::Remove(_)
             | Message::PutBack(_)
             | Message::LeaveOut(..)
@@ -106,6 +115,8 @@ impl Message {
             | Message::NameDone => true,
             Message::Open(_)
             | Message::Unfold(..)
+            | Message::Languages(_)
+            | Message::ToggleLanguage(_)
             | Message::NameTyped(..)
             | Message::LanguageTyped(_)
             | Message::LanguageClosed
@@ -134,6 +145,8 @@ pub struct State {
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
     fields: Fields,
+    /// The languages being chosen from
+    filter: Option<Filter>,
     pub undo: Undo,
     /// The files where the order of these tracks was said to hold
     ordered: Vec<(RowKey, FileId)>,
@@ -172,6 +185,7 @@ impl State {
     /// no selection, and comes back to be opened alone
     pub fn select(&mut self, files: Vec<FileId>) -> Option<FileId> {
         self.waiting = None;
+        self.filter = None;
         if let [] | [_] = files[..] {
             self.selected.clear();
             return files.first().copied();
@@ -188,6 +202,31 @@ impl State {
         if open {
             self.open.push(track);
         }
+    }
+
+    /// Starts to choose which languages of `kind` go, or stops
+    pub fn choose_languages(&mut self, kind: Option<TrackKind>) {
+        self.filter = kind.map(|kind| Filter {
+            kind,
+            cleared: Vec::new(),
+        });
+    }
+
+    pub fn toggle_language(&mut self, tag: &str) {
+        if let Some(filter) = &mut self.filter {
+            filter.toggle(tag);
+        }
+    }
+
+    /// Excludes the tracks in the languages that were cleared
+    pub fn exclude_languages(&mut self, files: &mut Files) {
+        let Some(filter) = self.filter.take() else {
+            return;
+        };
+        let selected = self.files(files);
+        let reach = languages::reach(files, &selected, &filter);
+
+        edits::make(files, &selected, &reach, &RowEdit::Keep(false));
     }
 
     /// The language boxes offer the tags of `files` beside the others

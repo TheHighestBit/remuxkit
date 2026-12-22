@@ -7,7 +7,7 @@ use super::edits::RowEdit;
 use super::goal::{made_dolby_vision, video_heading};
 use super::order;
 use super::rows::{Common, TableRow, table_rows};
-use super::{Message, State, opened};
+use super::{Message, State, languages, opened};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
@@ -41,6 +41,7 @@ pub fn view<'a>(
     let edited = read.iter().any(|(_, session)| {
         !session.plan().changes.is_empty() || !session.edits().questions.is_empty()
     });
+    let read_sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
     let waiting = state.waiting.as_ref();
     let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
     let all = files.to_vec();
@@ -85,7 +86,12 @@ pub fn view<'a>(
                     .style(theme::button::secondary)
                     .into()
             });
-            let heading = column![section_heading(kind, name, buttons), heading];
+            let filter = state.filter.as_ref().filter(|filter| filter.kind == kind);
+            let several = languages::differ(&read_sessions, kind);
+            let opener = languages::opener(kind, filter.is_some(), several, focus);
+            let buttons = std::iter::once(opener).chain(buttons);
+            let filter = filter.map(|filter| languages::view(filter, &read_sessions, focus));
+            let heading = column![section_heading(kind, name, buttons), heading].extend(filter);
             column![heading].extend(of_kind(kind)).into()
         });
 

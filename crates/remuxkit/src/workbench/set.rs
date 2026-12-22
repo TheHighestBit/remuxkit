@@ -66,14 +66,7 @@ impl<'a> Tracks<'a> {
 
     /// The language tag of the output's `track`, `und` for none
     pub fn language(&self, track: TrackRef) -> Option<String> {
-        let source = source_track(self.sources, track)?;
-        let own = own_language(source).unwrap_or("und");
-
-        Some(
-            (self.get(track)?.language.as_deref())
-                .unwrap_or(own)
-                .to_owned(),
-        )
+        language_of(self.get(track)?, self.sources)
     }
 
     /// The name of the output's `track`, empty for none
@@ -121,6 +114,15 @@ impl<'a> Tracks<'a> {
 
         tracks.into_iter().find(|t| t.track_ref() == track)
     }
+}
+
+/// The language tag that the output's track of `selection` has, `und` for
+/// none
+pub fn language_of(selection: &TrackSelection, sources: &[MediaInfo]) -> Option<String> {
+    let source = source_track(sources, selection.track_ref())?;
+    let own = own_language(source).unwrap_or("und");
+
+    Some(selection.language.as_deref().unwrap_or(own).to_owned())
 }
 
 /// The language tag of `track` in its file
