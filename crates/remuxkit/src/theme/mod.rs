@@ -82,20 +82,23 @@ pub struct Theme {
     /// A borrowed track's row
     pub surface_borrowed: Color,
     pub surface_borrowed_raised: Color,
-    /// Pane dividers, control borders
+    /// The outline of a control, and of what floats over the panes
+    pub outline: Color,
+    /// Pane dividers and frames
     pub border: Color,
     /// Row hairlines
     pub border_subtle: Color,
-    /// The drag grip and a resting scroller; not a text colour
+    /// The drag grip, a resting scroller and a glyph that takes no press;
+    /// not a text colour
     pub grip: Color,
 
-    // ink: every tone clears 4.5:1 on `bg` except `text_faint`
+    // ink: every tone clears 4.5:1 on every surface
     pub text: Color,
     /// Mono values in a row
     pub text_soft: Color,
     /// Labels, derived facts, section counts
     pub text_dim: Color,
-    /// Excluded rows only
+    /// Excluded rows, and controls that take no press
     pub text_faint: Color,
 
     // signal: only where something has state
@@ -108,7 +111,7 @@ pub struct Theme {
     pub running: Color,
     pub success: Color,
     pub warning: Color,
-    /// Dots, rules and bars; too dark for text on `bg`
+    /// Dots, rules and bars; too dark for text
     pub danger: Color,
     pub danger_text: Color,
 
@@ -141,14 +144,15 @@ impl Theme {
         surface_raised: color!(0x1b2226),
         surface_borrowed: color!(0x191621),
         surface_borrowed_raised: color!(0x1f1a29),
+        outline: color!(0x3a4249),
         border: color!(0x262b30),
         border_subtle: color!(0x1c2023),
         grip: color!(0x4a545c),
 
         text: color!(0xdfe4e8),
-        text_soft: color!(0xb3bac1),
-        text_dim: color!(0x8b939b),
-        text_faint: color!(0x7d858d),
+        text_soft: color!(0xc2c8ce),
+        text_dim: color!(0xa0a8b0),
+        text_faint: color!(0x8a9299),
 
         accent: color!(0x4fa8c7),
         on_accent: color!(0x0f1113),
@@ -163,7 +167,7 @@ impl Theme {
         audio: color!(0x63c08a),
         subtitle: color!(0xc9a13f),
         dolby_vision: color!(0xb48cc9),
-        neutral: color!(0x8b939b),
+        neutral: color!(0xa0a8b0),
         chapters: color!(0x949ddb),
     };
 
@@ -249,5 +253,59 @@ impl theme::Base for Theme {
 
     fn name(&self) -> &str {
         self.name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ink` over `ground`, as the contrast ratio of WCAG 2
+    fn contrast(ink: Color, ground: Color) -> f32 {
+        let (ink, ground) = (ink.relative_luminance(), ground.relative_luminance());
+
+        (ink.max(ground) + 0.05) / (ink.min(ground) + 0.05)
+    }
+
+    #[test]
+    fn every_text_colour_reads_on_every_ground() {
+        let t = Theme::INSTRUMENT;
+        let over = |tint: Color, alpha| mix(t.bg_rail, tint, alpha);
+        let grounds = [
+            ("bg", t.bg),
+            ("bg_rail", t.bg_rail),
+            ("surface", t.surface),
+            ("surface_raised", t.surface_raised),
+            ("surface_borrowed", t.surface_borrowed),
+            ("surface_borrowed_raised", t.surface_borrowed_raised),
+            ("a transform that is on", over(t.accent_alt, 0.07)),
+            ("a danger strip", over(t.danger, 0.08)),
+            ("a warning strip", over(t.warning, 0.08)),
+        ];
+        let inks = [
+            ("text", t.text),
+            ("text_soft", t.text_soft),
+            ("text_dim", t.text_dim),
+            ("text_faint", t.text_faint),
+            ("accent", t.accent),
+            ("accent_alt", t.accent_alt),
+            ("running", t.running),
+            ("success", t.success),
+            ("warning", t.warning),
+            ("danger_text", t.danger_text),
+            ("video", t.video),
+            ("audio", t.audio),
+            ("subtitle", t.subtitle),
+            ("dolby_vision", t.dolby_vision),
+            ("neutral", t.neutral),
+            ("chapters", t.chapters),
+        ];
+
+        for (ground_name, ground) in grounds {
+            for (ink_name, ink) in inks {
+                let ratio = contrast(ink, ground);
+                assert!(ratio >= 4.5, "{ink_name} on {ground_name}: {ratio:.2}");
+            }
+        }
     }
 }

@@ -19,7 +19,7 @@ impl Catalog for Theme {
 /// job pane
 pub fn job(theme: &Theme) -> Style {
     Style {
-        background: theme.border.into(),
+        background: theme.outline.into(),
         bar: theme.running.into(),
         border: border::rounded(f32::MAX),
     }

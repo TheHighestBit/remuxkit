@@ -137,10 +137,10 @@ pub fn scroll<T: Send + 'static>(key: TextKey) -> Task<T> {
 }
 
 pub fn view<'a>(page: &'a Page, focus: &Focus) -> Element<'a, Message> {
-    let copy = widgets::small_button(if page.copied { "copied" } else { "copy" })
+    let copy = widgets::small_button(if page.copied { "Copied" } else { "Copy" })
         .on_press(Message::Copy)
         .style(theme::button::secondary);
-    let close = widgets::close().on_press(Message::Close).padding([1, 3]);
+    let close = widgets::close().on_press(Message::Close);
     let heading = column![
         widgets::pane_title(page.title.clone()),
         selectable(page.file.as_str())
@@ -151,7 +151,7 @@ pub fn view<'a>(page: &'a Page, focus: &Focus) -> Element<'a, Message> {
     .spacing(2);
     let title = row![
         container(heading).padding(TITLE_PADDING).width(Fill),
-        widgets::hinted(focus.control(Area::Workbench, COPY, copy), "copy as text"),
+        widgets::hinted(focus.control(Area::Workbench, COPY, copy), "Copy as text"),
         focus.control(Area::Workbench, CLOSE, close),
     ]
     .spacing(8)

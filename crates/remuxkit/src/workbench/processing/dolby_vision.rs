@@ -74,14 +74,14 @@ impl RpuSourceChoice {
 
     fn hint(&self) -> &'static str {
         match self {
-            RpuSourceChoice::Track => "keeps the track's own RPUs",
+            RpuSourceChoice::Track => "Keeps the track's own RPUs",
             RpuSourceChoice::File => {
-                "takes RPUs from a file, drops the track's own RPUs and enhancement layer"
+                "Takes RPUs from a file, drops the track's own RPUs and enhancement layer"
             }
-            RpuSourceChoice::Generated => "generates RPUs from the track's HDR10+",
-            RpuSourceChoice::GeneratedFile => "generates RPUs from an HDR10+ JSON file",
+            RpuSourceChoice::Generated => "Generates RPUs from the track's HDR10+",
+            RpuSourceChoice::GeneratedFile => "Generates RPUs from an HDR10+ JSON file",
             RpuSourceChoice::GeneratedMeasured => {
-                "generates RPUs from HDR10+ measured from the picture (slow)"
+                "Generates RPUs from HDR10+ measured from the picture (slow)"
             }
         }
     }
@@ -90,15 +90,15 @@ impl RpuSourceChoice {
 /// The hint of the Peak source picker's choice `peak`
 fn peak_hint(peak: &PeakSource) -> &'static str {
     match peak {
-        PeakSource::Histogram => "brightest value of the HDR10+ histogram",
+        PeakSource::Histogram => "Brightest value of the HDR10+ histogram",
         PeakSource::Histogram99 => {
-            "last value of the HDR10+ histogram, usually the 99.98th percentile"
+            "Last value of the HDR10+ histogram, usually the 99.98th percentile"
         }
-        PeakSource::MaxScl => "brightest of the scene's red, green and blue peaks (MaxSCL)",
+        PeakSource::MaxScl => "Brightest of the scene's red, green and blue peaks (MaxSCL)",
         PeakSource::MaxSclLuminance => {
-            "luminance of the scene's red, green and blue peaks (MaxSCL)"
+            "Luminance of the scene's red, green and blue peaks (MaxSCL)"
         }
-        PeakSource::BrightestBlock => "brightest small block of the measured picture",
+        PeakSource::BrightestBlock => "Brightest small block of the measured picture",
     }
 }
 
@@ -163,14 +163,14 @@ impl TargetChoice {
 /// track's picture is IPT, as a P5 track's is
 pub(super) fn target_hint(target: DvTarget, into_av1: bool, ipt: bool) -> &'static str {
     match (target, into_av1, ipt) {
-        (DvTarget::Keep, ..) => "no conversion",
-        (DvTarget::Profile81, false, _) => "most common Dolby Vision profile",
+        (DvTarget::Keep, ..) => "No conversion",
+        (DvTarget::Profile81, false, _) => "Most common Dolby Vision profile",
         (DvTarget::Profile81, true, _) => "P8.1 for AV1",
-        (DvTarget::Profile81Mapped, ..) => "keeps the RPUs' luma and chroma mapping",
-        (DvTarget::Mel, ..) => "empties the enhancement layer, loses what the FEL adds",
-        (DvTarget::Profile84, ..) => "for HLG video",
-        (DvTarget::Removed, _, false) => "removes Dolby Vision",
-        (DvTarget::Removed, _, true) => "removes Dolby Vision, colours will be wrong",
+        (DvTarget::Profile81Mapped, ..) => "Keeps the RPUs' luma and chroma mapping",
+        (DvTarget::Mel, ..) => "Empties the enhancement layer, loses what the FEL adds",
+        (DvTarget::Profile84, ..) => "For HLG video",
+        (DvTarget::Removed, _, false) => "Removes Dolby Vision",
+        (DvTarget::Removed, _, true) => "Removes Dolby Vision, colours will be wrong",
     }
 }
 
@@ -193,8 +193,8 @@ impl CmChoice {
 
     fn hint(&self) -> &'static str {
         match self {
-            CmChoice::V40 => "keeps the v4.0 metadata",
-            CmChoice::V29 => "removes the v4.0 metadata",
+            CmChoice::V40 => "Keeps the v4.0 metadata",
+            CmChoice::V29 => "Removes the v4.0 metadata",
         }
     }
 }
@@ -250,9 +250,9 @@ impl Area {
 
     fn hint(&self) -> &'static str {
         match self {
-            Area::Keep => "keeps the RPUs' offsets, adjusted for any crop and resize",
-            Area::Crop => "sets the offsets to zero (no black bars)",
-            Area::Offsets => "sets the offsets in output pixels",
+            Area::Keep => "Keeps the RPUs' offsets, adjusted for any crop and resize",
+            Area::Crop => "Sets the offsets to zero (no black bars)",
+            Area::Offsets => "Sets the offsets in output pixels",
         }
     }
 }
@@ -308,7 +308,7 @@ fn bake_fel_row<'a>(
             .align_y(Center)
             .into(),
     };
-    let hint = "encodes the FEL information into the base layer";
+    let hint = "Encodes the FEL information into the base layer";
 
     super::labelled("Bake FEL", Some(hint), control)
 }
@@ -395,7 +395,7 @@ pub(super) fn view<'a>(
             .collect::<Vec<_>>();
         let on_peak = move |peak| edit(VideoEdit::Peak(peak));
         let peak = super::picker(focus, PEAK, peaks, Some(peak), on_peak).hint(peak_hint);
-        let hint = Some("sets the peak brightness of each generated shot");
+        let hint = Some("Sets the peak brightness of each generated shot");
         body = body.push(super::labelled("Peak source", hint, peak));
     }
 
@@ -427,7 +427,7 @@ pub(super) fn view<'a>(
             move |cm| edit(VideoEdit::CmVersion(cm == CmChoice::V29)),
         )
         .hint(CmChoice::hint);
-        let hint = Some("content mapping metadata version");
+        let hint = Some("Content mapping metadata version");
         body = body.push(super::labelled("CM version", hint, cm));
     }
 
@@ -440,7 +440,7 @@ pub(super) fn view<'a>(
         move |area| edit(VideoEdit::Area(area)),
     )
     .hint(Area::hint);
-    let area_hint = Some("position of the picture inside any black bars (L5)");
+    let area_hint = Some("Position of the picture inside any black bars (L5)");
     body = match dv.active_area {
         Some(ActiveArea::Offsets {
             left,
@@ -452,10 +452,10 @@ pub(super) fn view<'a>(
             body.push(super::labelled("Active area", area_hint, choice))
                 .push(
                     row![
-                        number(focus, LEFT, "L", "left", left, offset(Side::Left)),
-                        number(focus, RIGHT, "R", "right", right, offset(Side::Right)),
-                        number(focus, TOP, "T", "top", top, offset(Side::Top)),
-                        number(focus, BOTTOM, "B", "bottom", bottom, offset(Side::Bottom)),
+                        number(focus, LEFT, "L", "Left", left, offset(Side::Left)),
+                        number(focus, RIGHT, "R", "Right", right, offset(Side::Right)),
+                        number(focus, TOP, "T", "Top", top, offset(Side::Top)),
+                        number(focus, BOTTOM, "B", "Bottom", bottom, offset(Side::Bottom)),
                     ]
                     .spacing(8),
                 )
@@ -494,7 +494,7 @@ pub(super) fn view<'a>(
                         focus,
                         MAX,
                         "MAX",
-                        "mastering display peak (nits)",
+                        "Mastering display peak (nits)",
                         l6.max_display_mastering_luminance,
                         value(Luminance::Max)
                     ),
@@ -502,7 +502,7 @@ pub(super) fn view<'a>(
                         focus,
                         MIN,
                         "MIN",
-                        "mastering display floor (0.0001 nits)",
+                        "Mastering display floor (0.0001 nits)",
                         l6.min_display_mastering_luminance,
                         value(Luminance::Min)
                     ),

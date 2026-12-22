@@ -144,7 +144,7 @@ impl App {
                 }
                 self.queue.retain(|q| *q != id);
                 self.files.remove(id);
-                // the gone list's place in the rail is `keybinds`, so the
+                // the gone list's place in the rail is `Keybinds`, so the
                 // focus goes to the card that adds files instead
                 if self.files.iter().next().is_none() && self.focus.holds(&RAIL) {
                     self.focus = Focus {

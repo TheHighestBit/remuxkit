@@ -24,7 +24,7 @@ pub fn ghost(theme: &Theme, status: Status) -> Style {
             Status::Hovered => theme.text,
             Status::Pressed => theme.text_soft,
             Status::Active => theme.text_dim,
-            Status::Disabled => theme.text_faint.scale_alpha(0.4),
+            Status::Disabled => theme.grip,
         },
         ..Style::default()
     }
@@ -35,7 +35,7 @@ pub fn ghost(theme: &Theme, status: Status) -> Style {
 pub fn value(theme: &Theme, status: Status) -> Style {
     let hovered = matches!(status, Status::Hovered | Status::Pressed);
     let (ink, border_color) = match hovered {
-        true => (theme.text, theme.border),
+        true => (theme.text, theme.outline),
         false => (theme.text_soft, Color::TRANSPARENT),
     };
 
@@ -62,29 +62,34 @@ pub fn link(theme: &Theme, status: Status) -> Style {
 /// The pane's main action, eg. Remux. It lightens under the pointer and
 /// darkens while pressed
 pub fn primary(theme: &Theme, status: Status) -> Style {
-    let (background, text_color) = match status {
-        Status::Active => (theme.accent, theme.on_accent),
-        Status::Hovered => (mix(theme.accent, theme.text, 0.15), theme.on_accent),
-        Status::Pressed => (mix(theme.accent, theme.bg, 0.15), theme.on_accent),
-        Status::Disabled => (theme.surface, theme.text_faint),
+    let background = match status {
+        Status::Active => theme.accent,
+        Status::Hovered => mix(theme.accent, theme.text, 0.15),
+        Status::Pressed => mix(theme.accent, theme.bg, 0.15),
+        // without a press it looks as every other action does
+        Status::Disabled => return secondary(theme, status),
     };
 
     Style {
         background: Some(background.into()),
-        text_color,
+        text_color: theme.on_accent,
         border: border::rounded(CONTROL_RADIUS),
         ..Style::default()
     }
 }
 
-/// An outlined action, eg. keep all, Choose…, Cancel. It is raised under
-/// the pointer and sinks back while pressed
+/// Every action but the main one, eg. Keep all, Choose…, Cancel. It is
+/// raised as the way in use of a `segment` is. It lightens under the
+/// pointer and sinks while pressed. One that takes no press is an outline
 pub fn secondary(theme: &Theme, status: Status) -> Style {
     let (background, text_color, border_color) = match status {
-        Status::Active => (None, theme.text_soft, theme.border),
-        Status::Hovered => (Some(theme.surface_raised), theme.text, theme.text_dim),
+        Status::Active => (Some(theme.surface_raised), theme.text, theme.outline),
+        Status::Hovered => {
+            let lifted = mix(theme.surface_raised, theme.text, 0.08);
+            (Some(lifted), theme.text, theme.text_dim)
+        }
         Status::Pressed => (Some(theme.surface), theme.text, theme.text_dim),
-        Status::Disabled => (None, theme.text_faint, theme.border_subtle),
+        Status::Disabled => (None, theme.text_faint, theme.border),
     };
 
     Style {
@@ -95,16 +100,16 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
     }
 }
 
-/// An outlined action that takes something of the user's away for good:
+/// An action that takes something of the user's away for good:
 /// the removal of a saved set, a save over one. Its word is in the danger
 /// colour while it takes a press
 pub fn destructive(theme: &Theme, status: Status) -> Style {
-    let outlined = secondary(theme, status);
+    let action = secondary(theme, status);
     match status {
-        Status::Disabled => outlined,
+        Status::Disabled => action,
         _ => Style {
             text_color: theme.danger_text,
-            ..outlined
+            ..action
         },
     }
 }
@@ -114,7 +119,7 @@ pub fn destructive(theme: &Theme, status: Status) -> Style {
 pub fn segment(chosen: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let (background, text_color, border_color) = match (chosen, status) {
-            (true, _) => (Some(theme.surface_raised), theme.text, theme.border),
+            (true, _) => (Some(theme.surface_raised), theme.text, theme.outline),
             (false, Status::Hovered | Status::Pressed) => (None, theme.text, Color::TRANSPARENT),
             (false, _) => (None, theme.text_dim, Color::TRANSPARENT),
         };
@@ -134,7 +139,7 @@ pub fn field(theme: &Theme, status: Status) -> Style {
     let border_color = match status {
         Status::Hovered => theme.text_dim,
         Status::Pressed => theme.accent,
-        Status::Active | Status::Disabled => theme.border,
+        Status::Active | Status::Disabled => theme.outline,
     };
 
     Style {
@@ -155,7 +160,7 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
             border: border::rounded(SURFACE_RADIUS).width(1).color(if lit {
                 theme.accent
             } else {
-                theme.border
+                theme.outline
             }),
             ..Style::default()
         }
@@ -271,7 +276,7 @@ pub fn add(section: Section) -> impl Fn(&Theme, Status) -> Style {
             text_color: color,
             border: border::rounded(CONTROL_RADIUS)
                 .width(1)
-                .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
+                .color(color.scale_alpha(if hovered { 0.8 } else { 0.5 })),
             ..Style::default()
         }
     }
@@ -293,10 +298,10 @@ pub fn extract(section: Section, set: bool) -> impl Fn(&Theme, Status) -> Style 
         } else {
             Style {
                 background: hovered.then(|| color.scale_alpha(0.12).into()),
-                text_color: color.scale_alpha(if hovered { 1.0 } else { 0.75 }),
+                text_color: color,
                 border: border::rounded(CONTROL_RADIUS)
                     .width(1)
-                    .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
+                    .color(color.scale_alpha(if hovered { 0.8 } else { 0.5 })),
                 ..Style::default()
             }
         }
@@ -308,10 +313,10 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     toggle(|t| t.accent, set)
 }
 
-/// The `in place` toggle, solid accent while set
+/// The `In place` toggle, solid accent while set
 ///
 /// It shows only when the job can run in place. Unset, it is lit in the
-/// accent, since a grey outline beside `overwrite` is easy to miss.
+/// accent, since a grey outline beside `Overwrite` is easy to miss.
 pub fn in_place(set: bool) -> impl Fn(&Theme, Status) -> Style {
     let solid = pill(true);
     move |theme, status| {
@@ -356,7 +361,7 @@ fn toggle(fill: fn(&Theme) -> Color, set: bool) -> impl Fn(&Theme, Status) -> St
                 border: border::rounded(CONTROL_RADIUS).width(1).color(if hovered {
                     theme.text_dim
                 } else {
-                    theme.border
+                    theme.outline
                 }),
                 ..Style::default()
             }

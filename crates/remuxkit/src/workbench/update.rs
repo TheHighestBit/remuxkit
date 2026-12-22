@@ -2888,7 +2888,7 @@ mod tests {
     }
 
     /// Chapters that are no list of times and names have no rows, and of
-    /// their row's buttons only `remove all` and the extract pill
+    /// their row's buttons only `Remove all` and the extract pill
     #[test]
     fn chapters_of_an_unsupported_format_take_remove_all_and_extract_alone() {
         use crate::workbench::{CursorRow, TableKey};

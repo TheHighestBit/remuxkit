@@ -1,4 +1,5 @@
 mod cover;
+mod cut;
 mod inert;
 mod lead;
 mod picker;
@@ -21,6 +22,7 @@ use iced::{
 };
 
 pub use cover::cover;
+pub use cut::cut_text;
 pub use inert::inert;
 pub use lead::{lead, lead_width};
 pub use picker::{Picker, picker};
@@ -38,6 +40,14 @@ pub fn pane_title<'a>(s: String) -> text::Text<'a, Theme> {
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::soft)
+}
+
+/// `words` with a capital for their first letter
+pub fn capitalised(words: &str) -> String {
+    let mut letters = words.chars();
+    let first = letters.next().map(char::to_uppercase);
+
+    first.into_iter().flatten().chain(letters).collect()
 }
 
 /// A fact in a colour. `tip` carries the hover tooltip
@@ -285,19 +295,22 @@ pub fn text_width(content: &str, font: Font, size: f32) -> f32 {
     paragraph.min_width()
 }
 
-/// A pane's full-width action, what a state ends in: Remux, Cancel, Retry
+/// A pane's full-width action, what a state ends in: Apply, Cancel, Retry
 pub fn action<'a, Message>(label: &'a str) -> Button<'a, Message, Theme> {
-    button(text(label).width(Fill).center())
+    let label = text(label).font(theme::font::UI_MEDIUM);
+
+    button(label.width(Fill).center())
         .width(Fill)
         .padding([8, 12])
 }
 
-/// A short text button at the small controls' height: keep all, Choose…,
+/// A short text button at the small controls' height: Keep all, Choose…,
 /// a flag pill
 pub fn small_button<'a, Message>(label: impl text::IntoFragment<'a>) -> Button<'a, Message, Theme> {
     button(
         text(label)
             .size(theme::text::SMALL)
+            .font(theme::font::UI_MEDIUM)
             .wrapping(Wrapping::None)
             .height(Fill)
             .align_y(Center),
@@ -333,13 +346,22 @@ pub fn close<'a, Message>() -> Button<'a, Message, Theme> {
     glyph_button(theme::icon::CLOSE)
 }
 
+/// What a [`strip`] tells
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Warning,
+    Danger,
+}
+
 /// A warning or error line: a 2px rule on an 8% ground, no box
-pub fn strip<'a, Message: 'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
-    strip_with(
-        strip_text(line).style(theme::text::color(color)).into(),
-        color,
-        [6, 10],
-    )
+pub fn strip<'a, Message: 'a>(line: String, tone: Tone) -> Element<'a, Message> {
+    type Ink = fn(&Theme) -> text::Style;
+    let (rule, ink): (fn(&Theme) -> Color, Ink) = match tone {
+        Tone::Warning => (|t| t.warning, theme::text::warning),
+        Tone::Danger => (|t| t.danger, theme::text::danger),
+    };
+
+    strip_with(strip_text(line).style(ink).into(), rule, [6, 10])
 }
 
 /// A strip's line of text, before its colour. The pointer selects it
@@ -385,7 +407,9 @@ pub fn nothing_here<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let title = text(title)
         .font(theme::font::UI_MEDIUM)
-        .style(theme::text::soft);
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::soft)
+        .align_x(Center);
     let mut words = column![title].spacing(6).align_x(Center);
     if let Some(hint) = hint {
         let hint = text(hint)

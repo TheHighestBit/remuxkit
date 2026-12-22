@@ -14,7 +14,7 @@ use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
 use crate::focus::{Area, Focus, TABLE};
 use crate::theme::{self, Element};
-use crate::widgets;
+use crate::widgets::{self, Tone};
 pub(crate) use crate::workbench::languages::Entry;
 
 mod attachments;
@@ -412,7 +412,7 @@ pub enum Message {
     ChapterTimeTyped(String),
     /// The `↺` by a chapter's time: the chapter starts here again
     ChapterStart(usize, Duration),
-    /// `new chapter` of CHAPTERS: a new chapter, whose time field opens
+    /// `New chapter` of CHAPTERS: a new chapter, whose time field opens
     AddChapter,
     /// The `+` of CHAPTERS: take the chapters of a chapter file. The app
     /// runs the dialog
@@ -424,11 +424,11 @@ pub enum Message {
     ExtractChapters,
     /// A chapter row's `×`
     RemoveChapter(usize),
-    /// `number names` of CHAPTERS: each chapter is named by its number
+    /// `Number names` of CHAPTERS: each chapter is named by its number
     NumberChapterNames,
-    /// `clear names` of CHAPTERS: no chapter has a name
+    /// `Clear names` of CHAPTERS: no chapter has a name
     ClearChapterNames,
-    /// `remove all` of CHAPTERS: the output holds no chapters
+    /// `Remove all` of CHAPTERS: the output holds no chapters
     RemoveAllChapters,
     /// Enter in a row's field
     TypingDone,
@@ -512,7 +512,7 @@ pub fn view<'a>(
         Probe::Failed(e) => container(
             column![
                 container(widgets::pane_title(file.name())).padding(TITLE_PADDING),
-                widgets::strip(files::describe(e), |t| t.danger)
+                widgets::strip(files::describe(e), Tone::Danger)
             ]
             .spacing(9),
         )

@@ -25,9 +25,9 @@ impl Hdr10PlusChoice {
 
     fn hint(&self) -> &'static str {
         match self {
-            Hdr10PlusChoice::Drop => "removes HDR10+",
-            Hdr10PlusChoice::File => "takes HDR10+ from a JSON file",
-            Hdr10PlusChoice::Measure => "measures HDR10+ from the picture (slow)",
+            Hdr10PlusChoice::Drop => "Removes HDR10+",
+            Hdr10PlusChoice::File => "Takes HDR10+ from a JSON file",
+            Hdr10PlusChoice::Measure => "Measures HDR10+ from the picture (slow)",
         }
     }
 }

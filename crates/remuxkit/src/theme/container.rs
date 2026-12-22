@@ -59,7 +59,11 @@ pub fn tooltip(theme: &Theme) -> Style {
     Style::default()
         .color(theme.text)
         .background(theme.surface_raised)
-        .border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
+        .border(
+            border::rounded(SURFACE_RADIUS)
+                .width(1)
+                .color(theme.outline),
+        )
         .shadow(float_shadow())
 }
 
@@ -68,7 +72,11 @@ pub fn keycap(theme: &Theme) -> Style {
     Style::default()
         .color(theme.text)
         .background(theme.surface_raised)
-        .border(border::rounded(CONTROL_RADIUS).width(1).color(theme.border))
+        .border(
+            border::rounded(CONTROL_RADIUS)
+                .width(1)
+                .color(theme.outline),
+        )
 }
 
 /// The frame around a track's transforms on the right pane
@@ -153,14 +161,20 @@ pub fn focus_ring(theme: &Theme) -> Border {
 /// The well that holds the ways a section works side by side, each a
 /// `button::segment`
 pub fn segments(theme: &Theme) -> Style {
-    Style::default()
-        .background(theme.bg)
-        .border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
+    Style::default().background(theme.bg).border(
+        border::rounded(SURFACE_RADIUS)
+            .width(1)
+            .color(theme.outline),
+    )
 }
 
 /// An attachment's cover slot while no cover has loaded
 pub fn slot(theme: &Theme) -> Style {
-    Style::default().border(border::rounded(CONTROL_RADIUS).width(1).color(theme.border))
+    Style::default().border(
+        border::rounded(CONTROL_RADIUS)
+            .width(1)
+            .color(theme.outline),
+    )
 }
 
 /// Dims the workbench while a job is running
@@ -172,7 +186,11 @@ pub fn dim(theme: &Theme) -> Style {
 pub fn cover_panel_text(theme: &Theme) -> Style {
     Style::default()
         .background(theme.bg_rail)
-        .border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
+        .border(
+            border::rounded(SURFACE_RADIUS)
+                .width(1)
+                .color(theme.outline),
+        )
         .shadow(float_shadow())
 }
 

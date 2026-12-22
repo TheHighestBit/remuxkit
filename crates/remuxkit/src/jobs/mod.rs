@@ -21,7 +21,7 @@ use remuxkit_core::tools::{DecodeOn, Tools};
 use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, describe};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
-use crate::widgets::{self, hairline, hinted, mono, selectable, selectable_mono, strip};
+use crate::widgets::{self, Tone, hairline, hinted, mono, selectable, selectable_mono, strip};
 use crate::workbench::{encode_on_label, has_edit_behind};
 
 mod queue;
@@ -128,7 +128,7 @@ pub fn view<'a>(
             let mut details = Vec::new();
             if !run.warnings.is_empty() {
                 details.push(heading(format!("WARNINGS · {}", run.warnings.len())).into());
-                details.extend(run.warnings.iter().map(|w| strip(w.clone(), |t| t.warning)));
+                details.extend(run.warnings.iter().map(|w| strip(w.clone(), Tone::Warning)));
             }
 
             column![
@@ -176,7 +176,9 @@ fn probing<'a>(busy: bool) -> Element<'a, Message> {
     container(
         column![
             widgets::spinner(18.0, busy),
-            text(line).size(theme::text::SMALL).style(theme::text::dim),
+            mono(line.to_owned())
+                .size(theme::text::SMALL)
+                .style(theme::text::dim),
         ]
         .spacing(10)
         .align_x(Center),
@@ -232,8 +234,9 @@ fn queued<'a>(
     let dequeue = widgets::action("Remove from queue")
         .on_press(Message::Dequeue)
         .style(theme::button::secondary);
-    let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
-    let runs_on = queued_on(spec, tools).into_iter().map(|s| line(s).into());
+    let runs_on = queued_on(spec, tools)
+        .into_iter()
+        .map(|s| dim_line(s).into());
 
     column![
         output_section(spec, false, false, focus),
@@ -336,24 +339,24 @@ fn finished<'a>(
         let output = report.output.as_ref().and_then(|o| o.container.size_bytes);
         if in_place {
             if let Some(size) = output {
-                facts.push(("size", format_size(size), |t| t.text_soft));
+                facts.push(("Size", format_size(size), |t| t.text_soft));
             }
         } else {
             let input = info.container.size_bytes;
             if let Some(input) = input {
-                facts.push(("in", format_size(input), |t| t.text_soft));
+                facts.push(("In", format_size(input), |t| t.text_soft));
             }
             if let Some(output) = output {
-                facts.push(("out", format_size(output), |t| t.text_soft));
+                facts.push(("Out", format_size(output), |t| t.text_soft));
             }
             if let (Some(input), Some(output)) = (input, output)
                 && input > output
             {
-                facts.push(("saved", format_size(input - output), |t| t.success));
+                facts.push(("Saved", format_size(input - output), |t| t.success));
             }
         }
         if let Some(summary) = extracted_summary(&report.extracted) {
-            facts.push(("extract", summary, |t| t.text_soft));
+            facts.push(("Extract", summary, |t| t.text_soft));
         }
     }
 
@@ -369,7 +372,7 @@ fn finished<'a>(
     match result {
         Err(e) => {
             details.push(heading("ERROR".to_owned()).into());
-            details.push(strip(describe(e), |t| t.danger));
+            details.push(strip(describe(e), Tone::Danger));
         }
         Ok(report) => match &report.verification {
             Verification::Diverged(divergences) => {
@@ -377,19 +380,19 @@ fn finished<'a>(
                 details.extend(
                     divergences
                         .iter()
-                        .map(|d| strip(d.to_string(), |t| t.warning)),
+                        .map(|d| strip(d.to_string(), Tone::Warning)),
                 );
             }
             Verification::Failed(e) => {
                 details.push(heading("VERIFICATION".to_owned()).into());
-                details.push(strip(describe(e), |t| t.danger));
+                details.push(strip(describe(e), Tone::Danger));
             }
             Verification::Clean => {}
         },
     }
     if !run.warnings.is_empty() {
         details.push(heading(format!("WARNINGS · {}", run.warnings.len())).into());
-        details.extend(run.warnings.iter().map(|w| strip(w.clone(), |t| t.warning)));
+        details.extend(run.warnings.iter().map(|w| strip(w.clone(), Tone::Warning)));
     }
 
     let retry = result.is_err() && edits.spec == run.spec;
@@ -422,7 +425,6 @@ fn finished<'a>(
     pane.push(actions).into()
 }
 
-/// `1 warning`, `3 warnings`
 /// `3 files · 412 MiB` for the extractions
 fn extracted_summary(extracted: &[Extracted]) -> Option<String> {
     // A missing file is a divergence
@@ -519,6 +521,7 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
         bar,
         mono(status)
             .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph)
             .style(theme::text::soft),
         step_list(steps, "verify".to_owned(), now),
     ]
@@ -607,18 +610,16 @@ fn step_row<'a>(
         .style(ink)
         .width(STEP_NUMBER)
         .align_x(Right);
-    let mut line = row![
-        container(marker).center_x(STEP_MARKER),
-        number,
-        mono(label).size(theme::text::SMALL).style(ink),
-    ]
-    .spacing(STEP_GAP)
-    .align_y(Center);
-
-    if let Some(time) = time {
-        let time = mono(time).size(theme::text::SMALL).style(ink);
-        line = line.push(space().width(Fill)).push(time);
-    }
+    let label = mono(label)
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(ink)
+        .width(Fill);
+    let time = time.map(|time| mono(time).size(theme::text::SMALL).style(ink).into());
+    let line = row![container(marker).center_x(STEP_MARKER), number, label]
+        .extend(time)
+        .spacing(STEP_GAP)
+        .align_y(Center);
 
     let coders = coders.into_iter().map(|coder| {
         // a GPU's name can be wider than the pane
@@ -654,16 +655,17 @@ fn cancel_section<'a>(
     let caption = |s: &'static str| {
         text(s)
             .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph)
             .style(theme::text::dim)
             .width(Fill)
             .center()
     };
     if !interruptible {
-        return caption("an in-place edit cannot be cancelled").into();
+        return caption("An in-place edit cannot be cancelled").into();
     }
 
     let cancel = widgets::action(if cancelling {
-        "cancelling…"
+        "Cancelling…"
     } else {
         "Cancel"
     })
@@ -672,7 +674,7 @@ fn cancel_section<'a>(
 
     column![
         focus.control_if(can_cancel, Area::Right, CANCEL, cancel),
-        caption("stops the job and removes any partial output")
+        caption("Stops the job and removes any partial output")
     ]
     .spacing(6)
     .into()
@@ -681,7 +683,7 @@ fn cancel_section<'a>(
 /// A label, its value, and the value's colour
 type Fact = (&'static str, String, fn(&Theme) -> Color);
 
-/// `in  4.6 GiB` / `out  4.2 GiB`, labels in one column and values
+/// `In  4.6 GiB` / `Out  4.2 GiB`, labels in one column and values
 /// right-aligned in the next, so their units line up
 fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
     // as wide as the longest value; every mono glyph has the same advance
@@ -693,7 +695,7 @@ fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
 
     column(facts.into_iter().map(|(label, value, color)| {
         row![
-            mono(label.to_owned())
+            text(label)
                 .size(theme::text::SMALL)
                 .style(theme::text::dim)
                 .width(LABEL_COLUMN),
@@ -721,10 +723,10 @@ fn output_section<'a>(
     let mut header = heading("OUTPUT".to_owned()).push(space().width(Fill));
     if controls && writes_container && (can_in_place || spec.in_place()) {
         let in_place = hinted(
-            widgets::small_button("in place")
+            widgets::small_button("In place")
                 .on_press(Message::InPlace(!spec.in_place()))
                 .style(theme::button::in_place(spec.in_place())),
-            "edits the source file in place",
+            "Edits the source file in place",
         );
         header = header.push(focus.control(Area::Right, IN_PLACE, in_place));
     }
@@ -732,10 +734,10 @@ fn output_section<'a>(
     // Show the appropriate buttons depending on what the spec does
     if controls && (!spec.in_place() || !spec.extracts.is_empty()) {
         let overwrite = hinted(
-            widgets::small_button("overwrite")
+            widgets::small_button("Overwrite")
                 .on_press(Message::Overwrite(!spec.overwrite))
                 .style(theme::button::pill(spec.overwrite)),
-            "replaces existing files",
+            "Replaces existing files",
         );
         header = header.push(focus.control(Area::Right, OVERWRITE, overwrite));
     }
@@ -771,7 +773,7 @@ fn output_section<'a>(
             );
     } else {
         target = target.push(
-            text("extractions only")
+            text("Extractions only")
                 .size(theme::text::SMALL)
                 .style(theme::text::dim)
                 .wrapping(Wrapping::WordOrGlyph),
@@ -781,7 +783,7 @@ fn output_section<'a>(
     let mut section = column![header, target].spacing(SECTION_GAP);
     if spec.in_place() {
         section = section.push(
-            text("edits the source file directly")
+            text("Edits the source file directly")
                 .size(theme::text::SMALL)
                 .style(theme::text::warning)
                 .wrapping(Wrapping::WordOrGlyph),
@@ -807,7 +809,7 @@ fn changes_section<'a>(
 
     let mut header = heading(format!("CHANGES · {}", changes.len()));
     if editable {
-        let reset_all = widgets::small_button("reset all")
+        let reset_all = widgets::small_button("Reset all")
             .on_press(Message::ResetAll)
             .style(theme::button::secondary);
         header =
@@ -856,7 +858,7 @@ fn change_line<'a>(
         theme::icon::glyph(theme::icon::verb(c))
             .size(theme::text::SMALL)
             .style(theme::text::dim),
-        word,
+        widgets::capitalised(&word),
     );
     // a change on the same track as the line above hangs off it
     let verb: Element<'_, Message> = if nested {
@@ -946,10 +948,19 @@ fn blockers<'a>(reasons: Vec<String>) -> Element<'a, Message> {
     column(
         reasons
             .into_iter()
-            .map(|reason| strip(reason, |t| t.danger)),
+            .map(|reason| strip(reason, Tone::Danger)),
     )
     .spacing(STRIP_GAP)
     .into()
+}
+
+/// A dim mono line under the changes: a step of the plan, or what the job
+/// runs on. A line wider than the pane wraps
+fn dim_line<'a>(line: String) -> text::Text<'a, Theme> {
+    mono(line)
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::dim)
 }
 
 /// The plan's steps. The output's size stands on the workbench's map
@@ -960,15 +971,14 @@ fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
 /// `remux`; a numbered PLAN only when there is more than one step. Nothing
 /// for a job without steps, which validate refuses
 fn steps<'a>(steps: &'a [StepInfo]) -> Element<'a, Message> {
-    let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
     match steps {
         [] => column![].into(),
-        [step] => line(step.title.clone()).into(),
+        [step] => dim_line(step.title.clone()).into(),
         many => {
             let lines = many
                 .iter()
                 .enumerate()
-                .map(|(i, step)| line(format!("{}. {}", i + 1, step.title)).into());
+                .map(|(i, step)| dim_line(format!("{}. {}", i + 1, step.title)).into());
 
             column![heading("PLAN".to_owned()), column(lines).spacing(3)]
                 .spacing(SECTION_GAP)

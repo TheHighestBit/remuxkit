@@ -22,7 +22,7 @@ use remuxkit_core::spec::{
 use crate::files::{Edits, FileId, LineTrial};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element};
-use crate::widgets;
+use crate::widgets::{self, Tone};
 use crate::workbench::{self, LineField, SIDE, ShownLine, TITLE_PADDING};
 
 /// The stop of the page's ×
@@ -988,7 +988,7 @@ pub fn view<'a>(
         return space().into();
     };
 
-    let close = widgets::close().on_press(Message::Close).padding([1, 3]);
+    let close = widgets::close().on_press(Message::Close);
     let heading = column![
         widgets::pane_title(table.made_by()),
         text(format!("Parameters of #{} video", page.track))
@@ -1062,12 +1062,12 @@ fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Elemen
         Some(Asked::Replacement(name)) => {
             let replace = page.named_set().map(|_| Message::SaveSet);
 
-            set_question(name, ("replace", replace, REPLACE_SET), focus)
+            set_question(name, ("Replace", replace, REPLACE_SET), focus)
         }
         Some(Asked::Removal(name)) => {
             let remove = Some(Message::RemoveSet);
 
-            set_question(name, ("remove", remove, REMOVE_SET), focus)
+            set_question(name, ("Remove", remove, REMOVE_SET), focus)
         }
         None => set_picking(page, saved.sets, focus),
     };
@@ -1075,7 +1075,7 @@ fn saved_sets<'a>(page: &'a Page, saved: Saved<'a>, focus: &Focus) -> Vec<Elemen
         .extend(controls)
         .spacing(SETS_GAP)
         .align_y(Center);
-    let problem = (saved.problem).map(|problem| widgets::strip(problem.to_owned(), |t| t.danger));
+    let problem = (saved.problem).map(|problem| widgets::strip(problem.to_owned(), Tone::Danger));
 
     iter::once(sets.into()).chain(problem).collect()
 }
@@ -1094,7 +1094,7 @@ fn set_naming<'a>(page: &'a Page, typed: &'a str, focus: &Focus) -> Vec<Element<
         .padding([4, 6])
         .style(theme::text_input::field);
     let field = focus.field(Area::Workbench, SET_NAME, field);
-    let save = widgets::small_button("save")
+    let save = widgets::small_button("Save")
         .on_press_maybe(save)
         .style(theme::button::secondary);
     let leave = widgets::close().on_press(Message::LeaveSets);
@@ -1447,17 +1447,9 @@ fn why_closed(entry: &TableEntry) -> Option<String> {
     let is_managed = entry.state == EntryState::Owned && entry.is_on_this_platform();
 
     Some(match is_managed {
-        true => capitalised(&reason),
+        true => widgets::capitalised(&reason),
         false => reason,
     })
-}
-
-/// `words` with a capital for their first letter
-fn capitalised(words: &str) -> String {
-    let mut letters = words.chars();
-    let first = letters.next().map(char::to_uppercase);
-
-    first.into_iter().flatten().chain(letters).collect()
 }
 
 /// Why a line cannot set a parameter, as the last line of its row.
@@ -1675,21 +1667,23 @@ fn shown_value<'a>(entry: &TableEntry, value: &'a str) -> &'a str {
     }
 }
 
+/// Holds two characters on one line, and takes no room itself
+const WORD_JOINER: char = '\u{2060}';
+
 /// `words` at `size`, with each part between two backticks in the mono
 /// font and without them. The tables write a parameter's name and a value
-/// that way
+/// that way. The text shaper gives a word of plain ASCII the font it starts
+/// in, so [`WORD_JOINER`] parts a name from the comma after it
 fn prose<'a>(words: &str, size: f32) -> Rich<'a, (), Message, theme::Theme> {
     // the mono font is as tall at its own size as the words at theirs
     let mono_size = size * theme::text::MONO / theme::text::SMALL;
-    let spans = words.split('`').enumerate().map(|(i, part)| {
-        let part: Span<'a, (), Font> = span(part.to_owned());
-        match i % 2 {
-            1 => part.font(theme::font::MONO).size(mono_size),
-            _ => part,
-        }
+    let spans = words.split('`').enumerate().map(|(i, part)| match i % 2 {
+        1 => span(part.to_owned())
+            .font(theme::font::MONO)
+            .size(mono_size),
+        _ => span(format!("{WORD_JOINER}{part}{WORD_JOINER}")),
     });
+    let spans: Vec<Span<'a, (), Font>> = spans.collect();
 
-    rich_text(spans.collect::<Vec<_>>())
-        .size(size)
-        .wrapping(Wrapping::WordOrGlyph)
+    rich_text(spans).size(size).wrapping(Wrapping::WordOrGlyph)
 }

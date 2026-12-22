@@ -215,7 +215,7 @@ fn add_encoded_copy<'a>(focus: &Focus, track: TrackRef) -> Element<'a, Message> 
     focus.control(
         FocusArea::Right,
         ADD_COPY,
-        widgets::hinted(add, "add encoded copy"),
+        widgets::hinted(add, "Add encoded copy"),
     )
 }
 
@@ -293,7 +293,7 @@ pub(super) fn view<'a>(
             chosen,
             move |channels: Channels| edit(AudioEdit::Downmix(channels.downmix)),
         );
-        let hint = Some("mixes down to fewer channels");
+        let hint = Some("Mixes down to fewer channels");
         body = body.push(super::labelled("Channels", hint, mix));
     }
 

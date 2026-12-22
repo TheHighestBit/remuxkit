@@ -205,10 +205,10 @@ pub enum Message {
     Placed(Option<DrawnStop>),
     /// PROCESSING opened from the keys, with the window's stops as drawn
     EnterProcessing(StopWalk),
-    /// The rail's `licences`
+    /// The rail's `Licences`
     OpenLicences,
     Licences(licences::Message),
-    /// The rail's `keybinds`
+    /// The rail's `Keybinds`
     OpenKeybinds,
     /// The keybinds' ×
     CloseKeybinds,

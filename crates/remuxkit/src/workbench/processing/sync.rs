@@ -218,7 +218,7 @@ pub(super) fn view<'a>(
     ]
     .spacing(6)
     .align_y(Center);
-    let hint = Some("positive is later, negative is earlier");
+    let hint = Some("Positive is later, negative is earlier");
     let shift = super::labelled("Shift", hint, shift);
     // audio plays its samples at their own rate, so a shift is all it takes
     if !TrackSync::can_stretch(kind) {
@@ -241,10 +241,10 @@ pub(super) fn view<'a>(
     .placeholder("subtitle → video");
 
     let stretch_hint = Some(
-        "fixes subtitles that were made for a different fps, e.g. 25/23.976 fits a 25 fps \
+        "Fixes subtitles that were made for a different fps, e.g. 25/23.976 fits a 25 fps \
          subtitle to a 23.976 fps video",
     );
-    let frame_rate_hint = Some("sets the stretch from the two frame rates");
+    let frame_rate_hint = Some("Sets the stretch from the two frame rates");
     let body = column![
         header,
         shift,

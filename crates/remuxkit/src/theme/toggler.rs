@@ -23,8 +23,8 @@ pub fn parameter(given: bool) -> impl Fn(&Theme, Status) -> Style {
         match given {
             true => style,
             false => Style {
-                background: style.background.scale_alpha(0.45),
-                foreground: style.foreground.scale_alpha(0.6),
+                background: style.background.scale_alpha(0.6),
+                foreground: style.foreground.scale_alpha(0.7),
                 ..style
             },
         }
@@ -32,13 +32,13 @@ pub fn parameter(given: bool) -> impl Fn(&Theme, Status) -> Style {
 }
 
 /// A transform's on/off switch. It is in the edit colour while on and in
-/// the border colour while off
+/// the outline colour while off
 pub fn switch(theme: &Theme, status: Status) -> Style {
     let (on, hovered) = match status {
         Status::Active { is_toggled } | Status::Disabled { is_toggled } => (is_toggled, false),
         Status::Hovered { is_toggled } => (is_toggled, true),
     };
-    let track = if on { theme.accent_alt } else { theme.border };
+    let track = if on { theme.accent_alt } else { theme.outline };
     let knob = if on { theme.text } else { theme.text_dim };
     let alpha = match status {
         Status::Disabled { .. } => 0.5,

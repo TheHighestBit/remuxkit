@@ -1,3 +1,4 @@
+use std::iter;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,8 +10,9 @@ use remuxkit_core::warnings::Warning;
 
 use super::keys::CursorRow;
 use super::rows::{
-    CLOSE, FLAGS, GAP, HANDLE, INFO, LANG, OUT, OptionalColumns, SIZE, extract_cell, extract_pill,
-    extract_strip, format_cell, name_text, op_cell, row_strip, size_cell, table_row,
+    CLOSE, FLAGS, GAP, HANDLE, INFO, LANG, NAME_CHIP_PADDING, OUT, OptionalColumns, SIZE,
+    extract_cell, extract_pill, extract_strip, format_cell, name_text, op_cell, row_strip,
+    size_cell, table_row,
 };
 use super::tracks::{
     add_button, all_or_none, extract_pair, group_row, kept_count, section_heading,
@@ -85,7 +87,7 @@ pub(super) fn attachments_section<'a>(
 
     let heading = section_heading(
         "attachments",
-        kept_count(kept + added, input + added, input + added),
+        kept_count(kept + added, input + added, input + added, columns),
         Section::Attachments,
     );
     let group = group_row(
@@ -93,7 +95,7 @@ pub(super) fn attachments_section<'a>(
         Some(add_button(
             Section::Attachments,
             Message::AddAttachment,
-            "attach cover art or fonts",
+            "Attach cover art or fonts",
         )),
         false,
         // keep-all and exclude-all act on the input's rows
@@ -101,12 +103,14 @@ pub(super) fn attachments_section<'a>(
             let actions = all_or_none(
                 (kept < input).then_some(Message::KeepAllAttachments),
                 (kept > 0).then_some(Message::ExcludeAllAttachments),
+                columns,
             );
             extract_pair(
                 actions,
                 extractable,
                 clear.then_some(Message::ExtractAllAttachments),
                 set.then_some(Message::ExtractNoneAttachments),
+                columns,
             )
         }),
         None,
@@ -239,8 +243,7 @@ fn attached_row<'a>(
         .on_press_with(|| Message::RemoveAttachment(path.to_owned()));
     let cover = covers::attached_key(path, name).map(|key| cover_slot(covers.get(&key), true));
     let name = lead(name_text(Some(&attachment_name(path, name)), true))
-        .push(chip(source, [1, 6]))
-        .extend(cover);
+        .spare(iter::once(chip(source, NAME_CHIP_PADDING)).chain(cover));
 
     let cells = cells(
         mono(String::new()),

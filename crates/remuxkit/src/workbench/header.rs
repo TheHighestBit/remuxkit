@@ -77,7 +77,7 @@ pub(super) fn header<'a>(
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned());
             let has_stem = stem.is_some();
-            let use_file_name = widgets::small_button("use file name")
+            let use_file_name = widgets::small_button("Use file name")
                 .on_press_maybe(stem.map(Message::Title))
                 .style(theme::button::secondary);
             line = line.push(focus.control_if(

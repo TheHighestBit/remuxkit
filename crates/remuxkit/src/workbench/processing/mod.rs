@@ -26,7 +26,7 @@ use super::rows::extract_pill;
 use crate::files::{CropDetection, Edits, LineTrial, short_name};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element, Section, Theme};
-use crate::widgets::{self, Picker, hairline, mono};
+use crate::widgets::{self, Picker, Tone, hairline, mono};
 
 mod decode_on;
 mod dolby_vision;
@@ -805,8 +805,8 @@ pub struct PickFacts<'a> {
     pub saved_sets: &'a SavedSets,
 }
 
-/// The right pane while a track or a class is being edited: `‹ back · #0
-/// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
+/// The right pane while a track or a class is being edited: `‹ Back · #0
+/// VIDEO · PROCESSING` or `‹ Back · all SUBTITLES · PROCESSING`, then
 /// every transform it is offered, in one frame. A video pane ends with the
 /// `Decode on` picker in a frame of its own. The pane of a video track that
 /// is offered an encode also has the `Encode on` picker in that frame
@@ -972,10 +972,11 @@ fn header_line<'a>(
     let name = text(name)
         .font(theme::font::UI_SEMIBOLD)
         .style(theme::text::name(on));
-    let summary = mono(summary)
+    // a summary that wraps breaks before its arrow, not after it
+    let summary = mono(summary.replace("→ ", "→\u{a0}"))
         .size(theme::text::SMALL)
         .style(theme::text::lit(on))
-        .wrapping(Wrapping::Word)
+        .wrapping(Wrapping::WordOrGlyph)
         .width(Fill)
         .align_x(iced::alignment::Horizontal::Right);
 
@@ -1029,7 +1030,7 @@ fn picked_file<'a>(
             (reading.into(), None)
         }
         Some(Err(error)) => {
-            let failure = widgets::strip(error.to_string(), |t| t.danger);
+            let failure = widgets::strip(error.to_string(), Tone::Danger);
             (name.into(), Some(failure))
         }
         Some(Ok(_)) => (name.into(), None),
@@ -1336,7 +1337,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 ExtractRef::Rpu(track),
                 carries_rpu(probed, video, &probe.container, into_webm),
                 Message::ExtractRpu(track),
-                "also writes the output's RPUs to a file",
+                "Also writes the output's RPUs to a file",
             );
             dolby_vision::view(track, facts, intents, files, pill, fel_default, focus)
         }
@@ -1363,7 +1364,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 ExtractRef::Hdr10Plus(track),
                 facts.carried,
                 Message::ExtractHdr10Plus(track),
-                "also writes the output's HDR10+ to a JSON file",
+                "Also writes the output's HDR10+ to a JSON file",
             );
             hdr10plus::view(track, facts, intents, files, pill, focus)
         }
@@ -1441,12 +1442,14 @@ fn rpu_sources(offer: &Offer, hdr10plus: bool, takes_rpus: bool) -> Vec<RpuSourc
         .collect()
 }
 
-/// `‹ back`, to the job the pane shows otherwise
+/// `‹ Back`, to the job the pane shows otherwise
 fn back<'a>(focus: &Focus) -> Element<'a, Message> {
     let back = button(
         row![
             theme::icon::glyph(theme::icon::CHEVRON_LEFT).size(theme::text::SMALL),
-            text("back").size(theme::text::SMALL),
+            text("Back")
+                .size(theme::text::SMALL)
+                .font(theme::font::UI_MEDIUM),
         ]
         .spacing(2)
         .align_y(Center),

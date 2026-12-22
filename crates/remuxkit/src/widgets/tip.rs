@@ -25,15 +25,36 @@ pub fn tip_under<'a, Message: 'a>(
     Element::new(TipUnder {
         body,
         tip,
+        holds: |_| true,
         pinned,
         gap,
         margin,
     })
 }
 
+/// `body` with `tip` floating under it while the pointer rests on `body`,
+/// as [`tip_under`] shows it. `tip` shows only while `holds` is true of the
+/// state `body` was last laid out with
+pub fn tip_while<'a, Message: 'a>(
+    holds: fn(&Tree) -> bool,
+    body: Element<'a, Message>,
+    tip: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(TipUnder {
+        body,
+        tip: Some(tip),
+        holds,
+        pinned: false,
+        gap: super::TIP_GAP,
+        margin: super::shadow_room(),
+    })
+}
+
 struct TipUnder<'a, Message> {
     body: Element<'a, Message>,
     tip: Option<Element<'a, Message>>,
+    /// Whether the body has something for the tip to say
+    holds: fn(&Tree) -> bool,
     pinned: bool,
     gap: f32,
     margin: f32,
@@ -117,8 +138,9 @@ impl<Message> Widget<Message, Theme, Renderer> for TipUnder<'_, Message> {
     ) {
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
         if redraw || matches!(event, Event::Mouse(_)) {
+            let tips = self.tip.is_some() && (self.holds)(&tree.children[0]);
+            let over = tips && cursor.is_over(layout.bounds());
             let pointer = tree.state.downcast_mut::<Pointer>();
-            let over = self.tip.is_some() && cursor.is_over(layout.bounds());
             let now = Instant::now();
             match (*pointer, over) {
                 (Pointer::Away, true) => {

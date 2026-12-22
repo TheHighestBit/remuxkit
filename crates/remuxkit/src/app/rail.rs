@@ -13,13 +13,13 @@ use crate::files::{FileEntry, JobState, Probe, describe};
 use crate::focus::{Area, RAIL};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
-use crate::widgets::{self, mono};
+use crate::widgets::{self, Tone, mono};
 
 /// The stop of the card that adds files
 pub(super) const ADD_FILES: Id = Id::new("rail.add_files");
-/// The stop of the footer's `keybinds`
+/// The stop of the footer's `Keybinds`
 const KEYBINDS: Id = Id::new("rail.keybinds");
-/// The stop of the footer's `licences`
+/// The stop of the footer's `Licences`
 const LICENCES: Id = Id::new("rail.licences");
 
 impl App {
@@ -145,8 +145,8 @@ impl App {
 
     /// Under a hairline at the rail's foot: remuxkit and the libraries with
     /// their versions. Once the check of the tools has failed, why the
-    /// tools cannot be used stands in their place. Under them, `keybinds`
-    /// and `licences` open their pages
+    /// tools cannot be used stands in their place. Under them, `Keybinds`
+    /// and `Licences` open their pages
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = |s: &str| {
             widgets::selectable_mono(s.to_owned())
@@ -156,15 +156,15 @@ impl App {
         };
         let status: Element<'_, Message> = match &self.tools_check {
             None | Some(Ok(())) => line(&version_lines()).into(),
-            Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
+            Some(Err(e)) => widgets::strip(describe(e), Tone::Warning),
         };
         let page = |label, message| {
             widgets::small_button(label)
                 .on_press(message)
                 .style(theme::button::secondary)
         };
-        let keybinds = page("keybinds", Message::OpenKeybinds);
-        let licences = page("licences", Message::OpenLicences);
+        let keybinds = page("Keybinds", Message::OpenKeybinds);
+        let licences = page("Licences", Message::OpenLicences);
         let pages = row![
             self.focus.control(Area::Rail, KEYBINDS, keybinds),
             self.focus.control(Area::Rail, LICENCES, licences),

@@ -156,7 +156,7 @@ impl State {
 
 /// The view: the licence lines, the parts, and the open part's text
 pub fn view<'a>(state: &State, focus: &Focus) -> Element<'a, Message> {
-    let close = widgets::close().on_press(Message::Close).padding([1, 3]);
+    let close = widgets::close().on_press(Message::Close);
     let title = row![
         container(widgets::pane_title("Licences".to_owned()))
             .padding(TITLE_PADDING)
@@ -166,6 +166,7 @@ pub fn view<'a>(state: &State, focus: &Focus) -> Element<'a, Message> {
     .align_y(Center);
     let lines = selectable(LICENCE_LINES)
         .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::soft);
     let top = column![title, container(lines).padding([0.0, TITLE_PADDING[1]])].spacing(9);
 

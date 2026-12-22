@@ -1,6 +1,5 @@
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, operation, row, scrollable, space, text};
+use iced::widget::{Id, button, column, container, operation, row, scrollable, space};
 use iced::{Center, Fill, Padding, Task};
 
 use super::{Message, step_count};
@@ -68,7 +67,7 @@ pub fn queue<'a>(
             focus.control(
                 Area::Queue,
                 PAUSED,
-                widgets::small_button("paused")
+                widgets::small_button(if paused { "Paused" } else { "Pause" })
                     .on_press(Message::Pause(!paused))
                     .style(theme::button::pill(paused)),
             ),
@@ -127,14 +126,14 @@ fn queue_row<'a>(
     let line = row![space().width(HANDLE)]
         .extend(dot.map(Element::from))
         .push(
-            container(
-                text(file.name())
-                    .size(theme::text::SMALL)
-                    .wrapping(Wrapping::None)
-                    .style(theme::text::name(active)),
-            )
-            .width(Fill)
-            .clip(true),
+            // a name the pane is too narrow for ends in an ellipsis
+            container(widgets::cut_text(
+                file.name(),
+                theme::font::UI,
+                theme::text::SMALL,
+                theme::text::name(active),
+            ))
+            .width(Fill),
         )
         .extend(progress.map(|p| {
             mono(p)

@@ -15,7 +15,7 @@ use super::{EncodeOnPick, Side, VideoEdit, fact, number, number_input};
 use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial, describe};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
-use crate::widgets::{self, Picker};
+use crate::widgets::{self, Picker, Tone};
 use crate::workbench::Message;
 use crate::workbench::labels::codec_label;
 
@@ -182,7 +182,7 @@ pub(crate) fn saved_picker<'a, 'f, Message>(
     let shown = field.saved_set(sets).cloned().map(Listed);
 
     widgets::picker(focus, stop, listed, shown, move |Listed(set)| on_pick(set))
-        .placeholder("None")
+        .placeholder("none")
         .without_steps()
 }
 
@@ -483,16 +483,16 @@ fn crop_detection<'a>(
     detection: Option<&CropDetection>,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
     let running = matches!(detection, Some(CropDetection::Running));
-    let detect = widgets::small_button("detect")
+    let detect = widgets::small_button("Detect")
         .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
         .style(theme::button::secondary);
-    let detect = widgets::hinted(detect, "finds the black bars");
+    let detect = widgets::hinted(detect, "Finds the black bars");
     let detect = focus.control_if(!running, FocusArea::Right, DETECT, detect);
     let (state, failure) = match detection {
         Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
         Some(CropDetection::NoBars) => (Some(fact("none".to_owned())), None),
         Some(CropDetection::Failed(error)) => {
-            let failure = widgets::strip(failure_reason(error), |t| t.danger);
+            let failure = widgets::strip(failure_reason(error), Tone::Danger);
             (None, Some(failure))
         }
         None => (None, None),
@@ -569,8 +569,8 @@ fn quality_field<'a>(
 /// keeps more of the picture
 fn quality_hint(scale: &QualityScale) -> &'static str {
     match scale.higher_keeps_more {
-        true => "higher means better quality and a larger file",
-        false => "lower means better quality and a larger file",
+        true => "Higher means better quality and a larger file",
+        false => "Lower means better quality and a larger file",
     }
 }
 
@@ -586,12 +586,8 @@ fn mode_bar<'a>(
 ) -> Element<'a, Message> {
     let mode = |id: Id, name: &'static str, is_expert: bool| {
         let in_use = expert == is_expert;
-        let font = match in_use {
-            true => theme::font::UI_SEMIBOLD,
-            false => theme::font::UI,
-        };
         let name = text(name)
-            .font(font)
+            .font(theme::font::UI_MEDIUM)
             .width(Fill)
             .align_x(iced::alignment::Horizontal::Center);
         let press = button(name)
@@ -659,9 +655,9 @@ pub(crate) fn line_view<'a, Message: Clone + 'a>(
         .extend(beside_name)
         .align_y(Center);
     let strips = match standing {
-        LineStanding::RefusedByEncoder(refusal) => vec![widgets::strip(refusal, |t| t.danger)],
+        LineStanding::RefusedByEncoder(refusal) => vec![widgets::strip(refusal, Tone::Danger)],
         LineStanding::Noted(notes) => {
-            let strip = |note| widgets::strip(note, |t| t.warning);
+            let strip = |note| widgets::strip(note, Tone::Warning);
 
             notes.into_iter().map(strip).collect()
         }
@@ -781,7 +777,7 @@ pub(super) fn view<'a>(
         let picker = super::picker(focus, PRESET, presets, chosen, move |preset| {
             edit(VideoEdit::Preset(preset))
         });
-        let hint = "fastest first, best quality last";
+        let hint = "Fastest first, best quality last";
 
         super::labelled("Preset", Some(hint), picker)
     });
@@ -789,7 +785,7 @@ pub(super) fn view<'a>(
         let chosen = Some(ParallelismChoice(encode.settings.parallelism()));
         let on_pick = move |ParallelismChoice(level)| edit(VideoEdit::Parallelism(level));
         let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick);
-        let hint = "lower takes less memory but encodes slower";
+        let hint = "Lower takes less memory but encodes slower";
 
         super::labelled("Parallelism", Some(hint), picker)
     });
@@ -797,10 +793,10 @@ pub(super) fn view<'a>(
     let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
     let side = move |side| move |pixels| edit(VideoEdit::CropSide(side, pixels));
     let crop_sides = row![
-        number(focus, LEFT, "L", "left", left, side(Side::Left)),
-        number(focus, RIGHT, "R", "right", right, side(Side::Right)),
-        number(focus, TOP, "T", "top", top, side(Side::Top)),
-        number(focus, BOTTOM, "B", "bottom", bottom, side(Side::Bottom)),
+        number(focus, LEFT, "L", "Left", left, side(Side::Left)),
+        number(focus, RIGHT, "R", "Right", right, side(Side::Right)),
+        number(focus, TOP, "T", "Top", top, side(Side::Top)),
+        number(focus, BOTTOM, "B", "Bottom", bottom, side(Side::Bottom)),
     ]
     .spacing(8);
 
@@ -832,8 +828,8 @@ pub(super) fn view<'a>(
     .spacing(6)
     .align_y(Center);
 
-    let crop_hint = Some("cuts pixels off each side, even numbers only");
-    let size_hint = Some("scales down to fit, keeps the aspect ratio");
+    let crop_hint = Some("Cuts pixels off each side, even numbers only");
+    let size_hint = Some("Scales down to fit, keeps the aspect ratio");
     let body = column![header, super::labelled("Codec", None, codec)]
         .push(modes)
         .extend(quality)

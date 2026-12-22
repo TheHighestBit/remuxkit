@@ -1,5 +1,5 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, Row, column, container, row, scrollable, space, text};
+use iced::widget::{Button, Id, Row, column, container, row, scrollable, space, text};
 use iced::{Center, Fill, Padding, Right};
 use remuxkit_core::estimate::encoded_size;
 use remuxkit_core::plan::PlanContext;
@@ -40,7 +40,7 @@ pub(super) fn tracks<'a>(
     let close = (edits.order.iter()).any(|r| r.source != 0 || r.is_derived())
         || edits.spec.attached_files().next().is_some();
     if sources.iter().all(|s| s.tracks.is_empty()) {
-        return text("no streams found").style(theme::text::dim).into();
+        return widgets::nothing_here(theme::icon::FILM, "No streams found", None);
     }
 
     let mut video = Rows::default();
@@ -337,6 +337,7 @@ fn section<'a>(
             counts.kept,
             counts.selectable,
             rows.keyed.len() + rows.rest.len(),
+            columns,
         ),
         Section::Tracks(kind),
     );
@@ -357,7 +358,7 @@ fn section<'a>(
                 Some(add_button(
                     Section::Tracks(Some(kind)),
                     Message::Add(kind),
-                    "add from another file",
+                    "Add from another file",
                 )),
                 picks.iter().any(|p| p.kind == kind && p.failure.is_none()),
                 // the extract pair only where a row can be extracted at all
@@ -365,12 +366,14 @@ fn section<'a>(
                     let actions = all_or_none(
                         (kept < selectable).then_some(Message::KeepAll(kind)),
                         (excludable > 0).then_some(Message::ExcludeAll(kind)),
+                        columns,
                     );
                     extract_pair(
                         actions,
                         extractable > 0,
                         (clear > 0).then_some(Message::ExtractAll(kind)),
                         (clear < extractable).then_some(Message::ExtractNone(kind)),
+                        columns,
                     )
                 }),
                 gear,
@@ -403,12 +406,13 @@ fn section<'a>(
 }
 
 /// A section's heading row, in the table's grid: the class and count and
-/// its `+` over NAME, then keep all and exclude all ending where EXTRACT
-/// ends, and the class's gear in OP. `cursor` holds the row's id and
-/// whether the table's cursor is on the row
+/// its `+` over NAME, then `Keep all` and `Exclude all` ending where
+/// EXTRACT ends, and the class's gear in OP. The heading gives way to the
+/// rest of a narrow row. `cursor` holds the row's id and whether the
+/// table's cursor is on the row
 #[allow(clippy::too_many_arguments)]
 pub(super) fn group_row<'a>(
-    heading: text::Text<'a, Theme>,
+    heading: Element<'a, Message>,
     add: Option<Element<'a, Message>>,
     probing: bool,
     actions: Option<Element<'a, Message>>,
@@ -416,28 +420,23 @@ pub(super) fn group_row<'a>(
     columns: OptionalColumns,
     cursor: Option<(Id, bool)>,
 ) -> Element<'a, Message> {
-    let mut left = row![heading].extend(add).spacing(8).align_y(Center);
-    if probing {
-        left = left.push(
-            row![
-                widgets::spinner(10.0, true),
-                text("probing…")
-                    .size(theme::text::SMALL)
-                    .style(theme::text::dim),
-            ]
+    let probing = probing.then(|| {
+        let word = widgets::mono("probing…".to_owned())
+            .size(theme::text::SMALL)
+            .style(theme::text::dim);
+
+        row![widgets::spinner(10.0, true), word]
             .spacing(6)
-            .align_y(Center),
-        );
-    }
+            .align_y(Center)
+            .into()
+    });
+    let left = widgets::lead(heading).extend(add).extend(probing);
 
     let mut line = row![space().width(NAME_X - ROW_PAD.left - GAP), left]
         .spacing(GAP)
         .align_y(Center);
     if let Some(actions) = actions {
-        line = line
-            .push(space().width(Fill))
-            .push(actions)
-            .push(op_cell(gear));
+        line = line.push(actions).push(op_cell(gear));
         if columns.close {
             line = line.push(space().width(CLOSE));
         }
@@ -469,7 +468,7 @@ fn class_gear<'a>(kind: TrackKind, spec: &RemuxSpec, state: &State) -> Element<'
                 state.processing() == Some(scope),
                 transformed,
             )),
-        format!("processing for every kept {kind} track"),
+        format!("Processing for every kept {kind} track"),
     )
 }
 
@@ -486,12 +485,19 @@ pub(super) fn add_button<'a>(
     widgets::hinted(add, tip)
 }
 
-/// `n`, or `k of n kept` once a selectable row is excluded
-pub(super) fn kept_count(kept: usize, selectable: usize, total: usize) -> String {
-    if selectable > 0 && kept < selectable {
-        format!("{kept} of {selectable} kept")
-    } else {
-        total.to_string()
+/// `n`, or `k of n kept` once a selectable row is excluded. It is `k of n`
+/// in a table that gives its group rows short labels
+pub(super) fn kept_count(
+    kept: usize,
+    selectable: usize,
+    total: usize,
+    columns: OptionalColumns,
+) -> String {
+    let excluded = selectable > 0 && kept < selectable;
+    match (excluded, columns.short_labels) {
+        (false, _) => total.to_string(),
+        (true, true) => format!("{kept} of {selectable}"),
+        (true, false) => format!("{kept} of {selectable} kept"),
     }
 }
 
@@ -499,22 +505,30 @@ pub(super) fn section_heading<'a>(
     name: &str,
     count: String,
     section: Section,
-) -> text::Text<'a, Theme> {
-    text(format!("{} · {count}", name.to_uppercase()))
-        .size(theme::text::SMALL)
-        .font(theme::font::UI_SEMIBOLD)
-        .wrapping(Wrapping::None)
-        .style(theme::text::section(section))
+) -> Element<'a, Message> {
+    widgets::cut_text(
+        format!("{} · {count}", name.to_uppercase()),
+        theme::font::UI_SEMIBOLD,
+        theme::text::SMALL,
+        theme::text::section(section),
+    )
 }
 
 /// The header's keep-all and exclude-all buttons
 pub(super) fn all_or_none<'a>(
     keep_all: Option<Message>,
     exclude_all: Option<Message>,
+    columns: OptionalColumns,
 ) -> Row<'a, Message, Theme> {
     row![
-        header_action("keep all", keep_all),
-        header_action("exclude all", exclude_all)
+        group_button("Keep all", "Keep", "Keep all", keep_all, columns),
+        group_button(
+            "Exclude all",
+            "Exclude",
+            "Exclude all",
+            exclude_all,
+            columns
+        ),
     ]
     .spacing(6)
 }
@@ -525,11 +539,18 @@ pub(super) fn extract_pair<'a>(
     shown: bool,
     all: Option<Message>,
     none: Option<Message>,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
     if shown {
         actions
-            .push(header_action("extract none", none))
-            .push(header_action("extract all", all))
+            .push(header_action("Extract none", none))
+            .push(group_button(
+                "Extract all",
+                "Extract",
+                "Extract all",
+                all,
+                columns,
+            ))
             .into()
     } else {
         actions.into()
@@ -537,14 +558,26 @@ pub(super) fn extract_pair<'a>(
 }
 
 /// A text button of a group row. It takes no press without a `message`
-pub(super) fn header_action<'a>(
-    label: &'static str,
-    message: Option<Message>,
-) -> Element<'a, Message> {
+fn header_action<'a>(label: &'static str, message: Option<Message>) -> Button<'a, Message, Theme> {
     widgets::small_button(label)
         .on_press_maybe(message)
         .style(theme::button::secondary)
-        .into()
+}
+
+/// A [`header_action`] that reads `short` in a table without the room for
+/// `label`, where a hint says `whole`
+pub(super) fn group_button<'a>(
+    label: &'static str,
+    short: &'static str,
+    whole: &'static str,
+    message: Option<Message>,
+    columns: OptionalColumns,
+) -> Element<'a, Message> {
+    if columns.short_labels {
+        widgets::hinted(header_action(short, message), whole)
+    } else {
+        header_action(label, message).into()
+    }
 }
 
 /// A strip under the section's row for a pick that is not a source

@@ -6,11 +6,15 @@ use iced::{Event, Fill, Length, Point, Rectangle, Renderer, Shrink, Size, Vector
 use crate::theme::{Element, Theme};
 
 const SPACING: f32 = 7.0;
+/// The room the first item keeps from the items that can be left out. A
+/// first item that is narrower keeps its own width
+const FIRST_LEAST: f32 = 80.0;
 
 /// A row filling its cell where the first item gives way to the rest
 pub fn lead<'a, Message: 'a>(first: impl Into<Element<'a, Message>>) -> Lead<'a, Message> {
     Lead {
         children: vec![first.into()],
+        spare: 0,
     }
 }
 
@@ -23,6 +27,8 @@ pub fn lead_width(widths: impl IntoIterator<Item = f32>) -> f32 {
 
 pub struct Lead<'a, Message> {
     children: Vec<Element<'a, Message>>,
+    /// How many of the last children are left out where they do not fit
+    spare: usize,
 }
 
 impl<'a, Message> Lead<'a, Message> {
@@ -34,6 +40,22 @@ impl<'a, Message> Lead<'a, Message> {
     pub fn extend(self, items: impl IntoIterator<Item = Element<'a, Message>>) -> Self {
         items.into_iter().fold(self, Self::push)
     }
+
+    /// Ends the row with `items`, as many of them as fit whole beside the
+    /// first item. From the first that does not fit, they are left out
+    pub fn spare(mut self, items: impl IntoIterator<Item = Element<'a, Message>>) -> Self {
+        let before = self.children.len();
+        self.children.extend(items);
+        self.spare = self.children.len() - before;
+
+        self
+    }
+}
+
+/// Whether the item laid out at `layout` shows. An item that is left out
+/// has no size and none of its children's layouts, so it is given nothing
+fn shows(layout: &Layout<'_>) -> bool {
+    layout.bounds().size() != Size::ZERO
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
@@ -59,13 +81,31 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let max = limits.max();
+        let whole = layout::Limits::new(Size::ZERO, max);
+        let count = self.children.len();
+        let spare_from = count - self.spare;
+        let mut children = self.children.iter_mut().zip(&mut tree.children);
+        let first_keeps = match children.next() {
+            Some((first, tree)) if self.spare > 0 => {
+                let first = first.as_widget_mut().layout(tree, renderer, &whole);
+                first.size().width.min(FIRST_LEAST)
+            }
+            _ => 0.0,
+        };
+
         let mut used = 0.0;
-        let mut rest = Vec::with_capacity(self.children.len());
-        for (child, tree) in self.children.iter_mut().zip(&mut tree.children).skip(1) {
-            let limits = layout::Limits::new(Size::ZERO, max);
-            let node = child.as_widget_mut().layout(tree, renderer, &limits);
-            used += node.size().width + SPACING;
-            rest.push(node);
+        let mut left_out = false;
+        let mut rest = Vec::with_capacity(count);
+        for (place, (child, tree)) in (1..).zip(children) {
+            let node = child.as_widget_mut().layout(tree, renderer, &whole);
+            let width = node.size().width + SPACING;
+            left_out |= place >= spare_from && first_keeps + used + width > max.width;
+            if left_out {
+                rest.push(layout::Node::new(Size::ZERO));
+            } else {
+                used += width;
+                rest.push(node);
+            }
         }
         let left = layout::Limits::new(
             Size::ZERO,
@@ -86,7 +126,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
             .map(|node| {
                 let size = node.size();
                 let node = node.move_to(Point::new(x, (height - size.height) / 2.0));
-                x += size.width + SPACING;
+                if size != Size::ZERO {
+                    x += size.width + SPACING;
+                }
                 node
             })
             .collect();
@@ -107,6 +149,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
                 .iter_mut()
                 .zip(&mut tree.children)
                 .zip(layout.children())
+                .filter(|(_, layout)| shows(layout))
             {
                 child
                     .as_widget_mut()
@@ -131,6 +174,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
             .iter_mut()
             .zip(&mut tree.children)
             .zip(layout.children())
+            .filter(|(_, layout)| shows(layout))
         {
             child.as_widget_mut().update(
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
@@ -150,6 +194,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
             .iter()
             .zip(&tree.children)
             .zip(layout.children())
+            .filter(|(_, layout)| shows(layout))
             .map(|((child, tree), layout)| {
                 child
                     .as_widget()
@@ -208,19 +253,95 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        overlay::from_children(
-            &mut self.children,
-            tree,
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        let overlays: Vec<_> = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .filter(|(_, layout)| shows(layout))
+            .filter_map(|((child, tree), layout)| {
+                child
+                    .as_widget_mut()
+                    .overlay(tree, layout, renderer, viewport, translation)
+            })
+            .collect();
+
+        (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
     }
 }
 
 impl<'a, Message: 'a> From<Lead<'a, Message>> for Element<'a, Message> {
     fn from(lead: Lead<'a, Message>) -> Self {
         Element::new(lead)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::widget::{container, space};
+    use iced::{Font, Pixels};
+
+    use super::*;
+
+    /// An item 20 high that is `width` wide where it has the room
+    fn item(width: f32) -> Element<'static, ()> {
+        container(space())
+            .max_width(width)
+            .width(Fill)
+            .height(20)
+            .into()
+    }
+
+    /// How wide each item of `lead` is laid out in a cell `width` wide
+    fn widths(mut lead: Lead<'static, ()>, width: f32) -> Vec<f32> {
+        let renderer =
+            Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::default(), Pixels(14.0)));
+        let element: &mut dyn Widget<(), Theme, Renderer> = &mut lead;
+        let mut tree = Tree::new(&*element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(width, 40.0));
+        let node = element.layout(&mut tree, &renderer, &limits);
+
+        node.children()
+            .iter()
+            .map(|node| node.size().width)
+            .collect()
+    }
+
+    #[test]
+    fn the_first_item_gives_way_to_an_item_that_always_shows() {
+        let row = || lead(item(200.0)).push(item(50.0));
+
+        assert_eq!(widths(row(), 300.0), [200.0, 50.0]);
+        assert_eq!(widths(row(), 100.0), [100.0 - 50.0 - SPACING, 50.0]);
+    }
+
+    #[test]
+    fn a_spare_item_is_left_out_before_the_first_item_is_squeezed_away() {
+        let row = || {
+            lead(item(200.0))
+                .push(item(16.0))
+                .spare([item(60.0), item(40.0)])
+        };
+
+        assert_eq!(widths(row(), 400.0), [200.0, 16.0, 60.0, 40.0]);
+        // the first item keeps `FIRST_LEAST` from both of them
+        let [first, pencil, chip, last] = widths(row(), 180.0)[..] else {
+            unreachable!()
+        };
+        assert!(first >= FIRST_LEAST);
+        assert_eq!((pencil, chip, last), (16.0, 60.0, 0.0));
+        // nothing after the first that does not fit shows, though it would
+        let [first, pencil, chip, last] = widths(row(), 150.0)[..] else {
+            unreachable!()
+        };
+        assert!(first >= FIRST_LEAST);
+        assert_eq!((pencil, chip, last), (16.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_first_item_narrower_than_its_least_leaves_the_rest_to_the_spare_items() {
+        let row = lead(item(30.0)).spare([item(60.0)]);
+
+        assert_eq!(widths(row, 30.0 + SPACING + 60.0), [30.0, 60.0]);
     }
 }

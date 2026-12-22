@@ -20,7 +20,7 @@ impl Catalog for Theme {
 /// parameters
 pub fn field(theme: &Theme, status: Status) -> Style {
     let border_color = match status {
-        Status::Active => theme.border,
+        Status::Active => theme.outline,
         Status::Hovered => theme.text_dim,
         Status::Focused { .. } => theme.accent,
         Status::Disabled => theme.border_subtle,

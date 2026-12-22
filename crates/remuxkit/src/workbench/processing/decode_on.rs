@@ -63,7 +63,7 @@ pub(super) fn decode_on_picker<'a>(
 
     super::labelled_above(
         "Decode on",
-        "used when encoding, baking or measuring HDR10+",
+        "Used when encoding, baking or measuring HDR10+",
         control,
     )
 }

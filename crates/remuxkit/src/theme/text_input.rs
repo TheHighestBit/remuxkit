@@ -18,7 +18,7 @@ impl Catalog for Theme {
 /// A bordered field on the pane: the language picker, a name being typed
 pub fn field(theme: &Theme, status: Status) -> Style {
     let border_color = match status {
-        Status::Active => theme.border,
+        Status::Active => theme.outline,
         Status::Hovered => theme.text_dim,
         Status::Focused { .. } => theme.accent,
         Status::Disabled => theme.border_subtle,
@@ -72,8 +72,8 @@ pub fn title(empty: bool) -> impl Fn(&Theme, Status) -> Style {
         let (background, border_color) = match status {
             Status::Focused { .. } => (theme.surface, theme.accent),
             Status::Disabled => (theme.bg_rail, theme.border_subtle),
-            _ if empty => (theme.bg_rail, theme.border_subtle),
-            _ => (theme.surface, theme.border),
+            _ if empty => (theme.bg_rail, theme.border),
+            _ => (theme.surface, theme.outline),
         };
 
         Style {

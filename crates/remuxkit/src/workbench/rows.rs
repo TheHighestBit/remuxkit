@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use iced::widget::text::{LineHeight, Wrapping};
+use iced::widget::text::LineHeight;
 use iced::widget::{
     Id, button, column, combo_box, container, mouse_area, row, space, text, text_input,
 };
@@ -92,6 +92,9 @@ const ROW_FIXED: f32 = HANDLE
 /// Below this workbench width, FORMAT and SIZE are dropped whole. It is
 /// every other column of a full row, with its gaps, and NAME's least
 const COMPACT_BELOW: f32 = ROW_FIXED + CLOSE + GAP + FORMAT_LEAST + NAME_MIN;
+/// Below this workbench width, the group rows' buttons take their short
+/// labels. The long ones of CHAPTERS fit beside its heading from here
+const SHORT_LABELS_BELOW: f32 = 820.0;
 /// Around the pencil and the ↺ in a row's NAME
 const NAME_GLYPH_PADDING: [u16; 2] = [1, 2];
 /// Around a chip in a row's NAME
@@ -103,6 +106,8 @@ pub(super) const NAME_CHIP_PADDING: [u16; 2] = [1, 6];
 pub(super) struct OptionalColumns {
     /// FORMAT and SIZE are dropped in a narrow pane
     pub(super) compact: bool,
+    /// The group rows' buttons have no room for their long labels
+    pub(super) short_labels: bool,
     /// A row can be taken away, so every row keeps the slot of its ×
     pub(super) close: bool,
     pub(super) format: f32,
@@ -131,6 +136,7 @@ impl OptionalColumns {
 
         OptionalColumns {
             compact: is_compact(pane),
+            short_labels: pane < SHORT_LABELS_BELOW,
             close,
             format,
         }
@@ -441,8 +447,11 @@ pub(super) fn track_row<'a>(
             lead(name_text(title.as_deref(), kept))
                 .extend(pencil)
                 .extend(undo)
-                .extend(chips.into_iter().map(|c| chip(c, NAME_CHIP_PADDING)))
-                .extend(size.map(Into::into))
+                .spare(
+                    (chips.into_iter())
+                        .map(|c| chip(c, NAME_CHIP_PADDING))
+                        .chain(size.map(Into::into)),
+                )
                 .into()
         }
     };
@@ -452,7 +461,7 @@ pub(super) fn track_row<'a>(
             widgets::glyph_button(theme::icon::INFO)
                 .padding(0)
                 .on_press(Message::Details(id)),
-            "details",
+            "Details",
         ),
         None => space().into(),
     };
@@ -558,7 +567,7 @@ pub(super) fn track_row<'a>(
                     state.processing() == Some(scope),
                     transformed,
                 )),
-            "processing",
+            "Processing",
         )
     });
     line = line.push(op_cell(gear));
@@ -662,8 +671,9 @@ pub(super) fn table_row<'a>(
     .into()
 }
 
-/// Styles the text according to whether the row is kept or not
-pub(super) fn name_text<'a>(title: Option<&str>, kept: bool) -> text::Text<'a, Theme> {
+/// The name in the row's ink, by whether the row is kept or not. A name
+/// longer than its cell ends in an ellipsis, and shows whole on hover
+pub(super) fn name_text<'a>(title: Option<&str>, kept: bool) -> Element<'a, Message> {
     let (label, font) = name_face(title, kept);
     let ink: fn(&Theme) -> Color = match (title, kept) {
         (Some(_), true) => |t| t.text,
@@ -671,11 +681,12 @@ pub(super) fn name_text<'a>(title: Option<&str>, kept: bool) -> text::Text<'a, T
         (_, false) => |t| t.text_faint,
     };
 
-    text(label.to_owned())
-        .size(theme::text::BODY)
-        .font(font)
-        .wrapping(Wrapping::None)
-        .style(theme::text::color(ink))
+    widgets::cut_text(
+        label.to_owned(),
+        font,
+        theme::text::BODY,
+        theme::text::color(ink),
+    )
 }
 
 /// What a name shows, and in which font
@@ -800,7 +811,7 @@ pub(super) fn extract_pill<'a>(
     set: bool,
     message: Message,
 ) -> Element<'a, Message> {
-    widgets::small_button("extract")
+    widgets::small_button("Extract")
         .on_press(message)
         .style(theme::button::extract(section, set))
         .into()
@@ -844,13 +855,13 @@ fn flag_pill<'a>(id: TrackRef, flag: TrackFlag, set: bool) -> Element<'a, Messag
 /// The flags as the pills say them
 fn flag_label(flag: TrackFlag) -> &'static str {
     match flag {
-        TrackFlag::Default => "default",
-        TrackFlag::Forced => "forced",
+        TrackFlag::Default => "Default",
+        TrackFlag::Forced => "Forced",
         TrackFlag::HearingImpaired => "SDH",
-        TrackFlag::VisualImpaired => "visual impaired",
-        TrackFlag::Commentary => "commentary",
-        TrackFlag::Original => "original",
-        TrackFlag::TextDescriptions => "text descriptions",
+        TrackFlag::VisualImpaired => "Visual impaired",
+        TrackFlag::Commentary => "Commentary",
+        TrackFlag::Original => "Original",
+        TrackFlag::TextDescriptions => "Text descriptions",
     }
 }
 

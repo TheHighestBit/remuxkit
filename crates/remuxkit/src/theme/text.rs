@@ -11,9 +11,9 @@ use super::{Section, Theme};
 pub const TITLE: f32 = 20.0;
 /// A pane's headline, like the job result
 pub const HEADING: f32 = 16.0;
-/// Track names, buttons
+/// Track names, a pane's full-width buttons
 pub const BODY: f32 = 14.0;
-/// Section headings, the changes list, captions
+/// Section headings, small buttons, the changes list, captions
 pub const SMALL: f32 = 12.5;
 /// Column labels: uppercase, `text_dim`
 pub const MICRO: f32 = 11.0;

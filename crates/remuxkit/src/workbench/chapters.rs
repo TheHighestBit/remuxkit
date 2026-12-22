@@ -16,7 +16,7 @@ use super::rows::{
     CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, STRIP_PADDING,
     extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text, row_strip,
 };
-use super::tracks::{add_button, group_row, header_action, section_heading};
+use super::tracks::{add_button, group_button, group_row, section_heading};
 use super::{CursorRow, Message, RowField, State};
 use crate::files;
 use crate::theme::{self, Element, Section};
@@ -76,7 +76,7 @@ pub(super) fn chapters_section<'a>(
         ListedChapters::None => return group(0, None, Vec::new()),
         ListedChapters::Counted { editions, chapters } => {
             let in_editions = chapters_in_editions(chapters, editions);
-            let hint = format!("can only be kept or removed as a whole ({in_editions})");
+            let hint = format!("Can only be kept or removed as a whole ({in_editions})");
             let label = Chip::new("unsupported format", |t| t.warning).tip(Some(hint));
             let label = chip(label, NAME_CHIP_PADDING);
 
@@ -95,7 +95,7 @@ pub(super) fn chapters_section<'a>(
         let name = name_text(Some(name.as_str()).filter(|name| !name.is_empty()), true);
         let strips = warning_strips(warnings, place + 1);
 
-        chapter_row(place + 1, time, name.into(), None, None, strips)
+        chapter_row(place + 1, time, name, None, None, strips)
     });
 
     column([group].into_iter().chain(rows)).into()
@@ -118,7 +118,7 @@ fn section_top<'a>(
     let import = add_button(
         Section::Chapters,
         Message::ImportChapters,
-        "import a chapter file",
+        "Import a chapter file",
     );
     let after_heading = row![import].extend(label).spacing(8).align_y(Center);
 
@@ -176,28 +176,11 @@ fn refused_file<'a>(path: &Path, reason: &str) -> Element<'a, Message> {
     column![strip, widgets::hairline(|t| t.border_subtle)].into()
 }
 
-/// A button of the section's row. The row of a table without FORMAT and
-/// SIZE has no room for `label`. There the button reads `short`, and a
-/// hint says `whole`
-fn section_button<'a>(
-    label: &'static str,
-    short: &'static str,
-    whole: &'static str,
-    message: Option<Message>,
-    columns: OptionalColumns,
-) -> Element<'a, Message> {
-    if columns.compact {
-        widgets::hinted(header_action(short, message), whole)
-    } else {
-        header_action(label, message)
-    }
-}
-
 fn remove_all_button<'a>(columns: OptionalColumns) -> Element<'a, Message> {
-    section_button(
-        "remove all",
-        "remove",
-        "remove all chapters",
+    group_button(
+        "Remove all",
+        "Remove",
+        "Remove all chapters",
         Some(Message::RemoveAllChapters),
         columns,
     )
@@ -212,10 +195,10 @@ fn list_buttons<'a>(
     empty: bool,
     columns: OptionalColumns,
 ) -> Vec<Element<'a, Message>> {
-    let new = section_button(
-        "new chapter",
-        "new",
-        "new chapter",
+    let new = group_button(
+        "New chapter",
+        "New",
+        "New chapter",
         Some(Message::AddChapter),
         columns,
     );
@@ -230,17 +213,17 @@ fn list_buttons<'a>(
     };
     let number = changes_names(ChapterPlan::number_names).then_some(Message::NumberChapterNames);
     let clear = changes_names(ChapterPlan::clear_names).then_some(Message::ClearChapterNames);
-    let number = section_button(
-        "number names",
-        "number",
-        "number chapter names",
+    let number = group_button(
+        "Number names",
+        "Number",
+        "Number chapter names",
         number,
         columns,
     );
-    let clear = section_button(
-        "clear names",
-        "clear",
-        "clear chapter names",
+    let clear = group_button(
+        "Clear names",
+        "Clear",
+        "Clear chapter names",
         clear,
         columns,
     );

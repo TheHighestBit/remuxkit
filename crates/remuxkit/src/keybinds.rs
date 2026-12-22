@@ -63,69 +63,69 @@ const COLUMNS: &[&[Group]] = &[&[TABLE, CHAPTERS], &[WINDOW, RAIL_AND_QUEUE, PAR
 const TABLE: Group = (
     "TABLE",
     &[
-        (&["↑", "↓"], "move"),
-        (&["home", "end"], "first or last row"),
-        (&["page ↑", "page ↓"], "ten rows"),
-        (&["alt ↑", "alt ↓"], "move the track"),
-        (&["space"], "keep or exclude a track"),
-        (&["D", "F", "S"], "default, forced, SDH"),
+        (&["↑", "↓"], "Move"),
+        (&["home", "end"], "First or last row"),
+        (&["page ↑", "page ↓"], "Ten rows"),
+        (&["alt ↑", "alt ↓"], "Move the track"),
+        (&["space"], "Keep or exclude a track"),
+        (&["D", "F", "S"], "Default, forced, SDH"),
         (
             &["V", "C", "O", "T"],
-            "visual impaired, commentary, original, text descriptions",
+            "Visual impaired, commentary, original, text descriptions",
         ),
-        (&["E"], "extract a track"),
-        (&["L"], "language"),
-        (&["A"], "add tracks or files"),
-        (&["delete"], "remove an added track or file"),
-        (&["enter"], "processing"),
-        (&["I"], "details"),
-        (&["F2"], "rename"),
+        (&["E"], "Extract a track"),
+        (&["L"], "Language"),
+        (&["A"], "Add tracks or files"),
+        (&["delete"], "Remove an added track or file"),
+        (&["enter"], "Processing"),
+        (&["I"], "Details"),
+        (&["F2"], "Rename"),
     ],
 );
 
 const CHAPTERS: Group = (
     "CHAPTERS",
     &[
-        (&["enter"], "time"),
-        (&["N"], "new chapter"),
-        (&["delete"], "remove a chapter"),
-        (&["M"], "number chapter names (group row)"),
-        (&["X"], "clear chapter names (group row)"),
+        (&["enter"], "Time"),
+        (&["N"], "New chapter"),
+        (&["delete"], "Remove a chapter"),
+        (&["M"], "Number chapter names (group row)"),
+        (&["X"], "Clear chapter names (group row)"),
     ],
 );
 
 const WINDOW: Group = (
     "WINDOW",
     &[
-        (&["tab"], "next control"),
-        (&["shift tab"], "previous control"),
-        (&["↑", "↓"], "move between controls"),
-        (&["←", "→"], "change a picker's choice"),
-        (&["enter", "space"], "press or open a picker"),
-        (&["esc"], "go back or hide the focus"),
-        (&[APPLY], "apply"),
-        (&[ADD_FILES], "add files"),
-        (&["ctrl tab", "ctrl page ↓"], "next file"),
-        (&["ctrl shift tab", "ctrl page ↑"], "previous file"),
+        (&["tab"], "Next control"),
+        (&["shift tab"], "Previous control"),
+        (&["↑", "↓"], "Move between controls"),
+        (&["←", "→"], "Change a picker's choice"),
+        (&["enter", "space"], "Press or open a picker"),
+        (&["esc"], "Go back or hide the focus"),
+        (&[APPLY], "Apply"),
+        (&[ADD_FILES], "Add files"),
+        (&["ctrl tab", "ctrl page ↓"], "Next file"),
+        (&["ctrl shift tab", "ctrl page ↑"], "Previous file"),
     ],
 );
 
 const PARAMETERS: Group = (
     "PARAMETERS",
     &[
-        (&[SEARCH], "search"),
-        (&["↑", "↓"], "switch group"),
-        (&["home", "end"], "first or last group"),
+        (&[SEARCH], "Search"),
+        (&["↑", "↓"], "Switch group"),
+        (&["home", "end"], "First or last group"),
     ],
 );
 
 const RAIL_AND_QUEUE: Group = (
     "RAIL AND QUEUE",
     &[
-        (&["↑", "↓"], "switch file"),
-        (&["home", "end"], "first or last file"),
-        (&["delete"], "close a file"),
-        (&["alt ↑", "alt ↓"], "move a queued file"),
+        (&["↑", "↓"], "Switch file"),
+        (&["home", "end"], "First or last file"),
+        (&["delete"], "Close a file"),
+        (&["alt ↑", "alt ↓"], "Move a queued file"),
     ],
 );
 
@@ -145,7 +145,7 @@ pub fn scroll<T: Send + 'static>(key: TextKey) -> Task<T> {
 
 /// The page, in the workbench's place. Its × sends `close`
 pub fn view<'a, Message: Clone + 'a>(focus: &Focus, close: Message) -> Element<'a, Message> {
-    let close = widgets::close().on_press(close).padding([1, 3]);
+    let close = widgets::close().on_press(close);
     let title = row![
         container(widgets::pane_title("Keybinds".to_owned()))
             .padding(TITLE_PADDING)
