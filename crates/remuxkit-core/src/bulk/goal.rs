@@ -3,12 +3,15 @@ use std::borrow::Cow;
 use super::reasons::{Blocker, Refused, WhyNot, WhyNothing};
 use crate::ops::probe_as_the_job_reads;
 use crate::plan::PlanContext;
-use crate::probe::{ContainerInfo, DvProfile, VideoTrack};
+use crate::probe::{ContainerInfo, DvProfile, Enhancement, RpuInfo, VideoTrack};
 use crate::spec::{
     Destination, DolbyVision, DvTarget, Intents, PeakSource, RemuxSpec, RpuSource, SpecError,
     TrackRef, TrackTransform, VideoIntents, carries_rpu, has_dolby_vision, has_hdr10plus,
     ipt_picture, is_hlg, is_pq, output_codec, rpus_without_record, starting_rpu, webm_rules_out,
+    written_stream_targets,
 };
+
+const P8_1: DvProfile = DvProfile::P8 { compat_id: 1 };
 
 /// What a bulk edit makes of the Dolby Vision in each of its files
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +78,10 @@ pub fn toward(
         DvTarget::Profile81 if !has_dolby_vision(video) => subject.made(goal),
         _ if !has_dolby_vision(video) => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
         DvTarget::Removed => subject.removed(),
+        _ if subject.has_a_record_alone() => subject.unmet(Refused::Conversion, Blocker::NoRpus),
         DvTarget::Profile81 => subject.converted_to_81(),
-        _ => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
+        DvTarget::Keep => subject.kept(),
+        target => subject.converted_where_offered(target),
     }
 }
 
@@ -152,63 +157,108 @@ impl Subject<'_> {
 
     fn converted_to_81(&self) -> DvOutcome {
         let video = self.video;
-        let first_frame_has_rpu = video.bitstream.as_ref().is_some_and(|b| b.dv_rpu);
-        if video.dovi.is_some() && video.rpu.is_none() && !first_frame_has_rpu {
-            return self.unmet(Refused::Conversion, Blocker::NoRpus);
-        }
         if let Some(profile) = ipt_picture(video) {
             return self.cannot_become(profile, DvTarget::Profile81);
         }
 
-        let files = &self.context.files;
-        let (rpu, profile) = starting_rpu(&DolbyVision::default(), video, files);
-        let is_81 = profile.map(DvProfile::said_by_rpus) == Some(DvProfile::P8 { compat_id: 1 });
-        if let Some(profile) = profile.filter(|_| is_81 && video.dovi.is_some()) {
-            let into_webm = self.job.keeps_in_webm(self.track);
-            return if webm_rules_out(DvTarget::Keep, video, self.set, into_webm) {
-                self.unmet(Refused::Keeping, Blocker::Webm)
-            } else if self.lost_in_the_encode() {
-                self.unmet(Refused::Keeping, Blocker::Encode)
-            } else {
-                DvOutcome::Nothing(WhyNothing::Already(profile))
-            };
-        }
-
+        let (rpu, profile) = self.own();
+        let is_81 = profile.map(DvProfile::said_by_rpus) == Some(P8_1);
+        let of_8_1 = rpu.is_some_and(|rpu| rpu.profile == 8) && is_pq(video);
         match profile {
+            Some(profile) if is_81 && video.dovi.is_some() => self.already(profile),
             Some(profile) if is_hlg(video) => self.cannot_become(profile, DvTarget::Profile81),
-            Some(profile)
-                if rpus_without_record(video)
-                    && is_pq(video)
-                    && rpu.is_some_and(|rpu| rpu.profile == 8) =>
-            {
-                self.recorded_as(profile)
-            }
+            Some(_) if rpus_without_record(video) && of_8_1 => self.kept(),
             // RPUs that no record names and that were not read may be P7
-            Some(DvProfile::P7) | None => {
-                let conversion = self.own_rpus(DvTarget::Profile81);
-
-                match self.blocker(&conversion) {
-                    None => DvOutcome::Set(conversion),
-                    Some(blocker) => self.unmet(Refused::Conversion, blocker),
-                }
-            }
+            Some(DvProfile::P7) | None => self.converted(DvTarget::Profile81),
             Some(profile) => self.cannot_become(profile, DvTarget::Profile81),
         }
     }
 
-    /// The RPUs of `profile` kept, so that the output gains the record the
-    /// file lacks. A player shows no Dolby Vision without one
-    fn recorded_as(&self, profile: DvProfile) -> DvOutcome {
+    /// Any other target goes to the tracks whose own RPUs offer it. A track
+    /// whose record says the target has it already
+    fn converted_where_offered(&self, target: DvTarget) -> DvOutcome {
+        let (rpu, profile) = self.own();
+        let (Some(rpu), Some(profile)) = (rpu, profile) else {
+            return self.converted(target);
+        };
+
+        let recorded = self.video.dovi.is_some();
+        let has_it = match target {
+            DvTarget::Mel => rpu.enhancement == Some(Enhancement::Mel),
+            DvTarget::Profile81Mapped => profile.said_by_rpus() == P8_1 && rpu.mapped,
+            _ => target.rpu_profile(profile) == Some(profile.said_by_rpus()),
+        };
+        // an encode writes one layer
+        let encode = self.set.and_then(|set| set.encode.as_ref());
+        if target == DvTarget::Mel && profile == DvProfile::P7 && encode.is_some() {
+            let refused = match has_it {
+                true => Refused::Keeping,
+                false => Refused::Conversion,
+            };
+            return self.unmet(refused, Blocker::EncodeOfTwoLayers);
+        }
+        if recorded && has_it {
+            return self.already(profile);
+        }
+
+        let codec = output_codec(self.video, encode);
+        let files = &self.context.files;
+        let offered = written_stream_targets(self.video, &RpuSource::Track, files, codec);
+        match offered.contains(&target) {
+            true => self.converted(target),
+            false => self.cannot_become(profile, target),
+        }
+    }
+
+    /// The track is what the goal asks for. It stays so unless the output
+    /// loses its RPUs
+    fn already(&self, profile: DvProfile) -> DvOutcome {
+        let into_webm = self.job.keeps_in_webm(self.track);
+
+        if webm_rules_out(DvTarget::Keep, self.video, self.set, into_webm) {
+            self.unmet(Refused::Keeping, Blocker::Webm)
+        } else if self.lost_in_the_encode() {
+            self.unmet(Refused::Keeping, Blocker::Encode)
+        } else {
+            DvOutcome::Nothing(WhyNothing::Already(profile))
+        }
+    }
+
+    fn converted(&self, target: DvTarget) -> DvOutcome {
+        let conversion = self.own_rpus(target);
+
+        match self.blocker(&conversion) {
+            None => DvOutcome::Set(conversion),
+            Some(blocker) => self.unmet(Refused::Conversion, blocker),
+        }
+    }
+
+    /// The track's own RPUs as they are. The output gains the record where
+    /// the file has none. A player shows no Dolby Vision without one
+    fn kept(&self) -> DvOutcome {
         let kept = self.own_rpus(DvTarget::Keep);
 
-        match self.blocker(&kept) {
-            None => DvOutcome::Set(kept),
-            // only a Matroska file gains a record
-            Some(Blocker::Other(SpecError::DolbyVisionChangesNothing { .. })) => {
-                DvOutcome::Nothing(WhyNothing::Already(profile))
+        match (self.blocker(&kept), self.own()) {
+            (None, _) => DvOutcome::Set(kept),
+            // the file has its record, or the output takes none
+            (Some(Blocker::Other(SpecError::DolbyVisionChangesNothing { .. })), (_, Some(own))) => {
+                DvOutcome::Nothing(WhyNothing::Already(own))
             }
-            Some(blocker) => self.unmet(Refused::Keeping, blocker),
+            (Some(blocker), _) => self.unmet(Refused::Keeping, blocker),
         }
+    }
+
+    /// Whether a record names Dolby Vision with no RPUs behind it
+    fn has_a_record_alone(&self) -> bool {
+        let video = self.video;
+        let first_frame_has_rpu = video.bitstream.as_ref().is_some_and(|b| b.dv_rpu);
+
+        video.dovi.is_some() && video.rpu.is_none() && !first_frame_has_rpu
+    }
+
+    /// The track's first RPU and its profile, where they are known
+    fn own(&self) -> (Option<RpuInfo>, Option<DvProfile>) {
+        starting_rpu(&DolbyVision::default(), self.video, &self.context.files)
     }
 
     /// The track's own RPUs made `target`, with the edits the track has. The
@@ -287,11 +337,8 @@ impl Subject<'_> {
     }
 
     fn unmet(&self, refused: Refused, blocker: Blocker) -> DvOutcome {
-        let files = &self.context.files;
-        let (_, profile) = starting_rpu(&DolbyVision::default(), self.video, files);
-
         DvOutcome::Unmet(WhyNot {
-            profile,
+            profile: self.own().1,
             refused,
             blocker,
         })

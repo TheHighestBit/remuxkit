@@ -92,6 +92,8 @@ pub enum Blocker {
     Mp4(Mp4Refusal),
     /// An encode does not carry the track's own RPUs
     Encode,
+    /// An encode writes one picture, so a MEL is lost in it
+    EncodeOfTwoLayers,
     /// A WebM file holds no Dolby Vision record
     Webm,
     ScalableAv1,
@@ -141,6 +143,7 @@ impl fmt::Display for Blocker {
             Blocker::FileFormat => f.write_str("not supported in this file format"),
             Blocker::Mp4(refusal) => refusal.fmt(f),
             Blocker::Encode => f.write_str("the encode leaves it out"),
+            Blocker::EncodeOfTwoLayers => f.write_str("an encode keeps no enhancement layer"),
             Blocker::Webm => f.write_str("a WebM file holds no Dolby Vision"),
             Blocker::ScalableAv1 => f.write_str("not supported in scalable AV1"),
             Blocker::BareAv1 => f.write_str("only IVF is supported of bare AV1 streams"),

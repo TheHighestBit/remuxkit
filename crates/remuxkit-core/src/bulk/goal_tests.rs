@@ -9,8 +9,9 @@ use crate::spec::{
     RemuxSpec, RpuSource, TrackRef, TrackTransform, VideoEncode, VideoIntents,
 };
 use crate::testing::{
-    as_av1_track, fixture, green_mile_in_av1, green_mile_in_p10_0, hdr10, matroska_info,
-    plan_context, svt_av1_encode, video, wide_pq_dolby_vision, x265_encode,
+    as_av1_track, brighter_fel, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0,
+    hdr10, matroska_info, mp4_bake_facts, mp4_carry_facts, mp4_cut_facts, plan_context,
+    read_as_mp4, svt_av1_encode, video, wide_pq_dolby_vision, x265_encode,
 };
 
 const VIDEO: TrackRef = TrackRef::input(0);
@@ -516,4 +517,166 @@ fn a_file_with_dolby_vision_takes_its_own_rpus_whatever_is_switched_on() {
         set_to(DvTarget::Profile81)
     );
     assert_eq!(said(remuxed(EVERYWHERE, &p8_1())), "already P8.1");
+}
+
+#[test]
+fn another_target_goes_to_the_tracks_whose_own_rpus_offer_it() {
+    let (fel, mel) = (p7(Some(Enhancement::Fel)), p7(Some(Enhancement::Mel)));
+    let hlg = |probe| {
+        edited(probe, |video| {
+            video.color.transfer = Some("arib-std-b67".to_owned());
+        })
+    };
+
+    for (target, probe) in [
+        (DvTarget::Mel, &fel),
+        (DvTarget::Profile81Mapped, &fel),
+        (DvTarget::Profile81Mapped, &mel),
+        (DvTarget::Profile84, &hlg(p7(None))),
+    ] {
+        assert_eq!(remuxed(DvGoal::of(target), probe), set_to(target));
+    }
+}
+
+#[test]
+fn another_target_leaves_the_tracks_that_have_it_or_cannot_take_it() {
+    let mapped = edited(p8_1(), |video| {
+        video.rpu.as_mut().expect("an RPU").mapped = true;
+    });
+    let p8_4 = edited(recorded(DvProfile::P8 { compat_id: 4 }, 8, None), |video| {
+        video.color.transfer = Some("arib-std-b67".to_owned());
+    });
+    let mel = p7(Some(Enhancement::Mel));
+    let (to_mapped, to_84) = (DvTarget::Profile81Mapped, DvTarget::Profile84);
+
+    for (target, probe, why) in [
+        (DvTarget::Mel, &mel, "already P7"),
+        (to_mapped, &mapped, "already P8.1"),
+        (to_84, &p8_4, "already P8.4"),
+        (DvTarget::Keep, &mel, "already P7"),
+        (DvTarget::Mel, &p8_1(), "P8.1 cannot become P7 MEL"),
+        (to_mapped, &p8_1(), "P8.1 cannot become P8.1 mapped"),
+        (to_84, &mel, "P7 cannot become P8.4"),
+        (DvTarget::Mel, &mastered(Some(1)), "no Dolby Vision"),
+    ] {
+        assert_eq!(said(remuxed(DvGoal::of(target), probe)), why, "{target:?}");
+    }
+}
+
+#[test]
+fn an_encode_is_warned_to_leave_the_enhancement_layer_out() {
+    let mel = DvGoal::of(DvTarget::Mel);
+
+    for (layer, said_of_it) in [
+        (Enhancement::Mel, "P7 not kept"),
+        (Enhancement::Fel, "P7 not converted"),
+    ] {
+        let outcome = encoded(mel, &p7(Some(layer)), "out.mkv", x265_encode());
+
+        let why = "an encode keeps no enhancement layer";
+        assert_eq!(said(outcome), format!("warns: {said_of_it}: {why}"));
+    }
+}
+
+/// A set that validation refuses would hold back every other edit of its
+/// file. So no goal makes one, whatever the file, the encode and the output
+#[test]
+fn a_set_adds_no_error_to_the_plan_of_its_file() {
+    let layered = [Some(Enhancement::Fel), Some(Enhancement::Mel), None];
+    let mut probes: Vec<MediaInfo> = layered.map(p7).to_vec();
+    probes.extend([
+        p8_1(),
+        recorded(DvProfile::P5, 5, None),
+        recorded(DvProfile::P8 { compat_id: 4 }, 8, None),
+        recorded(DvProfile::P8 { compat_id: 2 }, 8, None),
+        matroska_info(vec![video(0)]),
+        matroska_info(vec![brighter_fel(0)]),
+        green_mile_in_av1(),
+        green_mile_in_p10_0(),
+        green_mile_in_ivf(),
+        mastered(Some(1)),
+        mastered(Some(0)),
+        mastered(None),
+        fixture("transformers"),
+        fixture("pianist"),
+        fixture("fireflies"),
+    ]);
+    // each of them again with another transfer, without its record, with a
+    // record alone, as a scalable stream, compressed, in TS and in MP4
+    let changes: [fn(&mut VideoTrack); 6] = [
+        |video| video.color.transfer = Some("arib-std-b67".to_owned()),
+        |video| video.color.transfer = Some("bt709".to_owned()),
+        |video| {
+            let number = video.rpu.map_or(8, |rpu| rpu.profile);
+            video.dovi = None;
+            if video.hdr.dolby_vision_profile().is_some() && number == 8 {
+                video.hdr = HdrFormat::DolbyVision(DvProfile::Other(number));
+            }
+        },
+        |video| video.rpu = None,
+        |video| video.av1_scalable = true,
+        |video| video.common.content_encoding_algorithms = Some("0".to_owned()),
+    ];
+    for probe in probes.clone() {
+        probes.extend(changes.map(|change| edited(probe.clone(), change)));
+        probes.push(in_ts(probe.clone()));
+        for facts in [mp4_cut_facts(), mp4_carry_facts(), mp4_bake_facts()] {
+            let mut mp4 = edited(probe.clone(), |video| video.common.mp4 = Some(facts));
+            read_as_mp4(&mut mp4);
+            probes.push(mp4);
+        }
+    }
+
+    let encodes = [None, Some(x265_encode()), Some(svt_av1_encode())];
+    let edits = DolbyVision {
+        active_area: Some(ActiveArea::Crop),
+        cm_version: Some(CmVersion::V29),
+        ..DolbyVision::default()
+    };
+    let mut sets = 0;
+    for (probe, encode) in (probes.iter()).flat_map(|probe| encodes.iter().map(move |e| (probe, e)))
+    {
+        let context = plan_context(probe);
+        for (output, own) in [
+            ("out.mkv", None),
+            ("out.mkv", Some(&edits)),
+            ("out.webm", None),
+        ] {
+            let without = VideoIntents {
+                encode: encode.clone(),
+                ..VideoIntents::default()
+            };
+            let errors = |set: VideoIntents| {
+                (job(probe, output, set).validate(&context).err()).unwrap_or_default()
+            };
+            let before = errors(without.clone());
+            let spec = job(
+                probe,
+                output,
+                VideoIntents {
+                    dolby_vision: own.cloned(),
+                    ..without.clone()
+                },
+            );
+            for target in DvTarget::ALL {
+                let goal = DvGoal {
+                    target,
+                    ..EVERYWHERE
+                };
+                let DvOutcome::Set(set) = toward(&goal, VIDEO, &spec, &context) else {
+                    continue;
+                };
+                sets += 1;
+
+                let with = VideoIntents {
+                    dolby_vision: Some(set.clone()),
+                    ..without.clone()
+                };
+                let mut added = errors(with);
+                added.retain(|error| !before.contains(error));
+                assert_eq!(added, vec![], "{set:?} of {:?}", probe.tracks[0]);
+            }
+        }
+    }
+    assert!(sets > 500, "only {sets} sets were made");
 }
