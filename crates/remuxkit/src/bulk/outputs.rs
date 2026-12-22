@@ -73,7 +73,7 @@ fn named(files: &[&FileEntry]) -> String {
 
 /// What most outputs hold, and what the others hold in place of it. The
 /// outputs of a season should be alike, so this shows an episode that is
-/// not. Empty where fewer than half are alike, as in a folder of films
+/// not. Empty where fewer than a third are alike, as in a folder of films
 fn come_out<'a>(files: &[&FileEntry]) -> Option<Element<'a, Message>> {
     let read = sessions(files);
     let shapes: Vec<_> = (read.iter())
@@ -81,7 +81,7 @@ fn come_out<'a>(files: &[&FileEntry]) -> Option<Element<'a, Message>> {
         .collect();
     let groups = compare_shapes(&shapes);
     let (most, others) = groups.split_first()?;
-    if read.len() < 2 || most.files.len() * 2 < read.len() {
+    if read.len() < 2 || most.files.len() * 3 < read.len() {
         return None;
     }
 
