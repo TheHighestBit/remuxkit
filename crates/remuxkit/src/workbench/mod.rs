@@ -409,6 +409,9 @@ pub enum Message {
     PickEncodeOn(TrackRef, EncodeOnPick, Option<u8>),
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
+    /// What was typed into the field of a value that many tracks do not
+    /// share is no value. Nothing changes
+    NotTaken,
     /// What the keys or the pointer did in the field of a video encode's
     /// line of parameters
     EncoderLine(TrackRef, text_editor::Action),

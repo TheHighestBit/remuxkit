@@ -5,7 +5,7 @@ use remuxkit_core::spec::{
     kbps_label,
 };
 
-use super::{MIXED, alike};
+use super::{MIXED, alike, offered_to_all};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets;
@@ -214,17 +214,6 @@ fn summary(tracks: &[Encoded<'_>]) -> String {
         .map(|(source, encode)| encode.map(|encode| becomes(source, encode)));
 
     format!("{was} → {}", shown(alike(becomes).flatten()))
-}
-
-/// The entries of `offered`, a list for each track, that every list has
-fn offered_to_all<T: PartialEq>(offered: impl IntoIterator<Item = Vec<T>>) -> Vec<T> {
-    let mut lists = offered.into_iter();
-    let mut entries = lists.next().unwrap_or_default();
-    for list in lists {
-        entries.retain(|entry| list.contains(entry));
-    }
-
-    entries
 }
 
 const SWITCH: Id = Id::new("processing.audio_encode");

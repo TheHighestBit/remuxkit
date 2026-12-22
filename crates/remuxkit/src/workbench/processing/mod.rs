@@ -220,6 +220,8 @@ pub(super) fn edited<'p>(
     let codec_before = output_codec(probed, encode_before.as_ref());
 
     match edit {
+        // one of many tracks that are switched on together may be on
+        VideoEdit::Encode(true) if video.encode.is_some() => {}
         VideoEdit::Encode(on) => {
             video.encode = on.then(|| video_encode::starting_encode(starts_on));
         }
@@ -272,7 +274,10 @@ pub(super) fn edited<'p>(
         VideoEdit::Crop(crop) => with_encode(&mut video, |encode| {
             video_encode::set_crop(encode, crop, probed);
         }),
-        VideoEdit::Scale(scale) => with_encode(&mut video, |encode| encode.scale = scale),
+        VideoEdit::Scale(scale) => with_encode(&mut video, |encode| match scale {
+            Some(fit) => video_encode::set_scale(encode, fit, probed),
+            None => encode.scale = None,
+        }),
         VideoEdit::ScaleWidth(width) => with_encode(&mut video, |encode| {
             let fit = ScaleToFit {
                 width: width.into(),
@@ -1151,6 +1156,17 @@ fn alike<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
     values.all(|v| v == first).then_some(first)
 }
 
+/// The entries of `offered`, a list for each track, that every list has
+fn offered_to_all<T: PartialEq>(offered: impl IntoIterator<Item = Vec<T>>) -> Vec<T> {
+    let mut lists = offered.into_iter();
+    let mut entries = lists.next().unwrap_or_default();
+    for list in lists {
+        entries.retain(|entry| list.contains(entry));
+    }
+
+    entries
+}
+
 /// What a control shows for tracks that do not have the same value
 const MIXED: &str = "mixed";
 
@@ -1194,15 +1210,20 @@ fn fact<'a>(s: String) -> Element<'a, Message> {
 /// A field for a number. An empty field is 0, and 0 shows as an empty
 /// field over a dim `0`. A cleared field then stays empty, and the next
 /// digit typed is the number's first. A value that does not parse leaves
-/// the field as it was
-fn number_input<'a>(value: u16, on: impl Fn(u16) -> Message + 'a) -> TextInput<'a, Message, Theme> {
-    let shown = match value {
-        0 => String::new(),
-        value => value.to_string(),
+/// the field as it was. `value` is `None` for tracks whose values differ
+fn number_input<'a>(
+    value: Option<u16>,
+    on: impl Fn(u16) -> Message + 'a,
+) -> TextInput<'a, Message, Theme> {
+    let (shown, under) = match value {
+        Some(0) => (String::new(), "0"),
+        Some(value) => (value.to_string(), "0"),
+        None => (String::new(), MIXED),
     };
+    let typed = move |s: String| typed_number(&s).or(value).map_or(Message::NotTaken, &on);
 
-    text_input("0", &shown)
-        .on_input(move |s| on(typed_number(&s).unwrap_or(value)))
+    text_input(under, &shown)
+        .on_input(typed)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
         .padding([4, 6])
@@ -1228,7 +1249,7 @@ fn number<'a>(
     let label = widgets::hinted(label, hint);
     row![
         label,
-        focus.field(FocusArea::Right, id, number_input(value, on))
+        focus.field(FocusArea::Right, id, number_input(Some(value), on))
     ]
     .spacing(4)
     .align_y(Center)
@@ -1402,7 +1423,8 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             let (_, probed) = probed(track)?;
             let detection = crop_detections.get(&track);
             let encode = intents.and_then(Intents::video_encode);
-            let device = encode.and_then(|encode| picked_device(encode_on, encode.encoder));
+            let device =
+                (encode.as_ref()).and_then(|encode| picked_device(encode_on, encode.encoder));
             let expert = line.map(|field| video_encode::ExpertFacts {
                 line: video_encode::ShownLine {
                     field,
@@ -1410,7 +1432,10 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 },
                 saved_sets,
             });
-            video_encode::view(track, probed, intents, device, detection, expert, focus)
+            let crop = encode.as_ref().map_or_else(Vec::new, |encode| {
+                video_encode::crop_controls(track, encode.crop, detection, focus)
+            });
+            video_encode::view(track, &[(probed, encode)], device, crop, expert, focus)
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())

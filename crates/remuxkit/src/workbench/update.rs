@@ -642,7 +642,8 @@ fn apply(
         | Message::PickEncodeOn(..)
         // a key is the message of the row it acts on, sent above
         | Message::TableKey(_)
-        | Message::PlaceCursor => {}
+        | Message::PlaceCursor
+        | Message::NotTaken => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             state.close_missing(order);

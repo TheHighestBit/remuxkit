@@ -11,7 +11,9 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::EncodeDevice;
 
-use super::{EncodeOnPick, Side, VideoEdit, fact, number, number_input};
+use super::{
+    EncodeOnPick, MIXED, Side, VideoEdit, alike, fact, number, number_input, offered_to_all,
+};
 use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial, describe};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
@@ -402,24 +404,21 @@ fn cropped_size(source: &VideoTrack, crop: Option<PictureCrop>) -> (u32, u32) {
 /// A size the size picker offers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SizeChoice {
-    /// The cropped picture's own size
-    Own {
-        width: u32,
-        height: u32,
-    },
+    /// The cropped picture's own size. `None` for pictures of many sizes
+    Own(Option<(u32, u32)>),
     ScaledDown(ScaleToFit),
 }
 
 impl SizeChoice {
-    /// The choice that stands for `scale`, for a cropped picture of
-    /// `width` by `height`
-    fn of(scale: Option<ScaleToFit>, width: u32, height: u32) -> SizeChoice {
-        scale.map_or(SizeChoice::Own { width, height }, SizeChoice::ScaledDown)
+    /// The choice that stands for `scale`, for cropped pictures of the size
+    /// `own`
+    fn of(scale: Option<ScaleToFit>, own: Option<(u32, u32)>) -> SizeChoice {
+        scale.map_or(SizeChoice::Own(own), SizeChoice::ScaledDown)
     }
 
     fn scale(self) -> Option<ScaleToFit> {
         match self {
-            SizeChoice::Own { .. } => None,
+            SizeChoice::Own(_) => None,
             SizeChoice::ScaledDown(scale) => Some(scale),
         }
     }
@@ -428,7 +427,8 @@ impl SizeChoice {
 impl std::fmt::Display for SizeChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
-            SizeChoice::Own { width, height } => write!(f, "{width}×{height}"),
+            SizeChoice::Own(Some((width, height))) => write!(f, "{width}×{height}"),
+            SizeChoice::Own(None) => f.write_str("own size"),
             SizeChoice::ScaledDown(scale) => {
                 let mut named = ScaleToFit::NAMED.iter();
                 match named.find(|(_, named)| *named == scale) {
@@ -441,17 +441,39 @@ impl std::fmt::Display for SizeChoice {
     }
 }
 
-/// The sizes the size picker offers for a cropped picture of `width` by
-/// `height`: its own size, then each named size it does not fit in
-fn offered_sizes(width: u32, height: u32) -> Vec<SizeChoice> {
+/// The sizes the size picker offers for cropped pictures of the sizes
+/// `pictures`: their own, then each named size that one of them does not
+/// fit in
+fn offered_sizes(pictures: &[(u32, u32)]) -> Vec<SizeChoice> {
+    let too_large = |scale: &ScaleToFit| {
+        let mut pictures = pictures.iter();
+        pictures.any(|(width, height)| !scale.fits(*width, *height))
+    };
     let smaller = (ScaleToFit::NAMED.iter())
         .map(|(_, scale)| *scale)
-        .filter(|scale| !scale.fits(width, height))
+        .filter(too_large)
         .map(SizeChoice::ScaledDown);
 
-    std::iter::once(SizeChoice::Own { width, height })
+    std::iter::once(SizeChoice::Own(alike(pictures.iter().copied())))
         .chain(smaller)
         .collect()
+}
+
+/// The scale that `encodes` share. A picture that fits in it already is not
+/// scaled, and shares it too. `None` where they differ
+fn shared_scale(encodes: &[(&VideoTrack, VideoEncode)]) -> Option<Option<ScaleToFit>> {
+    let Some(scale) = encodes.iter().find_map(|(_, encode)| encode.scale) else {
+        return Some(None);
+    };
+    let shares = |(source, encode): &(&VideoTrack, VideoEncode)| match encode.scale {
+        Some(own) => own == scale,
+        None => {
+            let (width, height) = cropped_size(source, encode.crop);
+            scale.fits(width, height)
+        }
+    };
+
+    encodes.iter().all(shares).then_some(Some(scale))
 }
 
 const SWITCH: Id = Id::new("processing.video_encode");
@@ -511,19 +533,34 @@ fn failure_reason(error: &Error) -> String {
     }
 }
 
-/// What the track is, and what it becomes while the section is on:
+/// A track as probed, and its encode while the section is on for it
+pub(super) type Encoded<'a> = (&'a VideoTrack, Option<VideoEncode>);
+
+/// What the tracks are, and what they become while the section is on:
 /// `HEVC 3840×2160 → AV1 3840×2160`. The first size is the picture as its
 /// container shows it. The second is what the crop and the scale leave of
-/// it
-fn summary(source: &VideoTrack, encode: Option<&VideoEncode>) -> String {
-    let (width, height) = source.shown_size();
-    let was = format!("{} {width}×{height}", codec_label(&source.common.codec));
-    let Some(encode) = encode else {
-        return was;
+/// it. A side the tracks do not share reads as mixed
+fn summary(tracks: &[Encoded<'_>]) -> String {
+    let was = |source: &VideoTrack| {
+        let (width, height) = source.shown_size();
+        format!("{} {width}×{height}", codec_label(&source.common.codec))
     };
-    let (width, height) = encode.picture_size(width, height);
+    let becomes = |source: &VideoTrack, encode: &VideoEncode| {
+        let (width, height) = source.shown_size();
+        let (width, height) = encode.picture_size(width, height);
+        format!("{} {width}×{height}", encode.codec)
+    };
+    let shown = |words: Option<String>| words.unwrap_or_else(|| MIXED.to_owned());
 
-    format!("{was} → {} {width}×{height}", encode.codec)
+    let was = shown(alike(tracks.iter().map(|(source, _)| was(source))));
+    if tracks.iter().all(|(_, encode)| encode.is_none()) {
+        return was;
+    }
+    let becomes = tracks
+        .iter()
+        .map(|(source, encode)| Some(becomes(source, encode.as_ref()?)));
+
+    format!("{was} → {}", shown(alike(becomes).flatten()))
 }
 
 /// Wide enough for a side of four digits
@@ -533,10 +570,11 @@ const SIZE_FIELD_WIDTH: f32 = 50.0;
 /// outside the scale leaves the field as it was. An empty field is the
 /// scale's lowest value, and that value shows as an empty field over its
 /// dim number. A cleared field then stays empty, and the next digit typed
-/// is the value's first
+/// is the value's first. `current` is `None` for tracks whose qualities
+/// differ
 fn quality_field<'a>(
     focus: &Focus,
-    current: u8,
+    current: Option<u8>,
     scale: &QualityScale,
     on_quality: impl Fn(u8) -> Message + 'a,
 ) -> Element<'a, Message> {
@@ -548,14 +586,15 @@ fn quality_field<'a>(
             false => text.parse().ok().filter(|quality| range.contains(quality)),
         };
 
-        on_quality(quality.unwrap_or(current))
+        quality.or(current).map_or(Message::NotTaken, &on_quality)
     };
-    let shown = match current == lowest {
-        true => String::new(),
-        false => current.to_string(),
+    let (shown, under) = match current {
+        Some(current) if current == lowest => (String::new(), lowest.to_string()),
+        Some(current) => (current.to_string(), lowest.to_string()),
+        None => (String::new(), MIXED.to_owned()),
     };
 
-    let field = text_input(&lowest.to_string(), &shown)
+    let field = text_input(&under, &shown)
         .on_input(typed)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
@@ -576,16 +615,17 @@ fn quality_hint(scale: &QualityScale) -> &'static str {
 
 /// The two modes of an encode side by side, for `track`: Simple, with
 /// the quality and the preset, and Expert, with the line of parameters.
-/// The mode in use is raised. `quality_start` is the number a press hands
-/// on (`VideoEdit::Expert`)
+/// The mode in use is raised. `expert` is `None` for tracks in both modes,
+/// and neither is raised. `quality_start` is the number a press hands on
+/// (`VideoEdit::Expert`)
 fn mode_bar<'a>(
     track: TrackRef,
-    expert: bool,
+    expert: Option<bool>,
     quality_start: Option<u8>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let mode = |id: Id, name: &'static str, is_expert: bool| {
-        let in_use = expert == is_expert;
+        let in_use = expert == Some(is_expert);
         let name = text(name)
             .font(theme::font::UI_MEDIUM)
             .width(Fill)
@@ -667,6 +707,43 @@ pub(crate) fn line_view<'a, Message: Clone + 'a>(
     (column![name, field].spacing(4).into(), strips)
 }
 
+/// The value that `of` gives of every one of `encodes`. `None` where they
+/// differ
+fn shared<T: PartialEq>(
+    encodes: &[(&VideoTrack, VideoEncode)],
+    of: impl Fn(&VideoEncode) -> T,
+) -> Option<T> {
+    alike(encodes.iter().map(|(_, encode)| of(encode)))
+}
+
+/// The crop of the encode of `track`: the button that detects it, and a
+/// field for each side. `detection` is the track's crop detection that is
+/// running, or that ended without a crop
+pub(super) fn crop_controls<'a>(
+    track: TrackRef,
+    crop: Option<PictureCrop>,
+    detection: Option<&CropDetection>,
+    focus: &Focus,
+) -> Vec<Element<'a, Message>> {
+    let [left, right, top, bottom] = crop.map_or([0; 4], PictureCrop::offsets);
+    let side =
+        move |side| move |pixels| Message::VideoEdit(track, VideoEdit::CropSide(side, pixels));
+    let sides = row![
+        number(focus, LEFT, "L", "Left", left, side(Side::Left)),
+        number(focus, RIGHT, "R", "Right", right, side(Side::Right)),
+        number(focus, TOP, "T", "Top", top, side(Side::Top)),
+        number(focus, BOTTOM, "B", "Bottom", bottom, side(Side::Bottom)),
+    ]
+    .spacing(8);
+    let (detection, failure) = crop_detection(focus, track, detection);
+    let hint = Some("Cuts pixels off each side, even numbers only");
+
+    std::iter::once(super::labelled("Crop", hint, detection))
+        .chain([sides.into()])
+        .chain(failure)
+        .collect()
+}
+
 /// The encode section of a video track: its switch, then the codec, the
 /// bar of its two modes, the quality, the preset, SVT-AV1's parallelism,
 /// the crop and the size. In expert mode the field of the line of
@@ -677,58 +754,69 @@ pub(crate) fn line_view<'a, Message: Clone + 'a>(
 /// is on the device's scale. The codec picker lists the device's codecs.
 /// Each codec the device refuses is in the list too, greyed out, with the
 /// reason beside it. Without a `device`, the scale and the codecs come
-/// from the encoder. `detection` is the
-/// track's crop detection that is running, or that ended without a crop
+/// from the encoder. `crop` are the controls of the crop
+/// (`crop_controls`).
+///
+/// `tracks` are those that the section edits: `track` alone, or those of
+/// many files. The switch is on while it is on for every one of them. A
+/// value that they do not share reads as mixed. What depends on the encoder
+/// and the codec waits until they share both
 pub(super) fn view<'a>(
     track: TrackRef,
-    source: &VideoTrack,
-    intents: Option<&Intents>,
+    tracks: &[Encoded<'_>],
     device: Option<&EncodeDevice>,
-    detection: Option<&CropDetection>,
+    crop: Vec<Element<'a, Message>>,
     expert: Option<ExpertFacts<'a, '_>>,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let set = intents.and_then(Intents::video_encode);
+    let encodes: Option<Vec<(&VideoTrack, VideoEncode)>> = (tracks.iter())
+        .map(|(source, encode)| Some((*source, encode.clone()?)))
+        .collect();
+    let encodes = encodes.filter(|encodes| !encodes.is_empty());
     let edit = move |edit| Message::VideoEdit(track, edit);
     let header = super::header(
         focus,
         SWITCH,
         "Encode",
-        set.is_some(),
+        encodes.is_some(),
         move |on| edit(VideoEdit::Encode(on)),
-        summary(source, set.as_ref()),
+        summary(tracks),
         None,
     );
-    let Some(encode) = set else {
+    let Some(encodes) = encodes else {
         return super::section(header, false);
     };
 
     // a codec the device refuses is listed too, greyed out. So is a codec
     // or a preset set outside its picker, so the picker shows it
+    let encoder = shared(&encodes, |encode| encode.encoder);
+    let set_codec = shared(&encodes, |encode| encode.codec);
+    let encodes_by = encoder.zip(set_codec);
     let refused_codecs = device.map_or_else(Vec::new, |device| device.refused_codecs.clone());
-    let mut codecs = offered_codecs(encode.encoder, device);
-    let unlisted = (refused_codecs.iter().map(|refusal| refusal.codec)).chain([encode.codec]);
+    let mut codecs = match encoder {
+        Some(encoder) => offered_codecs(encoder, device),
+        None => {
+            let encoders = encodes.iter().map(|(_, encode)| encode.encoder);
+            offered_to_all(encoders.map(|encoder| offered_codecs(encoder, None)))
+        }
+    };
+    let unlisted = (refused_codecs.iter().map(|refusal| refusal.codec)).chain(set_codec);
     for codec in unlisted {
         if !codecs.contains(&codec) {
             codecs.push(codec);
         }
     }
 
-    let mut presets = offered_presets(encode.encoder, encode.codec);
-    if let Some(preset) = encode.settings.preset()
-        && !presets.contains(&preset)
-    {
-        presets.push(preset);
-    }
-
     // a picked codec starts at its start on the device's scale. The picker
     // outlives `device`, so it holds the device's entry
     let entry = device.map(EncodeOnPick::of);
-    let start_here = (entry.as_ref()).and_then(|entry| entry.quality_start(encode.codec));
-    let codec = super::picker(focus, CODEC, codecs, Some(encode.codec), move |codec| {
+    let start_here =
+        (entry.as_ref().zip(set_codec)).and_then(|(entry, codec)| entry.quality_start(codec));
+    let codec = super::picker(focus, CODEC, codecs, set_codec, move |codec| {
         let start = entry.as_ref().and_then(|entry| entry.quality_start(codec));
         edit(VideoEdit::Codec(codec, start))
     })
+    .placeholder(MIXED)
     .refused(move |codec| {
         let refusal = refused_codecs
             .iter()
@@ -736,14 +824,12 @@ pub(super) fn view<'a>(
 
         refusal.map(|refusal| refusal.reason.clone())
     });
-    let encoder_scale = encode.encoder.quality_scale(encode.codec);
-    // a codec the device does not encode keeps the encoder's own scale.
-    // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
-    let device_scale = device.and_then(|device| device.quality_scale(encode.codec));
-    let scale = device_scale.cloned().unwrap_or(encoder_scale);
-    let simple = matches!(encode.settings, EncoderSettings::Simple { .. });
-    let modes = mode_bar(track, !simple, start_here, focus);
-    let expert = expert.filter(|_| !simple);
+    let in_expert = shared(&encodes, |encode| {
+        matches!(encode.settings, EncoderSettings::Expert { .. })
+    });
+    let modes = mode_bar(track, in_expert, start_here, focus);
+    let simple = encodes_by.filter(|_| in_expert == Some(false));
+    let expert = expert.filter(|_| in_expert == Some(true));
     let saved = expert.as_ref().map(|expert| {
         let stop = (FocusArea::Right, SAVED);
         let take = move |set| Message::TakeSet(track, set);
@@ -766,56 +852,69 @@ pub(super) fn view<'a>(
     });
     let (line, line_strips) = line.unzip();
     let line_strips = line_strips.unwrap_or_default();
-    let quality = encode.settings.quality().map(|current| {
+    let quality = simple.map(|(encoder, codec)| {
+        // a codec the device does not encode keeps the encoder's own scale.
+        // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
+        let device_scale = device.and_then(|device| device.quality_scale(codec));
+        let scale = (device_scale.cloned()).unwrap_or(encoder.quality_scale(codec));
+        let current = shared(&encodes, |encode| encode.settings.quality()).flatten();
         let on_quality = move |quality| edit(VideoEdit::Quality(quality));
         let field = quality_field(focus, current, &scale, on_quality);
 
         super::labelled(scale.word, Some(quality_hint(&scale)), field)
     });
-    let preset = (simple && !presets.is_empty()).then(|| {
-        let chosen = encode.settings.preset();
+    let preset = simple.and_then(|(encoder, codec)| {
+        let chosen = shared(&encodes, |encode| encode.settings.preset()).flatten();
+        let mut presets = offered_presets(encoder, codec);
+        presets.extend(chosen.filter(|preset| !presets.contains(preset)));
+        if presets.is_empty() {
+            return None;
+        }
+
         let picker = super::picker(focus, PRESET, presets, chosen, move |preset| {
             edit(VideoEdit::Preset(preset))
-        });
+        })
+        .placeholder(MIXED);
         let hint = "Fastest first, best quality last";
 
-        super::labelled("Preset", Some(hint), picker)
+        Some(super::labelled("Preset", Some(hint), picker))
     });
-    let parallelism = (simple && encode.encoder.takes_parallelism(encode.codec)).then(|| {
-        let chosen = Some(ParallelismChoice(encode.settings.parallelism()));
+    let parallelism = simple.filter(|(encoder, codec)| encoder.takes_parallelism(*codec));
+    let parallelism = parallelism.map(|_| {
+        let chosen = shared(&encodes, |encode| encode.settings.parallelism());
+        let chosen = chosen.map(ParallelismChoice);
         let on_pick = move |ParallelismChoice(level)| edit(VideoEdit::Parallelism(level));
-        let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick);
+        let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick)
+            .placeholder(MIXED);
         let hint = "Lower takes less memory but encodes slower";
 
         super::labelled("Parallelism", Some(hint), picker)
     });
 
-    let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
-    let side = move |side| move |pixels| edit(VideoEdit::CropSide(side, pixels));
-    let crop_sides = row![
-        number(focus, LEFT, "L", "Left", left, side(Side::Left)),
-        number(focus, RIGHT, "R", "Right", right, side(Side::Right)),
-        number(focus, TOP, "T", "Top", top, side(Side::Top)),
-        number(focus, BOTTOM, "B", "Bottom", bottom, side(Side::Bottom)),
-    ]
-    .spacing(8);
-
-    let (detection_line, failure) = crop_detection(focus, track, detection);
-
-    let (width, height) = cropped_size(source, encode.crop);
+    let pictures = encodes
+        .iter()
+        .map(|(source, encode)| cropped_size(source, encode.crop));
+    let pictures: Vec<(u32, u32)> = pictures.collect();
+    let scale = shared_scale(&encodes);
     let size = super::picker(
         focus,
         SIZE,
-        offered_sizes(width, height),
-        Some(SizeChoice::of(encode.scale, width, height)),
+        offered_sizes(&pictures),
+        scale.map(|scale| SizeChoice::of(scale, alike(pictures.iter().copied()))),
         move |size: SizeChoice| edit(VideoEdit::Scale(size.scale())),
+    )
+    .placeholder(MIXED);
+    let own = alike(
+        encodes
+            .iter()
+            .map(|(source, encode)| size_fields(encode, source)),
     );
-    let fit = size_fields(&encode, source);
+    let fit = scale.flatten().or(own);
     let shown = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
-    let fit_width = number_input(shown(fit.width), move |width| {
+    let fit_width = number_input(fit.map(|fit| shown(fit.width)), move |width| {
         edit(VideoEdit::ScaleWidth(width))
     });
-    let fit_height = number_input(shown(fit.height), move |height| {
+    let fit_height = number_input(fit.map(|fit| shown(fit.height)), move |height| {
         edit(VideoEdit::ScaleHeight(height))
     });
     let fit_width = fit_width.width(SIZE_FIELD_WIDTH);
@@ -828,7 +927,6 @@ pub(super) fn view<'a>(
     .spacing(6)
     .align_y(Center);
 
-    let crop_hint = Some("Cuts pixels off each side, even numbers only");
     let size_hint = Some("Scales down to fit, keeps the aspect ratio");
     let body = column![header, super::labelled("Codec", None, codec)]
         .push(modes)
@@ -838,9 +936,7 @@ pub(super) fn view<'a>(
         .extend(line)
         .extend(line_strips)
         .extend(saved)
-        .push(super::labelled("Crop", crop_hint, detection_line))
-        .push(crop_sides)
-        .extend(failure)
+        .extend(crop)
         .push(super::labelled("Size", size_hint, size))
         .push(super::indented(fit_line))
         .spacing(8);
@@ -865,6 +961,15 @@ mod tests {
         (video.width, video.height) = (3840, 2160);
 
         *video
+    }
+
+    /// A probed 1920 by 1080 HEVC track
+    fn full_hd_source() -> VideoTrack {
+        VideoTrack {
+            width: 1920,
+            height: 1080,
+            ..source()
+        }
     }
 
     fn full_hd() -> ScaleToFit {
@@ -1051,11 +1156,12 @@ mod tests {
 
     #[test]
     fn the_summary_names_the_picture_the_track_has_and_becomes() {
-        assert_eq!(summary(&source(), None), "HEVC 3840×2160");
+        let source = source();
+        assert_eq!(summary(&[(&source, None)]), "HEVC 3840×2160");
         let cpu = starting_encode(&EncodeOnPick::CPU);
         let av1 = restart_at_codec(&cpu, VideoCodec::Av1, None);
         assert_eq!(
-            summary(&source(), Some(&av1)),
+            summary(&[(&source, Some(av1.clone()))]),
             "HEVC 3840×2160 → AV1 3840×2160"
         );
 
@@ -1065,8 +1171,19 @@ mod tests {
             ..starting_encode(&EncodeOnPick::CPU)
         };
         assert_eq!(
-            summary(&source(), Some(&cropped_and_scaled)),
+            summary(&[(&source, Some(cropped_and_scaled))]),
             "HEVC 3840×2160 → HEVC 1920×804"
+        );
+
+        // of many tracks, a side that differs is mixed
+        let smaller = full_hd_source();
+        let scaled = VideoEncode {
+            scale: Some(full_hd()),
+            ..av1.clone()
+        };
+        assert_eq!(
+            summary(&[(&source, Some(scaled)), (&smaller, Some(av1))]),
+            "mixed → AV1 1920×1080"
         );
     }
 
@@ -1084,7 +1201,7 @@ mod tests {
     #[test]
     fn the_size_picker_offers_the_pictures_own_size_then_each_smaller_named_size() {
         let shown = |width, height| {
-            let sizes = offered_sizes(width, height);
+            let sizes = offered_sizes(&[(width, height)]);
             sizes.iter().map(ToString::to_string).collect::<Vec<_>>()
         };
         assert_eq!(shown(3840, 1608), ["3840×1608", "1080p", "720p"]);
@@ -1092,14 +1209,40 @@ mod tests {
         assert_eq!(shown(1280, 536), ["1280×536"]);
         // an upright picture is taller than both sizes
         assert_eq!(shown(1080, 1920), ["1080×1920", "1080p", "720p"]);
+
+        // of many pictures, a size is offered when it makes one smaller
+        let sizes = offered_sizes(&[(1920, 1080), (3840, 2160)]);
+        let sizes: Vec<String> = sizes.iter().map(ToString::to_string).collect();
+        assert_eq!(sizes, ["own size", "1080p", "720p"]);
+    }
+
+    #[test]
+    fn a_picture_that_fits_in_the_scale_of_the_others_shares_it() {
+        let (large, small) = (source(), full_hd_source());
+        let own = starting_encode(&EncodeOnPick::CPU);
+        let scaled = VideoEncode {
+            scale: Some(full_hd()),
+            ..own.clone()
+        };
+        let of = |large_encode: &VideoEncode| {
+            shared_scale(&[(&large, large_encode.clone()), (&small, own.clone())])
+        };
+        assert_eq!(of(&own), Some(None));
+        assert_eq!(of(&scaled), Some(Some(full_hd())));
+        // a second large picture without the scale differs
+        assert_eq!(
+            shared_scale(&[(&large, scaled), (&large, own.clone())]),
+            None
+        );
     }
 
     #[test]
     fn the_size_picker_shows_the_scale_that_is_set() {
-        let own = SizeChoice::of(None, 3840, 1608);
+        let picture = Some((3840, 1608));
+        let own = SizeChoice::of(None, picture);
         assert_eq!((own.to_string().as_str(), own.scale()), ("3840×1608", None));
 
-        let scaled = SizeChoice::of(Some(full_hd()), 3840, 1608);
+        let scaled = SizeChoice::of(Some(full_hd()), picture);
         assert_eq!(
             (scaled.to_string().as_str(), scaled.scale()),
             ("1080p", Some(full_hd()))
