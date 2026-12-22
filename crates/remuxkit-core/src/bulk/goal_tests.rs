@@ -1,15 +1,22 @@
 use super::{DvGoal, DvOutcome, toward};
 use crate::plan::{PlanContext, plan};
-use crate::probe::{ContainerInfo, DoviInfo, DvProfile, Enhancement, MediaInfo, Track, VideoTrack};
+use crate::probe::{
+    ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, MediaInfo, Track, VideoTrack,
+};
 use crate::spec::{
-    DolbyVision, DvTarget, Intents, RemuxSpec, TrackRef, TrackTransform, VideoEncode, VideoIntents,
+    ActiveArea, CmVersion, Destination, DolbyVision, DvTarget, Intents, Level6, PeakSource,
+    RemuxSpec, RpuSource, TrackRef, TrackTransform, VideoEncode, VideoIntents,
 };
 use crate::testing::{
-    fixture, green_mile_in_av1, matroska_info, plan_context, video, wide_pq_dolby_vision,
-    x265_encode,
+    as_av1_track, fixture, green_mile_in_av1, green_mile_in_p10_0, hdr10, matroska_info,
+    plan_context, svt_av1_encode, video, wide_pq_dolby_vision, x265_encode,
 };
 
 const VIDEO: TrackRef = TrackRef::input(0);
+
+const TO_81: DvGoal = DvGoal {
+    target: DvTarget::Profile81,
+};
 
 const REMOVE: DvGoal = DvGoal {
     target: DvTarget::Removed,
@@ -131,6 +138,118 @@ fn said(outcome: DvOutcome) -> String {
 }
 
 #[test]
+fn p7_becomes_p8_1_with_a_mel_a_fel_or_no_layer() {
+    for layer in [Some(Enhancement::Mel), Some(Enhancement::Fel), None] {
+        let probe = p7(layer);
+
+        assert_eq!(
+            remuxed(TO_81, &probe),
+            set_to(DvTarget::Profile81),
+            "{layer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_track_whose_record_says_p8_1_or_p10_1_has_it_already_mapped_or_not() {
+    let mapped = edited(p8_1(), |video| {
+        video.rpu.as_mut().expect("an RPU").mapped = true;
+    });
+
+    assert_eq!(said(remuxed(TO_81, &p8_1())), "already P8.1");
+    assert_eq!(said(remuxed(TO_81, &mapped)), "already P8.1");
+    assert_eq!(said(remuxed(TO_81, &green_mile_in_av1())), "already P10.1");
+}
+
+#[test]
+fn a_track_without_dolby_vision_has_nothing_to_convert_or_remove() {
+    let sdr = matroska_info(vec![video(0)]);
+    let hlg = edited(matroska_info(vec![hdr10(0)]), |video| {
+        video.hdr = HdrFormat::Sdr;
+        video.color.transfer = Some("arib-std-b67".to_owned());
+    });
+
+    for probe in [sdr, hlg] {
+        assert_eq!(said(remuxed(TO_81, &probe)), "no Dolby Vision");
+        assert_eq!(said(remuxed(REMOVE, &probe)), "no Dolby Vision");
+    }
+    let hdr10 = matroska_info(vec![hdr10(0)]);
+    assert_eq!(said(remuxed(REMOVE, &hdr10)), "no Dolby Vision");
+}
+
+#[test]
+fn an_ipt_picture_and_another_profile_are_named_and_left() {
+    let p8_2 = edited(recorded(DvProfile::P8 { compat_id: 2 }, 8, None), |video| {
+        video.color.transfer = Some("bt709".to_owned());
+    });
+    let p8_4 = edited(recorded(DvProfile::P8 { compat_id: 4 }, 8, None), |video| {
+        video.color.transfer = Some("arib-std-b67".to_owned());
+    });
+    let left = [
+        (recorded(DvProfile::P5, 5, None), "P5 cannot become P8.1"),
+        (green_mile_in_p10_0(), "P10.0 cannot become P10.1"),
+        (p8_2, "P8.2 cannot become P8.1"),
+        (p8_4, "P8.4 cannot become P8.1"),
+        (
+            recorded(DvProfile::Other(4), 4, None),
+            "P4 cannot become P8.1",
+        ),
+    ];
+
+    for (probe, why) in left {
+        assert_eq!(said(remuxed(TO_81, &probe)), why);
+    }
+}
+
+/// A player finds Dolby Vision by its record
+#[test]
+fn a_p8_track_without_a_record_gains_one_in_matroska() {
+    let hevc = edited(recorded(DvProfile::Other(8), 8, None), |video| {
+        video.dovi = None;
+    });
+    let av1 = edited(hevc.clone(), |video| {
+        as_av1_track(video);
+        video.hdr = HdrFormat::DolbyVision(DvProfile::Other(10));
+    });
+
+    for probe in [hevc, av1] {
+        assert_eq!(remuxed(TO_81, &probe), set_to(DvTarget::Keep));
+    }
+}
+
+#[test]
+fn a_record_without_rpus_and_unread_rpus_are_warned_of() {
+    let no_rpus = edited(p7(None), |video| video.rpu = None);
+    let unread = edited(fixture("transformers"), |video| video.rpu = None);
+    let in_ts = in_ts(unread.clone());
+
+    for (probe, why) in [
+        (no_rpus, "its record has no RPUs behind it"),
+        (unread, "its RPUs could not be read"),
+        (in_ts, "not supported in this file format"),
+    ] {
+        let converted = said(remuxed(TO_81, &probe));
+        let removed = said(remuxed(REMOVE, &probe));
+
+        assert_eq!(converted, format!("warns: P7 not converted: {why}"));
+        assert_eq!(removed, format!("warns: P7 not removed: {why}"));
+    }
+}
+
+/// The pass reads the frames as the file stores them
+#[test]
+fn a_p7_track_with_compressed_frames_is_warned_of() {
+    let compressed = edited(p7(None), |video| {
+        video.common.content_encoding_algorithms = Some("0".to_owned());
+    });
+
+    assert_eq!(
+        said(remuxed(TO_81, &compressed)),
+        "warns: P7 not converted: its frames are compressed or encrypted"
+    );
+}
+
+#[test]
 fn every_track_with_dolby_vision_loses_it_when_it_is_removed() {
     let p5 = recorded(DvProfile::P5, 5, None);
 
@@ -139,39 +258,122 @@ fn every_track_with_dolby_vision_loses_it_when_it_is_removed() {
     }
 }
 
-/// The pass reads the frames as the file stores them
 #[test]
-fn a_track_whose_rpus_are_missing_or_unread_is_warned_of() {
-    let unread = edited(fixture("transformers"), |video| video.rpu = None);
-    let compressed = edited(p7(None), |video| {
-        video.common.content_encoding_algorithms = Some("0".to_owned());
-    });
+fn an_encoded_p7_track_is_converted_into_either_codec() {
+    let probe = fixture("transformers");
 
-    for (probe, why) in [
-        (in_ts(unread.clone()), "not supported in this file format"),
-        (unread, "its RPUs could not be read"),
-        (compressed, "its frames are compressed or encrypted"),
-    ] {
-        let removed = said(remuxed(REMOVE, &probe));
-
-        assert_eq!(removed, format!("warns: P7 not removed: {why}"));
+    for encode in [x265_encode(), svt_av1_encode()] {
+        assert_eq!(
+            encoded(TO_81, &probe, "out.mkv", encode),
+            set_to(DvTarget::Profile81)
+        );
     }
 }
 
 /// An encode carries the RPUs of a Matroska file's track, and none of a TS
 /// file's
 #[test]
-fn an_encode_that_leaves_the_rpus_out_removes_them_by_itself() {
-    let from_matroska = encoded(REMOVE, &p8_1(), "out.mkv", x265_encode());
-    let from_ts = encoded(REMOVE, &in_ts(p8_1()), "out.mkv", x265_encode());
+fn an_encode_that_leaves_the_rpus_out_is_warned_of_and_removes_them_by_itself() {
+    let probe = in_ts(p8_1());
 
-    assert_eq!(from_matroska, set_to(DvTarget::Removed));
-    assert_eq!(said(from_ts), "the encode leaves Dolby Vision out");
+    assert_eq!(
+        said(encoded(TO_81, &probe, "out.mkv", x265_encode())),
+        "warns: P8.1 not kept: the encode leaves it out"
+    );
+    assert_eq!(
+        said(encoded(REMOVE, &probe, "out.mkv", x265_encode())),
+        "the encode leaves Dolby Vision out"
+    );
 }
 
 #[test]
-fn a_track_without_dolby_vision_has_none_to_remove() {
-    let sdr = matroska_info(vec![video(0)]);
+fn a_webm_output_takes_a_removal_and_no_p8_1() {
+    let av1 = green_mile_in_av1();
+    let spec = job(&av1, "out.webm", VideoIntents::default());
+    let context = plan_context(&av1);
+    let copied = toward(&TO_81, VIDEO, &spec, &context);
+    let made_av1 = encoded(TO_81, &p7(None), "out.webm", svt_av1_encode());
 
-    assert_eq!(said(remuxed(REMOVE, &sdr)), "no Dolby Vision");
+    assert_eq!(
+        said(copied),
+        "warns: P10.1 not kept: a WebM file holds no Dolby Vision"
+    );
+    assert_eq!(
+        said(made_av1),
+        "warns: P7 not converted: a WebM file holds no Dolby Vision"
+    );
+    assert_eq!(
+        toward(&REMOVE, VIDEO, &spec, &context),
+        set_to(DvTarget::Removed)
+    );
+}
+
+/// The goal is the source and the target. What was set on one file for its
+/// own reasons stays
+#[test]
+fn a_conversion_keeps_the_other_edits_of_the_track_and_a_removal_drops_them() {
+    let probe = p7(None);
+    let edits = DolbyVision {
+        source: RpuSource::MeasuredHdr10Plus {
+            peak: PeakSource::MEASUREMENT_DEFAULT,
+        },
+        active_area: Some(ActiveArea::Crop),
+        level6: Some(Level6 {
+            max_display_mastering_luminance: 1000,
+            min_display_mastering_luminance: 1,
+            max_content_light_level: 900,
+            max_frame_average_light_level: 100,
+        }),
+        cm_version: Some(CmVersion::V29),
+        ..DolbyVision::default()
+    };
+    let set = VideoIntents {
+        dolby_vision: Some(edits.clone()),
+        ..VideoIntents::default()
+    };
+    let spec = job(&probe, "out.mkv", set);
+
+    let converted = decided(TO_81, &spec, &plan_context(&probe));
+    let removed = decided(REMOVE, &spec, &plan_context(&probe));
+
+    let expected = DolbyVision {
+        source: RpuSource::Track,
+        target: DvTarget::Profile81,
+        ..edits
+    };
+    assert_eq!(converted, DvOutcome::Set(expected));
+    assert_eq!(removed, set_to(DvTarget::Removed));
+}
+
+/// RPUs at CM v2.9 have no CM v4.0 blocks to take off, which generated ones
+/// have
+#[test]
+fn an_edit_of_the_cm_version_goes_where_the_tracks_own_rpus_refuse_it() {
+    let probe = edited(p7(None), |video| {
+        video.rpu.as_mut().expect("an RPU").dm_version = 1;
+    });
+    let set = VideoIntents {
+        dolby_vision: Some(DolbyVision {
+            cm_version: Some(CmVersion::V29),
+            ..DolbyVision::default()
+        }),
+        ..VideoIntents::default()
+    };
+
+    let outcome = decided(TO_81, &job(&probe, "out.mkv", set), &plan_context(&probe));
+
+    assert_eq!(outcome, set_to(DvTarget::Profile81));
+}
+
+#[test]
+fn a_job_in_place_comes_to_what_a_new_file_does() {
+    let probe = p7(None);
+    let spec = RemuxSpec {
+        destination: Destination::InPlace,
+        ..job(&probe, "out.mkv", VideoIntents::default())
+    };
+
+    let outcome = toward(&TO_81, VIDEO, &spec, &plan_context(&probe));
+
+    assert_eq!(outcome, set_to(DvTarget::Profile81));
 }
