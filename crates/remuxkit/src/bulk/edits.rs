@@ -377,6 +377,13 @@ pub fn follow_copies(
 /// audio on two rows end once both are excluded. One that was compared with
 /// a file that is not among `selected`, or that a job holds, waits on
 pub fn settle(files: &mut Files, selected: &[FileId]) {
+    // an exclusion that is made can change what another one takes
+    while settle_once(files, selected) {}
+}
+
+/// Returns whether an exclusion was made
+fn settle_once(files: &mut Files, selected: &[FileId]) -> bool {
+    let mut any_made = false;
     for (file, stand) in what_stands(files, selected) {
         let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
             continue;
@@ -397,10 +404,13 @@ pub fn settle(files: &mut Files, selected: &[FileId]) {
                     edits.questions.push(question);
                 } else {
                     question.make(edits, context);
+                    any_made = true;
                 }
             }
         });
     }
+
+    any_made
 }
 
 /// Tracks, each of the file at a place among those compared
