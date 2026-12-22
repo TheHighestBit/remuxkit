@@ -5,7 +5,7 @@ use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackRef, TrackSelection};
 
 use super::edits::compared;
-use crate::files::{Edits, FileEntry, FileId, Files};
+use crate::files::{CropDetection, Edits, FileEntry, FileId, Files, Probe};
 use crate::workbench::{
     self, EncodeStart, LineField, VideoEdit, edit_video, line_field_of_many, takes_encode,
     type_line, type_set,
@@ -54,7 +54,33 @@ pub fn edit(
     message: workbench::Message,
 ) {
     match message {
-        workbench::Message::VideoEdit(_, edit) => encode(files, selected, start, &edit),
+        workbench::Message::VideoEdit(_, edit) => {
+            // as in the pane of one file, an edit of the crop is newer than
+            // how the last detection ended
+            let of_size = match &edit {
+                VideoEdit::CropSideOf(size, ..) => Some(Some(*size)),
+                VideoEdit::CropSide(..) | VideoEdit::Encode(_) => Some(None),
+                _ => None,
+            };
+            if let Some(of_size) = of_size {
+                for (file, track) in encodable(files, selected) {
+                    let Some(file) = files.get_mut(file) else {
+                        continue;
+                    };
+                    if of_size.is_none_or(|size| shown_size(file, track) == Some(size)) {
+                        file.forget_ended_crop_detection(track);
+                    }
+                }
+            }
+            encode(files, selected, start, &edit);
+        }
+        workbench::Message::DetectCrop(_) => {
+            for (file, track) in encodable(files, selected) {
+                if let Some(file) = files.get_mut(file) {
+                    file.set_crop_detection(track, Some(CropDetection::Waiting));
+                }
+            }
+        }
         workbench::Message::PickEncodeOn(_, pick, shown_start) => {
             let edit = VideoEdit::EncodeOn(pick, shown_start);
             encode(files, selected, start, &edit);
@@ -82,6 +108,16 @@ pub fn edit(
         }
         _ => {}
     }
+}
+
+/// The width and height of the picture of `track`, before a crop
+fn shown_size(file: &FileEntry, track: TrackRef) -> Option<(u32, u32)> {
+    let Probe::Ready(session) = &file.probe else {
+        return None;
+    };
+    let source = session.context().sources.get(track.source)?;
+
+    Some(source.video(track.id)?.shown_size())
 }
 
 fn encode(files: &mut Files, selected: &[FileId], start: &EncodeStart, edit: &VideoEdit) {

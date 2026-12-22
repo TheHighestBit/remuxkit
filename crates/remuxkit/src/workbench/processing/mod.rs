@@ -81,6 +81,9 @@ pub enum VideoEdit {
     Expert(bool, Option<u8>),
     /// One field of the encode's crop
     CropSide(Side, u16),
+    /// The same, of a picture of this width and height. Any other keeps its
+    /// crop
+    CropSideOf((u32, u32), Side, u16),
     /// What a crop detection found. `None` is a picture without bars
     Crop(Option<PictureCrop>),
     /// The size picker. `None` is the cropped picture's own size
@@ -272,6 +275,12 @@ pub(super) fn edited<'p>(
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
             let crop = video_encode::with_crop_side(encode.crop, side, pixels);
             video_encode::set_crop(encode, crop, probed);
+        }),
+        VideoEdit::CropSideOf(size, side, pixels) => with_encode(&mut video, |encode| {
+            if probed.shown_size() == size {
+                let crop = video_encode::with_crop_side(encode.crop, side, pixels);
+                video_encode::set_crop(encode, crop, probed);
+            }
         }),
         VideoEdit::Crop(crop) => with_encode(&mut video, |encode| {
             video_encode::set_crop(encode, crop, probed);
@@ -1240,7 +1249,7 @@ fn number<'a>(
     id: Id,
     label: &'static str,
     hint: &'static str,
-    value: u16,
+    value: impl Into<Option<u16>>,
     on: impl Fn(u16) -> Message + 'a,
 ) -> Element<'a, Message> {
     // one label width for every row, so the fields of two rows line up
@@ -1252,7 +1261,7 @@ fn number<'a>(
     let label = widgets::hinted(label, hint);
     row![
         label,
-        focus.field(FocusArea::Right, id, number_input(Some(value), on))
+        focus.field(FocusArea::Right, id, number_input(value.into(), on))
     ]
     .spacing(4)
     .align_y(Center)
@@ -1437,7 +1446,13 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 has_page: true,
             });
             let crop = encode.as_ref().map_or_else(Vec::new, |encode| {
-                video_encode::crop_controls(track, encode.crop, detection, focus)
+                let picture = video_encode::Cropped {
+                    source: probed,
+                    crop: encode.crop,
+                    detection,
+                    file: String::new(),
+                };
+                video_encode::crop_controls(track, &[picture], focus)
             });
             video_encode::view(track, &[(probed, encode)], device, crop, expert, focus)
         }

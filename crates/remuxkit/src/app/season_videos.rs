@@ -5,11 +5,12 @@ use std::sync::Arc;
 use iced::widget::text_editor::{Action, Edit};
 use remuxkit_core::bulk::DvGoal;
 use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of};
+use remuxkit_core::error::Error;
 use remuxkit_core::ops::{ParameterTrial, TriedTrack};
 use remuxkit_core::probe::Track;
 use remuxkit_core::spec::{
-    EncoderSettings, Intents, RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode,
-    VideoEncoder,
+    EncoderSettings, Intents, PictureCrop, RemuxSpec, ScaleToFit, TrackRef, VideoCodec,
+    VideoEncode, VideoEncoder,
 };
 use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
@@ -17,8 +18,8 @@ use remuxkit_core::tools::Tools;
 use super::seasons::{TO_81, season, send, session, target, will_change};
 use super::{App, Message};
 use crate::bulk;
-use crate::files::{FileId, JobState, LineTrial, LineTrialState};
-use crate::workbench::{self, EncodeOnPick, VideoEdit};
+use crate::files::{CropDetection, FileId, JobState, LineTrial, LineTrialState};
+use crate::workbench::{self, EncodeOnPick, Side, VideoEdit};
 
 fn in_pane(app: &mut App, message: workbench::Message) {
     send(app, bulk::Message::Pane(message));
@@ -306,4 +307,108 @@ fn a_file_with_a_line_of_its_own_tries_it_itself() {
 fn type_line_in_all(app: &mut App, text: &str) {
     send(app, bulk::Message::VideoProcessing);
     type_line(app, text);
+}
+
+/// The crop's top and bottom of the encode of the first track of each of
+/// `files`
+fn bars(app: &App, files: &[FileId]) -> Vec<Option<[u16; 2]>> {
+    let crop = |file: &FileId| encode(app, *file, 0)?.crop;
+
+    (files.iter())
+        .map(|file| crop(file).map(|crop| [crop.top, crop.bottom]))
+        .collect()
+}
+
+/// What is known of the detection of the first track of each of `files`
+fn detections<'a>(app: &'a App, files: &[FileId]) -> Vec<Option<&'a CropDetection>> {
+    let first = TrackRef::input(0);
+
+    (files.iter())
+        .map(|file| app.files.get(*file)?.crop_detections.get(&first))
+        .collect()
+}
+
+/// Ends the detection of the first track of the `at`th file
+fn detected(app: &mut App, file: FileId, found: Result<Option<PictureCrop>, Error>) {
+    let path = app.files.get(file).unwrap().path.clone();
+    let found = found.map_err(Arc::new);
+    let _ = app.update(Message::CropDetected(file, TrackRef::input(0), path, found));
+}
+
+fn letterbox(rows: u16) -> PictureCrop {
+    PictureCrop {
+        left: 0,
+        right: 0,
+        top: rows,
+        bottom: rows,
+    }
+}
+
+#[test]
+fn each_file_gets_the_crop_that_is_detected_in_it() {
+    let uhd = || vec![picture(0, 3840, 2160)];
+    let (mut app, ids) = season(&[uhd(), uhd(), uhd(), uhd()]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    let detect = workbench::Message::DetectCrop(TrackRef::input(0));
+    in_pane(&mut app, detect.clone());
+
+    // one runs, and no file is applied before its own has ended
+    use CropDetection::{Failed, NoBars, Running, Waiting};
+    assert!(matches!(
+        detections(&app, &ids)[..],
+        [Some(Running), Some(Waiting), Some(Waiting), Some(Waiting)]
+    ));
+    assert!(will_change(&app).is_empty());
+    detected(&mut app, ids[0], Ok(Some(letterbox(276))));
+    assert!(matches!(
+        detections(&app, &ids)[..],
+        [None, Some(Running), Some(Waiting), Some(Waiting)]
+    ));
+    assert_eq!(will_change(&app), [ids[0]]);
+
+    detected(&mut app, ids[1], Ok(Some(letterbox(140))));
+    detected(&mut app, ids[2], Ok(None));
+    let failed = Error::CropDetection {
+        path: "m/3.mkv".into(),
+        reason: "no frame was read".to_owned(),
+    };
+    detected(&mut app, ids[3], Err(failed));
+    let found = [Some([276; 2]), Some([140; 2]), None, None];
+    assert_eq!(bars(&app, &ids), found);
+    assert!(matches!(
+        detections(&app, &ids)[..],
+        [None, None, Some(NoBars), Some(Failed(_))]
+    ));
+
+    // the crops of one press are taken back together, and the encode stays
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(bars(&app, &ids), [None; 4]);
+    assert!(encode(&app, ids[0], 0).is_some());
+
+    // Reset all forgets those that wait, and what they still find
+    in_pane(&mut app, detect);
+    send(&mut app, bulk::Message::ResetAll);
+    assert!(detections(&app, &ids).iter().all(Option::is_none));
+    detected(&mut app, ids[0], Ok(Some(letterbox(276))));
+    assert_eq!(encode(&app, ids[0], 0), None);
+}
+
+#[test]
+fn a_typed_crop_is_that_of_the_pictures_of_its_size() {
+    let (mut app, ids) = season(&[
+        vec![picture(0, 3840, 2160)],
+        vec![picture(0, 1920, 1080)],
+        vec![picture(0, 3840, 2160)],
+    ]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    let uhd = (3840, 2160);
+    edit_videos(&mut app, VideoEdit::CropSideOf(uhd, Side::Top, 276));
+    edit_videos(&mut app, VideoEdit::CropSideOf(uhd, Side::Bottom, 276));
+    let of_uhd = [Some([276; 2]), None, Some([276; 2])];
+    assert_eq!(bars(&app, &ids), of_uhd);
+
+    let full_hd = (1920, 1080);
+    edit_videos(&mut app, VideoEdit::CropSideOf(full_hd, Side::Top, 138));
+    let of_each = [Some([276; 2]), Some([138, 0]), Some([276; 2])];
+    assert_eq!(bars(&app, &ids), of_each);
 }

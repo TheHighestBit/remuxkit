@@ -6,7 +6,7 @@ use iced::widget::{column, text};
 use remuxkit_core::bulk::{ShapeGroup, compare_shapes, output_shape};
 
 use super::Message;
-use crate::files::{FileEntry, Probe, Session};
+use crate::files::{CropDetection, FileEntry, Probe, Session};
 use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
@@ -38,8 +38,14 @@ fn sessions<'a>(files: &[&'a FileEntry]) -> Vec<(&'a FileEntry, &'a Session)> {
 fn warnings(files: &[&FileEntry]) -> Vec<String> {
     let mut found: Vec<(String, Vec<&FileEntry>)> = Vec::new();
     for (file, session) in sessions(files) {
-        for warning in &session.plan().warnings {
-            let line = warning.detail();
+        let warnings = session.plan().warnings.iter();
+        // the job would keep the bars, and nothing else tells of them
+        let undetected = file.crop_detections.values();
+        let undetected = undetected.filter_map(CropDetection::failure);
+        let lines = warnings
+            .map(|warning| warning.detail())
+            .chain(undetected.map(|reason| format!("no crop detected: {reason}")));
+        for line in lines {
             match found.iter_mut().find(|(of, _)| *of == line) {
                 // one file can be warned of two tracks
                 Some((_, files)) if files.last().is_some_and(|last| last.id == file.id) => {}

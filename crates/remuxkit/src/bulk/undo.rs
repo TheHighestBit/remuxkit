@@ -1,7 +1,7 @@
 //! Taking back the edits of many files, the last one first
 
 use super::edits::settle;
-use crate::files::{FileEntry, FileId, Files, Probe, Session, Snapshot};
+use crate::files::{FileId, Files, Probe, Session, Snapshot};
 
 /// How many edits can be taken back
 const KEPT: usize = 20;
@@ -136,8 +136,12 @@ impl Undo {
             return;
         }
         for (file, before) in self.edits.pop().into_iter().flat_map(|edit| edit.files) {
-            if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
+            let Some(file) = files.get_mut(file) else {
+                continue;
+            };
+            if let Some(session) = file.editable() {
                 session.restore(before);
+                file.crop_detections.clear();
             }
         }
 
@@ -156,6 +160,7 @@ mod tests {
 
     use super::*;
     use crate::bulk::testing::rail;
+    use crate::files::FileEntry;
 
     fn title(files: &mut Files, file: FileId, title: &str) {
         let session = files.get_mut(file).and_then(FileEntry::editable).unwrap();

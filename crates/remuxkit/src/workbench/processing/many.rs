@@ -10,7 +10,7 @@ use super::{
     LineField, PickFacts, ShownLine, alike, back, class_name, decode_on_picker, dot, encode,
     encode_on_picker, label, panel, picked_device, section, video_encode,
 };
-use crate::files::{Edits, LineStanding, LineTrial};
+use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::workbench::Message;
@@ -25,6 +25,7 @@ pub struct ManyTrack<'a> {
     pub edits: &'a Edits,
     /// The trial of the file's lines of parameters
     pub line_trial: Option<&'a LineTrial>,
+    pub crop_detection: Option<&'a CropDetection>,
 }
 
 impl<'a> ManyTrack<'a> {
@@ -125,7 +126,19 @@ fn video_sections<'a>(
         saved_sets,
         has_page: false,
     });
-    let encode = video_encode::view(first.track, &encoded, device, Vec::new(), expert, focus);
+    let pictures = tracks.iter().zip(&encoded).map(|(of, (source, encode))| {
+        Some(video_encode::Cropped {
+            source,
+            crop: encode.as_ref()?.crop,
+            detection: of.crop_detection,
+            file: of.file.clone(),
+        })
+    });
+    let pictures: Option<Vec<_>> = pictures.collect();
+    let crop = pictures.map_or_else(Vec::new, |pictures| {
+        video_encode::crop_controls(first.track, &pictures, focus)
+    });
+    let encode = video_encode::view(first.track, &encoded, device, crop, expert, focus);
     let pickers = column![
         decode_on_picker(focus, FocusArea::Right, decode_on),
         encode_on_picker(focus, first.track, &encodes, encode_on),
@@ -167,7 +180,7 @@ fn standing_of_all(field: &LineField, tracks: &[ManyTrack<'_>]) -> LineStanding 
 
 /// Each line of `said` once, with the file it is said of, or how many they
 /// are. A line of each of `all` tracks stands alone
-fn said_of(said: Vec<(String, &str)>, all: usize) -> Vec<String> {
+pub(super) fn said_of(said: Vec<(String, &str)>, all: usize) -> Vec<String> {
     let mut lines: Vec<(String, Vec<&str>)> = Vec::new();
     for (line, file) in said {
         match lines.iter_mut().find(|(of, _)| *of == line) {

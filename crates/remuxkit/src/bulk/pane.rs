@@ -169,6 +169,7 @@ pub fn view<'a>(
             context: session.context(),
             edits: session.edits(),
             line_trial: file.line_trial.as_ref(),
+            crop_detection: file.crop_detections.get(track),
         })
     });
     let reached: Vec<ManyTrack<'_>> = reached.collect();

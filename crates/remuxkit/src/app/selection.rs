@@ -164,6 +164,11 @@ impl App {
                     let mut state = workbench::State::default();
                     workbench::reset_all(&mut state, edits, &mut context.sources);
                 });
+                for file in self.bulk.files(&self.files) {
+                    if let Some(file) = self.files.get_mut(file) {
+                        file.crop_detections.clear();
+                    }
+                }
                 Task::none()
             }
             bulk::Message::LanguageTyped(typed) => {
@@ -201,6 +206,11 @@ impl App {
             bulk::Message::PutBack(tracks) => {
                 let selected = self.bulk.files(&self.files);
                 bulk::put_back(&mut self.files, &selected, &tracks);
+                for (file, track) in tracks {
+                    if let Some(file) = self.files.get_mut(file) {
+                        file.set_crop_detection(track, None);
+                    }
+                }
                 Task::none()
             }
             bulk::Message::LeaveOut(tracks, out) => {
