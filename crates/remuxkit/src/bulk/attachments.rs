@@ -8,7 +8,7 @@ use remuxkit_core::spec::{ExtractRef, attachment_name, same_path};
 
 use super::Message;
 use super::file_edits::{FileEdit, is_attached};
-use super::sections::{count, edit_button, extract_button, fact_of, facts, section};
+use super::sections::{count, edit_button, fact_of, facts, section};
 use crate::files::Session;
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Section};
@@ -55,13 +55,13 @@ pub fn view<'a>(files: &[&'a Session], focus: &Focus) -> Option<Element<'a, Mess
         ("Exclude all", FileEdit::ExcludeAttachments),
     ];
     let edits = edits.map(|(words, edit)| edit_button(words, edit, files, having, focus));
-    let extract = extract_button(
-        ("Extract all", Section::Attachments),
-        FileEdit::ExtractAttachments,
-        files,
-        extracted,
-        focus,
-    );
+    let extract = FileEdit::ExtractAttachments(true);
+    let all_are = extracted > 0 && !files.iter().any(|file| extract.changes(file));
+    let (words, extract) = match all_are {
+        true => ("Extract none", FileEdit::ExtractAttachments(false)),
+        false => ("Extract all", extract),
+    };
+    let extract = edit_button(words, extract, files, having, focus);
     let content = column![facts(line.collect())]
         .extend(attached(files, focus))
         .spacing(6);
