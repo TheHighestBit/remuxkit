@@ -30,6 +30,20 @@ pub fn sessions<'a>(files: &[&'a FileEntry]) -> impl Iterator<Item = (&'a FileEn
     })
 }
 
+/// Whether `Reset all` has something to take back in the file. Much of what
+/// it takes back changes nothing in the output by itself
+fn takes_reset(session: &Session) -> bool {
+    let edits = session.edits();
+
+    !session.plan().changes.is_empty()
+        || !edits.questions.is_empty()
+        || !edits.left_out.is_empty()
+        || edits.asked.is_some()
+        || edits.remux_unchanged
+        || edits.in_place_with_others
+        || edits.spec.overwrite
+}
+
 /// The table of `files`, which were all read
 pub fn view<'a>(
     state: &'a State,
@@ -39,9 +53,7 @@ pub fn view<'a>(
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
-    let edited = read.iter().any(|(_, session)| {
-        !session.plan().changes.is_empty() || !session.edits().questions.is_empty()
-    });
+    let edited = read.iter().any(|(_, session)| takes_reset(session));
     let read_sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
     let waiting = state.waiting.as_ref();
     let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
@@ -482,12 +494,13 @@ fn head<'a>(
 
 #[cfg(test)]
 mod tests {
+    use remuxkit_core::plan::PlanContext;
     use remuxkit_core::testing::hdr10;
     use remuxkit_core::tools::Tools;
 
     use super::*;
     use crate::bulk::testing::rail;
-    use crate::files::{JobState, failed_job};
+    use crate::files::{Edits, JobState, failed_job};
 
     #[test]
     fn edits_reach_no_file_with_a_job_or_a_report() {
@@ -497,5 +510,30 @@ mod tests {
         files.get_mut(ids[1]).unwrap().job = Some(failed_job());
 
         assert_eq!(reached(&files.iter().collect::<Vec<_>>()), [ids[2]]);
+    }
+
+    #[test]
+    fn what_changes_no_output_by_itself_can_be_reset_too() {
+        let mut files = rail(&[vec![hdr10(0)]]);
+        let id = files.iter().next().unwrap().id;
+        let mut edit = |edit: &dyn Fn(&PlanContext, &mut Edits)| {
+            let file = files.get_mut(id).unwrap();
+            let session = file.editable().unwrap();
+            session.edit(|context, edits| edit(context, edits));
+
+            sessions(&[&*file]).any(|(_, session)| takes_reset(session))
+        };
+        assert!(!edit(&|_, _| {}));
+
+        let settings: [fn(&mut Edits); 4] = [
+            |edits| edits.spec.overwrite = true,
+            |edits| edits.remux_unchanged = true,
+            |edits| edits.in_place_with_others = true,
+            |edits| edits.left_out.push(TrackRef::input(0)),
+        ];
+        for set in settings {
+            assert!(edit(&|_, edits| set(edits)));
+            assert!(!edit(&|context, edits| edits.reset(&context.sources[0])));
+        }
     }
 }
