@@ -119,6 +119,9 @@ impl App {
             Message::Bulk(message) => self.on_bulk(message),
             Message::Modifiers(modifiers) => self.on_modifiers(modifiers),
             Message::Select(id) => {
+                // what was typed for many files is older than what is typed
+                // in this one
+                self.end_name(false);
                 self.shown = Shown::File(id);
                 self.bulk.start_ranges_at(id);
                 let closed = self.close_page();
@@ -133,6 +136,7 @@ impl App {
                     return Task::none();
                 }
 
+                self.end_name(false);
                 let mut closed = Task::none();
                 let alone = self.bulk.remove(id);
                 if let Some(alone) = alone.filter(|_| self.shown == Shown::Selection) {
@@ -1032,6 +1036,7 @@ impl App {
             let (id, needs_probe) = self.files.open(path.clone());
             // a selected file opens in a page's place
             if self.shown == Shown::Nothing || (select_first && i == 0) {
+                self.end_name(false);
                 self.shown = Shown::File(id);
                 tasks.push(self.close_page());
                 tasks.push(self.load_covers(id));

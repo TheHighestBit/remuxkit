@@ -945,3 +945,23 @@ fn the_attachments_of_every_file_are_extracted() {
     edit(&mut app, FileEdit::ExtractAttachments(false));
     assert_eq!(extractions(&app, &ids), [0; 5]);
 }
+
+#[test]
+fn a_title_typed_for_all_is_in_the_files_before_one_is_opened() {
+    let ways: [fn(FileId) -> Message; 3] = [Message::Select, Message::RailRow, |file| {
+        Message::Bulk(bulk::Message::Open(file))
+    }];
+    for way in ways {
+        let (mut app, ids) = files(2);
+        send(&mut app, bulk::Message::TitleTyped("Show".to_owned()));
+        let _ = app.update(way(ids[0]));
+        assert_eq!(titles(&app, &ids), ["Show", "Show"]);
+
+        // a title typed in the file since then stays
+        let typed = workbench::Message::Title("Pilot".to_owned());
+        let _ = app.update(Message::Workbench(typed));
+        let _ = app.update(Message::BackToSelection);
+        send(&mut app, bulk::Message::Apply);
+        assert_eq!(titles(&app, &ids), ["Pilot", "Show"]);
+    }
+}
