@@ -43,6 +43,8 @@ mod rail;
 #[cfg(test)]
 mod season_files;
 #[cfg(test)]
+mod season_runs;
+#[cfg(test)]
 mod season_videos;
 #[cfg(test)]
 mod seasons;
