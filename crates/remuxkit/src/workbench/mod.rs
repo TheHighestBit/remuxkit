@@ -114,9 +114,14 @@ pub struct State {
     /// The cursor's place among the table's rows. A cursor whose row is
     /// gone goes to the row at this place
     cursor_place: usize,
-    /// The session's last `Encode on` pick. A track's encode starts on it
-    /// when it is switched on
+    /// The last `Encode on` pick, of this session or an earlier one. A
+    /// track's encode starts on it when it is switched on
     encode_starts_on: EncodeOnPick,
+    /// Whether a track's encode starts in expert mode
+    starts_expert: bool,
+    /// The saved set the line of its encoder starts as, on a track that
+    /// has no line of its own to come back to
+    starting_set: Option<SavedSet>,
 }
 
 impl Default for State {
@@ -138,6 +143,8 @@ impl Default for State {
             language_typing: false,
             cursor_place: 0,
             encode_starts_on: EncodeOnPick::CPU,
+            starts_expert: false,
+            starting_set: None,
         }
     }
 }
@@ -248,6 +255,18 @@ impl State {
 
     pub fn encode_starts_on(&self) -> VideoEncoder {
         self.encode_starts_on.encoder
+    }
+
+    /// Has each encode switched on from now on start on `pick`
+    pub fn start_encodes_on(&mut self, pick: EncodeOnPick) {
+        self.encode_starts_on = pick;
+    }
+
+    /// Has each encode switched on from now on start in expert mode, or in
+    /// simple mode, and a line of the encoder of `set` start as `set`
+    pub fn start_lines_at(&mut self, expert: bool, set: Option<SavedSet>) {
+        self.starts_expert = expert;
+        self.starting_set = set;
     }
 
     /// The pointer entered the row or the block of `track`, or left it.

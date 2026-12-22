@@ -53,10 +53,15 @@ impl App {
         let leaves_sets = matches!(message, parameter_editor::Message::LeaveSets);
         // the page names the set, and the store keeps it or lets it go
         let held = &self.saved_sets;
+        let used = match &message {
+            parameter_editor::Message::TakeSet(set) => Some(set.clone()),
+            parameter_editor::Message::SaveSet => page.set_to_save(held),
+            _ => None,
+        };
         let stored = match &message {
-            parameter_editor::Message::SaveSet => page
-                .set_to_save(held)
-                .map(|set| Task::perform(saved_sets::save(set), Message::SavedSets)),
+            parameter_editor::Message::SaveSet => {
+                (used.clone()).map(|set| Task::perform(saved_sets::save(set), Message::SavedSets))
+            }
             parameter_editor::Message::RemoveSet => page.set_to_remove().map(|name| {
                 let (codec, encoder) = page.encoder();
                 let removed = saved_sets::remove(codec, encoder, name.to_owned());
@@ -76,8 +81,15 @@ impl App {
         // a question taken back gave way to the field of the name, which
         // took the typing
         let to_the_name = (leaves_sets && page.asks_for_a_name()).then(enter_set_name);
+        let kept = used.map(|set| self.keep_set(&set));
 
-        Task::batch([shown].into_iter().chain(stored).chain(to_the_name))
+        Task::batch(
+            [shown]
+                .into_iter()
+                .chain(stored)
+                .chain(kept)
+                .chain(to_the_name),
+        )
     }
 
     /// Closes the page of an encode's parameters, and opens PROCESSING of
@@ -788,6 +800,48 @@ mod tests {
 
         in_editor(&mut app, parameter_editor::Message::TakeSet(of_svt_av1));
         assert_eq!(line(&app), "--crf 18");
+    }
+
+    #[test]
+    fn a_set_taken_or_saved_on_the_page_is_what_the_next_encode_starts_at() {
+        let started_at = |app: &mut App, id: FileId| {
+            // a track of another file has no line to come back to
+            let (other, _) = app.files.open("m/other.mkv".into());
+            let probe = numbered_matroska_info(vec![hdr10(0)]);
+            app.files.get_mut(other).unwrap().probe = Probe::ready(probe, Path::new("m/other.mkv"));
+            let _ = app.update(Message::Select(other));
+            send(
+                app,
+                workbench::Message::VideoEdit(TRACK, VideoEdit::Encode(true)),
+            );
+            let line = encode(app, other).unwrap().expert_line();
+            let _ = app.update(Message::Remove(other));
+            let _ = app.update(Message::Select(id));
+            line
+        };
+        let (mut app, id) = app_with_a_line();
+        let grain = set("grain", VideoCodec::Hevc, "--crf 17");
+        hold(&mut app, vec![grain.clone()]);
+        open_editor(&mut app);
+        let taken = parameter_editor::Message::TakeSet(grain.clone());
+        in_editor(&mut app, taken.clone());
+        // the line is the set already, so no trial of a new line starts
+        let task = app.update(Message::ParameterEditor(taken));
+        assert_eq!(task.units(), 1, "the save of the pick");
+        assert_eq!(started_at(&mut app, id).as_deref(), Some("--crf 17"));
+
+        open_editor(&mut app);
+        type_line(&mut app, "--crf 21");
+        in_editor(&mut app, parameter_editor::Message::NameSet);
+        let name = parameter_editor::Message::SetNameTyped("fast".to_owned());
+        in_editor(&mut app, name);
+        in_editor(&mut app, parameter_editor::Message::SaveSet);
+        // the store kept it
+        hold(
+            &mut app,
+            vec![grain, set("fast", VideoCodec::Hevc, "--crf 21")],
+        );
+        assert_eq!(started_at(&mut app, id).as_deref(), Some("--crf 21"));
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod parameter_editor;
 mod saved_sets;
 mod theme;
 mod track_details;
+mod user_store;
 mod widgets;
 #[cfg(windows)]
 mod windows_drop;

@@ -20,6 +20,7 @@ pub(crate) mod gpu_stream;
 pub(crate) mod hdr10plus_measure;
 pub mod job;
 pub mod languages;
+pub mod last_picks;
 pub(crate) mod local;
 pub mod measure_child;
 pub(crate) mod mp4;

@@ -72,8 +72,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::DevicesSurveyed(devices) => {
-                self.devices = Some(devices);
+            Message::DevicesSurveyed(devices, saved) => {
+                self.on_devices_surveyed(devices, saved);
                 Task::none()
             }
             Message::AddFiles => self.dialog(pick_files, Message::FilesPicked),
@@ -327,11 +327,11 @@ impl App {
             }
             Message::Workbench(workbench::Message::PickDecodeOn(decode_on)) => {
                 if self.tools.decode_on != decode_on {
-                    self.tools.decode_on = decode_on;
+                    self.tools.decode_on = decode_on.clone();
                     self.close_report();
                 }
 
-                Task::none()
+                self.keep_decode_on(decode_on)
             }
             Message::Workbench(workbench::Message::DetectCrop(track)) => {
                 let Some(id) = self.active else {
@@ -552,23 +552,31 @@ impl App {
             Message::Workbench(message) => {
                 // a crop typed by hand and a switched encode are newer than
                 // how the track's last detection ended
-                use workbench::VideoEdit::{CropSide, Encode};
+                use workbench::VideoEdit::{CropSide, Encode, Expert};
                 if let workbench::Message::VideoEdit(track, CropSide(..) | Encode(_)) = &message
                     && let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
                 {
                     file.forget_ended_crop_detection(*track);
                 }
 
-                // the GPU is the machine's, so it holds for every file
-                if let workbench::Message::PickEncodeOn(_, pick, _) = &message
-                    && let Some(gpu) = &pick.gpu
-                    && self.tools.encode_gpus.get(&pick.encoder) != Some(gpu)
-                {
-                    self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
-                    self.close_report();
-                }
+                let kept = match &message {
+                    workbench::Message::PickEncodeOn(_, pick, _) => {
+                        // the GPU is the machine's, so it holds for every file
+                        if let Some(gpu) = &pick.gpu
+                            && self.tools.encode_gpus.get(&pick.encoder) != Some(gpu)
+                        {
+                            self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
+                            self.close_report();
+                        }
 
-                match editing(&mut self.files, self.active) {
+                        self.keep_encode_on(pick)
+                    }
+                    workbench::Message::TakeSet(_, set) => self.keep_set(set),
+                    workbench::Message::VideoEdit(_, Expert(on, _)) => self.keep_mode(*on),
+                    _ => Task::none(),
+                };
+
+                let edited = match editing(&mut self.files, self.active) {
                     Some(session) => session
                         .edit(|context, edits| {
                             workbench::update(&mut self.workbench, edits, context, message)
@@ -580,7 +588,9 @@ impl App {
                         }
                         _ => Task::none(),
                     },
-                }
+                };
+
+                Task::batch([kept, edited])
             }
             Message::Jobs(jobs::Message::ChooseOutput) => {
                 let Some((target, current)) = self.active_file().and_then(|f| match &f.probe {

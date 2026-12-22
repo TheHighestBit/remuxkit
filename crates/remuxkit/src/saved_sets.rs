@@ -2,6 +2,8 @@ use remuxkit_core::encoder_parameters::{SavedSet, SavedSets};
 use remuxkit_core::spec::{VideoCodec, VideoEncoder};
 use remuxkit_core::store::{Store, StoreError};
 
+use crate::user_store::in_the_store;
+
 /// The saved sets as the user's store holds them after a read or a change,
 /// or a sentence that says why the store could not be read or changed
 pub type Held = Result<SavedSets, String>;
@@ -21,18 +23,6 @@ pub async fn save(set: SavedSet) -> Held {
 /// store
 pub async fn remove(codec: VideoCodec, encoder: VideoEncoder, name: String) -> Held {
     in_the_store(move |store| remove_from(store, codec, encoder, &name)).await
-}
-
-/// What `work` gives of the user's store, done on a blocking thread
-async fn in_the_store(
-    work: impl FnOnce(&Store) -> Result<SavedSets, StoreError> + Send + 'static,
-) -> Held {
-    let done = tokio::task::spawn_blocking(move || work(&Store::open()?)).await;
-
-    match done {
-        Ok(held) => held.map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 /// Keeps `set` in `store`, and returns the sets the store then holds. A

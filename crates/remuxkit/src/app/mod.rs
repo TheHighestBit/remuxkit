@@ -11,6 +11,7 @@ use remuxkit_core::chapter_file::{ChapterFile, ChapterFileError};
 use remuxkit_core::encoder_parameters::SavedSets;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
+use remuxkit_core::last_picks::LastPicks;
 use remuxkit_core::ops::TriedTrack;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec;
@@ -33,12 +34,14 @@ use crate::workbench;
 mod dialogs;
 mod editor_page;
 mod keys;
+mod last_picks;
 mod line_trials;
 mod panes;
 mod rail;
 mod update;
 
 use keys::KeyPress;
+use last_picks::Picks;
 use panes::{DIVIDER_INSET, PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO, RESIZE_LEEWAY};
 
 pub const WINDOW_SIZE: Size = Size::new(1920.0, 1160.0);
@@ -77,6 +80,7 @@ pub struct App {
     /// What this machine decodes and encodes on. `None` until the survey
     /// ends
     devices: Option<Devices>,
+    last_picks: Picks,
     probe_limit: Arc<Semaphore>,
     files: Files,
     /// Files whose jobs wait for the single job slot, in start order
@@ -122,7 +126,9 @@ pub enum Message {
     /// The saved sets as the store holds them after a read, a save or a
     /// removal
     SavedSets(saved_sets::Held),
-    DevicesSurveyed(Devices),
+    /// What the survey found, and the picks the store held when the app
+    /// started
+    DevicesSurveyed(Devices, LastPicks),
     AddFiles,
     /// The dialog closed with these paths, or none if the user cancelled
     FilesPicked(Vec<PathBuf>),
@@ -244,10 +250,13 @@ impl App {
         };
         let survey = {
             let tools = app.tools.clone();
-            Task::perform(
-                async move { tools.devices().await },
-                Message::DevicesSurveyed,
-            )
+            let surveying = async move {
+                let saved = last_picks::read().await;
+                (tools.devices().await, saved)
+            };
+            Task::perform(surveying, |(devices, saved)| {
+                Message::DevicesSurveyed(devices, saved)
+            })
         };
 
         // files given on the command line ("Open with…")
@@ -278,6 +287,7 @@ impl App {
             tools,
             tools_check: None,
             devices: None,
+            last_picks: Picks::default(),
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             files: Files::default(),
             queue: VecDeque::new(),
@@ -302,6 +312,7 @@ impl App {
         self.before_message(&message);
         let task = self.handle(message);
         self.sync_saved_set_names();
+        self.sync_starting_line();
         let task = Task::batch([task, self.sync_line_trials(), self.sync_parameter_editor()]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags

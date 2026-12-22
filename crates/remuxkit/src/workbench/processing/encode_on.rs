@@ -22,6 +22,14 @@ pub struct EncodeOnFacts<'a> {
     pub starts_on: VideoEncoder,
 }
 
+impl EncodeOnFacts<'_> {
+    /// The entry an encode starts on. `None` when the survey has not found
+    /// its encoder
+    pub fn starting_pick(self) -> Option<EncodeOnPick> {
+        shown_pick(self, self.starts_on)
+    }
+}
+
 /// An encoder, and the GPU it runs on. It is one entry of the `Encode on`
 /// picker
 #[derive(Debug, Clone, PartialEq, Eq)]

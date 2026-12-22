@@ -25,7 +25,7 @@ use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
 use super::processing::{self, LineField, Pane, Scope, VideoEdit};
 use super::{Message, RowField, State, scroll};
-use crate::files::{Edits, KeptSettings, LineSubject, TypedLine, note_last_set};
+use crate::files::{Edits, KeptSettings, LastSet, LineSubject, TypedLine, note_last_set};
 use crate::widgets::reveal;
 
 pub fn update(
@@ -78,46 +78,49 @@ fn take_typed_line(
 /// the encode away keeps what it held too. `before` and `after`
 /// are the encode on the two sides of the edit. Simple mode keeps the
 /// quality, the preset and the parallelism. Expert mode keeps the line as
-/// it was typed, and none for a line no one typed, so the line then
-/// starts as the controls are
+/// it was typed, and none for a line no one typed. Where no line was kept,
+/// the line starts as `starting_set` when that is a set of the encoder,
+/// which `last_sets` then notes, and else as the controls are. An encode
+/// switched on in simple mode starts at the encoder's start
 fn keep_settings_by_encoder(
     kept_settings: &mut Vec<KeptSettings>,
     typed_lines: &mut Vec<(TrackRef, TypedLine)>,
+    last_sets: &mut Vec<LastSet>,
     track: TrackRef,
     before: Option<&VideoEncode>,
     after: Option<&mut VideoEncode>,
+    starting_set: Option<&SavedSet>,
 ) {
-    let Some(before) = before else {
-        return;
-    };
     let expert = |encode: &VideoEncode| matches!(encode.settings, EncoderSettings::Expert { .. });
     let place = |encode: &VideoEncode| (encode.codec, encode.encoder, expert(encode));
-    if (after.as_deref()).is_some_and(|after| place(before) == place(after)) {
+    if before.map(place) == after.as_deref().map(place) {
         return;
     }
 
     let of = |codec, encoder| {
         move |kept: &KeptSettings| (kept.track, kept.codec, kept.encoder) == (track, codec, encoder)
     };
-    let left = of(before.codec, before.encoder);
-    let at = kept_settings.iter().position(left).unwrap_or_else(|| {
-        kept_settings.push(KeptSettings {
-            track,
-            codec: before.codec,
-            encoder: before.encoder,
-            simple: None,
-            line: None,
+    if let Some(before) = before {
+        let left = of(before.codec, before.encoder);
+        let at = kept_settings.iter().position(left).unwrap_or_else(|| {
+            kept_settings.push(KeptSettings {
+                track,
+                codec: before.codec,
+                encoder: before.encoder,
+                simple: None,
+                line: None,
+            });
+            kept_settings.len() - 1
         });
-        kept_settings.len() - 1
-    });
-    match LineSubject::of_encode(before) {
-        Some(subject) => {
-            let typed = typed_lines
-                .iter()
-                .find(|(of, line)| *of == track && line.stands_for == subject);
-            kept_settings[at].line = typed.map(|(_, line)| line.text.clone());
+        match LineSubject::of_encode(before) {
+            Some(subject) => {
+                let typed = typed_lines
+                    .iter()
+                    .find(|(of, line)| *of == track && line.stands_for == subject);
+                kept_settings[at].line = typed.map(|(_, line)| line.text.clone());
+            }
+            None => kept_settings[at].simple = Some(before.settings.clone()),
         }
-        None => kept_settings[at].simple = Some(before.settings.clone()),
     }
 
     let Some(after) = after else {
@@ -126,26 +129,19 @@ fn keep_settings_by_encoder(
     let entered = kept_settings
         .iter()
         .find(|kept| of(after.codec, after.encoder)(kept));
-    let Some(entered) = entered.cloned() else {
-        return;
-    };
-    match (expert(after), entered) {
-        (
-            true,
-            KeptSettings {
-                line: Some(line), ..
-            },
-        ) => {
+    if expert(after) {
+        let set =
+            starting_set.filter(|set| (set.codec, set.encoder) == (after.codec, after.encoder));
+        if let Some(line) = entered.and_then(|kept| kept.line.clone()) {
             take_typed_line(typed_lines, track, after, line);
+        } else if let Some(set) = set {
+            after.settings = EncoderSettings::expert(set.parameters.clone());
+            note_last_set(last_sets, track, set);
         }
-        (
-            false,
-            KeptSettings {
-                simple: Some(simple),
-                ..
-            },
-        ) => after.settings = simple,
-        _ => {}
+    } else if before.is_some()
+        && let Some(simple) = entered.and_then(|kept| kept.simple.clone())
+    {
+        after.settings = simple;
     }
 }
 
@@ -452,12 +448,20 @@ fn apply(
                 into_webm,
             );
             if let Intents::Video(video) = &mut intents {
+                if state.starts_expert
+                    && encode_before.is_none()
+                    && let Some(encode) = video.encode.as_mut()
+                {
+                    encode.settings = EncoderSettings::expert(encode.parameters());
+                }
                 keep_settings_by_encoder(
                     kept_settings,
                     typed_lines,
+                    last_sets,
                     track,
                     encode_before.as_ref(),
                     video.encode.as_mut(),
+                    state.starting_set.as_ref(),
                 );
             }
             let made = dv_by_encode.iter().position(|(t, _)| *t == track);
@@ -831,6 +835,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         spec,
         parked,
         order,
+        kept_settings,
         ..
     } = edits;
 
@@ -887,9 +892,10 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 (TransformChange::AudioEncode { .. }, _) if track.is_derived() => {
                     remove(spec, parked, order, *track);
                 }
-                // an encode's line takes the encode back. So does a Dolby
-                // Vision line without a Dolby Vision intent, since it shows
-                // the pass the encode implies
+                // an encode's line takes the encode back, with what it held
+                // for the encoders it left. So does a Dolby Vision line
+                // without a Dolby Vision intent, since it shows the pass the
+                // encode implies
                 (
                     TransformChange::AudioEncode { .. } | TransformChange::VideoEncode { .. },
                     Some(intents),
@@ -905,6 +911,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                     follow_codec(spec, parked, sources, *track, |spec| {
                         set_intents(spec, *track, intents.without_encode());
                     });
+                    kept_settings.retain(|kept| kept.track != *track);
                 }
                 (TransformChange::TrackSync(_), Some(intents)) => {
                     set_intents(spec, *track, intents.with_sync(None));
@@ -4400,7 +4407,10 @@ mod tests {
         );
         assert_eq!(held(&b), [""; 0]);
         b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
-        assert_eq!((line(&b), shown(&b).as_deref()), (av1, Some("--crf")));
+        assert_eq!(
+            (line(&b), shown(&b).as_deref()),
+            (av1.clone(), Some("--crf"))
+        );
         assert_eq!(held(&b).len(), 1);
 
         // the reset of the encode's line in the Jobs pane takes the encode,
@@ -4419,10 +4429,13 @@ mod tests {
         b.reset(&encode_line);
         assert_eq!(b.edits.spec.transform(input(0)), None);
         assert_eq!((shown(&b), held(&b).len()), (None, 0));
-        // a line typed for an encoder is kept while the file is open
+        // the reset forgets what was typed for each encoder too
         b.send(video_edit(VideoEdit::Encode(true)));
         b.send(video_edit(VideoEdit::Expert(true, None)));
-        assert_eq!((line(&b), shown(&b)), (typed_last.clone(), typed_last));
+        let hevc = Some("--preset slow --crf 18".to_owned());
+        assert_eq!((line(&b), shown(&b)), (hevc.clone(), hevc));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        assert_eq!((line(&b), shown(&b)), (av1.clone(), av1));
     }
 
     #[test]
@@ -4437,12 +4450,30 @@ mod tests {
 
         b.send(video_edit(VideoEdit::Encode(false)));
         b.send(video_edit(VideoEdit::Encode(true)));
-        assert_eq!(shown(&b), None, "an encode starts in simple mode");
+        assert_eq!(
+            shown(&b),
+            None,
+            "no app told the workbench to start in expert mode"
+        );
         b.send(video_edit(VideoEdit::Expert(true, None)));
 
         let typed_last = Some("--crf 22".to_owned());
         assert_eq!(video_encode_of(&b).expert_line(), typed_last);
         assert_eq!(shown(&b), typed_last);
+    }
+
+    #[test]
+    fn an_encode_switched_off_and_on_in_simple_mode_starts_anew() {
+        let mut b = Bench::new(vec![info(vec![testing::hdr10(0), audio(1, true)])]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        b.send(video_edit(VideoEdit::Encode(true)));
+        let started = video_encode_of(&b);
+        b.send(video_edit(VideoEdit::Quality(22)));
+
+        b.send(video_edit(VideoEdit::Encode(false)));
+        b.send(video_edit(VideoEdit::Encode(true)));
+
+        assert_eq!(video_encode_of(&b), started);
     }
 
     #[test]
