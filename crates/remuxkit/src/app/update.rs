@@ -674,12 +674,8 @@ impl App {
                 self.pump()
             }
             Message::Jobs(jobs::Message::Dequeue) => {
-                if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
-                    && matches!(file.job, Some(JobState::Queued(_)))
-                {
-                    file.job = None;
-                    let id = file.id;
-                    self.queue.retain(|q| *q != id);
+                if let Some(id) = self.shown.file() {
+                    self.dequeue(id);
                 }
 
                 Task::none()
@@ -699,8 +695,8 @@ impl App {
             }
             Message::Jobs(jobs::Message::Scroll(dy)) => jobs::scroll(dy).map(Message::Jobs),
             Message::Jobs(jobs::Message::Cancel) => {
-                if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id)) {
-                    cancel(file);
+                if let Some(id) = self.shown.file() {
+                    self.cancel(id);
                 }
 
                 Task::none()
@@ -1007,6 +1003,23 @@ impl App {
         if file.standing() == Standing::Ready {
             file.job = Some(JobState::Queued(self.tools.clone()));
             self.queue.push_back(id);
+        }
+    }
+
+    /// Takes the file's job back out of the queue, if it still waits there
+    pub(super) fn dequeue(&mut self, id: FileId) {
+        if let Some(file) = self.files.get_mut(id)
+            && matches!(file.job, Some(JobState::Queued(_)))
+        {
+            file.job = None;
+            self.queue.retain(|q| *q != id);
+        }
+    }
+
+    /// Stops the file's job, if it runs
+    pub(super) fn cancel(&mut self, id: FileId) {
+        if let Some(file) = self.files.get_mut(id) {
+            cancel(file);
         }
     }
 

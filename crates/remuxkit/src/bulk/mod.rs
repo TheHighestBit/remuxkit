@@ -17,6 +17,10 @@ pub enum Message {
     Open(FileId),
     /// Queue the job of every file that will change
     Apply,
+    /// Take the queued jobs of these files out of the queue
+    Dequeue(Vec<FileId>),
+    /// Stop the running jobs of these files
+    Cancel(Vec<FileId>),
 }
 
 /// The files that are edited together. A file that is opened alone leaves

@@ -1,6 +1,6 @@
-use iced::Fill;
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, scrollable, space, text};
+use iced::widget::{Id, button, column, row, scrollable, space, text};
+use iced::{Center, Fill};
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::display::format_size;
 
@@ -10,7 +10,7 @@ use crate::files::{FileEntry, FileId, JobState, Probe, Run, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, action, strip};
+use crate::widgets::{Tone, action, close, hinted, small_button, strip};
 
 const APPLY: Id = Id::new("review.apply");
 
@@ -32,7 +32,19 @@ pub enum Group {
     NothingToDo,
 }
 
+/// The words of a button on files, and the message it sends about them
+type GroupAction = (&'static str, fn(Vec<FileId>) -> Message);
+
 impl Group {
+    /// What a press does to the files of the group
+    fn action(self) -> Option<GroupAction> {
+        match self {
+            Group::Running => Some(("Cancel", Message::Cancel)),
+            Group::Queued => Some(("Take out of the queue", Message::Dequeue)),
+            _ => None,
+        }
+    }
+
     /// The group's heading
     fn title(self) -> &'static str {
         match self {
@@ -138,6 +150,20 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
             Some(size) => title.push(space().width(Fill)).push(dim_line(size)),
             None => title,
         };
+        let title = match group.action() {
+            Some((words, message)) => {
+                let ids = files.iter().map(|placed| placed.file.id).collect();
+                let act = small_button(words)
+                    .on_press(message(ids))
+                    .style(theme::button::secondary);
+                let id = Id::from(format!("review.group.{group:?}"));
+
+                title
+                    .push(space().width(Fill))
+                    .push(focus.control(Area::Right, id, act))
+            }
+            None => title,
+        };
         let files = files.into_iter().map(|file| file_line(&file, focus));
 
         column![title, column(files)].spacing(SECTION_GAP).into()
@@ -205,6 +231,13 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
         .style(theme::button::ghost);
 
     let open = focus.control(Area::Right, Id::from(format!("review.open.{file:?}")), open);
+    let act = placed.group.action().map(|(words, message)| {
+        let act = close().on_press(message(vec![file]));
+        let act = focus.control(Area::Right, Id::from(format!("review.act.{file:?}")), act);
+
+        hinted(act, words)
+    });
+    let line = row![open].extend(act).spacing(4).align_y(Center);
     let tone = match placed.group {
         Group::CannotRun | Group::Failed => Tone::Danger,
         _ => Tone::Warning,
@@ -212,7 +245,7 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let reasons = placed.reasons.iter();
     let reasons = reasons.map(|reason| strip(reason.clone(), tone));
 
-    column![open].extend(reasons).spacing(4).into()
+    column![line].extend(reasons).spacing(4).into()
 }
 
 #[cfg(test)]

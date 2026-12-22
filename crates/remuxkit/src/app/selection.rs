@@ -73,6 +73,14 @@ impl App {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
             bulk::Message::Apply => self.apply_to_selection(),
+            bulk::Message::Dequeue(files) => {
+                files.into_iter().for_each(|file| self.dequeue(file));
+                Task::none()
+            }
+            bulk::Message::Cancel(files) => {
+                files.into_iter().for_each(|file| self.cancel(file));
+                Task::none()
+            }
         }
     }
 
@@ -338,5 +346,12 @@ mod tests {
 
         let _ = app.update(Message::Bulk(bulk::Message::Apply));
         assert_eq!(app.queue.len(), 2, "a queued file is not queued again");
+
+        // both jobs are taken back, and the file that has none stays as it is
+        let all = Message::Bulk(bulk::Message::Dequeue(ids.clone()));
+        let _ = app.update(all);
+        assert!(app.queue.is_empty());
+        assert!(app.files.iter().all(|file| file.job.is_none()));
+        assert_eq!(bulk::changing(&app.selected_files()), [ids[1], ids[3]]);
     }
 }
