@@ -2,12 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
+use remuxkit_core::ops::extract::attachment_path_after_input;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::spec::{ChapterPlan, Edit, same_path};
 
 use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::set::set_title;
-use crate::workbench::{self, chapters_in_output, extract_chapters, name_as_title};
+use crate::workbench::{self, AttachmentPath, chapters_in_output, extract_chapters, name_as_title};
 
 /// What an edit sets in every file it reaches
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +113,8 @@ impl FileEdit {
             FileEdit::Attach(_) => {}
             FileEdit::Detach(path) => workbench::detach(&mut edits.spec, path),
             FileEdit::ExtractAttachments(set) => {
-                workbench::extract_attachments(&mut edits.spec, &context.sources, *set);
+                let to: Option<AttachmentPath> = set.then_some(attachment_path_after_input);
+                workbench::extract_attachments(&mut edits.spec, &context.sources, to);
             }
             // there are none
             FileEdit::RemoveChapters | FileEdit::ExtractChapters(true) => {}

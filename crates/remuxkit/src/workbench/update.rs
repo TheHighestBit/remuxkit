@@ -13,7 +13,7 @@ use remuxkit_core::ops::extract::{
 };
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::probe::{MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
+use remuxkit_core::probe::{Attachment, MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, AudioCodec, AudioEncode, ChapterPlan, DolbyVision, DvTarget, Edit,
     EncoderSettings, ExtractRef, Extraction, Intents, RemuxSpec, RpuSource, TrackRef,
@@ -845,7 +845,7 @@ fn apply(
                 }
             }
         }
-        Message::ExtractAllAttachments => extract_attachments(spec, sources, true),
+        Message::ExtractAllAttachments => extract_attachments(spec, sources, Some(attachment_path)),
         Message::ExtractNone(kind) => {
             let of_kind: Vec<TrackRef> = spec
                 .tracks
@@ -863,7 +863,7 @@ fn apply(
                 | ExtractRef::Chapters => true,
             });
         }
-        Message::ExtractNoneAttachments => extract_attachments(spec, sources, false),
+        Message::ExtractNoneAttachments => extract_attachments(spec, sources, None),
         Message::ExtractRpu(track) => extract_metadata(spec, ExtractRef::Rpu(track)),
         Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
         Message::Title(title) => set_title(spec, sources, title),
@@ -1520,14 +1520,21 @@ pub fn extract_chapters(spec: &mut RemuxSpec, set: bool) {
     }
 }
 
-/// Has every attachment of the input written to a file of its own at its
-/// derived path, or none. One that is written to a file already stays
-pub fn extract_attachments(spec: &mut RemuxSpec, sources: &[MediaInfo], set: bool) {
-    if !set {
+/// Where an attachment goes when it is extracted into a folder
+pub type AttachmentPath = fn(&RemuxSpec, &Path, &Attachment) -> PathBuf;
+
+/// Has every attachment of the input written to a file of its own, where
+/// `to` says, or none. One that is written to a file already stays
+pub fn extract_attachments(
+    spec: &mut RemuxSpec,
+    sources: &[MediaInfo],
+    to: Option<AttachmentPath>,
+) {
+    let Some(path_of) = to else {
         spec.extracts
             .retain(|e| !matches!(e.subject(), ExtractRef::Attachment(_)));
         return;
-    }
+    };
     if !sources[0].container.extraction_reads_attachments() {
         return;
     }
@@ -1535,7 +1542,7 @@ pub fn extract_attachments(spec: &mut RemuxSpec, sources: &[MediaInfo], set: boo
     let folder = extract_folder(spec);
     for a in &sources[0].attachments {
         if !extracts(spec, ExtractRef::Attachment(a.id)) {
-            let path = attachment_path(spec, &folder, a);
+            let path = path_of(spec, &folder, a);
             spec.extracts.push(Extraction::attachment(a.id, path));
         }
     }

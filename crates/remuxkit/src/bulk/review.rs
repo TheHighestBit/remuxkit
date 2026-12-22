@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::iter;
+use std::path::Path;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, scrollable, text};
@@ -264,32 +266,54 @@ pub fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<
         .collect();
 
     let compared: Vec<Job<'_>> = jobs.iter().map(|(_, job)| *job).collect();
-    for clash in clashes(&compared) {
+    // every episode may write the same file, so the clashes of a job over
+    // one file are one reason
+    let clashes = clashes(&compared);
+    let mut shared: Vec<(usize, &Clash, Vec<String>)> = Vec::new();
+    let mut places: HashMap<(usize, &Path, bool, bool), usize> = HashMap::new();
+    for clash in &clashes {
+        for (this, other) in [(clash.writer, clash.other), (clash.other, clash.writer)] {
+            let read = clash.other_does == FileUse::Reads;
+            let key = (this, clash.path.as_path(), read, clash.writer == this);
+            let at = *places.entry(key).or_insert_with(|| {
+                shared.push((this, clash, Vec::new()));
+                shared.len() - 1
+            });
+            shared[at].2.push(jobs[other].0.name());
+        }
+    }
+    for (this, clash, others) in shared {
         // the files that will change come first among the jobs, in the same
         // order
-        for (this, other) in [(clash.writer, clash.other), (clash.other, clash.writer)] {
-            let Some(&at) = changing.get(this) else {
-                continue;
-            };
+        if let Some(&at) = changing.get(this) {
             placed[at].group = Group::CannotRun;
-            let reason = clash_reason(&clash, this, &jobs[other].0.name());
-            placed[at].reasons.push(reason);
+            placed[at].reasons.push(clash_reason(clash, this, &others));
         }
     }
 
     placed
 }
 
-/// What `clash` is for the job at `this`. `other` names the file of the
-/// other job
-fn clash_reason(clash: &Clash, this: usize, other: &str) -> String {
+/// What `clash` is for the job at `this`. `others` names the files of the
+/// other jobs
+fn clash_reason(clash: &Clash, this: usize, others: &[String]) -> String {
     let path = clash.path.display();
+    let one = others.len() == 1;
+    let (job, writes, reads) = match one {
+        true => ("job", "writes", "reads"),
+        false => ("jobs", "write", "read"),
+    };
+    let others = match others {
+        [first, rest @ ..] if !one => format!("{first} and {} more", rest.len()),
+        _ => others.concat(),
+    };
+
     match clash.other_does {
-        FileUse::Writes => format!("{other} writes the same file: {path}"),
+        FileUse::Writes => format!("{others} {writes} the same file: {path}"),
         FileUse::Reads if clash.writer == this => {
-            format!("This writes over {path}, which the job of {other} reads")
+            format!("This writes over {path}, which the {job} of {others} {reads}")
         }
-        FileUse::Reads => format!("The job of {other} writes over {path}, which this reads"),
+        FileUse::Reads => format!("The {job} of {others} {writes} over {path}, which this reads"),
     }
 }
 
@@ -803,6 +827,27 @@ mod tests {
         );
         files.get_mut(ids[1]).unwrap().job = Some(JobState::Queued(Tools::default()));
         assert_eq!(selected(&files, &without_the_second)[0].0, Group::CannotRun);
+    }
+
+    #[test]
+    fn a_file_that_many_write_is_one_reason() {
+        let mut files = Files::default();
+        for name in ["1.mkv", "2.mkv", "3.mkv", "4.mkv"] {
+            let id = read_file(&mut files, name);
+            let file = files.get_mut(id).unwrap();
+            retitle(file);
+            edit(file, |edits| {
+                edits.spec.destination = Destination::new_file("m/out.mkv");
+            });
+        }
+        let all: Vec<&FileEntry> = files.iter().collect();
+        let first = &place_all(&all, &files)[0];
+
+        assert_eq!(first.group, Group::CannotRun);
+        assert_eq!(
+            first.reasons,
+            ["2.mkv and 2 more write the same file: m/out.mkv"]
+        );
     }
 
     #[test]

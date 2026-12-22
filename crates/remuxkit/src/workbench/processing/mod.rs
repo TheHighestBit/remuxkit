@@ -1263,12 +1263,13 @@ fn fact<'a>(s: String) -> Element<'a, Message> {
 /// the field as it was. `value` is `None` for tracks whose values differ
 fn number_input<'a>(
     value: Option<u16>,
+    mixed: &'static str,
     on: impl Fn(u16) -> Message + 'a,
 ) -> TextInput<'a, Message, Theme> {
     let (shown, under) = match value {
         Some(0) => (String::new(), "0"),
         Some(value) => (value.to_string(), "0"),
-        None => (String::new(), MIXED),
+        None => (String::new(), mixed),
     };
     let typed = move |s: String| typed_number(&s).or(value).map_or(Message::NotTaken, &on);
 
@@ -1299,7 +1300,8 @@ fn number<'a>(
     let label = widgets::hinted(label, hint);
     row![
         label,
-        focus.field(FocusArea::Right, id, number_input(value.into(), on))
+        // four of them stand beside each other, too narrow for the word
+        focus.field(FocusArea::Right, id, number_input(value.into(), "–", on))
     ]
     .spacing(4)
     .align_y(Center)

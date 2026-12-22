@@ -932,8 +932,12 @@ fn the_attachments_of_every_file_are_extracted() {
     assert_eq!(extractions(&app, &ids), [2, 2, 0, 1, 0]);
     let first = &session(&app, ids[0]).edits().spec.extracts;
     assert!(first.contains(&own_path), "it was extracted already");
-    // the fonts of one name do not go to one file
+    // the fonts of one name do not go to one file, and none keeps another
+    // file from its job
     assert_eq!(will_change(&app), [ids[0], ids[1], ids[3]]);
+    let selected = app.selected_files();
+    let placed = bulk::place_all(&selected, &app.files);
+    assert!(placed.iter().all(|of| of.group != bulk::Group::CannotRun));
     edit(&mut app, extract);
     undo(&mut app);
     assert_eq!(extractions(&app, &ids), [1, 0, 0, 0, 0]);

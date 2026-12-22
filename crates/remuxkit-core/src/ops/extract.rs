@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use muxkit::encoding::unread_encoding;
@@ -402,6 +403,13 @@ fn plain_name(
 /// The attachment's own name, `attachment-<id>` when it has none; when
 /// `taken` already holds the name, the id goes before the extension
 pub fn attachment_file_name(a: &Attachment, taken: &[impl AsRef<str>]) -> String {
+    let (base, ext) = attachment_name_parts(a);
+
+    free_name(&base, &ext, &a.id.to_string(), true, taken)
+}
+
+/// The attachment's own name, before the extension and after it
+fn attachment_name_parts(a: &Attachment) -> (String, String) {
     let own = a
         .filename
         .as_deref()
@@ -409,10 +417,9 @@ pub fn attachment_file_name(a: &Attachment, taken: &[impl AsRef<str>]) -> String
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("attachment-{}", a.id));
     let own = Path::new(&own);
-    let base = own.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = own.extension().unwrap_or_default().to_string_lossy();
+    let part = |part: Option<&OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
 
-    free_name(&base, &ext, &a.id.to_string(), true, taken)
+    (part(own.file_stem()), part(own.extension()))
 }
 
 /// What follows the last separator of `name`, with `_` for each
@@ -499,6 +506,23 @@ pub fn derived_path(
 /// get an explicit path in `spec`
 pub fn attachment_path(spec: &RemuxSpec, dir: &Path, a: &Attachment) -> PathBuf {
     dir.join(attachment_file_name(a, &taken(spec, dir)))
+}
+
+/// Where an extraction of attachment `a` into `dir` goes when those of
+/// other inputs go there too: `<stem>.<name>`, after the input. The episodes
+/// of a season have fonts of the same names
+pub fn attachment_path_after_input(spec: &RemuxSpec, dir: &Path, a: &Attachment) -> PathBuf {
+    let stem = spec.input.file_stem().unwrap_or_default();
+    let (own, ext) = attachment_name_parts(a);
+    let base = format!("{}.{own}", stem.to_string_lossy());
+
+    dir.join(free_name(
+        &base,
+        &ext,
+        &a.id.to_string(),
+        true,
+        &taken(spec, dir),
+    ))
 }
 
 /// Where an RPU or HDR10+ extraction into `dir` goes when it doesn't get
@@ -1431,6 +1455,15 @@ mod tests {
         assert_eq!(
             attachment_path(&spec, Path::new("movies"), &named(2, "cover.jpg")),
             Path::new("movies/cover.2.jpg")
+        );
+        let beside_others = |a| attachment_path_after_input(&spec, Path::new("movies"), &a);
+        assert_eq!(
+            beside_others(named(2, "cover.jpg")),
+            Path::new("movies/in.cover.jpg")
+        );
+        assert_eq!(
+            beside_others(named(3, "../LICENSE")),
+            Path::new("movies/in.LICENSE")
         );
         assert_eq!(shared_folder(&spec), Some(Path::new("movies")));
     }

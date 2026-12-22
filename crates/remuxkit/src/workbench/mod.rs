@@ -58,8 +58,8 @@ use skeleton::skeleton;
 pub use tracks::shown_track;
 use tracks::tracks;
 pub use update::{
-    add, add_copy, attach, borrow, copy_format, copy_like, detach, edit_audio, edit_line,
-    edit_rpus, edit_video, exclude_attachments, extract_attachments, extract_chapters,
+    AttachmentPath, add, add_copy, attach, borrow, copy_format, copy_like, detach, edit_audio,
+    edit_line, edit_rpus, edit_video, exclude_attachments, extract_attachments, extract_chapters,
     extract_metadata_of, extract_track, extracts_track, has_edit_behind, import_chapters,
     keep_attachments, match_dolby_vision_to_webm, offers, probed_track, remove_track, reset,
     reset_all, take_set, type_line, type_set, update,

@@ -1052,8 +1052,12 @@ pub(super) fn view<'a>(
     let shown = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
     let width = shared_side(&encodes, |fit| fit.width).map(shown);
     let height = shared_side(&encodes, |fit| fit.height).map(shown);
-    let fit_width = number_input(width, move |width| edit(VideoEdit::ScaleWidth(width)));
-    let fit_height = number_input(height, move |height| edit(VideoEdit::ScaleHeight(height)));
+    let fit_width = number_input(width, super::MIXED, move |width| {
+        edit(VideoEdit::ScaleWidth(width))
+    });
+    let fit_height = number_input(height, super::MIXED, move |height| {
+        edit(VideoEdit::ScaleHeight(height))
+    });
     let fit_width = fit_width.width(SIZE_FIELD_WIDTH);
     let fit_height = fit_height.width(SIZE_FIELD_WIDTH);
     let fit_line = row![
