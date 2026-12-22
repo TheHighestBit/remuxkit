@@ -166,16 +166,19 @@ fn encoded(encode: AudioEncode, track: TrackRef, session: &Session) -> String {
         .join(" ")
 }
 
-/// What becomes of the stream of `track`. Without a change of it, it is what
+/// What becomes of the stream of `track`, and how its timestamps move.
+/// Without a change of it, it is what
 /// a goal says of the track. `None` when nothing was asked of it
 fn result(track: TrackRef, session: &Session) -> Option<String> {
-    let changes = session.plan().changes.iter();
-    let of_track = changes.filter_map(|change| match change {
-        Change::Transform {
-            track: of, change, ..
-        } if *of == track => Some(change),
-        _ => None,
-    });
+    let of_track = || {
+        let changes = session.plan().changes.iter();
+        changes.filter_map(|change| match change {
+            Change::Transform {
+                track: of, change, ..
+            } if *of == track => Some(change),
+            _ => None,
+        })
+    };
     let video = (session.edits().spec.transform(track)).and_then(Intents::video_encode);
     let encoded_as = video.and_then(|encode| {
         let source = session.context().sources.get(track.source)?;
@@ -184,7 +187,7 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
 
         Some(format!("{} {width}×{height}", encode.codec))
     });
-    let made = of_track.filter_map(|change| match change {
+    let made = of_track().filter_map(|change| match change {
         TransformChange::DolbyVision {
             to: Some(to),
             to_layer,
@@ -194,13 +197,17 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
         TransformChange::Hdr10Plus(Hdr10Plus::Drop) => Some("no HDR10+".to_owned()),
         TransformChange::Hdr10Plus(_) => Some("HDR10+".to_owned()),
         TransformChange::AudioEncode { to, .. } => Some(encoded(*to, track, session)),
-        TransformChange::TrackSync(sync) => Some(sync.to_string()),
         _ => None,
     });
     let made: Vec<String> = encoded_as.into_iter().chain(made).collect();
     let made = (!made.is_empty()).then(|| format!("→ {}", made.join(" ")));
+    let synced = of_track().find_map(|change| match change {
+        TransformChange::TrackSync(sync) => Some(sync.to_string()),
+        _ => None,
+    });
+    let done: Vec<String> = made.into_iter().chain(synced).collect();
 
-    made.or_else(|| {
+    (!done.is_empty()).then(|| done.join(" · ")).or_else(|| {
         let outcomes = session
             .edits()
             .asked
