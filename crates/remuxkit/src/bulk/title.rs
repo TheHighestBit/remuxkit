@@ -65,5 +65,12 @@ pub fn view<'a>(
     let buttons = buttons.map(|(words, edit)| edit_button(words, edit, files, all, focus));
     let reset = own_button("title", FileEdit::OwnTitle, files, focus);
 
-    Some(section("TITLE", theme::text::soft, buttons, field, reset))
+    Some(section(
+        "TITLE",
+        theme::text::soft,
+        buttons,
+        field,
+        reset,
+        focus,
+    ))
 }

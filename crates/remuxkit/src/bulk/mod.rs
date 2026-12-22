@@ -5,6 +5,7 @@ mod fields;
 mod file_edits;
 mod goal;
 mod in_place;
+mod keys;
 mod languages;
 mod opened;
 mod order;
@@ -39,15 +40,19 @@ use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts, SyncDrafts};
 use fields::{Fields, Typed};
 use in_place::InPlace;
+use keys::Cursor;
 use languages::Filter;
 use order::Waiting;
 use pane::Pane;
 use undo::Undo;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
+#[cfg(test)]
+pub use fields::name_field;
 pub use file_edits::{FileEdit, edit_files};
 #[cfg(test)]
 pub use in_place::Stands;
+pub use keys::CURSOR;
 pub use order::OrderAnswer;
 pub use pane::{line_of_videos, view as pane};
 pub use questions::in_file as questions_of;
@@ -190,6 +195,7 @@ pub struct State {
     /// A track of each row that is open. The key of a copy's row changes
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
+    cursor: Cursor,
     fields: Fields,
     pane: Option<Pane>,
     /// The languages being chosen from

@@ -1369,6 +1369,7 @@ mod tests {
             area,
             kind,
             place,
+            passed: false,
         };
         let search = parameter_editor::SEARCH;
 
@@ -1512,6 +1513,7 @@ mod tests {
             area: Area::Workbench,
             kind: StopKind::Field,
             place: 3,
+            passed: false,
         };
 
         // a name no set has is saved, and the focus stays
@@ -1544,6 +1546,7 @@ mod tests {
             area: Area::Workbench,
             kind,
             place,
+            passed: false,
         };
         let field = drawn(parameter_editor::SET_NAME, StopKind::Field, 3);
         let leave = drawn(parameter_editor::LEAVE_SETS, StopKind::Control, 5);

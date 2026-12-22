@@ -160,7 +160,7 @@ impl App {
                         at: ADD_FILES,
                         area: Area::Rail,
                         place: 0,
-                        seen: self.focus.seen,
+                        ..self.focus.clone()
                     };
                 }
 

@@ -35,16 +35,22 @@ fn is_removed(file: &Session) -> bool {
     file.context().sources[0].chapters != SourceChapters::None && !has_some(file)
 }
 
+/// Whether the table shows the chapters of `files`, which it does once one
+/// of them has any
+pub fn have_a_section(files: &[&Session]) -> bool {
+    (files.iter()).any(|file| has_some(file) || is_removed(file) || is_extracted(file))
+}
+
 /// How many of `files` have chapters, and the edits of all of them. `None`
 /// while no file has any
 pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message>> {
-    let having = count(files, has_some);
-    let removed = count(files, is_removed);
-    let extracted = count(files, is_extracted);
-    if having + removed + extracted == 0 {
+    if !have_a_section(files) {
         return None;
     }
 
+    let having = count(files, has_some);
+    let removed = count(files, is_removed);
+    let extracted = count(files, is_extracted);
     let whole = count(files, |file| has_some(file) && !is_list(file));
     let whole = (whole > 0).then(|| format!("{whole} can only be kept or removed as a whole"));
     let edited = count(files, |file| {
@@ -75,6 +81,7 @@ pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message
         buttons.into_iter().chain([extract]),
         facts(line.collect()),
         own,
+        focus,
     ))
 }
 

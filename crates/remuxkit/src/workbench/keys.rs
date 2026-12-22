@@ -161,6 +161,20 @@ impl TableKey {
                 | TableKey::PageDown
         )
     }
+
+    /// The row that the key moves the cursor to from the one at `at`, where
+    /// `last` is the last one
+    pub fn step(self, at: usize, last: usize) -> usize {
+        match self {
+            TableKey::Up => at.saturating_sub(1),
+            TableKey::Down => (at + 1).min(last),
+            TableKey::First => 0,
+            TableKey::Last => last,
+            TableKey::PageUp => at.saturating_sub(PAGE_ROWS),
+            TableKey::PageDown => (at + PAGE_ROWS).min(last),
+            _ => at,
+        }
+    }
 }
 
 /// The row a pointer press acts on, so the keys carry on from there
@@ -322,17 +336,7 @@ fn step_cursor(state: &mut State, edits: &Edits, info: &MediaInfo, key: TableKey
         return place_cursor(state, edits, info);
     };
 
-    let last = rows.len() - 1;
-    let to = match key {
-        TableKey::Up => at.saturating_sub(1),
-        TableKey::Down => (at + 1).min(last),
-        TableKey::First => 0,
-        TableKey::Last => last,
-        TableKey::PageUp => at.saturating_sub(PAGE_ROWS),
-        TableKey::PageDown => (at + PAGE_ROWS).min(last),
-        _ => at,
-    };
-    set_cursor(state, &rows, to);
+    set_cursor(state, &rows, key.step(at, rows.len() - 1));
 
     reveal_cursor(state)
 }

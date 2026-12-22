@@ -56,6 +56,9 @@ pub struct Focus {
     /// is never gone while the area's other stops are there
     pub place: usize,
     pub seen: Seen,
+    /// Tab passes by the stops that are drawn with it, as `passing` asks.
+    /// It is never set on the focus of the app itself
+    pub passed: bool,
 }
 
 impl Default for Focus {
@@ -81,6 +84,7 @@ impl Focus {
             area: Area::Workbench,
             place: 0,
             seen,
+            passed: false,
         }
     }
 
@@ -92,6 +96,7 @@ impl Focus {
             area,
             place: 1,
             seen,
+            passed: false,
         }
     }
 
@@ -102,6 +107,16 @@ impl Focus {
             area: drawn.area,
             place: drawn.place,
             seen,
+            passed: false,
+        }
+    }
+
+    /// The focus for the rows of a table that its cursor is not on. Tab
+    /// passes their stops by, and only a press of the pointer goes there
+    pub fn passing(&self) -> Focus {
+        Focus {
+            passed: true,
+            ..self.clone()
         }
     }
 
@@ -119,6 +134,12 @@ impl Focus {
         self.holds(id) && self.seen == Seen::Shown
     }
 
+    /// Whether the row of a table that is drawn with it shows the cursor.
+    /// The other rows are drawn with `passing`
+    pub fn rings_row(&self) -> bool {
+        !self.passed && self.rings(&TABLE)
+    }
+
     /// How stop `id` draws and takes keys. A disabled control is no stop
     fn flags(&self, id: &Id, enabled: bool) -> StopFlags {
         let holds = enabled && self.holds(id);
@@ -127,6 +148,7 @@ impl Focus {
             takes_keys: holds && self.seen != Seen::Hidden,
             ring: holds && self.seen == Seen::Shown,
             listed: enabled,
+            passed: self.passed,
             region_ring: false,
         }
     }
@@ -293,15 +315,20 @@ pub fn text_key(key: &Key, modifiers: Modifiers) -> Option<TextKey> {
 }
 
 /// The stop that `step` moves the focus to from the stop at `here` in
-/// `stops`, which are in the order they are drawn
+/// `stops`, which are in the order they are drawn. It passes those by that
+/// are marked so
 pub fn next_stop(stops: &[DrawnStop], here: usize, step: FocusMove) -> Option<&DrawnStop> {
     let n = stops.len();
     match step {
-        FocusMove::Window { forward: true } => stops.get((here + 1) % n),
-        FocusMove::Window { forward: false } => stops.get((here + n - 1) % n),
+        FocusMove::Window { forward } => {
+            let step = if forward { 1 } else { n - 1 };
+            let mut others = (1..=n).map(|steps| &stops[(here + steps * step) % n]);
+
+            others.find(|s| !s.passed)
+        }
         FocusMove::Area { forward } => {
             let area = stops.get(here)?.area;
-            let mut same = (stops.iter().enumerate()).filter(|(_, s)| s.area == area);
+            let mut same = (stops.iter().enumerate()).filter(|(_, s)| s.area == area && !s.passed);
             let to = match forward {
                 true => same.find(|&(i, _)| i > here),
                 false => same.rfind(|&(i, _)| i < here),
@@ -313,11 +340,12 @@ pub fn next_stop(stops: &[DrawnStop], here: usize, step: FocusMove) -> Option<&D
 }
 
 /// The stop the focus goes to once its own stop is gone. It is the stop at
-/// the focus's place in its area, or else the area's last stop. With no
+/// the focus's place in its area, or else the area's last stop. Where Tab
+/// passes that one by, it is the one before it that Tab goes to. With no
 /// stop left in the area, it is the table, or else the first stop
 pub fn stand_in<'a>(stops: &'a [DrawnStop], focus: &Focus) -> Option<&'a DrawnStop> {
-    let same: Vec<&DrawnStop> = stops.iter().filter(|s| s.area == focus.area).collect();
-    let in_area = same.get(focus.place).or(same.last()).copied();
+    let same = stops.iter().filter(|s| s.area == focus.area);
+    let in_area = same.take(focus.place + 1).filter(|s| !s.passed).last();
 
     in_area
         .or_else(|| stops.iter().find(|s| s.id == TABLE))
@@ -336,6 +364,7 @@ mod tests {
             area,
             kind: StopKind::Control,
             place,
+            passed: false,
         }
     }
 
@@ -382,6 +411,7 @@ mod tests {
             area,
             place,
             seen: Seen::Shown,
+            passed: false,
         };
         let stand_in = |focus| stand_in(&stops(), &focus).map(|s| s.id.clone());
         assert_eq!(stand_in(gone(Area::Right, 1)), Some(id("b")), "its place");
@@ -391,6 +421,34 @@ mod tests {
             "the area's last"
         );
         assert_eq!(stand_in(gone(Area::Rail, 0)), Some(TABLE), "an empty area");
+    }
+
+    #[test]
+    fn a_stop_that_is_passed_by_is_never_moved_to() {
+        let mut stops = stops();
+        stops[1].passed = true;
+        let to = |here, step| next_stop(&stops, here, step).map(|s| s.id.clone());
+        let next = FocusMove::Window { forward: true };
+        let back = FocusMove::Window { forward: false };
+        assert_eq!(to(0, next), Some(id("b")));
+        assert_eq!(to(2, back), Some(TABLE));
+        assert_eq!(to(1, next), Some(id("b")), "a press went there");
+        assert_eq!(to(2, FocusMove::Area { forward: false }), None);
+
+        stops.insert(
+            1,
+            DrawnStop {
+                passed: true,
+                ..drawn(id("other row"), Area::Workbench, 1)
+            },
+        );
+        let gone = Focus {
+            at: id("gone"),
+            place: 1,
+            ..Focus::table(Seen::Shown)
+        };
+        let stand_in = stand_in(&stops, &gone).map(|s| s.id.clone());
+        assert_eq!(stand_in, Some(TABLE), "the one before it");
     }
 
     #[test]

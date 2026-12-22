@@ -52,6 +52,8 @@ pub struct DrawnStop {
     /// The stop's place among the stops of its area, in the order they are
     /// drawn
     pub place: usize,
+    /// Tab passes it by
+    pub passed: bool,
 }
 
 /// The window's stops, as a walk finds them
@@ -72,6 +74,8 @@ pub struct StopFlags {
     pub ring: bool,
     /// The walks find the stop. A disabled control is left out
     pub listed: bool,
+    /// Tab passes the stop by. Only a press of the pointer goes there
+    pub passed: bool,
     /// A region draws the ring itself, as none of its rows shows the focus
     pub region_ring: bool,
 }
@@ -182,6 +186,7 @@ struct StopMark {
     id: Id,
     area: Area,
     kind: StopKind,
+    passed: bool,
     pressed_at: Option<Instant>,
 }
 
@@ -285,6 +290,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
                 id: self.id.clone(),
                 area: self.area,
                 kind: self.kind,
+                passed: self.flags.passed,
                 pressed_at: tree.state.downcast_ref::<State>().pressed_at,
             };
             operation.custom(Some(&self.id), bounds, &mut mark);
@@ -589,6 +595,7 @@ impl StopMark {
             area: self.area,
             kind: self.kind,
             place,
+            passed: self.passed,
         }
     }
 }

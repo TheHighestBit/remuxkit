@@ -80,6 +80,7 @@ pub fn view<'a>(files: &[&'a Session], focus: &Focus) -> Option<Element<'a, Mess
         std::iter::once(attach).chain(edits).chain([extract]),
         content.into(),
         None,
+        focus,
     ))
 }
 

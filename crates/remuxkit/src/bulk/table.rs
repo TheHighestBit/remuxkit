@@ -4,13 +4,14 @@ use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
 use super::goal::{made_dolby_vision, video_heading};
+use super::keys::{CURSOR, Heading, Line, lines};
 use super::order;
 use super::pane::Pane;
 use super::presses::{extract_all, keep_all};
 use super::rows::{Common, TableRow, table_rows};
 use super::{Message, State, languages, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
-use crate::focus::{Area, Focus};
+use crate::focus::{Area, Focus, TABLE};
 use crate::jobs::plural;
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{self, Chip, chip, cut_text, hinted, lead, mono};
@@ -58,35 +59,52 @@ pub fn view<'a>(
     let read_sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
     let waiting = state.waiting.as_ref();
     let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
+    let lines = lines(&rows, &read_sessions);
+    let cursor = state.cursor.line(&lines, &rows);
+    let passing = focus.passing();
     let all = files.to_vec();
     let table = responsive(move |size| {
         let wide = size.width >= WIDE_FROM;
+        // Tab goes to the controls of the line under the cursor, and to a
+        // question, wherever that stands
+        let focus_at = |line: Line| match cursor == Some(line) {
+            true => focus,
+            false => &passing,
+        };
+        let block = |line: Line, content: Element<'a, Message>| match cursor == Some(line) {
+            true => container(content).id(CURSOR).into(),
+            false => content,
+        };
         let of_kind = |kind| {
             let of_kind = rows.iter().enumerate();
             let of_kind = of_kind.filter(move |(_, row)| row.kind() == kind);
-            of_kind.flat_map(|(at, row)| {
+            of_kind.map(|(at, row)| {
                 let question = order.as_ref().filter(|(under, _)| *under == at);
                 let strip = question
                     .zip(waiting)
                     .map(|((_, evidence), waiting)| order::strip(waiting, evidence, &read, focus));
 
+                let line = Line::Row(at);
+                let focus = focus_at(line);
                 let open = row.open_by(&state.open);
                 let files = open.map(|_| opened::view(row, &state.fields, wide, focus));
 
                 let in_pane = (state.pane.as_ref()).is_some_and(|pane| pane.edits(row.tracks()));
                 let shown = Shown { open, in_pane };
 
-                std::iter::once(track_row(row, shown, read.len(), wide, focus))
-                    .chain(strip)
-                    .chain(files)
+                let row = column![track_row(row, shown, read.len(), wide, focus)];
+                block(line, row.extend(strip).extend(files).into())
             })
         };
         let has_rows = |kind| rows.iter().any(|row| row.kind() == kind);
         let video = has_rows(TrackKind::Video).then(|| {
             let in_pane = matches!(state.pane, Some(Pane::Video(_)));
+            let line = Line::Heading(Heading::Tracks(TrackKind::Video));
+            let focus = focus_at(line);
+            let heading = column![video_heading(&all, in_pane, focus)]
+                .extend(made_dolby_vision(&all, decode_on, focus));
 
-            column![video_heading(&all, in_pane, focus)]
-                .extend(made_dolby_vision(&all, decode_on, focus))
+            column![block(line, heading.into())]
                 .extend(of_kind(TrackKind::Video))
                 .into()
         });
@@ -96,7 +114,8 @@ pub fn view<'a>(
         ];
         let others = others.into_iter().filter(|(kind, _)| has_rows(*kind));
         let others = others.map(|(kind, name)| {
-            let heading = widgets::hairline(|t| t.border_subtle);
+            let line = Line::Heading(Heading::Tracks(kind));
+            let focus = focus_at(line);
             let buttons = [(true, "Keep all"), (false, "Exclude all")].map(|(keep, words)| {
                 widgets::small_button(words)
                     .on_press_maybe(keep_all(&rows, kind, keep))
@@ -118,10 +137,18 @@ pub fn view<'a>(
             let buttons = std::iter::once(opener).chain(buttons);
             let filter = filter.map(|filter| languages::view(filter, &read_sessions, focus));
             let ink = theme::text::section(Section::Tracks(Some(kind)));
-            let heading = column![section_heading(name, ink, buttons), heading].extend(filter);
-            column![heading].extend(of_kind(kind)).into()
+            let heading = column![
+                section_heading(name, ink, buttons, focus),
+                widgets::hairline(|t| t.border_subtle),
+            ];
+
+            column![block(line, heading.extend(filter).into())]
+                .extend(of_kind(kind))
+                .into()
         });
-        let of_files = sections::view(&read_sessions, &state.fields, focus);
+        let focus_at = |heading| focus_at(Line::Heading(heading));
+        let of_files = sections::view(&read_sessions, &state.fields, focus_at)
+            .map(|(heading, section)| block(Line::Heading(heading), section));
 
         scrollable(column(video).extend(others).extend(of_files).spacing(18))
             .direction(scrollable::Direction::Vertical(
@@ -136,6 +163,7 @@ pub fn view<'a>(
         true => widgets::nothing_here(theme::icon::CHECK, "Nothing left to edit", None),
         false => table.into(),
     };
+    let table = focus.region(Area::Workbench, TABLE, none_left, table);
     let head = head(files, can_undo, edited, focus);
 
     column![head, widgets::hairline(|t| t.border_subtle), table]
@@ -160,11 +188,13 @@ const GEAR: f32 = theme::CONTROL_HEIGHT;
 const ACTION: f32 = 14.0;
 const GAP: f32 = 10.0;
 
-/// The heading of a section, with its name in `ink`
+/// The heading of a section, with its name in `ink`. It shows the cursor as
+/// `focus` says
 pub fn section_heading<'a>(
     name: &'static str,
     ink: impl Fn(&Theme) -> text::Style + 'a,
     buttons: impl IntoIterator<Item = Element<'a, Message>>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let title = text(name)
         .size(theme::text::SMALL)
@@ -181,7 +211,7 @@ pub fn section_heading<'a>(
         .height(HEADING)
         .align_y(Center)
         .padding(padding::left(ROW_PADDING.left).right(ROW_PADDING.right))
-        .style(theme::container::group_row(false))
+        .style(theme::container::group_row(focus.rings_row()))
         .into()
 }
 
@@ -348,7 +378,12 @@ fn track_row<'a>(
         .on_press_maybe(toggle)
         .width(Fill)
         .padding(ROW_PADDING)
-        .style(theme::button::track_row(!off, row.key.added, false, false));
+        .style(theme::button::track_row(
+            !off,
+            row.key.added,
+            false,
+            focus.rings_row(),
+        ));
     let line = focus.control_if(
         toggles,
         Area::Workbench,

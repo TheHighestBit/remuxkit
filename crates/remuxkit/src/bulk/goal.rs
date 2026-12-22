@@ -193,7 +193,7 @@ pub fn video_heading<'a>(
 
     container(line)
         .padding(padding::vertical(4.0).left(TITLE_PADDING[1]).right(14.0))
-        .style(theme::container::group_row(false))
+        .style(theme::container::group_row(focus.rings_row()))
         .into()
 }
 

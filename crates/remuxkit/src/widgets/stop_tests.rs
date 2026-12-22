@@ -196,6 +196,7 @@ fn flags(holds: bool) -> StopFlags {
         takes_keys: holds,
         ring: holds,
         listed: true,
+        passed: false,
         region_ring: false,
     }
 }

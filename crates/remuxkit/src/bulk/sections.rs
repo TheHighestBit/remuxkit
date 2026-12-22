@@ -7,6 +7,7 @@ use iced::widget::{Id, button, column, container, row, text};
 
 use super::fields::Fields;
 use super::file_edits::FileEdit;
+use super::keys::Heading;
 use super::presses::edit_files;
 use super::table::{ROW_PADDING, section_heading};
 use super::{Message, attachments, chapters, title};
@@ -15,29 +16,34 @@ use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{hairline, hinted, small_button};
 
-/// The sections of `files`, in the order of the view of one file
-pub fn view<'a>(
+/// The sections of `files` with their headings, in the order of the view of
+/// one file. `focus` has the focus that each is drawn with
+pub fn view<'a, 'f>(
     files: &[&'a Session],
     fields: &'a Fields,
-    focus: &Focus,
-) -> impl Iterator<Item = Element<'a, Message>> {
+    focus: impl Fn(Heading) -> &'f Focus,
+) -> impl Iterator<Item = (Heading, Element<'a, Message>)> {
+    let title = title::view(files, fields, focus(Heading::Title));
+    let chapters = chapters::view(files, focus(Heading::Chapters));
+    let attachments = attachments::view(files, focus(Heading::Attachments));
     let sections = [
-        title::view(files, fields, focus),
-        chapters::view(files, focus),
-        attachments::view(files, focus),
+        (Heading::Title, title),
+        (Heading::Chapters, chapters),
+        (Heading::Attachments, attachments),
     ];
 
-    sections.into_iter().flatten()
+    (sections.into_iter()).filter_map(|(heading, section)| Some((heading, section?)))
 }
 
 /// A section under its heading, which has its `name` in `ink` and `buttons`.
-/// `own` stands after `content`
+/// `own` stands after `content`. The heading shows the cursor as `focus` says
 pub fn section<'a>(
     name: &'static str,
     ink: impl Fn(&Theme) -> text::Style + 'a,
     buttons: impl IntoIterator<Item = Element<'a, Message>>,
     content: Element<'a, Message>,
     own: Option<Element<'a, Message>>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let line = row![container(content).width(iced::Fill)]
         .extend(own)
@@ -45,7 +51,7 @@ pub fn section<'a>(
         .align_y(Center);
 
     column![
-        section_heading(name, ink, buttons),
+        section_heading(name, ink, buttons, focus),
         hairline(|t| t.border_subtle),
         container(line).padding(ROW_PADDING),
     ]

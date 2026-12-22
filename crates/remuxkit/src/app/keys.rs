@@ -354,7 +354,8 @@ impl App {
             let Some(key) = table_key(&key, modifiers) else {
                 return Task::none();
             };
-            if !self.workbench.takes_keys() {
+            let of_many = self.shown == Shown::Selection;
+            if !of_many && !self.workbench.takes_keys() {
                 return Task::none();
             }
 
@@ -363,6 +364,10 @@ impl App {
             }
 
             self.focus.seen = Seen::Shown;
+            if of_many {
+                return self.on_key_of_many(key);
+            }
+
             if key == TableKey::Details
                 && let Some(track) = workbench::details_for_cursor(&self.workbench)
             {
@@ -431,9 +436,7 @@ impl App {
         };
         // a list shows its open file
         let shown = match (&to.id, self.shown.file()) {
-            (id, _) if *id == TABLE => {
-                self.handle(Message::Workbench(workbench::Message::PlaceCursor))
-            }
+            (id, _) if *id == TABLE => self.place_cursor(),
             (id, Some(file)) if *id == RAIL => reveal(rail_row_id(file)),
             (id, Some(file)) if *id == QUEUE => reveal(jobs::queue_row_id(file)),
             _ => reveal(to.id),
@@ -533,6 +536,7 @@ impl App {
             Message::Workbench(message) if pressed && workbench::pressed_row(message).is_some() => {
                 self.focus = Focus::table(Seen::Placed);
             }
+            Message::Bulk(message) => self.point_cursor(message),
             Message::Select(_) | Message::RailRow(_) if pressed => {
                 self.focus = Focus::list(RAIL, Area::Rail, Seen::Placed);
             }
@@ -625,7 +629,7 @@ impl App {
     pub(super) fn focus_table(&mut self, seen: Seen) -> Task<Message> {
         self.focus = Focus::table(seen);
         match seen {
-            Seen::Shown => self.handle(Message::Workbench(workbench::Message::PlaceCursor)),
+            Seen::Shown => self.place_cursor(),
             Seen::Placed | Seen::Hidden => Task::none(),
         }
     }
@@ -819,6 +823,7 @@ mod tests {
             area,
             kind,
             place,
+            passed: false,
         };
         StopWalk {
             stops: vec![
@@ -922,7 +927,7 @@ mod tests {
             at: Id::new("gone"),
             area: Area::Right,
             place: 1,
-            seen: Seen::Shown,
+            ..Focus::table(Seen::Shown)
         };
         press(&mut app, Named::Space);
         assert_eq!(at(&app), (APPLY, Seen::Shown));
@@ -963,9 +968,7 @@ mod tests {
         assert!(app.page.is_some());
         app.focus = Focus {
             at: LICENCES_TEXT,
-            area: Area::Workbench,
-            place: 0,
-            seen: Seen::Shown,
+            ..Focus::table(Seen::Shown)
         };
         press(&mut app, Named::Escape);
         assert!(app.page.is_none());
@@ -1056,6 +1059,7 @@ mod tests {
             area: Area::Right,
             kind: StopKind::Control,
             place: 0,
+            passed: false,
         };
         walk.stops.insert(1, back);
         let _ = app.on_enter_processing(walk);
@@ -1086,6 +1090,7 @@ mod tests {
             area: Area::Rail,
             kind: StopKind::Region,
             place: 1,
+            passed: false,
         };
         rail.stops.insert(0, list);
         let down = Key::Named(Named::ArrowDown);
