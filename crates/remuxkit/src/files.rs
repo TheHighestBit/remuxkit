@@ -194,6 +194,9 @@ pub enum LineTrialState {
     Running {
         _stops_when_dropped: iced::task::Handle,
     },
+    /// Another file that is edited together with this one tries the same
+    /// lines, and its result is taken
+    Awaited,
     /// What each encoder made of its line
     Done(Vec<TriedTrack>),
     /// The trial did not run to its end. It says nothing of the lines, and
@@ -225,7 +228,7 @@ impl LineTrial {
     pub fn is_trying(&self) -> bool {
         matches!(
             self.state,
-            LineTrialState::Waiting | LineTrialState::Running { .. }
+            LineTrialState::Waiting | LineTrialState::Running { .. } | LineTrialState::Awaited
         )
     }
 
@@ -247,7 +250,7 @@ impl LineTrial {
     /// to its end gives its error as a note
     pub fn at_line(&self, track: TrackRef) -> LineStanding {
         let tried = match &self.state {
-            LineTrialState::Waiting => return LineStanding::Quiet,
+            LineTrialState::Waiting | LineTrialState::Awaited => return LineStanding::Quiet,
             LineTrialState::Running { .. } => return LineStanding::Trying,
             LineTrialState::Failed(error) => return LineStanding::Noted(vec![error.to_string()]),
             LineTrialState::Done(tried) => tried.iter().find(|tried| tried.track == track),

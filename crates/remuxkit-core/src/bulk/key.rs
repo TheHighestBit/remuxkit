@@ -7,7 +7,7 @@ use crate::languages;
 use crate::probe::display::{
     audio_format, channels_label, codec_label, hdr_label, resolution_class,
 };
-use crate::probe::{MediaInfo, Track, TrackCommon, TrackKind};
+use crate::probe::{MediaInfo, Track, TrackCommon, TrackKind, VideoTrack};
 use crate::spec::{AudioCodec, TrackFlag, TrackRef};
 
 /// What a track is known by in every file. It is made from the track as it
@@ -95,11 +95,7 @@ impl RowKey {
         let probed = probe.tracks.iter().find(of_id)?;
         let common = probed.common()?;
         let format = match probed {
-            Track::Video(video) => RowFormat::Video {
-                codec: codec_label(&common.codec).to_owned(),
-                size: resolution_class(video),
-                hdr: hdr_label(video),
-            },
+            Track::Video(video) => RowFormat::of_video(video),
             Track::Audio(audio) => RowFormat::Audio {
                 language: language(common),
                 codec: audio_format(audio).to_owned(),
@@ -210,6 +206,15 @@ impl RowKey {
 }
 
 impl RowFormat {
+    /// The format of a video track
+    pub(crate) fn of_video(video: &VideoTrack) -> RowFormat {
+        RowFormat::Video {
+            codec: codec_label(&video.common.codec).to_owned(),
+            size: resolution_class(video),
+            hdr: hdr_label(video),
+        }
+    }
+
     /// `HEVC 4K · DV P7 FEL`, `AC-3 5.1`, `PGS`
     pub fn title(&self) -> String {
         match self {

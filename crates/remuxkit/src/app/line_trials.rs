@@ -39,25 +39,63 @@ impl App {
     /// GPUs. A trial stays while it tries what the edits give. Edits that
     /// give something else replace it, which stops it if it runs. The new
     /// trial waits for the edits to be still, and the returned task tells
-    /// when they have been
+    /// when they have been.
+    ///
+    /// Files that are edited together share the trials of like lines, so
+    /// that a season does not open an encoder for each episode. The first
+    /// of them tries, and the others take what it finds
     pub(super) fn sync_line_trials(&mut self) -> Task<Message> {
         let mut timers = Vec::new();
-        for file in self.files.iter_mut() {
-            let Some(tries) = tried_by(&self.tools, file) else {
-                file.line_trial = None;
+        let mut trying: Vec<FileId> = Vec::new();
+        let ids: Vec<FileId> = self.files.iter().map(|file| file.id).collect();
+        for id in ids {
+            let Some(file) = self.files.get(id) else {
                 continue;
             };
-            if (file.line_trial.as_ref()).is_some_and(|trial| trial.tries == tries) {
+            let tries = tried_by(&self.tools, file);
+            let stands = file.line_trial.as_ref().is_some_and(|trial| {
+                Some(&trial.tries) == tries.as_ref()
+                    && !matches!(trial.state, LineTrialState::Awaited)
+            });
+            let together = self.bulk.holds(id);
+            if stands {
+                trying.extend(together.then_some(id));
                 continue;
             }
 
+            let like = tries.as_ref().filter(|_| together).and_then(|tries| {
+                let mut trials =
+                    (trying.iter()).filter_map(|other| self.files.get(*other)?.line_trial.as_ref());
+                let trial = trials.find(|trial| tries.is_like(&trial.tries))?;
+
+                Some(match &trial.state {
+                    LineTrialState::Done(tried) => {
+                        LineTrialState::Done(tries.take_result(&trial.tries, tried))
+                    }
+                    LineTrialState::Failed(error) => LineTrialState::Failed(error.clone()),
+                    _ => LineTrialState::Awaited,
+                })
+            });
+            let Some(file) = self.files.get_mut(id) else {
+                continue;
+            };
+            let Some(tries) = tries else {
+                file.line_trial = None;
+                continue;
+            };
+
             file.line_trial_turns += 1;
-            let (id, turn) = (file.id, file.line_trial_turns);
+            let turn = file.line_trial_turns;
+            let shares = like.is_some();
             file.line_trial = Some(LineTrial {
                 tries,
                 turn,
-                state: LineTrialState::Waiting,
+                state: like.unwrap_or(LineTrialState::Waiting),
             });
+            if shares {
+                continue;
+            }
+            trying.extend(together.then_some(id));
             // the timer is made on the runtime, once the task runs
             let still = async { tokio::time::sleep(STILL).await };
             timers.push(Task::perform(still, move |()| Message::LineStill(id, turn)));

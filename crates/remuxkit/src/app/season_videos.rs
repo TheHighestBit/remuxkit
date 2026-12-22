@@ -5,6 +5,7 @@ use std::sync::Arc;
 use iced::widget::text_editor::{Action, Edit};
 use remuxkit_core::bulk::DvGoal;
 use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of};
+use remuxkit_core::ops::{ParameterTrial, TriedTrack};
 use remuxkit_core::probe::Track;
 use remuxkit_core::spec::{
     EncoderSettings, Intents, RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode,
@@ -13,10 +14,10 @@ use remuxkit_core::spec::{
 use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
 
-use super::seasons::{TO_81, season, send, session, target};
+use super::seasons::{TO_81, season, send, session, target, will_change};
 use super::{App, Message};
 use crate::bulk;
-use crate::files::{FileId, JobState};
+use crate::files::{FileId, JobState, LineTrial, LineTrialState};
 use crate::workbench::{self, EncodeOnPick, VideoEdit};
 
 fn in_pane(app: &mut App, message: workbench::Message) {
@@ -242,4 +243,67 @@ fn a_saved_set_becomes_the_line_of_every_file() {
     in_pane(&mut app, workbench::Message::TakeSet(any, set("--crf 19")));
     let crf = [0, 1].map(|at| line(&app, ids[at]).1);
     assert_eq!(crf, [(); 2].map(|()| Some("19".to_owned())));
+}
+
+/// The trials of the lines of `files`: who tries, and who waits for another
+fn trials(app: &App, files: &[FileId]) -> Vec<Option<bool>> {
+    let trial = |file: &FileId| app.files.get(*file)?.line_trial.as_ref();
+    let tries = |trial: &LineTrial| !matches!(trial.state, LineTrialState::Awaited);
+
+    files.iter().map(|file| trial(file).map(tries)).collect()
+}
+
+#[test]
+fn a_line_is_tried_once_for_the_files_that_are_alike() {
+    let (mut app, ids) = season(&[
+        vec![picture(0, 3840, 2160)],
+        vec![audio(0), picture(1, 3840, 1608)],
+        vec![picture(0, 1920, 1080)],
+        vec![picture(0, 3840, 2160)],
+    ]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Expert(true, None));
+    type_line(&mut app, "--crf 17");
+    let own = [Some(true), Some(false), Some(true), Some(false)];
+    assert_eq!(trials(&app, &ids), own);
+    assert!(will_change(&app).is_empty(), "the lines are not tried yet");
+
+    // the first file's result is that of the others, under their own tracks
+    let turn = app.files.get(ids[0]).unwrap().line_trial_turns;
+    let refused = |track| TriedTrack {
+        track: TrackRef::input(track),
+        encoder: "x265",
+        trial: ParameterTrial::Refused {
+            reasons: vec!["no".to_owned()],
+        },
+    };
+    let _ = app.update(Message::LineStill(ids[0], turn));
+    let _ = app.update(Message::LinesTried(ids[0], turn, Ok(vec![refused(0)])));
+    let refusals = |at: usize| app.files.get(ids[at]).unwrap().line_refusals();
+    assert_eq!(refusals(3), [refused(0).refusal().unwrap().to_string()]);
+    assert_eq!(refusals(1), [refused(1).refusal().unwrap().to_string()]);
+    assert!(refusals(2).is_empty(), "its own trial has yet to run");
+}
+
+#[test]
+fn a_file_with_a_line_of_its_own_tries_it_itself() {
+    let (mut app, ids) = season(&[vec![video(0)], vec![video(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Expert(true, None));
+    let any = TrackRef::input(0);
+    let pane = workbench::Message::Processing(Some(any.into()));
+    let other = workbench::Message::TakeSet(any, set("--crf 30"));
+    alone(&mut app, ids[1], [pane, other]);
+    assert_eq!(trials(&app, &ids), [Some(true); 2]);
+
+    // the file whose trial was awaited leaves, and the other tries
+    type_line_in_all(&mut app, "--crf 20");
+    assert_eq!(trials(&app, &ids), [Some(true), Some(false)]);
+    let _ = app.update(Message::Remove(ids[0]));
+    assert_eq!(trials(&app, &ids[1..]), [Some(true)]);
+}
+
+fn type_line_in_all(app: &mut App, text: &str) {
+    send(app, bulk::Message::VideoProcessing);
+    type_line(app, text);
 }

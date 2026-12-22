@@ -6,6 +6,7 @@ use super::encode::Encodes;
 use super::mux_encodes::as_the_mux_feeds;
 use super::transform;
 use crate::backends::ffmpeg::{self, EncodedTrack, ParameterTrial, TriedEncode, TriedOutput};
+use crate::bulk::RowFormat;
 use crate::error::Error;
 use crate::job::JobError;
 use crate::plan::PlanContext;
@@ -74,6 +75,46 @@ impl TriedParameters {
             .collect();
 
         TriedParameters { encodes, gpus }
+    }
+
+    /// Whether a trial of `other` tells what one of these would: the same
+    /// lines of the same encoders, for tracks of the same codec, size class
+    /// and HDR format. What a trial finds is mostly about the parameters,
+    /// and hardly about the one picture
+    pub fn is_like(&self, other: &TriedParameters) -> bool {
+        let is_like = |(tried, other): (&TriedEncode, &TriedEncode)| {
+            let any_crop = VideoEncode {
+                crop: None,
+                ..tried.encode.clone()
+            };
+            let picture = |tried: &TriedEncode| RowFormat::of_video(&tried.source);
+
+            any_crop
+                == VideoEncode {
+                    crop: None,
+                    ..other.encode.clone()
+                }
+                && picture(tried) == picture(other)
+        };
+
+        self.gpus == other.gpus
+            && self.encodes.len() == other.encodes.len()
+            && self.encodes.iter().zip(&other.encodes).all(is_like)
+    }
+
+    /// What `tried`, the result of a trial of `other`, says of the encodes
+    /// of these, which are like those of `other` (`is_like`)
+    pub fn take_result(&self, other: &TriedParameters, tried: &[TriedTrack]) -> Vec<TriedTrack> {
+        let pairs = self.encodes.iter().zip(&other.encodes);
+        let result = pairs.filter_map(|(own, other)| {
+            let tried = tried.iter().find(|tried| tried.track == other.track)?;
+            Some(TriedTrack {
+                track: own.track,
+                ..tried.clone()
+            })
+        });
+
+        result.collect()
     }
 
     /// Whether no encode has a line to try

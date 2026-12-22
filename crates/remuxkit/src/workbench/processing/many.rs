@@ -16,9 +16,11 @@ use crate::theme::{self, Element};
 use crate::workbench::Message;
 
 /// The track of one of the files
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ManyTrack<'a> {
     pub track: TrackRef,
+    /// The name of the file
+    pub file: String,
     pub context: &'a PlanContext,
     pub edits: &'a Edits,
     /// The trial of the file's lines of parameters
@@ -133,16 +135,52 @@ fn video_sections<'a>(
     vec![panel(encode), panel(section(pickers, true))]
 }
 
-/// How the line in `field` stands with the files that have it: as in the
-/// one that it stands worst with
+/// How the line in `field` stands with the files that have it. A refusal in
+/// one file comes before a trial that runs in another, and that before what
+/// an encoder said. What is not said of every file names its files
 fn standing_of_all(field: &LineField, tracks: &[ManyTrack<'_>]) -> LineStanding {
-    let standings = (tracks.iter()).map(|of| field.standing(of.track, of.line_trial));
-    let worst = |standing: &LineStanding| match standing {
-        LineStanding::Quiet => 0,
-        LineStanding::Noted(_) => 1,
-        LineStanding::Trying => 2,
-        LineStanding::Refused(_) | LineStanding::RefusedByEncoder(_) => 3,
-    };
+    let standings = (tracks.iter()).map(|of| (of, field.standing(of.track, of.line_trial)));
+    let (mut refused, mut noted) = (Vec::new(), Vec::new());
+    let mut trying = false;
+    for (of, standing) in standings {
+        match standing {
+            LineStanding::Quiet => {}
+            LineStanding::Trying => trying = true,
+            // it is of the text itself, which the files share
+            LineStanding::Refused(problems) => return LineStanding::Refused(problems),
+            LineStanding::RefusedByEncoder(refusal) => refused.push((refusal, of.file.as_str())),
+            LineStanding::Noted(notes) => {
+                noted.extend(notes.into_iter().map(|note| (note, of.file.as_str())));
+            }
+        }
+    }
 
-    standings.max_by_key(worst).unwrap_or(LineStanding::Quiet)
+    if !refused.is_empty() {
+        return LineStanding::RefusedByEncoder(said_of(refused, tracks.len()).join("\n"));
+    }
+    match (trying, noted.is_empty()) {
+        (true, _) => LineStanding::Trying,
+        (false, true) => LineStanding::Quiet,
+        (false, false) => LineStanding::Noted(said_of(noted, tracks.len())),
+    }
+}
+
+/// Each line of `said` once, with the file it is said of, or how many they
+/// are. A line of each of `all` tracks stands alone
+fn said_of(said: Vec<(String, &str)>, all: usize) -> Vec<String> {
+    let mut lines: Vec<(String, Vec<&str>)> = Vec::new();
+    for (line, file) in said {
+        match lines.iter_mut().find(|(of, _)| *of == line) {
+            Some((_, files)) => files.push(file),
+            None => lines.push((line, vec![file])),
+        }
+    }
+
+    (lines.into_iter())
+        .map(|(line, files)| match files[..] {
+            _ if files.len() == all => line,
+            [only] => format!("{line} · {only}"),
+            _ => format!("{line} · {} files", files.len()),
+        })
+        .collect()
 }

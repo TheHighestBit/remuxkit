@@ -97,7 +97,7 @@ pub(super) fn target(app: &App, file: FileId) -> Option<DvTarget> {
 }
 
 /// The files that Apply queues
-fn will_change(app: &App) -> Vec<FileId> {
+pub(super) fn will_change(app: &App) -> Vec<FileId> {
     bulk::changing(&app.selected_files(), &app.files)
 }
 

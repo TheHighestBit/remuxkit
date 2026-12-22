@@ -165,6 +165,7 @@ pub fn view<'a>(
 
         Some(ManyTrack {
             track: *track,
+            file: file.name(),
             context: session.context(),
             edits: session.edits(),
             line_trial: file.line_trial.as_ref(),
