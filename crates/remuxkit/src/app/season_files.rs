@@ -16,7 +16,7 @@ use remuxkit_core::tools::Tools;
 use super::seasons::{add_to_selection, press, row_of, season, send, session, sound, will_change};
 use super::{App, Message};
 use crate::bulk::{self, FileEdit, Group, RowEdit, Stands};
-use crate::files::{Container, Edits, FileId, JobState, Probe};
+use crate::files::{Container, Edits, FileId, JobState, Probe, failed_job};
 use crate::{jobs, workbench};
 
 /// `count` files with a video and an audio track each, all selected
@@ -108,6 +108,29 @@ fn overwrite_lets_no_two_files_write_the_same_one() {
     edit(&mut app, FileEdit::Overwrite(true));
 
     assert_eq!(will_change(&app), ids[2..]);
+    let (group, reasons) = placed(&app, ids[0]);
+    assert_eq!(group, Group::CannotRun);
+    assert!(reasons[0].starts_with("1.mkv writes the same file"));
+}
+
+#[test]
+fn a_retry_writes_over_no_output_of_a_job_that_waits() {
+    let (mut app, ids) = files(3);
+    name_videos(&mut app, ids[0]);
+    for id in &ids[..2] {
+        alone(&mut app, *id, |edits| {
+            edits.spec.destination = Destination::new_file("m/same.mkv");
+        });
+    }
+    edit(&mut app, FileEdit::Overwrite(true));
+    app.files.get_mut(ids[0]).unwrap().job = Some(failed_job());
+    app.files.get_mut(ids[2]).unwrap().job = Some(failed_job());
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue, &ids[1..2]);
+
+    // the review says why, and the other failed job runs again
+    send(&mut app, bulk::Message::Retry(vec![ids[0], ids[2]]));
+    assert_eq!(app.queue, &ids[1..]);
     let (group, reasons) = placed(&app, ids[0]);
     assert_eq!(group, Group::CannotRun);
     assert!(reasons[0].starts_with("1.mkv writes the same file"));

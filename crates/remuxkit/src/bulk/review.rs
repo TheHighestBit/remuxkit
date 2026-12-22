@@ -243,6 +243,33 @@ fn new_container(file: &FileEntry) -> Option<Container> {
     }
 }
 
+/// The job of `file`, as the paths it uses are compared. `None` for a file
+/// that is not read
+fn job_of(file: &FileEntry) -> Option<Job<'_>> {
+    match &file.probe {
+        Probe::Ready(session) => Some(Job {
+            spec: &session.edits().spec,
+            context: session.context(),
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the job of `file` would write over a file of a job of `rail` that
+/// waits or runs, or that one over a file of its own
+pub fn clashes_with_jobs(file: &FileEntry, rail: &Files) -> bool {
+    let held = rail.iter().filter(|other| other.held_by_job());
+    let held = held.filter(|other| other.id != file.id);
+    let Some(job) = job_of(file) else {
+        return false;
+    };
+    let jobs: Vec<Job<'_>> = iter::once(job).chain(held.filter_map(job_of)).collect();
+
+    clashes(&jobs)
+        .iter()
+        .any(|clash| clash.writer == 0 || clash.other == 0)
+}
+
 /// Puts each of `selected`, files of `rail`, in its group. Files that would
 /// write over each other's cannot run. They are compared with every job
 /// that waits or runs, whether its file is selected or not
@@ -256,13 +283,7 @@ pub fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<
         .chain(held)
         .collect();
     let jobs: Vec<(&FileEntry, Job<'_>)> = (files.into_iter())
-        .filter_map(|file| match &file.probe {
-            Probe::Ready(session) => {
-                let (spec, context) = (&session.edits().spec, session.context());
-                Some((file, Job { spec, context }))
-            }
-            _ => None,
-        })
+        .filter_map(|file| Some((file, job_of(file)?)))
         .collect();
 
     let compared: Vec<Job<'_>> = jobs.iter().map(|(_, job)| *job).collect();

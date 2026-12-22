@@ -359,14 +359,22 @@ impl App {
         }
     }
 
-    /// Queues the failed job of `file` again as it was
+    /// Queues the failed job of `file` again as it was. One that would now
+    /// write over a file of another job goes back to the edits instead, and
+    /// the review then says why it cannot run
     fn retry(&mut self, file: FileId) {
         let Some(entry) = self.files.get_mut(file) else {
             return;
         };
-        if entry.can_retry() {
-            entry.bring_back_lost_edits();
-            self.enqueue(file);
+        if !entry.can_retry() {
+            return;
+        }
+        entry.bring_back_lost_edits();
+
+        let entry = self.files.get(file);
+        match entry.is_some_and(|entry| bulk::clashes_with_jobs(entry, &self.files)) {
+            true => self.close_report(file),
+            false => self.enqueue(file),
         }
     }
 
