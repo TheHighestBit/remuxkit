@@ -1,7 +1,7 @@
 //! Whether the selected files are edited in place. It is one decision for
 //! all of them, so that no season is edited in place by halves
 
-use remuxkit_core::spec::{Destination, RemuxSpec, SpecError};
+use remuxkit_core::spec::SpecError;
 
 use super::State;
 use crate::files::{Container, FileId, Files, Probe, Session};
@@ -42,17 +42,11 @@ enum Fit {
     NewFile(String),
 }
 
-/// How the edits of `session` can be made. It is judged for a new file,
-/// since an edit in place would keep a track as it is that is converted for
-/// an extraction, and leave out what the user asked for
+/// How the edits of `session` can be made
 fn fit(session: &Session) -> Fit {
     let (edits, context) = (session.edits(), session.context());
     let remuxed = edits.remuxes_unchanged(context);
-    let spec = RemuxSpec {
-        destination: Destination::new_file(edits.output_path()),
-        ..edits.spec.clone()
-    };
-    let blockers = spec.in_place_blockers(context);
+    let blockers = edits.written_anew().in_place_blockers(context);
     if blockers.contains(&SpecError::InPlaceNothingToDo) && !remuxed {
         return Fit::Nothing;
     }

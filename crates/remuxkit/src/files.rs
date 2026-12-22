@@ -912,7 +912,7 @@ impl Edits {
     /// holds, then the sets of the tracks that went into WebM or out of it
     pub fn sync_destination_and_dolby_vision(&mut self, context: &PlanContext) {
         self.sync_destination(context);
-        if self.spec.in_place() && !self.spec.in_place_possible(context) {
+        if self.spec.in_place() && !self.in_place_possible(context) {
             self.set_in_place(false);
         }
 
@@ -925,6 +925,22 @@ impl Edits {
     /// The destination a job that only extracts has parked
     pub fn parked_destination(&self) -> Option<&Destination> {
         self.parked_destination.as_ref()
+    }
+
+    /// The job with a new file at the output path, whatever it writes now.
+    /// Its container holds every edit. A job in place leaves out of the file
+    /// what only its extractions carry
+    pub fn written_anew(&self) -> RemuxSpec {
+        RemuxSpec {
+            destination: Destination::new_file(self.output_path()),
+            ..self.spec.clone()
+        }
+    }
+
+    /// Whether the file can be edited in place and get every edit. One that
+    /// is converted for an extraction would keep its own track
+    pub fn in_place_possible(&self, context: &PlanContext) -> bool {
+        self.written_anew().in_place_possible(context)
     }
 
     /// Where the job's new file goes. A job that writes none has the path
@@ -1001,21 +1017,10 @@ impl Edits {
 
     /// Whether the edits change the output container.
     fn touches_container(&self, context: &PlanContext) -> bool {
-        if self.remuxes_unchanged(context) {
-            return true;
-        }
-
-        let mut spec = self.spec.clone();
-        if !spec.destination.writes_container() {
-            spec.destination = self
-                .parked_destination
-                .clone()
-                .unwrap_or_else(|| Destination::new_file(default_output(&spec.input)));
-        }
-
-        changes(&spec, context)
-            .iter()
-            .any(Change::touches_container)
+        self.remuxes_unchanged(context)
+            || changes(&self.written_anew(), context)
+                .iter()
+                .any(Change::touches_container)
     }
 
     /// Back to the identity remux; only the container destination
@@ -1616,6 +1621,69 @@ mod tests {
             "got: {:?}",
             session.plan.errors
         );
+    }
+
+    /// The file would keep its own track, and only the extraction would hold
+    /// the conversion. So the order of the edits must not matter
+    #[test]
+    fn a_conversion_ends_the_in_place_consent_beside_its_extraction_too() {
+        use remuxkit_core::spec::{
+            DolbyVision, DvTarget, Edit, Extraction, Intents, TrackTransform, VideoIntents,
+        };
+        use remuxkit_core::testing::{audio, dolby_vision_7, numbered_matroska_info};
+
+        let video = TrackRef::input(0);
+        let title = |edits: &mut Edits| edits.spec.title = Edit::Set("Retitled".to_owned());
+        let convert = |edits: &mut Edits| {
+            let dolby_vision = Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            });
+            edits.spec.transforms.push(TrackTransform {
+                track: video,
+                intents: Intents::Video(VideoIntents {
+                    dolby_vision,
+                    ..VideoIntents::default()
+                }),
+            });
+        };
+        let session = || {
+            let probe = numbered_matroska_info(vec![dolby_vision_7(0), audio(1)]);
+            let mut session = Session::new(probe, Path::new("in.mkv"));
+            session.edit(|_, edits| {
+                title(edits);
+                edits.set_in_place(true);
+            });
+            session
+        };
+        let new_file = Destination::new_file("in.remux.mkv");
+        let stream = Extraction::track(video, "in.hevc");
+        let rpus = Extraction::rpu(video, "in.bin");
+
+        for extraction in [stream, rpus] {
+            let extract = |edits: &mut Edits| edits.spec.extracts.push(extraction.clone());
+
+            let mut converted_first = session();
+            converted_first.edit(|_, edits| convert(edits));
+            converted_first.edit(|_, edits| extract(edits));
+            let mut extracted_first = session();
+            extracted_first.edit(|_, edits| extract(edits));
+            assert!(extracted_first.edits.spec.in_place(), "it changes no track");
+            extracted_first.edit(|_, edits| convert(edits));
+            for session in [&converted_first, &extracted_first] {
+                assert_eq!(session.edits.spec.destination, new_file);
+                assert_eq!(session.plan.errors, []);
+            }
+
+            // the consent also waits while the job only extracts
+            let mut waiting = session();
+            waiting.edit(|_, edits| extract(edits));
+            waiting.edit(|_, edits| edits.spec.title = Edit::Keep);
+            assert_eq!(waiting.edits.spec.destination, Destination::Untouched);
+            waiting.edit(|_, edits| convert(edits));
+            assert_eq!(waiting.edits.spec.destination, new_file);
+            assert_eq!(waiting.plan.errors, []);
+        }
     }
 
     #[test]

@@ -163,7 +163,7 @@ pub fn view<'a>(
         None => preview(
             &edits.spec,
             plan,
-            edits.spec.in_place_possible(session.context()),
+            edits.in_place_possible(session.context()),
             waiting,
             refusals,
             focus,
