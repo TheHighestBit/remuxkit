@@ -19,7 +19,6 @@ use super::{
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
-use crate::jobs::plural;
 use crate::theme::{self, Element, Section};
 use crate::widgets;
 use crate::workbench::Message;
@@ -177,7 +176,7 @@ fn dolby_vision_section<'a>(
     let rpus: Vec<ShownRpus> = rpus.into_iter().flatten().collect();
     let summary = match reached == tracks.len() {
         true => String::new(),
-        false => format!("{reached} of {}", plural(tracks.len(), "track")),
+        false => format!("{reached} of {}", tracks.len()),
     };
     let bake = (!with_fel.is_empty()).then(|| {
         let encodes = with_fel.iter().filter_map(|(default, encode)| {
