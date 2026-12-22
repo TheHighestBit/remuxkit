@@ -298,6 +298,15 @@ impl State {
         self.pane.is_some()
     }
 
+    /// The tracks of the row that the open pane edits, and none for the pane
+    /// of every video track. `None` without an open pane
+    pub fn in_pane(&self) -> Option<Vec<(FileId, TrackRef)>> {
+        self.pane.as_ref().map(|pane| match pane {
+            Pane::Row(tracks, _) => tracks.clone(),
+            Pane::Video(_) => Vec::new(),
+        })
+    }
+
     /// Starts to choose which languages of `kind` go, or stops
     pub fn choose_languages(&mut self, kind: Option<TrackKind>) {
         self.filter = kind.map(|kind| Filter {

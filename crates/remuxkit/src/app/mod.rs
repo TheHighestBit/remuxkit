@@ -361,7 +361,7 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let processing = self.workbench.processing();
+        let processing = self.in_processing();
         self.before_message(&message);
         let task = self.handle(message);
         self.bulk.settle_in_place(&mut self.files);

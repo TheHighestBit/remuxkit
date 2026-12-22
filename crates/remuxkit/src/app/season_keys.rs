@@ -11,7 +11,7 @@ use remuxkit_core::tools::Tools;
 use super::season_files::{
     attachments, chapters, coded, extractions, titles, with_attachments, with_chapters,
 };
-use super::seasons::{kept, press, row_of, season, send, session, sound};
+use super::seasons::{kept, press, row_of, season, send, session, sound, will_change};
 use super::test_window::Window;
 use super::{App, Message};
 use crate::bulk::{self, OrderAnswer, RowEdit};
@@ -294,6 +294,41 @@ fn enter_opens_the_pane_of_the_row_or_that_of_the_videos() {
     }
 }
 
+/// Presses Enter on the row of the AC-3, which takes the focus into its pane
+fn enter_pane(window: &mut Window) {
+    window.press(Named::Enter);
+    let walk = window.stops();
+    let _ = window.app.update(Message::EnterProcessing(walk));
+    assert!(window.app.bulk.has_pane());
+    assert_eq!(window.app.focus.area, Area::Right);
+    assert_ne!(window.app.focus.at, crate::workbench::BACK);
+}
+
+#[test]
+fn the_focus_goes_back_to_the_row_as_its_pane_closes() {
+    let (mut window, ids) = that_differ();
+    let at = window.cursor();
+    enter_pane(&mut window);
+    window.press(Named::Escape);
+    assert!(!window.app.bulk.has_pane());
+    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+
+    enter_pane(&mut window);
+    window.key(Key::Named(Named::Tab), Modifiers::SHIFT);
+    assert_eq!(window.app.focus.at, crate::workbench::BACK);
+    window.press(Named::Space);
+    assert!(!window.app.bulk.has_pane());
+    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+    assert_eq!(window.cursor(), at);
+
+    // a control of the pane that leaves it open keeps the focus
+    enter_pane(&mut window);
+    let first = window.app.focus.clone();
+    window.press(Named::Space);
+    assert_eq!(window.app.focus, first);
+    assert!(will_change(&window.app).contains(&ids[0]));
+}
+
 #[test]
 fn the_arrows_to_the_sides_open_and_close_the_row() {
     let (mut window, ids) = episodes();
@@ -385,7 +420,6 @@ fn the_cursor_stays_on_a_copy_whose_encode_changes() {
     );
 
     window.press(Named::Escape);
-    window.app.focus = Focus::table(Seen::Shown);
     window.press(Named::Delete);
     assert_eq!(copies(&window.app, ids[1]), [AudioCodec::Ac3]);
 }

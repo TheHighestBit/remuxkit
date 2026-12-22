@@ -27,6 +27,15 @@ use crate::widgets::reveal;
 use crate::widgets::stop::{DrawnStop, StopKind, StopWalk, pressed, stops};
 use crate::workbench::{self, TableKey, table_key};
 
+/// What the open pane of PROCESSING edits
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InProcessing {
+    /// This of the open file
+    One(workbench::Scope),
+    /// These tracks of the selected files. None for every video track
+    Many(Vec<(FileId, TrackRef)>),
+}
+
 /// A key that acts from anywhere in the window
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shortcut {
@@ -493,7 +502,8 @@ impl App {
 
         if self.shown == Shown::Selection && self.bulk.has_pane() {
             let back = bulk::Message::Pane(workbench::Message::Processing(None));
-            return self.handle(Message::Bulk(back));
+            let closed = self.handle(Message::Bulk(back));
+            return Task::batch([closed, self.focus_table(seen_after)]);
         }
 
         if !self.focus.on_table() {
@@ -681,6 +691,14 @@ impl App {
         }
     }
 
+    /// What PROCESSING edits. `None` while it is closed
+    pub(super) fn in_processing(&self) -> Option<InProcessing> {
+        match self.shown {
+            Shown::Selection => self.bulk.in_pane().map(InProcessing::Many),
+            _ => self.workbench.processing().map(InProcessing::One),
+        }
+    }
+
     /// Moves the focus after a message closed or switched PROCESSING.
     /// `before` is what PROCESSING edited before the message, and `task` is
     /// what the message returned. A pane that closed with the focus in it
@@ -688,10 +706,10 @@ impl App {
     /// with the focus in it gives the focus to its first control
     pub(super) fn after_processing_changed(
         &mut self,
-        before: Option<workbench::Scope>,
+        before: Option<InProcessing>,
         task: Task<Message>,
     ) -> Task<Message> {
-        let now = self.workbench.processing();
+        let now = self.in_processing();
         if now == before || before.is_none() || self.focus.area != Area::Right {
             return task;
         }
