@@ -1,10 +1,9 @@
-use remuxkit_core::bulk::{DvGoal, DvOutcome, WhyNothing, toward};
+use remuxkit_core::bulk::{DvGoal, DvOutcome, left_with, toward};
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    Destination, DolbyVision, DvTarget, Intents, RemuxSpec, RpuSource, TrackRef, TrackSelection,
-    VideoIntents,
+    Destination, Intents, RemuxSpec, TrackRef, TrackSelection, VideoIntents,
 };
 
 use super::processing::match_dolby_vision_to_output;
@@ -39,7 +38,7 @@ pub fn ask(edits: &mut Edits, context: &PlanContext, goal: Option<DvGoal>) {
         None => {
             edits.asked = None;
             for track in tracks {
-                give_own_back(edits, context, track, true);
+                give_own_back(edits, context, track);
             }
         }
     }
@@ -62,14 +61,7 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
                 video.dolby_vision = Some(set.clone());
                 set_intents(&mut edits.spec, track, Intents::Video(video));
             }
-            DvOutcome::Nothing(why) => {
-                let has_its_own = !matches!(
-                    why,
-                    WhyNothing::NoDolbyVision | WhyNothing::Hdr10Plus(_) | WhyNothing::Hdr10(_)
-                );
-                give_own_back(edits, context, track, has_its_own);
-            }
-            DvOutcome::Unmet(_) => give_own_back(edits, context, track, true),
+            DvOutcome::Nothing(_) | DvOutcome::Unmet(_) => give_own_back(edits, context, track),
         }
         outcomes.push((track, outcome));
     }
@@ -78,20 +70,11 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
 }
 
 /// Has `track` keep the Dolby Vision it came with, as far as its encode and
-/// the output take it. A track that `has_its_own` keeps the edits of the
-/// active area, the level 6 and the CM version. Without RPUs these have
-/// nothing to change
-fn give_own_back(edits: &mut Edits, context: &PlanContext, track: TrackRef, has_its_own: bool) {
+/// the output take it
+fn give_own_back(edits: &mut Edits, context: &PlanContext, track: TrackRef) {
     let before = video_intents(&edits.spec, track);
     let mut video = before.clone();
-    video.dolby_vision = (before.dolby_vision.clone())
-        .filter(|_| has_its_own)
-        .map(|set| DolbyVision {
-            source: RpuSource::Track,
-            target: DvTarget::Keep,
-            ..set
-        })
-        .filter(|set| !set.asks_nothing());
+    video.dolby_vision = left_with(track, &with_container(edits), context);
 
     let edited = video.dolby_vision.is_some();
     let into_webm = edits.keeps_in_webm(track);
@@ -142,8 +125,10 @@ mod tests {
     use std::path::Path;
 
     use iced::Task;
+    use remuxkit_core::bulk::WhyNothing;
     use remuxkit_core::changes::Change;
     use remuxkit_core::probe::{DvProfile, HdrFormat, Track};
+    use remuxkit_core::spec::{DolbyVision, DvTarget};
     use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, numbered_matroska_info};
 
     use super::*;

@@ -3,14 +3,14 @@ use std::iter;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, scrollable, space, text};
 use iced::{Center, Fill};
-use remuxkit_core::bulk::DvOutcome;
+use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, clashes};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::display::format_size;
 
 use super::Message;
 use super::summary::summary;
-use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, Standing, describe};
+use crate::files::{FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
 use crate::theme::{self, Element};
@@ -198,6 +198,58 @@ fn is_not_mkv(file: &FileEntry) -> bool {
     }
 }
 
+/// Puts each of `selected`, files of `rail`, in its group. Files that would
+/// write over each other's cannot run. They are compared with every job
+/// that waits or runs, whether its file is selected or not
+fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<'a>> {
+    let mut placed: Vec<Placed<'a>> = selected.iter().map(|file| place(file)).collect();
+    let changing: Vec<usize> = (0..placed.len())
+        .filter(|&at| placed[at].group == Group::WillChange)
+        .collect();
+    let held = rail.iter().filter(|file| file.held_by_job());
+    let files: Vec<&FileEntry> = (changing.iter().map(|&at| placed[at].file))
+        .chain(held)
+        .collect();
+    let jobs: Vec<(&FileEntry, Job<'_>)> = (files.into_iter())
+        .filter_map(|file| match &file.probe {
+            Probe::Ready(session) => {
+                let (spec, context) = (&session.edits().spec, session.context());
+                Some((file, Job { spec, context }))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let compared: Vec<Job<'_>> = jobs.iter().map(|(_, job)| *job).collect();
+    for clash in clashes(&compared) {
+        // the files that will change come first among the jobs, in the same
+        // order
+        for (this, other) in [(clash.writer, clash.other), (clash.other, clash.writer)] {
+            let Some(&at) = changing.get(this) else {
+                continue;
+            };
+            placed[at].group = Group::CannotRun;
+            let reason = clash_reason(&clash, this, &jobs[other].0.name());
+            placed[at].reasons.push(reason);
+        }
+    }
+
+    placed
+}
+
+/// What `clash` is for the job at `this`. `other` names the file of the
+/// other job
+fn clash_reason(clash: &Clash, this: usize, other: &str) -> String {
+    let path = clash.path.display();
+    match clash.other_does {
+        FileUse::Writes => format!("{other} writes the same file: {path}"),
+        FileUse::Reads if clash.writer == this => {
+            format!("This writes over {path}, which the job of {other} reads")
+        }
+        FileUse::Reads => format!("The job of {other} writes over {path}, which this reads"),
+    }
+}
+
 /// The group of a file whose job ran to its end, and what there is to check
 fn done(run: &Run, report: &JobReport) -> (Group, Vec<String>) {
     let mut reasons = match &report.verification {
@@ -215,14 +267,13 @@ fn done(run: &Run, report: &JobReport) -> (Group, Vec<String>) {
     }
 }
 
-/// The groups that hold a file, each with its files in the order of
-/// `files`
-fn groups<'a>(files: &[&'a FileEntry]) -> Vec<(Group, Vec<Placed<'a>>)> {
-    let mut placed: Vec<Placed<'a>> = files.iter().map(|file| place(file)).collect();
+/// The groups that hold a file of `placed`, each with its files in the
+/// order they had
+fn groups(mut placed: Vec<Placed<'_>>) -> Vec<(Group, Vec<Placed<'_>>)> {
     // a stable sort, so the files of a group stay in the order of the rail
     placed.sort_by_key(|file| file.group);
 
-    let mut groups: Vec<(Group, Vec<Placed<'a>>)> = Vec::new();
+    let mut groups: Vec<(Group, Vec<Placed<'_>>)> = Vec::new();
     for file in placed {
         match groups.last_mut() {
             Some((group, files)) if *group == file.group => files.push(file),
@@ -234,17 +285,22 @@ fn groups<'a>(files: &[&'a FileEntry]) -> Vec<(Group, Vec<Placed<'a>>)> {
 }
 
 /// The files Apply queues, and the number its button tells
-pub fn changing(files: &[&FileEntry]) -> Vec<FileId> {
-    let placed = files.iter().map(|file| place(file));
-    let changing = placed.filter(|placed| placed.group == Group::WillChange);
+pub fn changing(files: &[&FileEntry], rail: &Files) -> Vec<FileId> {
+    ids_of_changing(&place_all(files, rail))
+}
+
+fn ids_of_changing(placed: &[Placed<'_>]) -> Vec<FileId> {
+    let changing = placed.iter().filter(|file| file.group == Group::WillChange);
 
     changing.map(|placed| placed.file.id).collect()
 }
 
 /// The right pane while `files` are selected: what will happen to each, and
 /// Apply
-pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
-    let groups = groups(files).into_iter().map(|(group, files)| {
+pub fn view<'a>(files: &[&'a FileEntry], rail: &'a Files, focus: &Focus) -> Element<'a, Message> {
+    let placed = place_all(files, rail);
+    let count = ids_of_changing(&placed).len();
+    let groups = groups(placed).into_iter().map(|(group, files)| {
         let size = (group == Group::WillChange).then(|| estimated_size(&files));
         let count = iter::once(files.len().to_string());
         let facts: Vec<String> = count.chain(size.flatten()).collect();
@@ -268,7 +324,6 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
         .width(Fill)
         .height(Fill);
 
-    let count = changing(files).len();
     let label = match count {
         0 => "Apply".to_owned(),
         count => format!("Apply to {}", plural(count, "file")),
@@ -399,7 +454,7 @@ mod tests {
     use remuxkit_core::tools::Tools;
 
     use super::*;
-    use crate::files::{Files, failed_job};
+    use crate::files::failed_job;
 
     /// A file on the rail, read and not edited
     fn read_file(files: &mut Files, name: &str) -> crate::files::FileId {
@@ -594,6 +649,48 @@ mod tests {
     }
 
     #[test]
+    fn files_that_write_one_path_cannot_run_and_name_each_other() {
+        use remuxkit_core::spec::Destination;
+
+        let mut files = Files::default();
+        let ids = ["1.mkv", "2.mkv", "3.mkv"].map(|name| read_file(&mut files, name));
+        for id in ids {
+            retitle(files.get_mut(id).unwrap());
+        }
+        let write_to = |files: &mut Files, id, path: &str| {
+            edit(files.get_mut(id).unwrap(), |edits| {
+                edits.spec.destination = Destination::new_file(path);
+            });
+        };
+        let selected = |files: &Files, ids: &[FileId]| -> Vec<(Group, Vec<String>)> {
+            let entries: Vec<&FileEntry> = files.iter().filter(|f| ids.contains(&f.id)).collect();
+            let placed = place_all(&entries, files);
+            placed
+                .into_iter()
+                .map(|file| (file.group, file.reasons))
+                .collect()
+        };
+
+        write_to(&mut files, ids[0], "m/same.mkv");
+        write_to(&mut files, ids[1], "m/same.mkv");
+        let all = selected(&files, &ids);
+        assert_eq!(all[0].0, Group::CannotRun);
+        assert!(all[0].1[0].starts_with("2.mkv writes the same file"));
+        assert_eq!(all[1].0, Group::CannotRun);
+        assert!(all[1].1[0].starts_with("1.mkv writes the same file"));
+        assert_eq!(all[2], (Group::WillChange, Vec::new()));
+
+        // a file that is not selected counts once its job waits
+        let without_the_second = [ids[0], ids[2]];
+        assert_eq!(
+            selected(&files, &without_the_second)[0].0,
+            Group::WillChange
+        );
+        files.get_mut(ids[1]).unwrap().job = Some(JobState::Queued(Tools::default()));
+        assert_eq!(selected(&files, &without_the_second)[0].0, Group::CannotRun);
+    }
+
+    #[test]
     fn the_size_is_told_only_when_every_new_file_has_one() {
         let mut files = Files::default();
         let ids = ["1.mkv", "2.mkv"].map(|name| read_file(&mut files, name));
@@ -626,7 +723,7 @@ mod tests {
         retitle(files.get_mut(ids[3]).unwrap());
         let entries: Vec<&FileEntry> = files.iter().collect();
 
-        let listed: Vec<(Group, Vec<_>)> = groups(&entries)
+        let listed: Vec<(Group, Vec<_>)> = groups(place_all(&entries, &files))
             .into_iter()
             .map(|(group, files)| (group, files.iter().map(|placed| placed.file.id).collect()))
             .collect();

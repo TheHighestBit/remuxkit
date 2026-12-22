@@ -132,7 +132,7 @@ impl App {
     /// Queues the jobs of the selected files that will change, in the order
     /// of the rail
     pub(super) fn apply_to_selection(&mut self) -> Task<Message> {
-        for file in bulk::changing(&self.selected_files()) {
+        for file in bulk::changing(&self.selected_files(), &self.files) {
             self.enqueue(file);
         }
 
@@ -397,7 +397,10 @@ mod tests {
         let _ = app.update(all);
         assert!(app.queue.is_empty());
         assert!(app.files.iter().all(|file| file.job.is_none()));
-        assert_eq!(bulk::changing(&app.selected_files()), [ids[1], ids[3]]);
+        assert_eq!(
+            bulk::changing(&app.selected_files(), &app.files),
+            [ids[1], ids[3]]
+        );
     }
 
     #[test]

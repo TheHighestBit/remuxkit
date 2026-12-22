@@ -535,7 +535,7 @@ impl App {
                     .map(Message::Workbench)
             }
             _ if self.shown == Shown::Selection => {
-                bulk::review(&self.selected_files(), &self.focus).map(Message::Bulk)
+                bulk::review(&self.selected_files(), &self.files, &self.focus).map(Message::Bulk)
             }
             _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };
