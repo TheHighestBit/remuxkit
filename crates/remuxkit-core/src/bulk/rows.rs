@@ -4,9 +4,9 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use super::key::RowKey;
+use super::key::{CopyFormat, RowKey};
 use crate::plan::PlanContext;
-use crate::spec::{RemuxSpec, TrackRef};
+use crate::spec::{Intents, RemuxSpec, TrackRef};
 
 /// A file of the selection
 #[derive(Debug, Clone, Copy)]
@@ -46,7 +46,8 @@ impl Row {
 }
 
 /// The rows of `files`, by kind. The rows that every file has come first, in
-/// the order of the first file. The others follow by falling count.
+/// the order of the first file. The others follow by falling count. A copy's
+/// row stands under that of the track it is made from.
 ///
 /// A track is on one row, unless its file is unclear. Files without such a
 /// track do not count when the rows are told apart
@@ -64,7 +65,19 @@ pub fn rows(files: &[BulkFile<'_>]) -> Vec<Row> {
         .collect();
     own.sort_by_key(|row| row.rank(files));
 
-    own
+    let mut copies: Vec<Vec<Row>> = own.iter().map(|_| Vec::new()).collect();
+    let mut all_copies = copy_rows(files, &own);
+    all_copies.sort_by_key(|row| row.rank(files));
+    for copy in all_copies {
+        let made_from = |row: &Row| copy.key.is_made_from(&row.key);
+        if let Some(under) = own.iter().rposition(made_from) {
+            copies[under].push(copy);
+        }
+    }
+
+    (own.into_iter().zip(copies))
+        .flat_map(|(row, copies)| std::iter::once(row).chain(copies))
+        .collect()
 }
 
 /// The tracks of each file with one key
@@ -167,6 +180,68 @@ fn numbered(
     (0..usual).map(row).collect()
 }
 
+/// The rows of the encoded copies in `files`. `own` holds the rows of the
+/// tracks they are made from. A copy of a track that is unclear is unclear
+/// too
+fn copy_rows(files: &[BulkFile<'_>], own: &[Row]) -> Vec<Row> {
+    let mut keys: HashMap<(usize, TrackRef), (RowKey, bool)> = HashMap::new();
+    for row in own {
+        for member in &row.members {
+            keys.insert(*member, (row.key.clone(), true));
+        }
+        for (file, alike) in &row.unclear {
+            let mut key = row.key.clone();
+            key.twin.nth = None;
+            keys.extend(
+                alike
+                    .iter()
+                    .map(|track| ((*file, *track), (key.clone(), false))),
+            );
+        }
+    }
+
+    let (mut clear, mut unclear) = (Alike::default(), Alike::default());
+    for (place, file) in files.iter().enumerate() {
+        for track in file.in_file_order(TrackRef::is_derived) {
+            let Some((key, is_clear)) = keys.get(&(place, track.base())) else {
+                continue;
+            };
+            let key = RowKey {
+                copy: Some(file.copy_format(track)),
+                ..key.clone()
+            };
+            match is_clear {
+                true => clear.add(key, place, track),
+                false => unclear.add(key, place, track),
+            }
+        }
+    }
+
+    let nth_copy = |key: &mut RowKey, nth| {
+        if let Some(copy) = &mut key.copy {
+            copy.nth = nth;
+        }
+    };
+    let mut rows = Vec::new();
+    for (key, tracks) in clear.of_keys {
+        let at = unclear.of_keys.iter().position(|(other, _)| *other == key);
+        let unclear = at.map(|at| unclear.of_keys.swap_remove(at).1);
+        let mut alike = numbered(key, tracks, nth_copy);
+        for row in &mut alike {
+            row.unclear.extend(unclear.iter().flatten().cloned());
+            row.unclear.sort_unstable();
+        }
+        rows.extend(alike);
+    }
+    rows.extend((unclear.of_keys.into_iter()).map(|(key, unclear)| Row {
+        key,
+        members: Vec::new(),
+        unclear,
+    }));
+
+    rows
+}
+
 impl BulkFile<'_> {
     /// The tracks that `are` asks for, by their place in the file. No edit
     /// moves them there
@@ -188,6 +263,19 @@ impl BulkFile<'_> {
         let (_, common) = self.context.sources.get(track.source)?.track(track.id)?;
 
         common.title.as_deref().filter(|name| !name.is_empty())
+    }
+
+    /// What the encoded copy `track` is encoded to
+    fn copy_format(&self, track: TrackRef) -> CopyFormat {
+        let encode = self.spec.transform(track).and_then(Intents::audio_encode);
+        let source = self.context.sources.get(track.source);
+        let channels = source.and_then(|probe| probe.audio(track.id)?.channels);
+
+        CopyFormat {
+            codec: encode.map(|encode| encode.codec),
+            channels: encode.and_then(|encode| encode.encoded_channels(channels)),
+            nth: None,
+        }
     }
 }
 

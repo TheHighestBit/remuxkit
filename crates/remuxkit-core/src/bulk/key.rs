@@ -122,6 +122,24 @@ impl RowKey {
         })
     }
 
+    /// The key of the track a copy is made from
+    pub(super) fn without_copy(&self) -> RowKey {
+        RowKey {
+            copy: None,
+            ..self.clone()
+        }
+    }
+
+    /// Whether a copy with this key is made from a track of `own`. A copy
+    /// of a track that is unclear has no place among those alike
+    pub(super) fn is_made_from(&self, own: &RowKey) -> bool {
+        let source = self.without_copy();
+        let mut of_all = own.clone();
+        of_all.twin.nth = None;
+
+        source == *own || source == of_all
+    }
+
     pub fn kind(&self) -> TrackKind {
         match self.format {
             RowFormat::Video { .. } => TrackKind::Video,

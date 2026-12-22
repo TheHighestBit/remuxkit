@@ -1,7 +1,10 @@
 use super::{BulkFile, Row, rows};
 use crate::plan::PlanContext;
 use crate::probe::{DvProfile, Enhancement, Track, TrackCommon};
-use crate::spec::{RemuxSpec, TrackRef, TrackSelection};
+use crate::spec::{
+    AudioCodec, AudioEncode, AudioIntents, Intents, RemuxSpec, TrackRef, TrackSelection,
+    TrackTransform,
+};
 use crate::testing::{audio, matroska_info, plan_context, subtitle, video, wide_pq_dolby_vision};
 
 /// A file of a season, as its session holds it
@@ -30,6 +33,31 @@ fn episode(tracks: Vec<Track>) -> Episode {
 }
 
 impl Episode {
+    /// The episode with a copy of its track `id` encoded to `codec`
+    fn with_copy(mut self, id: u64, codec: AudioCodec) -> Episode {
+        let base = TrackRef::input(id);
+        let made = self
+            .order
+            .iter()
+            .filter(|track| track.base() == base)
+            .count();
+        let track = base.nth_derived(made as u16);
+        self.order.push(track);
+        self.spec.transforms.push(TrackTransform {
+            track,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec,
+                    bitrate_kbps: Some(640),
+                    downmix: None,
+                }),
+                ..AudioIntents::default()
+            }),
+        });
+
+        self
+    }
+
     /// The episode with the tracks of `other` added to it
     fn with_borrowed(mut self, other: &Episode) -> Episode {
         let probe = other.context.sources[0].clone();
@@ -405,6 +433,58 @@ fn moving_a_track_does_not_change_which_one_is_first() {
     );
 }
 
+#[test]
+fn a_copy_has_a_row_under_that_of_its_track() {
+    let tracks = || vec![sound("truehd", 8, "en", ""), sound("ac3", 6, "en", "")];
+    let season = [
+        episode(tracks()).with_copy(0, AudioCodec::Eac3),
+        episode(tracks()).with_copy(0, AudioCodec::Eac3),
+        episode(tracks()).with_copy(0, AudioCodec::Flac),
+    ];
+
+    assert_eq!(
+        table(&season),
+        [
+            "TrueHD 7.1 en: 0#0 1#0 2#0",
+            "E-AC-3 5.1 from TrueHD 7.1 en: 0#0.1 1#0.1",
+            "FLAC 7.1 from TrueHD 7.1 en: 2#0.1",
+            "AC-3 5.1 en: 0#1 1#1 2#1",
+        ]
+    );
+}
+
+#[test]
+fn a_copy_is_told_apart_as_its_track_is() {
+    let stereo = |name| sound("ac3", 2, "en", name);
+    let named = |first, second| episode(vec![stereo(first), stereo(second)]);
+    let season = [
+        named("Main", "Extra").with_copy(0, AudioCodec::Aac),
+        named("Extra", "Main").with_copy(1, AudioCodec::Aac),
+    ];
+    let twice = || stereo("");
+    let unclear = [
+        episode(vec![twice()]).with_copy(0, AudioCodec::Aac),
+        episode(vec![twice()]).with_copy(0, AudioCodec::Aac),
+        episode(vec![twice(), twice()]).with_copy(1, AudioCodec::Aac),
+    ];
+
+    assert_eq!(
+        table(&season),
+        [
+            "AC-3 2.0 en · `Main`: 0#0 1#1",
+            "AAC 2.0 from AC-3 2.0 en · `Main`: 0#0.1 1#1.1",
+            "AC-3 2.0 en · `Extra`: 0#1 1#0",
+        ]
+    );
+    assert_eq!(
+        table(&unclear),
+        [
+            "AC-3 2.0 en: 0#0 1#0 2?[0, 1]",
+            "AAC 2.0 from AC-3 2.0 en: 0#0.1 1#0.1 2?[1.1]",
+        ]
+    );
+}
+
 /// A subtitle added to each file is not one the files came with
 #[test]
 fn an_added_track_has_a_row_of_its_own() {
@@ -423,4 +503,150 @@ fn an_added_track_has_a_row_of_its_own() {
             "PGS en · added: 0#A0 2#A0",
         ]
     );
+}
+
+/// Numbers that look random and are the same on every run (xorshift)
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+
+        (self.0 % sides as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+        &of[self.below(of.len())]
+    }
+}
+
+/// A track with few values for each part of the key, so that tracks alike
+/// are common
+fn any_track(dice: &mut Dice) -> Track {
+    let language = *dice.pick(&["en", "eng", "de", ""]);
+    let name = *dice.pick(&["", "", "", "English", "Director", "Commentary", "SDH"]);
+    let mut track = match dice.below(5) {
+        0 => hevc(),
+        1 => sound(
+            dice.pick(&["ac3", "dts"]),
+            *dice.pick(&[2, 6]),
+            language,
+            name,
+        ),
+        2 => sound("ac3", 2, language, name),
+        _ => pgs(language, name),
+    };
+    if dice.below(6) == 0 {
+        track = forced(track);
+    }
+
+    track
+}
+
+/// What the doc compares of two tracks on one row, read from the probe. The
+/// name is compared where a file has several such tracks
+fn facts(episode: &Episode, track: TrackRef) -> (String, Option<String>) {
+    let probe = &episode.context.sources[track.source];
+    let (kind, common) = probe.track(track.id).expect("a track of the file");
+    let channels = probe.audio(track.id).and_then(|audio| audio.channels);
+    let name = common.title.clone();
+    let hint = name
+        .clone()
+        .filter(|name| matches!(name.as_str(), "Commentary" | "SDH"));
+    let language = match common.language.as_deref() {
+        Some("eng") => "en",
+        other => other.unwrap_or("und"),
+    };
+    let facts = (kind, language, &common.codec, channels, common.forced, hint);
+
+    (format!("{facts:?}"), name)
+}
+
+/// Two tracks on one row are alike, no file is on a row twice, and no track
+/// is lost. The order the files are in changes none of it
+#[test]
+fn a_random_season_has_each_track_on_one_row_with_tracks_that_are_alike() {
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..400 {
+        let season: Vec<Episode> = (0..2 + dice.below(6))
+            .map(|_| {
+                let mut tracks: Vec<Track> =
+                    (0..dice.below(9)).map(|_| any_track(&mut dice)).collect();
+                tracks.push(sound("aac", 2, "en", ""));
+                let last = tracks.len() as u64 - 1;
+                let episode = episode(tracks);
+                match dice.below(3) {
+                    0 => episode.with_copy(last, *dice.pick(&[AudioCodec::Aac, AudioCodec::Ac3])),
+                    _ => episode,
+                }
+            })
+            .collect();
+        let rows = rows_of(&season);
+
+        let mut found: Vec<Vec<TrackRef>> = vec![Vec::new(); season.len()];
+        for row in &rows {
+            let mut files: Vec<usize> = row.members.iter().map(|(file, _)| *file).collect();
+            files.extend(row.unclear.iter().map(|(file, _)| *file));
+            files.sort_unstable();
+            let on_the_row = files.len();
+            files.dedup();
+            assert_eq!(files.len(), on_the_row, "a file is on {} twice", row.key);
+
+            let alike: Vec<_> = (row.members.iter())
+                .map(|(file, track)| facts(&season[*file], *track))
+                .collect();
+            let same_facts = alike.iter().all(|(facts, _)| *facts == alike[0].0);
+            assert!(same_facts, "{} holds {alike:?}", row.key);
+            if row.by_order() || row.key.twin.name.is_some() {
+                let same_name = alike.iter().all(|(_, name)| *name == alike[0].1);
+                assert!(same_name, "{} holds {alike:?}", row.key);
+            }
+
+            for (file, track) in &row.members {
+                found[*file].push(*track);
+            }
+        }
+        for (file, tracks) in rows.iter().flat_map(|row| &row.unclear) {
+            for track in tracks {
+                if !found[*file].contains(track) {
+                    found[*file].push(*track);
+                }
+            }
+        }
+        for (tracks, episode) in found.iter_mut().zip(&season) {
+            tracks.sort_unstable();
+            let mut own = episode.order.clone();
+            own.sort_unstable();
+            assert_eq!(*tracks, own, "each track is on one row");
+        }
+
+        let mut turned = season;
+        turned.reverse();
+        let count = turned.len();
+        let in_any_order = |rows: Vec<Row>, place: &dyn Fn(usize) -> usize| {
+            let mut rows: Vec<_> = (rows.into_iter())
+                .map(|row| {
+                    let mut members: Vec<_> = row
+                        .members
+                        .iter()
+                        .map(|(file, track)| (place(*file), *track))
+                        .collect();
+                    let mut unclear: Vec<_> = (row.unclear.into_iter())
+                        .map(|(file, tracks)| (place(file), tracks))
+                        .collect();
+                    members.sort_unstable();
+                    unclear.sort_unstable();
+                    (row.key.to_string(), members, unclear)
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(
+            in_any_order(rows_of(&turned), &|file| count - 1 - file),
+            in_any_order(rows, &|file| file)
+        );
+    }
 }
