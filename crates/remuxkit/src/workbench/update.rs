@@ -936,6 +936,8 @@ fn apply(
         Message::Language(track, language) => {
             state.language_open = None;
             state.language_typing = false;
+            // the box does not say that it closed when one was picked
+            state.reset_picker();
             let mut tracks = Tracks {
                 spec,
                 parked,
@@ -2164,6 +2166,19 @@ mod tests {
             [1, 2],
             "an excluded track takes no language"
         );
+    }
+
+    #[test]
+    fn a_picked_language_leaves_no_search_behind() {
+        let mut b = file();
+        let first = |b: &Bench| b.state.language_picker.options()[0].tag.clone();
+        let opens_with = first(&b);
+        b.send(Message::LanguageTyped("est".to_owned()));
+        assert_eq!(first(&b), "et");
+
+        let picked = b.state.language_picker.options()[0].clone();
+        b.send(Message::Language(input(2), picked));
+        assert_eq!(first(&b), opens_with);
     }
 
     #[test]
