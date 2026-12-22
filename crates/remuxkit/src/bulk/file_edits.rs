@@ -18,6 +18,8 @@ pub enum FileEdit {
     /// What every file becomes. One that is in another container is remuxed
     /// to it even when nothing else changes
     Container(Container),
+    /// Whether the files are edited in place once each of them can be
+    InPlace(bool),
 }
 
 impl FileEdit {
@@ -40,6 +42,13 @@ impl FileEdit {
                     write_to(edits, output.with_extension(container.extension()));
                 }
                 edits.remux_unchanged = edits.new_container(context).is_some();
+            }
+            FileEdit::InPlace(set) => {
+                edits.in_place_with_others = *set;
+                // the consent that the file gave alone ends too
+                if !set {
+                    edits.set_in_place(false);
+                }
             }
         }
     }

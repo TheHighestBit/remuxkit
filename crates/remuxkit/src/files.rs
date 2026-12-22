@@ -528,6 +528,16 @@ impl Session {
         }
     }
 
+    /// Has the file edited in place, or written anew, as the files that it is
+    /// edited with allow. It is no edit, so the last one can still be taken
+    /// back
+    pub fn go_in_place(&mut self, set: bool) {
+        if self.edits.spec.in_place() != set {
+            self.edits.set_in_place(set);
+            self.refresh();
+        }
+    }
+
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
@@ -756,6 +766,10 @@ pub struct Edits {
     pub questions: Vec<Question>,
     /// The tracks that edits of many files pass by
     pub left_out: Vec<TrackRef>,
+    /// The user asked for this file to be edited in place together with
+    /// others. It is once each of them can be (`bulk::State::settle_in_place`).
+    /// The consent that the user gives for the file alone ends it
+    pub in_place_with_others: bool,
 }
 
 impl Edits {
@@ -781,6 +795,7 @@ impl Edits {
             asked: None,
             questions: Vec::new(),
             left_out: Vec::new(),
+            in_place_with_others: false,
         }
     }
 

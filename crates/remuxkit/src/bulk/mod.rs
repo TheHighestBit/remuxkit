@@ -2,6 +2,7 @@ mod edits;
 mod fields;
 mod file_edits;
 mod goal;
+mod in_place;
 mod languages;
 mod opened;
 mod order;
@@ -31,6 +32,7 @@ use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
 use fields::Fields;
+use in_place::InPlace;
 use languages::Filter;
 use order::Waiting;
 use pane::Pane;
@@ -38,6 +40,8 @@ use undo::Undo;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 pub use file_edits::{FileEdit, edit_files};
+#[cfg(test)]
+pub use in_place::Stands;
 pub use order::OrderAnswer;
 pub use pane::view as pane;
 pub use questions::in_file as questions_of;
@@ -180,6 +184,8 @@ pub struct State {
     pub undo: Undo,
     /// The files where the order of these tracks was said to hold
     ordered: Vec<(RowKey, FileId)>,
+    /// Whether the files are edited in place, as last settled
+    in_place: InPlace,
 }
 
 impl State {
@@ -309,6 +315,12 @@ impl State {
     pub fn type_name(&mut self, row: RowKey, name: String) {
         self.waiting = None;
         self.fields.type_name(row, name);
+    }
+
+    /// How the selected files stand with being edited in place
+    #[cfg(test)]
+    pub fn in_place(&self) -> &Stands {
+        self.in_place.stands()
     }
 
     /// Whether an edit waits until the user says that the order holds

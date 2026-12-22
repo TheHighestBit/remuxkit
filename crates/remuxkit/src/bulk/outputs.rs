@@ -67,7 +67,7 @@ fn warnings(files: &[&FileEntry]) -> Vec<String> {
 }
 
 /// The names of `files`, or how many they are
-fn named(files: &[&FileEntry]) -> String {
+pub fn named(files: &[&FileEntry]) -> String {
     match files.len() {
         ..=NAMED => {
             let names = files.iter().map(|file| file.name());

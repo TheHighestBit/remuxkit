@@ -551,6 +551,7 @@ impl App {
                         }
 
                         edits.spec.destination = spec::Destination::new_file(path);
+                        edits.in_place_with_others = false;
                     });
                 }
                 Task::none()
@@ -586,7 +587,10 @@ impl App {
             }
             Message::Jobs(jobs::Message::InPlace(set)) => {
                 if let Some(session) = editing(&mut self.files, self.shown.file()) {
-                    session.edit(|_, edits| edits.set_in_place(set));
+                    session.edit(|_, edits| {
+                        edits.set_in_place(set);
+                        edits.in_place_with_others = false;
+                    });
                 }
 
                 Task::none()

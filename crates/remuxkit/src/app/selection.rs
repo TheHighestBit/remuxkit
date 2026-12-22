@@ -344,6 +344,8 @@ impl App {
         if self.bulk.waits() {
             return Task::none();
         }
+        // the name that was typed is in the files only now
+        self.bulk.settle_in_place(&mut self.files);
         self.bulk.undo.clear();
         for file in bulk::changing(&self.selected_files(), &self.files) {
             self.enqueue(file);

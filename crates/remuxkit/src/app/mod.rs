@@ -357,6 +357,7 @@ impl App {
         let processing = self.workbench.processing();
         self.before_message(&message);
         let task = self.handle(message);
+        self.bulk.settle_in_place(&mut self.files);
         self.sync_saved_set_names();
         self.sync_starting_line();
         self.bulk.follow_line(&self.files);
@@ -556,7 +557,7 @@ impl App {
                 bulk::pane(&self.bulk, &self.files, self.pick_facts(), &self.focus)
                     .unwrap_or_else(|| {
                         let selected = self.selected_files();
-                        bulk::review(&selected, &self.files, self.bulk.waits(), &self.focus)
+                        bulk::review(&self.bulk, &selected, &self.files, &self.focus)
                     })
                     .map(Message::Bulk)
             }

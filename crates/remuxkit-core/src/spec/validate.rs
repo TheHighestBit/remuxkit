@@ -803,7 +803,7 @@ impl RemuxSpec {
 
         match &self.destination {
             Destination::InPlace => {
-                errors.extend(in_place_blockers(self, context));
+                errors.extend(self.in_place_blockers(context));
             }
             Destination::NewFile { path } => {
                 if self.inputs().any(|source| same_path(source, path)) {
@@ -1539,7 +1539,38 @@ impl RemuxSpec {
     /// a Matroska file, at least one change, and no change that needs a
     /// full remux
     pub fn in_place_possible(&self, context: &PlanContext) -> bool {
-        in_place_blockers(self, context).is_empty()
+        self.in_place_blockers(context).is_empty()
+    }
+
+    /// Why this spec cannot run in place; empty = an edit in place can
+    /// realize it against this source
+    pub fn in_place_blockers(&self, context: &PlanContext) -> Vec<SpecError> {
+        let mut errors = Vec::new();
+
+        if !context.sources[0].container.is_matroska() {
+            errors.push(SpecError::InPlaceNotMatroska);
+        }
+        // an edit in place writes into the file itself, on every system
+        let read_only = std::fs::metadata(&self.input).is_ok_and(|m| m.permissions().readonly());
+        if read_only {
+            errors.push(SpecError::ReadOnly {
+                path: self.input.clone(),
+            });
+        }
+
+        let changes = changes(self, context);
+        let remuxes: Vec<&Change> = changes.iter().filter(|c| c.needs_remux()).collect();
+        if remuxes.is_empty() && !changes.iter().any(Change::touches_container) {
+            errors.push(SpecError::InPlaceNothingToDo);
+        }
+
+        for change in remuxes {
+            errors.push(SpecError::InPlaceNeedsRemux {
+                change: change.to_string(),
+            });
+        }
+
+        errors
     }
 
     /// Every file the job reads: the sources, the metadata files
@@ -1843,37 +1874,6 @@ pub fn exceeds_flac(audio: &AudioTrack) -> bool {
 
     wide.iter().any(|prefix| codec.starts_with(prefix))
         || audio.bit_depth.is_some_and(|bits| bits > 24)
-}
-
-/// Why this spec cannot run in place; empty = an edit in place can realize
-/// it against this source
-fn in_place_blockers(spec: &RemuxSpec, context: &PlanContext) -> Vec<SpecError> {
-    let mut errors = Vec::new();
-
-    if !context.sources[0].container.is_matroska() {
-        errors.push(SpecError::InPlaceNotMatroska);
-    }
-    // an edit in place writes into the file itself, on every system
-    let read_only = std::fs::metadata(&spec.input).is_ok_and(|m| m.permissions().readonly());
-    if read_only {
-        errors.push(SpecError::ReadOnly {
-            path: spec.input.clone(),
-        });
-    }
-
-    let changes = changes(spec, context);
-    let remuxes: Vec<&Change> = changes.iter().filter(|c| c.needs_remux()).collect();
-    if remuxes.is_empty() && !changes.iter().any(Change::touches_container) {
-        errors.push(SpecError::InPlaceNothingToDo);
-    }
-
-    for change in remuxes {
-        errors.push(SpecError::InPlaceNeedsRemux {
-            change: change.to_string(),
-        });
-    }
-
-    errors
 }
 
 /// Why the picture of a video track cannot be measured for HDR10+. Each
@@ -3108,7 +3108,7 @@ mod tests {
         s.extracts
             .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(
-            in_place_blockers(&s, &plan_context(&probe)),
+            s.in_place_blockers(&plan_context(&probe)),
             vec![SpecError::InPlaceNothingToDo]
         );
 

@@ -12,7 +12,7 @@ use remuxkit_core::probe::display::format_size;
 use remuxkit_core::spec::{Destination, TrackSelection};
 
 use super::summary::summary;
-use super::{Message, output, outputs, questions};
+use super::{Message, State, output, outputs, questions};
 use crate::files::{
     Container, FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe,
 };
@@ -339,13 +339,15 @@ fn ids_of_changing(placed: &[Placed<'_>]) -> Vec<FileId> {
 }
 
 /// The right pane while `files` are selected: what will happen to each, where
-/// the outputs go, and Apply. `waits` says that an edit of them waits for an answer in the table
+/// the outputs go, and Apply. Nothing can be applied while an edit of
+/// `state` waits for an answer in the table
 pub fn view<'a>(
+    state: &State,
     files: &[&'a FileEntry],
     rail: &'a Files,
-    waits: bool,
     focus: &Focus,
 ) -> Element<'a, Message> {
+    let waits = state.waits();
     let placed = place_all(files, rail);
     let count = ids_of_changing(&placed).len();
     let groups = groups(placed).into_iter().map(|(group, files)| {
@@ -402,7 +404,7 @@ pub fn view<'a>(
     });
 
     column![groups]
-        .extend(output::view(files, focus))
+        .extend(output::view(files, state.in_place.stands(), focus))
         .extend(waits)
         .push(apply)
         .spacing(18)
@@ -485,7 +487,11 @@ fn job_line(placed: &Placed<'_>) -> Option<String> {
         is_new_file && (*container == Container::Webm || only_remuxed(session))
     });
     let container = container.map(|container| format!("remuxed to {container}"));
-    let told: Vec<String> = changes.into_iter().chain(container).collect();
+    let in_place = (session.edits().spec.in_place()).then(|| "in place".to_owned());
+    let told: Vec<String> = (changes.into_iter())
+        .chain(container)
+        .chain(in_place)
+        .collect();
 
     (!told.is_empty()).then(|| told.join(" · "))
 }

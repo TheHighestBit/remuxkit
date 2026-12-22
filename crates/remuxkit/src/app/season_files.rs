@@ -4,14 +4,17 @@
 use std::path::{Path, PathBuf};
 
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
-use remuxkit_core::spec::{Destination, Extraction, RemuxSpec};
-use remuxkit_core::testing::{audio, mp4_pass_facts, numbered_matroska_info, video};
+use remuxkit_core::spec::{Destination, Extraction, RemuxSpec, TrackRef};
+use remuxkit_core::testing::{
+    audio, dolby_vision_7, mp4_pass_facts, numbered_matroska_info, video,
+};
 use remuxkit_core::tools::Tools;
 
-use super::seasons::{add_to_selection, press, season, send, session, will_change};
+use super::seasons::{add_to_selection, press, row_of, season, send, session, sound, will_change};
 use super::{App, Message};
-use crate::bulk::{self, FileEdit, Group, RowEdit};
+use crate::bulk::{self, FileEdit, Group, RowEdit, Stands};
 use crate::files::{Container, Edits, FileId, JobState, Probe};
+use crate::{jobs, workbench};
 
 /// `count` files with a video and an audio track each, all selected
 fn files(count: usize) -> (App, Vec<FileId>) {
@@ -296,7 +299,7 @@ fn a_file_that_also_extracts_is_still_remuxed_to_the_chosen_container() {
     for id in &ids {
         alone(&mut app, *id, |edits| {
             let to = edits.spec.input.with_extension("ivf");
-            let track = remuxkit_core::spec::TrackRef::input(0);
+            let track = TrackRef::input(0);
             edits.spec.extracts.push(Extraction::track(track, to));
         });
     }
@@ -315,4 +318,241 @@ fn a_file_that_also_extracts_is_still_remuxed_to_the_chosen_container() {
     // left out of the remux, a file still extracts
     send(&mut app, bulk::Message::RemuxUnchanged(vec![ids[0]], false));
     assert_eq!(destination(&app, 0), Destination::Untouched);
+}
+
+const IN_PLACE: FileEdit = FileEdit::InPlace(true);
+
+/// Whether each of `ids` is edited in place
+fn in_place(app: &App, ids: &[FileId]) -> Vec<bool> {
+    each(app, ids, RemuxSpec::in_place)
+}
+
+/// Excludes the audio of `file` in the view of it alone, or keeps it again.
+/// Without it the file has to be written anew
+fn toggle_audio(app: &mut App, file: FileId) {
+    let _ = app.update(Message::Select(file));
+    let toggle = workbench::Message::Toggle(TrackRef::input(1));
+    let _ = app.update(Message::Workbench(toggle));
+}
+
+/// Shows the selected files again after one was open alone
+fn back(app: &mut App) {
+    let _ = app.update(Message::BackToSelection);
+}
+
+/// The files that keep the others from being edited in place
+fn held_by(app: &App) -> Vec<FileId> {
+    match app.bulk.in_place() {
+        Stands::Held { by, .. } => by.clone(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn every_file_that_changes_is_edited_in_place() {
+    let (mut app, ids) = files(4);
+    hold(&mut app, ids[3]);
+    edit(&mut app, IN_PLACE);
+    assert_eq!(*app.bulk.in_place(), Stands::On);
+    assert_eq!(in_place(&app, &ids), [false; 4], "nothing changes yet");
+
+    name_videos(&mut app, ids[0]);
+    assert_eq!(in_place(&app, &ids), [true, true, true, false]);
+    assert_eq!(will_change(&app), ids[..3]);
+    edit(&mut app, IN_PLACE);
+    undo(&mut app);
+    assert_eq!(in_place(&app, &ids), [false; 4]);
+    assert_eq!(*app.bulk.in_place(), Stands::On);
+    undo(&mut app);
+    assert_eq!(*app.bulk.in_place(), Stands::Off);
+
+    // the switch can come last too, and ends what it began
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+    assert_eq!(in_place(&app, &ids), [true, true, true, false]);
+    edit(&mut app, FileEdit::InPlace(false));
+    assert_eq!(in_place(&app, &ids), [false; 4]);
+    undo(&mut app);
+    assert_eq!(in_place(&app, &ids), [true, true, true, false]);
+}
+
+#[test]
+fn one_file_that_needs_a_new_one_keeps_the_others_from_it_until_it_does_not() {
+    let (mut app, ids) = files(3);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+
+    toggle_audio(&mut app, ids[1]);
+    assert_eq!(
+        in_place(&app, &ids),
+        [false; 3],
+        "with the file open alone too"
+    );
+    back(&mut app);
+    let Stands::Held { by, why } = app.bulk.in_place() else {
+        panic!("{:?}", app.bulk.in_place());
+    };
+    assert_eq!(*by, ids[1..2]);
+    assert!(why.contains("drop"), "{why}");
+    assert_eq!(will_change(&app), ids);
+
+    toggle_audio(&mut app, ids[1]);
+    assert_eq!(in_place(&app, &ids), [true; 3]);
+}
+
+#[test]
+fn undo_puts_the_files_back_in_place_that_the_edit_of_another_took_out() {
+    let mut tracks = vec![vec![video(0), audio(1)]; 3];
+    tracks[2].push(sound(2, "dts", "de"));
+    let (mut app, ids) = season(&tracks);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+
+    press(&mut app, ids[2], 2, RowEdit::Keep(false));
+    assert_eq!(in_place(&app, &ids), [false; 3]);
+    assert_eq!(held_by(&app), ids[2..]);
+    undo(&mut app);
+    assert_eq!(in_place(&app, &ids), [true; 3]);
+}
+
+#[test]
+fn a_file_counts_only_while_it_is_selected_and_no_job_holds_it() {
+    let held = || {
+        let (mut app, ids) = files(4);
+        name_videos(&mut app, ids[0]);
+        edit(&mut app, IN_PLACE);
+        toggle_audio(&mut app, ids[0]);
+        back(&mut app);
+        assert_eq!(held_by(&app), ids[..1]);
+
+        (app, ids)
+    };
+
+    let (mut app, ids) = held();
+    let _ = app.update(Message::Remove(ids[0]));
+    assert_eq!(in_place(&app, &ids[1..]), [true; 3]);
+
+    // the file left out of the selection stays as it was
+    let (mut app, ids) = held();
+    add_to_selection(&mut app, ids[0]);
+    assert_eq!(in_place(&app, &ids), [false, true, true, true]);
+    add_to_selection(&mut app, ids[0]);
+    assert_eq!(in_place(&app, &ids), [false; 4]);
+
+    let (mut app, ids) = held();
+    let _ = app.update(Message::Select(ids[0]));
+    let _ = app.update(Message::Jobs(jobs::Message::Remux));
+    assert!(session(&app, ids[0]).edits().spec.target() != Path::new("m/0.mkv"));
+    assert_eq!(in_place(&app, &ids), [false, true, true, true]);
+    // and a queued one stays as its job was made
+    toggle_audio(&mut app, ids[1]);
+    assert_eq!(in_place(&app, &ids[1..]), [false; 3]);
+    toggle_audio(&mut app, ids[1]);
+    back(&mut app);
+    send(&mut app, bulk::Message::Apply);
+    edit(&mut app, FileEdit::InPlace(false));
+    assert_eq!(in_place(&app, &ids), [false, true, true, true]);
+}
+
+#[test]
+fn a_file_that_was_not_asked_joins_the_others_only_with_a_press() {
+    let (mut app, ids) = files(3);
+    let _ = app.update(Message::Select(ids[0]));
+    add_to_selection(&mut app, ids[1]);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+    assert_eq!(in_place(&app, &ids), [true, true, false]);
+
+    add_to_selection(&mut app, ids[2]);
+    assert_eq!(*app.bulk.in_place(), Stands::Off);
+    assert_eq!(in_place(&app, &ids), [false; 3]);
+    edit(&mut app, IN_PLACE);
+    assert_eq!(in_place(&app, &ids), [true, true, false]);
+    assert_eq!(*app.bulk.in_place(), Stands::On);
+}
+
+#[test]
+fn what_is_chosen_for_a_file_alone_stands_until_the_switch_is_pressed() {
+    let (mut app, ids) = files(3);
+    name_videos(&mut app, ids[0]);
+    let alone = |app: &mut App, message| {
+        let _ = app.update(Message::Select(ids[0]));
+        let _ = app.update(Message::Jobs(message));
+        back(app);
+    };
+    alone(&mut app, jobs::Message::InPlace(true));
+    assert_eq!(in_place(&app, &ids), [true, false, false]);
+    assert_eq!(*app.bulk.in_place(), Stands::Off);
+    edit(&mut app, IN_PLACE);
+    assert_eq!(in_place(&app, &ids), [true; 3]);
+
+    // one that goes to a new file takes the others with it
+    alone(&mut app, jobs::Message::InPlace(false));
+    assert_eq!(*app.bulk.in_place(), Stands::Off);
+    assert_eq!(in_place(&app, &ids), [false; 3]);
+    edit(&mut app, IN_PLACE);
+    alone(&mut app, jobs::Message::InPlace(true));
+    assert_eq!(in_place(&app, &ids), [true; 3]);
+    edit(&mut app, FileEdit::InPlace(false));
+    assert_eq!(in_place(&app, &ids), [false; 3]);
+}
+
+#[test]
+fn reset_all_ends_in_place() {
+    let (mut app, ids) = files(2);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+    send(&mut app, bulk::Message::ResetAll);
+    name_videos(&mut app, ids[0]);
+    assert_eq!(in_place(&app, &ids), [false; 2]);
+    assert_eq!(*app.bulk.in_place(), Stands::Off);
+}
+
+#[test]
+fn a_name_that_apply_ends_goes_in_place_too() {
+    let (mut app, ids) = files(2);
+    edit(&mut app, IN_PLACE);
+    let row = row_of(&app, ids[0], TrackRef::input(0));
+    send(&mut app, bulk::Message::NameTyped(row, "Film".to_owned()));
+    send(&mut app, bulk::Message::Apply);
+
+    assert_eq!(app.queue, ids);
+    assert_eq!(in_place(&app, &ids), [true; 2]);
+}
+
+#[test]
+fn a_file_that_becomes_another_container_needs_a_new_file() {
+    let (mut app, ids) = of_three_containers();
+    edit(&mut app, IN_PLACE);
+    name_videos(&mut app, ids[0]);
+    // the MP4. The WebM can be edited in place, whatever its output is named
+    assert_eq!(held_by(&app), ids[1..2]);
+
+    let _ = app.update(Message::Remove(ids[1]));
+    assert_eq!(in_place(&app, &[ids[0], ids[2]]), [true; 2]);
+    edit(&mut app, TO_WEBM);
+    assert_eq!(held_by(&app), ids[..1]);
+    assert_eq!(in_place(&app, &[ids[0], ids[2]]), [false; 2]);
+}
+
+#[test]
+fn a_conversion_is_never_left_out_to_edit_in_place() {
+    use remuxkit_core::bulk::DvGoal;
+    use remuxkit_core::spec::DvTarget;
+
+    let (mut app, ids) = season(&vec![vec![dolby_vision_7(0), audio(1)]; 2]);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+    for id in &ids {
+        alone(&mut app, *id, |edits| {
+            let to = edits.spec.input.with_extension("hevc");
+            let track = TrackRef::input(0);
+            edits.spec.extracts.push(Extraction::track(track, to));
+        });
+    }
+    assert_eq!(in_place(&app, &ids), [true; 2]);
+    let goal = DvGoal::of(DvTarget::Profile81);
+    send(&mut app, bulk::Message::Goal(Some(goal)));
+    assert_eq!(in_place(&app, &ids), [false; 2]);
+    assert_eq!(held_by(&app), ids);
 }

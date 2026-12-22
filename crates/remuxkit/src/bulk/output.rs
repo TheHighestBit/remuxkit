@@ -3,20 +3,23 @@
 use std::path::{Path, PathBuf};
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, row, space, text};
+use iced::widget::{Id, button, column, container, row, text};
 use iced::{Center, Fill};
-use remuxkit_core::spec::Destination;
+use remuxkit_core::spec::{Destination, RemuxSpec};
 
 use super::Message;
 use super::file_edits::FileEdit;
+use super::in_place::Stands;
+use super::outputs::named;
 use super::rows::Common;
 use super::table::sessions;
 use crate::files::{Container, FileEntry, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading};
 use crate::theme::{self, Element};
-use crate::widgets::{hinted, selectable_mono, small_button};
+use crate::widgets::{Tone, hinted, selectable_mono, small_button, strip};
 
+const IN_PLACE: Id = Id::new("review.in_place");
 const OVERWRITE: Id = Id::new("review.overwrite");
 const FOLDER: Id = Id::new("review.folder");
 const BESIDE_INPUT: Id = Id::new("review.beside_input");
@@ -60,19 +63,77 @@ fn container_of(file: &Session) -> Option<Container> {
     known.then(|| Container::of(&edits.output_path()))
 }
 
-/// The settings that the outputs of `files` share. `None` while no edit
-/// reaches any of them
-pub fn view<'a>(files: &[&FileEntry], focus: &Focus) -> Option<Element<'a, Message>> {
-    let files: Vec<&Session> = sessions(files).map(|(_, session)| session).collect();
-    let writes = |file: &&Session| file.edits().spec.destination.writes_container();
+fn spec(file: &Session) -> &RemuxSpec {
+    &file.edits().spec
+}
 
-    let overwrite = Common::of(files.iter().map(|file| file.edits().spec.overwrite))?;
+/// The settings that the outputs of `files` share. `in_place` is how the
+/// files stand with being edited in place. `None` while no edit reaches any
+/// of them
+pub fn view<'a>(
+    files: &[&FileEntry],
+    in_place: &Stands,
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let (files, read): (Vec<&FileEntry>, Vec<&Session>) = sessions(files).unzip();
+    let overwrite = Common::of(read.iter().map(|file| spec(file).overwrite))?;
+
+    let is_matroska = |file: &&Session| file.context().sources[0].container.is_matroska();
+    let edits_in_place = *in_place == Stands::On;
+    let can = *in_place != Stands::Off || read.iter().any(is_matroska);
+    let in_place_switch = can.then(|| in_place_switch(in_place, focus));
+    // an edit in place replaces no other file than its own
+    let replaces = |file: &&Session| !spec(file).extracts.is_empty();
+    let replaces = !edits_in_place || read.iter().any(replaces);
+    let overwrite = replaces.then(|| overwrite_switch(&overwrite, focus));
+    let switches = in_place_switch.into_iter().chain(overwrite);
+    let head = column![
+        heading("OUTPUT".to_owned()),
+        row(switches).spacing(6).wrap(),
+    ]
+    .extend(in_place_line(&files, &read, in_place))
+    .spacing(SECTION_GAP);
+
+    if edits_in_place {
+        return Some(head.into());
+    }
+    if !read
+        .iter()
+        .any(|file| spec(file).destination.writes_container())
+    {
+        return Some(head.push(dim_line("Extractions only".to_owned())).into());
+    }
+
+    let place = Place::of(&read).map(|place| place_lines(&place, focus));
+    let container = Common::of(read.iter().map(|file| container_of(file)));
+    let container = container.map(|container| container_bar(&container, focus));
+
+    Some(head.extend(place).extend(container).into())
+}
+
+/// A press withdraws what was asked for, also while some of the files need
+/// a new one
+fn in_place_switch<'a>(stands: &Stands, focus: &Focus) -> Element<'a, Message> {
+    let button = small_button("In place")
+        .on_press(Message::EditFiles(FileEdit::InPlace(
+            *stands == Stands::Off,
+        )))
+        .style(theme::button::in_place(*stands == Stands::On));
+    let hint = match stands {
+        Stands::Off | Stands::On => "Edits the source files in place",
+        Stands::Held { .. } => "Asked for. Press to write new files whatever the files need",
+    };
+
+    focus.control(Area::Right, IN_PLACE, hinted(button, hint))
+}
+
+fn overwrite_switch<'a>(overwrite: &Common<bool>, focus: &Focus) -> Element<'a, Message> {
     // a press where only some have it gives it to the others
     let set = !overwrite.is(&true);
     let button = small_button("Overwrite").on_press(Message::EditFiles(FileEdit::Overwrite(set)));
     let (button, hint) = match overwrite {
         Common::Same(set) => (
-            button.style(theme::button::pill(set)),
+            button.style(theme::button::pill(*set)),
             "Replaces existing files",
         ),
         Common::Mixed => (
@@ -80,27 +141,49 @@ pub fn view<'a>(files: &[&FileEntry], focus: &Focus) -> Option<Element<'a, Messa
             "Replaces existing files. Only some of the files have it on",
         ),
     };
-    let button = hinted(button, hint);
-    let heading = heading("OUTPUT".to_owned())
-        .push(space().width(Fill))
-        .push(focus.control(Area::Right, OVERWRITE, button));
 
-    if !files.iter().any(writes) {
-        let only = dim_line("Extractions only".to_owned());
-        return Some(column![heading, only].spacing(SECTION_GAP).into());
+    focus.control(Area::Right, OVERWRITE, hinted(button, hint))
+}
+
+/// What is said of the files that are edited in place, or that keep the
+/// others from it. `read` holds what was read of `files`
+fn in_place_line<'a>(
+    files: &[&FileEntry],
+    read: &[&Session],
+    stands: &Stands,
+) -> Option<Element<'a, Message>> {
+    let warning = |words: String| {
+        text(words)
+            .size(theme::text::SMALL)
+            .style(theme::text::warning)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
+    };
+    let in_place = files.iter().zip(read);
+    let in_place = in_place.filter(|(_, session)| session.edits().spec.in_place());
+    let in_place: Vec<&FileEntry> = in_place.map(|(file, _)| *file).collect();
+    let some = (!in_place.is_empty())
+        .then(|| format!("Edits the source file directly: {}", named(&in_place)));
+
+    match stands {
+        Stands::On => Some(warning("Edits the source files directly".to_owned())),
+        Stands::Off => some.map(warning),
+        Stands::Held { by, why } => {
+            let first = files.iter().find(|file| Some(&file.id) == by.first())?;
+            let held = match by.len() {
+                1 => format!("{} needs a new file", first.name()),
+                count => format!("{} and {} more need new files", first.name(), count - 1),
+            };
+            let held = strip(format!("Not in place: {held} ({why})"), Tone::Warning);
+
+            Some(
+                column![held]
+                    .extend(some.map(warning))
+                    .spacing(SECTION_GAP)
+                    .into(),
+            )
+        }
     }
-
-    let place = Place::of(&files).map(|place| place_lines(&place, focus));
-    let container = Common::of(files.iter().map(|file| container_of(file)));
-    let container = container.map(|container| container_bar(&container, focus));
-
-    Some(
-        column![heading]
-            .extend(place)
-            .extend(container)
-            .spacing(SECTION_GAP)
-            .into(),
-    )
 }
 
 /// The containers that the files can become, side by side. The one that all
