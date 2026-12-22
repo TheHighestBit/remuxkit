@@ -47,72 +47,11 @@ pub(super) fn tracks<'a>(
     let mut audio = Rows::default();
     let mut subtitles = Rows::default();
     let mut other = Rows::default();
-    // `r` is the row's ref, and `None` for a track a job cannot select.
-    // For a derived row, `track` is the probed track it is derived from
+    // `r` is the row's ref, and `None` for a track a job cannot select
     let mut place = |r: Option<TrackRef>, track: &'a Track| {
-        let source = r.map_or(0, |r| r.source);
-        // where the track sits in the output, if it is kept
-        let kept = r.and_then(|r| edits.spec.tracks.iter().position(|t| t.track_ref() == r));
-        let selection = match kept {
-            Some(i) => Some(&edits.spec.tracks[i]),
-            None => r.and_then(|r| edits.parked.iter().find(|t| t.track_ref() == r)),
-        };
-        let derived = r.filter(|r| r.is_derived());
-        let intents = r.and_then(|r| edits.spec.transform(r));
-        let audio_encode = derived.and(intents).and_then(Intents::audio_encode);
-        let video_encode = intents.and_then(Intents::video_encode);
-
-        let mut row = match (track, derived) {
-            (Track::Audio(a), Some(_)) => derived_row(a, selection, audio_encode),
-            (Track::Audio(a), None) => audio_row(a, selection),
-            (Track::Video(v), _) => video_row(
-                v,
-                &sources[source].container,
-                selection,
-                video_encode.as_ref(),
-            ),
-            (Track::Subtitle(s), _) => subtitle_row(s, selection),
-            (Track::Other { codec_type, .. }, _) => TrackRow {
-                title: Some(codec_type.clone()),
-                format: "unsupported".to_owned(),
-                ..TrackRow::default()
-            },
-        };
-        row.id = r;
-        row.details = derived.is_none();
+        let mut row = row_of(r, track, sources, edits, warnings);
         row.cursor = state.cursor_shown
             && r.is_some_and(|r| state.cursor == Some(keys::CursorRow::Track(r)));
-        row.derived_from = derived.map(TrackRef::base);
-        row.kept = kept.is_some();
-        row.size = output_bytes(track, r, &edits.spec, &sources[source]);
-        if let Some(selection) = selection {
-            let track = selection.track_ref();
-            row.kind = Some(selection.kind);
-            row.extractable = extractable(&edits.spec, sources, selection);
-            row.transformable = !offers(track, &sources[source]).is_empty();
-            row.transformed = edits.spec.transform(track).is_some();
-            row.extract = edits
-                .spec
-                .extracts
-                .iter()
-                .find(|e| e.subject() == ExtractRef::Track(selection.track_ref()))
-                .map(Extraction::path);
-            row.hdr_metadata_extracts = (edits.spec.extracts.iter())
-                .filter(|e| e.is_hdr_metadata() && e.subject().track() == Some(track))
-                .map(|e| (e.subject(), e.path()))
-                .collect();
-        }
-        if let Some(r) = r {
-            row.warnings.extend(
-                warnings
-                    .iter()
-                    .filter(|w| w.track() == Some(r))
-                    .map(Warning::detail),
-            );
-        }
-        row.source = r
-            .filter(|r| r.source != 0)
-            .and_then(|r| edits.spec.source_path(r.source));
 
         let rows = match track {
             Track::Video(_) => &mut video,
@@ -188,6 +127,77 @@ pub(super) fn tracks<'a>(
         .height(Fill);
 
     column![column_labels(columns), list].into()
+}
+
+/// What the row of a track shows. `r` is the row's ref, and `None` for a
+/// track a job cannot select. For a derived row, `track` is the probed track
+/// it is derived from
+pub(super) fn row_of<'a>(
+    r: Option<TrackRef>,
+    track: &'a Track,
+    sources: &'a [MediaInfo],
+    edits: &'a Edits,
+    warnings: &[Warning],
+) -> TrackRow<'a> {
+    let source = r.map_or(0, |r| r.source);
+    // where the track sits in the output, if it is kept
+    let kept = r.and_then(|r| edits.spec.tracks.iter().position(|t| t.track_ref() == r));
+    let selection = match kept {
+        Some(i) => Some(&edits.spec.tracks[i]),
+        None => r.and_then(|r| edits.parked.iter().find(|t| t.track_ref() == r)),
+    };
+    let derived = r.filter(|r| r.is_derived());
+    let intents = r.and_then(|r| edits.spec.transform(r));
+    let audio_encode = derived.and(intents).and_then(Intents::audio_encode);
+    let video_encode = intents.and_then(Intents::video_encode);
+
+    let mut row = match (track, derived) {
+        (Track::Audio(a), Some(_)) => derived_row(a, selection, audio_encode),
+        (Track::Audio(a), None) => audio_row(a, selection),
+        (Track::Video(v), _) => video_row(
+            v,
+            &sources[source].container,
+            selection,
+            video_encode.as_ref(),
+        ),
+        (Track::Subtitle(s), _) => subtitle_row(s, selection),
+        (Track::Other { codec_type, .. }, _) => TrackRow {
+            title: Some(codec_type.clone()),
+            format: "unsupported".to_owned(),
+            ..TrackRow::default()
+        },
+    };
+    row.id = r;
+    row.details = derived.is_none();
+    row.derived_from = derived.map(TrackRef::base);
+    row.kept = kept.is_some();
+    row.size = output_bytes(track, r, &edits.spec, &sources[source]);
+    if let Some(selection) = selection {
+        let track = selection.track_ref();
+        row.kind = Some(selection.kind);
+        row.extractable = extractable(&edits.spec, sources, selection);
+        row.transformable = !offers(track, &sources[source]).is_empty();
+        row.transformed = edits.spec.transform(track).is_some();
+        row.extract = edits
+            .spec
+            .extracts
+            .iter()
+            .find(|e| e.subject() == ExtractRef::Track(selection.track_ref()))
+            .map(Extraction::path);
+        row.hdr_metadata_extracts = (edits.spec.extracts.iter())
+            .filter(|e| e.is_hdr_metadata() && e.subject().track() == Some(track))
+            .map(|e| (e.subject(), e.path()))
+            .collect();
+    }
+    if let Some(r) = r {
+        let of_track = warnings.iter().filter(|w| w.track() == Some(r));
+        row.warnings.extend(of_track.map(Warning::detail));
+    }
+    row.source = r
+        .filter(|r| r.source != 0)
+        .and_then(|r| edits.spec.source_path(r.source));
+
+    row
 }
 
 /// How many bytes `track` takes in the output. `r` is its ref, and `None`
