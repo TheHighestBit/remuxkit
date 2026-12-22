@@ -768,3 +768,40 @@ fn nothing_waits_for_an_answer_about_files_that_left() {
         assert!(app.queue.iter().rev().take(2).rev().eq(&ids[2..]));
     }
 }
+
+#[test]
+fn undo_goes_on_when_a_question_only_gets_another_reason() {
+    // the second file has a question about each of two rows, and the first
+    // is why it is asked about one of them
+    let with_questions = || {
+        let german = || sound(1, "ac3", "de");
+        let french = || sound(2, "dts", "fr");
+        let files = [
+            vec![video(0), german(), sound(3, "truehd", "de")],
+            vec![video(0), german(), french()],
+            vec![video(0), german(), french(), sound(3, "truehd", "fr")],
+        ];
+        let (mut app, ids) = season(&files);
+        press(&mut app, ids[1], 1, EXCLUDE);
+        press(&mut app, ids[1], 2, EXCLUDE);
+        assert_eq!(session(&app, ids[1]).edits().questions.len(), 2);
+        (app, ids)
+    };
+    let undo_both = |app: &mut App, file| {
+        send(app, bulk::Message::Undo);
+        assert_eq!(session(app, file).edits().questions.len(), 1);
+        send(app, bulk::Message::Undo);
+        assert!(session(app, file).edits().questions.is_empty());
+    };
+
+    let (mut app, ids) = with_questions();
+    let _ = app.update(Message::Remove(ids[0]));
+    undo_both(&mut app, ids[1]);
+
+    // out of the selection, and in again
+    let (mut app, ids) = with_questions();
+    for _ in 0..2 {
+        add_to_selection(&mut app, ids[0]);
+    }
+    undo_both(&mut app, ids[1]);
+}

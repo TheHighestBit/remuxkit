@@ -417,6 +417,10 @@ fn settle_once(files: &mut Files, selected: &[FileId]) -> bool {
         if before.iter().eq(after) {
             continue;
         }
+        if stand.iter().all(|(_, stands)| *stands) {
+            session.tell_why(stand.into_iter().map(|(question, _)| question).collect());
+            continue;
+        }
 
         session.edit(|context, edits| {
             edits.questions.clear();

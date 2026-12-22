@@ -604,6 +604,13 @@ impl EditableSession<'_> {
         self.session.plan()
     }
 
+    /// Has the questions that wait in the file say `questions`, the same ones
+    /// with other reasons. It is no edit, so the last one can still be taken
+    /// back
+    pub fn tell_why(self, questions: Vec<Question>) {
+        self.session.edits.questions = questions;
+    }
+
     /// Does [`Session::edit`]. A changed spec or a changed line of
     /// parameters takes the report away, since the report is of the job
     /// before the change
