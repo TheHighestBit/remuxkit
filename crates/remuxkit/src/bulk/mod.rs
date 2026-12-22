@@ -263,11 +263,13 @@ impl State {
 
     /// Opens the pane of the row that has `tracks`
     pub fn open_pane(&mut self, tracks: Vec<(FileId, TrackRef)>) {
+        self.undo.end_typing();
         self.pane = Some(Pane::Row(tracks, SyncDrafts::default()));
     }
 
     /// Opens the pane of every kept video track
     pub fn open_video_pane(&mut self) {
+        self.undo.end_typing();
         self.pane = Some(Pane::Video(None));
     }
 

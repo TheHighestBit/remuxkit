@@ -671,3 +671,50 @@ fn a_row_is_synced_by_what_is_typed_in_its_pane() {
     send(&mut app, switch(false));
     assert_eq!(syncs(&app, &ids, [(0, 1), (1, 2)]), [None, None]);
 }
+
+#[test]
+fn what_is_typed_for_two_rows_is_two_edits() {
+    let file = || vec![video(0), sound(1, "ac3", "en"), sound(2, "truehd", "en")];
+    let (mut app, ids) = season(&[file(), file()]);
+    let any = Scope::Track(TrackRef::input(0));
+    let shift = |app: &App, track| {
+        let spec = &session(app, ids[0]).edits().spec;
+        let sync = spec.transform(TrackRef::input(track));
+        sync.and_then(Intents::sync).map(|sync| sync.shift_ms)
+    };
+    let row = |track| bulk::Message::Processing(vec![(ids[0], TrackRef::input(track))]);
+    for track in [1, 2] {
+        send(&mut app, row(track));
+        let on = workbench::Message::SyncSwitch(any, true);
+        send(&mut app, bulk::Message::Pane(on));
+    }
+    for (track, typed) in [(1, "2"), (1, "250"), (2, "-4"), (2, "-40")] {
+        if shift(&app, track) == Some(0) {
+            send(&mut app, row(track));
+        }
+        let typed = workbench::Message::SyncDraft(any, SyncField::Shift, typed.to_owned());
+        send(&mut app, bulk::Message::Pane(typed));
+    }
+    assert_eq!(
+        [1, 2].map(|track| shift(&app, track)),
+        [Some(250), Some(-40)]
+    );
+
+    for left in [[250, 0], [0, 0]] {
+        send(&mut app, bulk::Message::Undo);
+        assert_eq!([1, 2].map(|track| shift(&app, track)), left.map(Some));
+    }
+}
+
+#[test]
+fn undo_goes_on_with_the_edits_of_the_files_that_are_still_there() {
+    let file = || vec![video(0), audio(1)];
+    let odd = vec![video(0), audio(1), subtitle(2)];
+    let (mut app, ids) = season(&[file(), file(), odd]);
+    press(&mut app, ids[0], 1, RowEdit::Name("Main".to_owned()));
+    press(&mut app, ids[2], 2, RowEdit::Name("Full".to_owned()));
+    let _ = app.update(Message::Remove(ids[2]));
+    assert_eq!(will_change(&app), ids[..2]);
+    send(&mut app, bulk::Message::Undo);
+    assert!(will_change(&app).is_empty());
+}

@@ -213,18 +213,28 @@ impl Undo {
     /// that edit would go with it, nor while one is not selected, where no
     /// one would see it. Files that left the rail do not count
     pub fn is_ready(&self, files: &Files, selected: &[FileId]) -> bool {
-        self.edits.last().is_some_and(|edit| {
+        self.last_there(files).is_some_and(|at| {
+            let edit = &self.edits[at];
             let noted = edit.files.iter().zip(&edit.after);
-            let mut noted = noted
-                .filter(|((file, _), _)| files.get(*file).is_some())
-                .peekable();
-            let any = noted.peek().is_some();
+            let mut noted = noted.filter(|((file, _), _)| files.get(*file).is_some());
 
-            any && noted.all(|((file, _), after)| {
+            noted.all(|((file, _), after)| {
                 let now = session(files, *file).map(Session::revision);
                 selected.contains(file) && now == Some(*after)
             })
         })
+    }
+
+    /// The place of the last edit that has a file on the rail. Of one whose
+    /// files all left there is nothing to take back
+    fn last_there(&self, files: &Files) -> Option<usize> {
+        let is_there = |edit: &Edit| {
+            edit.files
+                .iter()
+                .any(|(file, _)| files.get(*file).is_some())
+        };
+
+        self.edits.iter().rposition(is_there)
     }
 
     /// Takes the last edit back. What detections found goes with the
@@ -234,6 +244,8 @@ impl Undo {
         if !self.is_ready(files, selected) {
             return;
         }
+        let last = self.last_there(files).map_or(0, |at| at + 1);
+        self.edits.truncate(last);
         let Some(edit) = self.edits.pop() else {
             return;
         };
@@ -258,6 +270,14 @@ impl Undo {
         }
 
         settle(files, selected);
+    }
+
+    /// What is typed from now on is another edit, since it is typed for
+    /// other tracks
+    pub fn end_typing(&mut self) {
+        if let Some(last) = self.edits.last_mut() {
+            last.typed = None;
+        }
     }
 
     /// Forgets the edits, since their jobs were queued
