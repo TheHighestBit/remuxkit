@@ -2,16 +2,21 @@
 
 use iced::Center;
 use iced::widget::{column, row};
+use remuxkit_core::bulk::takes_rpu_edits;
+use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{AudioTrack, TrackKind, VideoTrack};
-use remuxkit_core::spec::{Intents, Offer, TrackRef, offers};
+use remuxkit_core::spec::{FelUse, Intents, Offer, TrackRef, VideoEncode, offers};
 
+use super::dolby_vision::{self, ShownRpus};
 use super::{
-    LineField, PickFacts, ShownLine, alike, back, class_name, decode_on_picker, dot, encode,
-    encode_on_picker, label, panel, picked_device, section, video_encode,
+    LineField, PickFacts, ShownLine, VideoEdit, alike, back, class_name, decode_on_picker, dot,
+    encode, encode_on_picker, fel_default_of, label, panel, picked_device, section, shown_rpus,
+    switchless_header, video_encode,
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
+use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::workbench::Message;
 
@@ -45,6 +50,93 @@ impl<'a> ManyTrack<'a> {
         source.video(self.track.id)
     }
 }
+
+/// The RPUs that the output of `track` holds, where they can be edited
+fn rpus_of(track: TrackRef, edits: &Edits, context: &PlanContext) -> Option<ShownRpus> {
+    if !takes_rpu_edits(track, &edits.spec, context) {
+        return None;
+    }
+    let intents = edits.spec.transform(track);
+    let set = intents.and_then(Intents::video);
+    let set = set.and_then(|video| video.dolby_vision.clone());
+    let read = probe_as_the_job_reads(&edits.spec, context, track, intents)?;
+
+    Some(shown_rpus(
+        set.unwrap_or_default(),
+        read.video(track.id)?,
+        &context.files,
+    ))
+}
+
+/// Whether `edit`, one of the RPUs or of the bake, is for `track`
+pub fn takes_dolby_vision_edit(
+    track: TrackRef,
+    edits: &Edits,
+    context: &PlanContext,
+    edit: &VideoEdit,
+) -> bool {
+    match edit {
+        VideoEdit::BakeFel(_) => (context.sources.get(track.source))
+            .is_some_and(|source| fel_default_of(track, source).is_some()),
+        VideoEdit::CmVersion(_) => rpus_of(track, edits, context).is_some_and(|rpus| rpus.cm_v40),
+        _ => rpus_of(track, edits, context).is_some(),
+    }
+}
+
+/// The Dolby Vision section of `tracks`, for the ones whose output holds
+/// RPUs and the ones with a FEL. `None` without any
+fn dolby_vision_section<'a>(
+    tracks: &[ManyTrack<'_>],
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let first = tracks.first()?.track;
+    let rpus = tracks
+        .iter()
+        .map(|of| rpus_of(of.track, of.edits, of.context));
+    let rpus: Vec<Option<ShownRpus>> = rpus.collect();
+    let with_fel: Vec<(FelUse, Option<VideoEncode>)> = (tracks.iter())
+        .filter_map(|of| {
+            let source = of.context.sources.get(of.track.source)?;
+            let default = fel_default_of(of.track, source)?;
+            Some((default, of.intents().and_then(Intents::video_encode)))
+        })
+        .collect();
+    let reached = (rpus.iter().zip(tracks))
+        .filter(|(rpus, of)| {
+            rpus.is_some() || takes_dolby_vision_edit(of.track, of.edits, of.context, &BAKE)
+        })
+        .count();
+    if reached == 0 {
+        return None;
+    }
+
+    let rpus: Vec<ShownRpus> = rpus.into_iter().flatten().collect();
+    let summary = match reached == tracks.len() {
+        true => String::new(),
+        false => format!("{reached} of {}", plural(tracks.len(), "track")),
+    };
+    let bake = (!with_fel.is_empty()).then(|| {
+        let encodes = with_fel.iter().filter_map(|(default, encode)| {
+            Some(dolby_vision::bakes_fel(encode.as_ref()?, *default))
+        });
+        let baked: Vec<bool> = encodes.collect();
+        let baked = (!baked.is_empty()).then(|| baked.iter().all(|baked| *baked));
+
+        dolby_vision::bake_fel_row(first, baked, focus)
+    });
+    let rows = match rpus.is_empty() {
+        true => Vec::new(),
+        false => dolby_vision::rpu_rows(first, &rpus, focus),
+    };
+    let header = switchless_header("Dolby Vision", summary);
+
+    Some(section(
+        column![header].extend(bake).extend(rows).spacing(8),
+        true,
+    ))
+}
+
+const BAKE: VideoEdit = VideoEdit::BakeFel(true);
 
 /// Whether `track` is offered a video encode
 pub fn takes_encode(track: TrackRef, context: &PlanContext) -> bool {
@@ -145,7 +237,12 @@ fn video_sections<'a>(
     ]
     .spacing(8);
 
-    vec![panel(encode), panel(section(pickers, true))]
+    let dolby_vision = dolby_vision_section(tracks, focus).map(panel);
+
+    std::iter::once(panel(encode))
+        .chain(dolby_vision)
+        .chain([panel(section(pickers, true))])
+        .collect()
 }
 
 /// How the line in `field` stands with the files that have it. A refusal in

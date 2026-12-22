@@ -4,11 +4,11 @@ use remuxkit_core::changes::{TransformChange, area, level6, profile_and_layer};
 use remuxkit_core::probe::{DvProfile, Enhancement};
 use remuxkit_core::span::Role;
 use remuxkit_core::spec::{
-    ActiveArea, DvTarget, FelUse, HdrMetadataFiles, Intents, KeptRpus, Level6, PeakSource,
-    RpuSource, TrackRef, VideoEncode,
+    ActiveArea, DolbyVision, DvTarget, FelUse, HdrMetadataFiles, Intents, KeptRpus, Level6,
+    PeakSource, RpuSource, TrackRef, VideoEncode,
 };
 
-use super::{HdrFilePurpose, Luminance, Side, VideoEdit, fact, number};
+use super::{HdrFilePurpose, Luminance, MIXED, Side, VideoEdit, alike, fact, number};
 
 use crate::focus::Focus;
 use crate::theme::Element;
@@ -32,9 +32,7 @@ pub(super) struct Facts {
     /// The set target. It shows while the source does not offer it, such as
     /// one set before a picked file was read
     pub target: TargetChoice,
-    pub active_area: Option<[u16; 4]>,
-    pub level6: Option<Level6>,
-    pub cm_v40: bool,
+    pub rpus: ShownRpus,
 }
 
 /// Where the RPUs come from, as the source picker offers it
@@ -286,23 +284,24 @@ const MIN: Id = Id::new("processing.dolby_vision.min");
 const CLL: Id = Id::new("processing.dolby_vision.cll");
 const FALL: Id = Id::new("processing.dolby_vision.fall");
 
-/// The Bake FEL row. A bake is part of an encode. `encode` is the track's
-/// encode. Without one, the switch is dead and the row says what it needs.
-/// `default` is the FEL use of an encode whose `fel` is `None`
-fn bake_fel_row<'a>(
+/// Whether `encode` bakes the FEL in. `default` is the FEL use of an encode
+/// whose `fel` is `None`
+pub(super) fn bakes_fel(encode: &VideoEncode, default: FelUse) -> bool {
+    encode.fel.unwrap_or(default) == FelUse::Composed
+}
+
+/// The Bake FEL row. A bake is part of an encode. `baked` is `None` for a
+/// track without one. The switch is then dead, and the row says what it
+/// needs
+pub(super) fn bake_fel_row<'a>(
     track: TrackRef,
-    encode: Option<&VideoEncode>,
-    default: FelUse,
+    baked: Option<bool>,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let control = match encode {
-        Some(encode) => {
-            let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
-
-            super::switch(focus, BAKE_FEL, baked, move |bake| {
-                Message::VideoEdit(track, VideoEdit::BakeFel(bake))
-            })
-        }
+    let control = match baked {
+        Some(baked) => super::switch(focus, BAKE_FEL, baked, move |bake| {
+            Message::VideoEdit(track, VideoEdit::BakeFel(bake))
+        }),
         None => row![super::dead_switch(), fact("needs encode".to_owned())]
             .spacing(8)
             .align_y(Center)
@@ -324,7 +323,8 @@ pub(super) fn bake_only_view<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let header = super::switchless_header("Dolby Vision", summary(facts));
-    let body = column![header, bake_fel_row(track, encode, default, focus)].spacing(8);
+    let baked = encode.map(|encode| bakes_fel(encode, default));
+    let body = column![header, bake_fel_row(track, baked, focus)].spacing(8);
 
     super::section(body, true)
 }
@@ -409,134 +409,165 @@ pub(super) fn view<'a>(
     .hint(TargetChoice::hint);
     body = body.push(super::labelled("Profile", None, target));
     let encode = video.and_then(|v| v.encode.as_ref());
-    body = body.extend(fel_default.map(|default| bake_fel_row(track, encode, default, focus)));
+    body = body.extend(fel_default.map(|default| {
+        let baked = encode.map(|encode| bakes_fel(encode, default));
+        bake_fel_row(track, baked, focus)
+    }));
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {
         return super::section(body, on);
     }
-    if facts.cm_v40 {
-        let chosen = match dv.cm_version {
+    body = body.extend(rpu_rows(track, &[facts.rpus], focus));
+
+    super::section(body, on)
+}
+
+/// The Dolby Vision set of a track, and the values its RPUs have before the
+/// edits of the set
+#[derive(Debug, Clone)]
+pub(super) struct ShownRpus {
+    pub set: DolbyVision,
+    pub active_area: Option<[u16; 4]>,
+    pub level6: Option<Level6>,
+    /// Whether the RPUs are CM v4.0, which can become v2.9
+    pub cm_v40: bool,
+}
+
+/// The rows that edit the RPUs of `tracks`: the CM version, the active area
+/// and the level 6. A value that the tracks do not share is mixed. An edit
+/// names `track`, and is about them all
+pub(super) fn rpu_rows<'a>(
+    track: TrackRef,
+    tracks: &[ShownRpus],
+    focus: &Focus,
+) -> Vec<Element<'a, Message>> {
+    let edit = move |edit| Message::VideoEdit(track, edit);
+    let mut rows: Vec<Element<'a, Message>> = Vec::new();
+
+    let v40: Vec<&ShownRpus> = tracks.iter().filter(|of| of.cm_v40).collect();
+    if !v40.is_empty() {
+        let chosen = alike(v40.iter().map(|of| match of.set.cm_version {
             Some(_) => CmChoice::V29,
             None => CmChoice::V40,
-        };
+        }));
         let cm = super::picker(
             focus,
             CM_VERSION,
             CmChoice::ALL.to_vec(),
-            Some(chosen),
+            chosen,
             move |cm| edit(VideoEdit::CmVersion(cm == CmChoice::V29)),
         )
+        .placeholder(MIXED)
         .hint(CmChoice::hint);
         let hint = Some("Content mapping metadata version");
-        body = body.push(super::labelled("CM version", hint, cm));
+        rows.push(super::labelled("CM version", hint, cm));
     }
 
-    let current = facts.active_area;
+    let area_of = |of: &ShownRpus| Area::of(of.set.active_area);
+    let chosen = alike(tracks.iter().map(area_of));
     let choice = super::picker(
         focus,
         ACTIVE_AREA,
         Area::ALL.to_vec(),
-        Some(Area::of(dv.active_area)),
+        chosen,
         move |area| edit(VideoEdit::Area(area)),
     )
+    .placeholder(MIXED)
     .hint(Area::hint);
     let area_hint = Some("Position of the picture inside any black bars (L5)");
-    body = match dv.active_area {
-        Some(ActiveArea::Offsets {
-            left,
-            right,
-            top,
-            bottom,
-        }) => {
-            let offset = move |side| move |n| edit(VideoEdit::Offset(side, n));
-            body.push(super::labelled("Active area", area_hint, choice))
-                .push(
-                    row![
-                        number(focus, LEFT, "L", "Left", left, offset(Side::Left)),
-                        number(focus, RIGHT, "R", "Right", right, offset(Side::Right)),
-                        number(focus, TOP, "T", "Top", top, offset(Side::Top)),
-                        number(focus, BOTTOM, "B", "Bottom", bottom, offset(Side::Bottom)),
-                    ]
-                    .spacing(8),
-                )
-        }
-        _ => body.push(super::labelled(
-            "Active area",
-            area_hint,
-            row![
-                choice,
-                fact(current.map_or_else(|| "none".to_owned(), area))
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )),
-    };
+    if chosen == Some(Area::Offsets) {
+        let offset = |at: Side| {
+            let of_track = |of: &ShownRpus| Some(of.set.active_area?.offsets()[at as usize]);
+            alike(tracks.iter().map(of_track)).flatten()
+        };
+        let set = move |side| move |n| edit(VideoEdit::Offset(side, n));
+        let fields = [
+            (LEFT, "L", "Left", Side::Left),
+            (RIGHT, "R", "Right", Side::Right),
+            (TOP, "T", "Top", Side::Top),
+            (BOTTOM, "B", "Bottom", Side::Bottom),
+        ]
+        .map(|(id, label, hint, side)| number(focus, id, label, hint, offset(side), set(side)));
+        rows.push(super::labelled("Active area", area_hint, choice));
+        rows.push(row(fields).spacing(8).into());
+    } else {
+        let current = alike(tracks.iter().map(|of| of.active_area));
+        let current = current.map_or_else(|| MIXED.to_owned(), |of| or_none(of.map(area)));
+        let line = row![choice, fact(current)].spacing(8).align_y(Center);
+        rows.push(super::labelled("Active area", area_hint, line));
+    }
 
-    let chosen = match dv.level6 {
+    let edited = |of: &ShownRpus| match of.set.level6 {
         Some(_) => Level6Choice::Edit,
         None => Level6Choice::Keep,
     };
+    let chosen = alike(tracks.iter().map(edited));
     let choice = super::picker(
         focus,
         LEVEL6,
         Level6Choice::ALL.to_vec(),
-        Some(chosen),
+        chosen,
         move |l6| edit(VideoEdit::Level6(l6 == Level6Choice::Edit)),
-    );
+    )
+    .placeholder(MIXED);
     let l6_hint =
         Some("HDR10 fallback values (mastering display peak and floor, MaxCLL and MaxFALL)");
-    body = match dv.level6 {
-        Some(l6) => {
-            let value = move |field| move |n| edit(VideoEdit::Luminance(field, n));
-            body.push(super::labelled("L6", l6_hint, choice)).push(
-                row![
-                    number(
-                        focus,
-                        MAX,
-                        "MAX",
-                        "Mastering display peak (nits)",
-                        l6.max_display_mastering_luminance,
-                        value(Luminance::Max)
-                    ),
-                    number(
-                        focus,
-                        MIN,
-                        "MIN",
-                        "Mastering display floor (0.0001 nits)",
-                        l6.min_display_mastering_luminance,
-                        value(Luminance::Min)
-                    ),
-                    number(
-                        focus,
-                        CLL,
-                        "CLL",
-                        "MaxCLL, brightest pixel (nits)",
-                        l6.max_content_light_level,
-                        value(Luminance::Cll)
-                    ),
-                    number(
-                        focus,
-                        FALL,
-                        "FALL",
-                        "MaxFALL, brightest frame average (nits)",
-                        l6.max_frame_average_light_level,
-                        value(Luminance::Fall)
-                    ),
-                ]
-                .spacing(8),
-            )
-        }
-        None => {
-            let kept = facts
-                .level6
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), level6);
-            body.push(super::labelled("L6", l6_hint, choice))
-                .push(super::indented(fact(kept)))
-        }
-    };
+    rows.push(super::labelled("L6", l6_hint, choice));
+    if chosen == Some(Level6Choice::Edit) {
+        let value = |of: fn(&Level6) -> u16| {
+            let of_track = |shown: &ShownRpus| shown.set.level6.as_ref().map(of);
+            alike(tracks.iter().map(of_track)).flatten()
+        };
+        let set = move |field| move |n| edit(VideoEdit::Luminance(field, n));
+        let fields = [
+            number(
+                focus,
+                MAX,
+                "MAX",
+                "Mastering display peak (nits)",
+                value(|l6| l6.max_display_mastering_luminance),
+                set(Luminance::Max),
+            ),
+            number(
+                focus,
+                MIN,
+                "MIN",
+                "Mastering display floor (0.0001 nits)",
+                value(|l6| l6.min_display_mastering_luminance),
+                set(Luminance::Min),
+            ),
+            number(
+                focus,
+                CLL,
+                "CLL",
+                "MaxCLL, brightest pixel (nits)",
+                value(|l6| l6.max_content_light_level),
+                set(Luminance::Cll),
+            ),
+            number(
+                focus,
+                FALL,
+                "FALL",
+                "MaxFALL, brightest frame average (nits)",
+                value(|l6| l6.max_frame_average_light_level),
+                set(Luminance::Fall),
+            ),
+        ];
+        rows.push(row(fields).spacing(8).into());
+    } else {
+        let kept = alike(tracks.iter().map(|of| of.level6));
+        let kept = kept.map_or_else(
+            || MIXED.to_owned(),
+            |kept| or_none(kept.as_ref().map(level6)),
+        );
+        rows.push(super::indented(fact(kept)));
+    }
 
-    super::section(body, on)
+    rows
+}
+
+fn or_none(value: Option<String>) -> String {
+    value.unwrap_or_else(|| "none".to_owned())
 }
 
 /// The header's line: the profiles of the Dolby Vision line of CHANGES for

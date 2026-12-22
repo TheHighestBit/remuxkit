@@ -44,7 +44,7 @@ pub(super) use encode::{audio_edited, starting_derived_encode};
 pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
-pub use many::{ManyTrack, processing_of_many, takes_encode};
+pub use many::{ManyTrack, processing_of_many, takes_dolby_vision_edit, takes_encode};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
@@ -137,6 +137,11 @@ impl VideoEdit {
                 | VideoEdit::Target(_)
                 | VideoEdit::FilePicked(HdrFilePurpose::Rpu | HdrFilePurpose::Generate, _)
         )
+    }
+
+    /// Whether the edit changes the RPUs and keeps their profile
+    pub(crate) fn edits_rpus(&self) -> bool {
+        self.edits_dolby_vision() && !self.picks_rpus_or_target()
     }
 
     /// Whether the edit is one of the Dolby Vision section's
@@ -600,7 +605,7 @@ fn dolby_vision_facts(
 ) -> dolby_vision::Facts {
     let set = video.and_then(|v| v.dolby_vision.clone());
     let set = set.unwrap_or_default();
-    let (rpu, start_profile) = starting_rpu(&set, probed, files);
+    let (_, start_profile) = starting_rpu(&set, probed, files);
     let codec = output_codec(probed, video.and_then(|v| v.encode.as_ref()));
     let offered = offered_targets(probed, video, &set.source, container, files, into_webm);
     let kept_as = kept_rpus(&set, probed, files, codec);
@@ -622,10 +627,24 @@ fn dolby_vision_facts(
         rpu_sources,
         targets: offered.iter().map(|&target| choice(target)).collect(),
         target: choice(set.target),
+        rpus: shown_rpus(set, probed, files),
+    }
+}
+
+/// What the rows of the RPUs show of `set`, the Dolby Vision set of `video`
+fn shown_rpus(
+    set: DolbyVision,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> dolby_vision::ShownRpus {
+    let (rpu, start_profile) = starting_rpu(&set, video, files);
+
+    dolby_vision::ShownRpus {
         active_area: rpu.and_then(|rpu| rpu.active_area),
-        level6: level6_of(&set, probed, files),
+        level6: level6_of(&set, video, files),
         // a generated RPU is CM v4.0
         cm_v40: rpu.map_or(start_profile.is_some(), |rpu| rpu.dm_version == 2),
+        set,
     }
 }
 

@@ -9,17 +9,17 @@ use remuxkit_core::error::Error;
 use remuxkit_core::ops::{ParameterTrial, TriedTrack};
 use remuxkit_core::probe::Track;
 use remuxkit_core::spec::{
-    EncoderSettings, Intents, PictureCrop, RemuxSpec, ScaleToFit, TrackRef, VideoCodec,
-    VideoEncode, VideoEncoder,
+    ActiveArea, DolbyVision, EncoderSettings, FelUse, Intents, PictureCrop, RemuxSpec, ScaleToFit,
+    TrackRef, VideoCodec, VideoEncode, VideoEncoder,
 };
-use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, video};
+use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
 
 use super::seasons::{TO_81, season, send, session, target, will_change};
 use super::{App, Message};
 use crate::bulk;
 use crate::files::{CropDetection, FileId, JobState, LineTrial, LineTrialState};
-use crate::workbench::{self, EncodeOnPick, Side, VideoEdit};
+use crate::workbench::{self, ActiveAreaPick, EncodeOnPick, Side, VideoEdit};
 
 fn in_pane(app: &mut App, message: workbench::Message) {
     send(app, bulk::Message::Pane(message));
@@ -411,4 +411,79 @@ fn a_typed_crop_is_that_of_the_pictures_of_its_size() {
     edit_videos(&mut app, VideoEdit::CropSideOf(full_hd, Side::Top, 138));
     let of_each = [Some([276; 2]), Some([138, 0]), Some([276; 2])];
     assert_eq!(bars(&app, &ids), of_each);
+}
+
+/// The Dolby Vision set of the first track of each of `files`
+fn dolby_vision_sets(app: &App, files: &[FileId]) -> Vec<Option<DolbyVision>> {
+    let set = |file: &FileId| {
+        let spec = &session(app, *file).edits().spec;
+        let video = spec
+            .transform(TrackRef::input(0))
+            .and_then(Intents::video)?;
+        video.dolby_vision.clone()
+    };
+
+    files.iter().map(set).collect()
+}
+
+#[test]
+fn an_edit_of_the_rpus_reaches_the_files_that_have_them() {
+    let (mut app, ids) = season(&[
+        vec![dolby_vision_7(0)],
+        vec![hdr10(0)],
+        vec![dolby_vision_7(0)],
+    ]);
+    edit_videos(&mut app, VideoEdit::Area(ActiveAreaPick::Crop));
+    let edited = Some(DolbyVision {
+        active_area: Some(ActiveArea::Crop),
+        ..DolbyVision::default()
+    });
+    assert_eq!(
+        dolby_vision_sets(&app, &ids),
+        [edited.clone(), None, edited]
+    );
+    assert_eq!(will_change(&app), [ids[0], ids[2]]);
+
+    // the goal and the edit stand beside each other, in either order
+    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    let both = Some(DolbyVision {
+        active_area: Some(ActiveArea::Crop),
+        target: TO_81,
+        ..DolbyVision::default()
+    });
+    assert_eq!(dolby_vision_sets(&app, &ids), [both.clone(), None, both]);
+    edit_videos(&mut app, VideoEdit::Area(ActiveAreaPick::Keep));
+    assert_eq!(target(&app, ids[0]), Some(TO_81));
+
+    // without a goal and an edit there is nothing left to do
+    send(&mut app, bulk::Message::Goal(None));
+    assert_eq!(dolby_vision_sets(&app, &ids), [None, None, None]);
+    assert!(will_change(&app).is_empty());
+}
+
+#[test]
+fn an_edit_of_the_rpus_outlives_the_encode_and_its_conversion_does_not() {
+    let (mut app, ids) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    assert_eq!(
+        target(&app, ids[0]),
+        Some(TO_81),
+        "an encode writes one layer"
+    );
+    edit_videos(&mut app, VideoEdit::Area(ActiveAreaPick::Crop));
+    edit_videos(&mut app, VideoEdit::Encode(false));
+    let edited = Some(DolbyVision {
+        active_area: Some(ActiveArea::Crop),
+        ..DolbyVision::default()
+    });
+    assert_eq!(dolby_vision_sets(&app, &ids), [edited.clone(), edited]);
+}
+
+#[test]
+fn a_bake_is_for_the_tracks_with_a_fel() {
+    let (mut app, ids) = season(&[vec![brighter_fel(0)], vec![hdr10(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::BakeFel(false));
+    let fel = [0, 1].map(|at| encode(&app, ids[at], 0).unwrap().fel);
+    assert_eq!(fel, [Some(FelUse::BaseLayer), None]);
 }

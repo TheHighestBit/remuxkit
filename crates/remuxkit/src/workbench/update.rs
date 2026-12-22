@@ -15,9 +15,10 @@ use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, AudioCodec, AudioEncode, ChapterPlan, Edit, EncoderSettings, ExtractRef,
-    Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, TrackTransform, VideoEncode,
-    VideoIntents, encode_allows_metadata_changes, same_path, webm_rules_out,
+    AttachmentSelection, AudioCodec, AudioEncode, ChapterPlan, DolbyVision, DvTarget, Edit,
+    EncoderSettings, ExtractRef, Extraction, Intents, RemuxSpec, RpuSource, TrackRef,
+    TrackSelection, TrackTransform, VideoEncode, VideoIntents, encode_allows_metadata_changes,
+    same_path, webm_rules_out,
 };
 
 use super::chapters::shown_time;
@@ -361,13 +362,19 @@ pub fn edit_video(
     }
     let made = dv_by_encode.iter().position(|(t, _)| *t == track);
     match (&edit, made) {
-        // the set goes with the encode that made it
+        // the set goes with the encode that made it. The edits that a bulk
+        // edit made of its RPUs stay, for the RPUs that the track keeps
         (VideoEdit::Encode(false), Some(at)) => {
             let (_, set) = dv_by_encode.remove(at);
             if let Intents::Video(video) = &mut intents
                 && video.dolby_vision.as_ref() == Some(&set)
             {
-                video.dolby_vision = None;
+                let own = DolbyVision {
+                    source: RpuSource::Track,
+                    target: DvTarget::Keep,
+                    ..set
+                };
+                video.dolby_vision = Some(own).filter(|own| *own != DolbyVision::default());
             }
         }
         // a set the user edits is theirs
@@ -405,6 +412,38 @@ pub fn edit_video(
     }
 
     keep_unextracted_derived(spec, parked, order, sources);
+}
+
+/// Does `edit` to the RPUs of the video track `track`, one of many. The pane
+/// of one file has a switch that starts a set. Here an edit starts it, and
+/// taking the last one back ends it. A set that an encode made stays the
+/// encode's
+pub fn edit_rpus(
+    start: &EncodeStart,
+    edits: &mut Edits,
+    context: &PlanContext,
+    track: TrackRef,
+    edit: VideoEdit,
+) {
+    let video = |edits: &Edits| {
+        let intents = edits.spec.transform(track).and_then(Intents::video);
+        intents.cloned().unwrap_or_default()
+    };
+    let by_encode = edits.dv_by_encode.iter().any(|(of, _)| *of == track);
+    let mut before = video(edits);
+    before.dolby_vision.get_or_insert_default();
+    set_intents(&mut edits.spec, track, Intents::Video(before));
+    edit_video(start, edits, context, track, edit);
+
+    let mut after = video(edits);
+    match after.dolby_vision.clone() {
+        Some(set) if set == DolbyVision::default() => {
+            after.dolby_vision = None;
+            set_intents(&mut edits.spec, track, Intents::Video(after));
+        }
+        Some(set) if by_encode => edits.dv_by_encode.push((track, set)),
+        _ => {}
+    }
 }
 
 /// The encode of a new copy of the audio track `track` once `set` is done

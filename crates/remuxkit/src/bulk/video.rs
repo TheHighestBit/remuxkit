@@ -7,8 +7,8 @@ use remuxkit_core::spec::{TrackRef, TrackSelection};
 use super::edits::compared;
 use crate::files::{CropDetection, Edits, FileEntry, FileId, Files, Probe};
 use crate::workbench::{
-    self, EncodeStart, LineField, VideoEdit, edit_video, line_field_of_many, takes_encode,
-    type_line, type_set,
+    self, EncodeStart, LineField, VideoEdit, edit_rpus, edit_video, line_field_of_many,
+    takes_dolby_vision_edit, takes_encode, type_line, type_set,
 };
 
 /// The kept video tracks of a file that take an encode. A track that is left
@@ -54,6 +54,21 @@ pub fn edit(
     message: workbench::Message,
 ) {
     match message {
+        workbench::Message::VideoEdit(_, edit)
+            if edit.edits_rpus() || matches!(edit, VideoEdit::BakeFel(_)) =>
+        {
+            each(files, selected, |edits, context, track| {
+                if !takes_dolby_vision_edit(track, edits, context, &edit) {
+                    return;
+                }
+                match edit {
+                    VideoEdit::BakeFel(_) => {
+                        edit_video(start, edits, context, track, edit.clone());
+                    }
+                    _ => edit_rpus(start, edits, context, track, edit.clone()),
+                }
+            });
+        }
         workbench::Message::VideoEdit(_, edit) => {
             // as in the pane of one file, an edit of the crop is newer than
             // how the last detection ended

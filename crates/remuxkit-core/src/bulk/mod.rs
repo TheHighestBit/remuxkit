@@ -26,7 +26,7 @@ mod shape_tests;
 mod test_season;
 
 pub use clashes::{Clash, FileUse, Job, clashes};
-pub use goal::{DvGoal, DvOutcome, left_with, toward};
+pub use goal::{DvGoal, DvOutcome, left_with, takes_rpu_edits, toward};
 pub use key::{CopyFormat, RowFormat, RowKey, Twin, ordinal};
 pub use losses::{FileLosses, Loss, losses};
 pub use order::{OrderEvidence, SizeLine, SizeOrder, order_evidence};

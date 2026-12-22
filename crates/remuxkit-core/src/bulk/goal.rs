@@ -5,10 +5,10 @@ use crate::ops::probe_as_the_job_reads;
 use crate::plan::PlanContext;
 use crate::probe::{ContainerInfo, DvProfile, Enhancement, MediaInfo, RpuInfo, VideoTrack};
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Intents, PeakSource, RemuxSpec, RpuSource, SpecError,
-    TrackRef, TrackTransform, VideoIntents, carries_rpu, has_dolby_vision, has_hdr10plus,
-    ipt_picture, is_hlg, is_pq, output_codec, rpus_without_record, starting_rpu, webm_rules_out,
-    written_stream_targets,
+    ActiveArea, Destination, DolbyVision, DvTarget, Intents, PeakSource, RemuxSpec, RpuSource,
+    SpecError, TrackRef, TrackTransform, VideoIntents, carries_rpu, has_dolby_vision,
+    has_hdr10plus, ipt_picture, is_hlg, is_pq, output_codec, rpus_without_record, starting_rpu,
+    webm_rules_out, written_stream_targets,
 };
 
 const P8_1: DvProfile = DvProfile::P8 { compat_id: 1 };
@@ -88,6 +88,26 @@ pub fn left_with(track: TrackRef, spec: &RemuxSpec, context: &PlanContext) -> Op
     let own = subject.own_rpus(DvTarget::Keep);
 
     (own.has_edit() && subject.blocker(&own).is_none()).then_some(own)
+}
+
+/// Whether the active area and the level 6 of the RPUs that the output of
+/// `track` holds can be edited. It is `false` for an output without RPUs
+pub fn takes_rpu_edits(track: TrackRef, spec: &RemuxSpec, context: &PlanContext) -> bool {
+    let job = written_anew(spec);
+    let probe = probe_as_the_job_reads(&job, context, track, job.transform(track));
+    let Some(subject) = Subject::of(track, &job, context, probe.as_deref()) else {
+        return false;
+    };
+    let set = subject.set.and_then(|set| set.dolby_vision.clone());
+    let set = set.unwrap_or_default();
+    let edited = DolbyVision {
+        active_area: Some(ActiveArea::Crop),
+        level6: None,
+        cm_version: None,
+        ..set
+    };
+
+    edited.target != DvTarget::Removed && subject.blocker(&edited).is_none()
 }
 
 /// `spec` with a new file in place of an edit in place
