@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iced::keyboard::{self, Key, Modifiers};
-use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
+use iced::widget::{column, container};
 use iced::{Event, Fill, Padding, Size, Subscription, Task, event, mouse, padding, touch, window};
 use remuxkit_core::chapter_file::{ChapterFile, ChapterFileError};
 use remuxkit_core::encoder_parameters::SavedSets;
@@ -213,6 +213,10 @@ pub enum Message {
     Select(FileId),
     /// A press on the file's row of the rail
     RailRow(FileId),
+    /// Select every file on the rail
+    SelectAll,
+    /// Show the selected files again, in place of the open one
+    BackToSelection,
     /// The modifier keys that are held changed
     Modifiers(Modifiers),
     /// Take the file off the rail; refused while its job runs
@@ -467,16 +471,21 @@ impl App {
                 parameter_editor::view(page, trial, saved, &self.focus)
                     .map(Message::ParameterEditor)
             }
-            None if self.shown == Shown::Selection => {
-                bulk::view(self.bulk.files(&self.files).len())
+            None if self.shown == Shown::Selection => bulk::view(&self.selected_files()),
+            None => {
+                let file = workbench::view(
+                    self.active_file(),
+                    &self.workbench,
+                    &self.covers,
+                    &self.focus,
+                )
+                .map(Message::Workbench);
+
+                match self.back_to_selection() {
+                    Some(back) => column![back, file].spacing(8).into(),
+                    None => file,
+                }
             }
-            None => workbench::view(
-                self.active_file(),
-                &self.workbench,
-                &self.covers,
-                &self.focus,
-            )
-            .map(Message::Workbench),
         };
 
         container(content)

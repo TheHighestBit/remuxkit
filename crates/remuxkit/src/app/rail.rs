@@ -56,7 +56,10 @@ impl App {
             false => self.focus.region(Area::Rail, RAIL, false, list),
         };
 
-        container(column![drop_zone, list, self.tools_footer()].spacing(12))
+        let body = column![drop_zone]
+            .extend(self.selection_head())
+            .extend([list, self.tools_footer()]);
+        container(body.spacing(12))
             .width(Fill)
             .height(Fill)
             .padding(RAIL_PADDING)

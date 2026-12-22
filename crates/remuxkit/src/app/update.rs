@@ -113,6 +113,8 @@ impl App {
                 Task::none()
             }
             Message::RailRow(id) => self.on_rail_row(id),
+            Message::SelectAll => self.select_all(),
+            Message::BackToSelection => self.show_selection(),
             Message::Modifiers(modifiers) => self.on_modifiers(modifiers),
             Message::Select(id) => {
                 self.shown = Shown::File(id);

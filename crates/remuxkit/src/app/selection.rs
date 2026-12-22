@@ -1,8 +1,19 @@
-use iced::Task;
 use iced::keyboard::Modifiers;
+use iced::widget::text::Wrapping;
+use iced::widget::{Id, button, container, row, text};
+use iced::{Center, Fill, Task};
 
 use super::{App, Message, Shown};
-use crate::files::FileId;
+use crate::files::{FileEntry, FileId};
+use crate::focus::Area;
+use crate::theme::{self, Element};
+use crate::widgets;
+use crate::workbench::SIDE;
+
+/// The stop of the button that selects every file
+const SELECT_ALL: Id = Id::new("rail.select_all");
+/// The stop of `‹ Back to 10 files`
+const BACK: Id = Id::new("selection.back");
 
 impl App {
     /// A press on the rail's row of `file`. It opens the file alone. With
@@ -41,12 +52,90 @@ impl App {
         let several = files.len() > 1;
         match self.bulk.select(files) {
             Some(alone) => self.handle(Message::Select(alone)),
-            None if several => {
-                self.shown = Shown::Selection;
-                self.close_page()
-            }
+            None if several => self.show_selection(),
             None => Task::none(),
         }
+    }
+
+    /// Shows the selected files in place of the open one
+    pub(super) fn show_selection(&mut self) -> Task<Message> {
+        if self.selected_files().is_empty() {
+            return Task::none();
+        }
+        self.shown = Shown::Selection;
+
+        self.close_page()
+    }
+
+    /// The selected files in the order of the rail, also while one of them
+    /// is open alone
+    pub(super) fn selected_files(&self) -> Vec<&FileEntry> {
+        let files = self.files.iter();
+
+        files.filter(|file| self.bulk.holds(file.id)).collect()
+    }
+
+    /// Over the rail's list: how many files it has or how many of them are
+    /// selected, and the button that selects them all
+    pub(super) fn selection_head(&self) -> Option<Element<'_, Message>> {
+        let files = self.files.iter().count();
+        if files < 2 {
+            return None;
+        }
+
+        let (count, all) = match self.shown {
+            Shown::Selection => match (self.selected_files().len(), files) {
+                (selected, all) if selected == all => (format!("All {all} files selected"), None),
+                (selected, all) => (
+                    format!("{selected} of {all} files selected"),
+                    Some(format!("Add {} more", all - selected)),
+                ),
+            },
+            _ => (
+                format!("{files} files"),
+                Some("Edit all together".to_owned()),
+            ),
+        };
+        let count = text(count)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph)
+            .style(theme::text::dim)
+            .width(Fill);
+        let all = all.map(|label| {
+            let all = widgets::small_button(label)
+                .on_press(Message::SelectAll)
+                .style(theme::button::secondary);
+            self.focus.control(Area::Rail, SELECT_ALL, all)
+        });
+
+        // as high with the button as without it
+        let head = row![count]
+            .extend(all)
+            .height(theme::CONTROL_HEIGHT)
+            .spacing(8)
+            .align_y(Center);
+
+        Some(head.into())
+    }
+
+    /// `‹ Back to 10 files`, over a file opened while files are selected
+    pub(super) fn back_to_selection(&self) -> Option<Element<'_, Message>> {
+        let selected = self.selected_files().len();
+        if selected == 0 {
+            return None;
+        }
+
+        let label = text(format!("Back to {selected} files"))
+            .size(theme::text::SMALL)
+            .font(theme::font::UI_MEDIUM);
+        let chevron = theme::icon::glyph(theme::icon::CHEVRON_LEFT).size(theme::text::SMALL);
+        let back = button(row![chevron, label].spacing(2).align_y(Center))
+            .on_press(Message::BackToSelection)
+            .padding([2, 4])
+            .style(theme::button::link);
+        let back = self.focus.control(Area::Workbench, BACK, back);
+
+        Some(container(back).padding([0.0, SIDE]).into())
     }
 
     /// Selects every file on the rail
@@ -151,6 +240,21 @@ mod tests {
 
         press(&mut app, ids[1], Modifiers::SHIFT);
         assert_eq!(together(&app), ids[1..3], "from the same file again");
+    }
+
+    #[test]
+    fn a_selected_file_opens_alone_and_the_selection_is_still_there() {
+        let (mut app, ids) = with_files(3);
+        assert!(app.back_to_selection().is_none());
+        let _ = app.update(Message::SelectAll);
+        assert_eq!(together(&app), ids);
+
+        press(&mut app, ids[1], Modifiers::empty());
+        assert_eq!(app.shown, Shown::File(ids[1]));
+        assert!(app.back_to_selection().is_some());
+
+        let _ = app.update(Message::BackToSelection);
+        assert_eq!(together(&app), ids);
     }
 
     #[test]

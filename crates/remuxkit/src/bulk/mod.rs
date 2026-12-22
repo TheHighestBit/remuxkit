@@ -1,4 +1,7 @@
-use crate::files::{FileId, Files};
+use iced::widget::{container, row, text};
+use iced::{Center, Fill};
+
+use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::theme::{self, Element};
 use crate::widgets;
 
@@ -67,7 +70,62 @@ impl State {
     }
 }
 
-/// The workbench while several files are selected
-pub fn view<'a, Message: 'a>(count: usize) -> Element<'a, Message> {
-    widgets::nothing_here(theme::icon::FILM, format!("{count} files selected"), None)
+/// How many of `files` were read. A file that a job edited in place is
+/// read again. It counts as read, since its report stands for it
+fn read_count(files: &[&FileEntry]) -> usize {
+    let unread = |file: &&&FileEntry| {
+        file.job.is_none() && matches!(file.probe, Probe::Waiting | Probe::Pending)
+    };
+
+    files.len() - files.iter().filter(unread).count()
+}
+
+/// The workbench while `files` are selected. It waits until each of them
+/// was read, since an edit made before that would miss the others
+pub fn view<'a, Message: 'a>(files: &[&FileEntry]) -> Element<'a, Message> {
+    let read = read_count(files);
+    if read < files.len() {
+        let line = format!("Reading {read} of {}", files.len());
+        let reading = row![
+            widgets::spinner(18.0, true),
+            text(line).style(theme::text::soft)
+        ]
+        .spacing(10)
+        .align_y(Center);
+
+        return container(reading).center(Fill).into();
+    }
+
+    widgets::nothing_here(
+        theme::icon::FILM,
+        format!("{} files selected", files.len()),
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use remuxkit_core::testing::{audio, info};
+
+    use super::*;
+    use crate::files::failed_job;
+
+    #[test]
+    fn a_file_read_again_after_its_job_holds_nothing_up() {
+        let mut files = Files::default();
+        let (read, _) = files.open("m/read.mkv".into());
+        let (reading, _) = files.open("m/reading.mkv".into());
+        let (edited, _) = files.open("m/edited.mkv".into());
+        let probe = Probe::ready(info(vec![audio(1)]), Path::new("m/read.mkv"));
+        files.get_mut(read).unwrap().probe = probe;
+        files.get_mut(edited).unwrap().job = Some(failed_job());
+        let count = |files: &Files| read_count(&files.iter().collect::<Vec<_>>());
+        assert_eq!(count(&files), 2);
+
+        let error = remuxkit_core::error::Error::Job(remuxkit_core::job::JobError::Cancelled);
+        files.get_mut(reading).unwrap().probe = Probe::Failed(error.into());
+        assert_eq!(count(&files), 3, "a file that did not read is done with");
+    }
 }
