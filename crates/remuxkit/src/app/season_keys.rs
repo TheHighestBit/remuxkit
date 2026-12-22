@@ -13,7 +13,7 @@ use super::season_files::{
 };
 use super::seasons::{kept, press, row_of, season, send, session, sound, will_change};
 use super::test_window::Window;
-use super::{App, Message};
+use super::{App, Message, Shown};
 use crate::bulk::{self, OrderAnswer, RowEdit};
 use crate::files::{FileId, JobState};
 use crate::focus::{Area, Focus, Seen, TABLE};
@@ -638,4 +638,78 @@ fn tab_reaches_the_language_box_and_enter_opens_it() {
     assert_eq!(named(&window, &ids), as_named(NO_NAMES, german));
     undo(&mut window);
     assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+}
+
+/// Six files, the third and the fourth of which ask which of their AC-3
+/// goes. A job holds the fifth
+fn that_ask() -> (Window, Vec<FileId>) {
+    let tracks = |second| {
+        vec![
+            video(0),
+            sound(1, "ac3", "en"),
+            sound(2, second, "en"),
+            subtitle(3),
+        ]
+    };
+    let files = ["dts", "dts", "ac3", "ac3", "dts", "dts"].map(tracks);
+    let (mut app, ids) = season(&files);
+    hold(&mut app, ids[4]);
+    press(&mut app, ids[0], 1, RowEdit::Keep(false));
+
+    (Window::new(app), ids)
+}
+
+/// The stops of the pane beside the table, from the top down
+fn beside(window: &mut Window) -> Vec<Id> {
+    let stops = window.stops().stops.into_iter();
+    let beside = stops.filter(|stop| stop.area == Area::Right);
+
+    beside.map(|stop| stop.id).collect()
+}
+
+/// Takes the focus by Tab from the table to the pane beside it
+fn tab_beside(window: &mut Window) {
+    window.app.focus = Focus::table(Seen::Shown);
+    while window.app.focus.area != Area::Right {
+        window.press(Named::Tab);
+    }
+}
+
+#[test]
+fn tab_goes_down_the_review_through_every_button() {
+    let (mut window, _) = that_ask();
+    let drawn = beside(&mut window);
+    tab_beside(&mut window);
+    let mut reached = Vec::new();
+    while window.app.focus.area == Area::Right {
+        reached.push(window.app.focus.at.clone());
+        window.press(Named::Tab);
+    }
+    assert_eq!(reached, drawn);
+}
+
+#[test]
+fn the_focus_stays_in_the_review_when_the_button_it_was_on_goes() {
+    let count = beside(&mut that_ask().0).len();
+    let mut gone = 0;
+    for at in 0..count {
+        let (mut window, _) = that_ask();
+        tab_beside(&mut window);
+        for _ in 0..at {
+            window.press(Named::Tab);
+        }
+        let pressed = window.app.focus.at.clone();
+        window.press(Named::Space);
+        // the name of a file opens it alone
+        if window.app.shown != Shown::Selection {
+            continue;
+        }
+
+        let left = beside(&mut window);
+        gone += usize::from(!left.contains(&pressed));
+        window.press(Named::ArrowDown);
+        assert!(left.contains(&window.app.focus.at), "{pressed:?}");
+        assert_eq!(window.app.focus.seen, Seen::Shown);
+    }
+    assert!(gone > 0, "the answers, the job in the queue and Apply");
 }
