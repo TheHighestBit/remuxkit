@@ -399,7 +399,7 @@ pub fn view<'a>(
             }
             _ => Vec::new(),
         };
-        let files = files.into_iter().map(|file| file_line(&file, focus));
+        let files = alike(files).into_iter().map(|files| lines(&files, focus));
 
         column![title]
             .extend(together)
@@ -529,8 +529,40 @@ fn whole_parts(line: &str) -> String {
     parts.collect::<Vec<_>>().join(" · ")
 }
 
-/// The file's name, which opens the file alone, over what its job does and
-/// the reasons it is in its group
+/// `files` by the reasons they share, each set of them where its first file
+/// is. A season that cannot run for one reason is told it once. A file without
+/// a reason stands alone
+fn alike(files: Vec<Placed<'_>>) -> Vec<Vec<Placed<'_>>> {
+    let mut alike: Vec<Vec<Placed<'_>>> = Vec::new();
+    for file in files {
+        let same = alike
+            .iter_mut()
+            .find(|of| !file.reasons.is_empty() && of[0].reasons == file.reasons);
+        match same {
+            Some(of) => of.push(file),
+            None => alike.push(vec![file]),
+        }
+    }
+
+    alike
+}
+
+/// The lines of `files`, over the reasons that they are in their group
+fn lines<'a>(files: &[Placed<'a>], focus: &Focus) -> Element<'a, Message> {
+    let reasons = files.iter().take(1).flat_map(|first| {
+        let tone = match first.group {
+            Group::CannotRun | Group::Failed => Tone::Danger,
+            _ => Tone::Warning,
+        };
+
+        (first.reasons.iter()).map(move |reason| strip(reason.clone(), tone))
+    });
+    let lines = files.iter().map(|file| file_line(file, focus));
+
+    column![column(lines)].extend(reasons).spacing(4).into()
+}
+
+/// The file's name, which opens the file alone, over what its job does
 fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let file = placed.file.id;
     let name = text(placed.file.name())
@@ -552,15 +584,8 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
 
         hinted(focus.control(Area::Right, id, act), action.hint)
     });
-    let line = row![open].extend(act).spacing(4).align_y(Center);
-    let tone = match placed.group {
-        Group::CannotRun | Group::Failed => Tone::Danger,
-        _ => Tone::Warning,
-    };
-    let reasons = placed.reasons.iter();
-    let reasons = reasons.map(|reason| strip(reason.clone(), tone));
 
-    column![line].extend(reasons).spacing(4).into()
+    row![open].extend(act).spacing(4).align_y(Center).into()
 }
 
 #[cfg(test)]
@@ -707,6 +732,26 @@ mod tests {
             .as_deref(),
             Some("remuxed to MKV")
         );
+    }
+
+    #[test]
+    fn files_that_share_their_reasons_are_listed_together() {
+        let mut files = Files::default();
+        for name in ["1.mkv", "2.mkv", "3.mkv", "4.mkv", "5.mkv"] {
+            read_file(&mut files, name);
+        }
+        let reasons = [&["a", "b"][..], &["a"], &["a", "b"], &[], &[]];
+        let placed = files.iter().zip(reasons).map(|(file, reasons)| Placed {
+            file,
+            group: Group::CannotRun,
+            reasons: reasons.iter().map(|why| (*why).to_owned()).collect(),
+        });
+        let listed: Vec<Vec<String>> = alike(placed.collect())
+            .iter()
+            .map(|files| files.iter().map(|placed| placed.file.name()).collect())
+            .collect();
+        let together: [&[&str]; 4] = [&["1.mkv", "3.mkv"], &["2.mkv"], &["4.mkv"], &["5.mkv"]];
+        assert_eq!(listed, together);
     }
 
     #[test]
