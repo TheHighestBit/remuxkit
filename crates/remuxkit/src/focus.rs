@@ -1,7 +1,9 @@
+use std::fmt::Display;
+
 use iced::advanced::text::highlighter::PlainText;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{Id, TextEditor, TextInput, text_editor};
+use iced::widget::{ComboBox, Id, TextEditor, TextInput, text_editor};
 
 use crate::theme::{Element, Theme};
 use crate::widgets::stop::{Choices, DrawnStop, StopFlags, StopKind, picker_stop, stop};
@@ -203,6 +205,23 @@ impl Focus {
         let flags = self.flags(&id, true);
         let editor = editor.key_binding(key_in_editor).id(id.clone());
         stop(id, area, StopKind::Field, flags, editor)
+    }
+
+    /// A box in `area` that searches a list for what is typed. The keys give
+    /// it the typing by `id`
+    pub fn search<'a, T, Message>(
+        &self,
+        area: Area,
+        id: impl Into<Id>,
+        search: ComboBox<'a, T, Message, Theme>,
+    ) -> Element<'a, Message>
+    where
+        T: Display + Clone + 'static,
+        Message: Clone + 'a,
+    {
+        let id = id.into();
+        let flags = self.flags(&id, true);
+        stop(id, area, StopKind::Search, flags, search)
     }
 
     /// A pick list in `area`, which the keys pick from by `choices`

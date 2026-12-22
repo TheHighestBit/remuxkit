@@ -437,7 +437,8 @@ impl App {
         self.focus = Focus::on(&to, Seen::Shown);
         let focused = match to.kind {
             StopKind::Field => operation::focus(to.id.clone()),
-            StopKind::Control | StopKind::Picker | StopKind::Region => {
+            // a box that opened as Tab got there would keep the next Tab
+            StopKind::Control | StopKind::Search | StopKind::Picker | StopKind::Region => {
                 operate(focusable::unfocus())
             }
         };

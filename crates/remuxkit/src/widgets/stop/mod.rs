@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::operation::{self, Focusable, Outcome, focusable};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
-use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
+use iced::advanced::{self, Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers};
+use iced::widget::text_input;
 use iced::{Color, Event, Length, Rectangle, Renderer, Size, Vector, touch};
 
 use super::press::press_at_middle;
@@ -33,6 +34,10 @@ pub enum StopKind {
     /// focus. Enter ends the typing, once the field saw the key. In a
     /// field without the typing, Enter gives it back
     Field,
+    /// A box that searches a list for what is typed (`combo_box`). Enter and
+    /// Space open it, and an open box takes the typing and every key, until
+    /// one is picked or Escape closes it
+    Search,
     /// A pick list. ←/→ step through the choices of a list that steps.
     /// Enter, Space, Alt+↓ and a press open its list for ↑/↓ and the
     /// pointer
@@ -157,7 +162,7 @@ struct State {
     id: Option<Id>,
     /// When the last press of the pointer landed on the stop
     pressed_at: Option<Instant>,
-    /// A field's text input has iced's focus
+    /// The text input of a field or of a search box has iced's focus
     typing: bool,
     /// A pick list's own list is open
     open: bool,
@@ -204,12 +209,34 @@ fn moves_focus(key: &Key, modifiers: Modifiers, kind: StopKind, open: bool) -> b
     }
 }
 
+/// What a `combo_box` keeps of its text input
+type SearchInput = text_input::State<<Renderer as advanced::text::Renderer>::Paragraph>;
+
 impl<Message> Stop<'_, Message> {
+    /// Walks what is inside the stop with `operation`. A `combo_box` hides
+    /// its text input from a walk, so the stop shows it in its place
+    fn operate_inside(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let child = &mut tree.children[0];
+        let content = self.content.as_widget_mut();
+        content.operate(child, layout, renderer, operation);
+
+        if self.kind == StopKind::Search {
+            let input = child.children[0].state.downcast_mut::<SearchInput>();
+            operation.focusable(Some(&self.id), layout.bounds(), input);
+        }
+    }
+
     /// Whether a text input inside the stop has iced's focus
     fn typing(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) -> bool {
         let mut count = focusable::count();
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
+        self.operate_inside(
+            tree,
             layout,
             renderer,
             &mut operation::black_box(&mut count),
@@ -299,12 +326,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         }
 
         operation.traverse(&mut |operation| {
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                operation,
-            );
+            self.operate_inside(tree, layout, renderer, operation);
         });
     }
 
@@ -420,13 +442,27 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
                     shell.request_redraw();
                     return;
                 }
+                // an open box takes the keys itself
+                StopKind::Search if plain && (enter || space) && !state.typing => {
+                    if !repeat {
+                        let mut open = focusable::focus::<()>(self.id.clone());
+                        self.operate_inside(tree, layout, renderer, &mut open);
+                        tree.state.downcast_mut::<State>().typing = true;
+                        // an open box shows what is typed
+                        shell.invalidate_layout();
+                    }
+
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
                 StopKind::Picker => {
                     if self.pick_by_key(state, key, modifiers, repeat, shell) {
                         shell.capture_event();
                         return;
                     }
                 }
-                StopKind::Control | StopKind::Field | StopKind::Region => {}
+                StopKind::Control | StopKind::Field | StopKind::Search | StopKind::Region => {}
             }
         }
 
@@ -469,7 +505,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
             state.moving = true;
         }
 
-        if self.kind == StopKind::Field {
+        if matches!(self.kind, StopKind::Field | StopKind::Search) {
             let typing = self.typing(tree, layout, renderer);
             tree.state.downcast_mut::<State>().typing = typing;
         }
@@ -492,9 +528,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         )
     }
 
-    /// The ring stands just outside the control. A field has no ring while
-    /// it takes the typing. Its own focus shows then. A pick list whose
-    /// list is open has the border of an open one
+    /// The ring stands just outside the control. A field or a search box has
+    /// no ring while it takes the typing. Its own focus shows then. A pick
+    /// list whose list is open has the border of an open one
     fn draw(
         &self,
         tree: &Tree,
@@ -528,7 +564,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         let typing = state.typing;
         let ringed = match self.kind {
             StopKind::Control | StopKind::Picker => self.flags.ring,
-            StopKind::Field => self.flags.ring && !typing,
+            StopKind::Field | StopKind::Search => self.flags.ring && !typing,
             StopKind::Region => self.flags.ring && self.flags.region_ring,
         };
         if ringed {

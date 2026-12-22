@@ -8,7 +8,7 @@ use remuxkit_core::spec::TrackRef;
 
 use super::Message;
 use super::edits::RowEdit;
-use super::fields::{Fields, name_field};
+use super::fields::{Fields, language_field, name_field};
 use super::rows::{Common, Member, TableRow};
 use super::table::STRIP_PADDING;
 use crate::files::{FileEntry, FileId};
@@ -76,13 +76,14 @@ fn controls<'a>(of: &TableRow<'_>, fields: &'a Fields, focus: &Focus) -> Element
             Common::Same(language) => language,
             Common::Mixed => "mixed",
         };
-        let key = key.clone();
-        let set = move |entry: Entry| Message::Edit(key.clone(), RowEdit::Language(entry.tag));
+        let of = key.clone();
+        let set = move |entry: Entry| Message::Edit(of.clone(), RowEdit::Language(entry.tag));
         let picker = language_box(&fields.languages, shown, set)
             .on_input(Message::LanguageTyped)
             .on_close(Message::LanguageClosed);
+        let picker = focus.search(Area::Workbench, language_field(key), picker);
 
-        labelled("Language", picker.into())
+        labelled("Language", picker)
     });
 
     let flags = of.flags().into_iter().map(|(flag, state)| {

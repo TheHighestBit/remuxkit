@@ -48,7 +48,7 @@ use undo::Undo;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 #[cfg(test)]
-pub use fields::name_field;
+pub use fields::{language_field, name_field};
 pub use file_edits::{FileEdit, edit_files};
 #[cfg(test)]
 pub use in_place::Stands;

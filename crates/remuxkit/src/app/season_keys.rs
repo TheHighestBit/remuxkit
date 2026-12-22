@@ -2,6 +2,7 @@
 
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
+use iced::widget::Id;
 use remuxkit_core::probe::{Track, TrackKind};
 use remuxkit_core::spec::{AudioCodec, Intents, TrackFlag, TrackRef};
 use remuxkit_core::testing::{subtitle, video};
@@ -124,6 +125,15 @@ fn at_line(app: App, down: usize) -> Window {
 
 fn letter(window: &mut Window, key: &str) {
     window.key(Key::Character(key.into()), Modifiers::empty());
+}
+
+fn type_text(window: &mut Window, text: &str) {
+    for typed in text.chars() {
+        match typed {
+            ' ' => window.press(Named::Space),
+            _ => letter(window, &typed.to_string()),
+        }
+    }
 }
 
 /// Presses the shortcut that takes the last edit back
@@ -455,4 +465,60 @@ fn the_attachments_heading_takes_the_keys_of_its_buttons() {
 
     letter(&mut window, "a");
     assert!(window.app.dialog_open);
+}
+
+/// The name and the language of the AC-3 in each of `ids`
+fn named(window: &Window, ids: &[FileId]) -> Vec<(String, String)> {
+    let named = |id: &FileId| {
+        let shown = shown_track(AC3, session(&window.app, *id)).unwrap();
+
+        (
+            shown.title.unwrap_or_default(),
+            shown.language.unwrap_or_default().to_owned(),
+        )
+    };
+
+    ids.iter().map(named).collect()
+}
+
+/// What `named` says of files whose AC-3 have `names` and `languages`
+fn as_named<const N: usize>(names: [&str; N], languages: [&str; N]) -> Vec<(String, String)> {
+    let pairs = names.iter().zip(languages);
+
+    pairs
+        .map(|(name, language)| ((*name).to_owned(), language.to_owned()))
+        .collect()
+}
+
+const NO_NAMES: [&str; 4] = [""; 4];
+const ENGLISH: [&str; 4] = ["en"; 4];
+
+#[test]
+fn tab_reaches_the_language_box_and_enter_opens_it() {
+    let (mut window, ids) = that_differ();
+    window.press(Named::ArrowRight);
+    let row = row_of(&window.app, ids[0], AC3);
+    let tabs = window.tabs();
+    let place = |of: Id| tabs.iter().position(|id| *id == of).expect("a stop");
+    let language = place(bulk::language_field(&row));
+    assert_eq!(language, place(bulk::name_field(&row)) + 1);
+
+    window.app.focus = Focus::table(Seen::Shown);
+    for _ in 0..=language {
+        window.press(Named::Tab);
+    }
+    assert_eq!(window.app.focus.at, bulk::language_field(&row));
+    // a closed box takes no typing, and Tab goes on from it
+    letter(&mut window, "d");
+    window.press(Named::Tab);
+    assert_eq!(window.app.focus.at, tabs[language + 1]);
+    window.key(Key::Named(Named::Tab), Modifiers::SHIFT);
+
+    window.press(Named::Enter);
+    type_text(&mut window, "de");
+    window.press(Named::Enter);
+    let german = ["de", "de", "en", "en"];
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, german));
+    undo(&mut window);
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
 }

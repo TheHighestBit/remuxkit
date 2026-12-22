@@ -76,6 +76,7 @@ impl Window {
     pub(super) fn key(&mut self, key: Key, modifiers: Modifiers) {
         let text = match &key {
             Key::Character(typed) => Some(typed.clone()),
+            Key::Named(Named::Space) => Some(" ".into()),
             _ => None,
         };
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
@@ -121,22 +122,27 @@ impl Window {
         }
 
         let before = self.app.focus.at.clone();
+        let tabs = key.as_ref() == Key::Named(Named::Tab);
         let _ = (self.app).update(Message::KeyAmongStops(key, modifiers, walk));
         if self.app.focus.at != before {
-            self.follow_focus();
+            self.follow_focus(tabs);
         }
     }
 
     /// Gives the typing to the field that has the focus, as the app has the
-    /// window do
-    fn follow_focus(&mut self) {
+    /// window do. A language box takes it from the key that opens it, and
+    /// not where the focus `tabs` to it
+    fn follow_focus(&mut self, tabs: bool) {
         let at = self.app.focus.at.clone();
         let walk = self.stops();
-        let is_field = |id: &Id| {
-            let mut stops = walk.stops.iter();
-            stops.any(|stop| stop.id == *id && stop.kind == StopKind::Field)
+        let types = |kind| match kind {
+            StopKind::Field => true,
+            StopKind::Search => !tabs,
+            StopKind::Control | StopKind::Picker | StopKind::Region => false,
         };
-        match is_field(&at) {
+        let mut stops = walk.stops.iter();
+        let takes_typing = stops.any(|stop| stop.id == at && types(stop.kind));
+        match takes_typing {
             true => self.operate(focusable::focus::<()>(at)),
             false => self.operate(focusable::unfocus::<()>()),
         };

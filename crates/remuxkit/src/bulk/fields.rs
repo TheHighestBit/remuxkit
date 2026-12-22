@@ -100,6 +100,11 @@ impl Fields {
     }
 }
 
+/// The language box of `row`
+pub fn language_field(row: &RowKey) -> Id {
+    Id::from(format!("bulk.language_of.{row}"))
+}
+
 /// The field of the name of `row`
 pub fn name_field(row: &RowKey) -> Id {
     Id::from(format!("bulk.name.{row}"))
