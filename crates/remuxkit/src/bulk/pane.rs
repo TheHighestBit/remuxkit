@@ -82,6 +82,11 @@ impl State {
             let selected = files.iter().map(|file| file.id);
             let selected = selected.filter(|file| self.selected.contains(file));
             let selected: Vec<FileId> = selected.collect();
+            if let workbench::Message::DetectCrop(_) = message {
+                let press = video::detect_crops(files, &selected);
+                self.undo.note_detect(press);
+                return;
+            }
             video::edit(files, &selected, line, start, message);
             return;
         }

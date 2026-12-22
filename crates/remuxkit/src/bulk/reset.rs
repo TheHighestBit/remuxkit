@@ -84,10 +84,7 @@ fn drop_questions_about(edits: &mut Edits, track: TrackRef) {
 /// in. The edits that wait for an answer there pass them by too
 pub fn leave_out(files: &mut Files, tracks: &[(FileId, TrackRef)], out: bool) {
     for (file, track) in tracks {
-        let Some(file) = files.get_mut(*file) else {
-            continue;
-        };
-        let Some(session) = file.editable() else {
+        let Some(session) = files.get_mut(*file).and_then(FileEntry::editable) else {
             continue;
         };
         session.edit(|_, edits| {
@@ -97,10 +94,6 @@ pub fn leave_out(files: &mut Files, tracks: &[(FileId, TrackRef)], out: bool) {
                 drop_questions_about(edits, *track);
             }
         });
-        // its crop would still come from the press that detects them all
-        if out {
-            file.stop_crop_detections(|of| of == *track);
-        }
     }
 }
 

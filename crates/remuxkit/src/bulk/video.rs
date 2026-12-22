@@ -6,7 +6,7 @@ use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{ExtractRef, TrackRef, TrackSelection};
 
 use super::edits::compared;
-use crate::files::{CropDetection, Edits, FileEntry, FileId, Files, Probe};
+use crate::files::{DetectPress, Edits, FileEntry, FileId, Files, Probe};
 use crate::workbench::{
     self, EncodeStart, LineField, VideoEdit, edit_rpus, edit_video, extract_metadata_of,
     extracts_metadata, line_field_of_many, takes_dolby_vision_edit, takes_encode, type_line,
@@ -63,6 +63,18 @@ pub fn share_line(files: &mut Files, selected: &[FileId], text: &str, set: Optio
     });
 }
 
+/// Has the crop be detected in each video track of `selected`
+pub fn detect_crops(files: &mut Files, selected: &[FileId]) -> DetectPress {
+    let press = files.next_detect_press(true);
+    for (file, track) in encodable(files, selected) {
+        if let Some(file) = files.get_mut(file) {
+            file.detect_crop(track, press);
+        }
+    }
+
+    press
+}
+
 /// Does what a control of the pane says to the video tracks of `selected`.
 /// `line` is the field of their line of parameters
 pub fn edit(
@@ -90,7 +102,7 @@ pub fn edit(
         }
         workbench::Message::VideoEdit(_, edit) => {
             // as in the pane of one file, an edit of the crop is newer than
-            // how the last detection ended
+            // the last detection
             let of_size = match &edit {
                 VideoEdit::CropSideOf(size, ..) => Some(Some(*size)),
                 VideoEdit::CropSide(..) | VideoEdit::Encode(_) => Some(None),
@@ -102,18 +114,11 @@ pub fn edit(
                         continue;
                     };
                     if of_size.is_none_or(|size| shown_size(file, track) == Some(size)) {
-                        file.forget_ended_crop_detection(track);
+                        file.set_crop_detection(track, None);
                     }
                 }
             }
             encode(files, selected, start, &edit);
-        }
-        workbench::Message::DetectCrop(_) => {
-            for (file, track) in encodable(files, selected) {
-                if let Some(file) = files.get_mut(file) {
-                    file.set_crop_detection(track, Some(CropDetection::Waiting));
-                }
-            }
         }
         workbench::Message::PickEncodeOn(_, pick, shown_start) => {
             let edit = VideoEdit::EncodeOn(pick, shown_start);

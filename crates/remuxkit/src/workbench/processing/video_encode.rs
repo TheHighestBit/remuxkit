@@ -877,13 +877,14 @@ fn crop_detection<'a>(
         .style(theme::button::secondary);
     let detect = widgets::hinted(detect, "Finds the black bars");
     let detect = focus.control_if(awaited == 0, FocusArea::Right, DETECT, detect);
+    let left = detections().filter(|of| of.is_reading()).count();
     let spinner = (awaited > 0).then(|| widgets::spinner(10.0, true));
     let state = match (awaited, without_bars) {
         (0, 0) => None,
         (0, none) if none == pictures.len() => Some("none".to_owned()),
         (0, none) => Some(format!("none in {none}")),
-        _ if pictures.len() == 1 => None,
-        (left, _) => Some(format!("{left} left")),
+        _ if pictures.len() == 1 || left == 0 => None,
+        _ => Some(format!("{left} left")),
     };
     let line = row![detect].extend(spinner).extend(state.map(fact));
 

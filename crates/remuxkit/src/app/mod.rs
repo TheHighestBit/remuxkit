@@ -364,6 +364,7 @@ impl App {
         let processing = self.in_processing();
         self.before_message(&message);
         let task = self.handle(message);
+        self.give_found_crops();
         self.bulk.settle_waiting(&self.files);
         self.bulk.settle_in_place(&mut self.files);
         self.sync_saved_set_names();

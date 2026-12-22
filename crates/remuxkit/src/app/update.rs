@@ -23,8 +23,8 @@ use super::rail::ADD_FILES;
 use super::{App, JobUpdate, Message, Page, Shown};
 use crate::covers;
 use crate::files::{
-    self, CropDetection, EditableSession, FileEntry, FileId, Files, JobState, Pick, PickFailure,
-    Probe, Run, Standing,
+    self, EditableSession, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run,
+    Standing,
 };
 use crate::focus::{Area, Focus, RAIL};
 use crate::jobs;
@@ -350,14 +350,16 @@ impl App {
                 let Some(id) = self.shown.file() else {
                     return Task::none();
                 };
+                let press = self.files.next_detect_press(false);
                 if let Some(file) = self.files.get_mut(id).filter(|file| !file.held_by_job()) {
-                    file.set_crop_detection(track, Some(CropDetection::Waiting));
+                    file.detect_crop(track, press);
                 }
 
                 Task::none()
             }
             Message::CropDetected(id, track, path, found) => {
-                self.crop_detected(id, track, &path, found)
+                self.crop_detected(id, track, &path, found);
+                Task::none()
             }
             Message::AttachmentsPicked(id, paths) => {
                 self.dialog_open = false;
@@ -504,12 +506,12 @@ impl App {
             }
             Message::Workbench(message) => {
                 // a crop typed by hand and a switched encode are newer than
-                // how the track's last detection ended
+                // the track's last detection
                 use workbench::VideoEdit::{CropSide, Encode};
                 if let workbench::Message::VideoEdit(track, CropSide(..) | Encode(_)) = &message
                     && let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
                 {
-                    file.forget_ended_crop_detection(*track);
+                    file.set_crop_detection(*track, None);
                 }
 
                 let kept = self.keep_pick(&message);
@@ -1383,6 +1385,8 @@ mod tests {
 
     #[test]
     fn a_crop_detection_sets_the_crop_or_tells_how_it_ended() {
+        use crate::files::CropDetection;
+
         fn detection(app: &App, id: FileId, track: spec::TrackRef) -> Option<&CropDetection> {
             app.files.get(id)?.crop_detections.get(&track)
         }

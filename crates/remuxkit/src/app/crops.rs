@@ -1,6 +1,7 @@
 //! The detections of black bars. They run one at a time, since each reads
 //! its file in many places, and those of a season would crowd the disk
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,10 +10,9 @@ use remuxkit_core::error::Error;
 use remuxkit_core::probe::{self, VideoTrack};
 use remuxkit_core::spec::{PictureCrop, TrackRef};
 
-use super::update::editing;
 use super::{App, Message};
 use crate::bulk::Before;
-use crate::files::{CropDetection, FileEntry, FileId, Probe};
+use crate::files::{CropDetection, DetectPress, FileEntry, FileId, Probe};
 use crate::workbench::{self, VideoEdit};
 
 /// The video track that `track` names in `file`, how long it is, and the
@@ -44,7 +44,9 @@ impl App {
                         CropDetection::Waiting => {
                             waiting = waiting.or(Some((file.id, *track)));
                         }
-                        CropDetection::NoBars | CropDetection::Failed(_) => {}
+                        CropDetection::Found(_)
+                        | CropDetection::NoBars
+                        | CropDetection::Failed(_) => {}
                     }
                 }
             }
@@ -78,17 +80,17 @@ impl App {
         }))
     }
 
-    /// Gives `track` of the file the crop that its detection `found` in
-    /// `path`. A failed one leaves the crop as it is
+    /// Takes what the detection of `track` of the file `found` in `path`. A
+    /// failed one leaves the crop as it is
     pub(super) fn crop_detected(
         &mut self,
         id: FileId,
         track: TrackRef,
         path: &Path,
         found: Result<Option<PictureCrop>, Arc<Error>>,
-    ) -> Task<Message> {
+    ) {
         let Some(file) = self.files.get_mut(id) else {
-            return Task::none();
+            return;
         };
         // Reset all forgets a running detection, and the track's
         // place may since hold a track of another file
@@ -97,34 +99,66 @@ impl App {
             Some(CropDetection::Running)
         );
         let of_this_source = source_of(file, track).is_some_and(|(_, _, source)| source == path);
-        if !running || !of_this_source {
-            return Task::none();
+        if running && of_this_source {
+            let ended = found.map_or_else(CropDetection::Failed, CropDetection::Found);
+            file.set_crop_detection(track, Some(ended));
         }
+    }
 
-        let crop = match found {
-            Ok(crop) => crop,
-            Err(error) => {
-                file.set_crop_detection(track, Some(CropDetection::Failed(error)));
-                return Task::none();
+    /// Gives the tracks of each press of `Detect` the crops that were found,
+    /// once the last of its detections has ended. Crops that came one by one
+    /// would leave a season cropped in part by an edit in between
+    pub(super) fn give_found_crops(&mut self) {
+        let mut reading: Vec<DetectPress> = Vec::new();
+        let mut found: BTreeMap<DetectPress, Vec<(FileId, TrackRef)>> = BTreeMap::new();
+        for file in self.files.iter() {
+            for (track, detection) in &file.crop_detections {
+                match detection {
+                    CropDetection::Found(_) => {
+                        let tracks = found.entry(file.detect_press).or_default();
+                        tracks.push((file.id, *track));
+                    }
+                    other if other.is_reading() => reading.push(file.detect_press),
+                    _ => {}
+                }
             }
-        };
-        file.set_crop_detection(track, crop.is_none().then_some(CropDetection::NoBars));
-
-        let before = (self.bulk.holds(id)).then(|| Before::of(&self.files, &[id], false));
-        let task = match editing(&mut self.files, Some(id)) {
-            Some(session) => session
-                .edit(|context, edits| {
-                    let edit = VideoEdit::Crop(crop);
-                    let message = workbench::Message::VideoEdit(track, edit);
-                    workbench::update(&mut self.workbench, edits, context, message)
-                })
-                .map(Message::Workbench),
-            None => Task::none(),
-        };
-        if let Some(before) = before {
-            self.bulk.undo.note_found(&mut self.files, before);
         }
 
-        task
+        found.retain(|press, _| !reading.contains(press));
+        for (press, tracks) in found {
+            let together: Vec<FileId> = (self.files.iter().map(|file| file.id))
+                .filter(|file| self.bulk.holds(*file) && tracks.iter().any(|(of, _)| of == file))
+                .collect();
+            let before = Before::of(&self.files, &together, false);
+            for (file, track) in tracks {
+                self.give_found_crop(file, track, press);
+            }
+            self.bulk.undo.note(&mut self.files, before);
+        }
+    }
+
+    /// Gives `track` of the file what its detection of `press` found. A
+    /// track that was left out of the edits of many files since gets
+    /// nothing, nor does one that is no longer encoded
+    fn give_found_crop(&mut self, id: FileId, track: TrackRef, press: DetectPress) {
+        let Some(file) = self.files.get_mut(id) else {
+            return;
+        };
+        let Some(CropDetection::Found(crop)) = file.crop_detections.remove(&track) else {
+            return;
+        };
+        let start = self.workbench.encode_start();
+        let is_encoded = file.crop_of(track).is_some();
+        let Some(session) = file.editable().filter(|_| is_encoded) else {
+            return;
+        };
+        if press.for_many && session.edits().left_out.contains(&track) {
+            return;
+        }
+
+        session.edit(|context, edits| {
+            workbench::edit_video(start, edits, context, track, VideoEdit::Crop(crop));
+        });
+        file.set_crop_detection(track, crop.is_none().then_some(CropDetection::NoBars));
     }
 }

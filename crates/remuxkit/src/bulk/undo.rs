@@ -1,10 +1,10 @@
 //! Taking back the edits of many files, the last one first
 
-use remuxkit_core::spec::TrackRef;
+use remuxkit_core::spec::{PictureCrop, TrackRef};
 
 use super::Message;
 use super::edits::settle;
-use crate::files::{FileEntry, FileId, Files, Probe, Session, Snapshot};
+use crate::files::{DetectPress, FileEntry, FileId, Files, Probe, Session, Snapshot};
 use crate::workbench::{self, Luminance, Side, SyncField, VideoEdit};
 
 /// How many edits can be taken back
@@ -14,6 +14,9 @@ const KEPT: usize = 20;
 #[derive(Debug, Default)]
 pub struct Undo {
     edits: Vec<Edit>,
+    /// The press of `Detect` that came after the last edit. While its
+    /// detections go on, it is what is taken back first
+    detects: Option<DetectPress>,
 }
 
 /// One edit of many files
@@ -23,10 +26,10 @@ struct Edit {
     files: Vec<(FileId, Snapshot)>,
     /// What [`Session::revision`] was in each of them after it
     after: Vec<u64>,
-    /// Whether it is what detections found
-    found: bool,
     /// The field that it was typed in
     typed: Option<TypedIn>,
+    /// The press of `Detect` between the edit before it and this one
+    detects: Option<DetectPress>,
 }
 
 /// A field of a pane that edits the files with each key
@@ -78,8 +81,8 @@ impl Edit {
         let mut edit = Edit {
             files: Vec::new(),
             after: Vec::new(),
-            found: false,
             typed: None,
+            detects: None,
         };
         for (file, before) in before.0 {
             let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
@@ -94,13 +97,6 @@ impl Edit {
         }
 
         (!edit.files.is_empty()).then_some(edit)
-    }
-
-    /// Whether `found`, what a detection found, goes into this edit
-    fn takes(&self, found: &Edit) -> bool {
-        let is_in = |file: FileId| self.files.iter().any(|(of, _)| *of == file);
-
-        self.found && !found.files.iter().any(|(file, _)| is_in(*file))
     }
 
     /// Whether `next`, typed in `field`, goes into this edit: it was typed
@@ -123,15 +119,25 @@ fn session(files: &Files, file: FileId) -> Option<&Session> {
     }
 }
 
-/// The video tracks that `file` encodes
-fn encoded_in(file: &FileEntry) -> Vec<TrackRef> {
-    let Probe::Ready(session) = &file.probe else {
-        return Vec::new();
+/// Puts `file` back as it was `before`. How a detection ended says nothing
+/// of a crop that comes back, and a track that is not encoded any more
+/// awaits none
+fn restore(file: &mut FileEntry, before: Snapshot) {
+    let tracks = file.crop_detections.keys();
+    let crops: Vec<(TrackRef, Option<Option<PictureCrop>>)> =
+        tracks.map(|track| (*track, file.crop_of(*track))).collect();
+    let Some(session) = file.editable() else {
+        return;
     };
-    let transforms = session.edits().spec.transforms.iter();
-    let encoded = transforms.filter(|transform| transform.intents.video_encode().is_some());
+    session.restore(before);
 
-    encoded.map(|transform| transform.track).collect()
+    for (track, crop) in crops {
+        let now = file.crop_of(track);
+        let awaited = file.crop_detections[&track].is_awaited();
+        if now.is_none() || (!awaited && now != crop) {
+            file.set_crop_detection(track, None);
+        }
+    }
 }
 
 /// How files are ahead of an edit
@@ -164,7 +170,9 @@ impl Undo {
             return;
         };
         let last = self.edits.last_mut();
-        let Some(last) = last.filter(|last| last.is_typed_on(&edit, field)) else {
+        let is_typed_on = |last: &&mut Edit| last.is_typed_on(&edit, field);
+        let last = last.filter(|_| self.detects.is_none()).filter(is_typed_on);
+        let Some(last) = last else {
             self.push(Edit {
                 typed: Some(field),
                 ..edit
@@ -183,27 +191,14 @@ impl Undo {
         }
     }
 
-    /// Notes what a detection found since `before` was taken. The files of
-    /// a season are done one by one, and what is found in them is taken
-    /// back together
-    pub fn note_found(&mut self, files: &mut Files, before: Before) {
-        let Some(edit) = Edit::since(before, files) else {
-            return;
-        };
-        match self.edits.last_mut().filter(|last| last.takes(&edit)) {
-            Some(last) => {
-                last.files.extend(edit.files);
-                last.after.extend(edit.after);
-            }
-            None => self.push(Edit {
-                found: true,
-                ..edit
-            }),
-        }
+    /// Notes that `Detect` was pressed
+    pub fn note_detect(&mut self, press: DetectPress) {
+        self.detects = Some(press);
     }
 
     fn push(&mut self, edit: Edit) {
-        self.edits.push(edit);
+        let detects = self.detects.take();
+        self.edits.push(Edit { detects, ..edit });
         let over = self.edits.len().saturating_sub(KEPT);
         self.edits.drain(..over);
     }
@@ -213,6 +208,11 @@ impl Undo {
     /// that edit would go with it, nor while one is not selected, where no
     /// one would see it. Files that left the rail do not count
     pub fn is_ready(&self, files: &Files, selected: &[FileId]) -> bool {
+        let detecting = self.detecting(files);
+        if !detecting.is_empty() {
+            return detecting.iter().all(|file| selected.contains(file));
+        }
+
         self.last_there(files).is_some_and(|at| {
             let edit = &self.edits[at];
             let noted = edit.files.iter().zip(&edit.after);
@@ -223,6 +223,16 @@ impl Undo {
                 selected.contains(file) && now == Some(*after)
             })
         })
+    }
+
+    /// The files whose crops are still awaited of a press of `Detect` that
+    /// came after the last edit
+    fn detecting(&self, files: &Files) -> Vec<FileId> {
+        let of_press = files
+            .iter()
+            .filter(|file| Some(file.detect_press) == self.detects && file.detecting_crop());
+
+        of_press.map(|file| file.id).collect()
     }
 
     /// The place of the last edit that has a file on the rail. Of one whose
@@ -237,35 +247,32 @@ impl Undo {
         self.edits.iter().rposition(is_there)
     }
 
-    /// Takes the last edit back. What detections found goes with the
-    /// detections of `selected` that have yet to end, or the season would
-    /// be left with crops in some of its files
+    /// Takes the last edit back, or stops the detections that were asked for
+    /// since
     pub fn take_back(&mut self, files: &mut Files, selected: &[FileId]) {
         if !self.is_ready(files, selected) {
             return;
         }
+        let detecting = self.detecting(files);
+        if !detecting.is_empty() {
+            for file in detecting {
+                if let Some(file) = files.get_mut(file) {
+                    let detections = &mut file.crop_detections;
+                    detections.retain(|_, detection| !detection.is_awaited());
+                }
+            }
+            return;
+        }
+
         let last = self.last_there(files).map_or(0, |at| at + 1);
         self.edits.truncate(last);
         let Some(edit) = self.edits.pop() else {
             return;
         };
+        self.detects = edit.detects;
         for (file, before) in edit.files {
-            let Some(file) = files.get_mut(file) else {
-                continue;
-            };
-            let Some(session) = file.editable() else {
-                continue;
-            };
-            session.restore(before);
-            // a crop is of an encode
-            let encoded = encoded_in(file);
-            file.stop_crop_detections(|track| !encoded.contains(&track));
-        }
-        if edit.found {
-            for file in selected {
-                if let Some(file) = files.get_mut(*file) {
-                    file.stop_crop_detections(|_| true);
-                }
+            if let Some(file) = files.get_mut(file) {
+                restore(file, before);
             }
         }
 
@@ -283,6 +290,7 @@ impl Undo {
     /// Forgets the edits, since their jobs were queued
     pub fn clear(&mut self) {
         self.edits.clear();
+        self.detects = None;
     }
 }
 
@@ -298,27 +306,6 @@ mod tests {
         session.edit(|_, edits| {
             edits.spec.title = remuxkit_core::spec::Edit::Set(title.to_owned());
         });
-    }
-
-    #[test]
-    fn what_detections_find_in_several_files_is_one_edit() {
-        let (mut files, ids, mut undo) = two();
-        let mut found = |undo: &mut Undo, file, text| {
-            let before = Before::of(&files, &[file], false);
-            title(&mut files, file, text);
-            undo.note_found(&mut files, before);
-        };
-        found(&mut undo, ids[0], "a");
-        found(&mut undo, ids[1], "b");
-        assert_eq!(undo.edits.len(), 1);
-
-        // another detection of the file is another edit
-        found(&mut undo, ids[1], "c");
-        assert_eq!(undo.edits.len(), 2);
-        undo.take_back(&mut files, &ids);
-        assert_eq!(titles(&files)[1].as_deref(), Some("b"));
-        undo.take_back(&mut files, &ids);
-        assert!(titles(&files).iter().all(Option::is_none));
     }
 
     fn titles(files: &Files) -> Vec<Option<String>> {

@@ -14,8 +14,9 @@ use remuxkit_core::ops::{TriedParameters, TriedTrack};
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
-    Destination, DolbyVision, EncoderParameters, EncoderSettings, ExtractRef, Intents, RemuxSpec,
-    SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder, wants_webm,
+    Destination, DolbyVision, EncoderParameters, EncoderSettings, ExtractRef, Intents, PictureCrop,
+    RemuxSpec, SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder,
+    wants_webm,
 };
 use remuxkit_core::tools::Tools;
 
@@ -162,9 +163,11 @@ pub struct FileEntry {
     /// or failed and waiting to be dismissed. Just a temporary type until
     /// the probe succeeds and the file becomes a source.
     pub picks: Vec<Pick>,
-    /// The crop detections of the file's video tracks that are running,
-    /// or that ended without a crop
+    /// The crop detections of the file's video tracks that have yet to give
+    /// a crop, or that ended without one
     pub crop_detections: HashMap<TrackRef, CropDetection>,
+    /// The press of `Detect` that they are of, the last one if several are
+    pub detect_press: DetectPress,
     /// The trial of the parameters of the file's encodes that a line
     /// gives. `None` while no encode has a line to try, while the plan has
     /// an error, and while the file has a job
@@ -271,21 +274,37 @@ impl LineTrial {
     }
 }
 
-/// A crop detection of a video track, until one finds a crop. A found
+/// One press of `Detect`
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DetectPress {
+    number: u64,
+    /// Whether it was pressed for many files together
+    pub for_many: bool,
+}
+
+/// A crop detection of a video track, until the track gets what it found. A
 /// crop goes into the track's encode, and the detection is forgotten
 #[derive(Debug)]
 pub enum CropDetection {
     /// It starts once those before it have ended
     Waiting,
     Running,
+    /// It ended with this crop, or with no black bars. The track gets it
+    /// once every detection of the same press has ended
+    Found(Option<PictureCrop>),
     /// The picture has no black bars
     NoBars,
     Failed(Arc<Error>),
 }
 
 impl CropDetection {
-    /// Whether the detection has yet to end
+    /// Whether the track has yet to get what the detection finds
     pub fn is_awaited(&self) -> bool {
+        self.is_reading() || matches!(self, CropDetection::Found(_))
+    }
+
+    /// Whether the detection itself has yet to end
+    pub fn is_reading(&self) -> bool {
         matches!(self, CropDetection::Waiting | CropDetection::Running)
     }
 
@@ -1333,20 +1352,21 @@ impl FileEntry {
         self.crop_detections.values().any(CropDetection::is_awaited)
     }
 
-    /// Forgets the crop detections that have yet to end, of the tracks that
-    /// `of` is true for. What they still find goes nowhere
-    pub fn stop_crop_detections(&mut self, of: impl Fn(TrackRef) -> bool) {
-        self.crop_detections
-            .retain(|track, detection| !(detection.is_awaited() && of(*track)));
+    /// Has the crop of `track` be detected, for `press`
+    pub fn detect_crop(&mut self, track: TrackRef, press: DetectPress) {
+        self.detect_press = press;
+        self.set_crop_detection(track, Some(CropDetection::Waiting));
     }
 
-    /// Forgets how `track`'s last crop detection ended. One that has yet to
-    /// end stays
-    pub fn forget_ended_crop_detection(&mut self, track: TrackRef) {
-        let detection = self.crop_detections.get(&track);
-        if !detection.is_some_and(CropDetection::is_awaited) {
-            self.crop_detections.remove(&track);
-        }
+    /// The crop that `track` is encoded with. The outer `None` is for a
+    /// track that is not encoded
+    pub fn crop_of(&self, track: TrackRef) -> Option<Option<PictureCrop>> {
+        let Probe::Ready(session) = &self.probe else {
+            return None;
+        };
+        let encode = session.edits().spec.transform(track);
+
+        Some(encode.and_then(Intents::video_encode)?.crop)
     }
 
     pub fn name(&self) -> String {
@@ -1370,9 +1390,21 @@ pub struct Files {
     entries: Vec<FileEntry>,
     by_path: HashMap<PathBuf, FileId>,
     next_id: u64,
+    /// How often `Detect` was pressed
+    detect_presses: u64,
 }
 
 impl Files {
+    /// Another press of `Detect`
+    pub fn next_detect_press(&mut self, for_many: bool) -> DetectPress {
+        self.detect_presses += 1;
+
+        DetectPress {
+            number: self.detect_presses,
+            for_many,
+        }
+    }
+
     /// Open `path`, or find it if it is already open. `true` when the file
     /// needs probing: it is new, or its previous probe failed
     pub fn open(&mut self, path: PathBuf) -> (FileId, bool) {
@@ -1396,6 +1428,7 @@ impl Files {
             job: None,
             picks: Vec::new(),
             crop_detections: HashMap::new(),
+            detect_press: DetectPress::default(),
             line_trial: None,
             line_trial_turns: 0,
         });

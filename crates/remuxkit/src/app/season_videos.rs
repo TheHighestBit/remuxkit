@@ -13,7 +13,7 @@ use remuxkit_core::spec::{
     ActiveArea, DolbyVision, EncoderSettings, ExtractRef, FelUse, Hdr10Plus, Intents, PictureCrop,
     RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
 };
-use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, subtitle, video};
+use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
 
 use super::seasons::{TO_81, press, season, send, session, target, will_change};
@@ -353,22 +353,22 @@ fn each_file_gets_the_crop_that_is_detected_in_it() {
     let detect = workbench::Message::DetectCrop(TrackRef::input(0));
     in_pane(&mut app, detect.clone());
 
-    // one runs, and no file is applied before its own has ended
-    use CropDetection::{Failed, NoBars, Running, Waiting};
+    // one runs at a time, and each file waits for the last of them
+    use CropDetection::{Failed, Found, NoBars, Running, Waiting};
     assert!(matches!(
         detections(&app, &ids)[..],
         [Some(Running), Some(Waiting), Some(Waiting), Some(Waiting)]
     ));
-    assert!(will_change(&app).is_empty());
     detected(&mut app, ids[0], Ok(Some(letterbox(276))));
     assert!(matches!(
         detections(&app, &ids)[..],
-        [None, Some(Running), Some(Waiting), Some(Waiting)]
+        [Some(Found(_)), Some(Running), Some(Waiting), Some(Waiting)]
     ));
-    assert_eq!(will_change(&app), [ids[0]]);
-
     detected(&mut app, ids[1], Ok(Some(letterbox(140))));
     detected(&mut app, ids[2], Ok(None));
+    assert_eq!(bars(&app, &ids), [None; 4]);
+    assert!(will_change(&app).is_empty());
+
     let failed = Error::CropDetection {
         path: "m/3.mkv".into(),
         reason: "no frame was read".to_owned(),
@@ -376,6 +376,7 @@ fn each_file_gets_the_crop_that_is_detected_in_it() {
     detected(&mut app, ids[3], Err(failed));
     let found = [Some([276; 2]), Some([140; 2]), None, None];
     assert_eq!(bars(&app, &ids), found);
+    assert_eq!(will_change(&app), ids);
     assert!(matches!(
         detections(&app, &ids)[..],
         [None, None, Some(NoBars), Some(Failed(_))]
@@ -394,44 +395,101 @@ fn each_file_gets_the_crop_that_is_detected_in_it() {
     assert_eq!(encode(&app, ids[0], 0), None);
 }
 
+/// Three encoded videos while their crops are detected. The first is found
+fn detecting() -> (App, Vec<FileId>) {
+    let file = || vec![picture(0, 3840, 2160), audio(1)];
+    let (mut app, ids) = season(&[file(), file(), file()]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    in_pane(&mut app, workbench::Message::DetectCrop(TrackRef::input(0)));
+    detected(&mut app, ids[0], Ok(Some(letterbox(276))));
+
+    (app, ids)
+}
+
+/// The crops once the detections of the other two have ended too
+fn bars_at_the_end(app: &mut App, ids: &[FileId]) -> Vec<Option<[u16; 2]>> {
+    for file in &ids[1..] {
+        detected(app, *file, Ok(Some(letterbox(276))));
+    }
+
+    bars(app, ids)
+}
+
+const ALL_FOUND: [Option<[u16; 2]>; 3] = [Some([276; 2]); 3];
+
 #[test]
-fn the_detections_of_one_press_go_on_or_stop_together() {
-    let season = || {
-        let uhd = || vec![picture(0, 3840, 2160), audio(1)];
-        let odd = vec![picture(0, 3840, 2160), audio(1), subtitle(2)];
-        let (mut app, ids) = season(&[uhd(), uhd(), odd]);
-        edit_videos(&mut app, VideoEdit::Encode(true));
-        let detect = workbench::Message::DetectCrop(TrackRef::input(0));
-        in_pane(&mut app, detect);
-        detected(&mut app, ids[0], Ok(Some(letterbox(276))));
-        (app, ids)
-    };
-    let end = |app: &mut App, ids: &[FileId]| {
-        for file in &ids[1..] {
-            detected(app, *file, Ok(Some(letterbox(276))));
-        }
-    };
-
-    // what the first found is taken back, and the others find nothing more
-    let (mut app, ids) = season();
+fn undo_stops_the_detections_that_were_asked_for_last() {
+    let (mut app, ids) = detecting();
     send(&mut app, bulk::Message::Undo);
-    end(&mut app, &ids);
+    assert!(detections(&app, &ids).iter().all(Option::is_none));
+    assert_eq!(bars_at_the_end(&mut app, &ids), [None; 3]);
+    assert!(encode(&app, ids[0], 0).is_some(), "the edit before stays");
+
+    // an edit that came after them is taken back first, and they go on
+    let name = RowEdit::Name("Main".to_owned());
+    let (mut app, ids) = detecting();
+    press(&mut app, ids[0], 1, name.clone());
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(bars_at_the_end(&mut app, &ids), ALL_FOUND);
+
+    let (mut app, ids) = detecting();
+    press(&mut app, ids[0], 1, name);
+    send(&mut app, bulk::Message::Undo);
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(bars_at_the_end(&mut app, &ids), [None; 3]);
+    assert!(encode(&app, ids[0], 0).is_some());
+}
+
+#[test]
+fn an_edit_while_crops_are_detected_leaves_no_file_apart() {
+    // an encode that was off for a while
+    let (mut app, ids) = detecting();
+    edit_videos(&mut app, VideoEdit::Encode(false));
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    assert_eq!(bars_at_the_end(&mut app, &ids), [None; 3]);
+
+    let (mut app, ids) = detecting();
+    edit_videos(&mut app, VideoEdit::Encode(false));
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(bars_at_the_end(&mut app, &ids), [None; 3]);
+
+    // a typed crop is newer than what is still found
+    let (mut app, ids) = detecting();
+    edit_videos(&mut app, VideoEdit::CropSide(Side::Top, 20));
+    assert_eq!(bars_at_the_end(&mut app, &ids), [Some([20, 0]); 3]);
+
+    // the edit of a row between two of them
+    let (mut app, ids) = detecting();
+    press(&mut app, ids[0], 1, RowEdit::Name("Main".to_owned()));
+    assert_eq!(bars_at_the_end(&mut app, &ids), ALL_FOUND);
+    send(&mut app, bulk::Message::Undo);
     assert_eq!(bars(&app, &ids), [None; 3]);
+}
 
-    // the undo of a name leaves them all to find theirs
-    let (mut app, ids) = season();
-    press(&mut app, ids[2], 2, RowEdit::Name("Full".to_owned()));
-    send(&mut app, bulk::Message::Undo);
-    end(&mut app, &ids);
-    assert_eq!(bars(&app, &ids), [Some([276; 2]); 3]);
-
-    // a track that is left out meanwhile gets no crop
-    let (mut app, ids) = season();
-    let second = vec![(ids[1], TrackRef::input(0))];
-    send(&mut app, bulk::Message::LeaveOut(second, true));
-    end(&mut app, &ids);
+#[test]
+fn a_track_that_is_left_out_at_the_end_gets_no_crop() {
+    let (mut app, ids) = detecting();
+    let first = |file: usize| vec![(ids[file], TrackRef::input(0))];
+    send(&mut app, bulk::Message::LeaveOut(first(0), true));
+    send(&mut app, bulk::Message::LeaveOut(first(2), true));
+    send(&mut app, bulk::Message::LeaveOut(first(2), false));
     let found = Some([276; 2]);
-    assert_eq!(bars(&app, &ids), [found, None, found]);
+    assert_eq!(bars_at_the_end(&mut app, &ids), [None, found, found]);
+}
+
+#[test]
+fn undo_takes_back_that_a_picture_has_no_bars() {
+    let (mut app, ids) = season(&[vec![picture(0, 3840, 2160)], vec![picture(0, 3840, 2160)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::CropSide(Side::Top, 100));
+    in_pane(&mut app, workbench::Message::DetectCrop(TrackRef::input(0)));
+    for file in &ids {
+        detected(&mut app, *file, Ok(None));
+    }
+    assert_eq!(bars(&app, &ids), [None; 2]);
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(bars(&app, &ids), [Some([100, 0]); 2]);
+    assert!(detections(&app, &ids).iter().all(Option::is_none));
 }
 
 #[test]
