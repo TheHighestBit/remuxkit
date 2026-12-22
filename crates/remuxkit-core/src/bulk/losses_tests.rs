@@ -1,4 +1,4 @@
-use super::losses;
+use super::Keeping;
 use super::test_season::{Episode, commentary, episode, files, forced, hevc, pgs, sound};
 use crate::probe::Track;
 use crate::spec::{AudioCodec, Edit, TrackFlag, TrackRef};
@@ -10,13 +10,17 @@ fn lost(season: &[Episode], excluded: &[(usize, u64)]) -> Vec<String> {
         .map(|(file, track)| (*file, TrackRef::input(*track)))
         .collect();
 
-    (losses(&files(season), &excluded).iter())
-        .flat_map(|of| {
-            of.lost
-                .iter()
-                .map(move |loss| format!("{}: {loss}", of.file))
-        })
-        .collect()
+    let mut keeping = Keeping::of(&files(season), &excluded);
+    let lost_by = |place: usize| {
+        let own = excluded.iter().filter(|(file, _)| *file == place);
+        let own: Vec<TrackRef> = own.map(|(_, track)| *track).collect();
+        let lost = keeping.lost_by(place, &own).into_iter();
+
+        lost.map(move |loss| format!("{place}: {loss}"))
+            .collect::<Vec<_>>()
+    };
+
+    (0..season.len()).flat_map(lost_by).collect()
 }
 
 /// Track `track` of each of the first `files` files

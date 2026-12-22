@@ -28,7 +28,7 @@ mod test_season;
 pub use clashes::{Clash, FileUse, Job, clashes};
 pub use goal::{DvGoal, DvOutcome, left_with, takes_rpu_edits, toward};
 pub use key::{CopyFormat, RowFormat, RowKey, Twin, ordinal};
-pub use losses::{FileLosses, Loss, losses};
+pub use losses::{Keeping, Loss};
 pub use order::{OrderEvidence, SizeLine, SizeOrder, order_evidence};
 pub use reasons::{Blocker, Refused, WhyNot, WhyNothing};
 pub use rows::{BulkFile, Row, rows};

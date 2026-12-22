@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use remuxkit_core::bulk::{BulkFile, FileLosses, Loss, RowKey, losses, rows};
+use remuxkit_core::bulk::{BulkFile, Keeping, Loss, RowKey, rows};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
@@ -458,7 +458,7 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
         return Vec::new();
     }
 
-    let of_all = Losing::of(&compared, &asked, &unclear);
+    let mut losing = Losing::of(&compared, &asked, &unclear);
     let mut found = Vec::new();
     for (place, (file, session)) in read.iter().enumerate() {
         let questions = &session.edits().questions;
@@ -466,15 +466,15 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
             continue;
         }
 
-        let elsewhere = |tracks: &Placed| -> Placed {
-            let others = tracks.iter().filter(|(of, _)| *of != place);
-            others.copied().collect()
+        let own = |tracks: &Placed| -> Vec<TrackRef> {
+            let of_file = tracks.iter().filter(|(of, _)| *of == place);
+            of_file.map(|(_, track)| *track).collect()
         };
+        let loses_together = losing.lost_by(place, &own(&asked), &own(&unclear));
         // of several, each is asked about for what it takes itself. Those
         // that wait in the file for another reason take nothing yet
         let several = questions.len() > 1;
-        let mut gone = elsewhere(&asked);
-        let unclear = elsewhere(&unclear);
+        let mut gone = Vec::new();
         let mut stand = Vec::new();
         for question in questions {
             let mut question = question.clone();
@@ -483,18 +483,15 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
                 continue;
             }
 
-            let own = question.tracks.iter().map(|track| (place, *track));
-            let loses = if of_all.of_file(place).is_empty() {
-                Vec::new()
-            } else if several {
-                let with_own: Placed = gone.iter().copied().chain(own).collect();
-                let loses = Losing::of(&compared, &with_own, &unclear).of_file(place);
+            let loses = if several && !loses_together.is_empty() {
+                let with_own = [&gone[..], &question.tracks].concat();
+                let loses = losing.lost_by(place, &with_own, &[]);
                 if loses.is_empty() {
                     gone = with_own;
                 }
                 loses
             } else {
-                of_all.of_file(place)
+                loses_together.clone()
             };
             let all_there = question
                 .among
@@ -517,9 +514,9 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
 struct Losing {
     /// With those tracks gone too. Such a file does not count as one that
     /// keeps them, or else every other file would ask
-    with_unclear: Vec<FileLosses>,
+    with_unclear: Keeping,
     /// With those tracks kept, as they are if the answer is no
-    without: Vec<FileLosses>,
+    without: Keeping,
 }
 
 impl Losing {
@@ -527,25 +524,22 @@ impl Losing {
         let with_unclear: Placed = gone.iter().chain(unclear).copied().collect();
 
         Losing {
-            with_unclear: losses(files, &with_unclear),
-            without: losses(files, gone),
+            with_unclear: Keeping::of(files, &with_unclear),
+            without: Keeping::of(files, gone),
         }
     }
 
-    /// What the file at `place` loses. A file that would be left without
-    /// audio or main audio asks even where only the answer of an unclear one
-    /// leaves some there
-    fn of_file(&self, place: usize) -> Vec<Loss> {
-        let of = |losses: &[FileLosses]| {
-            let mut of_files = losses.iter();
-            let lost = of_files.find(|losses| losses.file == place);
-            lost.map_or_else(Vec::new, |losses| losses.lost.clone())
-        };
-        let mut lost = of(&self.without);
+    /// What the file at `place` loses when `gone` go of its own tracks, and
+    /// perhaps `unclear`. A file that would be left without audio or main
+    /// audio asks even where only the answer of an unclear one leaves some
+    /// there
+    fn lost_by(&mut self, place: usize, gone: &[TrackRef], unclear: &[TrackRef]) -> Vec<Loss> {
+        let mut lost = self.without.lost_by(place, gone);
         lost.retain(|loss| matches!(loss, Loss::Audio | Loss::MainAudio));
         // a file that loses all its audio is not told of each language
         let audio_told = !lost.is_empty();
-        let more = of(&self.with_unclear).into_iter();
+        let with_unclear = [gone, unclear].concat();
+        let more = self.with_unclear.lost_by(place, &with_unclear).into_iter();
         lost.extend(more.filter(|loss| !audio_told || matches!(loss, Loss::SubtitlesIn(_))));
 
         lost

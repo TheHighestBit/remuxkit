@@ -34,81 +34,89 @@ impl fmt::Display for Loss {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileLosses {
-    /// The file's place in the selection
-    pub file: usize,
-    /// Never empty. A file that loses all its audio is not said to lose its
-    /// main audio, nor one that loses all its main audio a language of it
-    pub lost: Vec<Loss>,
+/// What the files of a selection keep once some of their tracks are gone.
+/// It is worked out once, and then asked of one file after another
+pub struct Keeping {
+    files: Vec<Vec<Kept>>,
+    /// How many of the files keep something of what a loss names. The flag
+    /// says whether the names of the tracks are read for it
+    keepers: HashMap<(Loss, bool), usize>,
 }
 
-/// What each of `files` loses when the tracks `excluded` go. Each is a track
-/// of the file at a place in the selection. A loss counts only while another
-/// file keeps what is lost. So nothing is lost when every file loses the
-/// same, or when a file never had what the others have
-pub fn losses(files: &[BulkFile<'_>], excluded: &[(usize, TrackRef)]) -> Vec<FileLosses> {
-    let excluded: HashSet<&(usize, TrackRef)> = excluded.iter().collect();
-    let files: Vec<Vec<Kept>> = (files.iter().enumerate())
-        .map(|(place, file)| {
+impl Keeping {
+    /// What `files` keep without the tracks `excluded`. Each is a track of
+    /// the file at a place in the selection
+    pub fn of(files: &[BulkFile<'_>], excluded: &[(usize, TrackRef)]) -> Keeping {
+        let excluded: HashSet<&(usize, TrackRef)> = excluded.iter().collect();
+        let files = (files.iter().enumerate()).map(|(place, file)| {
             let stays = |track| !excluded.contains(&(place, track));
             let kept = file.spec.tracks.iter();
             kept.filter_map(|track| Kept::of(file, track, stays(track.track_ref())))
                 .collect()
-        })
-        .collect();
+        });
 
-    // whether any file keeps it. The file that loses it does not
-    let mut kept_somewhere: HashMap<(Loss, bool), bool> = HashMap::new();
-    let mut is_lost = |tracks: &[Kept], loss: &Loss| {
+        Keeping {
+            files: files.collect(),
+            keepers: HashMap::new(),
+        }
+    }
+
+    /// What the file at `place` loses when `gone`, tracks of its own, go,
+    /// whatever was excluded of it before. A loss counts only while another
+    /// file keeps what is lost. So nothing is lost when every file loses the
+    /// same, or when the file never had what the others have. A file that
+    /// loses all its audio is not said to lose its main audio, nor one that
+    /// loses all its main audio a language of it
+    pub fn lost_by(&mut self, place: usize, gone: &[TrackRef]) -> Vec<Loss> {
+        let Keeping { files, keepers } = self;
+        let Some(tracks) = files.get(place) else {
+            return Vec::new();
+        };
+        let goes = |track: &Kept| gone.contains(&track.track);
         // a full subtitle's name can say `signs`. So the last one counts
         // with the names read, and also without them
-        [true, false].into_iter().any(|by_name| {
-            let is_it = |track: &Kept| track.is_one_of(loss, by_name);
-            let stay = |tracks: &[Kept]| tracks.iter().any(|track| track.stays && is_it(track));
-            let mut elsewhere = || {
-                let kept = kept_somewhere.entry((loss.clone(), by_name));
-                *kept.or_insert_with(|| files.iter().any(|tracks| stay(tracks)))
-            };
+        let mut is_lost = |loss: &Loss| {
+            [true, false].into_iter().any(|by_name| {
+                let is_it = |track: &Kept| track.is_one_of(loss, by_name);
+                let keeps =
+                    |tracks: &[Kept]| tracks.iter().any(|track| track.stays && is_it(track));
+                let mut elsewhere = || {
+                    let count = (keepers.entry((loss.clone(), by_name)))
+                        .or_insert_with(|| files.iter().filter(|tracks| keeps(tracks)).count());
+                    *count > usize::from(keeps(tracks))
+                };
 
-            tracks.iter().any(is_it) && !stay(tracks) && elsewhere()
-        })
-    };
-
-    let mut found = Vec::new();
-    for (file, tracks) in files.iter().enumerate() {
-        let mut lost = Vec::new();
-        let goes = |kind| {
-            tracks
-                .iter()
-                .filter(move |track| !track.stays && track.kind == kind)
+                tracks.iter().any(is_it)
+                    && !tracks.iter().any(|track| !goes(track) && is_it(track))
+                    && elsewhere()
+            })
         };
+
+        let mut lost = Vec::new();
+        let going = |kind| (tracks.iter()).filter(move |track| goes(track) && track.kind == kind);
         let mut add = |loss| {
-            let is_new = !lost.contains(&loss) && is_lost(tracks, &loss);
+            let is_new = !lost.contains(&loss) && is_lost(&loss);
             if is_new {
                 lost.push(loss);
             }
             is_new
         };
-
-        if goes(TrackKind::Audio).next().is_some() && !add(Loss::Audio) && !add(Loss::MainAudio) {
-            for track in goes(TrackKind::Audio) {
+        if going(TrackKind::Audio).next().is_some() && !add(Loss::Audio) && !add(Loss::MainAudio) {
+            for track in going(TrackKind::Audio) {
                 add(Loss::MainAudioIn(track.language.clone()));
             }
         }
-        for track in goes(TrackKind::Subtitle) {
+        for track in going(TrackKind::Subtitle) {
             add(Loss::SubtitlesIn(track.language.clone()));
         }
-        if !lost.is_empty() {
-            found.push(FileLosses { file, lost });
-        }
-    }
 
-    found
+        lost
+    }
 }
 
 /// A track the job keeps before the edit, as its edits make it
 struct Kept {
+    track: TrackRef,
     kind: TrackKind,
     language: String,
     /// Whether it is a commentary or an audio description, by its flags or
@@ -136,6 +144,7 @@ impl Kept {
             .any(|flag| flagged(flag) || by_name.contains(&flag));
 
         Some(Kept {
+            track: track.track_ref(),
             kind,
             language: (track.language.as_deref())
                 .map_or_else(|| language(common), languages::canonical),
