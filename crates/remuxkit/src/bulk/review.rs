@@ -8,8 +8,8 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::display::format_size;
 
-use super::Message;
 use super::summary::summary;
+use super::{Message, outputs};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
@@ -312,9 +312,20 @@ pub fn view<'a>(files: &[&'a FileEntry], rail: &'a Files, focus: &Focus) -> Elem
             true => title,
             false => title.push(space().width(Fill)).extend(actions),
         };
+        let together = match group {
+            Group::WillChange => {
+                let files: Vec<&FileEntry> = files.iter().map(|placed| placed.file).collect();
+                outputs::view(&files)
+            }
+            _ => Vec::new(),
+        };
         let files = files.into_iter().map(|file| file_line(&file, focus));
 
-        column![title, column(files)].spacing(SECTION_GAP).into()
+        column![title]
+            .extend(together)
+            .push(column(files))
+            .spacing(SECTION_GAP)
+            .into()
     });
 
     let groups = scrollable(column(groups).spacing(18))
