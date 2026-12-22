@@ -274,10 +274,31 @@ impl LineTrial {
 /// crop goes into the track's encode, and the detection is forgotten
 #[derive(Debug)]
 pub enum CropDetection {
+    /// It starts once those before it have ended
+    Waiting,
     Running,
     /// The picture has no black bars
     NoBars,
     Failed(Arc<Error>),
+}
+
+impl CropDetection {
+    /// Whether the detection has yet to end
+    pub fn is_awaited(&self) -> bool {
+        matches!(self, CropDetection::Waiting | CropDetection::Running)
+    }
+
+    /// Why the detection failed. The crop section names the track above it,
+    /// so the text leaves the file out
+    pub fn failure(&self) -> Option<String> {
+        match self {
+            CropDetection::Failed(error) => Some(match error.as_ref() {
+                Error::CropDetection { reason, .. } => reason.clone(),
+                other => describe(other),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// A file picked for a section, until its probe makes it a source
@@ -538,10 +559,6 @@ pub struct EditableSession<'a> {
 }
 
 impl EditableSession<'_> {
-    pub fn context(&self) -> &PlanContext {
-        self.session.context()
-    }
-
     pub fn edits(&self) -> &Edits {
         self.session.edits()
     }
@@ -1197,20 +1214,16 @@ impl FileEntry {
         (self.line_trial.as_ref()).map_or_else(Vec::new, LineTrial::refusals)
     }
 
-    /// Whether a crop detection of one of the file's tracks is running
+    /// Whether a crop detection of one of the file's tracks has yet to end
     pub fn detecting_crop(&self) -> bool {
-        let mut detections = self.crop_detections.values();
-
-        detections.any(|detection| matches!(detection, CropDetection::Running))
+        self.crop_detections.values().any(CropDetection::is_awaited)
     }
 
-    /// Forgets how `track`'s last crop detection ended. One that still
-    /// runs stays
+    /// Forgets how `track`'s last crop detection ended. One that has yet to
+    /// end stays
     pub fn forget_ended_crop_detection(&mut self, track: TrackRef) {
-        if !matches!(
-            self.crop_detections.get(&track),
-            Some(CropDetection::Running)
-        ) {
+        let detection = self.crop_detections.get(&track);
+        if !detection.is_some_and(CropDetection::is_awaited) {
             self.crop_detections.remove(&track);
         }
     }

@@ -19,6 +19,40 @@ struct Edit {
     files: Vec<(FileId, Snapshot)>,
     /// What [`Session::revision`] was in each of them after it
     after: Vec<u64>,
+    /// Whether it is what detections found
+    found: bool,
+}
+
+impl Edit {
+    /// The edit since `before` was taken. A file that it left as it was is
+    /// not part of it. `None` when it left them all so
+    fn since(before: Before, files: &mut Files) -> Option<Edit> {
+        let mut edit = Edit {
+            files: Vec::new(),
+            after: Vec::new(),
+            found: false,
+        };
+        for (file, before) in before.0 {
+            let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
+                continue;
+            };
+            if let Probe::Ready(session) = &mut entry.probe
+                && session.changed_since(&before)
+            {
+                edit.files.push((file, before));
+                edit.after.push(session.revision());
+            }
+        }
+
+        (!edit.files.is_empty()).then_some(edit)
+    }
+
+    /// Whether `found`, what a detection found, goes into this edit
+    fn takes(&self, found: &Edit) -> bool {
+        let is_in = |file: FileId| self.files.iter().any(|(of, _)| *of == file);
+
+        self.found && !found.files.iter().any(|(file, _)| is_in(*file))
+    }
 }
 
 fn session(files: &Files, file: FileId) -> Option<&Session> {
@@ -45,29 +79,36 @@ impl Before {
 }
 
 impl Undo {
-    /// Notes the edit since `before` was taken. A file that it left as it
-    /// was is not part of it
+    /// Notes the edit since `before` was taken
     pub fn note(&mut self, files: &mut Files, before: Before) {
-        let mut noted = Edit {
-            files: Vec::new(),
-            after: Vec::new(),
+        if let Some(edit) = Edit::since(before, files) {
+            self.push(edit);
+        }
+    }
+
+    /// Notes what a detection found since `before` was taken. The files of
+    /// a season are done one by one, and what is found in them is taken
+    /// back together
+    pub fn note_found(&mut self, files: &mut Files, before: Before) {
+        let Some(edit) = Edit::since(before, files) else {
+            return;
         };
-        for (file, before) in before.0 {
-            let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
-                continue;
-            };
-            if let Probe::Ready(session) = &mut entry.probe
-                && session.changed_since(&before)
-            {
-                noted.files.push((file, before));
-                noted.after.push(session.revision());
+        match self.edits.last_mut().filter(|last| last.takes(&edit)) {
+            Some(last) => {
+                last.files.extend(edit.files);
+                last.after.extend(edit.after);
             }
+            None => self.push(Edit {
+                found: true,
+                ..edit
+            }),
         }
-        if !noted.files.is_empty() {
-            self.edits.push(noted);
-            let over = self.edits.len().saturating_sub(KEPT);
-            self.edits.drain(..over);
-        }
+    }
+
+    fn push(&mut self, edit: Edit) {
+        self.edits.push(edit);
+        let over = self.edits.len().saturating_sub(KEPT);
+        self.edits.drain(..over);
     }
 
     /// Whether the last edit can be taken back while `selected` are edited
@@ -121,6 +162,27 @@ mod tests {
         session.edit(|_, edits| {
             edits.spec.title = remuxkit_core::spec::Edit::Set(title.to_owned());
         });
+    }
+
+    #[test]
+    fn what_detections_find_in_several_files_is_one_edit() {
+        let (mut files, ids, mut undo) = two();
+        let mut found = |undo: &mut Undo, file, text| {
+            let before = Before::of(&files, &[file], false);
+            title(&mut files, file, text);
+            undo.note_found(&mut files, before);
+        };
+        found(&mut undo, ids[0], "a");
+        found(&mut undo, ids[1], "b");
+        assert_eq!(undo.edits.len(), 1);
+
+        // another detection of the file is another edit
+        found(&mut undo, ids[1], "c");
+        assert_eq!(undo.edits.len(), 2);
+        undo.take_back(&mut files, &ids);
+        assert_eq!(titles(&files)[1].as_deref(), Some("b"));
+        undo.take_back(&mut files, &ids);
+        assert!(titles(&files).iter().all(Option::is_none));
     }
 
     fn titles(files: &Files) -> Vec<Option<String>> {

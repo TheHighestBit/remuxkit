@@ -32,6 +32,7 @@ use crate::track_details;
 use crate::widgets::stop::{DrawnStop, StopWalk};
 use crate::workbench;
 
+mod crops;
 mod dialogs;
 mod editor_page;
 mod keys;
@@ -357,7 +358,12 @@ impl App {
         self.sync_saved_set_names();
         self.sync_starting_line();
         self.bulk.follow_line(&self.files);
-        let task = Task::batch([task, self.sync_line_trials(), self.sync_parameter_editor()]);
+        let task = Task::batch([
+            task,
+            self.sync_crop_detections(),
+            self.sync_line_trials(),
+            self.sync_parameter_editor(),
+        ]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {

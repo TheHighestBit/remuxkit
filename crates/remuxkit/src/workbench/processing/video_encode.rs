@@ -2,7 +2,6 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, text, text_editor, text_input};
 use iced::{Center, Fill, Shrink};
 use remuxkit_core::encoder_parameters::{SavedSet, SavedSets};
-use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
     EncoderSettings, Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,
@@ -14,7 +13,7 @@ use remuxkit_core::tools::EncodeDevice;
 use super::{
     EncodeOnPick, MIXED, Side, VideoEdit, alike, fact, number, number_input, offered_to_all,
 };
-use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial, describe};
+use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets::{self, Picker, Tone};
@@ -575,33 +574,22 @@ fn crop_detection<'a>(
     track: TrackRef,
     detection: Option<&CropDetection>,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
-    let running = matches!(detection, Some(CropDetection::Running));
+    let running = detection.is_some_and(CropDetection::is_awaited);
     let detect = widgets::small_button("Detect")
         .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
         .style(theme::button::secondary);
     let detect = widgets::hinted(detect, "Finds the black bars");
     let detect = focus.control_if(!running, FocusArea::Right, DETECT, detect);
-    let (state, failure) = match detection {
-        Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
-        Some(CropDetection::NoBars) => (Some(fact("none".to_owned())), None),
-        Some(CropDetection::Failed(error)) => {
-            let failure = widgets::strip(failure_reason(error), Tone::Danger);
-            (None, Some(failure))
-        }
-        None => (None, None),
+    let state = match detection {
+        Some(CropDetection::Waiting | CropDetection::Running) => Some(widgets::spinner(10.0, true)),
+        Some(CropDetection::NoBars) => Some(fact("none".to_owned())),
+        Some(CropDetection::Failed(_)) | None => None,
     };
     let line = row![detect].extend(state).spacing(6).align_y(Center);
+    let failure = detection.and_then(CropDetection::failure);
+    let failure = failure.map(|reason| widgets::strip(reason, Tone::Danger));
 
     (line.into(), failure)
-}
-
-/// Why a crop detection failed. The pane names the track, so the reason
-/// goes without the file's path
-fn failure_reason(error: &Error) -> String {
-    match error {
-        Error::CropDetection { reason, .. } => reason.clone(),
-        other => describe(other),
-    }
 }
 
 /// A track as probed, and its encode while the section is on for it
