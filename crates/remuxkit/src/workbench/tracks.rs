@@ -15,7 +15,7 @@ use super::processing::{Scope, class_wide};
 use super::rows::{
     CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, INFO, LANG, NAME_X, OP, OUT, OptionalColumns,
     ROW_PAD, SIZE, SIZE_INSET, STRIP_PADDING, TrackRow, Widest, audio_row, derived_row, op_cell,
-    subtitle_row, track_row, video_row,
+    row_strip, subtitle_row, track_row, video_row,
 };
 use super::update::{extractable, probed_track};
 use super::{Message, State, TRACKS, keys};
@@ -166,7 +166,7 @@ pub(super) fn tracks<'a>(
                 .filter(|&kind| class_wide(&edits.spec, sources, kind))
                 .map(|kind| class_gear(kind, &edits.spec, state));
             let class = kind.map(|kind| (kind, class_counts(edits, sources, kind)));
-            section(name, rows, class, gear, picks, state, columns)
+            section(name, rows, class, gear, picks, warnings, state, columns)
         })
         .chain([
             chapters_section(
@@ -319,13 +319,16 @@ pub(super) fn class_counts(edits: &Edits, sources: &[MediaInfo], kind: TrackKind
 /// A class of tracks under its group row. `class` brings the `+`, the
 /// keep-all and exclude-all buttons and the picks for the classes a job
 /// can select, with what the class's rows hold. `gear` is the class's
-/// PROCESSING
+/// PROCESSING. Those of `warnings` that are about the class stand under its
+/// group row
+#[allow(clippy::too_many_arguments)]
 fn section<'a>(
     name: &str,
     rows: Rows<'a>,
     class: Option<(TrackKind, ClassCounts)>,
     gear: Option<Element<'a, Message>>,
     picks: &'a [files::Pick],
+    warnings: &[Warning],
     state: &'a State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
@@ -388,6 +391,12 @@ fn section<'a>(
         .filter(|p| Some(p.kind) == kind)
         .filter_map(|p| p.failure.as_ref().map(|f| failed_pick(p, f)));
     body = body.extend(failed);
+    body = body.extend(kind.into_iter().flat_map(|kind| {
+        class_warnings(warnings, kind).map(|line| {
+            let strip = row_strip(line, |t| t.warning);
+            column![strip, widgets::hairline(|t| t.border_subtle)].into()
+        })
+    }));
     if !rows.keyed.is_empty() {
         body = body.push(
             sortable(
@@ -580,6 +589,13 @@ pub(super) fn group_button<'a>(
     }
 }
 
+/// What `warnings` say of the class `kind` and of no single track in it
+fn class_warnings(warnings: &[Warning], kind: TrackKind) -> impl Iterator<Item = String> {
+    (warnings.iter())
+        .filter(move |warning| warning.class() == Some(kind))
+        .map(Warning::detail)
+}
+
 /// A strip under the section's row for a pick that is not a source
 fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
     let line = widgets::selectable(format!(
@@ -599,4 +615,37 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
     );
 
     column![strip, widgets::hairline(|t| t.border_subtle)].into()
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::testing::{audio, info, plan_context, subtitle, video};
+    use remuxkit_core::warnings::warnings;
+
+    use super::*;
+
+    /// The warning is about no track, so no row shows it. AUDIO does, and
+    /// no other section
+    #[test]
+    fn audio_says_that_its_default_track_is_left_out() {
+        let mut main = audio(1);
+        if let Track::Audio(track) = &mut main {
+            track.common.default = true;
+        }
+        let probe = info(vec![video(0), main, audio(2), subtitle(3)]);
+        let context = plan_context(&probe);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let said = |spec: &RemuxSpec, kind| -> Vec<String> {
+            class_warnings(&warnings(spec, &context), kind).collect()
+        };
+        assert!(said(&spec, TrackKind::Audio).is_empty());
+
+        spec.tracks.retain(|t| t.id != 1);
+        assert_eq!(said(&spec, TrackKind::Audio), ["no default track"]);
+        assert!(said(&spec, TrackKind::Video).is_empty());
+        assert!(said(&spec, TrackKind::Subtitle).is_empty());
+
+        spec.make_default(TrackRef::input(2)).unwrap();
+        assert!(said(&spec, TrackKind::Audio).is_empty());
+    }
 }

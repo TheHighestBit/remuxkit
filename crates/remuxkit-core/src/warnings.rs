@@ -253,6 +253,15 @@ impl Warning {
         }
     }
 
+    /// The class whose tracks the warning is about together, where it is
+    /// about no single one of them
+    pub fn class(&self) -> Option<TrackKind> {
+        match self {
+            Warning::NoDefaultAudio => Some(TrackKind::Audio),
+            _ => None,
+        }
+    }
+
     /// The warning without its subject
     pub fn detail(&self) -> String {
         match self {
