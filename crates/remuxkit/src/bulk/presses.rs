@@ -6,13 +6,22 @@ use remuxkit_core::spec::{TrackFlag, TrackRef};
 
 use super::edits::RowEdit;
 use super::file_edits::FileEdit;
-use super::rows::{Common, TableRow};
+use super::rows::{Common, Member, TableRow};
 use super::{Message, video};
 use crate::files::{FileId, Session};
 
 impl TableRow<'_> {
     fn edit(&self, edit: RowEdit) -> Message {
         Message::Edit(self.key.clone(), edit)
+    }
+
+    /// What the tracks that an edit reaches have in common of what `of`
+    /// tells. A track that is left out keeps what it has, and must not have
+    /// a button do the same over again
+    fn reached<T: PartialEq>(&self, of: impl Fn(&Member<'_>) -> Option<T>) -> Option<Common<T>> {
+        let reached = self.members.iter().filter(|member| !member.left_out);
+
+        Common::of(reached.filter_map(of))
     }
 
     /// Whether the tracks were added to their files, and leave by a `×`
@@ -23,7 +32,8 @@ impl TableRow<'_> {
     /// Keeps the tracks, or excludes them once all are kept. A copy is made
     /// of its encode alone, and leaves by its `×`
     pub fn toggle(&self) -> Option<Message> {
-        let keep = !self.kept().is_some_and(|kept| kept.is(&true));
+        let kept = self.reached(|member| Some(member.shown.kept));
+        let keep = !kept.is_some_and(|kept| kept.is(&true));
 
         (self.key.copy.is_none()).then(|| self.edit(RowEdit::Keep(keep)))
     }
@@ -31,15 +41,21 @@ impl TableRow<'_> {
     /// Gives `flag` to the tracks, or takes it once all have it. Where only
     /// some have it, the others get it
     pub fn toggle_flag(&self, flag: TrackFlag) -> Option<Message> {
-        let flags = self.flags();
-        let (_, state) = flags.iter().find(|(of, _)| *of == flag)?;
+        let set_on = |member: &Member<'_>| {
+            let mut flags = member.shown.flags.iter();
+            flags.find(|(of, _)| *of == flag).map(|(_, set)| *set)
+        };
+        let has_it = self.members.iter().any(|member| set_on(member).is_some());
+        let set = !self.reached(set_on).is_some_and(|set| set.is(&true));
 
-        Some(self.edit(RowEdit::Flag(flag, !state.is(&true))))
+        has_it.then(|| self.edit(RowEdit::Flag(flag, set)))
     }
 
     /// Extracts the tracks, or no longer once all are
     pub fn toggle_extract(&self) -> Option<Message> {
-        let extract = !self.extracted()?.is(&true);
+        self.extracted()?;
+        let extracted = self.reached(|member| member.extracted);
+        let extract = !extracted.is_some_and(|extracted| extracted.is(&true));
 
         Some(self.edit(RowEdit::Extract(extract)))
     }
@@ -78,10 +94,17 @@ impl TableRow<'_> {
     }
 }
 
+/// The tracks of `rows` that an edit of every track of `kind` reaches
+fn of_kind<'a>(rows: &'a [TableRow<'_>], kind: TrackKind) -> impl Iterator<Item = &'a Member<'a>> {
+    let rows = rows.iter().filter(move |row| row.kind() == kind);
+    let members = rows.flat_map(|row| &row.members);
+
+    members.filter(|member| !member.track.is_derived() && !member.left_out)
+}
+
 /// Keeps every track of `kind`, or excludes them all
 pub fn keep_all(rows: &[TableRow<'_>], kind: TrackKind, keep: bool) -> Option<Message> {
-    let mut of_kind = rows.iter().filter(|row| row.kind() == kind);
-    let changes = of_kind.any(|row| !row.kept().is_none_or(|kept| kept.is(&keep)));
+    let changes = of_kind(rows, kind).any(|member| member.shown.kept != keep);
 
     changes.then_some(Message::EditAll(kind, RowEdit::Keep(keep)))
 }
@@ -89,9 +112,7 @@ pub fn keep_all(rows: &[TableRow<'_>], kind: TrackKind, keep: bool) -> Option<Me
 /// Extracts every track of `kind`, or none once all are. The flag says that
 /// it extracts them
 pub fn extract_all(rows: &[TableRow<'_>], kind: TrackKind) -> Option<(bool, Message)> {
-    let own = |row: &&TableRow<'_>| row.kind() == kind && row.key.copy.is_none();
-    let members = rows.iter().filter(own).flat_map(|row| &row.members);
-    let extracted = Common::of(members.filter_map(|member| member.extracted))?;
+    let extracted = Common::of(of_kind(rows, kind).filter_map(|member| member.extracted))?;
     let extract = !extracted.is(&true);
 
     Some((extract, Message::EditAll(kind, RowEdit::Extract(extract))))
@@ -113,4 +134,69 @@ pub fn edit_files(edit: FileEdit, files: &[&Session]) -> Option<Message> {
     let changes = files.iter().any(|file| edit.changes(file));
 
     changes.then_some(Message::EditFiles(edit))
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::probe::Track;
+    use remuxkit_core::testing::{subtitle, video};
+
+    use super::*;
+    use crate::bulk::rows::table_rows;
+    use crate::bulk::table::sessions;
+    use crate::bulk::testing::rail;
+    use crate::files::FileEntry;
+
+    /// Subtitles that can be extracted
+    fn srt(id: u32) -> Track {
+        let mut track = subtitle(id);
+        if let Track::Subtitle(subtitle) = &mut track {
+            subtitle.common.codec_id = Some("S_TEXT/UTF8".to_owned());
+        }
+
+        track
+    }
+
+    #[test]
+    fn a_file_that_is_left_out_has_no_say_in_what_a_button_does() {
+        let mut files = rail(&[vec![video(0), srt(1)], vec![video(0), srt(1)]]);
+        let left_out = TrackRef::input(1);
+        let first = files.iter().next().unwrap().id;
+        let session = files.get_mut(first).and_then(FileEntry::editable).unwrap();
+        session.edit(|_, edits| edits.left_out.push(left_out));
+
+        // every other file has it already, so a press takes it back
+        let selected: Vec<_> = files.iter().map(|file| file.id).collect();
+        let kind = TrackKind::Subtitle;
+        for (edit, back) in [
+            (RowEdit::Extract(true), RowEdit::Extract(false)),
+            (
+                RowEdit::Flag(TrackFlag::Forced, true),
+                RowEdit::Flag(TrackFlag::Forced, false),
+            ),
+            (RowEdit::Keep(false), RowEdit::Keep(true)),
+        ] {
+            let reach = crate::bulk::class_reach(&files, &selected, kind);
+            crate::bulk::make(&mut files, &selected, &reach, &edit);
+            let read: Vec<&FileEntry> = files.iter().collect();
+            let read: Vec<_> = sessions(&read).collect();
+            let rows = table_rows(&read, None).0;
+            let press = match edit {
+                RowEdit::Extract(_) => rows[1].toggle_extract(),
+                RowEdit::Flag(flag, _) => rows[1].toggle_flag(flag),
+                _ => rows[1].toggle(),
+            };
+            assert!(
+                matches!(&press, Some(Message::Edit(_, edit)) if *edit == back),
+                "{press:?}"
+            );
+            if let RowEdit::Keep(_) = edit {
+                assert!(keep_all(&rows, kind, true).is_some());
+                assert!(keep_all(&rows, kind, false).is_none(), "nothing is left");
+            }
+            if let RowEdit::Extract(_) = edit {
+                assert!(matches!(extract_all(&rows, kind), Some((false, _))));
+            }
+        }
+    }
 }
