@@ -65,6 +65,9 @@ impl App {
             return Task::none();
         }
         self.shown = Shown::Selection;
+        // the files compared are others, or were edited alone
+        let selected = self.bulk.files(&self.files);
+        bulk::settle(&mut self.files, &selected);
 
         self.close_page()
     }
@@ -75,6 +78,27 @@ impl App {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
             bulk::Message::Goal(goal) => {
                 self.edit_selection(|context, edits| goal::ask(edits, context, goal));
+                Task::none()
+            }
+            bulk::Message::Edit(row, edit) => {
+                let selected = self.bulk.files(&self.files);
+                if let Some(reach) = bulk::row_reach(&self.files, &selected, &row)
+                    && !reach.by_order
+                {
+                    bulk::make(&mut self.files, &selected, &reach, &edit);
+                }
+                Task::none()
+            }
+            bulk::Message::EditAll(kind, edit) => {
+                let selected = self.bulk.files(&self.files);
+                let reach = bulk::class_reach(&self.files, &selected, kind);
+                bulk::make(&mut self.files, &selected, &reach, &edit);
+                Task::none()
+            }
+            bulk::Message::Answer(files, (about, edit), yes) => {
+                let selected = self.bulk.files(&self.files);
+                let about = (about.as_str(), &edit);
+                bulk::answer(&mut self.files, &selected, &files, about, yes);
                 Task::none()
             }
             bulk::Message::DecodeOn(message) => self.handle(Message::Workbench(message)),

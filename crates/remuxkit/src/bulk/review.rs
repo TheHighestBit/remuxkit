@@ -9,7 +9,7 @@ use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::display::format_size;
 
 use super::summary::summary;
-use super::{Message, outputs};
+use super::{Message, outputs, questions};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
@@ -22,6 +22,8 @@ const APPLY: Id = Id::new("review.apply");
 /// groups
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
+    /// An edit waits in the file for an answer
+    NeedsDecision,
     WillChange,
     CannotRun,
     /// Something is still found out that the file's job depends on
@@ -104,6 +106,7 @@ impl Group {
     /// The group's heading
     fn title(self) -> &'static str {
         match self {
+            Group::NeedsDecision => "NEEDS A DECISION",
             Group::WillChange => "WILL CHANGE",
             Group::CannotRun => "CANNOT RUN",
             Group::Waiting => "WAITING",
@@ -142,6 +145,7 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         (None, Probe::Failed(error)) => (Group::CannotRun, vec![describe(&**error)]),
         (None, Probe::Ready(session)) => match file.standing() {
             Standing::Waiting => (Group::Waiting, Vec::new()),
+            _ if !session.edits().questions.is_empty() => (Group::NeedsDecision, Vec::new()),
             _ if unchanged(session) && !session.edits().remux_unchanged => {
                 (Group::NothingToDo, unmet(session))
             }
@@ -312,10 +316,14 @@ pub fn view<'a>(files: &[&'a FileEntry], rail: &'a Files, focus: &Focus) -> Elem
             true => title,
             false => title.push(space().width(Fill)).extend(actions),
         };
+        let entries: Vec<&FileEntry> = files.iter().map(|placed| placed.file).collect();
         let together = match group {
-            Group::WillChange => {
-                let files: Vec<&FileEntry> = files.iter().map(|placed| placed.file).collect();
-                outputs::view(&files)
+            Group::WillChange => outputs::view(&entries),
+            // each question lists its own files
+            Group::NeedsDecision => {
+                let questions = column(questions::view(&entries, focus)).spacing(14);
+
+                return column![title, questions].spacing(SECTION_GAP).into();
             }
             _ => Vec::new(),
         };

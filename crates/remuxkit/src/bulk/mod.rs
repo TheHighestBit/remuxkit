@@ -1,5 +1,7 @@
+mod edits;
 mod goal;
 mod outputs;
+mod questions;
 mod review;
 mod rows;
 mod summary;
@@ -9,7 +11,8 @@ mod testing;
 
 use iced::widget::{container, row, text};
 use iced::{Center, Fill};
-use remuxkit_core::bulk::DvGoal;
+use remuxkit_core::bulk::{DvGoal, RowKey};
+use remuxkit_core::probe::TrackKind;
 
 use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
@@ -17,6 +20,7 @@ use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
 
+pub use edits::{Question, RowEdit, answer, class_reach, follow, make, row_reach, settle};
 pub use review::{changing, view as review};
 pub use table::reached;
 
@@ -28,6 +32,13 @@ pub enum Message {
     /// What becomes of the Dolby Vision in every file. `None` leaves it as
     /// the files came
     Goal(Option<DvGoal>),
+    /// Make this edit on the tracks of a row
+    Edit(RowKey, RowEdit),
+    /// Make this edit on every track of a kind
+    EditAll(TrackKind, RowEdit),
+    /// The answer to the question that this edit of the row of this name
+    /// left in these files: whether it is made there too
+    Answer(Vec<FileId>, (String, RowEdit), bool),
     /// From the `Decode on` picker, which every job shares
     DecodeOn(workbench::Message),
     /// Queue the job of every file that will change

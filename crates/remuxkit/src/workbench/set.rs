@@ -2,10 +2,12 @@
 //! rows and an edit of many files both end here
 
 use remuxkit_core::languages::tag_for;
-use remuxkit_core::probe::MediaInfo;
+use remuxkit_core::plan::PlanContext;
+use remuxkit_core::probe::{MediaInfo, TrackCommon};
 use remuxkit_core::spec::{Edit, RemuxSpec, TrackFlag, TrackRef, TrackSelection, kept_values};
 
 use super::update::{include, keep_unextracted_derived, source_track};
+use crate::files::Edits;
 
 /// The tracks of a file, kept and excluded
 pub struct Tracks<'a> {
@@ -15,7 +17,16 @@ pub struct Tracks<'a> {
     pub sources: &'a [MediaInfo],
 }
 
-impl Tracks<'_> {
+impl<'a> Tracks<'a> {
+    pub fn of(edits: &'a mut Edits, context: &'a PlanContext) -> Tracks<'a> {
+        Tracks {
+            spec: &mut edits.spec,
+            parked: &mut edits.parked,
+            order: &edits.order,
+            sources: &context.sources,
+        }
+    }
+
     pub fn is_kept(&self, track: TrackRef) -> bool {
         self.spec.tracks.iter().any(|t| t.track_ref() == track)
     }
@@ -36,10 +47,10 @@ impl Tracks<'_> {
     }
 
     /// Whether the output's `track` has `flag`
-    pub fn has_flag(&mut self, track: TrackRef, flag: TrackFlag) -> Option<bool> {
+    pub fn has_flag(&self, track: TrackRef, flag: TrackFlag) -> Option<bool> {
         let kept = kept_values(track, source_track(self.sources, track)?);
 
-        Some(self.selection(track)?.flag(flag).unwrap_or(flag.of(&kept)))
+        Some(self.get(track)?.flag(flag).unwrap_or(flag.of(&kept)))
     }
 
     /// Sets `flag` of `track`, or clears it. The default flag leaves the
@@ -53,12 +64,34 @@ impl Tracks<'_> {
         }
     }
 
+    /// The language tag of the output's `track`, `und` for none
+    pub fn language(&self, track: TrackRef) -> Option<String> {
+        let source = source_track(self.sources, track)?;
+        let own = own_language(source).unwrap_or("und");
+
+        Some(
+            (self.get(track)?.language.as_deref())
+                .unwrap_or(own)
+                .to_owned(),
+        )
+    }
+
+    /// The name of the output's `track`, empty for none
+    pub fn name(&self, track: TrackRef) -> Option<String> {
+        let own = kept_values(track, source_track(self.sources, track)?);
+
+        Some(match &self.get(track)?.name {
+            Edit::Keep => own.title.clone().unwrap_or_default(),
+            Edit::Clear => String::new(),
+            Edit::Set(name) => name.clone(),
+        })
+    }
+
     pub fn set_language(&mut self, track: TrackRef, tag: String) {
         let Some(source) = source_track(self.sources, track) else {
             return;
         };
-        let own = (source.language_ietf.as_deref()).or(source.language.as_deref().map(tag_for));
-        let edited = (own != Some(tag.as_str())).then_some(tag);
+        let edited = (own_language(source) != Some(tag.as_str())).then_some(tag);
 
         if let Some(selection) = self.selection(track) {
             selection.language = edited;
@@ -77,11 +110,24 @@ impl Tracks<'_> {
         }
     }
 
+    fn get(&self, track: TrackRef) -> Option<&TrackSelection> {
+        let mut tracks = self.spec.tracks.iter().chain(self.parked.iter());
+
+        tracks.find(|t| t.track_ref() == track)
+    }
+
     fn selection(&mut self, track: TrackRef) -> Option<&mut TrackSelection> {
         let tracks = self.spec.tracks.iter_mut().chain(self.parked.iter_mut());
 
         tracks.into_iter().find(|t| t.track_ref() == track)
     }
+}
+
+/// The language tag of `track` in its file
+fn own_language(track: &TrackCommon) -> Option<&str> {
+    let tag = track.language.as_deref().map(tag_for);
+
+    track.language_ietf.as_deref().or(tag)
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -97,11 +143,9 @@ pub(super) fn edited_text(new: String, source: Option<&str>) -> Edit<String> {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::plan::PlanContext;
     use remuxkit_core::testing::{audio, matroska_info, plan_context};
 
     use super::*;
-    use crate::files::Edits;
 
     const FIRST: TrackRef = TrackRef::input(0);
     const SECOND: TrackRef = TrackRef::input(1);
@@ -114,19 +158,10 @@ mod tests {
         (Edits::new(spec), plan_context(&probe))
     }
 
-    fn tracks<'a>(edits: &'a mut Edits, context: &'a PlanContext) -> Tracks<'a> {
-        Tracks {
-            spec: &mut edits.spec,
-            parked: &mut edits.parked,
-            order: &edits.order,
-            sources: &context.sources,
-        }
-    }
-
     #[test]
     fn what_is_set_twice_is_as_if_set_once() {
         let (mut edits, context) = file();
-        let mut file = tracks(&mut edits, &context);
+        let mut file = Tracks::of(&mut edits, &context);
         for _ in 0..2 {
             file.keep(FIRST, false);
             file.set_flag(SECOND, TrackFlag::Commentary, true);
@@ -145,7 +180,7 @@ mod tests {
     #[test]
     fn an_excluded_track_is_edited_too_and_comes_back_with_its_edits() {
         let (mut edits, context) = file();
-        let mut file = tracks(&mut edits, &context);
+        let mut file = Tracks::of(&mut edits, &context);
         file.keep(FIRST, false);
         file.set_language(FIRST, "ja".to_owned());
         file.set_name(FIRST, "Stereo".to_owned());
@@ -164,7 +199,7 @@ mod tests {
     #[test]
     fn the_default_is_one_track_of_its_kind() {
         let (mut edits, context) = file();
-        let mut file = tracks(&mut edits, &context);
+        let mut file = Tracks::of(&mut edits, &context);
         file.set_flag(SECOND, TrackFlag::Default, true);
 
         assert_eq!(file.has_flag(FIRST, TrackFlag::Default), Some(false));

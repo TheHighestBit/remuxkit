@@ -1,0 +1,547 @@
+//! The edits of the table's rows, and the questions they leave in the files
+//! that they do not fit
+
+use remuxkit_core::bulk::{BulkFile, Loss, RowKey, losses, rows};
+use remuxkit_core::plan::PlanContext;
+use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::{TrackFlag, TrackRef};
+
+use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
+use crate::workbench::set::Tracks;
+
+/// What an edit of a row sets on its track in every file
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowEdit {
+    /// Kept, or excluded
+    Keep(bool),
+    Flag(TrackFlag, bool),
+    /// The tag
+    Language(String),
+    /// Empty for no name
+    Name(String),
+}
+
+impl RowEdit {
+    fn make(&self, tracks: &mut Tracks<'_>, track: TrackRef) {
+        match self {
+            RowEdit::Keep(keep) => tracks.keep(track, *keep),
+            RowEdit::Flag(flag, set) => tracks.set_flag(track, *flag, *set),
+            RowEdit::Language(tag) => tracks.set_language(track, tag.clone()),
+            RowEdit::Name(name) => tracks.set_name(track, name.clone()),
+        }
+    }
+
+    /// What `track` has now of what the edit sets
+    fn now(&self, tracks: &Tracks<'_>, track: TrackRef) -> Option<RowEdit> {
+        Some(match self {
+            RowEdit::Keep(_) => RowEdit::Keep(tracks.is_kept(track)),
+            RowEdit::Flag(flag, _) => RowEdit::Flag(*flag, tracks.has_flag(track, *flag)?),
+            RowEdit::Language(_) => RowEdit::Language(tracks.language(track)?),
+            RowEdit::Name(_) => RowEdit::Name(tracks.name(track)?),
+        })
+    }
+
+    /// Whether `other` sets the same thing of a track, to whatever value
+    fn sets_the_same(&self, other: &RowEdit) -> bool {
+        match (self, other) {
+            (RowEdit::Flag(flag, _), RowEdit::Flag(other, _)) => flag == other,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+/// An edit of many files that waits in one of them for an answer. The rest
+/// of the file's edits do not wait
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// The row that was edited, as in `PGS en`
+    pub about: String,
+    pub edit: RowEdit,
+    /// The tracks of the file that the edit would reach
+    pub tracks: Vec<TrackRef>,
+    pub why: Why,
+    /// What the tracks had when the edit was made. The question ends when
+    /// the file itself is edited there
+    was: Vec<Option<RowEdit>>,
+}
+
+/// Why an edit is not made without an answer
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// Nothing tells which of the tracks is that of the other files
+    Alike,
+    /// The file would lose this, and another file keeps it
+    Loses(Vec<Loss>),
+}
+
+/// The tracks that an edit is about
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reach {
+    /// What the tracks are together, as in `PGS en`
+    pub about: String,
+    pub tracks: Vec<(FileId, Vec<TrackRef>)>,
+    /// The files where nothing tells which track is meant, with those that
+    /// may be
+    pub unclear: Vec<(FileId, Vec<TrackRef>)>,
+    /// Whether only their order matches the tracks of the files
+    pub by_order: bool,
+}
+
+/// The files of `selected` that edits reach, as the table compares them
+fn compared<'a>(files: &'a Files, selected: &[FileId]) -> Vec<(FileId, &'a Session)> {
+    let read = selected.iter().filter_map(|&id| {
+        let file = files.get(id)?;
+        match &file.probe {
+            Probe::Ready(session) if file.job.is_none() => Some((id, &**session)),
+            _ => None,
+        }
+    });
+
+    read.collect()
+}
+
+fn bulk_files<'a>(read: &[(FileId, &'a Session)]) -> Vec<BulkFile<'a>> {
+    let file = |(_, session): &(FileId, &'a Session)| BulkFile {
+        context: session.context(),
+        spec: &session.edits().spec,
+        order: &session.edits().order,
+    };
+
+    read.iter().map(file).collect()
+}
+
+/// The tracks on the row `key` of `selected`. `None` when there is no such
+/// row any more
+pub fn row_reach(files: &Files, selected: &[FileId], key: &RowKey) -> Option<Reach> {
+    let read = compared(files, selected);
+    let row = (rows(&bulk_files(&read)).into_iter()).find(|row| row.key == *key)?;
+    let mut about = key.clone();
+    about.twin.nth = None;
+
+    Some(Reach {
+        about: about.to_string(),
+        by_order: row.by_order(),
+        tracks: (row.members.iter())
+            .map(|(place, track)| (read[*place].0, vec![*track]))
+            .collect(),
+        unclear: (row.unclear.into_iter())
+            .map(|(place, tracks)| (read[place].0, tracks))
+            .collect(),
+    })
+}
+
+/// Every track of `kind` in `selected`. No file is unclear, since the edit
+/// is of all its tracks. A derived track goes with the track it is made from
+pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach {
+    let tracks = |session: &Session| -> Vec<TrackRef> {
+        let edits = session.edits();
+        let all = edits.spec.tracks.iter().chain(&edits.parked);
+        let of_kind = all.filter(|track| track.kind == kind && !track.track_ref().is_derived());
+
+        of_kind.map(|track| track.track_ref()).collect()
+    };
+
+    Reach {
+        about: format!("every {kind} track"),
+        by_order: false,
+        tracks: (compared(files, selected).into_iter())
+            .map(|(file, session)| (file, tracks(session)))
+            .filter(|(_, tracks)| !tracks.is_empty())
+            .collect(),
+        unclear: Vec::new(),
+    }
+}
+
+/// Makes `edit` on the tracks of `reach`, and leaves a question in each file
+/// it does not fit. An exclusion is a question everywhere at first, and
+/// [`settle`] makes it where it takes nothing that other files keep
+pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdit) {
+    let excludes = *edit == RowEdit::Keep(false);
+    let clear = reach
+        .tracks
+        .iter()
+        .map(|(file, tracks)| (file, tracks, !excludes, Why::Loses(Vec::new())));
+    let unclear = reach
+        .unclear
+        .iter()
+        .map(|(file, tracks)| (file, tracks, false, Why::Alike));
+    for (file, refs, at_once, why) in clear.chain(unclear) {
+        let Some(session) = files.get_mut(*file).and_then(FileEntry::editable) else {
+            continue;
+        };
+        session.edit(|context, edits| {
+            // a later edit of the same thing takes the place of a question
+            edits.questions.retain(|question| {
+                !question.edit.sets_the_same(edit)
+                    || !question.tracks.iter().any(|track| refs.contains(track))
+            });
+            let mut tracks = Tracks::of(edits, context);
+            if at_once {
+                refs.iter().for_each(|track| edit.make(&mut tracks, *track));
+                return;
+            }
+
+            let was: Vec<_> = refs.iter().map(|track| edit.now(&tracks, *track)).collect();
+            if was.iter().all(|now| now.as_ref() == Some(edit)) {
+                return;
+            }
+            edits.questions.push(Question {
+                about: reach.about.clone(),
+                edit: edit.clone(),
+                tracks: refs.clone(),
+                why,
+                was,
+            });
+        });
+    }
+
+    settle(files, selected);
+}
+
+/// Compares the exclusions that wait in `selected` again. One that takes
+/// nothing its file alone would lose is made. So the questions of German
+/// audio on two rows end once both are excluded
+pub fn settle(files: &mut Files, selected: &[FileId]) {
+    for (file, stand) in what_stands(files, selected) {
+        let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
+            continue;
+        };
+        let before = &session.edits().questions;
+        let after: Vec<&Question> = stand
+            .iter()
+            .filter_map(|(q, stands)| stands.then_some(q))
+            .collect();
+        if before.iter().eq(after) {
+            continue;
+        }
+
+        session.edit(|context, edits| {
+            edits.questions.clear();
+            for (question, stands) in stand {
+                if stands {
+                    edits.questions.push(question);
+                } else {
+                    question.make(edits, context);
+                }
+            }
+        });
+    }
+}
+
+/// The questions of each file that has one, each with what the file loses
+/// now, and with whether it stands
+fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question, bool)>)> {
+    let read = compared(files, selected);
+    let compared = bulk_files(&read);
+    let is_loss = |question: &&Question| matches!(question.why, Why::Loses(_));
+    // a file that is asked which of its tracks to exclude does not count as
+    // one that keeps them
+    let waiting = |place: usize| {
+        let questions = read[place].1.edits().questions.iter();
+        let questions = questions.filter(|question| question.edit == RowEdit::Keep(false));
+        questions.flat_map(move |question| question.tracks.iter().map(move |track| (place, *track)))
+    };
+    let all: Vec<(usize, TrackRef)> = (0..read.len()).flat_map(waiting).collect();
+    if all.is_empty() {
+        return Vec::new();
+    }
+
+    let of_all = losses(&compared, &all);
+    let mut found = Vec::new();
+    for (place, (file, session)) in read.iter().enumerate() {
+        let questions = &session.edits().questions;
+        if questions.is_empty() {
+            continue;
+        }
+
+        let lost = of_all.iter().find(|losses| losses.file == place);
+        let several = questions.iter().filter(is_loss).count() > 1;
+        // the exclusions of the other files, and those made in this one
+        let mut gone: Vec<(usize, TrackRef)> = Vec::new();
+        if several && lost.is_some() {
+            gone.extend(all.iter().filter(|(of, _)| *of != place));
+        }
+        let mut stand = Vec::new();
+        for question in questions {
+            let mut question = question.clone();
+            if question.why == Why::Alike {
+                stand.push((question, true));
+                continue;
+            }
+            // of several, each is asked about for what it takes itself
+            let loses: Vec<Loss> = match lost {
+                None => Vec::new(),
+                Some(lost) if !several => lost.lost.clone(),
+                Some(_) => {
+                    let own = question.tracks.iter().map(|track| (place, *track));
+                    let with_own: Vec<_> = gone.iter().copied().chain(own).collect();
+                    let mut of_own = losses(&compared, &with_own).into_iter();
+                    match of_own.find(|losses| losses.file == place) {
+                        Some(losses) => losses.lost,
+                        None => {
+                            gone = with_own;
+                            Vec::new()
+                        }
+                    }
+                }
+            };
+            let stands = !loses.is_empty();
+            question.why = Why::Loses(loses);
+            stand.push((question, stands));
+        }
+        found.push((*file, stand));
+    }
+
+    found
+}
+
+/// Answers the question about `edit` on `about` in each file of `of`: the
+/// edit is made there too, or it is not
+pub fn answer(
+    files: &mut Files,
+    selected: &[FileId],
+    of: &[FileId],
+    (about, edit): (&str, &RowEdit),
+    yes: bool,
+) {
+    for &file in of {
+        let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
+            continue;
+        };
+        session.edit(|context, edits| {
+            let is_it = |question: &mut Question| question.about == about && question.edit == *edit;
+            let answered: Vec<Question> = edits.questions.extract_if(.., is_it).collect();
+            for question in answered.into_iter().filter(|_| yes) {
+                question.make(edits, context);
+            }
+        });
+    }
+
+    settle(files, selected);
+}
+
+impl Question {
+    /// Makes the edit it is about
+    fn make(&self, edits: &mut Edits, context: &PlanContext) {
+        let mut tracks = Tracks::of(edits, context);
+        for track in &self.tracks {
+            self.edit.make(&mut tracks, *track);
+        }
+    }
+}
+
+/// Ends each question whose tracks were edited in the file itself. Every
+/// edit of a file ends here (`Session::refresh`)
+pub fn follow(edits: &mut Edits, context: &PlanContext) {
+    if edits.questions.is_empty() {
+        return;
+    }
+
+    let mut questions = std::mem::take(&mut edits.questions);
+    let tracks = Tracks::of(edits, context);
+    questions.retain(|question| {
+        let now = question
+            .tracks
+            .iter()
+            .map(|track| question.edit.now(&tracks, *track));
+        now.eq(question.was.iter().cloned())
+    });
+    edits.questions = questions;
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::probe::Track;
+    use remuxkit_core::testing::{audio, subtitle, video};
+
+    use super::*;
+    use crate::bulk::testing::rail;
+
+    /// An audio track of `codec`, in `language`
+    fn sound(id: u32, codec: &str, language: &str) -> Track {
+        let mut track = audio(id);
+        if let Track::Audio(audio) = &mut track {
+            audio.common.codec = codec.to_owned();
+            audio.common.language = Some(language.to_owned());
+            audio.common.title = None;
+        }
+        track
+    }
+
+    fn ids(files: &Files) -> Vec<FileId> {
+        files.iter().map(|file| file.id).collect()
+    }
+
+    /// Does `edit` to the row that the track `track` of the first file is on
+    fn press(files: &mut Files, track: (usize, u64), edit: &RowEdit) {
+        let selected = ids(files);
+        let of = (selected[track.0], TrackRef::input(track.1));
+        let read = compared(files, &selected);
+        let rows = rows(&bulk_files(&read));
+        let holds = |members: &[(usize, TrackRef)]| {
+            members
+                .iter()
+                .any(|(place, track)| (read[*place].0, *track) == of)
+        };
+        let row = rows.iter().find(|row| holds(&row.members)).expect("a row");
+        let reach = row_reach(files, &selected, &row.key).expect("the row");
+        make(files, &selected, &reach, edit);
+    }
+
+    /// The tracks each file keeps
+    fn kept(files: &Files) -> Vec<Vec<u64>> {
+        let kept = |file: &FileEntry| match &file.probe {
+            Probe::Ready(session) => {
+                let tracks = session.edits().spec.tracks.iter();
+                tracks.map(|track| track.track_ref().id).collect()
+            }
+            _ => Vec::new(),
+        };
+
+        files.iter().map(kept).collect()
+    }
+
+    fn questions(files: &Files) -> Vec<usize> {
+        let count = |file: &FileEntry| match &file.probe {
+            Probe::Ready(session) => session.edits().questions.len(),
+            _ => 0,
+        };
+
+        files.iter().map(count).collect()
+    }
+
+    fn answer_all(files: &mut Files, about: &str, edit: &RowEdit, yes: bool) {
+        let selected = ids(files);
+        answer(files, &selected, &selected, (about, edit), yes);
+    }
+
+    const EXCLUDE: RowEdit = RowEdit::Keep(false);
+
+    #[test]
+    fn a_press_reaches_the_track_of_each_file_whatever_its_number() {
+        let mut files = rail(&[
+            vec![video(0), sound(1, "ac3", "en"), sound(2, "truehd", "en")],
+            vec![video(0), sound(1, "truehd", "en"), sound(2, "ac3", "en")],
+        ]);
+        press(&mut files, (0, 1), &EXCLUDE);
+        assert_eq!(kept(&files), [[0, 2], [0, 1]]);
+        // a press says what it sets, so again changes nothing
+        press(&mut files, (0, 1), &EXCLUDE);
+        assert_eq!(kept(&files), [[0, 2], [0, 1]]);
+        assert_eq!(questions(&files), [0, 0]);
+    }
+
+    /// Three files have one such track, and the fourth has two alike
+    fn with_an_unclear_file() -> Files {
+        let one = vec![video(0), sound(1, "ac3", "en"), subtitle(2)];
+        let two = vec![video(0), sound(1, "ac3", "en"), subtitle(2), subtitle(3)];
+        rail(&[one.clone(), one.clone(), one, two])
+    }
+
+    #[test]
+    fn a_file_whose_tracks_are_alike_is_left_as_it_is_until_it_is_answered() {
+        for (yes, left) in [(true, vec![0, 1]), (false, vec![0, 1, 2, 3])] {
+            let mut files = with_an_unclear_file();
+            press(&mut files, (0, 2), &EXCLUDE);
+            assert_eq!(kept(&files)[..3], [[0, 1], [0, 1], [0, 1]]);
+            assert_eq!(kept(&files)[3], [0, 1, 2, 3]);
+            assert_eq!(questions(&files), [0, 0, 0, 1]);
+
+            let about = match &files.iter().last().unwrap().probe {
+                Probe::Ready(session) => session.edits().questions[0].about.clone(),
+                _ => unreachable!("a read file"),
+            };
+            answer_all(&mut files, &about, &EXCLUDE, yes);
+            assert_eq!(kept(&files)[3], left);
+            assert_eq!(questions(&files), [0; 4]);
+        }
+    }
+
+    #[test]
+    fn a_later_press_of_the_same_kind_takes_the_place_of_a_question() {
+        let mut files = with_an_unclear_file();
+        press(&mut files, (0, 2), &EXCLUDE);
+        let forced = RowEdit::Flag(TrackFlag::Forced, true);
+        press(&mut files, (0, 2), &forced);
+        assert_eq!(
+            questions(&files),
+            [0, 0, 0, 2],
+            "another kind asks beside it"
+        );
+
+        press(&mut files, (0, 2), &RowEdit::Keep(true));
+        assert_eq!(questions(&files), [0, 0, 0, 1], "all are kept, as asked");
+        assert_eq!(kept(&files)[0], [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_edit_in_the_file_itself_ends_the_question_it_is_about() {
+        let mut files = with_an_unclear_file();
+        press(&mut files, (0, 2), &EXCLUDE);
+        let edit = |files: &mut Files, edit: RowEdit, track| {
+            let session = files.iter_mut().last().unwrap().editable().unwrap();
+            session.edit(|context, edits| {
+                edit.make(&mut Tracks::of(edits, context), TrackRef::input(track));
+            });
+        };
+        edit(&mut files, RowEdit::Language("ja".to_owned()), 3);
+        edit(&mut files, EXCLUDE, 1);
+        assert_eq!(questions(&files)[3], 1, "neither is what it asks about");
+        edit(&mut files, EXCLUDE, 3);
+        assert_eq!(questions(&files)[3], 0);
+        assert_eq!(kept(&files)[3], [0, 2]);
+    }
+
+    #[test]
+    fn a_file_that_would_lose_its_last_main_audio_asks() {
+        let both = vec![video(0), sound(1, "ac3", "en"), sound(2, "truehd", "en")];
+        let mut files = rail(&[both.clone(), both, vec![video(0), sound(1, "ac3", "en")]]);
+        press(&mut files, (0, 1), &EXCLUDE);
+
+        assert_eq!(kept(&files), [vec![0, 2], vec![0, 2], vec![0, 1]]);
+        assert_eq!(questions(&files), [0, 0, 1]);
+    }
+
+    /// Both rows of the German audio go. The first press asks, since other
+    /// files still have it, and the second answers by itself
+    #[test]
+    fn a_question_ends_once_no_other_file_keeps_what_its_file_would_lose() {
+        let with = |codec| vec![video(0), sound(1, "ac3", "en"), sound(2, codec, "de")];
+        let mut files = rail(&[with("ac3"), with("dts"), with("ac3"), with("dts")]);
+        press(&mut files, (0, 2), &EXCLUDE);
+        assert_eq!(questions(&files), [1, 0, 1, 0]);
+        assert_eq!(kept(&files), vec![vec![0, 1, 2]; 4]);
+
+        press(&mut files, (1, 2), &EXCLUDE);
+        assert_eq!(questions(&files), [0; 4]);
+        assert_eq!(kept(&files), vec![vec![0, 1]; 4]);
+    }
+
+    #[test]
+    fn a_loss_holds_back_no_other_exclusion_of_its_file() {
+        let both = vec![
+            video(0),
+            sound(1, "ac3", "en"),
+            sound(2, "truehd", "en"),
+            subtitle(3),
+        ];
+        let one = vec![video(0), sound(1, "ac3", "en"), subtitle(3)];
+        let mut files = rail(&[both.clone(), both, one]);
+        press(&mut files, (0, 1), &EXCLUDE);
+        press(&mut files, (0, 3), &EXCLUDE);
+
+        assert_eq!(questions(&files), [0, 0, 1]);
+        assert_eq!(kept(&files), [vec![0, 2], vec![0, 2], vec![0, 1]]);
+    }
+
+    #[test]
+    fn to_exclude_every_track_of_a_kind_asks_nothing() {
+        let mut files = with_an_unclear_file();
+        let selected = ids(&files);
+        let reach = class_reach(&files, &selected, TrackKind::Subtitle);
+        make(&mut files, &selected, &reach, &EXCLUDE);
+
+        assert_eq!(kept(&files), vec![vec![0, 1]; 4]);
+        assert_eq!(questions(&files), [0; 4]);
+    }
+}

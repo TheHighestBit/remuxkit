@@ -17,6 +17,7 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::Tools;
 
+use crate::bulk::{self, Question};
 use crate::workbench::goal::{self, Asked};
 
 /// The containers of video that a reader of the muxer takes. A folder
@@ -453,6 +454,7 @@ impl Session {
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
+        bulk::follow(&mut self.edits, &self.context);
         goal::follow(&mut self.edits, &self.context);
         self.edits.sync_destination_and_dolby_vision(&self.context);
         self.edits.drop_stale_typed_lines();
@@ -654,6 +656,8 @@ pub struct Edits {
     /// The Dolby Vision that a bulk edit asked for. An edit of the file's own
     /// Dolby Vision ends it
     pub asked: Option<Asked>,
+    /// The edits of many files that this one takes only with an answer
+    pub questions: Vec<Question>,
 }
 
 impl Edits {
@@ -677,6 +681,7 @@ impl Edits {
             last_sets: Vec::new(),
             remux_unchanged: false,
             asked: None,
+            questions: Vec::new(),
         }
     }
 

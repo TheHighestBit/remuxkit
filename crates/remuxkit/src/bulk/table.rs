@@ -1,9 +1,10 @@
-use iced::widget::{column, container, responsive, row, scrollable, text};
+use iced::widget::{button, column, container, responsive, row, scrollable, text};
 use iced::{Center, Fill, Padding, Right, padding};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackFlag;
 
 use super::Message;
+use super::edits::RowEdit;
 use super::goal::{made_dolby_vision, video_heading};
 use super::rows::{Common, TableRow, table_rows};
 use crate::files::{FileEntry, FileId, Probe, Session};
@@ -51,7 +52,18 @@ pub fn view<'a>(
         ];
         let others = others.map(|(kind, name)| {
             let heading = widgets::hairline(|t| t.border_subtle);
-            let heading = column![section_heading(kind, name), heading];
+            let of_kind_kept = |keep| {
+                let mut of_kind = rows.iter().filter(|row| row.kind() == kind);
+                of_kind.any(|row| !row.kept().is_none_or(|kept| kept.is(&keep)))
+            };
+            let buttons = [(true, "Keep all"), (false, "Exclude all")].map(|(keep, words)| {
+                let press = Message::EditAll(kind, RowEdit::Keep(keep));
+                widgets::small_button(words)
+                    .on_press_maybe(of_kind_kept(keep).then_some(press))
+                    .style(theme::button::secondary)
+                    .into()
+            });
+            let heading = column![section_heading(kind, name, buttons), heading];
             column![heading].extend(of_kind(kind)).into()
         });
 
@@ -81,17 +93,26 @@ const COUNT: f32 = 84.0;
 const RESULT: f32 = 190.0;
 const GAP: f32 = 10.0;
 
-fn section_heading<'a>(kind: TrackKind, name: &'static str) -> Element<'a, Message> {
+fn section_heading<'a>(
+    kind: TrackKind,
+    name: &'static str,
+    buttons: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
     let title = text(name)
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
         .style(theme::text::section(Section::Tracks(Some(kind))));
 
-    container(title)
+    let line = row![title.width(Fill)]
+        .extend(buttons)
+        .spacing(6)
+        .align_y(Center);
+
+    container(line)
         .width(Fill)
         .height(HEADING)
         .align_y(Center)
-        .padding([0.0, TITLE_PADDING[1]])
+        .padding(padding::left(ROW_PADDING.left).right(ROW_PADDING.right))
         .style(theme::container::group_row(false))
         .into()
 }
@@ -189,10 +210,14 @@ fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Me
         line = line.push(widgets::tipped(result.into(), tip));
     }
 
-    let line = container(line)
+    // a copy is made of its encode alone, and leaves by its ×
+    let toggles = row.key.copy.is_none();
+    let keep = !kept.is_some_and(|kept| kept.is(&true));
+    let line = button(line)
+        .on_press_maybe(toggles.then(|| Message::Edit(row.key.clone(), RowEdit::Keep(keep))))
         .width(Fill)
         .padding(ROW_PADDING)
-        .style(theme::container::table_row(false, false));
+        .style(theme::button::track_row(!off, row.key.added, false, false));
 
     let warnings = row.warnings().into_iter().map(|(line, files)| {
         let line = match files[..] {
