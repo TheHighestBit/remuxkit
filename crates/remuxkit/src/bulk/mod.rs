@@ -10,6 +10,7 @@ use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
+use crate::workbench::{self, DecodeOnFacts};
 
 pub use review::{changing, view as review};
 pub use table::reached;
@@ -22,6 +23,8 @@ pub enum Message {
     /// What becomes of the Dolby Vision in every file. `None` leaves it as
     /// the files came
     Goal(Option<DvGoal>),
+    /// From the `Decode on` picker, which every job shares
+    DecodeOn(workbench::Message),
     /// Queue the job of every file that will change
     Apply,
     /// Have these files remuxed, or not, although nothing in them changes
@@ -113,7 +116,11 @@ fn read_count(files: &[&FileEntry]) -> usize {
 
 /// The workbench while `files` are selected. It waits until each of them
 /// was read, since an edit made before that would miss the others
-pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
+pub fn view<'a>(
+    files: &[&'a FileEntry],
+    decode_on: DecodeOnFacts<'_>,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let read = read_count(files);
     if read < files.len() {
         let line = format!("Reading {read} of {}", files.len());
@@ -127,7 +134,7 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
         return container(reading).center(Fill).into();
     }
 
-    table::view(files, focus)
+    table::view(files, decode_on, focus)
 }
 
 #[cfg(test)]

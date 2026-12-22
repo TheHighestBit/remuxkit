@@ -77,6 +77,7 @@ impl App {
                 self.edit_selection(|context, edits| goal::ask(edits, context, goal));
                 Task::none()
             }
+            bulk::Message::DecodeOn(message) => self.handle(Message::Workbench(message)),
             bulk::Message::Apply => self.apply_to_selection(),
             bulk::Message::RemuxUnchanged(files, set) => {
                 for file in files {

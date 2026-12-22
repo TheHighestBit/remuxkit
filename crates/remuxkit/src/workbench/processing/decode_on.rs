@@ -45,7 +45,7 @@ impl std::fmt::Display for DecodeOnChoice {
 /// tooltip. A GPU whose decode is refused is in the list, greyed out, with
 /// the reason beside it. So is the platform's own decoder where the CPU
 /// decodes a codec in its place. The keys reach it in `area`
-pub(super) fn decode_on_picker<'a>(
+pub fn decode_on_picker<'a>(
     focus: &Focus,
     area: Area,
     facts: DecodeOnFacts<'_>,

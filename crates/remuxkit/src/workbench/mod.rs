@@ -44,7 +44,7 @@ pub(crate) use processing::encode_on_label;
 use processing::{AudioEdit, Pane, SyncField};
 pub use processing::{
     BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, PickFacts,
-    VideoEdit, processing,
+    VideoEdit, decode_on_picker, peak_hint, processing,
 };
 pub(crate) use processing::{LineField, ShownLine, line_field, line_view, saved_picker};
 use skeleton::skeleton;

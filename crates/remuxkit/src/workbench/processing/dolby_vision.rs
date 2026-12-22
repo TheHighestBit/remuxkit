@@ -88,7 +88,7 @@ impl RpuSourceChoice {
 }
 
 /// The hint of the Peak source picker's choice `peak`
-fn peak_hint(peak: &PeakSource) -> &'static str {
+pub fn peak_hint(peak: &PeakSource) -> &'static str {
     match peak {
         PeakSource::Histogram => "Brightest value of the HDR10+ histogram",
         PeakSource::Histogram99 => {
