@@ -10,8 +10,8 @@ use remuxkit_core::error::Error;
 use remuxkit_core::ops::{ParameterTrial, TriedTrack};
 use remuxkit_core::probe::{BitstreamInfo, HdrFormat, Track};
 use remuxkit_core::spec::{
-    ActiveArea, DolbyVision, EncoderSettings, FelUse, Hdr10Plus, Intents, PictureCrop, RemuxSpec,
-    ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
+    ActiveArea, DolbyVision, EncoderSettings, ExtractRef, FelUse, Hdr10Plus, Intents, PictureCrop,
+    RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
 };
 use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
@@ -489,8 +489,7 @@ fn a_bake_is_for_the_tracks_with_a_fel() {
     assert_eq!(fel, [Some(FelUse::BaseLayer), None]);
 }
 
-#[test]
-fn hdr10plus_is_dropped_where_it_is_and_measured_where_it_is_missing() {
+fn with_hdr10plus() -> Track {
     let mut with = hdr10(0);
     if let Track::Video(video) = &mut with {
         video.hdr = HdrFormat::Hdr10Plus;
@@ -499,13 +498,25 @@ fn hdr10plus_is_dropped_where_it_is_and_measured_where_it_is_missing() {
             ..BitstreamInfo::default()
         });
     }
+
+    with
+}
+
+/// A track that HDR10+ can be measured of
+fn measurable() -> Track {
     let mut measurable = hdr10(0);
     if let Track::Video(video) = &mut measurable {
         video.pix_fmt = Some("yuv420p10le".to_owned());
         video.color.matrix = Some("bt2020nc".to_owned());
         (video.width, video.height) = (3840, 2160);
     }
-    let (mut app, ids) = season(&[vec![with], vec![measurable], vec![video(0)]]);
+
+    measurable
+}
+
+#[test]
+fn hdr10plus_is_dropped_where_it_is_and_measured_where_it_is_missing() {
+    let (mut app, ids) = season(&[vec![with_hdr10plus()], vec![measurable()], vec![video(0)]]);
     let sets = |app: &App| {
         [0, 1, 2].map(|at| {
             let spec = &session(app, ids[at]).edits().spec;
@@ -558,6 +569,39 @@ fn the_metadata_is_extracted_where_the_output_has_it() {
 
     press(&mut app);
     assert!(will_change(&app).is_empty());
+}
+
+#[test]
+fn hdr10plus_that_is_measured_is_extracted_too() {
+    let (mut app, ids) = season(&[vec![with_hdr10plus()], vec![measurable()], vec![video(0)]]);
+    let press = |app: &mut App| {
+        send(app, bulk::Message::VideoProcessing);
+        let any = TrackRef::input(0);
+        in_pane(app, workbench::Message::ExtractHdr10Plus(any));
+    };
+    let extracts = |app: &App| {
+        [0, 1, 2].map(|at| {
+            let extracts = &session(app, ids[at]).edits().spec.extracts;
+            extracts.iter().map(|of| of.subject()).collect::<Vec<_>>()
+        })
+    };
+    let own = || vec![ExtractRef::Hdr10Plus(TrackRef::input(0))];
+
+    press(&mut app);
+    assert_eq!(extracts(&app), [own(), vec![], vec![]]);
+    edit_videos(&mut app, VideoEdit::MeasureMissingHdr10Plus(true));
+    press(&mut app);
+    assert_eq!(extracts(&app), [own(), own(), vec![]]);
+    assert_eq!(will_change(&app), ids[..2]);
+
+    // without it there is nothing to extract, which holds the file back
+    // rather than write nothing
+    edit_videos(&mut app, VideoEdit::MeasureMissingHdr10Plus(false));
+    assert_eq!(will_change(&app), ids[..1]);
+    assert_eq!(session(&app, ids[1]).plan().errors.len(), 1);
+    press(&mut app);
+    assert!(will_change(&app).is_empty());
+    assert!(session(&app, ids[1]).plan().errors.is_empty());
 }
 
 #[test]
