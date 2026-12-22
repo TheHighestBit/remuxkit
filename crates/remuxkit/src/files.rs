@@ -945,7 +945,52 @@ fn elide(name: &str, max: usize) -> String {
         .collect()
 }
 
+/// How a file stands with Apply
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// Its job can be queued
+    Ready,
+    /// A job holds the file already
+    Held,
+    /// The file was not read, or its probe failed
+    Unread,
+    /// A picked file is read, a crop is detected, or an encoder tries its
+    /// line of parameters. The job has to wait for the result
+    Waiting,
+    /// A job of these edits cannot run, for these reasons
+    Refused(Vec<String>),
+}
+
 impl FileEntry {
+    /// How the file stands with Apply. Every Apply asks here, and so does
+    /// everything that counts what an Apply would queue
+    pub fn standing(&self) -> Standing {
+        if self.held_by_job() {
+            return Standing::Held;
+        }
+        let Probe::Ready(session) = &self.probe else {
+            return Standing::Unread;
+        };
+        if self.waits() {
+            return Standing::Waiting;
+        }
+
+        let errors = session.plan().errors.iter().map(SpecError::to_string);
+        let reasons: Vec<String> = errors.chain(self.line_refusals()).collect();
+
+        match reasons.is_empty() {
+            true => Standing::Ready,
+            false => Standing::Refused(reasons),
+        }
+    }
+
+    /// Whether something is still found out that the file's job depends on
+    pub fn waits(&self) -> bool {
+        let picks = self.picks.iter().any(|pick| pick.failure.is_none());
+
+        picks || self.detecting_crop() || self.trying_lines()
+    }
+
     /// Whether a job that waits or runs holds the file. The file then takes
     /// no edits. A job that ended holds nothing
     pub fn held_by_job(&self) -> bool {
@@ -1118,6 +1163,36 @@ mod tests {
         assert!(!is_video(Path::new("a.mkv.part")));
         assert!(!is_video(Path::new("a.srt")));
         assert!(!is_video(Path::new("mkv")));
+    }
+
+    #[test]
+    fn a_file_is_ready_only_when_nothing_is_awaited_and_nothing_refuses_its_job() {
+        use remuxkit_core::testing::{audio, numbered_matroska_info};
+
+        let mut files = Files::default();
+        let (id, _) = files.open("m/in.mkv".into());
+        let file = files.get_mut(id).unwrap();
+        assert_eq!(file.standing(), Standing::Unread);
+
+        let probe = numbered_matroska_info(vec![audio(0)]);
+        file.probe = Probe::ready(probe, Path::new("m/in.mkv"));
+        assert_eq!(file.standing(), Standing::Ready);
+
+        file.set_crop_detection(TrackRef::input(0), Some(CropDetection::Running));
+        assert_eq!(file.standing(), Standing::Waiting);
+        file.set_crop_detection(TrackRef::input(0), Some(CropDetection::NoBars));
+
+        let Probe::Ready(session) = &mut file.probe else {
+            unreachable!()
+        };
+        session.edit(|_, edits| edits.spec.tracks.clear());
+        let refused = file.standing();
+        assert!(matches!(&refused, Standing::Refused(reasons) if reasons.len() == 1));
+
+        file.job = Some(failed_job());
+        assert_eq!(file.standing(), refused, "a job that ended holds nothing");
+        file.job = Some(JobState::Queued(Tools::default()));
+        assert_eq!(file.standing(), Standing::Held);
     }
 
     #[test]

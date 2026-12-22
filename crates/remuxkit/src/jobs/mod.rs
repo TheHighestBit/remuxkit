@@ -114,9 +114,7 @@ pub fn view<'a>(
         Probe::Ready(session) => session,
     };
     let (edits, plan) = (session.edits(), session.plan());
-    let waiting = file.picks.iter().any(|p| p.failure.is_none())
-        || file.detecting_crop()
-        || file.trying_lines();
+    let waiting = file.waits();
 
     match &file.job {
         Some(JobState::Running {

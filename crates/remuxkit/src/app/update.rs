@@ -23,7 +23,7 @@ use super::{App, JobUpdate, Message, Page, Shown};
 use crate::covers;
 use crate::files::{
     self, CropDetection, EditableSession, FileEntry, FileId, Files, JobState, Pick, PickFailure,
-    Probe, Run,
+    Probe, Run, Standing,
 };
 use crate::focus::{Area, Focus, RAIL};
 use crate::jobs;
@@ -666,25 +666,10 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Remux) => {
-                let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id)) else {
-                    return Task::none();
-                };
-                let Probe::Ready(session) = &file.probe else {
-                    return Task::none();
-                };
-                if !session.plan().errors.is_empty()
-                    || file.held_by_job()
-                    || file.picks.iter().any(|p| p.failure.is_none())
-                    || file.detecting_crop()
-                    || file.trying_lines()
-                    || !file.line_refusals().is_empty()
-                {
-                    return Task::none();
+                if let Some(id) = self.shown.file() {
+                    self.enqueue(id);
                 }
 
-                file.job = Some(JobState::Queued(self.tools.clone()));
-                let id = file.id;
-                self.queue.push_back(id);
                 self.pump()
             }
             Message::Jobs(jobs::Message::Dequeue) => {
@@ -1010,6 +995,18 @@ impl App {
 
         refresh_plan(file);
         self.pump()
+    }
+
+    /// Puts the job of the file at the end of the queue, if the file is
+    /// ready for it
+    pub(super) fn enqueue(&mut self, id: FileId) {
+        let Some(file) = self.files.get_mut(id) else {
+            return;
+        };
+        if file.standing() == Standing::Ready {
+            file.job = Some(JobState::Queued(self.tools.clone()));
+            self.queue.push_back(id);
+        }
     }
 
     /// Start the queue's head once the single job slot is free; with the
