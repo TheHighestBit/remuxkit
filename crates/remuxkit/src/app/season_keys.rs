@@ -443,9 +443,10 @@ fn a_key_whose_edit_goes_by_the_order_of_the_tracks_asks_first() {
     window.press(Named::Enter);
     assert_eq!(kept(&window.app, ids[1]), [0, 2]);
 
-    // the button is gone, and the next key shows the cursor again
-    window.press(Named::ArrowDown);
+    // the keys go on from the row, which a second press keeps again
     assert_eq!(window.app.focus.at, TABLE);
+    window.press(Named::Space);
+    assert_eq!(kept(&window.app, ids[1]), [0, 1, 2]);
 }
 
 #[test]

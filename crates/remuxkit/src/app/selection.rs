@@ -262,7 +262,7 @@ impl App {
             }
             bulk::Message::Order(answer) => {
                 self.bulk.answer_order(&mut self.files, answer);
-                Task::none()
+                self.leave_field()
             }
             bulk::Message::EditAll(kind, edit) => {
                 let selected = self.bulk.files(&self.files);

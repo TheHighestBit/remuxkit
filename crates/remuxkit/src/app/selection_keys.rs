@@ -63,8 +63,9 @@ impl App {
         Task::batch([opened, operation::focus(field.clone()), reveal(field)])
     }
 
-    /// Goes back to the line of a field that Enter or a pick is done with, so
-    /// that the keys of the table act on it again
+    /// Goes back to the line of a field that Enter or a pick is done with, or
+    /// of a question that was answered, so that the keys of the table act on
+    /// it again
     pub(super) fn leave_field(&mut self) -> Task<Message> {
         self.focus = Focus::table(self.focus.seen);
         self.bulk.move_cursor(&self.files, None);
