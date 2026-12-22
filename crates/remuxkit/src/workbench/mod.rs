@@ -27,6 +27,7 @@ mod languages;
 mod output_map;
 mod processing;
 mod rows;
+pub mod set;
 mod skeleton;
 mod tracks;
 mod update;

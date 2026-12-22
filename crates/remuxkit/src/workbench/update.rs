@@ -7,7 +7,6 @@ use remuxkit_core::changes::{Change, TransformChange};
 use remuxkit_core::chapter_file::ChapterFile;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of, write_line};
-use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
     attachment_path, chapters_path, derived_path, extension, extraction_refusal, metadata_path,
     output_codec_id, shared_folder,
@@ -17,13 +16,14 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, ChapterPlan, Edit, EncoderSettings, ExtractRef, Extraction, Intents,
-    RemuxSpec, TrackFlag, TrackRef, TrackSelection, TrackTransform, VideoEncode, VideoIntents,
-    encode_allows_metadata_changes, kept_values, same_path, webm_rules_out,
+    RemuxSpec, TrackRef, TrackSelection, TrackTransform, VideoEncode, VideoIntents,
+    encode_allows_metadata_changes, same_path, webm_rules_out,
 };
 
 use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
 use super::processing::{self, LineField, Pane, Scope, VideoEdit};
+use super::set::{Tracks, edited_text};
 use super::{Message, RowField, State, scroll};
 use crate::files::{Edits, KeptSettings, LastSet, LineSubject, TypedLine, note_last_set};
 use crate::widgets::reveal;
@@ -304,13 +304,16 @@ fn apply(
     }
     match message {
         Message::Toggle(track) => {
-            if let Some(at) = spec.tracks.iter().position(|t| t.track_ref() == track) {
-                parked.push(spec.tracks.remove(at));
-                if state.flags_open == Some(track) {
-                    state.flags_open = None;
-                }
-            } else if let Some(at) = parked.iter().position(|t| t.track_ref() == track) {
-                include(spec, order, parked.remove(at), sources);
+            let mut tracks = Tracks {
+                spec,
+                parked,
+                order,
+                sources,
+            };
+            let kept = tracks.is_kept(track);
+            tracks.keep(track, !kept);
+            if kept && state.flags_open == Some(track) {
+                state.flags_open = None;
             }
         }
         Message::KeepAll(kind) => include_parked(spec, parked, order, sources, |t| t.kind == kind),
@@ -398,21 +401,14 @@ fn apply(
             state.close_missing(order);
         }
         Message::Flag(track, flag) => {
-            let Some(source) = source_track(sources, track) else {
-                return Task::none();
+            let mut tracks = Tracks {
+                spec,
+                parked,
+                order,
+                sources,
             };
-            let kept = kept_values(track, source);
-            let Some(set) = spec
-                .track_mut(track)
-                .map(|t| t.flag(flag).unwrap_or(flag.of(&kept)))
-            else {
-                return Task::none();
-            };
-            if flag == TrackFlag::Default && !set {
-                // NotSelected can't happen: excluded rows have no toggles
-                let _ = spec.make_default(track);
-            } else if let Some(t) = spec.track_mut(track) {
-                *t.flag_mut(flag) = Some(!set);
+            if let Some(set) = tracks.has_flag(track, flag) {
+                tracks.set_flag(track, flag, !set);
             }
         }
         Message::Flags(track) => {
@@ -692,7 +688,7 @@ fn apply(
         }
         Message::ExtractRpu(track) => extract_metadata(spec, ExtractRef::Rpu(track)),
         Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
-        Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
+        Message::Title(title) => spec.title = edited_text(title, sources[0].container.title.as_deref()),
         Message::EditName(track) => {
             end_typing(state, spec, sources);
             let field = RowField::TrackName(track);
@@ -764,27 +760,24 @@ fn apply(
             }
         }
         Message::Name(track, name) => {
-            let Some(source) = source_track(sources, track) else {
-                return Task::none();
+            let mut tracks = Tracks {
+                spec,
+                parked,
+                order,
+                sources,
             };
-            if let Some(t) = spec.track_mut(track) {
-                t.name = edit(name, kept_values(track, source).title.as_deref());
-            }
+            tracks.set_name(track, name);
         }
         Message::Language(track, language) => {
             state.language_open = None;
             state.language_typing = false;
-            let Some(source) = source_track(sources, track) else {
-                return Task::none();
+            let mut tracks = Tracks {
+                spec,
+                parked,
+                order,
+                sources,
             };
-
-            if let Some(t) = spec.track_mut(track) {
-                let current = source
-                    .language_ietf
-                    .as_deref()
-                    .or(source.language.as_deref().map(tag_for));
-                t.language = (current != Some(language.tag.as_str())).then_some(language.tag);
-            }
+            tracks.set_language(track, language.tag);
         }
         // drop whatever was typed so the next picker opens clean
         Message::LanguagePickerClosed => {
@@ -1259,17 +1252,6 @@ pub fn import_chapters(
     edits.spec.chapters = plan;
 }
 
-/// Same text is no edit, nothing is a clear, anything else is set
-fn edit(new: String, source: Option<&str>) -> Edit<String> {
-    if new == source.unwrap_or("") {
-        Edit::Keep
-    } else if new.is_empty() {
-        Edit::Clear
-    } else {
-        Edit::Set(new)
-    }
-}
-
 /// Removes a borrowed track or a derived track from the spec. A borrowed
 /// track takes its derived tracks along. An input track stays
 fn remove(
@@ -1295,7 +1277,7 @@ fn remove(
 /// Keep each excluded derived track that is not extracted. A derived
 /// track is made of its encode alone. An excluded derived track that is
 /// not extracted writes nothing. Only its × removes it
-fn keep_unextracted_derived(
+pub(super) fn keep_unextracted_derived(
     spec: &mut RemuxSpec,
     parked: &mut Vec<TrackSelection>,
     order: &[TrackRef],
@@ -1483,7 +1465,7 @@ pub(super) fn extractable(
 
 /// Put a parked track back among the kept ones, where the rows have it. If
 /// a new track was made default in the mean time, keep that
-fn include(
+pub(super) fn include(
     spec: &mut RemuxSpec,
     order: &[TrackRef],
     mut selection: TrackSelection,
@@ -1537,7 +1519,7 @@ pub fn probed_track(sources: &[MediaInfo], r: TrackRef) -> Option<&Track> {
 }
 
 /// The probed track behind `r`
-fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
+pub(super) fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
     probed_track(sources, r).and_then(Track::common)
 }
 
@@ -1549,7 +1531,7 @@ mod tests {
     use remuxkit_core::probe::{Attachment, BitstreamInfo, DvProfile, Mp4Answer, Mp4Refusal};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, AudioIntents, ChapterChange, Destination, DolbyVision, DvTarget,
-        ListedChapters, Offer, Preset, SpecError, TrackSync, VideoCodec, VideoEncoder,
+        ListedChapters, Offer, Preset, SpecError, TrackFlag, TrackSync, VideoCodec, VideoEncoder,
         VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
@@ -1914,10 +1896,10 @@ mod tests {
         assert_eq!(b.edits.spec.tracks[1].name, Edit::Keep);
 
         // against a source title, the same text is Keep and nothing is Clear
-        assert_eq!(edit("Stereo".to_owned(), Some("Stereo")), Edit::Keep);
-        assert_eq!(edit(String::new(), Some("Stereo")), Edit::Clear);
+        assert_eq!(edited_text("Stereo".to_owned(), Some("Stereo")), Edit::Keep);
+        assert_eq!(edited_text(String::new(), Some("Stereo")), Edit::Clear);
         assert_eq!(
-            edit("Mono".to_owned(), Some("Stereo")),
+            edited_text("Mono".to_owned(), Some("Stereo")),
             Edit::Set("Mono".to_owned())
         );
 
