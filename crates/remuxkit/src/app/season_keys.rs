@@ -713,3 +713,19 @@ fn the_focus_stays_in_the_review_when_the_button_it_was_on_goes() {
     }
     assert!(gone > 0, "the answers, the job in the queue and Apply");
 }
+
+#[test]
+fn the_shortcuts_of_the_window_act_from_the_table_too() {
+    let (mut window, ids) = that_differ();
+    let before = will_change(&window.app);
+    // with a modifier held they are no keys of the table
+    for held in ["a", "d", "e", "l"] {
+        window.key(Key::Character(held.into()), Modifiers::COMMAND);
+    }
+    assert_eq!(will_change(&window.app), before);
+    assert!(window.app.focus.on_table());
+
+    letter(&mut window, "f");
+    window.key(Key::Named(Named::Enter), Modifiers::COMMAND);
+    assert_eq!(window.app.queue, &ids[..2]);
+}

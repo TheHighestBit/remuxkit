@@ -78,7 +78,10 @@ type Group = (&'static str, &'static [Binding]);
 
 /// The groups, a column at a time. A narrow pane puts the second column
 /// under the first
-const COLUMNS: &[&[Group]] = &[&[TABLE, CHAPTERS], &[WINDOW, RAIL_AND_QUEUE, PARAMETERS]];
+const COLUMNS: &[&[Group]] = &[
+    &[TABLE, CHAPTERS, SEVERAL_FILES],
+    &[WINDOW, RAIL_AND_QUEUE, PARAMETERS],
+];
 
 const TABLE: Group = (
     "TABLE",
@@ -111,6 +114,19 @@ const CHAPTERS: Group = (
         (&["delete"], "Remove a chapter"),
         (&["M"], "Number chapter names (group row)"),
         (&["X"], "Clear chapter names (group row)"),
+    ],
+);
+
+/// What the table of several files does with a key that is not what the table
+/// of one file does with it
+const SEVERAL_FILES: Group = (
+    "TABLE OF SEVERAL FILES",
+    &[
+        (&["→", "←"], "Open or close a row"),
+        (&["tab"], "Next control of the row"),
+        (&["space", "E"], "Keep or extract every track (group row)"),
+        (&["A"], "Attach a file (group row)"),
+        (&["alt ↑", "alt ↓", "I", "N"], "Only with one file open"),
     ],
 );
 
