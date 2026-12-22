@@ -2,7 +2,8 @@ use std::path::Path;
 
 use iced::widget::text::LineHeight;
 use iced::widget::{
-    Id, button, column, combo_box, container, mouse_area, row, space, text, text_input,
+    Button, ComboBox, Id, button, column, combo_box, container, mouse_area, row, space, text,
+    text_input,
 };
 use iced::{Center, Color, Fill, Font, Padding, Right};
 use remuxkit_core::languages::tag_for;
@@ -486,31 +487,12 @@ pub(super) fn track_row<'a>(
         // a closed box must never display it
         (Some(id), Some(language)) => widgets::press_when(
             state.language_open == Some(id),
-            combo_box(
-                &state.language_picker,
-                language,
-                Some(&Entry::bare(language)),
-                move |l| Message::Language(id, l),
-            )
+            language_box(&state.language_picker, language, move |l| {
+                Message::Language(id, l)
+            })
             .on_input(Message::LanguageTyped)
             .on_open(Message::LanguagePickerOpened)
-            .on_close(Message::LanguagePickerClosed)
-            .width(LANG)
-            .size(theme::text::MONO)
-            .font(theme::font::MONO)
-            // the small controls' height, with the menu's entries as tall
-            .line_height(LineHeight::Absolute(
-                (theme::CONTROL_HEIGHT - 2.0 * LANG_PAD_Y).into(),
-            ))
-            .padding([LANG_PAD_Y, 7.0])
-            .icon(text_input::Icon {
-                font: theme::font::ICON,
-                code_point: theme::icon::CHEVRON,
-                size: Some(9.into()),
-                spacing: 6.0,
-                side: text_input::Side::Right,
-            })
-            .menu_style(theme::menu::default),
+            .on_close(Message::LanguagePickerClosed),
         ),
         // where the box shows its tag
         (None, Some(language)) => container(mono(language.to_owned()).style(ink))
@@ -536,7 +518,12 @@ pub(super) fn track_row<'a>(
             let pills = flags
                 .iter()
                 .filter(|(f, _)| is_rare_flag(f))
-                .map(|&(flag, set)| flag_pill(id, flag, set));
+                .map(|&(flag, set)| {
+                    flag_pill(flag)
+                        .on_press(Message::Flag(id, flag))
+                        .style(theme::button::pill(set))
+                        .into()
+                });
             more = Some(
                 container(row(pills).spacing(4).align_y(Center).wrap())
                     .width(Fill)
@@ -845,11 +832,34 @@ pub(super) fn extract_strip<'a>(
     widgets::strip_with(content.into(), |t| t.text_dim, STRIP_PADDING)
 }
 
-fn flag_pill<'a>(id: TrackRef, flag: TrackFlag, set: bool) -> Element<'a, Message> {
+/// The box of a track's language, which shows `language` while it is closed
+pub fn language_box<'a, M: Clone + 'a>(
+    picker: &'a combo_box::State<Entry>,
+    language: &str,
+    on_pick: impl Fn(Entry) -> M + 'static,
+) -> ComboBox<'a, Entry, M, Theme> {
+    combo_box(picker, language, Some(&Entry::bare(language)), on_pick)
+        .width(LANG)
+        .size(theme::text::MONO)
+        .font(theme::font::MONO)
+        // the small controls' height, with the menu's entries as tall
+        .line_height(LineHeight::Absolute(
+            (theme::CONTROL_HEIGHT - 2.0 * LANG_PAD_Y).into(),
+        ))
+        .padding([LANG_PAD_Y, 7.0])
+        .icon(text_input::Icon {
+            font: theme::font::ICON,
+            code_point: theme::icon::CHEVRON,
+            size: Some(9.into()),
+            spacing: 6.0,
+            side: text_input::Side::Right,
+        })
+        .menu_style(theme::menu::default)
+}
+
+/// The button of a flag with its name in full
+pub fn flag_pill<'a, M: Clone + 'a>(flag: TrackFlag) -> Button<'a, M, Theme> {
     widgets::small_button(flag_label(flag))
-        .on_press(Message::Flag(id, flag))
-        .style(theme::button::pill(set))
-        .into()
 }
 
 /// The flags as the pills say them

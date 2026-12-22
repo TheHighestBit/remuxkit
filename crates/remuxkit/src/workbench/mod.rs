@@ -23,7 +23,7 @@ pub mod goal;
 mod header;
 mod keys;
 mod labels;
-mod languages;
+pub mod languages;
 mod output_map;
 mod processing;
 mod rows;
@@ -48,7 +48,7 @@ pub use processing::{
     VideoEdit, decode_on_picker, peak_hint, processing,
 };
 pub(crate) use processing::{LineField, ShownLine, line_field, line_view, saved_picker};
-pub use rows::TrackRow;
+pub use rows::{TrackRow, flag_pill, language_box};
 use skeleton::skeleton;
 pub use tracks::shown_track;
 use tracks::tracks;

@@ -52,7 +52,7 @@ pub fn view<'a>(
                     .map(|((_, evidence), waiting)| order::strip(waiting, evidence, &read, focus));
 
                 let open = row.tracks().find(|track| state.open.contains(track));
-                let files = open.map(|_| opened::view(row, wide, focus));
+                let files = open.map(|_| opened::view(row, &state.fields, wide, focus));
 
                 std::iter::once(track_row(row, open, read.len(), wide, focus))
                     .chain(strip)
@@ -66,6 +66,8 @@ pub fn view<'a>(
             (TrackKind::Audio, "AUDIO"),
             (TrackKind::Subtitle, "SUBTITLES"),
         ];
+        let has_rows = |kind| rows.iter().any(|row| row.kind() == kind);
+        let others = others.into_iter().filter(|(kind, _)| has_rows(*kind));
         let others = others.map(|(kind, name)| {
             let heading = widgets::hairline(|t| t.border_subtle);
             let of_kind_kept = |keep| {

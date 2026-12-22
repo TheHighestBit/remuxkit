@@ -1,4 +1,5 @@
 mod edits;
+mod fields;
 mod goal;
 mod opened;
 mod order;
@@ -11,7 +12,7 @@ mod table;
 #[cfg(test)]
 mod testing;
 
-use iced::widget::{container, row, text};
+use iced::widget::{Id, container, row, text};
 use iced::{Center, Fill};
 use remuxkit_core::bulk::{DvGoal, RowKey};
 use remuxkit_core::probe::TrackKind;
@@ -22,6 +23,7 @@ use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
+use fields::Fields;
 use order::Waiting;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
@@ -40,6 +42,13 @@ pub enum Message {
     Goal(Option<DvGoal>),
     /// Show the files under the row of this track, or hide them
     Unfold((FileId, TrackRef), bool),
+    /// The name of a row was typed as this
+    NameTyped(RowKey, String),
+    /// Enter in the field of a name
+    NameDone,
+    /// Typed in a language box, to search it
+    LanguageTyped(String),
+    LanguageClosed,
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
     /// The answer to whether the tracks of a row go by their order
@@ -78,6 +87,7 @@ pub struct State {
     /// A track of each row that is open. The key of a copy's row changes
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
+    fields: Fields,
     /// The files where the order of these tracks was said to hold
     ordered: Vec<(RowKey, FileId)>,
 }
@@ -131,6 +141,56 @@ impl State {
         if open {
             self.open.push(track);
         }
+    }
+
+    /// The language boxes offer the tags of `files` beside the others
+    pub fn offer_tags(&mut self, files: &[&FileEntry]) {
+        let sessions = table::sessions(files);
+        let mut tags: Vec<String> = sessions
+            .flat_map(|(_, session)| workbench::file_tags(&session.context().sources))
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
+
+        self.fields.offer_tags(tags);
+    }
+
+    /// Searches the languages for `typed`
+    pub fn search_languages(&mut self, typed: &str) {
+        self.fields.rank_languages(typed);
+    }
+
+    pub fn end_language_search(&mut self) {
+        self.fields.reset_languages();
+    }
+
+    /// Notes `name` as the one being typed for `row`
+    pub fn type_name(&mut self, row: RowKey, name: String) {
+        self.fields.type_name(row, name);
+    }
+
+    /// Whether a name is being typed in `field`
+    pub fn types_in(&self, field: &Id) -> bool {
+        self.fields.types_in(field)
+    }
+
+    /// Ends the typing of a name without an edit
+    pub fn drop_name(&mut self) {
+        self.fields.take_name();
+    }
+
+    /// Ends the typing of a name and names the tracks of its row.
+    /// `entered` says that Enter ended it. Tracks with different names lose
+    /// them only by Enter, since an emptied field may just have been left
+    pub fn end_name(&mut self, files: &mut Files, entered: bool) {
+        let Some((row, name)) = self.fields.take_name() else {
+            return;
+        };
+        if name.is_empty() && !entered && edits::names_differ(files, &self.files(files), &row) {
+            return;
+        }
+
+        self.edit_row(files, row, RowEdit::Name(name));
     }
 
     /// Makes `edit` on the row `row` of the selected files. An edit that
@@ -229,10 +289,13 @@ pub fn view<'a>(
 mod tests {
     use std::path::Path;
 
+    use remuxkit_core::probe::Track;
     use remuxkit_core::testing::{audio, info};
 
     use super::*;
+    use crate::bulk::testing::rail;
     use crate::files::failed_job;
+    use crate::workbench::shown_track;
 
     #[test]
     fn a_file_read_again_after_its_job_holds_nothing_up() {
@@ -249,5 +312,58 @@ mod tests {
         let error = remuxkit_core::error::Error::Job(remuxkit_core::job::JobError::Cancelled);
         files.get_mut(reading).unwrap().probe = Probe::Failed(error.into());
         assert_eq!(count(&files), 3, "a file that did not read is done with");
+    }
+
+    /// Two selected files whose only audio tracks have these names, and the
+    /// row of the two
+    fn named(names: [&str; 2]) -> (Files, State, RowKey) {
+        let file = |name: &str| {
+            let mut track = audio(1);
+            if let Track::Audio(audio) = &mut track {
+                audio.common.title = Some(name.to_owned());
+            }
+            vec![track]
+        };
+        let files = rail(&names.map(file));
+        let mut state = State::default();
+        state.select(files.iter().map(|file| file.id).collect());
+        let read: Vec<&FileEntry> = files.iter().collect();
+        let read: Vec<_> = table::sessions(&read).collect();
+        let row = rows::table_rows(&read, None).0.remove(0).key;
+
+        (files, state, row)
+    }
+
+    fn names(files: &Files) -> Vec<Option<String>> {
+        let name = |file: &FileEntry| match &file.probe {
+            Probe::Ready(session) => shown_track(TrackRef::input(1), session)?.title,
+            _ => None,
+        };
+
+        files.iter().map(name).collect()
+    }
+
+    #[test]
+    fn a_name_is_given_to_every_file_once_its_typing_ends() {
+        let (mut files, mut state, row) = named(["One", "Two"]);
+        state.type_name(row.clone(), "Main".to_owned());
+        assert!(state.types_in(&fields::name_field(&row)));
+        assert_eq!(names(&files), [Some("One".into()), Some("Two".into())]);
+
+        state.end_name(&mut files, false);
+        assert_eq!(names(&files), [Some("Main".into()), Some("Main".into())]);
+        assert!(!state.types_in(&fields::name_field(&row)));
+    }
+
+    #[test]
+    fn a_field_left_empty_takes_no_names_that_differ() {
+        let (mut files, mut state, row) = named(["One", "Two"]);
+        state.type_name(row.clone(), String::new());
+        state.end_name(&mut files, false);
+        assert_eq!(names(&files), [Some("One".into()), Some("Two".into())]);
+
+        state.type_name(row, String::new());
+        state.end_name(&mut files, true);
+        assert_eq!(names(&files), [None, None], "Enter says that it is meant");
     }
 }

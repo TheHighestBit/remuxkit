@@ -6,8 +6,10 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
+use super::rows::Common;
 use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::set::Tracks;
+use crate::workbench::shown_track;
 
 /// What an edit of a row sets on its track in every file
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +134,21 @@ pub fn row_reach(files: &Files, selected: &[FileId], key: &RowKey) -> Option<Rea
             .map(|(place, tracks)| (read[place].0, tracks))
             .collect(),
     })
+}
+
+/// Whether the tracks on the row `key` of `selected` have different names
+pub fn names_differ(files: &Files, selected: &[FileId], key: &RowKey) -> bool {
+    let read = compared(files, selected);
+    let compared = bulk_files(&read);
+    let Some(row) = rows(&compared).into_iter().find(|row| row.key == *key) else {
+        return false;
+    };
+    let names = row.members.iter().map(|(place, track)| {
+        let shown = shown_track(*track, read[*place].1);
+        shown.and_then(|shown| shown.title)
+    });
+
+    Common::of(names) == Some(Common::Mixed)
 }
 
 /// Every track of `kind` in `selected`. No file is unclear, since the edit

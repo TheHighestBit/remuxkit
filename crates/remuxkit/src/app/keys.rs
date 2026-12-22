@@ -218,6 +218,7 @@ impl App {
             // a name field took Escape, and the typing of the name ends
             if key.as_ref() == Key::Named(Named::Escape) {
                 self.workbench.end_typing();
+                self.bulk.drop_name();
             }
 
             return Task::none();
@@ -412,6 +413,7 @@ impl App {
         if to.id != TABLE {
             self.workbench.end_typing();
         }
+        self.bulk.end_name(&mut self.files, false);
 
         self.focus = Focus::on(&to, Seen::Shown);
         let focused = match to.kind {
@@ -490,6 +492,9 @@ impl App {
     /// The press landed on `drawn`. On a control, keys act there at once.
     /// On a region, they act at once only where the press moved its cursor
     pub(super) fn on_placed(&mut self, drawn: Option<DrawnStop>) -> Task<Message> {
+        if !(drawn.as_ref()).is_some_and(|drawn| self.bulk.types_in(&drawn.id)) {
+            self.bulk.end_name(&mut self.files, false);
+        }
         match drawn {
             Some(drawn) if drawn.kind == StopKind::Region => {
                 self.focus = Focus::on(&drawn, self.focus.seen);

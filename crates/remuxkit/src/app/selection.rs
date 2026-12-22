@@ -51,6 +51,7 @@ impl App {
 
     /// Selects `files` and shows them together. A single file opens alone
     pub(super) fn select(&mut self, files: Vec<FileId>) -> Task<Message> {
+        self.bulk.end_name(&mut self.files, false);
         let several = files.len() > 1;
         match self.bulk.select(files) {
             Some(alone) => self.handle(Message::Select(alone)),
@@ -74,6 +75,16 @@ impl App {
 
     /// A message of the panes of the selected files
     pub(super) fn on_bulk(&mut self, message: bulk::Message) -> Task<Message> {
+        let types = matches!(
+            message,
+            bulk::Message::NameTyped(..)
+                | bulk::Message::NameDone
+                | bulk::Message::LanguageTyped(_)
+        );
+        if !types {
+            self.bulk.end_name(&mut self.files, false);
+        }
+
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
             bulk::Message::Goal(goal) => {
@@ -82,6 +93,22 @@ impl App {
             }
             bulk::Message::Unfold(track, open) => {
                 self.bulk.unfold(track, open);
+                Task::none()
+            }
+            bulk::Message::NameTyped(row, name) => {
+                self.bulk.type_name(row, name);
+                Task::none()
+            }
+            bulk::Message::NameDone => {
+                self.bulk.end_name(&mut self.files, true);
+                Task::none()
+            }
+            bulk::Message::LanguageTyped(typed) => {
+                self.bulk.search_languages(&typed);
+                Task::none()
+            }
+            bulk::Message::LanguageClosed => {
+                self.bulk.end_language_search();
                 Task::none()
             }
             bulk::Message::Edit(row, edit) => {
@@ -160,6 +187,7 @@ impl App {
     /// Queues the jobs of the selected files that will change, in the order
     /// of the rail
     pub(super) fn apply_to_selection(&mut self) -> Task<Message> {
+        self.bulk.end_name(&mut self.files, false);
         for file in bulk::changing(&self.selected_files(), &self.files) {
             self.enqueue(file);
         }

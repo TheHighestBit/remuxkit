@@ -313,6 +313,19 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     toggle(|t| t.accent, set)
 }
 
+/// The toggle of a flag that some of the tracks of a row have
+pub fn pill_of_some(theme: &Theme, status: Status) -> Style {
+    let hovered = matches!(status, Status::Hovered | Status::Pressed);
+
+    Style {
+        text_color: theme.accent,
+        border: border::rounded(CONTROL_RADIUS)
+            .width(1)
+            .color(theme.accent.scale_alpha(if hovered { 1.0 } else { 0.6 })),
+        ..Style::default()
+    }
+}
+
 /// The `In place` toggle, solid accent while set
 ///
 /// It shows only when the job can run in place. Unset, it is lit in the

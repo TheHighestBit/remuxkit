@@ -3,6 +3,7 @@
 use iced::Fill;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, text};
+use remuxkit_core::spec::TrackFlag;
 
 use super::Message;
 use super::edits::{Question, RowEdit, Why};
@@ -49,7 +50,9 @@ fn answers<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let (yes, no) = question.answers(files.len());
-    let answers = [(yes, true), (no, false)].map(|(words, yes)| {
+    let answers = [(yes, true), (Some(no), false)].into_iter();
+    let answers = answers.filter_map(|(words, yes)| Some((words?, yes)));
+    let answers = answers.map(|(words, yes)| {
         let about = (question.about.clone(), question.edit.clone());
         let answer = small_button(words)
             .on_press(Message::Answer(files.clone(), about, yes))
@@ -163,8 +166,9 @@ impl Question {
     }
 
     /// The two answers of `files` files: that the edit is made there too,
-    /// and that it is not
-    pub fn answers(&self, files: usize) -> (String, String) {
+    /// and that it is not. Only one track of a kind can be the default one,
+    /// so the first is `None` where several would be
+    pub fn answers(&self, files: usize) -> (Option<String>, String) {
         let these = if files == 1 {
             "this file"
         } else {
@@ -177,12 +181,20 @@ impl Question {
         };
 
         match &self.why {
-            Why::Alike => (self.edit.done_to(&them), format!("Leave {these} alone")),
+            Why::Alike => {
+                let default = self.edit == RowEdit::Flag(TrackFlag::Default, true);
+                let one = !default || self.tracks.len() == 1;
+
+                (
+                    one.then(|| self.edit.done_to(&them)),
+                    format!("Leave {these} alone"),
+                )
+            }
             Why::Loses(_) => {
                 let them = if self.tracks.len() == 1 { "it" } else { "them" };
 
                 (
-                    format!("Exclude {them} there too"),
+                    Some(format!("Exclude {them} there too")),
                     format!("Keep {them} in {these}"),
                 )
             }
@@ -226,6 +238,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_one_of_the_tracks_alike_can_be_the_default() {
+        let tracks = || vec![TrackRef::input(2), TrackRef::input(3)];
+        let answer = |flag, set| {
+            let edit = RowEdit::Flag(flag, set);
+            Question::for_tests(edit, tracks(), Why::Alike).answers(1).0
+        };
+        assert_eq!(answer(TrackFlag::Default, true), None);
+        assert_eq!(
+            answer(TrackFlag::Default, false).as_deref(),
+            Some("Clear default on both")
+        );
+        assert_eq!(
+            answer(TrackFlag::Forced, true).as_deref(),
+            Some("Set forced on both")
+        );
+    }
+
+    #[test]
     fn a_question_names_the_edit_in_its_answers() {
         let mut question = Question::for_tests(
             RowEdit::Keep(false),
@@ -234,7 +264,10 @@ mod tests {
         );
         assert_eq!(question.words(), "2 tracks match PGS en");
         let (yes, no) = question.answers(1);
-        assert_eq!((&*yes, &*no), ("Exclude both", "Leave this file alone"));
+        assert_eq!(
+            (yes.as_deref(), &*no),
+            (Some("Exclude both"), "Leave this file alone")
+        );
 
         question.why = Why::Loses(vec![Loss::MainAudio]);
         question.tracks.pop();
@@ -244,8 +277,8 @@ mod tests {
         );
         let (yes, no) = question.answers(3);
         assert_eq!(
-            (&*yes, &*no),
-            ("Exclude it there too", "Keep it in these files")
+            (yes.as_deref(), &*no),
+            (Some("Exclude it there too"), "Keep it in these files")
         );
     }
 }

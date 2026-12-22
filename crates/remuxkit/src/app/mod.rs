@@ -361,6 +361,8 @@ impl App {
         };
         let editing = self.active_file().is_some_and(|f| !f.held_by_job());
         self.workbench.set_file(self.shown.file(), editing, tags);
+        let selected = self.files.iter().filter(|file| self.bulk.holds(file.id));
+        self.bulk.offer_tags(&selected.collect::<Vec<_>>());
         // after the file is set, which closes PROCESSING when a job starts
         let task = self.after_processing_changed(processing, task);
         self.workbench
