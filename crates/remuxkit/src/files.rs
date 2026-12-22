@@ -873,6 +873,35 @@ impl Edits {
         self.parked_destination.as_ref()
     }
 
+    /// Where the job's new file goes. A job that writes none has the path
+    /// that it takes once it does
+    pub fn output_path(&self) -> PathBuf {
+        let destination = match &self.spec.destination {
+            Destination::Untouched => self.parked_destination.as_ref(),
+            destination => Some(destination),
+        };
+        let parked = self.parked_output.as_ref();
+        let path = match destination {
+            Some(Destination::NewFile { path }) => Some(path),
+            _ => parked,
+        };
+
+        path.cloned()
+            .unwrap_or_else(|| default_output(&self.spec.input))
+    }
+
+    /// Has the job's new file go to `path`, now or once it writes one
+    pub fn set_output_path(&mut self, path: PathBuf) {
+        let destination = match (&mut self.spec.destination, &mut self.parked_destination) {
+            (Destination::Untouched, Some(parked)) => parked,
+            (destination, _) => destination,
+        };
+        match destination {
+            Destination::InPlace => self.parked_output = Some(path),
+            destination => *destination = Destination::new_file(path),
+        }
+    }
+
     /// Whether the container, written anew, keeps `track` in a WebM file.
     /// A destination parked while the job only extracts counts, since a
     /// Dolby Vision set brings it back
@@ -1455,6 +1484,36 @@ mod tests {
             "got: {:?}",
             session.plan.errors
         );
+    }
+
+    #[test]
+    fn an_output_path_set_while_the_job_writes_none_is_there_once_it_does() {
+        use remuxkit_core::spec::Extraction;
+        use remuxkit_core::testing::{audio, info, plan_context};
+
+        let mut edits = Edits::new(RemuxSpec::keeping_all(
+            &info(vec![audio(0)]),
+            "m/in.mkv",
+            "m/out.mkv",
+        ));
+        edits.set_in_place(true);
+        assert_eq!(edits.output_path(), Path::new("m/out.mkv"));
+        edits.set_output_path("other/out.mkv".into());
+        assert!(edits.spec.in_place(), "it still writes no new file");
+        edits.set_in_place(false);
+        assert_eq!(edits.spec.target(), Path::new("other/out.mkv"));
+
+        // parked while the job only extracts
+        let context = plan_context(&info(vec![audio(0)]));
+        edits.spec.extracts = vec![Extraction::chapters("m/in.xml")];
+        edits.sync_destination(&context);
+        assert_eq!(edits.spec.destination, Destination::Untouched);
+        edits.set_output_path("third/out.mkv".into());
+        assert_eq!(edits.spec.destination, Destination::Untouched);
+        assert_eq!(edits.output_path(), Path::new("third/out.mkv"));
+        edits.spec.extracts.clear();
+        edits.sync_destination(&context);
+        assert_eq!(edits.spec.target(), Path::new("third/out.mkv"));
     }
 
     #[test]

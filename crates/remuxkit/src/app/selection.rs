@@ -1,12 +1,15 @@
+use std::path::{Path, PathBuf};
+
 use iced::keyboard::Modifiers;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, container, row, text};
 use iced::{Center, Fill, Task};
 use remuxkit_core::plan::PlanContext;
 
+use super::dialogs::pick_folder;
 use super::{App, Message, Shown};
-use crate::bulk::{self, Before};
-use crate::files::{Edits, FileEntry, FileId};
+use crate::bulk::{self, Before, FileEdit};
+use crate::files::{Edits, FileEntry, FileId, Probe};
 use crate::focus::Area;
 use crate::theme::{self, Element};
 use crate::widgets;
@@ -96,7 +99,10 @@ impl App {
             return self.on_bulk_message(message);
         }
 
-        let selected = self.bulk.files(&self.files);
+        let selected = match &message {
+            bulk::Message::Picked(files, _) => files.clone(),
+            _ => self.bulk.files(&self.files),
+        };
         let takes_sources = matches!(message, bulk::Message::ResetAll);
         let before = Before::of(&self.files, &selected, takes_sources);
         let task = self.on_bulk_message(message);
@@ -188,6 +194,14 @@ impl App {
                 bulk::edit_files(&mut self.files, &selected, &edit);
                 Task::none()
             }
+            bulk::Message::ChooseFolder => self.choose_folder(),
+            bulk::Message::Picked(files, edit) => {
+                self.dialog_open = false;
+                if let Some(edit) = edit {
+                    bulk::edit_files(&mut self.files, &files, &edit);
+                }
+                Task::none()
+            }
             bulk::Message::Processing(tracks) => {
                 self.bulk.open_pane(tracks);
                 Task::none()
@@ -274,6 +288,31 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// Asks for the folder that the outputs of the selected files go to. The
+    /// answer is for the files of now, whatever is selected by then
+    fn choose_folder(&mut self) -> Task<Message> {
+        let selected = self.selected_files();
+        let files = bulk::reached(&selected);
+        let output = selected.iter().find_map(|file| match &file.probe {
+            Probe::Ready(session) if files.contains(&file.id) => {
+                Some(session.edits().output_path())
+            }
+            _ => None,
+        });
+        let Some(folder) = output.as_deref().and_then(Path::parent) else {
+            return Task::none();
+        };
+
+        let folder = folder.to_owned();
+        self.dialog(
+            move |parent| pick_folder(parent, &folder),
+            move |picked: Option<PathBuf>| {
+                let edit = picked.map(FileEdit::Folder);
+                Message::Bulk(bulk::Message::Picked(files.clone(), edit))
+            },
+        )
     }
 
     /// Does `edit` to every selected file that edits reach

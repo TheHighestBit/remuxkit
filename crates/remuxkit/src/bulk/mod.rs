@@ -72,6 +72,11 @@ pub enum Message {
     Edit(RowKey, RowEdit),
     /// Make this edit in every file
     EditFiles(FileEdit),
+    /// Ask for the folder that every output goes to
+    ChooseFolder,
+    /// What was picked in a dialog for these files, which were selected when
+    /// it opened. `None` when it was closed without a pick
+    Picked(Vec<FileId>, Option<FileEdit>),
     /// Open the pane of the row that has these tracks
     Processing(Vec<(FileId, TrackRef)>),
     /// Open the pane of every kept video track
@@ -123,6 +128,7 @@ impl Message {
             | Message::GoalWays(_)
             | Message::Edit(..)
             | Message::EditFiles(_)
+            | Message::Picked(..)
             | Message::Pane(_)
             | Message::ResetAll
             | Message::ExcludeLanguages
@@ -135,6 +141,7 @@ impl Message {
             | Message::NameDone => true,
             Message::Open(_)
             | Message::Unfold(..)
+            | Message::ChooseFolder
             | Message::Processing(_)
             | Message::VideoProcessing
             | Message::Languages(_)

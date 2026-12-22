@@ -771,7 +771,7 @@ impl App {
 
     /// A file dialog parented to the window, one at a time; `done` carries
     /// the result back, the empty result when no window can own it
-    fn dialog<F, T>(
+    pub(super) fn dialog<F, T>(
         &mut self,
         dialog: impl Fn(&dyn Window) -> F + Clone + Send + 'static,
         done: impl Fn(T) -> Message + Clone + Send + 'static,

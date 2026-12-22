@@ -51,6 +51,21 @@ pub(super) fn pick_extra(
     paths(picked)
 }
 
+/// The dialog of the folder that outputs go to, owned by `parent` and
+/// starting from `current`
+pub(super) fn pick_folder(
+    parent: &dyn Window,
+    current: &Path,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Save every remux in")
+        .set_directory(current)
+        .set_parent(parent)
+        .pick_folder();
+
+    async move { picked.await.map(picked_path) }
+}
+
 /// The attachments `+` dialog, owned by `parent`
 pub(super) fn pick_attachments(
     parent: &dyn Window,
