@@ -1,10 +1,11 @@
 //! The title of the selected files
 
-use iced::widget::text_input;
+use iced::widget::{Id, text_input};
 
 use super::Message;
 use super::fields::{Fields, TITLE};
 use super::file_edits::FileEdit;
+use super::presses::edit_files;
 use super::rows::Common;
 use super::sections::{edit_button, own_button, section};
 use super::table::sessions;
@@ -62,7 +63,13 @@ pub fn view<'a>(
         ("Use file names", FileEdit::TitleFromFileName),
         ("Clear titles", FileEdit::Title(String::new())),
     ];
-    let buttons = buttons.map(|(words, edit)| edit_button(words, edit, files, all, focus));
+    let buttons = buttons.map(|(words, edit)| {
+        let enabled = edit_files(edit.clone(), files).is_some();
+        let button = edit_button(words, edit, files, all);
+        let id = Id::from(format!("bulk.title.{words}"));
+
+        focus.control_if(enabled, Area::Workbench, id, button)
+    });
     let reset = own_button("title", FileEdit::OwnTitle, files, focus);
 
     Some(section(

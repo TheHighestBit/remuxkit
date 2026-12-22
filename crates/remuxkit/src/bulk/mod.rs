@@ -52,8 +52,8 @@ pub use fields::name_field;
 pub use file_edits::{FileEdit, edit_files};
 #[cfg(test)]
 pub use in_place::Stands;
-pub use keys::CURSOR;
-pub use order::OrderAnswer;
+pub use keys::{BulkKey, CURSOR, bulk_key};
+pub use order::{OrderAnswer, answer_stop};
 pub use pane::{line_of_videos, view as pane};
 pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};

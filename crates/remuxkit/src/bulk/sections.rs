@@ -85,7 +85,6 @@ pub fn edit_button<'a>(
     edit: FileEdit,
     files: &[&Session],
     of: usize,
-    focus: &Focus,
 ) -> Element<'a, Message> {
     let reached = count(files, |file| edit.changes(file));
     let label = match reached {
@@ -93,12 +92,11 @@ pub fn edit_button<'a>(
         reached if reached < of => format!("{words} in {reached}"),
         _ => words.to_owned(),
     };
-    let button = small_button(label)
-        .on_press_maybe((reached > 0).then_some(Message::EditFiles(edit)))
-        .style(theme::button::secondary);
-    let id = Id::from(format!("bulk.files.{words}"));
 
-    focus.control_if(reached > 0, Area::Workbench, id, button)
+    small_button(label)
+        .on_press_maybe((reached > 0).then_some(Message::EditFiles(edit)))
+        .style(theme::button::secondary)
+        .into()
 }
 
 /// The `↺` that makes `edit`, which gives each of `files` the `what` it came

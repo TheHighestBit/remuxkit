@@ -52,6 +52,8 @@ mod season_videos;
 mod seasons;
 mod selection;
 mod selection_keys;
+#[cfg(test)]
+mod test_window;
 mod update;
 
 use keys::KeyPress;

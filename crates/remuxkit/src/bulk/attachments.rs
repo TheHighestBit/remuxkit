@@ -14,8 +14,6 @@ use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Section};
 use crate::widgets::{close, cut_text, hinted, mono, small_button};
 
-const ATTACH: Id = Id::new("bulk.attach");
-
 /// How many attachments `file` came with
 fn own(file: &Session) -> usize {
     file.context().sources[0].attachments.len()
@@ -58,18 +56,17 @@ pub fn view<'a>(files: &[&'a Session], focus: &Focus) -> Option<Element<'a, Mess
         .on_press(Message::ChooseAttachment)
         .style(theme::button::secondary);
     let attach = hinted(attach, "Attach cover art or a font to every file");
-    let attach = focus.control(Area::Workbench, ATTACH, attach);
     let edits = [
         ("Keep all", FileEdit::KeepAttachments),
         ("Exclude all", FileEdit::ExcludeAttachments),
     ];
-    let edits = edits.map(|(words, edit)| edit_button(words, edit, files, having, focus));
+    let edits = edits.map(|(words, edit)| edit_button(words, edit, files, having));
     let extract = extraction(files);
     let words = match extract {
         FileEdit::ExtractAttachments(false) => "Extract none",
         _ => "Extract all",
     };
-    let extract = edit_button(words, extract, files, having, focus);
+    let extract = edit_button(words, extract, files, having);
     let content = column![facts(line.collect())]
         .extend(attached(files, focus))
         .spacing(6);

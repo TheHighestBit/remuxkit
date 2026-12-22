@@ -21,7 +21,6 @@ use crate::widgets::{self, picker};
 use crate::workbench::{DecodeOnFacts, TITLE_PADDING, decode_on_picker, peak_hint, target_hint};
 
 const GOAL: Id = Id::new("bulk.goal");
-const GEAR: Id = Id::new("bulk.video.gear");
 const FROM_HDR10PLUS: Id = Id::new("bulk.from_hdr10plus");
 const HDR10PLUS_PEAK: Id = Id::new("bulk.hdr10plus_peak");
 const BY_MEASURING: Id = Id::new("bulk.by_measuring");
@@ -176,8 +175,7 @@ pub fn video_heading<'a>(
             .on_press(press)
             .style(theme::button::gear(in_pane, encoded));
 
-        let gear = widgets::hinted(focus.control(Area::Workbench, GEAR, gear), "Processing");
-        container(gear)
+        container(widgets::hinted(gear, "Processing"))
             .padding(padding::right(GEAR_FROM_END))
             .into()
     });

@@ -1,189 +1,22 @@
-//! Tests of the keys of the table of a season, from the window's own stops on
+//! Tests of the keys of the table of a season
 
-use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::operation::{self, Operation, Outcome, focusable};
-use iced::advanced::widget::{Id, Tree};
-use iced::advanced::{Shell, clipboard, mouse};
-use iced::keyboard::key::{self, Named};
-use iced::keyboard::{self, Key, Location, Modifiers};
-use iced::{Event, Pixels, Rectangle, Renderer, Size};
-use remuxkit_core::probe::Track;
-use remuxkit_core::spec::TrackRef;
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
+use remuxkit_core::probe::{Track, TrackKind};
+use remuxkit_core::spec::{AudioCodec, Intents, TrackFlag, TrackRef};
 use remuxkit_core::testing::{subtitle, video};
+use remuxkit_core::tools::Tools;
 
-use super::keys::KeyPress;
-use super::seasons::{press, row_of, season, send, sound};
+use super::season_files::{
+    attachments, chapters, coded, extractions, with_attachments, with_chapters,
+};
+use super::seasons::{kept, press, row_of, season, send, session, sound};
+use super::test_window::Window;
 use super::{App, Message};
-use crate::bulk::{self, RowEdit};
-use crate::files::FileId;
-use crate::focus::{Area, Focus, Seen};
-use crate::theme::{self, Element};
-use crate::widgets::stop::{StopKind, StopWalk, stops};
-
-/// The window of an app, laid out without a screen
-struct Window {
-    app: App,
-    tree: Tree,
-    renderer: Renderer,
-}
-
-impl Window {
-    fn new(app: App) -> Window {
-        let size = Pixels(theme::text::BODY);
-        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(theme::font::UI, size));
-
-        Window {
-            tree: Tree::empty(),
-            app,
-            renderer,
-        }
-    }
-
-    /// Does `act` with the view as it is drawn now
-    fn drawn<T>(
-        &mut self,
-        act: impl FnOnce(&mut Element<'_, Message>, &mut Tree, Layout<'_>, &Renderer) -> T,
-    ) -> T {
-        let mut view = self.app.view();
-        self.tree.diff(&view);
-        let limits = layout::Limits::new(Size::ZERO, Size::new(1100.0, 700.0));
-        let node = (view.as_widget_mut()).layout(&mut self.tree, &self.renderer, &limits);
-
-        act(
-            &mut view,
-            &mut self.tree,
-            Layout::new(&node),
-            &self.renderer,
-        )
-    }
-
-    fn operate<T: 'static>(&mut self, mut operation: impl Operation<T>) -> Option<T> {
-        self.drawn(|view, tree, layout, renderer| {
-            let mut operate = operation::black_box(&mut operation);
-            (view.as_widget_mut()).operate(tree, layout, renderer, &mut operate);
-        });
-
-        match operation.finish() {
-            Outcome::Some(found) => Some(found),
-            _ => None,
-        }
-    }
-
-    fn stops(&mut self) -> StopWalk {
-        self.operate(stops()).unwrap()
-    }
-
-    /// Presses `key`. The widgets get it first, and then the app
-    fn key(&mut self, key: Key, modifiers: Modifiers) {
-        let text = match &key {
-            Key::Character(typed) => Some(typed.clone()),
-            _ => None,
-        };
-        let event = Event::Keyboard(keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key.clone(),
-            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
-            location: Location::Standard,
-            modifiers,
-            text,
-            repeat: false,
-        });
-        let (messages, captured) = self.drawn(|view, tree, layout, renderer| {
-            let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            view.as_widget_mut().update(
-                tree,
-                &event,
-                layout,
-                mouse::Cursor::Unavailable,
-                renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &Rectangle::with_size(Size::new(1100.0, 700.0)),
-            );
-            let captured = shell.is_event_captured();
-
-            (messages, captured)
-        });
-        for message in messages {
-            let _ = self.app.update(message);
-        }
-
-        let press = KeyPress {
-            key: key.clone(),
-            modifiers,
-            repeat: false,
-        };
-        let _ = self.app.update(Message::Key(press, captured));
-        let is_escape = key.as_ref() == Key::Named(Named::Escape);
-        if captured || is_escape || !(modifiers - Modifiers::SHIFT).is_empty() {
-            return;
-        }
-
-        let before = self.app.focus.at.clone();
-        let walk = self.stops();
-        let _ = (self.app).update(Message::KeyAmongStops(key, modifiers, walk));
-        if self.app.focus.at != before {
-            self.follow_focus();
-        }
-    }
-
-    /// Gives the typing to the field that has the focus, as the app has the
-    /// window do
-    fn follow_focus(&mut self) {
-        let at = self.app.focus.at.clone();
-        let walk = self.stops();
-        let is_field = |id: &Id| {
-            let mut stops = walk.stops.iter();
-            stops.any(|stop| stop.id == *id && stop.kind == StopKind::Field)
-        };
-        match is_field(&at) {
-            true => self.operate(focusable::focus::<()>(at)),
-            false => self.operate(focusable::unfocus::<()>()),
-        };
-    }
-
-    fn press(&mut self, key: Named) {
-        self.key(Key::Named(key), Modifiers::empty());
-    }
-
-    /// The top of the line under the cursor of the table
-    fn cursor(&mut self) -> f32 {
-        struct Cursor(Option<f32>);
-
-        impl Operation<f32> for Cursor {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<f32>)) {
-                operate(self);
-            }
-
-            fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-                if id == Some(&bulk::CURSOR) {
-                    assert_eq!(self.0, None, "one cursor");
-                    self.0 = Some(bounds.y);
-                }
-            }
-
-            fn finish(&self) -> Outcome<f32> {
-                self.0.map_or(Outcome::None, Outcome::Some)
-            }
-        }
-
-        self.operate(Cursor(None)).expect("a cursor")
-    }
-
-    /// Where Tab goes from the table before it leaves the workbench
-    fn tabs(&mut self) -> Vec<Id> {
-        let mut at = Vec::new();
-        self.app.focus = Focus::table(Seen::Shown);
-        loop {
-            self.press(Named::Tab);
-            if self.app.focus.area != Area::Workbench || self.app.focus.on_table() {
-                return at;
-            }
-            at.push(self.app.focus.at.clone());
-        }
-    }
-}
+use crate::bulk::{self, OrderAnswer, RowEdit};
+use crate::files::{FileId, JobState};
+use crate::focus::{Area, Focus, Seen, TABLE};
+use crate::workbench::{AudioEdit, shown_track};
 
 /// Three files with a video, two sounds and a subtitle track
 fn episodes() -> (Window, Vec<FileId>) {
@@ -272,4 +105,354 @@ fn the_keys_carry_on_from_a_row_that_was_pressed() {
     assert_eq!(window.app.focus.seen, Seen::Placed);
     window.press(Named::ArrowDown);
     assert!(window.cursor() > pressed, "at once");
+}
+
+/// The window of `app` with the cursor `down` lines under the first
+fn at_line(app: App, down: usize) -> Window {
+    let mut window = Window::new(app);
+    window.app.focus = Focus::table(Seen::Shown);
+    window.press(Named::Home);
+    let walk = window.stops();
+    for _ in 0..down {
+        let key = Key::Named(Named::ArrowDown);
+        let press = Message::KeyAmongStops(key, Modifiers::empty(), walk.clone());
+        let _ = window.app.update(press);
+    }
+
+    window
+}
+
+fn letter(window: &mut Window, key: &str) {
+    window.key(Key::Character(key.into()), Modifiers::empty());
+}
+
+/// Presses the shortcut that takes the last edit back
+fn undo(window: &mut Window) {
+    window.key(Key::Character("z".into()), Modifiers::COMMAND);
+}
+
+/// Has a job of `file` wait in the queue
+fn hold(app: &mut App, file: FileId) {
+    app.files.get_mut(file).unwrap().job = Some(JobState::Queued(Tools::default()));
+}
+
+/// Four episodes: the AC-3 is excluded in the second, edits pass that of the
+/// third by, and a job holds the last. The cursor is on the row of the AC-3
+fn that_differ() -> (Window, Vec<FileId>) {
+    let tracks = || {
+        vec![
+            video(0),
+            coded(sound(1, "truehd", "en"), "A_TRUEHD"),
+            coded(sound(2, "ac3", "en"), "A_AC3"),
+            subtitle(3),
+        ]
+    };
+    let (mut app, ids) = season(&[tracks(), tracks(), tracks(), tracks()]);
+    let _ = app.update(Message::Select(ids[1]));
+    let toggle = crate::workbench::Message::Toggle(AC3);
+    let _ = app.update(Message::Workbench(toggle));
+    let _ = app.update(Message::BackToSelection);
+    send(&mut app, bulk::Message::LeaveOut(vec![(ids[2], AC3)], true));
+    hold(&mut app, ids[3]);
+
+    (at_line(app, 4), ids)
+}
+
+const AC3: TrackRef = TrackRef::input(2);
+
+/// Which of `ids` keep the AC-3
+fn keep_ac3(window: &Window, ids: &[FileId]) -> Vec<bool> {
+    let keeps = |id: &FileId| kept(&window.app, *id).contains(&2);
+
+    ids.iter().map(keeps).collect()
+}
+
+#[test]
+fn space_keeps_the_tracks_of_the_row_and_then_excludes_them() {
+    let (mut window, ids) = that_differ();
+    assert_eq!(keep_ac3(&window, &ids), [true, false, true, true]);
+
+    window.press(Named::Space);
+    assert_eq!(keep_ac3(&window, &ids), [true; 4], "only some were kept");
+    window.press(Named::Space);
+    assert_eq!(keep_ac3(&window, &ids), [false, false, true, true]);
+    undo(&mut window);
+    assert_eq!(keep_ac3(&window, &ids), [true; 4]);
+    undo(&mut window);
+    assert_eq!(keep_ac3(&window, &ids), [true, false, true, true]);
+}
+
+#[test]
+fn a_letter_sets_its_flag_on_the_tracks_of_the_row() {
+    let flags = [
+        ("d", TrackFlag::Default),
+        ("f", TrackFlag::Forced),
+        ("s", TrackFlag::HearingImpaired),
+        ("v", TrackFlag::VisualImpaired),
+        ("c", TrackFlag::Commentary),
+        ("o", TrackFlag::Original),
+        ("t", TrackFlag::TextDescriptions),
+    ];
+    for (key, flag) in flags {
+        let (mut window, ids) = that_differ();
+        let set = |window: &Window| -> Vec<bool> {
+            let of = |id: &FileId| {
+                let shown = shown_track(AC3, session(&window.app, *id)).unwrap();
+                shown.flags.iter().any(|(of, set)| *of == flag && *set)
+            };
+            ids.iter().map(of).collect()
+        };
+        // an excluded track takes no default
+        window.press(Named::Space);
+        let before = set(&window);
+        letter(&mut window, key);
+        let on = !(before[0] && before[1]);
+        assert_eq!(set(&window), [on, on, before[2], before[3]], "{flag}");
+        letter(&mut window, key);
+        assert_eq!(set(&window), [!on, !on, before[2], before[3]], "{flag}");
+        undo(&mut window);
+        undo(&mut window);
+        assert_eq!(set(&window), before, "{flag}");
+    }
+}
+
+#[test]
+fn e_extracts_the_tracks_of_the_row_and_then_no_longer() {
+    let (mut window, ids) = that_differ();
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [1, 1, 0, 0]);
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [0; 4]);
+    undo(&mut window);
+    assert_eq!(extractions(&window.app, &ids), [1, 1, 0, 0]);
+}
+
+#[test]
+fn a_heading_keeps_excludes_and_extracts_every_track_of_its_kind() {
+    let (window, ids) = that_differ();
+    let mut window = at_line(window.app, 2);
+    window.press(Named::Space);
+    assert_eq!(keep_ac3(&window, &ids), [true; 4], "one was excluded");
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [2, 2, 1, 0], "not left out");
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [0; 4]);
+
+    // under SUBTITLES none is asked about
+    let mut window = at_line(window.app, 5);
+    window.press(Named::Space);
+    for id in &ids[..3] {
+        assert!(!kept(&window.app, *id).contains(&3));
+    }
+    window.press(Named::Space);
+    assert!(ids.iter().all(|id| kept(&window.app, *id).contains(&3)));
+
+    // VIDEO has no such buttons
+    let mut window = at_line(window.app, 0);
+    window.press(Named::Space);
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [0; 4]);
+    assert!(ids.iter().all(|id| kept(&window.app, *id).contains(&0)));
+}
+
+#[test]
+fn enter_opens_the_pane_of_the_row_or_that_of_the_videos() {
+    for (line, kind) in [
+        (0, Some(TrackKind::Video)),
+        (1, Some(TrackKind::Video)),
+        (2, None),
+        (4, Some(TrackKind::Audio)),
+        (6, Some(TrackKind::Subtitle)),
+    ] {
+        let (window, ids) = that_differ();
+        let mut window = at_line(window.app, line);
+        window.press(Named::Enter);
+        assert_eq!(window.app.bulk.has_pane(), kind.is_some());
+        let row = window.app.bulk.row_in_pane(&window.app.files);
+        let of_row = kind.filter(|kind| *kind != TrackKind::Video);
+        assert_eq!(row.map(|row| row.kind()), of_row);
+
+        let encode = |on| crate::workbench::Message::AudioEdit(AC3, AudioEdit::Encode(on));
+        send(&mut window.app, bulk::Message::Pane(encode(true)));
+        let encoded = |id: &FileId| {
+            let spec = &session(&window.app, *id).edits().spec;
+            (spec.transform(AC3).and_then(Intents::audio_encode)).is_some()
+        };
+        let of_ac3 = kind == Some(TrackKind::Audio);
+        let encoded: Vec<bool> = ids.iter().map(encoded).collect();
+        assert_eq!(encoded, [of_ac3, of_ac3, false, false]);
+    }
+}
+
+#[test]
+fn the_arrows_to_the_sides_open_and_close_the_row() {
+    let (mut window, ids) = episodes();
+    let field = bulk::name_field(&row_of(&window.app, ids[0], AC3));
+    let is_open = |window: &mut Window| {
+        let stops = window.stops().stops;
+        stops.iter().any(|stop| stop.id == field)
+    };
+    window.press(Named::ArrowRight);
+    for _ in 0..4 {
+        window.press(Named::ArrowRight);
+        assert!(!is_open(&mut window));
+        window.press(Named::ArrowDown);
+    }
+    window.press(Named::ArrowLeft);
+    assert!(!is_open(&mut window));
+    window.press(Named::ArrowRight);
+    assert!(is_open(&mut window));
+    window.press(Named::ArrowRight);
+    assert!(is_open(&mut window));
+    window.press(Named::ArrowLeft);
+    assert!(!is_open(&mut window));
+}
+
+/// Two files whose TrueHD has a FLAC and an AC-3 copy, on lines 4 and 5
+fn with_copies() -> (App, Vec<FileId>) {
+    let tracks = || vec![video(0), sound(1, "truehd", "en"), sound(2, "ac3", "de")];
+    let (mut app, ids) = season(&[tracks(), tracks()]);
+    for codec in [AudioCodec::Flac, AudioCodec::Ac3] {
+        let copy = RowEdit::Copy(vec![AudioEdit::Codec(codec)]);
+        press(&mut app, ids[0], 1, copy);
+    }
+
+    (app, ids)
+}
+
+/// What the copies of the TrueHD of `file` are encoded to
+fn copies(app: &App, file: FileId) -> Vec<AudioCodec> {
+    let spec = &session(app, file).edits().spec;
+    let derived = spec.tracks.iter().map(|track| track.track_ref());
+    let derived = derived.filter(|track| track.is_derived());
+
+    derived
+        .map(|track| spec.transform(track).and_then(Intents::audio_encode))
+        .map(|encode| encode.unwrap().codec)
+        .collect()
+}
+
+#[test]
+fn delete_removes_a_copy_and_leaves_the_cursor_on_the_next_row() {
+    let (app, ids) = with_copies();
+    assert_eq!(copies(&app, ids[1]), [AudioCodec::Flac, AudioCodec::Ac3]);
+    let mut window = at_line(app, 4);
+    let at = window.cursor();
+    window.press(Named::Space);
+    assert_eq!(
+        copies(&window.app, ids[1]).len(),
+        2,
+        "it has no other state"
+    );
+
+    window.press(Named::Delete);
+    assert_eq!(copies(&window.app, ids[0]), [AudioCodec::Ac3]);
+    assert_eq!(copies(&window.app, ids[1]), [AudioCodec::Ac3]);
+    assert_eq!(window.cursor(), at);
+    window.press(Named::Delete);
+    assert_eq!(copies(&window.app, ids[1]), []);
+
+    // it is on the AC-3 of the files now, which stays
+    window.press(Named::Delete);
+    assert_eq!(kept(&window.app, ids[1]), [0, 1, 2]);
+    window.press(Named::Space);
+    assert_eq!(kept(&window.app, ids[1]), [0, 1]);
+}
+
+#[test]
+fn the_cursor_stays_on_a_copy_whose_encode_changes() {
+    let (app, ids) = with_copies();
+    let mut window = at_line(app, 4);
+    window.press(Named::Enter);
+    let set = |edit| {
+        let track = TrackRef::input(1).nth_derived(1);
+        bulk::Message::Pane(crate::workbench::Message::AudioEdit(track, edit))
+    };
+    send(&mut window.app, set(AudioEdit::Codec(AudioCodec::Opus)));
+    assert_eq!(
+        copies(&window.app, ids[1]),
+        [AudioCodec::Opus, AudioCodec::Ac3]
+    );
+
+    window.press(Named::Escape);
+    window.app.focus = Focus::table(Seen::Shown);
+    window.press(Named::Delete);
+    assert_eq!(copies(&window.app, ids[1]), [AudioCodec::Ac3]);
+}
+
+#[test]
+fn a_key_whose_edit_goes_by_the_order_of_the_tracks_asks_first() {
+    let tracks = || vec![video(0), subtitle(1), subtitle(2)];
+    let (app, ids) = season(&[tracks(), tracks()]);
+    let mut window = at_line(app, 3);
+    window.press(Named::Space);
+    assert!(window.app.bulk.waits());
+    assert_eq!(kept(&window.app, ids[1]), [0, 1, 2]);
+
+    // the question stands under the other row, and Tab reaches it
+    let cancel = bulk::answer_stop(OrderAnswer::Cancel);
+    let all = bulk::answer_stop(OrderAnswer::All);
+    assert_eq!(window.tabs(), [all.clone(), cancel]);
+    window.app.focus = Focus::table(Seen::Shown);
+    window.press(Named::Tab);
+    assert_eq!(window.app.focus.at, all);
+    window.press(Named::Enter);
+    assert_eq!(kept(&window.app, ids[1]), [0, 2]);
+
+    // the button is gone, and the next key shows the cursor again
+    window.press(Named::ArrowDown);
+    assert_eq!(window.app.focus.at, TABLE);
+}
+
+#[test]
+fn the_chapters_heading_takes_the_keys_of_its_buttons() {
+    // VIDEO, its row, AUDIO, its row and TITLE are above it
+    let of = || {
+        let (app, ids) = with_chapters();
+        (at_line(app, 5), ids)
+    };
+    let (mut window, ids) = of();
+    let before = chapters(&window.app, &ids);
+    letter(&mut window, "m");
+    let numbered = "Chapter 01|Chapter 02";
+    assert_eq!(chapters(&window.app, &ids)[..2], [numbered, numbered]);
+    undo(&mut window);
+    assert_eq!(chapters(&window.app, &ids), before);
+
+    letter(&mut window, "x");
+    assert_eq!(chapters(&window.app, &ids)[..2], ["|", "|"]);
+    window.press(Named::Delete);
+    assert_eq!(chapters(&window.app, &ids)[..4], ["-", "-", "-", "-"]);
+    assert_eq!(chapters(&window.app, &ids)[4], before[4], "a job holds it");
+
+    let (mut window, ids) = of();
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [1, 1, 0, 1, 0]);
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [0; 5]);
+}
+
+#[test]
+fn the_attachments_heading_takes_the_keys_of_its_buttons() {
+    let (app, ids) = with_attachments();
+    let mut window = at_line(app, 5);
+    let before = attachments(&window.app, &ids);
+    window.press(Named::Space);
+    let all = ["a.ttf|b.ttf", "a.ttf|cover.jpg", "", "cover.png", "a.ttf"];
+    assert_eq!(attachments(&window.app, &ids), all);
+    window.press(Named::Space);
+    let none = ["", "", "", "", "a.ttf"];
+    assert_eq!(attachments(&window.app, &ids), none);
+    undo(&mut window);
+    undo(&mut window);
+    assert_eq!(attachments(&window.app, &ids), before);
+
+    letter(&mut window, "e");
+    let extracted = extractions(&window.app, &ids);
+    assert!(extracted[0] > 0 && extracted[4] == 0, "{extracted:?}");
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [0; 5]);
+
+    letter(&mut window, "a");
+    assert!(window.app.dialog_open);
 }

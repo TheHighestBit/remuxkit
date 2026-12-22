@@ -1,23 +1,44 @@
 //! The keys of the table of many files
 
 use iced::Task;
+use iced::advanced::widget::operate;
 
 use super::{App, Message, Shown};
-use crate::bulk;
+use crate::bulk::{self, BulkKey, OrderAnswer};
 use crate::focus::{Area, Focus, Seen};
 use crate::widgets::reveal;
-use crate::workbench::{self, TableKey};
+use crate::widgets::stop::stops;
+use crate::workbench;
 
 impl App {
-    /// Acts on a key of the table, which has the focus
-    pub(super) fn on_key_of_many(&mut self, key: TableKey) -> Task<Message> {
-        if !key.moves_cursor() {
-            return Task::none();
+    /// Acts on a key of the table, which has the focus. One that edits sends
+    /// what the button for it sends
+    pub(super) fn on_key_of_many(&mut self, key: BulkKey) -> Task<Message> {
+        if let BulkKey::Table(key) = key
+            && key.moves_cursor()
+        {
+            self.bulk.move_cursor(&self.files, Some(key));
+            return reveal(bulk::CURSOR);
         }
 
-        self.bulk.move_cursor(&self.files, Some(key));
+        let Some(message) = self.bulk.message_of(&self.files, key) else {
+            return Task::none();
+        };
+        let opens_pane = matches!(
+            message,
+            bulk::Message::Processing(_) | bulk::Message::VideoProcessing
+        );
+        let task = self.handle(Message::Bulk(message));
+        // a row that the edit took away leaves the cursor on the next one
+        self.bulk.move_cursor(&self.files, None);
+        let then = match () {
+            _ if opens_pane => operate(stops()).map(Message::EnterProcessing),
+            // the question stands under the last of the rows it is about
+            _ if self.bulk.waits() => reveal(bulk::answer_stop(OrderAnswer::Cancel)),
+            _ => reveal(bulk::CURSOR),
+        };
 
-        reveal(bulk::CURSOR)
+        Task::batch([task, then])
     }
 
     /// Puts the cursor of the table on a row, and scrolls it into view

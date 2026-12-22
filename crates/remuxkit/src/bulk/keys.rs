@@ -1,19 +1,41 @@
 //! The cursor of the table, which its keys act on
 
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
 use iced::widget::Id;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
 use super::file_edits::FileEdit;
+use super::presses::{edit_files, extract_all, keep_all, video_processing};
 use super::rows::{TableRow, table_rows};
 use super::table::sessions;
-use super::{Message, State, chapters};
+use super::{Message, State, attachments, chapters};
 use crate::files::{FileEntry, FileId, Files, Session};
-use crate::workbench::TableKey;
+use crate::workbench::{TableKey, table_key};
 
 /// The row or the heading under the cursor, with what is open under it. The
 /// keys scroll it into view
 pub const CURSOR: Id = Id::new("bulk.cursor");
+
+/// A key that the table answers
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkKey {
+    /// One that the table of one file has too
+    Table(TableKey),
+    /// → opens the row under the cursor, and ← closes it
+    Unfold(bool),
+}
+
+/// The table's key for a press
+pub fn bulk_key(key: &Key, modifiers: Modifiers) -> Option<BulkKey> {
+    let plain = !(modifiers.control() || modifiers.alt() || modifiers.logo());
+    match key.as_ref() {
+        Key::Named(Named::ArrowRight) if plain => Some(BulkKey::Unfold(true)),
+        Key::Named(Named::ArrowLeft) if plain => Some(BulkKey::Unfold(false)),
+        _ => table_key(key, modifiers).map(BulkKey::Table),
+    }
+}
 
 /// The heading of a section of the table
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +124,7 @@ impl Cursor {
 
 /// The table as the keys find it
 struct Drawn<'a> {
+    files: Vec<&'a Session>,
     rows: Vec<TableRow<'a>>,
     lines: Vec<Line>,
 }
@@ -112,10 +135,10 @@ impl<'a> Drawn<'a> {
         let selected: Vec<&FileEntry> = selected.collect();
         let read: Vec<(&FileEntry, &Session)> = sessions(&selected).collect();
         let (rows, _) = table_rows(&read, None);
-        let read: Vec<&Session> = read.into_iter().map(|(_, session)| session).collect();
-        let lines = lines(&rows, &read);
+        let files: Vec<&Session> = read.into_iter().map(|(_, session)| session).collect();
+        let lines = lines(&rows, &files);
 
-        Drawn { rows, lines }
+        Drawn { files, rows, lines }
     }
 
     /// The cursor on the line at `place`
@@ -161,6 +184,62 @@ impl<'a> Drawn<'a> {
     }
 }
 
+impl Drawn<'_> {
+    /// What `key` does on `row`. `open` are the tracks that hold a row open
+    fn of_row(
+        &self,
+        row: &TableRow<'_>,
+        open: &[(FileId, TrackRef)],
+        key: BulkKey,
+    ) -> Option<Message> {
+        match key {
+            BulkKey::Unfold(to) => {
+                let held = row.open_by(open);
+                row.unfold(held, to).filter(|_| held.is_some() != to)
+            }
+            BulkKey::Table(TableKey::Keep) => row.toggle(),
+            BulkKey::Table(TableKey::Flag(flag)) => row.toggle_flag(flag),
+            BulkKey::Table(TableKey::Extract) => row.toggle_extract(),
+            // the video tracks have their pane together
+            BulkKey::Table(TableKey::Processing) => {
+                (row.processing()).or_else(|| video_processing(&self.files))
+            }
+            BulkKey::Table(TableKey::Remove) => row.remove(),
+            BulkKey::Table(_) => None,
+        }
+    }
+
+    /// What `key` does on `heading`
+    fn of_heading(&self, heading: Heading, key: TableKey) -> Option<Message> {
+        let edit = |edit| edit_files(edit, &self.files);
+        match (heading, key) {
+            // VIDEO has no buttons that keep or extract all
+            (Heading::Tracks(TrackKind::Video), TableKey::Processing) => {
+                video_processing(&self.files)
+            }
+            (Heading::Tracks(TrackKind::Video), _) => None,
+            (Heading::Tracks(kind), TableKey::Keep) => {
+                keep_all(&self.rows, kind, true).or_else(|| keep_all(&self.rows, kind, false))
+            }
+            (Heading::Tracks(kind), TableKey::Extract) => {
+                extract_all(&self.rows, kind).map(|(_, press)| press)
+            }
+            (Heading::Chapters, TableKey::Extract) => {
+                chapters::extraction(&self.files).and_then(edit)
+            }
+            (Heading::Chapters, TableKey::NumberNames) => edit(FileEdit::NumberChapterNames),
+            (Heading::Chapters, TableKey::ClearNames) => edit(FileEdit::ClearChapterNames),
+            (Heading::Chapters, TableKey::Remove) => edit(FileEdit::RemoveChapters),
+            (Heading::Attachments, TableKey::Keep) => {
+                edit(FileEdit::KeepAttachments).or_else(|| edit(FileEdit::ExcludeAttachments))
+            }
+            (Heading::Attachments, TableKey::Extract) => edit(attachments::extraction(&self.files)),
+            (Heading::Attachments, TableKey::Add) => Some(Message::ChooseAttachment),
+            _ => None,
+        }
+    }
+}
+
 /// The heading whose section has the control for `edit`. The review has
 /// those of the others
 fn heading_of(edit: &FileEdit) -> Option<Heading> {
@@ -198,6 +277,17 @@ impl State {
         let to = key.map_or(at, |key| key.step(at, last));
 
         self.cursor = table.cursor_at(to).unwrap_or_default();
+    }
+
+    /// What the button for `key` on the line under the cursor sends. `None`
+    /// where the line has none, or where it takes no press
+    pub fn message_of(&self, files: &Files, key: BulkKey) -> Option<Message> {
+        let table = Drawn::of(self, files);
+        match (self.cursor.line(&table.lines, &table.rows)?, key) {
+            (Line::Row(at), key) => table.of_row(&table.rows[at], &self.open, key),
+            (Line::Heading(heading), BulkKey::Table(key)) => table.of_heading(heading, key),
+            (Line::Heading(_), BulkKey::Unfold(_)) => None,
+        }
     }
 
     /// Puts the cursor on the line whose control sent `message`. The answer

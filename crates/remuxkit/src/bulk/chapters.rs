@@ -1,6 +1,5 @@
 //! The chapters of the selected files
 
-use iced::widget::Id;
 use remuxkit_core::probe::SourceChapters;
 use remuxkit_core::spec::{ChapterPlan, ExtractRef};
 
@@ -8,7 +7,7 @@ use super::Message;
 use super::file_edits::{FileEdit, holds_chapters};
 use super::sections::{count, edit_button, fact_of, facts, own_button, section};
 use crate::files::Session;
-use crate::focus::{Area, Focus};
+use crate::focus::Focus;
 use crate::theme::{self, Element, Section};
 use crate::widgets::small_button;
 
@@ -71,8 +70,8 @@ pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message
         ("Clear names", FileEdit::ClearChapterNames),
         ("Remove all", FileEdit::RemoveChapters),
     ];
-    let buttons = buttons.map(|(words, edit)| edit_button(words, edit, files, having, focus));
-    let extract = extract_button(files, extracted, focus);
+    let buttons = buttons.map(|(words, edit)| edit_button(words, edit, files, having));
+    let extract = extract_button(files, extracted);
     let own = own_button("chapters", FileEdit::OwnChapters, files, focus);
 
     Some(section(
@@ -100,7 +99,7 @@ pub fn extraction(files: &[&Session]) -> Option<FileEdit> {
 }
 
 /// That toggle. `extracted` files have their chapters extracted so far
-fn extract_button<'a>(files: &[&Session], extracted: usize, focus: &Focus) -> Element<'a, Message> {
+fn extract_button<'a>(files: &[&Session], extracted: usize) -> Element<'a, Message> {
     let press = extraction(files);
     let set = press == Some(FileEdit::ExtractChapters(false));
     let missing = count(files, |file| FileEdit::ExtractChapters(true).changes(file));
@@ -108,11 +107,9 @@ fn extract_button<'a>(files: &[&Session], extracted: usize, focus: &Focus) -> El
         true => format!("Extract in {missing} more"),
         false => "Extract".to_owned(),
     };
-    let takes = press.is_some();
-    let extract = small_button(label)
-        .on_press_maybe(press.map(Message::EditFiles))
-        .style(theme::button::extract(Section::Chapters, set));
-    let id = Id::new("bulk.files.extract_chapters");
 
-    focus.control_if(takes, Area::Workbench, id, extract)
+    small_button(label)
+        .on_press_maybe(press.map(Message::EditFiles))
+        .style(theme::button::extract(Section::Chapters, set))
+        .into()
 }

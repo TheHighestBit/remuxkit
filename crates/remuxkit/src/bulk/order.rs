@@ -66,6 +66,11 @@ pub fn ordered(files: &Files, selected: &[FileId], row: &RowKey) -> Option<Order
     })
 }
 
+/// The stop of the button that gives `answer`
+pub fn answer_stop(answer: OrderAnswer) -> Id {
+    Id::from(format!("bulk.order.{answer:?}"))
+}
+
 /// The strip under the rows of `evidence`, whose edit waits. `files` are
 /// those the table compares
 pub fn strip<'a>(
@@ -112,9 +117,8 @@ pub fn strip<'a>(
             let button = small_button(words)
                 .on_press(Message::Order(answer))
                 .style(theme::button::secondary);
-            let id = Id::from(format!("bulk.order.{answer:?}"));
 
-            focus.control(Area::Workbench, id, button)
+            focus.control(Area::Workbench, answer_stop(answer), button)
         });
 
     let words = text(words)

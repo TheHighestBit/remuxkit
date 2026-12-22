@@ -315,12 +315,6 @@ fn track_row<'a>(
     let unfold = widgets::glyph_button(chevron)
         .padding(0)
         .on_press_maybe(row.unfold(open, open.is_none()));
-    let key = row.key.to_string();
-    let unfold = focus.control(
-        Area::Workbench,
-        Id::from(format!("bulk.unfold.{key}")),
-        unfold,
-    );
 
     let mut line = row![
         container(unfold).center_x(UNFOLD),
@@ -332,17 +326,18 @@ fn track_row<'a>(
     ]
     .spacing(GAP)
     .align_y(Center);
-    let remove = (row.remove()).map(|message| (theme::icon::CLOSE, message, "Remove"));
-    let put_back = row.put_back().map(|message| {
-        let hint = "Put the tracks back as the files have them";
-        (theme::icon::RESET, message, hint)
-    });
-    let action = remove.or(put_back).map(|(glyph, message, hint)| {
-        let action = widgets::glyph_button(glyph).padding(0).on_press(message);
-        let id = Id::from(format!("bulk.back.{key}"));
+    let action = |glyph, press| widgets::glyph_button(glyph).padding(0).on_press(press);
+    let remove = row.remove();
+    let remove = remove.map(|press| hinted(action(theme::icon::CLOSE, press), "Remove"));
+    // the one control of the row that no key of the table presses
+    let put_back = row.put_back().map(|press| {
+        let put_back = action(theme::icon::RESET, press);
+        let id = Id::from(format!("bulk.back.{}", row.key));
+        let put_back = focus.control(Area::Workbench, id, put_back);
 
-        hinted(focus.control(Area::Workbench, id, action), hint)
+        hinted(put_back, "Put the tracks back as the files have them")
     });
+    let action = remove.or(put_back);
 
     if wide {
         let (shown, tip) = match beside {
@@ -362,9 +357,8 @@ fn track_row<'a>(
         let gear = widgets::glyph_square(theme::icon::SETTINGS)
             .on_press(press)
             .style(theme::button::gear(in_pane, transformed));
-        let id = Id::from(format!("bulk.gear.{key}"));
 
-        hinted(focus.control(Area::Workbench, id, gear), "Processing")
+        hinted(gear, "Processing")
     });
     let gear = gear.unwrap_or_else(|| space().into());
     let action = action.unwrap_or_else(|| space().into());
@@ -372,10 +366,8 @@ fn track_row<'a>(
         .push(container(gear).center_x(GEAR))
         .push(container(action).center_x(ACTION));
 
-    let toggle = row.toggle();
-    let toggles = toggle.is_some();
     let line = button(line)
-        .on_press_maybe(toggle)
+        .on_press_maybe(row.toggle())
         .width(Fill)
         .padding(ROW_PADDING)
         .style(theme::button::track_row(
@@ -384,12 +376,6 @@ fn track_row<'a>(
             false,
             focus.rings_row(),
         ));
-    let line = focus.control_if(
-        toggles,
-        Area::Workbench,
-        Id::from(format!("bulk.row.{key}")),
-        line,
-    );
 
     let warnings = row.warnings().into_iter().map(|(line, files)| {
         let line = match files[..] {

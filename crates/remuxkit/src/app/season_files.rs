@@ -208,7 +208,7 @@ fn common_mut(track: &mut Track) -> &mut TrackCommon {
     }
 }
 
-fn coded(mut track: Track, codec_id: &str) -> Track {
+pub(super) fn coded(mut track: Track, codec_id: &str) -> Track {
     common_mut(&mut track).codec_id = Some(codec_id.to_owned());
 
     track
@@ -671,7 +671,7 @@ fn every_file_takes_its_own_name_as_its_title_or_none_or_its_own() {
 
 /// Five files: with numbered chapters, with named ones, with none, with some
 /// that are no plain list, and one with named ones that a job holds
-fn with_chapters() -> (App, Vec<FileId>) {
+pub(super) fn with_chapters() -> (App, Vec<FileId>) {
     let named = || {
         let chapter = |(uid, name): (u64, &str)| SourceChapter {
             uid: Some(uid),
@@ -705,7 +705,7 @@ fn with_chapters() -> (App, Vec<FileId>) {
 
 /// The names of the chapters of each output, or how many it has where they
 /// are no plain list
-fn chapters(app: &App, ids: &[FileId]) -> Vec<String> {
+pub(super) fn chapters(app: &App, ids: &[FileId]) -> Vec<String> {
     let chapters = |id: &FileId| {
         let session = session(app, *id);
         let input = &session.context().sources[0].chapters;
@@ -760,7 +760,7 @@ fn the_chapters_go_from_every_file_that_has_some() {
 }
 
 /// How many files each of `ids` extracts
-fn extractions(app: &App, ids: &[FileId]) -> Vec<usize> {
+pub(super) fn extractions(app: &App, ids: &[FileId]) -> Vec<usize> {
     each(app, ids, |spec| spec.extracts.len())
 }
 
@@ -803,7 +803,7 @@ fn chapters_that_are_extracted_and_removed_hold_their_file_back() {
 /// Five files with these attachments: two fonts, a font and a cover of which
 /// the font was excluded alone, none, a cover, and a font in a file that a
 /// job holds
-fn with_attachments() -> (App, Vec<FileId>) {
+pub(super) fn with_attachments() -> (App, Vec<FileId>) {
     let names: [&[&str]; 5] = [
         &["a.ttf", "b.ttf"],
         &["a.ttf", "cover.jpg"],
@@ -830,7 +830,7 @@ fn with_attachments() -> (App, Vec<FileId>) {
 }
 
 /// The names of what each output has attached
-fn attachments(app: &App, ids: &[FileId]) -> Vec<String> {
+pub(super) fn attachments(app: &App, ids: &[FileId]) -> Vec<String> {
     let names = |id: &FileId| {
         let session = session(app, *id);
         let input = &session.context().sources[0].attachments;

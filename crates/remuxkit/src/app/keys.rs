@@ -350,12 +350,23 @@ impl App {
             return self.handle(Message::ParameterEditor(key));
         }
 
+        if self.focus.on_table() && self.shown == Shown::Selection {
+            let Some(key) = bulk::bulk_key(&key, modifiers) else {
+                return Task::none();
+            };
+            if self.focus.seen == Seen::Hidden {
+                return self.show_focus(drawn);
+            }
+
+            self.focus.seen = Seen::Shown;
+            return self.on_key_of_many(key);
+        }
+
         if self.focus.on_table() {
             let Some(key) = table_key(&key, modifiers) else {
                 return Task::none();
             };
-            let of_many = self.shown == Shown::Selection;
-            if !of_many && !self.workbench.takes_keys() {
+            if !self.workbench.takes_keys() {
                 return Task::none();
             }
 
@@ -364,10 +375,6 @@ impl App {
             }
 
             self.focus.seen = Seen::Shown;
-            if of_many {
-                return self.on_key_of_many(key);
-            }
-
             if key == TableKey::Details
                 && let Some(track) = workbench::details_for_cursor(&self.workbench)
             {
@@ -663,7 +670,10 @@ impl App {
     /// PROCESSING opened from the keys. The focus goes to its first
     /// control after `back`
     pub(super) fn on_enter_processing(&mut self, walk: StopWalk) -> Task<Message> {
-        let first = (walk.stops.iter()).find(|s| s.area == Area::Right && s.id != workbench::BACK);
+        let mut stops = walk.stops.iter();
+        // a pane that is not drawn has no `back`
+        let back = stops.find(|s| s.id == workbench::BACK);
+        let first = back.and_then(|_| stops.find(|s| s.area == Area::Right));
         match first {
             Some(first) => self.move_to(first.clone()),
             None => Task::none(),
