@@ -369,12 +369,7 @@ pub fn edit_video(
             if let Intents::Video(video) = &mut intents
                 && video.dolby_vision.as_ref() == Some(&set)
             {
-                let own = DolbyVision {
-                    source: RpuSource::Track,
-                    target: DvTarget::Keep,
-                    ..set
-                };
-                video.dolby_vision = Some(own).filter(|own| *own != DolbyVision::default());
+                video.dolby_vision = without_encode(set);
             }
         }
         // a set the user edits is theirs
@@ -389,12 +384,9 @@ pub fn edit_video(
             }
         },
         // a pick of a GPU without the encode's codec restarts it too
-        (VideoEdit::Encode(true) | VideoEdit::Codec(..) | VideoEdit::EncodeOn(..), None)
-            if dv_before.is_none() =>
-        {
-            if let Some(set) = dv_of(Some(&intents)) {
-                dv_by_encode.push((track, set));
-            }
+        (VideoEdit::Encode(true) | VideoEdit::Codec(..) | VideoEdit::EncodeOn(..), None) => {
+            let made = made_by_encode(dv_before.as_ref(), dv_of(Some(&intents)));
+            dv_by_encode.extend(made.map(|set| (track, set)));
         }
         _ => {}
     }
@@ -412,6 +404,31 @@ pub fn edit_video(
     }
 
     keep_unextracted_derived(spec, parked, order, sources);
+}
+
+/// The set `after`, when an encode made it of the set `before`. The encode
+/// picks a target where the set has none of its own. A set that the user
+/// chose a source or a target for stays theirs
+pub(super) fn made_by_encode(
+    before: Option<&DolbyVision>,
+    after: Option<DolbyVision>,
+) -> Option<DolbyVision> {
+    let chosen =
+        before.is_some_and(|set| set.source != RpuSource::Track || set.target != DvTarget::Keep);
+
+    after.filter(|after| !chosen && before != Some(after))
+}
+
+/// What is left of `set`, which an encode made, once the encode is gone:
+/// the edits of the RPUs that the track keeps
+fn without_encode(set: DolbyVision) -> Option<DolbyVision> {
+    let own = DolbyVision {
+        source: RpuSource::Track,
+        target: DvTarget::Keep,
+        ..set
+    };
+
+    (!own.asks_nothing()).then_some(own)
 }
 
 /// Does `edit` to the RPUs of the video track `track`, one of many. The pane
@@ -1211,7 +1228,7 @@ pub fn match_dolby_vision_to_webm(edits: &mut Edits, context: &PlanContext) -> b
             false => bring_parked_dolby_vision_back(edits, track, probe, &mut video),
         }
 
-        let had_set = video.dolby_vision.is_some();
+        let own = video.dolby_vision.clone();
         processing::match_dolby_vision_to_output(
             &mut video,
             probe,
@@ -1219,10 +1236,8 @@ pub fn match_dolby_vision_to_webm(edits: &mut Edits, context: &PlanContext) -> b
             &context.files,
             into_webm,
         );
-        // a set the encode needed is the encode's own
-        if let Some(set) = video.dolby_vision.clone().filter(|_| !had_set) {
-            edits.dv_by_encode.push((track, set));
-        }
+        let made = made_by_encode(own.as_ref(), video.dolby_vision.clone());
+        edits.dv_by_encode.extend(made.map(|set| (track, set)));
 
         if video != before {
             set_intents(&mut edits.spec, track, Intents::Video(video));
@@ -1236,8 +1251,8 @@ pub fn match_dolby_vision_to_webm(edits: &mut Edits, context: &PlanContext) -> b
 }
 
 /// Takes out of `video`, the intents of `track` of `probe`, the Dolby
-/// Vision set that a WebM output takes no RPUs of. The set an encode made
-/// is dropped. A set of the user's is parked in `edits`
+/// Vision set that a WebM output takes no RPUs of. A set of the user's is
+/// parked in `edits`. Of a set an encode made, only the user's edits are
 fn leave_dolby_vision_out_of_webm(
     edits: &mut Edits,
     track: TrackRef,
@@ -1247,8 +1262,11 @@ fn leave_dolby_vision_out_of_webm(
     let made = (edits.dv_by_encode.iter())
         .position(|(t, set)| *t == track && video.dolby_vision.as_ref() == Some(set));
     if let Some(at) = made {
-        edits.dv_by_encode.remove(at);
+        let (_, set) = edits.dv_by_encode.remove(at);
         video.dolby_vision = None;
+        if let Some(own) = without_encode(set) {
+            park_for_webm(edits, track, own);
+        }
         return;
     }
 
@@ -1258,9 +1276,14 @@ fn leave_dolby_vision_out_of_webm(
     let refused_by_webm = (video.dolby_vision.as_ref())
         .is_some_and(|dv| webm_rules_out(dv.target, probed, Some(video), true));
     if let Some(set) = video.dolby_vision.take_if(|_| refused_by_webm) {
-        edits.dv_parked_for_webm.retain(|(t, _)| *t != track);
-        edits.dv_parked_for_webm.push((track, set));
+        park_for_webm(edits, track, set);
     }
+}
+
+/// Keeps `set` of `track` for when the track leaves WebM
+fn park_for_webm(edits: &mut Edits, track: TrackRef, set: DolbyVision) {
+    edits.dv_parked_for_webm.retain(|(t, _)| *t != track);
+    edits.dv_parked_for_webm.push((track, set));
 }
 
 /// Gives `video`, the intents of `track` of `probe`, back the Dolby Vision
@@ -4358,6 +4381,26 @@ mod tests {
         assert_eq!(dolby_vision_set(&b), Some(made.clone()));
         assert_eq!(b.edits.dv_by_encode, [(input(0), made)]);
         assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+
+        // the edits of the RPUs that the encode found come back with it, and
+        // stay without it. Its target does neither
+        b.send(video_edit(VideoEdit::Encode(false)));
+        b.edits.spec.transforms.clear();
+        b.send(video_edit(VideoEdit::DolbyVision(true)));
+        b.send(video_edit(VideoEdit::Target(DvTarget::Keep)));
+        b.send(video_edit(VideoEdit::Level6(true)));
+        let own = dolby_vision_set(&b).expect("the edits of the user");
+        assert_eq!((own.target, own.level6.is_some()), (DvTarget::Keep, true));
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        for path in ["out.webm", "out.mkv"] {
+            pick(&mut b, path);
+        }
+        let in_encode = dolby_vision_set(&b).expect("the encode's target");
+        assert_eq!(in_encode.level6, own.level6);
+        assert_ne!(in_encode.target, DvTarget::Keep);
+        b.send(video_edit(VideoEdit::Encode(false)));
+        assert_eq!(dolby_vision_set(&b), Some(own));
 
         // a set of the user's is parked in WebM. A copy would keep the RPUs
         // without a record, which validation refuses

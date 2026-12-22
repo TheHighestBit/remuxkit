@@ -481,6 +481,28 @@ fn an_edit_of_the_rpus_outlives_the_encode_and_its_conversion_does_not() {
 }
 
 #[test]
+fn an_encode_converts_no_profile_for_good_after_an_edit_of_the_rpus() {
+    let file = || vec![dolby_vision_7(0), audio(1)];
+    let (mut app, ids) = season(&[file(), file()]);
+    edit_videos(&mut app, VideoEdit::CmVersion(true));
+    let edited = dolby_vision_sets(&app, &ids);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    for set in dolby_vision_sets(&app, &ids) {
+        assert_eq!(set.map(|set| set.target), Some(TO_81));
+    }
+    edit_videos(&mut app, VideoEdit::Encode(false));
+    assert_eq!(dolby_vision_sets(&app, &ids), edited);
+
+    // a goal that is taken back while the encode is on leaves the same
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    for goal in [Some(DvGoal::of(TO_81)), None] {
+        send(&mut app, bulk::Message::Goal(goal));
+    }
+    edit_videos(&mut app, VideoEdit::Encode(false));
+    assert_eq!(dolby_vision_sets(&app, &ids), edited);
+}
+
+#[test]
 fn a_bake_is_for_the_tracks_with_a_fel() {
     let (mut app, ids) = season(&[vec![brighter_fel(0)], vec![hdr10(0)]]);
     edit_videos(&mut app, VideoEdit::Encode(true));

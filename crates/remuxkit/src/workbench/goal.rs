@@ -7,7 +7,7 @@ use remuxkit_core::spec::{
 };
 
 use super::processing::match_dolby_vision_to_output;
-use super::update::set_intents;
+use super::update::{made_by_encode, set_intents};
 use crate::files::Edits;
 
 /// The Dolby Vision that a bulk edit asked for in a file, and what that came
@@ -79,7 +79,7 @@ fn give_own_back(edits: &mut Edits, context: &PlanContext, track: TrackRef) {
     let mut video = before.clone();
     video.dolby_vision = left_with(track, &with_container(edits), context);
 
-    let edited = video.dolby_vision.is_some();
+    let own = video.dolby_vision.clone();
     let into_webm = edits.keeps_in_webm(track);
     let intents = Intents::Video(video.clone());
     let read = probe_as_the_job_reads(&edits.spec, context, track, Some(&intents));
@@ -87,11 +87,10 @@ fn give_own_back(edits: &mut Edits, context: &PlanContext, track: TrackRef) {
         match_dolby_vision_to_output(&mut video, probe, track, &context.files, into_webm);
     }
 
-    // a set that the encode needed is the encode's own, and goes with it
+    // what the encode needed is the encode's own, and goes with it
     edits.dv_by_encode.retain(|(of, _)| *of != track);
-    if let Some(set) = video.dolby_vision.clone().filter(|_| !edited) {
-        edits.dv_by_encode.push((track, set));
-    }
+    let made = made_by_encode(own.as_ref(), video.dolby_vision.clone());
+    edits.dv_by_encode.extend(made.map(|set| (track, set)));
     if video != before {
         set_intents(&mut edits.spec, track, Intents::Video(video));
     }
