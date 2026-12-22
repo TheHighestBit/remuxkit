@@ -150,6 +150,19 @@ impl Question {
 }
 
 impl RowEdit {
+    /// The edit without its tracks: `Exclude`, or `Set to en`
+    pub fn done(&self) -> String {
+        match self {
+            RowEdit::Keep(true) => "Keep".to_owned(),
+            RowEdit::Keep(false) => "Exclude".to_owned(),
+            RowEdit::Flag(flag, true) => format!("Set {flag}"),
+            RowEdit::Flag(flag, false) => format!("Clear {flag}"),
+            RowEdit::Language(tag) => format!("Set to {tag}"),
+            RowEdit::Name(name) if name.is_empty() => "Take the name off".to_owned(),
+            RowEdit::Name(name) => format!("Name it {name}"),
+        }
+    }
+
     /// The edit as a button says it: `Exclude both`
     pub fn done_to(&self, them: &str) -> String {
         match self {

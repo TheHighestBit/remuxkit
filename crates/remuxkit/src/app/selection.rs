@@ -81,12 +81,11 @@ impl App {
                 Task::none()
             }
             bulk::Message::Edit(row, edit) => {
-                let selected = self.bulk.files(&self.files);
-                if let Some(reach) = bulk::row_reach(&self.files, &selected, &row)
-                    && !reach.by_order
-                {
-                    bulk::make(&mut self.files, &selected, &reach, &edit);
-                }
+                self.bulk.edit_row(&mut self.files, row, edit);
+                Task::none()
+            }
+            bulk::Message::Order(answer) => {
+                self.bulk.answer_order(&mut self.files, answer);
                 Task::none()
             }
             bulk::Message::EditAll(kind, edit) => {

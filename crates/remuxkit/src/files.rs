@@ -658,6 +658,8 @@ pub struct Edits {
     pub asked: Option<Asked>,
     /// The edits of many files that this one takes only with an answer
     pub questions: Vec<Question>,
+    /// The tracks that edits of many files pass by
+    pub left_out: Vec<TrackRef>,
 }
 
 impl Edits {
@@ -682,6 +684,7 @@ impl Edits {
             remux_unchanged: false,
             asked: None,
             questions: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 

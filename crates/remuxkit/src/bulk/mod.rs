@@ -1,5 +1,6 @@
 mod edits;
 mod goal;
+mod order;
 mod outputs;
 mod questions;
 mod review;
@@ -19,8 +20,10 @@ use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
+use order::Waiting;
 
-pub use edits::{Question, RowEdit, answer, class_reach, follow, make, row_reach, settle};
+pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
+pub use order::OrderAnswer;
 pub use review::{changing, view as review};
 pub use table::reached;
 
@@ -34,6 +37,8 @@ pub enum Message {
     Goal(Option<DvGoal>),
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
+    /// The answer to whether the tracks of a row go by their order
+    Order(OrderAnswer),
     /// Make this edit on every track of a kind
     EditAll(TrackKind, RowEdit),
     /// The answer to the question that this edit of the row of this name
@@ -63,6 +68,10 @@ pub struct State {
     selected: Vec<FileId>,
     /// Where a range starts: the file pressed last, or opened last
     anchor: Option<FileId>,
+    /// The edit that waits until the user says that the order holds
+    waiting: Option<Waiting>,
+    /// The files where the order of these tracks was said to hold
+    ordered: Vec<(RowKey, FileId)>,
 }
 
 impl State {
@@ -97,6 +106,7 @@ impl State {
     /// Selects `files` in place of the files selected before. One file is
     /// no selection, and comes back to be opened alone
     pub fn select(&mut self, files: Vec<FileId>) -> Option<FileId> {
+        self.waiting = None;
         if let [] | [_] = files[..] {
             self.selected.clear();
             return files.first().copied();
@@ -105,6 +115,51 @@ impl State {
         self.selected = files;
 
         None
+    }
+
+    /// Makes `edit` on the row `row` of the selected files. An edit that
+    /// goes by the order of the tracks waits first, unless the order was
+    /// said to hold in each of its files
+    pub fn edit_row(&mut self, files: &mut Files, row: RowKey, edit: RowEdit) {
+        self.waiting = None;
+        let selected = self.files(files);
+        let Some(reach) = edits::row_reach(files, &selected, &row) else {
+            return;
+        };
+        let twins = row.without_place();
+        let holds = |file: FileId| {
+            self.ordered
+                .iter()
+                .any(|(of, at)| *of == twins && *at == file)
+        };
+
+        if reach.by_order && !reach.tracks.iter().all(|(file, _)| holds(*file)) {
+            self.waiting = Some(Waiting { row, edit });
+        } else {
+            edits::make(files, &selected, &reach, &edit);
+        }
+    }
+
+    /// Does what the user says of the edit that waits for the order
+    pub fn answer_order(&mut self, files: &mut Files, answer: OrderAnswer) {
+        let Some(Waiting { row, edit }) = self.waiting.take() else {
+            return;
+        };
+        let selected = self.files(files);
+        let ordered = order::ordered(files, &selected, &row);
+        let Some(ordered) = ordered.filter(|_| answer != OrderAnswer::Cancel) else {
+            return;
+        };
+
+        let twins = row.without_place();
+        for (file, tracks) in ordered.files {
+            self.ordered.push((twins.clone(), file));
+            let skipped = answer == OrderAnswer::Skip && ordered.skip.contains(&file);
+            if skipped && let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
+                session.edit(|_, edits| edits.left_out.extend(tracks));
+            }
+        }
+        self.edit_row(files, row, edit);
     }
 
     /// Takes `file` out of the selected ones. A file that is left alone is
@@ -133,6 +188,7 @@ fn read_count(files: &[&FileEntry]) -> usize {
 /// The workbench while `files` are selected. It waits until each of them
 /// was read, since an edit made before that would miss the others
 pub fn view<'a>(
+    state: &'a State,
     files: &[&'a FileEntry],
     decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
@@ -150,7 +206,7 @@ pub fn view<'a>(
         return container(reading).center(Fill).into();
     }
 
-    table::view(files, decode_on, focus)
+    table::view(files, state.waiting.as_ref(), decode_on, focus)
 }
 
 #[cfg(test)]

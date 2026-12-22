@@ -1,6 +1,8 @@
 //! What the tracks of a row of the table have in common
 
-use remuxkit_core::bulk::{BulkFile, DvOutcome, Row, RowFormat, RowKey, rows};
+use remuxkit_core::bulk::{
+    BulkFile, DvOutcome, OrderEvidence, Row, RowFormat, RowKey, order_evidence, rows,
+};
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
@@ -37,6 +39,8 @@ impl<T: PartialEq> Common<T> {
 pub struct Member<'a> {
     pub file: &'a FileEntry,
     pub shown: TrackRow<'a>,
+    /// Edits of the row pass it by
+    pub left_out: bool,
     /// What becomes of the stream: `→ P8.1`, or `already P8.1`
     pub result: Option<String>,
 }
@@ -52,8 +56,16 @@ pub struct TableRow<'a> {
     pub unclear: Vec<(&'a FileEntry, Vec<TrackRef>)>,
 }
 
-/// The rows of `files`, files that were read
-pub fn table_rows<'a>(files: &[(&'a FileEntry, &'a Session)]) -> Vec<TableRow<'a>> {
+/// The question of whether the order holds, and the place of the row that it
+/// stands under
+pub type OrderQuestion = (usize, OrderEvidence);
+
+/// The rows of `files`, files that were read. With them comes what the sizes
+/// say of the order of `asked`, a row whose edit waits
+pub fn table_rows<'a>(
+    files: &[(&'a FileEntry, &'a Session)],
+    asked: Option<&RowKey>,
+) -> (Vec<TableRow<'a>>, Option<OrderQuestion>) {
     let compared: Vec<BulkFile<'_>> = (files.iter())
         .map(|(_, session)| BulkFile {
             context: session.context(),
@@ -62,9 +74,13 @@ pub fn table_rows<'a>(files: &[(&'a FileEntry, &'a Session)]) -> Vec<TableRow<'a
         })
         .collect();
 
-    (rows(&compared).into_iter())
-        .map(|row| table_row(row, files))
-        .collect()
+    let rows = rows(&compared);
+    let at = asked.and_then(|key| rows.iter().position(|row| row.key == *key));
+    let evidence = at.and_then(|at| order_evidence(at, &rows, &compared));
+    let question = evidence.and_then(|evidence| Some((*evidence.rows.iter().max()?, evidence)));
+    let rows = rows.into_iter().map(|row| table_row(row, files)).collect();
+
+    (rows, question)
 }
 
 fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'a> {
@@ -74,6 +90,7 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
 
         Some(Member {
             file,
+            left_out: session.edits().left_out.contains(&track),
             shown: shown_track(track, session)?,
             result: result(track, session),
         })
@@ -253,7 +270,7 @@ mod tests {
     fn with_rows(files: &Files, check: impl FnOnce(&[TableRow<'_>])) {
         let files: Vec<&FileEntry> = files.iter().collect();
         let read: Vec<_> = sessions(&files).collect();
-        check(&table_rows(&read));
+        check(&table_rows(&read, None).0);
     }
 
     fn edit(files: &mut Files, file: usize, change: impl FnOnce(&mut RemuxSpec)) {

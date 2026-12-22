@@ -6,6 +6,7 @@ use remuxkit_core::spec::TrackFlag;
 use super::Message;
 use super::edits::RowEdit;
 use super::goal::{made_dolby_vision, video_heading};
+use super::order::{self, Waiting};
 use super::rows::{Common, TableRow, table_rows};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::Focus;
@@ -31,17 +32,26 @@ pub fn sessions<'a>(files: &[&'a FileEntry]) -> impl Iterator<Item = (&'a FileEn
 /// The table of `files`, which were all read
 pub fn view<'a>(
     files: &[&'a FileEntry],
+    waiting: Option<&'a Waiting>,
     decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
-    let rows = table_rows(&read);
+    let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
     let all = files.to_vec();
     let table = responsive(move |size| {
         let wide = size.width >= WIDE_FROM;
         let of_kind = |kind| {
-            let of_kind = rows.iter().filter(move |row| row.kind() == kind);
-            of_kind.map(|row| track_row(row, read.len(), wide))
+            let of_kind = rows.iter().enumerate();
+            let of_kind = of_kind.filter(move |(_, row)| row.kind() == kind);
+            of_kind.flat_map(|(at, row)| {
+                let question = order.as_ref().filter(|(under, _)| *under == at);
+                let strip = question
+                    .zip(waiting)
+                    .map(|((_, evidence), waiting)| order::strip(waiting, evidence, &read, focus));
+
+                std::iter::once(track_row(row, read.len(), wide)).chain(strip)
+            })
         };
         let video = column![video_heading(&all, focus)]
             .extend(made_dolby_vision(&all, decode_on, focus))
@@ -147,7 +157,9 @@ fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Me
     let small = |words: String| text(words).size(theme::text::SMALL).style(fact_ink);
     let unclear = row.unclear.len();
     let unclear = (unclear > 0).then(|| Chip::new(format!("{unclear} unclear"), |t| t.warning));
-    let chips = row.chips().into_iter().chain(unclear);
+    let left_out = row.members.iter().filter(|member| member.left_out).count();
+    let out = (left_out > 0).then(|| Chip::new(format!("{left_out} left out"), |t| t.text_dim));
+    let chips = row.chips().into_iter().chain(unclear).chain(out);
     let told_by = row.told_by().join(" · ");
     let (after, below) = match wide {
         true => (told_by, String::new()),
@@ -188,7 +200,8 @@ fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Me
         Some(Common::Mixed) => "mixed".to_owned(),
         None => String::new(),
     };
-    let count = format!("{} of {files}", row.members.len());
+    // how many files the next edit changes
+    let count = format!("{} of {files}", row.members.len() - left_out);
     let mut line = row![
         container(mark).center_x(MARK),
         column![name].extend(second).spacing(2),
@@ -243,7 +256,7 @@ const ROW_PADDING: Padding = Padding {
     left: TITLE_PADDING[1],
 };
 /// Around a warning under a row, whose text starts where the names do
-const STRIP_PADDING: Padding = Padding {
+pub const STRIP_PADDING: Padding = Padding {
     top: 6.0,
     right: ROW_PADDING.right,
     bottom: 6.0,

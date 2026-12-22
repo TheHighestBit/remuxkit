@@ -134,7 +134,7 @@ impl RowKey {
     }
 
     /// The key that all the tracks share that only their order tells apart
-    pub(super) fn without_place(&self) -> RowKey {
+    pub fn without_place(&self) -> RowKey {
         let mut key = self.clone();
         key.twin.nth = None;
         if let Some(copy) = &mut key.copy {
@@ -289,7 +289,7 @@ pub(super) fn roles_by_name(name: &str, kind: TrackKind) -> BTreeSet<TrackFlag> 
 }
 
 /// `1st`, `2nd`, `11th`
-fn ordinal(n: u16) -> String {
+pub fn ordinal(n: u16) -> String {
     let suffix = match (n % 10, n % 100) {
         (_, 11..=13) => "th",
         (1, _) => "st",

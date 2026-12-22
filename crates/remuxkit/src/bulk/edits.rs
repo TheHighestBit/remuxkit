@@ -88,7 +88,7 @@ pub struct Reach {
 }
 
 /// The files of `selected` that edits reach, as the table compares them
-fn compared<'a>(files: &'a Files, selected: &[FileId]) -> Vec<(FileId, &'a Session)> {
+pub fn compared<'a>(files: &'a Files, selected: &[FileId]) -> Vec<(FileId, &'a Session)> {
     let read = selected.iter().filter_map(|&id| {
         let file = files.get(id)?;
         match &file.probe {
@@ -100,7 +100,7 @@ fn compared<'a>(files: &'a Files, selected: &[FileId]) -> Vec<(FileId, &'a Sessi
     read.collect()
 }
 
-fn bulk_files<'a>(read: &[(FileId, &'a Session)]) -> Vec<BulkFile<'a>> {
+pub fn bulk_files<'a>(read: &[(FileId, &'a Session)]) -> Vec<BulkFile<'a>> {
     let file = |(_, session): &(FileId, &'a Session)| BulkFile {
         context: session.context(),
         spec: &session.edits().spec,
@@ -115,16 +115,20 @@ fn bulk_files<'a>(read: &[(FileId, &'a Session)]) -> Vec<BulkFile<'a>> {
 pub fn row_reach(files: &Files, selected: &[FileId], key: &RowKey) -> Option<Reach> {
     let read = compared(files, selected);
     let row = (rows(&bulk_files(&read)).into_iter()).find(|row| row.key == *key)?;
-    let mut about = key.clone();
-    about.twin.nth = None;
+    let left_out = |place: usize, track: &TrackRef| {
+        let (_, session) = read[place];
+        session.edits().left_out.contains(track)
+    };
 
     Some(Reach {
-        about: about.to_string(),
+        about: key.without_place().to_string(),
         by_order: row.by_order(),
         tracks: (row.members.iter())
+            .filter(|(place, track)| !left_out(*place, track))
             .map(|(place, track)| (read[*place].0, vec![*track]))
             .collect(),
         unclear: (row.unclear.into_iter())
+            .filter(|(place, tracks)| !tracks.iter().any(|track| left_out(*place, track)))
             .map(|(place, tracks)| (read[place].0, tracks))
             .collect(),
     })
