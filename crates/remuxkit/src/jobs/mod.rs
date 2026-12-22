@@ -462,6 +462,7 @@ pub fn bar_share(steps: &JobSteps) -> f32 {
 pub fn plural(n: usize, noun: &str) -> String {
     match n {
         1 => format!("1 {noun}"),
+        n if noun.ends_with('x') => format!("{n} {noun}es"),
         n => format!("{n} {noun}s"),
     }
 }

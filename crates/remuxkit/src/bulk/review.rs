@@ -1,3 +1,5 @@
+use std::iter;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, scrollable, space, text};
 use iced::{Center, Fill};
@@ -35,8 +37,9 @@ pub enum Group {
 
 /// What a press does to files of a group
 struct Action {
-    /// On the button for the whole group
-    words: &'static str,
+    /// On the button for the whole group. It tells how many files it
+    /// reaches where that can be fewer than the group has
+    words: fn(usize) -> String,
     /// On the button for one file, which has `hint` behind it on hover
     glyph: char,
     hint: &'static str,
@@ -48,20 +51,29 @@ struct Action {
 impl Group {
     /// What can be done to the files of the group
     fn actions(self) -> Vec<Action> {
-        let every = |words, message| Action {
-            words,
+        let edit_again = Action {
+            words: |_| "Edit again".to_owned(),
             glyph: theme::icon::CLOSE,
-            hint: words,
-            message,
+            hint: "Edit again",
+            message: Message::EditAgain,
             takes: |_| true,
         };
-        let edit_again = every("Edit again", Message::EditAgain);
         match self {
-            Group::Running => vec![every("Cancel", Message::Cancel)],
-            Group::Queued => vec![every("Take out of the queue", Message::Dequeue)],
+            Group::Running => vec![Action {
+                words: |_| "Cancel".to_owned(),
+                hint: "Cancel",
+                message: Message::Cancel,
+                ..edit_again
+            }],
+            Group::Queued => vec![Action {
+                words: |_| "Take out of the queue".to_owned(),
+                hint: "Take out of the queue",
+                message: Message::Dequeue,
+                ..edit_again
+            }],
             Group::Failed => vec![
                 Action {
-                    words: "Retry these",
+                    words: |count| format!("Retry {count}"),
                     glyph: theme::icon::PLAY,
                     hint: "Retry",
                     message: Message::Retry,
@@ -71,14 +83,14 @@ impl Group {
             ],
             Group::CheckThese | Group::Done => vec![edit_again],
             Group::NothingToDo => vec![Action {
-                words: "Remux these to MKV",
+                words: |count| format!("Remux {count} to MKV"),
                 glyph: theme::icon::PLUS,
                 hint: "Remux to MKV",
                 message: |files| Message::RemuxUnchanged(files, true),
                 takes: is_not_mkv,
             }],
             Group::WillChange => vec![Action {
-                words: "Leave plain remuxes out",
+                words: |count| format!("Leave out {}", plural(count, "plain remux")),
                 glyph: theme::icon::CLOSE,
                 hint: "Leave as it is",
                 message: |files| Message::RemuxUnchanged(files, false),
@@ -205,12 +217,9 @@ pub fn changing(files: &[&FileEntry]) -> Vec<FileId> {
 pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
     let groups = groups(files).into_iter().map(|(group, files)| {
         let size = (group == Group::WillChange).then(|| estimated_size(&files));
-        let title = heading(format!("{} · {}", group.title(), files.len()));
-        let title = match size.flatten() {
-            Some(size) => title.push(space().width(Fill)).push(dim_line(size)),
-            None => title,
-        };
-        // the size stands left of the buttons
+        let count = iter::once(files.len().to_string());
+        let facts: Vec<String> = count.chain(size.flatten()).collect();
+        let title = heading(format!("{} · {}", group.title(), facts.join(" · ")));
         let actions: Vec<_> = (group.actions().into_iter().enumerate())
             .filter_map(|(at, action)| group_button(group, at, &action, &files, focus))
             .collect();
@@ -258,7 +267,7 @@ fn group_button<'a>(
         return None;
     }
 
-    let act = small_button(action.words)
+    let act = small_button((action.words)(ids.len()))
         .on_press((action.message)(ids))
         .style(theme::button::secondary);
     let id = Id::from(format!("review.group.{at}.{group:?}"));
@@ -323,7 +332,7 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let open = button(column![name].extend(job).spacing(2))
         .on_press(Message::Open(file))
         .width(Fill)
-        .padding([3, 4])
+        .padding([3, 0])
         .style(theme::button::ghost);
 
     let open = focus.control(Area::Right, Id::from(format!("review.open.{file:?}")), open);
