@@ -2,6 +2,7 @@
 
 use iced::Task;
 use iced::advanced::widget::operate;
+use iced::widget::{Id, operation};
 
 use super::{App, Message, Shown};
 use crate::bulk::{self, BulkKey, OrderAnswer};
@@ -21,6 +22,12 @@ impl App {
             return reveal(bulk::CURSOR);
         }
 
+        if let BulkKey::Table(key) = key
+            && let Some(field) = self.bulk.field_of(&self.files, key)
+        {
+            return self.enter_field(field);
+        }
+
         let Some(message) = self.bulk.message_of(&self.files, key) else {
             return Task::none();
         };
@@ -31,14 +38,51 @@ impl App {
         let task = self.handle(Message::Bulk(message));
         // a row that the edit took away leaves the cursor on the next one
         self.bulk.move_cursor(&self.files, None);
-        let then = match () {
-            _ if opens_pane => operate(stops()).map(Message::EnterProcessing),
-            // the question stands under the last of the rows it is about
-            _ if self.bulk.waits() => reveal(bulk::answer_stop(OrderAnswer::Cancel)),
-            _ => reveal(bulk::CURSOR),
+        let then = match opens_pane {
+            true => operate(stops()).map(Message::EnterProcessing),
+            false => self.reveal_edited(),
         };
 
         Task::batch([task, then])
+    }
+
+    /// Gives the typing to `field` of the line under the cursor. A row opens
+    /// for it
+    fn enter_field(&mut self, field: Id) -> Task<Message> {
+        let opens = BulkKey::Unfold(true);
+        let opened = match self.bulk.message_of(&self.files, opens) {
+            Some(open) => self.handle(Message::Bulk(open)),
+            None => Task::none(),
+        };
+        // the next key finds its place among the stops
+        self.focus = Focus {
+            at: field.clone(),
+            ..Focus::table(Seen::Shown)
+        };
+
+        Task::batch([opened, operation::focus(field.clone()), reveal(field)])
+    }
+
+    /// Goes back to the line of a field that Enter or a pick is done with, so
+    /// that the keys of the table act on it again
+    pub(super) fn leave_field(&mut self) -> Task<Message> {
+        self.focus = Focus::table(self.focus.seen);
+        self.bulk.move_cursor(&self.files, None);
+
+        match self.focus.seen {
+            Seen::Shown => self.reveal_edited(),
+            Seen::Placed | Seen::Hidden => Task::none(),
+        }
+    }
+
+    /// Scrolls the line under the cursor into view after an edit, or the
+    /// question that the edit waits for. That stands under the last of the
+    /// rows it is about
+    fn reveal_edited(&self) -> Task<Message> {
+        reveal(match self.bulk.waits() {
+            true => bulk::answer_stop(OrderAnswer::Cancel),
+            false => bulk::CURSOR,
+        })
     }
 
     /// Puts the cursor of the table on a row, and scrolls it into view

@@ -8,7 +8,7 @@ use remuxkit_core::spec::TrackRef;
 
 use super::Message;
 use super::edits::RowEdit;
-use super::fields::{Fields, language_field, name_field};
+use super::fields::{Fields, Typed, language_field, name_field};
 use super::rows::{Common, Member, TableRow};
 use super::table::STRIP_PADDING;
 use crate::files::{FileEntry, FileId};
@@ -65,7 +65,7 @@ fn controls<'a>(of: &TableRow<'_>, fields: &'a Fields, focus: &Focus) -> Element
     let typed = key.clone();
     let name = text_input(hint, fields.name_of(key).unwrap_or(own))
         .on_input(move |name| Message::NameTyped(typed.clone(), name))
-        .on_submit(Message::NameDone)
+        .on_submit(Message::NameDone(Typed::Name(key.clone())))
         .font(theme::font::UI)
         .size(theme::text::BODY)
         .padding([2, 8]);

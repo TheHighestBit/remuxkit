@@ -3,7 +3,7 @@
 use iced::widget::{Id, text_input};
 
 use super::Message;
-use super::fields::{Fields, TITLE};
+use super::fields::{Fields, TITLE, Typed};
 use super::file_edits::FileEdit;
 use super::presses::edit_files;
 use super::rows::Common;
@@ -48,7 +48,7 @@ pub fn view<'a>(
     let empty = shown.is_empty();
     let field = text_input(hint, shown)
         .on_input(Message::TitleTyped)
-        .on_submit(Message::NameDone)
+        .on_submit(Message::NameDone(Typed::Title))
         .font(match empty {
             true => theme::font::UI_ITALIC,
             false => theme::font::UI,

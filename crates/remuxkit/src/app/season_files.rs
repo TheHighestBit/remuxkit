@@ -561,7 +561,7 @@ fn a_conversion_is_never_left_out_to_edit_in_place() {
 }
 
 /// The titles of the outputs of `ids`
-fn titles(app: &App, ids: &[FileId]) -> Vec<String> {
+pub(super) fn titles(app: &App, ids: &[FileId]) -> Vec<String> {
     let title = |id: &FileId| {
         let session = session(app, *id);
         let input = &session.context().sources[0];
@@ -596,10 +596,10 @@ fn a_title_is_given_to_every_file_once_its_typing_ends() {
     assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
     assert_eq!(will_change(&app), []);
 
-    send(&mut app, bulk::Message::NameDone);
+    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
     assert_eq!(titles(&app, &ids), ["Show", "Show", "Two"]);
     type_title(&mut app, "Show");
-    send(&mut app, bulk::Message::NameDone);
+    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
     undo(&mut app);
     assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
 }
@@ -608,7 +608,7 @@ fn a_title_is_given_to_every_file_once_its_typing_ends() {
 fn a_file_that_has_the_title_already_does_not_change() {
     let (mut app, ids) = titled("Show", "Two");
     type_title(&mut app, "Show");
-    send(&mut app, bulk::Message::NameDone);
+    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
     assert_eq!(will_change(&app), [ids[0], ids[2]]);
 }
 
@@ -647,7 +647,7 @@ fn an_emptied_title_clears_titles_that_differ_only_by_enter() {
     edit(&mut app, FileEdit::Overwrite(true));
     assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
     type_title(&mut app, "");
-    send(&mut app, bulk::Message::NameDone);
+    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
     assert_eq!(titles(&app, &ids), ["", "", ""]);
 }
 

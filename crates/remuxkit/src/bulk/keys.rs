@@ -6,6 +6,7 @@ use iced::widget::Id;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
+use super::fields::{TITLE, Typed, language_field, name_field};
 use super::file_edits::FileEdit;
 use super::presses::{edit_files, extract_all, keep_all, video_processing};
 use super::rows::{TableRow, table_rows};
@@ -163,7 +164,9 @@ impl<'a> Drawn<'a> {
         };
 
         let heading = match message {
-            Message::Edit(key, _) | Message::NameTyped(key, _) => {
+            Message::Edit(key, _)
+            | Message::NameTyped(key, _)
+            | Message::NameDone(Typed::Name(key)) => {
                 return row(&|row| row.key == *key).map(Line::Row);
             }
             Message::Unfold(track, _) => return with_one_of(&[*track]).map(Line::Row),
@@ -174,7 +177,7 @@ impl<'a> Drawn<'a> {
             Message::Goal(_) | Message::GoalWays(_) | Message::VideoProcessing => {
                 Heading::Tracks(TrackKind::Video)
             }
-            Message::TitleTyped(_) => Heading::Title,
+            Message::TitleTyped(_) | Message::NameDone(Typed::Title) => Heading::Title,
             Message::EditFiles(edit) => heading_of(edit)?,
             Message::ChooseAttachment => Heading::Attachments,
             _ => return None,
@@ -287,6 +290,21 @@ impl State {
             (Line::Row(at), key) => table.of_row(&table.rows[at], &self.open, key),
             (Line::Heading(heading), BulkKey::Table(key)) => table.of_heading(heading, key),
             (Line::Heading(_), BulkKey::Unfold(_)) => None,
+        }
+    }
+
+    /// The field that `key` goes to on the line under the cursor. A row that
+    /// is closed has none until it opens
+    pub fn field_of(&self, files: &Files, key: TableKey) -> Option<Id> {
+        let table = Drawn::of(self, files);
+        match (self.cursor.line(&table.lines, &table.rows)?, key) {
+            (Line::Row(at), TableKey::Rename) => Some(name_field(&table.rows[at].key)),
+            (Line::Row(at), TableKey::Language) => {
+                let row = &table.rows[at];
+                row.language().map(|_| language_field(&row.key))
+            }
+            (Line::Heading(Heading::Title), TableKey::Rename) => Some(TITLE),
+            _ => None,
         }
     }
 

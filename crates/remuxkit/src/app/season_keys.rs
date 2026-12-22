@@ -9,7 +9,7 @@ use remuxkit_core::testing::{subtitle, video};
 use remuxkit_core::tools::Tools;
 
 use super::season_files::{
-    attachments, chapters, coded, extractions, with_attachments, with_chapters,
+    attachments, chapters, coded, extractions, titles, with_attachments, with_chapters,
 };
 use super::seasons::{kept, press, row_of, season, send, session, sound};
 use super::test_window::Window;
@@ -492,6 +492,89 @@ fn as_named<const N: usize>(names: [&str; N], languages: [&str; N]) -> Vec<(Stri
 
 const NO_NAMES: [&str; 4] = [""; 4];
 const ENGLISH: [&str; 4] = ["en"; 4];
+
+#[test]
+fn f2_names_the_tracks_of_the_row_and_enter_goes_back_to_it() {
+    let (mut window, ids) = that_differ();
+    let at = window.cursor();
+    window.press(Named::F2);
+    // none of what is typed is a key of the table
+    let before = kept(&window.app, ids[0]);
+    type_text(&mut window, "led of excess");
+    window.press(Named::Backspace);
+    window.press(Named::Delete);
+    assert_eq!(kept(&window.app, ids[0]), before);
+    assert_eq!(extractions(&window.app, &ids), [0; 4]);
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+
+    window.press(Named::Enter);
+    let names = ["led of exces", "led of exces", "", ""];
+    assert_eq!(named(&window, &ids), as_named(names, ENGLISH));
+    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+    assert_eq!(window.cursor(), at);
+
+    // the keys of the table act on the row again
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [1, 1, 0, 0]);
+    undo(&mut window);
+    undo(&mut window);
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+
+    // the second time the row is open already
+    window.press(Named::F2);
+    type_text(&mut window, "x");
+    window.press(Named::Escape);
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+    window.press(Named::Escape);
+    assert!(window.app.focus.on_table());
+}
+
+#[test]
+fn f2_on_the_title_types_that_of_every_file() {
+    let (mut window, ids) = that_differ();
+    window.press(Named::End);
+    window.press(Named::ArrowUp);
+    window.press(Named::F2);
+    assert_eq!(window.app.focus.at, bulk::TITLE);
+    type_text(&mut window, "a cat");
+    window.press(Named::Enter);
+    assert_eq!(titles(&window.app, &ids), ["a cat", "a cat", "a cat", ""]);
+    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+
+    // the other headings have no field
+    window.press(Named::Home);
+    window.press(Named::F2);
+    letter(&mut window, "l");
+    assert!(window.app.focus.on_table());
+}
+
+#[test]
+fn l_picks_the_language_of_the_tracks_of_the_row() {
+    let (mut window, ids) = that_differ();
+    let at = window.cursor();
+    letter(&mut window, "l");
+    type_text(&mut window, "de");
+    assert_eq!(extractions(&window.app, &ids), [0; 4]);
+    window.press(Named::Enter);
+    let german = ["de", "de", "en", "en"];
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, german));
+    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+    assert_eq!(window.cursor(), at);
+
+    // Space acts on the row again, and does not open the box
+    window.press(Named::Space);
+    assert_eq!(keep_ac3(&window, &ids), [true; 4]);
+    undo(&mut window);
+    undo(&mut window);
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+
+    letter(&mut window, "l");
+    type_text(&mut window, "fr");
+    window.press(Named::Escape);
+    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+    window.press(Named::Escape);
+    assert!(window.app.focus.on_table());
+}
 
 #[test]
 fn tab_reaches_the_language_box_and_enter_opens_it() {

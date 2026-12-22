@@ -8,7 +8,7 @@ use remuxkit_core::plan::PlanContext;
 
 use super::dialogs::{pick_attachment, pick_folder};
 use super::{App, Message, Shown};
-use crate::bulk::{self, Before, FileEdit, TypedIn};
+use crate::bulk::{self, Before, FileEdit, RowEdit, TypedIn};
 use crate::files::{Edits, FileEntry, FileId, Probe};
 use crate::focus::Area;
 use crate::theme::{self, Element};
@@ -82,7 +82,7 @@ impl App {
             message,
             bulk::Message::NameTyped(..)
                 | bulk::Message::TitleTyped(_)
-                | bulk::Message::NameDone
+                | bulk::Message::NameDone(_)
                 | bulk::Message::LanguageTyped(_)
         );
         if !types {
@@ -153,9 +153,9 @@ impl App {
                 self.bulk.type_title(title);
                 Task::none()
             }
-            bulk::Message::NameDone => {
+            bulk::Message::NameDone(_) => {
                 self.bulk.end_name(&mut self.files, true);
-                Task::none()
+                self.leave_field()
             }
             bulk::Message::Languages(kind) => {
                 self.bulk.choose_languages(kind);
@@ -193,6 +193,12 @@ impl App {
             bulk::Message::LanguageClosed => {
                 self.bulk.end_language_search();
                 Task::none()
+            }
+            bulk::Message::Edit(row, edit @ RowEdit::Language(_)) => {
+                self.bulk.edit_row(&mut self.files, row, edit);
+                // the box does not say that it closed when one was picked
+                self.bulk.end_language_search();
+                self.leave_field()
             }
             bulk::Message::Edit(row, edit) => {
                 self.bulk.edit_row(&mut self.files, row, edit);

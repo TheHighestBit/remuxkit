@@ -38,7 +38,7 @@ use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts, SyncDrafts};
-use fields::{Fields, Typed};
+use fields::Fields;
 use in_place::InPlace;
 use keys::Cursor;
 use languages::Filter;
@@ -47,8 +47,9 @@ use pane::Pane;
 use undo::Undo;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
+pub use fields::Typed;
 #[cfg(test)]
-pub use fields::{language_field, name_field};
+pub use fields::{TITLE, language_field, name_field};
 pub use file_edits::{FileEdit, edit_files};
 #[cfg(test)]
 pub use in_place::Stands;
@@ -82,7 +83,7 @@ pub enum Message {
     /// The title of every file was typed as this
     TitleTyped(String),
     /// Enter in the field of a name, or of the title
-    NameDone,
+    NameDone(Typed),
     /// Typed in a language box, to search it
     LanguageTyped(String),
     LanguageClosed,
@@ -158,7 +159,7 @@ impl Message {
             | Message::EditAll(..)
             | Message::Answer(..)
             | Message::RemuxUnchanged(..)
-            | Message::NameDone => true,
+            | Message::NameDone(_) => true,
             Message::Open(_)
             | Message::Unfold(..)
             | Message::ChooseFolder
