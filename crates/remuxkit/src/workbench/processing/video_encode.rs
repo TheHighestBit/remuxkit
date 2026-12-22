@@ -126,6 +126,11 @@ impl LineField {
         &self.shows
     }
 
+    /// Whether the lines of its tracks differ, which leaves it empty
+    pub(crate) fn differs(&self) -> bool {
+        self.differs
+    }
+
     /// Whether the text read as a line when the field last followed the
     /// edits
     pub(crate) fn reads(&self) -> bool {

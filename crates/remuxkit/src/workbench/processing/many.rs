@@ -337,7 +337,8 @@ fn video_sections<'a>(
             standing: standing_of_all(field, tracks),
         },
         saved_sets,
-        has_page: false,
+        // it shows one line
+        has_page: !field.differs(),
     });
     let pictures = tracks.iter().zip(&encoded).map(|(of, (source, encode))| {
         Some(video_encode::Cropped {
@@ -370,7 +371,7 @@ fn video_sections<'a>(
 /// How the line in `field` stands with the files that have it. A refusal in
 /// one file comes before a trial that runs in another, and that before what
 /// an encoder said. What is not said of every file names its files
-fn standing_of_all(field: &LineField, tracks: &[ManyTrack<'_>]) -> LineStanding {
+pub(crate) fn standing_of_all(field: &LineField, tracks: &[ManyTrack<'_>]) -> LineStanding {
     let standings = (tracks.iter()).map(|of| (of, field.standing(of.track, of.line_trial)));
     let (mut refused, mut noted) = (Vec::new(), Vec::new());
     let mut trying = false;

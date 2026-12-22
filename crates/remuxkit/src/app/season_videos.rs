@@ -559,3 +559,90 @@ fn the_metadata_is_extracted_where_the_output_has_it() {
     press(&mut app);
     assert!(will_change(&app).is_empty());
 }
+
+#[test]
+fn the_page_of_every_parameter_edits_the_line_of_every_file() {
+    use crate::parameter_editor::Message as InPage;
+
+    let (mut app, ids) = season(&[vec![video(0)], vec![audio(0), video(1)], vec![video(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Expert(true, None));
+    type_line(&mut app, "--crf 20");
+    let of = [(0, 0), (1, 1), (2, 0)];
+    let given = |app: &App, name: &str| {
+        of.map(|(at, track)| match encode(app, ids[at], track)?.settings {
+            EncoderSettings::Expert { parameters, .. } => {
+                parameters.value_of(name).map(str::to_owned)
+            }
+            EncoderSettings::Simple { .. } => None,
+        })
+    };
+    let all = |value: &str| [(); 3].map(|()| Some(value.to_owned()));
+    let page = |app: &mut App, message| {
+        let _ = app.update(Message::ParameterEditor(message));
+    };
+    let open = |app: &mut App| {
+        in_pane(
+            app,
+            workbench::Message::OpenParameterEditor(TrackRef::input(0)),
+        );
+    };
+
+    open(&mut app);
+    assert!(app.page.is_some());
+    page(&mut app, InPage::Add("aq-mode"));
+    assert_eq!(given(&app, "aq-mode"), all("2"));
+    for text in ["", "1", "19"] {
+        page(&mut app, InPage::Typed("crf", text.to_owned()));
+    }
+    assert_eq!(given(&app, "crf"), all("19"));
+    page(&mut app, InPage::Search("psy".to_owned()));
+
+    // what was typed in one field goes at once, and the page follows
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(given(&app, "crf"), all("20"));
+    assert_eq!(given(&app, "aq-mode"), all("2"));
+    page(&mut app, InPage::TakeSet(set("--crf 18")));
+    assert_eq!(given(&app, "crf"), all("18"));
+
+    page(&mut app, InPage::Close);
+    assert!(app.page.is_none() && app.bulk.has_pane());
+
+    // files whose lines differ share no page
+    let track = TrackRef::input(0);
+    let pane = workbench::Message::Processing(Some(track.into()));
+    let other = workbench::Message::TakeSet(track, set("--crf 30"));
+    alone(&mut app, ids[2], [pane, other]);
+    send(&mut app, bulk::Message::VideoProcessing);
+    open(&mut app);
+    assert!(app.page.is_none());
+}
+
+#[test]
+fn the_page_of_the_shared_line_closes_with_what_it_is_of() {
+    let videos = || vec![video(0)];
+    let opened = || {
+        let (mut app, ids) = season(&[videos(), videos(), videos()]);
+        edit_videos(&mut app, VideoEdit::Encode(true));
+        edit_videos(&mut app, VideoEdit::Expert(true, None));
+        type_line(&mut app, "--crf 20");
+        let open = workbench::Message::OpenParameterEditor(TrackRef::input(0));
+        in_pane(&mut app, open);
+        assert!(app.page.is_some());
+
+        (app, ids)
+    };
+
+    // another file leaves, then the file whose line the page shows
+    let (mut app, ids) = opened();
+    let _ = app.update(Message::Remove(ids[2]));
+    assert!(app.page.is_some());
+    let _ = app.update(Message::Remove(ids[0]));
+    assert!(app.page.is_none());
+
+    // the encodes are taken back until they have no line
+    let (mut app, _) = opened();
+    send(&mut app, bulk::Message::Undo);
+    send(&mut app, bulk::Message::Undo);
+    assert!(app.page.is_none());
+}

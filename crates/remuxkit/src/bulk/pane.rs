@@ -10,14 +10,14 @@ use remuxkit_core::spec::TrackRef;
 use super::edits::{RowEdit, bulk_files, compared, row_reach};
 use super::sync::SyncEdit;
 use super::{Message, State, video};
-use crate::files::{FileId, Files, Probe, Session};
+use crate::files::{FileId, Files, LineStanding, Probe, Session};
 use crate::focus::Focus;
 use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
 use crate::workbench::{
     self, EncodeStart, LineField, ManyTrack, PickFacts, SyncDrafts, Typed, copy_like,
-    processing_of_many,
+    processing_of_many, standing_of_all,
 };
 
 /// The pane that is open
@@ -152,6 +152,49 @@ impl State {
     }
 }
 
+/// What the pane shows of each of `tracks`
+fn many<'a>(files: &'a Files, tracks: &[(FileId, TrackRef)]) -> Vec<ManyTrack<'a>> {
+    let tracks = tracks.iter().filter_map(|(file, track)| {
+        let file = files.get(*file)?;
+        let Probe::Ready(session) = &file.probe else {
+            return None;
+        };
+
+        Some(ManyTrack {
+            track: *track,
+            file: file.name(),
+            context: session.context(),
+            edits: session.edits(),
+            line_trial: file.line_trial.as_ref(),
+            crop_detection: file.crop_detections.get(track),
+        })
+    });
+
+    tracks.collect()
+}
+
+/// `in 12 files`, or `13 tracks in 12 files` where a file has several of
+/// `tracks`
+fn count(tracks: &[(FileId, TrackRef)]) -> String {
+    let mut files: Vec<FileId> = tracks.iter().map(|(file, _)| *file).collect();
+    files.dedup();
+    let count = plural(files.len(), "file");
+
+    match tracks.len() == files.len() {
+        true => format!("in {count}"),
+        false => format!("{} in {count}", plural(tracks.len(), "track")),
+    }
+}
+
+/// Which encodes the page of every parameter edits, and how `line`, the line
+/// that they share, stands
+pub fn line_of_videos(state: &State, files: &Files, line: &LineField) -> (String, LineStanding) {
+    let tracks = video::encodable(files, &state.files(files));
+    let of = format!("Parameters of every kept video track, {}", count(&tracks));
+
+    (of, standing_of_all(line, &many(files, &tracks)))
+}
+
 /// The open pane of `state`. `None` without one
 pub fn view<'a>(
     state: &'a State,
@@ -191,37 +234,15 @@ pub fn view<'a>(
             (TrackKind::Video, title, typed, tracks)
         }
     };
-    let reached = tracks.iter().filter_map(|(file, track)| {
-        let file = files.get(*file)?;
-        let Probe::Ready(session) = &file.probe else {
-            return None;
-        };
-
-        Some(ManyTrack {
-            track: *track,
-            file: file.name(),
-            context: session.context(),
-            edits: session.edits(),
-            line_trial: file.line_trial.as_ref(),
-            crop_detection: file.crop_detections.get(track),
-        })
-    });
-    let reached: Vec<ManyTrack<'_>> = reached.collect();
-    let mut of_files: Vec<FileId> = tracks.into_iter().map(|(file, _)| file).collect();
-    of_files.dedup();
-    if of_files.is_empty() {
+    if tracks.is_empty() {
         return None;
     }
+    let reached = many(files, &tracks);
 
     let title = text(title)
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::WordOrGlyph);
-    let count = plural(of_files.len(), "file");
-    let count = match reached.len() == of_files.len() {
-        true => format!("in {count}"),
-        false => format!("{} in {count}", plural(reached.len(), "track")),
-    };
-    let about = column![title, dim_line(count)].spacing(2).into();
+    let about = column![title, dim_line(count(&tracks))].spacing(2).into();
     let pane = processing_of_many(kind, about, &reached, typed, picks, focus).map(Message::Pane);
     // the review tells of these, and the pane stands over it
     let asked = read

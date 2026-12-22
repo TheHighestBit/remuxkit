@@ -3,12 +3,20 @@ use remuxkit_core::spec::TrackRef;
 
 use super::keys::enter_set_name;
 use super::update::editing;
-use super::{App, Message, Page};
-use crate::files::Probe;
+use super::{App, Message, Page, Shown};
+use crate::bulk::{self, Before, TypedIn};
+use crate::files::{Edits, FileEntry, Probe};
 use crate::focus::Area;
 use crate::parameter_editor;
 use crate::saved_sets;
 use crate::workbench::{self, Scope};
+
+fn edits(file: &FileEntry) -> Option<&Edits> {
+    match &file.probe {
+        Probe::Ready(session) => Some(session.edits()),
+        _ => None,
+    }
+}
 
 impl App {
     /// Opens the page of every parameter of the encoder of `track`, a
@@ -28,6 +36,24 @@ impl App {
         self.open_page(Page::Parameters(page))
     }
 
+    /// Opens the page of every parameter for the line that the video tracks
+    /// of the selected files share
+    pub(super) fn open_shared_parameter_editor(&mut self) -> Task<Message> {
+        let Some((id, track)) = self.bulk.sharer_of_line(&self.files) else {
+            return Task::none();
+        };
+        let edits = self.files.get(id).and_then(edits);
+        let page = edits.and_then(|edits| parameter_editor::Page::new(id, track, edits));
+        let Some(page) = page else {
+            return Task::none();
+        };
+
+        self.bulk.close_pane();
+        self.open_page(Page::Parameters(page))
+    }
+
+    /// Acts on the page. What it does to the line of its track it does to
+    /// the line of the others, while it is of the selected files
     pub(super) fn on_parameter_editor(
         &mut self,
         message: parameter_editor::Message,
@@ -39,7 +65,19 @@ impl App {
         let Some(Page::Parameters(page)) = &mut self.page else {
             return Task::none();
         };
-        let Some(session) = editing(&mut self.files, self.shown.file()) else {
+        let together = (self.shown == Shown::Selection).then(|| {
+            let selected = self.bulk.files(&self.files);
+            let before = Before::of(&self.files, &selected, false);
+
+            (selected, before)
+        });
+        let typed = match &message {
+            parameter_editor::Message::Line(_) => Some(TypedIn::Line),
+            parameter_editor::Message::Typed(name, _) => Some(TypedIn::Parameter(name)),
+            _ => None,
+        };
+        let line = page.line().text();
+        let Some(session) = editing(&mut self.files, Some(page.file())) else {
             return Task::none();
         };
 
@@ -73,6 +111,16 @@ impl App {
         let shown = session
             .edit(|_, edits| page.update(message, edits, held))
             .map(Message::ParameterEditor);
+        if let Some((selected, before)) = together {
+            let now = page.line().text();
+            if now != line || used.is_some() {
+                bulk::share_line(&mut self.files, &selected, &now, used.as_ref());
+            }
+            match typed {
+                Some(field) => self.bulk.undo.note_typed(&mut self.files, before, field),
+                None => self.bulk.undo.note(&mut self.files, before),
+            }
+        }
         // the button stands one place after the field of the name
         if let Some(to) = page.stop_once_asked(&self.focus.at) {
             self.focus.at = to;
@@ -93,7 +141,7 @@ impl App {
     }
 
     /// Closes the page of an encode's parameters, and opens PROCESSING of
-    /// its track again. A focus in the page goes to the table
+    /// its track, or of its tracks, again. A focus in the page goes to the table
     fn close_parameter_editor(&mut self) -> Task<Message> {
         let is_the_editor = |page: &mut Page| matches!(page, Page::Parameters(_));
         let Some(page) = self.page.take_if(is_the_editor) else {
@@ -109,6 +157,10 @@ impl App {
         let Page::Parameters(page) = page else {
             return Task::none();
         };
+        if self.shown == Shown::Selection {
+            self.bulk.open_video_pane();
+            return Task::none();
+        }
         let pane = Some(Scope::Track(page.track()));
 
         self.handle(Message::Workbench(workbench::Message::Processing(pane)))
@@ -132,20 +184,25 @@ impl App {
 
     /// Makes the page of an encode's parameters follow the edits of its
     /// file. The page closes once the file is no longer the open one,
-    /// takes no edits, or holds no encode in expert mode for the track
+    /// takes no edits, or holds no encode in expert mode for the track. That
+    /// of the selected files closes once they no longer share a line, or
+    /// its file is not the first of them
     pub(super) fn sync_parameter_editor(&mut self) -> Task<Message> {
         let is_the_editor = |page: &mut Page| matches!(page, Page::Parameters(_));
         let Some(Page::Parameters(page)) = self.page.take_if(is_the_editor) else {
             return Task::none();
         };
 
-        let file =
-            (self.active_file()).filter(|file| file.id == page.file() && !file.held_by_job());
-        let edits = file.and_then(|file| match &file.probe {
-            Probe::Ready(session) => Some(session.edits()),
-            _ => None,
-        });
-        match edits.and_then(|edits| page.following(edits)) {
+        let file = match self.shown {
+            Shown::Selection => {
+                let sharer = self.bulk.sharer_of_line(&self.files);
+                let is_of_page = sharer == Some((page.file(), page.track()));
+
+                self.files.get(page.file()).filter(|_| is_of_page)
+            }
+            _ => (self.active_file()).filter(|file| file.id == page.file() && !file.held_by_job()),
+        };
+        match file.and_then(edits).and_then(|edits| page.following(edits)) {
             Some(page) => {
                 self.page = Some(Page::Parameters(page));
                 Task::none()
@@ -179,7 +236,6 @@ mod tests {
 
     use super::super::KeyPress;
     use super::*;
-    use crate::app::Shown;
     use crate::files::FileId;
     use crate::focus::{Focus, Seen};
     use crate::jobs;

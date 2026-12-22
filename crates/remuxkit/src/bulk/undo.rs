@@ -33,6 +33,8 @@ pub enum TypedIn {
     Sync(SyncField),
     /// The line of parameters
     Line,
+    /// The value of this parameter, on the page of them all
+    Parameter(&'static str),
     Quality,
     Width,
     Height,

@@ -19,7 +19,7 @@ use remuxkit_core::spec::{
     EncoderParameters, Parameter, TrackRef, VideoCodec, VideoEncoder, worded_parameter_problems,
 };
 
-use crate::files::{Edits, FileId, LineTrial};
+use crate::files::{Edits, FileId, LineStanding};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element};
 use crate::widgets::{self, Tone};
@@ -257,6 +257,11 @@ impl Page {
 
     pub fn track(&self) -> TrackRef {
         self.track
+    }
+
+    /// The field of the line
+    pub(crate) fn line(&self) -> &LineField {
+        &self.line
     }
 
     /// The page as it follows the encode of its track in `edits`. The
@@ -975,11 +980,12 @@ pub struct Saved<'a> {
 }
 
 /// `page` with the line's field on top, the saved sets under it, the
-/// groups on the left, and the open group's parameters beside them.
-/// `trial` is the trial of the file's lines
+/// groups on the left, and the open group's parameters beside them. `of`
+/// says which encodes the line is of, and `standing` is how it stands
 pub fn view<'a>(
     page: &'a Page,
-    trial: Option<&LineTrial>,
+    of: String,
+    standing: LineStanding,
     saved: Saved<'a>,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -991,9 +997,7 @@ pub fn view<'a>(
     let close = widgets::close().on_press(Message::Close);
     let heading = column![
         widgets::pane_title(table.made_by()),
-        text(format!("Parameters of #{} video", page.track))
-            .size(theme::text::SMALL)
-            .style(theme::text::dim),
+        text(of).size(theme::text::SMALL).style(theme::text::dim),
     ]
     .spacing(2);
     let title = row![
@@ -1005,7 +1009,7 @@ pub fn view<'a>(
 
     let line = ShownLine {
         field: &page.line,
-        standing: page.line.standing(page.track, trial),
+        standing,
     };
     let (line, strips) =
         workbench::line_view(line, (Area::Workbench, LINE), focus, Message::Line, None);

@@ -480,13 +480,21 @@ impl App {
                 track_details::view(page, &self.focus).map(Message::TrackDetails)
             }
             Some(Page::Parameters(page)) => {
-                let trial = self.active_file().and_then(|file| file.line_trial.as_ref());
+                let (of, standing) = match self.shown {
+                    Shown::Selection => bulk::line_of_videos(&self.bulk, &self.files, page.line()),
+                    _ => {
+                        let trial = self.active_file().and_then(|file| file.line_trial.as_ref());
+                        let of = format!("Parameters of #{} video", page.track());
+
+                        (of, page.line().standing(page.track(), trial))
+                    }
+                };
                 let saved = parameter_editor::Saved {
                     sets: &self.saved_sets,
                     problem: self.saved_sets_problem.as_deref(),
                 };
 
-                parameter_editor::view(page, trial, saved, &self.focus)
+                parameter_editor::view(page, of, standing, saved, &self.focus)
                     .map(Message::ParameterEditor)
             }
             None if self.shown == Shown::Selection => bulk::view(

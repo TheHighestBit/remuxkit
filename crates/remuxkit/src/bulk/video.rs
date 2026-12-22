@@ -1,5 +1,6 @@
 //! The pane of the video tracks of many files
 
+use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{ExtractRef, TrackRef, TrackSelection};
@@ -43,6 +44,23 @@ pub fn line_of(field: Option<LineField>, files: &Files, selected: &[FileId]) -> 
     });
 
     line_field_of_many(field, &tracks.collect::<Vec<_>>())
+}
+
+/// Whether the video tracks of `selected` are all encoded by one line of
+/// parameters
+pub fn shares_a_line(files: &Files, selected: &[FileId]) -> bool {
+    line_of(None, files, selected).is_some_and(|line| !line.differs())
+}
+
+/// Makes `text` the line of the encode of each video track of `selected`, as
+/// typing it in the pane does. `set` is the saved set that it is
+pub fn share_line(files: &mut Files, selected: &[FileId], text: &str, set: Option<&SavedSet>) {
+    each(files, selected, |edits, _, track| {
+        type_line(edits, track, text.to_owned());
+        if let Some(set) = set {
+            edits.note_last_set(track, set);
+        }
+    });
 }
 
 /// Does what a control of the pane says to the video tracks of `selected`.

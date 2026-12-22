@@ -48,7 +48,7 @@ pub use file_edits::{FileEdit, edit_files};
 #[cfg(test)]
 pub use in_place::Stands;
 pub use order::OrderAnswer;
-pub use pane::view as pane;
+pub use pane::{line_of_videos, view as pane};
 pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};
 #[cfg(test)]
@@ -56,6 +56,7 @@ pub use review::{Group, place_all};
 pub use review::{changing, view as review};
 pub use table::reached;
 pub use undo::{Before, TypedIn};
+pub use video::share_line;
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]
@@ -260,6 +261,20 @@ impl State {
     /// Opens the pane of every kept video track
     pub fn open_video_pane(&mut self) {
         self.pane = Some(Pane::Video(None));
+    }
+
+    /// Closes the open pane
+    pub fn close_pane(&mut self) {
+        self.pane = None;
+    }
+
+    /// The first video track that shares its line of parameters with those
+    /// of the other files. `None` unless they all have one line
+    pub fn sharer_of_line(&self, files: &Files) -> Option<(FileId, TrackRef)> {
+        let selected = self.files(files);
+        let shares = video::shares_a_line(files, &selected);
+
+        (video::encodable(files, &selected).into_iter().next()).filter(|_| shares)
     }
 
     /// Has the line of parameters in the open pane follow the edits

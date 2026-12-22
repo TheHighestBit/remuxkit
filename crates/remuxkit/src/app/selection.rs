@@ -228,6 +228,9 @@ impl App {
             bulk::Message::Pane(message @ workbench::Message::PickDecodeOn(_)) => {
                 self.handle(Message::Workbench(message))
             }
+            bulk::Message::Pane(workbench::Message::OpenParameterEditor(_)) => {
+                self.open_shared_parameter_editor()
+            }
             bulk::Message::Pane(message) => {
                 let kept = self.keep_pick(&message);
                 if let workbench::Message::PickEncodeOn(_, pick, _) = &message {
