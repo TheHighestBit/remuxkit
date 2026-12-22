@@ -4663,6 +4663,44 @@ mod tests {
         assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own)]);
     }
 
+    /// An edit in place leaves the track as it is, so it takes no set out of
+    /// WebM. The set would need a new file
+    #[test]
+    fn a_dolby_vision_set_parked_for_webm_stays_so_in_place() {
+        let retitled = || {
+            let (mut b, own) = av1_with_a_dolby_vision_set();
+            b.edits.spec.destination = Destination::new_file("out.webm");
+            b.edits.spec.title = Edit::Set("Retitled".to_owned());
+            b.refresh();
+            b.edits.set_in_place(true);
+            b.refresh();
+            (b, own)
+        };
+
+        let (mut b, own) = retitled();
+        assert!(b.edits.spec.in_place());
+        assert_eq!(dolby_vision_set(&b), None);
+        assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own.clone())]);
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+
+        // the consent ends, and the output is the WebM again
+        b.edits.set_in_place(false);
+        b.refresh();
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.webm"));
+        assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own.clone())]);
+        b.edits.set_output_path("out.mkv".into());
+        b.refresh();
+        assert_eq!(dolby_vision_set(&b), Some(own));
+
+        // an MKV output takes the set, which then needs the new file
+        let (mut b, own) = retitled();
+        b.edits.set_output_path("out.mkv".into());
+        b.refresh();
+        assert_eq!(dolby_vision_set(&b), Some(own));
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+    }
+
     #[test]
     fn a_dolby_vision_set_is_parked_when_its_track_is_kept_again_in_webm() {
         for keep_again in [

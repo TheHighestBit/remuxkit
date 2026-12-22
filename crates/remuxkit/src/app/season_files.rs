@@ -8,8 +8,8 @@ use remuxkit_core::spec::{
     Destination, Extraction, ListedChapters, RemuxSpec, TrackRef, attachment_name,
 };
 use remuxkit_core::testing::{
-    attachment, audio, dolby_vision_7, mp4_pass_facts, numbered_chapters, numbered_matroska_info,
-    png_header, video,
+    attachment, audio, dolby_vision_7, green_mile_in_av1, mp4_pass_facts, numbered_chapters,
+    numbered_matroska_info, png_header, video,
 };
 use remuxkit_core::tools::Tools;
 
@@ -631,6 +631,37 @@ fn a_conversion_is_never_left_out_to_edit_in_place() {
     send(&mut app, bulk::Message::Goal(Some(goal)));
     assert_eq!(in_place(&app, &ids), [false; 2]);
     assert_eq!(held_by(&app), ids);
+}
+
+/// The AV1 has RPUs, and a WebM takes no edit of them. An edit in place
+/// leaves the track as it is
+#[test]
+fn an_edit_that_a_webm_left_out_stays_out_in_place() {
+    let av1 = || vec![green_mile_in_av1().tracks[0].clone(), audio(1)];
+    let (mut app, ids) = season(&[av1(), av1()]);
+    for (at, id) in ids.iter().enumerate() {
+        let probe = numbered_matroska_info(av1());
+        reread(&mut app, *id, &format!("m/{at}.webm"), probe);
+    }
+    send(&mut app, bulk::Message::VideoProcessing);
+    let area = workbench::VideoEdit::Area(workbench::ActiveAreaPick::Crop);
+    let area = workbench::Message::VideoEdit(TrackRef::input(0), area);
+    send(&mut app, bulk::Message::Pane(area));
+    let edited = |app: &App| each(app, &ids, |spec| spec.transforms.len());
+    assert_eq!(edited(&app), [1; 2]);
+
+    edit(&mut app, TO_WEBM);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+    assert_eq!(in_place(&app, &ids), [true; 2]);
+    assert_eq!(edited(&app), [0; 2]);
+    assert_eq!(will_change(&app), ids);
+
+    // an MKV holds the edit again, and is a new file
+    edit(&mut app, TO_MKV);
+    assert_eq!(in_place(&app, &ids), [false; 2]);
+    assert_eq!(edited(&app), [1; 2]);
+    assert_eq!(will_change(&app), ids);
 }
 
 /// The titles of the outputs of `ids`

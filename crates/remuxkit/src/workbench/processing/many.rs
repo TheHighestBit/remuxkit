@@ -57,7 +57,7 @@ impl<'a> ManyTrack<'a> {
 
 /// The RPUs that the output of `track` holds, where they can be edited
 fn rpus_of(track: TrackRef, edits: &Edits, context: &PlanContext) -> Option<ShownRpus> {
-    if !takes_rpu_edits(track, &edits.spec, context) {
+    if !takes_rpu_edits(track, &edits.written_anew(), context) {
         return None;
     }
     let intents = edits.spec.transform(track);

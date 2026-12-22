@@ -2,9 +2,7 @@ use remuxkit_core::bulk::{DvGoal, DvOutcome, left_with, toward};
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{
-    Destination, Intents, RemuxSpec, TrackRef, TrackSelection, VideoIntents,
-};
+use remuxkit_core::spec::{Intents, RemuxSpec, TrackRef, TrackSelection, VideoIntents};
 
 use super::processing::match_dolby_vision_to_output;
 use super::update::{bring_back_from_webm, made_by_encode, set_intents};
@@ -59,7 +57,7 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
     for track in video_tracks_of(edits.spec.tracks.iter(), &edits.left_out) {
         // the goal keeps the edits of a set that waited for this
         bring_back_from_webm(edits, context, track);
-        let outcome = toward(&goal, track, &with_container(edits), context);
+        let outcome = toward(&goal, track, &edits.written_anew(), context);
         match &outcome {
             DvOutcome::Set(set) => {
                 let mut video = video_intents(&edits.spec, track);
@@ -79,7 +77,7 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
 fn give_own_back(edits: &mut Edits, context: &PlanContext, track: TrackRef) {
     let before = video_intents(&edits.spec, track);
     let mut video = before.clone();
-    video.dolby_vision = left_with(track, &with_container(edits), context);
+    video.dolby_vision = left_with(track, &edits.written_anew(), context);
 
     let own = video.dolby_vision.clone();
     let into_webm = edits.keeps_in_webm(track);
@@ -95,18 +93,6 @@ fn give_own_back(edits: &mut Edits, context: &PlanContext, track: TrackRef) {
     edits.dv_by_encode.extend(made.map(|set| (track, set)));
     if video != before {
         set_intents(&mut edits.spec, track, Intents::Video(video));
-    }
-}
-
-/// The spec with the destination it has once the container changes. A job
-/// that only extracts has none, and a Dolby Vision set brings it back
-fn with_container(edits: &Edits) -> RemuxSpec {
-    match edits.parked_destination() {
-        Some(parked) if matches!(edits.spec.destination, Destination::Untouched) => RemuxSpec {
-            destination: parked.clone(),
-            ..edits.spec.clone()
-        },
-        _ => edits.spec.clone(),
     }
 }
 

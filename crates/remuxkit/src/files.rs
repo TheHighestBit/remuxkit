@@ -908,23 +908,18 @@ impl Edits {
     }
 
     /// Makes the destination and the Dolby Vision sets follow the edits:
-    /// `sync_destination`, the end of an in-place consent that no longer
-    /// holds, then the sets of the tracks that went into WebM or out of it
+    /// `sync_destination`, the sets of the tracks that went into WebM or out
+    /// of it, then the end of an in-place consent that no longer holds
     pub fn sync_destination_and_dolby_vision(&mut self, context: &PlanContext) {
         self.sync_destination(context);
-        if self.spec.in_place() && !self.in_place_possible(context) {
-            self.set_in_place(false);
-        }
-
         // a changed set may start or end the job's changes to the container
         if crate::workbench::match_dolby_vision_to_webm(self, context) {
             self.sync_destination(context);
         }
-    }
 
-    /// The destination a job that only extracts has parked
-    pub fn parked_destination(&self) -> Option<&Destination> {
-        self.parked_destination.as_ref()
+        if self.spec.in_place() && !self.in_place_possible(context) {
+            self.set_in_place(false);
+        }
     }
 
     /// The job with a new file at the output path, whatever it writes now.
@@ -973,17 +968,10 @@ impl Edits {
     }
 
     /// Whether the container, written anew, keeps `track` in a WebM file.
-    /// A destination parked while the job only extracts counts, since a
-    /// Dolby Vision set brings it back
+    /// It counts for a job in place and one that only extracts too, since a
+    /// Dolby Vision set has them write the new file
     pub fn keeps_in_webm(&self, track: TrackRef) -> bool {
-        match (&self.spec.destination, &self.parked_destination) {
-            (Destination::Untouched, Some(parked)) => RemuxSpec {
-                destination: parked.clone(),
-                ..self.spec.clone()
-            }
-            .keeps_in_webm(track),
-            _ => self.spec.keeps_in_webm(track),
-        }
+        Container::of(&self.output_path()) == Container::Webm && self.spec.track(track).is_some()
     }
 
     /// `Untouched` while the spec extracts and changes nothing else,
