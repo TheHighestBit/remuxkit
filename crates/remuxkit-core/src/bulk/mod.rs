@@ -9,13 +9,19 @@ mod goal;
 #[cfg(test)]
 mod goal_tests;
 mod key;
+mod losses;
+#[cfg(test)]
+mod losses_tests;
 mod reasons;
 mod rows;
 #[cfg(test)]
 mod rows_tests;
+#[cfg(test)]
+mod test_season;
 
 pub use clashes::{Clash, FileUse, Job, clashes};
 pub use goal::{DvGoal, DvOutcome, left_with, toward};
 pub use key::{CopyFormat, RowFormat, RowKey, Twin};
+pub use losses::{FileLosses, Loss, losses};
 pub use reasons::{Blocker, Refused, WhyNot, WhyNothing};
 pub use rows::{BulkFile, Row, rows};

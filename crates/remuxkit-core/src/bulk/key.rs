@@ -112,10 +112,14 @@ impl RowKey {
             Track::Other { .. } => return None,
         };
 
+        let name = common.title.as_deref().unwrap_or_default();
+
         Some(RowKey {
             format,
             roles: (ROLES.into_iter().filter(|role| role.of(common))).collect(),
-            hinted: hinted_roles(common, probed.kind()?),
+            hinted: (roles_by_name(name, probed.kind()?).into_iter())
+                .filter(|role| !role.of(common))
+                .collect(),
             added: track.source != 0,
             twin: Twin::default(),
             copy: None,
@@ -224,7 +228,7 @@ impl fmt::Display for RowKey {
 }
 
 /// The track's language as its canonical tag. No tag and `und` are the same
-fn language(common: &TrackCommon) -> String {
+pub(super) fn language(common: &TrackCommon) -> String {
     let tag = (common.language_ietf.as_deref())
         .or(common.language.as_deref().map(languages::tag_for))
         .filter(|tag| !tag.is_empty());
@@ -232,9 +236,8 @@ fn language(common: &TrackCommon) -> String {
     languages::canonical(tag.unwrap_or("und"))
 }
 
-/// The roles that the name of a track gives and its flags do not
-fn hinted_roles(common: &TrackCommon, kind: TrackKind) -> BTreeSet<TrackFlag> {
-    let name = common.title.as_deref().unwrap_or_default().to_lowercase();
+/// The roles that `name`, the name of a track of `kind`, has a word for
+pub(super) fn roles_by_name(name: &str, kind: TrackKind) -> BTreeSet<TrackFlag> {
     let described = match kind {
         TrackKind::Subtitle => TrackFlag::TextDescriptions,
         TrackKind::Video | TrackKind::Audio => TrackFlag::VisualImpaired,
@@ -247,9 +250,8 @@ fn hinted_roles(common: &TrackCommon, kind: TrackKind) -> BTreeSet<TrackFlag> {
         _ => None,
     };
 
-    (name.split(|c: char| !c.is_alphanumeric()))
+    (name.to_lowercase().split(|c: char| !c.is_alphanumeric()))
         .filter_map(role)
-        .filter(|role| !role.of(common))
         .collect()
 }
 
