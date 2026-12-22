@@ -380,8 +380,11 @@ impl App {
         }
         // what was typed is in the files only now
         self.bulk.settle_in_place(&mut self.files);
-        self.bulk.undo.clear();
-        for file in bulk::changing(&self.selected_files(), &self.files) {
+        let changing = bulk::changing(&self.selected_files(), &self.files);
+        if !changing.is_empty() {
+            self.bulk.undo.clear();
+        }
+        for file in changing {
             self.enqueue(file);
         }
 
@@ -683,6 +686,7 @@ mod tests {
     #[test]
     fn undo_takes_back_an_edit_of_many_files_until_they_are_queued() {
         let (mut app, ids) = with_files(2);
+        app.paused = true;
         let _ = app.update(Message::SelectAll);
         let changed = |app: &App| {
             let sessions = ids
@@ -693,19 +697,21 @@ mod tests {
                 });
             sessions.collect::<Vec<_>>()
         };
-        let exclude = || {
+        let set_forced = || {
             let kind = remuxkit_core::probe::TrackKind::Audio;
-            Message::Bulk(bulk::Message::EditAll(kind, bulk::RowEdit::Keep(false)))
+            let forced = remuxkit_core::spec::TrackFlag::Forced;
+            Message::Bulk(bulk::Message::EditAll(kind, RowEdit::Flag(forced, true)))
         };
         let undo = || Message::Bulk(bulk::Message::Undo);
 
-        let _ = app.update(exclude());
+        let _ = app.update(set_forced());
         assert_eq!(changed(&app), [true, true]);
         let _ = app.update(undo());
         assert_eq!(changed(&app), [false, false]);
 
-        let _ = app.update(exclude());
+        let _ = app.update(set_forced());
         let _ = app.update(Message::Bulk(bulk::Message::Apply));
+        assert_eq!(app.queue, ids);
         let _ = app.update(undo());
         assert_eq!(changed(&app), [true, true], "the jobs run with the edit");
     }

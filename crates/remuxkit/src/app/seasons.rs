@@ -718,3 +718,21 @@ fn undo_goes_on_with_the_edits_of_the_files_that_are_still_there() {
     send(&mut app, bulk::Message::Undo);
     assert!(will_change(&app).is_empty());
 }
+
+#[test]
+fn an_apply_that_queues_nothing_leaves_the_edits_to_take_back() {
+    let file = || vec![sound(0, "ac3", "en"), sound(1, "ac3", "de")];
+    let (mut app, ids) = season(&[file(), file()]);
+    press(&mut app, ids[0], 1, EXCLUDE);
+    for id in &ids {
+        app.files
+            .get_mut(*id)
+            .unwrap()
+            .crop_detections
+            .insert(TrackRef::input(0), crate::files::CropDetection::Waiting);
+    }
+    send(&mut app, bulk::Message::Apply);
+    assert!(app.queue.is_empty());
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(kept(&app, ids[0]), [0, 1]);
+}
