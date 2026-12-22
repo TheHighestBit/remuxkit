@@ -53,6 +53,7 @@ pub fn view<'a>(
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
+    let none_left = read.is_empty();
     let edited = read.iter().any(|(_, session)| takes_reset(session));
     let read_sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
     let waiting = state.waiting.as_ref();
@@ -143,6 +144,10 @@ pub fn view<'a>(
             .into()
     });
 
+    let table = match none_left {
+        true => widgets::nothing_here(theme::icon::CHECK, "Nothing left to edit", None),
+        false => table.into(),
+    };
     let head = head(files, can_undo, edited, focus);
 
     column![head, widgets::hairline(|t| t.border_subtle), table]
@@ -436,7 +441,8 @@ fn flags<'a>(of: &TableRow<'_>, off: bool) -> Element<'a, Message> {
 }
 
 /// How many files the edits reach, and which files these are. Those that a
-/// job holds or has finished are counted apart
+/// job holds or has finished are counted apart. Once these are all, the
+/// title counts them
 fn head<'a>(
     files: &[&'a FileEntry],
     can_undo: bool,
@@ -444,7 +450,11 @@ fn head<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let reached: Vec<&FileEntry> = sessions(files).map(|(file, _)| file).collect();
-    let title = widgets::pane_title(plural(reached.len(), "file"));
+    let counted = match reached.len() {
+        0 => files.len(),
+        reached => reached,
+    };
+    let title = widgets::pane_title(plural(counted, "file"));
     let mut facts: Vec<String> = Vec::new();
     match reached[..] {
         [] => {}
