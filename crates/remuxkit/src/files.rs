@@ -10,7 +10,7 @@ use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
 use remuxkit_core::ops::{TriedParameters, TriedTrack};
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
-use remuxkit_core::probe::{MediaInfo, TrackKind};
+use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
     Destination, DolbyVision, EncoderParameters, EncoderSettings, ExtractRef, Intents, RemuxSpec,
     SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder,
@@ -351,6 +351,9 @@ pub enum JobState {
         run: Run,
         error: Arc<Error>,
         took: Duration,
+        /// The file as it was edited, once a failed edit in place has had
+        /// it read again. The file's new session has no edits
+        lost: Option<Box<Session>>,
     },
 }
 
@@ -404,6 +407,30 @@ impl Session {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    /// Whether the edits of `self` can be made on `other`, the same file
+    /// read again. They name its tracks, attachments and chapters by their
+    /// place, so these have to be the ones they were
+    fn fits(&self, other: &Session) -> bool {
+        let (was, is) = (&self.context.sources[0], &other.context.sources[0]);
+        let place = |track: &Track| {
+            let common = track.common();
+
+            common.map(|track| (track.index, track.codec.clone(), track.uid, track.number))
+        };
+        let tracks = |info: &MediaInfo| -> Vec<_> { info.tracks.iter().map(place).collect() };
+        let attachments = |info: &MediaInfo| -> Vec<_> {
+            let attachments = info.attachments.iter();
+
+            attachments
+                .map(|file| (file.id, file.filename.clone(), file.size, file.uid))
+                .collect()
+        };
+
+        tracks(was) == tracks(is)
+            && attachments(was) == attachments(is)
+            && was.chapters == is.chapters
     }
 
     /// Change the sources, the files or the edits, then replan
@@ -991,6 +1018,39 @@ impl FileEntry {
         picks || self.detecting_crop() || self.trying_lines()
     }
 
+    /// Whether the failed job can run again as it was
+    pub fn can_retry(&self) -> bool {
+        match (&self.job, &self.probe) {
+            (Some(JobState::Failed { lost: None, .. }), _) => self.standing() == Standing::Ready,
+            (
+                Some(JobState::Failed {
+                    lost: Some(lost), ..
+                }),
+                Probe::Ready(session),
+            ) => lost.fits(session),
+            _ => false,
+        }
+    }
+
+    /// Makes the edits that a failed edit in place lost on the file as it
+    /// was read again, where they fit
+    pub fn bring_back_lost_edits(&mut self) {
+        if !self.can_retry() {
+            return;
+        }
+        if let Some(JobState::Failed { lost, .. }) = &mut self.job
+            && let Some(lost) = lost.take()
+            && let Probe::Ready(session) = &mut self.probe
+        {
+            session.edit(|context, edits| {
+                let read_again = context.sources.swap_remove(0);
+                *context = lost.context;
+                context.sources[0] = read_again;
+                *edits = lost.edits;
+            });
+        }
+    }
+
     /// Whether a job that waits or runs holds the file. The file then takes
     /// no edits. A job that ended holds nothing
     pub fn held_by_job(&self) -> bool {
@@ -1146,6 +1206,7 @@ pub fn failed_job() -> JobState {
         },
         error: Arc::new(Error::Job(JobError::Cancelled)),
         took: Duration::ZERO,
+        lost: None,
     }
 }
 
@@ -1193,6 +1254,52 @@ mod tests {
         assert_eq!(file.standing(), refused, "a job that ended holds nothing");
         file.job = Some(JobState::Queued(Tools::default()));
         assert_eq!(file.standing(), Standing::Held);
+    }
+
+    #[test]
+    fn lost_edits_come_back_only_to_the_tracks_they_were_made_on() {
+        use remuxkit_core::spec::Edit;
+        use remuxkit_core::testing::{audio, numbered_matroska_info, subtitle};
+
+        let path = Path::new("m/in.mkv");
+        let read = |tracks| Session::new(numbered_matroska_info(tracks), path);
+        let failed_after_edit = || {
+            let mut lost = read(vec![audio(0), subtitle(1)]);
+            lost.edit(|_, edits| edits.spec.title = Edit::Set("New".to_owned()));
+            let JobState::Failed {
+                run, error, took, ..
+            } = failed_job()
+            else {
+                unreachable!()
+            };
+            let lost = Some(Box::new(lost));
+
+            JobState::Failed {
+                run,
+                error,
+                took,
+                lost,
+            }
+        };
+        let title_after = |tracks| {
+            let mut files = Files::default();
+            let (id, _) = files.open(path.to_owned());
+            let file = files.get_mut(id).unwrap();
+            file.job = Some(failed_after_edit());
+            assert!(!file.can_retry(), "the file is still read");
+
+            file.probe = Probe::Ready(Box::new(read(tracks)));
+            let retries = file.can_retry();
+            file.bring_back_lost_edits();
+            let Probe::Ready(session) = &file.probe else {
+                unreachable!()
+            };
+            (retries, session.edits().spec.title.clone())
+        };
+
+        let same = title_after(vec![audio(0), subtitle(1)]);
+        assert_eq!(same, (true, Edit::Set("New".to_owned())));
+        assert_eq!(title_after(vec![audio(0)]), (false, Edit::Keep));
     }
 
     #[test]

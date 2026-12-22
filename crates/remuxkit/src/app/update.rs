@@ -1,3 +1,4 @@
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -791,6 +792,7 @@ impl App {
                                 run,
                                 error: e,
                                 took,
+                                lost: None,
                             });
 
                             let settled = self.settle(id, reprobe);
@@ -989,7 +991,12 @@ impl App {
         };
 
         if reprobe {
-            file.probe = Probe::Waiting;
+            let before = mem::replace(&mut file.probe, Probe::Waiting);
+            if let (Some(JobState::Failed { lost, .. }), Probe::Ready(session)) =
+                (&mut file.job, before)
+            {
+                *lost = Some(session);
+            }
             let path = file.path.clone();
             let probe = self.probe(path, Some(Message::Probing(id)), move |r| {
                 Message::Probed(id, r)
@@ -1953,6 +1960,13 @@ mod tests {
         let id = running(&mut app, Some(1));
         let _ = app.handle(failed(id));
         assert!(matches!(app.files.get(id).unwrap().probe, Probe::Waiting));
+        assert!(
+            matches!(
+                app.files.get(id).unwrap().job,
+                Some(JobState::Failed { lost: Some(_), .. })
+            ),
+            "its edits are kept for a retry"
+        );
 
         // the edit failed on the copy it edits: the source is untouched
         let mut app = App::new(Tools::default());

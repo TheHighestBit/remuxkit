@@ -148,7 +148,9 @@ pub fn view<'a>(
             let result = Ok(report.as_ref());
             finished(session, run, result, *took, waiting, palette, focus)
         }
-        Some(JobState::Failed { run, error, took }) => {
+        Some(JobState::Failed {
+            run, error, took, ..
+        }) => {
             let result = Err(error.as_ref());
             finished(session, run, result, *took, waiting, palette, focus)
         }

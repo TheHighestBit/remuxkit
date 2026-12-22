@@ -1,6 +1,7 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, scrollable, space, text};
 use iced::{Center, Fill};
+use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::display::format_size;
 
@@ -10,7 +11,7 @@ use crate::files::{FileEntry, FileId, JobState, Probe, Run, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, action, close, hinted, small_button, strip};
+use crate::widgets::{Tone, action, glyph_button, hinted, small_button, strip};
 
 const APPLY: Id = Id::new("review.apply");
 
@@ -32,19 +33,44 @@ pub enum Group {
     NothingToDo,
 }
 
-/// The words of a button on files, and the message it sends about them
-type GroupAction = (&'static str, fn(Vec<FileId>) -> Message);
+/// What a press does to files of a group
+struct Action {
+    /// On the button for the whole group
+    words: &'static str,
+    /// On the button for one file, which has `hint` behind it on hover
+    glyph: char,
+    hint: &'static str,
+    message: fn(Vec<FileId>) -> Message,
+    /// The files of the group that it does something to
+    takes: fn(&FileEntry) -> bool,
+}
 
 impl Group {
-    /// What a press does to the files of the group
-    fn action(self) -> Option<GroupAction> {
+    /// What can be done to the files of the group
+    fn actions(self) -> Vec<Action> {
+        let every = |words, message| Action {
+            words,
+            glyph: theme::icon::CLOSE,
+            hint: words,
+            message,
+            takes: |_| true,
+        };
+        let edit_again = every("Edit again", Message::EditAgain);
         match self {
-            Group::Running => Some(("Cancel", Message::Cancel)),
-            Group::Queued => Some(("Take out of the queue", Message::Dequeue)),
-            Group::Failed | Group::CheckThese | Group::Done => {
-                Some(("Edit again", Message::EditAgain))
-            }
-            _ => None,
+            Group::Running => vec![every("Cancel", Message::Cancel)],
+            Group::Queued => vec![every("Take out of the queue", Message::Dequeue)],
+            Group::Failed => vec![
+                Action {
+                    words: "Retry these",
+                    glyph: theme::icon::PLAY,
+                    hint: "Retry",
+                    message: Message::Retry,
+                    takes: FileEntry::can_retry,
+                },
+                edit_again,
+            ],
+            Group::CheckThese | Group::Done => vec![edit_again],
+            _ => Vec::new(),
         }
     }
 
@@ -81,7 +107,9 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
     let (group, reasons) = match (&file.job, &file.probe) {
         (Some(JobState::Running { .. }), _) => (Group::Running, Vec::new()),
         (Some(JobState::Queued(_)), _) => (Group::Queued, Vec::new()),
-        (Some(JobState::Failed { error, .. }), _) => (Group::Failed, vec![describe(&**error)]),
+        (Some(JobState::Failed { error, lost, .. }), _) => {
+            (Group::Failed, failure(file, error, lost.is_some()))
+        }
         (Some(JobState::Done { run, report, .. }), _) => done(run, report),
         (None, Probe::Waiting | Probe::Pending) => (Group::Reading, Vec::new()),
         (None, Probe::Failed(error)) => (Group::CannotRun, vec![describe(&**error)]),
@@ -153,19 +181,12 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
             Some(size) => title.push(space().width(Fill)).push(dim_line(size)),
             None => title,
         };
-        let title = match group.action() {
-            Some((words, message)) => {
-                let ids = files.iter().map(|placed| placed.file.id).collect();
-                let act = small_button(words)
-                    .on_press(message(ids))
-                    .style(theme::button::secondary);
-                let id = Id::from(format!("review.group.{group:?}"));
-
-                title
-                    .push(space().width(Fill))
-                    .push(focus.control(Area::Right, id, act))
-            }
-            None => title,
+        let actions: Vec<_> = (group.actions().into_iter().enumerate())
+            .filter_map(|(at, action)| group_button(group, at, &action, &files, focus))
+            .collect();
+        let title = match actions.is_empty() {
+            true => title,
+            false => title.push(space().width(Fill)).extend(actions),
         };
         let files = files.into_iter().map(|file| file_line(&file, focus));
 
@@ -190,6 +211,45 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
     let apply = focus.control_if(count > 0, Area::Right, APPLY, apply);
 
     column![groups, apply].spacing(18).into()
+}
+
+/// The button in the heading of `group` that does `action`, the group's
+/// `at`th, to every file that takes it. None while no file does
+fn group_button<'a>(
+    group: Group,
+    at: usize,
+    action: &Action,
+    files: &[Placed<'_>],
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let taken = files.iter().filter(|placed| (action.takes)(placed.file));
+    let ids: Vec<FileId> = taken.map(|placed| placed.file.id).collect();
+    if ids.is_empty() {
+        return None;
+    }
+
+    let act = small_button(action.words)
+        .on_press((action.message)(ids))
+        .style(theme::button::secondary);
+    let id = Id::from(format!("review.group.{at}.{group:?}"));
+
+    Some(focus.control(Area::Right, id, act))
+}
+
+/// Why a failed job failed, and why it cannot run again as it was
+fn failure(file: &FileEntry, error: &Error, lost: bool) -> Vec<String> {
+    let mut reasons = vec![describe(error)];
+    if lost {
+        let read = matches!(file.probe, Probe::Ready(_));
+        if read && !file.can_retry() {
+            let gone = "The file is not as it was before the job, so its edits were lost";
+            reasons.push(gone.to_owned());
+        }
+    } else if let Standing::Refused(refusals) = file.standing() {
+        reasons.extend(refusals);
+    }
+
+    reasons
 }
 
 /// `≈ 148.2 GiB`: what the jobs of `files` write in all. None while the size
@@ -234,11 +294,13 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
         .style(theme::button::ghost);
 
     let open = focus.control(Area::Right, Id::from(format!("review.open.{file:?}")), open);
-    let act = placed.group.action().map(|(words, message)| {
-        let act = close().on_press(message(vec![file]));
-        let act = focus.control(Area::Right, Id::from(format!("review.act.{file:?}")), act);
+    let actions = placed.group.actions().into_iter().enumerate();
+    let act = actions.filter(|(_, action)| (action.takes)(placed.file));
+    let act = act.map(|(at, action)| {
+        let id = Id::from(format!("review.act.{at}.{file:?}"));
+        let act = glyph_button(action.glyph).on_press((action.message)(vec![file]));
 
-        hinted(act, words)
+        hinted(focus.control(Area::Right, id, act), action.hint)
     });
     let line = row![open].extend(act).spacing(4).align_y(Center);
     let tone = match placed.group {
@@ -256,7 +318,6 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use remuxkit_core::error::Error;
     use remuxkit_core::job::JobError;
     use remuxkit_core::spec::Edit;
     use remuxkit_core::testing::{audio, numbered_matroska_info};

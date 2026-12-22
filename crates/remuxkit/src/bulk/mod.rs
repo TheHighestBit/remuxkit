@@ -21,6 +21,8 @@ pub enum Message {
     Dequeue(Vec<FileId>),
     /// Stop the running jobs of these files
     Cancel(Vec<FileId>),
+    /// Run the failed jobs of these files again as they were
+    Retry(Vec<FileId>),
     /// Take the reports of these files away, so that edits reach them again
     EditAgain(Vec<FileId>),
 }

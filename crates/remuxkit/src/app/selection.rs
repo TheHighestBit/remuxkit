@@ -77,6 +77,12 @@ impl App {
                 files.into_iter().for_each(|file| self.dequeue(file));
                 Task::none()
             }
+            bulk::Message::Retry(files) => {
+                for file in files {
+                    self.retry(file);
+                }
+                self.pump()
+            }
             bulk::Message::EditAgain(files) => {
                 files.into_iter().for_each(|file| self.close_report(file));
                 Task::none()
@@ -85,6 +91,17 @@ impl App {
                 files.into_iter().for_each(|file| self.cancel(file));
                 Task::none()
             }
+        }
+    }
+
+    /// Queues the failed job of `file` again as it was
+    fn retry(&mut self, file: FileId) {
+        let Some(entry) = self.files.get_mut(file) else {
+            return;
+        };
+        if entry.can_retry() {
+            entry.bring_back_lost_edits();
+            self.enqueue(file);
         }
     }
 
@@ -369,5 +386,21 @@ mod tests {
         let job_of = |id| &app.files.get(id).unwrap().job;
         assert!(job_of(ids[0]).is_none());
         assert!(matches!(job_of(ids[1]), Some(JobState::Queued(_))));
+    }
+
+    #[test]
+    fn retry_queues_only_failed_jobs_that_can_run_again() {
+        let (mut app, ids) = with_files(3);
+        app.paused = true;
+        for id in &ids[..2] {
+            retitle(&mut app, *id);
+            app.files.get_mut(*id).unwrap().job = Some(failed_job());
+        }
+        app.files.get_mut(ids[1]).unwrap().probe = Probe::Waiting;
+
+        let _ = app.update(Message::Bulk(bulk::Message::Retry(ids.clone())));
+        assert_eq!(app.queue, [ids[0]]);
+        let read_again = &app.files.get(ids[1]).unwrap().job;
+        assert!(matches!(read_again, Some(JobState::Failed { .. })));
     }
 }
