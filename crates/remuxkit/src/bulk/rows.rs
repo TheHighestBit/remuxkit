@@ -194,6 +194,7 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
         TransformChange::Hdr10Plus(Hdr10Plus::Drop) => Some("no HDR10+".to_owned()),
         TransformChange::Hdr10Plus(_) => Some("HDR10+".to_owned()),
         TransformChange::AudioEncode { to, .. } => Some(encoded(*to, track, session)),
+        TransformChange::TrackSync(sync) => Some(sync.to_string()),
         _ => None,
     });
     let made: Vec<String> = encoded_as.into_iter().chain(made).collect();

@@ -45,9 +45,9 @@ pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
 pub use many::{
-    ManyTrack, extracts_metadata, processing_of_many, takes_dolby_vision_edit, takes_encode,
+    ManyTrack, Typed, extracts_metadata, processing_of_many, takes_dolby_vision_edit, takes_encode,
 };
-use sync::Drafts;
+pub use sync::Drafts as SyncDrafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
@@ -829,7 +829,7 @@ pub(super) fn class_wide(spec: &RemuxSpec, sources: &[MediaInfo], kind: TrackKin
 #[derive(Debug)]
 pub struct Pane {
     pub(super) scope: Scope,
-    pub(super) drafts: Drafts,
+    pub(super) drafts: SyncDrafts,
     /// The field of the line of parameters, while the pane's track has an
     /// encode in expert mode
     pub(super) line: Option<LineField>,
@@ -839,7 +839,7 @@ impl Pane {
     pub(super) fn new(scope: Scope) -> Pane {
         Pane {
             scope,
-            drafts: Drafts::default(),
+            drafts: SyncDrafts::default(),
             line: None,
         }
     }

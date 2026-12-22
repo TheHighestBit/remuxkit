@@ -8,6 +8,7 @@ use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
 use super::edits::{RowEdit, bulk_files, compared, row_reach};
+use super::sync::SyncEdit;
 use super::{Message, State, video};
 use crate::files::{FileId, Files, Probe, Session};
 use crate::focus::Focus;
@@ -15,15 +16,16 @@ use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
 use crate::workbench::{
-    self, EncodeStart, LineField, ManyTrack, PickFacts, copy_like, processing_of_many,
+    self, EncodeStart, LineField, ManyTrack, PickFacts, SyncDrafts, Typed, copy_like,
+    processing_of_many,
 };
 
 /// The pane that is open
 #[derive(Debug)]
 pub enum Pane {
     /// Of a row, held by the tracks that it had. The key of a copy's row
-    /// changes with its encode
-    Row(Vec<(FileId, TrackRef)>),
+    /// changes with its encode. With them comes what is typed of their sync
+    Row(Vec<(FileId, TrackRef)>, SyncDrafts),
     /// Of every kept video track. Their encodes share the line of parameters
     /// in the field, while they are in expert mode
     Video(Option<LineField>),
@@ -33,7 +35,7 @@ impl Pane {
     /// Whether it edits the row that has `tracks`
     pub fn edits(&self, mut tracks: impl Iterator<Item = (FileId, TrackRef)>) -> bool {
         match self {
-            Pane::Row(of) => tracks.any(|track| of.contains(&track)),
+            Pane::Row(of, _) => tracks.any(|track| of.contains(&track)),
             Pane::Video(_) => false,
         }
     }
@@ -41,7 +43,7 @@ impl Pane {
     /// The row that it edits. `read` are the files that the table compares.
     /// `None` once a job holds every file that has the row
     fn row(&self, read: &[(FileId, &Session)]) -> Option<Row> {
-        let Pane::Row(tracks) = self else {
+        let Pane::Row(tracks, _) = self else {
             return None;
         };
         let rows = rows(&bulk_files(read)).into_iter();
@@ -90,6 +92,28 @@ impl State {
                 self.copy_in_pane(files);
                 return;
             }
+            workbench::Message::SyncSwitch(_, on) => {
+                // the fields start afresh
+                if let Some(Pane::Row(_, drafts)) = &mut self.pane {
+                    *drafts = SyncDrafts::default();
+                }
+                RowEdit::Sync(SyncEdit::switched(on))
+            }
+            workbench::Message::SyncDraft(_, field, typed) => {
+                let Some(Pane::Row(_, drafts)) = &mut self.pane else {
+                    return;
+                };
+                // a keystroke the field cannot hold leaves it as it was
+                if !field.accepts(&typed) {
+                    return;
+                }
+                let set = SyncEdit::typed(field, &typed);
+                drafts.set(field, typed);
+                let Some(set) = set else {
+                    return;
+                };
+                RowEdit::Sync(set)
+            }
             _ => return,
         };
         if let Some(row) = self.row_in_pane(files) {
@@ -123,7 +147,7 @@ impl State {
         };
         let copies: Vec<_> = copies.filter_map(copy).collect();
         if !copies.is_empty() {
-            self.pane = Some(Pane::Row(copies));
+            self.pane = Some(Pane::Row(copies, SyncDrafts::default()));
         }
     }
 }
@@ -138,8 +162,8 @@ pub fn view<'a>(
     let selected = state.files(files);
     let read = compared(files, &selected);
     let pane = state.pane.as_ref()?;
-    let (kind, title, line, tracks) = match pane {
-        Pane::Row(_) => {
+    let (kind, title, typed, tracks) = match pane {
+        Pane::Row(_, drafts) => {
             let row = pane.row(&read)?;
             let tracks = row.members.iter().filter_map(|(place, track)| {
                 let (file, session) = read[*place];
@@ -148,13 +172,23 @@ pub fn view<'a>(
                 (!left_out).then_some((file, *track))
             });
 
-            (row.key.kind(), row.key.to_string(), None, tracks.collect())
+            let typed = Typed {
+                line: None,
+                sync: Some(drafts),
+            };
+
+            (row.key.kind(), row.key.to_string(), typed, tracks.collect())
         }
         Pane::Video(line) => {
             let tracks = video::encodable(files, &selected);
             let title = "Every kept video track".to_owned();
 
-            (TrackKind::Video, title, line.as_ref(), tracks)
+            let typed = Typed {
+                line: line.as_ref(),
+                sync: None,
+            };
+
+            (TrackKind::Video, title, typed, tracks)
         }
     };
     let reached = tracks.iter().filter_map(|(file, track)| {
@@ -188,7 +222,7 @@ pub fn view<'a>(
         false => format!("{} in {count}", plural(reached.len(), "track")),
     };
     let about = column![title, dim_line(count)].spacing(2).into();
-    let pane = processing_of_many(kind, about, &reached, line, picks, focus).map(Message::Pane);
+    let pane = processing_of_many(kind, about, &reached, typed, picks, focus).map(Message::Pane);
     // the review tells of these, and the pane stands over it
     let asked = read
         .iter()
@@ -234,7 +268,8 @@ mod tests {
         let mut state = State::default();
         let first = ids[0];
         state.select(ids);
-        state.pane = Some(Pane::Row(vec![(first, TrackRef::input(track))]));
+        let tracks = vec![(first, TrackRef::input(track))];
+        state.pane = Some(Pane::Row(tracks, SyncDrafts::default()));
         state
     }
 

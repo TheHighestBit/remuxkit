@@ -17,8 +17,8 @@ use remuxkit_core::probe::{Attachment, MediaInfo, SourceChapters, Track, TrackCo
 use remuxkit_core::spec::{
     AttachmentSelection, AudioCodec, AudioEncode, ChapterPlan, DolbyVision, DvTarget, Edit,
     EncoderSettings, ExtractRef, Extraction, Intents, RemuxSpec, RpuSource, TrackRef,
-    TrackSelection, TrackTransform, VideoEncode, VideoIntents, encode_allows_metadata_changes,
-    same_path, webm_rules_out,
+    TrackSelection, TrackSync, TrackTransform, VideoEncode, VideoIntents,
+    encode_allows_metadata_changes, same_path, webm_rules_out,
 };
 
 use super::chapters::shown_time;
@@ -766,18 +766,10 @@ fn apply(
         }
         Message::SyncSwitch(scope, on) => {
             for track in scope.tracks(spec) {
-                let Some(kind) = (spec.tracks.iter().chain(parked.iter()))
-                    .find(|t| t.track_ref() == track)
-                    .map(|t| t.kind)
-                else {
-                    continue;
-                };
-                let intents = spec.transform(track).cloned();
-                let intents = intents.unwrap_or_else(|| Intents::of(kind));
+                let now = spec.transform(track).and_then(Intents::sync);
                 // a new sync starts at no shift, which validation holds
                 // back until a value is typed
-                let sync = on.then(|| intents.sync().unwrap_or_default());
-                set_intents(spec, track, intents.with_sync(sync));
+                set_sync(spec, parked, track, on.then(|| now.unwrap_or_default()));
             }
             // switched on or off, the fields start afresh
             if let Some(pane) = state.pane_in(scope) {
@@ -791,13 +783,10 @@ fn apply(
             }
             // each track takes the one field, and keeps its other part
             for track in scope.tracks(spec) {
-                let Some(intents) = spec.transform(track).cloned() else {
-                    continue;
-                };
-                let Some(sync) = intents.sync().and_then(|sync| field.apply(sync, &typed)) else {
-                    continue;
-                };
-                set_intents(spec, track, intents.with_sync(Some(sync)));
+                let now = spec.transform(track).and_then(Intents::sync);
+                if let Some(sync) = now.and_then(|sync| field.apply(sync, &typed)) {
+                    set_sync(spec, parked, track, Some(sync));
+                }
             }
             if let Some(pane) = state.pane_in(scope) {
                 pane.drafts.set(field, typed);
@@ -1673,6 +1662,24 @@ fn replace_extraction_extension(
             }
         }
     }
+}
+
+/// Gives `track`, kept or in `parked`, this sync, or none
+pub fn set_sync(
+    spec: &mut RemuxSpec,
+    parked: &[TrackSelection],
+    track: TrackRef,
+    sync: Option<TrackSync>,
+) {
+    let mut selections = spec.tracks.iter().chain(parked);
+    let Some(selection) = selections.find(|of| of.track_ref() == track) else {
+        return;
+    };
+    let kind = selection.kind;
+    let intents = spec.transform(track).cloned();
+    let intents = intents.unwrap_or_else(|| Intents::of(kind));
+
+    set_intents(spec, track, intents.with_sync(sync));
 }
 
 /// Replace the track's intents, in place. An empty set takes the entry

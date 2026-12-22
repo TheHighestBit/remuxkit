@@ -6,9 +6,12 @@ use std::mem;
 use remuxkit_core::bulk::{BulkFile, FileLosses, Loss, RowKey, losses, rows};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{AudioEncode, ExtractRef, Intents, TrackFlag, TrackRef};
+use remuxkit_core::spec::{
+    AudioEncode, ExtractRef, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSync,
+};
 
 use super::rows::Common;
+use super::sync::SyncEdit;
 use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::set::Tracks;
 use crate::workbench::{self, AudioEdit, shown_track};
@@ -32,6 +35,8 @@ pub enum RowEdit {
     Copy(Vec<AudioEdit>),
     /// Also written to a file of its own, or not
     Extract(bool),
+    /// The timestamps moved, for sound or subtitles that come early or late
+    Sync(SyncEdit),
 }
 
 /// `earlier` and then `set`, without the edits that a later one replaces
@@ -64,6 +69,10 @@ fn edits_of(encode: Option<AudioEncode>) -> Vec<AudioEdit> {
         .collect()
 }
 
+fn sync_of(spec: &RemuxSpec, track: TrackRef) -> Option<TrackSync> {
+    spec.transform(track).and_then(Intents::sync)
+}
+
 impl RowEdit {
     fn make(&self, edits: &mut Edits, context: &PlanContext, track: TrackRef) {
         let mut tracks = Tracks::of(edits, context);
@@ -80,6 +89,10 @@ impl RowEdit {
             }
             RowEdit::Copy(set) => workbench::add_copy(edits, context, track, set),
             RowEdit::Extract(on) => workbench::extract_track(edits, context, track, *on),
+            RowEdit::Sync(set) => {
+                let now = sync_of(&edits.spec, track);
+                workbench::set_sync(&mut edits.spec, &edits.parked, track, set.made(now));
+            }
         }
     }
 
@@ -106,6 +119,7 @@ impl RowEdit {
                 let subject = ExtractRef::Track(track);
                 RowEdit::Extract(tracks.spec.extracts.iter().any(|e| e.subject() == subject))
             }
+            RowEdit::Sync(_) => RowEdit::Sync(SyncEdit::of(sync_of(tracks.spec, track))),
         })
     }
 
@@ -113,11 +127,11 @@ impl RowEdit {
     /// The controls of an encode are set one by one, so it takes in what the
     /// others were set to
     fn after(&self, earlier: &RowEdit) -> RowEdit {
-        let (RowEdit::Audio(earlier), RowEdit::Audio(set)) = (earlier, self) else {
-            return self.clone();
-        };
-
-        RowEdit::Audio(both(earlier, set))
+        match (earlier, self) {
+            (RowEdit::Audio(earlier), RowEdit::Audio(set)) => RowEdit::Audio(both(earlier, set)),
+            (RowEdit::Sync(earlier), RowEdit::Sync(set)) => RowEdit::Sync(set.after(*earlier)),
+            _ => self.clone(),
+        }
     }
 
     /// Whether `tracks` have what the edit sets

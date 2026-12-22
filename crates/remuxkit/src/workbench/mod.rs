@@ -40,19 +40,20 @@ pub use keys::{
     pressed_row, table_key,
 };
 use output_map::output_map;
+use processing::Pane;
 pub use processing::Scope;
 pub(crate) use processing::encode_on_label;
 #[cfg(test)]
 pub use processing::{Area as ActiveAreaPick, Side};
 pub use processing::{
     AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
-    ManyTrack, PickFacts, VideoEdit, decode_on_picker, extracts_metadata, peak_hint, processing,
-    processing_of_many, takes_dolby_vision_edit, takes_encode, target_hint,
+    ManyTrack, PickFacts, SyncDrafts, SyncField, Typed, VideoEdit, decode_on_picker,
+    extracts_metadata, peak_hint, processing, processing_of_many, takes_dolby_vision_edit,
+    takes_encode, target_hint,
 };
 pub(crate) use processing::{
     LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker,
 };
-use processing::{Pane, SyncField};
 pub use rows::{TrackRow, flag_pill, language_box};
 use skeleton::skeleton;
 pub use tracks::shown_track;
@@ -62,7 +63,7 @@ pub use update::{
     edit_line, edit_rpus, edit_video, exclude_attachments, extract_attachments, extract_chapters,
     extract_metadata_of, extract_track, extracts_track, has_edit_behind, import_chapters,
     keep_attachments, match_dolby_vision_to_webm, offers, probed_track, remove_track, reset,
-    reset_all, take_set, type_line, type_set, update,
+    reset_all, set_sync, take_set, type_line, type_set, update,
 };
 
 /// A field of a row that takes typing

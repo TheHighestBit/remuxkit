@@ -8,6 +8,7 @@ use remuxkit_core::spec::{TrackFlag, kbps_label};
 
 use super::Message;
 use super::edits::{Question, RowEdit, Why};
+use super::sync::SyncEdit;
 use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{Area, Focus};
 use crate::jobs::dim_line;
@@ -233,6 +234,8 @@ impl RowEdit {
             RowEdit::Copy(_) => "Add a copy".to_owned(),
             RowEdit::Extract(true) => "Extract".to_owned(),
             RowEdit::Extract(false) => "Do not extract".to_owned(),
+            RowEdit::Sync(set) if set.on == Some(false) => "Stop the sync".to_owned(),
+            RowEdit::Sync(set) => format!("Sync{}", synced(*set)),
         }
     }
 
@@ -260,6 +263,8 @@ impl RowEdit {
             }
             RowEdit::Extract(true) => format!("Extract {them}"),
             RowEdit::Extract(false) => format!("Do not extract {them}"),
+            RowEdit::Sync(set) if set.on == Some(false) => format!("Do not sync {them}"),
+            RowEdit::Sync(set) => format!("Sync {them}{}", synced(*set)),
         }
     }
 }
@@ -282,6 +287,12 @@ fn encoded(set: &[AudioEdit]) -> Option<String> {
     }
 
     Some(words)
+}
+
+/// ` by +250 ms`. Empty while nothing moves
+fn synced(set: SyncEdit) -> String {
+    set.words()
+        .map_or_else(String::new, |words| format!(" by {words}"))
 }
 
 #[cfg(test)]
@@ -324,6 +335,25 @@ mod tests {
         let stereo = AudioEdit::Downmix(Some(Downmix::Stereo));
         assert_eq!(done(&[on, ac3, stereo]), "Encode both to AC-3 2.0");
         assert_eq!(done(&[AudioEdit::Encode(false)]), "Do not encode both");
+    }
+
+    #[test]
+    fn a_sync_that_waits_names_what_was_typed() {
+        use crate::workbench::SyncField;
+
+        let shift = |typed| SyncEdit::typed(SyncField::Shift, typed).unwrap();
+        let stretch = SyncEdit::typed(SyncField::Stretch, "25/24").unwrap();
+        let on = SyncEdit::switched(true);
+        let done = |set: SyncEdit| RowEdit::Sync(set).done_to("both");
+        assert_eq!(done(on), "Sync both");
+        let shifted = shift("-1500").after(shift("-1").after(on));
+        assert_eq!(done(shifted), "Sync both by -1500 ms");
+        assert_eq!(
+            done(stretch.after(shifted)),
+            "Sync both by -1500 ms × 25/24"
+        );
+        let off = SyncEdit::switched(false).after(shifted);
+        assert_eq!(done(off), "Do not sync both");
     }
 
     #[test]

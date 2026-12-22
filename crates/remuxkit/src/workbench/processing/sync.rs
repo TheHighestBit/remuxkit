@@ -55,7 +55,7 @@ impl SyncField {
 /// The sync's fields as typed, so a lone `-` survives a keystroke. `None`
 /// shows the intent's own value
 #[derive(Debug, Default)]
-pub(crate) struct Drafts {
+pub struct Drafts {
     shift: Option<String>,
     stretch: Option<String>,
 }
@@ -69,11 +69,22 @@ impl Drafts {
     }
 
     /// The text the shift and the stretch fields show: what was typed,
-    /// else the value the tracks share, else nothing
+    /// else the value the tracks share, else nothing. What was typed gives
+    /// way once the tracks have another value than it says, as after Undo
     pub(crate) fn shown(&self, shared: &Shared) -> (String, String) {
-        let shift = (self.shift.clone())
+        let typed = |field: SyncField, draft: &Option<String>| {
+            let draft = draft.as_ref()?;
+            let says = field.apply(TrackSync::default(), draft);
+            let holds = says.is_none_or(|sync| match field {
+                SyncField::Shift => shared.shift == Some(sync.shift_ms),
+                SyncField::Stretch => shared.stretch == Some(sync.stretch),
+            });
+
+            holds.then(|| draft.clone())
+        };
+        let shift = typed(SyncField::Shift, &self.shift)
             .unwrap_or_else(|| shared.shift.map_or_else(String::new, |s| s.to_string()));
-        let stretch = (self.stretch.clone()).unwrap_or_else(|| {
+        let stretch = typed(SyncField::Stretch, &self.stretch).unwrap_or_else(|| {
             (shared.stretch.flatten()).map_or_else(String::new, |r| r.to_string())
         });
         (shift, stretch)

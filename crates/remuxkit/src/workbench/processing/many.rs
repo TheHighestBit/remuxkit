@@ -7,15 +7,16 @@ use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{AudioTrack, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
-    ExtractRef, FelUse, Intents, Offer, TrackRef, VideoEncode, carries_hdr10plus, carries_rpu,
-    encode_allows_metadata_changes, offers,
+    ExtractRef, FelUse, Intents, Offer, TrackRef, TrackSync, VideoEncode, carries_hdr10plus,
+    carries_rpu, encode_allows_metadata_changes, offers,
 };
 
 use super::dolby_vision::{self, ShownRpus};
 use super::{
-    LineField, PickFacts, ShownLine, VideoEdit, alike, back, class_name, decode_on_picker, dot,
-    encode, encode_on_picker, fel_default_of, hdr10plus, hdr10plus_measurable, hdr10plus_present,
-    header_line, label, panel, picked_device, section, shown_rpus, video_encode,
+    LineField, PickFacts, Scope, ShownLine, SyncDrafts, VideoEdit, alike, back, class_name,
+    decode_on_picker, dot, encode, encode_on_picker, fel_default_of, hdr10plus,
+    hdr10plus_measurable, hdr10plus_present, header_line, label, panel, picked_device, section,
+    shown_rpus, sync, video_encode,
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
@@ -251,16 +252,25 @@ pub fn takes_encode(track: TrackRef, context: &PlanContext) -> bool {
         .any(|offer| matches!(offer, Offer::VideoEncode { .. }))
 }
 
+/// What was typed in the pane, beside what the tracks have
+#[derive(Default)]
+pub struct Typed<'a> {
+    /// The field of the line of parameters that the encodes of video tracks
+    /// share
+    pub line: Option<&'a LineField>,
+    /// The fields of the sync, for audio and subtitles
+    pub sync: Option<&'a SyncDrafts>,
+}
+
 /// `‹ Back · AUDIO · PROCESSING`, `about` under it, and the transforms that
 /// each of `tracks`, tracks of `kind`, is offered. A message names the first
-/// of the tracks, and is about them all. `line` is the field of the line of
-/// parameters that the encodes of video tracks share. The pane of video
-/// tracks ends with what every job decodes on and encodes on
+/// of the tracks, and is about them all. The pane of video tracks ends with
+/// what every job decodes on and encodes on
 pub fn processing_of_many<'a>(
     kind: TrackKind,
     about: Element<'a, Message>,
     tracks: &[ManyTrack<'_>],
-    line: Option<&'a LineField>,
+    typed: Typed<'a>,
     picks: PickFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -280,10 +290,18 @@ pub fn processing_of_many<'a>(
     let encode = audio
         .zip(tracks.first())
         .map(|(audio, first)| encode::view(first.track, &audio, focus));
+    let sync = typed.sync.zip(tracks.first()).map(|(drafts, first)| {
+        let syncs: Vec<Option<TrackSync>> = (tracks.iter())
+            .map(|of| of.intents().and_then(Intents::sync))
+            .collect();
+
+        sync::view(Scope::Track(first.track), kind, &syncs, drafts, focus)
+    });
 
     column![heading, about]
         .extend(encode.map(panel))
-        .extend(video_sections(tracks, line, picks, focus))
+        .extend(sync.map(panel))
+        .extend(video_sections(tracks, typed.line, picks, focus))
         .spacing(12)
         .into()
 }

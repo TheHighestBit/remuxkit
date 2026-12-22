@@ -17,6 +17,7 @@ mod review;
 mod rows;
 mod sections;
 mod summary;
+mod sync;
 mod table;
 #[cfg(test)]
 mod testing;
@@ -34,7 +35,7 @@ use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::{self, DecodeOnFacts};
+use crate::workbench::{self, DecodeOnFacts, SyncDrafts};
 use fields::{Fields, Typed};
 use in_place::InPlace;
 use languages::Filter;
@@ -253,7 +254,7 @@ impl State {
 
     /// Opens the pane of the row that has `tracks`
     pub fn open_pane(&mut self, tracks: Vec<(FileId, TrackRef)>) {
-        self.pane = Some(Pane::Row(tracks));
+        self.pane = Some(Pane::Row(tracks, SyncDrafts::default()));
     }
 
     /// Opens the pane of every kept video track

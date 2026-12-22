@@ -345,7 +345,8 @@ fn track_row<'a>(
         line = line.push(widgets::tipped(result.into(), tip));
     }
 
-    let gear = (row.kind() == TrackKind::Audio).then(|| {
+    // the heading has the gear of the video tracks
+    let gear = (row.kind() != TrackKind::Video).then(|| {
         let transformed = row.members.iter().all(|member| member.transformed);
         let gear = widgets::glyph_square(theme::icon::SETTINGS)
             .on_press(Message::Processing(row.tracks().collect()))

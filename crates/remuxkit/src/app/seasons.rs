@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use iced::keyboard::Modifiers;
 use remuxkit_core::bulk::{BulkFile, DvGoal, RowKey, rows};
 use remuxkit_core::probe::{Track, TrackKind};
-use remuxkit_core::spec::{DvTarget, ExtractRef, Intents, PeakSource, TrackFlag, TrackRef};
+use remuxkit_core::spec::{
+    DvTarget, ExtractRef, Intents, PeakSource, TrackFlag, TrackRef, TrackSync,
+};
 use remuxkit_core::testing::{
     audio, dolby_vision_7, hdr10, numbered_matroska_info, subtitle, video,
 };
@@ -15,6 +17,7 @@ use remuxkit_core::tools::Tools;
 use super::{App, Message};
 use crate::bulk::{self, OrderAnswer, RowEdit};
 use crate::files::{FileId, JobState, Probe, Session, failed_job};
+use crate::workbench::{self, Scope, SyncField};
 
 const EXCLUDE: RowEdit = RowEdit::Keep(false);
 
@@ -585,4 +588,75 @@ fn the_tracks_of_a_row_are_extracted_to_each_files_own_path() {
     send(&mut app, all(false));
     assert!(extracts(&app, ids[0]).is_empty());
     assert!(will_change(&app).is_empty());
+}
+
+/// The sync of these tracks, each of the file at a place
+fn syncs<const N: usize>(
+    app: &App,
+    ids: &[FileId],
+    of: [(usize, u64); N],
+) -> [Option<TrackSync>; N] {
+    of.map(|(at, track)| {
+        let spec = &session(app, ids[at]).edits().spec;
+        spec.transform(TrackRef::input(track))
+            .and_then(Intents::sync)
+    })
+}
+
+#[test]
+fn a_row_is_synced_by_what_is_typed_in_its_pane() {
+    let any = Scope::Track(TrackRef::input(0));
+    let typed = |field, text: &str| {
+        bulk::Message::Pane(workbench::Message::SyncDraft(any, field, text.to_owned()))
+    };
+    let switch = |on| bulk::Message::Pane(workbench::Message::SyncSwitch(any, on));
+    let sync = |shift_ms, stretch: Option<&str>| {
+        let stretch = stretch.map(|ratio| ratio.parse().unwrap());
+        Some(TrackSync { shift_ms, stretch })
+    };
+    // the third file has two that nothing tells apart
+    let (mut app, ids) = season(&[
+        vec![video(0), subtitle(1)],
+        vec![video(0), sound(1, "ac3", "eng"), subtitle(2)],
+        vec![video(0), subtitle(1), subtitle(2)],
+    ]);
+    let of = [(0, 1), (1, 2), (2, 1), (2, 2)];
+    send(
+        &mut app,
+        bulk::Message::Processing(vec![(ids[0], TrackRef::input(1))]),
+    );
+
+    send(&mut app, switch(true));
+    for text in ["-", "-1", "-15", "-15x"] {
+        send(&mut app, typed(SyncField::Shift, text));
+    }
+    send(&mut app, typed(SyncField::Stretch, "25/23.976"));
+    let set = sync(-15, Some("25/23.976"));
+    assert_eq!(syncs(&app, &ids, of), [set, set, None, None]);
+    assert_eq!(will_change(&app), ids[..2]);
+
+    // one question for all that was typed, and its answer syncs both
+    assert_eq!(asks(&app, ids[2]).len(), 1);
+    let question = &session(&app, ids[2]).edits().questions[0];
+    let asked = (question.about.clone(), question.edit.clone());
+    send(&mut app, bulk::Message::Answer(vec![ids[2]], asked, true));
+    assert_eq!(syncs(&app, &ids, of), [set; 4]);
+
+    // the shift of one file is its own until another is typed, and the
+    // stretch stays
+    let _ = app.update(Message::Select(ids[1]));
+    let own = Scope::Track(TrackRef::input(2));
+    let own = workbench::Message::SyncDraft(own, SyncField::Stretch, String::new());
+    let _ = app.update(Message::Workbench(own));
+    let _ = app.update(Message::BackToSelection);
+    send(&mut app, typed(SyncField::Shift, "40"));
+    assert_eq!(
+        syncs(&app, &ids, [(0, 1), (1, 2)]),
+        [sync(40, Some("25/23.976")), sync(40, None)]
+    );
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(syncs(&app, &ids, [(0, 1)]), [set]);
+
+    send(&mut app, switch(false));
+    assert_eq!(syncs(&app, &ids, [(0, 1), (1, 2)]), [None, None]);
 }
