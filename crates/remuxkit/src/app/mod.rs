@@ -489,9 +489,19 @@ impl App {
                 )
                 .map(Message::Workbench);
 
-                match self.back_to_selection() {
-                    Some(back) => column![back, file].spacing(8).into(),
-                    None => file,
+                let questions = self.active_file();
+                let questions = questions.and_then(|file| bulk::questions_of(file, &self.focus));
+                let questions = questions.map(|strips| {
+                    container(strips.map(Message::Bulk))
+                        .padding([0.0, workbench::SIDE])
+                        .into()
+                });
+                let over: Vec<_> = (self.back_to_selection().into_iter())
+                    .chain(questions)
+                    .collect();
+                match over.is_empty() {
+                    true => file,
+                    false => column(over).push(file).spacing(8).into(),
                 }
             }
         };

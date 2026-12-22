@@ -24,6 +24,7 @@ use order::Waiting;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 pub use order::OrderAnswer;
+pub use questions::in_file as questions_of;
 pub use review::{changing, view as review};
 pub use table::reached;
 

@@ -2,7 +2,7 @@
 
 use iced::Fill;
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, row, text};
+use iced::widget::{Id, button, column, row, text};
 
 use super::Message;
 use super::edits::{Question, RowEdit, Why};
@@ -10,7 +10,56 @@ use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{Area, Focus};
 use crate::jobs::dim_line;
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, small_button, strip};
+use crate::widgets::{Tone, small_button, strip, strip_text, strip_with};
+
+/// The questions that edits of many files left in `file`, while it is open
+/// alone, each with its two answers
+pub fn in_file<'a>(file: &'a FileEntry, focus: &Focus) -> Option<Element<'a, Message>> {
+    let Probe::Ready(session) = &file.probe else {
+        return None;
+    };
+    // a job took the file as it is, so nothing in it can be answered now
+    let questions = &session.edits().questions;
+    if questions.is_empty() || file.held_by_job() {
+        return None;
+    }
+
+    let strips = questions.iter().enumerate().map(|(at, question)| {
+        // the rows below show these numbers
+        let tracks = question.tracks.iter().map(|track| format!("#{track}"));
+        let tracks = tracks.collect::<Vec<_>>().join(", ");
+        let words = format!("{} · {tracks}", question.words());
+        let words = strip_text(words).style(theme::text::warning);
+        let stop = |yes| format!("file.answer.{at}.{yes}");
+        let answers = answers(question, vec![file.id], Area::Workbench, stop, focus);
+        let content = column![words, answers].spacing(6);
+
+        strip_with(content.into(), |t| t.warning, [6, 10])
+    });
+
+    Some(column(strips).spacing(4).into())
+}
+
+/// The two answers to `question` for `files`. `stop` names the stop of each
+fn answers<'a>(
+    question: &Question,
+    files: Vec<FileId>,
+    area: Area,
+    stop: impl Fn(bool) -> String,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let (yes, no) = question.answers(files.len());
+    let answers = [(yes, true), (no, false)].map(|(words, yes)| {
+        let about = (question.about.clone(), question.edit.clone());
+        let answer = small_button(words)
+            .on_press(Message::Answer(files.clone(), about, yes))
+            .style(theme::button::secondary);
+
+        focus.control(area, Id::from(stop(yes)), answer)
+    });
+
+    row(answers).spacing(6).wrap().into()
+}
 
 /// Files with the same question. One answer is for all of them
 struct Asked<'a> {
@@ -61,16 +110,8 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
             focus.control(Area::Right, id, open)
         });
         let of: Vec<FileId> = files.iter().map(|(file, _)| file.id).collect();
-        let answers = question.answers(files.len());
-        let answers = [(answers.0, true), (answers.1, false)].map(|(words, yes)| {
-            let about = (question.about.clone(), question.edit.clone());
-            let answer = small_button(words)
-                .on_press(Message::Answer(of.clone(), about, yes))
-                .style(theme::button::secondary);
-            let id = Id::from(format!("review.answer.{at}.{yes}"));
-
-            focus.control(Area::Right, id, answer)
-        });
+        let stop = |yes| format!("review.answer.{at}.{yes}");
+        let answers = answers(question, of, Area::Right, stop, focus);
 
         let words = match differ {
             true => format!("Excluding {} takes what other files keep", question.about),
@@ -79,7 +120,7 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
 
         column![strip(words, Tone::Warning)]
             .push(column(names))
-            .push(container(row(answers).spacing(6).wrap()))
+            .push(answers)
             .spacing(6)
             .into()
     };
