@@ -65,20 +65,28 @@ impl Undo {
         }
     }
 
-    /// Whether the last edit can be taken back. It cannot once one of its
-    /// files was edited otherwise, since that edit would go with it
-    pub fn is_ready(&self, files: &Files) -> bool {
+    /// Whether the last edit can be taken back while `selected` are edited
+    /// together. It cannot once one of its files was edited otherwise, since
+    /// that edit would go with it, nor while one is not selected, where no
+    /// one would see it. Files that left the rail do not count
+    pub fn is_ready(&self, files: &Files, selected: &[FileId]) -> bool {
         self.edits.last().is_some_and(|edit| {
-            let mut noted = edit.files.iter().zip(&edit.after);
-            noted.all(|((file, _), after)| {
-                session(files, *file).is_some_and(|session| session.revision() == *after)
+            let noted = edit.files.iter().zip(&edit.after);
+            let mut noted = noted
+                .filter(|((file, _), _)| files.get(*file).is_some())
+                .peekable();
+            let any = noted.peek().is_some();
+
+            any && noted.all(|((file, _), after)| {
+                let now = session(files, *file).map(Session::revision);
+                selected.contains(file) && now == Some(*after)
             })
         })
     }
 
     /// Takes the last edit back
     pub fn take_back(&mut self, files: &mut Files, selected: &[FileId]) {
-        if !self.is_ready(files) {
+        if !self.is_ready(files, selected) {
             return;
         }
         for (file, before) in self.edits.pop().into_iter().flat_map(|edit| edit.files) {
@@ -141,7 +149,7 @@ mod tests {
     #[test]
     fn the_edits_are_taken_back_one_by_one() {
         let (mut files, ids, mut undo) = two();
-        assert!(!undo.is_ready(&files));
+        assert!(!undo.is_ready(&files, &ids));
         note(&mut undo, &mut files, &ids, |files| {
             ids.iter().for_each(|file| title(files, *file, "One"));
         });
@@ -154,7 +162,7 @@ mod tests {
         assert_eq!(titles(&files), [Some("One".into()), Some("One".into())]);
         undo.take_back(&mut files, &ids);
         assert_eq!(titles(&files), [None, None]);
-        assert!(!undo.is_ready(&files));
+        assert!(!undo.is_ready(&files, &ids));
     }
 
     #[test]
@@ -164,7 +172,7 @@ mod tests {
             ids.iter().for_each(|file| title(files, *file, "One"));
         });
         title(&mut files, ids[0], "Alone");
-        assert!(!undo.is_ready(&files));
+        assert!(!undo.is_ready(&files, &ids));
 
         undo.take_back(&mut files, &ids);
         assert_eq!(titles(&files), [Some("Alone".into()), Some("One".into())]);

@@ -233,7 +233,13 @@ impl App {
                 self.pump()
             }
             bulk::Message::EditAgain(files) => {
-                files.into_iter().for_each(|file| self.close_report(file));
+                for file in files {
+                    // a failed edit in place comes back with its edits
+                    if let Some(entry) = self.files.get_mut(file) {
+                        entry.bring_back_lost_edits();
+                    }
+                    self.close_report(file);
+                }
                 Task::none()
             }
             bulk::Message::Cancel(files) => {

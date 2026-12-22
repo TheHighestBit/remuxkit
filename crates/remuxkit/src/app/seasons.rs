@@ -1,12 +1,12 @@
 //! Tests of what edits do to the files of a season, from the messages of the
 //! panes on
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::keyboard::Modifiers;
 use remuxkit_core::bulk::{BulkFile, DvGoal, RowKey, rows};
 use remuxkit_core::probe::{Track, TrackKind};
-use remuxkit_core::spec::{DvTarget, Intents, PeakSource, TrackRef};
+use remuxkit_core::spec::{DvTarget, Intents, PeakSource, TrackFlag, TrackRef};
 use remuxkit_core::testing::{
     audio, dolby_vision_7, hdr10, numbered_matroska_info, subtitle, video,
 };
@@ -14,7 +14,7 @@ use remuxkit_core::tools::Tools;
 
 use super::{App, Message};
 use crate::bulk::{self, OrderAnswer, RowEdit};
-use crate::files::{FileId, Probe, Session};
+use crate::files::{FileId, JobState, Probe, Session, failed_job};
 
 const EXCLUDE: RowEdit = RowEdit::Keep(false);
 
@@ -449,4 +449,90 @@ fn copies_are_removed_with_the_same_care_as_other_edits() {
     remove_copies(&mut app, ids[0], 1);
     assert_eq!(kept(&app, ids[0]), [0, 1]);
     assert_eq!(asks(&app, ids[2]).len(), 1);
+}
+
+#[test]
+fn a_row_that_is_put_back_leaves_the_defaults_of_the_other_rows() {
+    let of = |id, codec, default| {
+        let mut track = sound(id, codec, "en");
+        if let Track::Audio(audio) = &mut track {
+            audio.common.default = default;
+        }
+        track
+    };
+    let defaults = |app: &App, file| -> Vec<Option<bool>> {
+        let tracks = session(app, file).edits().spec.tracks.iter();
+        tracks.map(|track| track.default).collect()
+    };
+    let put_back = |app: &mut App, files: &[FileId], track| {
+        let tracks = files.iter().map(|file| (*file, TrackRef::input(track)));
+        send(app, bulk::Message::PutBack(tracks.collect()));
+    };
+
+    let all = || {
+        vec![
+            of(1, "ac3", true),
+            of(2, "dts", true),
+            of(3, "truehd", true),
+        ]
+    };
+    let (mut app, ids) = season(&[all(), all()]);
+    let clear = || RowEdit::Flag(TrackFlag::Default, false);
+    press(&mut app, ids[0], 1, clear());
+    press(&mut app, ids[0], 2, clear());
+    put_back(&mut app, &ids, 1);
+    assert_eq!(defaults(&app, ids[1]), [None, Some(false), None]);
+
+    // a default that was moved to the track goes back where it was
+    let one = || vec![of(1, "ac3", true), of(2, "dts", false)];
+    let (mut app, ids) = season(&[one(), one()]);
+    press(&mut app, ids[0], 2, RowEdit::Flag(TrackFlag::Default, true));
+    assert_ne!(defaults(&app, ids[1]), [None; 2]);
+    put_back(&mut app, &ids, 2);
+    assert_eq!(defaults(&app, ids[1]), [None; 2]);
+}
+
+#[test]
+fn an_edit_is_taken_back_only_while_its_files_are_selected() {
+    let (mut app, ids) = season(&vec![vec![audio(1)]; 4]);
+    let ready = |app: &App| {
+        app.bulk
+            .undo
+            .is_ready(&app.files, &app.bulk.files(&app.files))
+    };
+    press(&mut app, ids[0], 1, RowEdit::Name("Main".to_owned()));
+    assert!(ready(&app));
+    let _ = app.update(Message::Select(ids[2]));
+    add_to_selection(&mut app, ids[3]);
+    assert!(!ready(&app));
+    send(&mut app, bulk::Message::Undo);
+    assert!(!session(&app, ids[0]).plan().changes.is_empty());
+
+    // a file that left the rail holds up none of the others
+    let _ = app.update(Message::SelectAll);
+    let _ = app.update(Message::Remove(ids[2]));
+    assert!(ready(&app));
+    send(&mut app, bulk::Message::Undo);
+    assert!(session(&app, ids[0]).plan().changes.is_empty());
+}
+
+#[test]
+fn edits_that_a_failed_edit_in_place_lost_are_there_to_edit_again() {
+    let (mut app, ids) = season(&vec![vec![audio(1)]; 2]);
+    press(&mut app, ids[0], 1, RowEdit::Name("Main".to_owned()));
+    let file = app.files.get_mut(ids[0]).unwrap();
+    let read_again = numbered_matroska_info(vec![audio(1)]);
+    let read_again = Probe::ready(read_again, Path::new("m/0.mkv"));
+    let Probe::Ready(before) = std::mem::replace(&mut file.probe, read_again) else {
+        unreachable!("a read file")
+    };
+    let mut job = failed_job();
+    if let JobState::Failed { lost, .. } = &mut job {
+        *lost = Some(before);
+    }
+    file.job = Some(job);
+    assert!(file.can_retry());
+
+    send(&mut app, bulk::Message::EditAgain(vec![ids[0]]));
+    assert!(!session(&app, ids[0]).plan().changes.is_empty());
 }

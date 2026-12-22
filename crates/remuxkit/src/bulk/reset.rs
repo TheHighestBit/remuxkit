@@ -44,13 +44,31 @@ pub fn put_back(files: &mut Files, selected: &[FileId], tracks: &[(FileId, Track
                 drop_questions_about(edits, track);
                 let mut state = workbench::State::default();
                 for change in &changes {
-                    workbench::reset(&mut state, edits, &context.sources, change);
+                    match change {
+                        // the default went to another track of the kind with
+                        // this edit, and comes back from there. Without such
+                        // a track, the others keep theirs
+                        Change::Default { from, to, .. }
+                            if to.iter().all(|track| from.contains(track)) =>
+                        {
+                            clear_default(edits, track);
+                        }
+                        _ => workbench::reset(&mut state, edits, &context.sources, change),
+                    }
                 }
             });
         }
     }
 
     settle(files, selected);
+}
+
+/// Has `track` be a default track again as its file has it
+fn clear_default(edits: &mut Edits, track: TrackRef) {
+    let kept_or_parked = edits.spec.tracks.iter_mut().chain(&mut edits.parked);
+    for selection in kept_or_parked.filter(|of| of.track_ref() == track) {
+        selection.default = None;
+    }
 }
 
 /// Ends what is asked about `track`. A question about more tracks stays for
