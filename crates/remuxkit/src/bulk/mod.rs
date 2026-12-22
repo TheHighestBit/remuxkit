@@ -1,5 +1,6 @@
 mod edits;
 mod goal;
+mod opened;
 mod order;
 mod outputs;
 mod questions;
@@ -14,6 +15,7 @@ use iced::widget::{container, row, text};
 use iced::{Center, Fill};
 use remuxkit_core::bulk::{DvGoal, RowKey};
 use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::TrackRef;
 
 use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
@@ -36,6 +38,8 @@ pub enum Message {
     /// What becomes of the Dolby Vision in every file. `None` leaves it as
     /// the files came
     Goal(Option<DvGoal>),
+    /// Show the files under the row of this track, or hide them
+    Unfold((FileId, TrackRef), bool),
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
     /// The answer to whether the tracks of a row go by their order
@@ -71,6 +75,9 @@ pub struct State {
     anchor: Option<FileId>,
     /// The edit that waits until the user says that the order holds
     waiting: Option<Waiting>,
+    /// A track of each row that is open. The key of a copy's row changes
+    /// with its encode, so a row is held by its track
+    open: Vec<(FileId, TrackRef)>,
     /// The files where the order of these tracks was said to hold
     ordered: Vec<(RowKey, FileId)>,
 }
@@ -116,6 +123,14 @@ impl State {
         self.selected = files;
 
         None
+    }
+
+    /// Opens the row of `track`, or closes the one that `track` holds open
+    pub fn unfold(&mut self, track: (FileId, TrackRef), open: bool) {
+        self.open.retain(|of| *of != track);
+        if open {
+            self.open.push(track);
+        }
     }
 
     /// Makes `edit` on the row `row` of the selected files. An edit that
@@ -207,7 +222,7 @@ pub fn view<'a>(
         return container(reading).center(Fill).into();
     }
 
-    table::view(files, state.waiting.as_ref(), decode_on, focus)
+    table::view(state, files, decode_on, focus)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
-use crate::files::{FileEntry, Session};
+use crate::files::{FileEntry, FileId, Session};
 use crate::widgets::Chip;
 use crate::workbench::{TrackRow, shown_track};
 
@@ -38,6 +38,7 @@ impl<T: PartialEq> Common<T> {
 /// A track of a row, as its own file shows it
 pub struct Member<'a> {
     pub file: &'a FileEntry,
+    pub track: TrackRef,
     pub shown: TrackRow<'a>,
     /// Edits of the row pass it by
     pub left_out: bool,
@@ -90,6 +91,7 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
 
         Some(Member {
             file,
+            track,
             left_out: session.edits().left_out.contains(&track),
             shown: shown_track(track, session)?,
             result: result(track, session),
@@ -144,6 +146,20 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
 }
 
 impl TableRow<'_> {
+    /// The tracks of the row in every file, those of an unclear one too
+    pub fn tracks(&self) -> impl Iterator<Item = (FileId, TrackRef)> {
+        let members = self
+            .members
+            .iter()
+            .map(|member| (member.file.id, member.track));
+        let unclear = self
+            .unclear
+            .iter()
+            .flat_map(|(file, tracks)| tracks.iter().map(|track| (file.id, *track)));
+
+        members.chain(unclear)
+    }
+
     pub fn kind(&self) -> TrackKind {
         self.key.kind()
     }

@@ -1,15 +1,15 @@
-use iced::widget::{button, column, container, responsive, row, scrollable, text};
+use iced::widget::{Id, button, column, container, responsive, row, scrollable, text};
 use iced::{Center, Fill, Padding, Right, padding};
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::TrackFlag;
+use remuxkit_core::spec::{TrackFlag, TrackRef};
 
-use super::Message;
 use super::edits::RowEdit;
 use super::goal::{made_dolby_vision, video_heading};
-use super::order::{self, Waiting};
+use super::order;
 use super::rows::{Common, TableRow, table_rows};
+use super::{Message, State, opened};
 use crate::files::{FileEntry, FileId, Probe, Session};
-use crate::focus::Focus;
+use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{self, Chip, chip, cut_text, lead, mono};
@@ -31,12 +31,13 @@ pub fn sessions<'a>(files: &[&'a FileEntry]) -> impl Iterator<Item = (&'a FileEn
 
 /// The table of `files`, which were all read
 pub fn view<'a>(
+    state: &'a State,
     files: &[&'a FileEntry],
-    waiting: Option<&'a Waiting>,
     decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
+    let waiting = state.waiting.as_ref();
     let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
     let all = files.to_vec();
     let table = responsive(move |size| {
@@ -50,7 +51,12 @@ pub fn view<'a>(
                     .zip(waiting)
                     .map(|((_, evidence), waiting)| order::strip(waiting, evidence, &read, focus));
 
-                std::iter::once(track_row(row, read.len(), wide)).chain(strip)
+                let open = row.tracks().find(|track| state.open.contains(track));
+                let files = open.map(|_| opened::view(row, wide, focus));
+
+                std::iter::once(track_row(row, open, read.len(), wide, focus))
+                    .chain(strip)
+                    .chain(files)
             })
         };
         let video = column![video_heading(&all, focus)]
@@ -95,6 +101,8 @@ pub fn view<'a>(
 /// From this width of the table on, what becomes of a stream stands beside
 /// its row's count. It stands under the name in a narrower one
 const WIDE_FROM: f32 = 640.0;
+/// The `▸` that opens a row
+const UNFOLD: f32 = 14.0;
 const MARK: f32 = 18.0;
 const LANG: f32 = 90.0;
 const FLAGS: f32 = 66.0;
@@ -130,8 +138,15 @@ fn section_heading<'a>(
 /// How tall the heading of a section is
 pub const HEADING: f32 = 32.0;
 
-/// A row of the table, which `files` files show
-fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Message> {
+/// A row of the table, which `files` files show. `open` is the track that
+/// holds it open
+fn track_row<'a>(
+    row: &TableRow<'_>,
+    open: Option<(FileId, TrackRef)>,
+    files: usize,
+    wide: bool,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let kept = row.kept();
     let off = kept.is_some_and(|kept| kept.is(&false));
     let ink: fn(&Theme) -> text::Style = match off {
@@ -202,7 +217,23 @@ fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Me
     };
     // how many files the next edit changes
     let count = format!("{} of {files}", row.members.len() - left_out);
+    let chevron = match open {
+        Some(_) => theme::icon::CHEVRON,
+        None => theme::icon::CHEVRON_RIGHT,
+    };
+    let held = open.or_else(|| row.tracks().next());
+    let unfold = widgets::glyph_button(chevron)
+        .padding(0)
+        .on_press_maybe(held.map(|track| Message::Unfold(track, open.is_none())));
+    let key = row.key.to_string();
+    let unfold = focus.control(
+        Area::Workbench,
+        Id::from(format!("bulk.unfold.{key}")),
+        unfold,
+    );
+
     let mut line = row![
+        container(unfold).center_x(UNFOLD),
         container(mark).center_x(MARK),
         column![name].extend(second).spacing(2),
         mono(language).style(ink).width(LANG),
@@ -231,6 +262,12 @@ fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Me
         .width(Fill)
         .padding(ROW_PADDING)
         .style(theme::button::track_row(!off, row.key.added, false, false));
+    let line = focus.control_if(
+        toggles,
+        Area::Workbench,
+        Id::from(format!("bulk.row.{key}")),
+        line,
+    );
 
     let warnings = row.warnings().into_iter().map(|(line, files)| {
         let line = match files[..] {
@@ -260,7 +297,7 @@ pub const STRIP_PADDING: Padding = Padding {
     top: 6.0,
     right: ROW_PADDING.right,
     bottom: 6.0,
-    left: ROW_PADDING.left + MARK + GAP - widgets::STRIP_RULE,
+    left: ROW_PADDING.left + UNFOLD + GAP + MARK + GAP - widgets::STRIP_RULE,
 };
 /// Around a chip in a row's name
 const CHIP_PADDING: [u16; 2] = [1, 6];

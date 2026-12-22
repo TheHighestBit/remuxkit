@@ -80,6 +80,10 @@ impl App {
                 self.edit_selection(|context, edits| goal::ask(edits, context, goal));
                 Task::none()
             }
+            bulk::Message::Unfold(track, open) => {
+                self.bulk.unfold(track, open);
+                Task::none()
+            }
             bulk::Message::Edit(row, edit) => {
                 self.bulk.edit_row(&mut self.files, row, edit);
                 Task::none()
