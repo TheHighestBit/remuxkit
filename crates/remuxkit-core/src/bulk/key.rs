@@ -126,6 +126,24 @@ impl RowKey {
         })
     }
 
+    /// The track's place among those that only their order tells it from,
+    /// from 1. A copy's is that of the track it is made from, or else its
+    /// own among the copies of that track
+    pub fn place(&self) -> Option<u16> {
+        self.twin.nth.or(self.copy.and_then(|copy| copy.nth))
+    }
+
+    /// The key that all the tracks share that only their order tells apart
+    pub(super) fn without_place(&self) -> RowKey {
+        let mut key = self.clone();
+        key.twin.nth = None;
+        if let Some(copy) = &mut key.copy {
+            copy.nth = None;
+        }
+
+        key
+    }
+
     /// The key of the track a copy is made from
     pub(super) fn without_copy(&self) -> RowKey {
         RowKey {

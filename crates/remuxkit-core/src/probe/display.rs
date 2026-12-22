@@ -146,6 +146,22 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// "14.2–19.0 MiB", "980.0 KiB–1.2 MiB", or "14.2 MiB" for two sizes that
+/// read the same
+pub fn format_size_range(smallest: u64, largest: u64) -> String {
+    let (from, to) = (format_size(smallest), format_size(largest));
+    if from == to {
+        return to;
+    }
+
+    // the unit is said once where both have it
+    let unit = |size: &str| size.split_once(' ').map(|(_, unit)| unit.to_owned());
+    match from.split_once(' ') {
+        Some((number, _)) if unit(&from) == unit(&to) => format!("{number}–{to}"),
+        _ => format!("{from}–{to}"),
+    }
+}
+
 /// "24.2 Mb/s", "448 kb/s" (rounded), "386 b/s"
 pub fn format_bitrate(bps: u64) -> String {
     if bps >= 1_000_000 {
@@ -341,6 +357,14 @@ mod tests {
         assert_eq!(format_size(4_400_000), "4.2 MiB");
         assert_eq!(format_size(2_048), "2.0 KiB");
         assert_eq!(format_size(29), "29 B");
+    }
+
+    #[test]
+    fn formats_size_ranges() {
+        let mib = 1 << 20;
+        assert_eq!(format_size_range(14 * mib, 19 * mib), "14.0–19.0 MiB");
+        assert_eq!(format_size_range(1000 << 10, 2 * mib), "1000.0 KiB–2.0 MiB");
+        assert_eq!(format_size_range(14 * mib, 14 * mib + 1), "14.0 MiB");
     }
 
     #[test]

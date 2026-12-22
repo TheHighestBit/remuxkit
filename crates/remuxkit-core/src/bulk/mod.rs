@@ -12,6 +12,9 @@ mod key;
 mod losses;
 #[cfg(test)]
 mod losses_tests;
+mod order;
+#[cfg(test)]
+mod order_tests;
 mod reasons;
 mod rows;
 #[cfg(test)]
@@ -23,5 +26,6 @@ pub use clashes::{Clash, FileUse, Job, clashes};
 pub use goal::{DvGoal, DvOutcome, left_with, toward};
 pub use key::{CopyFormat, RowFormat, RowKey, Twin};
 pub use losses::{FileLosses, Loss, losses};
+pub use order::{OrderEvidence, SizeLine, SizeOrder, order_evidence};
 pub use reasons::{Blocker, Refused, WhyNot, WhyNothing};
 pub use rows::{BulkFile, Row, rows};

@@ -32,11 +32,10 @@ pub struct Row {
 
 impl Row {
     /// Whether nothing but its order matches a track of one file to that of
-    /// another. The first edit on such a row asks
+    /// another. The first edit on such a row asks. A row of one file matches
+    /// none
     pub fn by_order(&self) -> bool {
-        let nth_copy = self.key.copy.and_then(|copy| copy.nth);
-
-        (self.key.twin.nth.is_some() || nth_copy.is_some()) && self.members.len() > 1
+        self.key.place().is_some() && self.members.len() > 1
     }
 
     /// How many files have such a track, those that are unclear included
