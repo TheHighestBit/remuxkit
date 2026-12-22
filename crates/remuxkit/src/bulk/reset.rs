@@ -41,7 +41,7 @@ pub fn put_back(files: &mut Files, selected: &[FileId], tracks: &[(FileId, Track
 
             let changes: Vec<Change> = edits_of(session.plan(), track).cloned().collect();
             session.edit(|context, edits| {
-                (edits.questions).retain(|question| !question.tracks.contains(&track));
+                drop_questions_about(edits, track);
                 let mut state = workbench::State::default();
                 for change in &changes {
                     workbench::reset(&mut state, edits, &context.sources, change);
@@ -53,8 +53,17 @@ pub fn put_back(files: &mut Files, selected: &[FileId], tracks: &[(FileId, Track
     settle(files, selected);
 }
 
+/// Ends what is asked about `track`. A question about more tracks stays for
+/// the others
+fn drop_questions_about(edits: &mut Edits, track: TrackRef) {
+    edits.questions.retain_mut(|question| {
+        question.take_out(&[track]);
+        !question.tracks.is_empty()
+    });
+}
+
 /// Leaves `tracks` out of the later edits of their rows, or takes them back
-/// in
+/// in. The edits that wait for an answer there pass them by too
 pub fn leave_out(files: &mut Files, tracks: &[(FileId, TrackRef)], out: bool) {
     for (file, track) in tracks {
         let Some(session) = files.get_mut(*file).and_then(FileEntry::editable) else {
@@ -64,6 +73,7 @@ pub fn leave_out(files: &mut Files, tracks: &[(FileId, TrackRef)], out: bool) {
             edits.left_out.retain(|of| of != track);
             if out {
                 edits.left_out.push(*track);
+                drop_questions_about(edits, *track);
             }
         });
     }

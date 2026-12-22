@@ -39,6 +39,8 @@ mod last_picks;
 mod line_trials;
 mod panes;
 mod rail;
+#[cfg(test)]
+mod seasons;
 mod selection;
 mod update;
 

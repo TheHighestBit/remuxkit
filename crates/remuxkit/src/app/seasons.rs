@@ -1,0 +1,235 @@
+//! Tests of what edits do to the files of a season, from the messages of the
+//! panes on
+
+use std::path::PathBuf;
+
+use iced::keyboard::Modifiers;
+use remuxkit_core::bulk::{BulkFile, RowKey, rows};
+use remuxkit_core::probe::{Track, TrackKind};
+use remuxkit_core::spec::TrackRef;
+use remuxkit_core::testing::{audio, numbered_matroska_info, subtitle, video};
+use remuxkit_core::tools::Tools;
+
+use super::{App, Message};
+use crate::bulk::{self, RowEdit};
+use crate::files::{FileId, Probe, Session};
+
+const EXCLUDE: RowEdit = RowEdit::Keep(false);
+
+/// An app with files of these tracks, all selected. A queued job waits
+fn season(files: &[Vec<Track>]) -> (App, Vec<FileId>) {
+    let mut app = App::new(Tools::default());
+    app.paused = true;
+    let mut ids = Vec::new();
+    for (at, tracks) in files.iter().enumerate() {
+        let path = PathBuf::from(format!("m/{at}.mkv"));
+        let (id, _) = app.files.open(path.clone());
+        let probe = Probe::ready(numbered_matroska_info(tracks.clone()), &path);
+        app.files.get_mut(id).unwrap().probe = probe;
+        ids.push(id);
+    }
+    let _ = app.update(Message::SelectAll);
+
+    (app, ids)
+}
+
+fn session(app: &App, file: FileId) -> &Session {
+    match &app.files.get(file).unwrap().probe {
+        Probe::Ready(session) => session,
+        _ => unreachable!("a read file"),
+    }
+}
+
+fn send(app: &mut App, message: bulk::Message) {
+    let _ = app.update(Message::Bulk(message));
+}
+
+/// The row that `track` of `file` is on
+fn row_of(app: &App, file: FileId, track: TrackRef) -> RowKey {
+    let files = app.selected_files().into_iter();
+    let files = files.filter(|file| file.job.is_none());
+    let ids: Vec<FileId> = files.map(|file| file.id).collect();
+    let compared = ids.iter().map(|id| {
+        let session = session(app, *id);
+        BulkFile {
+            context: session.context(),
+            spec: &session.edits().spec,
+            order: &session.edits().order,
+        }
+    });
+    let rows = rows(&compared.collect::<Vec<_>>());
+    let place = ids.iter().position(|id| *id == file).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.members.contains(&(place, track)));
+
+    row.expect("a row").key.clone()
+}
+
+/// Does `edit` to the row that the track `track` of `file` is on
+fn press(app: &mut App, file: FileId, track: u64, edit: RowEdit) {
+    let row = row_of(app, file, TrackRef::input(track));
+    send(app, bulk::Message::Edit(row, edit));
+}
+
+fn kept(app: &App, file: FileId) -> Vec<u64> {
+    let tracks = session(app, file).edits().spec.tracks.iter();
+
+    tracks.map(|track| track.track_ref().id).collect()
+}
+
+/// What `file` is asked
+fn asks(app: &App, file: FileId) -> Vec<String> {
+    let questions = session(app, file).edits().questions.iter();
+
+    questions.map(|question| question.words()).collect()
+}
+
+/// The files that Apply queues
+fn will_change(app: &App) -> Vec<FileId> {
+    bulk::changing(&app.selected_files(), &app.files)
+}
+
+/// A nameless audio track
+fn sound(id: u32, codec: &str, language: &str) -> Track {
+    let mut track = audio(id);
+    if let Track::Audio(audio) = &mut track {
+        audio.common.codec = codec.to_owned();
+        audio.common.language = Some(language.to_owned());
+        audio.common.title = None;
+    }
+
+    track
+}
+
+/// Presses the row of `file` on the rail with Ctrl or Cmd held
+fn add_to_selection(app: &mut App, file: FileId) {
+    let _ = app.update(Message::Modifiers(Modifiers::COMMAND));
+    let _ = app.update(Message::RailRow(file));
+    let _ = app.update(Message::Modifiers(Modifiers::empty()));
+}
+
+/// Two files with AC-3 and TrueHD, and two with the AC-3 alone, which are
+/// asked whether it goes
+fn two_with_only_the_ac3() -> (App, Vec<FileId>) {
+    let both = || vec![video(0), sound(1, "ac3", "en"), sound(2, "truehd", "en")];
+    let one = || vec![video(0), sound(1, "ac3", "en")];
+    let (mut app, ids) = season(&[both(), both(), one(), one()]);
+    press(&mut app, ids[0], 1, EXCLUDE);
+    assert_eq!(will_change(&app), ids[..2]);
+    assert_eq!([&ids[2], &ids[3]].map(|id| asks(&app, *id).len()), [1, 1]);
+
+    (app, ids)
+}
+
+#[test]
+fn a_question_stays_until_it_is_answered_whatever_becomes_of_the_other_files() {
+    // their jobs were queued, and the selection was left and came back
+    let (mut app, ids) = two_with_only_the_ac3();
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue, ids[..2].to_vec());
+    let _ = app.update(Message::Select(ids[2]));
+    let _ = app.update(Message::BackToSelection);
+    press(&mut app, ids[2], 0, RowEdit::Name("Film".to_owned()));
+    assert_eq!(kept(&app, ids[2]), [0, 1]);
+    assert_eq!(will_change(&app), []);
+
+    // they are not selected
+    let (mut app, ids) = two_with_only_the_ac3();
+    let _ = app.update(Message::Select(ids[2]));
+    add_to_selection(&mut app, ids[3]);
+    assert_eq!(
+        asks(&app, ids[2]),
+        ["Excluding AC-3 en takes its last audio"]
+    );
+    assert_eq!(kept(&app, ids[2]), [0, 1]);
+
+    // they are not on the rail
+    let (mut app, ids) = two_with_only_the_ac3();
+    let _ = app.update(Message::Remove(ids[0]));
+    let _ = app.update(Message::Remove(ids[1]));
+    press(&mut app, ids[2], 0, RowEdit::Name("Film".to_owned()));
+    assert_eq!(kept(&app, ids[2]), [0, 1]);
+}
+
+#[test]
+fn a_track_that_is_left_out_is_asked_about_no_more() {
+    let german = |codec| vec![video(0), sound(1, "ac3", "en"), sound(2, codec, "de")];
+    let (mut app, ids) = season(&[german("ac3"), german("dts"), german("dts")]);
+    press(&mut app, ids[0], 2, EXCLUDE);
+    assert_eq!(asks(&app, ids[0]).len(), 1);
+    let left_out = vec![(ids[0], TrackRef::input(2))];
+    send(&mut app, bulk::Message::LeaveOut(left_out, true));
+    assert_eq!(asks(&app, ids[0]).len(), 0);
+
+    press(&mut app, ids[1], 2, EXCLUDE);
+    assert_eq!(kept(&app, ids[0]), [0, 1, 2]);
+    // it keeps its German, so the others are asked about theirs
+    assert_eq!(asks(&app, ids[1]).len(), 1);
+}
+
+#[test]
+fn a_row_that_is_kept_again_leaves_the_question_about_the_other_tracks() {
+    let english = || {
+        vec![
+            video(0),
+            sound(1, "ac3", "en"),
+            sound(2, "ac3", "fr"),
+            sound(3, "dts", "fr"),
+        ]
+    };
+    let french = vec![video(0), sound(1, "ac3", "fr"), sound(2, "dts", "fr")];
+    let (mut app, ids) = season(&[english(), english(), french]);
+    send(&mut app, bulk::Message::Languages(Some(TrackKind::Audio)));
+    send(&mut app, bulk::Message::ToggleLanguage("fr".to_owned()));
+    send(&mut app, bulk::Message::ExcludeLanguages);
+    assert_eq!(kept(&app, ids[0]), [0, 1]);
+    assert_eq!(asks(&app, ids[2]).len(), 1);
+
+    // with the AC-3 kept, the DTS is no loss, so it goes as in the others
+    press(&mut app, ids[0], 2, RowEdit::Keep(true));
+    assert_eq!(kept(&app, ids[0]), [0, 1, 2]);
+    assert_eq!(kept(&app, ids[2]), [0, 1]);
+}
+
+#[test]
+fn a_file_that_does_not_know_which_track_goes_loses_nothing_to_that_yet() {
+    let one = || {
+        vec![
+            video(0),
+            sound(1, "ac3", "en"),
+            sound(2, "truehd", "en"),
+            subtitle(4),
+        ]
+    };
+    let two = vec![
+        video(0),
+        sound(1, "ac3", "en"),
+        sound(2, "ac3", "en"),
+        subtitle(4),
+    ];
+    let (mut app, ids) = season(&[one(), one(), two]);
+    press(&mut app, ids[0], 1, EXCLUDE);
+    press(&mut app, ids[0], 4, EXCLUDE);
+    assert_eq!(asks(&app, ids[2]), ["2 tracks match AC-3 en"]);
+    assert_eq!(kept(&app, ids[2]), [0, 1, 2]);
+}
+
+#[test]
+fn files_whose_only_audio_goes_ask_while_an_unclear_one_may_keep_its_own() {
+    let one = || vec![video(0), sound(1, "ac3", "en")];
+    let two = || vec![video(0), sound(1, "ac3", "en"), sound(2, "ac3", "en")];
+    for (yes, left) in [(false, 1), (true, 0)] {
+        let (mut app, ids) = season(&[one(), one(), two()]);
+        press(&mut app, ids[0], 1, EXCLUDE);
+        assert_eq!(asks(&app, ids[0]).len(), 1);
+        assert_eq!(kept(&app, ids[0]), [0, 1]);
+
+        let about = session(&app, ids[2]).edits().questions[0].about.clone();
+        let answer = bulk::Message::Answer(vec![ids[2]], (about, EXCLUDE), yes);
+        send(&mut app, answer);
+        // once it goes everywhere, it is what was asked for
+        assert_eq!(asks(&app, ids[0]).len(), left);
+        assert_eq!(kept(&app, ids[0]).len(), 1 + left);
+    }
+}

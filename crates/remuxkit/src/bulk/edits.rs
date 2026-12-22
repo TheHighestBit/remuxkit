@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use remuxkit_core::bulk::{BulkFile, Loss, RowKey, losses, rows};
+use remuxkit_core::bulk::{BulkFile, FileLosses, Loss, RowKey, losses, rows};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{AudioEncode, Intents, TrackFlag, TrackRef};
@@ -141,6 +141,10 @@ pub struct Question {
     /// The tracks of the file that the edit would reach
     pub tracks: Vec<TrackRef>,
     pub why: Why,
+    /// The files that were compared when it was asked. What it takes is
+    /// judged again only with all of them, since one that is gone from the
+    /// selection may have been the one that keeps it
+    among: Vec<FileId>,
     /// What the tracks had when the edit was made. The question ends when
     /// the file itself is edited there
     was: Vec<Option<RowEdit>>,
@@ -260,6 +264,8 @@ pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach
 /// [`settle`] makes it where it takes nothing that other files keep
 pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdit) {
     let excludes = *edit == RowEdit::Keep(false);
+    let among = compared(files, selected).into_iter().map(|(file, _)| file);
+    let among: Vec<FileId> = among.collect();
     let clear = reach
         .tracks
         .iter()
@@ -273,19 +279,21 @@ pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdi
             continue;
         };
         session.edit(|context, edits| {
-            // a later edit of the same thing takes the place of a question
-            let replaced = |question: &mut Question| {
-                question.edit.sets_the_same(edit)
-                    && question.tracks.iter().any(|track| refs.contains(track))
-            };
-            let replaced: Vec<Question> = edits.questions.extract_if(.., replaced).collect();
+            // a later edit of the same thing takes the place of a question,
+            // which stays for the tracks that this one does not reach
+            let mut replaced = None;
+            edits.questions.retain_mut(|question| {
+                if question.edit.sets_the_same(edit) && question.take_out(refs) {
+                    replaced.get_or_insert_with(|| question.edit.clone());
+                }
+                !question.tracks.is_empty()
+            });
             if at_once {
                 (refs.iter()).for_each(|track| edit.make(edits, context, *track));
                 return;
             }
 
-            let edit =
-                (replaced.first()).map_or(edit.clone(), |question| edit.after(&question.edit));
+            let edit = replaced.map_or(edit.clone(), |earlier| edit.after(&earlier));
             if edit.is_made(edits, context, refs) {
                 return;
             }
@@ -296,6 +304,7 @@ pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdi
                 edit,
                 tracks: refs.clone(),
                 why,
+                among: among.clone(),
                 was,
             });
         });
@@ -373,7 +382,8 @@ pub fn remove(files: &mut Files, selected: &[FileId], key: &RowKey) {
 
 /// Compares the exclusions that wait in `selected` again. One that takes
 /// nothing its file alone would lose is made. So the questions of German
-/// audio on two rows end once both are excluded
+/// audio on two rows end once both are excluded. One that was compared with
+/// a file that is not among `selected`, or that a job holds, waits on
 pub fn settle(files: &mut Files, selected: &[FileId]) {
     for (file, stand) in what_stands(files, selected) {
         let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
@@ -401,25 +411,31 @@ pub fn settle(files: &mut Files, selected: &[FileId]) {
     }
 }
 
+/// Tracks, each of the file at a place among those compared
+type Placed = Vec<(usize, TrackRef)>;
+
 /// The questions of each file that has one, each with what the file loses
 /// now, and with whether it stands
 fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question, bool)>)> {
     let read = compared(files, selected);
     let compared = bulk_files(&read);
-    let is_loss = |question: &&Question| matches!(question.why, Why::Loses(_));
-    // a file that is asked which of its tracks to exclude does not count as
-    // one that keeps them
-    let waiting = |place: usize| {
-        let questions = read[place].1.edits().questions.iter();
-        let questions = questions.filter(|question| question.edit == RowEdit::Keep(false));
-        questions.flat_map(move |question| question.tracks.iter().map(move |track| (place, *track)))
+    let waiting = |is: fn(&Why) -> bool| -> Placed {
+        let of_file = |place: usize| {
+            let questions = read[place].1.edits().questions.iter();
+            let questions = questions
+                .filter(move |question| question.edit == RowEdit::Keep(false) && is(&question.why));
+            questions
+                .flat_map(move |question| question.tracks.iter().map(move |track| (place, *track)))
+        };
+        (0..read.len()).flat_map(of_file).collect()
     };
-    let all: Vec<(usize, TrackRef)> = (0..read.len()).flat_map(waiting).collect();
-    if all.is_empty() {
+    let asked = waiting(|why| matches!(why, Why::Loses(_)));
+    let unclear = waiting(|why| *why == Why::Alike);
+    if asked.is_empty() {
         return Vec::new();
     }
 
-    let of_all = losses(&compared, &all);
+    let of_all = Losing::of(&compared, &asked, &unclear);
     let mut found = Vec::new();
     for (place, (file, session)) in read.iter().enumerate() {
         let questions = &session.edits().questions;
@@ -427,13 +443,15 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
             continue;
         }
 
-        let lost = of_all.iter().find(|losses| losses.file == place);
-        let several = questions.iter().filter(is_loss).count() > 1;
-        // the exclusions of the other files, and those made in this one
-        let mut gone: Vec<(usize, TrackRef)> = Vec::new();
-        if several && lost.is_some() {
-            gone.extend(all.iter().filter(|(of, _)| *of != place));
-        }
+        let elsewhere = |tracks: &Placed| -> Placed {
+            let others = tracks.iter().filter(|(of, _)| *of != place);
+            others.copied().collect()
+        };
+        // of several, each is asked about for what it takes itself. Those
+        // that wait in the file for another reason take nothing yet
+        let several = questions.len() > 1;
+        let mut gone = elsewhere(&asked);
+        let unclear = elsewhere(&unclear);
         let mut stand = Vec::new();
         for question in questions {
             let mut question = question.clone();
@@ -441,31 +459,74 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
                 stand.push((question, true));
                 continue;
             }
-            // of several, each is asked about for what it takes itself
-            let loses: Vec<Loss> = match lost {
-                None => Vec::new(),
-                Some(lost) if !several => lost.lost.clone(),
-                Some(_) => {
-                    let own = question.tracks.iter().map(|track| (place, *track));
-                    let with_own: Vec<_> = gone.iter().copied().chain(own).collect();
-                    let mut of_own = losses(&compared, &with_own).into_iter();
-                    match of_own.find(|losses| losses.file == place) {
-                        Some(losses) => losses.lost,
-                        None => {
-                            gone = with_own;
-                            Vec::new()
-                        }
-                    }
+
+            let own = question.tracks.iter().map(|track| (place, *track));
+            let loses = if of_all.of_file(place).is_empty() {
+                Vec::new()
+            } else if several {
+                let with_own: Placed = gone.iter().copied().chain(own).collect();
+                let loses = Losing::of(&compared, &with_own, &unclear).of_file(place);
+                if loses.is_empty() {
+                    gone = with_own;
                 }
+                loses
+            } else {
+                of_all.of_file(place)
             };
-            let stands = !loses.is_empty();
-            question.why = Why::Loses(loses);
+            let all_there = question
+                .among
+                .iter()
+                .all(|of| read.iter().any(|(file, _)| file == of));
+            let stands = !loses.is_empty() || !all_there;
+            if !loses.is_empty() {
+                question.why = Why::Loses(loses);
+            }
             stand.push((question, stands));
         }
         found.push((*file, stand));
     }
 
     found
+}
+
+/// What files lose while some of them do not yet know which of their tracks
+/// goes
+struct Losing {
+    /// With those tracks gone too. Such a file does not count as one that
+    /// keeps them, or else every other file would ask
+    with_unclear: Vec<FileLosses>,
+    /// With those tracks kept, as they are if the answer is no
+    without: Vec<FileLosses>,
+}
+
+impl Losing {
+    fn of(files: &[BulkFile<'_>], gone: &Placed, unclear: &Placed) -> Losing {
+        let with_unclear: Placed = gone.iter().chain(unclear).copied().collect();
+
+        Losing {
+            with_unclear: losses(files, &with_unclear),
+            without: losses(files, gone),
+        }
+    }
+
+    /// What the file at `place` loses. A file that would be left without
+    /// audio or main audio asks even where only the answer of an unclear one
+    /// leaves some there
+    fn of_file(&self, place: usize) -> Vec<Loss> {
+        let of = |losses: &[FileLosses]| {
+            let mut of_files = losses.iter();
+            let lost = of_files.find(|losses| losses.file == place);
+            lost.map_or_else(Vec::new, |losses| losses.lost.clone())
+        };
+        let mut lost = of(&self.without);
+        lost.retain(|loss| matches!(loss, Loss::Audio | Loss::MainAudio));
+        // a file that loses all its audio is not told of each language
+        let audio_told = !lost.is_empty();
+        let more = of(&self.with_unclear).into_iter();
+        lost.extend(more.filter(|loss| !audio_told || matches!(loss, Loss::SubtitlesIn(_))));
+
+        lost
+    }
 }
 
 /// Answers the question about `edit` on `about` in each file of `of`: the
@@ -498,11 +559,29 @@ impl Question {
     pub fn for_tests(edit: RowEdit, tracks: Vec<TrackRef>, why: Why) -> Question {
         Question {
             about: "PGS en".to_owned(),
+            among: Vec::new(),
             was: Vec::new(),
             edit,
             tracks,
             why,
         }
+    }
+
+    /// Has the question be about `tracks` no more. Returns whether it was
+    /// about one of them
+    pub fn take_out(&mut self, tracks: &[TrackRef]) -> bool {
+        let before = self.tracks.len();
+        let mut was = self.was.iter();
+        let mut left = Vec::new();
+        self.tracks.retain(|track| {
+            let was = was.next();
+            let stays = !tracks.contains(track);
+            left.extend(was.filter(|_| stays).cloned());
+            stays
+        });
+        self.was = left;
+
+        self.tracks.len() != before
     }
 
     /// Makes the edit it is about
