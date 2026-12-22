@@ -8,16 +8,18 @@ use super::Message;
 use super::edits::{Question, RowEdit, Why};
 use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{Area, Focus};
+use crate::jobs::dim_line;
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, small_button, strip};
 
 /// Files with the same question. One answer is for all of them
 struct Asked<'a> {
     question: &'a Question,
-    files: Vec<&'a FileEntry>,
+    files: Vec<(&'a FileEntry, &'a Question)>,
 }
 
-/// The questions of `files`, each once with the files that have it
+/// The questions of `files`, each once with the files that have it. What an
+/// exclusion takes can differ between them
 fn asked<'a>(files: &[&'a FileEntry]) -> Vec<Asked<'a>> {
     let mut asked: Vec<Asked<'a>> = Vec::new();
     for &file in files {
@@ -25,21 +27,11 @@ fn asked<'a>(files: &[&'a FileEntry]) -> Vec<Asked<'a>> {
             continue;
         };
         for question in &session.edits().questions {
-            let same = |of: &&mut Asked<'_>| {
-                let of = of.question;
-                (&of.about, &of.edit, &of.why, of.tracks.len())
-                    == (
-                        &question.about,
-                        &question.edit,
-                        &question.why,
-                        question.tracks.len(),
-                    )
-            };
-            match asked.iter_mut().find(same) {
-                Some(of) => of.files.push(file),
+            match asked.iter_mut().find(|of| of.question.is_that_of(question)) {
+                Some(of) => of.files.push((file, question)),
                 None => asked.push(Asked {
                     question,
-                    files: vec![file],
+                    files: vec![(file, question)],
                 }),
             }
         }
@@ -52,11 +44,14 @@ fn asked<'a>(files: &[&'a FileEntry]) -> Vec<Asked<'a>> {
 pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Message>> {
     let asked = asked(files).into_iter().enumerate();
     let block = |(at, Asked { question, files }): (usize, Asked<'a>)| {
-        let names = files.iter().map(|file| {
+        // what each file would lose stands by its name where that differs
+        let differ = files.iter().any(|(_, of)| of.why != question.why);
+        let names = files.iter().map(|(file, question)| {
             let name = text(file.name())
                 .size(theme::text::SMALL)
                 .wrapping(Wrapping::WordOrGlyph);
-            let open = button(name)
+            let lost = differ.then(|| dim_line(question.lost()).into());
+            let open = button(column![name].extend(lost).spacing(2))
                 .on_press(Message::Open(file.id))
                 .width(Fill)
                 .padding([2, 0])
@@ -65,7 +60,7 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
 
             focus.control(Area::Right, id, open)
         });
-        let of: Vec<FileId> = files.iter().map(|file| file.id).collect();
+        let of: Vec<FileId> = files.iter().map(|(file, _)| file.id).collect();
         let answers = question.answers(files.len());
         let answers = [(answers.0, true), (answers.1, false)].map(|(words, yes)| {
             let about = (question.about.clone(), question.edit.clone());
@@ -77,7 +72,12 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
             focus.control(Area::Right, id, answer)
         });
 
-        column![strip(question.words(), Tone::Warning)]
+        let words = match differ {
+            true => format!("Excluding {} takes what other files keep", question.about),
+            false => question.words(),
+        };
+
+        column![strip(words, Tone::Warning)]
             .push(column(names))
             .push(container(row(answers).spacing(6).wrap()))
             .spacing(6)
@@ -99,12 +99,26 @@ impl Question {
                 ),
                 count => format!("{count} tracks match {}", self.about),
             },
-            Why::Loses(lost) => {
-                let lost: Vec<String> = lost.iter().map(ToString::to_string).collect();
-
-                format!("Excluding {} takes {}", self.about, lost.join(" and "))
-            }
+            Why::Loses(_) => format!("Excluding {} takes {}", self.about, self.lost()),
         }
+    }
+
+    /// `its last main audio`. Empty for a question that is not about a loss
+    fn lost(&self) -> String {
+        let lost: Vec<String> = match &self.why {
+            Why::Alike => Vec::new(),
+            Why::Loses(lost) => lost.iter().map(ToString::to_string).collect(),
+        };
+
+        lost.join(" and ")
+    }
+
+    /// Whether one answer is for this question and for `other`
+    fn is_that_of(&self, other: &Question) -> bool {
+        let alike =
+            |question: &Question| (question.why == Why::Alike).then_some(question.tracks.len());
+
+        (&self.about, &self.edit, alike(self)) == (&other.about, &other.edit, alike(other))
     }
 
     /// The two answers of `files` files: that the edit is made there too,
@@ -147,5 +161,37 @@ impl RowEdit {
             RowEdit::Name(name) if name.is_empty() => format!("Take the name off {them}"),
             RowEdit::Name(name) => format!("Name {them} {name}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::bulk::Loss;
+    use remuxkit_core::spec::TrackRef;
+
+    use super::*;
+
+    #[test]
+    fn a_question_names_the_edit_in_its_answers() {
+        let mut question = Question::for_tests(
+            RowEdit::Keep(false),
+            vec![TrackRef::input(2), TrackRef::input(3)],
+            Why::Alike,
+        );
+        assert_eq!(question.words(), "2 tracks match PGS en");
+        let (yes, no) = question.answers(1);
+        assert_eq!((&*yes, &*no), ("Exclude both", "Leave this file alone"));
+
+        question.why = Why::Loses(vec![Loss::MainAudio]);
+        question.tracks.pop();
+        assert_eq!(
+            question.words(),
+            "Excluding PGS en takes its last main audio"
+        );
+        let (yes, no) = question.answers(3);
+        assert_eq!(
+            (&*yes, &*no),
+            ("Exclude it there too", "Keep it in these files")
+        );
     }
 }

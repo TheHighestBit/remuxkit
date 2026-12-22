@@ -81,7 +81,7 @@ fn come_out<'a>(files: &[&FileEntry]) -> Option<Element<'a, Message>> {
         .collect();
     let groups = compare_shapes(&shapes);
     let (most, others) = groups.split_first()?;
-    if read.len() < 2 || most.files.len() * 3 < read.len() {
+    if most.files.len() < 2 || most.files.len() * 3 < read.len() {
         return None;
     }
 

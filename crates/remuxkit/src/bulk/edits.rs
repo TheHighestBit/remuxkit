@@ -321,6 +321,17 @@ pub fn answer(
 }
 
 impl Question {
+    #[cfg(test)]
+    pub fn for_tests(edit: RowEdit, tracks: Vec<TrackRef>, why: Why) -> Question {
+        Question {
+            about: "PGS en".to_owned(),
+            was: Vec::new(),
+            edit,
+            tracks,
+            why,
+        }
+    }
+
     /// Makes the edit it is about
     fn make(&self, edits: &mut Edits, context: &PlanContext) {
         let mut tracks = Tracks::of(edits, context);
