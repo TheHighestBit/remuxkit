@@ -1,6 +1,7 @@
 use remuxkit_core::changes::{Change, TransformChange, profile, profile_and_layer};
 use remuxkit_core::probe::display::codec_label;
 use remuxkit_core::probe::{DvProfile, Enhancement};
+use remuxkit_core::spec::Hdr10Plus;
 
 use crate::jobs::plural;
 
@@ -40,6 +41,9 @@ pub fn summary(changes: &[Change]) -> String {
 
                 format!("{from} → {to}{}", size.unwrap_or_default())
             }
+            TransformChange::Hdr10Plus(Hdr10Plus::Drop) => "drops HDR10+".to_owned(),
+            TransformChange::Hdr10Plus(Hdr10Plus::Measured) => "measures HDR10+".to_owned(),
+            TransformChange::Hdr10Plus(Hdr10Plus::File(_)) => "HDR10+ from a file".to_owned(),
             // told by the Dolby Vision it makes
             TransformChange::RpuSource(_) => continue,
             TransformChange::AudioEncode { .. } => {
