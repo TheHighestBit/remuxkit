@@ -1,7 +1,8 @@
-use remuxkit_core::changes;
-use remuxkit_core::probe::display::format_atmos_mix;
+pub(super) use remuxkit_core::probe::display::{
+    audio_format, channels_label, codec_label, layout, short_layout,
+};
+use remuxkit_core::probe::display::{format_atmos_mix, hdr_label};
 use remuxkit_core::probe::{AudioTrack, HdrFormat, SpatialAudio, VideoTrack};
-use remuxkit_core::spec::default_layout;
 
 use crate::widgets::Chip;
 
@@ -9,16 +10,12 @@ use crate::widgets::Chip;
 /// track's first RPU describes: `DV P7 FEL`. A Dolby Vision track whose
 /// frames also carry HDR10+ gets a second chip for it
 pub(super) fn hdr_chips(v: &VideoTrack) -> Vec<Chip> {
+    let Some(label) = hdr_label(v) else {
+        return Vec::new();
+    };
     let chip = match v.hdr {
-        HdrFormat::Sdr => return Vec::new(),
-        HdrFormat::Hdr10 => Chip::new("HDR10", |t| t.video),
-        HdrFormat::Hdr10Plus => Chip::new("HDR10+", |t| t.video),
-        HdrFormat::DolbyVision(p) => {
-            let layer = v.rpu.and_then(|rpu| rpu.enhancement);
-            let profile = changes::profile_and_layer(p, layer);
-
-            Chip::new(format!("DV {profile}"), |t| t.dolby_vision)
-        }
+        HdrFormat::DolbyVision(_) => Chip::new(label, |t| t.dolby_vision),
+        _ => Chip::new(label, |t| t.video),
     };
     let mut chips = vec![chip.tip(hdr_tip(v))];
     let hdr10plus = v.bitstream.as_ref().is_some_and(|b| b.hdr10plus);
@@ -134,75 +131,6 @@ pub(super) fn extended_surround_tip(a: &AudioTrack) -> Option<String> {
 pub(super) fn extended_surround_chip(a: &AudioTrack) -> Option<Chip> {
     let extended = a.extended_surround?;
     Some(Chip::new(extended.to_string(), |t| t.audio).tip(extended_surround_tip(a)))
-}
-
-/// "DTS-HD MA", "TrueHD"
-pub(super) fn audio_format(a: &AudioTrack) -> &str {
-    match (a.common.codec.as_str(), a.profile.as_deref()) {
-        ("dts", Some(profile)) => profile,
-        (codec, _) => codec_label(codec),
-    }
-}
-
-/// "5.1(side)", or "6ch" when ffprobe only counted
-pub(super) fn layout(a: &AudioTrack) -> Option<String> {
-    match (&a.channel_layout, a.channels) {
-        (Some(l), _) => Some(l.clone()),
-        (None, Some(n)) => Some(format!("{n}ch")),
-        (None, None) => None,
-    }
-}
-
-/// "7.1", "5.1", "2.0", or "9ch" for a count without a usual layout
-pub(super) fn channels_label(channels: u32) -> String {
-    match default_layout(channels) {
-        Some(layout) => short_layout(layout),
-        None => format!("{channels}ch"),
-    }
-}
-
-/// "5.1(side)" → "5.1"
-pub(super) fn short_layout(layout: &str) -> String {
-    match layout.split('(').next().unwrap_or(layout) {
-        "stereo" => "2.0".to_owned(),
-        "mono" => "1.0".to_owned(),
-        short => short.to_owned(),
-    }
-}
-
-/// ffprobe codec names as people write them; unknown ones pass through
-pub(super) fn codec_label(codec: &str) -> &str {
-    match codec {
-        "hevc" => "HEVC",
-        "h264" => "H.264",
-        "av1" => "AV1",
-        "vp9" => "VP9",
-        "vp8" => "VP8",
-        "mpeg2video" => "MPEG-2",
-        "mpeg4" => "MPEG-4",
-        "vc1" => "VC-1",
-        "truehd" => "TrueHD",
-        "mlp" => "MLP",
-        "dts" => "DTS",
-        "eac3" => "E-AC-3",
-        "ac3" => "AC-3",
-        "aac" => "AAC",
-        "flac" => "FLAC",
-        "opus" => "Opus",
-        "vorbis" => "Vorbis",
-        "mp3" => "MP3",
-        "mp2" => "MP2",
-        pcm if pcm.starts_with("pcm_") => "PCM",
-        "hdmv_pgs_subtitle" => "PGS",
-        "subrip" => "SRT",
-        "ass" => "ASS",
-        "ssa" => "SSA",
-        "webvtt" => "WebVTT",
-        "dvd_subtitle" => "VobSub",
-        "dvb_subtitle" => "DVB",
-        "mov_text" => "tx3g",
-        other => other,
-    }
 }
 
 #[cfg(test)]

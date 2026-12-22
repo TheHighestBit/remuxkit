@@ -1,6 +1,10 @@
 use std::path::Path;
 
-use super::types::{DvProfile, ExtendedSurround, HdrFormat, Mismatch, Rational};
+use super::types::{
+    AudioTrack, DvProfile, ExtendedSurround, HdrFormat, Mismatch, Rational, VideoTrack,
+};
+use crate::changes;
+use crate::spec::default_layout;
 
 impl std::fmt::Display for HdrFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -153,9 +157,103 @@ pub fn format_bitrate(bps: u64) -> String {
     }
 }
 
+/// "4K", "1080p", "720p", or the height of a smaller picture as in "576p"
+pub fn resolution_class(v: &VideoTrack) -> String {
+    match (v.width, v.height) {
+        (w, h) if w >= 3800 || h >= 2100 => "4K".to_owned(),
+        (w, h) if w >= 1900 || h >= 1060 => "1080p".to_owned(),
+        (w, h) if w >= 1260 || h >= 700 => "720p".to_owned(),
+        (_, h) => format!("{h}p"),
+    }
+}
+
+/// "HDR10", "HDR10+", or "DV P7 FEL" with the enhancement layer the track's
+/// first RPU describes. `None` for SDR
+pub fn hdr_label(v: &VideoTrack) -> Option<String> {
+    match v.hdr {
+        HdrFormat::Sdr => None,
+        HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => Some(v.hdr.to_string()),
+        HdrFormat::DolbyVision(profile) => {
+            let layer = v.rpu.and_then(|rpu| rpu.enhancement);
+            Some(format!("DV {}", changes::profile_and_layer(profile, layer)))
+        }
+    }
+}
+
+/// "DTS-HD MA", "TrueHD"
+pub fn audio_format(a: &AudioTrack) -> &str {
+    match (a.common.codec.as_str(), a.profile.as_deref()) {
+        ("dts", Some(profile)) => profile,
+        (codec, _) => codec_label(codec),
+    }
+}
+
+/// "5.1(side)", or "6ch" when ffprobe only counted
+pub fn layout(a: &AudioTrack) -> Option<String> {
+    match (&a.channel_layout, a.channels) {
+        (Some(l), _) => Some(l.clone()),
+        (None, Some(n)) => Some(format!("{n}ch")),
+        (None, None) => None,
+    }
+}
+
+/// "7.1", "5.1", "2.0", or "9ch" for a count without a usual layout
+pub fn channels_label(channels: u32) -> String {
+    match default_layout(channels) {
+        Some(layout) => short_layout(layout),
+        None => format!("{channels}ch"),
+    }
+}
+
+/// "5.1(side)" → "5.1"
+pub fn short_layout(layout: &str) -> String {
+    match layout.split('(').next().unwrap_or(layout) {
+        "stereo" => "2.0".to_owned(),
+        "mono" => "1.0".to_owned(),
+        short => short.to_owned(),
+    }
+}
+
+/// ffprobe codec names as people write them; unknown ones pass through
+pub fn codec_label(codec: &str) -> &str {
+    match codec {
+        "hevc" => "HEVC",
+        "h264" => "H.264",
+        "av1" => "AV1",
+        "vp9" => "VP9",
+        "vp8" => "VP8",
+        "mpeg2video" => "MPEG-2",
+        "mpeg4" => "MPEG-4",
+        "vc1" => "VC-1",
+        "truehd" => "TrueHD",
+        "mlp" => "MLP",
+        "dts" => "DTS",
+        "eac3" => "E-AC-3",
+        "ac3" => "AC-3",
+        "aac" => "AAC",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "vorbis" => "Vorbis",
+        "mp3" => "MP3",
+        "mp2" => "MP2",
+        pcm if pcm.starts_with("pcm_") => "PCM",
+        "hdmv_pgs_subtitle" => "PGS",
+        "subrip" => "SRT",
+        "ass" => "ASS",
+        "ssa" => "SSA",
+        "webvtt" => "WebVTT",
+        "dvd_subtitle" => "VobSub",
+        "dvb_subtitle" => "DVB",
+        "mov_text" => "tx3g",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::Track;
+    use crate::testing::{audio, video};
 
     #[test]
     fn hdr_labels() {
@@ -252,5 +350,48 @@ mod tests {
         assert_eq!(format_bitrate(447_999), "448 kb/s", "rounds, not truncates");
         assert_eq!(format_bitrate(999_999), "1000 kb/s");
         assert_eq!(format_bitrate(386), "386 b/s");
+    }
+
+    #[test]
+    fn a_pictures_size_class_goes_by_its_width_or_its_height() {
+        let class = |width, height| {
+            let Track::Video(mut track) = video(0) else {
+                unreachable!("a video track");
+            };
+            (track.width, track.height) = (width, height);
+            resolution_class(&track)
+        };
+
+        // a wide picture has lost its bars, and a narrow one its sides
+        for (width, height, name) in [
+            (3840, 1600, "4K"),
+            (2880, 2160, "4K"),
+            (1920, 800, "1080p"),
+            (1440, 1080, "1080p"),
+            (1280, 536, "720p"),
+            (720, 576, "576p"),
+        ] {
+            assert_eq!(class(width, height), name, "of {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn a_sound_track_is_named_by_its_profile_and_its_layout() {
+        let Track::Audio(mut track) = audio(0) else {
+            unreachable!("an audio track");
+        };
+        track.common.codec = "dts".to_owned();
+        assert_eq!(audio_format(&track), "DTS");
+        track.profile = Some("DTS-HD MA".to_owned());
+        assert_eq!(audio_format(&track), "DTS-HD MA");
+
+        track.channels = Some(6);
+        assert_eq!(layout(&track).as_deref(), Some("6ch"));
+        track.channel_layout = Some("5.1(side)".to_owned());
+        assert_eq!(layout(&track).as_deref(), Some("5.1(side)"));
+        assert_eq!(short_layout("5.1(side)"), "5.1");
+        assert_eq!(short_layout("stereo"), "2.0");
+        assert_eq!(channels_label(6), "5.1");
+        assert_eq!(channels_label(9), "9ch");
     }
 }

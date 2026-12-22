@@ -1,8 +1,10 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, text_input};
 use iced::{Center, Fill, FillPortion, Right};
-use remuxkit_core::probe::display::{format_bitrate, format_duration, format_size};
-use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrack};
+use remuxkit_core::probe::display::{
+    format_bitrate, format_duration, format_size, resolution_class,
+};
+use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track};
 use remuxkit_core::spec::{Edit, RemuxSpec};
 
 use super::labels::{
@@ -183,13 +185,4 @@ fn facts(info: &MediaInfo) -> Vec<Chip> {
     }
 
     facts
-}
-
-fn resolution_class(v: &VideoTrack) -> String {
-    match (v.width, v.height) {
-        (w, h) if w >= 3800 || h >= 2100 => "4K".to_owned(),
-        (w, h) if w >= 1900 || h >= 1060 => "1080p".to_owned(),
-        (w, h) if w >= 1260 || h >= 700 => "720p".to_owned(),
-        (_, h) => format!("{h}p"),
-    }
 }
