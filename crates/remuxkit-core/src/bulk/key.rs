@@ -31,7 +31,7 @@ pub struct RowKey {
 }
 
 /// What the table names a track by
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RowFormat {
     Video {
         /// `HEVC`
@@ -78,7 +78,7 @@ pub struct CopyFormat {
 
 /// The flags that say what a track is for. The default flag and the
 /// original flag do not
-const ROLES: [TrackFlag; 5] = [
+pub(super) const ROLES: [TrackFlag; 5] = [
     TrackFlag::Forced,
     TrackFlag::HearingImpaired,
     TrackFlag::VisualImpaired,
@@ -172,31 +172,13 @@ impl RowKey {
 
     /// The canonical tag, `und` for none. `None` for video
     pub fn language(&self) -> Option<&str> {
-        match &self.format {
-            RowFormat::Video { .. } => None,
-            RowFormat::Audio { language, .. } | RowFormat::Subtitle { language, .. } => {
-                Some(language)
-            }
-        }
+        self.format.language()
     }
 
     /// `HEVC 4K · DV P7 FEL`, `AC-3 5.1`, `PGS`, or `AC-3 5.1 from TrueHD
     /// 7.1` for a copy
     pub fn title(&self) -> String {
-        let with_channels = |codec: &str, channels: Option<u32>| match channels {
-            Some(channels) => format!("{codec} {}", channels_label(channels)),
-            None => codec.to_owned(),
-        };
-        let title = match &self.format {
-            RowFormat::Video { codec, size, hdr } => match hdr {
-                Some(hdr) => format!("{codec} {size} · {hdr}"),
-                None => format!("{codec} {size}"),
-            },
-            RowFormat::Audio {
-                codec, channels, ..
-            } => with_channels(codec, *channels),
-            RowFormat::Subtitle { codec, .. } => codec.clone(),
-        };
+        let title = self.format.title();
 
         match self.copy {
             Some(CopyFormat {
@@ -224,6 +206,39 @@ impl RowKey {
             .chain(nth)
             .chain(nth_copy)
             .collect()
+    }
+}
+
+impl RowFormat {
+    /// `HEVC 4K · DV P7 FEL`, `AC-3 5.1`, `PGS`
+    pub fn title(&self) -> String {
+        match self {
+            RowFormat::Video { codec, size, hdr } => match hdr {
+                Some(hdr) => format!("{codec} {size} · {hdr}"),
+                None => format!("{codec} {size}"),
+            },
+            RowFormat::Audio {
+                codec, channels, ..
+            } => with_channels(codec, *channels),
+            RowFormat::Subtitle { codec, .. } => codec.clone(),
+        }
+    }
+
+    /// The canonical tag, `und` for none. `None` for video
+    pub fn language(&self) -> Option<&str> {
+        match self {
+            RowFormat::Video { .. } => None,
+            RowFormat::Audio { language, .. } | RowFormat::Subtitle { language, .. } => {
+                Some(language)
+            }
+        }
+    }
+}
+
+fn with_channels(codec: &str, channels: Option<u32>) -> String {
+    match channels {
+        Some(channels) => format!("{codec} {}", channels_label(channels)),
+        None => codec.to_owned(),
     }
 }
 

@@ -19,6 +19,9 @@ mod reasons;
 mod rows;
 #[cfg(test)]
 mod rows_tests;
+mod shape;
+#[cfg(test)]
+mod shape_tests;
 #[cfg(test)]
 mod test_season;
 
@@ -29,3 +32,4 @@ pub use losses::{FileLosses, Loss, losses};
 pub use order::{OrderEvidence, SizeLine, SizeOrder, order_evidence};
 pub use reasons::{Blocker, Refused, WhyNot, WhyNothing};
 pub use rows::{BulkFile, Row, rows};
+pub use shape::{OutputTrack, Shape, ShapeGroup, compare_shapes, output_shape};

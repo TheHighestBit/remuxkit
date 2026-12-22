@@ -173,9 +173,14 @@ pub fn format_bitrate(bps: u64) -> String {
     }
 }
 
-/// "4K", "1080p", "720p", or the height of a smaller picture as in "576p"
+/// The size class of the track's picture (`size_class`)
 pub fn resolution_class(v: &VideoTrack) -> String {
-    match (v.width, v.height) {
+    size_class(v.width, v.height)
+}
+
+/// "4K", "1080p", "720p", or the height of a smaller picture as in "576p"
+pub fn size_class(width: u32, height: u32) -> String {
+    match (width, height) {
         (w, h) if w >= 3800 || h >= 2100 => "4K".to_owned(),
         (w, h) if w >= 1900 || h >= 1060 => "1080p".to_owned(),
         (w, h) if w >= 1260 || h >= 700 => "720p".to_owned(),
