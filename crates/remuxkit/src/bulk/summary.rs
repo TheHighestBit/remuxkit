@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use remuxkit_core::changes::{Change, TransformChange, profile, profile_and_layer};
 use remuxkit_core::probe::display::codec_label;
 use remuxkit_core::probe::{DvProfile, Enhancement};
@@ -5,19 +7,39 @@ use remuxkit_core::spec::Hdr10Plus;
 
 use crate::jobs::plural;
 
-/// How often a job does each kind of thing that is counted, in the order they
-/// are told
-#[derive(Default)]
-struct Counts(Vec<(&'static str, &'static str, usize)>);
+/// What a job does to several tracks or files, of which only the number is
+/// told. They are told in this order, whatever order a file has its tracks
+/// in, so that files with the same edits read the same
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Counted {
+    Drop,
+    Add,
+    AddEncoded,
+    Encode,
+    Sync,
+    Rename,
+    SetLanguage,
+    DropAttachment,
+    Attach,
+    Extract,
+}
 
-impl Counts {
-    /// One more `noun` that the job `verb`
-    fn add(&mut self, verb: &'static str, noun: &'static str) {
-        let same = |of: &&mut (&str, &str, usize)| (of.0, of.1) == (verb, noun);
-        match self.0.iter_mut().find(same) {
-            Some((.., count)) => *count += 1,
-            None => self.0.push((verb, noun, 1)),
-        }
+impl Counted {
+    fn words(self, count: usize) -> String {
+        let (verb, noun) = match self {
+            Counted::Drop => ("drops", "track"),
+            Counted::Add => ("adds", "track"),
+            Counted::AddEncoded => ("adds", "encoded track"),
+            Counted::Encode => ("encodes", "audio track"),
+            Counted::Sync => ("syncs", "track"),
+            Counted::Rename => ("renames", "track"),
+            Counted::SetLanguage => ("sets", "language"),
+            Counted::DropAttachment => ("drops", "attachment"),
+            Counted::Attach => ("adds", "attachment"),
+            Counted::Extract => ("extracts", "file"),
+        };
+
+        format!("{verb} {}", plural(count, noun))
     }
 }
 
@@ -25,7 +47,7 @@ impl Counts {
 /// tracks · new title`. What becomes of the video comes first
 pub fn summary(changes: &[Change]) -> String {
     let mut named: Vec<String> = Vec::new();
-    let mut counts = Counts::default();
+    let mut counts: BTreeMap<Counted, usize> = BTreeMap::new();
     let mut others: Vec<&str> = Vec::new();
     for change in changes {
         let Change::Transform { track, change, .. } = change else {
@@ -36,19 +58,17 @@ pub fn summary(changes: &[Change]) -> String {
                 Change::Default { .. } | Change::Flag { .. } => "changes flags",
                 Change::Chapters(_) => "changes chapters",
                 counted => {
-                    let (verb, noun) = match counted {
-                        Change::Drop { .. } => ("drops", "track"),
-                        Change::DropAttachment { .. } => ("drops", "attachment"),
-                        Change::Add { track, .. } if track.is_derived() => {
-                            ("adds", "encoded track")
-                        }
-                        Change::Add { .. } => ("adds", "track"),
-                        Change::Attach { .. } => ("adds", "attachment"),
-                        Change::Name { .. } => ("renames", "track"),
-                        Change::Language { .. } => ("sets", "language"),
-                        _ => ("extracts", "file"),
+                    let counted = match counted {
+                        Change::Drop { .. } => Counted::Drop,
+                        Change::DropAttachment { .. } => Counted::DropAttachment,
+                        Change::Add { track, .. } if track.is_derived() => Counted::AddEncoded,
+                        Change::Add { .. } => Counted::Add,
+                        Change::Attach { .. } => Counted::Attach,
+                        Change::Name { .. } => Counted::Rename,
+                        Change::Language { .. } => Counted::SetLanguage,
+                        _ => Counted::Extract,
                     };
-                    counts.add(verb, noun);
+                    *counts.entry(counted).or_default() += 1;
                     continue;
                 }
             };
@@ -87,11 +107,11 @@ pub fn summary(changes: &[Change]) -> String {
             // told where the copy is added
             TransformChange::AudioEncode { .. } if track.is_derived() => continue,
             TransformChange::AudioEncode { .. } => {
-                counts.add("encodes", "audio track");
+                *counts.entry(Counted::Encode).or_default() += 1;
                 continue;
             }
             TransformChange::TrackSync(_) => {
-                counts.add("syncs", "track");
+                *counts.entry(Counted::Sync).or_default() += 1;
                 continue;
             }
         };
@@ -101,8 +121,8 @@ pub fn summary(changes: &[Change]) -> String {
         }
     }
 
-    let counted = counts.0.into_iter();
-    named.extend(counted.map(|(verb, noun, count)| format!("{verb} {}", plural(count, noun))));
+    let counts = counts.into_iter();
+    named.extend(counts.map(|(counted, count)| counted.words(count)));
     // the flags of several tracks are told once
     for other in others {
         if !named.iter().any(|of| of == other) {
@@ -246,6 +266,22 @@ mod tests {
             spec.tracks.insert(2, copy);
         });
         assert_eq!(line, "adds 1 encoded track · encodes 1 audio track");
+    }
+
+    #[test]
+    fn the_same_edits_read_the_same_in_whatever_order_the_tracks_are() {
+        let told = |renamed: u64, in_german: u64| {
+            summary_after(|spec| {
+                let mut tracks = spec.tracks.iter_mut();
+                let track = tracks.find(|track| track.id == renamed).unwrap();
+                track.name = Edit::Set("New".to_owned());
+                let mut tracks = spec.tracks.iter_mut();
+                let track = tracks.find(|track| track.id == in_german).unwrap();
+                track.language = Some("de".to_owned());
+            })
+        };
+        assert_eq!(told(1, 2), "renames 1 track · sets 1 language");
+        assert_eq!(told(1, 2), told(2, 1));
     }
 
     #[test]
