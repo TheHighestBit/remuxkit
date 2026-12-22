@@ -6,7 +6,9 @@ use iced::{Center, Fill};
 use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, clashes};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
+use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::display::format_size;
+use remuxkit_core::spec::{Destination, TrackSelection};
 
 use super::summary::summary;
 use super::{Message, outputs, questions};
@@ -149,6 +151,10 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
             _ if unchanged(session) && !session.edits().remux_unchanged => {
                 (Group::NothingToDo, unmet(session))
             }
+            _ if loses_all_video(session) => {
+                let reason = "It would be left without video. Open it to keep a track";
+                (Group::CannotRun, vec![reason.to_owned()])
+            }
             Standing::Refused(reasons) => (Group::CannotRun, reasons),
             Standing::Ready | Standing::Held | Standing::Unread => {
                 (Group::WillChange, unmet(session))
@@ -187,6 +193,17 @@ fn goal_outcomes(session: &Session) -> impl Iterator<Item = &DvOutcome> {
     let asked = session.edits().asked.iter();
 
     asked.flat_map(|asked| asked.outcomes.iter().map(|(_, outcome)| outcome))
+}
+
+/// Whether the file has video and its job would keep none of it. Edited
+/// alone it may, but an edit of many files does not get to take it. A job
+/// that only extracts writes no output to miss it in
+fn loses_all_video(session: &Session) -> bool {
+    let is_video = |track: &TrackSelection| track.kind == TrackKind::Video;
+    let (spec, parked) = (&session.edits().spec, &session.edits().parked);
+    let writes = !matches!(spec.destination, Destination::Untouched);
+
+    writes && parked.iter().any(is_video) && !spec.tracks.iter().any(is_video)
 }
 
 /// Whether a job of the file would change nothing in it but the container

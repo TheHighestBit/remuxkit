@@ -252,7 +252,7 @@ fn made_line<'a>(
     let switch = toggler(peak.is_some())
         .on_toggle(move |on| {
             let peak = on.then(|| way.first_peak());
-            Message::Goal(Some(way.with_peak(goal, peak)))
+            Message::GoalWays(way.with_peak(goal, peak))
         })
         .size(14)
         .style(theme::toggler::switch);
@@ -275,7 +275,7 @@ fn made_line<'a>(
             (Area::Workbench, peak_id),
             peaks.collect(),
             Some(peak),
-            move |peak| Message::Goal(Some(way.with_peak(goal, Some(peak)))),
+            move |peak| Message::GoalWays(way.with_peak(goal, Some(peak))),
         )
         .hint(peak_hint);
         let label = text("Peak source")

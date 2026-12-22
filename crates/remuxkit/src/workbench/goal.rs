@@ -15,15 +15,18 @@ use crate::files::Edits;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub goal: DvGoal,
-    /// By kept video track, as of the last refresh
+    /// By kept video track that is not left out, as of the last refresh
     pub outcomes: Vec<(TrackRef, DvOutcome)>,
 }
 
 /// Has the kept video tracks go toward `goal`, in place of the Dolby Vision
-/// edits they have. `None` gives each track its own Dolby Vision back. The
-/// active area, the level 6 and the CM version stay as they are
+/// edits they have. `None` gives each track its own Dolby Vision back, also
+/// one that is excluded, since it can be kept again. The active area, the
+/// level 6 and the CM version stay as they are. A track that is left out is
+/// passed by
 pub fn ask(edits: &mut Edits, context: &PlanContext, goal: Option<DvGoal>) {
-    let tracks = kept_video_tracks(edits);
+    let selections = edits.spec.tracks.iter().chain(&edits.parked);
+    let tracks = video_tracks_of(selections, &edits.left_out);
     // a set parked for WebM is of an edit that the goal takes the place of
     edits
         .dv_parked_for_webm
@@ -53,7 +56,7 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
     };
 
     let mut outcomes = Vec::new();
-    for track in kept_video_tracks(edits) {
+    for track in video_tracks_of(edits.spec.tracks.iter(), &edits.left_out) {
         let outcome = toward(&goal, track, &with_container(edits), context);
         match &outcome {
             DvOutcome::Set(set) => {
@@ -106,11 +109,15 @@ fn with_container(edits: &Edits) -> RemuxSpec {
     }
 }
 
-fn kept_video_tracks(edits: &Edits) -> Vec<TrackRef> {
-    let kept = edits.spec.tracks.iter();
-
-    kept.filter(|track| track.kind == TrackKind::Video)
+/// The video tracks among `selections` that are not `left_out`
+fn video_tracks_of<'a>(
+    selections: impl Iterator<Item = &'a TrackSelection>,
+    left_out: &[TrackRef],
+) -> Vec<TrackRef> {
+    selections
+        .filter(|track| track.kind == TrackKind::Video)
         .map(TrackSelection::track_ref)
+        .filter(|track| !left_out.contains(track))
         .collect()
 }
 

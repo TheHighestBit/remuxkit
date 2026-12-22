@@ -4,10 +4,12 @@
 use std::path::PathBuf;
 
 use iced::keyboard::Modifiers;
-use remuxkit_core::bulk::{BulkFile, RowKey, rows};
+use remuxkit_core::bulk::{BulkFile, DvGoal, RowKey, rows};
 use remuxkit_core::probe::{Track, TrackKind};
-use remuxkit_core::spec::TrackRef;
-use remuxkit_core::testing::{audio, numbered_matroska_info, subtitle, video};
+use remuxkit_core::spec::{DvTarget, Intents, PeakSource, TrackRef};
+use remuxkit_core::testing::{
+    audio, dolby_vision_7, hdr10, numbered_matroska_info, subtitle, video,
+};
 use remuxkit_core::tools::Tools;
 
 use super::{App, Message};
@@ -83,6 +85,15 @@ fn asks(app: &App, file: FileId) -> Vec<String> {
     let questions = session(app, file).edits().questions.iter();
 
     questions.map(|question| question.words()).collect()
+}
+
+/// What the Dolby Vision of the first track of `file` becomes. `None` for
+/// what it is
+fn target(app: &App, file: FileId) -> Option<DvTarget> {
+    let transform = (session(app, file).edits().spec).transform(TrackRef::input(0));
+    let set = transform.and_then(Intents::video)?.dolby_vision.as_ref()?;
+
+    Some(set.target)
 }
 
 /// The files that Apply queues
@@ -306,4 +317,81 @@ fn no_job_is_queued_and_no_row_edited_while_a_name_waits_for_an_answer() {
     let names: Vec<_> = spec.tracks.iter().map(|track| track.name.clone()).collect();
     let set = |name: &str| remuxkit_core::spec::Edit::Set(name.to_owned());
     assert_eq!((&names[0], &names[2]), (&set("Film"), &set("SDH")));
+}
+
+const TO_81: DvTarget = DvTarget::Profile81;
+
+#[test]
+fn the_goal_passes_a_track_by_that_is_left_out() {
+    let (mut app, ids) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
+    let left_out = vec![(ids[1], TrackRef::input(0))];
+    send(&mut app, bulk::Message::LeaveOut(left_out.clone(), true));
+    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    assert_eq!(
+        [target(&app, ids[0]), target(&app, ids[1])],
+        [Some(TO_81), None]
+    );
+
+    // left out later, it keeps what it was given
+    send(&mut app, bulk::Message::LeaveOut(left_out.clone(), false));
+    assert_eq!(target(&app, ids[1]), Some(TO_81), "the goal still stands");
+    send(&mut app, bulk::Message::LeaveOut(left_out, true));
+    send(&mut app, bulk::Message::Goal(None));
+    assert_eq!(
+        [target(&app, ids[0]), target(&app, ids[1])],
+        [None, Some(TO_81)]
+    );
+}
+
+#[test]
+fn an_excluded_track_has_its_own_dolby_vision_back_with_the_others() {
+    let file = || vec![dolby_vision_7(0), video(1)];
+    let (mut app, ids) = season(&[file(), file()]);
+    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    press(&mut app, ids[0], 0, EXCLUDE);
+    send(&mut app, bulk::Message::Goal(None));
+    press(&mut app, ids[0], 0, RowEdit::Keep(true));
+    assert_eq!(target(&app, ids[0]), None);
+}
+
+#[test]
+fn another_way_to_the_goal_brings_no_file_back_to_it() {
+    let (mut app, ids) = season(&[
+        vec![dolby_vision_7(0)],
+        vec![dolby_vision_7(0)],
+        vec![hdr10(0)],
+    ]);
+    let goal = DvGoal::of(TO_81);
+    send(&mut app, bulk::Message::Goal(Some(goal)));
+    // the second file is to keep its P7
+    let _ = app.update(Message::Select(ids[1]));
+    let change = session(&app, ids[1]).plan().changes[0].clone();
+    let _ = app.update(Message::Jobs(crate::jobs::Message::Reset(change)));
+    let _ = app.update(Message::BackToSelection);
+    assert_eq!(target(&app, ids[1]), None);
+
+    let measuring = DvGoal {
+        by_measuring: Some(PeakSource::MEASUREMENT_DEFAULT),
+        ..goal
+    };
+    send(&mut app, bulk::Message::GoalWays(measuring));
+    assert_eq!(target(&app, ids[1]), None);
+    let asked = |file| session(&app, file).edits().asked.as_ref();
+    assert_eq!(asked(ids[2]).map(|asked| asked.goal), Some(measuring));
+}
+
+#[test]
+fn a_file_that_would_be_left_without_video_does_not_run() {
+    let small = |id| {
+        let mut track = video(id);
+        if let Track::Video(video) = &mut track {
+            (video.width, video.height) = (640, 480);
+        }
+        track
+    };
+    let with_an_extra = || vec![video(0), small(1), audio(2)];
+    let (mut app, ids) = season(&[with_an_extra(), with_an_extra(), vec![small(0), audio(1)]]);
+    press(&mut app, ids[0], 1, EXCLUDE);
+    assert_eq!(kept(&app, ids[2]), [1]);
+    assert_eq!(will_change(&app), ids[..2]);
 }

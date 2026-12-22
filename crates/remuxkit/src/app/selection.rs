@@ -121,6 +121,15 @@ impl App {
                 self.edit_selection(|context, edits| goal::ask(edits, context, goal));
                 Task::none()
             }
+            bulk::Message::GoalWays(goal) => {
+                self.edit_selection(|context, edits| {
+                    let asked = edits.asked.as_ref().map(|asked| asked.goal.target);
+                    if asked == Some(goal.target) {
+                        goal::ask(edits, context, Some(goal));
+                    }
+                });
+                Task::none()
+            }
             bulk::Message::Unfold(track, open) => {
                 self.bulk.unfold(track, open);
                 Task::none()

@@ -50,6 +50,9 @@ pub enum Message {
     /// What becomes of the Dolby Vision in every file. `None` leaves it as
     /// the files came
     Goal(Option<DvGoal>),
+    /// The same goal, made in other ways too. Files that do not go toward it
+    /// any more stay as they are
+    GoalWays(DvGoal),
     /// Show the files under the row of this track, or hide them
     Unfold((FileId, TrackRef), bool),
     /// The name of a row was typed as this
@@ -109,6 +112,7 @@ impl Message {
     pub fn is_edit(&self) -> bool {
         match self {
             Message::Goal(_)
+            | Message::GoalWays(_)
             | Message::Edit(..)
             | Message::Pane(_)
             | Message::ResetAll
