@@ -11,7 +11,7 @@ use remuxkit_core::testing::{audio, numbered_matroska_info, subtitle, video};
 use remuxkit_core::tools::Tools;
 
 use super::{App, Message};
-use crate::bulk::{self, RowEdit};
+use crate::bulk::{self, OrderAnswer, RowEdit};
 use crate::files::{FileId, Probe, Session};
 
 const EXCLUDE: RowEdit = RowEdit::Keep(false);
@@ -97,6 +97,16 @@ fn sound(id: u32, codec: &str, language: &str) -> Track {
         audio.common.codec = codec.to_owned();
         audio.common.language = Some(language.to_owned());
         audio.common.title = None;
+    }
+
+    track
+}
+
+/// A nameless subtitle track of this size
+fn sized(id: u32, bytes: u64) -> Track {
+    let mut track = subtitle(id);
+    if let Track::Subtitle(subtitle) = &mut track {
+        subtitle.common.size_bytes = Some(bytes);
     }
 
     track
@@ -232,4 +242,68 @@ fn files_whose_only_audio_goes_ask_while_an_unclear_one_may_keep_its_own() {
         assert_eq!(asks(&app, ids[0]).len(), left);
         assert_eq!(kept(&app, ids[0]).len(), 1 + left);
     }
+}
+
+/// Files with two nameless subtitles, the larger one second. The last of the
+/// four has them the other way round
+fn by_order(files: usize) -> (App, Vec<FileId>) {
+    let usual = vec![video(0), sized(1, 1000), sized(2, 2000)];
+    let swapped = vec![video(0), sized(1, 2000), sized(2, 1000)];
+    let mut season_of = vec![usual; files];
+    if let Some(last) = season_of.get_mut(3) {
+        *last = swapped;
+    }
+
+    season(&season_of)
+}
+
+#[test]
+fn a_file_that_was_skipped_is_asked_about_again_once_it_is_back() {
+    for back in [bulk::Message::Undo, bulk::Message::ResetAll] {
+        let (mut app, ids) = by_order(4);
+        press(&mut app, ids[0], 2, EXCLUDE);
+        send(&mut app, bulk::Message::Order(OrderAnswer::Skip));
+        assert_eq!(kept(&app, ids[0]), [0, 1]);
+        assert_eq!(kept(&app, ids[3]), [0, 1, 2]);
+
+        send(&mut app, back);
+        press(&mut app, ids[0], 2, EXCLUDE);
+        assert_eq!(kept(&app, ids[3]), [0, 1, 2]);
+        assert!(app.bulk.waits());
+    }
+}
+
+#[test]
+fn a_name_that_is_typed_takes_the_place_of_an_edit_that_waits() {
+    let (mut app, ids) = by_order(2);
+    press(&mut app, ids[0], 2, EXCLUDE);
+    assert!(app.bulk.waits());
+
+    // the strip goes with the first key, so no answer to it can be pressed
+    let row = row_of(&app, ids[0], TrackRef::input(0));
+    send(&mut app, bulk::Message::NameTyped(row, "F".to_owned()));
+    assert!(!app.bulk.waits());
+}
+
+#[test]
+fn no_job_is_queued_and_no_row_edited_while_a_name_waits_for_an_answer() {
+    let (mut app, ids) = by_order(2);
+    press(&mut app, ids[0], 0, RowEdit::Name("Film".to_owned()));
+    let row = row_of(&app, ids[0], TrackRef::input(2));
+    send(&mut app, bulk::Message::NameTyped(row, "SDH".to_owned()));
+    send(&mut app, bulk::Message::Apply);
+    assert!(app.queue.is_empty());
+
+    let video = row_of(&app, ids[0], TrackRef::input(0));
+    let edit = RowEdit::Name("Other".to_owned());
+    send(&mut app, bulk::Message::Edit(video, edit));
+    assert!(app.bulk.name_waits());
+
+    send(&mut app, bulk::Message::Order(OrderAnswer::All));
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue.len(), 2);
+    let spec = &session(&app, ids[1]).edits().spec;
+    let names: Vec<_> = spec.tracks.iter().map(|track| track.name.clone()).collect();
+    let set = |name: &str| remuxkit_core::spec::Edit::Set(name.to_owned());
+    assert_eq!((&names[0], &names[2]), (&set("Film"), &set("SDH")));
 }

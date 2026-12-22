@@ -550,7 +550,10 @@ impl App {
                     .map(Message::Workbench)
             }
             _ if self.shown == Shown::Selection => bulk::pane(&self.bulk, &self.files, &self.focus)
-                .unwrap_or_else(|| bulk::review(&self.selected_files(), &self.files, &self.focus))
+                .unwrap_or_else(|| {
+                    let selected = self.selected_files();
+                    bulk::review(&selected, &self.files, self.bulk.waits(), &self.focus)
+                })
                 .map(Message::Bulk),
             _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };

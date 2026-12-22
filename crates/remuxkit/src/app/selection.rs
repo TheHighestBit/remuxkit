@@ -84,6 +84,14 @@ impl App {
         if !types {
             self.end_name(false);
         }
+        // the press left the field of a name that has to be asked about first
+        let is_edit_of_rows = matches!(
+            message,
+            bulk::Message::Edit(..) | bulk::Message::EditAll(..)
+        );
+        if is_edit_of_rows && self.bulk.name_waits() {
+            return Task::none();
+        }
         if !message.is_edit() {
             return self.on_bulk_message(message);
         }
@@ -253,9 +261,13 @@ impl App {
     }
 
     /// Queues the jobs of the selected files that will change, in the order
-    /// of the rail
+    /// of the rail. None while an edit of them waits for an answer, since
+    /// the jobs would go without it
     pub(super) fn apply_to_selection(&mut self) -> Task<Message> {
         self.end_name(false);
+        if self.bulk.waits() {
+            return Task::none();
+        }
         self.bulk.undo.clear();
         for file in bulk::changing(&self.selected_files(), &self.files) {
             self.enqueue(file);

@@ -271,9 +271,22 @@ impl State {
         self.fields.reset_languages();
     }
 
-    /// Notes `name` as the one being typed for `row`
+    /// Notes `name` as the one being typed for `row`. An edit that waited is
+    /// given up, as by any other edit
     pub fn type_name(&mut self, row: RowKey, name: String) {
+        self.waiting = None;
         self.fields.type_name(row, name);
+    }
+
+    /// Whether an edit waits until the user says that the order holds
+    pub fn waits(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Whether that edit is a name, which was typed before the field was
+    /// left
+    pub fn name_waits(&self) -> bool {
+        (self.waiting.as_ref()).is_some_and(|waiting| matches!(waiting.edit, RowEdit::Name(_)))
     }
 
     /// Whether a name is being typed in `field`
@@ -340,9 +353,11 @@ impl State {
 
         let twins = row.without_place();
         for (file, tracks) in ordered.files {
-            self.ordered.push((twins.clone(), file));
-            let skipped = answer == OrderAnswer::Skip && ordered.skip.contains(&file);
-            if skipped && let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
+            // the order does not hold in a file that is skipped, so it is
+            // asked about again once it is taken back in
+            if answer == OrderAnswer::All || !ordered.skip.contains(&file) {
+                self.ordered.push((twins.clone(), file));
+            } else if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
                 session.edit(|_, edits| edits.left_out.extend(tracks));
             }
         }

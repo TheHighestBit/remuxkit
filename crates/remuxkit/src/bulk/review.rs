@@ -300,8 +300,13 @@ fn ids_of_changing(placed: &[Placed<'_>]) -> Vec<FileId> {
 }
 
 /// The right pane while `files` are selected: what will happen to each, and
-/// Apply
-pub fn view<'a>(files: &[&'a FileEntry], rail: &'a Files, focus: &Focus) -> Element<'a, Message> {
+/// Apply. `waits` says that an edit of them waits for an answer in the table
+pub fn view<'a>(
+    files: &[&'a FileEntry],
+    rail: &'a Files,
+    waits: bool,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let placed = place_all(files, rail);
     let count = ids_of_changing(&placed).len();
     let groups = groups(placed).into_iter().map(|(group, files)| {
@@ -347,12 +352,17 @@ pub fn view<'a>(files: &[&'a FileEntry], rail: &'a Files, focus: &Focus) -> Elem
         0 => "Apply".to_owned(),
         count => format!("Apply to {}", plural(count, "file")),
     };
+    let applies = count > 0 && !waits;
     let apply = action(label)
-        .on_press_maybe((count > 0).then_some(Message::Apply))
+        .on_press_maybe(applies.then_some(Message::Apply))
         .style(theme::button::primary);
-    let apply = focus.control_if(count > 0, Area::Right, APPLY, apply);
+    let apply = focus.control_if(applies, Area::Right, APPLY, apply);
+    let waits = waits.then(|| {
+        let words = "An edit waits for your answer in the table";
+        strip(words.to_owned(), Tone::Warning)
+    });
 
-    column![groups, apply].spacing(18).into()
+    column![groups].extend(waits).push(apply).spacing(18).into()
 }
 
 /// The button in the heading of `group` that does `action`, the group's
