@@ -1,6 +1,9 @@
+mod goal;
 mod review;
 mod summary;
 mod table;
+#[cfg(test)]
+mod testing;
 
 use iced::widget::{container, row, text};
 use iced::{Center, Fill};
