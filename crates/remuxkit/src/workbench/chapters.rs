@@ -41,7 +41,7 @@ pub(super) fn shown_time(start: Duration) -> String {
 }
 
 /// How many chapters the output holds
-pub(super) fn chapters_in_output(info: &MediaInfo, spec: &RemuxSpec, files: &ChapterFiles) -> u64 {
+pub fn chapters_in_output(info: &MediaInfo, spec: &RemuxSpec, files: &ChapterFiles) -> u64 {
     match spec.chapters.listed_in_output(&info.chapters, files) {
         ListedChapters::None => 0,
         ListedChapters::Counted { chapters, .. } => chapters,

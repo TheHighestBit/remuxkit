@@ -1,20 +1,17 @@
 //! The title of the selected files
 
-use iced::Center;
-use iced::widget::{Id, button, column, container, row, text_input};
+use iced::widget::text_input;
 
 use super::Message;
 use super::fields::{Fields, TITLE};
 use super::file_edits::FileEdit;
 use super::rows::Common;
-use super::table::{ROW_PADDING, section_heading, sessions};
+use super::sections::{edit_button, own_button, section};
+use super::table::sessions;
 use crate::files::{FileEntry, FileId, Files, Session};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element};
-use crate::widgets::{hairline, hinted, small_button};
 use crate::workbench::shown_title;
-
-const TITLE_RESET: Id = Id::new("bulk.title_reset");
 
 /// The title that the outputs of `files` have in common. `None` without a
 /// file
@@ -60,37 +57,13 @@ pub fn view<'a>(
         .style(theme::text_input::title(empty));
     let field = focus.field(Area::Workbench, TITLE, field);
 
-    let takes = |edit: &FileEdit| files.iter().any(|file| edit.changes(file));
+    let all = files.len();
     let buttons = [
         ("Use file names", FileEdit::TitleFromFileName),
         ("Clear titles", FileEdit::Title(String::new())),
     ];
-    let buttons = buttons.map(|(words, edit)| {
-        let enabled = takes(&edit);
-        let button = small_button(words)
-            .on_press_maybe(enabled.then_some(Message::EditFiles(edit)))
-            .style(theme::button::secondary);
-        let id = Id::from(format!("bulk.title.{words}"));
+    let buttons = buttons.map(|(words, edit)| edit_button(words, edit, files, all, focus));
+    let reset = own_button("title", FileEdit::OwnTitle, files, focus);
 
-        focus.control_if(enabled, Area::Workbench, id, button)
-    });
-    let reset = takes(&FileEdit::OwnTitle).then(|| {
-        let reset = button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
-            .on_press(Message::EditFiles(FileEdit::OwnTitle))
-            .padding([1, 2])
-            .style(theme::button::ghost);
-        let reset = focus.control(Area::Workbench, TITLE_RESET, reset);
-
-        hinted(reset, "Give each file the title it came with")
-    });
-    let line = row![field].extend(reset).spacing(9).align_y(Center);
-
-    Some(
-        column![
-            section_heading("TITLE", theme::text::soft, buttons),
-            hairline(|t| t.border_subtle),
-            container(line).padding(ROW_PADDING),
-        ]
-        .into(),
-    )
+    Some(section("TITLE", theme::text::soft, buttons, field, reset))
 }

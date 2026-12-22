@@ -8,7 +8,7 @@ use super::goal::{made_dolby_vision, video_heading};
 use super::order;
 use super::pane::Pane;
 use super::rows::{Common, TableRow, table_rows};
-use super::{Message, State, languages, opened, title};
+use super::{Message, State, languages, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
@@ -120,9 +120,9 @@ pub fn view<'a>(
             let heading = column![section_heading(name, ink, buttons), heading].extend(filter);
             column![heading].extend(of_kind(kind)).into()
         });
-        let title = title::view(&read_sessions, &state.fields, focus);
+        let of_files = sections::view(&read_sessions, &state.fields, focus);
 
-        scrollable(column(video).extend(others).extend(title).spacing(18))
+        scrollable(column(video).extend(others).extend(of_files).spacing(18))
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))

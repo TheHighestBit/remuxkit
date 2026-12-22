@@ -3,11 +3,11 @@
 use std::path::PathBuf;
 
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::spec::Edit;
+use remuxkit_core::spec::{ChapterPlan, Edit};
 
 use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session};
-use crate::workbench::name_as_title;
 use crate::workbench::set::set_title;
+use crate::workbench::{chapters_in_output, extract_chapters, name_as_title};
 
 /// What an edit sets in every file it reaches
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +29,14 @@ pub enum FileEdit {
     TitleFromFileName,
     /// Each file has the title that it came with
     OwnTitle,
+    /// `Chapter 01` and on as the names of the chapters
+    NumberChapterNames,
+    ClearChapterNames,
+    RemoveChapters,
+    /// Each file has the chapters that it came with
+    OwnChapters,
+    /// Whether the chapters are written to a file of their own beside each
+    ExtractChapters(bool),
 }
 
 impl FileEdit {
@@ -68,6 +76,24 @@ impl FileEdit {
                 }
             }
             FileEdit::OwnTitle => edits.spec.title = Edit::Keep,
+            FileEdit::NumberChapterNames => {
+                let input = &context.sources[0].chapters;
+                edits.spec.chapters.number_names(input);
+            }
+            FileEdit::ClearChapterNames => {
+                let input = &context.sources[0].chapters;
+                edits.spec.chapters.clear_names(input);
+            }
+            FileEdit::RemoveChapters if holds_chapters(edits, context) => {
+                edits.spec.chapters = ChapterPlan::Drop;
+            }
+            FileEdit::OwnChapters => edits.spec.chapters = ChapterPlan::Keep,
+            FileEdit::ExtractChapters(true) if holds_chapters(edits, context) => {
+                extract_chapters(&mut edits.spec, true);
+            }
+            FileEdit::ExtractChapters(false) => extract_chapters(&mut edits.spec, false),
+            // there are none
+            FileEdit::RemoveChapters | FileEdit::ExtractChapters(true) => {}
         }
     }
 
@@ -78,6 +104,13 @@ impl FileEdit {
 
         edits != *session.edits()
     }
+}
+
+/// Whether the output holds chapters
+pub fn holds_chapters(edits: &Edits, context: &PlanContext) -> bool {
+    let input = &context.sources[0];
+
+    chapters_in_output(input, &edits.spec, &context.chapter_files) > 0
 }
 
 /// Makes `edit` in those of `ids` that were read and that no job holds. A

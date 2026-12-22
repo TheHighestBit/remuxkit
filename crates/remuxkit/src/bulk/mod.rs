@@ -1,3 +1,4 @@
+mod chapters;
 mod edits;
 mod fields;
 mod file_edits;
@@ -13,6 +14,7 @@ mod questions;
 mod reset;
 mod review;
 mod rows;
+mod sections;
 mod summary;
 mod table;
 #[cfg(test)]

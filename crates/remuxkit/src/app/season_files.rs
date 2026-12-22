@@ -3,10 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
-use remuxkit_core::spec::{Destination, Extraction, RemuxSpec, TrackRef};
+use remuxkit_core::probe::{MediaInfo, SourceChapter, SourceChapters, Track, TrackCommon};
+use remuxkit_core::spec::{Destination, Extraction, ListedChapters, RemuxSpec, TrackRef};
 use remuxkit_core::testing::{
-    audio, dolby_vision_7, mp4_pass_facts, numbered_matroska_info, video,
+    audio, dolby_vision_7, mp4_pass_facts, numbered_chapters, numbered_matroska_info, video,
 };
 use remuxkit_core::tools::Tools;
 
@@ -664,4 +664,135 @@ fn every_file_takes_its_own_name_as_its_title_or_none_or_its_own() {
     edit(&mut app, FileEdit::OwnTitle);
     assert_eq!(titles(&app, &ids), ["", "One", "2"]);
     assert_eq!(will_change(&app), []);
+}
+
+/// Five files: with numbered chapters, with named ones, with none, with some
+/// that are no plain list, and one with named ones that a job holds
+fn with_chapters() -> (App, Vec<FileId>) {
+    let named = || {
+        let chapter = |(uid, name): (u64, &str)| SourceChapter {
+            uid: Some(uid),
+            nanos: uid * 60_000_000_000,
+            name: name.to_owned(),
+        };
+
+        SourceChapters::Plain([(1, "Intro"), (2, "End")].map(chapter).to_vec())
+    };
+    let other = SourceChapters::Other {
+        editions: 2,
+        chapters: 4,
+    };
+    let chapters = [
+        numbered_chapters(2),
+        named(),
+        SourceChapters::None,
+        other,
+        named(),
+    ];
+    let (mut app, ids) = files(5);
+    for (at, chapters) in chapters.into_iter().enumerate() {
+        let mut probe = numbered_matroska_info(vec![video(0), audio(1)]);
+        probe.chapters = chapters;
+        reread(&mut app, ids[at], &format!("m/{at}.mkv"), probe);
+    }
+    hold(&mut app, ids[4]);
+
+    (app, ids)
+}
+
+/// The names of the chapters of each output, or how many it has where they
+/// are no plain list
+fn chapters(app: &App, ids: &[FileId]) -> Vec<String> {
+    let chapters = |id: &FileId| {
+        let session = session(app, *id);
+        let input = &session.context().sources[0].chapters;
+        let plan = &session.edits().spec.chapters;
+        match plan.listed_in_output(input, &session.context().chapter_files) {
+            ListedChapters::None => "-".to_owned(),
+            ListedChapters::Counted { chapters, .. } => chapters.to_string(),
+            ListedChapters::Plain(list) => {
+                let names: Vec<&str> = list.iter().map(|(_, name)| name.as_str()).collect();
+                names.join("|")
+            }
+        }
+    };
+
+    ids.iter().map(chapters).collect()
+}
+
+const NUMBERED: &str = "Chapter 01|Chapter 02";
+
+#[test]
+fn the_names_of_every_list_of_chapters_are_numbered_or_cleared() {
+    let (mut app, ids) = with_chapters();
+    let before = [NUMBERED, "Intro|End", "-", "4", "Intro|End"];
+    assert_eq!(chapters(&app, &ids), before);
+
+    edit(&mut app, FileEdit::NumberChapterNames);
+    let numbered = [NUMBERED, NUMBERED, "-", "4", "Intro|End"];
+    assert_eq!(chapters(&app, &ids), numbered);
+    assert_eq!(will_change(&app), ids[1..2], "the others stay as they are");
+    edit(&mut app, FileEdit::NumberChapterNames);
+    undo(&mut app);
+    assert_eq!(chapters(&app, &ids), before);
+
+    edit(&mut app, FileEdit::ClearChapterNames);
+    assert_eq!(chapters(&app, &ids), ["|", "|", "-", "4", "Intro|End"]);
+    edit(&mut app, FileEdit::OwnChapters);
+    assert_eq!(chapters(&app, &ids), before);
+    assert_eq!(will_change(&app), []);
+}
+
+#[test]
+fn the_chapters_go_from_every_file_that_has_some() {
+    let (mut app, ids) = with_chapters();
+    let before = chapters(&app, &ids);
+    edit(&mut app, FileEdit::RemoveChapters);
+    assert_eq!(chapters(&app, &ids), ["-", "-", "-", "-", "Intro|End"]);
+    assert_eq!(will_change(&app), [ids[0], ids[1], ids[3]]);
+
+    edit(&mut app, FileEdit::RemoveChapters);
+    undo(&mut app);
+    assert_eq!(chapters(&app, &ids), before);
+}
+
+/// How many files each of `ids` extracts
+fn extractions(app: &App, ids: &[FileId]) -> Vec<usize> {
+    each(app, ids, |spec| spec.extracts.len())
+}
+
+#[test]
+fn the_chapters_are_extracted_from_every_file_that_has_some() {
+    let (mut app, ids) = with_chapters();
+    let own_path = Extraction::chapters("other/second.xml");
+    alone(&mut app, ids[1], |edits| {
+        edits.spec.extracts.push(own_path.clone())
+    });
+
+    let extract = FileEdit::ExtractChapters(true);
+    edit(&mut app, extract.clone());
+    assert_eq!(extractions(&app, &ids), [1, 1, 0, 1, 0]);
+    let of = |app: &App, at: usize| session(app, ids[at]).edits().spec.extracts.clone();
+    assert_eq!(of(&app, 1), [own_path], "it was extracted already");
+    assert_eq!(of(&app, 0)[0].path().parent(), Some(Path::new("m")));
+    edit(&mut app, extract);
+    undo(&mut app);
+    assert_eq!(extractions(&app, &ids), [0, 1, 0, 0, 0]);
+
+    edit(&mut app, FileEdit::ExtractChapters(false));
+    assert_eq!(extractions(&app, &ids), [0; 5]);
+}
+
+#[test]
+fn chapters_that_are_extracted_and_removed_hold_their_file_back() {
+    let (mut app, ids) = with_chapters();
+    edit(&mut app, FileEdit::ExtractChapters(true));
+    edit(&mut app, FileEdit::RemoveChapters);
+    assert_eq!(will_change(&app), []);
+    let (group, reasons) = placed(&app, ids[0]);
+    assert_eq!(group, Group::CannotRun);
+    assert_eq!(
+        reasons,
+        [session(&app, ids[0]).plan().errors[0].to_string()]
+    );
 }

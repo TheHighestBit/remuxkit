@@ -956,10 +956,8 @@ fn apply(
         Message::RemoveAllChapters => spec.chapters = ChapterPlan::Drop,
         Message::DismissChapterFile => state.refused_chapter_file = None,
         Message::ExtractChapters => {
-            if !drop_extraction(spec, ExtractRef::Chapters) {
-                let path = chapters_path(spec, &extract_folder(spec));
-                spec.extracts.push(Extraction::chapters(path));
-            }
+            let set = !extracts(spec, ExtractRef::Chapters);
+            extract_chapters(spec, set);
         }
         Message::Name(track, name) => {
             let mut tracks = Tracks {
@@ -1526,11 +1524,25 @@ fn drop_extraction(spec: &mut RemuxSpec, subject: ExtractRef) -> bool {
     spec.extracts.len() < before
 }
 
+fn extracts(spec: &RemuxSpec, subject: ExtractRef) -> bool {
+    spec.extracts.iter().any(|e| e.subject() == subject)
+}
+
+/// Has the output's chapters written to a file of their own at the derived
+/// path, or no more. One that they are written to already stays
+pub fn extract_chapters(spec: &mut RemuxSpec, set: bool) {
+    if !set {
+        drop_extraction(spec, ExtractRef::Chapters);
+    } else if !extracts(spec, ExtractRef::Chapters) {
+        let path = chapters_path(spec, &extract_folder(spec));
+        spec.extracts.push(Extraction::chapters(path));
+    }
+}
+
 /// Whether the file writes `track` to a file of its own. `None` for a track
 /// that cannot be written so
 pub fn extracts_track(edits: &Edits, context: &PlanContext, track: TrackRef) -> Option<bool> {
-    let subject = ExtractRef::Track(track);
-    if edits.spec.extracts.iter().any(|e| e.subject() == subject) {
+    if extracts(&edits.spec, ExtractRef::Track(track)) {
         return Some(true);
     }
     let mut selections = edits.spec.tracks.iter().chain(&edits.parked);
@@ -1548,8 +1560,7 @@ pub fn extract_track(edits: &mut Edits, context: &PlanContext, track: TrackRef, 
         ..
     } = edits;
     let subject = ExtractRef::Track(track);
-    let set = spec.extracts.iter().any(|e| e.subject() == subject);
-    match (on, set) {
+    match (on, extracts(spec, subject)) {
         (true, false) => {
             if let Some(path) = extract_path(spec, parked, &context.sources, track) {
                 spec.extracts.push(Extraction::track(track, path));
@@ -1566,8 +1577,7 @@ pub fn extract_track(edits: &mut Edits, context: &PlanContext, track: TrackRef, 
 /// Has the file write the RPUs or the HDR10+ that `subject` names to a file
 /// of its own, or no longer
 pub fn extract_metadata_of(edits: &mut Edits, subject: ExtractRef, on: bool) {
-    let mut extracts = edits.spec.extracts.iter();
-    if extracts.any(|e| e.subject() == subject) != on {
+    if extracts(&edits.spec, subject) != on {
         extract_metadata(&mut edits.spec, subject);
     }
 }
