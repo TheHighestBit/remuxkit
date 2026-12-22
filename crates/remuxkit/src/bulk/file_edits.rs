@@ -171,14 +171,14 @@ fn takes(file: &FileEntry, edit: &FileEdit) -> bool {
     }
 }
 
-/// Has the output be an MKV again once [`FileEdit::Container`] made it a
-/// WebM. An output with another name than the one it had at first was named
-/// by hand, and stays
+/// Has the output be an MKV again where [`FileEdit::Container`] made it a
+/// WebM. A WebM that was named by hand stays one
 pub fn reset_container(edits: &mut Edits) {
     let output = edits.output_path();
     let first = default_output(&edits.spec.input);
-    let by_edit = first.with_extension(Container::Webm.extension());
-    if output.file_name() == by_edit.file_name() {
+    let first = first.with_extension(Container::Webm.extension());
+    let by_edit = edits.remux_unchanged || output.file_name() == first.file_name();
+    if by_edit && Container::of(&output) == Container::Webm {
         write_to(edits, output.with_extension(Container::Mkv.extension()));
     }
 }

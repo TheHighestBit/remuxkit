@@ -557,18 +557,31 @@ fn reset_all_ends_in_place() {
 }
 
 #[test]
-fn reset_all_makes_the_outputs_mkv_again_in_their_folder() {
+fn reset_all_takes_the_webm_back_that_the_button_made() {
+    let named = |app: &mut App, file, path: &str| {
+        alone(app, file, |edits| {
+            edits.spec.destination = Destination::new_file(path);
+        });
+    };
+    let outputs = |app: &App, ids: &[FileId]| -> Vec<PathBuf> {
+        let output = |id: &FileId| session(app, *id).edits().output_path();
+        ids.iter().map(output).collect()
+    };
+
     let (mut app, ids) = files(3);
     edit(&mut app, to_folder("out"));
+    named(&mut app, ids[1], "m/pilot.mkv");
     edit(&mut app, TO_WEBM);
-    alone(&mut app, ids[2], |edits| {
-        edits.spec.destination = Destination::new_file("m/mine.webm");
-    });
+    // edited in place, a file still has the path for later
+    alone(&mut app, ids[2], |edits| edits.set_in_place(true));
     send(&mut app, bulk::Message::ResetAll);
-    let output = |id: &FileId| session(&app, *id).edits().output_path();
-    let outputs: Vec<PathBuf> = ids.iter().map(output).collect();
-    let first = ["out/0.remux.mkv", "out/1.remux.mkv", "m/mine.webm"];
-    assert_eq!(outputs, first.map(PathBuf::from));
+    let before = ["out/0.remux.mkv", "m/pilot.mkv", "out/2.remux.mkv"];
+    assert_eq!(outputs(&app, &ids), before.map(PathBuf::from));
+
+    // one that was named so in its own view stays
+    named(&mut app, ids[1], "m/pilot.webm");
+    send(&mut app, bulk::Message::ResetAll);
+    assert_eq!(outputs(&app, &ids[1..2]), [PathBuf::from("m/pilot.webm")]);
 }
 
 #[test]

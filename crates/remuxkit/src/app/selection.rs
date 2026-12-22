@@ -177,8 +177,8 @@ impl App {
             bulk::Message::ResetAll => {
                 self.edit_selection(|context, edits| {
                     let mut state = workbench::State::default();
-                    workbench::reset_all(&mut state, edits, &mut context.sources);
                     bulk::reset_container(edits);
+                    workbench::reset_all(&mut state, edits, &mut context.sources);
                 });
                 for file in self.bulk.files(&self.files) {
                     if let Some(file) = self.files.get_mut(file) {
