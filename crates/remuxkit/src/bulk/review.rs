@@ -723,9 +723,9 @@ mod tests {
             })
         };
         retitle(file);
-        assert_eq!(line(file).as_deref(), Some("1 change"));
+        assert_eq!(line(file).as_deref(), Some("new title"));
         edit(file, |edits| edits.set_output_path("m/in.webm".into()));
-        assert_eq!(line(file).as_deref(), Some("1 change · remuxed to WebM"));
+        assert_eq!(line(file).as_deref(), Some("new title · remuxed to WebM"));
     }
 
     #[test]

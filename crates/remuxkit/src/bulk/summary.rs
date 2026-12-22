@@ -5,25 +5,51 @@ use remuxkit_core::spec::Hdr10Plus;
 
 use crate::jobs::plural;
 
+/// How often a job does each kind of thing that is counted, in the order they
+/// are told
+#[derive(Default)]
+struct Counts(Vec<(&'static str, &'static str, usize)>);
+
+impl Counts {
+    /// One more `noun` that the job `verb`
+    fn add(&mut self, verb: &'static str, noun: &'static str) {
+        let same = |of: &&mut (&str, &str, usize)| (of.0, of.1) == (verb, noun);
+        match self.0.iter_mut().find(same) {
+            Some((.., count)) => *count += 1,
+            None => self.0.push((verb, noun, 1)),
+        }
+    }
+}
+
 /// What a job of `changes` does, in one line: `P7 MEL → P8.1 · drops 2
-/// tracks · 1 other change`. The changes a season is edited for are named,
-/// and the others are counted
+/// tracks · new title`. What becomes of the video comes first
 pub fn summary(changes: &[Change]) -> String {
     let mut named: Vec<String> = Vec::new();
-    let (mut encoded, mut dropped, mut added) = (0, 0, 0);
-    let (mut extracted, mut others) = (0, 0);
+    let mut counts = Counts::default();
+    let mut others: Vec<&str> = Vec::new();
     for change in changes {
         let Change::Transform { change, .. } = change else {
-            match change {
-                Change::Drop { .. } => dropped += 1,
-                Change::Add { .. } => added += 1,
-                Change::Extract { .. }
-                | Change::ExtractAttachment { .. }
-                | Change::ExtractRpu { .. }
-                | Change::ExtractHdr10Plus { .. }
-                | Change::ExtractChapters { .. } => extracted += 1,
-                _ => others += 1,
-            }
+            let other = match change {
+                Change::Title { to: Some(_), .. } => "new title",
+                Change::Title { to: None, .. } => "no title",
+                Change::Reorder => "new track order",
+                Change::Default { .. } | Change::Flag { .. } => "changes flags",
+                Change::Chapters(_) => "changes chapters",
+                counted => {
+                    let (verb, noun) = match counted {
+                        Change::Drop { .. } => ("drops", "track"),
+                        Change::DropAttachment { .. } => ("drops", "attachment"),
+                        Change::Add { .. } => ("adds", "track"),
+                        Change::Attach { .. } => ("adds", "attachment"),
+                        Change::Name { .. } => ("renames", "track"),
+                        Change::Language { .. } => ("sets", "language"),
+                        _ => ("extracts", "file"),
+                    };
+                    counts.add(verb, noun);
+                    continue;
+                }
+            };
+            others.push(other);
             continue;
         };
 
@@ -52,12 +78,15 @@ pub fn summary(changes: &[Change]) -> String {
             TransformChange::Hdr10Plus(Hdr10Plus::File(_)) => "HDR10+ from a file".to_owned(),
             // told by the Dolby Vision it makes
             TransformChange::RpuSource(_) => continue,
+            TransformChange::ActiveArea { .. }
+            | TransformChange::Level6 { .. }
+            | TransformChange::CmVersion { .. } => "edits RPUs".to_owned(),
             TransformChange::AudioEncode { .. } => {
-                encoded += 1;
+                counts.add("encodes", "audio track");
                 continue;
             }
-            _ => {
-                others += 1;
+            TransformChange::TrackSync(_) => {
+                counts.add("syncs", "track");
                 continue;
             }
         };
@@ -67,21 +96,13 @@ pub fn summary(changes: &[Change]) -> String {
         }
     }
 
-    let counted = [
-        ("encodes", encoded, "audio track"),
-        ("drops", dropped, "track"),
-        ("adds", added, "track"),
-        ("extracts", extracted, "file"),
-    ];
-    let counted = counted.into_iter().filter(|(_, count, _)| *count > 0);
-    named.extend(counted.map(|(verb, count, noun)| format!("{verb} {}", plural(count, noun))));
-    if others > 0 {
-        let noun = if named.is_empty() {
-            "change"
-        } else {
-            "other change"
-        };
-        named.push(plural(others, noun));
+    let counted = counts.0.into_iter();
+    named.extend(counted.map(|(verb, noun, count)| format!("{verb} {}", plural(count, noun))));
+    // the flags of several tracks are told once
+    for other in others {
+        if !named.iter().any(|of| of == other) {
+            named.push(other.to_owned());
+        }
     }
 
     named.join(" · ")
@@ -108,9 +129,10 @@ fn dolby_vision(
 #[cfg(test)]
 mod tests {
     use remuxkit_core::plan::plan;
+    use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
         DolbyVision, DvTarget, Edit, EncoderSettings, Intents, RemuxSpec, ScaleToFit, TrackRef,
-        TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+        TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
     };
     use remuxkit_core::testing::{
         audio, dolby_vision_7, numbered_matroska_info, plan_context, subtitle,
@@ -198,15 +220,43 @@ mod tests {
     }
 
     #[test]
-    fn a_change_without_a_name_of_its_own_is_counted() {
+    fn what_becomes_of_the_tracks_comes_before_the_title() {
         let retitle = |spec: &mut RemuxSpec| spec.title = Edit::Set("New".to_owned());
-        assert_eq!(summary_after(retitle), "1 change");
+        assert_eq!(summary_after(retitle), "new title");
 
         let line = summary_after(|spec| {
             retitle(spec);
             drop(spec, 2);
             drop(spec, 3);
         });
-        assert_eq!(line, "drops 2 tracks · 1 other change");
+        assert_eq!(line, "drops 2 tracks · new title");
+    }
+
+    #[test]
+    fn edits_of_what_is_said_of_the_tracks_are_told() {
+        let line = summary_after(|spec| {
+            for track in &mut spec.tracks[1..] {
+                track.name = Edit::Set("New".to_owned());
+                track.forced = Some(true);
+            }
+            spec.tracks[1].language = Some("de".to_owned());
+            spec.transforms.push(TrackTransform {
+                track: TrackRef::input(3),
+                intents: Intents::of(TrackKind::Subtitle).with_sync(Some(TrackSync {
+                    shift_ms: 250,
+                    stretch: None,
+                })),
+            });
+        });
+        let told: Vec<&str> = line.split(" · ").collect();
+        for part in [
+            "renames 3 tracks",
+            "sets 1 language",
+            "syncs 1 track",
+            "changes flags",
+        ] {
+            assert_eq!(told.iter().filter(|of| **of == part).count(), 1, "{line}");
+        }
+        assert_eq!(told.len(), 4, "{line}");
     }
 }
