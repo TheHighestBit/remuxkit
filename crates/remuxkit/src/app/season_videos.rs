@@ -13,12 +13,12 @@ use remuxkit_core::spec::{
     ActiveArea, DolbyVision, EncoderSettings, ExtractRef, FelUse, Hdr10Plus, Intents, PictureCrop,
     RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
 };
-use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
+use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, subtitle, video};
 use remuxkit_core::tools::Tools;
 
-use super::seasons::{TO_81, season, send, session, target, will_change};
+use super::seasons::{TO_81, press, season, send, session, target, will_change};
 use super::{App, Message};
-use crate::bulk;
+use crate::bulk::{self, RowEdit};
 use crate::files::{CropDetection, FileId, JobState, LineTrial, LineTrialState};
 use crate::workbench::{self, ActiveAreaPick, EncodeOnPick, Side, VideoEdit};
 
@@ -392,6 +392,46 @@ fn each_file_gets_the_crop_that_is_detected_in_it() {
     assert!(detections(&app, &ids).iter().all(Option::is_none));
     detected(&mut app, ids[0], Ok(Some(letterbox(276))));
     assert_eq!(encode(&app, ids[0], 0), None);
+}
+
+#[test]
+fn the_detections_of_one_press_go_on_or_stop_together() {
+    let season = || {
+        let uhd = || vec![picture(0, 3840, 2160), audio(1)];
+        let odd = vec![picture(0, 3840, 2160), audio(1), subtitle(2)];
+        let (mut app, ids) = season(&[uhd(), uhd(), odd]);
+        edit_videos(&mut app, VideoEdit::Encode(true));
+        let detect = workbench::Message::DetectCrop(TrackRef::input(0));
+        in_pane(&mut app, detect);
+        detected(&mut app, ids[0], Ok(Some(letterbox(276))));
+        (app, ids)
+    };
+    let end = |app: &mut App, ids: &[FileId]| {
+        for file in &ids[1..] {
+            detected(app, *file, Ok(Some(letterbox(276))));
+        }
+    };
+
+    // what the first found is taken back, and the others find nothing more
+    let (mut app, ids) = season();
+    send(&mut app, bulk::Message::Undo);
+    end(&mut app, &ids);
+    assert_eq!(bars(&app, &ids), [None; 3]);
+
+    // the undo of a name leaves them all to find theirs
+    let (mut app, ids) = season();
+    press(&mut app, ids[2], 2, RowEdit::Name("Full".to_owned()));
+    send(&mut app, bulk::Message::Undo);
+    end(&mut app, &ids);
+    assert_eq!(bars(&app, &ids), [Some([276; 2]); 3]);
+
+    // a track that is left out meanwhile gets no crop
+    let (mut app, ids) = season();
+    let second = vec![(ids[1], TrackRef::input(0))];
+    send(&mut app, bulk::Message::LeaveOut(second, true));
+    end(&mut app, &ids);
+    let found = Some([276; 2]);
+    assert_eq!(bars(&app, &ids), [found, None, found]);
 }
 
 #[test]

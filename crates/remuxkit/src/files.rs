@@ -1329,6 +1329,13 @@ impl FileEntry {
         self.crop_detections.values().any(CropDetection::is_awaited)
     }
 
+    /// Forgets the crop detections that have yet to end, of the tracks that
+    /// `of` is true for. What they still find goes nowhere
+    pub fn stop_crop_detections(&mut self, of: impl Fn(TrackRef) -> bool) {
+        self.crop_detections
+            .retain(|track, detection| !(detection.is_awaited() && of(*track)));
+    }
+
     /// Forgets how `track`'s last crop detection ended. One that has yet to
     /// end stays
     pub fn forget_ended_crop_detection(&mut self, track: TrackRef) {

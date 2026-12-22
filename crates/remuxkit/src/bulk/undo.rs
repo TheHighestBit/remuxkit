@@ -1,8 +1,10 @@
 //! Taking back the edits of many files, the last one first
 
+use remuxkit_core::spec::TrackRef;
+
 use super::Message;
 use super::edits::settle;
-use crate::files::{FileId, Files, Probe, Session, Snapshot};
+use crate::files::{FileEntry, FileId, Files, Probe, Session, Snapshot};
 use crate::workbench::{self, Luminance, Side, SyncField, VideoEdit};
 
 /// How many edits can be taken back
@@ -121,6 +123,17 @@ fn session(files: &Files, file: FileId) -> Option<&Session> {
     }
 }
 
+/// The video tracks that `file` encodes
+fn encoded_in(file: &FileEntry) -> Vec<TrackRef> {
+    let Probe::Ready(session) = &file.probe else {
+        return Vec::new();
+    };
+    let transforms = session.edits().spec.transforms.iter();
+    let encoded = transforms.filter(|transform| transform.intents.video_encode().is_some());
+
+    encoded.map(|transform| transform.track).collect()
+}
+
 /// How files are ahead of an edit
 pub struct Before(Vec<(FileId, Snapshot)>);
 
@@ -214,18 +227,33 @@ impl Undo {
         })
     }
 
-    /// Takes the last edit back
+    /// Takes the last edit back. What detections found goes with the
+    /// detections of `selected` that have yet to end, or the season would
+    /// be left with crops in some of its files
     pub fn take_back(&mut self, files: &mut Files, selected: &[FileId]) {
         if !self.is_ready(files, selected) {
             return;
         }
-        for (file, before) in self.edits.pop().into_iter().flat_map(|edit| edit.files) {
+        let Some(edit) = self.edits.pop() else {
+            return;
+        };
+        for (file, before) in edit.files {
             let Some(file) = files.get_mut(file) else {
                 continue;
             };
-            if let Some(session) = file.editable() {
-                session.restore(before);
-                file.crop_detections.clear();
+            let Some(session) = file.editable() else {
+                continue;
+            };
+            session.restore(before);
+            // a crop is of an encode
+            let encoded = encoded_in(file);
+            file.stop_crop_detections(|track| !encoded.contains(&track));
+        }
+        if edit.found {
+            for file in selected {
+                if let Some(file) = files.get_mut(*file) {
+                    file.stop_crop_detections(|_| true);
+                }
             }
         }
 
@@ -244,7 +272,6 @@ mod tests {
 
     use super::*;
     use crate::bulk::testing::rail;
-    use crate::files::FileEntry;
 
     fn title(files: &mut Files, file: FileId, title: &str) {
         let session = files.get_mut(file).and_then(FileEntry::editable).unwrap();
