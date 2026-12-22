@@ -455,6 +455,13 @@ fn job_line(placed: &Placed<'_>) -> Option<String> {
     }
 }
 
+/// `line` so that it breaks between its parts, and not within `P7 → P8.1`
+fn whole_parts(line: &str) -> String {
+    let parts = line.split(" · ").map(|part| part.replace(' ', "\u{a0}"));
+
+    parts.collect::<Vec<_>>().join(" · ")
+}
+
 /// The file's name, which opens the file alone, over what its job does and
 /// the reasons it is in its group
 fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
@@ -462,7 +469,7 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let name = text(placed.file.name())
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph);
-    let job = job_line(placed).map(|line| dim_line(line).into());
+    let job = job_line(placed).map(|line| dim_line(whole_parts(&line)).into());
     let open = button(column![name].extend(job).spacing(2))
         .on_press(Message::Open(file))
         .width(Fill)

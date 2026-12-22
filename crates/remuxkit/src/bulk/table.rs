@@ -68,15 +68,19 @@ pub fn view<'a>(
                     .chain(files)
             })
         };
-        let video_pane = matches!(state.pane, Some(Pane::Video(_)));
-        let video = column![video_heading(&all, video_pane, focus)]
-            .extend(made_dolby_vision(&all, decode_on, focus))
-            .extend(of_kind(TrackKind::Video));
+        let has_rows = |kind| rows.iter().any(|row| row.kind() == kind);
+        let video = has_rows(TrackKind::Video).then(|| {
+            let in_pane = matches!(state.pane, Some(Pane::Video(_)));
+
+            column![video_heading(&all, in_pane, focus)]
+                .extend(made_dolby_vision(&all, decode_on, focus))
+                .extend(of_kind(TrackKind::Video))
+                .into()
+        });
         let others = [
             (TrackKind::Audio, "AUDIO"),
             (TrackKind::Subtitle, "SUBTITLES"),
         ];
-        let has_rows = |kind| rows.iter().any(|row| row.kind() == kind);
         let others = others.into_iter().filter(|(kind, _)| has_rows(*kind));
         let others = others.map(|(kind, name)| {
             let heading = widgets::hairline(|t| t.border_subtle);
@@ -100,7 +104,7 @@ pub fn view<'a>(
             column![heading].extend(of_kind(kind)).into()
         });
 
-        scrollable(column![video].extend(others).spacing(18))
+        scrollable(column(video).extend(others).spacing(18))
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))
