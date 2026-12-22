@@ -1,12 +1,14 @@
 use iced::Fill;
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, scrollable, text};
+use iced::widget::{Id, button, column, scrollable, space, text};
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
+use remuxkit_core::probe::display::format_size;
 
 use super::Message;
+use super::summary::summary;
 use crate::files::{FileEntry, JobState, Probe, Run, Standing, describe};
 use crate::focus::{Area, Focus};
-use crate::jobs::{SECTION_GAP, heading};
+use crate::jobs::{SECTION_GAP, dim_line, heading};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
 
@@ -119,7 +121,12 @@ fn groups<'a>(files: &[&'a FileEntry]) -> Vec<(Group, Vec<Placed<'a>>)> {
 /// The right pane while `files` are selected: what will happen to each
 pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
     let groups = groups(files).into_iter().map(|(group, files)| {
+        let size = (group == Group::WillChange).then(|| estimated_size(&files));
         let title = heading(format!("{} · {}", group.title(), files.len()));
+        let title = match size.flatten() {
+            Some(size) => title.push(space().width(Fill)).push(dim_line(size)),
+            None => title,
+        };
         let files = files.into_iter().map(|file| file_line(&file, focus));
 
         column![title, column(files)].spacing(SECTION_GAP).into()
@@ -134,14 +141,42 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
         .into()
 }
 
-/// The file's name, which opens the file alone, over the reasons it is in
-/// its group
+/// `≈ 148.2 GiB`: what the jobs of `files` write in all. None while the size
+/// of one of them is not known. An edit in place writes no new file
+fn estimated_size(files: &[Placed<'_>]) -> Option<String> {
+    let sizes = files.iter().filter_map(|placed| match &placed.file.probe {
+        Probe::Ready(session) if !session.edits().spec.in_place() => {
+            Some(session.plan().estimate.output_bytes)
+        }
+        _ => None,
+    });
+    let bytes = sizes.sum::<Option<u64>>().filter(|bytes| *bytes > 0)?;
+
+    Some(format!("≈ {}", format_size(bytes)))
+}
+
+/// What a line says under the file's name: what its job does. Nothing for a
+/// file that no job is made for
+fn job_line(placed: &Placed<'_>) -> Option<String> {
+    let changes = match (placed.group, &placed.file.probe) {
+        (Group::WillChange | Group::Queued | Group::Waiting, Probe::Ready(session)) => {
+            &session.plan().changes
+        }
+        _ => return None,
+    };
+
+    (!changes.is_empty()).then(|| summary(changes))
+}
+
+/// The file's name, which opens the file alone, over what its job does and
+/// the reasons it is in its group
 fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let file = placed.file.id;
     let name = text(placed.file.name())
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph);
-    let open = button(name)
+    let job = job_line(placed).map(|line| dim_line(line).into());
+    let open = button(column![name].extend(job).spacing(2))
         .on_press(Message::Open(file))
         .width(Fill)
         .padding([3, 4])
@@ -293,6 +328,29 @@ mod tests {
         ] {
             assert_eq!(group_of(job), Group::CheckThese);
         }
+    }
+
+    #[test]
+    fn the_size_is_told_only_when_every_new_file_has_one() {
+        let mut files = Files::default();
+        let ids = ["1.mkv", "2.mkv"].map(|name| read_file(&mut files, name));
+        let size_of = |files: &Files| {
+            let placed: Vec<Placed<'_>> = files.iter().map(place).collect();
+            estimated_size(&placed)
+        };
+        let known = |file: &mut FileEntry, bytes| {
+            let Probe::Ready(session) = &mut file.probe else {
+                unreachable!()
+            };
+            session.edit(|context, _| context.sources[0].container.size_bytes = bytes);
+        };
+
+        known(files.get_mut(ids[0]).unwrap(), Some(1 << 30));
+        known(files.get_mut(ids[1]).unwrap(), None);
+        assert_eq!(size_of(&files), None);
+
+        known(files.get_mut(ids[1]).unwrap(), Some(1 << 30));
+        assert_eq!(size_of(&files).as_deref(), Some("≈ 2.0 GiB"));
     }
 
     #[test]

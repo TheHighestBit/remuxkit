@@ -456,7 +456,8 @@ pub fn bar_share(steps: &JobSteps) -> f32 {
     }
 }
 
-fn plural(n: usize, noun: &str) -> String {
+/// `1 file`, `2 files`
+pub fn plural(n: usize, noun: &str) -> String {
     match n {
         1 => format!("1 {noun}"),
         n => format!("{n} {noun}s"),
@@ -954,7 +955,7 @@ fn blockers<'a>(reasons: Vec<String>) -> Element<'a, Message> {
 
 /// A dim mono line under the changes: a step of the plan, or what the job
 /// runs on. A line wider than the pane wraps
-fn dim_line<'a>(line: String) -> text::Text<'a, Theme> {
+pub fn dim_line<'a>(line: String) -> text::Text<'a, Theme> {
     mono(line)
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)

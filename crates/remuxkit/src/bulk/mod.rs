@@ -1,4 +1,5 @@
 mod review;
+mod summary;
 
 use iced::widget::{container, row, text};
 use iced::{Center, Fill};
