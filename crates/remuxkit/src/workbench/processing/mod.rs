@@ -1143,6 +1143,15 @@ fn labelled_above<'a>(
         .into()
 }
 
+/// The value every item has, when they all have the same one
+fn alike<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
+/// What a control shows for tracks that do not have the same value
+const MIXED: &str = "mixed";
+
 /// The dim name of what a control sets
 fn control_name<'a>(name: &'static str) -> text::Text<'a, Theme> {
     text(name)
@@ -1383,7 +1392,8 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         Offer::AudioEncode { .. } => {
             let track = track?;
             let source = sources.get(track.source)?.audio(track.id)?;
-            encode::view(track, source, intents, focus)
+            let encode = intents.and_then(Intents::audio_encode);
+            encode::view(track, &[(source, encode)], focus)
         }
         Offer::VideoEncode { .. } => {
             let track = track?;

@@ -5,6 +5,7 @@ use remuxkit_core::spec::{
     kbps_label,
 };
 
+use super::{MIXED, alike};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets;
@@ -37,7 +38,10 @@ pub(in crate::workbench) fn audio_edited(
         _ => AudioIntents::default(),
     };
     audio.encode = match (edit, audio.encode) {
-        (AudioEdit::Encode(on), _) => on.then(|| starting_encode(source)),
+        (AudioEdit::Encode(false), _) => None,
+        // one of many tracks that are switched on together may be on
+        (AudioEdit::Encode(true), Some(encode)) => Some(encode),
+        (AudioEdit::Encode(true), None) => Some(starting_encode(source)),
         (_, None) => None,
         (AudioEdit::Codec(codec), Some(encode)) => Some(match_encode_to_pickers(
             AudioEncode { codec, ..encode },
@@ -184,22 +188,43 @@ impl std::fmt::Display for Channels {
     }
 }
 
-/// What the track is, and what it becomes while the section is on:
-/// `TrueHD 7.1 → AC-3 5.1`
-fn summary(source: &AudioTrack, encode: Option<AudioEncode>) -> String {
-    let was = match layout(source) {
+/// A track as probed, and its encode while the section is on for it
+pub(super) type Encoded<'a> = (&'a AudioTrack, Option<AudioEncode>);
+
+/// What the tracks are, and what they become while the section is on:
+/// `TrueHD 7.1 → AC-3 5.1`. A side they do not share reads as mixed
+fn summary(tracks: &[Encoded<'_>]) -> String {
+    let was = |source: &AudioTrack| match layout(source) {
         Some(named) => format!("{} {}", audio_format(source), short_layout(&named)),
         None => audio_format(source).to_owned(),
     };
+    let becomes =
+        |source: &AudioTrack, encode: AudioEncode| match encode.encoded_channels(source.channels) {
+            Some(channels) => format!("{} {}", encode.codec, channels_label(channels)),
+            None => encode.codec.to_string(),
+        };
+    let shown = |words: Option<String>| words.unwrap_or_else(|| MIXED.to_owned());
 
-    let Some(encode) = encode else {
+    let was = shown(alike(tracks.iter().map(|(source, _)| was(source))));
+    if tracks.iter().all(|(_, encode)| encode.is_none()) {
         return was;
-    };
-
-    match encode.encoded_channels(source.channels) {
-        Some(channels) => format!("{was} → {} {}", encode.codec, channels_label(channels)),
-        None => format!("{was} → {}", encode.codec),
     }
+    let becomes = tracks
+        .iter()
+        .map(|(source, encode)| encode.map(|encode| becomes(source, encode)));
+
+    format!("{was} → {}", shown(alike(becomes).flatten()))
+}
+
+/// The entries of `offered`, a list for each track, that every list has
+fn offered_to_all<T: PartialEq>(offered: impl IntoIterator<Item = Vec<T>>) -> Vec<T> {
+    let mut lists = offered.into_iter();
+    let mut entries = lists.next().unwrap_or_default();
+    for list in lists {
+        entries.retain(|entry| list.contains(entry));
+    }
+
+    entries
 }
 
 const SWITCH: Id = Id::new("processing.audio_encode");
@@ -224,16 +249,23 @@ fn add_encoded_copy<'a>(focus: &Focus, track: TrackRef) -> Element<'a, Message> 
 /// mix down has no channels picker.
 ///
 /// A derived track is made of its encode alone. Its section has no switch
-/// and no `copy-plus`
+/// and no `copy-plus`.
+///
+/// `tracks` are those that the section edits: `track` alone, or one of each
+/// of many files. The switch is on while it is on for every one of them.
+/// The pickers offer what each of them can take, and a value that they do
+/// not share reads as mixed
 pub(super) fn view<'a>(
     track: TrackRef,
-    source: &AudioTrack,
-    intents: Option<&Intents>,
+    tracks: &[Encoded<'_>],
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let set = intents.and_then(Intents::audio_encode);
+    let encodes: Option<Vec<(&AudioTrack, AudioEncode)>> = (tracks.iter())
+        .map(|(source, encode)| Some((*source, (*encode)?)))
+        .collect();
+    let encodes = encodes.filter(|encodes| !encodes.is_empty());
     let edit = move |edit| Message::AudioEdit(track, edit);
-    let summary = summary(source, set);
+    let summary = summary(tracks);
     let header = if track.is_derived() {
         super::switchless_header("Encode", summary)
     } else {
@@ -241,13 +273,13 @@ pub(super) fn view<'a>(
             focus,
             SWITCH,
             "Encode",
-            set.is_some(),
+            encodes.is_some(),
             move |on| edit(AudioEdit::Encode(on)),
             summary,
             Some(add_encoded_copy(focus, track)),
         )
     };
-    let Some(encode) = set else {
+    let Some(encodes) = encodes else {
         return super::section(header, false);
     };
 
@@ -255,44 +287,55 @@ pub(super) fn view<'a>(
         focus,
         CODEC,
         AudioCodec::ALL.to_vec(),
-        Some(encode.codec),
+        alike(encodes.iter().map(|(_, encode)| encode.codec)),
         move |codec| edit(AudioEdit::Codec(codec)),
-    );
+    )
+    .placeholder(MIXED);
     let mut body = column![header, super::labelled("Codec", None, codec)].spacing(8);
 
     // a rate set outside the picker is listed too, so the picker shows it
-    let mut rates = rate_presets(encode, source);
-    rates.extend(encode.bitrate_kbps.filter(|kbps| !rates.contains(kbps)));
+    let rates = encodes
+        .iter()
+        .map(|(source, encode)| rate_presets(*encode, source));
+    let mut rates = offered_to_all(rates);
+    let rate = alike(encodes.iter().map(|(_, encode)| encode.bitrate_kbps)).flatten();
+    rates.extend(rate.filter(|kbps| !rates.contains(kbps)));
     rates.sort_unstable();
     if !rates.is_empty() {
         let rate = super::picker(
             focus,
             BITRATE,
             rates.into_iter().map(Kbps).collect::<Vec<_>>(),
-            encode.bitrate_kbps.map(Kbps),
+            rate.map(Kbps),
             move |Kbps(kbps)| edit(AudioEdit::Bitrate(kbps)),
-        );
+        )
+        .placeholder(MIXED);
         body = body.push(super::labelled("Bitrate", None, rate));
     }
 
-    let entry = |downmix| Channels {
+    let entry = |(source, encode): (&AudioTrack, AudioEncode), downmix| Channels {
         downmix,
         encoded: AudioEncode { downmix, ..encode }.encoded_channels(source.channels),
     };
-    let layout = source.channel_layout.as_deref();
-    let entries: Vec<Channels> = downmixes(encode.codec, source.channels, layout)
-        .into_iter()
-        .map(entry)
-        .collect();
+    let entries = encodes.iter().map(|&(source, encode)| {
+        let layout = source.channel_layout.as_deref();
+        let downmixes = downmixes(encode.codec, source.channels, layout).into_iter();
+        downmixes
+            .map(|downmix| entry((source, encode), downmix))
+            .collect()
+    });
+    let entries: Vec<Channels> = offered_to_all(entries);
     if entries.len() > 1 {
-        let chosen = Some(entry(encode.downmix)).filter(|chosen| entries.contains(chosen));
+        let chosen = alike(encodes.iter().map(|&of| entry(of, of.1.downmix)))
+            .filter(|chosen| entries.contains(chosen));
         let mix = super::picker(
             focus,
             CHANNELS,
             entries,
             chosen,
             move |channels: Channels| edit(AudioEdit::Downmix(channels.downmix)),
-        );
+        )
+        .placeholder(MIXED);
         let hint = Some("Mixes down to fewer channels");
         body = body.push(super::labelled("Channels", hint, mix));
     }
@@ -306,6 +349,10 @@ mod tests {
     use remuxkit_core::testing::audio;
 
     use super::*;
+
+    fn summary(source: &AudioTrack, encode: Option<AudioEncode>) -> String {
+        super::summary(&[(source, encode)])
+    }
 
     /// A probed track of `codec` with `channels` channels in `layout`
     fn source(codec: &str, channels: u32, layout: &str) -> AudioTrack {
@@ -500,5 +547,38 @@ mod tests {
         let mut uncounted = source("truehd", 8, "7.1");
         (uncounted.channels, uncounted.channel_layout) = (None, None);
         assert_eq!(summary(&uncounted, Some(flac)), "TrueHD → FLAC");
+    }
+
+    #[test]
+    fn the_summary_of_many_tracks_tells_where_they_differ() {
+        let truehd = source("truehd", 8, "7.1");
+        let ac3 = Some(encode(AudioCodec::Ac3, Some(640), None));
+        let flac = Some(encode(AudioCodec::Flac, None, None));
+        let of = |encodes: [Option<AudioEncode>; 2]| {
+            super::summary(&encodes.map(|encode| (&truehd, encode)))
+        };
+        assert_eq!(of([None, None]), "TrueHD 7.1");
+        assert_eq!(of([ac3, ac3]), "TrueHD 7.1 → AC-3 5.1");
+        assert_eq!(of([ac3, flac]), "TrueHD 7.1 → mixed");
+        assert_eq!(of([ac3, None]), "TrueHD 7.1 → mixed");
+    }
+
+    #[test]
+    fn the_switch_keeps_the_encode_of_a_track_that_has_one() {
+        let truehd = source("truehd", 8, "7.1");
+        let on = audio_edited(None, &truehd, AudioEdit::Encode(true));
+        let opus = audio_edited(Some(&on), &truehd, AudioEdit::Codec(AudioCodec::Opus));
+        let again = audio_edited(Some(&opus), &truehd, AudioEdit::Encode(true));
+        assert_eq!(again, opus);
+    }
+
+    #[test]
+    fn many_tracks_are_offered_what_each_of_them_takes() {
+        assert_eq!(
+            offered_to_all([vec![448, 640], vec![640, 768, 1024], vec![640]]),
+            [640]
+        );
+        assert!(offered_to_all([vec![448, 640], Vec::new()]).is_empty());
+        assert!(offered_to_all(Vec::<Vec<u32>>::new()).is_empty());
     }
 }

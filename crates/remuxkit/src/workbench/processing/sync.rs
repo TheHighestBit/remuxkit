@@ -3,7 +3,7 @@ use iced::{Center, Fill};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{Rational, TrackSync};
 
-use super::Scope;
+use super::{Scope, alike};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::workbench::Message;
@@ -115,12 +115,6 @@ impl Shared {
             None => "mixed".to_owned(),
         }
     }
-}
-
-/// The value every item has, when they all have the same one
-fn alike<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
-    let first = values.next()?;
-    values.all(|v| v == first).then_some(first)
 }
 
 /// A common drift: a subtitle timed for one frame rate, on a video of
