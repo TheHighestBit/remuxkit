@@ -21,6 +21,7 @@ use super::dialogs::{
 };
 use super::rail::ADD_FILES;
 use super::{App, JobUpdate, Message, Page, Shown};
+use crate::bulk;
 use crate::covers;
 use crate::files::{
     self, EditableSession, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run,
@@ -602,7 +603,9 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Remux) => {
-                if let Some(id) = self.shown.file() {
+                if let Some(id) = self.shown.file()
+                    && self.clash_in_queue(id).is_none()
+                {
                     self.enqueue(id);
                 }
 
@@ -941,6 +944,15 @@ impl App {
 
         refresh_plan(file);
         self.pump()
+    }
+
+    /// Why the job of the file cannot join those that wait or run. The two
+    /// would write the same file, or one would write over a file that the
+    /// other reads
+    pub(super) fn clash_in_queue(&self, id: FileId) -> Option<String> {
+        let file = self.files.get(id).filter(|file| !file.held_by_job())?;
+
+        bulk::clashes_in_queue(&[file.id], &self.files).remove(&id)
     }
 
     /// Puts the job of the file at the end of the queue, if the file is

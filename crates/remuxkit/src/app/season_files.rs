@@ -134,6 +134,28 @@ fn a_retry_writes_over_no_output_of_a_job_that_waits() {
     let (group, reasons) = placed(&app, ids[0]);
     assert_eq!(group, Group::CannotRun);
     assert!(reasons[0].starts_with("1.mkv writes the same file"));
+
+    // nor does it from the view of the file alone, where the pane says so
+    app.files.get_mut(ids[0]).unwrap().job = Some(failed_job());
+    let _ = app.update(Message::Select(ids[0]));
+    let clash = app.clash_in_queue(ids[0]);
+    assert!(clash.is_some_and(|why| why.starts_with("1.mkv writes the same file")));
+    let _ = app.update(Message::Jobs(jobs::Message::Remux));
+    assert_eq!(app.queue, &ids[1..]);
+    assert_eq!(app.clash_in_queue(ids[1]), None, "its job waits already");
+}
+
+#[test]
+fn one_of_the_failed_jobs_that_write_the_same_file_runs_again() {
+    let (mut app, ids) = files(4);
+    for (id, output) in ids.iter().zip(["same", "same", "same", "other"]) {
+        alone(&mut app, *id, |edits| {
+            edits.spec.destination = Destination::new_file(format!("m/{output}.mkv"));
+        });
+        app.files.get_mut(*id).unwrap().job = Some(failed_job());
+    }
+    send(&mut app, bulk::Message::Retry(ids.clone()));
+    assert_eq!(app.queue, [ids[0], ids[3]]);
 }
 
 fn to_folder(folder: &str) -> FileEdit {

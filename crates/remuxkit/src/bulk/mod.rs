@@ -60,7 +60,7 @@ pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};
 #[cfg(test)]
 pub use review::{Group, place_all};
-pub use review::{changing, clashes_with_jobs, view as review};
+pub use review::{changing, clashes_in_queue, view as review};
 pub use table::reached;
 pub use undo::{Before, TypedIn};
 pub use video::share_line;

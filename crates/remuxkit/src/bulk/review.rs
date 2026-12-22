@@ -255,19 +255,31 @@ fn job_of(file: &FileEntry) -> Option<Job<'_>> {
     }
 }
 
-/// Whether the job of `file` would write over a file of a job of `rail` that
-/// waits or runs, or that one over a file of its own
-pub fn clashes_with_jobs(file: &FileEntry, rail: &Files) -> bool {
-    let held = rail.iter().filter(|other| other.held_by_job());
-    let held = held.filter(|other| other.id != file.id);
-    let Some(job) = job_of(file) else {
-        return false;
-    };
-    let jobs: Vec<Job<'_>> = iter::once(job).chain(held.filter_map(job_of)).collect();
+/// Why the jobs of `files`, which are to be queued in this order, cannot run:
+/// one would write over a file of a job that waits or runs, or of one before
+/// it here, or that one over a file of its own. A file that can run is not
+/// in it
+pub fn clashes_in_queue(files: &[FileId], rail: &Files) -> HashMap<FileId, String> {
+    let held = rail.iter().filter(|file| file.held_by_job());
+    let held = held.filter(|file| !files.contains(&file.id));
+    let next = files.iter().filter_map(|file| rail.get(*file));
+    let jobs: Vec<(&FileEntry, Job<'_>)> = (held.chain(next))
+        .filter_map(|file| Some((file, job_of(file)?)))
+        .collect();
+    let compared: Vec<Job<'_>> = jobs.iter().map(|(_, job)| *job).collect();
 
-    clashes(&jobs)
-        .iter()
-        .any(|clash| clash.writer == 0 || clash.other == 0)
+    let mut reasons = HashMap::new();
+    for clash in clashes(&compared) {
+        let later = clash.writer.max(clash.other);
+        let earlier = clash.writer.min(clash.other);
+        let file = jobs[later].0.id;
+        if files.contains(&file) {
+            let reason = clash_reason(&clash, later, &[jobs[earlier].0.name()]);
+            reasons.entry(file).or_insert(reason);
+        }
+    }
+
+    reasons
 }
 
 /// Puts each of `selected`, files of `rail`, in its group. Files that would

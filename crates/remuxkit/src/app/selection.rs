@@ -293,9 +293,7 @@ impl App {
                 Task::none()
             }
             bulk::Message::Retry(files) => {
-                for file in files {
-                    self.retry(file);
-                }
+                self.retry(files);
                 self.pump()
             }
             bulk::Message::EditAgain(files) => {
@@ -360,22 +358,20 @@ impl App {
         }
     }
 
-    /// Queues the failed job of `file` again as it was. One that would now
-    /// write over a file of another job goes back to the edits instead, and
-    /// the review then says why it cannot run
-    fn retry(&mut self, file: FileId) {
-        let Some(entry) = self.files.get_mut(file) else {
-            return;
-        };
-        if !entry.can_retry() {
-            return;
-        }
-        entry.bring_back_lost_edits();
-
-        let entry = self.files.get(file);
-        match entry.is_some_and(|entry| bulk::clashes_with_jobs(entry, &self.files)) {
-            true => self.close_report(file),
-            false => self.enqueue(file),
+    /// Queues the failed jobs of `files` again as they were. One that would
+    /// now write over a file of another job goes back to the edits instead,
+    /// and the review then says why it cannot run
+    fn retry(&mut self, mut files: Vec<FileId>) {
+        files.retain(|file| {
+            let file = self.files.get_mut(*file).filter(|file| file.can_retry());
+            file.map(FileEntry::bring_back_lost_edits).is_some()
+        });
+        let clashes = bulk::clashes_in_queue(&files, &self.files);
+        for file in files {
+            match clashes.contains_key(&file) {
+                true => self.close_report(file),
+                false => self.enqueue(file),
+            }
         }
     }
 

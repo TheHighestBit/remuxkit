@@ -578,7 +578,10 @@ impl App {
                     })
                     .map(Message::Bulk)
             }
-            _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
+            _ => {
+                let clash = file.and_then(|file| self.clash_in_queue(file.id));
+                jobs::view(file, clash, &self.theme, &self.focus).map(Message::Jobs)
+            }
         };
 
         container(content)

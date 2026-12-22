@@ -96,9 +96,11 @@ pub enum Message {
     Scroll(f32),
 }
 
-/// The right most pane
+/// The right most pane. `clash` says why the job of `file` cannot join those
+/// that wait or run
 pub fn view<'a>(
     file: Option<&'a FileEntry>,
+    clash: Option<String>,
     palette: &Theme,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -115,6 +117,8 @@ pub fn view<'a>(
     };
     let (edits, plan) = (session.edits(), session.plan());
     let waiting = file.waits();
+    // what keeps the job from running, beside the plan's errors
+    let refusals: Vec<String> = file.line_refusals().into_iter().chain(clash).collect();
 
     match &file.job {
         Some(JobState::Running {
@@ -146,20 +150,22 @@ pub fn view<'a>(
         Some(JobState::Queued(tools)) => queued(&edits.spec, plan, tools, focus),
         Some(JobState::Done { run, report, took }) => {
             let result = Ok(report.as_ref());
-            finished(session, run, result, *took, waiting, palette, focus)
+            let stands = (waiting, refusals);
+            finished(session, run, result, *took, stands, palette, focus)
         }
         Some(JobState::Failed {
             run, error, took, ..
         }) => {
             let result = Err(error.as_ref());
-            finished(session, run, result, *took, waiting, palette, focus)
+            let stands = (waiting, refusals);
+            finished(session, run, result, *took, stands, palette, focus)
         }
         None => preview(
             &edits.spec,
             plan,
             edits.spec.in_place_possible(session.context()),
             waiting,
-            file.line_refusals(),
+            refusals,
             focus,
         ),
     }
@@ -188,15 +194,14 @@ fn probing<'a>(busy: bool) -> Element<'a, Message> {
 }
 
 /// The pane of a file without a job: the output, the changes, the plan and
-/// Apply. Apply waits while `waiting` holds. `line_refusals` are the lines
-/// of parameters their encoders refused. They keep the job from running as
-/// the plan's errors do
+/// Apply. Apply waits while `waiting` holds. `refusals` keep the job from
+/// running as the plan's errors do
 fn preview<'a>(
     spec: &'a RemuxSpec,
     plan: &'a Plan,
     can_in_place: bool,
     waiting: bool,
-    line_refusals: Vec<String>,
+    refusals: Vec<String>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let mut pane = column![
@@ -206,9 +211,9 @@ fn preview<'a>(
     ]
     .spacing(18);
 
-    let ready = plan.errors.is_empty() && line_refusals.is_empty() && !waiting;
+    let ready = plan.errors.is_empty() && refusals.is_empty() && !waiting;
     let blocked_by: Vec<String> = (plan.errors.iter().map(SpecError::to_string))
-        .chain(line_refusals)
+        .chain(refusals)
         .collect();
     if !blocked_by.is_empty() {
         pane = pane.push(blockers(blocked_by));
@@ -286,13 +291,14 @@ fn queued_on(spec: &RemuxSpec, tools: &Tools) -> Vec<String> {
 }
 
 /// The last run's report, until the first edit or its `×`. `session` is the
-/// file's, as it is now. Retry waits while `waiting` holds
+/// file's, as it is now. Retry waits while `waiting` holds, and while there
+/// are `refusals`
 fn finished<'a>(
     session: &'a Session,
     run: &'a Run,
     result: Result<&'a JobReport, &'a Error>,
     took: Duration,
-    waiting: bool,
+    (waiting, refusals): (bool, Vec<String>),
     palette: &Theme,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -401,7 +407,7 @@ fn finished<'a>(
         .style(theme::button::secondary);
     let mut actions = row![focus.control(Area::Right, OPEN_FOLDER, open_folder)].spacing(6);
     if retry {
-        let ready = plan.errors.is_empty() && !waiting;
+        let ready = plan.errors.is_empty() && refusals.is_empty() && !waiting;
         let retry = widgets::action("Retry")
             .on_press_maybe(ready.then_some(Message::Remux))
             .style(theme::button::secondary);
@@ -417,8 +423,9 @@ fn finished<'a>(
     .spacing(18);
     // a refused job's error already names its blockers
     let refused = matches!(result, Err(Error::InvalidSpec { .. }));
-    if retry && !refused && !plan.errors.is_empty() {
-        let reasons = plan.errors.iter().map(SpecError::to_string).collect();
+    let errors = plan.errors.iter().filter(|_| !refused);
+    let reasons: Vec<String> = (errors.map(SpecError::to_string)).chain(refusals).collect();
+    if retry && !reasons.is_empty() {
         pane = pane.push(blockers(reasons));
     }
 
