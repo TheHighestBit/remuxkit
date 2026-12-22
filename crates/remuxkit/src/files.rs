@@ -762,6 +762,9 @@ pub struct Edits {
     /// saved as, by encoder. A line whose parameters several sets hold is
     /// that one
     pub last_sets: Vec<LastSet>,
+    /// The covers of the input that an attached picture took the place of.
+    /// They come back once it is detached
+    pub replaced_covers: Vec<u64>,
     /// The user asked among other files for this one to be remuxed even
     /// when nothing in it changes. Only the container then does, so it has
     /// no effect while the output's is the input's
@@ -798,6 +801,7 @@ impl Edits {
             typed_lines: Vec::new(),
             kept_settings: Vec::new(),
             last_sets: Vec::new(),
+            replaced_covers: Vec::new(),
             remux_unchanged: false,
             asked: None,
             questions: Vec::new(),

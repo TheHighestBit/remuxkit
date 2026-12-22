@@ -111,7 +111,12 @@ impl FileEdit {
                 workbench::attach(edits, &context.sources, path.clone());
             }
             FileEdit::Attach(_) => {}
-            FileEdit::Detach(path) => workbench::detach(&mut edits.spec, path),
+            FileEdit::Detach(path) => workbench::detach(
+                &mut edits.spec,
+                &mut edits.replaced_covers,
+                &context.sources,
+                path,
+            ),
             FileEdit::ExtractAttachments(set) => {
                 let to: Option<AttachmentPath> = set.then_some(attachment_path_after_input);
                 workbench::extract_attachments(&mut edits.spec, &context.sources, to);

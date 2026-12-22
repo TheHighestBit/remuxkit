@@ -620,6 +620,7 @@ fn apply(
         order,
         typed_lines,
         last_sets,
+        replaced_covers,
         ..
     } = edits;
     // the field lost focus
@@ -710,7 +711,7 @@ fn apply(
         }
         Message::KeepAllAttachments => keep_attachments(spec, sources),
         Message::ExcludeAllAttachments => exclude_attachments(spec),
-        Message::RemoveAttachment(path) => detach(spec, &path),
+        Message::RemoveAttachment(path) => detach(spec, replaced_covers, sources, &path),
         Message::Add(_)
         | Message::AddAttachment
         | Message::ImportChapters
@@ -1019,6 +1020,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         order,
         kept_settings,
         asked,
+        replaced_covers,
         ..
     } = edits;
 
@@ -1141,9 +1143,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
             drop_extraction(spec, ExtractRef::Chapters);
         }
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
-        Change::Attach { path, .. } => spec.attachments.retain(
-            |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
-        ),
+        Change::Attach { path, .. } => detach(spec, replaced_covers, sources, path),
     }
 
     keep_unextracted_derived(spec, parked, order, sources);
@@ -1401,30 +1401,64 @@ pub fn offers(info: &MediaInfo, kind: TrackKind) -> bool {
 /// Attach a picked file. If it's an image, it will be attached under its reserved
 /// cover name.
 pub fn attach(edits: &mut Edits, sources: &[MediaInfo], path: PathBuf) {
-    let spec = &mut edits.spec;
+    // the same file twice is one row
+    detach(&mut edits.spec, &mut edits.replaced_covers, sources, &path);
     let name = cover_name(&path).ok();
     if let Some(slot) = name.as_deref().and_then(cover_slot) {
         // new cover overrides any existing attachment with the same slot
-        let fills = |filename: Option<&str>| filename.and_then(cover_slot) == Some(slot);
-        let input = &sources[0].attachments;
-        spec.attachments.retain(|a| match a {
-            AttachmentSelection::Keep(id) => !input
-                .iter()
-                .any(|x| x.id == *id && fills(x.filename.as_deref())),
-            AttachmentSelection::Attach { name: n, .. } => !fills(n.as_deref()),
+        let own = covers_in(sources, slot);
+        let attachments = &mut edits.spec.attachments;
+        let before = attachments.len();
+        attachments.retain(|a| match a {
+            AttachmentSelection::Attach { name, .. } => {
+                name.as_deref().and_then(cover_slot) != Some(slot)
+            }
+            AttachmentSelection::Keep(_) => true,
         });
+        // the covers that the attached one replaced now wait for this one
+        if attachments.len() == before {
+            edits.replaced_covers.retain(|id| !own.contains(id));
+        }
+        let gone = attachments.extract_if(
+            ..,
+            |a| matches!(a, AttachmentSelection::Keep(id) if own.contains(id)),
+        );
+        edits.replaced_covers.extend(gone.filter_map(|a| match a {
+            AttachmentSelection::Keep(id) => Some(id),
+            AttachmentSelection::Attach { .. } => None,
+        }));
     }
-    // the same file twice is one row
-    detach(spec, &path);
-    spec.attachments
+    edits
+        .spec
+        .attachments
         .push(AttachmentSelection::Attach { path, name });
 }
 
-/// Takes the attached file at `path` out of the output
-pub fn detach(spec: &mut RemuxSpec, path: &Path) {
-    spec.attachments.retain(
-        |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
-    );
+/// The input's own covers that fill `slot`
+fn covers_in(sources: &[MediaInfo], slot: &str) -> Vec<u64> {
+    let own = sources.first().into_iter().flat_map(|of| &of.attachments);
+    let covers = own.filter(|of| of.filename.as_deref().and_then(cover_slot) == Some(slot));
+
+    covers.map(|of| of.id).collect()
+}
+
+/// Takes the attached file at `path` out of the output. The input's cover
+/// that it took the place of, one of `replaced`, is kept again
+pub fn detach(spec: &mut RemuxSpec, replaced: &mut Vec<u64>, sources: &[MediaInfo], path: &Path) {
+    let is_it = |a: &mut AttachmentSelection| matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path));
+    let gone: Vec<AttachmentSelection> = spec.attachments.extract_if(.., is_it).collect();
+    for attached in gone {
+        let AttachmentSelection::Attach { name, .. } = attached else {
+            continue;
+        };
+        let Some(slot) = name.as_deref().and_then(cover_slot) else {
+            continue;
+        };
+        let own = covers_in(sources, slot);
+        for id in replaced.extract_if(.., |id| own.contains(id)) {
+            keep_attachment(spec, id);
+        }
+    }
 }
 
 /// Takes the chapters that the chapter file at `path` holds in place of
@@ -2485,10 +2519,24 @@ mod tests {
             Some((font.as_path(), None))
         );
 
-        // its × takes it away; the input's toggles still work, so the old
-        // cover can come back
+        // its × takes it away, and nothing else changes
         b.send(Message::RemoveAttachment(font));
         assert_eq!(b.edits.spec.attached_files().count(), 2);
+        assert_eq!(kept_attachments(&b.edits.spec), [2, 3, 4]);
+
+        // the × of the cover brings the one back whose place it took, the
+        // first of them
+        b.send(Message::RemoveAttachment(jpeg.clone()));
+        assert_eq!(kept_attachments(&b.edits.spec), [1, 2, 3, 4]);
+
+        // one that was excluded before stays so
+        b.send(Message::ToggleAttachment(1));
+        b.attach(jpeg.clone());
+        b.send(Message::RemoveAttachment(jpeg));
+        assert_eq!(kept_attachments(&b.edits.spec), [2, 3, 4]);
+
+        // the input's toggles still work beside an attached cover
+        b.attach(again);
         b.send(Message::ToggleAttachment(1));
         assert_eq!(kept_attachments(&b.edits.spec), [1, 2, 3, 4]);
 

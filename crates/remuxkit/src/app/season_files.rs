@@ -929,7 +929,7 @@ fn an_attached_image_is_the_cover_of_every_file() {
     std::fs::write(&art, png_header(200, 300)).unwrap();
     let (mut app, ids) = with_attachments();
 
-    edit(&mut app, FileEdit::Attach(art));
+    edit(&mut app, FileEdit::Attach(art.clone()));
     let covers = [
         "a.ttf|b.ttf|cover.png",
         "cover.png",
@@ -939,6 +939,11 @@ fn an_attached_image_is_the_cover_of_every_file() {
     ];
     assert_eq!(attachments(&app, &ids), covers);
     undo(&mut app);
+    assert_eq!(attachments(&app, &ids), ATTACHED);
+
+    // detached again, it leaves each file the cover that it came with
+    edit(&mut app, FileEdit::Attach(art.clone()));
+    edit(&mut app, FileEdit::Detach(art));
     assert_eq!(attachments(&app, &ids), ATTACHED);
 }
 
