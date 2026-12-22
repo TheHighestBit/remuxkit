@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +15,7 @@ use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
     Destination, DolbyVision, EncoderParameters, EncoderSettings, ExtractRef, Intents, RemuxSpec,
-    SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder,
+    SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder, wants_webm,
 };
 use remuxkit_core::tools::Tools;
 
@@ -745,7 +746,8 @@ pub struct Edits {
     /// that one
     pub last_sets: Vec<LastSet>,
     /// The user asked among other files for this one to be remuxed even
-    /// when nothing in it changes. Only the container then does
+    /// when nothing in it changes. Only the container then does, so it has
+    /// no effect while the output's is the input's
     pub remux_unchanged: bool,
     /// The Dolby Vision that a bulk edit asked for. An edit of the file's own
     /// Dolby Vision ends it
@@ -932,8 +934,25 @@ impl Edits {
         }
     }
 
+    /// The container of the output while it is not the one of the input
+    pub fn new_container(&self, context: &PlanContext) -> Option<Container> {
+        let input = Container::of_input(&self.spec.input, &context.sources[0]);
+        let output = Container::of(&self.output_path());
+
+        (input != Some(output)).then_some(output)
+    }
+
+    /// Whether the file is remuxed although nothing in it changes
+    pub fn remuxes_unchanged(&self, context: &PlanContext) -> bool {
+        self.remux_unchanged && self.new_container(context).is_some()
+    }
+
     /// Whether the edits change the output container.
     fn touches_container(&self, context: &PlanContext) -> bool {
+        if self.remuxes_unchanged(context) {
+            return true;
+        }
+
         let mut spec = self.spec.clone();
         if !spec.destination.writes_container() {
             spec.destination = self
@@ -981,6 +1000,46 @@ impl Edits {
             }
             _ => {}
         }
+    }
+}
+
+/// A container that a job writes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    Mkv,
+    Webm,
+}
+
+impl Container {
+    /// The container that a job writes at `path`
+    pub fn of(path: &Path) -> Container {
+        match wants_webm(path) {
+            true => Container::Webm,
+            false => Container::Mkv,
+        }
+    }
+
+    /// The container of `input`, read as `info`. `None` for one that no job
+    /// writes, such as MP4
+    fn of_input(input: &Path, info: &MediaInfo) -> Option<Container> {
+        info.container.is_matroska().then(|| Container::of(input))
+    }
+
+    /// The extension of an output in it
+    pub fn extension(self) -> &'static str {
+        match self {
+            Container::Mkv => "mkv",
+            Container::Webm => "webm",
+        }
+    }
+}
+
+impl fmt::Display for Container {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Container::Mkv => "MKV",
+            Container::Webm => "WebM",
+        })
     }
 }
 

@@ -1,10 +1,10 @@
 //! Edits of whole files, not of their tracks
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use remuxkit_core::plan::PlanContext;
 
-use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session, default_output};
+use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session};
 
 /// What an edit sets in every file it reaches
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,17 +15,31 @@ pub enum FileEdit {
     Folder(PathBuf),
     /// Each output goes to the folder of its input
     BesideInput,
+    /// What every file becomes. One that is in another container is remuxed
+    /// to it even when nothing else changes
+    Container(Container),
 }
 
 impl FileEdit {
-    fn make(&self, _context: &PlanContext, edits: &mut Edits) {
+    fn make(&self, context: &PlanContext, edits: &mut Edits) {
         match self {
             FileEdit::Overwrite(set) => edits.spec.overwrite = *set,
-            FileEdit::Folder(folder) => move_output(edits, folder),
+            FileEdit::Folder(folder) => {
+                let output = edits.output_path();
+                write_to(edits, folder.join(output.file_name().unwrap_or_default()));
+            }
             FileEdit::BesideInput => {
-                if let Some(folder) = edits.spec.input.parent().map(Path::to_owned) {
-                    move_output(edits, &folder);
+                let output = edits.output_path();
+                let name = output.file_name().unwrap_or_default();
+                write_to(edits, edits.spec.input.with_file_name(name));
+            }
+            FileEdit::Container(container) => {
+                let output = edits.output_path();
+                // `.mka` and `.mks` name an MKV too
+                if Container::of(&output) != *container {
+                    write_to(edits, output.with_extension(container.extension()));
                 }
+                edits.remux_unchanged = edits.new_container(context).is_some();
             }
         }
     }
@@ -59,17 +73,20 @@ fn takes(file: &FileEntry, edit: &FileEdit) -> bool {
     }
 }
 
-/// Has the output go to `folder` under the name it has. One that was named
-/// as its input takes another name where the input is
-fn move_output(edits: &mut Edits, folder: &Path) {
-    let before = edits.output_path();
-    let moved = folder.join(before.file_name().unwrap_or_default());
-    let path = match moved == edits.spec.input {
-        true => default_output(&edits.spec.input),
-        false => moved,
+/// Has the output go to `path`. One that would take the place of its input
+/// gets another name
+fn write_to(edits: &mut Edits, path: PathBuf) {
+    let input = &edits.spec.input;
+    let path = match path == *input {
+        true => {
+            let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+            let extension = Container::of(&path).extension();
+            input.with_file_name(format!("{stem}.remux.{extension}"))
+        }
+        false => path,
     };
 
-    if path != before {
+    if path != edits.output_path() {
         edits.set_output_path(path);
     }
 }

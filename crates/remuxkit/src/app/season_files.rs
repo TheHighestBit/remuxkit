@@ -1,16 +1,17 @@
 //! Tests of the edits of whole files of a season: their outputs, titles,
 //! chapters and attachments
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use remuxkit_core::spec::{Destination, RemuxSpec};
-use remuxkit_core::testing::{audio, numbered_matroska_info, video};
+use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
+use remuxkit_core::spec::{Destination, Extraction, RemuxSpec};
+use remuxkit_core::testing::{audio, mp4_pass_facts, numbered_matroska_info, video};
 use remuxkit_core::tools::Tools;
 
 use super::seasons::{add_to_selection, press, season, send, session, will_change};
 use super::{App, Message};
 use crate::bulk::{self, FileEdit, Group, RowEdit};
-use crate::files::{Edits, FileId, JobState, Probe};
+use crate::files::{Container, Edits, FileId, JobState, Probe};
 
 /// `count` files with a video and an audio track each, all selected
 fn files(count: usize) -> (App, Vec<FileId>) {
@@ -188,4 +189,130 @@ fn files_of_one_name_from_two_folders_cannot_go_to_one_folder() {
     assert_eq!(placed(&app, same_name).0, Group::CannotRun);
     edit(&mut app, FileEdit::BesideInput);
     assert_eq!(will_change(&app).len(), 3);
+}
+
+const TO_WEBM: FileEdit = FileEdit::Container(Container::Webm);
+const TO_MKV: FileEdit = FileEdit::Container(Container::Mkv);
+
+fn common_mut(track: &mut Track) -> &mut TrackCommon {
+    match track {
+        Track::Video(video) => &mut video.common,
+        Track::Audio(audio) => &mut audio.common,
+        _ => unreachable!("a picture or a sound"),
+    }
+}
+
+fn coded(mut track: Track, codec_id: &str) -> Track {
+    common_mut(&mut track).codec_id = Some(codec_id.to_owned());
+
+    track
+}
+
+/// The tracks of a file that a WebM can hold
+fn vp9_and_opus() -> Vec<Track> {
+    vec![coded(video(0), "V_VP9"), coded(audio(1), "A_OPUS")]
+}
+
+/// Has `file` be the one at `path`, read as `probe`
+fn reread(app: &mut App, file: FileId, path: &str, probe: MediaInfo) {
+    app.files.get_mut(file).unwrap().probe = Probe::ready(probe, Path::new(path));
+}
+
+fn mp4(tracks: Vec<Track>) -> MediaInfo {
+    let mut probe = numbered_matroska_info(tracks);
+    probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    for track in &mut probe.tracks {
+        common_mut(track).mp4 = Some(mp4_pass_facts());
+    }
+
+    probe
+}
+
+/// Three files that a WebM can hold: an MKV, an MP4 and a WebM
+fn of_three_containers() -> (App, Vec<FileId>) {
+    let (mut app, ids) = season(&vec![vp9_and_opus(); 3]);
+    reread(&mut app, ids[1], "m/1.mp4", mp4(vp9_and_opus()));
+    let webm = numbered_matroska_info(vp9_and_opus());
+    reread(&mut app, ids[2], "m/2.webm", webm);
+
+    (app, ids)
+}
+
+#[test]
+fn every_file_in_another_container_is_remuxed_to_the_chosen_one() {
+    let (mut app, ids) = of_three_containers();
+    assert_eq!(will_change(&app), []);
+
+    edit(&mut app, TO_WEBM);
+    let webm = ["m/0.remux.webm", "m/1.remux.webm", "m/2.remux.webm"];
+    assert_eq!(outputs(&app, &ids), webm);
+    assert_eq!(will_change(&app), ids[..2], "the third is a WebM already");
+    edit(&mut app, TO_WEBM);
+    undo(&mut app);
+    assert_eq!(will_change(&app), []);
+    let mkv = ["m/0.remux.mkv", "m/1.remux.mkv", "m/2.remux.mkv"];
+    assert_eq!(outputs(&app, &ids), mkv);
+
+    edit(&mut app, TO_WEBM);
+    edit(&mut app, TO_MKV);
+    assert_eq!(outputs(&app, &ids), mkv);
+    assert_eq!(will_change(&app), ids[1..], "the first is an MKV already");
+}
+
+#[test]
+fn the_container_changes_in_no_file_that_a_job_holds() {
+    let (mut app, ids) = season(&vec![vp9_and_opus(); 3]);
+    hold(&mut app, ids[1]);
+    alone(&mut app, ids[2], |edits| {
+        edits.set_output_path("other/2.webm".into());
+    });
+
+    edit(&mut app, TO_WEBM);
+    let expected = ["m/0.remux.webm", "m/1.remux.mkv", "other/2.webm"];
+    assert_eq!(outputs(&app, &ids), expected);
+    undo(&mut app);
+    let before = ["m/0.remux.mkv", "m/1.remux.mkv", "other/2.webm"];
+    assert_eq!(outputs(&app, &ids), before);
+}
+
+#[test]
+fn a_file_with_a_track_that_no_webm_holds_cannot_run_and_says_so() {
+    let ac3 = || vec![coded(video(0), "V_VP9"), coded(audio(1), "A_AC3")];
+    let (mut app, ids) = season(&[vp9_and_opus(), ac3()]);
+    edit(&mut app, TO_WEBM);
+
+    assert_eq!(will_change(&app), ids[..1]);
+    let (group, reasons) = placed(&app, ids[1]);
+    assert_eq!(group, Group::CannotRun);
+    let own = session(&app, ids[1]).plan().errors[0].to_string();
+    assert_eq!(reasons, [own]);
+    assert!(reasons[0].contains("WebM"), "{reasons:?}");
+}
+
+#[test]
+fn a_file_that_also_extracts_is_still_remuxed_to_the_chosen_container() {
+    let (mut app, ids) = of_three_containers();
+    edit(&mut app, TO_WEBM);
+    for id in &ids {
+        alone(&mut app, *id, |edits| {
+            let to = edits.spec.input.with_extension("ivf");
+            let track = remuxkit_core::spec::TrackRef::input(0);
+            edits.spec.extracts.push(Extraction::track(track, to));
+        });
+    }
+
+    let destination = |app: &App, at: usize| session(app, ids[at]).edits().spec.destination.clone();
+    assert_eq!(
+        destination(&app, 0),
+        Destination::new_file("m/0.remux.webm")
+    );
+    assert_eq!(
+        destination(&app, 1),
+        Destination::new_file("m/1.remux.webm")
+    );
+    assert_eq!(destination(&app, 2), Destination::Untouched);
+
+    // left out of the remux, a file still extracts
+    send(&mut app, bulk::Message::RemuxUnchanged(vec![ids[0]], false));
+    assert_eq!(destination(&app, 0), Destination::Untouched);
 }

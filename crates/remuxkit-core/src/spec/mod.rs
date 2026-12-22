@@ -890,7 +890,7 @@ pub(crate) fn path_key(path: &Path) -> OsString {
 }
 
 /// Whether `output` asks for a WebM file, seen through the staging path
-pub(crate) fn wants_webm(output: &Path) -> bool {
+pub fn wants_webm(output: &Path) -> bool {
     let name = output.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = name.strip_suffix(STAGING_SUFFIX).unwrap_or(&name);
 

@@ -4,6 +4,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, scrollable, space, text};
 use iced::{Center, Fill};
 use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, clashes};
+use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::TrackKind;
@@ -12,7 +13,9 @@ use remuxkit_core::spec::{Destination, TrackSelection};
 
 use super::summary::summary;
 use super::{Message, output, outputs, questions};
-use crate::files::{FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe};
+use crate::files::{
+    Container, FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe,
+};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
 use crate::theme::{self, Element};
@@ -87,19 +90,29 @@ impl Group {
                 edit_again,
             ],
             Group::CheckThese | Group::Done => vec![edit_again],
-            Group::NothingToDo => vec![Action {
-                words: |count| format!("Remux {count} to MKV"),
-                glyph: theme::icon::PLUS,
-                hint: "Remux to MKV",
-                message: |files| Message::RemuxUnchanged(files, true),
-                takes: is_not_mkv,
-            }],
+            Group::NothingToDo => {
+                let to_mkv = Action {
+                    words: |count| format!("Remux {count} to MKV"),
+                    glyph: theme::icon::PLUS,
+                    hint: "Remux to MKV",
+                    message: |files| Message::RemuxUnchanged(files, true),
+                    takes: |file| new_container(file) == Some(Container::Mkv),
+                };
+                let to_webm = Action {
+                    words: |count| format!("Remux {count} to WebM"),
+                    hint: "Remux to WebM",
+                    takes: |file| new_container(file) == Some(Container::Webm),
+                    ..to_mkv
+                };
+
+                vec![to_mkv, to_webm]
+            }
             Group::WillChange => vec![Action {
                 words: |count| format!("Leave out {}", plural(count, "plain remux")),
                 glyph: theme::icon::CLOSE,
                 hint: "Leave as it is",
                 message: |files| Message::RemuxUnchanged(files, false),
-                takes: |file| matches!(&file.probe, Probe::Ready(session) if unchanged(session)),
+                takes: |file| matches!(&file.probe, Probe::Ready(session) if only_remuxed(session)),
             }],
             _ => Vec::new(),
         }
@@ -148,7 +161,7 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         (None, Probe::Ready(session)) => match file.standing() {
             Standing::Waiting => (Group::Waiting, Vec::new()),
             _ if !session.edits().questions.is_empty() => (Group::NeedsDecision, Vec::new()),
-            _ if unchanged(session) && !session.edits().remux_unchanged => {
+            _ if unchanged(session) && !session.edits().remuxes_unchanged(session.context()) => {
                 (Group::NothingToDo, unmet(session))
             }
             _ if loses_all_video(session) => {
@@ -211,11 +224,20 @@ fn unchanged(session: &Session) -> bool {
     session.plan().changes.is_empty()
 }
 
-/// Whether a remux alone makes the file an MKV
-fn is_not_mkv(file: &FileEntry) -> bool {
+/// Whether the file is written anew for its container alone. What the job
+/// extracts changes nothing in it
+fn only_remuxed(session: &Session) -> bool {
+    let mut changes = session.plan().changes.iter();
+
+    session.edits().remuxes_unchanged(session.context()) && !changes.any(Change::touches_container)
+}
+
+/// The container that a remux alone makes of the file. `None` when it is in
+/// that one already
+fn new_container(file: &FileEntry) -> Option<Container> {
     match &file.probe {
-        Probe::Ready(session) => !session.context().sources[0].container.is_matroska(),
-        _ => false,
+        Probe::Ready(session) => session.edits().new_container(session.context()),
+        _ => None,
     }
 }
 
@@ -443,21 +465,29 @@ fn estimated_size(files: &[Placed<'_>]) -> Option<String> {
 /// What a line says under the file's name: what its job does, or why there
 /// is nothing to do
 fn job_line(placed: &Placed<'_>) -> Option<String> {
-    let changes = match (placed.group, &placed.file.probe) {
+    let session = match (placed.group, &placed.file.probe) {
         (Group::NothingToDo, Probe::Ready(session)) => {
             let why = met_already(session);
             return (!why.is_empty()).then(|| why.join(" · "));
         }
-        (Group::WillChange | Group::Queued | Group::Waiting, Probe::Ready(session)) => {
-            &session.plan().changes
-        }
+        (Group::WillChange | Group::Queued | Group::Waiting, Probe::Ready(session)) => session,
         _ => return None,
     };
 
-    match changes.is_empty() {
-        false => Some(summary(changes)),
-        true => is_not_mkv(placed.file).then(|| "remuxed to MKV".to_owned()),
-    }
+    let changes = &session.plan().changes;
+    let changes = (!changes.is_empty()).then(|| summary(changes));
+    let is_new_file = matches!(
+        session.edits().spec.destination,
+        Destination::NewFile { .. }
+    );
+    // an output is an MKV unless it was asked to be a WebM
+    let container = new_container(placed.file).filter(|container| {
+        is_new_file && (*container == Container::Webm || only_remuxed(session))
+    });
+    let container = container.map(|container| format!("remuxed to {container}"));
+    let told: Vec<String> = changes.into_iter().chain(container).collect();
+
+    (!told.is_empty()).then(|| told.join(" · "))
 }
 
 /// `line` so that it breaks between its parts, and not within `P7 → P8.1`
@@ -626,12 +656,12 @@ mod tests {
         let mut files = Files::default();
         let id = read_file(&mut files, "in.mkv");
         let file = files.get_mut(id).unwrap();
-        assert!(!is_not_mkv(file), "it is an MKV already");
+        assert_eq!(new_container(file), None, "it is an MKV already");
 
         let mut mp4 = numbered_matroska_info(vec![audio(0)]);
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         file.probe = Probe::ready(mp4, Path::new("m/in.mp4"));
-        assert!(is_not_mkv(file));
+        assert_eq!(new_container(file), Some(Container::Mkv));
         assert_eq!(place(file).group, Group::NothingToDo);
 
         edit(file, |edits| edits.remux_unchanged = true);
@@ -645,6 +675,25 @@ mod tests {
             .as_deref(),
             Some("remuxed to MKV")
         );
+    }
+
+    #[test]
+    fn a_file_that_becomes_a_webm_says_so_beside_its_other_changes() {
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        let line = |file: &FileEntry| {
+            let (group, reasons) = (Group::WillChange, Vec::new());
+            job_line(&Placed {
+                file,
+                group,
+                reasons,
+            })
+        };
+        retitle(file);
+        assert_eq!(line(file).as_deref(), Some("1 change"));
+        edit(file, |edits| edits.set_output_path("m/in.webm".into()));
+        assert_eq!(line(file).as_deref(), Some("1 change · remuxed to WebM"));
     }
 
     #[test]
