@@ -47,6 +47,19 @@ const SEARCH: Press = if cfg!(target_os = "macos") {
     "ctrl F"
 };
 
+/// The press that selects every file of the rail
+const EVERY_FILE: Press = if cfg!(target_os = "macos") {
+    "cmd A"
+} else {
+    "ctrl A"
+};
+/// The press that adds a file to the selected ones
+const ADD_FILE: Press = if cfg!(target_os = "macos") {
+    "cmd click"
+} else {
+    "ctrl click"
+};
+
 /// One keycap's text: a key, or a key with the modifiers held for it
 type Press = &'static str;
 
@@ -125,6 +138,11 @@ const RAIL_AND_QUEUE: Group = (
         (&["↑", "↓"], "Switch file"),
         (&["home", "end"], "First or last file"),
         (&["delete"], "Close a file"),
+        (&[EVERY_FILE], "Edit every file together"),
+        (
+            &[ADD_FILE, "shift click"],
+            "Add a file, or every file up to it",
+        ),
         (&["alt ↑", "alt ↓"], "Move a queued file"),
     ],
 );

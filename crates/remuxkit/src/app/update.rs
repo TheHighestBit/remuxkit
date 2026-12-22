@@ -112,8 +112,11 @@ impl App {
 
                 Task::none()
             }
+            Message::RailRow(id) => self.on_rail_row(id),
+            Message::Modifiers(modifiers) => self.on_modifiers(modifiers),
             Message::Select(id) => {
                 self.shown = Shown::File(id);
+                self.bulk.start_ranges_at(id);
                 let closed = self.close_page();
                 Task::batch([closed, self.load_covers(id)])
             }
@@ -127,7 +130,10 @@ impl App {
                 }
 
                 let mut closed = Task::none();
-                if self.shown.file() == Some(id) {
+                let alone = self.bulk.remove(id);
+                if let Some(alone) = alone.filter(|_| self.shown == Shown::Selection) {
+                    closed = self.handle(Message::Select(alone));
+                } else if self.shown.file() == Some(id) {
                     // the details are of the file's tracks
                     if matches!(self.page, Some(Page::TrackDetails(_))) {
                         closed = self.close_page();
@@ -1069,7 +1075,7 @@ impl App {
         for (i, path) in files.into_iter().enumerate() {
             let (id, needs_probe) = self.files.open(path.clone());
             // a selected file opens in a page's place
-            if self.shown.file().is_none() || (select_first && i == 0) {
+            if self.shown == Shown::Nothing || (select_first && i == 0) {
                 self.shown = Shown::File(id);
                 tasks.push(self.close_page());
                 tasks.push(self.load_covers(id));

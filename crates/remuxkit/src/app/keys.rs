@@ -11,7 +11,7 @@ use remuxkit_core::probe::Track;
 use remuxkit_core::probe::details::TrackDetails;
 use remuxkit_core::spec::TrackRef;
 
-use super::{App, Message, Page, rail_row_id};
+use super::{App, Message, Page, Shown, rail_row_id};
 use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{
     Area, DETAILS_TEXT, Focus, FocusMove, KEYBINDS_TEXT, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE,
@@ -63,9 +63,17 @@ enum FileListKey {
     MoveDown,
     /// Delete: the file off the rail, as its × takes it
     Remove,
+    /// Ctrl+A: every file, to edit them together
+    All,
 }
 
 fn file_list_key(key: &Key, modifiers: Modifiers) -> Option<FileListKey> {
+    if let Key::Character(c) = key.as_ref()
+        && modifiers == Modifiers::COMMAND
+        && c.eq_ignore_ascii_case("a")
+    {
+        return Some(FileListKey::All);
+    }
     if modifiers.control() || modifiers.logo() {
         return None;
     }
@@ -508,7 +516,7 @@ impl App {
             Message::Workbench(message) if pressed && workbench::pressed_row(message).is_some() => {
                 self.focus = Focus::table(Seen::Placed);
             }
-            Message::Select(_) if pressed => {
+            Message::Select(_) | Message::RailRow(_) if pressed => {
                 self.focus = Focus::list(RAIL, Area::Rail, Seen::Placed);
             }
             Message::Jobs(jobs::Message::Select(_)) if pressed => {
@@ -673,12 +681,14 @@ impl App {
             FileList::Queue => self.lineup().iter().map(|f| f.id).collect(),
         };
         let at = self
-            .shown
-            .file()
+            .first_shown()
             .and_then(|active| files.iter().position(|f| *f == active));
+        // the first key opens the first of the selected files
+        let selection = self.shown == Shown::Selection;
         let last = files.len().saturating_sub(1);
         let to = match (key, at) {
             (FileListKey::Up | FileListKey::Down, None) | (FileListKey::First, _) => Some(0),
+            (FileListKey::Up | FileListKey::Down, Some(at)) if selection => Some(at),
             (FileListKey::Up, Some(at)) => Some(at.saturating_sub(1)),
             (FileListKey::Down, Some(at)) => Some((at + 1).min(last)),
             (FileListKey::Last, _) => Some(last),
@@ -690,6 +700,10 @@ impl App {
                 FileList::Queue => jobs::queue_row_id(file),
             };
             return Task::batch([self.handle(Message::Select(file)), reveal(row)]);
+        }
+
+        if (list, key) == (FileList::Rail, FileListKey::All) {
+            return self.select_all();
         }
 
         let Some(active) = self.shown.file() else {
@@ -739,12 +753,13 @@ impl App {
                 let files: Vec<FileId> = self.files.iter().map(|f| f.id).collect();
                 let n = files.len();
                 let at = self
-                    .shown
-                    .file()
+                    .first_shown()
                     .and_then(|active| files.iter().position(|f| *f == active));
                 // round the rail
                 let to = match (shortcut, at) {
                     (_, None) => 0,
+                    // the first of the selected files
+                    (_, Some(at)) if self.shown == Shown::Selection => at,
                     (Shortcut::NextFile, Some(at)) => (at + 1) % n,
                     (_, Some(at)) => (at + n - 1) % n,
                 };
@@ -770,7 +785,6 @@ mod tests {
     use remuxkit_core::tools::Tools;
 
     use super::*;
-    use crate::app::Shown;
     use crate::files::JobState;
 
     const APPLY: Id = Id::new("apply");

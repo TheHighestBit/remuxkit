@@ -402,7 +402,7 @@ const NOTHING_GLYPH: f32 = 28.0;
 /// under the title that says what to do
 pub fn nothing_here<'a, Message: 'a>(
     glyph: char,
-    title: &'a str,
+    title: impl text::IntoFragment<'a>,
     hint: Option<&'a str>,
 ) -> Element<'a, Message> {
     let title = text(title)

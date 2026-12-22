@@ -1,0 +1,193 @@
+use iced::Task;
+use iced::keyboard::Modifiers;
+
+use super::{App, Message, Shown};
+use crate::files::FileId;
+
+impl App {
+    /// A press on the rail's row of `file`. It opens the file alone. With
+    /// Ctrl held, or Cmd on macOS, it adds the file to the selected ones or
+    /// takes it out of them. With Shift held, it selects every file from
+    /// the one pressed before
+    pub(super) fn on_rail_row(&mut self, file: FileId) -> Task<Message> {
+        if self.modifiers.shift() {
+            return self.select(self.bulk.range_to(file, &self.files));
+        }
+        if !self.modifiers.command() {
+            return self.handle(Message::Select(file));
+        }
+
+        let mut selected = match self.shown {
+            Shown::Nothing => Vec::new(),
+            // the selection behind an open file is another one
+            Shown::File(open) => vec![open],
+            Shown::Selection => self.bulk.files(&self.files),
+        };
+        match selected.iter().position(|of| *of == file) {
+            // the file that is open alone stays open
+            Some(_) if self.shown != Shown::Selection => return Task::none(),
+            Some(at) => {
+                selected.remove(at);
+            }
+            None => selected.push(file),
+        }
+        self.bulk.start_ranges_at(file);
+
+        self.select(selected)
+    }
+
+    /// Selects `files` and shows them together. A single file opens alone
+    pub(super) fn select(&mut self, files: Vec<FileId>) -> Task<Message> {
+        let several = files.len() > 1;
+        match self.bulk.select(files) {
+            Some(alone) => self.handle(Message::Select(alone)),
+            None if several => {
+                self.shown = Shown::Selection;
+                self.close_page()
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// Selects every file on the rail
+    pub(super) fn select_all(&mut self) -> Task<Message> {
+        self.select(self.files.iter().map(|file| file.id).collect())
+    }
+
+    /// The file the keys go on from: the open one, or the first of the
+    /// selected ones while those are shown
+    pub(super) fn first_shown(&self) -> Option<FileId> {
+        match self.shown {
+            Shown::Selection => self.bulk.files(&self.files).first().copied(),
+            _ => self.shown.file(),
+        }
+    }
+
+    /// The keys held with a press of the pointer
+    pub(super) fn on_modifiers(&mut self, modifiers: Modifiers) -> Task<Message> {
+        self.modifiers = modifiers;
+
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::testing::{audio, info};
+    use remuxkit_core::tools::Tools;
+
+    use super::*;
+    use crate::files::Probe;
+
+    /// An app with `count` probed files on the rail, the first of them open
+    fn with_files(count: usize) -> (App, Vec<FileId>) {
+        let mut app = App::new(Tools::default());
+        let mut ids = Vec::new();
+        for at in 0..count {
+            let path = std::path::PathBuf::from(format!("m/{at}.mkv"));
+            let (id, _) = app.files.open(path.clone());
+            let probe = Probe::ready(info(vec![audio(1)]), &path);
+            app.files.get_mut(id).unwrap().probe = probe;
+            ids.push(id);
+        }
+        let _ = app.update(Message::Select(ids[0]));
+
+        (app, ids)
+    }
+
+    fn press(app: &mut App, file: FileId, held: Modifiers) {
+        let _ = app.update(Message::Modifiers(held));
+        let _ = app.update(Message::RailRow(file));
+        let _ = app.update(Message::Modifiers(Modifiers::empty()));
+    }
+
+    /// The files edited together. None while a file is open alone
+    fn together(app: &App) -> Vec<FileId> {
+        match app.shown {
+            Shown::Selection => app.bulk.files(&app.files),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn command_adds_a_file_to_the_open_one_and_takes_it_out_again() {
+        let (mut app, ids) = with_files(4);
+        press(&mut app, ids[2], Modifiers::COMMAND);
+        assert_eq!(together(&app), [ids[0], ids[2]]);
+        assert_eq!(app.shown.file(), None, "no file is open alone");
+
+        press(&mut app, ids[1], Modifiers::COMMAND);
+        assert_eq!(together(&app), ids[..3], "in the order of the rail");
+
+        press(&mut app, ids[0], Modifiers::COMMAND);
+        press(&mut app, ids[1], Modifiers::COMMAND);
+        assert_eq!(app.shown, Shown::File(ids[2]), "one file is no selection");
+    }
+
+    #[test]
+    fn command_on_the_open_file_leaves_it_open() {
+        let (mut app, ids) = with_files(2);
+        press(&mut app, ids[0], Modifiers::COMMAND);
+        assert_eq!(app.shown, Shown::File(ids[0]));
+    }
+
+    #[test]
+    fn command_while_a_file_is_open_leaves_out_the_selection_behind_it() {
+        let (mut app, ids) = with_files(5);
+        press(&mut app, ids[2], Modifiers::SHIFT);
+        press(&mut app, ids[3], Modifiers::empty());
+        assert_eq!(app.shown, Shown::File(ids[3]));
+
+        press(&mut app, ids[4], Modifiers::COMMAND);
+        assert_eq!(together(&app), [ids[3], ids[4]]);
+    }
+
+    #[test]
+    fn shift_selects_from_the_file_pressed_before_in_either_direction() {
+        let (mut app, ids) = with_files(5);
+        press(&mut app, ids[2], Modifiers::empty());
+        press(&mut app, ids[4], Modifiers::SHIFT);
+        assert_eq!(together(&app), ids[2..]);
+
+        press(&mut app, ids[1], Modifiers::SHIFT);
+        assert_eq!(together(&app), ids[1..3], "from the same file again");
+    }
+
+    #[test]
+    fn a_removed_file_leaves_the_selection_and_the_last_one_left_opens() {
+        let (mut app, ids) = with_files(3);
+        let _ = app.select_all();
+        let _ = app.update(Message::Remove(ids[0]));
+        assert_eq!(together(&app), ids[1..]);
+
+        let _ = app.update(Message::Remove(ids[1]));
+        assert_eq!(app.shown, Shown::File(ids[2]));
+    }
+
+    #[test]
+    fn a_folders_files_join_the_rail_beside_a_selection_and_a_dropped_file_opens() {
+        let (mut app, ids) = with_files(2);
+        let _ = app.select_all();
+        let _ = app.update(Message::Found(vec!["m/found.mkv".into()]));
+        assert_eq!(together(&app), ids);
+        assert_eq!(app.files.iter().count(), 3);
+
+        let _ = app.update(Message::FileDropped("m/dropped.mkv".into()));
+        assert!(matches!(app.shown, Shown::File(_)));
+    }
+
+    #[test]
+    fn an_edit_of_a_single_file_reaches_none_of_the_selected_ones() {
+        let (mut app, ids) = with_files(2);
+        let _ = app.select_all();
+        let track = remuxkit_core::spec::TrackRef::input(1);
+        let toggle = crate::workbench::Message::Toggle(track);
+        let _ = app.update(Message::Workbench(toggle));
+        for id in ids {
+            let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
+                unreachable!()
+            };
+            assert_eq!(session.edits().spec.tracks.len(), 1);
+        }
+    }
+}

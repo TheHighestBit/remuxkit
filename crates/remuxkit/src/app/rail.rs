@@ -8,7 +8,7 @@ use remuxkit_core::plan::StepKind;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 
-use super::{App, Message, RAIL_PADDING, rail_row_id};
+use super::{App, Message, RAIL_PADDING, Shown, rail_row_id};
 use crate::files::{FileEntry, JobState, Probe, describe};
 use crate::focus::{Area, RAIL};
 use crate::jobs;
@@ -65,7 +65,10 @@ impl App {
     }
 
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
-        let active = self.shown.file() == Some(file.id);
+        let active = match self.shown {
+            Shown::Selection => self.bulk.holds(file.id),
+            shown => shown.file() == Some(file.id),
+        };
         // the job's state or the probe's in case no job is running
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Waiting, _) => ("waiting…".to_owned(), theme::text::dim),
@@ -132,10 +135,11 @@ impl App {
             container(body).width(Fill).padding([8, 10]),
         ];
 
-        // the open file is the one the rail's keys are on
-        let ringed = active && self.focus.rings(&RAIL);
+        // the open file, or the first of the selected ones, is where the
+        // rail's keys go on from
+        let ringed = self.first_shown() == Some(file.id) && self.focus.rings(&RAIL);
         let row = button(body)
-            .on_press(Message::Select(file.id))
+            .on_press(Message::RailRow(file.id))
             .width(Fill)
             .padding(0)
             .style(theme::button::rail_row(active, ringed));

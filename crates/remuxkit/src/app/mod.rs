@@ -18,6 +18,7 @@ use remuxkit_core::spec;
 use remuxkit_core::tools::{Devices, Tools};
 use tokio::sync::Semaphore;
 
+use crate::bulk;
 use crate::covers::{Cover, CoverKey, Covers};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe};
 use crate::focus::{Focus, Seen};
@@ -38,6 +39,7 @@ mod last_picks;
 mod line_trials;
 mod panes;
 mod rail;
+mod selection;
 mod update;
 
 use keys::KeyPress;
@@ -92,6 +94,10 @@ pub struct App {
     /// The current job keep running but the next one starts waiting
     paused: bool,
     shown: Shown,
+    /// The files that are edited together
+    bulk: bulk::State,
+    /// The keys held with a press of the pointer
+    modifiers: Modifiers,
     /// Files are being dragged over the window
     drag_over: bool,
     /// The add-files dialog is showing
@@ -116,6 +122,8 @@ enum Shown {
     /// No file is open
     Nothing,
     File(FileId),
+    /// The files edited together
+    Selection,
 }
 
 impl Shown {
@@ -123,7 +131,7 @@ impl Shown {
     /// pane are about
     fn file(self) -> Option<FileId> {
         match self {
-            Shown::Nothing => None,
+            Shown::Nothing | Shown::Selection => None,
             Shown::File(file) => Some(file),
         }
     }
@@ -203,6 +211,10 @@ pub enum Message {
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
+    /// A press on the file's row of the rail
+    RailRow(FileId),
+    /// The modifier keys that are held changed
+    Modifiers(Modifiers),
     /// Take the file off the rail; refused while its job runs
     Remove(FileId),
     PaneResized(pane_grid::ResizeEvent),
@@ -314,6 +326,8 @@ impl App {
             queue_ratio: QUEUE_RATIO,
             paused: false,
             shown: Shown::Nothing,
+            bulk: bulk::State::default(),
+            modifiers: Modifiers::empty(),
             drag_over: false,
             dialog_open: false,
             closing: false,
@@ -363,6 +377,9 @@ impl App {
                     repeat,
                 };
                 Some(Message::Key(press, status == event::Status::Captured))
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                Some(Message::Modifiers(modifiers))
             }
             Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
@@ -449,6 +466,9 @@ impl App {
 
                 parameter_editor::view(page, trial, saved, &self.focus)
                     .map(Message::ParameterEditor)
+            }
+            None if self.shown == Shown::Selection => {
+                bulk::view(self.bulk.files(&self.files).len())
             }
             None => workbench::view(
                 self.active_file(),
