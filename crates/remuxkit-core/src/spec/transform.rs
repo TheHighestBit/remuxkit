@@ -280,7 +280,7 @@ pub fn default_layout(channels: u32) -> Option<&'static str> {
 }
 
 /// What an audio track can be encoded to
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
     Flac,

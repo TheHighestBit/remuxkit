@@ -8,8 +8,14 @@ mod clashes_tests;
 mod goal;
 #[cfg(test)]
 mod goal_tests;
+mod key;
 mod reasons;
+mod rows;
+#[cfg(test)]
+mod rows_tests;
 
 pub use clashes::{Clash, FileUse, Job, clashes};
 pub use goal::{DvGoal, DvOutcome, left_with, toward};
+pub use key::{CopyFormat, RowFormat, RowKey, Twin};
 pub use reasons::{Blocker, Refused, WhyNot, WhyNothing};
+pub use rows::{BulkFile, Row, rows};
