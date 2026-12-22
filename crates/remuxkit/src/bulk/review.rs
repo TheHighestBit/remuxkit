@@ -1,7 +1,7 @@
 use std::iter;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, row, scrollable, space, text};
+use iced::widget::{Id, button, column, row, scrollable, text};
 use iced::{Center, Fill};
 use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, clashes};
 use remuxkit_core::changes::Change;
@@ -358,10 +358,12 @@ pub fn view<'a>(
         let actions: Vec<_> = (group.actions().into_iter().enumerate())
             .filter_map(|(at, action)| group_button(group, at, &action, &files, focus))
             .collect();
-        let title = match actions.is_empty() {
-            true => title,
-            false => title.push(space().width(Fill)).extend(actions),
-        };
+        // the buttons go under the title where the pane is too narrow
+        let title = row![title, row(actions).spacing(6)]
+            .spacing(10)
+            .align_y(Center)
+            .wrap()
+            .vertical_spacing(4);
         let entries: Vec<&FileEntry> = files.iter().map(|placed| placed.file).collect();
         let together = match group {
             Group::WillChange => outputs::view(&entries),
