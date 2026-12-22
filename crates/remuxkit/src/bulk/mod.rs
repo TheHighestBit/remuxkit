@@ -5,6 +5,7 @@ mod opened;
 mod order;
 mod outputs;
 mod questions;
+mod reset;
 mod review;
 mod rows;
 mod summary;
@@ -29,6 +30,7 @@ use order::Waiting;
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 pub use order::OrderAnswer;
 pub use questions::in_file as questions_of;
+pub use reset::{leave_out, put_back};
 pub use review::{changing, view as review};
 pub use table::reached;
 
@@ -51,6 +53,10 @@ pub enum Message {
     LanguageClosed,
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
+    /// Put these tracks back as their files have them
+    PutBack(Vec<(FileId, TrackRef)>),
+    /// Have later edits of its row pass this file by, or reach it again
+    LeaveOut(Vec<(FileId, TrackRef)>, bool),
     /// The answer to whether the tracks of a row go by their order
     Order(OrderAnswer),
     /// Make this edit on every track of a kind

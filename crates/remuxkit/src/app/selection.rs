@@ -115,6 +115,15 @@ impl App {
                 self.bulk.edit_row(&mut self.files, row, edit);
                 Task::none()
             }
+            bulk::Message::PutBack(tracks) => {
+                let selected = self.bulk.files(&self.files);
+                bulk::put_back(&mut self.files, &selected, &tracks);
+                Task::none()
+            }
+            bulk::Message::LeaveOut(tracks, out) => {
+                bulk::leave_out(&mut self.files, &tracks, out);
+                Task::none()
+            }
             bulk::Message::Order(answer) => {
                 self.bulk.answer_order(&mut self.files, answer);
                 Task::none()

@@ -7,6 +7,7 @@ use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
+use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
 use crate::widgets::Chip;
 use crate::workbench::{TrackRow, shown_track};
@@ -42,6 +43,8 @@ pub struct Member<'a> {
     pub shown: TrackRow<'a>,
     /// Edits of the row pass it by
     pub left_out: bool,
+    /// It is not as its file has it
+    pub edited: bool,
     /// What becomes of the stream: `→ P8.1`, or `already P8.1`
     pub result: Option<String>,
 }
@@ -54,7 +57,16 @@ pub struct TableRow<'a> {
     /// tracks
     pub by_order: bool,
     /// The files whose tracks of this row cannot be told apart
-    pub unclear: Vec<(&'a FileEntry, Vec<TrackRef>)>,
+    pub unclear: Vec<Unclear<'a>>,
+}
+
+/// A file whose tracks of a row cannot be told apart
+pub struct Unclear<'a> {
+    pub file: &'a FileEntry,
+    pub tracks: Vec<TrackRef>,
+    pub left_out: bool,
+    /// One of them is not as the file has it
+    pub edited: bool,
 }
 
 /// The question of whether the order holds, and the place of the row that it
@@ -93,20 +105,31 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
             file,
             track,
             left_out: session.edits().left_out.contains(&track),
+            edited: is_edited(session.plan(), session.edits(), track),
             shown: shown_track(track, session)?,
             result: result(track, session),
         })
     });
     let members = members.collect();
-    let unclear = row.unclear.into_iter();
+    let unclear = row.unclear.into_iter().map(|(place, tracks)| {
+        let (file, session) = files[place];
+        let edited = |track: &TrackRef| is_edited(session.plan(), session.edits(), *track);
+
+        Unclear {
+            file,
+            left_out: tracks
+                .iter()
+                .any(|track| session.edits().left_out.contains(track)),
+            edited: tracks.iter().any(edited),
+            tracks,
+        }
+    });
 
     TableRow {
         key: row.key,
         members,
         by_order,
-        unclear: unclear
-            .map(|(place, tracks)| (files[place].0, tracks))
-            .collect(),
+        unclear: unclear.collect(),
     }
 }
 
@@ -152,10 +175,10 @@ impl TableRow<'_> {
             .members
             .iter()
             .map(|member| (member.file.id, member.track));
-        let unclear = self
-            .unclear
-            .iter()
-            .flat_map(|(file, tracks)| tracks.iter().map(|track| (file.id, *track)));
+        let unclear = self.unclear.iter().flat_map(|unclear| {
+            let tracks = unclear.tracks.iter();
+            tracks.map(|track| (unclear.file.id, *track))
+        });
 
         members.chain(unclear)
     }

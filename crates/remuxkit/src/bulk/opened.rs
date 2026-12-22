@@ -1,19 +1,20 @@
 //! What stands under a row of the table that is open: each file that the
 //! edits of the row reach, and those they do not
 
-use iced::widget::{Id, button, column, container, row, text, text_input};
-use iced::{Center, Fill, FillPortion};
+use iced::widget::{Id, button, column, container, row, space, text, text_input};
+use iced::{Center, Fill, FillPortion, Right};
 use remuxkit_core::probe::display::format_size;
+use remuxkit_core::spec::TrackRef;
 
 use super::Message;
 use super::edits::RowEdit;
 use super::fields::{Fields, name_field};
 use super::rows::{Common, Member, TableRow};
 use super::table::STRIP_PADDING;
-use crate::files::FileEntry;
+use crate::files::{FileEntry, FileId};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element};
-use crate::widgets::{self, cut_text, mono};
+use crate::widgets::{self, cut_text, hinted, mono};
 use crate::workbench::languages::Entry;
 use crate::workbench::{flag_pill, language_box};
 
@@ -25,20 +26,30 @@ pub fn view<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let facts = Differing::of(of);
-    let members = of.members.iter().map(|member| {
-        let facts = facts.of_member(member).join(" · ");
-
-        file_line(member.file, facts, theme::text::dim, wide, focus)
+    let members = of.members.iter().map(|member| FileLine {
+        file: member.file,
+        tracks: vec![member.track],
+        facts: facts.of_member(member).join(" · "),
+        ink: theme::text::dim,
+        edited: member.edited,
+        left_out: member.left_out,
     });
-    let unclear = of.unclear.iter().map(|(file, tracks)| {
-        let tracks = tracks.iter().map(|track| format!("#{track}"));
-        let tracks: Vec<String> = tracks.collect();
-        let facts = format!("cannot tell which one: {}", tracks.join(", "));
+    let unclear = of.unclear.iter().map(|unclear| {
+        let numbers = unclear.tracks.iter().map(|track| format!("#{track}"));
+        let numbers: Vec<String> = numbers.collect();
 
-        file_line(file, facts, theme::text::warning, wide, focus)
+        FileLine {
+            file: unclear.file,
+            tracks: unclear.tracks.clone(),
+            facts: format!("cannot tell which one: {}", numbers.join(", ")),
+            ink: theme::text::warning,
+            edited: unclear.edited,
+            left_out: unclear.left_out,
+        }
     });
-    let lines = column(members.chain(unclear)).spacing(6);
-    let lines = column![controls(of, fields, focus), lines].spacing(12);
+    let lines = members.chain(unclear);
+    let lines = lines.map(|line| line.view(wide, focus));
+    let lines = column![controls(of, fields, focus), column(lines).spacing(6)].spacing(12);
 
     widgets::strip_with(lines.into(), |t| t.border, STRIP_PADDING)
 }
@@ -110,43 +121,88 @@ fn labelled<'a>(label: &'static str, control: Element<'a, Message>) -> Element<'
         .into()
 }
 
-/// A file under its row. A press on its name opens it alone. The facts stand
-/// beside the name in a wide table, and under it in a narrow one
-fn file_line<'a>(
-    file: &FileEntry,
+/// A file under its row
+struct FileLine<'a> {
+    file: &'a FileEntry,
+    /// Several where nothing tells which one the row is about
+    tracks: Vec<TrackRef>,
     facts: String,
     ink: fn(&theme::Theme) -> text::Style,
-    wide: bool,
-    focus: &Focus,
-) -> Element<'a, Message> {
-    let name = cut_text(
-        file.name(),
-        theme::font::UI,
-        theme::text::SMALL,
-        theme::text::soft,
-    );
-    let open = button(name)
-        .on_press(Message::Open(file.id))
-        .padding(0)
-        .style(theme::button::ghost);
-    let open = focus.control(
-        Area::Workbench,
-        Id::from(format!("bulk.file.{:?}", file.id)),
-        open,
-    );
-    let facts = mono(facts)
-        .size(theme::text::SMALL)
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .style(ink);
+    edited: bool,
+    left_out: bool,
+}
 
-    match wide {
-        true => row![container(open).width(Fill), facts.width(FillPortion(2))]
-            .spacing(10)
-            .align_y(Center)
-            .into(),
-        false => column![open, facts].spacing(2).width(Fill).into(),
+impl FileLine<'_> {
+    /// A press on the name opens the file alone. The facts stand beside the
+    /// name in a wide table, and under it in a narrow one
+    fn view<'a>(self, wide: bool, focus: &Focus) -> Element<'a, Message> {
+        let file = self.file.id;
+        let tracks: Vec<(FileId, TrackRef)> =
+            (self.tracks.iter().map(|track| (file, *track))).collect();
+        // a file stands under every row that is open
+        let stop = |of: &str| Id::from(format!("bulk.{of}.{file:?}.{}", self.tracks[0]));
+
+        let name = cut_text(
+            self.file.name(),
+            theme::font::UI,
+            theme::text::SMALL,
+            theme::text::soft,
+        );
+        let open = button(name)
+            .on_press(Message::Open(file))
+            .padding(0)
+            .style(theme::button::ghost);
+        let open = focus.control(Area::Workbench, stop("file"), open);
+        let facts = match self.left_out {
+            true => format!("left out · {}", self.facts),
+            false => self.facts,
+        };
+        let facts = mono(facts)
+            .size(theme::text::SMALL)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .style(self.ink);
+        let facts: Element<'_, Message> = match wide {
+            true => row![container(open).width(Fill), facts.width(FillPortion(2))]
+                .spacing(10)
+                .align_y(Center)
+                .into(),
+            false => column![open, facts].spacing(2).width(Fill).into(),
+        };
+
+        let put_back = self.edited.then(|| {
+            let put_back = widgets::glyph_button(theme::icon::RESET)
+                .padding(0)
+                .on_press(Message::PutBack(tracks.clone()));
+            let put_back = focus.control(Area::Workbench, stop("put_back"), put_back);
+
+            hinted(put_back, "Put the track back as the file has it")
+        });
+        let words = if self.left_out {
+            "Take back in"
+        } else {
+            "Leave out"
+        };
+        let leave = button(text(words).size(theme::text::SMALL))
+            .on_press(Message::LeaveOut(tracks, !self.left_out))
+            .padding(0)
+            .style(theme::button::ghost);
+        let leave = focus.control(Area::Workbench, stop("leave"), leave);
+
+        row![
+            container(facts).width(Fill),
+            container(put_back.unwrap_or_else(|| space().into())).width(PUT_BACK),
+            container(leave).width(LEAVE).align_x(Right)
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .into()
     }
 }
+
+/// How wide the `↺` of a file is
+const PUT_BACK: f32 = 14.0;
+/// Fits `Take back in`
+const LEAVE: f32 = 76.0;
 
 /// Which facts of the tracks of a row are not the same in every file. The
 /// row itself shows those that are

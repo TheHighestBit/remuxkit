@@ -172,10 +172,12 @@ fn track_row<'a>(
     });
     let title = cut_text(row.title(), theme::font::UI_MEDIUM, theme::text::BODY, ink);
     let small = |words: String| text(words).size(theme::text::SMALL).style(fact_ink);
-    let unclear = row.unclear.len();
-    let unclear = (unclear > 0).then(|| Chip::new(format!("{unclear} unclear"), |t| t.warning));
+    let asked = row.unclear.iter().filter(|unclear| !unclear.left_out);
+    let asked = asked.count();
     let left_out = row.members.iter().filter(|member| member.left_out).count();
-    let out = (left_out > 0).then(|| Chip::new(format!("{left_out} left out"), |t| t.text_dim));
+    let all_out = left_out + row.unclear.len() - asked;
+    let unclear = (asked > 0).then(|| Chip::new(format!("{asked} unclear"), |t| t.warning));
+    let out = (all_out > 0).then(|| Chip::new(format!("{all_out} left out"), |t| t.text_dim));
     let chips = row.chips().into_iter().chain(unclear).chain(out);
     let told_by = row.told_by().join(" · ");
     let (after, below) = match wide {

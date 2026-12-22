@@ -491,6 +491,10 @@ impl EditableSession<'_> {
         self.session.edits()
     }
 
+    pub fn plan(&self) -> &Plan {
+        self.session.plan()
+    }
+
     /// Does [`Session::edit`]. A changed spec or a changed line of
     /// parameters takes the report away, since the report is of the job
     /// before the change
