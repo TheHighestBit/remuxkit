@@ -98,7 +98,7 @@ pub fn clashes(jobs: &[Job<'_>]) -> Vec<Clash> {
         }
     }
     for (place, job) in jobs.iter().enumerate() {
-        for read in job.spec.inputs().chain(job.spec.chapters.file()) {
+        for read in job.spec.inputs() {
             if let Some((writer, path)) = writers.get(&path_key(read))
                 && *writer != place
             {

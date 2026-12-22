@@ -1119,7 +1119,6 @@ impl RemuxSpec {
                     .map(PathBuf::as_path)
                     .chain(output)
                     .chain(self.inputs())
-                    .chain(self.chapters.file())
                     .any(|p| same_path(p, &path));
                 let aliased = || {
                     self.inputs()
@@ -1573,11 +1572,12 @@ impl RemuxSpec {
         errors
     }
 
-    /// Every file the job reads: the sources, the metadata files
-    /// and the files it attaches
+    /// Every file the job reads: the sources, the metadata files, the
+    /// chapter file and the files it attaches
     pub(crate) fn inputs(&self) -> impl Iterator<Item = &Path> {
         self.read_sources()
             .chain(self.hdr_metadata_files())
+            .chain(self.chapters.file())
             .chain(self.attached_files().map(|(path, _)| path))
     }
 }
@@ -2684,6 +2684,16 @@ mod tests {
             clobbering.validate(&context),
             Err(vec![SpecError::OutputIsInput])
         );
+    }
+
+    #[test]
+    fn the_output_may_not_replace_the_chapter_file_it_is_made_with() {
+        let info = info(vec![audio(0, None)]);
+        let mut spec = RemuxSpec::keeping_all(&info, "movie.mkv", "chapters.mkv");
+        spec.overwrite = true;
+        spec.chapters = crate::spec::ChapterPlan::File("chapters.mkv".into());
+        let errors = spec.validate(&plan_context(&info)).unwrap_err();
+        assert!(errors.contains(&SpecError::OutputIsInput), "{errors:?}");
     }
 
     #[test]
