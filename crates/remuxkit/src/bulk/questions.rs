@@ -231,6 +231,8 @@ impl RowEdit {
                 None => "Stop the encode".to_owned(),
             },
             RowEdit::Copy(_) => "Add a copy".to_owned(),
+            RowEdit::Extract(true) => "Extract".to_owned(),
+            RowEdit::Extract(false) => "Do not extract".to_owned(),
         }
     }
 
@@ -256,6 +258,8 @@ impl RowEdit {
 
                 format!("Encode a copy of {them}{start}{to}")
             }
+            RowEdit::Extract(true) => format!("Extract {them}"),
+            RowEdit::Extract(false) => format!("Do not extract {them}"),
         }
     }
 }

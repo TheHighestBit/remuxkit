@@ -1526,6 +1526,43 @@ fn drop_extraction(spec: &mut RemuxSpec, subject: ExtractRef) -> bool {
     spec.extracts.len() < before
 }
 
+/// Whether the file writes `track` to a file of its own. `None` for a track
+/// that cannot be written so
+pub fn extracts_track(edits: &Edits, context: &PlanContext, track: TrackRef) -> Option<bool> {
+    let subject = ExtractRef::Track(track);
+    if edits.spec.extracts.iter().any(|e| e.subject() == subject) {
+        return Some(true);
+    }
+    let mut selections = edits.spec.tracks.iter().chain(&edits.parked);
+    let selection = selections.find(|selection| selection.track_ref() == track)?;
+
+    extractable(&edits.spec, &context.sources, selection).then_some(false)
+}
+
+/// Has the file write `track` to a file of its own, or no longer
+pub fn extract_track(edits: &mut Edits, context: &PlanContext, track: TrackRef, on: bool) {
+    let Edits {
+        spec,
+        parked,
+        order,
+        ..
+    } = edits;
+    let subject = ExtractRef::Track(track);
+    let set = spec.extracts.iter().any(|e| e.subject() == subject);
+    match (on, set) {
+        (true, false) => {
+            if let Some(path) = extract_path(spec, parked, &context.sources, track) {
+                spec.extracts.push(Extraction::track(track, path));
+            }
+        }
+        (false, true) => {
+            drop_extraction(spec, subject);
+            keep_unextracted_derived(spec, parked, order, &context.sources);
+        }
+        (true, true) | (false, false) => {}
+    }
+}
+
 /// Clear the RPU or HDR10+ extraction of `subject`, or set it at its
 /// derived path
 fn extract_metadata(spec: &mut RemuxSpec, subject: ExtractRef) {

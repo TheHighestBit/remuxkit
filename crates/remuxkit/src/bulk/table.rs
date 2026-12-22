@@ -95,6 +95,22 @@ pub fn view<'a>(
                     .style(theme::button::secondary)
                     .into()
             });
+            let extracted = Common::of(
+                (rows
+                    .iter()
+                    .filter(|row| row.kind() == kind && row.key.copy.is_none()))
+                .flat_map(|row| row.members.iter().filter_map(|member| member.extracted)),
+            );
+            let extract = extracted.map(|state| {
+                let all = !state.is(&true);
+                let words = if all { "Extract all" } else { "Extract none" };
+
+                widgets::small_button(words)
+                    .on_press(Message::EditAll(kind, RowEdit::Extract(all)))
+                    .style(theme::button::secondary)
+                    .into()
+            });
+            let buttons = extract.into_iter().chain(buttons);
             let filter = state.filter.as_ref().filter(|filter| filter.kind == kind);
             let several = languages::differ(&read_sessions, kind);
             let opener = languages::opener(kind, filter.is_some(), several, focus);
@@ -210,7 +226,16 @@ fn track_row<'a>(
     let all_out = left_out + row.unclear.len() - asked;
     let unclear = (asked > 0).then(|| Chip::new(format!("{asked} unclear"), |t| t.warning));
     let out = (all_out > 0).then(|| Chip::new(format!("{all_out} left out"), |t| t.text_dim));
-    let chips = row.chips().into_iter().chain(unclear).chain(out);
+    let extracted = row.members.iter();
+    let extracted = extracted.filter(|member| member.extracted == Some(true));
+    let extracted = match extracted.count() {
+        0 => None,
+        all if all == row.members.len() => Some("extracted".to_owned()),
+        some => Some(format!("extracted {some} of {}", row.members.len())),
+    };
+    let extracted = extracted.map(|words| Chip::new(words, |t| t.accent));
+    let chips = row.chips().into_iter().chain(extracted);
+    let chips = chips.chain(unclear).chain(out);
     let told_by = row.told_by().join(" · ");
     let (after, below) = match wide {
         true => (told_by, String::new()),

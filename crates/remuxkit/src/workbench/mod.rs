@@ -57,8 +57,9 @@ pub use tracks::shown_track;
 use tracks::tracks;
 pub use update::{
     add, add_copy, attach, borrow, copy_format, copy_like, edit_audio, edit_line, edit_rpus,
-    edit_video, has_edit_behind, import_chapters, match_dolby_vision_to_webm, offers, probed_track,
-    remove_track, reset, reset_all, take_set, type_line, type_set, update,
+    edit_video, extract_track, extracts_track, has_edit_behind, import_chapters,
+    match_dolby_vision_to_webm, offers, probed_track, remove_track, reset, reset_all, take_set,
+    type_line, type_set, update,
 };
 
 /// A field of a row that takes typing

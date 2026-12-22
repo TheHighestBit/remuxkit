@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use iced::keyboard::Modifiers;
 use remuxkit_core::bulk::{BulkFile, DvGoal, RowKey, rows};
 use remuxkit_core::probe::{Track, TrackKind};
-use remuxkit_core::spec::{DvTarget, Intents, PeakSource, TrackFlag, TrackRef};
+use remuxkit_core::spec::{DvTarget, ExtractRef, Intents, PeakSource, TrackFlag, TrackRef};
 use remuxkit_core::testing::{
     audio, dolby_vision_7, hdr10, numbered_matroska_info, subtitle, video,
 };
@@ -535,4 +535,54 @@ fn edits_that_a_failed_edit_in_place_lost_are_there_to_edit_again() {
 
     send(&mut app, bulk::Message::EditAgain(vec![ids[0]]));
     assert!(!session(&app, ids[0]).plan().changes.is_empty());
+}
+
+/// The names of the files that `file` writes tracks to
+fn extracts(app: &App, file: FileId) -> Vec<String> {
+    let extracts = session(app, file).edits().spec.extracts.iter();
+    let names = extracts.map(|extract| extract.path().file_name().unwrap());
+
+    names
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn the_tracks_of_a_row_are_extracted_to_each_files_own_path() {
+    let written = |id: u32, language: &str| {
+        let mut track = sound(id, "ac3", language);
+        if let Track::Audio(audio) = &mut track {
+            audio.common.codec_id = Some("A_AC3".to_owned());
+        }
+
+        track
+    };
+    let (mut app, ids) = season(&[
+        vec![video(0), written(1, "eng"), written(2, "ger")],
+        vec![video(0), written(1, "ger"), written(2, "eng")],
+    ]);
+    press(&mut app, ids[0], 1, RowEdit::Extract(true));
+    let names = [extracts(&app, ids[0]), extracts(&app, ids[1])];
+    assert_eq!(names.each_ref().map(Vec::len), [1, 1]);
+    assert!(
+        names[0][0].starts_with("0.") && names[0][0].ends_with(".ac3"),
+        "{names:?}"
+    );
+    assert!(names[1][0].starts_with("1."), "{names:?}");
+    let subject = |at: usize| session(&app, ids[at]).edits().spec.extracts[0].subject();
+    assert_eq!(subject(0), ExtractRef::Track(TrackRef::input(1)));
+    assert_eq!(subject(1), ExtractRef::Track(TrackRef::input(2)));
+
+    // all of them, once, and then none
+    let all = |on| bulk::Message::EditAll(TrackKind::Audio, RowEdit::Extract(on));
+    send(&mut app, all(true));
+    assert_eq!(
+        [extracts(&app, ids[0]).len(), extracts(&app, ids[1]).len()],
+        [2, 2]
+    );
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(extracts(&app, ids[0]).len(), 1);
+    send(&mut app, all(false));
+    assert!(extracts(&app, ids[0]).is_empty());
+    assert!(will_change(&app).is_empty());
 }

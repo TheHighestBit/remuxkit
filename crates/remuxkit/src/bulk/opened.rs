@@ -13,7 +13,7 @@ use super::rows::{Common, Member, TableRow};
 use super::table::STRIP_PADDING;
 use crate::files::{FileEntry, FileId};
 use crate::focus::{Area, Focus};
-use crate::theme::{self, Element};
+use crate::theme::{self, Element, Section};
 use crate::widgets::{self, cut_text, hinted, mono};
 use crate::workbench::languages::Entry;
 use crate::workbench::{flag_pill, language_box};
@@ -99,9 +99,25 @@ fn controls<'a>(of: &TableRow<'_>, fields: &'a Fields, focus: &Focus) -> Element
     });
     let flags = labelled("Flags", row(flags).spacing(4).wrap().into());
 
+    let extract = of.extracted().map(|state| {
+        let press = Message::Edit(key.clone(), RowEdit::Extract(!state.is(&true)));
+        let pill = widgets::small_button("Extract").on_press(press);
+        let section = Section::Tracks(Some(of.kind()));
+        let pill = match state {
+            Common::Same(set) => pill.style(theme::button::extract(section, set)),
+            Common::Mixed => pill.style(theme::button::pill_of_some),
+        };
+        let id = Id::from(format!("bulk.extract.{key}"));
+        let pill = focus.control(Area::Workbench, id, pill);
+        let hint = "Also writes each track to a file of its own, beside its input";
+
+        labelled("File", container(hinted(pill, hint)).into())
+    });
+
     column![labelled("Name", name)]
         .extend(language)
         .push(flags)
+        .extend(extract)
         .spacing(6)
         .into()
 }
@@ -245,6 +261,9 @@ impl Differing {
         }
         facts.push(shown.format.clone());
         facts.extend(shown.size.map(format_size));
+        if member.extracted == Some(true) {
+            facts.push("extracted".to_owned());
+        }
 
         facts
     }

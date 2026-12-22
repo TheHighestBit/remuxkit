@@ -11,7 +11,7 @@ use remuxkit_core::spec::{AudioEncode, Hdr10Plus, Intents, TrackFlag, TrackRef, 
 use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
 use crate::widgets::Chip;
-use crate::workbench::{TrackRow, shown_track};
+use crate::workbench::{TrackRow, extracts_track, shown_track};
 
 /// A value of the tracks of a row
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct Member<'a> {
     pub transformed: bool,
     /// What becomes of the stream: `→ P8.1`, or `already P8.1`
     pub result: Option<String>,
+    /// Whether it is written to a file of its own. `None` where it cannot be
+    pub extracted: Option<bool>,
 }
 
 /// One track of each file that has it. An edit of the row reaches them all
@@ -112,6 +114,7 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
             transformed: session.edits().spec.transform(track).is_some(),
             shown: shown_track(track, session)?,
             result: result(track, session),
+            extracted: extracts_track(session.edits(), session.context(), track),
         })
     });
     let members = members.collect();
@@ -276,6 +279,12 @@ impl TableRow<'_> {
 
     pub fn kept(&self) -> Option<Common<bool>> {
         Common::of(self.members.iter().map(|member| member.shown.kept))
+    }
+
+    /// Whether the tracks are written to files of their own. `None` where
+    /// none of them can be
+    pub fn extracted(&self) -> Option<Common<bool>> {
+        Common::of(self.members.iter().filter_map(|member| member.extracted))
     }
 
     pub fn language(&self) -> Option<Common<&str>> {

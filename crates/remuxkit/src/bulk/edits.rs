@@ -6,7 +6,7 @@ use std::mem;
 use remuxkit_core::bulk::{BulkFile, FileLosses, Loss, RowKey, losses, rows};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{AudioEncode, Intents, TrackFlag, TrackRef};
+use remuxkit_core::spec::{AudioEncode, ExtractRef, Intents, TrackFlag, TrackRef};
 
 use super::rows::Common;
 use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
@@ -30,6 +30,8 @@ pub enum RowEdit {
     /// An encoded copy of the track beside it, a new one with this done to
     /// it
     Copy(Vec<AudioEdit>),
+    /// Also written to a file of its own, or not
+    Extract(bool),
 }
 
 /// `earlier` and then `set`, without the edits that a later one replaces
@@ -77,6 +79,7 @@ impl RowEdit {
                 (set.iter()).for_each(|set| workbench::edit_audio(edits, context, track, *set));
             }
             RowEdit::Copy(set) => workbench::add_copy(edits, context, track, set),
+            RowEdit::Extract(on) => workbench::extract_track(edits, context, track, *on),
         }
     }
 
@@ -98,6 +101,10 @@ impl RowEdit {
                 let copies = tracks.order.iter();
                 let copies = copies.filter(|of| of.is_derived() && of.base() == track);
                 RowEdit::Copy(copies.flat_map(|copy| edits_of(encode(*copy))).collect())
+            }
+            RowEdit::Extract(_) => {
+                let subject = ExtractRef::Track(track);
+                RowEdit::Extract(tracks.spec.extracts.iter().any(|e| e.subject() == subject))
             }
         })
     }

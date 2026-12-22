@@ -10,12 +10,18 @@ use crate::jobs::plural;
 /// and the others are counted
 pub fn summary(changes: &[Change]) -> String {
     let mut named: Vec<String> = Vec::new();
-    let (mut encoded, mut dropped, mut added, mut others) = (0, 0, 0, 0);
+    let (mut encoded, mut dropped, mut added) = (0, 0, 0);
+    let (mut extracted, mut others) = (0, 0);
     for change in changes {
         let Change::Transform { change, .. } = change else {
             match change {
                 Change::Drop { .. } => dropped += 1,
                 Change::Add { .. } => added += 1,
+                Change::Extract { .. }
+                | Change::ExtractAttachment { .. }
+                | Change::ExtractRpu { .. }
+                | Change::ExtractHdr10Plus { .. }
+                | Change::ExtractChapters { .. } => extracted += 1,
                 _ => others += 1,
             }
             continue;
@@ -65,6 +71,7 @@ pub fn summary(changes: &[Change]) -> String {
         ("encodes", encoded, "audio track"),
         ("drops", dropped, "track"),
         ("adds", added, "track"),
+        ("extracts", extracted, "file"),
     ];
     let counted = counted.into_iter().filter(|(_, count, _)| *count > 0);
     named.extend(counted.map(|(verb, count, noun)| format!("{verb} {}", plural(count, noun))));
