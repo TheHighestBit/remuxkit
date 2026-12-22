@@ -47,7 +47,7 @@ pub(super) fn send(app: &mut App, message: bulk::Message) {
 }
 
 /// The row that `track` of `file` is on
-fn row_of(app: &App, file: FileId, track: TrackRef) -> RowKey {
+pub(super) fn row_of(app: &App, file: FileId, track: TrackRef) -> RowKey {
     let files = app.selected_files().into_iter();
     let files = files.filter(|file| file.job.is_none());
     let ids: Vec<FileId> = files.map(|file| file.id).collect();
@@ -69,12 +69,12 @@ fn row_of(app: &App, file: FileId, track: TrackRef) -> RowKey {
 }
 
 /// Does `edit` to the row that the track `track` of `file` is on
-fn press(app: &mut App, file: FileId, track: u64, edit: RowEdit) {
+pub(super) fn press(app: &mut App, file: FileId, track: u64, edit: RowEdit) {
     let row = row_of(app, file, TrackRef::input(track));
     send(app, bulk::Message::Edit(row, edit));
 }
 
-fn kept(app: &App, file: FileId) -> Vec<u64> {
+pub(super) fn kept(app: &App, file: FileId) -> Vec<u64> {
     let tracks = session(app, file).edits().spec.tracks.iter();
 
     tracks.map(|track| track.track_ref().id).collect()
@@ -102,7 +102,7 @@ pub(super) fn will_change(app: &App) -> Vec<FileId> {
 }
 
 /// A nameless audio track
-fn sound(id: u32, codec: &str, language: &str) -> Track {
+pub(super) fn sound(id: u32, codec: &str, language: &str) -> Track {
     let mut track = audio(id);
     if let Track::Audio(audio) = &mut track {
         audio.common.codec = codec.to_owned();
@@ -124,7 +124,7 @@ fn sized(id: u32, bytes: u64) -> Track {
 }
 
 /// Presses the row of `file` on the rail with Ctrl or Cmd held
-fn add_to_selection(app: &mut App, file: FileId) {
+pub(super) fn add_to_selection(app: &mut App, file: FileId) {
     let _ = app.update(Message::Modifiers(Modifiers::COMMAND));
     let _ = app.update(Message::RailRow(file));
     let _ = app.update(Message::Modifiers(Modifiers::empty()));

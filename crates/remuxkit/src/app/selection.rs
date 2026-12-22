@@ -183,6 +183,11 @@ impl App {
                 self.bulk.edit_row(&mut self.files, row, edit);
                 Task::none()
             }
+            bulk::Message::EditFiles(edit) => {
+                let selected = self.bulk.files(&self.files);
+                bulk::edit_files(&mut self.files, &selected, &edit);
+                Task::none()
+            }
             bulk::Message::Processing(tracks) => {
                 self.bulk.open_pane(tracks);
                 Task::none()

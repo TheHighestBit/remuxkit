@@ -11,7 +11,7 @@ use remuxkit_core::probe::display::format_size;
 use remuxkit_core::spec::{Destination, TrackSelection};
 
 use super::summary::summary;
-use super::{Message, outputs, questions};
+use super::{Message, output, outputs, questions};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
@@ -222,7 +222,7 @@ fn is_not_mkv(file: &FileEntry) -> bool {
 /// Puts each of `selected`, files of `rail`, in its group. Files that would
 /// write over each other's cannot run. They are compared with every job
 /// that waits or runs, whether its file is selected or not
-fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<'a>> {
+pub fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<'a>> {
     let mut placed: Vec<Placed<'a>> = selected.iter().map(|file| place(file)).collect();
     let changing: Vec<usize> = (0..placed.len())
         .filter(|&at| placed[at].group == Group::WillChange)
@@ -316,8 +316,8 @@ fn ids_of_changing(placed: &[Placed<'_>]) -> Vec<FileId> {
     changing.map(|placed| placed.file.id).collect()
 }
 
-/// The right pane while `files` are selected: what will happen to each, and
-/// Apply. `waits` says that an edit of them waits for an answer in the table
+/// The right pane while `files` are selected: what will happen to each, where
+/// the outputs go, and Apply. `waits` says that an edit of them waits for an answer in the table
 pub fn view<'a>(
     files: &[&'a FileEntry],
     rail: &'a Files,
@@ -379,7 +379,12 @@ pub fn view<'a>(
         strip(words.to_owned(), Tone::Warning)
     });
 
-    column![groups].extend(waits).push(apply).spacing(18).into()
+    column![groups]
+        .extend(output::view(files, focus))
+        .extend(waits)
+        .push(apply)
+        .spacing(18)
+        .into()
 }
 
 /// The button in the heading of `group` that does `action`, the group's

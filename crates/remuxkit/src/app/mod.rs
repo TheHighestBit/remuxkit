@@ -41,6 +41,8 @@ mod line_trials;
 mod panes;
 mod rail;
 #[cfg(test)]
+mod season_files;
+#[cfg(test)]
 mod season_videos;
 #[cfg(test)]
 mod seasons;

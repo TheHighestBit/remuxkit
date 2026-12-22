@@ -696,7 +696,7 @@ pub struct TypedLine {
 
 /// What a track's encode held for one encoder when the encode left it. It
 /// comes back when the encode does
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptSettings {
     pub track: TrackRef,
     pub codec: VideoCodec,
@@ -708,7 +708,7 @@ pub struct KeptSettings {
 }
 
 /// What the user has done to a file
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edits {
     /// The remux the job will run: kept tracks in output order, with their edits
     pub spec: RemuxSpec,

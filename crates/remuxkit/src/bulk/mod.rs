@@ -1,9 +1,11 @@
 mod edits;
 mod fields;
+mod file_edits;
 mod goal;
 mod languages;
 mod opened;
 mod order;
+mod output;
 mod outputs;
 mod pane;
 mod questions;
@@ -35,10 +37,13 @@ use pane::Pane;
 use undo::Undo;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
+pub use file_edits::{FileEdit, edit_files};
 pub use order::OrderAnswer;
 pub use pane::view as pane;
 pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};
+#[cfg(test)]
+pub use review::{Group, place_all};
 pub use review::{changing, view as review};
 pub use table::reached;
 pub use undo::Before;
@@ -65,6 +70,8 @@ pub enum Message {
     LanguageClosed,
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
+    /// Make this edit in every file
+    EditFiles(FileEdit),
     /// Open the pane of the row that has these tracks
     Processing(Vec<(FileId, TrackRef)>),
     /// Open the pane of every kept video track
@@ -115,6 +122,7 @@ impl Message {
             Message::Goal(_)
             | Message::GoalWays(_)
             | Message::Edit(..)
+            | Message::EditFiles(_)
             | Message::Pane(_)
             | Message::ResetAll
             | Message::ExcludeLanguages
