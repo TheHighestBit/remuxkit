@@ -28,7 +28,7 @@ pub fn summary(changes: &[Change]) -> String {
     let mut counts = Counts::default();
     let mut others: Vec<&str> = Vec::new();
     for change in changes {
-        let Change::Transform { change, .. } = change else {
+        let Change::Transform { track, change, .. } = change else {
             let other = match change {
                 Change::Title { to: Some(_), .. } => "new title",
                 Change::Title { to: None, .. } => "no title",
@@ -39,6 +39,9 @@ pub fn summary(changes: &[Change]) -> String {
                     let (verb, noun) = match counted {
                         Change::Drop { .. } => ("drops", "track"),
                         Change::DropAttachment { .. } => ("drops", "attachment"),
+                        Change::Add { track, .. } if track.is_derived() => {
+                            ("adds", "encoded track")
+                        }
                         Change::Add { .. } => ("adds", "track"),
                         Change::Attach { .. } => ("adds", "attachment"),
                         Change::Name { .. } => ("renames", "track"),
@@ -81,6 +84,8 @@ pub fn summary(changes: &[Change]) -> String {
             TransformChange::ActiveArea { .. }
             | TransformChange::Level6 { .. }
             | TransformChange::CmVersion { .. } => "edits RPUs".to_owned(),
+            // told where the copy is added
+            TransformChange::AudioEncode { .. } if track.is_derived() => continue,
             TransformChange::AudioEncode { .. } => {
                 counts.add("encodes", "audio track");
                 continue;
@@ -131,8 +136,9 @@ mod tests {
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
-        DolbyVision, DvTarget, Edit, EncoderSettings, Intents, RemuxSpec, ScaleToFit, TrackRef,
-        TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+        AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit, EncoderSettings,
+        Intents, RemuxSpec, ScaleToFit, TrackRef, TrackSync, TrackTransform, VideoCodec,
+        VideoEncode, VideoEncoder, VideoIntents,
     };
     use remuxkit_core::testing::{
         audio, dolby_vision_7, numbered_matroska_info, plan_context, subtitle,
@@ -217,6 +223,29 @@ mod tests {
         };
         let told = encode(Some(smaller));
         assert_eq!(told, "test → AV1 1280×720");
+    }
+
+    #[test]
+    fn an_encoded_copy_is_told_once() {
+        let line = summary_after(|spec| {
+            let mut copy = spec.tracks[1].clone();
+            copy.derived = 1;
+            for track in [copy.track_ref(), TrackRef::input(2)] {
+                spec.transforms.push(TrackTransform {
+                    track,
+                    intents: Intents::Audio(AudioIntents {
+                        encode: Some(AudioEncode {
+                            codec: AudioCodec::Flac,
+                            bitrate_kbps: None,
+                            downmix: None,
+                        }),
+                        sync: None,
+                    }),
+                });
+            }
+            spec.tracks.insert(2, copy);
+        });
+        assert_eq!(line, "adds 1 encoded track · encodes 1 audio track");
     }
 
     #[test]
