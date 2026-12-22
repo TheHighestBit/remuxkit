@@ -5,7 +5,9 @@ use remuxkit_ffmpeg::decode;
 
 use super::decode_trial::trial_refusal;
 use super::platform_devices::{missing_libva_reason, render_node_paths};
-use super::{ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
+use super::{
+    ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_at_once, run_vulkan_probe,
+};
 use crate::backends::ffmpeg::DecoderFallback;
 use crate::job::JobError;
 use crate::probe::VideoTrack;
@@ -556,8 +558,11 @@ pub(super) fn tried_platform_decoder(
     };
 
     let decoder = HardwareDecoder::platform(api);
-    for &codec in codecs {
-        match trial_refusal(ffmpeg, &decoder, codec, cancel) {
+    let refusals = run_at_once(codecs, |&codec| {
+        trial_refusal(ffmpeg, &decoder, codec, cancel)
+    });
+    for (&codec, refusal) in codecs.iter().zip(refusals) {
+        match refusal {
             None => tried.codecs.push(codec),
             Some(reason) => tried.refused_codecs.push(RefusedCodec { codec, reason }),
         }
@@ -583,8 +588,11 @@ pub(super) fn vulkan_decodes(
         return decodes;
     }
 
-    for codec in VideoCodec::ALL {
-        match vulkan_decode_refusal(ffmpeg, listed, gpu, decode_codecs, codec, cancel) {
+    let refusals = run_at_once(VideoCodec::ALL, |codec| {
+        vulkan_decode_refusal(ffmpeg, listed, gpu, decode_codecs, codec, cancel)
+    });
+    for (codec, refusal) in VideoCodec::ALL.into_iter().zip(refusals) {
+        match refusal {
             None => decodes.0.push(codec),
             Some(reason) => decodes.1.push(RefusedCodec { codec, reason }),
         }
