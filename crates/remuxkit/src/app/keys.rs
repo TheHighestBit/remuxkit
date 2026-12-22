@@ -737,6 +737,7 @@ impl App {
     fn run_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
         match shortcut {
             // only a preview applies; a finished job retries with its button
+            Shortcut::Apply if self.shown == Shown::Selection => self.apply_to_selection(),
             Shortcut::Apply => match self.active_file() {
                 Some(file) if file.job.is_none() && matches!(file.probe, Probe::Ready(_)) => {
                     self.handle(Message::Jobs(jobs::Message::Remux))

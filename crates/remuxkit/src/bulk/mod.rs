@@ -8,13 +8,15 @@ use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::theme::{self, Element};
 use crate::widgets;
 
-pub use review::view as review;
+pub use review::{changing, view as review};
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]
 pub enum Message {
     /// Open the file alone. The selection stays behind it
     Open(FileId),
+    /// Queue the job of every file that will change
+    Apply,
 }
 
 /// The files that are edited together. A file that is opened alone leaves

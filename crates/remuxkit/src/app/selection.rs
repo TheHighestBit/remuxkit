@@ -72,7 +72,18 @@ impl App {
     pub(super) fn on_bulk(&mut self, message: bulk::Message) -> Task<Message> {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
+            bulk::Message::Apply => self.apply_to_selection(),
         }
+    }
+
+    /// Queues the jobs of the selected files that will change, in the order
+    /// of the rail
+    pub(super) fn apply_to_selection(&mut self) -> Task<Message> {
+        for file in bulk::changing(&self.selected_files()) {
+            self.enqueue(file);
+        }
+
+        self.pump()
     }
 
     /// The selected files in the order of the rail, also while one of them
@@ -170,7 +181,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::testing::{audio, info};
+    use remuxkit_core::testing::{audio, matroska_info};
     use remuxkit_core::tools::Tools;
 
     use super::*;
@@ -183,7 +194,7 @@ mod tests {
         for at in 0..count {
             let path = std::path::PathBuf::from(format!("m/{at}.mkv"));
             let (id, _) = app.files.open(path.clone());
-            let probe = Probe::ready(info(vec![audio(1)]), &path);
+            let probe = Probe::ready(matroska_info(vec![audio(1)]), &path);
             app.files.get_mut(id).unwrap().probe = probe;
             ids.push(id);
         }
@@ -301,5 +312,31 @@ mod tests {
             };
             assert_eq!(session.edits().spec.tracks.len(), 1);
         }
+    }
+
+    /// Gives the file a new title, so that its job has a change to make
+    fn retitle(app: &mut App, file: FileId) {
+        let Probe::Ready(session) = &mut app.files.get_mut(file).unwrap().probe else {
+            unreachable!()
+        };
+        let title = remuxkit_core::spec::Edit::Set("New".to_owned());
+        session.edit(|_, edits| edits.spec.title = title);
+    }
+
+    #[test]
+    fn apply_queues_the_files_that_will_change_and_no_others() {
+        let (mut app, ids) = with_files(4);
+        app.paused = true;
+        retitle(&mut app, ids[1]);
+        retitle(&mut app, ids[3]);
+        let _ = app.update(Message::Bulk(bulk::Message::Apply));
+        assert!(app.queue.is_empty(), "nothing is selected");
+
+        let _ = app.update(Message::SelectAll);
+        let _ = app.update(Message::Bulk(bulk::Message::Apply));
+        assert_eq!(app.queue, [ids[1], ids[3]]);
+
+        let _ = app.update(Message::Bulk(bulk::Message::Apply));
+        assert_eq!(app.queue.len(), 2, "a queued file is not queued again");
     }
 }

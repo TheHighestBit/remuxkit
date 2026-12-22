@@ -1012,7 +1012,7 @@ impl App {
 
     /// Start the queue's head once the single job slot is free; with the
     /// window closed, a free slot means there is nothing left to wait for
-    fn pump(&mut self) -> Task<Message> {
+    pub(super) fn pump(&mut self) -> Task<Message> {
         if self.job_running() {
             return Task::none();
         }

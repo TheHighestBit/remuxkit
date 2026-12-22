@@ -296,7 +296,7 @@ pub fn text_width(content: &str, font: Font, size: f32) -> f32 {
 }
 
 /// A pane's full-width action, what a state ends in: Apply, Cancel, Retry
-pub fn action<'a, Message>(label: &'a str) -> Button<'a, Message, Theme> {
+pub fn action<'a, Message>(label: impl text::IntoFragment<'a>) -> Button<'a, Message, Theme> {
     let label = text(label).font(theme::font::UI_MEDIUM);
 
     button(label.width(Fill).center())

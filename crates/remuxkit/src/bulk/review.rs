@@ -6,11 +6,13 @@ use remuxkit_core::probe::display::format_size;
 
 use super::Message;
 use super::summary::summary;
-use crate::files::{FileEntry, JobState, Probe, Run, Standing, describe};
+use crate::files::{FileEntry, FileId, JobState, Probe, Run, Standing, describe};
 use crate::focus::{Area, Focus};
-use crate::jobs::{SECTION_GAP, dim_line, heading};
+use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, strip};
+use crate::widgets::{Tone, action, strip};
+
+const APPLY: Id = Id::new("review.apply");
 
 /// What will happen to a selected file, in the order the review lists the
 /// groups
@@ -118,7 +120,16 @@ fn groups<'a>(files: &[&'a FileEntry]) -> Vec<(Group, Vec<Placed<'a>>)> {
     groups
 }
 
-/// The right pane while `files` are selected: what will happen to each
+/// The files Apply queues, and the number its button tells
+pub fn changing(files: &[&FileEntry]) -> Vec<FileId> {
+    let placed = files.iter().map(|file| place(file));
+    let changing = placed.filter(|placed| placed.group == Group::WillChange);
+
+    changing.map(|placed| placed.file.id).collect()
+}
+
+/// The right pane while `files` are selected: what will happen to each, and
+/// Apply
 pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
     let groups = groups(files).into_iter().map(|(group, files)| {
         let size = (group == Group::WillChange).then(|| estimated_size(&files));
@@ -132,13 +143,24 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
         column![title, column(files)].spacing(SECTION_GAP).into()
     });
 
-    scrollable(column(groups).spacing(18))
+    let groups = scrollable(column(groups).spacing(18))
         .direction(scrollable::Direction::Vertical(
             theme::scrollable::thin_scrollbar().spacing(4),
         ))
         .width(Fill)
-        .height(Fill)
-        .into()
+        .height(Fill);
+
+    let count = changing(files).len();
+    let label = match count {
+        0 => "Apply".to_owned(),
+        count => format!("Apply to {}", plural(count, "file")),
+    };
+    let apply = action(label)
+        .on_press_maybe((count > 0).then_some(Message::Apply))
+        .style(theme::button::primary);
+    let apply = focus.control_if(count > 0, Area::Right, APPLY, apply);
+
+    column![groups, apply].spacing(18).into()
 }
 
 /// `≈ 148.2 GiB`: what the jobs of `files` write in all. None while the size
