@@ -3,10 +3,10 @@ use iced::{Center, Fill, Padding, Right, padding};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
-use super::edits::RowEdit;
 use super::goal::{made_dolby_vision, video_heading};
 use super::order;
 use super::pane::Pane;
+use super::presses::{extract_all, keep_all};
 use super::rows::{Common, TableRow, table_rows};
 use super::{Message, State, languages, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
@@ -70,7 +70,7 @@ pub fn view<'a>(
                     .zip(waiting)
                     .map(|((_, evidence), waiting)| order::strip(waiting, evidence, &read, focus));
 
-                let open = row.tracks().find(|track| state.open.contains(track));
+                let open = row.open_by(&state.open);
                 let files = open.map(|_| opened::view(row, &state.fields, wide, focus));
 
                 let in_pane = (state.pane.as_ref()).is_some_and(|pane| pane.edits(row.tracks()));
@@ -97,29 +97,17 @@ pub fn view<'a>(
         let others = others.into_iter().filter(|(kind, _)| has_rows(*kind));
         let others = others.map(|(kind, name)| {
             let heading = widgets::hairline(|t| t.border_subtle);
-            let of_kind_kept = |keep| {
-                let mut of_kind = rows.iter().filter(|row| row.kind() == kind);
-                of_kind.any(|row| !row.kept().is_none_or(|kept| kept.is(&keep)))
-            };
             let buttons = [(true, "Keep all"), (false, "Exclude all")].map(|(keep, words)| {
-                let press = Message::EditAll(kind, RowEdit::Keep(keep));
                 widgets::small_button(words)
-                    .on_press_maybe(of_kind_kept(keep).then_some(press))
+                    .on_press_maybe(keep_all(&rows, kind, keep))
                     .style(theme::button::secondary)
                     .into()
             });
-            let extracted = Common::of(
-                (rows
-                    .iter()
-                    .filter(|row| row.kind() == kind && row.key.copy.is_none()))
-                .flat_map(|row| row.members.iter().filter_map(|member| member.extracted)),
-            );
-            let extract = extracted.map(|state| {
-                let all = !state.is(&true);
+            let extract = extract_all(&rows, kind).map(|(all, press)| {
                 let words = if all { "Extract all" } else { "Extract none" };
 
                 widgets::small_button(words)
-                    .on_press(Message::EditAll(kind, RowEdit::Extract(all)))
+                    .on_press(press)
                     .style(theme::button::secondary)
                     .into()
             });
@@ -294,10 +282,9 @@ fn track_row<'a>(
         Some(_) => theme::icon::CHEVRON,
         None => theme::icon::CHEVRON_RIGHT,
     };
-    let held = open.or_else(|| row.tracks().next());
     let unfold = widgets::glyph_button(chevron)
         .padding(0)
-        .on_press_maybe(held.map(|track| Message::Unfold(track, open.is_none())));
+        .on_press_maybe(row.unfold(open, open.is_none()));
     let key = row.key.to_string();
     let unfold = focus.control(
         Area::Workbench,
@@ -315,23 +302,12 @@ fn track_row<'a>(
     ]
     .spacing(GAP)
     .align_y(Center);
-    // a track that was added has nothing to go back to
-    let added = row.key.added || row.key.copy.is_some();
-    let edited: Vec<_> = row.edited_tracks().collect();
-    let action = match (added, edited.is_empty()) {
-        (true, _) => Some((
-            theme::icon::CLOSE,
-            Message::Edit(row.key.clone(), RowEdit::Remove),
-            "Remove",
-        )),
-        (false, false) => Some((
-            theme::icon::RESET,
-            Message::PutBack(edited),
-            "Put the tracks back as the files have them",
-        )),
-        (false, true) => None,
-    };
-    let action = action.map(|(glyph, message, hint)| {
+    let remove = (row.remove()).map(|message| (theme::icon::CLOSE, message, "Remove"));
+    let put_back = row.put_back().map(|message| {
+        let hint = "Put the tracks back as the files have them";
+        (theme::icon::RESET, message, hint)
+    });
+    let action = remove.or(put_back).map(|(glyph, message, hint)| {
         let action = widgets::glyph_button(glyph).padding(0).on_press(message);
         let id = Id::from(format!("bulk.back.{key}"));
 
@@ -351,10 +327,10 @@ fn track_row<'a>(
     }
 
     // the heading has the gear of the video tracks
-    let gear = (row.kind() != TrackKind::Video).then(|| {
+    let gear = row.processing().map(|press| {
         let transformed = row.members.iter().all(|member| member.transformed);
         let gear = widgets::glyph_square(theme::icon::SETTINGS)
-            .on_press(Message::Processing(row.tracks().collect()))
+            .on_press(press)
             .style(theme::button::gear(in_pane, transformed));
         let id = Id::from(format!("bulk.gear.{key}"));
 
@@ -366,11 +342,10 @@ fn track_row<'a>(
         .push(container(gear).center_x(GEAR))
         .push(container(action).center_x(ACTION));
 
-    // a copy is made of its encode alone, and leaves by its ×
-    let toggles = row.key.copy.is_none();
-    let keep = !kept.is_some_and(|kept| kept.is(&true));
+    let toggle = row.toggle();
+    let toggles = toggle.is_some();
     let line = button(line)
-        .on_press_maybe(toggles.then(|| Message::Edit(row.key.clone(), RowEdit::Keep(keep))))
+        .on_press_maybe(toggle)
         .width(Fill)
         .padding(ROW_PADDING)
         .style(theme::button::track_row(!off, row.key.added, false, false));

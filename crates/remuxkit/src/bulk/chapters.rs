@@ -78,19 +78,32 @@ pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message
     ))
 }
 
-/// The toggle that has the chapters written to files of their own. It is set
-/// while each of `files` that takes it has it. `extracted` have it so far
-fn extract_button<'a>(files: &[&Session], extracted: usize, focus: &Focus) -> Element<'a, Message> {
+/// What the toggle that has the chapters written to files of their own does.
+/// It is set while each of `files` that takes it has it, and then takes it
+/// back. `None` where no file takes it
+pub fn extraction(files: &[&Session]) -> Option<FileEdit> {
     let give = FileEdit::ExtractChapters(true);
-    let missing = count(files, |file| give.changes(file));
-    let set = missing == 0 && extracted > 0;
+    if files.iter().any(|file| give.changes(file)) {
+        return Some(give);
+    }
+
+    let extracted = files.iter().any(|file| is_extracted(file));
+
+    extracted.then_some(FileEdit::ExtractChapters(false))
+}
+
+/// That toggle. `extracted` files have their chapters extracted so far
+fn extract_button<'a>(files: &[&Session], extracted: usize, focus: &Focus) -> Element<'a, Message> {
+    let press = extraction(files);
+    let set = press == Some(FileEdit::ExtractChapters(false));
+    let missing = count(files, |file| FileEdit::ExtractChapters(true).changes(file));
     let label = match extracted > 0 && missing > 0 {
         true => format!("Extract in {missing} more"),
         false => "Extract".to_owned(),
     };
-    let takes = missing + extracted > 0;
+    let takes = press.is_some();
     let extract = small_button(label)
-        .on_press_maybe(takes.then_some(Message::EditFiles(FileEdit::ExtractChapters(!set))))
+        .on_press_maybe(press.map(Message::EditFiles))
         .style(theme::button::extract(Section::Chapters, set));
     let id = Id::new("bulk.files.extract_chapters");
 

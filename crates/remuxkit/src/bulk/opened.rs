@@ -86,9 +86,7 @@ fn controls<'a>(of: &TableRow<'_>, fields: &'a Fields, focus: &Focus) -> Element
     });
 
     let flags = of.flags().into_iter().map(|(flag, state)| {
-        // a press where only some have the flag gives it to the others
-        let set = !state.is(&true);
-        let pill = flag_pill(flag).on_press(Message::Edit(key.clone(), RowEdit::Flag(flag, set)));
+        let pill = flag_pill(flag).on_press_maybe(of.toggle_flag(flag));
         let pill = match state {
             Common::Same(set) => pill.style(theme::button::pill(set)),
             Common::Mixed => pill.style(theme::button::pill_of_some),
@@ -100,8 +98,7 @@ fn controls<'a>(of: &TableRow<'_>, fields: &'a Fields, focus: &Focus) -> Element
     let flags = labelled("Flags", row(flags).spacing(4).wrap().into());
 
     let extract = of.extracted().map(|state| {
-        let press = Message::Edit(key.clone(), RowEdit::Extract(!state.is(&true)));
-        let pill = widgets::small_button("Extract").on_press(press);
+        let pill = widgets::small_button("Extract").on_press_maybe(of.toggle_extract());
         let section = Section::Tracks(Some(of.kind()));
         let pill = match state {
             Common::Same(set) => pill.style(theme::button::extract(section, set)),

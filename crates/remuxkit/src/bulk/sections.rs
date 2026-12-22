@@ -7,6 +7,7 @@ use iced::widget::{Id, button, column, container, row, text};
 
 use super::fields::Fields;
 use super::file_edits::FileEdit;
+use super::presses::edit_files;
 use super::table::{ROW_PADDING, section_heading};
 use super::{Message, attachments, chapters, title};
 use crate::files::Session;
@@ -102,12 +103,10 @@ pub fn own_button<'a>(
     files: &[&Session],
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
-    if !files.iter().any(|file| edit.changes(file)) {
-        return None;
-    }
+    let press = edit_files(edit, files)?;
 
     let own = button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
-        .on_press(Message::EditFiles(edit))
+        .on_press(press)
         .padding([1, 2])
         .style(theme::button::ghost);
     let own = focus.control(Area::Workbench, Id::from(format!("bulk.own.{what}")), own);

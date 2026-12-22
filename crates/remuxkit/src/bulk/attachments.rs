@@ -31,6 +31,15 @@ fn is_extracted(file: &Session) -> bool {
     extracts.any(|extract| matches!(extract.subject(), ExtractRef::Attachment(_)))
 }
 
+/// Extracts every attachment of `files`, or none once all are
+pub fn extraction(files: &[&Session]) -> FileEdit {
+    let extract = FileEdit::ExtractAttachments(true);
+    let all_are = files.iter().any(|file| is_extracted(file))
+        && !files.iter().any(|file| extract.changes(file));
+
+    FileEdit::ExtractAttachments(!all_are)
+}
+
 /// How many of `files` have attachments, the edits of all of them, and the
 /// files that were attached. `None` without a file
 pub fn view<'a>(files: &[&'a Session], focus: &Focus) -> Option<Element<'a, Message>> {
@@ -55,11 +64,10 @@ pub fn view<'a>(files: &[&'a Session], focus: &Focus) -> Option<Element<'a, Mess
         ("Exclude all", FileEdit::ExcludeAttachments),
     ];
     let edits = edits.map(|(words, edit)| edit_button(words, edit, files, having, focus));
-    let extract = FileEdit::ExtractAttachments(true);
-    let all_are = extracted > 0 && !files.iter().any(|file| extract.changes(file));
-    let (words, extract) = match all_are {
-        true => ("Extract none", FileEdit::ExtractAttachments(false)),
-        false => ("Extract all", extract),
+    let extract = extraction(files);
+    let words = match extract {
+        FileEdit::ExtractAttachments(false) => "Extract none",
+        _ => "Extract all",
     };
     let extract = edit_button(words, extract, files, having, focus);
     let content = column![facts(line.collect())]

@@ -10,6 +10,7 @@ use remuxkit_core::spec::{
     DvTarget, Intents, PeakSource, RpuSource, TrackSelection, output_codec, written_stream_targets,
 };
 
+use super::presses::video_processing;
 use super::table::sessions;
 use super::{Message, video};
 use crate::files::{Edits, FileEntry, Session};
@@ -160,21 +161,19 @@ pub fn video_heading<'a>(
     let label = text("Dolby Vision")
         .size(theme::text::SMALL)
         .style(theme::text::soft);
-    let encodes: Vec<bool> = sessions(files)
-        .flat_map(|(_, session)| {
+    let read: Vec<&Session> = sessions(files).map(|(_, session)| session).collect();
+    let gear = video_processing(&read).map(|press| {
+        let encoded = read.iter().all(|session| {
             let spec = &session.edits().spec;
-            let tracks = video::encodable_in(session.edits(), session.context());
-            tracks.map(|track| {
-                spec.transform(track)
-                    .and_then(Intents::video_encode)
-                    .is_some()
+            let mut tracks = video::encodable_in(session.edits(), session.context());
+
+            tracks.all(|track| {
+                let intents = spec.transform(track);
+                intents.and_then(Intents::video_encode).is_some()
             })
-        })
-        .collect();
-    let gear = (!encodes.is_empty()).then(|| {
-        let encoded = encodes.iter().all(|encoded| *encoded);
+        });
         let gear = widgets::glyph_square(theme::icon::SETTINGS)
-            .on_press(Message::VideoProcessing)
+            .on_press(press)
             .style(theme::button::gear(in_pane, encoded));
 
         let gear = widgets::hinted(focus.control(Area::Workbench, GEAR, gear), "Processing");
