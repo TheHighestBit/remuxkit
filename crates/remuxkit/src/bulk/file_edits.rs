@@ -6,7 +6,7 @@ use remuxkit_core::ops::extract::attachment_path_after_input;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::spec::{ChapterPlan, Edit, same_path};
 
-use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session};
+use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session, default_output};
 use crate::workbench::set::set_title;
 use crate::workbench::{self, AttachmentPath, chapters_in_output, extract_chapters, name_as_title};
 
@@ -166,6 +166,18 @@ fn takes(file: &FileEntry, edit: &FileEdit) -> bool {
     match &file.probe {
         Probe::Ready(session) => file.job.is_none() && edit.changes(session),
         _ => false,
+    }
+}
+
+/// Has the output be an MKV again once [`FileEdit::Container`] made it a
+/// WebM. An output with another name than the one it had at first was named
+/// by hand, and stays
+pub fn reset_container(edits: &mut Edits) {
+    let output = edits.output_path();
+    let first = default_output(&edits.spec.input);
+    let by_edit = first.with_extension(Container::Webm.extension());
+    if output.file_name() == by_edit.file_name() {
+        write_to(edits, output.with_extension(Container::Mkv.extension()));
     }
 }
 

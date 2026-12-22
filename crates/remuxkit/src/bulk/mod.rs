@@ -50,7 +50,7 @@ pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 pub use fields::Typed;
 #[cfg(test)]
 pub use fields::{TITLE, language_field, name_field};
-pub use file_edits::{FileEdit, edit_files};
+pub use file_edits::{FileEdit, edit_files, reset_container};
 #[cfg(test)]
 pub use in_place::Stands;
 pub use keys::{BulkKey, CURSOR, bulk_key};

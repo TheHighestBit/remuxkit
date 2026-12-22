@@ -535,6 +535,21 @@ fn reset_all_ends_in_place() {
 }
 
 #[test]
+fn reset_all_makes_the_outputs_mkv_again_in_their_folder() {
+    let (mut app, ids) = files(3);
+    edit(&mut app, to_folder("out"));
+    edit(&mut app, TO_WEBM);
+    alone(&mut app, ids[2], |edits| {
+        edits.spec.destination = Destination::new_file("m/mine.webm");
+    });
+    send(&mut app, bulk::Message::ResetAll);
+    let output = |id: &FileId| session(&app, *id).edits().output_path();
+    let outputs: Vec<PathBuf> = ids.iter().map(output).collect();
+    let first = ["out/0.remux.mkv", "out/1.remux.mkv", "m/mine.webm"];
+    assert_eq!(outputs, first.map(PathBuf::from));
+}
+
+#[test]
 fn a_name_that_apply_ends_goes_in_place_too() {
     let (mut app, ids) = files(2);
     edit(&mut app, IN_PLACE);
