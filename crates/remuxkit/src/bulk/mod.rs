@@ -21,6 +21,8 @@ pub enum Message {
     Dequeue(Vec<FileId>),
     /// Stop the running jobs of these files
     Cancel(Vec<FileId>),
+    /// Take the reports of these files away, so that edits reach them again
+    EditAgain(Vec<FileId>),
 }
 
 /// The files that are edited together. A file that is opened alone leaves

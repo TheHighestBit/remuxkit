@@ -336,7 +336,7 @@ impl App {
             Message::Workbench(workbench::Message::PickDecodeOn(decode_on)) => {
                 if self.tools.decode_on != decode_on {
                     self.tools.decode_on = decode_on.clone();
-                    self.close_report();
+                    self.close_open_report();
                 }
 
                 self.keep_decode_on(decode_on)
@@ -574,7 +574,7 @@ impl App {
                             && self.tools.encode_gpus.get(&pick.encoder) != Some(gpu)
                         {
                             self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
-                            self.close_report();
+                            self.close_open_report();
                         }
 
                         self.keep_encode_on(pick)
@@ -712,7 +712,7 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::CloseReport) => {
-                self.close_report();
+                self.close_open_report();
                 Task::none()
             }
             Message::Job(id, update) => {
@@ -959,11 +959,19 @@ impl App {
         })
     }
 
-    /// Takes the report of the active file's last job away. A picked GPU
-    /// does so too: the next job runs on it, and the report is of one that
-    /// did not
-    fn close_report(&mut self) {
-        if let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
+    /// Takes the report of the open file's last job away. A picked GPU does
+    /// so too: the next job runs on it, and the report is of one that did
+    /// not
+    fn close_open_report(&mut self) {
+        if let Some(id) = self.shown.file() {
+            self.close_report(id);
+        }
+    }
+
+    /// Takes the report of the file's last job away. A job that waits or
+    /// runs has none yet, and stays
+    pub(super) fn close_report(&mut self, id: FileId) {
+        if let Some(file) = self.files.get_mut(id)
             && file.job.is_some()
             && !file.held_by_job()
         {

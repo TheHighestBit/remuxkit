@@ -41,6 +41,9 @@ impl Group {
         match self {
             Group::Running => Some(("Cancel", Message::Cancel)),
             Group::Queued => Some(("Take out of the queue", Message::Dequeue)),
+            Group::Failed | Group::CheckThese | Group::Done => {
+                Some(("Edit again", Message::EditAgain))
+            }
             _ => None,
         }
     }

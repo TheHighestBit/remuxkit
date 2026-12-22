@@ -77,6 +77,10 @@ impl App {
                 files.into_iter().for_each(|file| self.dequeue(file));
                 Task::none()
             }
+            bulk::Message::EditAgain(files) => {
+                files.into_iter().for_each(|file| self.close_report(file));
+                Task::none()
+            }
             bulk::Message::Cancel(files) => {
                 files.into_iter().for_each(|file| self.cancel(file));
                 Task::none()
@@ -193,7 +197,7 @@ mod tests {
     use remuxkit_core::tools::Tools;
 
     use super::*;
-    use crate::files::Probe;
+    use crate::files::{JobState, Probe, failed_job};
 
     /// An app with `count` probed files on the rail, the first of them open
     fn with_files(count: usize) -> (App, Vec<FileId>) {
@@ -353,5 +357,17 @@ mod tests {
         assert!(app.queue.is_empty());
         assert!(app.files.iter().all(|file| file.job.is_none()));
         assert_eq!(bulk::changing(&app.selected_files()), [ids[1], ids[3]]);
+    }
+
+    #[test]
+    fn edit_again_takes_reports_away_and_leaves_jobs_that_wait() {
+        let (mut app, ids) = with_files(3);
+        app.files.get_mut(ids[0]).unwrap().job = Some(failed_job());
+        app.files.get_mut(ids[1]).unwrap().job = Some(JobState::Queued(Tools::default()));
+
+        let _ = app.update(Message::Bulk(bulk::Message::EditAgain(ids.clone())));
+        let job_of = |id| &app.files.get(id).unwrap().job;
+        assert!(job_of(ids[0]).is_none());
+        assert!(matches!(job_of(ids[1]), Some(JobState::Queued(_))));
     }
 }
