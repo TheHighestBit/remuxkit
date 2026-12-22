@@ -18,6 +18,8 @@ use crate::workbench::{self, AudioEdit, shown_track};
 pub enum RowEdit {
     /// Kept, or excluded
     Keep(bool),
+    /// Taken out of the file it was added to. A file's own track stays
+    Remove,
     Flag(TrackFlag, bool),
     /// The tag
     Language(String),
@@ -66,6 +68,7 @@ impl RowEdit {
         match self {
             // a copy that is left out of the output is of no use
             RowEdit::Keep(false) if track.is_derived() => workbench::remove_track(edits, track),
+            RowEdit::Remove => workbench::remove_track(edits, track),
             RowEdit::Keep(keep) => tracks.keep(track, *keep),
             RowEdit::Flag(flag, set) => tracks.set_flag(track, *flag, *set),
             RowEdit::Language(tag) => tracks.set_language(track, tag.clone()),
@@ -86,6 +89,7 @@ impl RowEdit {
 
         Some(match self {
             RowEdit::Keep(_) => RowEdit::Keep(tracks.is_kept(track)),
+            RowEdit::Remove => RowEdit::Keep(tracks.order.contains(&track)),
             RowEdit::Flag(flag, _) => RowEdit::Flag(*flag, tracks.has_flag(track, *flag)?),
             RowEdit::Language(_) => RowEdit::Language(tracks.language(track)?),
             RowEdit::Name(_) => RowEdit::Name(tracks.name(track)?),
@@ -122,10 +126,16 @@ impl RowEdit {
         before == now(&mut after)
     }
 
+    /// Whether the edit takes its tracks out of the output
+    pub fn takes(&self) -> bool {
+        matches!(self, RowEdit::Keep(false) | RowEdit::Remove)
+    }
+
     /// Whether `other` sets the same thing of a track, to whatever value
     fn sets_the_same(&self, other: &RowEdit) -> bool {
         match (self, other) {
             (RowEdit::Flag(flag, _), RowEdit::Flag(other, _)) => flag == other,
+            (RowEdit::Keep(_) | RowEdit::Remove, RowEdit::Keep(_) | RowEdit::Remove) => true,
             _ => mem::discriminant(self) == mem::discriminant(other),
         }
     }
@@ -263,13 +273,12 @@ pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach
 /// it does not fit. An exclusion is a question everywhere at first, and
 /// [`settle`] makes it where it takes nothing that other files keep
 pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdit) {
-    let excludes = *edit == RowEdit::Keep(false);
     let among = compared(files, selected).into_iter().map(|(file, _)| file);
     let among: Vec<FileId> = among.collect();
     let clear = reach
         .tracks
         .iter()
-        .map(|(file, tracks)| (file, tracks, !excludes, Why::Loses(Vec::new())));
+        .map(|(file, tracks)| (file, tracks, !edit.takes(), Why::Loses(Vec::new())));
     let unclear = reach
         .unclear
         .iter()
@@ -363,23 +372,6 @@ pub fn follow_copies(
     }
 }
 
-/// Takes the tracks on the row `key` out of the files they were added to. A
-/// file's own tracks stay
-pub fn remove(files: &mut Files, selected: &[FileId], key: &RowKey) {
-    let reach = row_reach(files, selected, key);
-    let tracks = reach.into_iter().flat_map(|reach| reach.tracks);
-    for (file, tracks) in tracks {
-        if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
-            session.edit(|_, edits| {
-                (tracks.iter()).for_each(|track| workbench::remove_track(edits, *track));
-            });
-        }
-    }
-
-    follow_copies(files, selected, key, None);
-    settle(files, selected);
-}
-
 /// Compares the exclusions that wait in `selected` again. One that takes
 /// nothing its file alone would lose is made. So the questions of German
 /// audio on two rows end once both are excluded. One that was compared with
@@ -422,8 +414,8 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
     let waiting = |is: fn(&Why) -> bool| -> Placed {
         let of_file = |place: usize| {
             let questions = read[place].1.edits().questions.iter();
-            let questions = questions
-                .filter(move |question| question.edit == RowEdit::Keep(false) && is(&question.why));
+            let questions =
+                questions.filter(move |question| question.edit.takes() && is(&question.why));
             questions
                 .flat_map(move |question| question.tracks.iter().map(move |track| (place, *track)))
         };

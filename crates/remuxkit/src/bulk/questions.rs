@@ -119,7 +119,7 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
         let answers = answers(question, of, Area::Right, stop, focus);
 
         let words = match differ {
-            true => format!("Excluding {} takes what other files keep", question.about),
+            true => format!("{} takes what other files keep", question.taking()),
             false => question.words(),
         };
 
@@ -145,8 +145,18 @@ impl Question {
                 ),
                 count => format!("{count} tracks match {}", self.about),
             },
-            Why::Loses(_) => format!("Excluding {} takes {}", self.about, self.lost()),
+            Why::Loses(_) => format!("{} takes {}", self.taking(), self.lost()),
         }
+    }
+
+    /// `Excluding PGS en`, for a question about a loss
+    fn taking(&self) -> String {
+        let taking = match self.edit {
+            RowEdit::Remove => "Removing",
+            _ => "Excluding",
+        };
+
+        format!("{taking} {}", self.about)
     }
 
     /// `its last main audio`. Empty for a question that is not about a loss
@@ -196,7 +206,7 @@ impl Question {
                 let them = if self.tracks.len() == 1 { "it" } else { "them" };
 
                 (
-                    Some(format!("Exclude {them} there too")),
+                    Some(format!("{} there too", self.edit.done_to(them))),
                     format!("Keep {them} in {these}"),
                 )
             }
@@ -210,6 +220,7 @@ impl RowEdit {
         match self {
             RowEdit::Keep(true) => "Keep".to_owned(),
             RowEdit::Keep(false) => "Exclude".to_owned(),
+            RowEdit::Remove => "Remove".to_owned(),
             RowEdit::Flag(flag, true) => format!("Set {flag}"),
             RowEdit::Flag(flag, false) => format!("Clear {flag}"),
             RowEdit::Language(tag) => format!("Set to {tag}"),
@@ -228,6 +239,7 @@ impl RowEdit {
         match self {
             RowEdit::Keep(true) => format!("Keep {them}"),
             RowEdit::Keep(false) => format!("Exclude {them}"),
+            RowEdit::Remove => format!("Remove {them}"),
             RowEdit::Flag(flag, true) => format!("Set {flag} on {them}"),
             RowEdit::Flag(flag, false) => format!("Clear {flag} on {them}"),
             RowEdit::Language(tag) => format!("Set {them} to {tag}"),

@@ -33,7 +33,7 @@ use order::Waiting;
 use pane::Pane;
 use undo::Undo;
 
-pub use edits::{Question, RowEdit, answer, class_reach, follow, make, remove, settle};
+pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 pub use order::OrderAnswer;
 pub use pane::view as pane;
 pub use questions::in_file as questions_of;
@@ -78,8 +78,6 @@ pub enum Message {
     Undo,
     /// Put every file back as it came
     ResetAll,
-    /// Take the tracks of a row out of the files they were added to
-    Remove(RowKey),
     /// Put these tracks back as their files have them
     PutBack(Vec<(FileId, TrackRef)>),
     /// Have later edits of its row pass this file by, or reach it again
@@ -117,7 +115,6 @@ impl Message {
             | Message::Pane(_)
             | Message::ResetAll
             | Message::ExcludeLanguages
-            | Message::Remove(_)
             | Message::PutBack(_)
             | Message::LeaveOut(..)
             | Message::Order(_)
@@ -339,8 +336,10 @@ impl State {
         }
 
         edits::make(files, &selected, &reach, &edit);
-        if let RowEdit::Audio(set) = &edit {
-            edits::follow_copies(files, &selected, &row, Some(set));
+        match &edit {
+            RowEdit::Audio(set) => edits::follow_copies(files, &selected, &row, Some(set)),
+            RowEdit::Remove => edits::follow_copies(files, &selected, &row, None),
+            _ => {}
         }
     }
 

@@ -347,7 +347,7 @@ mod tests {
             let ids = state.files(&files);
             if removed {
                 let row = state.row_in_pane(&files).unwrap();
-                crate::bulk::remove(&mut files, &ids, &row);
+                state.edit_row(&mut files, row, RowEdit::Remove);
             }
             let asked = match &files.get(ids[2]).unwrap().probe {
                 Probe::Ready(session) => session.edits().questions.clone(),

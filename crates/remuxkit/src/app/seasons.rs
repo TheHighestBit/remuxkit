@@ -395,3 +395,58 @@ fn a_file_that_would_be_left_without_video_does_not_run() {
     assert_eq!(kept(&app, ids[2]), [1]);
     assert_eq!(will_change(&app), ids[..2]);
 }
+
+/// Gives the track `track` of each file an encoded copy, one file at a time
+fn add_copies(app: &mut App, files: &[FileId], track: u64) {
+    for file in files {
+        let _ = app.update(Message::Select(*file));
+        let add = crate::workbench::Message::AddDerived(TrackRef::input(track));
+        let _ = app.update(Message::Workbench(add));
+    }
+    let _ = app.update(Message::BackToSelection);
+}
+
+/// Presses the × of the row with the first copy of `track` of `file`
+fn remove_copies(app: &mut App, file: FileId, track: u64) {
+    let row = row_of(app, file, TrackRef::input(track).nth_derived(1));
+    send(app, bulk::Message::Edit(row, RowEdit::Remove));
+}
+
+#[test]
+fn a_copy_that_is_the_last_audio_of_a_file_is_not_removed_unasked() {
+    let (mut app, ids) = season(&[
+        vec![video(0), sound(1, "truehd", "en"), sound(2, "dts", "en")],
+        vec![video(0), sound(1, "truehd", "en")],
+    ]);
+    add_copies(&mut app, &ids, 1);
+    press(&mut app, ids[0], 1, EXCLUDE);
+    assert_eq!(kept(&app, ids[1]), [0, 1], "its copy");
+
+    remove_copies(&mut app, ids[1], 1);
+    assert_eq!(kept(&app, ids[0]), [0, 2]);
+    assert_eq!(kept(&app, ids[1]), [0, 1]);
+    assert_eq!(
+        asks(&app, ids[1]),
+        ["Removing AC-3 from TrueHD en takes its last audio"]
+    );
+}
+
+#[test]
+fn copies_are_removed_with_the_same_care_as_other_edits() {
+    // only their order tells the tracks they are made from apart
+    let two = || vec![video(0), sound(1, "truehd", "en"), sound(2, "truehd", "en")];
+    let (mut app, ids) = season(&[two(), two()]);
+    add_copies(&mut app, &ids, 1);
+    add_copies(&mut app, &ids, 2);
+    remove_copies(&mut app, ids[0], 1);
+    assert!(app.bulk.waits());
+    assert_eq!(kept(&app, ids[1]).len(), 5);
+
+    // the last file does not tell which of its tracks is that of the others
+    let one = || vec![video(0), sound(1, "truehd", "en")];
+    let (mut app, ids) = season(&[one(), one(), two()]);
+    add_copies(&mut app, &ids, 1);
+    remove_copies(&mut app, ids[0], 1);
+    assert_eq!(kept(&app, ids[0]), [0, 1]);
+    assert_eq!(asks(&app, ids[2]).len(), 1);
+}

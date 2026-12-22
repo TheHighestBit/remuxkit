@@ -278,7 +278,7 @@ fn track_row<'a>(
     let action = match (added, edited.is_empty()) {
         (true, _) => Some((
             theme::icon::CLOSE,
-            Message::Remove(row.key.clone()),
+            Message::Edit(row.key.clone(), RowEdit::Remove),
             "Remove",
         )),
         (false, false) => Some((

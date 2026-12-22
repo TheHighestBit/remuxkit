@@ -166,11 +166,6 @@ impl App {
                 });
                 Task::none()
             }
-            bulk::Message::Remove(row) => {
-                let selected = self.bulk.files(&self.files);
-                bulk::remove(&mut self.files, &selected, &row);
-                Task::none()
-            }
             bulk::Message::LanguageTyped(typed) => {
                 self.bulk.search_languages(&typed);
                 Task::none()
