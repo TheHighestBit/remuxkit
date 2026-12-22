@@ -1,9 +1,20 @@
+mod review;
+
 use iced::widget::{container, row, text};
 use iced::{Center, Fill};
 
 use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::theme::{self, Element};
 use crate::widgets;
+
+pub use review::view as review;
+
+/// What the panes of the selected files send
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// Open the file alone. The selection stays behind it
+    Open(FileId),
+}
 
 /// The files that are edited together. A file that is opened alone leaves
 /// them as they are

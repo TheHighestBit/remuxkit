@@ -217,6 +217,8 @@ pub enum Message {
     SelectAll,
     /// Show the selected files again, in place of the open one
     BackToSelection,
+    /// From the panes of the selected files
+    Bulk(bulk::Message),
     /// The modifier keys that are held changed
     Modifiers(Modifiers),
     /// Take the file off the rail; refused while its job runs
@@ -529,6 +531,9 @@ impl App {
                 };
                 workbench::processing(pane, context, edits, checks, picks, &self.focus)
                     .map(Message::Workbench)
+            }
+            _ if self.shown == Shown::Selection => {
+                bulk::review(&self.selected_files(), &self.focus).map(Message::Bulk)
             }
             _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };

@@ -4,6 +4,7 @@ use iced::widget::{Id, button, container, row, text};
 use iced::{Center, Fill, Task};
 
 use super::{App, Message, Shown};
+use crate::bulk;
 use crate::files::{FileEntry, FileId};
 use crate::focus::Area;
 use crate::theme::{self, Element};
@@ -65,6 +66,13 @@ impl App {
         self.shown = Shown::Selection;
 
         self.close_page()
+    }
+
+    /// A message of the panes of the selected files
+    pub(super) fn on_bulk(&mut self, message: bulk::Message) -> Task<Message> {
+        match message {
+            bulk::Message::Open(file) => self.handle(Message::Select(file)),
+        }
     }
 
     /// The selected files in the order of the rail, also while one of them

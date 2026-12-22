@@ -1,0 +1,320 @@
+use iced::Fill;
+use iced::widget::text::Wrapping;
+use iced::widget::{Id, button, column, scrollable, text};
+use remuxkit_core::job::{JobOutcome, JobReport, Verification};
+
+use super::Message;
+use crate::files::{FileEntry, JobState, Probe, Run, Standing, describe};
+use crate::focus::{Area, Focus};
+use crate::jobs::{SECTION_GAP, heading};
+use crate::theme::{self, Element};
+use crate::widgets::{Tone, strip};
+
+/// What will happen to a selected file, in the order the review lists the
+/// groups
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    WillChange,
+    CannotRun,
+    /// Something is still found out that the file's job depends on
+    Waiting,
+    Reading,
+    Running,
+    Queued,
+    Failed,
+    /// The job ended, but its output is not surely what was asked
+    CheckThese,
+    Done,
+    NothingToDo,
+}
+
+impl Group {
+    /// The group's heading
+    fn title(self) -> &'static str {
+        match self {
+            Group::WillChange => "WILL CHANGE",
+            Group::CannotRun => "CANNOT RUN",
+            Group::Waiting => "WAITING",
+            Group::Reading => "READING",
+            Group::Running => "RUNNING",
+            Group::Queued => "QUEUED",
+            Group::Failed => "FAILED",
+            Group::CheckThese => "DONE, BUT CHECK THESE",
+            Group::Done => "DONE",
+            Group::NothingToDo => "NOTHING TO DO",
+        }
+    }
+}
+
+/// A selected file in its group, and the reasons it is there. A group whose
+/// title says it all has none
+pub struct Placed<'a> {
+    pub file: &'a FileEntry,
+    pub group: Group,
+    pub reasons: Vec<String>,
+}
+
+/// Puts `file` in the first group that fits it. A job comes before what is
+/// known of the file, since a file that was edited in place is read again
+/// while its report still stands. A file without a change is left alone
+/// before anything can refuse it: no job is made for it
+pub fn place(file: &FileEntry) -> Placed<'_> {
+    let (group, reasons) = match (&file.job, &file.probe) {
+        (Some(JobState::Running { .. }), _) => (Group::Running, Vec::new()),
+        (Some(JobState::Queued(_)), _) => (Group::Queued, Vec::new()),
+        (Some(JobState::Failed { error, .. }), _) => (Group::Failed, vec![describe(&**error)]),
+        (Some(JobState::Done { run, report, .. }), _) => done(run, report),
+        (None, Probe::Waiting | Probe::Pending) => (Group::Reading, Vec::new()),
+        (None, Probe::Failed(error)) => (Group::CannotRun, vec![describe(&**error)]),
+        (None, Probe::Ready(session)) => match file.standing() {
+            Standing::Waiting => (Group::Waiting, Vec::new()),
+            _ if session.plan().changes.is_empty() => (Group::NothingToDo, Vec::new()),
+            Standing::Refused(reasons) => (Group::CannotRun, reasons),
+            Standing::Ready | Standing::Held | Standing::Unread => (Group::WillChange, Vec::new()),
+        },
+    };
+
+    Placed {
+        file,
+        group,
+        reasons,
+    }
+}
+
+/// The group of a file whose job ran to its end, and what there is to check
+fn done(run: &Run, report: &JobReport) -> (Group, Vec<String>) {
+    let mut reasons = match &report.verification {
+        Verification::Clean => Vec::new(),
+        Verification::Diverged(divergences) => {
+            divergences.iter().map(ToString::to_string).collect()
+        }
+        Verification::Failed(error) => vec![describe(error)],
+    };
+    reasons.extend(run.warnings.iter().cloned());
+
+    match reasons.is_empty() && report.outcome == JobOutcome::Success {
+        true => (Group::Done, reasons),
+        false => (Group::CheckThese, reasons),
+    }
+}
+
+/// The groups that hold a file, each with its files in the order of
+/// `files`
+fn groups<'a>(files: &[&'a FileEntry]) -> Vec<(Group, Vec<Placed<'a>>)> {
+    let mut placed: Vec<Placed<'a>> = files.iter().map(|file| place(file)).collect();
+    // a stable sort, so the files of a group stay in the order of the rail
+    placed.sort_by_key(|file| file.group);
+
+    let mut groups: Vec<(Group, Vec<Placed<'a>>)> = Vec::new();
+    for file in placed {
+        match groups.last_mut() {
+            Some((group, files)) if *group == file.group => files.push(file),
+            _ => groups.push((file.group, vec![file])),
+        }
+    }
+
+    groups
+}
+
+/// The right pane while `files` are selected: what will happen to each
+pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
+    let groups = groups(files).into_iter().map(|(group, files)| {
+        let title = heading(format!("{} · {}", group.title(), files.len()));
+        let files = files.into_iter().map(|file| file_line(&file, focus));
+
+        column![title, column(files)].spacing(SECTION_GAP).into()
+    });
+
+    scrollable(column(groups).spacing(18))
+        .direction(scrollable::Direction::Vertical(
+            theme::scrollable::thin_scrollbar().spacing(4),
+        ))
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// The file's name, which opens the file alone, over the reasons it is in
+/// its group
+fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
+    let file = placed.file.id;
+    let name = text(placed.file.name())
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph);
+    let open = button(name)
+        .on_press(Message::Open(file))
+        .width(Fill)
+        .padding([3, 4])
+        .style(theme::button::ghost);
+
+    let open = focus.control(Area::Right, Id::from(format!("review.open.{file:?}")), open);
+    let tone = match placed.group {
+        Group::CannotRun | Group::Failed => Tone::Danger,
+        _ => Tone::Warning,
+    };
+    let reasons = placed.reasons.iter();
+    let reasons = reasons.map(|reason| strip(reason.clone(), tone));
+
+    column![open].extend(reasons).spacing(4).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use remuxkit_core::error::Error;
+    use remuxkit_core::job::JobError;
+    use remuxkit_core::spec::Edit;
+    use remuxkit_core::testing::{audio, numbered_matroska_info};
+    use remuxkit_core::tools::Tools;
+
+    use super::*;
+    use crate::files::{Files, failed_job};
+
+    /// A file on the rail, read and not edited
+    fn read_file(files: &mut Files, name: &str) -> crate::files::FileId {
+        let path = Path::new("m").join(name);
+        let (id, _) = files.open(path.clone());
+        let probe = numbered_matroska_info(vec![audio(0), audio(1)]);
+        files.get_mut(id).unwrap().probe = Probe::ready(probe, &path);
+
+        id
+    }
+
+    fn edit(file: &mut FileEntry, edit: impl FnOnce(&mut crate::files::Edits)) {
+        let Probe::Ready(session) = &mut file.probe else {
+            unreachable!()
+        };
+        session.edit(|_, edits| edit(edits));
+    }
+
+    fn retitle(file: &mut FileEntry) {
+        edit(file, |edits| edits.spec.title = Edit::Set("New".to_owned()));
+    }
+
+    /// A job that ended with `verification`
+    fn done_job(outcome: JobOutcome, verification: Verification, warnings: &[&str]) -> JobState {
+        let JobState::Failed { mut run, took, .. } = failed_job() else {
+            unreachable!()
+        };
+        run.warnings = warnings.iter().map(|&w| w.to_owned()).collect();
+        let report = Arc::new(JobReport {
+            outcome,
+            verification,
+            output: None,
+            extracted: Vec::new(),
+        });
+
+        JobState::Done { run, report, took }
+    }
+
+    fn cancelled() -> Error {
+        Error::Job(JobError::Cancelled)
+    }
+
+    #[test]
+    fn a_file_without_a_change_has_nothing_to_do_even_when_its_plan_has_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        assert_eq!(place(file).group, Group::NothingToDo);
+
+        // an old output is in the way
+        let old = dir.path().join("in.remux.mkv");
+        std::fs::write(&old, "old").unwrap();
+        edit(file, |edits| {
+            edits.spec.destination = remuxkit_core::spec::Destination::new_file(&old);
+        });
+        assert!(matches!(file.standing(), Standing::Refused(_)));
+        assert_eq!(place(file).group, Group::NothingToDo);
+
+        retitle(file);
+        let placed = place(file);
+        assert_eq!(placed.group, Group::CannotRun);
+        assert_eq!(placed.reasons.len(), 1);
+    }
+
+    #[test]
+    fn an_edited_file_will_change_once_nothing_is_awaited() {
+        use crate::files::CropDetection;
+        use remuxkit_core::spec::TrackRef;
+
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        retitle(file);
+        assert_eq!(place(file).group, Group::WillChange);
+
+        file.set_crop_detection(TrackRef::input(0), Some(CropDetection::Running));
+        assert_eq!(place(file).group, Group::Waiting);
+    }
+
+    #[test]
+    fn a_job_decides_the_group_before_the_probe_does() {
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        file.probe = Probe::Pending;
+        assert_eq!(place(file).group, Group::Reading);
+        file.probe = Probe::Failed(Arc::new(cancelled()));
+        assert_eq!(place(file).group, Group::CannotRun);
+
+        file.job = Some(JobState::Queued(Tools::default()));
+        assert_eq!(place(file).group, Group::Queued);
+        file.job = Some(failed_job());
+        let failed = place(file);
+        assert_eq!(failed.group, Group::Failed);
+        assert_eq!(failed.reasons.len(), 1, "it says why");
+    }
+
+    #[test]
+    fn a_finished_job_is_checked_unless_it_is_clean_and_without_warnings() {
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        let mut group_of = |job| {
+            file.job = Some(job);
+            place(file).group
+        };
+        let clean = |outcome, warnings: &[&str]| done_job(outcome, Verification::Clean, warnings);
+
+        assert_eq!(group_of(clean(JobOutcome::Success, &[])), Group::Done);
+        for job in [
+            clean(JobOutcome::Success, &["a tool said so"]),
+            clean(JobOutcome::SuccessWithWarnings, &[]),
+            done_job(JobOutcome::Success, Verification::Failed(cancelled()), &[]),
+            done_job(
+                JobOutcome::Success,
+                Verification::Diverged(Vec::new()),
+                &["one track is missing"],
+            ),
+        ] {
+            assert_eq!(group_of(job), Group::CheckThese);
+        }
+    }
+
+    #[test]
+    fn the_files_of_a_group_stay_in_the_order_of_the_rail() {
+        let mut files = Files::default();
+        let ids: Vec<_> = ["1.mkv", "2.mkv", "3.mkv", "4.mkv"]
+            .map(|name| read_file(&mut files, name))
+            .to_vec();
+        retitle(files.get_mut(ids[1]).unwrap());
+        retitle(files.get_mut(ids[3]).unwrap());
+        let entries: Vec<&FileEntry> = files.iter().collect();
+
+        let listed: Vec<(Group, Vec<_>)> = groups(&entries)
+            .into_iter()
+            .map(|(group, files)| (group, files.iter().map(|placed| placed.file.id).collect()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (Group::WillChange, vec![ids[1], ids[3]]),
+                (Group::NothingToDo, vec![ids[0], ids[2]]),
+            ]
+        );
+    }
+}

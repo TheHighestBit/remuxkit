@@ -115,6 +115,7 @@ impl App {
             Message::RailRow(id) => self.on_rail_row(id),
             Message::SelectAll => self.select_all(),
             Message::BackToSelection => self.show_selection(),
+            Message::Bulk(message) => self.on_bulk(message),
             Message::Modifiers(modifiers) => self.on_modifiers(modifiers),
             Message::Select(id) => {
                 self.shown = Shown::File(id);

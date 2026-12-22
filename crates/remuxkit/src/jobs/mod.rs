@@ -41,7 +41,7 @@ const STEP_GAP: f32 = 8.0;
 /// Where a step's title starts, past its glyph and its number
 const STEP_TITLE_X: f32 = STEP_MARKER + STEP_GAP + STEP_NUMBER + STEP_GAP;
 /// Between a section's heading and what the section holds
-const SECTION_GAP: f32 = 6.0;
+pub const SECTION_GAP: f32 = 6.0;
 /// Between stacked strips, and between a heading and the first of them
 const STRIP_GAP: f32 = 6.0;
 
@@ -996,13 +996,13 @@ fn title<'a>(s: String) -> text::Text<'a, Theme> {
 
 /// A section's first line: its title, and the section's buttons when it
 /// has any
-fn heading<'a>(s: String) -> Row<'a, Message, Theme> {
+pub fn heading<'a, Message: 'a>(s: String) -> Row<'a, Message, Theme> {
     heading_of(title(s))
 }
 
 /// A heading line around `title`. It is as high as a small button whether
 /// it holds buttons or not
-fn heading_of<'a>(title: text::Text<'a, Theme>) -> Row<'a, Message, Theme> {
+fn heading_of<'a, Message: 'a>(title: text::Text<'a, Theme>) -> Row<'a, Message, Theme> {
     row![title]
         .height(theme::CONTROL_HEIGHT)
         .spacing(6)
