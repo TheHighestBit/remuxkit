@@ -1,7 +1,8 @@
 use super::{DvGoal, DvOutcome, toward};
 use crate::plan::{PlanContext, plan};
 use crate::probe::{
-    ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, MediaInfo, Track, VideoTrack,
+    ContainerInfo, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, MediaInfo, Track,
+    VideoTrack,
 };
 use crate::spec::{
     ActiveArea, CmVersion, Destination, DolbyVision, DvTarget, Intents, Level6, PeakSource,
@@ -16,10 +17,20 @@ const VIDEO: TrackRef = TrackRef::input(0);
 
 const TO_81: DvGoal = DvGoal {
     target: DvTarget::Profile81,
+    from_hdr10plus: None,
+    by_measuring: None,
 };
 
 const REMOVE: DvGoal = DvGoal {
     target: DvTarget::Removed,
+    ..TO_81
+};
+
+/// P8.1, also for the files without Dolby Vision
+const EVERYWHERE: DvGoal = DvGoal {
+    from_hdr10plus: Some(PeakSource::MaxScl),
+    by_measuring: Some(PeakSource::BrightestBlock),
+    ..TO_81
 };
 
 /// The video track of `probe` as `edit` changes it
@@ -376,4 +387,133 @@ fn a_job_in_place_comes_to_what_a_new_file_does() {
     let outcome = toward(&TO_81, VIDEO, &spec, &plan_context(&probe));
 
     assert_eq!(outcome, set_to(DvTarget::Profile81));
+}
+
+/// A 10-bit HEVC track on a PQ picture with BT.2020 colour, mastered at
+/// 1000 nits. It has HDR10+ at version `hdr10plus`, if any
+fn mastered(hdr10plus: Option<u8>) -> MediaInfo {
+    edited(fixture("expanse-s02e01"), |video| {
+        video.hdr10 = Some(Hdr10Info {
+            max_luminance: Some(1000.0),
+            min_luminance: Some(0.0001),
+            ..Hdr10Info::default()
+        });
+        let first_frame = video.bitstream.as_mut().expect("a first frame");
+        first_frame.hdr10plus = hdr10plus.is_some();
+        first_frame.hdr10plus_version = hdr10plus;
+        if hdr10plus.is_none() {
+            video.hdr = HdrFormat::Hdr10;
+        }
+    })
+}
+
+fn made_from(source: RpuSource) -> DvOutcome {
+    DvOutcome::Set(DolbyVision {
+        source,
+        ..DolbyVision::default()
+    })
+}
+
+#[test]
+fn hdr10plus_and_hdr10_alone_become_p8_1_when_that_is_switched_on() {
+    let (hdr10plus, hdr10) = (mastered(Some(1)), mastered(None));
+    let peak = PeakSource::MaxScl;
+    let from_hdr10plus = RpuSource::Hdr10Plus { peak, file: None };
+    let peak = PeakSource::BrightestBlock;
+    let by_measuring = RpuSource::MeasuredHdr10Plus { peak };
+
+    assert_eq!(said(remuxed(TO_81, &hdr10plus)), "HDR10+ only");
+    assert_eq!(said(remuxed(TO_81, &hdr10)), "HDR10 only");
+    assert_eq!(remuxed(EVERYWHERE, &hdr10plus), made_from(from_hdr10plus));
+    assert_eq!(remuxed(EVERYWHERE, &hdr10), made_from(by_measuring));
+}
+
+/// Each switch is for its own files. The second decodes the whole picture
+#[test]
+fn a_switch_does_not_reach_the_files_of_the_other() {
+    let measuring = DvGoal {
+        from_hdr10plus: None,
+        ..EVERYWHERE
+    };
+    let from_hdr10plus = DvGoal {
+        by_measuring: None,
+        ..EVERYWHERE
+    };
+
+    assert_eq!(said(remuxed(measuring, &mastered(Some(1)))), "HDR10+ only");
+    assert_eq!(said(remuxed(from_hdr10plus, &mastered(None))), "HDR10 only");
+}
+
+#[test]
+fn what_keeps_p8_1_from_being_made_is_said() {
+    let unmastered = |version| {
+        edited(mastered(version), |video| {
+            video.hdr10 = None;
+            video.bitstream.as_mut().expect("a first frame").hdr10 = None;
+        })
+    };
+    let eight_bit = edited(mastered(None), |video| {
+        video.pix_fmt = Some("yuv420p".to_owned());
+    });
+
+    for (probe, why) in [
+        (
+            unmastered(Some(1)),
+            "HDR10+ only: no mastering display values",
+        ),
+        (unmastered(None), "HDR10 only: no mastering display values"),
+        (mastered(Some(0)), "HDR10+ only: version 0 is not supported"),
+        (eight_bit, "HDR10 only: it is 8-bit, not 10-bit"),
+        (
+            in_ts(mastered(Some(1))),
+            "HDR10+ only: not supported in this file format",
+        ),
+    ] {
+        assert_eq!(said(remuxed(EVERYWHERE, &probe)), why);
+    }
+}
+
+/// The level 6 set on one file stands in for the values the track lacks
+#[test]
+fn a_level_6_of_the_files_own_makes_p8_1_without_mastering_display_values() {
+    let probe = edited(mastered(Some(1)), |video| {
+        video.hdr10 = None;
+        video.bitstream.as_mut().expect("a first frame").hdr10 = None;
+    });
+    let level6 = Some(Level6 {
+        max_display_mastering_luminance: 1000,
+        min_display_mastering_luminance: 1,
+        max_content_light_level: 0,
+        max_frame_average_light_level: 0,
+    });
+    let set = VideoIntents {
+        dolby_vision: Some(DolbyVision {
+            level6,
+            ..DolbyVision::default()
+        }),
+        ..VideoIntents::default()
+    };
+
+    let spec = job(&probe, "out.mkv", set);
+    let outcome = decided(EVERYWHERE, &spec, &plan_context(&probe));
+
+    let DvOutcome::Set(made) = outcome else {
+        panic!("{}", said(outcome));
+    };
+    assert_eq!(made.level6, level6);
+    assert!(matches!(made.source, RpuSource::Hdr10Plus { .. }));
+}
+
+#[test]
+fn a_file_with_dolby_vision_takes_its_own_rpus_whatever_is_switched_on() {
+    let p7_with_hdr10plus = edited(fixture("transformers"), |video| {
+        let first_frame = video.bitstream.as_mut().expect("a first frame");
+        (first_frame.hdr10plus, first_frame.hdr10plus_version) = (true, Some(1));
+    });
+
+    assert_eq!(
+        remuxed(EVERYWHERE, &p7_with_hdr10plus),
+        set_to(DvTarget::Profile81)
+    );
+    assert_eq!(said(remuxed(EVERYWHERE, &p8_1())), "already P8.1");
 }

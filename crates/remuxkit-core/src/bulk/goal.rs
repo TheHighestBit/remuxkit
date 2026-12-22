@@ -5,15 +5,33 @@ use crate::ops::probe_as_the_job_reads;
 use crate::plan::PlanContext;
 use crate::probe::{ContainerInfo, DvProfile, VideoTrack};
 use crate::spec::{
-    Destination, DolbyVision, DvTarget, Intents, RemuxSpec, RpuSource, SpecError, TrackRef,
-    TrackTransform, VideoIntents, carries_rpu, has_dolby_vision, ipt_picture, is_hlg, is_pq,
-    output_codec, rpus_without_record, starting_rpu, webm_rules_out,
+    Destination, DolbyVision, DvTarget, Intents, PeakSource, RemuxSpec, RpuSource, SpecError,
+    TrackRef, TrackTransform, VideoIntents, carries_rpu, has_dolby_vision, has_hdr10plus,
+    ipt_picture, is_hlg, is_pq, output_codec, rpus_without_record, starting_rpu, webm_rules_out,
 };
 
 /// What a bulk edit makes of the Dolby Vision in each of its files
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DvGoal {
     pub target: DvTarget,
+    /// The peak of the P8.1 made for a track with HDR10+ and no Dolby
+    /// Vision. `None` leaves such a track as it is. Only P8.1 is made
+    pub from_hdr10plus: Option<PeakSource>,
+    /// The peak of the P8.1 made for an HDR10 track by measuring its whole
+    /// picture. `None` leaves such a track as it is
+    pub by_measuring: Option<PeakSource>,
+}
+
+impl DvGoal {
+    /// `target` for the tracks with Dolby Vision, and none made for the
+    /// others
+    pub fn of(target: DvTarget) -> DvGoal {
+        DvGoal {
+            target,
+            from_hdr10plus: None,
+            by_measuring: None,
+        }
+    }
 }
 
 /// What a goal comes to for one track
@@ -41,7 +59,7 @@ pub fn toward(
     let job = written_anew(spec);
     let probe = probe_as_the_job_reads(&job, context, track, job.transform(track));
     let video = (probe.as_deref()).and_then(|probe| Some((probe.video(track.id)?, probe)));
-    let Some((video, probe)) = video.filter(|(video, _)| has_dolby_vision(video)) else {
+    let Some((video, probe)) = video else {
         return DvOutcome::Nothing(WhyNothing::NoDolbyVision);
     };
 
@@ -54,6 +72,8 @@ pub fn toward(
         set: job.transform(track).and_then(Intents::video),
     };
     match goal.target {
+        DvTarget::Profile81 if !has_dolby_vision(video) => subject.made(goal),
+        _ if !has_dolby_vision(video) => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
         DvTarget::Removed => subject.removed(),
         DvTarget::Profile81 => subject.converted_to_81(),
         _ => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
@@ -72,7 +92,7 @@ fn written_anew(spec: &RemuxSpec) -> Cow<'_, RemuxSpec> {
     })
 }
 
-/// A video track with Dolby Vision, and the job it is in
+/// A video track, and the job it is in
 struct Subject<'a> {
     track: TrackRef,
     job: &'a RemuxSpec,
@@ -84,6 +104,39 @@ struct Subject<'a> {
 }
 
 impl Subject<'_> {
+    /// P8.1 made for the track, which has no Dolby Vision, where `goal` asks
+    /// for it. What keeps it from being made is said with the track's format
+    fn made(&self, goal: &DvGoal) -> DvOutcome {
+        let hdr10plus = has_hdr10plus(self.video);
+        if !hdr10plus && !is_pq(self.video) {
+            return DvOutcome::Nothing(WhyNothing::NoDolbyVision);
+        }
+        let left = |blocker| match hdr10plus {
+            true => DvOutcome::Nothing(WhyNothing::Hdr10Plus(blocker)),
+            false => DvOutcome::Nothing(WhyNothing::Hdr10(blocker)),
+        };
+
+        let from_hdr10plus = |peak| RpuSource::Hdr10Plus { peak, file: None };
+        let by_measuring = |peak| RpuSource::MeasuredHdr10Plus { peak };
+        let source = match hdr10plus {
+            true => goal.from_hdr10plus.map(from_hdr10plus),
+            false => goal.by_measuring.map(by_measuring),
+        };
+        let Some(source) = source else {
+            return left(None);
+        };
+
+        let made = DolbyVision {
+            source,
+            target: DvTarget::Keep,
+            ..(self.set.and_then(|set| set.dolby_vision.clone())).unwrap_or_default()
+        };
+        match self.blocker(&made) {
+            None => DvOutcome::Set(made),
+            blocker => left(blocker),
+        }
+    }
+
     fn removed(&self) -> DvOutcome {
         let removal = DolbyVision {
             target: DvTarget::Removed,
