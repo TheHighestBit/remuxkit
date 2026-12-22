@@ -4,8 +4,9 @@ use remuxkit_core::tools::{
     DecodeOn, DefaultDecoder, Devices, RefusedCodec, platform_decoder_name,
 };
 
-use crate::focus::Focus;
+use crate::focus::{Area, Focus};
 use crate::theme::Element;
+use crate::widgets;
 use crate::workbench::Message;
 
 const DECODE_ON: Id = Id::new("processing.decode_on");
@@ -43,14 +44,15 @@ impl std::fmt::Display for DecodeOnChoice {
 /// shows in a warning strip below the picker, with the reason in its
 /// tooltip. A GPU whose decode is refused is in the list, greyed out, with
 /// the reason beside it. So is the platform's own decoder where the CPU
-/// decodes a codec in its place
+/// decodes a codec in its place. The keys reach it in `area`
 pub(super) fn decode_on_picker<'a>(
     focus: &Focus,
+    area: Area,
     facts: DecodeOnFacts<'_>,
 ) -> Element<'a, Message> {
     let choices = decode_on_choices(facts.devices);
     let shown = shown_choice(&choices, facts.picked);
-    let list = super::picker(focus, DECODE_ON, choices, shown, |choice| {
+    let list = widgets::picker(focus, (area, DECODE_ON), choices, shown, |choice| {
         Message::PickDecodeOn(choice.decode_on)
     })
     .refused(|choice| choice.refused.clone());

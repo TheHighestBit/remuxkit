@@ -902,7 +902,7 @@ pub fn processing<'a>(
 
     let mut body = column![heading, panel(column(sections))].spacing(12);
     if kind == Some(TrackKind::Video) {
-        let mut pickers = column![decode_on_picker(focus, decode_on)].spacing(8);
+        let mut pickers = column![decode_on_picker(focus, FocusArea::Right, decode_on)].spacing(8);
         // a class pane has no track to encode. A bare HEVC stream is
         // offered no encode
         if let Scope::Track(track) = pane.scope

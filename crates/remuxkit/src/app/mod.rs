@@ -517,17 +517,13 @@ impl App {
                     crop_detections,
                     line_trial: line_trial.as_ref(),
                 };
-                let decode_on = workbench::DecodeOnFacts {
-                    devices: self.devices.as_ref(),
-                    picked: &self.tools.decode_on,
-                };
                 let encode_on = workbench::EncodeOnFacts {
                     devices: self.devices.as_ref(),
                     encode_gpus: &self.tools.encode_gpus,
                     starts_on: self.workbench.encode_starts_on(),
                 };
                 let picks = workbench::PickFacts {
-                    decode_on,
+                    decode_on: self.decode_on_facts(),
                     encode_on,
                     saved_sets: &self.saved_sets,
                 };
@@ -546,6 +542,14 @@ impl App {
             .padding(RAIL_PADDING)
             .style(theme::container::rail)
             .into()
+    }
+
+    /// What a job can decode on, and what is picked
+    fn decode_on_facts(&self) -> workbench::DecodeOnFacts<'_> {
+        workbench::DecodeOnFacts {
+            devices: self.devices.as_ref(),
+            picked: &self.tools.decode_on,
+        }
     }
 
     fn queue_pane(&self) -> Element<'_, Message> {

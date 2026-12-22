@@ -187,3 +187,77 @@ fn video<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
 
 /// Fits `Leave as it is` and the chevron
 const GOAL_WIDTH: f32 = 140.0;
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use remuxkit_core::probe::Track;
+    use remuxkit_core::spec::TrackRef;
+    use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, numbered_matroska_info};
+    use remuxkit_core::tools::Tools;
+
+    use super::*;
+    use crate::files::{Files, JobState};
+    use crate::workbench::{Message as OfOneFile, State, VideoEdit, goal, update};
+
+    const TO_81: DvGoal = DvGoal {
+        target: DvTarget::Profile81,
+        from_hdr10plus: None,
+        by_measuring: None,
+    };
+
+    /// A rail with a file for each of `videos`
+    fn rail(videos: Vec<Track>) -> Files {
+        let mut files = Files::default();
+        for (at, video) in videos.into_iter().enumerate() {
+            let path = Path::new("m").join(format!("{at}.mkv"));
+            let (id, _) = files.open(path.clone());
+            let probe = numbered_matroska_info(vec![video, audio(1)]);
+            files.get_mut(id).unwrap().probe = Probe::ready(probe, &path);
+        }
+
+        files
+    }
+
+    fn ask(files: &mut Files, goal: Option<DvGoal>) {
+        for file in files.iter_mut() {
+            let session = file.editable().unwrap();
+            session.edit(|context, edits| goal::ask(edits, context, goal));
+        }
+    }
+
+    fn all(files: &Files) -> Vec<&FileEntry> {
+        files.iter().collect()
+    }
+
+    #[test]
+    fn the_control_shows_the_goal_every_file_has_and_nothing_while_they_differ() {
+        let mut files = rail(vec![dolby_vision_7(0), hdr10(0)]);
+        assert_eq!(shown_goal(&all(&files)), Some(GoalPick::Leave));
+        ask(&mut files, Some(TO_81));
+        let to_81 = Some(GoalPick::To(DvTarget::Profile81));
+        assert_eq!(shown_goal(&all(&files)), to_81);
+
+        // the first file's Dolby Vision is edited alone
+        let first = files.iter_mut().next().unwrap();
+        first.editable().unwrap().edit(|context, edits| {
+            let edit = VideoEdit::Target(DvTarget::Mel);
+            let edit = OfOneFile::VideoEdit(TrackRef::input(0), edit);
+            let _ = update(&mut State::default(), edits, context, edit);
+        });
+        assert_eq!(shown_goal(&all(&files)), None);
+
+        ask(&mut files, None);
+        assert_eq!(shown_goal(&all(&files)), Some(GoalPick::Leave));
+    }
+
+    #[test]
+    fn edits_reach_no_file_with_a_job_or_a_report() {
+        let mut files = rail(vec![hdr10(0), hdr10(0), hdr10(0)]);
+        let ids: Vec<FileId> = files.iter().map(|file| file.id).collect();
+        files.get_mut(ids[0]).unwrap().job = Some(JobState::Queued(Tools::default()));
+        files.get_mut(ids[1]).unwrap().job = Some(crate::files::failed_job());
+        assert_eq!(reached(&all(&files)), [ids[2]]);
+    }
+}
