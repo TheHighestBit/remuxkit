@@ -7,7 +7,7 @@ use iced::{Event, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection, VideoEncoder};
+use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
 use remuxkit_core::tools::DecodeOn;
 
 use crate::covers::Covers;
@@ -119,14 +119,30 @@ pub struct State {
     /// The cursor's place among the table's rows. A cursor whose row is
     /// gone goes to the row at this place
     cursor_place: usize,
-    /// The last `Encode on` pick, of this session or an earlier one. A
-    /// track's encode starts on it when it is switched on
-    encode_starts_on: EncodeOnPick,
-    /// Whether a track's encode starts in expert mode
-    starts_expert: bool,
+    /// How a track's encode starts when it is switched on
+    encode_start: EncodeStart,
+}
+
+/// How a video track's encode starts when it is switched on
+#[derive(Debug, Clone)]
+pub struct EncodeStart {
+    /// The last `Encode on` pick, of this session or an earlier one
+    pub on: EncodeOnPick,
+    /// Whether it starts in expert mode
+    pub expert: bool,
     /// The saved set the line of its encoder starts as, on a track that
     /// has no line of its own to come back to
-    starting_set: Option<SavedSet>,
+    pub set: Option<SavedSet>,
+}
+
+impl Default for EncodeStart {
+    fn default() -> EncodeStart {
+        EncodeStart {
+            on: EncodeOnPick::CPU,
+            expert: false,
+            set: None,
+        }
+    }
 }
 
 impl Default for State {
@@ -147,9 +163,7 @@ impl Default for State {
             language_open: None,
             language_typing: false,
             cursor_place: 0,
-            encode_starts_on: EncodeOnPick::CPU,
-            starts_expert: false,
-            starting_set: None,
+            encode_start: EncodeStart::default(),
         }
     }
 }
@@ -258,20 +272,20 @@ impl State {
         self.processing.as_ref()
     }
 
-    pub fn encode_starts_on(&self) -> VideoEncoder {
-        self.encode_starts_on.encoder
+    pub fn encode_start(&self) -> &EncodeStart {
+        &self.encode_start
     }
 
     /// Has each encode switched on from now on start on `pick`
     pub fn start_encodes_on(&mut self, pick: EncodeOnPick) {
-        self.encode_starts_on = pick;
+        self.encode_start.on = pick;
     }
 
     /// Has each encode switched on from now on start in expert mode, or in
     /// simple mode, and a line of the encoder of `set` start as `set`
     pub fn start_lines_at(&mut self, expert: bool, set: Option<SavedSet>) {
-        self.starts_expert = expert;
-        self.starting_set = set;
+        self.encode_start.expert = expert;
+        self.encode_start.set = set;
     }
 
     /// The pointer entered the row or the block of `track`, or left it.

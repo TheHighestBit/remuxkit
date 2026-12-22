@@ -541,7 +541,7 @@ impl App {
                 let encode_on = workbench::EncodeOnFacts {
                     devices: self.devices.as_ref(),
                     encode_gpus: &self.tools.encode_gpus,
-                    starts_on: self.workbench.encode_starts_on(),
+                    starts_on: self.workbench.encode_start().on.encoder,
                 };
                 let picks = workbench::PickFacts {
                     decode_on: self.decode_on_facts(),

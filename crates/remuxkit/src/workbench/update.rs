@@ -24,7 +24,7 @@ use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
 use super::processing::{self, AudioEdit, LineField, Pane, Scope, VideoEdit};
 use super::set::{Tracks, edited_text};
-use super::{Message, RowField, State, scroll};
+use super::{EncodeStart, Message, RowField, State, scroll};
 use crate::files::{Edits, KeptSettings, LastSet, LineSubject, TypedLine, note_last_set};
 use crate::widgets::reveal;
 
@@ -255,6 +255,125 @@ pub fn edit_audio(edits: &mut Edits, context: &PlanContext, track: TrackRef, edi
     keep_unextracted_derived(spec, parked, order, &context.sources);
 }
 
+/// Does `edit` to the video track `track`, as `Message::VideoEdit` does it
+/// in the pane of one file. An encode that it switches on starts as `start`
+/// says
+pub fn edit_video(
+    start: &EncodeStart,
+    edits: &mut Edits,
+    context: &PlanContext,
+    track: TrackRef,
+    edit: VideoEdit,
+) {
+    let PlanContext { sources, files, .. } = context;
+    let Edits {
+        spec,
+        parked,
+        order,
+        dv_by_encode,
+        dv_parked_for_webm,
+        kept_in_webm,
+        typed_lines,
+        kept_settings,
+        last_sets,
+        asked,
+        ..
+    } = edits;
+    if sources.get(track.source).is_none() || !order.contains(&track) {
+        return;
+    }
+    let current = spec.transform(track);
+    let dv_of = |intents: Option<&Intents>| intents.and_then(Intents::video)?.dolby_vision.clone();
+    let dv_before = dv_of(current);
+    let into_webm = kept_in_webm.contains(&track);
+    // the file no longer goes where the bulk edit asked
+    if edit.picks_rpus_or_target() {
+        *asked = None;
+    }
+    // a set the user makes in WebM stands in for the one parked
+    if edit.edits_dolby_vision() {
+        dv_parked_for_webm.retain(|(t, _)| *t != track);
+    }
+
+    let reads = |video: &VideoIntents| {
+        let intents = Intents::Video(video.clone());
+        probe_as_the_job_reads(spec, context, track, Some(&intents))
+    };
+    let encode_before = current.and_then(Intents::video_encode);
+    let mut intents = processing::edited(
+        current,
+        track,
+        &reads,
+        files,
+        edit.clone(),
+        &start.on,
+        into_webm,
+    );
+    if let Intents::Video(video) = &mut intents {
+        if start.expert
+            && encode_before.is_none()
+            && let Some(encode) = video.encode.as_mut()
+        {
+            encode.settings = EncoderSettings::expert(encode.parameters());
+        }
+        keep_settings_by_encoder(
+            kept_settings,
+            typed_lines,
+            last_sets,
+            track,
+            encode_before.as_ref(),
+            video.encode.as_mut(),
+            start.set.as_ref(),
+        );
+    }
+    let made = dv_by_encode.iter().position(|(t, _)| *t == track);
+    match (&edit, made) {
+        // the set goes with the encode that made it
+        (VideoEdit::Encode(false), Some(at)) => {
+            let (_, set) = dv_by_encode.remove(at);
+            if let Intents::Video(video) = &mut intents
+                && video.dolby_vision.as_ref() == Some(&set)
+            {
+                video.dolby_vision = None;
+            }
+        }
+        // a set the user edits is theirs
+        (edit, Some(at)) if edit.edits_dolby_vision() => {
+            dv_by_encode.remove(at);
+        }
+        // the encode moves its own set along
+        (_, Some(at)) => match dv_of(Some(&intents)) {
+            Some(set) => dv_by_encode[at].1 = set,
+            None => {
+                dv_by_encode.remove(at);
+            }
+        },
+        // a pick of a GPU without the encode's codec restarts it too
+        (VideoEdit::Encode(true) | VideoEdit::Codec(..) | VideoEdit::EncodeOn(..), None)
+            if dv_before.is_none() =>
+        {
+            if let Some(set) = dv_of(Some(&intents)) {
+                dv_by_encode.push((track, set));
+            }
+        }
+        _ => {}
+    }
+    follow_codec(spec, parked, sources, track, |spec| {
+        set_intents(spec, track, intents);
+    });
+    // the pane leaves out the sections beside an encode that keeps
+    // the metadata from changing, and their extraction pills go with
+    // them. The output then carries no RPUs or HDR10+ to extract
+    let set = spec.transform(track).and_then(Intents::video);
+    let read = probe_as_the_job_reads(spec, context, track, spec.transform(track));
+    if !read.is_some_and(|probe| metadata_changes_allowed(&probe, track, set)) {
+        drop_extraction(spec, ExtractRef::Rpu(track));
+        drop_extraction(spec, ExtractRef::Hdr10Plus(track));
+    }
+
+    keep_unextracted_derived(spec, parked, order, sources);
+}
+
 /// The encode of a new copy of the audio track `track` once `set` is done
 /// to it
 fn copy_encode(sources: &[MediaInfo], track: TrackRef, set: &[AudioEdit]) -> Option<AudioEncode> {
@@ -399,24 +518,19 @@ fn apply(
 
     let message = match message {
         Message::PickEncodeOn(track, pick, shown_start) => {
-            state.encode_starts_on = pick.clone();
+            state.encode_start.on = pick.clone();
             Message::VideoEdit(track, VideoEdit::EncodeOn(pick, shown_start))
         }
         other => other,
     };
 
-    let PlanContext { sources, files, .. } = context;
+    let PlanContext { sources, .. } = context;
     let Edits {
         spec,
         parked,
         order,
-        dv_by_encode,
-        dv_parked_for_webm,
-        kept_in_webm,
         typed_lines,
-        kept_settings,
         last_sets,
-        asked,
         ..
     } = edits;
     // the field lost focus
@@ -548,101 +662,8 @@ fn apply(
             state.flags_open = (state.flags_open != Some(track)).then_some(track);
         }
         Message::VideoEdit(track, edit) => {
-            if sources.get(track.source).is_none() || !order.contains(&track) {
-                return Task::none();
-            }
-            let current = spec.transform(track);
-            let dv_of = |intents: Option<&Intents>| {
-                intents.and_then(Intents::video)?.dolby_vision.clone()
-            };
-            let dv_before = dv_of(current);
-            let starts_on = &state.encode_starts_on;
-            let into_webm = kept_in_webm.contains(&track);
-            // the file no longer goes where the bulk edit asked
-            if edit.picks_rpus_or_target() {
-                *asked = None;
-            }
-            // a set the user makes in WebM stands in for the one parked
-            if edit.edits_dolby_vision() {
-                dv_parked_for_webm.retain(|(t, _)| *t != track);
-            }
-
-            let reads = |video: &VideoIntents| {
-                let intents = Intents::Video(video.clone());
-                probe_as_the_job_reads(spec, context, track, Some(&intents))
-            };
-            let encode_before = current.and_then(Intents::video_encode);
-            let mut intents = processing::edited(
-                current,
-                track,
-                &reads,
-                files,
-                edit.clone(),
-                starts_on,
-                into_webm,
-            );
-            if let Intents::Video(video) = &mut intents {
-                if state.starts_expert
-                    && encode_before.is_none()
-                    && let Some(encode) = video.encode.as_mut()
-                {
-                    encode.settings = EncoderSettings::expert(encode.parameters());
-                }
-                keep_settings_by_encoder(
-                    kept_settings,
-                    typed_lines,
-                    last_sets,
-                    track,
-                    encode_before.as_ref(),
-                    video.encode.as_mut(),
-                    state.starting_set.as_ref(),
-                );
-            }
-            let made = dv_by_encode.iter().position(|(t, _)| *t == track);
-            match (&edit, made) {
-                // the set goes with the encode that made it
-                (VideoEdit::Encode(false), Some(at)) => {
-                    let (_, set) = dv_by_encode.remove(at);
-                    if let Intents::Video(video) = &mut intents
-                        && video.dolby_vision.as_ref() == Some(&set)
-                    {
-                        video.dolby_vision = None;
-                    }
-                }
-                // a set the user edits is theirs
-                (edit, Some(at)) if edit.edits_dolby_vision() => {
-                    dv_by_encode.remove(at);
-                }
-                // the encode moves its own set along
-                (_, Some(at)) => match dv_of(Some(&intents)) {
-                    Some(set) => dv_by_encode[at].1 = set,
-                    None => {
-                        dv_by_encode.remove(at);
-                    }
-                },
-                // a pick of a GPU without the encode's codec restarts it too
-                (
-                    VideoEdit::Encode(true) | VideoEdit::Codec(..) | VideoEdit::EncodeOn(..),
-                    None,
-                ) if dv_before.is_none() => {
-                    if let Some(set) = dv_of(Some(&intents)) {
-                        dv_by_encode.push((track, set));
-                    }
-                }
-                _ => {}
-            }
-            follow_codec(spec, parked, sources, track, |spec| {
-                set_intents(spec, track, intents);
-            });
-            // the pane leaves out the sections beside an encode that keeps
-            // the metadata from changing, and their extraction pills go with
-            // them. The output then carries no RPUs or HDR10+ to extract
-            let set = spec.transform(track).and_then(Intents::video);
-            let read = probe_as_the_job_reads(spec, context, track, spec.transform(track));
-            if !read.is_some_and(|probe| metadata_changes_allowed(&probe, track, set)) {
-                drop_extraction(spec, ExtractRef::Rpu(track));
-                drop_extraction(spec, ExtractRef::Hdr10Plus(track));
-            }
+            edit_video(&state.encode_start, edits, context, track, edit);
+            return Task::none();
         }
         Message::EncoderLine(track, action) => {
             let pane = state.pane_in(Scope::Track(track));
