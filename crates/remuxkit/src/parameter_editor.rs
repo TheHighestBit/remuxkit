@@ -1009,8 +1009,10 @@ pub fn view<'a>(
     };
     let (line, strips) =
         workbench::line_view(line, (Area::Workbench, LINE), focus, Message::Line, None);
+    // the strips come and go while a set is named. They are in one place
+    // with the line, so that the name's field keeps its own and the typing
+    let line = column![line].extend(strips).spacing(6);
     let line = column![line]
-        .extend(strips)
         .extend(saved_sets(page, saved, focus))
         .spacing(6);
     let top = column![title, container(line).padding([0.0, TITLE_PADDING[1]])].spacing(9);

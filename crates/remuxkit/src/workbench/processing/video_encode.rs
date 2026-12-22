@@ -525,6 +525,28 @@ fn shared_scale(encodes: &[(&VideoTrack, VideoEncode)]) -> Option<Option<ScaleTo
     encodes.iter().all(shares).then_some(Some(scale))
 }
 
+/// The width or the height that the pictures of `encodes` have to fit in,
+/// whichever `side` picks. The other one can differ, so that a width typed
+/// for pictures of many heights stays in its field. A picture that is
+/// small enough shares it, and pictures that are not scaled share their own
+fn shared_side(
+    encodes: &[(&VideoTrack, VideoEncode)],
+    side: impl Fn(ScaleToFit) -> u32,
+) -> Option<u32> {
+    let own = |source: &VideoTrack, encode: &VideoEncode| side(size_fields(encode, source));
+    let mut scaled = encodes.iter().filter(|(_, encode)| encode.scale.is_some());
+    let Some((source, encode)) = scaled.next() else {
+        return alike(encodes.iter().map(|(source, encode)| own(source, encode)));
+    };
+    let limit = own(source, encode);
+    let shares = |(source, encode): &(&VideoTrack, VideoEncode)| match encode.scale {
+        Some(scale) => side(scale) == limit,
+        None => own(source, encode) <= limit,
+    };
+
+    encodes.iter().all(shares).then_some(limit)
+}
+
 const SWITCH: Id = Id::new("processing.video_encode");
 const CODEC: Id = Id::new("processing.video_encode.codec");
 const QUALITY: Id = Id::new("processing.video_encode.quality");
@@ -911,8 +933,9 @@ pub(super) fn view<'a>(
             editor,
         )
     });
-    let (line, line_strips) = line.unzip();
-    let line_strips = line_strips.unwrap_or_default();
+    // the strips come and go while a size is typed. They are in one place
+    // with the line, so that the fields below keep theirs and the typing
+    let line = line.map(|(line, strips)| column![line].extend(strips).spacing(8).into());
     let quality = simple.map(|(encoder, codec)| {
         // a codec the device does not encode keeps the encoder's own scale.
         // VA-API's HEVC on an Intel GPU takes Quick Sync's ICQ
@@ -965,19 +988,11 @@ pub(super) fn view<'a>(
         move |size: SizeChoice| edit(VideoEdit::Scale(size.scale())),
     )
     .placeholder(MIXED);
-    let own = alike(
-        encodes
-            .iter()
-            .map(|(source, encode)| size_fields(encode, source)),
-    );
-    let fit = scale.flatten().or(own);
     let shown = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
-    let fit_width = number_input(fit.map(|fit| shown(fit.width)), move |width| {
-        edit(VideoEdit::ScaleWidth(width))
-    });
-    let fit_height = number_input(fit.map(|fit| shown(fit.height)), move |height| {
-        edit(VideoEdit::ScaleHeight(height))
-    });
+    let width = shared_side(&encodes, |fit| fit.width).map(shown);
+    let height = shared_side(&encodes, |fit| fit.height).map(shown);
+    let fit_width = number_input(width, move |width| edit(VideoEdit::ScaleWidth(width)));
+    let fit_height = number_input(height, move |height| edit(VideoEdit::ScaleHeight(height)));
     let fit_width = fit_width.width(SIZE_FIELD_WIDTH);
     let fit_height = fit_height.width(SIZE_FIELD_WIDTH);
     let fit_line = row![
@@ -995,7 +1010,6 @@ pub(super) fn view<'a>(
         .extend(preset)
         .extend(parallelism)
         .extend(line)
-        .extend(line_strips)
         .extend(saved)
         .extend(crop)
         .push(super::labelled("Size", size_hint, size))
@@ -1355,5 +1369,34 @@ mod tests {
         };
         set_crop(&mut encode, Some(quarter), &source());
         assert_eq!((encode.crop, encode.scale), (Some(quarter), None));
+    }
+
+    /// Digits go into the field one by one, and each is an edit of its own
+    #[test]
+    fn a_width_that_is_typed_stays_in_its_field() {
+        let small = VideoTrack {
+            width: 854,
+            height: 480,
+            ..source()
+        };
+        let sources = [source(), full_hd_source(), small];
+        let start = starting_encode(&EncodeOnPick::CPU);
+        let mut encodes = sources.each_ref().map(|source| (source, start.clone()));
+        let width = |encodes: &[_]| shared_side(encodes, |fit| fit.width);
+        let height = |encodes: &[_]| shared_side(encodes, |fit| fit.height);
+        assert_eq!((width(&encodes), height(&encodes)), (None, None));
+
+        for typed in [1, 12, 128, 1280] {
+            for (source, encode) in &mut encodes {
+                let fit = ScaleToFit {
+                    width: typed,
+                    ..size_fields(encode, source)
+                };
+                set_scale(encode, fit, source);
+            }
+            assert_eq!(width(&encodes), Some(typed));
+        }
+        assert_eq!(height(&encodes), None, "each has the height it had");
+        assert_eq!(encodes[2].1.scale, None, "it is narrower already");
     }
 }

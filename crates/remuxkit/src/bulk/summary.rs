@@ -1,4 +1,5 @@
 use remuxkit_core::changes::{Change, TransformChange, profile, profile_and_layer};
+use remuxkit_core::probe::display::codec_label;
 use remuxkit_core::probe::{DvProfile, Enhancement};
 
 use crate::jobs::plural;
@@ -26,8 +27,18 @@ pub fn summary(changes: &[Change]) -> String {
                 to,
                 to_layer,
             } => dolby_vision((*from, *from_layer), (*to, *to_layer)),
-            TransformChange::VideoEncode { from, to, .. } => {
-                format!("{from} → {}", to.codec.probe_name())
+            TransformChange::VideoEncode {
+                from,
+                to,
+                cropped,
+                scaled,
+                ..
+            } => {
+                let size = scaled.or(*cropped);
+                let size = size.map(|(width, height)| format!(" {width}×{height}"));
+                let (from, to) = (codec_label(from), codec_label(to.codec.probe_name()));
+
+                format!("{from} → {to}{}", size.unwrap_or_default())
             }
             // told by the Dolby Vision it makes
             TransformChange::RpuSource(_) => continue,
@@ -87,7 +98,8 @@ fn dolby_vision(
 mod tests {
     use remuxkit_core::plan::plan;
     use remuxkit_core::spec::{
-        DolbyVision, DvTarget, Edit, Intents, RemuxSpec, TrackRef, TrackTransform, VideoIntents,
+        DolbyVision, DvTarget, Edit, EncoderSettings, Intents, RemuxSpec, ScaleToFit, TrackRef,
+        TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
     };
     use remuxkit_core::testing::{
         audio, dolby_vision_7, numbered_matroska_info, plan_context, subtitle,
@@ -137,6 +149,41 @@ mod tests {
     fn dolby_vision_that_goes_away_is_named() {
         let line = summary_after(|spec| convert(spec, DvTarget::Removed));
         assert_eq!(line, "removes P7");
+    }
+
+    #[test]
+    fn an_encode_is_told_with_the_size_it_makes() {
+        let encode = |scale| {
+            summary_after(|spec| {
+                spec.transforms.push(TrackTransform {
+                    track: TrackRef::input(0),
+                    intents: Intents::Video(VideoIntents {
+                        dolby_vision: None,
+                        hdr10plus: None,
+                        encode: Some(VideoEncode {
+                            codec: VideoCodec::Av1,
+                            encoder: VideoEncoder::Cpu,
+                            settings: EncoderSettings::Simple {
+                                quality: 30,
+                                preset: None,
+                                parallelism: None,
+                            },
+                            crop: None,
+                            scale,
+                            fel: None,
+                        }),
+                    }),
+                });
+            })
+        };
+        assert_eq!(encode(None), "test → AV1");
+
+        let smaller = ScaleToFit {
+            width: 1280,
+            height: 720,
+        };
+        let told = encode(Some(smaller));
+        assert_eq!(told, "test → AV1 1280×720");
     }
 
     #[test]
