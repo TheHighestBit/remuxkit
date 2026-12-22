@@ -17,6 +17,7 @@ mod video_encode;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub use muxkit::Edit;
@@ -866,22 +867,25 @@ pub fn attachment_name(path: &Path, name: Option<&str>) -> String {
 
 /// Best-effort "same file" check without touching the filesystem
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let abs = |p: &Path| {
-        // `absolute("")` is an error, though an empty parent means the
-        // current folder
-        let p = if p.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            p
-        };
-        std::path::absolute(p).unwrap_or_else(|_| p.to_owned())
+    path_key(a) == path_key(b)
+}
+
+/// What two paths of the same file have in common, by `same_path`: the
+/// absolute path, without its case where the platform's file systems ignore
+/// it
+pub(crate) fn path_key(path: &Path) -> OsString {
+    // `absolute("")` is an error, though an empty parent means the current
+    // folder
+    let path = match path.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => path,
     };
-    let (a, b) = (abs(a), abs(b));
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
 
     if cfg!(any(windows, target_os = "macos")) {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        absolute.to_string_lossy().to_lowercase().into()
     } else {
-        a == b
+        absolute.into_os_string()
     }
 }
 

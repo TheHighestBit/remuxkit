@@ -1544,7 +1544,7 @@ impl RemuxSpec {
 
     /// Every file the job reads: the sources, the metadata files
     /// and the files it attaches
-    fn inputs(&self) -> impl Iterator<Item = &Path> {
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = &Path> {
         self.read_sources()
             .chain(self.hdr_metadata_files())
             .chain(self.attached_files().map(|(path, _)| path))
