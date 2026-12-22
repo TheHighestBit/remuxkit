@@ -241,15 +241,7 @@ fn track_row<'a>(
     let all_out = left_out + row.unclear.len() - asked;
     let unclear = (asked > 0).then(|| Chip::new(format!("{asked} unclear"), |t| t.warning));
     let out = (all_out > 0).then(|| Chip::new(format!("{all_out} left out"), |t| t.text_dim));
-    let extracted = row.members.iter();
-    let extracted = extracted.filter(|member| member.extracted == Some(true));
-    let extracted = match extracted.count() {
-        0 => None,
-        all if all == row.members.len() => Some("extracted".to_owned()),
-        some => Some(format!("extracted {some} of {}", row.members.len())),
-    };
-    let extracted = extracted.map(|words| Chip::new(words, |t| t.accent));
-    let chips = row.chips().into_iter().chain(extracted);
+    let chips = row.chips().into_iter().chain(row.extracts());
     let chips = chips.chain(unclear).chain(out);
     let told_by = row.told_by().join(" · ");
     let (after, below) = match wide {

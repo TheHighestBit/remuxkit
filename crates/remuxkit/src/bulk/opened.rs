@@ -227,6 +227,7 @@ struct Differing {
     name: bool,
     language: bool,
     flags: bool,
+    extracted: bool,
 }
 
 impl Differing {
@@ -238,6 +239,7 @@ impl Differing {
             name: row.name() == Some(Common::Mixed),
             language: row.language() == Some(Common::Mixed),
             flags: flags.iter().any(|(_, state)| *state == Common::Mixed),
+            extracted: row.extracted() == Some(Common::Mixed),
         }
     }
 
@@ -261,8 +263,9 @@ impl Differing {
         }
         facts.push(shown.format.clone());
         facts.extend(shown.size.map(format_size));
-        if member.extracted == Some(true) {
-            facts.push("extracted".to_owned());
+        if self.extracted {
+            let is = member.extracted == Some(true);
+            facts.push(if is { "extracted" } else { "not extracted" }.to_owned());
         }
 
         facts

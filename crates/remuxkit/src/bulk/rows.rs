@@ -6,7 +6,9 @@ use remuxkit_core::bulk::{
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::display::channels_label;
-use remuxkit_core::spec::{AudioEncode, Hdr10Plus, Intents, TrackFlag, TrackRef, kbps_label};
+use remuxkit_core::spec::{
+    AudioEncode, ExtractRef, Hdr10Plus, Intents, TrackFlag, TrackRef, kbps_label,
+};
 
 use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
@@ -52,6 +54,8 @@ pub struct Member<'a> {
     pub result: Option<String>,
     /// Whether it is written to a file of its own. `None` where it cannot be
     pub extracted: Option<bool>,
+    /// The metadata of its output that is: `RPUs`, `HDR10+`
+    pub metadata: Vec<&'static str>,
 }
 
 /// One track of each file that has it. An edit of the row reaches them all
@@ -115,6 +119,13 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
             shown: shown_track(track, session)?,
             result: result(track, session),
             extracted: extracts_track(session.edits(), session.context(), track),
+            metadata: (session.edits().spec.extracts.iter())
+                .filter_map(|extract| match extract.subject() {
+                    ExtractRef::Rpu(of) if of == track => Some("RPUs"),
+                    ExtractRef::Hdr10Plus(of) if of == track => Some("HDR10+"),
+                    _ => None,
+                })
+                .collect(),
         })
     });
     let members = members.collect();
@@ -285,6 +296,35 @@ impl TableRow<'_> {
     /// none of them can be
     pub fn extracted(&self) -> Option<Common<bool>> {
         Common::of(self.members.iter().filter_map(|member| member.extracted))
+    }
+
+    /// What is written to files of their own, as chips. One that not all of
+    /// the tracks have says how many do: `extracted 9 of 10`
+    pub fn extracts(&self) -> Vec<Chip> {
+        let all = self.members.len();
+        let told = |words: &str, count: usize| {
+            let words = match count {
+                0 => return None,
+                count if count == all => words.to_owned(),
+                count => format!("{words} {count} of {all}"),
+            };
+            Some(Chip::new(words, |t| t.accent))
+        };
+        let count = |is: &dyn Fn(&Member<'_>) -> bool| {
+            let members = self.members.iter();
+            members.filter(|member| is(member)).count()
+        };
+        let tracks = count(&|member| member.extracted == Some(true));
+        let metadata = ["RPUs", "HDR10+"].map(|of| {
+            let count = count(&|member| member.metadata.contains(&of));
+            told(&format!("{of} extracted"), count)
+        });
+
+        let tracks = told("extracted", tracks);
+        tracks
+            .into_iter()
+            .chain(metadata.into_iter().flatten())
+            .collect()
     }
 
     pub fn language(&self) -> Option<Common<&str>> {

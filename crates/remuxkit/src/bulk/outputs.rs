@@ -81,7 +81,9 @@ pub fn named(files: &[&FileEntry]) -> String {
 /// outputs of a season should be alike, so this shows an episode that is
 /// not. Empty where fewer than a third are alike, as in a folder of films
 fn come_out<'a>(files: &[&FileEntry]) -> Option<Element<'a, Message>> {
-    let read = sessions(files);
+    let mut read = sessions(files);
+    // a file that is only extracted from has no output
+    read.retain(|(_, session)| session.edits().spec.destination.writes_container());
     let shapes: Vec<_> = (read.iter())
         .map(|(_, session)| output_shape(&session.edits().spec, session.context()))
         .collect();
@@ -124,12 +126,31 @@ fn come_out<'a>(files: &[&FileEntry]) -> Option<Element<'a, Message>> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::bulk::DvGoal;
-    use remuxkit_core::spec::DvTarget;
+    use remuxkit_core::spec::{DvTarget, Edit, Extraction, TrackRef};
     use remuxkit_core::testing::{brighter_fel, dolby_vision_7};
 
     use super::*;
     use crate::bulk::testing::rail;
+    use crate::files::Edits;
     use crate::workbench::goal;
+
+    #[test]
+    fn files_that_are_only_extracted_from_have_nothing_come_out() {
+        let mut files = rail(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
+        let mut edit = |edit: fn(&mut Edits)| {
+            for file in files.iter_mut() {
+                let session = file.editable().unwrap();
+                session.edit(|_, edits| edit(edits));
+            }
+            come_out(&files.iter().collect::<Vec<_>>()).is_some()
+        };
+
+        assert!(!edit(|edits| {
+            let rpu = Extraction::rpu(TrackRef::input(0), "m/in.bin");
+            edits.spec.extracts.push(rpu);
+        }));
+        assert!(edit(|edits| edits.spec.title = Edit::Set("Show".to_owned())));
+    }
 
     #[test]
     fn a_warning_names_the_few_files_it_is_of() {
