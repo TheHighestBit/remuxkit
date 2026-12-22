@@ -51,6 +51,7 @@ pub fn capitalised(words: &str) -> String {
 }
 
 /// A fact in a colour. `tip` carries the hover tooltip
+#[derive(Clone)]
 pub struct Chip {
     label: String,
     color: fn(&Theme) -> Color,
@@ -71,12 +72,16 @@ impl Chip {
         self
     }
 
+    /// The same fact in other words
+    pub fn said(self, label: String) -> Chip {
+        Chip { label, ..self }
+    }
+
     /// How wide [`chip`] draws it with `padding`
     pub fn width(&self, padding: [u16; 2]) -> f32 {
         mono_width(&self.label) + 2.0 * f32::from(padding[1])
     }
 
-    #[cfg(test)]
     pub fn label(&self) -> &str {
         &self.label
     }

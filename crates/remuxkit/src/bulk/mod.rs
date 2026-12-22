@@ -1,5 +1,6 @@
 mod goal;
 mod review;
+mod rows;
 mod summary;
 mod table;
 #[cfg(test)]
@@ -121,8 +122,8 @@ fn read_count(files: &[&FileEntry]) -> usize {
 /// was read, since an edit made before that would miss the others
 pub fn view<'a>(
     files: &[&'a FileEntry],
-    decode_on: DecodeOnFacts<'_>,
-    focus: &Focus,
+    decode_on: DecodeOnFacts<'a>,
+    focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read = read_count(files);
     if read < files.len() {

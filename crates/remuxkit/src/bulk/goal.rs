@@ -3,7 +3,7 @@
 use std::fmt;
 
 use iced::widget::{Id, column, container, row, space, text, toggler};
-use iced::{Center, Fill};
+use iced::{Center, Fill, padding};
 use remuxkit_core::bulk::{DvGoal, DvOutcome, WhyNothing};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{DvTarget, PeakSource, RpuSource};
@@ -127,7 +127,7 @@ pub fn video_heading<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, 
     .align_y(Center);
 
     container(line)
-        .padding([4.0, TITLE_PADDING[1]])
+        .padding(padding::vertical(4.0).left(TITLE_PADDING[1]).right(14.0))
         .style(theme::container::group_row(false))
         .into()
 }

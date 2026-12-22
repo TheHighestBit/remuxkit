@@ -1,0 +1,330 @@
+//! What the tracks of a row of the table have in common
+
+use remuxkit_core::bulk::{BulkFile, DvOutcome, Row, RowFormat, RowKey, rows};
+use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
+use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::{TrackFlag, TrackRef};
+
+use crate::files::{FileEntry, Session};
+use crate::widgets::Chip;
+use crate::workbench::{TrackRow, shown_track};
+
+/// A value of the tracks of a row
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Common<T> {
+    Same(T),
+    Mixed,
+}
+
+impl<T: PartialEq> Common<T> {
+    /// What `values` have in common. `None` without a value
+    pub fn of(values: impl IntoIterator<Item = T>) -> Option<Common<T>> {
+        let mut values = values.into_iter();
+        let first = values.next()?;
+
+        Some(match values.all(|value| value == first) {
+            true => Common::Same(first),
+            false => Common::Mixed,
+        })
+    }
+
+    pub fn is(&self, value: &T) -> bool {
+        matches!(self, Common::Same(of_all) if of_all == value)
+    }
+}
+
+/// A track of a row, as its own file shows it
+pub struct Member<'a> {
+    pub file: &'a FileEntry,
+    pub shown: TrackRow<'a>,
+    /// What becomes of the stream: `→ P8.1`, or `already P8.1`
+    pub result: Option<String>,
+}
+
+/// One track of each file that has it. An edit of the row reaches them all
+pub struct TableRow<'a> {
+    pub key: RowKey,
+    pub members: Vec<Member<'a>>,
+    /// Whether an edit has to ask first, since only their order matches the
+    /// tracks
+    pub by_order: bool,
+    /// The files whose tracks of this row cannot be told apart
+    pub unclear: Vec<(&'a FileEntry, Vec<TrackRef>)>,
+}
+
+/// The rows of `files`, files that were read
+pub fn table_rows<'a>(files: &[(&'a FileEntry, &'a Session)]) -> Vec<TableRow<'a>> {
+    let compared: Vec<BulkFile<'_>> = (files.iter())
+        .map(|(_, session)| BulkFile {
+            context: session.context(),
+            spec: &session.edits().spec,
+            order: &session.edits().order,
+        })
+        .collect();
+
+    (rows(&compared).into_iter())
+        .map(|row| table_row(row, files))
+        .collect()
+}
+
+fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'a> {
+    let by_order = row.by_order();
+    let members = row.members.into_iter().filter_map(|(place, track)| {
+        let (file, session) = files[place];
+
+        Some(Member {
+            file,
+            shown: shown_track(track, session)?,
+            result: result(track, session),
+        })
+    });
+    let members = members.collect();
+    let unclear = row.unclear.into_iter();
+
+    TableRow {
+        key: row.key,
+        members,
+        by_order,
+        unclear: unclear
+            .map(|(place, tracks)| (files[place].0, tracks))
+            .collect(),
+    }
+}
+
+/// What becomes of the stream of `track`. Without a change of it, it is what
+/// a goal says of the track. `None` when nothing was asked of it
+fn result(track: TrackRef, session: &Session) -> Option<String> {
+    let changes = session.plan().changes.iter();
+    let mut of_track = changes.filter_map(|change| match change {
+        Change::Transform {
+            track: of, change, ..
+        } if *of == track => Some(change),
+        _ => None,
+    });
+    let made = of_track.find_map(|change| match change {
+        TransformChange::DolbyVision {
+            to: Some(to),
+            to_layer,
+            ..
+        } => Some(format!("→ {}", profile_and_layer(*to, *to_layer))),
+        TransformChange::DolbyVision { to: None, .. } => Some("→ no Dolby Vision".to_owned()),
+        _ => None,
+    });
+
+    made.or_else(|| {
+        let outcomes = session
+            .edits()
+            .asked
+            .iter()
+            .flat_map(|asked| &asked.outcomes);
+        let (_, outcome) = outcomes.into_iter().find(|(of, _)| *of == track)?;
+        match outcome {
+            DvOutcome::Nothing(why) => Some(why.to_string()),
+            DvOutcome::Unmet(why) => Some(why.to_string()),
+            DvOutcome::Set(_) => None,
+        }
+    })
+}
+
+impl TableRow<'_> {
+    pub fn kind(&self) -> TrackKind {
+        self.key.kind()
+    }
+
+    /// What the row is called. The HDR format of a video row is left to its
+    /// chips
+    pub fn title(&self) -> String {
+        match &self.key.format {
+            RowFormat::Video { codec, size, .. } => format!("{codec} {size}"),
+            _ => self.key.title(),
+        }
+    }
+
+    /// What tells the row from others beside its title and its language. The
+    /// name does too, and shows with those of the other rows
+    pub fn told_by(&self) -> Vec<String> {
+        let mut key = self.key.clone();
+        key.twin.name = None;
+        let roles = self.key.roles.iter().map(ToString::to_string);
+        let by_order = self.by_order.then(|| "by order".to_owned());
+
+        roles.chain(key.told_by()).chain(by_order).collect()
+    }
+
+    /// The chips of the tracks. One that not all of them have says how many
+    /// do: `Atmos 9 of 10`
+    pub fn chips(&self) -> Vec<Chip> {
+        let mut found: Vec<(&Chip, usize)> = Vec::new();
+        for chip in self.members.iter().flat_map(|member| &member.shown.chips) {
+            match found.iter_mut().find(|(of, _)| of.label() == chip.label()) {
+                Some((_, count)) => *count += 1,
+                None => found.push((chip, 1)),
+            }
+        }
+
+        let all = self.members.len();
+        let chip = |(chip, count): (&Chip, usize)| match count == all {
+            true => chip.clone(),
+            false => chip
+                .clone()
+                .said(format!("{} {count} of {all}", chip.label())),
+        };
+        found.into_iter().map(chip).collect()
+    }
+
+    pub fn kept(&self) -> Option<Common<bool>> {
+        Common::of(self.members.iter().map(|member| member.shown.kept))
+    }
+
+    pub fn language(&self) -> Option<Common<&str>> {
+        Common::of((self.members.iter()).filter_map(|member| member.shown.language))
+    }
+
+    /// The name of the tracks, `None` for tracks without one
+    pub fn name(&self) -> Option<Common<Option<&str>>> {
+        Common::of((self.members.iter()).map(|member| member.shown.title.as_deref()))
+    }
+
+    /// Every flag's state in the output, in [`TrackFlag::ALL`] order
+    pub fn flags(&self) -> Vec<(TrackFlag, Common<bool>)> {
+        let state = |flag: TrackFlag| {
+            let states = self.members.iter().flat_map(|member| &member.shown.flags);
+            Common::of(states.filter(|(of, _)| *of == flag).map(|(_, set)| *set))
+        };
+
+        (TrackFlag::ALL.into_iter())
+            .filter_map(|flag| Some((flag, state(flag)?)))
+            .collect()
+    }
+
+    pub fn result(&self) -> Option<Common<&str>> {
+        let results = Common::of(self.members.iter().map(|member| member.result.as_deref()))?;
+
+        match results {
+            Common::Same(None) => None,
+            Common::Same(Some(result)) => Some(Common::Same(result)),
+            Common::Mixed => Some(Common::Mixed),
+        }
+    }
+
+    /// The warnings of the tracks, each with the files it is of
+    pub fn warnings(&self) -> Vec<(&str, Vec<&FileEntry>)> {
+        let mut warnings: Vec<(&str, Vec<&FileEntry>)> = Vec::new();
+        for member in &self.members {
+            for line in &member.shown.warnings {
+                match warnings.iter_mut().find(|(of, _)| of == line) {
+                    Some((_, files)) => files.push(member.file),
+                    None => warnings.push((line, vec![member.file])),
+                }
+            }
+        }
+
+        warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::probe::{SpatialAudio, Track};
+    use remuxkit_core::spec::{Edit, RemuxSpec};
+    use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, subtitle, video};
+
+    use super::*;
+    use crate::bulk::table::sessions;
+    use crate::bulk::testing::rail;
+    use crate::files::Files;
+
+    /// A TrueHD track with Atmos, or without
+    fn sound(id: u32, name: &str, atmos: bool) -> Track {
+        let mut track = audio(id);
+        if let Track::Audio(audio) = &mut track {
+            audio.common.title = Some(name.to_owned());
+            if atmos {
+                audio.spatial = SpatialAudio::Atmos {
+                    objects: None,
+                    bed: None,
+                };
+            }
+        }
+        track
+    }
+
+    /// Does `check` with the rows of `files`
+    fn with_rows(files: &Files, check: impl FnOnce(&[TableRow<'_>])) {
+        let files: Vec<&FileEntry> = files.iter().collect();
+        let read: Vec<_> = sessions(&files).collect();
+        check(&table_rows(&read));
+    }
+
+    fn edit(files: &mut Files, file: usize, change: impl FnOnce(&mut RemuxSpec)) {
+        let session = files.iter_mut().nth(file).unwrap().editable().unwrap();
+        session.edit(|_, edits| change(&mut edits.spec));
+    }
+
+    #[test]
+    fn a_row_shows_what_its_tracks_agree_on_and_mixed_where_they_do_not() {
+        let mut files = rail(&[
+            vec![video(0), sound(1, "Main", true)],
+            vec![video(0), sound(1, "Main", false)],
+        ]);
+        with_rows(&files, |rows| {
+            let sound = &rows[1];
+            assert_eq!(sound.name(), Some(Common::Same(Some("Main"))));
+            assert_eq!(sound.kept(), Some(Common::Same(true)));
+            let chips: Vec<String> = sound.chips().iter().map(|c| c.label().to_owned()).collect();
+            assert_eq!(chips, ["Atmos 1 of 2"]);
+        });
+
+        edit(&mut files, 1, |spec| {
+            let track = spec.track_mut(TrackRef::input(1)).unwrap();
+            track.name = Edit::Set("Other".to_owned());
+            track.language = Some("de".to_owned());
+            track.default = Some(true);
+        });
+        with_rows(&files, |rows| {
+            // an edit moves no track to another row
+            assert_eq!(rows.len(), 2);
+            let sound = &rows[1];
+            assert_eq!(sound.name(), Some(Common::Mixed));
+            assert_eq!(sound.language(), Some(Common::Mixed));
+            let (_, default) = sound.flags()[0];
+            assert_eq!(default, Common::Mixed);
+        });
+    }
+
+    #[test]
+    fn a_track_that_is_excluded_stays_on_its_row() {
+        let mut files = rail(&[vec![video(0), subtitle(1)], vec![video(0), subtitle(1)]]);
+        let session = files.iter_mut().next().unwrap().editable().unwrap();
+        session.edit(|_, edits| {
+            edits.parked.push(edits.spec.tracks.remove(1));
+        });
+
+        with_rows(&files, |rows| {
+            assert_eq!(rows[1].members.len(), 2);
+            assert_eq!(rows[1].kept(), Some(Common::Mixed));
+        });
+    }
+
+    #[test]
+    fn a_video_row_says_what_the_goal_comes_to() {
+        use remuxkit_core::bulk::DvGoal;
+        use remuxkit_core::spec::DvTarget;
+
+        let mut files = rail(&[vec![dolby_vision_7(0)], vec![hdr10(0)]]);
+        with_rows(&files, |rows| {
+            assert!(rows.iter().all(|row| row.result().is_none()));
+        });
+
+        for file in files.iter_mut() {
+            let goal = Some(DvGoal::of(DvTarget::Profile81));
+            let session = file.editable().unwrap();
+            session.edit(|context, edits| crate::workbench::goal::ask(edits, context, goal));
+        }
+        with_rows(&files, |rows| {
+            let results: Vec<_> = rows.iter().map(TableRow::result).collect();
+            let expected = [Common::Same("→ P8.1"), Common::Same("HDR10 only")];
+            assert_eq!(results, expected.map(Some));
+        });
+    }
+}

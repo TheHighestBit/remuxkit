@@ -20,7 +20,7 @@ use super::rows::{
 use super::update::{extractable, probed_track};
 use super::{Message, State, TRACKS, keys};
 use crate::covers::Covers;
-use crate::files::{self, Edits};
+use crate::files::{self, Edits, Session};
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets;
 use crate::widgets::sortable::sortable;
@@ -127,6 +127,22 @@ pub(super) fn tracks<'a>(
         .height(Fill);
 
     column![column_labels(columns), list].into()
+}
+
+/// What the row of `track` shows in its own file. `None` when the file has
+/// no such track
+pub fn shown_track(track: TrackRef, session: &Session) -> Option<TrackRow<'_>> {
+    let (context, edits) = (session.context(), session.edits());
+    let probed = probed_track(&context.sources, track)?;
+    let warnings = &session.plan().warnings;
+
+    Some(row_of(
+        Some(track),
+        probed,
+        &context.sources,
+        edits,
+        warnings,
+    ))
 }
 
 /// What the row of a track shows. `r` is the row's ref, and `None` for a

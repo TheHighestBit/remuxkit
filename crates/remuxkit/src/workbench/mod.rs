@@ -47,7 +47,9 @@ pub use processing::{
     VideoEdit, decode_on_picker, peak_hint, processing,
 };
 pub(crate) use processing::{LineField, ShownLine, line_field, line_view, saved_picker};
+pub use rows::TrackRow;
 use skeleton::skeleton;
+pub use tracks::shown_track;
 use tracks::tracks;
 pub use update::{
     add, attach, borrow, edit_line, has_edit_behind, import_chapters, match_dolby_vision_to_webm,

@@ -1,13 +1,16 @@
-use iced::widget::{column, container, scrollable, text};
-use iced::{Fill, padding};
+use iced::widget::{column, container, responsive, row, scrollable, text};
+use iced::{Center, Fill, Padding, Right, padding};
+use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::TrackFlag;
 
 use super::Message;
 use super::goal::{made_dolby_vision, video_heading};
+use super::rows::{Common, TableRow, table_rows};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::Focus;
 use crate::jobs::plural;
-use crate::theme::{self, Element};
-use crate::widgets;
+use crate::theme::{self, Element, Section, Theme};
+use crate::widgets::{self, Chip, chip, cut_text, lead, mono};
 use crate::workbench::{DecodeOnFacts, SIDE, TITLE_PADDING};
 
 /// The files that an edit of the selection reaches: those that were read
@@ -27,23 +30,227 @@ pub fn sessions<'a>(files: &[&'a FileEntry]) -> impl Iterator<Item = (&'a FileEn
 /// The table of `files`, which were all read
 pub fn view<'a>(
     files: &[&'a FileEntry],
-    decode_on: DecodeOnFacts<'_>,
-    focus: &Focus,
+    decode_on: DecodeOnFacts<'a>,
+    focus: &'a Focus,
 ) -> Element<'a, Message> {
-    let video = column![video_heading(files, focus)]
-        .extend(made_dolby_vision(files, decode_on, focus))
-        .spacing(4);
-    let table = scrollable(column![video].spacing(18))
-        .direction(scrollable::Direction::Vertical(
-            theme::scrollable::thin_scrollbar(),
-        ))
-        .width(Fill)
-        .height(Fill);
+    let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
+    let rows = table_rows(&read);
+    let all = files.to_vec();
+    let table = responsive(move |size| {
+        let wide = size.width >= WIDE_FROM;
+        let of_kind = |kind| {
+            let of_kind = rows.iter().filter(move |row| row.kind() == kind);
+            of_kind.map(|row| track_row(row, read.len(), wide))
+        };
+        let video = column![video_heading(&all, focus)]
+            .extend(made_dolby_vision(&all, decode_on, focus))
+            .extend(of_kind(TrackKind::Video));
+        let others = [
+            (TrackKind::Audio, "AUDIO"),
+            (TrackKind::Subtitle, "SUBTITLES"),
+        ];
+        let others = others.map(|(kind, name)| {
+            let heading = widgets::hairline(|t| t.border_subtle);
+            let heading = column![section_heading(kind, name), heading];
+            column![heading].extend(of_kind(kind)).into()
+        });
+
+        scrollable(column![video].extend(others).spacing(18))
+            .direction(scrollable::Direction::Vertical(
+                theme::scrollable::thin_scrollbar(),
+            ))
+            .width(Fill)
+            .height(Fill)
+            .into()
+    });
 
     column![head(files), widgets::hairline(|t| t.border_subtle), table]
         .spacing(14)
         .padding(padding::bottom(14).left(SIDE).right(SIDE))
         .into()
+}
+
+/// From this width of the table on, what becomes of a stream stands beside
+/// its row's count. It stands under the name in a narrower one
+const WIDE_FROM: f32 = 640.0;
+const MARK: f32 = 18.0;
+const LANG: f32 = 90.0;
+const FLAGS: f32 = 66.0;
+/// Fits `100 of 100`
+const COUNT: f32 = 84.0;
+const RESULT: f32 = 190.0;
+const GAP: f32 = 10.0;
+
+fn section_heading<'a>(kind: TrackKind, name: &'static str) -> Element<'a, Message> {
+    let title = text(name)
+        .size(theme::text::SMALL)
+        .font(theme::font::UI_SEMIBOLD)
+        .style(theme::text::section(Section::Tracks(Some(kind))));
+
+    container(title)
+        .width(Fill)
+        .height(HEADING)
+        .align_y(Center)
+        .padding([0.0, TITLE_PADDING[1]])
+        .style(theme::container::group_row(false))
+        .into()
+}
+
+/// How tall the heading of a section is
+pub const HEADING: f32 = 32.0;
+
+/// A row of the table, which `files` files show
+fn track_row<'a>(row: &TableRow<'_>, files: usize, wide: bool) -> Element<'a, Message> {
+    let kept = row.kept();
+    let off = kept.is_some_and(|kept| kept.is(&false));
+    let ink: fn(&Theme) -> text::Style = match off {
+        true => theme::text::faint,
+        false => theme::text::soft,
+    };
+    let fact_ink: fn(&Theme) -> text::Style = match off {
+        true => theme::text::faint,
+        false => theme::text::dim,
+    };
+
+    let mark = match kept {
+        Some(Common::Same(true)) => Some(theme::icon::CHECK),
+        Some(Common::Mixed) => Some(theme::icon::MINUS),
+        Some(Common::Same(false)) | None => None,
+    };
+    let mark = mark.map(|mark| {
+        theme::icon::glyph(mark)
+            .size(theme::text::SMALL)
+            .style(theme::text::color(|t| t.accent))
+    });
+    let title = cut_text(row.title(), theme::font::UI_MEDIUM, theme::text::BODY, ink);
+    let small = |words: String| text(words).size(theme::text::SMALL).style(fact_ink);
+    let unclear = row.unclear.len();
+    let unclear = (unclear > 0).then(|| Chip::new(format!("{unclear} unclear"), |t| t.warning));
+    let chips = row.chips().into_iter().chain(unclear);
+    let told_by = row.told_by().join(" · ");
+    let (after, below) = match wide {
+        true => (told_by, String::new()),
+        false => (String::new(), told_by),
+    };
+    let name = lead(title)
+        .extend((!after.is_empty()).then(|| small(after).into()))
+        .spare(chips.map(|of| chip(of, CHIP_PADDING)));
+
+    let names = match row.name() {
+        Some(Common::Same(Some(name))) => name.to_owned(),
+        Some(Common::Mixed) => "names differ".to_owned(),
+        Some(Common::Same(None)) | None => String::new(),
+    };
+    let result = row.result().map(|result| match result {
+        Common::Same(result) => result.to_owned(),
+        Common::Mixed => "mixed".to_owned(),
+    });
+    let (beside, under) = match wide {
+        true => (result, String::new()),
+        false => (None, result.unwrap_or_default()),
+    };
+    let second: Vec<String> = [below, names, under]
+        .into_iter()
+        .filter(|fact| !fact.is_empty())
+        .collect();
+    let second = (!second.is_empty()).then(|| {
+        cut_text(
+            second.join(" · "),
+            theme::font::UI,
+            theme::text::SMALL,
+            fact_ink,
+        )
+    });
+
+    let language = match row.language() {
+        Some(Common::Same(language)) => language.to_owned(),
+        Some(Common::Mixed) => "mixed".to_owned(),
+        None => String::new(),
+    };
+    let count = format!("{} of {files}", row.members.len());
+    let mut line = row![
+        container(mark).center_x(MARK),
+        column![name].extend(second).spacing(2),
+        mono(language).style(ink).width(LANG),
+        flags(row, off),
+        mono(count).style(fact_ink).width(COUNT).align_x(Right),
+    ]
+    .spacing(GAP)
+    .align_y(Center);
+    if wide {
+        let (shown, tip) = match beside {
+            Some(result) => match widgets::cut_mono(&result, RESULT, theme::text::MONO) {
+                Some(cut) => (cut, Some(result)),
+                None => (result, None),
+            },
+            None => (String::new(), None),
+        };
+        let result = mono(shown).style(ink).width(RESULT);
+        line = line.push(widgets::tipped(result.into(), tip));
+    }
+
+    let line = container(line)
+        .width(Fill)
+        .padding(ROW_PADDING)
+        .style(theme::container::table_row(false, false));
+
+    let warnings = row.warnings().into_iter().map(|(line, files)| {
+        let line = match files[..] {
+            [only] if row.members.len() > 1 => format!("{line} · {}", only.name()),
+            _ => format!("{line} · {}", plural(files.len(), "file")),
+        };
+        let line = widgets::strip_text(line).style(theme::text::warning);
+
+        widgets::strip_with(line.into(), |t| t.warning, STRIP_PADDING)
+    });
+
+    column![line]
+        .extend(warnings)
+        .push(widgets::hairline(|t| t.border_subtle))
+        .into()
+}
+
+/// Around a row. Its right side keeps the scroller off the row's cells
+const ROW_PADDING: Padding = Padding {
+    top: 7.0,
+    right: 14.0,
+    bottom: 7.0,
+    left: TITLE_PADDING[1],
+};
+/// Around a warning under a row, whose text starts where the names do
+const STRIP_PADDING: Padding = Padding {
+    top: 6.0,
+    right: ROW_PADDING.right,
+    bottom: 6.0,
+    left: ROW_PADDING.left + MARK + GAP - widgets::STRIP_RULE,
+};
+/// Around a chip in a row's name
+const CHIP_PADDING: [u16; 2] = [1, 6];
+
+/// The three flags that a player goes by, each lit where every track has it
+/// and dim where only some have it
+fn flags<'a>(of: &TableRow<'_>, off: bool) -> Element<'a, Message> {
+    let shown = [
+        (TrackFlag::Default, "D"),
+        (TrackFlag::Forced, "F"),
+        (TrackFlag::HearingImpaired, "S"),
+    ];
+    let states = of.flags();
+    let letters = shown.map(|(flag, letter)| {
+        let state = states.iter().find(|(of, _)| *of == flag).map(|(_, s)| *s);
+        let (letter, ink): (_, fn(&Theme) -> text::Style) = match state {
+            Some(Common::Same(true)) if !off => (letter, theme::text::soft),
+            Some(Common::Same(true) | Common::Mixed) => (letter, theme::text::faint),
+            Some(Common::Same(false)) | None => ("", theme::text::faint),
+        };
+        mono(letter.to_owned())
+            .style(ink)
+            .width(FLAGS / 3.0)
+            .center()
+            .into()
+    });
+
+    row(letters).width(FLAGS).into()
 }
 
 /// How many files the edits reach, and which files these are. Those that a

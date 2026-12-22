@@ -149,47 +149,47 @@ pub(super) fn is_compact(pane: f32) -> bool {
 
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
 #[derive(Default)]
-pub(super) struct TrackRow<'a> {
+pub struct TrackRow<'a> {
     /// `None` for what a job cannot select (unsupported streams)
-    pub(super) id: Option<TrackRef>,
+    pub id: Option<TrackRef>,
     /// The class, for the colour of what crosses a file boundary
-    pub(super) kind: Option<TrackKind>,
-    pub(super) kept: bool,
+    pub kind: Option<TrackKind>,
+    pub kept: bool,
     /// The track's title as the spec leaves it
-    pub(super) title: Option<String>,
+    pub title: Option<String>,
     /// The title `↺` restores while the spec renames the track. It is the
     /// title the `Keep` edit keeps
-    pub(super) reset: Option<String>,
+    pub reset: Option<String>,
     /// The format of the stream: codec · geometry · rate
-    pub(super) format: String,
-    pub(super) size: Option<u64>,
+    pub format: String,
+    pub size: Option<u64>,
     /// Capability chips like "HDR10" and "Atmos"
-    pub(super) chips: Vec<Chip>,
+    pub chips: Vec<Chip>,
     /// A borrowed track's file, behind its `#A0`
-    pub(super) source: Option<&'a Path>,
+    pub source: Option<&'a Path>,
     /// The track a derived track is made of, behind its `#1.1`
-    pub(super) derived_from: Option<TrackRef>,
+    pub derived_from: Option<TrackRef>,
     /// The extraction can write the track, so the row offers the pill
-    pub(super) extractable: bool,
+    pub extractable: bool,
     /// The file the track goes to while the pill is set
-    pub(super) extract: Option<&'a Path>,
+    pub extract: Option<&'a Path>,
     /// The files the track's RPUs and HDR10+ metadata go to while the
     /// pills in its PROCESSING sections are set
-    pub(super) hdr_metadata_extracts: Vec<(ExtractRef, &'a Path)>,
+    pub hdr_metadata_extracts: Vec<(ExtractRef, &'a Path)>,
     /// A transform applies to the track, so the row offers the gear
-    pub(super) transformable: bool,
+    pub transformable: bool,
     /// An intent is set on the track
-    pub(super) transformed: bool,
+    pub transformed: bool,
     /// `None` for tracks that have no language at all
-    pub(super) language: Option<&'a str>,
+    pub language: Option<&'a str>,
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
-    pub(super) flags: Vec<(TrackFlag, bool)>,
-    pub(super) warnings: Vec<String>,
+    pub flags: Vec<(TrackFlag, bool)>,
+    pub warnings: Vec<String>,
     /// The table's keys act on this row
-    pub(super) cursor: bool,
+    pub cursor: bool,
     /// The row's ⓘ opens what the probe knows of its track. A derived
     /// track has no probe of its own
-    pub(super) details: bool,
+    pub details: bool,
 }
 
 impl TrackRow<'_> {
