@@ -1,0 +1,159 @@
+use std::borrow::Cow;
+
+use super::reasons::{Blocker, Refused, WhyNot, WhyNothing};
+use crate::ops::probe_as_the_job_reads;
+use crate::plan::PlanContext;
+use crate::probe::{ContainerInfo, VideoTrack};
+use crate::spec::{
+    Destination, DolbyVision, DvTarget, Intents, RemuxSpec, SpecError, TrackRef, TrackTransform,
+    VideoIntents, carries_rpu, has_dolby_vision, starting_rpu,
+};
+
+/// What a bulk edit makes of the Dolby Vision in each of its files
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DvGoal {
+    pub target: DvTarget,
+}
+
+/// What a goal comes to for one track
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DvOutcome {
+    /// The track's Dolby Vision intent. Validation takes it
+    Set(DolbyVision),
+    /// Nothing to do, and why
+    Nothing(WhyNothing),
+    /// The goal is not met, which the review warns of
+    Unmet(WhyNot),
+}
+
+/// What `goal` comes to for `track`, a kept video track of `spec`. The spec
+/// holds the track's encode and says what the output is. The source and the
+/// target are the goal's. The track's other Dolby Vision edits stay. A job
+/// in place counts as one that writes a new file of the same name, since a
+/// conversion needs one
+pub fn toward(
+    goal: &DvGoal,
+    track: TrackRef,
+    spec: &RemuxSpec,
+    context: &PlanContext,
+) -> DvOutcome {
+    let job = written_anew(spec);
+    let probe = probe_as_the_job_reads(&job, context, track, job.transform(track));
+    let video = (probe.as_deref()).and_then(|probe| Some((probe.video(track.id)?, probe)));
+    let Some((video, probe)) = video.filter(|(video, _)| has_dolby_vision(video)) else {
+        return DvOutcome::Nothing(WhyNothing::NoDolbyVision);
+    };
+
+    let subject = Subject {
+        track,
+        job: &job,
+        context,
+        container: &probe.container,
+        video,
+        set: job.transform(track).and_then(Intents::video),
+    };
+    match goal.target {
+        DvTarget::Removed => subject.removed(),
+        _ => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
+    }
+}
+
+/// `spec` with a new file in place of an edit in place
+fn written_anew(spec: &RemuxSpec) -> Cow<'_, RemuxSpec> {
+    if !spec.in_place() {
+        return Cow::Borrowed(spec);
+    }
+
+    Cow::Owned(RemuxSpec {
+        destination: Destination::new_file(spec.target()),
+        ..spec.clone()
+    })
+}
+
+/// A video track with Dolby Vision, and the job it is in
+struct Subject<'a> {
+    track: TrackRef,
+    job: &'a RemuxSpec,
+    context: &'a PlanContext,
+    container: &'a ContainerInfo,
+    video: &'a VideoTrack,
+    /// The track's intents, the ones the goal replaces included
+    set: Option<&'a VideoIntents>,
+}
+
+impl Subject<'_> {
+    fn removed(&self) -> DvOutcome {
+        let removal = DolbyVision {
+            target: DvTarget::Removed,
+            ..DolbyVision::default()
+        };
+
+        match self.blocker(&removal) {
+            None => DvOutcome::Set(removal),
+            Some(_) if self.lost_in_the_encode() => DvOutcome::Nothing(WhyNothing::LeftOutByEncode),
+            Some(blocker) => self.unmet(Refused::Removal, blocker),
+        }
+    }
+
+    /// What validation has against `wanted` for the track. A refusal of the
+    /// track's encode alone is not held against it
+    fn blocker(&self, wanted: &DolbyVision) -> Option<Blocker> {
+        let refused = self.refused(Some(wanted));
+        if let Some(blocker) = refused.iter().find_map(Blocker::of) {
+            return Some(blocker);
+        }
+        if refused.is_empty() {
+            return None;
+        }
+
+        let of_the_encode = self.refused(None);
+        (refused.into_iter())
+            .find(|error| !of_the_encode.contains(error))
+            .map(Blocker::Other)
+    }
+
+    /// What validation refuses of the transforms once the track has its
+    /// encode and `dolby_vision` alone
+    fn refused(&self, dolby_vision: Option<&DolbyVision>) -> Vec<SpecError> {
+        let set = VideoIntents {
+            encode: self.set.and_then(|set| set.encode.clone()),
+            dolby_vision: dolby_vision.cloned(),
+            hdr10plus: None,
+        };
+        let mut job = self.job.clone();
+        job.transforms.retain(|t| t.track != self.track);
+        if set != VideoIntents::default() {
+            job.transforms.push(TrackTransform {
+                track: self.track,
+                intents: Intents::Video(set),
+            });
+        }
+
+        job.transform_errors(self.context)
+    }
+
+    /// Whether the track has an encode that leaves its own RPUs out
+    fn lost_in_the_encode(&self) -> bool {
+        let into_webm = self.job.keeps_in_webm(self.track);
+        let encode = self.set.and_then(|set| set.encode.clone());
+
+        encode.is_some_and(|encode| {
+            let alone = VideoIntents {
+                encode: Some(encode),
+                ..VideoIntents::default()
+            };
+            !carries_rpu(self.video, Some(&alone), self.container, into_webm)
+        })
+    }
+
+    fn unmet(&self, refused: Refused, blocker: Blocker) -> DvOutcome {
+        let files = &self.context.files;
+        let (_, profile) = starting_rpu(&DolbyVision::default(), self.video, files);
+
+        DvOutcome::Unmet(WhyNot {
+            profile,
+            refused,
+            blocker,
+        })
+    }
+}

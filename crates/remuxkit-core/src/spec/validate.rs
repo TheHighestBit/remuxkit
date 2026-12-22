@@ -1153,6 +1153,17 @@ impl RemuxSpec {
         }
     }
 
+    /// What validate refuses of the transforms, without its checks of the
+    /// rest of the job. The bulk edit asks it of a transform before it is
+    /// set
+    pub(crate) fn transform_errors(&self, context: &PlanContext) -> Vec<SpecError> {
+        let context = &*ops::as_the_mux_feeds(self, context);
+        let mut errors = Vec::new();
+        self.check_transforms(context, &mut errors);
+
+        errors
+    }
+
     /// Adds what is refused of the transforms to `errors`, which holds what
     /// is refused of the rest of the job. `context` is as the mux feeds it
     /// (`as_the_mux_feeds`)
