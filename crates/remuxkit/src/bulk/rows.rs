@@ -6,7 +6,7 @@ use remuxkit_core::bulk::{
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::display::channels_label;
-use remuxkit_core::spec::{AudioEncode, Intents, TrackFlag, TrackRef, kbps_label};
+use remuxkit_core::spec::{AudioEncode, Hdr10Plus, Intents, TrackFlag, TrackRef, kbps_label};
 
 use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
@@ -137,7 +137,7 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
     }
 }
 
-/// `→ AC-3 5.1 640 kbps`: what `track` becomes by `encode`
+/// `AC-3 5.1 640 kbps`: what `track` becomes by `encode`
 fn encoded(encode: AudioEncode, track: TrackRef, session: &Session) -> String {
     let source = session.context().sources.get(track.source);
     let channels = source.and_then(|source| source.audio(track.id)?.channels);
@@ -146,7 +146,7 @@ fn encoded(encode: AudioEncode, track: TrackRef, session: &Session) -> String {
         .into_iter()
         .chain(encode.bitrate_kbps.map(kbps_label));
 
-    std::iter::once(format!("→ {}", encode.codec))
+    std::iter::once(encode.codec.to_string())
         .chain(facts)
         .collect::<Vec<_>>()
         .join(" ")
@@ -156,7 +156,7 @@ fn encoded(encode: AudioEncode, track: TrackRef, session: &Session) -> String {
 /// a goal says of the track. `None` when nothing was asked of it
 fn result(track: TrackRef, session: &Session) -> Option<String> {
     let changes = session.plan().changes.iter();
-    let mut of_track = changes.filter_map(|change| match change {
+    let of_track = changes.filter_map(|change| match change {
         Change::Transform {
             track: of, change, ..
         } if *of == track => Some(change),
@@ -168,23 +168,22 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
         let (width, height) = source.video(track.id)?.shown_size();
         let (width, height) = encode.picture_size(width, height);
 
-        Some(format!("→ {} {width}×{height}", encode.codec))
+        Some(format!("{} {width}×{height}", encode.codec))
     });
-    let made = of_track.find_map(|change| match change {
+    let made = of_track.filter_map(|change| match change {
         TransformChange::DolbyVision {
             to: Some(to),
             to_layer,
             ..
-        } => Some(format!("→ {}", profile_and_layer(*to, *to_layer))),
-        TransformChange::DolbyVision { to: None, .. } => Some("→ no Dolby Vision".to_owned()),
+        } => Some(profile_and_layer(*to, *to_layer)),
+        TransformChange::DolbyVision { to: None, .. } => Some("no Dolby Vision".to_owned()),
+        TransformChange::Hdr10Plus(Hdr10Plus::Drop) => Some("no HDR10+".to_owned()),
+        TransformChange::Hdr10Plus(_) => Some("HDR10+".to_owned()),
         TransformChange::AudioEncode { to, .. } => Some(encoded(*to, track, session)),
         _ => None,
     });
-
-    let made = match (encoded_as, made) {
-        (Some(encoded), Some(made)) => Some(format!("{encoded} {}", made.replace("→ ", ""))),
-        (encoded, made) => encoded.or(made),
-    };
+    let made: Vec<String> = encoded_as.into_iter().chain(made).collect();
+    let made = (!made.is_empty()).then(|| format!("→ {}", made.join(" ")));
 
     made.or_else(|| {
         let outcomes = session

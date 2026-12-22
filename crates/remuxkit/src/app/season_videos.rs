@@ -7,10 +7,10 @@ use remuxkit_core::bulk::DvGoal;
 use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of};
 use remuxkit_core::error::Error;
 use remuxkit_core::ops::{ParameterTrial, TriedTrack};
-use remuxkit_core::probe::Track;
+use remuxkit_core::probe::{BitstreamInfo, HdrFormat, Track};
 use remuxkit_core::spec::{
-    ActiveArea, DolbyVision, EncoderSettings, FelUse, Intents, PictureCrop, RemuxSpec, ScaleToFit,
-    TrackRef, VideoCodec, VideoEncode, VideoEncoder,
+    ActiveArea, DolbyVision, EncoderSettings, FelUse, Hdr10Plus, Intents, PictureCrop, RemuxSpec,
+    ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
 };
 use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
@@ -486,4 +486,43 @@ fn a_bake_is_for_the_tracks_with_a_fel() {
     edit_videos(&mut app, VideoEdit::BakeFel(false));
     let fel = [0, 1].map(|at| encode(&app, ids[at], 0).unwrap().fel);
     assert_eq!(fel, [Some(FelUse::BaseLayer), None]);
+}
+
+#[test]
+fn hdr10plus_is_dropped_where_it_is_and_measured_where_it_is_missing() {
+    let mut with = hdr10(0);
+    if let Track::Video(video) = &mut with {
+        video.hdr = HdrFormat::Hdr10Plus;
+        video.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            ..BitstreamInfo::default()
+        });
+    }
+    let mut measurable = hdr10(0);
+    if let Track::Video(video) = &mut measurable {
+        video.pix_fmt = Some("yuv420p10le".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+        (video.width, video.height) = (3840, 2160);
+    }
+    let (mut app, ids) = season(&[vec![with], vec![measurable], vec![video(0)]]);
+    let sets = |app: &App| {
+        [0, 1, 2].map(|at| {
+            let spec = &session(app, ids[at]).edits().spec;
+            let video = spec
+                .transform(TrackRef::input(0))
+                .and_then(Intents::video)?;
+            video.hdr10plus.clone()
+        })
+    };
+    edit_videos(&mut app, VideoEdit::MeasureMissingHdr10Plus(true));
+    assert_eq!(sets(&app), [None, Some(Hdr10Plus::Measured), None]);
+    edit_videos(&mut app, VideoEdit::DropAllHdr10Plus(true));
+    let both = [Some(Hdr10Plus::Drop), Some(Hdr10Plus::Measured), None];
+    assert_eq!(sets(&app), both);
+
+    edit_videos(&mut app, VideoEdit::MeasureMissingHdr10Plus(false));
+    assert_eq!(sets(&app), [Some(Hdr10Plus::Drop), None, None]);
+    edit_videos(&mut app, VideoEdit::DropAllHdr10Plus(false));
+    assert_eq!(sets(&app), [None, None, None]);
+    assert!(will_change(&app).is_empty());
 }

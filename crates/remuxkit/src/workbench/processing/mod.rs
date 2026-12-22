@@ -118,6 +118,12 @@ pub enum VideoEdit {
     Hdr10Plus(bool),
     /// The HDR10+ picker's `measure`
     MeasureHdr10Plus,
+    /// Drops the HDR10+ of a track that has it. `false` keeps it again. The
+    /// tracks without HDR10+ are passed by
+    DropAllHdr10Plus(bool),
+    /// Measures HDR10+ from the picture of a track that has none. The
+    /// tracks that have it keep theirs
+    MeasureMissingHdr10Plus(bool),
     /// A file picked for a section, before it is read
     FilePicked(HdrFilePurpose, PathBuf),
     /// A picked file was read. A set whose source is that file moves to
@@ -399,6 +405,17 @@ pub(super) fn edited<'p>(
             });
         }
         VideoEdit::MeasureHdr10Plus => video.hdr10plus = Some(Hdr10Plus::Measured),
+        VideoEdit::DropAllHdr10Plus(on) => {
+            let drops = video.hdr10plus == Some(Hdr10Plus::Drop);
+            if hdr10plus_present(track, probe) && on != drops {
+                video.hdr10plus = on.then_some(Hdr10Plus::Drop);
+            }
+        }
+        VideoEdit::MeasureMissingHdr10Plus(on) => {
+            if !hdr10plus_present(track, probe) && hdr10plus_measurable(track, probe) {
+                video.hdr10plus = on.then_some(Hdr10Plus::Measured);
+            }
+        }
         // `Removed` drops the RPU, so the edits go with it
         VideoEdit::Target(target) => with_dolby_vision(&mut video, |dv| {
             dv.target = target;

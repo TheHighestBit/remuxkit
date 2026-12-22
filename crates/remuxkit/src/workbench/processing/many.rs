@@ -6,13 +6,16 @@ use remuxkit_core::bulk::takes_rpu_edits;
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{AudioTrack, TrackKind, VideoTrack};
-use remuxkit_core::spec::{FelUse, Intents, Offer, TrackRef, VideoEncode, offers};
+use remuxkit_core::spec::{
+    FelUse, Intents, Offer, TrackRef, VideoEncode, carries_hdr10plus,
+    encode_allows_metadata_changes, offers,
+};
 
 use super::dolby_vision::{self, ShownRpus};
 use super::{
     LineField, PickFacts, ShownLine, VideoEdit, alike, back, class_name, decode_on_picker, dot,
-    encode, encode_on_picker, fel_default_of, label, panel, picked_device, section, shown_rpus,
-    switchless_header, video_encode,
+    encode, encode_on_picker, fel_default_of, hdr10plus, hdr10plus_measurable, hdr10plus_present,
+    label, panel, picked_device, section, shown_rpus, switchless_header, video_encode,
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
@@ -138,6 +141,29 @@ fn dolby_vision_section<'a>(
 
 const BAKE: VideoEdit = VideoEdit::BakeFel(true);
 
+/// The HDR10+ section of `tracks`, for the ones whose HDR10+ can change
+fn hdr10plus_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Element<'a, Message>> {
+    let facts = |of: &ManyTrack<'_>| {
+        let intents = of.intents();
+        let video = intents.and_then(Intents::video);
+        let read = probe_as_the_job_reads(&of.edits.spec, of.context, of.track, intents)?;
+        let probed = read.video(of.track.id)?;
+        if !encode_allows_metadata_changes(probed, video, &read.container) {
+            return None;
+        }
+        let facts = hdr10plus::Facts {
+            present: hdr10plus_present(of.track, &read),
+            measurable: hdr10plus_measurable(of.track, &read),
+            carried: carries_hdr10plus(probed, video, &read.container),
+        };
+
+        Some((facts, video.and_then(|video| video.hdr10plus.clone())))
+    };
+    let shown: Vec<_> = tracks.iter().filter_map(facts).collect();
+
+    hdr10plus::view_of_many(tracks.first()?.track, &shown, focus)
+}
+
 /// Whether `track` is offered a video encode
 pub fn takes_encode(track: TrackRef, context: &PlanContext) -> bool {
     let source = context.sources.get(track.source);
@@ -241,6 +267,7 @@ fn video_sections<'a>(
 
     std::iter::once(panel(encode))
         .chain(dolby_vision)
+        .chain(hdr10plus_section(tracks, focus).map(panel))
         .chain([panel(section(pickers, true))])
         .collect()
 }

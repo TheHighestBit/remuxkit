@@ -1,10 +1,12 @@
 use iced::Center;
-use iced::widget::{Id, column, row};
+use iced::widget::{Id, column, row, text};
 use remuxkit_core::spec::{Hdr10Plus, HdrMetadataFiles, Intents, TrackRef};
 
 use super::{HdrFilePurpose, VideoEdit};
 use crate::focus::Focus;
-use crate::theme::Element;
+use crate::jobs::plural;
+use crate::theme::{self, Element};
+use crate::widgets;
 use crate::workbench::Message;
 
 /// What the picker offers. `drop` needs metadata in the frames. `measure`
@@ -60,6 +62,8 @@ pub(super) const EXTRACT: Id = Id::new("processing.hdr10plus.extract");
 const SWITCH: Id = Id::new("processing.hdr10plus");
 const METADATA: Id = Id::new("processing.hdr10plus.metadata");
 const FILE: Id = Id::new("processing.hdr10plus.file");
+const DROP: Id = Id::new("processing.hdr10plus.drop");
+const MEASURE: Id = Id::new("processing.hdr10plus.measure");
 
 /// The HDR10+ section: the switch, what the output carries, and the
 /// extraction. While on, the metadata is dropped, taken from a file or
@@ -140,6 +144,63 @@ pub(super) fn view<'a>(
     }
 
     super::section(body, on)
+}
+
+/// The section of many tracks: a switch that drops the HDR10+ of those that
+/// have it, and one that measures it for the others. `tracks` holds the set
+/// of each track that the section is for. An edit names `track`, and is
+/// about them all. `None` where there is nothing to switch
+pub(super) fn view_of_many<'a>(
+    track: TrackRef,
+    tracks: &[(Facts, Option<Hdr10Plus>)],
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let with = tracks.iter().filter(|(facts, _)| facts.present);
+    let dropped: Vec<bool> = with.map(|(_, set)| *set == Some(Hdr10Plus::Drop)).collect();
+    let without = tracks.iter();
+    let without = without.filter(|(facts, _)| !facts.present && facts.measurable);
+    let measured: Vec<bool> = without.map(|(_, set)| set.is_some()).collect();
+
+    let line = |id, words, hint, set: Vec<bool>, edit: fn(bool) -> VideoEdit| {
+        (!set.is_empty()).then(|| {
+            let on = set.iter().all(|set| *set);
+            let press = move |on| Message::VideoEdit(track, edit(on));
+            let words = format!("{words} · {}", plural(set.len(), "track"));
+            let words = widgets::hinted(text(words).size(theme::text::SMALL), hint);
+
+            row![super::switch(focus, id, on, press), words]
+                .spacing(8)
+                .align_y(Center)
+                .into()
+        })
+    };
+    let lines = [
+        line(
+            DROP,
+            "Drop",
+            "Removes HDR10+",
+            dropped,
+            VideoEdit::DropAllHdr10Plus,
+        ),
+        line(
+            MEASURE,
+            "Measure where missing",
+            "Measures HDR10+ from the picture (slow). Tracks that have it keep theirs",
+            measured,
+            VideoEdit::MeasureMissingHdr10Plus,
+        ),
+    ];
+    let lines: Vec<Element<'a, Message>> = lines.into_iter().flatten().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let header = super::switchless_header("HDR10+", String::new());
+
+    Some(super::section(
+        column![header].extend(lines).spacing(8),
+        true,
+    ))
 }
 
 /// The header's word for what the output does with the track's HDR10+
