@@ -867,7 +867,8 @@ pub fn attachment_name(path: &Path, name: Option<&str>) -> String {
 
 /// Best-effort "same file" check without touching the filesystem
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    path_key(a) == path_key(b)
+    // the common case, for which no path has to be made absolute
+    a.as_os_str() == b.as_os_str() || path_key(a) == path_key(b)
 }
 
 /// What two paths of the same file have in common, by `same_path`: the

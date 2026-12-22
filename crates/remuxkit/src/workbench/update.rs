@@ -1532,9 +1532,10 @@ pub fn extract_attachments(spec: &mut RemuxSpec, sources: &[MediaInfo], set: boo
         return;
     }
 
+    let folder = extract_folder(spec);
     for a in &sources[0].attachments {
         if !extracts(spec, ExtractRef::Attachment(a.id)) {
-            let path = attachment_path(spec, &extract_folder(spec), a);
+            let path = attachment_path(spec, &folder, a);
             spec.extracts.push(Extraction::attachment(a.id, path));
         }
     }
