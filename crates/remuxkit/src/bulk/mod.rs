@@ -55,7 +55,7 @@ pub use reset::{leave_out, put_back};
 pub use review::{Group, place_all};
 pub use review::{changing, view as review};
 pub use table::reached;
-pub use undo::Before;
+pub use undo::{Before, TypedIn};
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]

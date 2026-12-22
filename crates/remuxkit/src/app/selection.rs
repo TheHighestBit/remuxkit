@@ -8,7 +8,7 @@ use remuxkit_core::plan::PlanContext;
 
 use super::dialogs::{pick_attachment, pick_folder};
 use super::{App, Message, Shown};
-use crate::bulk::{self, Before, FileEdit};
+use crate::bulk::{self, Before, FileEdit, TypedIn};
 use crate::files::{Edits, FileEntry, FileId, Probe};
 use crate::focus::Area;
 use crate::theme::{self, Element};
@@ -106,8 +106,12 @@ impl App {
         };
         let takes_sources = matches!(message, bulk::Message::ResetAll);
         let before = Before::of(&self.files, &selected, takes_sources);
+        let typed = TypedIn::of(&message);
         let task = self.on_bulk_message(message);
-        self.bulk.undo.note(&mut self.files, before);
+        match typed {
+            Some(field) => self.bulk.undo.note_typed(&mut self.files, before, field),
+            None => self.bulk.undo.note(&mut self.files, before),
+        }
 
         task
     }

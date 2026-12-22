@@ -1,7 +1,9 @@
 //! Taking back the edits of many files, the last one first
 
+use super::Message;
 use super::edits::settle;
 use crate::files::{FileId, Files, Probe, Session, Snapshot};
+use crate::workbench::{self, Luminance, Side, SyncField, VideoEdit};
 
 /// How many edits can be taken back
 const KEPT: usize = 20;
@@ -21,6 +23,48 @@ struct Edit {
     after: Vec<u64>,
     /// Whether it is what detections found
     found: bool,
+    /// The field that it was typed in
+    typed: Option<TypedIn>,
+}
+
+/// A field of a pane that edits the files with each key
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedIn {
+    Sync(SyncField),
+    /// The line of parameters
+    Line,
+    Quality,
+    Width,
+    Height,
+    /// Of the pictures of this size, or of all of them
+    Crop(Option<(u32, u32)>, Side),
+    ActiveArea(Side),
+    Luminance(Luminance),
+}
+
+impl TypedIn {
+    /// The field that `message` was typed in
+    pub fn of(message: &Message) -> Option<TypedIn> {
+        let Message::Pane(message) = message else {
+            return None;
+        };
+
+        match message {
+            workbench::Message::SyncDraft(_, field, _) => Some(TypedIn::Sync(*field)),
+            workbench::Message::EncoderLine(..) => Some(TypedIn::Line),
+            workbench::Message::VideoEdit(_, edit) => match edit {
+                VideoEdit::Quality(_) => Some(TypedIn::Quality),
+                VideoEdit::ScaleWidth(_) => Some(TypedIn::Width),
+                VideoEdit::ScaleHeight(_) => Some(TypedIn::Height),
+                VideoEdit::CropSide(side, _) => Some(TypedIn::Crop(None, *side)),
+                VideoEdit::CropSideOf(size, side, _) => Some(TypedIn::Crop(Some(*size), *side)),
+                VideoEdit::Offset(side, _) => Some(TypedIn::ActiveArea(*side)),
+                VideoEdit::Luminance(of, _) => Some(TypedIn::Luminance(*of)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl Edit {
@@ -31,6 +75,7 @@ impl Edit {
             files: Vec::new(),
             after: Vec::new(),
             found: false,
+            typed: None,
         };
         for (file, before) in before.0 {
             let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
@@ -52,6 +97,17 @@ impl Edit {
         let is_in = |file: FileId| self.files.iter().any(|(of, _)| *of == file);
 
         self.found && !found.files.iter().any(|(file, _)| is_in(*file))
+    }
+
+    /// Whether `next`, typed in `field`, goes into this edit: it was typed
+    /// there too, and nothing else edited the files since
+    fn is_typed_on(&self, next: &Edit, field: TypedIn) -> bool {
+        let at_end = |(file, before): &(FileId, Snapshot)| {
+            let at = self.files.iter().position(|(of, _)| of == file);
+            at.is_none_or(|at| self.after[at] == before.revision())
+        };
+
+        self.typed == Some(field) && next.files.iter().all(at_end)
     }
 }
 
@@ -83,6 +139,32 @@ impl Undo {
     pub fn note(&mut self, files: &mut Files, before: Before) {
         if let Some(edit) = Edit::since(before, files) {
             self.push(edit);
+        }
+    }
+
+    /// Notes what was typed in `field` since `before` was taken. All that is
+    /// typed there without another edit is taken back together
+    pub fn note_typed(&mut self, files: &mut Files, before: Before, field: TypedIn) {
+        let Some(edit) = Edit::since(before, files) else {
+            return;
+        };
+        let last = self.edits.last_mut();
+        let Some(last) = last.filter(|last| last.is_typed_on(&edit, field)) else {
+            self.push(Edit {
+                typed: Some(field),
+                ..edit
+            });
+            return;
+        };
+
+        for (of, after) in edit.files.into_iter().zip(edit.after) {
+            match last.files.iter().position(|(file, _)| *file == of.0) {
+                Some(at) => last.after[at] = after,
+                None => {
+                    last.files.push(of);
+                    last.after.push(after);
+                }
+            }
         }
     }
 

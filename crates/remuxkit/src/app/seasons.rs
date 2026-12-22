@@ -657,6 +657,17 @@ fn a_row_is_synced_by_what_is_typed_in_its_pane() {
     send(&mut app, bulk::Message::Undo);
     assert_eq!(syncs(&app, &ids, [(0, 1)]), [set]);
 
+    // what is typed in one field is one edit
+    for text in ["-", "-7", "-75"] {
+        send(&mut app, typed(SyncField::Shift, text));
+    }
+    send(&mut app, typed(SyncField::Stretch, ""));
+    assert_eq!(syncs(&app, &ids, [(0, 1)]), [sync(-75, None)]);
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(syncs(&app, &ids, [(0, 1)]), [sync(-75, Some("25/23.976"))]);
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(syncs(&app, &ids, [(0, 1)]), [set]);
+
     send(&mut app, switch(false));
     assert_eq!(syncs(&app, &ids, [(0, 1), (1, 2)]), [None, None]);
 }

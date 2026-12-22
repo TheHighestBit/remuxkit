@@ -40,16 +40,16 @@ pub use keys::{
     pressed_row, table_key,
 };
 use output_map::output_map;
+#[cfg(test)]
+pub use processing::Area as ActiveAreaPick;
 use processing::Pane;
 pub use processing::Scope;
 pub(crate) use processing::encode_on_label;
-#[cfg(test)]
-pub use processing::{Area as ActiveAreaPick, Side};
 pub use processing::{
     AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
-    ManyTrack, PickFacts, SyncDrafts, SyncField, Typed, VideoEdit, decode_on_picker,
-    extracts_metadata, peak_hint, processing, processing_of_many, takes_dolby_vision_edit,
-    takes_encode, target_hint,
+    Luminance, ManyTrack, PickFacts, Side, SyncDrafts, SyncField, Typed, VideoEdit,
+    decode_on_picker, extracts_metadata, peak_hint, processing, processing_of_many,
+    takes_dolby_vision_edit, takes_encode, target_hint,
 };
 pub(crate) use processing::{
     LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker,

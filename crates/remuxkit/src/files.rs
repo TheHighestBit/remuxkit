@@ -423,6 +423,13 @@ pub struct Snapshot {
     revision: u64,
 }
 
+impl Snapshot {
+    /// What [`Session::revision`] was
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
 /// A number that no edit had before
 fn next_revision() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
