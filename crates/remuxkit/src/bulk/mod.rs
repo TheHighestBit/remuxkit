@@ -1,20 +1,27 @@
 mod review;
 mod summary;
+mod table;
 
 use iced::widget::{container, row, text};
 use iced::{Center, Fill};
+use remuxkit_core::bulk::DvGoal;
 
 use crate::files::{FileEntry, FileId, Files, Probe};
+use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
 
 pub use review::{changing, view as review};
+pub use table::reached;
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]
 pub enum Message {
     /// Open the file alone. The selection stays behind it
     Open(FileId),
+    /// What becomes of the Dolby Vision in every file. `None` leaves it as
+    /// the files came
+    Goal(Option<DvGoal>),
     /// Queue the job of every file that will change
     Apply,
     /// Have these files remuxed, or not, although nothing in them changes
@@ -106,7 +113,7 @@ fn read_count(files: &[&FileEntry]) -> usize {
 
 /// The workbench while `files` are selected. It waits until each of them
 /// was read, since an edit made before that would miss the others
-pub fn view<'a, Message: 'a>(files: &[&FileEntry]) -> Element<'a, Message> {
+pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
     let read = read_count(files);
     if read < files.len() {
         let line = format!("Reading {read} of {}", files.len());
@@ -120,11 +127,7 @@ pub fn view<'a, Message: 'a>(files: &[&FileEntry]) -> Element<'a, Message> {
         return container(reading).center(Fill).into();
     }
 
-    widgets::nothing_here(
-        theme::icon::FILM,
-        format!("{} files selected", files.len()),
-        None,
-    )
+    table::view(files, focus)
 }
 
 #[cfg(test)]

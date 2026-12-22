@@ -473,7 +473,9 @@ impl App {
                 parameter_editor::view(page, trial, saved, &self.focus)
                     .map(Message::ParameterEditor)
             }
-            None if self.shown == Shown::Selection => bulk::view(&self.selected_files()),
+            None if self.shown == Shown::Selection => {
+                bulk::view(&self.selected_files(), &self.focus).map(Message::Bulk)
+            }
             None => {
                 let file = workbench::view(
                     self.active_file(),

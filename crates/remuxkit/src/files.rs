@@ -17,6 +17,8 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::Tools;
 
+use crate::workbench::goal::{self, Asked};
+
 /// The containers of video that a reader of the muxer takes. A folder
 /// dropped on the window opens its files of these
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -451,6 +453,7 @@ impl Session {
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
+        goal::follow(&mut self.edits, &self.context);
         self.edits.sync_destination_and_dolby_vision(&self.context);
         self.edits.drop_stale_typed_lines();
         self.plan = plan(&self.edits.spec, &self.context);
@@ -648,6 +651,9 @@ pub struct Edits {
     /// The user asked among other files for this one to be remuxed even
     /// when nothing in it changes. Only the container then does
     pub remux_unchanged: bool,
+    /// The Dolby Vision that a bulk edit asked for. An edit of the file's own
+    /// Dolby Vision ends it
+    pub asked: Option<Asked>,
 }
 
 impl Edits {
@@ -670,6 +676,7 @@ impl Edits {
             kept_settings: Vec::new(),
             last_sets: Vec::new(),
             remux_unchanged: false,
+            asked: None,
         }
     }
 
@@ -757,6 +764,11 @@ impl Edits {
         if crate::workbench::match_dolby_vision_to_webm(self, context) {
             self.sync_destination(context);
         }
+    }
+
+    /// The destination a job that only extracts has parked
+    pub fn parked_destination(&self) -> Option<&Destination> {
+        self.parked_destination.as_ref()
     }
 
     /// Whether the container, written anew, keeps `track` in a WebM file.

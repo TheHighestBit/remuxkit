@@ -19,6 +19,7 @@ pub(crate) use crate::workbench::languages::Entry;
 
 mod attachments;
 mod chapters;
+pub mod goal;
 mod header;
 mod keys;
 mod labels;

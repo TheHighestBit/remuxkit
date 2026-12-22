@@ -283,6 +283,7 @@ fn apply(
         typed_lines,
         kept_settings,
         last_sets,
+        asked,
         ..
     } = edits;
     // the field lost focus
@@ -428,6 +429,10 @@ fn apply(
             let dv_before = dv_of(current);
             let starts_on = &state.encode_starts_on;
             let into_webm = kept_in_webm.contains(&track);
+            // the file no longer goes where the bulk edit asked
+            if edit.picks_rpus_or_target() {
+                *asked = None;
+            }
             // a set the user makes in WebM stands in for the one parked
             if edit.edits_dolby_vision() {
                 dv_parked_for_webm.retain(|(t, _)| *t != track);
@@ -836,6 +841,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         parked,
         order,
         kept_settings,
+        asked,
         ..
     } = edits;
 
@@ -920,6 +926,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 // but the encode. A bare stream's track is extracted only
                 // while it is converted
                 (_, Some(Intents::Video(video))) => {
+                    *asked = None;
                     let encode_alone = VideoIntents {
                         encode: video.encode,
                         ..VideoIntents::default()
@@ -1416,7 +1423,7 @@ fn replace_extraction_extension(
 
 /// Replace the track's intents, in place. An empty set takes the entry
 /// out
-fn set_intents(spec: &mut RemuxSpec, track: TrackRef, intents: Intents) {
+pub(super) fn set_intents(spec: &mut RemuxSpec, track: TrackRef, intents: Intents) {
     let at = spec.transforms.iter().position(|t| t.track == track);
     match (at, intents.is_empty()) {
         (Some(at), true) => {

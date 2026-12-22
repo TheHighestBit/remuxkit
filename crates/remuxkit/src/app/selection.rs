@@ -2,14 +2,15 @@ use iced::keyboard::Modifiers;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, container, row, text};
 use iced::{Center, Fill, Task};
+use remuxkit_core::plan::PlanContext;
 
 use super::{App, Message, Shown};
 use crate::bulk;
-use crate::files::{FileEntry, FileId};
+use crate::files::{Edits, FileEntry, FileId};
 use crate::focus::Area;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::SIDE;
+use crate::workbench::{SIDE, goal};
 
 /// The stop of the button that selects every file
 const SELECT_ALL: Id = Id::new("rail.select_all");
@@ -72,6 +73,10 @@ impl App {
     pub(super) fn on_bulk(&mut self, message: bulk::Message) -> Task<Message> {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
+            bulk::Message::Goal(goal) => {
+                self.edit_selection(|context, edits| goal::ask(edits, context, goal));
+                Task::none()
+            }
             bulk::Message::Apply => self.apply_to_selection(),
             bulk::Message::RemuxUnchanged(files, set) => {
                 for file in files {
@@ -99,6 +104,16 @@ impl App {
             bulk::Message::Cancel(files) => {
                 files.into_iter().for_each(|file| self.cancel(file));
                 Task::none()
+            }
+        }
+    }
+
+    /// Does `edit` to every selected file that edits reach
+    fn edit_selection(&mut self, edit: impl Fn(&mut PlanContext, &mut Edits)) {
+        for file in bulk::reached(&self.selected_files()) {
+            let session = self.files.get_mut(file).and_then(FileEntry::editable);
+            if let Some(session) = session {
+                session.edit(&edit);
             }
         }
     }

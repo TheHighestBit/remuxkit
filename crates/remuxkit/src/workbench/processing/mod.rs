@@ -120,6 +120,19 @@ pub enum VideoEdit {
 }
 
 impl VideoEdit {
+    /// Whether the edit picks where the RPUs come from, or what they become.
+    /// A bulk edit's goal picks both
+    pub(crate) fn picks_rpus_or_target(&self) -> bool {
+        matches!(
+            self,
+            VideoEdit::DolbyVision(_)
+                | VideoEdit::RpuSource(_)
+                | VideoEdit::Peak(_)
+                | VideoEdit::Target(_)
+                | VideoEdit::FilePicked(HdrFilePurpose::Rpu | HdrFilePurpose::Generate, _)
+        )
+    }
+
     /// Whether the edit is one of the Dolby Vision section's
     pub(crate) fn edits_dolby_vision(&self) -> bool {
         matches!(

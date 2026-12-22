@@ -3,6 +3,7 @@ use std::iter;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, scrollable, space, text};
 use iced::{Center, Fill};
+use remuxkit_core::bulk::DvOutcome;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::display::format_size;
@@ -142,10 +143,12 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         (None, Probe::Ready(session)) => match file.standing() {
             Standing::Waiting => (Group::Waiting, Vec::new()),
             _ if unchanged(session) && !session.edits().remux_unchanged => {
-                (Group::NothingToDo, Vec::new())
+                (Group::NothingToDo, unmet(session))
             }
             Standing::Refused(reasons) => (Group::CannotRun, reasons),
-            Standing::Ready | Standing::Held | Standing::Unread => (Group::WillChange, Vec::new()),
+            Standing::Ready | Standing::Held | Standing::Unread => {
+                (Group::WillChange, unmet(session))
+            }
         },
     };
 
@@ -154,6 +157,32 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         group,
         reasons,
     }
+}
+
+/// What the Dolby Vision goal does not do for the file's tracks, and why
+fn unmet(session: &Session) -> Vec<String> {
+    let unmet = goal_outcomes(session).filter_map(|outcome| match outcome {
+        DvOutcome::Unmet(why) => Some(why.to_string()),
+        DvOutcome::Set(_) | DvOutcome::Nothing(_) => None,
+    });
+
+    unmet.collect()
+}
+
+/// Why the Dolby Vision goal has nothing to do for the file's tracks
+fn met_already(session: &Session) -> Vec<String> {
+    let nothing = goal_outcomes(session).filter_map(|outcome| match outcome {
+        DvOutcome::Nothing(why) => Some(why.to_string()),
+        DvOutcome::Set(_) | DvOutcome::Unmet(_) => None,
+    });
+
+    nothing.collect()
+}
+
+fn goal_outcomes(session: &Session) -> impl Iterator<Item = &DvOutcome> {
+    let asked = session.edits().asked.iter();
+
+    asked.flat_map(|asked| asked.outcomes.iter().map(|(_, outcome)| outcome))
 }
 
 /// Whether a job of the file would change nothing in it but the container
@@ -305,10 +334,14 @@ fn estimated_size(files: &[Placed<'_>]) -> Option<String> {
     Some(format!("≈ {}", format_size(bytes)))
 }
 
-/// What a line says under the file's name: what its job does. Nothing for a
-/// file that no job is made for
+/// What a line says under the file's name: what its job does, or why there
+/// is nothing to do
 fn job_line(placed: &Placed<'_>) -> Option<String> {
     let changes = match (placed.group, &placed.file.probe) {
+        (Group::NothingToDo, Probe::Ready(session)) => {
+            let why = met_already(session);
+            return (!why.is_empty()).then(|| why.join(" · "));
+        }
         (Group::WillChange | Group::Queued | Group::Waiting, Probe::Ready(session)) => {
             &session.plan().changes
         }
@@ -430,6 +463,49 @@ mod tests {
         let placed = place(file);
         assert_eq!(placed.group, Group::CannotRun);
         assert_eq!(placed.reasons.len(), 1);
+    }
+
+    #[test]
+    fn the_goal_says_why_a_file_is_left_and_what_it_does_not_meet() {
+        use remuxkit_core::bulk::DvGoal;
+        use remuxkit_core::probe::Track;
+        use remuxkit_core::spec::DvTarget;
+        use remuxkit_core::testing::{dolby_vision_7, hdr10};
+
+        let mut files = Files::default();
+        let mut placed_with = |name: &str, video, compressed| {
+            let path = Path::new("m").join(name);
+            let (id, _) = files.open(path.clone());
+            let mut probe = numbered_matroska_info(vec![video, audio(1)]);
+            if compressed && let Track::Video(video) = &mut probe.tracks[0] {
+                video.common.content_encoding_algorithms = Some("0".to_owned());
+            }
+            let file = files.get_mut(id).unwrap();
+            file.probe = Probe::ready(probe, &path);
+            let Probe::Ready(session) = &mut file.probe else {
+                unreachable!()
+            };
+            let goal = DvGoal::of(DvTarget::Profile81);
+            session.edit(|context, edits| {
+                crate::workbench::goal::ask(edits, context, Some(goal));
+            });
+
+            let placed = place(file);
+            (placed.group, job_line(&placed), placed.reasons)
+        };
+
+        let left = placed_with("hdr10.mkv", hdr10(0), false);
+        let why = Some("HDR10 only".to_owned());
+        assert_eq!(left, (Group::NothingToDo, why, Vec::new()));
+
+        let (group, line, reasons) = placed_with("p7.mkv", dolby_vision_7(0), false);
+        assert_eq!(group, Group::WillChange);
+        assert_eq!(line.as_deref(), Some("P7 FEL → P8.1"));
+        assert!(reasons.is_empty());
+
+        let (group, _, reasons) = placed_with("compressed.mkv", dolby_vision_7(0), true);
+        assert_eq!(group, Group::NothingToDo);
+        assert!(reasons[0].starts_with("P7 not converted"), "{reasons:?}");
     }
 
     #[test]
