@@ -1,18 +1,14 @@
 //! The chapters of the selected files
 
-use iced::widget::Id;
 use remuxkit_core::probe::SourceChapters;
 use remuxkit_core::spec::{ChapterPlan, ExtractRef};
 
 use super::Message;
 use super::file_edits::{FileEdit, holds_chapters};
-use super::sections::{count, edit_button, fact_of, facts, own_button, section};
+use super::sections::{count, edit_button, extract_button, fact_of, facts, own_button, section};
 use crate::files::Session;
-use crate::focus::{Area, Focus};
+use crate::focus::Focus;
 use crate::theme::{self, Element, Section};
-use crate::widgets::small_button;
-
-const EXTRACT: Id = Id::new("bulk.chapters.extract");
 
 fn has_some(file: &Session) -> bool {
     holds_chapters(file.edits(), file.context())
@@ -52,11 +48,15 @@ pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message
     let edited = count(files, |file| {
         has_some(file) && file.edits().spec.chapters != ChapterPlan::Keep
     });
-    let line = std::iter::once(format!("{having} of {} have chapters", files.len()))
-        .chain(whole)
-        .chain(fact_of("edited in", edited))
-        .chain(fact_of("removed from", removed))
-        .chain(fact_of("extracted from", extracted));
+    let line = std::iter::once(format!(
+        "{} of {} have chapters",
+        having + removed,
+        files.len()
+    ))
+    .chain(whole)
+    .chain(fact_of("edited in", edited))
+    .chain(fact_of("removed from", removed))
+    .chain(fact_of("extracted from", extracted));
 
     let buttons = [
         ("Number names", FileEdit::NumberChapterNames),
@@ -64,7 +64,13 @@ pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message
         ("Remove all", FileEdit::RemoveChapters),
     ];
     let buttons = buttons.map(|(words, edit)| edit_button(words, edit, files, having, focus));
-    let extract = extract_button(files, extracted, focus);
+    let extract = extract_button(
+        ("Extract", Section::Chapters),
+        FileEdit::ExtractChapters,
+        files,
+        extracted,
+        focus,
+    );
     let own = own_button("chapters", FileEdit::OwnChapters, files, focus);
 
     Some(section(
@@ -74,24 +80,4 @@ pub fn view<'a>(files: &[&Session], focus: &Focus) -> Option<Element<'a, Message
         facts(line.collect()),
         own,
     ))
-}
-
-/// The toggle that has the chapters written to files of their own. It is
-/// set while it is in each of `files` that has some. `extracted` files have
-/// it so far
-fn extract_button<'a>(files: &[&Session], extracted: usize, focus: &Focus) -> Element<'a, Message> {
-    let edit = FileEdit::ExtractChapters(true);
-    let missing = count(files, |file| edit.changes(file));
-    let set = missing == 0 && extracted > 0;
-    let label = match extracted {
-        0 => "Extract".to_owned(),
-        _ if set => "Extract".to_owned(),
-        _ => format!("Extract {missing} more"),
-    };
-    let takes = missing + extracted > 0;
-    let extract = small_button(label)
-        .on_press_maybe(takes.then_some(Message::EditFiles(FileEdit::ExtractChapters(!set))))
-        .style(theme::button::extract(Section::Chapters, set));
-
-    focus.control_if(takes, Area::Workbench, EXTRACT, extract)
 }

@@ -1,13 +1,13 @@
 //! Edits of whole files, not of their tracks
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::spec::{ChapterPlan, Edit};
+use remuxkit_core::spec::{ChapterPlan, Edit, same_path};
 
 use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::set::set_title;
-use crate::workbench::{chapters_in_output, extract_chapters, name_as_title};
+use crate::workbench::{self, chapters_in_output, extract_chapters, name_as_title};
 
 /// What an edit sets in every file it reaches
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +37,16 @@ pub enum FileEdit {
     OwnChapters,
     /// Whether the chapters are written to a file of their own beside each
     ExtractChapters(bool),
+    /// The files' own attachments
+    KeepAttachments,
+    ExcludeAttachments,
+    /// The file at this path is attached to every file. An image is its
+    /// cover, in place of the one it has
+    Attach(PathBuf),
+    /// The attached file at this path is taken out again
+    Detach(PathBuf),
+    /// Whether the files' own attachments are written to files beside each
+    ExtractAttachments(bool),
 }
 
 impl FileEdit {
@@ -92,6 +102,18 @@ impl FileEdit {
                 extract_chapters(&mut edits.spec, true);
             }
             FileEdit::ExtractChapters(false) => extract_chapters(&mut edits.spec, false),
+            FileEdit::KeepAttachments => {
+                workbench::keep_attachments(&mut edits.spec, &context.sources);
+            }
+            FileEdit::ExcludeAttachments => workbench::exclude_attachments(&mut edits.spec),
+            FileEdit::Attach(path) if !is_attached(edits, path) => {
+                workbench::attach(edits, &context.sources, path.clone());
+            }
+            FileEdit::Attach(_) => {}
+            FileEdit::Detach(path) => workbench::detach(&mut edits.spec, path),
+            FileEdit::ExtractAttachments(set) => {
+                workbench::extract_attachments(&mut edits.spec, &context.sources, *set);
+            }
             // there are none
             FileEdit::RemoveChapters | FileEdit::ExtractChapters(true) => {}
         }
@@ -104,6 +126,13 @@ impl FileEdit {
 
         edits != *session.edits()
     }
+}
+
+/// Whether the file at `path` is attached to the output
+pub fn is_attached(edits: &Edits, path: &Path) -> bool {
+    let mut attached = edits.spec.attached_files();
+
+    attached.any(|(of, _)| same_path(of, path))
 }
 
 /// Whether the output holds chapters

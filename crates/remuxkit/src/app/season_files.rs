@@ -4,9 +4,12 @@
 use std::path::{Path, PathBuf};
 
 use remuxkit_core::probe::{MediaInfo, SourceChapter, SourceChapters, Track, TrackCommon};
-use remuxkit_core::spec::{Destination, Extraction, ListedChapters, RemuxSpec, TrackRef};
+use remuxkit_core::spec::{
+    Destination, Extraction, ListedChapters, RemuxSpec, TrackRef, attachment_name,
+};
 use remuxkit_core::testing::{
-    audio, dolby_vision_7, mp4_pass_facts, numbered_chapters, numbered_matroska_info, video,
+    attachment, audio, dolby_vision_7, mp4_pass_facts, numbered_chapters, numbered_matroska_info,
+    png_header, video,
 };
 use remuxkit_core::tools::Tools;
 
@@ -795,4 +798,146 @@ fn chapters_that_are_extracted_and_removed_hold_their_file_back() {
         reasons,
         [session(&app, ids[0]).plan().errors[0].to_string()]
     );
+}
+
+/// Five files with these attachments: two fonts, a font and a cover of which
+/// the font was excluded alone, none, a cover, and a font in a file that a
+/// job holds
+fn with_attachments() -> (App, Vec<FileId>) {
+    let names: [&[&str]; 5] = [
+        &["a.ttf", "b.ttf"],
+        &["a.ttf", "cover.jpg"],
+        &[],
+        &["cover.png"],
+        &["a.ttf"],
+    ];
+    let (mut app, ids) = files(5);
+    for (at, names) in names.into_iter().enumerate() {
+        let mut probe = numbered_matroska_info(vec![video(0), audio(1)]);
+        for (id, name) in (1..).zip(names) {
+            let mut attached = attachment(id);
+            attached.filename = Some((*name).to_owned());
+            probe.attachments.push(attached);
+        }
+        reread(&mut app, ids[at], &format!("m/{at}.mkv"), probe);
+    }
+    alone(&mut app, ids[1], |edits| {
+        edits.spec.attachments.remove(0);
+    });
+    hold(&mut app, ids[4]);
+
+    (app, ids)
+}
+
+/// The names of what each output has attached
+fn attachments(app: &App, ids: &[FileId]) -> Vec<String> {
+    let names = |id: &FileId| {
+        let session = session(app, *id);
+        let input = &session.context().sources[0].attachments;
+        let spec = &session.edits().spec;
+        let kept = input
+            .iter()
+            .filter(|a| spec.kept_attachments().any(|id| id == a.id));
+        let kept = kept.map(|a| a.filename.clone().unwrap());
+        let attached = spec.attached_files();
+        let attached = attached.map(|(path, name)| attachment_name(path, name).to_string());
+
+        kept.chain(attached).collect::<Vec<_>>().join("|")
+    };
+
+    ids.iter().map(names).collect()
+}
+
+const ATTACHED: [&str; 5] = ["a.ttf|b.ttf", "cover.jpg", "", "cover.png", "a.ttf"];
+
+#[test]
+fn the_attachments_of_every_file_are_excluded_or_kept_again() {
+    let (mut app, ids) = with_attachments();
+    assert_eq!(attachments(&app, &ids), ATTACHED);
+
+    edit(&mut app, FileEdit::ExcludeAttachments);
+    assert_eq!(attachments(&app, &ids), ["", "", "", "", "a.ttf"]);
+    edit(&mut app, FileEdit::ExcludeAttachments);
+    undo(&mut app);
+    assert_eq!(attachments(&app, &ids), ATTACHED);
+
+    edit(&mut app, FileEdit::KeepAttachments);
+    let kept = ["a.ttf|b.ttf", "a.ttf|cover.jpg", "", "cover.png", "a.ttf"];
+    assert_eq!(attachments(&app, &ids), kept);
+    assert_eq!(will_change(&app), []);
+}
+
+#[test]
+fn a_file_is_attached_once_to_every_file() {
+    let (mut app, ids) = with_attachments();
+    let font = PathBuf::from("fonts/c.ttf");
+    alone(&mut app, ids[2], |edits| {
+        workbench::attach(edits, &[], font.clone());
+        workbench::attach(edits, &[], "fonts/d.ttf".into());
+    });
+    let before = attachments(&app, &ids);
+
+    let reached = ids[..4].to_vec();
+    let picked = bulk::Message::Picked(reached, Some(FileEdit::Attach(font.clone())));
+    send(&mut app, picked.clone());
+    let attached = [
+        "a.ttf|b.ttf|c.ttf",
+        "cover.jpg|c.ttf",
+        "c.ttf|d.ttf",
+        "cover.png|c.ttf",
+        "a.ttf",
+    ];
+    assert_eq!(attachments(&app, &ids), attached);
+    send(&mut app, picked);
+    assert_eq!(attachments(&app, &ids), attached);
+    undo(&mut app);
+    assert_eq!(attachments(&app, &ids), before);
+
+    edit(&mut app, FileEdit::Attach(font.clone()));
+    edit(&mut app, FileEdit::Detach(font));
+    let detached = ["a.ttf|b.ttf", "cover.jpg", "d.ttf", "cover.png", "a.ttf"];
+    assert_eq!(attachments(&app, &ids), detached);
+}
+
+#[test]
+fn an_attached_image_is_the_cover_of_every_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let art = dir.path().join("art.png");
+    std::fs::write(&art, png_header(200, 300)).unwrap();
+    let (mut app, ids) = with_attachments();
+
+    edit(&mut app, FileEdit::Attach(art));
+    let covers = [
+        "a.ttf|b.ttf|cover.png",
+        "cover.png",
+        "cover.png",
+        "cover.png",
+        "a.ttf",
+    ];
+    assert_eq!(attachments(&app, &ids), covers);
+    undo(&mut app);
+    assert_eq!(attachments(&app, &ids), ATTACHED);
+}
+
+#[test]
+fn the_attachments_of_every_file_are_extracted() {
+    let (mut app, ids) = with_attachments();
+    let own_path = Extraction::attachment(2, "other/b.ttf");
+    alone(&mut app, ids[0], |edits| {
+        edits.spec.extracts.push(own_path.clone())
+    });
+
+    let extract = FileEdit::ExtractAttachments(true);
+    edit(&mut app, extract.clone());
+    assert_eq!(extractions(&app, &ids), [2, 2, 0, 1, 0]);
+    let first = &session(&app, ids[0]).edits().spec.extracts;
+    assert!(first.contains(&own_path), "it was extracted already");
+    // the fonts of one name do not go to one file
+    assert_eq!(will_change(&app), [ids[0], ids[1], ids[3]]);
+    edit(&mut app, extract);
+    undo(&mut app);
+    assert_eq!(extractions(&app, &ids), [1, 0, 0, 0, 0]);
+
+    edit(&mut app, FileEdit::ExtractAttachments(false));
+    assert_eq!(extractions(&app, &ids), [0; 5]);
 }

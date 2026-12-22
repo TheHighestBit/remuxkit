@@ -1,5 +1,5 @@
 //! The sections below the tracks in the table, which hold what the selected
-//! files have as a whole: their title and their chapters
+//! files have as a whole: their title, their chapters and their attachments
 
 use iced::Center;
 use iced::widget::text::Wrapping;
@@ -8,10 +8,10 @@ use iced::widget::{Id, button, column, container, row, text};
 use super::fields::Fields;
 use super::file_edits::FileEdit;
 use super::table::{ROW_PADDING, section_heading};
-use super::{Message, chapters, title};
+use super::{Message, attachments, chapters, title};
 use crate::files::Session;
 use crate::focus::{Area, Focus};
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{hairline, hinted, small_button};
 
 /// The sections of `files`, in the order of the view of one file
@@ -20,12 +20,13 @@ pub fn view<'a>(
     fields: &'a Fields,
     focus: &Focus,
 ) -> impl Iterator<Item = Element<'a, Message>> {
-    [
+    let sections = [
         title::view(files, fields, focus),
         chapters::view(files, focus),
-    ]
-    .into_iter()
-    .flatten()
+        attachments::view(files, focus),
+    ];
+
+    sections.into_iter().flatten()
 }
 
 /// A section under its heading, which has its `name` in `ink` and `buttons`.
@@ -115,4 +116,30 @@ pub fn own_button<'a>(
         own,
         format!("Give each file the {what} it came with"),
     ))
+}
+
+/// The toggle of `edit`, which has something of `section` written to files
+/// of their own. It is set while it is in each of `files` that takes it.
+/// `extracted` files have it so far
+pub fn extract_button<'a>(
+    (words, section): (&str, Section),
+    edit: fn(bool) -> FileEdit,
+    files: &[&Session],
+    extracted: usize,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let give = edit(true);
+    let missing = count(files, |file| give.changes(file));
+    let set = missing == 0 && extracted > 0;
+    let label = match extracted > 0 && missing > 0 {
+        true => format!("{words} in {missing} more"),
+        false => words.to_owned(),
+    };
+    let takes = missing + extracted > 0;
+    let extract = small_button(label)
+        .on_press_maybe(takes.then_some(Message::EditFiles(edit(!set))))
+        .style(theme::button::extract(section, set));
+    let id = Id::from(format!("bulk.extract.{section:?}"));
+
+    focus.control_if(takes, Area::Workbench, id, extract)
 }

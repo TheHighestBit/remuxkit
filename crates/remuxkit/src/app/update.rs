@@ -836,7 +836,7 @@ impl App {
     /// Decode the covers the file's rows show, those not claimed before.
     /// An input's is read from the file first, an attached image is read
     /// as picked
-    fn load_covers(&mut self, id: FileId) -> Task<Message> {
+    pub(super) fn load_covers(&mut self, id: FileId) -> Task<Message> {
         let Some(file) = self.files.get(id) else {
             return Task::none();
         };

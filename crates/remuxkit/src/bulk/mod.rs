@@ -1,3 +1,4 @@
+mod attachments;
 mod chapters;
 mod edits;
 mod fields;
@@ -83,6 +84,8 @@ pub enum Message {
     EditFiles(FileEdit),
     /// Ask for the folder that every output goes to
     ChooseFolder,
+    /// Ask for a file to attach to every file
+    ChooseAttachment,
     /// What was picked in a dialog for these files, which were selected when
     /// it opened. `None` when it was closed without a pick
     Picked(Vec<FileId>, Option<FileEdit>),
@@ -151,6 +154,7 @@ impl Message {
             Message::Open(_)
             | Message::Unfold(..)
             | Message::ChooseFolder
+            | Message::ChooseAttachment
             | Message::Processing(_)
             | Message::VideoProcessing
             | Message::Languages(_)

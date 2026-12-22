@@ -70,14 +70,24 @@ pub(super) fn pick_folder(
 pub(super) fn pick_attachments(
     parent: &dyn Window,
 ) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("Attach files")
+    paths(of_attachments(parent, "Attach files").pick_files())
+}
+
+/// The dialog of a file to attach to many, owned by `parent`
+pub(super) fn pick_attachment(
+    parent: &dyn Window,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let picked = of_attachments(parent, "Attach a file to every selected file").pick_file();
+
+    async move { picked.await.map(picked_path) }
+}
+
+fn of_attachments(parent: &dyn Window, title: &str) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_title(title)
         .add_filter("Cover art & fonts", files::ATTACHMENT_EXTENSIONS)
         .add_filter("All files", &["*"])
         .set_parent(parent)
-        .pick_files();
-
-    paths(picked)
 }
 
 /// A video section's file dialog, owned by `parent`

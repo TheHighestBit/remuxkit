@@ -691,17 +691,9 @@ fn apply(
                 None => keep_attachment(spec, id),
             }
         }
-        Message::KeepAllAttachments => {
-            for a in &sources[0].attachments {
-                keep_attachment(spec, a.id);
-            }
-        }
-        Message::ExcludeAllAttachments => spec
-            .attachments
-            .retain(|a| !matches!(a, AttachmentSelection::Keep(_))),
-        Message::RemoveAttachment(path) => spec.attachments.retain(
-            |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, &path)),
-        ),
+        Message::KeepAllAttachments => keep_attachments(spec, sources),
+        Message::ExcludeAllAttachments => exclude_attachments(spec),
+        Message::RemoveAttachment(path) => detach(spec, &path),
         Message::Add(_)
         | Message::AddAttachment
         | Message::ImportChapters
@@ -853,20 +845,7 @@ fn apply(
                 }
             }
         }
-        Message::ExtractAllAttachments => {
-            if sources[0].container.extraction_reads_attachments() {
-                for a in &sources[0].attachments {
-                    let set = spec
-                        .extracts
-                        .iter()
-                        .any(|e| e.subject() == ExtractRef::Attachment(a.id));
-                    if !set {
-                        let path = attachment_path(spec, &extract_folder(spec), a);
-                        spec.extracts.push(Extraction::attachment(a.id, path));
-                    }
-                }
-            }
-        }
+        Message::ExtractAllAttachments => extract_attachments(spec, sources, true),
         Message::ExtractNone(kind) => {
             let of_kind: Vec<TrackRef> = spec
                 .tracks
@@ -884,10 +863,7 @@ fn apply(
                 | ExtractRef::Chapters => true,
             });
         }
-        Message::ExtractNoneAttachments => {
-            spec.extracts
-                .retain(|e| !matches!(e.subject(), ExtractRef::Attachment(_)));
-        }
+        Message::ExtractNoneAttachments => extract_attachments(spec, sources, false),
         Message::ExtractRpu(track) => extract_metadata(spec, ExtractRef::Rpu(track)),
         Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
         Message::Title(title) => set_title(spec, sources, title),
@@ -1425,11 +1401,16 @@ pub fn attach(edits: &mut Edits, sources: &[MediaInfo], path: PathBuf) {
         });
     }
     // the same file twice is one row
-    spec.attachments.retain(
-        |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, &path)),
-    );
+    detach(spec, &path);
     spec.attachments
         .push(AttachmentSelection::Attach { path, name });
+}
+
+/// Takes the attached file at `path` out of the output
+pub fn detach(spec: &mut RemuxSpec, path: &Path) {
+    spec.attachments.retain(
+        |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
+    );
 }
 
 /// Takes the chapters that the chapter file at `path` holds in place of
@@ -1536,6 +1517,26 @@ pub fn extract_chapters(spec: &mut RemuxSpec, set: bool) {
     } else if !extracts(spec, ExtractRef::Chapters) {
         let path = chapters_path(spec, &extract_folder(spec));
         spec.extracts.push(Extraction::chapters(path));
+    }
+}
+
+/// Has every attachment of the input written to a file of its own at its
+/// derived path, or none. One that is written to a file already stays
+pub fn extract_attachments(spec: &mut RemuxSpec, sources: &[MediaInfo], set: bool) {
+    if !set {
+        spec.extracts
+            .retain(|e| !matches!(e.subject(), ExtractRef::Attachment(_)));
+        return;
+    }
+    if !sources[0].container.extraction_reads_attachments() {
+        return;
+    }
+
+    for a in &sources[0].attachments {
+        if !extracts(spec, ExtractRef::Attachment(a.id)) {
+            let path = attachment_path(spec, &extract_folder(spec), a);
+            spec.extracts.push(Extraction::attachment(a.id, path));
+        }
     }
 }
 
@@ -1753,6 +1754,19 @@ pub(super) fn include(
 fn follow(spec: &mut RemuxSpec, order: &[TrackRef]) {
     spec.tracks
         .sort_by_key(|t| order.iter().position(|r| *r == t.track_ref()));
+}
+
+/// Keeps every attachment of the input
+pub fn keep_attachments(spec: &mut RemuxSpec, sources: &[MediaInfo]) {
+    for a in &sources[0].attachments {
+        keep_attachment(spec, a.id);
+    }
+}
+
+/// Excludes every attachment of the input. The attached files stay
+pub fn exclude_attachments(spec: &mut RemuxSpec) {
+    spec.attachments
+        .retain(|a| !matches!(a, AttachmentSelection::Keep(_)));
 }
 
 /// Keeps the attachment if it is not already kept, in the order of the
