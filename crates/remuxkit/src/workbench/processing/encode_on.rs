@@ -4,6 +4,7 @@ use iced::widget::Id;
 use remuxkit_core::spec::{TrackRef, VideoCodec, VideoEncode, VideoEncoder};
 use remuxkit_core::tools::{Devices, EncodeDevice, RefusedEncode};
 
+use super::{MIXED, alike};
 use crate::focus::Focus;
 use crate::theme::Element;
 use crate::workbench::Message;
@@ -84,27 +85,30 @@ impl std::fmt::Display for EncodeOnPick {
     }
 }
 
-/// The picker of what `track` encodes on. It shows the encoder of `encode`
-/// on its GPU. With the encode off, it shows the encoder an encode starts
-/// on. Each GPU and encoder whose refusal a driver or a runtime may lift is
+/// The picker of what `track` encodes on, or of what many tracks do, each
+/// with its place in `encodes`. It shows the encoder of the encodes on its
+/// GPU. With the encode off, it shows the encoder an encode starts on. Each GPU and encoder whose refusal a driver or a runtime may lift is
 /// in the list too, greyed out, with the reason beside it
 pub(super) fn encode_on_picker<'a>(
     focus: &Focus,
     track: TrackRef,
-    encode: Option<&VideoEncode>,
+    encodes: &[Option<&VideoEncode>],
     facts: EncodeOnFacts<'_>,
 ) -> Element<'a, Message> {
-    let encoder = encode.map_or(facts.starts_on, |encode| encode.encoder);
+    let encoder_of =
+        |encode: &Option<&VideoEncode>| encode.map_or(facts.starts_on, |encode| encode.encoder);
+    let encoder = alike(encodes.iter().map(encoder_of));
+    let codec = alike(encodes.iter().map(|encode| Some(encode.as_ref()?.codec))).flatten();
     let choices = encode_on_choices(facts.devices);
-    let shown = shown_pick(facts, encoder);
-    let shown_start = encode.and_then(|encode| shown.as_ref()?.quality_start(encode.codec));
+    let shown = encoder.and_then(|encoder| shown_pick(facts, encoder));
+    let shown_start = codec.and_then(|codec| shown.as_ref()?.quality_start(codec));
     // a pick sets the encoder's GPU for every file. Stepping with ←/→ would
     // set it for each entry passed
     let refused: Vec<RefusedEncode> = listed_refusals(facts.devices).cloned().collect();
     let list = super::picker(focus, ENCODE_ON, choices, shown, move |pick| {
         Message::PickEncodeOn(track, pick, shown_start)
     })
-    .placeholder(encoder.label())
+    .placeholder(encoder.map_or(MIXED, VideoEncoder::label))
     .refused(move |pick| refusal_of(&refused, pick))
     .without_steps();
 

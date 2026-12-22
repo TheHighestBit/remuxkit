@@ -4,40 +4,49 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{column, text};
 use remuxkit_core::bulk::{Row, RowKey, rows};
+use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
 use super::edits::{RowEdit, bulk_files, compared, row_reach};
-use super::{Message, State};
+use super::{Message, State, video};
 use crate::files::{FileId, Files, Probe, Session};
 use crate::focus::Focus;
 use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
-use crate::workbench::{self, ManyTrack, copy_like, processing_of_many};
+use crate::workbench::{
+    self, EncodeStart, LineField, ManyTrack, PickFacts, copy_like, processing_of_many,
+};
 
-/// The pane that is open. The key of a copy's row changes with its encode,
-/// so the pane holds the tracks that its row had
+/// The pane that is open
 #[derive(Debug)]
-pub struct Pane {
-    tracks: Vec<(FileId, TrackRef)>,
+pub enum Pane {
+    /// Of a row, held by the tracks that it had. The key of a copy's row
+    /// changes with its encode
+    Row(Vec<(FileId, TrackRef)>),
+    /// Of every kept video track. Their encodes share the line of parameters
+    /// in the field, while they are in expert mode
+    Video(Option<LineField>),
 }
 
 impl Pane {
-    pub fn new(tracks: Vec<(FileId, TrackRef)>) -> Pane {
-        Pane { tracks }
-    }
-
     /// Whether it edits the row that has `tracks`
     pub fn edits(&self, mut tracks: impl Iterator<Item = (FileId, TrackRef)>) -> bool {
-        tracks.any(|track| self.tracks.contains(&track))
+        match self {
+            Pane::Row(of) => tracks.any(|track| of.contains(&track)),
+            Pane::Video(_) => false,
+        }
     }
 
     /// The row that it edits. `read` are the files that the table compares.
     /// `None` once a job holds every file that has the row
     fn row(&self, read: &[(FileId, &Session)]) -> Option<Row> {
+        let Pane::Row(tracks) = self else {
+            return None;
+        };
         let rows = rows(&bulk_files(read)).into_iter();
         let mut rows: Vec<Row> = rows.collect();
-        let at = self.tracks.iter().find_map(|(file, track)| {
+        let at = tracks.iter().find_map(|(file, track)| {
             let holds = |(place, of): &(usize, TrackRef)| read[*place].0 == *file && of == track;
             rows.iter().position(|row| row.members.iter().any(holds))
         })?;
@@ -55,13 +64,27 @@ impl State {
         Some(row.key)
     }
 
-    /// Does what a control of the open pane says to its row
-    pub fn edit_in_pane(&mut self, files: &mut Files, message: workbench::Message) {
+    /// Does what a control of the open pane says to its tracks. An encode
+    /// that it switches on starts as `start` says
+    pub fn edit_in_pane(
+        &mut self,
+        files: &mut Files,
+        start: &EncodeStart,
+        message: workbench::Message,
+    ) {
+        if matches!(message, workbench::Message::Processing(None)) {
+            self.pane = None;
+            return;
+        }
+        if let Some(Pane::Video(line)) = &mut self.pane {
+            let selected = files.iter().map(|file| file.id);
+            let selected = selected.filter(|file| self.selected.contains(file));
+            let selected: Vec<FileId> = selected.collect();
+            video::edit(files, &selected, line, start, message);
+            return;
+        }
+
         let edit = match message {
-            workbench::Message::Processing(None) => {
-                self.pane = None;
-                return;
-            }
             workbench::Message::AudioEdit(_, edit) => RowEdit::Audio(vec![edit]),
             workbench::Message::AddDerived(_) => {
                 self.copy_in_pane(files);
@@ -100,33 +123,70 @@ impl State {
         };
         let copies: Vec<_> = copies.filter_map(copy).collect();
         if !copies.is_empty() {
-            self.pane = Some(Pane::new(copies));
+            self.pane = Some(Pane::Row(copies));
         }
     }
 }
 
 /// The open pane of `state`. `None` without one
-pub fn view<'a>(state: &State, files: &Files, focus: &Focus) -> Option<Element<'a, Message>> {
-    let read = compared(files, &state.files(files));
-    let row = state.pane.as_ref()?.row(&read)?;
-    let reached = row.members.iter().filter_map(|(place, track)| {
-        let (_, session) = read[*place];
-        let left_out = session.edits().left_out.contains(track);
+pub fn view<'a>(
+    state: &'a State,
+    files: &Files,
+    picks: PickFacts<'_>,
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let selected = state.files(files);
+    let read = compared(files, &selected);
+    let pane = state.pane.as_ref()?;
+    let (kind, title, line, tracks) = match pane {
+        Pane::Row(_) => {
+            let row = pane.row(&read)?;
+            let tracks = row.members.iter().filter_map(|(place, track)| {
+                let (file, session) = read[*place];
+                let left_out = session.edits().left_out.contains(track);
 
-        (!left_out).then(|| ManyTrack {
+                (!left_out).then_some((file, *track))
+            });
+
+            (row.key.kind(), row.key.to_string(), None, tracks.collect())
+        }
+        Pane::Video(line) => {
+            let tracks = video::encodable(files, &selected);
+            let title = "Every kept video track".to_owned();
+
+            (TrackKind::Video, title, line.as_ref(), tracks)
+        }
+    };
+    let reached = tracks.iter().filter_map(|(file, track)| {
+        let file = files.get(*file)?;
+        let Probe::Ready(session) = &file.probe else {
+            return None;
+        };
+
+        Some(ManyTrack {
             track: *track,
             context: session.context(),
             edits: session.edits(),
+            line_trial: file.line_trial.as_ref(),
         })
     });
     let reached: Vec<ManyTrack<'_>> = reached.collect();
+    let mut of_files: Vec<FileId> = tracks.into_iter().map(|(file, _)| file).collect();
+    of_files.dedup();
+    if of_files.is_empty() {
+        return None;
+    }
 
-    let title = text(row.key.to_string())
+    let title = text(title)
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::WordOrGlyph);
-    let count = dim_line(format!("in {}", plural(reached.len(), "file")));
-    let about = column![title, count].spacing(2).into();
-    let pane = processing_of_many(row.key.kind(), about, &reached, focus).map(Message::Pane);
+    let count = plural(of_files.len(), "file");
+    let count = match reached.len() == of_files.len() {
+        true => format!("in {count}"),
+        false => format!("{} in {count}", plural(reached.len(), "track")),
+    };
+    let about = column![title, dim_line(count)].spacing(2).into();
+    let pane = processing_of_many(kind, about, &reached, line, picks, focus).map(Message::Pane);
     // the review tells of these, and the pane stands over it
     let asked = read
         .iter()
@@ -172,13 +232,14 @@ mod tests {
         let mut state = State::default();
         let first = ids[0];
         state.select(ids);
-        state.pane = Some(Pane::new(vec![(first, TrackRef::input(track))]));
+        state.pane = Some(Pane::Row(vec![(first, TrackRef::input(track))]));
         state
     }
 
     fn press(files: &mut Files, state: &mut State, edit: AudioEdit) {
         let any = TrackRef::input(0);
-        state.edit_in_pane(files, workbench::Message::AudioEdit(any, edit));
+        let start = EncodeStart::default();
+        state.edit_in_pane(files, &start, workbench::Message::AudioEdit(any, edit));
     }
 
     /// The encode of each of these tracks, by the file's place
@@ -288,7 +349,8 @@ mod tests {
     }
 
     fn add_copies(files: &mut Files, state: &mut State) {
-        state.edit_in_pane(files, workbench::Message::AddDerived(TrackRef::input(0)));
+        let add = workbench::Message::AddDerived(TrackRef::input(0));
+        state.edit_in_pane(files, &EncodeStart::default(), add);
     }
 
     #[test]

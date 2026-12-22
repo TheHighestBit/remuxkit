@@ -1,0 +1,245 @@
+//! Tests of what the pane of the video tracks does to the files of a season
+
+use std::sync::Arc;
+
+use iced::widget::text_editor::{Action, Edit};
+use remuxkit_core::bulk::DvGoal;
+use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of};
+use remuxkit_core::probe::Track;
+use remuxkit_core::spec::{
+    EncoderSettings, Intents, RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode,
+    VideoEncoder,
+};
+use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, video};
+use remuxkit_core::tools::Tools;
+
+use super::seasons::{TO_81, season, send, session, target};
+use super::{App, Message};
+use crate::bulk;
+use crate::files::{FileId, JobState};
+use crate::workbench::{self, EncodeOnPick, VideoEdit};
+
+fn in_pane(app: &mut App, message: workbench::Message) {
+    send(app, bulk::Message::Pane(message));
+}
+
+/// Does `edit` in the pane of the video tracks
+fn edit_videos(app: &mut App, edit: VideoEdit) {
+    send(app, bulk::Message::VideoProcessing);
+    let any = TrackRef::input(0);
+    in_pane(app, workbench::Message::VideoEdit(any, edit));
+}
+
+/// Opens `file` alone, sends these, and goes back to the others
+fn alone(app: &mut App, file: FileId, messages: impl IntoIterator<Item = workbench::Message>) {
+    let _ = app.update(Message::Select(file));
+    for message in messages {
+        let _ = app.update(Message::Workbench(message));
+    }
+    let _ = app.update(Message::BackToSelection);
+}
+
+/// The encode of the video track `track` of `file`
+fn encode(app: &App, file: FileId, track: u64) -> Option<VideoEncode> {
+    let spec = &session(app, file).edits().spec;
+
+    (spec.transform(TrackRef::input(track))).and_then(Intents::video_encode)
+}
+
+fn specs(app: &App, files: &[FileId]) -> Vec<RemuxSpec> {
+    let specs = files.iter().map(|file| &session(app, *file).edits().spec);
+
+    specs.cloned().collect()
+}
+
+/// An HEVC track with a picture of this size
+fn picture(id: u32, width: u32, height: u32) -> Track {
+    let mut track = hdr10(id);
+    if let Track::Video(video) = &mut track {
+        (video.width, video.height) = (width, height);
+    }
+
+    track
+}
+
+#[test]
+fn every_kept_video_track_is_encoded_in_each_file() {
+    let (mut app, ids) = season(&[
+        vec![video(0), audio(1)],
+        vec![audio(0), video(1)],
+        vec![video(0), video(1), video(2)],
+    ]);
+    send(
+        &mut app,
+        bulk::Message::LeaveOut(vec![(ids[2], TrackRef::input(2))], true),
+    );
+    let exclude = workbench::Message::Toggle(TrackRef::input(1));
+    alone(&mut app, ids[2], [exclude]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Codec(VideoCodec::Av1, None));
+    edit_videos(&mut app, VideoEdit::Quality(30));
+
+    let set = |app: &App| {
+        [(0, 0), (1, 1), (2, 0), (2, 1), (2, 2)].map(|(file, track)| {
+            let encode = encode(app, ids[file], track)?;
+            Some((encode.codec, encode.settings.quality()?))
+        })
+    };
+    let av1 = Some((VideoCodec::Av1, 30));
+    assert_eq!(set(&app), [av1, av1, av1, None, None]);
+
+    // the same presses again change nothing
+    let before = specs(&app, &ids);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Codec(VideoCodec::Av1, None));
+    edit_videos(&mut app, VideoEdit::Quality(30));
+    assert_eq!(specs(&app, &ids), before);
+
+    send(&mut app, bulk::Message::Undo);
+    let start = Some((VideoCodec::Av1, 25));
+    assert_eq!(set(&app), [start, start, start, None, None]);
+}
+
+#[test]
+fn a_file_with_a_job_is_not_encoded() {
+    let (mut app, ids) = season(&[vec![video(0)], vec![video(0)], vec![video(0)]]);
+    app.files.get_mut(ids[0]).unwrap().job = Some(JobState::Queued(Tools::default()));
+    app.files.get_mut(ids[1]).unwrap().job = Some(crate::files::failed_job());
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    let encoded = [0, 1, 2].map(|at| encode(&app, ids[at], 0).is_some());
+    assert_eq!(encoded, [false, false, true]);
+}
+
+#[test]
+fn a_size_makes_no_picture_larger() {
+    let (mut app, ids) = season(&[vec![picture(0, 3840, 2160)], vec![picture(0, 1280, 720)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    let full_hd = ScaleToFit {
+        width: 1920,
+        height: 1080,
+    };
+    edit_videos(&mut app, VideoEdit::Scale(Some(full_hd)));
+    let scales = [0, 1].map(|at| encode(&app, ids[at], 0).unwrap().scale);
+    assert_eq!(scales, [Some(full_hd), None]);
+}
+
+#[test]
+fn the_goal_stands_beside_an_encode() {
+    let (mut app, ids) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
+    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    assert_eq!(
+        [target(&app, ids[0]), target(&app, ids[1])],
+        [Some(TO_81); 2]
+    );
+    assert!(session(&app, ids[0]).plan().errors.is_empty());
+
+    edit_videos(&mut app, VideoEdit::Encode(false));
+    assert_eq!(
+        [target(&app, ids[0]), target(&app, ids[1])],
+        [Some(TO_81); 2]
+    );
+    assert_eq!(encode(&app, ids[0], 0), None);
+}
+
+#[test]
+fn an_encoder_is_picked_for_every_file_and_the_next_encode() {
+    let (mut app, ids) = season(&[vec![video(0)], vec![video(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    let gpu = EncodeOnPick {
+        encoder: VideoEncoder::Nvenc,
+        gpu: Some("GPU".to_owned()),
+        codecs: vec![(VideoCodec::Hevc, 24)],
+    };
+    let any = TrackRef::input(0);
+    in_pane(
+        &mut app,
+        workbench::Message::PickEncodeOn(any, gpu.clone(), None),
+    );
+    let encoders = [0, 1].map(|at| encode(&app, ids[at], 0).unwrap().encoder);
+    assert_eq!(encoders, [VideoEncoder::Nvenc; 2]);
+    assert_eq!(app.workbench.encode_start().on, gpu);
+    assert_eq!(
+        app.tools.encode_gpus.get(&VideoEncoder::Nvenc),
+        gpu.gpu.as_ref()
+    );
+}
+
+/// The line of parameters of `file` as it was typed, and the value it gives
+/// the parameter `crf`
+fn line(app: &App, file: FileId) -> (Option<String>, Option<String>) {
+    let edits = session(app, file).edits();
+    let typed = edits.typed_line(TrackRef::input(0));
+    let crf = encode(app, file, 0).and_then(|encode| match encode.settings {
+        EncoderSettings::Expert { parameters, .. } => parameters.value_of("crf").map(str::to_owned),
+        EncoderSettings::Simple { .. } => None,
+    });
+
+    (typed.map(|typed| typed.text.clone()), crf)
+}
+
+/// Types `text` over the line of parameters in the pane
+fn type_line(app: &mut App, text: &str) {
+    let any = TrackRef::input(0);
+    let paste = Action::Edit(Edit::Paste(Arc::new(text.to_owned())));
+    for action in [Action::SelectAll, paste] {
+        in_pane(app, workbench::Message::EncoderLine(any, action));
+    }
+}
+
+#[test]
+fn a_line_that_is_typed_is_the_line_of_every_file() {
+    let (mut app, ids) = season(&[vec![video(0)], vec![video(0)], vec![video(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Expert(true, None));
+    type_line(&mut app, "--preset slow --crf 17");
+    let typed = (
+        Some("--preset slow --crf 17".to_owned()),
+        Some("17".to_owned()),
+    );
+    let lines = |app: &App| [0, 1, 2].map(|at| line(app, ids[at]));
+    assert_eq!(lines(&app), [typed.clone(), typed.clone(), typed.clone()]);
+
+    // a line that does not read holds every file back
+    type_line(&mut app, "--crf");
+    assert!(
+        ids.iter()
+            .all(|id| !session(&app, *id).plan().errors.is_empty())
+    );
+
+    // lines that differ make an empty field, and what is typed there is the
+    // line of them all
+    type_line(&mut app, "--crf 17");
+    let any = TrackRef::input(0);
+    let pane = workbench::Message::Processing(Some(any.into()));
+    let other = workbench::Message::TakeSet(any, set("--crf 30"));
+    alone(&mut app, ids[1], [pane, other]);
+    assert_eq!(line(&app, ids[1]).1.as_deref(), Some("30"));
+    send(&mut app, bulk::Message::VideoProcessing);
+    assert_eq!(
+        line(&app, ids[0]).1.as_deref(),
+        Some("17"),
+        "until it is typed"
+    );
+    type_line(&mut app, "--crf 20");
+    let crf = lines(&app).map(|(_, crf)| crf);
+    assert_eq!(crf, [(); 3].map(|()| Some("20".to_owned())));
+}
+
+/// A saved set of this line of x265
+fn set(line: &str) -> SavedSet {
+    let table = table_of(VideoCodec::Hevc, VideoEncoder::Cpu).unwrap();
+
+    SavedSet::new("mine", table, read_line(table, line).unwrap()).unwrap()
+}
+
+#[test]
+fn a_saved_set_becomes_the_line_of_every_file() {
+    let (mut app, ids) = season(&[vec![video(0)], vec![video(0)]]);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    edit_videos(&mut app, VideoEdit::Expert(true, None));
+    let any = TrackRef::input(0);
+    in_pane(&mut app, workbench::Message::TakeSet(any, set("--crf 19")));
+    let crf = [0, 1].map(|at| line(&app, ids[at]).1);
+    assert_eq!(crf, [(); 2].map(|()| Some("19".to_owned())));
+}

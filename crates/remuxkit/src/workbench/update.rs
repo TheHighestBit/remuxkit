@@ -158,18 +158,51 @@ fn type_in_line(
     if !field.perform(action) {
         return;
     }
-    let Some(Intents::Video(mut video)) = spec.transform(track).cloned() else {
-        return;
-    };
-    let Some(encode) = video.encode.as_mut() else {
-        return;
-    };
 
-    take_typed_line(typed_lines, track, encode, field.text());
-    if let Some(subject) = LineSubject::of_encode(encode) {
+    if let Some(subject) = read_as_line(spec, typed_lines, track, field.text()) {
         field.now_shows(subject);
     }
+}
+
+/// Reads `text` as the line of the encode of `track` (`take_typed_line`).
+/// Returns what the text stands for then. `None` for a track without an
+/// encode in expert mode
+fn read_as_line(
+    spec: &mut RemuxSpec,
+    typed_lines: &mut Vec<(TrackRef, TypedLine)>,
+    track: TrackRef,
+    text: String,
+) -> Option<LineSubject> {
+    let Some(Intents::Video(mut video)) = spec.transform(track).cloned() else {
+        return None;
+    };
+    let encode = video.encode.as_mut()?;
+
+    take_typed_line(typed_lines, track, encode, text);
+    let subject = LineSubject::of_encode(encode);
     set_intents(spec, track, Intents::Video(video));
+
+    subject
+}
+
+/// Makes `text` the line of the encode of `track`, as typing it in a field
+/// does. Returns what the text stands for then
+pub fn type_line(edits: &mut Edits, track: TrackRef, text: String) -> Option<LineSubject> {
+    LineSubject::of(&edits.spec, track)?;
+
+    read_as_line(&mut edits.spec, &mut edits.typed_lines, track, text)
+}
+
+/// Makes the parameters of `set` the line of the encode of `track`. A set of
+/// another encoder than the encode's changes nothing
+pub fn type_set(edits: &mut Edits, track: TrackRef, set: &SavedSet) {
+    let subject = LineSubject::of(&edits.spec, track);
+    let is_of_encoder = |of: &LineSubject| (of.codec, of.encoder) == (set.codec, set.encoder);
+    let table = table_of(set.codec, set.encoder);
+    if let Some(table) = table.filter(|_| subject.as_ref().is_some_and(is_of_encoder)) {
+        type_line(edits, track, write_line(table, &set.parameters));
+        edits.note_last_set(track, set);
+    }
 }
 
 /// Does `action` in `field`, a field of the line of `track` that no pane

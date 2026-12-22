@@ -6,6 +6,7 @@ use remuxkit_core::spec::{TrackFlag, TrackRef};
 use super::edits::RowEdit;
 use super::goal::{made_dolby_vision, video_heading};
 use super::order;
+use super::pane::Pane;
 use super::rows::{Common, TableRow, table_rows};
 use super::{Message, State, languages, opened};
 use crate::files::{FileEntry, FileId, Probe, Session};
@@ -67,7 +68,8 @@ pub fn view<'a>(
                     .chain(files)
             })
         };
-        let video = column![video_heading(&all, focus)]
+        let video_pane = matches!(state.pane, Some(Pane::Video(_)));
+        let video = column![video_heading(&all, video_pane, focus)]
             .extend(made_dolby_vision(&all, decode_on, focus))
             .extend(of_kind(TrackKind::Video));
         let others = [

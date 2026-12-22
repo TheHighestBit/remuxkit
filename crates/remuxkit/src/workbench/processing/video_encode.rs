@@ -77,9 +77,25 @@ pub(crate) struct LineField {
     /// The name of the saved set the line last came from, or was last
     /// saved as, when the field last followed the edits
     last_set: Option<String>,
+    /// The field is of tracks whose lines differ, and is empty until one is
+    /// typed for them all
+    differs: bool,
 }
 
 impl LineField {
+    /// The field of tracks whose lines differ, all of the encoder of
+    /// `shows`
+    fn of_differing(shows: LineSubject) -> LineField {
+        LineField {
+            content: text_editor::Content::new(),
+            shows,
+            problems: Vec::new(),
+            reads: false,
+            last_set: None,
+            differs: true,
+        }
+    }
+
     pub(crate) fn text(&self) -> String {
         self.content.text()
     }
@@ -150,6 +166,8 @@ pub(super) struct ExpertFacts<'a, 's> {
     pub(super) line: ShownLine<'a>,
     /// The saved sets of every encoder
     pub(super) saved_sets: &'s SavedSets,
+    /// Whether the page of every parameter opens from here
+    pub(super) has_page: bool,
 }
 
 /// A saved set as a picker of saved sets lists it, by its name
@@ -230,7 +248,38 @@ pub(crate) fn line_field(
         problems,
         reads,
         last_set,
+        differs: false,
     })
+}
+
+/// The field of the line that `tracks`, a track of each of these edits,
+/// share, as `line_field` gives it for one. It is empty while their lines
+/// differ. `None` without a track, and unless every encode is in expert mode
+/// and by one encoder
+pub(crate) fn line_field_of_many(
+    field: Option<LineField>,
+    tracks: &[(&Edits, TrackRef)],
+) -> Option<LineField> {
+    let (first, track) = tracks.first()?;
+    let lines: Option<Vec<(LineSubject, Option<&str>)>> = (tracks.iter())
+        .map(|(edits, track)| {
+            let subject = LineSubject::of(&edits.spec, *track)?;
+            let typed = edits.typed_line(*track);
+            let typed = typed.filter(|typed| typed.stands_for == subject);
+            Some((subject, typed.map(|typed| typed.text.as_str())))
+        })
+        .collect();
+    let lines = lines?;
+    alike(lines.iter().map(|(of, _)| (of.codec, of.encoder)))?;
+
+    let field = field.filter(|field| !field.differs);
+    match alike(lines.iter()) {
+        Some(_) => line_field(field, first, *track),
+        None => lines
+            .into_iter()
+            .next()
+            .map(|(subject, _)| LineField::of_differing(subject)),
+    }
 }
 
 /// The encode the switch starts a track at, on the `Encode on` entry
@@ -539,28 +588,36 @@ pub(super) type Encoded<'a> = (&'a VideoTrack, Option<VideoEncode>);
 /// What the tracks are, and what they become while the section is on:
 /// `HEVC 3840×2160 → AV1 3840×2160`. The first size is the picture as its
 /// container shows it. The second is what the crop and the scale leave of
-/// it. A side the tracks do not share reads as mixed
+/// it. Tracks that share only the codec leave the size out, and codecs that
+/// differ read as mixed
 fn summary(tracks: &[Encoded<'_>]) -> String {
-    let was = |source: &VideoTrack| {
-        let (width, height) = source.shown_size();
-        format!("{} {width}×{height}", codec_label(&source.common.codec))
-    };
-    let becomes = |source: &VideoTrack, encode: &VideoEncode| {
-        let (width, height) = source.shown_size();
-        let (width, height) = encode.picture_size(width, height);
-        format!("{} {width}×{height}", encode.codec)
-    };
-    let shown = |words: Option<String>| words.unwrap_or_else(|| MIXED.to_owned());
+    let named = |pictures: Option<Vec<(&str, (u32, u32))>>| {
+        let pictures = pictures.unwrap_or_default();
+        let codec = alike(pictures.iter().map(|(codec, _)| *codec));
+        let size = alike(pictures.iter().map(|(_, size)| *size));
 
-    let was = shown(alike(tracks.iter().map(|(source, _)| was(source))));
+        match (codec, size) {
+            (Some(codec), Some((width, height))) => format!("{codec} {width}×{height}"),
+            (Some(codec), None) => codec.to_owned(),
+            (None, _) => MIXED.to_owned(),
+        }
+    };
+    let was = (tracks.iter())
+        .map(|(source, _)| Some((codec_label(&source.common.codec), source.shown_size())));
+    let was = named(was.collect());
     if tracks.iter().all(|(_, encode)| encode.is_none()) {
         return was;
     }
-    let becomes = tracks
-        .iter()
-        .map(|(source, encode)| Some(becomes(source, encode.as_ref()?)));
+    let becomes = tracks.iter().map(|(source, encode)| {
+        let (width, height) = source.shown_size();
+        let encode = encode.as_ref()?;
+        Some((
+            codec_label(encode.codec.probe_name()),
+            encode.picture_size(width, height),
+        ))
+    });
 
-    format!("{was} → {}", shown(alike(becomes).flatten()))
+    format!("{was} → {}", named(becomes.collect()))
 }
 
 /// Wide enough for a side of four digits
@@ -674,6 +731,7 @@ pub(crate) fn line_view<'a, Message: Clone + 'a>(
     let ShownLine { field, standing } = line;
     let (area, id) = stop;
     let editor = text_editor(&field.content)
+        .placeholder(if field.differs { MIXED } else { "" })
         .on_action(on_action)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
@@ -838,16 +896,19 @@ pub(super) fn view<'a>(
         super::labelled("Saved", None, picker)
     });
     let line = expert.map(|expert| {
-        let editor = widgets::glyph_button(theme::icon::SLIDERS)
-            .on_press(Message::OpenParameterEditor(track));
-        let editor = focus.control(FocusArea::Right, EDITOR, editor);
+        let editor = expert.has_page.then(|| {
+            let editor = widgets::glyph_button(theme::icon::SLIDERS)
+                .on_press(Message::OpenParameterEditor(track));
+
+            focus.control(FocusArea::Right, EDITOR, editor)
+        });
 
         line_view(
             expert.line,
             (FocusArea::Right, LINE),
             focus,
             move |action| Message::EncoderLine(track, action),
-            Some(editor),
+            editor,
         )
     });
     let (line, line_strips) = line.unzip();
@@ -1175,7 +1236,7 @@ mod tests {
             "HEVC 3840×2160 → HEVC 1920×804"
         );
 
-        // of many tracks, a side that differs is mixed
+        // of many tracks, sizes that differ are left out
         let smaller = full_hd_source();
         let scaled = VideoEncode {
             scale: Some(full_hd()),
@@ -1183,7 +1244,7 @@ mod tests {
         };
         assert_eq!(
             summary(&[(&source, Some(scaled)), (&smaller, Some(av1))]),
-            "mixed → AV1 1920×1080"
+            "HEVC → AV1 1920×1080"
         );
     }
 

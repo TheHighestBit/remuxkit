@@ -434,6 +434,23 @@ impl Session {
         }
     }
 
+    /// Whether the edit since `before` changed the file. One that did not
+    /// is no edit, and the file has its revision from before again
+    pub fn changed_since(&mut self, before: &Snapshot) -> bool {
+        let Snapshot {
+            edits,
+            context,
+            revision,
+        } = before;
+        let had_sources = context.as_ref().map(|context| context.sources.len());
+        let has_sources = had_sources.is_none_or(|had| had == self.context.sources.len());
+        if has_sources && *edits == self.edits {
+            self.revision = *revision;
+        }
+
+        self.revision != *revision
+    }
+
     pub fn context(&self) -> &PlanContext {
         &self.context
     }
@@ -659,7 +676,7 @@ pub struct TypedLine {
 
 /// What a track's encode held for one encoder when the encode left it. It
 /// comes back when the encode does
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeptSettings {
     pub track: TrackRef,
     pub codec: VideoCodec,
@@ -671,7 +688,7 @@ pub struct KeptSettings {
 }
 
 /// What the user has done to a file
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Edits {
     /// The remux the job will run: kept tracks in output order, with their edits
     pub spec: RemuxSpec,

@@ -1,0 +1,113 @@
+//! The pane of the video tracks of many files
+
+use remuxkit_core::plan::PlanContext;
+use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::{TrackRef, TrackSelection};
+
+use super::edits::compared;
+use crate::files::{Edits, FileEntry, FileId, Files};
+use crate::workbench::{
+    self, EncodeStart, LineField, VideoEdit, edit_video, line_field_of_many, takes_encode,
+    type_line, type_set,
+};
+
+/// The kept video tracks of a file that take an encode. A track that is left
+/// out is passed by
+pub fn encodable_in(edits: &Edits, context: &PlanContext) -> impl Iterator<Item = TrackRef> {
+    let video = |track: &&TrackSelection| track.kind == TrackKind::Video;
+    let kept = edits.spec.tracks.iter().filter(video);
+
+    kept.map(TrackSelection::track_ref)
+        .filter(|track| !edits.left_out.contains(track) && takes_encode(*track, context))
+}
+
+/// The video tracks of `selected` that the pane encodes
+pub fn encodable(files: &Files, selected: &[FileId]) -> Vec<(FileId, TrackRef)> {
+    let compared = compared(files, selected).into_iter();
+    let tracks = compared.flat_map(|(file, session)| {
+        let tracks = encodable_in(session.edits(), session.context());
+        tracks.map(move |track| (file, track))
+    });
+
+    tracks.collect()
+}
+
+/// The field of the line of parameters that the video tracks of `selected`
+/// share, once `field` follows their edits
+pub fn line_of(field: Option<LineField>, files: &Files, selected: &[FileId]) -> Option<LineField> {
+    let compared = compared(files, selected);
+    let tracks = compared.iter().flat_map(|(_, session)| {
+        let edits = session.edits();
+        encodable_in(edits, session.context()).map(move |track| (edits, track))
+    });
+
+    line_field_of_many(field, &tracks.collect::<Vec<_>>())
+}
+
+/// Does what a control of the pane says to the video tracks of `selected`.
+/// `line` is the field of their line of parameters
+pub fn edit(
+    files: &mut Files,
+    selected: &[FileId],
+    line: &mut Option<LineField>,
+    start: &EncodeStart,
+    message: workbench::Message,
+) {
+    match message {
+        workbench::Message::VideoEdit(_, edit) => encode(files, selected, start, &edit),
+        workbench::Message::PickEncodeOn(_, pick, shown_start) => {
+            let edit = VideoEdit::EncodeOn(pick, shown_start);
+            encode(files, selected, start, &edit);
+        }
+        workbench::Message::EncoderLine(_, action) => {
+            let Some(field) = line.as_mut() else {
+                return;
+            };
+            if !field.perform(action) {
+                return;
+            }
+
+            let mut shows = None;
+            each(files, selected, |edits, _, track| {
+                shows = shows.take().or(type_line(edits, track, field.text()));
+            });
+            if let Some(subject) = shows {
+                field.now_shows(subject);
+            }
+        }
+        workbench::Message::TakeSet(_, set) => {
+            each(files, selected, |edits, _, track| {
+                type_set(edits, track, &set)
+            });
+        }
+        _ => {}
+    }
+}
+
+fn encode(files: &mut Files, selected: &[FileId], start: &EncodeStart, edit: &VideoEdit) {
+    each(files, selected, |edits, context, track| {
+        edit_video(start, edits, context, track, edit.clone());
+    });
+}
+
+/// Does `edit` to each video track of `selected` that takes an encode
+fn each(
+    files: &mut Files,
+    selected: &[FileId],
+    mut edit: impl FnMut(&mut Edits, &PlanContext, TrackRef),
+) {
+    let reached: Vec<FileId> = (compared(files, selected).into_iter())
+        .map(|(file, _)| file)
+        .collect();
+    for file in reached {
+        let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
+            continue;
+        };
+        session.edit(|context, edits| {
+            let tracks: Vec<TrackRef> = encodable_in(edits, context).collect();
+            for track in tracks {
+                edit(edits, context, track);
+            }
+        });
+    }
+}

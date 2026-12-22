@@ -30,14 +30,14 @@ fn session(files: &Files, file: FileId) -> Option<&Session> {
 }
 
 /// How files are ahead of an edit
-pub struct Before(Vec<(FileId, u64, Snapshot)>);
+pub struct Before(Vec<(FileId, Snapshot)>);
 
 impl Before {
     /// `sources` is for an edit that can take the files' sources away
     pub fn of(files: &Files, selected: &[FileId], sources: bool) -> Before {
         let before = selected.iter().filter_map(|&file| {
             let session = session(files, file)?;
-            Some((file, session.revision(), session.snapshot(sources)))
+            Some((file, session.snapshot(sources)))
         });
 
         Before(before.collect())
@@ -45,17 +45,22 @@ impl Before {
 }
 
 impl Undo {
-    /// Notes the edit since `before` was taken
-    pub fn note(&mut self, files: &Files, before: Before) {
+    /// Notes the edit since `before` was taken. A file that it left as it
+    /// was is not part of it
+    pub fn note(&mut self, files: &mut Files, before: Before) {
         let mut noted = Edit {
             files: Vec::new(),
             after: Vec::new(),
         };
-        for (file, revision, snapshot) in before.0 {
-            let after = session(files, file).map(Session::revision);
-            if let Some(after) = after.filter(|after| *after != revision) {
-                noted.files.push((file, snapshot));
-                noted.after.push(after);
+        for (file, before) in before.0 {
+            let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
+                continue;
+            };
+            if let Probe::Ready(session) = &mut entry.probe
+                && session.changed_since(&before)
+            {
+                noted.files.push((file, before));
+                noted.after.push(session.revision());
             }
         }
         if !noted.files.is_empty() {
@@ -156,7 +161,11 @@ mod tests {
         note(&mut undo, &mut files, &ids, |files| {
             title(files, ids[1], "Two")
         });
+        // an edit that leaves the files as they are is none
         note(&mut undo, &mut files, &ids, |_| {});
+        note(&mut undo, &mut files, &ids, |files| {
+            title(files, ids[1], "Two")
+        });
 
         undo.take_back(&mut files, &ids);
         assert_eq!(titles(&files), [Some("One".into()), Some("One".into())]);

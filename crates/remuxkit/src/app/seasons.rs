@@ -19,7 +19,7 @@ use crate::files::{FileId, JobState, Probe, Session, failed_job};
 const EXCLUDE: RowEdit = RowEdit::Keep(false);
 
 /// An app with files of these tracks, all selected. A queued job waits
-fn season(files: &[Vec<Track>]) -> (App, Vec<FileId>) {
+pub(super) fn season(files: &[Vec<Track>]) -> (App, Vec<FileId>) {
     let mut app = App::new(Tools::default());
     app.paused = true;
     let mut ids = Vec::new();
@@ -35,14 +35,14 @@ fn season(files: &[Vec<Track>]) -> (App, Vec<FileId>) {
     (app, ids)
 }
 
-fn session(app: &App, file: FileId) -> &Session {
+pub(super) fn session(app: &App, file: FileId) -> &Session {
     match &app.files.get(file).unwrap().probe {
         Probe::Ready(session) => session,
         _ => unreachable!("a read file"),
     }
 }
 
-fn send(app: &mut App, message: bulk::Message) {
+pub(super) fn send(app: &mut App, message: bulk::Message) {
     let _ = app.update(Message::Bulk(message));
 }
 
@@ -89,7 +89,7 @@ fn asks(app: &App, file: FileId) -> Vec<String> {
 
 /// What the Dolby Vision of the first track of `file` becomes. `None` for
 /// what it is
-fn target(app: &App, file: FileId) -> Option<DvTarget> {
+pub(super) fn target(app: &App, file: FileId) -> Option<DvTarget> {
     let transform = (session(app, file).edits().spec).transform(TrackRef::input(0));
     let set = transform.and_then(Intents::video)?.dolby_vision.as_ref()?;
 
@@ -319,7 +319,7 @@ fn no_job_is_queued_and_no_row_edited_while_a_name_waits_for_an_answer() {
     assert_eq!((&names[0], &names[2]), (&set("Film"), &set("SDH")));
 }
 
-const TO_81: DvTarget = DvTarget::Profile81;
+pub(super) const TO_81: DvTarget = DvTarget::Profile81;
 
 #[test]
 fn the_goal_passes_a_track_by_that_is_left_out() {

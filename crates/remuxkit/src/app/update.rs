@@ -561,30 +561,14 @@ impl App {
             Message::Workbench(message) => {
                 // a crop typed by hand and a switched encode are newer than
                 // how the track's last detection ended
-                use workbench::VideoEdit::{CropSide, Encode, Expert};
+                use workbench::VideoEdit::{CropSide, Encode};
                 if let workbench::Message::VideoEdit(track, CropSide(..) | Encode(_)) = &message
                     && let Some(file) = self.shown.file().and_then(|id| self.files.get_mut(id))
                 {
                     file.forget_ended_crop_detection(*track);
                 }
 
-                let kept = match &message {
-                    workbench::Message::PickEncodeOn(_, pick, _) => {
-                        // the GPU is the machine's, so it holds for every file
-                        if let Some(gpu) = &pick.gpu
-                            && self.tools.encode_gpus.get(&pick.encoder) != Some(gpu)
-                        {
-                            self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
-                            self.close_open_report();
-                        }
-
-                        self.keep_encode_on(pick)
-                    }
-                    workbench::Message::TakeSet(_, set) => self.keep_set(set),
-                    workbench::Message::VideoEdit(_, Expert(on, _)) => self.keep_mode(*on),
-                    _ => Task::none(),
-                };
-
+                let kept = self.keep_pick(&message);
                 let edited = match editing(&mut self.files, self.shown.file()) {
                     Some(session) => session
                         .edit(|context, edits| {
@@ -964,7 +948,7 @@ impl App {
     /// Takes the report of the open file's last job away. A picked GPU does
     /// so too: the next job runs on it, and the report is of one that did
     /// not
-    fn close_open_report(&mut self) {
+    pub(super) fn close_open_report(&mut self) {
         if let Some(id) = self.shown.file() {
             self.close_report(id);
         }

@@ -40,6 +40,8 @@ mod line_trials;
 mod panes;
 mod rail;
 #[cfg(test)]
+mod season_videos;
+#[cfg(test)]
 mod seasons;
 mod selection;
 mod update;
@@ -354,6 +356,7 @@ impl App {
         let task = self.handle(message);
         self.sync_saved_set_names();
         self.sync_starting_line();
+        self.bulk.follow_line(&self.files);
         let task = Task::batch([task, self.sync_line_trials(), self.sync_parameter_editor()]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
@@ -538,25 +541,17 @@ impl App {
                     crop_detections,
                     line_trial: line_trial.as_ref(),
                 };
-                let encode_on = workbench::EncodeOnFacts {
-                    devices: self.devices.as_ref(),
-                    encode_gpus: &self.tools.encode_gpus,
-                    starts_on: self.workbench.encode_start().on.encoder,
-                };
-                let picks = workbench::PickFacts {
-                    decode_on: self.decode_on_facts(),
-                    encode_on,
-                    saved_sets: &self.saved_sets,
-                };
-                workbench::processing(pane, context, edits, checks, picks, &self.focus)
+                workbench::processing(pane, context, edits, checks, self.pick_facts(), &self.focus)
                     .map(Message::Workbench)
             }
-            _ if self.shown == Shown::Selection => bulk::pane(&self.bulk, &self.files, &self.focus)
-                .unwrap_or_else(|| {
-                    let selected = self.selected_files();
-                    bulk::review(&selected, &self.files, self.bulk.waits(), &self.focus)
-                })
-                .map(Message::Bulk),
+            _ if self.shown == Shown::Selection => {
+                bulk::pane(&self.bulk, &self.files, self.pick_facts(), &self.focus)
+                    .unwrap_or_else(|| {
+                        let selected = self.selected_files();
+                        bulk::review(&selected, &self.files, self.bulk.waits(), &self.focus)
+                    })
+                    .map(Message::Bulk)
+            }
             _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };
 
@@ -566,6 +561,19 @@ impl App {
             .padding(RAIL_PADDING)
             .style(theme::container::rail)
             .into()
+    }
+
+    /// What the app holds for every file, and the panes' pickers offer
+    fn pick_facts(&self) -> workbench::PickFacts<'_> {
+        workbench::PickFacts {
+            decode_on: self.decode_on_facts(),
+            encode_on: workbench::EncodeOnFacts {
+                devices: self.devices.as_ref(),
+                encode_gpus: &self.tools.encode_gpus,
+                starts_on: self.workbench.encode_start().on.encoder,
+            },
+            saved_sets: &self.saved_sets,
+        }
     }
 
     /// What a job can decode on, and what is picked

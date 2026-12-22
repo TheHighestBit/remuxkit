@@ -6,7 +6,7 @@ use remuxkit_core::bulk::{
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::display::channels_label;
-use remuxkit_core::spec::{AudioEncode, TrackFlag, TrackRef, kbps_label};
+use remuxkit_core::spec::{AudioEncode, Intents, TrackFlag, TrackRef, kbps_label};
 
 use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
@@ -162,6 +162,14 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
         } if *of == track => Some(change),
         _ => None,
     });
+    let video = (session.edits().spec.transform(track)).and_then(Intents::video_encode);
+    let encoded_as = video.and_then(|encode| {
+        let source = session.context().sources.get(track.source)?;
+        let (width, height) = source.video(track.id)?.shown_size();
+        let (width, height) = encode.picture_size(width, height);
+
+        Some(format!("→ {} {width}×{height}", encode.codec))
+    });
     let made = of_track.find_map(|change| match change {
         TransformChange::DolbyVision {
             to: Some(to),
@@ -172,6 +180,11 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
         TransformChange::AudioEncode { to, .. } => Some(encoded(*to, track, session)),
         _ => None,
     });
+
+    let made = match (encoded_as, made) {
+        (Some(encoded), Some(made)) => Some(format!("{encoded} {}", made.replace("→ ", ""))),
+        (encoded, made) => encoded.or(made),
+    };
 
     made.or_else(|| {
         let outcomes = session

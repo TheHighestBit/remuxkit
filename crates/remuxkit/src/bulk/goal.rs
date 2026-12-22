@@ -6,10 +6,10 @@ use iced::widget::{Id, column, container, row, space, text, toggler};
 use iced::{Center, Fill, padding};
 use remuxkit_core::bulk::{DvGoal, DvOutcome, WhyNothing};
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{DvTarget, PeakSource, RpuSource};
+use remuxkit_core::spec::{DvTarget, Intents, PeakSource, RpuSource};
 
-use super::Message;
 use super::table::sessions;
+use super::{Message, video};
 use crate::files::{Edits, FileEntry, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
@@ -18,6 +18,7 @@ use crate::widgets::{self, picker};
 use crate::workbench::{DecodeOnFacts, TITLE_PADDING, decode_on_picker, peak_hint};
 
 const GOAL: Id = Id::new("bulk.goal");
+const GEAR: Id = Id::new("bulk.video.gear");
 const FROM_HDR10PLUS: Id = Id::new("bulk.from_hdr10plus");
 const HDR10PLUS_PEAK: Id = Id::new("bulk.hdr10plus_peak");
 const BY_MEASURING: Id = Id::new("bulk.by_measuring");
@@ -91,8 +92,14 @@ fn shown_goal(files: &[&FileEntry]) -> Option<GoalPick> {
     goals.all(|goal| goal == Some(first)).then_some(first)
 }
 
-/// VIDEO's heading, with the control of the Dolby Vision goal
-pub fn video_heading<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> {
+/// VIDEO's heading, with the control of the Dolby Vision goal, and the gear
+/// of every video track where one of them can be encoded. `in_pane` says
+/// that the gear's pane is open
+pub fn video_heading<'a>(
+    files: &[&'a FileEntry],
+    in_pane: bool,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let title = text("VIDEO")
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
@@ -117,12 +124,35 @@ pub fn video_heading<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, 
     let label = text("Dolby Vision")
         .size(theme::text::SMALL)
         .style(theme::text::soft);
+    let encodes: Vec<bool> = sessions(files)
+        .flat_map(|(_, session)| {
+            let spec = &session.edits().spec;
+            let tracks = video::encodable_in(session.edits(), session.context());
+            tracks.map(|track| {
+                spec.transform(track)
+                    .and_then(Intents::video_encode)
+                    .is_some()
+            })
+        })
+        .collect();
+    let gear = (!encodes.is_empty()).then(|| {
+        let encoded = encodes.iter().all(|encoded| *encoded);
+        let gear = widgets::glyph_square(theme::icon::SETTINGS)
+            .on_press(Message::VideoProcessing)
+            .style(theme::button::gear(in_pane, encoded));
+
+        let gear = widgets::hinted(focus.control(Area::Workbench, GEAR, gear), "Processing");
+        container(gear)
+            .padding(padding::right(GEAR_FROM_END))
+            .into()
+    });
     let line = row![
         title,
         space().width(Fill),
         label,
         container(goal).width(GOAL_WIDTH)
     ]
+    .extend(gear)
     .spacing(8)
     .align_y(Center);
 
@@ -134,6 +164,8 @@ pub fn video_heading<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, 
 
 /// Fits `Leave as it is` and the chevron
 const GOAL_WIDTH: f32 = 140.0;
+/// Puts the gear over those of the rows, which have their `↺` beside them
+const GEAR_FROM_END: f32 = 24.0;
 
 /// How P8.1 is made for a track without Dolby Vision. Each way has a
 /// switch, since measuring decodes the whole picture of a file

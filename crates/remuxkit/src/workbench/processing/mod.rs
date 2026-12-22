@@ -44,12 +44,14 @@ pub(super) use encode::{audio_edited, starting_derived_encode};
 pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
-pub use many::{ManyTrack, processing_of_many};
+pub use many::{ManyTrack, processing_of_many, takes_encode};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
-pub(crate) use video_encode::{LineField, ShownLine, line_field, line_view, saved_picker};
+pub(crate) use video_encode::{
+    LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker,
+};
 
 /// The stop of `‹ back`
 pub const BACK: Id = Id::new("processing.back");
@@ -915,7 +917,8 @@ pub fn processing<'a>(
             && offers_encode
         {
             let encode = spec.transform(track).and_then(Intents::video_encode);
-            pickers = pickers.push(encode_on_picker(focus, track, encode.as_ref(), encode_on));
+            let encodes = [encode.as_ref()];
+            pickers = pickers.push(encode_on_picker(focus, track, &encodes, encode_on));
         }
 
         body = body.push(panel(section(pickers, true)));
@@ -1431,6 +1434,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                     standing: field.standing(track, line_trial),
                 },
                 saved_sets,
+                has_page: true,
             });
             let crop = encode.as_ref().map_or_else(Vec::new, |encode| {
                 video_encode::crop_controls(track, encode.crop, detection, focus)

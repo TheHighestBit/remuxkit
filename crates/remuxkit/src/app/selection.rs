@@ -100,7 +100,7 @@ impl App {
         let takes_sources = matches!(message, bulk::Message::ResetAll);
         let before = Before::of(&self.files, &selected, takes_sources);
         let task = self.on_bulk_message(message);
-        self.bulk.undo.note(&self.files, before);
+        self.bulk.undo.note(&mut self.files, before);
 
         task
     }
@@ -111,7 +111,7 @@ impl App {
         let selected = self.bulk.files(&self.files);
         let before = Before::of(&self.files, &selected, false);
         self.bulk.end_name(&mut self.files, entered);
-        self.bulk.undo.note(&self.files, before);
+        self.bulk.undo.note(&mut self.files, before);
     }
 
     fn on_bulk_message(&mut self, message: bulk::Message) -> Task<Message> {
@@ -182,9 +182,21 @@ impl App {
                 self.bulk.open_pane(tracks);
                 Task::none()
             }
-            bulk::Message::Pane(message) => {
-                self.bulk.edit_in_pane(&mut self.files, message);
+            bulk::Message::VideoProcessing => {
+                self.bulk.open_video_pane();
                 Task::none()
+            }
+            bulk::Message::Pane(message @ workbench::Message::PickDecodeOn(_)) => {
+                self.handle(Message::Workbench(message))
+            }
+            bulk::Message::Pane(message) => {
+                let kept = self.keep_pick(&message);
+                if let workbench::Message::PickEncodeOn(_, pick, _) = &message {
+                    self.workbench.start_encodes_on(pick.clone());
+                }
+                let start = self.workbench.encode_start();
+                self.bulk.edit_in_pane(&mut self.files, start, message);
+                kept
             }
             bulk::Message::PutBack(tracks) => {
                 let selected = self.bulk.files(&self.files);

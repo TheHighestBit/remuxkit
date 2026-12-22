@@ -15,6 +15,7 @@ mod table;
 #[cfg(test)]
 mod testing;
 mod undo;
+mod video;
 
 use iced::widget::{Id, container, row, text};
 use iced::{Center, Fill};
@@ -66,6 +67,8 @@ pub enum Message {
     Edit(RowKey, RowEdit),
     /// Open the pane of the row that has these tracks
     Processing(Vec<(FileId, TrackRef)>),
+    /// Open the pane of every kept video track
+    VideoProcessing,
     /// From a control of the open pane
     Pane(workbench::Message),
     /// Choose which languages of this kind of track go, or stop choosing
@@ -125,6 +128,7 @@ impl Message {
             Message::Open(_)
             | Message::Unfold(..)
             | Message::Processing(_)
+            | Message::VideoProcessing
             | Message::Languages(_)
             | Message::ToggleLanguage(_)
             | Message::NameTyped(..)
@@ -218,7 +222,20 @@ impl State {
 
     /// Opens the pane of the row that has `tracks`
     pub fn open_pane(&mut self, tracks: Vec<(FileId, TrackRef)>) {
-        self.pane = Some(Pane::new(tracks));
+        self.pane = Some(Pane::Row(tracks));
+    }
+
+    /// Opens the pane of every kept video track
+    pub fn open_video_pane(&mut self) {
+        self.pane = Some(Pane::Video(None));
+    }
+
+    /// Has the line of parameters in the open pane follow the edits
+    pub fn follow_line(&mut self, files: &Files) {
+        let selected = self.files(files);
+        if let Some(Pane::Video(line)) = &mut self.pane {
+            *line = video::line_of(line.take(), files, &selected);
+        }
     }
 
     /// Whether a pane stands over the review

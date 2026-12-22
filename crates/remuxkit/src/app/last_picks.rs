@@ -9,7 +9,7 @@ use remuxkit_core::tools::{DecodeOn, Devices};
 
 use super::{App, Message};
 use crate::user_store::in_the_store;
-use crate::workbench::{EncodeOnFacts, EncodeOnPick};
+use crate::workbench::{self, EncodeOnFacts, EncodeOnPick, VideoEdit};
 
 /// What the app remembers of the user's picks
 #[derive(Debug, Default)]
@@ -76,6 +76,26 @@ impl App {
 
         self.workbench
             .start_lines_at(*expert == Some(true), set.cloned());
+    }
+
+    /// Keeps what `message` picks for the next encode, if it picks anything
+    pub(super) fn keep_pick(&mut self, message: &workbench::Message) -> Task<Message> {
+        match message {
+            workbench::Message::PickEncodeOn(_, pick, _) => {
+                // the GPU is the machine's, so it holds for every file
+                if let Some(gpu) = &pick.gpu
+                    && self.tools.encode_gpus.get(&pick.encoder) != Some(gpu)
+                {
+                    self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
+                    self.close_open_report();
+                }
+
+                self.keep_encode_on(pick)
+            }
+            workbench::Message::TakeSet(_, set) => self.keep_set(set),
+            workbench::Message::VideoEdit(_, VideoEdit::Expert(on, _)) => self.keep_mode(*on),
+            _ => Task::none(),
+        }
     }
 
     pub(super) fn keep_decode_on(&mut self, decode_on: DecodeOn) -> Task<Message> {
