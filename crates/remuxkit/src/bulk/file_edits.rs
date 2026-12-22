@@ -106,7 +106,9 @@ impl FileEdit {
             FileEdit::KeepAttachments => {
                 workbench::keep_attachments(&mut edits.spec, &context.sources);
             }
-            FileEdit::ExcludeAttachments => workbench::exclude_attachments(&mut edits.spec),
+            FileEdit::ExcludeAttachments => {
+                workbench::exclude_attachments(&mut edits.spec, &mut edits.replaced_covers);
+            }
             FileEdit::Attach(path) if !is_attached(edits, path) => {
                 workbench::attach(edits, &context.sources, path.clone());
             }

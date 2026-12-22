@@ -701,6 +701,8 @@ fn apply(
             }
         }
         Message::ToggleAttachment(id) => {
+            // from now on the cover stands as the user has it
+            replaced_covers.retain(|cover| *cover != id);
             let keep = AttachmentSelection::Keep(id);
             match spec.attachments.iter().position(|a| *a == keep) {
                 Some(at) => {
@@ -710,7 +712,7 @@ fn apply(
             }
         }
         Message::KeepAllAttachments => keep_attachments(spec, sources),
-        Message::ExcludeAllAttachments => exclude_attachments(spec),
+        Message::ExcludeAllAttachments => exclude_attachments(spec, replaced_covers),
         Message::RemoveAttachment(path) => detach(spec, replaced_covers, sources, &path),
         Message::Add(_)
         | Message::AddAttachment
@@ -1837,8 +1839,10 @@ pub fn keep_attachments(spec: &mut RemuxSpec, sources: &[MediaInfo]) {
     }
 }
 
-/// Excludes every attachment of the input. The attached files stay
-pub fn exclude_attachments(spec: &mut RemuxSpec) {
+/// Excludes every attachment of the input, those too that an attached cover
+/// `replaced`. The attached files stay
+pub fn exclude_attachments(spec: &mut RemuxSpec, replaced: &mut Vec<u64>) {
+    replaced.clear();
     spec.attachments
         .retain(|a| !matches!(a, AttachmentSelection::Keep(_)));
 }
@@ -2535,10 +2539,21 @@ mod tests {
         b.send(Message::RemoveAttachment(jpeg));
         assert_eq!(kept_attachments(&b.edits.spec), [2, 3, 4]);
 
-        // the input's toggles still work beside an attached cover
-        b.attach(again);
+        // the input's toggles still work beside an attached cover, and what
+        // they leave out stays out
+        b.send(Message::ToggleAttachment(1));
+        b.attach(again.clone());
         b.send(Message::ToggleAttachment(1));
         assert_eq!(kept_attachments(&b.edits.spec), [1, 2, 3, 4]);
+        b.send(Message::ToggleAttachment(1));
+        b.send(Message::RemoveAttachment(again.clone()));
+        assert_eq!(kept_attachments(&b.edits.spec), [2, 3, 4]);
+
+        b.send(Message::KeepAllAttachments);
+        b.attach(again.clone());
+        b.send(Message::ExcludeAllAttachments);
+        b.send(Message::RemoveAttachment(again));
+        assert_eq!(kept_attachments(&b.edits.spec), [0; 0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
