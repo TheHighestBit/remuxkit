@@ -1252,6 +1252,11 @@ pub fn import_chapters(
     edits.spec.chapters = plan;
 }
 
+/// Removes a track that was added to the file (`remove`)
+pub fn remove_track(edits: &mut Edits, track: TrackRef) {
+    remove(&mut edits.spec, &mut edits.parked, &mut edits.order, track);
+}
+
 /// Removes a borrowed track or a derived track from the spec. A borrowed
 /// track takes its derived tracks along. An input track stays
 fn remove(

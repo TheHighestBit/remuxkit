@@ -9,7 +9,7 @@ use remuxkit_core::spec::{TrackFlag, TrackRef};
 use super::rows::Common;
 use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::set::Tracks;
-use crate::workbench::shown_track;
+use crate::workbench::{self, shown_track};
 
 /// What an edit of a row sets on its track in every file
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +214,22 @@ pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdi
                 was,
             });
         });
+    }
+
+    settle(files, selected);
+}
+
+/// Takes the tracks on the row `key` out of the files they were added to. A
+/// file's own tracks stay
+pub fn remove(files: &mut Files, selected: &[FileId], key: &RowKey) {
+    let reach = row_reach(files, selected, key);
+    let tracks = reach.into_iter().flat_map(|reach| reach.tracks);
+    for (file, tracks) in tracks {
+        if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
+            session.edit(|_, edits| {
+                (tracks.iter()).for_each(|track| workbench::remove_track(edits, *track));
+            });
+        }
     }
 
     settle(files, selected);

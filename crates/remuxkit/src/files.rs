@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use remuxkit_core::changes::{Change, changes};
@@ -384,6 +385,24 @@ pub struct Session {
     context: PlanContext,
     edits: Edits,
     plan: Plan,
+    /// Another number after each edit, which no other edit has
+    revision: u64,
+}
+
+/// How a file was before an edit of many files
+#[derive(Debug)]
+pub struct Snapshot {
+    edits: Edits,
+    /// `None` for an edit that leaves the sources and the picked files
+    context: Option<PlanContext>,
+    revision: u64,
+}
+
+/// A number that no edit had before
+fn next_revision() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl Session {
@@ -397,6 +416,21 @@ impl Session {
             plan: plan(&spec, &context),
             context,
             edits: Edits::new(spec),
+            revision: next_revision(),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// How the file is now. `sources` adds the sources and the picked files,
+    /// for an edit that can take them away
+    pub fn snapshot(&self, sources: bool) -> Snapshot {
+        Snapshot {
+            edits: self.edits.clone(),
+            context: sources.then(|| self.context.clone()),
+            revision: self.revision,
         }
     }
 
@@ -439,6 +473,7 @@ impl Session {
     /// Change the sources, the files or the edits, then replan
     pub fn edit<R>(&mut self, edit: impl FnOnce(&mut PlanContext, &mut Edits) -> R) -> R {
         let result = edit(&mut self.context, &mut self.edits);
+        self.revision = next_revision();
         self.refresh();
         result
     }
@@ -507,6 +542,24 @@ impl EditableSession<'_> {
         }
 
         result
+    }
+}
+
+impl EditableSession<'_> {
+    /// Puts the file back as it was, its revision too
+    pub fn restore(self, before: Snapshot) {
+        let EditableSession { session, report } = self;
+        let editable = EditableSession {
+            session: &mut *session,
+            report,
+        };
+        editable.edit(|context, edits| {
+            *edits = before.edits;
+            if let Some(before) = before.context {
+                *context = before;
+            }
+        });
+        session.revision = before.revision;
     }
 }
 
@@ -618,7 +671,7 @@ pub struct KeptSettings {
 }
 
 /// What the user has done to a file
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Edits {
     /// The remux the job will run: kept tracks in output order, with their edits
     pub spec: RemuxSpec,

@@ -12,6 +12,7 @@ mod summary;
 mod table;
 #[cfg(test)]
 mod testing;
+mod undo;
 
 use iced::widget::{Id, container, row, text};
 use iced::{Center, Fill};
@@ -26,13 +27,15 @@ use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
 use fields::Fields;
 use order::Waiting;
+use undo::Undo;
 
-pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
+pub use edits::{Question, RowEdit, answer, class_reach, follow, make, remove, settle};
 pub use order::OrderAnswer;
 pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};
 pub use review::{changing, view as review};
 pub use table::reached;
+pub use undo::Before;
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]
@@ -53,6 +56,12 @@ pub enum Message {
     LanguageClosed,
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
+    /// Take the last edit back
+    Undo,
+    /// Put every file back as it came
+    ResetAll,
+    /// Take the tracks of a row out of the files they were added to
+    Remove(RowKey),
     /// Put these tracks back as their files have them
     PutBack(Vec<(FileId, TrackRef)>),
     /// Have later edits of its row pass this file by, or reach it again
@@ -80,6 +89,37 @@ pub enum Message {
     EditAgain(Vec<FileId>),
 }
 
+impl Message {
+    /// Whether it edits the files, so that it can be taken back
+    pub fn is_edit(&self) -> bool {
+        match self {
+            Message::Goal(_)
+            | Message::Edit(..)
+            | Message::ResetAll
+            | Message::Remove(_)
+            | Message::PutBack(_)
+            | Message::LeaveOut(..)
+            | Message::Order(_)
+            | Message::EditAll(..)
+            | Message::Answer(..)
+            | Message::RemuxUnchanged(..)
+            | Message::NameDone => true,
+            Message::Open(_)
+            | Message::Unfold(..)
+            | Message::NameTyped(..)
+            | Message::LanguageTyped(_)
+            | Message::LanguageClosed
+            | Message::Undo
+            | Message::DecodeOn(_)
+            | Message::Apply
+            | Message::Dequeue(_)
+            | Message::Cancel(_)
+            | Message::Retry(_)
+            | Message::EditAgain(_) => false,
+        }
+    }
+}
+
 /// The files that are edited together. A file that is opened alone leaves
 /// them as they are
 #[derive(Debug, Default)]
@@ -94,6 +134,7 @@ pub struct State {
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
     fields: Fields,
+    pub undo: Undo,
     /// The files where the order of these tracks was said to hold
     ordered: Vec<(RowKey, FileId)>,
 }
@@ -272,6 +313,7 @@ fn read_count(files: &[&FileEntry]) -> usize {
 pub fn view<'a>(
     state: &'a State,
     files: &[&'a FileEntry],
+    can_undo: bool,
     decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
 ) -> Element<'a, Message> {
@@ -288,7 +330,7 @@ pub fn view<'a>(
         return container(reading).center(Fill).into();
     }
 
-    table::view(state, files, decode_on, focus)
+    table::view(state, files, can_undo, decode_on, focus)
 }
 
 #[cfg(test)]

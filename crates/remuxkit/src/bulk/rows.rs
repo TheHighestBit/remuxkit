@@ -228,6 +228,20 @@ impl TableRow<'_> {
         found.into_iter().map(chip).collect()
     }
 
+    /// The tracks that are not as their files have them. The files that are
+    /// left out keep theirs
+    pub fn edited_tracks(&self) -> impl Iterator<Item = (FileId, TrackRef)> {
+        let members = self.members.iter();
+        let members = members.filter(|member| member.edited && !member.left_out);
+        let unclear = self.unclear.iter();
+        let unclear = unclear.filter(|unclear| unclear.edited && !unclear.left_out);
+
+        (members.map(|member| (member.file.id, member.track))).chain(unclear.flat_map(|unclear| {
+            let tracks = unclear.tracks.iter();
+            tracks.map(|track| (unclear.file.id, *track))
+        }))
+    }
+
     pub fn kept(&self) -> Option<Common<bool>> {
         Common::of(self.members.iter().map(|member| member.shown.kept))
     }

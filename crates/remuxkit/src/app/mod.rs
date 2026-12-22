@@ -478,6 +478,7 @@ impl App {
             None if self.shown == Shown::Selection => bulk::view(
                 &self.bulk,
                 &self.selected_files(),
+                self.bulk.undo.is_ready(&self.files),
                 self.decode_on_facts(),
                 &self.focus,
             )

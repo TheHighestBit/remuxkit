@@ -1,4 +1,4 @@
-use iced::widget::{Id, button, column, container, responsive, row, scrollable, text};
+use iced::widget::{Id, button, column, container, responsive, row, scrollable, space, text};
 use iced::{Center, Fill, Padding, Right, padding};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
@@ -33,10 +33,14 @@ pub fn sessions<'a>(files: &[&'a FileEntry]) -> impl Iterator<Item = (&'a FileEn
 pub fn view<'a>(
     state: &'a State,
     files: &[&'a FileEntry],
+    can_undo: bool,
     decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
+    let edited = read.iter().any(|(_, session)| {
+        !session.plan().changes.is_empty() || !session.edits().questions.is_empty()
+    });
     let waiting = state.waiting.as_ref();
     let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
     let all = files.to_vec();
@@ -94,7 +98,9 @@ pub fn view<'a>(
             .into()
     });
 
-    column![head(files), widgets::hairline(|t| t.border_subtle), table]
+    let head = head(files, can_undo, edited, focus);
+
+    column![head, widgets::hairline(|t| t.border_subtle), table]
         .spacing(14)
         .padding(padding::bottom(14).left(SIDE).right(SIDE))
         .into()
@@ -110,7 +116,9 @@ const LANG: f32 = 90.0;
 const FLAGS: f32 = 66.0;
 /// Fits `100 of 100`
 const COUNT: f32 = 84.0;
-const RESULT: f32 = 190.0;
+const RESULT: f32 = 170.0;
+/// The `↺` of a row, or its `×`
+const ACTION: f32 = 14.0;
 const GAP: f32 = 10.0;
 
 fn section_heading<'a>(
@@ -246,6 +254,29 @@ fn track_row<'a>(
     ]
     .spacing(GAP)
     .align_y(Center);
+    // a track that was added has nothing to go back to
+    let added = row.key.added || row.key.copy.is_some();
+    let edited: Vec<_> = row.edited_tracks().collect();
+    let action = match (added, edited.is_empty()) {
+        (true, _) => Some((
+            theme::icon::CLOSE,
+            Message::Remove(row.key.clone()),
+            "Remove",
+        )),
+        (false, false) => Some((
+            theme::icon::RESET,
+            Message::PutBack(edited),
+            "Put the tracks back as the files have them",
+        )),
+        (false, true) => None,
+    };
+    let action = action.map(|(glyph, message, hint)| {
+        let action = widgets::glyph_button(glyph).padding(0).on_press(message);
+        let id = Id::from(format!("bulk.back.{key}"));
+
+        widgets::hinted(focus.control(Area::Workbench, id, action), hint)
+    });
+
     if wide {
         let (shown, tip) = match beside {
             Some(result) => match widgets::cut_mono(&result, RESULT, theme::text::MONO) {
@@ -257,6 +288,9 @@ fn track_row<'a>(
         let result = mono(shown).style(ink).width(RESULT);
         line = line.push(widgets::tipped(result.into(), tip));
     }
+
+    let action = action.unwrap_or_else(|| space().into());
+    let line = line.push(container(action).center_x(ACTION));
 
     // a copy is made of its encode alone, and leaves by its ×
     let toggles = row.key.copy.is_none();
@@ -334,7 +368,12 @@ fn flags<'a>(of: &TableRow<'_>, off: bool) -> Element<'a, Message> {
 
 /// How many files the edits reach, and which files these are. Those that a
 /// job holds or has finished are counted apart
-fn head<'a>(files: &[&'a FileEntry]) -> Element<'a, Message> {
+fn head<'a>(
+    files: &[&'a FileEntry],
+    can_undo: bool,
+    edited: bool,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let reached: Vec<&FileEntry> = sessions(files).map(|(file, _)| file).collect();
     let title = widgets::pane_title(plural(reached.len(), "file"));
     let mut facts: Vec<String> = Vec::new();
@@ -358,9 +397,23 @@ fn head<'a>(files: &[&'a FileEntry]) -> Element<'a, Message> {
         .wrapping(text::Wrapping::WordOrGlyph)
         .style(theme::text::dim);
 
-    container(column![title, facts].spacing(4))
-        .padding(TITLE_PADDING)
-        .into()
+    let actions = [
+        ("Undo", can_undo, Message::Undo),
+        ("Reset all", edited, Message::ResetAll),
+    ];
+    let actions = actions.map(|(words, enabled, message)| {
+        let action = widgets::small_button(words)
+            .on_press_maybe(enabled.then_some(message))
+            .style(theme::button::secondary);
+        let id = Id::from(format!("bulk.head.{words}"));
+
+        focus.control_if(enabled, Area::Workbench, id, action)
+    });
+    let line = row![column![title, facts].spacing(4).width(Fill)]
+        .extend(actions)
+        .spacing(6);
+
+    container(line).padding(TITLE_PADDING).into()
 }
 
 #[cfg(test)]

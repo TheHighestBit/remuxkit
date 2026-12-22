@@ -5,12 +5,12 @@ use iced::{Center, Fill, Task};
 use remuxkit_core::plan::PlanContext;
 
 use super::{App, Message, Shown};
-use crate::bulk;
+use crate::bulk::{self, Before};
 use crate::files::{Edits, FileEntry, FileId};
 use crate::focus::Area;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::{SIDE, goal};
+use crate::workbench::{self, SIDE, goal};
 
 /// The stop of the button that selects every file
 const SELECT_ALL: Id = Id::new("rail.select_all");
@@ -51,7 +51,7 @@ impl App {
 
     /// Selects `files` and shows them together. A single file opens alone
     pub(super) fn select(&mut self, files: Vec<FileId>) -> Task<Message> {
-        self.bulk.end_name(&mut self.files, false);
+        self.end_name(false);
         let several = files.len() > 1;
         match self.bulk.select(files) {
             Some(alone) => self.handle(Message::Select(alone)),
@@ -82,9 +82,31 @@ impl App {
                 | bulk::Message::LanguageTyped(_)
         );
         if !types {
-            self.bulk.end_name(&mut self.files, false);
+            self.end_name(false);
+        }
+        if !message.is_edit() {
+            return self.on_bulk_message(message);
         }
 
+        let selected = self.bulk.files(&self.files);
+        let takes_sources = matches!(message, bulk::Message::ResetAll);
+        let before = Before::of(&self.files, &selected, takes_sources);
+        let task = self.on_bulk_message(message);
+        self.bulk.undo.note(&self.files, before);
+
+        task
+    }
+
+    /// Ends the typing of a name in a row (`bulk::State::end_name`). The
+    /// name is an edit of its own
+    pub(super) fn end_name(&mut self, entered: bool) {
+        let selected = self.bulk.files(&self.files);
+        let before = Before::of(&self.files, &selected, false);
+        self.bulk.end_name(&mut self.files, entered);
+        self.bulk.undo.note(&self.files, before);
+    }
+
+    fn on_bulk_message(&mut self, message: bulk::Message) -> Task<Message> {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
             bulk::Message::Goal(goal) => {
@@ -101,6 +123,23 @@ impl App {
             }
             bulk::Message::NameDone => {
                 self.bulk.end_name(&mut self.files, true);
+                Task::none()
+            }
+            bulk::Message::Undo => {
+                let selected = self.bulk.files(&self.files);
+                self.bulk.undo.take_back(&mut self.files, &selected);
+                Task::none()
+            }
+            bulk::Message::ResetAll => {
+                self.edit_selection(|context, edits| {
+                    let mut state = workbench::State::default();
+                    workbench::reset_all(&mut state, edits, &mut context.sources);
+                });
+                Task::none()
+            }
+            bulk::Message::Remove(row) => {
+                let selected = self.bulk.files(&self.files);
+                bulk::remove(&mut self.files, &selected, &row);
                 Task::none()
             }
             bulk::Message::LanguageTyped(typed) => {
@@ -196,7 +235,8 @@ impl App {
     /// Queues the jobs of the selected files that will change, in the order
     /// of the rail
     pub(super) fn apply_to_selection(&mut self) -> Task<Message> {
-        self.bulk.end_name(&mut self.files, false);
+        self.end_name(false);
+        self.bulk.undo.clear();
         for file in bulk::changing(&self.selected_files(), &self.files) {
             self.enqueue(file);
         }
@@ -494,5 +534,35 @@ mod tests {
         assert_eq!(app.queue, [ids[0]]);
         let read_again = &app.files.get(ids[1]).unwrap().job;
         assert!(matches!(read_again, Some(JobState::Failed { .. })));
+    }
+
+    #[test]
+    fn undo_takes_back_an_edit_of_many_files_until_they_are_queued() {
+        let (mut app, ids) = with_files(2);
+        let _ = app.update(Message::SelectAll);
+        let changed = |app: &App| {
+            let sessions = ids
+                .iter()
+                .filter_map(|id| match &app.files.get(*id)?.probe {
+                    Probe::Ready(session) => Some(!session.plan().changes.is_empty()),
+                    _ => None,
+                });
+            sessions.collect::<Vec<_>>()
+        };
+        let exclude = || {
+            let kind = remuxkit_core::probe::TrackKind::Audio;
+            Message::Bulk(bulk::Message::EditAll(kind, bulk::RowEdit::Keep(false)))
+        };
+        let undo = || Message::Bulk(bulk::Message::Undo);
+
+        let _ = app.update(exclude());
+        assert_eq!(changed(&app), [true, true]);
+        let _ = app.update(undo());
+        assert_eq!(changed(&app), [false, false]);
+
+        let _ = app.update(exclude());
+        let _ = app.update(Message::Bulk(bulk::Message::Apply));
+        let _ = app.update(undo());
+        assert_eq!(changed(&app), [true, true], "the jobs run with the edit");
     }
 }

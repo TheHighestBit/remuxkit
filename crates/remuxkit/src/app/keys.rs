@@ -12,6 +12,7 @@ use remuxkit_core::probe::details::TrackDetails;
 use remuxkit_core::spec::TrackRef;
 
 use super::{App, Message, Page, Shown, rail_row_id};
+use crate::bulk;
 use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{
     Area, DETAILS_TEXT, Focus, FocusMove, KEYBINDS_TEXT, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE,
@@ -39,6 +40,8 @@ enum Shortcut {
     PreviousFile,
     /// Ctrl+F: the field that searches an encoder's parameters
     Search,
+    /// Ctrl+Z: the last edit of the selected files
+    Undo,
 }
 
 /// A list of files the keys reach
@@ -101,7 +104,8 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
-/// The shortcut `key` is. Apply, Add files and Search take Cmd on macOS.
+/// The shortcut `key` is. Apply, Add files, Search and Undo take Cmd on
+/// macOS.
 /// The file keys take Ctrl everywhere, since macOS keeps Cmd+Tab for itself
 fn shortcut_for_key(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
     if modifiers.alt() {
@@ -116,6 +120,9 @@ fn shortcut_for_key(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
         }
         Key::Character(c) if command && !shift && c.eq_ignore_ascii_case("f") => {
             Some(Shortcut::Search)
+        }
+        Key::Character(c) if command && !shift && c.eq_ignore_ascii_case("z") => {
+            Some(Shortcut::Undo)
         }
         Key::Named(Named::Tab) if control && shift => Some(Shortcut::PreviousFile),
         Key::Named(Named::Tab) if control => Some(Shortcut::NextFile),
@@ -413,7 +420,7 @@ impl App {
         if to.id != TABLE {
             self.workbench.end_typing();
         }
-        self.bulk.end_name(&mut self.files, false);
+        self.end_name(false);
 
         self.focus = Focus::on(&to, Seen::Shown);
         let focused = match to.kind {
@@ -493,7 +500,7 @@ impl App {
     /// On a region, they act at once only where the press moved its cursor
     pub(super) fn on_placed(&mut self, drawn: Option<DrawnStop>) -> Task<Message> {
         if !(drawn.as_ref()).is_some_and(|drawn| self.bulk.types_in(&drawn.id)) {
-            self.bulk.end_name(&mut self.files, false);
+            self.end_name(false);
         }
         match drawn {
             Some(drawn) if drawn.kind == StopKind::Region => {
@@ -749,6 +756,11 @@ impl App {
                 }
                 Some(_) | None => Task::none(),
             },
+            // a file that is open alone has a ↺ for each change instead
+            Shortcut::Undo if self.shown == Shown::Selection => {
+                self.handle(Message::Bulk(bulk::Message::Undo))
+            }
+            Shortcut::Undo => Task::none(),
             Shortcut::AddFiles => self.handle(Message::AddFiles),
             // only the page of an encode's parameters has the field
             Shortcut::Search => match self.page {

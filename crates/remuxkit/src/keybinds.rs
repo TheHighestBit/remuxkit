@@ -40,6 +40,13 @@ const ADD_FILES: Press = if cfg!(target_os = "macos") {
     "ctrl O"
 };
 
+/// The press that takes back the last edit of the selected files
+const UNDO: Press = if cfg!(target_os = "macos") {
+    "cmd Z"
+} else {
+    "ctrl Z"
+};
+
 /// The press that goes to the field that searches an encoder's parameters
 const SEARCH: Press = if cfg!(target_os = "macos") {
     "cmd F"
@@ -118,6 +125,7 @@ const WINDOW: Group = (
         (&["esc"], "Go back or hide the focus"),
         (&[APPLY], "Apply"),
         (&[ADD_FILES], "Add files"),
+        (&[UNDO], "Undo an edit of several files"),
         (&["ctrl tab", "ctrl page ↓"], "Next file"),
         (&["ctrl shift tab", "ctrl page ↑"], "Previous file"),
     ],
