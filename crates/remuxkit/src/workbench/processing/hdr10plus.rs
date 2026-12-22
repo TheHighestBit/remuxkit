@@ -153,6 +153,7 @@ pub(super) fn view<'a>(
 pub(super) fn view_of_many<'a>(
     track: TrackRef,
     tracks: &[(Facts, Option<Hdr10Plus>)],
+    extract: Option<Element<'a, Message>>,
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
     let with = tracks.iter().filter(|(facts, _)| facts.present);
@@ -191,11 +192,11 @@ pub(super) fn view_of_many<'a>(
         ),
     ];
     let lines: Vec<Element<'a, Message>> = lines.into_iter().flatten().collect();
-    if lines.is_empty() {
+    if lines.is_empty() && extract.is_none() {
         return None;
     }
 
-    let header = super::switchless_header("HDR10+", String::new());
+    let header = super::header_line(None, "HDR10+", true, String::new(), extract);
 
     Some(super::section(
         column![header].extend(lines).spacing(8),

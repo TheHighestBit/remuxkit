@@ -1,5 +1,6 @@
 //! Tests of what the pane of the video tracks does to the files of a season
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::widget::text_editor::{Action, Edit};
@@ -524,5 +525,37 @@ fn hdr10plus_is_dropped_where_it_is_and_measured_where_it_is_missing() {
     assert_eq!(sets(&app), [Some(Hdr10Plus::Drop), None, None]);
     edit_videos(&mut app, VideoEdit::DropAllHdr10Plus(false));
     assert_eq!(sets(&app), [None, None, None]);
+    assert!(will_change(&app).is_empty());
+}
+
+#[test]
+fn the_metadata_is_extracted_where_the_output_has_it() {
+    let (mut app, ids) = season(&[
+        vec![dolby_vision_7(0)],
+        vec![hdr10(0)],
+        vec![dolby_vision_7(0)],
+    ]);
+    let written = |app: &App| -> Vec<Vec<PathBuf>> {
+        let paths = |file: &FileId| {
+            let extracts = session(app, *file).edits().spec.extracts.iter();
+            extracts.map(|extract| extract.path().to_owned()).collect()
+        };
+        ids.iter().map(paths).collect()
+    };
+    let press = |app: &mut App| {
+        send(app, bulk::Message::VideoProcessing);
+        in_pane(app, workbench::Message::ExtractRpu(TrackRef::input(0)));
+    };
+
+    // one has it already, and the press gives it to the other
+    let alone_first = workbench::Message::ExtractRpu(TrackRef::input(0));
+    alone(&mut app, ids[0], [alone_first]);
+    press(&mut app);
+    let paths = written(&app);
+    assert_eq!(paths.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 1]);
+    assert_ne!(paths[0], paths[2]);
+    assert_eq!(will_change(&app), [ids[0], ids[2]]);
+
+    press(&mut app);
     assert!(will_change(&app).is_empty());
 }

@@ -1,13 +1,13 @@
 //! The pane of the tracks that many files have
 
 use iced::Center;
-use iced::widget::{column, row};
+use iced::widget::{Id, column, row};
 use remuxkit_core::bulk::takes_rpu_edits;
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{AudioTrack, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
-    FelUse, Intents, Offer, TrackRef, VideoEncode, carries_hdr10plus,
+    ExtractRef, FelUse, Intents, Offer, TrackRef, VideoEncode, carries_hdr10plus, carries_rpu,
     encode_allows_metadata_changes, offers,
 };
 
@@ -15,12 +15,13 @@ use super::dolby_vision::{self, ShownRpus};
 use super::{
     LineField, PickFacts, ShownLine, VideoEdit, alike, back, class_name, decode_on_picker, dot,
     encode, encode_on_picker, fel_default_of, hdr10plus, hdr10plus_measurable, hdr10plus_present,
-    label, panel, picked_device, section, shown_rpus, switchless_header, video_encode,
+    header_line, label, panel, picked_device, section, shown_rpus, video_encode,
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::jobs::plural;
-use crate::theme::{self, Element};
+use crate::theme::{self, Element, Section};
+use crate::widgets;
 use crate::workbench::Message;
 
 /// The track of one of the files
@@ -69,6 +70,66 @@ fn rpus_of(track: TrackRef, edits: &Edits, context: &PlanContext) -> Option<Show
         read.video(track.id)?,
         &context.files,
     ))
+}
+
+/// Whether the file writes the RPUs or the HDR10+ of a track, as `subject`
+/// says, to a file of its own. `None` where its output has none to write
+pub fn extracts_metadata(
+    edits: &Edits,
+    context: &PlanContext,
+    subject: ExtractRef,
+) -> Option<bool> {
+    let spec = &edits.spec;
+    let (ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track)) = subject else {
+        return None;
+    };
+    if spec.extracts.iter().any(|of| of.subject() == subject) {
+        return Some(true);
+    }
+
+    let intents = spec.transform(track);
+    let video = intents.and_then(Intents::video);
+    let read = probe_as_the_job_reads(spec, context, track, intents)?;
+    let probed = read.video(track.id)?;
+    let of = &read.container;
+    let carried = encode_allows_metadata_changes(probed, video, of)
+        && match subject {
+            ExtractRef::Rpu(_) => {
+                let kept_in_webm = edits.kept_in_webm.contains(&track);
+                carries_rpu(probed, video, of, kept_in_webm)
+            }
+            _ => carries_hdr10plus(probed, video, of),
+        };
+
+    carried.then_some(false)
+}
+
+/// The pill that extracts the metadata of `tracks` that `subject` names,
+/// each to its own file. `None` where no output has any
+fn metadata_pill_of_many<'a>(
+    tracks: &[ManyTrack<'_>],
+    id: Id,
+    subject: fn(TrackRef) -> ExtractRef,
+    message: fn(TrackRef) -> Message,
+    hint: &'static str,
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let set = |of: &ManyTrack<'_>| extracts_metadata(of.edits, of.context, subject(of.track));
+    let set: Vec<bool> = tracks.iter().filter_map(set).collect();
+    let press = message(tracks.first()?.track);
+    if set.is_empty() {
+        return None;
+    }
+    let pill = widgets::small_button("Extract").on_press(press);
+    let pill = match alike(set.into_iter()) {
+        Some(set) => {
+            let section = Section::Tracks(Some(TrackKind::Video));
+            pill.style(theme::button::extract(section, set))
+        }
+        None => pill.style(theme::button::pill_of_some),
+    };
+
+    Some(focus.control(FocusArea::Right, id, widgets::hinted(pill, hint)))
 }
 
 /// Whether `edit`, one of the RPUs or of the bake, is for `track`
@@ -131,7 +192,15 @@ fn dolby_vision_section<'a>(
         true => Vec::new(),
         false => dolby_vision::rpu_rows(first, &rpus, focus),
     };
-    let header = switchless_header("Dolby Vision", summary);
+    let extract = metadata_pill_of_many(
+        tracks,
+        dolby_vision::EXTRACT,
+        ExtractRef::Rpu,
+        Message::ExtractRpu,
+        "Also writes each output's RPUs to a file",
+        focus,
+    );
+    let header = header_line(None, "Dolby Vision", true, summary, extract);
 
     Some(section(
         column![header].extend(bake).extend(rows).spacing(8),
@@ -161,7 +230,16 @@ fn hdr10plus_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Elem
     };
     let shown: Vec<_> = tracks.iter().filter_map(facts).collect();
 
-    hdr10plus::view_of_many(tracks.first()?.track, &shown, focus)
+    let extract = metadata_pill_of_many(
+        tracks,
+        hdr10plus::EXTRACT,
+        ExtractRef::Hdr10Plus,
+        Message::ExtractHdr10Plus,
+        "Also writes each output's HDR10+ to a JSON file",
+        focus,
+    );
+
+    hdr10plus::view_of_many(tracks.first()?.track, &shown, extract, focus)
 }
 
 /// Whether `track` is offered a video encode

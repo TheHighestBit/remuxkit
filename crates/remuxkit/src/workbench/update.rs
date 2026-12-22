@@ -1563,6 +1563,15 @@ pub fn extract_track(edits: &mut Edits, context: &PlanContext, track: TrackRef, 
     }
 }
 
+/// Has the file write the RPUs or the HDR10+ that `subject` names to a file
+/// of its own, or no longer
+pub fn extract_metadata_of(edits: &mut Edits, subject: ExtractRef, on: bool) {
+    let mut extracts = edits.spec.extracts.iter();
+    if extracts.any(|e| e.subject() == subject) != on {
+        extract_metadata(&mut edits.spec, subject);
+    }
+}
+
 /// Clear the RPU or HDR10+ extraction of `subject`, or set it at its
 /// derived path
 fn extract_metadata(spec: &mut RemuxSpec, subject: ExtractRef) {

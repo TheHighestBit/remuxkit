@@ -2,13 +2,14 @@
 
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{TrackRef, TrackSelection};
+use remuxkit_core::spec::{ExtractRef, TrackRef, TrackSelection};
 
 use super::edits::compared;
 use crate::files::{CropDetection, Edits, FileEntry, FileId, Files, Probe};
 use crate::workbench::{
-    self, EncodeStart, LineField, VideoEdit, edit_rpus, edit_video, line_field_of_many,
-    takes_dolby_vision_edit, takes_encode, type_line, type_set,
+    self, EncodeStart, LineField, VideoEdit, edit_rpus, edit_video, extract_metadata_of,
+    extracts_metadata, line_field_of_many, takes_dolby_vision_edit, takes_encode, type_line,
+    type_set,
 };
 
 /// The kept video tracks of a file that take an encode. A track that is left
@@ -121,8 +122,26 @@ pub fn edit(
                 type_set(edits, track, &set)
             });
         }
+        workbench::Message::ExtractRpu(_) => extract(files, selected, ExtractRef::Rpu),
+        workbench::Message::ExtractHdr10Plus(_) => extract(files, selected, ExtractRef::Hdr10Plus),
         _ => {}
     }
+}
+
+/// Extracts the metadata that `subject` names from each video track whose
+/// output has it. Where all of them are, none is any more
+fn extract(files: &mut Files, selected: &[FileId], subject: fn(TrackRef) -> ExtractRef) {
+    let on = compared(files, selected).iter().any(|(_, session)| {
+        let (edits, context) = (session.edits(), session.context());
+        encodable_in(edits, context)
+            .any(|track| extracts_metadata(edits, context, subject(track)) == Some(false))
+    });
+
+    each(files, selected, |edits, context, track| {
+        if extracts_metadata(edits, context, subject(track)).is_some() {
+            extract_metadata_of(edits, subject(track), on);
+        }
+    });
 }
 
 /// The width and height of the picture of `track`, before a crop

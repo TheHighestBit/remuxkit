@@ -44,7 +44,9 @@ pub(super) use encode::{audio_edited, starting_derived_encode};
 pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
-pub use many::{ManyTrack, processing_of_many, takes_dolby_vision_edit, takes_encode};
+pub use many::{
+    ManyTrack, extracts_metadata, processing_of_many, takes_dolby_vision_edit, takes_encode,
+};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
