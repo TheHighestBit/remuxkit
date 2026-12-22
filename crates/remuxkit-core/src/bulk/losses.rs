@@ -61,8 +61,8 @@ pub fn losses(files: &[BulkFile<'_>], excluded: &[(usize, TrackRef)]) -> Vec<Fil
     // whether any file keeps it. The file that loses it does not
     let mut kept_somewhere: HashMap<(Loss, bool), bool> = HashMap::new();
     let mut is_lost = |tracks: &[Kept], loss: &Loss| {
-        // a name can call the full subtitles forced, and forced ones have
-        // no such name always. The last of either kind counts
+        // a full subtitle's name can say `signs`. So the last one counts
+        // with the names read, and also without them
         [true, false].into_iter().any(|by_name| {
             let is_it = |track: &Kept| track.is_one_of(loss, by_name);
             let stay = |tracks: &[Kept]| tracks.iter().any(|track| track.stays && is_it(track));
