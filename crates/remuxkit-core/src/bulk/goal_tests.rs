@@ -1,4 +1,4 @@
-use super::{DvGoal, DvOutcome, toward};
+use super::{DvGoal, DvOutcome, left_with, toward};
 use crate::plan::{PlanContext, plan};
 use crate::probe::{
     ContainerInfo, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, MediaInfo, Track,
@@ -679,4 +679,37 @@ fn a_set_adds_no_error_to_the_plan_of_its_file() {
         }
     }
     assert!(sets > 500, "only {sets} sets were made");
+}
+
+/// Goals replace a source and a target that were set on one file. Where they
+/// then have nothing to do, the file is back to its own
+#[test]
+fn a_file_left_alone_has_its_own_rpus_with_its_other_edits() {
+    let left = |probe: &MediaInfo, own: DolbyVision| {
+        let set = VideoIntents {
+            dolby_vision: Some(own),
+            ..VideoIntents::default()
+        };
+
+        left_with(VIDEO, &job(probe, "out.mkv", set), &plan_context(probe))
+    };
+    let removed = DolbyVision {
+        target: DvTarget::Removed,
+        ..DolbyVision::default()
+    };
+    let measured = DolbyVision {
+        source: RpuSource::MeasuredHdr10Plus {
+            peak: PeakSource::BrightestBlock,
+        },
+        active_area: Some(ActiveArea::Crop),
+        ..DolbyVision::default()
+    };
+    let own_area = DolbyVision {
+        active_area: Some(ActiveArea::Crop),
+        ..DolbyVision::default()
+    };
+
+    assert_eq!(left(&p8_1(), removed), None);
+    assert_eq!(left(&p8_1(), measured.clone()), Some(own_area));
+    assert_eq!(left(&mastered(None), measured), None);
 }

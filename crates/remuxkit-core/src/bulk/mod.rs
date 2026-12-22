@@ -7,5 +7,5 @@ mod goal;
 mod goal_tests;
 mod reasons;
 
-pub use goal::{DvGoal, DvOutcome, toward};
+pub use goal::{DvGoal, DvOutcome, left_with, toward};
 pub use reasons::{Blocker, Refused, WhyNot, WhyNothing};

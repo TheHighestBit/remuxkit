@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use super::reasons::{Blocker, Refused, WhyNot, WhyNothing};
 use crate::ops::probe_as_the_job_reads;
 use crate::plan::PlanContext;
-use crate::probe::{ContainerInfo, DvProfile, Enhancement, RpuInfo, VideoTrack};
+use crate::probe::{ContainerInfo, DvProfile, Enhancement, MediaInfo, RpuInfo, VideoTrack};
 use crate::spec::{
     Destination, DolbyVision, DvTarget, Intents, PeakSource, RemuxSpec, RpuSource, SpecError,
     TrackRef, TrackTransform, VideoIntents, carries_rpu, has_dolby_vision, has_hdr10plus,
@@ -61,28 +61,33 @@ pub fn toward(
 ) -> DvOutcome {
     let job = written_anew(spec);
     let probe = probe_as_the_job_reads(&job, context, track, job.transform(track));
-    let video = (probe.as_deref()).and_then(|probe| Some((probe.video(track.id)?, probe)));
-    let Some((video, probe)) = video else {
+    let Some(subject) = Subject::of(track, &job, context, probe.as_deref()) else {
         return DvOutcome::Nothing(WhyNothing::NoDolbyVision);
     };
 
-    let subject = Subject {
-        track,
-        job: &job,
-        context,
-        container: &probe.container,
-        video,
-        set: job.transform(track).and_then(Intents::video),
-    };
+    let has_its_own = has_dolby_vision(subject.video);
     match goal.target {
-        DvTarget::Profile81 if !has_dolby_vision(video) => subject.made(goal),
-        _ if !has_dolby_vision(video) => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
+        DvTarget::Profile81 if !has_its_own => subject.made(goal),
+        _ if !has_its_own => DvOutcome::Nothing(WhyNothing::NoDolbyVision),
         DvTarget::Removed => subject.removed(),
         _ if subject.has_a_record_alone() => subject.unmet(Refused::Conversion, Blocker::NoRpus),
         DvTarget::Profile81 => subject.converted_to_81(),
         DvTarget::Keep => subject.kept(),
         target => subject.converted_where_offered(target),
     }
+}
+
+/// The Dolby Vision intent of `track` where a goal has nothing to do, or is
+/// not met. It is the track's own RPUs with the other edits the track has. A
+/// track set to lose its P8.1 alone is put back to it. `None` without such
+/// an edit, and where the job refuses it
+pub fn left_with(track: TrackRef, spec: &RemuxSpec, context: &PlanContext) -> Option<DolbyVision> {
+    let job = written_anew(spec);
+    let probe = probe_as_the_job_reads(&job, context, track, job.transform(track));
+    let subject = Subject::of(track, &job, context, probe.as_deref())?;
+    let own = subject.own_rpus(DvTarget::Keep);
+
+    (own.has_edit() && subject.blocker(&own).is_none()).then_some(own)
 }
 
 /// `spec` with a new file in place of an edit in place
@@ -108,7 +113,27 @@ struct Subject<'a> {
     set: Option<&'a VideoIntents>,
 }
 
-impl Subject<'_> {
+impl<'a> Subject<'a> {
+    /// `track` of `job`, whose file is read as `probe`. `None` when it is no
+    /// video track
+    fn of(
+        track: TrackRef,
+        job: &'a RemuxSpec,
+        context: &'a PlanContext,
+        probe: Option<&'a MediaInfo>,
+    ) -> Option<Subject<'a>> {
+        let probe = probe?;
+
+        Some(Subject {
+            track,
+            job,
+            context,
+            container: &probe.container,
+            video: probe.video(track.id)?,
+            set: job.transform(track).and_then(Intents::video),
+        })
+    }
+
     /// P8.1 made for the track, which has no Dolby Vision, where `goal` asks
     /// for it. What keeps it from being made is said with the track's format
     fn made(&self, goal: &DvGoal) -> DvOutcome {
