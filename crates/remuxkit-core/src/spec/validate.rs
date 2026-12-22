@@ -792,8 +792,8 @@ impl RemuxSpec {
         let context = &*ops::as_the_mux_feeds(self, context);
         let PlanContext {
             sources: probes,
-            files,
             chapter_files,
+            ..
         } = context;
         let mut errors = Vec::new();
 
@@ -847,19 +847,7 @@ impl RemuxSpec {
             }
         }
 
-        // the tracks of the files. A derived track is found by the track
-        // it is derived from
-        let known: HashMap<TrackRef, (TrackKind, &TrackCommon)> = probes
-            .iter()
-            .enumerate()
-            .flat_map(|(source, probe)| {
-                probe.selectable().map(move |(kind, common)| {
-                    let id = u64::from(common.index);
-                    (TrackRef::new(source, id), (kind, common))
-                })
-            })
-            .collect();
-
+        let known = known_tracks(probes);
         let mut seen = std::collections::HashSet::new();
         for t in &self.tracks {
             let track = t.track_ref();
@@ -1156,6 +1144,25 @@ impl RemuxSpec {
         }
 
         errors.extend(mixed_gpu_encoders(self));
+        self.check_transforms(context, &mut errors);
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Adds what is refused of the transforms to `errors`, which holds what
+    /// is refused of the rest of the job. `context` is as the mux feeds it
+    /// (`as_the_mux_feeds`)
+    fn check_transforms(&self, context: &PlanContext, errors: &mut Vec<SpecError>) {
+        let PlanContext {
+            sources: probes,
+            files,
+            ..
+        } = context;
+        let known = known_tracks(probes);
 
         // what the mux feeds, and whether the refusals of a new file tell of
         // the encodes it does not run, are the same for every track
@@ -1515,12 +1522,6 @@ impl RemuxSpec {
                 errors.push(SpecError::EncodedFrames { track });
             }
         }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
     }
 
     /// Whether an edit in place can realize this spec against this source:
@@ -1537,6 +1538,21 @@ impl RemuxSpec {
             .chain(self.hdr_metadata_files())
             .chain(self.attached_files().map(|(path, _)| path))
     }
+}
+
+/// The tracks of the files. A derived track is found by the track it is
+/// derived from
+fn known_tracks(probes: &[MediaInfo]) -> HashMap<TrackRef, (TrackKind, &TrackCommon)> {
+    probes
+        .iter()
+        .enumerate()
+        .flat_map(|(source, probe)| {
+            probe.selectable().map(move |(kind, common)| {
+                let id = u64::from(common.index);
+                (TrackRef::new(source, id), (kind, common))
+            })
+        })
+        .collect()
 }
 
 /// `become P8.1, only keep its profile or be removed`. The targets take the
