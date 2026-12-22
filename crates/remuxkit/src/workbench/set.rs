@@ -132,6 +132,11 @@ fn own_language(track: &TrackCommon) -> Option<&str> {
     track.language_ietf.as_deref().or(tag)
 }
 
+/// Gives the output of `spec` this title. Empty is none
+pub fn set_title(spec: &mut RemuxSpec, sources: &[MediaInfo], title: String) {
+    spec.title = edited_text(title, sources[0].container.title.as_deref());
+}
+
 /// Same text is no edit, nothing is a clear, anything else is set
 pub(super) fn edited_text(new: String, source: Option<&str>) -> Edit<String> {
     if new == source.unwrap_or("") {

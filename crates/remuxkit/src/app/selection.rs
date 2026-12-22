@@ -81,6 +81,7 @@ impl App {
         let types = matches!(
             message,
             bulk::Message::NameTyped(..)
+                | bulk::Message::TitleTyped(_)
                 | bulk::Message::NameDone
                 | bulk::Message::LanguageTyped(_)
         );
@@ -111,8 +112,8 @@ impl App {
         task
     }
 
-    /// Ends the typing of a name in a row (`bulk::State::end_name`). The
-    /// name is an edit of its own
+    /// Ends the typing of a name in a row, or of the title
+    /// (`bulk::State::end_name`). It is an edit of its own
     pub(super) fn end_name(&mut self, entered: bool) {
         let selected = self.bulk.files(&self.files);
         let before = Before::of(&self.files, &selected, false);
@@ -142,6 +143,10 @@ impl App {
             }
             bulk::Message::NameTyped(row, name) => {
                 self.bulk.type_name(row, name);
+                Task::none()
+            }
+            bulk::Message::TitleTyped(title) => {
+                self.bulk.type_title(title);
                 Task::none()
             }
             bulk::Message::NameDone => {
@@ -344,7 +349,7 @@ impl App {
         if self.bulk.waits() {
             return Task::none();
         }
-        // the name that was typed is in the files only now
+        // what was typed is in the files only now
         self.bulk.settle_in_place(&mut self.files);
         self.bulk.undo.clear();
         for file in bulk::changing(&self.selected_files(), &self.files) {

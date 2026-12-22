@@ -33,6 +33,7 @@ mod tracks;
 mod update;
 
 use header::header;
+pub use header::{name_as_title, shown_title};
 pub use keys::{
     CursorRow, TableKey, add_for_cursor, details_for_cursor, move_cursor, only_moves_cursor,
     pressed_row, table_key,

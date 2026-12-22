@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 
 use remuxkit_core::plan::PlanContext;
+use remuxkit_core::spec::Edit;
 
 use crate::files::{Container, Edits, FileEntry, FileId, Files, Probe, Session};
+use crate::workbench::name_as_title;
+use crate::workbench::set::set_title;
 
 /// What an edit sets in every file it reaches
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,12 @@ pub enum FileEdit {
     Container(Container),
     /// Whether the files are edited in place once each of them can be
     InPlace(bool),
+    /// The title of every file. Empty for none
+    Title(String),
+    /// Each file's own name as its title
+    TitleFromFileName,
+    /// Each file has the title that it came with
+    OwnTitle,
 }
 
 impl FileEdit {
@@ -50,11 +59,20 @@ impl FileEdit {
                     edits.set_in_place(false);
                 }
             }
+            FileEdit::Title(title) => {
+                set_title(&mut edits.spec, &context.sources, title.clone());
+            }
+            FileEdit::TitleFromFileName => {
+                if let Some(name) = name_as_title(&edits.spec.input) {
+                    set_title(&mut edits.spec, &context.sources, name);
+                }
+            }
+            FileEdit::OwnTitle => edits.spec.title = Edit::Keep,
         }
     }
 
     /// Whether the edit would change anything in the file of `session`
-    fn changes(&self, session: &Session) -> bool {
+    pub fn changes(&self, session: &Session) -> bool {
         let mut edits = session.edits().clone();
         self.make(session.context(), &mut edits);
 

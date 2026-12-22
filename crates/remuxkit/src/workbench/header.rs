@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, text_input};
 use iced::{Center, Fill, FillPortion, Right};
@@ -23,6 +25,22 @@ const TITLE: Id = Id::new("header.title");
 const TITLE_RESET: Id = Id::new("header.title_reset");
 const USE_FILE_NAME: Id = Id::new("header.use_file_name");
 
+/// The title of the output of `spec`, whose input is read as `info`. Empty
+/// for none
+pub fn shown_title<'a>(info: &'a MediaInfo, spec: &'a RemuxSpec) -> &'a str {
+    match &spec.title {
+        Edit::Set(title) => title,
+        Edit::Clear => "",
+        Edit::Keep => info.container.title.as_deref().unwrap_or(""),
+    }
+}
+
+/// The name of the file at `path` as its title
+pub fn name_as_title(path: &Path) -> Option<String> {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+}
+
 /// The container title with the source path beside it, then one line of
 /// colour-coded facts. `locked` while a job runs
 pub(super) fn header<'a>(
@@ -33,11 +51,7 @@ pub(super) fn header<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let source = info.container.title.as_deref();
-    let title = match &spec.title {
-        Edit::Set(title) => title.as_str(),
-        Edit::Clear => "",
-        Edit::Keep => source.unwrap_or(""),
-    };
+    let title = shown_title(info, spec);
     let empty = title.is_empty();
     // an empty box is what says "untitled"
     let title = text_input("untitled", title)
@@ -74,10 +88,7 @@ pub(super) fn header<'a>(
         }
 
         if empty {
-            let stem = file
-                .path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned());
+            let stem = name_as_title(&file.path);
             let has_stem = stem.is_some();
             let use_file_name = widgets::small_button("Use file name")
                 .on_press_maybe(stem.map(Message::Title))

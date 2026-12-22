@@ -17,6 +17,7 @@ mod summary;
 mod table;
 #[cfg(test)]
 mod testing;
+mod title;
 mod undo;
 mod video;
 
@@ -31,7 +32,7 @@ use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, DecodeOnFacts};
-use fields::Fields;
+use fields::{Fields, Typed};
 use in_place::InPlace;
 use languages::Filter;
 use order::Waiting;
@@ -67,7 +68,9 @@ pub enum Message {
     Unfold((FileId, TrackRef), bool),
     /// The name of a row was typed as this
     NameTyped(RowKey, String),
-    /// Enter in the field of a name
+    /// The title of every file was typed as this
+    TitleTyped(String),
+    /// Enter in the field of a name, or of the title
     NameDone,
     /// Typed in a language box, to search it
     LanguageTyped(String),
@@ -151,6 +154,7 @@ impl Message {
             | Message::Languages(_)
             | Message::ToggleLanguage(_)
             | Message::NameTyped(..)
+            | Message::TitleTyped(_)
             | Message::LanguageTyped(_)
             | Message::LanguageClosed
             | Message::Undo
@@ -314,7 +318,12 @@ impl State {
     /// given up, as by any other edit
     pub fn type_name(&mut self, row: RowKey, name: String) {
         self.waiting = None;
-        self.fields.type_name(row, name);
+        self.fields.type_text(Typed::Name(row), name);
+    }
+
+    /// Notes `title` as the one being typed for every file
+    pub fn type_title(&mut self, title: String) {
+        self.fields.type_text(Typed::Title, title);
     }
 
     /// How the selected files stand with being edited in place
@@ -334,28 +343,37 @@ impl State {
         (self.waiting.as_ref()).is_some_and(|waiting| matches!(waiting.edit, RowEdit::Name(_)))
     }
 
-    /// Whether a name is being typed in `field`
+    /// Whether a name or the title is being typed in `field`
     pub fn types_in(&self, field: &Id) -> bool {
         self.fields.types_in(field)
     }
 
-    /// Ends the typing of a name without an edit
+    /// Ends the typing of a name or of the title without an edit
     pub fn drop_name(&mut self) {
-        self.fields.take_name();
+        self.fields.take_typed();
     }
 
-    /// Ends the typing of a name and names the tracks of its row.
-    /// `entered` says that Enter ended it. Tracks with different names lose
-    /// them only by Enter, since an emptied field may just have been left
+    /// Ends the typing of a name or of the title, and gives it to the tracks
+    /// of its row or to the files. `entered` says that Enter ended it. Names
+    /// or titles that differ are cleared only by Enter, since an emptied
+    /// field may just have been left
     pub fn end_name(&mut self, files: &mut Files, entered: bool) {
-        let Some((row, name)) = self.fields.take_name() else {
+        let Some((of, text)) = self.fields.take_typed() else {
             return;
         };
-        if name.is_empty() && !entered && edits::names_differ(files, &self.files(files), &row) {
+        let selected = self.files(files);
+        let differ = || match &of {
+            Typed::Name(row) => edits::names_differ(files, &selected, row),
+            Typed::Title => title::titles_differ(files, &selected),
+        };
+        if text.is_empty() && !entered && differ() {
             return;
         }
 
-        self.edit_row(files, row, RowEdit::Name(name));
+        match of {
+            Typed::Name(row) => self.edit_row(files, row, RowEdit::Name(text)),
+            Typed::Title => edit_files(files, &selected, &FileEdit::Title(text)),
+        }
     }
 
     /// Makes `edit` on the row `row` of the selected files. An edit that
@@ -527,6 +545,23 @@ mod tests {
         state.end_name(&mut files, false);
         assert_eq!(names(&files), [Some("Main".into()), Some("Main".into())]);
         assert!(!state.types_in(&fields::name_field(&row)));
+    }
+
+    #[test]
+    fn a_name_and_the_title_are_typed_one_at_a_time() {
+        let (mut files, mut state, row) = named(["One", "Two"]);
+        state.type_title("Show".to_owned());
+        assert!(state.types_in(&fields::TITLE));
+        assert!(!state.types_in(&fields::name_field(&row)));
+
+        // Escape gives it up
+        state.drop_name();
+        assert!(!state.types_in(&fields::TITLE));
+        state.end_name(&mut files, true);
+        assert!(files.iter().all(|file| match &file.probe {
+            Probe::Ready(session) => session.plan().changes.is_empty(),
+            _ => false,
+        }));
     }
 
     #[test]

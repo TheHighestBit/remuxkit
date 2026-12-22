@@ -556,3 +556,112 @@ fn a_conversion_is_never_left_out_to_edit_in_place() {
     assert_eq!(in_place(&app, &ids), [false; 2]);
     assert_eq!(held_by(&app), ids);
 }
+
+/// The titles of the outputs of `ids`
+fn titles(app: &App, ids: &[FileId]) -> Vec<String> {
+    let title = |id: &FileId| {
+        let session = session(app, *id);
+        let input = &session.context().sources[0];
+        workbench::shown_title(input, &session.edits().spec).to_owned()
+    };
+
+    ids.iter().map(title).collect()
+}
+
+/// Three files. The first came without a title, and the others have these
+fn titled(second: &str, third: &str) -> (App, Vec<FileId>) {
+    let (mut app, ids) = files(3);
+    for (at, title) in [(1, second), (2, third)] {
+        let mut probe = numbered_matroska_info(vec![video(0), audio(1)]);
+        probe.container.title = Some(title.to_owned());
+        reread(&mut app, ids[at], &format!("m/{at}.mkv"), probe);
+    }
+
+    (app, ids)
+}
+
+fn type_title(app: &mut App, title: &str) {
+    send(app, bulk::Message::TitleTyped(title.to_owned()));
+}
+
+#[test]
+fn a_title_is_given_to_every_file_once_its_typing_ends() {
+    let (mut app, ids) = titled("One", "Two");
+    hold(&mut app, ids[2]);
+    type_title(&mut app, "Sh");
+    type_title(&mut app, "Show");
+    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+    assert_eq!(will_change(&app), []);
+
+    send(&mut app, bulk::Message::NameDone);
+    assert_eq!(titles(&app, &ids), ["Show", "Show", "Two"]);
+    type_title(&mut app, "Show");
+    send(&mut app, bulk::Message::NameDone);
+    undo(&mut app);
+    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+}
+
+#[test]
+fn a_file_that_has_the_title_already_does_not_change() {
+    let (mut app, ids) = titled("Show", "Two");
+    type_title(&mut app, "Show");
+    send(&mut app, bulk::Message::NameDone);
+    assert_eq!(will_change(&app), [ids[0], ids[2]]);
+}
+
+#[test]
+fn a_title_that_was_typed_is_there_before_what_is_pressed_next() {
+    let (mut app, ids) = titled("One", "Two");
+    type_title(&mut app, "Show");
+    edit(&mut app, FileEdit::Overwrite(true));
+    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+    // each is an edit of its own
+    undo(&mut app);
+    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+    undo(&mut app);
+    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+
+    type_title(&mut app, "Show");
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue, ids);
+    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+
+    // another file is opened, or other files are selected
+    let (mut app, ids) = titled("One", "Two");
+    type_title(&mut app, "Show");
+    send(&mut app, bulk::Message::Open(ids[1]));
+    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+    let (mut app, ids) = titled("One", "Two");
+    type_title(&mut app, "Show");
+    add_to_selection(&mut app, ids[2]);
+    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+}
+
+#[test]
+fn an_emptied_title_clears_titles_that_differ_only_by_enter() {
+    let (mut app, ids) = titled("One", "Two");
+    type_title(&mut app, "");
+    edit(&mut app, FileEdit::Overwrite(true));
+    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+    type_title(&mut app, "");
+    send(&mut app, bulk::Message::NameDone);
+    assert_eq!(titles(&app, &ids), ["", "", ""]);
+}
+
+#[test]
+fn every_file_takes_its_own_name_as_its_title_or_none_or_its_own() {
+    let (mut app, ids) = titled("One", "2");
+    hold(&mut app, ids[1]);
+    edit(&mut app, FileEdit::TitleFromFileName);
+    assert_eq!(titles(&app, &ids), ["0", "One", "2"]);
+    assert_eq!(will_change(&app), ids[..1], "the third is named so already");
+    undo(&mut app);
+    assert_eq!(titles(&app, &ids), ["", "One", "2"]);
+
+    edit(&mut app, FileEdit::Title(String::new()));
+    assert_eq!(titles(&app, &ids), ["", "One", ""]);
+    assert_eq!(will_change(&app), ids[2..]);
+    edit(&mut app, FileEdit::OwnTitle);
+    assert_eq!(titles(&app, &ids), ["", "One", "2"]);
+    assert_eq!(will_change(&app), []);
+}

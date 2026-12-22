@@ -8,7 +8,7 @@ use super::goal::{made_dolby_vision, video_heading};
 use super::order;
 use super::pane::Pane;
 use super::rows::{Common, TableRow, table_rows};
-use super::{Message, State, languages, opened};
+use super::{Message, State, languages, opened, title};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
@@ -116,11 +116,13 @@ pub fn view<'a>(
             let opener = languages::opener(kind, filter.is_some(), several, focus);
             let buttons = std::iter::once(opener).chain(buttons);
             let filter = filter.map(|filter| languages::view(filter, &read_sessions, focus));
-            let heading = column![section_heading(kind, name, buttons), heading].extend(filter);
+            let ink = theme::text::section(Section::Tracks(Some(kind)));
+            let heading = column![section_heading(name, ink, buttons), heading].extend(filter);
             column![heading].extend(of_kind(kind)).into()
         });
+        let title = title::view(&read_sessions, &state.fields, focus);
 
-        scrollable(column(video).extend(others).spacing(18))
+        scrollable(column(video).extend(others).extend(title).spacing(18))
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))
@@ -153,15 +155,16 @@ const GEAR: f32 = theme::CONTROL_HEIGHT;
 const ACTION: f32 = 14.0;
 const GAP: f32 = 10.0;
 
-fn section_heading<'a>(
-    kind: TrackKind,
+/// The heading of a section, with its name in `ink`
+pub fn section_heading<'a>(
     name: &'static str,
+    ink: impl Fn(&Theme) -> text::Style + 'a,
     buttons: impl IntoIterator<Item = Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let title = text(name)
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
-        .style(theme::text::section(Section::Tracks(Some(kind))));
+        .style(ink);
 
     let line = row![title.width(Fill)]
         .extend(buttons)
@@ -385,7 +388,7 @@ fn track_row<'a>(
 }
 
 /// Around a row. Its right side keeps the scroller off the row's cells
-const ROW_PADDING: Padding = Padding {
+pub const ROW_PADDING: Padding = Padding {
     top: 7.0,
     right: 14.0,
     bottom: 7.0,

@@ -24,7 +24,7 @@ use remuxkit_core::spec::{
 use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
 use super::processing::{self, AudioEdit, LineField, Pane, Scope, VideoEdit};
-use super::set::{Tracks, edited_text};
+use super::set::{Tracks, set_title};
 use super::{EncodeStart, Message, RowField, State, scroll};
 use crate::files::{Edits, KeptSettings, LastSet, LineSubject, TypedLine, note_last_set};
 use crate::widgets::reveal;
@@ -890,7 +890,7 @@ fn apply(
         }
         Message::ExtractRpu(track) => extract_metadata(spec, ExtractRef::Rpu(track)),
         Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
-        Message::Title(title) => spec.title = edited_text(title, sources[0].container.title.as_deref()),
+        Message::Title(title) => set_title(spec, sources, title),
         Message::EditName(track) => {
             end_typing(state, spec, sources);
             let field = RowField::TrackName(track);
@@ -1795,6 +1795,7 @@ mod tests {
 
     use super::*;
     use crate::workbench::processing::{AudioEdit, Shared, SyncField, VideoEdit};
+    use crate::workbench::set::edited_text;
     use crate::workbench::{file_tags, languages};
 
     /// The format ffprobe names an MP4 file by

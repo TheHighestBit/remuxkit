@@ -1,11 +1,34 @@
-//! What is typed in the open rows, until the typing ends
+//! What is typed in the open rows and as the title, until the typing ends
 
 use iced::widget::{Id, combo_box};
 use remuxkit_core::bulk::RowKey;
 
 use crate::workbench::languages::{Entry, entries, ranked};
 
-/// The fields of the open rows. The user types in one of them at a time
+/// The field of the title of every file
+pub const TITLE: Id = Id::new("bulk.title");
+
+/// What a text is typed for
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    /// The name of the tracks on this row
+    Name(RowKey),
+    /// The title of every file
+    Title,
+}
+
+impl Typed {
+    /// The field that it is typed in
+    fn field(&self) -> Id {
+        match self {
+            Typed::Name(row) => name_field(row),
+            Typed::Title => TITLE,
+        }
+    }
+}
+
+/// The fields of the open rows and of the title. The user types in one of
+/// them at a time
 #[derive(Debug)]
 pub struct Fields {
     /// The tags that the selected files use. The picker offers them beside
@@ -13,9 +36,9 @@ pub struct Fields {
     tags: Vec<String>,
     /// The search of the language boxes. Only one of them can be open
     pub languages: combo_box::State<Entry>,
-    /// The name being typed, and its row. Every file is planned again once
-    /// the typing ends, and not at each key
-    name: Option<(RowKey, String)>,
+    /// The text being typed. Every file is planned again once the typing
+    /// ends, and not at each key
+    typed: Option<(Typed, String)>,
 }
 
 impl Default for Fields {
@@ -23,7 +46,7 @@ impl Default for Fields {
         Fields {
             tags: Vec::new(),
             languages: combo_box::State::new(entries(&[])),
-            name: None,
+            typed: None,
         }
     }
 }
@@ -47,26 +70,33 @@ impl Fields {
         self.languages = combo_box::State::with_selection(entries, Some(&typed));
     }
 
-    pub fn type_name(&mut self, row: RowKey, name: String) {
-        self.name = Some((row, name));
+    pub fn type_text(&mut self, of: Typed, text: String) {
+        self.typed = Some((of, text));
     }
 
-    pub fn take_name(&mut self) -> Option<(RowKey, String)> {
-        self.name.take()
+    pub fn take_typed(&mut self) -> Option<(Typed, String)> {
+        self.typed.take()
     }
 
     /// What is typed as the name of `row`
     pub fn name_of(&self, row: &RowKey) -> Option<&str> {
-        let typed = self.name.as_ref().filter(|(of, _)| of == row);
-
-        typed.map(|(_, name)| name.as_str())
+        match &self.typed {
+            Some((Typed::Name(of), name)) if of == row => Some(name),
+            _ => None,
+        }
     }
 
-    /// Whether `field` is the one a name is being typed in
-    pub fn types_in(&self, field: &Id) -> bool {
-        let typed = self.name.as_ref();
+    /// What is typed as the title
+    pub fn title(&self) -> Option<&str> {
+        match &self.typed {
+            Some((Typed::Title, title)) => Some(title),
+            _ => None,
+        }
+    }
 
-        typed.is_some_and(|(row, _)| name_field(row) == *field)
+    /// Whether `field` is the one that is being typed in
+    pub fn types_in(&self, field: &Id) -> bool {
+        (self.typed.as_ref()).is_some_and(|(of, _)| of.field() == *field)
     }
 }
 
