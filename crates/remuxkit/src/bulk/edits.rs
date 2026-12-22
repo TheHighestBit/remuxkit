@@ -1,15 +1,17 @@
 //! The edits of the table's rows, and the questions they leave in the files
 //! that they do not fit
 
+use std::mem;
+
 use remuxkit_core::bulk::{BulkFile, Loss, RowKey, losses, rows};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{TrackFlag, TrackRef};
+use remuxkit_core::spec::{AudioEncode, Intents, TrackFlag, TrackRef};
 
 use super::rows::Common;
 use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::set::Tracks;
-use crate::workbench::{self, shown_track};
+use crate::workbench::{self, AudioEdit, shown_track};
 
 /// What an edit of a row sets on its track in every file
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,41 @@ pub enum RowEdit {
     Language(String),
     /// Empty for no name
     Name(String),
+    /// What the controls of an audio encode were set to, one after another
+    Audio(Vec<AudioEdit>),
+    /// An encoded copy of the track beside it, a new one with this done to
+    /// it
+    Copy(Vec<AudioEdit>),
+}
+
+/// `earlier` and then `set`, without the edits that a later one replaces
+fn both(earlier: &[AudioEdit], set: &[AudioEdit]) -> Vec<AudioEdit> {
+    let mut all = earlier.to_vec();
+    for edit in set {
+        match edit {
+            AudioEdit::Encode(_) => all.clear(),
+            _ => all.retain(|of| mem::discriminant(of) != mem::discriminant(edit)),
+        }
+        all.push(*edit);
+    }
+
+    all
+}
+
+/// What `encode` is, as the edits that make it
+fn edits_of(encode: Option<AudioEncode>) -> Vec<AudioEdit> {
+    let Some(encode) = encode else {
+        return vec![AudioEdit::Encode(false)];
+    };
+    let set = [
+        AudioEdit::Encode(true),
+        AudioEdit::Codec(encode.codec),
+        AudioEdit::Downmix(encode.downmix),
+    ];
+
+    (set.into_iter())
+        .chain(encode.bitrate_kbps.map(AudioEdit::Bitrate))
+        .collect()
 }
 
 impl RowEdit {
@@ -33,24 +70,63 @@ impl RowEdit {
             RowEdit::Flag(flag, set) => tracks.set_flag(track, *flag, *set),
             RowEdit::Language(tag) => tracks.set_language(track, tag.clone()),
             RowEdit::Name(name) => tracks.set_name(track, name.clone()),
+            RowEdit::Audio(set) => {
+                (set.iter()).for_each(|set| workbench::edit_audio(edits, context, track, *set));
+            }
+            RowEdit::Copy(set) => workbench::add_copy(edits, context, track, set),
         }
     }
 
     /// What `track` has now of what the edit sets
     fn now(&self, tracks: &Tracks<'_>, track: TrackRef) -> Option<RowEdit> {
+        let encode = |track| {
+            let intents = tracks.spec.transform(track);
+            intents.and_then(Intents::audio_encode)
+        };
+
         Some(match self {
             RowEdit::Keep(_) => RowEdit::Keep(tracks.is_kept(track)),
             RowEdit::Flag(flag, _) => RowEdit::Flag(*flag, tracks.has_flag(track, *flag)?),
             RowEdit::Language(_) => RowEdit::Language(tracks.language(track)?),
             RowEdit::Name(_) => RowEdit::Name(tracks.name(track)?),
+            RowEdit::Audio(_) => RowEdit::Audio(edits_of(encode(track))),
+            RowEdit::Copy(_) => {
+                let copies = tracks.order.iter();
+                let copies = copies.filter(|of| of.is_derived() && of.base() == track);
+                RowEdit::Copy(copies.flat_map(|copy| edits_of(encode(*copy))).collect())
+            }
         })
+    }
+
+    /// The edit of a track where `earlier` waits, an edit of the same thing.
+    /// The controls of an encode are set one by one, so it takes in what the
+    /// others were set to
+    fn after(&self, earlier: &RowEdit) -> RowEdit {
+        let (RowEdit::Audio(earlier), RowEdit::Audio(set)) = (earlier, self) else {
+            return self.clone();
+        };
+
+        RowEdit::Audio(both(earlier, set))
+    }
+
+    /// Whether `tracks` have what the edit sets
+    fn is_made(&self, edits: &Edits, context: &PlanContext, of: &[TrackRef]) -> bool {
+        let mut after = edits.clone();
+        let now = |edits: &mut Edits| -> Vec<Option<RowEdit>> {
+            let tracks = Tracks::of(edits, context);
+            of.iter().map(|track| self.now(&tracks, *track)).collect()
+        };
+        let before = now(&mut after);
+        (of.iter()).for_each(|track| self.make(&mut after, context, *track));
+
+        before == now(&mut after)
     }
 
     /// Whether `other` sets the same thing of a track, to whatever value
     fn sets_the_same(&self, other: &RowEdit) -> bool {
         match (self, other) {
             (RowEdit::Flag(flag, _), RowEdit::Flag(other, _)) => flag == other,
-            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+            _ => mem::discriminant(self) == mem::discriminant(other),
         }
     }
 }
@@ -198,23 +274,26 @@ pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdi
         };
         session.edit(|context, edits| {
             // a later edit of the same thing takes the place of a question
-            edits.questions.retain(|question| {
-                !question.edit.sets_the_same(edit)
-                    || !question.tracks.iter().any(|track| refs.contains(track))
-            });
+            let replaced = |question: &mut Question| {
+                question.edit.sets_the_same(edit)
+                    && question.tracks.iter().any(|track| refs.contains(track))
+            };
+            let replaced: Vec<Question> = edits.questions.extract_if(.., replaced).collect();
             if at_once {
                 (refs.iter()).for_each(|track| edit.make(edits, context, *track));
                 return;
             }
 
-            let tracks = Tracks::of(edits, context);
-            let was: Vec<_> = refs.iter().map(|track| edit.now(&tracks, *track)).collect();
-            if was.iter().all(|now| now.as_ref() == Some(edit)) {
+            let edit =
+                (replaced.first()).map_or(edit.clone(), |question| edit.after(&question.edit));
+            if edit.is_made(edits, context, refs) {
                 return;
             }
+            let tracks = Tracks::of(edits, context);
+            let was = refs.iter().map(|track| edit.now(&tracks, *track)).collect();
             edits.questions.push(Question {
                 about: reach.about.clone(),
-                edit: edit.clone(),
+                edit,
                 tracks: refs.clone(),
                 why,
                 was,
@@ -223,6 +302,56 @@ pub fn make(files: &mut Files, selected: &[FileId], reach: &Reach, edit: &RowEdi
     }
 
     settle(files, selected);
+}
+
+/// Has the copies of the row `key` that wait for an answer follow its edits.
+/// `set` is done to them too, and `None` takes them away
+pub fn follow_copies(
+    files: &mut Files,
+    selected: &[FileId],
+    key: &RowKey,
+    set: Option<&[AudioEdit]>,
+) {
+    let Some(copy) = key.copy else {
+        return;
+    };
+    let source = key.without_copy().without_place().to_string();
+    for &file in selected {
+        let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
+            continue;
+        };
+        let waits = |question: &Question| match &question.edit {
+            RowEdit::Copy(set) => (question.about == source).then(|| set.clone()),
+            _ => None,
+        };
+        if !session
+            .edits()
+            .questions
+            .iter()
+            .any(|of| waits(of).is_some())
+        {
+            continue;
+        }
+
+        session.edit(|context, edits| {
+            edits.questions = mem::take(&mut edits.questions)
+                .into_iter()
+                .filter_map(|mut question| {
+                    let made = waits(&question);
+                    let format = made.as_ref().and_then(|made| {
+                        workbench::copy_format(context, *question.tracks.first()?, made)
+                    });
+                    let of_row =
+                        format.is_some_and(|of| (Some(of.0), of.1) == (copy.codec, copy.channels));
+                    if let Some(made) = made.filter(|_| of_row) {
+                        question.edit = RowEdit::Copy(both(&made, set?));
+                    }
+
+                    Some(question)
+                })
+                .collect();
+        });
+    }
 }
 
 /// Takes the tracks on the row `key` out of the files they were added to. A
@@ -238,6 +367,7 @@ pub fn remove(files: &mut Files, selected: &[FileId], key: &RowKey) {
         }
     }
 
+    follow_copies(files, selected, key, None);
     settle(files, selected);
 }
 
@@ -390,7 +520,7 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
         return;
     }
 
-    let mut questions = std::mem::take(&mut edits.questions);
+    let mut questions = mem::take(&mut edits.questions);
     let tracks = Tracks::of(edits, context);
     questions.retain(|question| {
         let now = question

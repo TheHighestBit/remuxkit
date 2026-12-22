@@ -145,7 +145,7 @@ impl RowKey {
     }
 
     /// The key of the track a copy is made from
-    pub(super) fn without_copy(&self) -> RowKey {
+    pub fn without_copy(&self) -> RowKey {
         RowKey {
             copy: None,
             ..self.clone()

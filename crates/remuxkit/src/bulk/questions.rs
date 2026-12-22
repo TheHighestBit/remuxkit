@@ -3,7 +3,8 @@
 use iced::Fill;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, row, text};
-use remuxkit_core::spec::TrackFlag;
+use remuxkit_core::probe::display::channels_label;
+use remuxkit_core::spec::{TrackFlag, kbps_label};
 
 use super::Message;
 use super::edits::{Question, RowEdit, Why};
@@ -12,6 +13,7 @@ use crate::focus::{Area, Focus};
 use crate::jobs::dim_line;
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, small_button, strip, strip_text, strip_with};
+use crate::workbench::AudioEdit;
 
 /// The questions that edits of many files left in `file`, while it is open
 /// alone, each with its two answers
@@ -213,6 +215,11 @@ impl RowEdit {
             RowEdit::Language(tag) => format!("Set to {tag}"),
             RowEdit::Name(name) if name.is_empty() => "Take the name off".to_owned(),
             RowEdit::Name(name) => format!("Name it {name}"),
+            RowEdit::Audio(set) => match encoded(set) {
+                Some(to) => format!("Encode{to}"),
+                None => "Stop the encode".to_owned(),
+            },
+            RowEdit::Copy(_) => "Add a copy".to_owned(),
         }
     }
 
@@ -226,8 +233,39 @@ impl RowEdit {
             RowEdit::Language(tag) => format!("Set {them} to {tag}"),
             RowEdit::Name(name) if name.is_empty() => format!("Take the name off {them}"),
             RowEdit::Name(name) => format!("Name {them} {name}"),
+            RowEdit::Audio(set) => match encoded(set) {
+                Some(to) => format!("Encode {them}{to}"),
+                None => format!("Do not encode {them}"),
+            },
+            RowEdit::Copy(set) => {
+                let named = set.iter().any(|edit| matches!(edit, AudioEdit::Codec(_)));
+                let start = if named { "" } else { " to AC-3" };
+                let to = encoded(set).unwrap_or_default();
+
+                format!("Encode a copy of {them}{start}{to}")
+            }
         }
     }
+}
+
+/// ` to AC-3 5.1 at 448 kbps`: what `set` sets of an audio encode. `None`
+/// where it is switched off
+fn encoded(set: &[AudioEdit]) -> Option<String> {
+    let mut words = String::new();
+    let to = |words: &str| if words.is_empty() { " to" } else { "" };
+    for edit in set {
+        words = match edit {
+            AudioEdit::Encode(false) => return None,
+            AudioEdit::Encode(true) | AudioEdit::Downmix(None) => words,
+            AudioEdit::Codec(codec) => format!("{words}{} {codec}", to(&words)),
+            AudioEdit::Downmix(Some(mix)) => {
+                format!("{words}{} {}", to(&words), channels_label(mix.channels()))
+            }
+            AudioEdit::Bitrate(kbps) => format!("{words} at {}", kbps_label(*kbps)),
+        };
+    }
+
+    Some(words)
 }
 
 #[cfg(test)]
@@ -253,6 +291,23 @@ mod tests {
             answer(TrackFlag::Forced, true).as_deref(),
             Some("Set forced on both")
         );
+    }
+
+    #[test]
+    fn an_encode_that_waits_names_all_that_was_set() {
+        use remuxkit_core::spec::{AudioCodec, Downmix};
+
+        let done = |set: &[AudioEdit]| RowEdit::Audio(set.to_vec()).done_to("both");
+        let on = AudioEdit::Encode(true);
+        let ac3 = AudioEdit::Codec(AudioCodec::Ac3);
+        assert_eq!(done(&[on]), "Encode both");
+        assert_eq!(
+            done(&[on, ac3, AudioEdit::Bitrate(448)]),
+            "Encode both to AC-3 at 448 kbps"
+        );
+        let stereo = AudioEdit::Downmix(Some(Downmix::Stereo));
+        assert_eq!(done(&[on, ac3, stereo]), "Encode both to AC-3 2.0");
+        assert_eq!(done(&[AudioEdit::Encode(false)]), "Do not encode both");
     }
 
     #[test]

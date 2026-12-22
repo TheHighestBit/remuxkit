@@ -42,19 +42,20 @@ pub use processing::Scope;
 #[cfg(test)]
 pub use processing::Side;
 pub(crate) use processing::encode_on_label;
-use processing::{AudioEdit, Pane, SyncField};
 pub use processing::{
-    BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, PickFacts,
-    VideoEdit, decode_on_picker, peak_hint, processing,
+    AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
+    ManyTrack, PickFacts, VideoEdit, decode_on_picker, peak_hint, processing, processing_of_many,
 };
 pub(crate) use processing::{LineField, ShownLine, line_field, line_view, saved_picker};
+use processing::{Pane, SyncField};
 pub use rows::{TrackRow, flag_pill, language_box};
 use skeleton::skeleton;
 pub use tracks::shown_track;
 use tracks::tracks;
 pub use update::{
-    add, attach, borrow, edit_line, has_edit_behind, import_chapters, match_dolby_vision_to_webm,
-    offers, probed_track, remove_track, reset, reset_all, take_set, update,
+    add, add_copy, attach, borrow, copy_format, copy_like, edit_audio, edit_line, has_edit_behind,
+    import_chapters, match_dolby_vision_to_webm, offers, probed_track, remove_track, reset,
+    reset_all, take_set, update,
 };
 
 /// A field of a row that takes typing

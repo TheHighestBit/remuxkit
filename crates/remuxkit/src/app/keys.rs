@@ -480,6 +480,11 @@ impl App {
             return self.handle(Message::Workbench(workbench::Message::Processing(None)));
         }
 
+        if self.shown == Shown::Selection && self.bulk.has_pane() {
+            let back = bulk::Message::Pane(workbench::Message::Processing(None));
+            return self.handle(Message::Bulk(back));
+        }
+
         if !self.focus.on_table() {
             return self.focus_table(seen_after);
         }

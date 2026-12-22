@@ -12,7 +12,7 @@ use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element, Section, Theme};
-use crate::widgets::{self, Chip, chip, cut_text, lead, mono};
+use crate::widgets::{self, Chip, chip, cut_text, hinted, lead, mono};
 use crate::workbench::{DecodeOnFacts, SIDE, TITLE_PADDING};
 
 /// The files that an edit of the selection reaches: those that were read
@@ -59,7 +59,10 @@ pub fn view<'a>(
                 let open = row.tracks().find(|track| state.open.contains(track));
                 let files = open.map(|_| opened::view(row, &state.fields, wide, focus));
 
-                std::iter::once(track_row(row, open, read.len(), wide, focus))
+                let in_pane = (state.pane.as_ref()).is_some_and(|pane| pane.edits(row.tracks()));
+                let shown = Shown { open, in_pane };
+
+                std::iter::once(track_row(row, shown, read.len(), wide, focus))
                     .chain(strip)
                     .chain(files)
             })
@@ -123,6 +126,7 @@ const FLAGS: f32 = 66.0;
 /// Fits `100 of 100`
 const COUNT: f32 = 84.0;
 const RESULT: f32 = 170.0;
+const GEAR: f32 = theme::CONTROL_HEIGHT;
 /// The `↺` of a row, or its `×`
 const ACTION: f32 = 14.0;
 const GAP: f32 = 10.0;
@@ -154,11 +158,19 @@ fn section_heading<'a>(
 /// How tall the heading of a section is
 pub const HEADING: f32 = 32.0;
 
-/// A row of the table, which `files` files show. `open` is the track that
-/// holds it open
+/// What is open of a row
+#[derive(Clone, Copy)]
+struct Shown {
+    /// The track that holds its files open
+    open: Option<(FileId, TrackRef)>,
+    /// The pane edits it
+    in_pane: bool,
+}
+
+/// A row of the table, which `files` files show
 fn track_row<'a>(
     row: &TableRow<'_>,
-    open: Option<(FileId, TrackRef)>,
+    Shown { open, in_pane }: Shown,
     files: usize,
     wide: bool,
     focus: &Focus,
@@ -280,7 +292,7 @@ fn track_row<'a>(
         let action = widgets::glyph_button(glyph).padding(0).on_press(message);
         let id = Id::from(format!("bulk.back.{key}"));
 
-        widgets::hinted(focus.control(Area::Workbench, id, action), hint)
+        hinted(focus.control(Area::Workbench, id, action), hint)
     });
 
     if wide {
@@ -295,8 +307,20 @@ fn track_row<'a>(
         line = line.push(widgets::tipped(result.into(), tip));
     }
 
+    let gear = (row.kind() == TrackKind::Audio).then(|| {
+        let transformed = row.members.iter().all(|member| member.transformed);
+        let gear = widgets::glyph_square(theme::icon::SETTINGS)
+            .on_press(Message::Processing(row.tracks().collect()))
+            .style(theme::button::gear(in_pane, transformed));
+        let id = Id::from(format!("bulk.gear.{key}"));
+
+        hinted(focus.control(Area::Workbench, id, gear), "Processing")
+    });
+    let gear = gear.unwrap_or_else(|| space().into());
     let action = action.unwrap_or_else(|| space().into());
-    let line = line.push(container(action).center_x(ACTION));
+    let line = line
+        .push(container(gear).center_x(GEAR))
+        .push(container(action).center_x(ACTION));
 
     // a copy is made of its encode alone, and leaves by its ×
     let toggles = row.key.copy.is_none();

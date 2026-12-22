@@ -547,9 +547,9 @@ impl App {
                 workbench::processing(pane, context, edits, checks, picks, &self.focus)
                     .map(Message::Workbench)
             }
-            _ if self.shown == Shown::Selection => {
-                bulk::review(&self.selected_files(), &self.files, &self.focus).map(Message::Bulk)
-            }
+            _ if self.shown == Shown::Selection => bulk::pane(&self.bulk, &self.files, &self.focus)
+                .unwrap_or_else(|| bulk::review(&self.selected_files(), &self.files, &self.focus))
+                .map(Message::Bulk),
             _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };
 

@@ -5,6 +5,7 @@ mod languages;
 mod opened;
 mod order;
 mod outputs;
+mod pane;
 mod questions;
 mod reset;
 mod review;
@@ -29,10 +30,12 @@ use crate::workbench::{self, DecodeOnFacts};
 use fields::Fields;
 use languages::Filter;
 use order::Waiting;
+use pane::Pane;
 use undo::Undo;
 
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, remove, settle};
 pub use order::OrderAnswer;
+pub use pane::view as pane;
 pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};
 pub use review::{changing, view as review};
@@ -58,6 +61,10 @@ pub enum Message {
     LanguageClosed,
     /// Make this edit on the tracks of a row
     Edit(RowKey, RowEdit),
+    /// Open the pane of the row that has these tracks
+    Processing(Vec<(FileId, TrackRef)>),
+    /// From a control of the open pane
+    Pane(workbench::Message),
     /// Choose which languages of this kind of track go, or stop choosing
     Languages(Option<TrackKind>),
     /// Clear the language of this tag, or take it back
@@ -103,6 +110,7 @@ impl Message {
         match self {
             Message::Goal(_)
             | Message::Edit(..)
+            | Message::Pane(_)
             | Message::ResetAll
             | Message::ExcludeLanguages
             | Message::Remove(_)
@@ -115,6 +123,7 @@ impl Message {
             | Message::NameDone => true,
             Message::Open(_)
             | Message::Unfold(..)
+            | Message::Processing(_)
             | Message::Languages(_)
             | Message::ToggleLanguage(_)
             | Message::NameTyped(..)
@@ -145,6 +154,7 @@ pub struct State {
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
     fields: Fields,
+    pane: Option<Pane>,
     /// The languages being chosen from
     filter: Option<Filter>,
     pub undo: Undo,
@@ -186,6 +196,7 @@ impl State {
     pub fn select(&mut self, files: Vec<FileId>) -> Option<FileId> {
         self.waiting = None;
         self.filter = None;
+        self.pane = None;
         if let [] | [_] = files[..] {
             self.selected.clear();
             return files.first().copied();
@@ -202,6 +213,16 @@ impl State {
         if open {
             self.open.push(track);
         }
+    }
+
+    /// Opens the pane of the row that has `tracks`
+    pub fn open_pane(&mut self, tracks: Vec<(FileId, TrackRef)>) {
+        self.pane = Some(Pane::new(tracks));
+    }
+
+    /// Whether a pane stands over the review
+    pub fn has_pane(&self) -> bool {
+        self.pane.is_some()
     }
 
     /// Starts to choose which languages of `kind` go, or stops
@@ -297,8 +318,12 @@ impl State {
 
         if reach.by_order && !reach.tracks.iter().all(|(file, _)| holds(*file)) {
             self.waiting = Some(Waiting { row, edit });
-        } else {
-            edits::make(files, &selected, &reach, &edit);
+            return;
+        }
+
+        edits::make(files, &selected, &reach, &edit);
+        if let RowEdit::Audio(set) = &edit {
+            edits::follow_copies(files, &selected, &row, Some(set));
         }
     }
 

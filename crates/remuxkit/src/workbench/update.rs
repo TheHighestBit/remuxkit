@@ -15,14 +15,14 @@ use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, SourceChapters, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, ChapterPlan, Edit, EncoderSettings, ExtractRef, Extraction, Intents,
-    RemuxSpec, TrackRef, TrackSelection, TrackTransform, VideoEncode, VideoIntents,
-    encode_allows_metadata_changes, same_path, webm_rules_out,
+    AttachmentSelection, AudioCodec, AudioEncode, ChapterPlan, Edit, EncoderSettings, ExtractRef,
+    Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, TrackTransform, VideoEncode,
+    VideoIntents, encode_allows_metadata_changes, same_path, webm_rules_out,
 };
 
 use super::chapters::shown_time;
 use super::keys::{self, CursorRow};
-use super::processing::{self, LineField, Pane, Scope, VideoEdit};
+use super::processing::{self, AudioEdit, LineField, Pane, Scope, VideoEdit};
 use super::set::{Tracks, edited_text};
 use super::{Message, RowField, State, scroll};
 use crate::files::{Edits, KeptSettings, LastSet, LineSubject, TypedLine, note_last_set};
@@ -240,6 +240,139 @@ fn follow_the_encoder_lines(state: &mut State, edits: &mut Edits) {
     if let Some(pane) = state.processing.as_mut() {
         pane.follow_the_line(edits);
     }
+}
+
+/// Does `edit` to the encode of the audio track `track`, as
+/// `Message::AudioEdit` does it in the pane of one file
+pub fn edit_audio(edits: &mut Edits, context: &PlanContext, track: TrackRef, edit: AudioEdit) {
+    let Edits {
+        spec,
+        parked,
+        order,
+        ..
+    } = edits;
+    encode_audio(spec, parked, order, &context.sources, track, edit);
+    keep_unextracted_derived(spec, parked, order, &context.sources);
+}
+
+/// The encode of a new copy of the audio track `track` once `set` is done
+/// to it
+fn copy_encode(sources: &[MediaInfo], track: TrackRef, set: &[AudioEdit]) -> Option<AudioEncode> {
+    let source = sources.get(track.source)?.audio(track.id)?;
+    let start = Some(processing::starting_derived_encode(source));
+    let start = Intents::of(TrackKind::Audio).with_audio_encode(start);
+    let intents = (set.iter()).fold(start, |intents, edit| {
+        processing::audio_edited(Some(&intents), source, *edit)
+    });
+
+    intents.audio_encode()
+}
+
+/// Adds a track derived from the audio track `track`, which `encode` makes
+fn derive(
+    spec: &mut RemuxSpec,
+    order: &mut Vec<TrackRef>,
+    sources: &[MediaInfo],
+    track: TrackRef,
+    encode: AudioEncode,
+) -> Option<TrackRef> {
+    let base = track.base();
+    // the lowest number no row of the track has
+    let number = (1..=u16::MAX).find(|n| !order.contains(&base.nth_derived(*n)))?;
+    let derived = base.nth_derived(number);
+    let selection = TrackSelection::keeping_derived(derived, probed_track(sources, base)?)?;
+
+    // past the source track's row and the rows derived from it with lower
+    // numbers
+    let last = order.iter().rposition(|r| r.base() == base && *r < derived);
+    order.insert(last.map_or(order.len(), |at| at + 1), derived);
+    include(spec, order, selection, sources);
+    let intents = Intents::of(TrackKind::Audio).with_audio_encode(Some(encode));
+    set_intents(spec, derived, intents);
+
+    Some(derived)
+}
+
+/// The codec and the channels of a new copy of the audio track `track` once
+/// `set` is done to it
+pub fn copy_format(
+    context: &PlanContext,
+    track: TrackRef,
+    set: &[AudioEdit],
+) -> Option<(AudioCodec, Option<u32>)> {
+    let encode = copy_encode(&context.sources, track, set)?;
+
+    Some((
+        encode.codec,
+        encode.encoded_channels(channels_of(context, track)),
+    ))
+}
+
+/// The copy of `track` that has the codec and the channels of a new copy
+/// once `set` is done to it
+pub fn copy_like(
+    edits: &Edits,
+    context: &PlanContext,
+    track: TrackRef,
+    set: &[AudioEdit],
+) -> Option<TrackRef> {
+    let format = copy_format(context, track, set)?;
+    let is_like = |copy: &TrackRef| {
+        let encode = edits.spec.transform(*copy).and_then(Intents::audio_encode);
+        encode.is_some_and(|encode| {
+            (
+                encode.codec,
+                encode.encoded_channels(channels_of(context, track)),
+            ) == format
+        })
+    };
+    let copies = edits.order.iter().copied();
+
+    (copies.filter(|of| of.is_derived() && of.base() == track.base())).find(is_like)
+}
+
+fn channels_of(context: &PlanContext, track: TrackRef) -> Option<u32> {
+    context.sources.get(track.source)?.audio(track.id)?.channels
+}
+
+/// Adds a copy of the audio track `track`, encoded as a new copy is once
+/// `set` is done to it. A copy with that codec and those channels takes the
+/// bitrate instead
+pub fn add_copy(edits: &mut Edits, context: &PlanContext, track: TrackRef, set: &[AudioEdit]) {
+    let Some(encode) = copy_encode(&context.sources, track, set) else {
+        return;
+    };
+
+    match copy_like(edits, context, track, set) {
+        Some(copy) => {
+            if let Some(kbps) = encode.bitrate_kbps {
+                edit_audio(edits, context, copy, AudioEdit::Bitrate(kbps));
+            }
+        }
+        None => {
+            let Edits { spec, order, .. } = edits;
+            derive(spec, order, &context.sources, track, encode);
+        }
+    }
+}
+
+fn encode_audio(
+    spec: &mut RemuxSpec,
+    parked: &[TrackSelection],
+    order: &[TrackRef],
+    sources: &[MediaInfo],
+    track: TrackRef,
+    edit: AudioEdit,
+) {
+    let source = sources.get(track.source).and_then(|p| p.audio(track.id));
+    let Some(source) = source.filter(|_| order.contains(&track)) else {
+        return;
+    };
+
+    let intents = processing::audio_edited(spec.transform(track), source, edit);
+    follow_codec(spec, parked, sources, track, |spec| {
+        set_intents(spec, track, intents);
+    });
 }
 
 /// Does what `message` says to `state` and to `edits`
@@ -530,39 +663,14 @@ fn apply(
             }
         }
         Message::AudioEdit(track, edit) => {
-            let source = sources.get(track.source).and_then(|p| p.audio(track.id));
-            let Some(source) = source.filter(|_| order.contains(&track)) else {
-                return Task::none();
-            };
-            let intents = processing::audio_edited(spec.transform(track), source, edit);
-            follow_codec(spec, parked, sources, track, |spec| {
-                set_intents(spec, track, intents);
-            });
+            encode_audio(spec, parked, order, sources, track, edit);
         }
         Message::AddDerived(track) => {
-            let base = track.base();
-            let Some(source @ Track::Audio(audio)) = probed_track(sources, base) else {
-                return Task::none();
-            };
-            // the lowest number no row of the track has
-            let Some(number) = (1..=u16::MAX).find(|n| !order.contains(&base.nth_derived(*n)))
-            else {
-                return Task::none();
-            };
-            let derived = base.nth_derived(number);
-            let Some(selection) = TrackSelection::keeping_derived(derived, source) else {
-                return Task::none();
-            };
-
-            // past the source track's row and the rows derived from it with
-            // lower numbers
-            let last = order.iter().rposition(|r| r.base() == base && *r < derived);
-            order.insert(last.map_or(order.len(), |at| at + 1), derived);
-            include(spec, order, selection, sources);
-            let encode = Some(processing::starting_derived_encode(audio));
-            let intents = Intents::of(TrackKind::Audio).with_audio_encode(encode);
-            set_intents(spec, derived, intents);
-            state.processing = Some(Pane::new(Scope::Track(derived)));
+            let encode = copy_encode(sources, track, &[]);
+            let derived = encode.and_then(|encode| derive(spec, order, sources, track, encode));
+            if let Some(derived) = derived {
+                state.processing = Some(Pane::new(Scope::Track(derived)));
+            }
         }
         Message::Processing(track) => {
             // the open pane's gear opens it again, keeping what is typed

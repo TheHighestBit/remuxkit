@@ -5,7 +5,8 @@ use remuxkit_core::bulk::{
 };
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{TrackFlag, TrackRef};
+use remuxkit_core::probe::display::channels_label;
+use remuxkit_core::spec::{AudioEncode, TrackFlag, TrackRef, kbps_label};
 
 use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
@@ -45,6 +46,8 @@ pub struct Member<'a> {
     pub left_out: bool,
     /// It is not as its file has it
     pub edited: bool,
+    /// Its stream is not written as it is
+    pub transformed: bool,
     /// What becomes of the stream: `→ P8.1`, or `already P8.1`
     pub result: Option<String>,
 }
@@ -106,6 +109,7 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
             track,
             left_out: session.edits().left_out.contains(&track),
             edited: is_edited(session.plan(), session.edits(), track),
+            transformed: session.edits().spec.transform(track).is_some(),
             shown: shown_track(track, session)?,
             result: result(track, session),
         })
@@ -133,6 +137,21 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
     }
 }
 
+/// `→ AC-3 5.1 640 kbps`: what `track` becomes by `encode`
+fn encoded(encode: AudioEncode, track: TrackRef, session: &Session) -> String {
+    let source = session.context().sources.get(track.source);
+    let channels = source.and_then(|source| source.audio(track.id)?.channels);
+    let channels = encode.encoded_channels(channels).map(channels_label);
+    let facts = channels
+        .into_iter()
+        .chain(encode.bitrate_kbps.map(kbps_label));
+
+    std::iter::once(format!("→ {}", encode.codec))
+        .chain(facts)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What becomes of the stream of `track`. Without a change of it, it is what
 /// a goal says of the track. `None` when nothing was asked of it
 fn result(track: TrackRef, session: &Session) -> Option<String> {
@@ -150,6 +169,7 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
             ..
         } => Some(format!("→ {}", profile_and_layer(*to, *to_layer))),
         TransformChange::DolbyVision { to: None, .. } => Some("→ no Dolby Vision".to_owned()),
+        TransformChange::AudioEncode { to, .. } => Some(encoded(*to, track, session)),
         _ => None,
     });
 

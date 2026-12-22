@@ -1,0 +1,386 @@
+//! The pane that edits a row's tracks in every file, in the place of the
+//! review
+
+use iced::widget::text::Wrapping;
+use iced::widget::{column, text};
+use remuxkit_core::bulk::{Row, RowKey, rows};
+use remuxkit_core::spec::TrackRef;
+
+use super::edits::{RowEdit, bulk_files, compared, row_reach};
+use super::{Message, State};
+use crate::files::{FileId, Files, Probe, Session};
+use crate::focus::Focus;
+use crate::jobs::{dim_line, plural};
+use crate::theme::{self, Element};
+use crate::widgets::{Tone, strip};
+use crate::workbench::{self, ManyTrack, copy_like, processing_of_many};
+
+/// The pane that is open. The key of a copy's row changes with its encode,
+/// so the pane holds the tracks that its row had
+#[derive(Debug)]
+pub struct Pane {
+    tracks: Vec<(FileId, TrackRef)>,
+}
+
+impl Pane {
+    pub fn new(tracks: Vec<(FileId, TrackRef)>) -> Pane {
+        Pane { tracks }
+    }
+
+    /// Whether it edits the row that has `tracks`
+    pub fn edits(&self, mut tracks: impl Iterator<Item = (FileId, TrackRef)>) -> bool {
+        tracks.any(|track| self.tracks.contains(&track))
+    }
+
+    /// The row that it edits. `read` are the files that the table compares.
+    /// `None` once a job holds every file that has the row
+    fn row(&self, read: &[(FileId, &Session)]) -> Option<Row> {
+        let rows = rows(&bulk_files(read)).into_iter();
+        let mut rows: Vec<Row> = rows.collect();
+        let at = self.tracks.iter().find_map(|(file, track)| {
+            let holds = |(place, of): &(usize, TrackRef)| read[*place].0 == *file && of == track;
+            rows.iter().position(|row| row.members.iter().any(holds))
+        })?;
+
+        Some(rows.swap_remove(at))
+    }
+}
+
+impl State {
+    /// The key of the row that the open pane edits
+    pub fn row_in_pane(&self, files: &Files) -> Option<RowKey> {
+        let pane = self.pane.as_ref()?;
+        let row = pane.row(&compared(files, &self.files(files)))?;
+
+        Some(row.key)
+    }
+
+    /// Does what a control of the open pane says to its row
+    pub fn edit_in_pane(&mut self, files: &mut Files, message: workbench::Message) {
+        let edit = match message {
+            workbench::Message::Processing(None) => {
+                self.pane = None;
+                return;
+            }
+            workbench::Message::AudioEdit(_, edit) => RowEdit::Audio(vec![edit]),
+            workbench::Message::AddDerived(_) => {
+                self.copy_in_pane(files);
+                return;
+            }
+            _ => return,
+        };
+        if let Some(row) = self.row_in_pane(files) {
+            self.edit_row(files, row, edit);
+        }
+    }
+
+    /// Gives each track of the pane's row an encoded copy, and opens the
+    /// pane on the copies. An edit that asks about the order first leaves
+    /// the pane as it is
+    fn copy_in_pane(&mut self, files: &mut Files) {
+        let Some(row) = self.row_in_pane(files) else {
+            return;
+        };
+        self.edit_row(files, row.clone(), RowEdit::Copy(Vec::new()));
+        if self.waiting.is_some() {
+            return;
+        }
+
+        let selected = self.files(files);
+        let copies = row_reach(files, &selected, &row).into_iter();
+        let copies = copies.flat_map(|reach| reach.tracks);
+        let copies =
+            copies.flat_map(|(file, tracks)| tracks.into_iter().map(move |track| (file, track)));
+        let copy = |(file, track): (FileId, TrackRef)| match &files.get(file)?.probe {
+            Probe::Ready(session) => {
+                let copy = copy_like(session.edits(), session.context(), track, &[])?;
+                Some((file, copy))
+            }
+            _ => None,
+        };
+        let copies: Vec<_> = copies.filter_map(copy).collect();
+        if !copies.is_empty() {
+            self.pane = Some(Pane::new(copies));
+        }
+    }
+}
+
+/// The open pane of `state`. `None` without one
+pub fn view<'a>(state: &State, files: &Files, focus: &Focus) -> Option<Element<'a, Message>> {
+    let read = compared(files, &state.files(files));
+    let row = state.pane.as_ref()?.row(&read)?;
+    let reached = row.members.iter().filter_map(|(place, track)| {
+        let (_, session) = read[*place];
+        let left_out = session.edits().left_out.contains(track);
+
+        (!left_out).then(|| ManyTrack {
+            track: *track,
+            context: session.context(),
+            edits: session.edits(),
+        })
+    });
+    let reached: Vec<ManyTrack<'_>> = reached.collect();
+
+    let title = text(row.key.to_string())
+        .font(theme::font::UI_SEMIBOLD)
+        .wrapping(Wrapping::WordOrGlyph);
+    let count = dim_line(format!("in {}", plural(reached.len(), "file")));
+    let about = column![title, count].spacing(2).into();
+    let pane = processing_of_many(row.key.kind(), about, &reached, focus).map(Message::Pane);
+    // the review tells of these, and the pane stands over it
+    let asked = read
+        .iter()
+        .filter(|(_, session)| !session.edits().questions.is_empty());
+    let asked = match asked.count() {
+        0 => None,
+        1 => Some("1 file needs a decision".to_owned()),
+        count => Some(format!("{count} files need a decision")),
+    };
+    let asked = asked.map(|words| strip(words, Tone::Warning));
+
+    Some(column![pane].extend(asked).spacing(12).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::probe::Track;
+    use remuxkit_core::spec::{AudioCodec, AudioEncode, Intents};
+    use remuxkit_core::testing::{audio, video};
+
+    use super::*;
+    use crate::bulk::edits::answer;
+    use crate::bulk::testing::rail;
+    use crate::files::FileEntry;
+    use crate::workbench::AudioEdit;
+
+    /// A TrueHD track in `language`
+    fn truehd(id: u32, language: &str) -> Track {
+        let mut track = audio(id);
+        if let Track::Audio(audio) = &mut track {
+            audio.common.codec = "truehd".to_owned();
+            audio.common.language = Some(language.to_owned());
+            audio.common.title = None;
+            (audio.channels, audio.channel_layout) = (Some(8), Some("7.1".to_owned()));
+        }
+        track
+    }
+
+    /// The selection of `files`, with the pane open on the row that has the
+    /// track `track` of the first file
+    fn pane_on(files: &Files, track: u64) -> State {
+        let ids: Vec<FileId> = files.iter().map(|file| file.id).collect();
+        let mut state = State::default();
+        let first = ids[0];
+        state.select(ids);
+        state.pane = Some(Pane::new(vec![(first, TrackRef::input(track))]));
+        state
+    }
+
+    fn press(files: &mut Files, state: &mut State, edit: AudioEdit) {
+        let any = TrackRef::input(0);
+        state.edit_in_pane(files, workbench::Message::AudioEdit(any, edit));
+    }
+
+    /// The encode of each of these tracks, by the file's place
+    fn encodes<const N: usize>(files: &Files, of: [(usize, u64); N]) -> [Option<AudioEncode>; N] {
+        let files: Vec<&FileEntry> = files.iter().collect();
+        of.map(|(file, track)| match &files[file].probe {
+            Probe::Ready(session) => {
+                let spec = &session.edits().spec;
+                (spec.transform(TrackRef::input(track))).and_then(Intents::audio_encode)
+            }
+            _ => None,
+        })
+    }
+
+    const AC3: AudioEncode = AudioEncode {
+        codec: AudioCodec::Ac3,
+        bitrate_kbps: Some(448),
+        downmix: None,
+    };
+
+    #[test]
+    fn the_pane_edits_the_track_of_its_row_in_each_file() {
+        let mut files = rail(&[
+            vec![video(0), truehd(1, "en"), truehd(2, "ja")],
+            vec![video(0), truehd(1, "ja"), truehd(2, "en")],
+        ]);
+        let mut state = pane_on(&files, 1);
+        press(&mut files, &mut state, AudioEdit::Encode(true));
+        press(&mut files, &mut state, AudioEdit::Codec(AudioCodec::Ac3));
+        press(&mut files, &mut state, AudioEdit::Bitrate(448));
+        let of = [(0, 1), (0, 2), (1, 1), (1, 2)];
+        assert_eq!(encodes(&files, of), [Some(AC3), None, None, Some(AC3)]);
+
+        press(&mut files, &mut state, AudioEdit::Encode(false));
+        assert_eq!(encodes(&files, of), [None; 4]);
+    }
+
+    #[test]
+    fn a_value_that_differs_stays_until_it_is_set() {
+        let mut files = rail(&[vec![truehd(1, "en")], vec![truehd(1, "en")]]);
+        let mut state = pane_on(&files, 1);
+        press(&mut files, &mut state, AudioEdit::Encode(true));
+        press(&mut files, &mut state, AudioEdit::Codec(AudioCodec::Ac3));
+        // the second file is edited alone
+        let session = files.iter_mut().nth(1).unwrap().editable().unwrap();
+        session.edit(|context, edits| {
+            let track = TrackRef::input(1);
+            workbench::edit_audio(edits, context, track, AudioEdit::Bitrate(448));
+        });
+        press(&mut files, &mut state, AudioEdit::Codec(AudioCodec::Ac3));
+        let rates = |files: &Files| {
+            encodes(files, [(0, 1), (1, 1)]).map(|encode| encode.and_then(|e| e.bitrate_kbps))
+        };
+        assert_eq!(rates(&files), [Some(640), Some(448)]);
+
+        press(&mut files, &mut state, AudioEdit::Bitrate(448));
+        assert_eq!(rates(&files), [Some(448), Some(448)]);
+    }
+
+    #[test]
+    fn an_unclear_file_is_asked_once_and_takes_every_edit_since() {
+        for yes in [true, false] {
+            let mut files = rail(&[
+                vec![video(0), truehd(1, "en")],
+                vec![video(0), truehd(1, "en")],
+                vec![video(0), truehd(1, "en"), truehd(2, "en")],
+            ]);
+            let mut state = pane_on(&files, 1);
+            press(&mut files, &mut state, AudioEdit::Encode(true));
+            press(&mut files, &mut state, AudioEdit::Codec(AudioCodec::Ac3));
+            press(&mut files, &mut state, AudioEdit::Bitrate(448));
+            let in_all = [(0, 1), (1, 1), (2, 1), (2, 2)];
+            assert_eq!(encodes(&files, in_all), [Some(AC3), Some(AC3), None, None]);
+
+            let ids = state.files(&files);
+            let asked = match &files.get(ids[2]).unwrap().probe {
+                Probe::Ready(session) => session.edits().questions.clone(),
+                _ => unreachable!("a read file"),
+            };
+            let [question] = &asked[..] else {
+                panic!("one question, not {}", asked.len());
+            };
+            let about = (question.about.as_str(), &question.edit);
+            answer(&mut files, &ids, &ids, about, yes);
+            let answered = yes.then_some(AC3);
+            assert_eq!(encodes(&files, in_all)[2..], [answered, answered]);
+        }
+    }
+
+    /// The encodes of the copies in each file
+    fn copies(files: &Files) -> Vec<Vec<(TrackRef, AudioCodec, Option<u32>)>> {
+        let copies = |file: &FileEntry| match &file.probe {
+            Probe::Ready(session) => {
+                let spec = &session.edits().spec;
+                let copies = spec.derived_tracks().into_iter();
+                copies
+                    .filter_map(|copy| {
+                        let encode = spec.transform(copy)?.audio_encode()?;
+                        Some((copy, encode.codec, encode.bitrate_kbps))
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        files.iter().map(copies).collect()
+    }
+
+    fn add_copies(files: &mut Files, state: &mut State) {
+        state.edit_in_pane(files, workbench::Message::AddDerived(TrackRef::input(0)));
+    }
+
+    #[test]
+    fn each_file_gets_a_copy_of_its_own_track_and_the_pane_edits_the_copies() {
+        let mut files = rail(&[
+            vec![truehd(1, "en"), truehd(2, "ja")],
+            vec![truehd(1, "ja"), truehd(2, "en")],
+        ]);
+        let mut state = pane_on(&files, 1);
+        add_copies(&mut files, &mut state);
+        press(&mut files, &mut state, AudioEdit::Codec(AudioCodec::Opus));
+        press(&mut files, &mut state, AudioEdit::Bitrate(384));
+
+        let copy = |id| {
+            vec![(
+                TrackRef::input(id).nth_derived(1),
+                AudioCodec::Opus,
+                Some(384),
+            )]
+        };
+        assert_eq!(copies(&files), [copy(1), copy(2)]);
+        assert_eq!(encodes(&files, [(0, 1), (1, 2)]), [None, None]);
+    }
+
+    #[test]
+    fn a_file_with_such_a_copy_gets_no_second_one() {
+        let mut files = rail(&[vec![truehd(1, "en")], vec![truehd(1, "en")]]);
+        let mut state = pane_on(&files, 1);
+        let session = files.iter_mut().nth(1).unwrap().editable().unwrap();
+        session.edit(|context, edits| {
+            let low = [AudioEdit::Bitrate(448)];
+            workbench::add_copy(edits, context, TrackRef::input(1), &low);
+        });
+
+        add_copies(&mut files, &mut state);
+        let copy = (
+            TrackRef::input(1).nth_derived(1),
+            AudioCodec::Ac3,
+            Some(640),
+        );
+        assert_eq!(copies(&files), [[copy], [copy]]);
+    }
+
+    #[test]
+    fn a_copy_that_waits_for_an_answer_follows_the_edits_of_the_others() {
+        let one = vec![video(0), truehd(1, "en")];
+        let two = vec![video(0), truehd(1, "en"), truehd(2, "en")];
+        for removed in [false, true] {
+            let mut files = rail(&[one.clone(), one.clone(), two.clone()]);
+            let mut state = pane_on(&files, 1);
+            add_copies(&mut files, &mut state);
+            press(&mut files, &mut state, AudioEdit::Codec(AudioCodec::Opus));
+            press(&mut files, &mut state, AudioEdit::Bitrate(384));
+            assert_eq!(copies(&files).pop(), Some(Vec::new()));
+
+            let ids = state.files(&files);
+            if removed {
+                let row = state.row_in_pane(&files).unwrap();
+                crate::bulk::remove(&mut files, &ids, &row);
+            }
+            let asked = match &files.get(ids[2]).unwrap().probe {
+                Probe::Ready(session) => session.edits().questions.clone(),
+                _ => unreachable!("a read file"),
+            };
+            assert_eq!(asked.len(), usize::from(!removed));
+            for question in asked {
+                let about = (question.about.as_str(), &question.edit);
+                answer(&mut files, &ids, &ids, about, true);
+                let copy = |id| {
+                    (
+                        TrackRef::input(id).nth_derived(1),
+                        AudioCodec::Opus,
+                        Some(384),
+                    )
+                };
+                assert_eq!(copies(&files).pop(), Some(vec![copy(1), copy(2)]));
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_taken_back_before_its_answer_asks_nothing() {
+        let one = vec![video(0), truehd(1, "en")];
+        let two = vec![video(0), truehd(1, "en"), truehd(2, "en")];
+        let mut files = rail(&[one.clone(), one, two]);
+        let mut state = pane_on(&files, 1);
+        press(&mut files, &mut state, AudioEdit::Encode(true));
+        press(&mut files, &mut state, AudioEdit::Encode(false));
+        for file in files.iter() {
+            if let Probe::Ready(session) = &file.probe {
+                assert!(session.edits().questions.is_empty());
+            }
+        }
+    }
+}

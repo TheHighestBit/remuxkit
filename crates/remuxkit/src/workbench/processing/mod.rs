@@ -33,6 +33,7 @@ mod dolby_vision;
 mod encode;
 mod encode_on;
 mod hdr10plus;
+mod many;
 mod sync;
 mod video_encode;
 
@@ -43,6 +44,7 @@ pub(super) use encode::{audio_edited, starting_derived_encode};
 pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
+pub use many::{ManyTrack, processing_of_many};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
