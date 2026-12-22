@@ -419,8 +419,8 @@ pub(super) fn made_by_encode(
     after.filter(|after| !chosen && before != Some(after))
 }
 
-/// What is left of `set`, which an encode made, once the encode is gone:
-/// the edits of the RPUs that the track keeps
+/// What is left of `set`, which an encode or a goal made, once that is
+/// gone: the edits of the RPUs that the track keeps
 fn without_encode(set: DolbyVision) -> Option<DolbyVision> {
     let own = DolbyVision {
         source: RpuSource::Track,
@@ -1286,6 +1286,24 @@ fn leave_dolby_vision_out_of_webm(
 fn park_for_webm(edits: &mut Edits, track: TrackRef, set: DolbyVision) {
     edits.dv_parked_for_webm.retain(|(t, _)| *t != track);
     edits.dv_parked_for_webm.push((track, set));
+}
+
+/// Gives `track`, which goes toward a goal, the set back that was parked
+/// while it went into WebM, once it no longer does. A set that holds the
+/// goal alone gives way to it, since the goal is decided again
+pub(super) fn bring_back_from_webm(edits: &mut Edits, context: &PlanContext, track: TrackRef) {
+    let is_parked = edits.dv_parked_for_webm.iter().any(|(of, _)| *of == track);
+    if !is_parked || edits.keeps_in_webm(track) {
+        return;
+    }
+    let intents = edits.spec.transform(track).cloned();
+    let intents = intents.unwrap_or(Intents::Video(VideoIntents::default()));
+    let read = probe_as_the_job_reads(&edits.spec, context, track, Some(&intents));
+    if let (Intents::Video(mut video), Some(probe)) = (intents, read.as_deref()) {
+        (video.dolby_vision).take_if(|set| without_encode(set.clone()).is_none());
+        bring_parked_dolby_vision_back(edits, track, probe, &mut video);
+        set_intents(&mut edits.spec, track, Intents::Video(video));
+    }
 }
 
 /// Gives `video`, the intents of `track` of `probe`, back the Dolby Vision

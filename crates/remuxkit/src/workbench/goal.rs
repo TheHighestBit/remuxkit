@@ -7,7 +7,7 @@ use remuxkit_core::spec::{
 };
 
 use super::processing::match_dolby_vision_to_output;
-use super::update::{made_by_encode, set_intents};
+use super::update::{bring_back_from_webm, made_by_encode, set_intents};
 use crate::files::Edits;
 
 /// The Dolby Vision that a bulk edit asked for in a file, and what that came
@@ -57,6 +57,8 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
 
     let mut outcomes = Vec::new();
     for track in video_tracks_of(edits.spec.tracks.iter(), &edits.left_out) {
+        // the goal keeps the edits of a set that waited for this
+        bring_back_from_webm(edits, context, track);
         let outcome = toward(&goal, track, &with_container(edits), context);
         match &outcome {
             DvOutcome::Set(set) => {

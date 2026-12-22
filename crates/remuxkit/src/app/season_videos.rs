@@ -19,7 +19,7 @@ use remuxkit_core::tools::Tools;
 use super::seasons::{TO_81, press, season, send, session, target, will_change};
 use super::{App, Message};
 use crate::bulk::{self, RowEdit};
-use crate::files::{CropDetection, FileId, JobState, LineTrial, LineTrialState};
+use crate::files::{Container, CropDetection, FileId, JobState, LineTrial, LineTrialState};
 use crate::workbench::{self, ActiveAreaPick, EncodeOnPick, Side, VideoEdit};
 
 fn in_pane(app: &mut App, message: workbench::Message) {
@@ -598,6 +598,29 @@ fn an_encode_converts_no_profile_for_good_after_an_edit_of_the_rpus() {
     }
     edit_videos(&mut app, VideoEdit::Encode(false));
     assert_eq!(dolby_vision_sets(&app, &ids), edited);
+}
+
+#[test]
+fn the_cm_version_beside_a_goal_is_there_again_after_webm() {
+    let file = || vec![dolby_vision_7(0), audio(1)];
+    let container = |of| bulk::Message::EditFiles(bulk::FileEdit::Container(of));
+    // whatever becomes of the encode in between
+    for encodes in [&[][..], &[false], &[false, true]] {
+        let (mut app, ids) = season(&[file(), file()]);
+        edit_videos(&mut app, VideoEdit::Encode(true));
+        send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+        edit_videos(&mut app, VideoEdit::CmVersion(true));
+        let edited = dolby_vision_sets(&app, &ids);
+        assert!(edited.iter().flatten().all(|set| set.cm_version.is_some()));
+
+        send(&mut app, container(Container::Webm));
+        for on in encodes {
+            edit_videos(&mut app, VideoEdit::Encode(*on));
+        }
+        send(&mut app, container(Container::Mkv));
+        edit_videos(&mut app, VideoEdit::Encode(false));
+        assert_eq!(dolby_vision_sets(&app, &ids), edited);
+    }
 }
 
 #[test]
