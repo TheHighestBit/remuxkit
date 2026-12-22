@@ -17,6 +17,7 @@ use remuxkit_core::tools::Tools;
 use super::{App, Message};
 use crate::bulk::{self, OrderAnswer, RowEdit};
 use crate::files::{FileId, JobState, Probe, Session, failed_job};
+use crate::jobs;
 use crate::workbench::{self, Scope, SyncField};
 
 const EXCLUDE: RowEdit = RowEdit::Keep(false);
@@ -735,4 +736,35 @@ fn an_apply_that_queues_nothing_leaves_the_edits_to_take_back() {
     assert!(app.queue.is_empty());
     send(&mut app, bulk::Message::Undo);
     assert_eq!(kept(&app, ids[0]), [0, 1]);
+}
+
+#[test]
+fn nothing_waits_for_an_answer_about_files_that_left() {
+    let two = || vec![video(0), subtitle(1), subtitle(2)];
+    let none = || vec![video(0), audio(1)];
+    let leave: [fn(&mut App, FileId); 2] = [
+        |app, file| {
+            let _ = app.update(Message::Remove(file));
+        },
+        // its job is queued from the view of it alone
+        |app, file| {
+            let _ = app.update(Message::Select(file));
+            let _ = app.update(Message::Jobs(jobs::Message::Remux));
+            let _ = app.update(Message::BackToSelection);
+        },
+    ];
+    for leave in leave {
+        let (mut app, ids) = season(&[two(), two(), none(), none()]);
+        press(&mut app, ids[0], 2, RowEdit::Name("SDH".to_owned()));
+        assert!(app.bulk.waits());
+        for file in &ids[..2] {
+            leave(&mut app, *file);
+        }
+        assert!(!app.bulk.waits());
+
+        // the edit of another row, and Apply, go through again
+        press(&mut app, ids[2], 1, RowEdit::Name("Main".to_owned()));
+        send(&mut app, bulk::Message::Apply);
+        assert!(app.queue.iter().rev().take(2).rev().eq(&ids[2..]));
+    }
 }

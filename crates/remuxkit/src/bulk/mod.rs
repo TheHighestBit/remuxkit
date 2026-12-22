@@ -446,6 +446,15 @@ impl State {
         }
     }
 
+    /// Drops an edit that waits for whether the order holds, once no file is
+    /// left that this is asked about: the files left the rail, or a job holds
+    /// them. Nothing would show the question any more
+    pub fn settle_waiting(&mut self, files: &Files) {
+        let selected = self.files(files);
+        self.waiting
+            .take_if(|waiting| order::ordered(files, &selected, &waiting.row).is_none());
+    }
+
     /// Does what the user says of the edit that waits for the order
     pub fn answer_order(&mut self, files: &mut Files, answer: OrderAnswer) {
         let Some(Waiting { row, edit }) = self.waiting.take() else {
