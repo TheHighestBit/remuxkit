@@ -7,7 +7,7 @@ use remuxkit_core::probe::display::format_size;
 
 use super::Message;
 use super::summary::summary;
-use crate::files::{FileEntry, FileId, JobState, Probe, Run, Standing, describe};
+use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, Standing, describe};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
 use crate::theme::{self, Element};
@@ -70,6 +70,20 @@ impl Group {
                 edit_again,
             ],
             Group::CheckThese | Group::Done => vec![edit_again],
+            Group::NothingToDo => vec![Action {
+                words: "Remux these to MKV",
+                glyph: theme::icon::PLUS,
+                hint: "Remux to MKV",
+                message: |files| Message::RemuxUnchanged(files, true),
+                takes: is_not_mkv,
+            }],
+            Group::WillChange => vec![Action {
+                words: "Leave plain remuxes out",
+                glyph: theme::icon::CLOSE,
+                hint: "Leave as it is",
+                message: |files| Message::RemuxUnchanged(files, false),
+                takes: |file| matches!(&file.probe, Probe::Ready(session) if unchanged(session)),
+            }],
             _ => Vec::new(),
         }
     }
@@ -115,7 +129,9 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         (None, Probe::Failed(error)) => (Group::CannotRun, vec![describe(&**error)]),
         (None, Probe::Ready(session)) => match file.standing() {
             Standing::Waiting => (Group::Waiting, Vec::new()),
-            _ if session.plan().changes.is_empty() => (Group::NothingToDo, Vec::new()),
+            _ if unchanged(session) && !session.edits().remux_unchanged => {
+                (Group::NothingToDo, Vec::new())
+            }
             Standing::Refused(reasons) => (Group::CannotRun, reasons),
             Standing::Ready | Standing::Held | Standing::Unread => (Group::WillChange, Vec::new()),
         },
@@ -125,6 +141,19 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         file,
         group,
         reasons,
+    }
+}
+
+/// Whether a job of the file would change nothing in it but the container
+fn unchanged(session: &Session) -> bool {
+    session.plan().changes.is_empty()
+}
+
+/// Whether a remux alone makes the file an MKV
+fn is_not_mkv(file: &FileEntry) -> bool {
+    match &file.probe {
+        Probe::Ready(session) => !session.context().sources[0].container.is_matroska(),
+        _ => false,
     }
 }
 
@@ -181,6 +210,7 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Element<'a, Message> 
             Some(size) => title.push(space().width(Fill)).push(dim_line(size)),
             None => title,
         };
+        // the size stands left of the buttons
         let actions: Vec<_> = (group.actions().into_iter().enumerate())
             .filter_map(|(at, action)| group_button(group, at, &action, &files, focus))
             .collect();
@@ -276,7 +306,10 @@ fn job_line(placed: &Placed<'_>) -> Option<String> {
         _ => return None,
     };
 
-    (!changes.is_empty()).then(|| summary(changes))
+    match changes.is_empty() {
+        false => Some(summary(changes)),
+        true => is_not_mkv(placed.file).then(|| "remuxed to MKV".to_owned()),
+    }
 }
 
 /// The file's name, which opens the file alone, over what its job does and
@@ -388,6 +421,32 @@ mod tests {
         let placed = place(file);
         assert_eq!(placed.group, Group::CannotRun);
         assert_eq!(placed.reasons.len(), 1);
+    }
+
+    #[test]
+    fn a_file_without_a_change_is_remuxed_only_when_asked_for() {
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        assert!(!is_not_mkv(file), "it is an MKV already");
+
+        let mut mp4 = numbered_matroska_info(vec![audio(0)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        file.probe = Probe::ready(mp4, Path::new("m/in.mp4"));
+        assert!(is_not_mkv(file));
+        assert_eq!(place(file).group, Group::NothingToDo);
+
+        edit(file, |edits| edits.remux_unchanged = true);
+        assert_ne!(place(file).group, Group::NothingToDo);
+        assert_eq!(
+            job_line(&Placed {
+                file,
+                group: Group::WillChange,
+                reasons: Vec::new()
+            })
+            .as_deref(),
+            Some("remuxed to MKV")
+        );
     }
 
     #[test]

@@ -73,6 +73,15 @@ impl App {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
             bulk::Message::Apply => self.apply_to_selection(),
+            bulk::Message::RemuxUnchanged(files, set) => {
+                for file in files {
+                    let session = self.files.get_mut(file).and_then(FileEntry::editable);
+                    if let Some(session) = session {
+                        session.edit(|_, edits| edits.remux_unchanged = set);
+                    }
+                }
+                Task::none()
+            }
             bulk::Message::Dequeue(files) => {
                 files.into_iter().for_each(|file| self.dequeue(file));
                 Task::none()

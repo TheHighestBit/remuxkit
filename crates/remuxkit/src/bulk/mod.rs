@@ -17,6 +17,8 @@ pub enum Message {
     Open(FileId),
     /// Queue the job of every file that will change
     Apply,
+    /// Have these files remuxed, or not, although nothing in them changes
+    RemuxUnchanged(Vec<FileId>, bool),
     /// Take the queued jobs of these files out of the queue
     Dequeue(Vec<FileId>),
     /// Stop the running jobs of these files

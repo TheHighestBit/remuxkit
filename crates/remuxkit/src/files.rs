@@ -645,6 +645,9 @@ pub struct Edits {
     /// saved as, by encoder. A line whose parameters several sets hold is
     /// that one
     pub last_sets: Vec<LastSet>,
+    /// The user asked among other files for this one to be remuxed even
+    /// when nothing in it changes. Only the container then does
+    pub remux_unchanged: bool,
 }
 
 impl Edits {
@@ -666,6 +669,7 @@ impl Edits {
             typed_lines: Vec::new(),
             kept_settings: Vec::new(),
             last_sets: Vec::new(),
+            remux_unchanged: false,
         }
     }
 
