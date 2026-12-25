@@ -81,6 +81,20 @@ fn a_file_with_forced_subtitles_in_the_place_of_full_ones_is_named() {
 }
 
 #[test]
+fn forced_subtitles_of_more_lines_than_usual_are_not_unlike_the_others() {
+    let mut season: Vec<Episode> = (0..7).map(|n| subtitles(&[1 + n % 3, 40])).collect();
+    season.push(subtitles(&[9, 41]));
+    let forced = evidence(&season, 1).expect("rows by order");
+    assert_eq!(forced.lines.len(), 1);
+    assert_eq!(forced.lines[0].order, SizeOrder::Usual);
+    assert!(forced.skip.is_empty());
+
+    // full ones in their place are
+    season.push(subtitles(&[30, 41]));
+    assert_eq!(evidence(&season, 1).expect("rows by order").skip, [8]);
+}
+
+#[test]
 fn no_file_is_skipped_unless_twice_as_many_agree() {
     let (one_way, other) = (|| subtitles(&[14, 21]), || subtitles(&[24, 16]));
     let skipped = |season: &[Episode]| evidence(season, 1).expect("rows by order").skip;

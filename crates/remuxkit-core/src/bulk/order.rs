@@ -18,6 +18,11 @@ const ALIKE: f64 = 0.05;
 /// within it, and forced ones are far beyond it
 const UNLIKE: f64 = 2.5;
 
+/// The part of the full subtitles beside them up to which tracks are small,
+/// as forced ones are. How many lines such a track has says nothing of its
+/// kind, so two small ones are never unlike
+const SMALL: f64 = 0.3;
+
 /// The sizes that a question about the order shows
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderEvidence {
@@ -127,7 +132,11 @@ pub fn order_evidence(row: usize, rows: &[Row], files: &[BulkFile<'_>]) -> Optio
     let order = |sizes: &[Option<u64>]| match fall_of(sizes) {
         Ok(fall) if Some(&fall) == usual.as_ref() => {
             let mut beside = parts(sizes).into_iter().zip(&usual_parts);
-            match beside.any(|(part, usual)| part > usual * UNLIKE || part * UNLIKE < *usual) {
+            let is_unlike = |(part, usual): (f64, &f64)| {
+                let (small, large) = (part.min(*usual), part.max(*usual));
+                large > SMALL && large > small * UNLIKE
+            };
+            match beside.any(is_unlike) {
                 true => SizeOrder::Unlike,
                 false => SizeOrder::Usual,
             }
