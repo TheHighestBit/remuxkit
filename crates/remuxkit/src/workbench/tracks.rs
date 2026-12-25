@@ -532,7 +532,7 @@ pub fn gear_of_all<'a, M: Clone + 'a>(
 }
 
 /// A section header's `+`
-pub(super) fn add_button<'a, M: Clone + 'a>(
+pub fn add_button<'a, M: Clone + 'a>(
     section: Section,
     message: M,
     tip: &'static str,
@@ -621,7 +621,7 @@ fn header_action<'a, M>(label: &'static str, message: Option<M>) -> Button<'a, M
 
 /// A [`header_action`] that reads `short` in a table without the room for
 /// `label`, where a hint says `whole`
-pub(super) fn group_button<'a, M: Clone + 'a>(
+pub fn group_button<'a, M: Clone + 'a>(
     label: &'static str,
     short: &'static str,
     whole: &'static str,

@@ -137,7 +137,21 @@ pub(super) fn attachments_section<'a>(
         .chain(spec.attached_files().map(|(path, name)| {
             let row = CursorRow::Attached(path.to_owned());
             let cursor = (row.id(), ringed(&row));
-            attached_row(path, name, covers, columns, cursor)
+            let cover = covers::attached_key(path, name);
+            let cover = cover.map(|key| cover_slot(covers.get(&key), true));
+            let remove = widgets::close()
+                .width(CLOSE)
+                .on_press_with(|| Message::RemoveAttachment(path.to_owned()));
+
+            attached_row(
+                None,
+                path,
+                name,
+                cover,
+                remove.into(),
+                columns,
+                Some(cursor),
+            )
         }));
 
     column([group].into_iter().chain(rows)).into()
@@ -231,25 +245,24 @@ fn attachment_row<'a>(
     )
 }
 
-/// A file attached to the output, under the name it will carry
-fn attached_row<'a>(
-    path: &'a Path,
-    name: Option<&'a str>,
-    covers: &'a Covers,
+/// A file attached to the output, under the name it will carry. `out` stands
+/// where another row has its number, and `remove` at the end
+pub fn attached_row<'a, M: Clone + 'a>(
+    out: Option<String>,
+    path: &Path,
+    name: Option<&str>,
+    cover: Option<Element<'a, M>>,
+    remove: Element<'a, M>,
     columns: OptionalColumns,
-    cursor: (Id, bool),
-) -> Element<'a, Message> {
+    cursor: Option<(Id, bool)>,
+) -> Element<'a, M> {
     let source = Chip::new(files::short_name(path, 40), |t| t.accent_alt)
         .tip(Some(path.display().to_string()));
-    let remove = widgets::close()
-        .width(CLOSE)
-        .on_press_with(|| Message::RemoveAttachment(path.to_owned()));
-    let cover = covers::attached_key(path, name).map(|key| cover_slot(covers.get(&key), true));
     let name = lead(name_text(Some(&attachment_name(path, name)), UNNAMED, true))
         .spare(iter::once(chip(source, NAME_CHIP_PADDING)).chain(cover));
 
     let cells = cells(
-        mono(String::new()),
+        mono(out.unwrap_or_default()).style(theme::text::color(|t| t.accent)),
         name.into(),
         (!columns.compact).then(|| {
             let format = space().width(columns.format).into();
@@ -259,26 +272,18 @@ fn attached_row<'a>(
     )
     .push(remove);
 
-    table_row(
-        cells.into(),
-        None,
-        true,
-        true,
-        false,
-        Some(cursor),
-        Vec::new(),
-    )
+    table_row(cells.into(), None, true, true, false, cursor, Vec::new())
 }
 
 /// The cells on the table's columns; LANG and FLAGS stay empty, and so
 /// does OP. `facts` is the FORMAT and SIZE cells, unless the table is
 /// compact
-fn cells<'a>(
+fn cells<'a, M: 'a>(
     out: iced::widget::Text<'a, Theme>,
-    name: Element<'a, Message>,
-    facts: Option<(Element<'a, Message>, Element<'a, Message>)>,
-    pill: Element<'a, Message>,
-) -> Row<'a, Message, Theme> {
+    name: Element<'a, M>,
+    facts: Option<(Element<'a, M>, Element<'a, M>)>,
+    pill: Element<'a, M>,
+) -> Row<'a, M, Theme> {
     let mut line = row![
         space().width(HANDLE),
         space().width(INFO),

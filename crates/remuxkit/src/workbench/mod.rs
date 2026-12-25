@@ -71,14 +71,15 @@ pub use update::{
 /// The parts of the table of tracks. The table of many files is drawn with
 /// them too
 pub mod table {
+    pub use super::attachments::attached_row;
     pub use super::row_press::{FieldStops, RowPress, RowState};
     pub use super::rows::{
         CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, InMany, LANG, OP, OUT, OptionalColumns, ROW_PAD,
-        STRIP_PADDING, Widest, format_cell, size_cell, track_row,
+        STRIP_PADDING, Widest, extract_cell, extract_pill, format_cell, size_cell, track_row,
     };
     pub use super::tracks::{
-        all_or_none, column_labels, extract_pair, gear_of_all, group_row, kept_count,
-        section_heading,
+        add_button, all_or_none, column_labels, extract_pair, gear_of_all, group_button, group_row,
+        kept_count, section_heading,
     };
 }
 

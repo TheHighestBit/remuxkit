@@ -1,5 +1,5 @@
-use iced::widget::{column, container, responsive, row, scrollable, text};
-use iced::{Center, Fill, Padding, padding};
+use iced::Fill;
+use iced::widget::{column, container, responsive, scrollable};
 use remuxkit_core::probe::TrackKind;
 
 use super::keys::{CURSOR, Heading, Line, lines};
@@ -7,15 +7,15 @@ use super::order;
 use super::presses::{extract_all, keep_all, process_all};
 use super::rows::{TableRow, table_rows};
 use super::shown::{Drawn, heading_id};
-use super::{Message, State, header, languages, opened, sections};
+use super::{Message, State, attachments, header, languages, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus, TABLE};
-use crate::theme::{self, Element, Section, Theme};
+use crate::theme::{self, Element, Section};
 use crate::widgets;
 use crate::workbench::TrackRow;
 use crate::workbench::table::{
-    OptionalColumns, ROW_PAD, STRIP_PADDING, Widest, all_or_none, column_labels, extract_pair,
-    gear_of_all, group_row, kept_count, section_heading, track_row,
+    OptionalColumns, Widest, all_or_none, column_labels, extract_pair, gear_of_all, group_row,
+    kept_count, section_heading, track_row,
 };
 
 /// The files that an edit of the selection reaches: those that were read
@@ -73,7 +73,8 @@ pub fn view<'a>(
             name: widest.name.max(row.name_width()),
             format: widest.format.max(row.format_width()),
         });
-        let close = rows.iter().any(|row| row.remove().is_some());
+        let close = rows.iter().any(|row| row.remove().is_some())
+            || attachments::have_a_close(&read_sessions);
         let columns = OptionalColumns::new(size.width, close, Some(widest));
 
         let mut of_kinds: Vec<(TrackKind, Element<'a, Message>)> = Vec::new();
@@ -119,7 +120,7 @@ pub fn view<'a>(
         }
 
         let focus_at = |heading| focus_at(Line::Heading(heading));
-        let of_files = sections::view(&read_sessions, focus_at)
+        let of_files = sections::view(&read_sessions, columns, focus_at)
             .map(|(heading, section)| block(Line::Heading(heading), section));
         let list = scrollable(column(sections).extend(of_files).width(Fill))
             .direction(scrollable::Direction::Vertical(
@@ -171,7 +172,7 @@ fn heading<'a>(
         extract_all(rows, kind, false),
         columns,
     );
-    let cursor = Some((heading_id(kind), focus.rings_row()));
+    let cursor = Some((heading_id(Heading::Tracks(kind)), focus.rings_row()));
 
     group_row(title, opener, false, Some(actions), gear, columns, cursor)
 }
@@ -189,40 +190,3 @@ fn class_gear<'a>(
 
     process_all(rows, kind).map(|press| gear_of_all(kind, press, open, transformed))
 }
-
-/// The heading of a section, with its name in `ink`. It shows the cursor as
-/// `focus` says
-pub fn file_heading<'a>(
-    name: &'static str,
-    ink: impl Fn(&Theme) -> text::Style + 'a,
-    buttons: impl IntoIterator<Item = Element<'a, Message>>,
-    focus: &Focus,
-) -> Element<'a, Message> {
-    let title = text(name)
-        .size(theme::text::SMALL)
-        .font(theme::font::UI_SEMIBOLD)
-        .style(ink);
-
-    let line = row![title.width(Fill)]
-        .extend(buttons)
-        .spacing(6)
-        .align_y(Center);
-
-    container(line)
-        .width(Fill)
-        .height(HEADING)
-        .align_y(Center)
-        .padding(padding::left(ROW_PADDING.left).right(ROW_PADDING.right))
-        .style(theme::container::group_row(focus.rings_row()))
-        .into()
-}
-
-/// How tall the heading of a section is
-pub const HEADING: f32 = 32.0;
-
-/// Around the line of a section of the files, which starts where the names
-/// of the tracks do
-pub const ROW_PADDING: Padding = Padding {
-    left: STRIP_PADDING.left + widgets::STRIP_RULE,
-    ..ROW_PAD
-};

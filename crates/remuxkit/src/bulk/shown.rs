@@ -1,12 +1,12 @@
 //! A row of the table as one track, which the table of one file can draw
 
 use iced::widget::Id;
-use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
 use super::Message;
 use super::edits::RowEdit;
 use super::fields::{Fields, Typed, language_field, name_field};
+use super::keys::Heading;
 use super::rows::{Common, TableRow};
 use crate::files::FileId;
 use crate::focus::Focus;
@@ -205,7 +205,7 @@ impl<'a> TableRow<'a> {
     }
 }
 
-/// The heading of the tracks of `kind`, as the cursor scrolls to it
-pub fn heading_id(kind: TrackKind) -> Id {
-    Id::from(format!("bulk.heading.{kind}"))
+/// `heading` as the cursor scrolls to it
+pub fn heading_id(heading: Heading) -> Id {
+    Id::from(format!("bulk.heading.{heading:?}"))
 }

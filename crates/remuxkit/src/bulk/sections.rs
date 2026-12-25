@@ -1,28 +1,29 @@
 //! The sections below the tracks in the table, which hold what the selected
 //! files have as a whole: their chapters and their attachments
 
-use iced::Center;
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, row, text};
+use iced::widget::{Id, button, column, container, text};
 
 use super::file_edits::FileEdit;
 use super::keys::Heading;
 use super::presses::edit_files;
-use super::table::{ROW_PADDING, file_heading};
+use super::shown::heading_id;
 use super::{Message, attachments, chapters};
 use crate::files::Session;
 use crate::focus::{Area, Focus};
-use crate::theme::{self, Element, Theme};
-use crate::widgets::{hairline, hinted, small_button};
+use crate::theme::{self, Element, Section};
+use crate::widgets::{STRIP_RULE, hairline, hinted};
+use crate::workbench::table::{OptionalColumns, STRIP_PADDING, group_row, section_heading};
 
 /// The sections of `files` with their headings, in the order of the view of
 /// one file. `focus` has the focus that each is drawn with
 pub fn view<'a, 'f>(
     files: &[&'a Session],
+    columns: OptionalColumns,
     focus: impl Fn(Heading) -> &'f Focus,
 ) -> impl Iterator<Item = (Heading, Element<'a, Message>)> {
-    let chapters = chapters::view(files, focus(Heading::Chapters));
-    let attachments = attachments::view(files, focus(Heading::Attachments));
+    let chapters = chapters::view(files, columns, focus(Heading::Chapters));
+    let attachments = attachments::view(files, columns, focus(Heading::Attachments));
     let sections = [
         (Heading::Chapters, chapters),
         (Heading::Attachments, attachments),
@@ -31,36 +32,53 @@ pub fn view<'a, 'f>(
     (sections.into_iter()).filter_map(|(heading, section)| Some((heading, section?)))
 }
 
-/// A section under its heading, which has its `name` in `ink` and `buttons`.
-/// `own` stands after `content`. The heading shows the cursor as `focus` says
-pub fn section<'a>(
-    name: &'static str,
-    ink: impl Fn(&Theme) -> text::Style + 'a,
-    buttons: impl IntoIterator<Item = Element<'a, Message>>,
-    content: Element<'a, Message>,
-    own: Option<Element<'a, Message>>,
-    focus: &Focus,
-) -> Element<'a, Message> {
-    let line = row![container(content).width(iced::Fill)]
-        .extend(own)
-        .spacing(9)
-        .align_y(Center);
-
-    column![
-        file_heading(name, ink, buttons, focus),
-        hairline(|t| t.border_subtle),
-        container(line).padding(ROW_PADDING),
-    ]
-    .into()
+/// What the heading of a section holds
+pub struct Top<'a> {
+    pub heading: Heading,
+    pub section: Section,
+    /// How many of the files have what the section is about
+    pub having: usize,
+    /// After the count
+    pub after: Option<Element<'a, Message>>,
+    pub actions: Option<Element<'a, Message>>,
+    /// What else there is to say of the files, in a line below the heading
+    pub facts: Vec<String>,
 }
 
-/// What a section says of the files in one line
-pub fn facts<'a>(facts: Vec<String>) -> Element<'a, Message> {
-    text(facts.join(" · "))
-        .size(theme::text::SMALL)
-        .style(theme::text::soft)
-        .wrapping(Wrapping::WordOrGlyph)
-        .into()
+impl<'a> Top<'a> {
+    /// The heading over the sections of `of` files. It shows the cursor as
+    /// `focus` says
+    pub fn view(self, of: usize, columns: OptionalColumns, focus: &Focus) -> Element<'a, Message> {
+        let count = format!("{}/{of}", self.having);
+        let name = match self.heading {
+            Heading::Attachments => "attachments",
+            Heading::Chapters | Heading::Tracks(_) => "chapters",
+        };
+        let title = section_heading(name, count, self.section);
+        let cursor = Some((heading_id(self.heading), focus.rings_row()));
+        let heading = group_row(
+            title,
+            self.after,
+            false,
+            self.actions,
+            None,
+            columns,
+            cursor,
+        );
+        let facts = (!self.facts.is_empty()).then(|| {
+            let facts = text(self.facts.join(" · "))
+                .size(theme::text::SMALL)
+                .style(theme::text::soft)
+                .wrapping(Wrapping::WordOrGlyph);
+            // in line with the names of the tracks
+            let padding = STRIP_PADDING.left(STRIP_PADDING.left + STRIP_RULE);
+            let facts = container(facts).padding(padding);
+
+            column![facts, hairline(|t| t.border_subtle)].into()
+        });
+
+        column![heading].extend(facts).into()
+    }
 }
 
 /// How many of `files` are as `is` says
@@ -71,28 +89,6 @@ pub fn count(files: &[&Session], is: impl Fn(&Session) -> bool) -> usize {
 /// `edited in 3`. `None` for no file
 pub fn fact_of(words: &str, count: usize) -> Option<String> {
     (count > 0).then(|| format!("{words} {count}"))
-}
-
-/// A button that makes `edit`. It tells in how many of `files` that changes
-/// something where they are fewer than `of`, and takes no press where they
-/// are none
-pub fn edit_button<'a>(
-    words: &str,
-    edit: FileEdit,
-    files: &[&Session],
-    of: usize,
-) -> Element<'a, Message> {
-    let reached = count(files, |file| edit.changes(file));
-    let label = match reached {
-        0 => words.to_owned(),
-        reached if reached < of => format!("{words} in {reached}"),
-        _ => words.to_owned(),
-    };
-
-    small_button(label)
-        .on_press_maybe((reached > 0).then_some(Message::EditFiles(edit)))
-        .style(theme::button::secondary)
-        .into()
 }
 
 /// The `↺` that makes `edit`, which gives each of `files` the `what` it came

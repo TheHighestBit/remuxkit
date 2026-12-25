@@ -792,7 +792,7 @@ pub fn size_cell<'a, M: 'a>(size: Option<u64>, ink: fn(&Theme) -> text::Style) -
 }
 
 /// The EXTRACT cell, with its pill or `Choose…` in the middle
-pub(super) fn extract_cell<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+pub fn extract_cell<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     container(content).center_x(EXTRACT).into()
 }
 
@@ -870,11 +870,7 @@ fn flag_field<'a>(
 }
 
 /// The extract toggle of a row, in its section's colour
-pub(super) fn extract_pill<'a, M: Clone + 'a>(
-    section: Section,
-    set: bool,
-    message: M,
-) -> Element<'a, M> {
+pub fn extract_pill<'a, M: Clone + 'a>(section: Section, set: bool, message: M) -> Element<'a, M> {
     widgets::small_button("Extract")
         .on_press(message)
         .style(theme::button::extract(section, set))
