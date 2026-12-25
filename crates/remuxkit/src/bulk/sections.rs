@@ -1,16 +1,15 @@
 //! The sections below the tracks in the table, which hold what the selected
-//! files have as a whole: their title, their chapters and their attachments
+//! files have as a whole: their chapters and their attachments
 
 use iced::Center;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, text};
 
-use super::fields::Fields;
 use super::file_edits::FileEdit;
 use super::keys::Heading;
 use super::presses::edit_files;
 use super::table::{ROW_PADDING, file_heading};
-use super::{Message, attachments, chapters, title};
+use super::{Message, attachments, chapters};
 use crate::files::Session;
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
@@ -20,14 +19,11 @@ use crate::widgets::{hairline, hinted, small_button};
 /// one file. `focus` has the focus that each is drawn with
 pub fn view<'a, 'f>(
     files: &[&'a Session],
-    fields: &'a Fields,
     focus: impl Fn(Heading) -> &'f Focus,
 ) -> impl Iterator<Item = (Heading, Element<'a, Message>)> {
-    let title = title::view(files, fields, focus(Heading::Title));
     let chapters = chapters::view(files, focus(Heading::Chapters));
     let attachments = attachments::view(files, focus(Heading::Attachments));
     let sections = [
-        (Heading::Title, title),
         (Heading::Chapters, chapters),
         (Heading::Attachments, attachments),
     ];

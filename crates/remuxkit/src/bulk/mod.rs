@@ -3,6 +3,7 @@ mod chapters;
 mod edits;
 mod fields;
 mod file_edits;
+mod header;
 mod in_place;
 mod keys;
 mod languages;
@@ -23,7 +24,6 @@ mod sync;
 mod table;
 #[cfg(test)]
 pub mod testing;
-mod title;
 mod undo;
 mod video;
 
@@ -370,7 +370,7 @@ impl State {
         let selected = self.files(files);
         let differ = || match &of {
             Typed::Name(row) => edits::names_differ(files, &selected, row),
-            Typed::Title => title::titles_differ(files, &selected),
+            Typed::Title => header::titles_differ(files, &selected),
         };
         if text.is_empty() && !entered && differ() {
             return;

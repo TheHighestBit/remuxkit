@@ -35,8 +35,8 @@ fn episodes() -> (Window, Vec<FileId>) {
 }
 
 /// The lines of `episodes`: VIDEO and its row, AUDIO and its two, SUBTITLES
-/// and its row, TITLE and ATTACHMENTS. No file has chapters
-const LINES: usize = 9;
+/// and its row, and ATTACHMENTS. No file has chapters
+const LINES: usize = 8;
 
 #[test]
 fn the_cursor_goes_over_every_heading_and_row_and_stops_at_the_ends() {
@@ -465,10 +465,10 @@ fn a_key_whose_edit_goes_by_the_order_of_the_tracks_asks_first() {
 
 #[test]
 fn the_chapters_heading_takes_the_keys_of_its_buttons() {
-    // VIDEO, its row, AUDIO, its row and TITLE are above it
+    // VIDEO, its row, AUDIO and its row are above it
     let of = || {
         let (app, ids) = with_chapters();
-        (at_line(app, 5), ids)
+        (at_line(app, 4), ids)
     };
     let (mut window, ids) = of();
     let before = chapters(&window.app, &ids);
@@ -494,7 +494,7 @@ fn the_chapters_heading_takes_the_keys_of_its_buttons() {
 #[test]
 fn the_attachments_heading_takes_the_keys_of_its_buttons() {
     let (app, ids) = with_attachments();
-    let mut window = at_line(app, 5);
+    let mut window = at_line(app, 4);
     let before = attachments(&window.app, &ids);
     window.press(Named::Space);
     let all = ["a.ttf|b.ttf", "a.ttf|cover.jpg", "", "cover.png", "a.ttf"];
@@ -579,18 +579,21 @@ fn f2_names_the_tracks_of_the_row_and_enter_goes_back_to_it() {
 }
 
 #[test]
-fn f2_on_the_title_types_that_of_every_file() {
+fn the_title_of_every_file_is_typed_above_the_table() {
     let (mut window, ids) = that_differ();
-    window.press(Named::End);
-    window.press(Named::ArrowUp);
-    window.press(Named::F2);
-    assert_eq!(window.app.focus.at, bulk::TITLE);
+    let on_title = |window: &Window| window.app.focus.at == bulk::TITLE;
+    for _ in 0..5 {
+        if !on_title(&window) {
+            window.key(Key::Named(Named::Tab), Modifiers::SHIFT);
+        }
+    }
+    assert!(on_title(&window));
     type_text(&mut window, "a cat");
     window.press(Named::Enter);
     assert_eq!(titles(&window.app, &ids), ["a cat", "a cat", "a cat", ""]);
     assert_eq!(window.app.focus, Focus::table(Seen::Shown));
 
-    // the other headings have no field
+    // a heading has no field
     window.press(Named::Home);
     window.press(Named::F2);
     letter(&mut window, "l");

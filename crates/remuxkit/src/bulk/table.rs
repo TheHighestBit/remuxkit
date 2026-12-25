@@ -1,4 +1,4 @@
-use iced::widget::{Id, column, container, responsive, row, scrollable, text};
+use iced::widget::{column, container, responsive, row, scrollable, text};
 use iced::{Center, Fill, Padding, padding};
 use remuxkit_core::probe::TrackKind;
 
@@ -7,17 +7,16 @@ use super::order;
 use super::presses::{extract_all, keep_all, process_all};
 use super::rows::{TableRow, table_rows};
 use super::shown::{Drawn, heading_id};
-use super::{Message, State, languages, opened, sections};
+use super::{Message, State, header, languages, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus, TABLE};
-use crate::jobs::plural;
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets;
+use crate::workbench::TrackRow;
 use crate::workbench::table::{
     OptionalColumns, ROW_PAD, STRIP_PADDING, Widest, all_or_none, column_labels, extract_pair,
     gear_of_all, group_row, kept_count, section_heading, track_row,
 };
-use crate::workbench::{SIDE, TITLE_PADDING, TrackRow};
 
 /// The files that an edit of the selection reaches: those that were read
 /// and that no job holds. A finished one is reached again once its report
@@ -33,20 +32,6 @@ pub fn sessions<'a>(files: &[&'a FileEntry]) -> impl Iterator<Item = (&'a FileEn
     })
 }
 
-/// Whether `Reset all` has something to take back in the file. Much of what
-/// it takes back changes nothing in the output by itself
-fn takes_reset(session: &Session) -> bool {
-    let edits = session.edits();
-
-    !session.plan().changes.is_empty()
-        || !edits.questions.is_empty()
-        || !edits.left_out.is_empty()
-        || !edits.asked.is_empty()
-        || edits.remux_unchanged
-        || edits.in_place_with_others
-        || edits.spec.overwrite
-}
-
 /// The table of `files`, which were all read
 pub fn view<'a>(
     state: &'a State,
@@ -56,7 +41,6 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
     let none_left = read.is_empty();
-    let edited = read.iter().any(|(_, session)| takes_reset(session));
     let read_sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
     let waiting = state.waiting.as_ref();
     let (rows, order) = table_rows(&read, waiting.map(|waiting| &waiting.row));
@@ -135,7 +119,7 @@ pub fn view<'a>(
         }
 
         let focus_at = |heading| focus_at(Line::Heading(heading));
-        let of_files = sections::view(&read_sessions, &state.fields, focus_at)
+        let of_files = sections::view(&read_sessions, focus_at)
             .map(|(heading, section)| block(Line::Heading(heading), section));
         let list = scrollable(column(sections).extend(of_files).width(Fill))
             .direction(scrollable::Direction::Vertical(
@@ -151,9 +135,7 @@ pub fn view<'a>(
         false => table.into(),
     };
     let table = focus.region(Area::Workbench, TABLE, none_left, table);
-    let head = head(files, can_undo, edited, focus);
-
-    let head = container(head).padding(padding::bottom(14).left(SIDE).right(SIDE));
+    let head = header::view(files, &state.fields, can_undo, focus);
 
     column![head, table].into()
 }
@@ -244,105 +226,3 @@ pub const ROW_PADDING: Padding = Padding {
     left: STRIP_PADDING.left + widgets::STRIP_RULE,
     ..ROW_PAD
 };
-
-/// How many files the edits reach, and which files these are. Those that a
-/// job holds or has finished are counted apart. Once these are all, the
-/// title counts them
-fn head<'a>(
-    files: &[&'a FileEntry],
-    can_undo: bool,
-    edited: bool,
-    focus: &Focus,
-) -> Element<'a, Message> {
-    let reached: Vec<&FileEntry> = sessions(files).map(|(file, _)| file).collect();
-    let counted = match reached.len() {
-        0 => files.len(),
-        reached => reached,
-    };
-    let title = widgets::pane_title(plural(counted, "file"));
-    let mut facts: Vec<String> = Vec::new();
-    match reached[..] {
-        [] => {}
-        [only] => facts.push(only.name()),
-        [first, .., last] => facts.push(format!("{} … {}", first.name(), last.name())),
-    }
-    let count = |of: fn(&FileEntry) -> bool| files.iter().filter(|file| of(file)).count();
-    let held = count(FileEntry::held_by_job);
-    if held > 0 {
-        facts.push(format!("{held} in the queue"));
-    }
-    let finished = count(|file| file.job.is_some() && !file.held_by_job());
-    if finished > 0 {
-        facts.push(format!("{finished} finished"));
-    }
-
-    let facts = text(facts.join(" · "))
-        .size(theme::text::SMALL)
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .style(theme::text::dim);
-
-    let actions = [
-        ("Undo", can_undo, Message::Undo),
-        ("Reset all", edited, Message::ResetAll),
-    ];
-    let actions = actions.map(|(words, enabled, message)| {
-        let action = widgets::small_button(words)
-            .on_press_maybe(enabled.then_some(message))
-            .style(theme::button::secondary);
-        let id = Id::from(format!("bulk.head.{words}"));
-
-        focus.control_if(enabled, Area::Workbench, id, action)
-    });
-    let line = row![column![title, facts].spacing(4).width(Fill)]
-        .extend(actions)
-        .spacing(6);
-
-    container(line).padding(TITLE_PADDING).into()
-}
-
-#[cfg(test)]
-mod tests {
-    use remuxkit_core::plan::PlanContext;
-    use remuxkit_core::spec::TrackRef;
-    use remuxkit_core::testing::hdr10;
-    use remuxkit_core::tools::Tools;
-
-    use super::*;
-    use crate::bulk::testing::rail;
-    use crate::files::{Edits, JobState, failed_job};
-
-    #[test]
-    fn edits_reach_no_file_with_a_job_or_a_report() {
-        let mut files = rail(&[vec![hdr10(0)], vec![hdr10(0)], vec![hdr10(0)]]);
-        let ids: Vec<FileId> = files.iter().map(|file| file.id).collect();
-        files.get_mut(ids[0]).unwrap().job = Some(JobState::Queued(Tools::default()));
-        files.get_mut(ids[1]).unwrap().job = Some(failed_job());
-
-        assert_eq!(reached(&files.iter().collect::<Vec<_>>()), [ids[2]]);
-    }
-
-    #[test]
-    fn what_changes_no_output_by_itself_can_be_reset_too() {
-        let mut files = rail(&[vec![hdr10(0)]]);
-        let id = files.iter().next().unwrap().id;
-        let mut edit = |edit: &dyn Fn(&PlanContext, &mut Edits)| {
-            let file = files.get_mut(id).unwrap();
-            let session = file.editable().unwrap();
-            session.edit(|context, edits| edit(context, edits));
-
-            sessions(&[&*file]).any(|(_, session)| takes_reset(session))
-        };
-        assert!(!edit(&|_, _| {}));
-
-        let settings: [fn(&mut Edits); 4] = [
-            |edits| edits.spec.overwrite = true,
-            |edits| edits.remux_unchanged = true,
-            |edits| edits.in_place_with_others = true,
-            |edits| edits.left_out.push(TrackRef::input(0)),
-        ];
-        for set in settings {
-            assert!(edit(&|_, edits| set(edits)));
-            assert!(!edit(&|context, edits| edits.reset(&context.sources[0])));
-        }
-    }
-}

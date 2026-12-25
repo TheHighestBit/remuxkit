@@ -3,7 +3,7 @@ use std::iter;
 use std::path::Path;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, row, scrollable, text};
+use iced::widget::{Id, button, column, container, row, scrollable, text};
 use iced::{Center, Fill};
 use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, clashes};
 use remuxkit_core::changes::Change;
@@ -14,6 +14,7 @@ use remuxkit_core::probe::display::format_size;
 use remuxkit_core::spec::{Destination, TrackSelection};
 
 use super::summary::summary;
+use super::table::sessions;
 use super::{Message, State, output, outputs, questions};
 use crate::files::{
     Container, FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe,
@@ -24,6 +25,7 @@ use crate::theme::{self, Element};
 use crate::widgets::{Tone, action, glyph_button, hinted, small_button, strip};
 
 const APPLY: Id = Id::new("review.apply");
+const RESET_ALL: Id = Id::new("review.reset_all");
 
 /// What will happen to a selected file, in the order the review lists the
 /// groups
@@ -395,6 +397,20 @@ fn ids_of_changing(placed: &[Placed<'_>]) -> Vec<FileId> {
     changing.map(|placed| placed.file.id).collect()
 }
 
+/// Whether `Reset all` has something to take back in the file. Much of what
+/// it takes back changes nothing in the output by itself
+fn takes_reset(session: &Session) -> bool {
+    let edits = session.edits();
+
+    !session.plan().changes.is_empty()
+        || !edits.questions.is_empty()
+        || !edits.left_out.is_empty()
+        || !edits.asked.is_empty()
+        || edits.remux_unchanged
+        || edits.in_place_with_others
+        || edits.spec.overwrite
+}
+
 /// The right pane while `files` are selected: what will happen to each, where
 /// the outputs go, and Apply. Nothing can be applied while an edit of
 /// `state` waits for an answer in the table
@@ -407,6 +423,14 @@ pub fn view<'a>(
     let waits = state.waits();
     let placed = place_all(files, rail);
     let count = ids_of_changing(&placed).len();
+    let edited = sessions(files).any(|(_, session)| takes_reset(session));
+    let mut reset_all = edited.then(|| {
+        let reset = small_button("Reset all")
+            .on_press(Message::ResetAll)
+            .style(theme::button::secondary);
+
+        focus.control(Area::Right, RESET_ALL, reset)
+    });
     let groups = groups(placed).into_iter().map(|(group, files)| {
         let size = (group == Group::WillChange).then(|| estimated_size(&files));
         let count = iter::once(files.len().to_string());
@@ -421,6 +445,10 @@ pub fn view<'a>(
             .align_y(Center)
             .wrap()
             .vertical_spacing(4);
+        // it is over all the files, whatever their group
+        let title = row![container(title).width(Fill)]
+            .extend(reset_all.take())
+            .spacing(6);
         let entries: Vec<&FileEntry> = files.iter().map(|placed| placed.file).collect();
         let together = match group {
             Group::WillChange => outputs::view(&entries),

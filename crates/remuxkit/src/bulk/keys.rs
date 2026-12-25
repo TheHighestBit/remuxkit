@@ -6,7 +6,7 @@ use iced::widget::Id;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
-use super::fields::{TITLE, Typed, language_field};
+use super::fields::{Typed, language_field};
 use super::file_edits::FileEdit;
 use super::presses::{edit_files, extract_all, keep_all, process_all};
 use super::rows::{TableRow, table_rows};
@@ -42,7 +42,6 @@ pub fn bulk_key(key: &Key, modifiers: Modifiers) -> Option<BulkKey> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heading {
     Tracks(TrackKind),
-    Title,
     Chapters,
     Attachments,
 }
@@ -70,7 +69,6 @@ pub fn lines(rows: &[TableRow<'_>], files: &[&Session]) -> Vec<Line> {
             .chain(of_kind)
     });
     let of_files = [
-        (Heading::Title, !files.is_empty()),
         (Heading::Chapters, chapters::have_a_section(files)),
         (Heading::Attachments, !files.is_empty()),
     ];
@@ -180,7 +178,6 @@ impl<'a> Drawn<'a> {
                 return with_one_of(of).map(Line::Row);
             }
             Message::Processing(of) => Heading::Tracks(of.kind),
-            Message::TitleTyped(_) | Message::NameDone(Typed::Title) => Heading::Title,
             Message::EditFiles(edit) => heading_of(edit)?,
             Message::ChooseAttachment => Heading::Attachments,
             _ => return None,
@@ -243,13 +240,10 @@ impl Drawn<'_> {
     }
 }
 
-/// The heading whose section has the control for `edit`. The review has
-/// those of the others
+/// The heading whose section has the control for `edit`. The header and the
+/// review have those of the others
 fn heading_of(edit: &FileEdit) -> Option<Heading> {
     match edit {
-        FileEdit::Title(_) | FileEdit::TitleFromFileName | FileEdit::OwnTitle => {
-            Some(Heading::Title)
-        }
         FileEdit::NumberChapterNames
         | FileEdit::ClearChapterNames
         | FileEdit::RemoveChapters
@@ -260,7 +254,10 @@ fn heading_of(edit: &FileEdit) -> Option<Heading> {
         | FileEdit::Attach(_)
         | FileEdit::Detach(_)
         | FileEdit::ExtractAttachments(_) => Some(Heading::Attachments),
-        FileEdit::Overwrite(_)
+        FileEdit::Title(_)
+        | FileEdit::TitleFromFileName
+        | FileEdit::OwnTitle
+        | FileEdit::Overwrite(_)
         | FileEdit::Folder(_)
         | FileEdit::BesideInput
         | FileEdit::Container(_)
@@ -302,7 +299,6 @@ impl State {
                 let language = row.language().filter(|_| row.is_kept());
                 language.map(|_| language_field(&row.key))
             }
-            (Line::Heading(Heading::Title), TableKey::Rename) => Some(TITLE),
             _ => None,
         }
     }
