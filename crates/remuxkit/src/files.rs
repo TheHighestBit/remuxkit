@@ -795,9 +795,9 @@ pub struct Edits {
     /// when nothing in it changes. Only the container then does, so it has
     /// no effect while the output's is the input's
     pub remux_unchanged: bool,
-    /// The Dolby Vision that a bulk edit asked for. An edit of the file's own
-    /// Dolby Vision ends it
-    pub asked: Option<Asked>,
+    /// The Dolby Vision that a bulk edit asked for in each video track. An
+    /// edit of the track's own Dolby Vision ends it
+    pub asked: Vec<Asked>,
     /// The edits of many files that this one takes only with an answer
     pub questions: Vec<Question>,
     /// The tracks that edits of many files pass by
@@ -829,7 +829,7 @@ impl Edits {
             last_sets: Vec::new(),
             replaced_covers: Vec::new(),
             remux_unchanged: false,
-            asked: None,
+            asked: Vec::new(),
             questions: Vec::new(),
             left_out: Vec::new(),
             in_place_with_others: false,

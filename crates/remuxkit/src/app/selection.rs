@@ -5,6 +5,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, container, row, text};
 use iced::{Center, Fill, Task};
 use remuxkit_core::plan::PlanContext;
+use remuxkit_core::spec::TrackRef;
 
 use super::dialogs::{pick_attachment, pick_folder};
 use super::{App, Message, Shown};
@@ -129,15 +130,15 @@ impl App {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
             bulk::Message::Goal(goal) => {
-                self.edit_selection(|context, edits| goal::ask(edits, context, goal));
+                self.edit_selection(|context, edits| goal::ask(edits, context, goal, |_| true));
                 Task::none()
             }
             bulk::Message::GoalWays(goal) => {
                 self.edit_selection(|context, edits| {
-                    let asked = edits.asked.as_ref().map(|asked| asked.goal.target);
-                    if asked == Some(goal.target) {
-                        goal::ask(edits, context, Some(goal));
-                    }
+                    let asked = edits.asked.iter();
+                    let same = asked.filter(|asked| asked.goal.target == goal.target);
+                    let same: Vec<TrackRef> = same.map(|asked| asked.track).collect();
+                    goal::ask(edits, context, Some(goal), |track| same.contains(&track));
                 });
                 Task::none()
             }

@@ -159,7 +159,7 @@ mod tests {
         for file in files.iter_mut() {
             let goal = Some(DvGoal::of(DvTarget::Profile81));
             let session = file.editable().unwrap();
-            session.edit(|context, edits| goal::ask(edits, context, goal));
+            session.edit(|context, edits| goal::ask(edits, context, goal, |_| true));
         }
 
         let all: Vec<&FileEntry> = files.iter().collect();

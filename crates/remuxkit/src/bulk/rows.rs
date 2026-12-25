@@ -203,12 +203,8 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
     let done: Vec<String> = made.into_iter().chain(synced).collect();
 
     (!done.is_empty()).then(|| done.join(" · ")).or_else(|| {
-        let outcomes = session
-            .edits()
-            .asked
-            .iter()
-            .flat_map(|asked| &asked.outcomes);
-        let (_, outcome) = outcomes.into_iter().find(|(of, _)| *of == track)?;
+        let mut asked = session.edits().asked.iter();
+        let outcome = asked.find(|asked| asked.track == track)?.outcome.as_ref()?;
         match outcome {
             DvOutcome::Nothing(why) => Some(why.to_string()),
             DvOutcome::Unmet(why) => Some(why.to_string()),
@@ -493,7 +489,8 @@ mod tests {
         for file in files.iter_mut() {
             let goal = Some(DvGoal::of(DvTarget::Profile81));
             let session = file.editable().unwrap();
-            session.edit(|context, edits| crate::workbench::goal::ask(edits, context, goal));
+            session
+                .edit(|context, edits| crate::workbench::goal::ask(edits, context, goal, |_| true));
         }
         with_rows(&files, |rows| {
             let members = rows.iter().flat_map(|row| &row.members);

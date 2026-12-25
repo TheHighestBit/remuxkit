@@ -43,7 +43,7 @@ fn takes_reset(session: &Session) -> bool {
     !session.plan().changes.is_empty()
         || !edits.questions.is_empty()
         || !edits.left_out.is_empty()
-        || edits.asked.is_some()
+        || !edits.asked.is_empty()
         || edits.remux_unchanged
         || edits.in_place_with_others
         || edits.spec.overwrite

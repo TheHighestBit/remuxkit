@@ -320,9 +320,9 @@ pub fn edit_video(
     let dv_of = |intents: Option<&Intents>| intents.and_then(Intents::video)?.dolby_vision.clone();
     let dv_before = dv_of(current);
     let into_webm = kept_in_webm.contains(&track);
-    // the file no longer goes where the bulk edit asked
+    // the track no longer goes where the bulk edit asked
     if edit.picks_rpus_or_target() {
-        *asked = None;
+        asked.retain(|asked| asked.track != track);
     }
     // a set the user makes in WebM stands in for the one parked
     if edit.edits_dolby_vision() {
@@ -1107,7 +1107,7 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 // but the encode. A bare stream's track is extracted only
                 // while it is converted
                 (_, Some(Intents::Video(video))) => {
-                    *asked = None;
+                    asked.retain(|asked| asked.track != *track);
                     let encode_alone = VideoIntents {
                         encode: video.encode,
                         ..VideoIntents::default()

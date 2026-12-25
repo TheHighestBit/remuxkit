@@ -380,7 +380,7 @@ fn another_way_to_the_goal_brings_no_file_back_to_it() {
     };
     send(&mut app, bulk::Message::GoalWays(measuring));
     assert_eq!(target(&app, ids[1]), None);
-    let asked = |file| session(&app, file).edits().asked.as_ref();
+    let asked = |file| session(&app, file).edits().asked.first();
     assert_eq!(asked(ids[2]).map(|asked| asked.goal), Some(measuring));
 }
 

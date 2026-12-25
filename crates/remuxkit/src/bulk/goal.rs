@@ -76,7 +76,7 @@ impl GoalPick {
     /// What the control holds for a file. `None` for a file whose Dolby
     /// Vision was edited alone
     fn of(edits: &Edits) -> Option<GoalPick> {
-        if let Some(asked) = &edits.asked {
+        if let Some(asked) = edits.asked.first() {
             return Some(GoalPick::To(asked.goal.target));
         }
         let edited = edits.spec.transforms.iter().any(|transform| {
@@ -260,9 +260,9 @@ impl MadeFrom {
 fn count_made_from(files: &[&FileEntry], made_from: MadeFrom) -> usize {
     let takes = |session: &Session| {
         let asked = session.edits().asked.iter();
-        let mut outcomes = asked.flat_map(|asked| &asked.outcomes);
+        let mut outcomes = asked.filter_map(|asked| asked.outcome.as_ref());
 
-        outcomes.any(|(_, outcome)| MadeFrom::of(outcome) == Some(made_from))
+        outcomes.any(|outcome| MadeFrom::of(outcome) == Some(made_from))
     };
 
     sessions(files)
@@ -277,7 +277,7 @@ pub fn made_dolby_vision<'a>(
     decode_on: DecodeOnFacts<'_>,
     focus: &Focus,
 ) -> Vec<Element<'a, Message>> {
-    let goals = sessions(files).filter_map(|(_, session)| session.edits().asked.as_ref());
+    let goals = sessions(files).filter_map(|(_, session)| session.edits().asked.first());
     let to_81 = goals.map(|asked| asked.goal);
     let Some(goal) = (to_81.into_iter()).find(|goal| goal.target == DvTarget::Profile81) else {
         return Vec::new();
@@ -386,7 +386,7 @@ mod tests {
     fn ask(files: &mut Files, goal: Option<DvGoal>) {
         for file in files.iter_mut() {
             let session = file.editable().unwrap();
-            session.edit(|context, edits| goal::ask(edits, context, goal));
+            session.edit(|context, edits| goal::ask(edits, context, goal, |_| true));
         }
     }
 

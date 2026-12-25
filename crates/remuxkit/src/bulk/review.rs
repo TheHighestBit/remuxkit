@@ -207,7 +207,7 @@ fn met_already(session: &Session) -> Vec<String> {
 fn goal_outcomes(session: &Session) -> impl Iterator<Item = &DvOutcome> {
     let asked = session.edits().asked.iter();
 
-    asked.flat_map(|asked| asked.outcomes.iter().map(|(_, outcome)| outcome))
+    asked.filter_map(|asked| asked.outcome.as_ref())
 }
 
 /// Whether the file has video and its job would keep none of it. Edited
@@ -720,7 +720,7 @@ mod tests {
             };
             let goal = DvGoal::of(DvTarget::Profile81);
             session.edit(|context, edits| {
-                crate::workbench::goal::ask(edits, context, Some(goal));
+                crate::workbench::goal::ask(edits, context, Some(goal), |_| true);
             });
 
             let placed = place(file);
