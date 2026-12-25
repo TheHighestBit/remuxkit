@@ -7,10 +7,10 @@ use iced::widget::text_editor::{Action, Edit};
 use remuxkit_core::bulk::DvGoal;
 use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of};
 use remuxkit_core::ops::{ParameterTrial, TriedTrack};
-use remuxkit_core::probe::{BitstreamInfo, HdrFormat, Track, TrackKind};
+use remuxkit_core::probe::{BitstreamInfo, Hdr10Info, HdrFormat, Track, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, DolbyVision, EncoderSettings, ExtractRef, FelUse, Hdr10Plus, Intents, RemuxSpec,
-    ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
+    ActiveArea, DolbyVision, EncoderSettings, ExtractRef, FelUse, Hdr10Plus, Intents, PeakSource,
+    RemuxSpec, RpuSource, ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
 };
 use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
@@ -19,7 +19,7 @@ use super::seasons::{TO_81, season, send, session, set_goal, target, will_change
 use super::{App, Message};
 use crate::bulk::{self};
 use crate::files::{Container, FileId, JobState, LineTrial, LineTrialState};
-use crate::workbench::{self, ActiveAreaPick, EncodeOnPick, Side, VideoEdit};
+use crate::workbench::{self, ActiveAreaPick, EncodeOnPick, Luminance, Side, VideoEdit};
 
 fn in_pane(app: &mut App, message: workbench::Message) {
     send(app, bulk::Message::Pane(message));
@@ -840,4 +840,76 @@ fn the_page_of_the_shared_line_closes_with_what_it_is_of() {
     send(&mut app, bulk::Message::Undo);
     send(&mut app, bulk::Message::Undo);
     assert!(app.page.is_none());
+}
+
+/// The Dolby Vision set of the video track of `file`
+fn dolby_vision(app: &App, file: FileId) -> Option<DolbyVision> {
+    let transform = (session(app, file).edits().spec).transform(TrackRef::input(0));
+
+    transform.and_then(Intents::video)?.dolby_vision.clone()
+}
+
+#[test]
+fn a_number_that_does_not_fit_leaves_the_goal_and_the_other_edits() {
+    let one = || vec![dolby_vision_7(0)];
+    let (mut app, ids) = season(&[one(), one()]);
+    set_goal(&mut app, Some(DvGoal::of(TO_81)));
+    edit_videos(&mut app, VideoEdit::Level6(true));
+    edit_videos(&mut app, VideoEdit::Luminance(Luminance::Max, 1000));
+    edit_videos(&mut app, VideoEdit::Area(ActiveAreaPick::Offsets));
+    edit_videos(&mut app, VideoEdit::Offset(Side::Top, 280));
+    let fits = dolby_vision(&app, ids[0]);
+    assert!(fits.as_ref().is_some_and(|set| set.level6.is_some()));
+
+    // the plan refuses the number, and nothing is written without the goal
+    edit_videos(&mut app, VideoEdit::Offset(Side::Top, 2800));
+    assert_eq!(target(&app, ids[0]), Some(TO_81));
+    assert!(!session(&app, ids[0]).plan().errors.is_empty());
+    assert!(will_change(&app).is_empty());
+
+    edit_videos(&mut app, VideoEdit::Offset(Side::Top, 280));
+    assert_eq!(dolby_vision(&app, ids[0]), fits);
+    assert_eq!(will_change(&app), ids);
+}
+
+#[test]
+fn a_peak_that_is_cleared_to_type_another_leaves_the_goal() {
+    let one = || {
+        let mut track = hdr10(0);
+        if let Track::Video(video) = &mut track {
+            video.hdr = HdrFormat::Hdr10Plus;
+            video.hdr10 = Some(Hdr10Info {
+                max_cll: Some(1000),
+                max_fall: Some(400),
+                min_luminance: Some(0.005),
+                max_luminance: Some(1000.0),
+                mastering_primaries: None,
+            });
+            video.bitstream = Some(BitstreamInfo {
+                hdr10plus: true,
+                hdr10plus_version: Some(1),
+                ..video.bitstream.clone().unwrap_or_default()
+            });
+        }
+        vec![track]
+    };
+    let (mut app, ids) = season(&[one(), one()]);
+    let goal = DvGoal {
+        from_hdr10plus: Some(PeakSource::Histogram),
+        ..DvGoal::of(TO_81)
+    };
+    set_goal(&mut app, Some(goal));
+    edit_videos(&mut app, VideoEdit::Level6(true));
+    // where the RPUs come from, and a value that is not typed over
+    let left = |app: &App| {
+        let set = dolby_vision(app, ids[0])?;
+        Some((set.source, set.level6?.max_frame_average_light_level))
+    };
+    let before = left(&app);
+    assert!(matches!(before, Some((RpuSource::Hdr10Plus { .. }, 400))));
+
+    for typed in [100, 0, 4000] {
+        edit_videos(&mut app, VideoEdit::Luminance(Luminance::Max, typed));
+        assert_eq!(left(&app), before, "{typed}");
+    }
 }

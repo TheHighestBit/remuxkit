@@ -328,9 +328,16 @@ impl<'a> Subject<'a> {
     }
 
     /// What validation has against `wanted` for the track. A refusal of the
-    /// track's encode alone is not held against it
+    /// track's encode alone is not held against it. Nor is a number that was
+    /// typed for its RPUs: that is the plan's to refuse, until it is put
+    /// right
     fn blocker(&self, wanted: &DolbyVision) -> Option<Blocker> {
-        let refused = self.refused(Some(wanted));
+        let mut refused = self.refused(Some(wanted));
+        refused.retain(|error| match error {
+            SpecError::ActiveAreaExceedsFrame { .. } => false,
+            SpecError::GeneratedLevel6WithoutPeak { .. } => wanted.level6.is_none(),
+            _ => true,
+        });
         if let Some(blocker) = refused.iter().find_map(Blocker::of) {
             return Some(blocker);
         }
