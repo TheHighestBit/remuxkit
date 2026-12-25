@@ -2,7 +2,7 @@
 //! files have as a whole: their chapters and their attachments
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, text};
+use iced::widget::{Id, button, column, container, row, text};
 
 use super::file_edits::FileEdit;
 use super::keys::Heading;
@@ -32,6 +32,14 @@ pub fn view<'a, 'f>(
     (sections.into_iter()).filter_map(|(heading, section)| Some((heading, section?)))
 }
 
+/// Something to say of the files in the line below a heading
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fact {
+    pub words: String,
+    /// What shows on hover
+    pub hint: Option<String>,
+}
+
 /// What the heading of a section holds
 pub struct Top<'a> {
     pub heading: Heading,
@@ -42,7 +50,7 @@ pub struct Top<'a> {
     pub after: Option<Element<'a, Message>>,
     pub actions: Option<Element<'a, Message>>,
     /// What else there is to say of the files, in a line below the heading
-    pub facts: Vec<String>,
+    pub facts: Vec<Fact>,
 }
 
 impl<'a> Top<'a> {
@@ -66,10 +74,25 @@ impl<'a> Top<'a> {
             cursor,
         );
         let facts = (!self.facts.is_empty()).then(|| {
-            let facts = text(self.facts.join(" · "))
-                .size(theme::text::SMALL)
-                .style(theme::text::soft)
-                .wrapping(Wrapping::WordOrGlyph);
+            let said = |words: String| {
+                text(words)
+                    .size(theme::text::SMALL)
+                    .style(theme::text::soft)
+                    .wrapping(Wrapping::WordOrGlyph)
+            };
+            let facts = self.facts.into_iter().enumerate().flat_map(|(at, fact)| {
+                let words = said(fact.words);
+                let words = match fact.hint {
+                    Some(hint) => hinted(words, hint),
+                    None => words.into(),
+                };
+
+                (at > 0)
+                    .then(|| said("·".to_owned()).into())
+                    .into_iter()
+                    .chain([words])
+            });
+            let facts = row(facts).spacing(4).wrap();
             // in line with the names of the tracks
             let padding = STRIP_PADDING.left(STRIP_PADDING.left + STRIP_RULE);
             let facts = container(facts).padding(padding);
@@ -87,8 +110,11 @@ pub fn count(files: &[&Session], is: impl Fn(&Session) -> bool) -> usize {
 }
 
 /// `edited in 3`. `None` for no file
-pub fn fact_of(words: &str, count: usize) -> Option<String> {
-    (count > 0).then(|| format!("{words} {count}"))
+pub fn fact_of(words: &str, count: usize) -> Option<Fact> {
+    (count > 0).then(|| Fact {
+        words: format!("{words} {count}"),
+        hint: None,
+    })
 }
 
 /// The `↺` that makes `edit`, which gives each of `files` the `what` it came

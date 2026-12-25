@@ -9,9 +9,10 @@ use super::Message;
 use super::file_edits::{FileEdit, holds_chapters};
 use super::keys::Heading;
 use super::presses::edit_files;
-use super::sections::{Top, count, fact_of, own_button};
+use super::sections::{Fact, Top, count, fact_of, own_button};
 use crate::files::Session;
 use crate::focus::Focus;
+use crate::jobs::plural;
 use crate::theme::{Element, Section};
 use crate::workbench::table::{GAP, OptionalColumns, extract_cell, extract_pill, group_button};
 
@@ -56,12 +57,10 @@ pub fn view<'a>(
     }
 
     let having = count(files, has_some);
-    let whole = count(files, |file| has_some(file) && !is_list(file));
-    let whole = (whole > 0).then(|| format!("{whole} can only be kept or removed as a whole"));
     let edited = count(files, |file| {
         has_some(file) && file.edits().spec.chapters != ChapterPlan::Keep
     });
-    let facts = (whole.into_iter())
+    let facts = (not_edited(files).into_iter())
         .chain(fact_of("edited in", edited))
         .chain(fact_of("removed from", count(files, is_removed)))
         .chain(fact_of("extracted from", count(files, is_extracted)));
@@ -113,6 +112,41 @@ pub fn view<'a>(
     Some(top.view(files.len(), columns, focus))
 }
 
+/// The most files that a hint names
+const NAMED: usize = 10;
+
+/// The files whose chapters cannot be edited, which `Number names` and
+/// `Clear names` pass by. `None` without one
+fn not_edited(files: &[&Session]) -> Option<Fact> {
+    let files = files.iter().filter(|file| has_some(file) && !is_list(file));
+    let names = files.filter_map(|file| file.edits().spec.input.file_name());
+    let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
+    let (words, hint) = match &names[..] {
+        [] => return None,
+        [name] => (
+            format!("{name} cannot be edited"),
+            "Its chapters can only be kept or removed as a whole".to_owned(),
+        ),
+        names => {
+            let named = names.iter().take(NAMED).map(ToString::to_string);
+            let more = names.len().saturating_sub(NAMED);
+            let more = (more > 0).then(|| format!("and {more} more"));
+            let whole = "Their chapters can only be kept or removed as a whole".to_owned();
+            let lines: Vec<String> = [whole].into_iter().chain(named).chain(more).collect();
+
+            (
+                format!("{} cannot be edited", plural(names.len(), "file")),
+                lines.join("\n"),
+            )
+        }
+    };
+
+    Some(Fact {
+        words,
+        hint: Some(hint),
+    })
+}
+
 /// What the toggle that has the chapters written to files of their own does.
 /// It is set while each of `files` that takes it has it, and then takes it
 /// back. `None` where no file takes it
@@ -125,4 +159,57 @@ pub fn extraction(files: &[&Session]) -> Option<FileEdit> {
     let extracted = files.iter().any(|file| is_extracted(file));
 
     extracted.then_some(FileEdit::ExtractChapters(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use remuxkit_core::testing::{numbered_chapters, numbered_matroska_info, video};
+
+    use super::*;
+
+    /// A file whose chapters are in two editions, or are a list
+    fn file(name: &str, editions: bool) -> Session {
+        let mut probe = numbered_matroska_info(vec![video(0)]);
+        probe.chapters = match editions {
+            true => SourceChapters::Other {
+                editions: 2,
+                chapters: 4,
+            },
+            false => numbered_chapters(2),
+        };
+
+        Session::new(probe, &PathBuf::from("m").join(name))
+    }
+
+    /// What is said of the files that cannot be edited
+    fn said(files: &[Session]) -> Option<(String, String)> {
+        let fact = not_edited(&files.iter().collect::<Vec<_>>())?;
+
+        Some((fact.words, fact.hint.unwrap()))
+    }
+
+    #[test]
+    fn the_files_whose_chapters_cannot_be_edited_are_named() {
+        let plain = || file("plain.mkv", false);
+        assert_eq!(said(&[plain()]), None);
+
+        let (words, _) = said(&[plain(), file("a.mkv", true)]).unwrap();
+        assert_eq!(words, "a.mkv cannot be edited");
+
+        let many: Vec<Session> = (0..12).map(|at| file(&format!("{at}.mkv"), true)).collect();
+        let (words, hint) = said(&many).unwrap();
+        assert_eq!(words, "12 files cannot be edited");
+        let names: Vec<&str> = hint.lines().skip(1).collect();
+        assert_eq!(
+            (names[0], names[9], names[10]),
+            ("0.mkv", "9.mkv", "and 2 more")
+        );
+
+        // those that lose their chapters have none to edit
+        let mut removed = file("a.mkv", true);
+        removed.edit(|_, edits| edits.spec.chapters = ChapterPlan::Drop);
+        assert_eq!(said(&[removed]), None);
+    }
 }
