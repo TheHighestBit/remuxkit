@@ -136,6 +136,11 @@ pub fn edit(
                 }
             });
         }
+        workbench::Message::VideoEdit(_, edit) if edit.edits_hdr10plus() => {
+            each(files, tracks, |edits, context, track| {
+                edit_video(start, edits, context, track, edit.clone());
+            });
+        }
         workbench::Message::VideoEdit(_, edit) => {
             // as in the pane of one file, an edit of the crop is newer than
             // the last detection

@@ -18,7 +18,7 @@ use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
 use crate::workbench::{
     self, EncodeStart, LineField, ManyTrack, PickFacts, Subject, SyncDrafts, Typed, VideoEdit,
-    copy_like, first_goal, processing_of_many, standing_of_all,
+    copy_like, first_goal, first_hdr10plus, processing_of_many, standing_of_all,
 };
 
 /// What an open pane edits
@@ -100,6 +100,8 @@ pub struct Pane {
     /// Dolby Vision was switched on. No track tells it while nothing of it is
     /// set
     dolby_vision: bool,
+    /// The same of HDR10+
+    hdr10plus: bool,
 }
 
 impl Pane {
@@ -109,6 +111,7 @@ impl Pane {
             drafts: SyncDrafts::default(),
             line: None,
             dolby_vision: false,
+            hdr10plus: false,
         }
     }
 
@@ -247,6 +250,17 @@ impl State {
                     match on {
                         true => video::ask(files, &all, goal),
                         false => video::switch_dolby_vision_off(files, &all, start),
+                    }
+                }
+                workbench::Message::VideoEdit(any, VideoEdit::Hdr10Plus(on)) => {
+                    pane.hdr10plus = on;
+                    let edit = match on {
+                        true => first_hdr10plus(&many(files, &tracks)),
+                        false => Some(VideoEdit::Hdr10Plus(false)),
+                    };
+                    if let Some(edit) = edit {
+                        let edit = workbench::Message::VideoEdit(any, edit);
+                        video::edit(files, &tracks, &mut pane.line, start, edit);
                     }
                 }
                 workbench::Message::Goal(goal) => {
@@ -426,6 +440,7 @@ pub fn view<'a>(
         line: pane.line.as_ref(),
         sync: Some(&pane.drafts),
         dolby_vision: pane.dolby_vision,
+        hdr10plus: pane.hdr10plus,
     };
     let subject = Subject {
         kind: pane.scope.kind,

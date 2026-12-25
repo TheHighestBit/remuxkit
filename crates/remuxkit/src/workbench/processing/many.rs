@@ -289,26 +289,47 @@ fn dolby_vision_summary(tracks: &[ManyTrack<'_>]) -> String {
     }
 }
 
-/// The HDR10+ section of `tracks`, for the ones whose HDR10+ can change
-fn hdr10plus_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Element<'a, Message>> {
-    let facts = |of: &ManyTrack<'_>| {
-        let intents = of.intents();
-        let video = intents.and_then(Intents::video);
-        let read = probe_as_the_job_reads(&of.edits.spec, of.context, of.track, intents)?;
-        let probed = read.video(of.track.id)?;
-        if !encode_allows_metadata_changes(probed, video, &read.container) {
-            return None;
-        }
-        let facts = hdr10plus::Facts {
-            present: hdr10plus_present(of.track, &read),
-            measurable: hdr10plus_measurable(of.track, &read),
-            carried: carries_hdr10plus(probed, video, &read.container),
-        };
-
-        Some((facts, video.and_then(|video| video.hdr10plus.clone())))
+/// What the HDR10+ of the track is and can become. `None` where nothing of
+/// it can change without a file
+fn hdr10plus_facts(of: &ManyTrack<'_>) -> Option<hdr10plus::Facts> {
+    let intents = of.intents();
+    let video = intents.and_then(Intents::video);
+    let read = probe_as_the_job_reads(&of.edits.spec, of.context, of.track, intents)?;
+    let probed = read.video(of.track.id)?;
+    let facts = hdr10plus::Facts {
+        present: hdr10plus_present(of.track, &read),
+        measurable: hdr10plus_measurable(of.track, &read),
+        carried: carries_hdr10plus(probed, video, &read.container),
     };
-    let shown: Vec<_> = tracks.iter().filter_map(facts).collect();
+    let changes = encode_allows_metadata_changes(probed, video, &read.container);
 
+    (changes && (facts.present || facts.measurable)).then_some(facts)
+}
+
+/// What the switch of the HDR10+ section of `tracks` sets
+/// (`hdr10plus::first_edit`)
+pub fn first_hdr10plus(tracks: &[ManyTrack<'_>]) -> Option<VideoEdit> {
+    let facts: Vec<_> = tracks.iter().filter_map(hdr10plus_facts).collect();
+
+    hdr10plus::first_edit(&facts)
+}
+
+/// The HDR10+ section of `tracks`, for the ones whose HDR10+ can change. `on`
+/// says that its switch was turned on
+fn hdr10plus_section<'a>(
+    tracks: &[ManyTrack<'_>],
+    on: bool,
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let shown = tracks.iter().filter_map(|of| {
+        let video = of.intents().and_then(Intents::video);
+
+        Some((
+            hdr10plus_facts(of)?,
+            video.and_then(|video| video.hdr10plus.clone()),
+        ))
+    });
+    let shown: Vec<_> = shown.collect();
     let extract = metadata_pill_of_many(
         tracks,
         hdr10plus::EXTRACT,
@@ -318,7 +339,7 @@ fn hdr10plus_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Elem
         focus,
     );
 
-    hdr10plus::view_of_many(tracks.first()?.track, &shown, extract, focus)
+    hdr10plus::view_of_many(tracks.first()?.track, &shown, on, extract, focus)
 }
 
 /// Whether `track` is offered a video encode
@@ -341,6 +362,8 @@ pub struct Typed<'a> {
     pub sync: Option<&'a SyncDrafts>,
     /// Dolby Vision was switched on, though nothing of it may be set yet
     pub dolby_vision: bool,
+    /// The same of HDR10+
+    pub hdr10plus: bool,
 }
 
 /// The tracks that the pane of many files is about
@@ -431,7 +454,7 @@ fn video_sections<'a>(
 
     let sections = (encode.into_iter())
         .chain(dolby_vision_section(tracks, typed.dolby_vision, focus))
-        .chain(hdr10plus_section(tracks, focus));
+        .chain(hdr10plus_section(tracks, typed.hdr10plus, focus));
 
     (sections.collect(), Some(panel(section(pickers, true))))
 }

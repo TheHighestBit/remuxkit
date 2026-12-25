@@ -48,8 +48,8 @@ use encode_on::{encode_on_picker, picked_device};
 pub use goal::first_goal;
 pub(crate) use many::standing_of_all;
 pub use many::{
-    ManyTrack, Subject, Typed, extracts_metadata, processing_of_many, takes_dolby_vision_edit,
-    takes_encode,
+    ManyTrack, Subject, Typed, extracts_metadata, first_hdr10plus, processing_of_many,
+    takes_dolby_vision_edit, takes_encode,
 };
 pub use sync::Drafts as SyncDrafts;
 #[cfg(test)]
@@ -122,7 +122,8 @@ pub enum VideoEdit {
     CmVersion(bool),
     /// The HDR10+ switch, and its picker's `drop`
     Hdr10Plus(bool),
-    /// The HDR10+ picker's `measure`
+    /// The HDR10+ picker's `measure`. A track whose picture cannot be
+    /// measured is passed by
     MeasureHdr10Plus,
     /// Drops the HDR10+ of a track that has it. `false` keeps it again. The
     /// tracks without HDR10+ are passed by
@@ -154,6 +155,18 @@ impl VideoEdit {
     /// Whether the edit changes the RPUs and keeps their profile
     pub(crate) fn edits_rpus(&self) -> bool {
         self.edits_dolby_vision() && !self.picks_rpus_or_target()
+    }
+
+    /// Whether the edit is one of the HDR10+ section's
+    pub(crate) fn edits_hdr10plus(&self) -> bool {
+        matches!(
+            self,
+            VideoEdit::Hdr10Plus(_)
+                | VideoEdit::MeasureHdr10Plus
+                | VideoEdit::DropAllHdr10Plus(_)
+                | VideoEdit::MeasureMissingHdr10Plus(_)
+                | VideoEdit::FilePicked(HdrFilePurpose::Hdr10Plus, _)
+        )
     }
 
     /// Whether the edit is one of the Dolby Vision section's
@@ -410,7 +423,11 @@ pub(super) fn edited<'p>(
                 }
             });
         }
-        VideoEdit::MeasureHdr10Plus => video.hdr10plus = Some(Hdr10Plus::Measured),
+        VideoEdit::MeasureHdr10Plus => {
+            if hdr10plus_measurable(track, probe) {
+                video.hdr10plus = Some(Hdr10Plus::Measured);
+            }
+        }
         VideoEdit::DropAllHdr10Plus(on) => {
             let drops = video.hdr10plus == Some(Hdr10Plus::Drop);
             if hdr10plus_present(track, probe) && on != drops {

@@ -50,8 +50,8 @@ pub(crate) use processing::encode_on_label;
 pub use processing::{
     AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
     Luminance, ManyTrack, PickFacts, Side, Subject, SyncDrafts, SyncField, Typed, VideoEdit,
-    extracts_metadata, first_goal, processing, processing_of_many, takes_dolby_vision_edit,
-    takes_encode,
+    extracts_metadata, first_goal, first_hdr10plus, processing, processing_of_many,
+    takes_dolby_vision_edit, takes_encode,
 };
 pub(crate) use processing::{
     LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker, standing_of_all,

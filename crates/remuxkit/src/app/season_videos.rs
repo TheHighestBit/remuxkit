@@ -730,6 +730,32 @@ fn hdr10plus_is_dropped_where_it_is_and_measured_where_it_is_missing() {
 }
 
 #[test]
+fn the_switch_of_hdr10plus_drops_or_measures_where_the_tracks_agree() {
+    let [drop, measured] = [Some(Hdr10Plus::Drop), Some(Hdr10Plus::Measured)];
+    let alike = |track: fn() -> Track| [vec![track()], vec![track()], vec![video(0)]];
+    let differ = [vec![with_hdr10plus()], vec![measurable()], vec![video(0)]];
+    for (files, set) in [
+        (alike(with_hdr10plus), [drop.clone(), drop, None]),
+        (alike(measurable), [measured.clone(), measured, None]),
+        // each of these has a switch of its own
+        (differ, [None, None, None]),
+    ] {
+        let (mut app, ids) = season(&files);
+        let sets = |app: &App| {
+            [0, 1, 2].map(|at| {
+                let spec = &session(app, ids[at]).edits().spec;
+                let video = spec.transform(TrackRef::input(0));
+                video.and_then(Intents::video)?.hdr10plus.clone()
+            })
+        };
+        edit_videos(&mut app, VideoEdit::Hdr10Plus(true));
+        assert_eq!(sets(&app), set);
+        edit_videos(&mut app, VideoEdit::Hdr10Plus(false));
+        assert_eq!(sets(&app), [None, None, None]);
+    }
+}
+
+#[test]
 fn the_metadata_is_extracted_where_the_output_has_it() {
     let (mut app, ids) = season(&[
         vec![dolby_vision_7(0)],
