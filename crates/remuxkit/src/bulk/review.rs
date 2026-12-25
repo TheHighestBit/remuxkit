@@ -588,7 +588,7 @@ pub fn view<'a>(
         strip(words.to_owned(), Tone::Warning)
     });
 
-    column(output::view(files, state.in_place.stands(), focus))
+    column(output::view(files, &state.in_place, focus))
         .push(groups)
         .extend(waits)
         .push(last)

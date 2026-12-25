@@ -3,11 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use iced::widget::Id;
 use remuxkit_core::probe::{
     MediaInfo, SourceChapter, SourceChapters, Track, TrackCommon, TrackKind,
 };
 use remuxkit_core::spec::{
-    Destination, Extraction, ListedChapters, RemuxSpec, TrackRef, attachment_name,
+    Destination, Edit, Extraction, ListedChapters, RemuxSpec, TrackRef, attachment_name,
 };
 use remuxkit_core::testing::{
     attachment, audio, dolby_vision_7, green_mile_in_av1, mp4_pass_facts, numbered_chapters,
@@ -18,6 +19,7 @@ use remuxkit_core::tools::Tools;
 use super::seasons::{
     add_to_selection, press, row_of, season, send, session, set_goal, sound, will_change,
 };
+use super::test_window::Window;
 use super::{App, Message};
 use crate::bulk::{self, FileEdit, Group, RowEdit, Stands};
 use crate::files::{Container, Edits, FileId, JobState, Probe, failed_job};
@@ -430,6 +432,58 @@ fn held_by(app: &App) -> Vec<FileId> {
         Stands::Held { by, .. } => by.clone(),
         _ => Vec::new(),
     }
+}
+
+/// Whether the button is there that has the selected files edited in place
+fn is_offered(window: &mut Window) -> bool {
+    let button = Id::new("review.in_place");
+
+    window.stops().stops.iter().any(|stop| stop.id == button)
+}
+
+#[test]
+fn in_place_is_offered_once_every_file_that_changes_can_be() {
+    let (app, ids) = files(3);
+    let mut window = Window::new(app);
+    assert!(!is_offered(&mut window), "nothing changes");
+    name_videos(&mut window.app, ids[0]);
+    assert!(is_offered(&mut window));
+
+    let toggle_audio = |window: &mut Window| {
+        toggle_audio(&mut window.app, ids[1]);
+        back(&mut window.app);
+    };
+    toggle_audio(&mut window);
+    assert!(!is_offered(&mut window), "one needs a new file");
+    toggle_audio(&mut window);
+    assert!(is_offered(&mut window));
+
+    // once pressed it stays, to be taken back
+    edit(&mut window.app, IN_PLACE);
+    toggle_audio(&mut window);
+    assert_eq!(held_by(&window.app), ids[1..2]);
+    assert!(is_offered(&mut window));
+    edit(&mut window.app, FileEdit::InPlace(false));
+    assert!(!is_offered(&mut window));
+}
+
+#[test]
+fn a_file_that_does_not_change_keeps_no_other_from_being_edited_in_place() {
+    let (mut app, ids) = files(2);
+    let tracks = vec![video(0), audio(1)];
+    reread(&mut app, ids[1], "m/1.mp4", mp4(tracks));
+    let mut window = Window::new(app);
+    let _ = window.app.update(Message::Select(ids[0]));
+    alone(&mut window.app, ids[0], |edits| {
+        edits.spec.title = Edit::Set("Film".to_owned());
+    });
+    back(&mut window.app);
+    assert_eq!(will_change(&window.app), ids[..1]);
+    assert!(is_offered(&mut window));
+
+    name_videos(&mut window.app, ids[0]);
+    assert_eq!(will_change(&window.app), ids);
+    assert!(!is_offered(&mut window), "an MP4 is always written anew");
 }
 
 #[test]

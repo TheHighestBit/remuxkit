@@ -10,7 +10,7 @@ use remuxkit_core::spec::{Destination, RemuxSpec};
 
 use super::Message;
 use super::file_edits::FileEdit;
-use super::in_place::Stands;
+use super::in_place::{InPlace, Stands};
 use super::outputs::named;
 use super::rows::Common;
 use super::table::sessions;
@@ -96,16 +96,16 @@ fn spec(file: &Session) -> &RemuxSpec {
 /// of them
 pub fn view<'a>(
     files: &[&FileEntry],
-    in_place: &Stands,
+    in_place: &InPlace,
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
     let (files, read): (Vec<&FileEntry>, Vec<&Session>) = sessions(files).unzip();
     let overwrite = Common::of(read.iter().map(|file| spec(file).overwrite))?;
 
-    let is_matroska = |file: &&Session| file.context().sources[0].container.is_matroska();
+    let offered = in_place.is_offered();
+    let in_place = in_place.stands();
     let edits_in_place = *in_place == Stands::On;
-    let can = *in_place != Stands::Off || read.iter().any(is_matroska);
-    let in_place_switch = can.then(|| in_place_switch(in_place, focus));
+    let in_place_switch = offered.then(|| in_place_switch(in_place, focus));
     // an edit in place replaces no other file than its own
     let replaces = |file: &&Session| !spec(file).extracts.is_empty();
     let replaces = !edits_in_place || read.iter().any(replaces);

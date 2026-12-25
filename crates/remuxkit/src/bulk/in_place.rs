@@ -10,6 +10,8 @@ use crate::files::{Container, FileId, Files, Probe, Session};
 #[derive(Debug, Default)]
 pub struct InPlace {
     stands: Stands,
+    /// Some of the files change, and each that does can be edited in place
+    possible: bool,
     /// The files that edits reached, with their revisions, and whether each
     /// was edited in place after the decision
     settled: Vec<(FileId, u64, bool)>,
@@ -76,6 +78,12 @@ impl InPlace {
     pub fn stands(&self) -> &Stands {
         &self.stands
     }
+
+    /// Whether the switch is there. Once pressed it stays, so that it can be
+    /// taken back while some of the files need new ones
+    pub fn is_offered(&self) -> bool {
+        self.possible || self.stands != Stands::Off
+    }
 }
 
 /// The session of `file` while edits reach it
@@ -138,9 +146,6 @@ impl State {
             };
             let edits = session.edits();
             asked &= edits.in_place_with_others || edits.spec.in_place();
-            if !asked {
-                break;
-            }
             fits.push((file, fit(session)));
         }
 
@@ -152,6 +157,8 @@ impl State {
                 why.get_or_insert_with(|| reason.clone());
             }
         }
+        let changes = fits.iter().any(|(_, fit)| *fit == Fit::InPlace);
+        self.in_place.possible = changes && why.is_none();
         self.in_place.stands = match why {
             _ if !asked => Stands::Off,
             Some(why) => Stands::Held { by, why },
