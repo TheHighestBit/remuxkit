@@ -1,7 +1,7 @@
 //! What stands under a row of the table that is open: each file that the
 //! edits of the row reach, and those they do not
 
-use iced::widget::{Id, button, container, row, space, text};
+use iced::widget::{Id, button, column, container, row, space, text};
 use iced::{Center, Fill, Padding, Right};
 use remuxkit_core::spec::{TrackFlag, TrackRef};
 
@@ -52,8 +52,8 @@ pub fn view<'a>(
     });
     let lines = members.chain(unclear).map(|line| line.view(columns, focus));
 
-    widgets::strip_with(
-        iced::widget::column(lines).spacing(6).into(),
+    let lines = widgets::strip_with(
+        column(lines).spacing(6).into(),
         |t| t.border,
         Padding {
             top: 8.0,
@@ -61,7 +61,9 @@ pub fn view<'a>(
             left: ROW_PAD.left - widgets::STRIP_RULE,
             ..ROW_PAD
         },
-    )
+    );
+
+    column![lines, widgets::hairline(|t| t.border_subtle)].into()
 }
 
 /// The stop of `file` under the row of `track`. A file stands under every
