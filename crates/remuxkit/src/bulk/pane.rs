@@ -17,8 +17,8 @@ use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
 use crate::workbench::{
-    self, EncodeStart, LineField, ManyTrack, PickFacts, Subject, SyncDrafts, Typed, copy_like,
-    processing_of_many, standing_of_all,
+    self, EncodeStart, LineField, ManyTrack, PickFacts, Subject, SyncDrafts, Typed, VideoEdit,
+    copy_like, first_goal, processing_of_many, standing_of_all,
 };
 
 /// What an open pane edits
@@ -50,25 +50,41 @@ impl Scope {
         Some(rows.swap_remove(at))
     }
 
-    /// The tracks that an edit reaches. `row` is the one of the scope. A
-    /// track of a row is reached while it is excluded too
-    fn tracks(&self, row: Option<&Row>, read: &[(FileId, &Session)]) -> Vec<(FileId, TrackRef)> {
+    /// The tracks that it is about, also those that an edit passes by. `row`
+    /// is the one of the scope
+    fn all<'a>(
+        &self,
+        row: Option<&Row>,
+        read: &[(FileId, &'a Session)],
+    ) -> Vec<(FileId, &'a Session, TrackRef)> {
         let of_row = row.into_iter().flat_map(|row| {
             let members = row.members.iter();
-            members.map(|(place, track)| (read[*place], *track))
+            members.map(|(place, track)| (read[*place].0, read[*place].1, *track))
         });
         let every = read.iter().filter(|_| self.row.is_none());
         let every = every.flat_map(|(file, session)| {
-            let kept = session.edits().spec.tracks.iter();
-            let kept = kept.filter(|track| track.kind == self.kind);
+            let edits = session.edits();
+            let tracks = edits.spec.tracks.iter().chain(&edits.parked);
+            let of_kind = tracks.filter(|track| track.kind == self.kind);
 
-            kept.map(move |track| ((*file, *session), track.track_ref()))
+            of_kind.map(move |track| (*file, *session, track.track_ref()))
         });
 
-        (of_row.chain(every))
-            .filter(|((_, session), track)| !session.edits().left_out.contains(track))
-            .map(|((file, _), track)| (file, track))
-            .collect()
+        of_row.chain(every).collect()
+    }
+
+    /// The tracks that an edit reaches: none that is left out. A track of a
+    /// row is reached while it is excluded too
+    fn tracks(&self, row: Option<&Row>, read: &[(FileId, &Session)]) -> Vec<(FileId, TrackRef)> {
+        let all = self.all(row, read).into_iter();
+        let reached = all.filter(|(_, session, track)| {
+            let edits = session.edits();
+            let kept = self.row.is_some() || edits.spec.track(*track).is_some();
+
+            kept && !edits.left_out.contains(track)
+        });
+
+        reached.map(|(file, _, track)| (file, track)).collect()
     }
 }
 
@@ -81,6 +97,9 @@ pub struct Pane {
     /// The field of the line of parameters that the encodes of its video
     /// tracks share, while they are in expert mode
     line: Option<LineField>,
+    /// Dolby Vision was switched on. No track tells it while nothing of it is
+    /// set
+    dolby_vision: bool,
 }
 
 impl Pane {
@@ -89,6 +108,7 @@ impl Pane {
             scope,
             drafts: SyncDrafts::default(),
             line: None,
+            dolby_vision: false,
         }
     }
 
@@ -154,6 +174,21 @@ impl State {
         scope.tracks(scope.row(&read).as_ref(), &read)
     }
 
+    /// The tracks that the open pane is about, also those that an edit passes
+    /// by. A goal holds for these too, once they are reached again
+    fn all_in_pane(&self, files: &Files) -> Vec<(FileId, TrackRef)> {
+        let selected = self.files(files);
+        let read = compared(files, &selected);
+        let all = self.in_pane().map(|scope| {
+            let row = scope.row(&read);
+            scope.all(row.as_ref(), &read)
+        });
+
+        (all.into_iter().flatten())
+            .map(|(file, _, track)| (file, track))
+            .collect()
+    }
+
     /// The first video track of the open pane, or of the page in its place,
     /// that shares its line of parameters with the others there. `None`
     /// unless they all have one line
@@ -200,12 +235,30 @@ impl State {
             return;
         };
         if pane.scope.kind == TrackKind::Video {
-            if let workbench::Message::DetectCrop(_) = message {
-                let press = video::detect_crops(files, tracks);
-                self.undo.note_detect(press);
-                return;
+            match message {
+                workbench::Message::DetectCrop(_) => {
+                    let press = video::detect_crops(files, tracks);
+                    self.undo.note_detect(press);
+                }
+                workbench::Message::VideoEdit(_, VideoEdit::DolbyVision(on)) => {
+                    pane.dolby_vision = on;
+                    let goal = first_goal(&many(files, &tracks));
+                    let all = self.all_in_pane(files);
+                    match on {
+                        true => video::ask(files, &all, goal),
+                        false => video::switch_dolby_vision_off(files, &all, start),
+                    }
+                }
+                workbench::Message::Goal(goal) => {
+                    // the section stays open for the edits of the RPUs
+                    pane.dolby_vision = true;
+                    video::ask(files, &self.all_in_pane(files), goal);
+                }
+                workbench::Message::GoalWays(goal) => {
+                    video::ask_ways(files, &self.all_in_pane(files), goal);
+                }
+                _ => video::edit(files, &tracks, &mut pane.line, start, message),
             }
-            video::edit(files, &tracks, &mut pane.line, start, message);
             return;
         }
 
@@ -372,6 +425,7 @@ pub fn view<'a>(
     let typed = Typed {
         line: pane.line.as_ref(),
         sync: Some(&pane.drafts),
+        dolby_vision: pane.dolby_vision,
     };
     let subject = Subject {
         kind: pane.scope.kind,

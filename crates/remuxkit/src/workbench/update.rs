@@ -722,6 +722,9 @@ fn apply(
         | Message::PickFile(..)
         | Message::DetectCrop(_)
         | Message::PickDecodeOn(_)
+        // the pane of many files makes these
+        | Message::Goal(_)
+        | Message::GoalWays(_)
         // a pick is a video edit, sent above
         | Message::PickEncodeOn(..)
         // a key is the message of the row it acts on, sent above

@@ -84,9 +84,7 @@ fn tab_goes_to_the_files_of_the_row_under_the_cursor_alone() {
 
     window.app.focus = Focus::table(Seen::Shown);
     window.press(Named::Home);
-    let on_video = window.tabs();
-    assert!(!on_video.is_empty(), "the goal of its Dolby Vision");
-    assert!(on_video.iter().all(|id| !on_row.contains(id)));
+    assert_eq!(window.tabs(), [], "nor has the heading of VIDEO any");
 
     // a press goes to any other control too
     let other = all.iter().find(|stop| stop.id == first).unwrap();
@@ -263,12 +261,16 @@ fn a_heading_keeps_excludes_and_extracts_every_track_of_its_kind() {
     window.press(Named::Space);
     assert!(ids.iter().all(|id| kept(&window.app, *id).contains(&3)));
 
-    // VIDEO has no such buttons
+    // VIDEO does the same, but a job holds the last file
     let mut window = at_line(window.app, 0);
-    window.press(Named::Space);
-    letter(&mut window, "e");
-    assert_eq!(extractions(&window.app, &ids), [0; 4]);
-    assert!(ids.iter().all(|id| kept(&window.app, *id).contains(&0)));
+    for keeps in [false, true] {
+        window.press(Named::Space);
+        let has_video = |id: &FileId| kept(&window.app, *id).contains(&0);
+        assert_eq!(
+            ids.iter().map(has_video).collect::<Vec<_>>(),
+            [keeps, keeps, keeps, true]
+        );
+    }
 }
 
 #[test]

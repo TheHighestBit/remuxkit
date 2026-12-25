@@ -15,7 +15,9 @@ use remuxkit_core::testing::{
 };
 use remuxkit_core::tools::Tools;
 
-use super::seasons::{add_to_selection, press, row_of, season, send, session, sound, will_change};
+use super::seasons::{
+    add_to_selection, press, row_of, season, send, session, set_goal, sound, will_change,
+};
 use super::{App, Message};
 use crate::bulk::{self, FileEdit, Group, RowEdit, Stands};
 use crate::files::{Container, Edits, FileId, JobState, Probe, failed_job};
@@ -630,7 +632,7 @@ fn a_conversion_is_never_left_out_to_edit_in_place() {
     }
     assert_eq!(in_place(&app, &ids), [true; 2]);
     let goal = DvGoal::of(DvTarget::Profile81);
-    send(&mut app, bulk::Message::Goal(Some(goal)));
+    set_goal(&mut app, Some(goal));
     assert_eq!(in_place(&app, &ids), [false; 2]);
     assert_eq!(held_by(&app), ids);
 }

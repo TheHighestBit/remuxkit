@@ -512,7 +512,6 @@ impl App {
                 self.bulk
                     .undo
                     .is_ready(&self.files, &self.bulk.files(&self.files)),
-                self.decode_on_facts(),
                 &self.focus,
             )
             .map(Message::Bulk),

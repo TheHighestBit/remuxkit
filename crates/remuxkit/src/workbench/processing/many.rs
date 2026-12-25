@@ -2,21 +2,22 @@
 
 use iced::widget::{Id, column};
 use remuxkit_core::bulk::takes_rpu_edits;
+use remuxkit_core::changes::{TransformChange, dolby_vision_change, profile_and_layer};
 use remuxkit_core::encoder_parameters::SavedSets;
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{AudioTrack, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
-    ExtractRef, FelUse, Intents, Offer, TrackRef, TrackSync, VideoEncode, carries_hdr10plus,
-    carries_rpu, encode_allows_metadata_changes, offers,
+    ExtractRef, FelUse, Intents, Offer, TrackRef, TrackSync, VideoEncode, VideoIntents,
+    carries_hdr10plus, carries_rpu, encode_allows_metadata_changes, offers,
 };
 
 use super::dolby_vision::{self, ShownRpus};
 use super::{
-    EncodeOnFacts, LineField, PickFacts, Scope, ShownLine, SyncDrafts, VideoEdit, alike,
-    class_name, decode_on_picker, encode, encode_on_picker, fel_default_of, hdr10plus,
-    hdr10plus_measurable, hdr10plus_present, header_line, panel, picked_device, section,
-    sections_panel, shown_rpus, sync, video_encode,
+    EncodeOnFacts, LineField, MIXED, PickFacts, Scope, ShownLine, SyncDrafts, VideoEdit, alike,
+    class_name, decode_on_picker, encode, encode_on_picker, fel_default_of, goal, hdr10plus,
+    hdr10plus_measurable, hdr10plus_present, panel, picked_device, section, sections_panel,
+    shown_rpus, switchless_header, sync, video_encode,
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
@@ -38,7 +39,7 @@ pub struct ManyTrack<'a> {
 }
 
 impl<'a> ManyTrack<'a> {
-    fn intents(&self) -> Option<&'a Intents> {
+    pub(super) fn intents(&self) -> Option<&'a Intents> {
         self.edits.spec.transform(self.track)
     }
 
@@ -48,7 +49,7 @@ impl<'a> ManyTrack<'a> {
         source.audio(self.track.id)
     }
 
-    fn video(&self) -> Option<&'a VideoTrack> {
+    pub(super) fn video(&self) -> Option<&'a VideoTrack> {
         let source = self.context.sources.get(self.track.source)?;
 
         source.video(self.track.id)
@@ -147,17 +148,29 @@ pub fn takes_dolby_vision_edit(
     }
 }
 
-/// The Dolby Vision section of `tracks`, for the ones whose output holds
-/// RPUs and the ones with a FEL. `None` without any
+/// Whether `track` is offered a Dolby Vision section
+pub(super) fn takes_dolby_vision(track: TrackRef, context: &PlanContext) -> bool {
+    let source = context.sources.get(track.source);
+    let offered = source.map_or_else(Vec::new, |source| offers(track, source));
+
+    offered
+        .iter()
+        .any(|offer| matches!(offer, Offer::DolbyVision { .. }))
+}
+
+/// The Dolby Vision section of `tracks`, for the ones that are offered it.
+/// `None` without any. `on` says that its switch was turned on, which no
+/// track tells while nothing is set. Beside encodes that keep the metadata
+/// from changing it holds the Bake FEL row alone, as that of a single track
 fn dolby_vision_section<'a>(
     tracks: &[ManyTrack<'_>],
+    on: bool,
     focus: &Focus,
 ) -> Option<Element<'a, Message>> {
+    let offered = tracks.iter();
+    let offered = offered.filter(|of| takes_dolby_vision(of.track, of.context));
+    let tracks: Vec<ManyTrack<'_>> = offered.cloned().collect();
     let first = tracks.first()?.track;
-    let rpus = tracks
-        .iter()
-        .map(|of| rpus_of(of.track, of.edits, of.context));
-    let rpus: Vec<Option<ShownRpus>> = rpus.collect();
     let with_fel: Vec<(FelUse, Option<VideoEncode>)> = (tracks.iter())
         .filter_map(|of| {
             let source = of.context.sources.get(of.track.source)?;
@@ -165,20 +178,6 @@ fn dolby_vision_section<'a>(
             Some((default, of.intents().and_then(Intents::video_encode)))
         })
         .collect();
-    let reached = (rpus.iter().zip(tracks))
-        .filter(|(rpus, of)| {
-            rpus.is_some() || takes_dolby_vision_edit(of.track, of.edits, of.context, &BAKE)
-        })
-        .count();
-    if reached == 0 {
-        return None;
-    }
-
-    let rpus: Vec<ShownRpus> = rpus.into_iter().flatten().collect();
-    let summary = match reached == tracks.len() {
-        true => String::new(),
-        false => format!("{reached} of {}", tracks.len()),
-    };
     let bake = (!with_fel.is_empty()).then(|| {
         let encodes = with_fel.iter().filter_map(|(default, encode)| {
             Some(dolby_vision::bakes_fel(encode.as_ref()?, *default))
@@ -188,27 +187,107 @@ fn dolby_vision_section<'a>(
 
         dolby_vision::bake_fel_row(first, baked, focus)
     });
-    let rows = match rpus.is_empty() {
-        true => Vec::new(),
-        false => dolby_vision::rpu_rows(first, &rpus, focus),
+    let summary = dolby_vision_summary(&tracks);
+    if !tracks.iter().any(metadata_changes) {
+        let header = switchless_header("Dolby Vision", summary);
+
+        return bake.map(|bake| section(column![header, bake].spacing(8), true));
+    }
+
+    let is_set = |of: &ManyTrack<'_>| {
+        let video = of.intents().and_then(Intents::video);
+        let asked = of.edits.asked.iter().any(|asked| asked.track == of.track);
+
+        asked || video.is_some_and(|video| video.dolby_vision.is_some())
     };
+    let on = on || tracks.iter().any(is_set);
     let extract = metadata_pill_of_many(
-        tracks,
+        &tracks,
         dolby_vision::EXTRACT,
         ExtractRef::Rpu,
         Message::ExtractRpu,
         "Also writes each output's RPUs to a file",
         focus,
     );
-    let header = header_line(None, "Dolby Vision", true, summary, extract);
+    let header = super::header(
+        focus,
+        dolby_vision::SWITCH,
+        "Dolby Vision",
+        on,
+        move |on| Message::VideoEdit(first, VideoEdit::DolbyVision(on)),
+        summary,
+        extract,
+    );
+    if !on {
+        return Some(section(header, false));
+    }
 
-    Some(section(
-        column![header].extend(bake).extend(rows).spacing(8),
-        true,
-    ))
+    let rpus = tracks.iter();
+    let rpus = rpus.filter_map(|of| rpus_of(of.track, of.edits, of.context));
+    let rpus: Vec<ShownRpus> = rpus.collect();
+    let rows = match rpus.is_empty() {
+        true => Vec::new(),
+        false => dolby_vision::rpu_rows(first, &rpus, focus),
+    };
+    let body = column![header]
+        .extend(goal::rows(&tracks, focus))
+        .extend(bake)
+        .extend(rows);
+
+    Some(section(body.spacing(8), true))
 }
 
-const BAKE: VideoEdit = VideoEdit::BakeFel(true);
+/// Whether the encode of the track lets its metadata change
+fn metadata_changes(of: &ManyTrack<'_>) -> bool {
+    let intents = of.intents();
+    let video = intents.and_then(Intents::video);
+    let read = probe_as_the_job_reads(&of.edits.spec, of.context, of.track, intents);
+
+    read.is_some_and(|read| {
+        let probed = read.video(of.track.id);
+
+        probed.is_some_and(|probed| encode_allows_metadata_changes(probed, video, &read.container))
+    })
+}
+
+/// The header's line: that of a single track where `tracks` agree. Otherwise
+/// how many of them change, and to what: `8/11 → P8.1`
+fn dolby_vision_summary(tracks: &[ManyTrack<'_>]) -> String {
+    let of_track = |of: &ManyTrack<'_>| {
+        let intents = of.intents();
+        let unset = VideoIntents::default();
+        let video = intents.and_then(Intents::video).unwrap_or(&unset);
+        let spec = &of.edits.spec;
+        let read = probe_as_the_job_reads(spec, of.context, of.track, intents)?;
+        let probed = read.video(of.track.id)?;
+        let into = spec.written_into(of.track);
+        let change = dolby_vision_change(video, probed, &read.container, &of.context.files, into);
+        let to = change.as_ref().map(|change| match change {
+            TransformChange::DolbyVision {
+                to: Some(to),
+                to_layer,
+                ..
+            } => profile_and_layer(*to, *to_layer),
+            _ => "none".to_owned(),
+        });
+        let layer = probed.rpu.and_then(|rpu| rpu.enhancement);
+        let from = probed.hdr.dolby_vision_profile();
+
+        Some((dolby_vision::summary_of(from, layer, change.as_ref()), to))
+    };
+    let each: Vec<(String, Option<String>)> = tracks.iter().filter_map(of_track).collect();
+    if let Some(summary) = alike(each.iter().map(|(summary, _)| summary)) {
+        return summary.clone();
+    }
+
+    let made: Vec<&String> = each.iter().filter_map(|(_, to)| to.as_ref()).collect();
+    let count = format!("{}/{}", made.len(), tracks.len());
+    match alike(made.iter()) {
+        _ if made.is_empty() => MIXED.to_owned(),
+        Some(to) => format!("{count} → {to}"),
+        None => format!("{count} change"),
+    }
+}
 
 /// The HDR10+ section of `tracks`, for the ones whose HDR10+ can change
 fn hdr10plus_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Element<'a, Message>> {
@@ -252,7 +331,7 @@ pub fn takes_encode(track: TrackRef, context: &PlanContext) -> bool {
         .any(|offer| matches!(offer, Offer::VideoEncode { .. }))
 }
 
-/// What was typed in the pane, beside what the tracks have
+/// What was typed and switched in the pane, beside what the tracks have
 #[derive(Default)]
 pub struct Typed<'a> {
     /// The field of the line of parameters that the encodes of video tracks
@@ -260,6 +339,8 @@ pub struct Typed<'a> {
     pub line: Option<&'a LineField>,
     /// The fields of the sync, for audio and subtitles
     pub sync: Option<&'a SyncDrafts>,
+    /// Dolby Vision was switched on, though nothing of it may be set yet
+    pub dolby_vision: bool,
 }
 
 /// The tracks that the pane of many files is about
@@ -287,7 +368,7 @@ pub fn processing_of_many<'a>(
     let heading = super::heading(all, class_name(kind).to_owned(), Some(kind), focus);
 
     let (sections, pickers) = match kind {
-        TrackKind::Video => video_sections(tracks, typed.line, picks, focus),
+        TrackKind::Video => video_sections(tracks, &typed, picks, focus),
         TrackKind::Audio | TrackKind::Subtitle => {
             // an encode depends on what each track is, so all of them share
             // the sync alone
@@ -323,7 +404,7 @@ fn encode_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Element
 /// decodes on and encodes on
 fn video_sections<'a>(
     tracks: &[ManyTrack<'_>],
-    line: Option<&'a LineField>,
+    typed: &Typed<'a>,
     picks: PickFacts<'_>,
     focus: &Focus,
 ) -> (Vec<Element<'a, Message>>, Option<Element<'a, Message>>) {
@@ -335,7 +416,7 @@ fn video_sections<'a>(
     let encodable = tracks.iter();
     let encodable = encodable.filter(|of| takes_encode(of.track, of.context));
     let encodable: Vec<ManyTrack<'_>> = encodable.cloned().collect();
-    let encode = video_encode_section(&encodable, line, encode_on, saved_sets, focus);
+    let encode = video_encode_section(&encodable, typed.line, encode_on, saved_sets, focus);
 
     let encodes: Vec<Option<VideoEncode>> = (encodable.iter())
         .map(|of| of.intents().and_then(Intents::video_encode))
@@ -349,7 +430,7 @@ fn video_sections<'a>(
         .spacing(8);
 
     let sections = (encode.into_iter())
-        .chain(dolby_vision_section(tracks, focus))
+        .chain(dolby_vision_section(tracks, typed.dolby_vision, focus))
         .chain(hdr10plus_section(tracks, focus));
 
     (sections.collect(), Some(panel(section(pickers, true))))

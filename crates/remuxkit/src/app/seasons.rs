@@ -100,6 +100,13 @@ pub(super) fn target(app: &App, file: FileId) -> Option<DvTarget> {
     Some(set.target)
 }
 
+/// Picks `goal` in the pane of every video track
+pub(super) fn set_goal(app: &mut App, goal: Option<DvGoal>) {
+    let every = bulk::Scope::every(TrackKind::Video);
+    send(app, bulk::Message::Processing(every));
+    send(app, bulk::Message::Pane(workbench::Message::Goal(goal)));
+}
+
 /// The files that Apply queues
 pub(super) fn will_change(app: &App) -> Vec<FileId> {
     bulk::changing(&app.selected_files(), &app.files)
@@ -330,7 +337,7 @@ fn the_goal_passes_a_track_by_that_is_left_out() {
     let (mut app, ids) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
     let left_out = vec![(ids[1], TrackRef::input(0))];
     send(&mut app, bulk::Message::LeaveOut(left_out.clone(), true));
-    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    set_goal(&mut app, Some(DvGoal::of(TO_81)));
     assert_eq!(
         [target(&app, ids[0]), target(&app, ids[1])],
         [Some(TO_81), None]
@@ -340,7 +347,7 @@ fn the_goal_passes_a_track_by_that_is_left_out() {
     send(&mut app, bulk::Message::LeaveOut(left_out.clone(), false));
     assert_eq!(target(&app, ids[1]), Some(TO_81), "the goal still stands");
     send(&mut app, bulk::Message::LeaveOut(left_out, true));
-    send(&mut app, bulk::Message::Goal(None));
+    set_goal(&mut app, None);
     assert_eq!(
         [target(&app, ids[0]), target(&app, ids[1])],
         [None, Some(TO_81)]
@@ -351,9 +358,9 @@ fn the_goal_passes_a_track_by_that_is_left_out() {
 fn an_excluded_track_has_its_own_dolby_vision_back_with_the_others() {
     let file = || vec![dolby_vision_7(0), video(1)];
     let (mut app, ids) = season(&[file(), file()]);
-    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    set_goal(&mut app, Some(DvGoal::of(TO_81)));
     press(&mut app, ids[0], 0, EXCLUDE);
-    send(&mut app, bulk::Message::Goal(None));
+    set_goal(&mut app, None);
     press(&mut app, ids[0], 0, RowEdit::Keep(true));
     assert_eq!(target(&app, ids[0]), None);
 }
@@ -366,7 +373,7 @@ fn another_way_to_the_goal_brings_no_file_back_to_it() {
         vec![hdr10(0)],
     ]);
     let goal = DvGoal::of(TO_81);
-    send(&mut app, bulk::Message::Goal(Some(goal)));
+    set_goal(&mut app, Some(goal));
     // the second file is to keep its P7
     let _ = app.update(Message::Select(ids[1]));
     let change = session(&app, ids[1]).plan().changes[0].clone();
@@ -378,7 +385,10 @@ fn another_way_to_the_goal_brings_no_file_back_to_it() {
         by_measuring: Some(PeakSource::MEASUREMENT_DEFAULT),
         ..goal
     };
-    send(&mut app, bulk::Message::GoalWays(measuring));
+    send(
+        &mut app,
+        bulk::Message::Pane(workbench::Message::GoalWays(measuring)),
+    );
     assert_eq!(target(&app, ids[1]), None);
     let asked = |file| session(&app, file).edits().asked.first();
     assert_eq!(asked(ids[2]).map(|asked| asked.goal), Some(measuring));

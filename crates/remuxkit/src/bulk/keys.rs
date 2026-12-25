@@ -180,7 +180,6 @@ impl<'a> Drawn<'a> {
                 return with_one_of(of).map(Line::Row);
             }
             Message::Processing(of) => Heading::Tracks(of.kind),
-            Message::Goal(_) | Message::GoalWays(_) => Heading::Tracks(TrackKind::Video),
             Message::TitleTyped(_) | Message::NameDone(Typed::Title) => Heading::Title,
             Message::EditFiles(edit) => heading_of(edit)?,
             Message::ChooseAttachment => Heading::Attachments,
@@ -221,9 +220,7 @@ impl Drawn<'_> {
     fn of_heading(&self, heading: Heading, key: TableKey) -> Option<Message> {
         let edit = |edit| edit_files(edit, &self.files);
         match (heading, key) {
-            // VIDEO has no buttons that keep or extract all
             (Heading::Tracks(kind), TableKey::Processing) => process_all(&self.rows, kind),
-            (Heading::Tracks(TrackKind::Video), _) => None,
             (Heading::Tracks(kind), TableKey::Keep) => {
                 keep_all(&self.rows, kind, true).or_else(|| keep_all(&self.rows, kind, false))
             }

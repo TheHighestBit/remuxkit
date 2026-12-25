@@ -2,7 +2,6 @@ use iced::widget::{Id, column, container, responsive, row, scrollable, text};
 use iced::{Center, Fill, Padding, padding};
 use remuxkit_core::probe::TrackKind;
 
-use super::goal::{made_dolby_vision, video_heading};
 use super::keys::{CURSOR, Heading, Line, lines};
 use super::order;
 use super::presses::{extract_all, keep_all, process_all};
@@ -18,7 +17,7 @@ use crate::workbench::table::{
     OptionalColumns, ROW_PAD, STRIP_PADDING, Widest, all_or_none, column_labels, extract_pair,
     gear_of_all, group_row, kept_count, section_heading, track_row,
 };
-use crate::workbench::{DecodeOnFacts, SIDE, TITLE_PADDING, TrackRow};
+use crate::workbench::{SIDE, TITLE_PADDING, TrackRow};
 
 /// The files that an edit of the selection reaches: those that were read
 /// and that no job holds. A finished one is reached again once its report
@@ -53,7 +52,6 @@ pub fn view<'a>(
     state: &'a State,
     files: &[&'a FileEntry],
     can_undo: bool,
-    decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read: Vec<(&FileEntry, &Session)> = sessions(files).collect();
@@ -65,7 +63,6 @@ pub fn view<'a>(
     let lines = lines(&rows, &read_sessions);
     let cursor = state.cursor.line(&lines, &rows);
     let passing = focus.passing();
-    let all = files.to_vec();
     let table = responsive(move |size| {
         // Tab goes to the controls of the line under the cursor, and to a
         // question, wherever that stands
@@ -123,26 +120,16 @@ pub fn view<'a>(
 
             let line = Line::Heading(Heading::Tracks(kind));
             let focus = focus_at(line);
-            let heading = match kind {
-                TrackKind::Video => {
-                    let gear = class_gear(state, &rows, kind);
-
-                    column![video_heading(&all, gear, focus)]
-                        .extend(made_dolby_vision(&all, decode_on, focus))
-                }
-                TrackKind::Audio | TrackKind::Subtitle => {
-                    let filter = state.filter.as_ref().filter(|filter| filter.kind == kind);
-                    let several = languages::differ(&read_sessions, kind);
-                    let opener = languages::opener(kind, filter.is_some(), several, focus);
-                    let filter =
-                        filter.map(|filter| languages::view(filter, &read_sessions, focus));
-
-                    let gear = class_gear(state, &rows, kind);
-                    let heading = heading(name, kind, &rows, opener, gear, columns, focus);
-
-                    column![heading].extend(filter)
-                }
-            };
+            let filter = state.filter.as_ref().filter(|filter| filter.kind == kind);
+            // the language of video tells no one from another
+            let opener = (kind != TrackKind::Video).then(|| {
+                let several = languages::differ(&read_sessions, kind);
+                languages::opener(kind, filter.is_some(), several, focus)
+            });
+            let filter = filter.map(|filter| languages::view(filter, &read_sessions, focus));
+            let gear = class_gear(state, &rows, kind);
+            let heading = heading(name, kind, &rows, opener, gear, columns, focus);
+            let heading = column![heading].extend(filter);
             sections.push(block(line, heading.into()));
             sections.extend(of_kind);
         }
@@ -177,7 +164,7 @@ fn heading<'a>(
     name: &'static str,
     kind: TrackKind,
     rows: &[TableRow<'_>],
-    opener: Element<'a, Message>,
+    opener: Option<Element<'a, Message>>,
     gear: Option<Element<'a, Message>>,
     columns: OptionalColumns,
     focus: &Focus,
@@ -204,15 +191,7 @@ fn heading<'a>(
     );
     let cursor = Some((heading_id(kind), focus.rings_row()));
 
-    group_row(
-        title,
-        Some(opener),
-        false,
-        Some(actions),
-        gear,
-        columns,
-        cursor,
-    )
+    group_row(title, opener, false, Some(actions), gear, columns, cursor)
 }
 
 /// The gear of every kept track of `kind`. `None` where the gears of the rows

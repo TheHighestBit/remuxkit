@@ -32,6 +32,7 @@ mod decode_on;
 mod dolby_vision;
 mod encode;
 mod encode_on;
+mod goal;
 mod hdr10plus;
 mod many;
 mod sync;
@@ -44,6 +45,7 @@ pub(super) use encode::{audio_edited, starting_derived_encode};
 pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
+pub use goal::first_goal;
 pub(crate) use many::standing_of_all;
 pub use many::{
     ManyTrack, Subject, Typed, extracts_metadata, processing_of_many, takes_dolby_vision_edit,

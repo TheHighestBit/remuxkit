@@ -3,7 +3,6 @@ mod chapters;
 mod edits;
 mod fields;
 mod file_edits;
-mod goal;
 mod in_place;
 mod keys;
 mod languages;
@@ -23,14 +22,14 @@ mod summary;
 mod sync;
 mod table;
 #[cfg(test)]
-mod testing;
+pub mod testing;
 mod title;
 mod undo;
 mod video;
 
 use iced::widget::{Id, container, row, text};
 use iced::{Center, Fill};
-use remuxkit_core::bulk::{DvGoal, RowKey};
+use remuxkit_core::bulk::RowKey;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
@@ -38,7 +37,7 @@ use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::{self, DecodeOnFacts};
+use crate::workbench;
 use fields::Fields;
 use in_place::InPlace;
 use keys::Cursor;
@@ -72,12 +71,6 @@ pub use undo::{Before, TypedIn};
 pub enum Message {
     /// Open the file alone. The selection stays behind it
     Open(FileId),
-    /// What becomes of the Dolby Vision in every file. `None` leaves it as
-    /// the files came
-    Goal(Option<DvGoal>),
-    /// The same goal, made in other ways too. Files that do not go toward it
-    /// any more stay as they are
-    GoalWays(DvGoal),
     /// Show the files under the row of this track, or hide them
     Unfold((FileId, TrackRef), bool),
     /// The pencil of a row: its name becomes a field
@@ -131,8 +124,6 @@ pub enum Message {
     /// The answer to the question that this edit of the row of this name
     /// left in these files: whether it is made there too
     Answer(Vec<FileId>, (String, RowEdit), bool),
-    /// From the `Decode on` picker, which every job shares
-    DecodeOn(workbench::Message),
     /// Queue the job of every file that will change
     Apply,
     /// Have these files remuxed, or not, although nothing in them changes
@@ -151,9 +142,7 @@ impl Message {
     /// Whether it edits the files, so that it can be taken back
     pub fn is_edit(&self) -> bool {
         match self {
-            Message::Goal(_)
-            | Message::GoalWays(_)
-            | Message::Edit(..)
+            Message::Edit(..)
             | Message::EditFiles(_)
             | Message::Picked(..)
             | Message::Pane(_)
@@ -181,7 +170,6 @@ impl Message {
             | Message::LanguageTyped(_)
             | Message::LanguageClosed
             | Message::Undo
-            | Message::DecodeOn(_)
             | Message::Apply
             | Message::Dequeue(_)
             | Message::Cancel(_)
@@ -485,7 +473,6 @@ pub fn view<'a>(
     state: &'a State,
     files: &[&'a FileEntry],
     can_undo: bool,
-    decode_on: DecodeOnFacts<'a>,
     focus: &'a Focus,
 ) -> Element<'a, Message> {
     let read = read_count(files);
@@ -501,7 +488,7 @@ pub fn view<'a>(
         return container(reading).center(Fill).into();
     }
 
-    table::view(state, files, can_undo, decode_on, focus)
+    table::view(state, files, can_undo, focus)
 }
 
 #[cfg(test)]

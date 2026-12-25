@@ -4,6 +4,7 @@ use std::time::Duration;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::{Id, column, combo_box, container, operation, responsive, space, text_editor};
 use iced::{Event, Subscription, Task, event, mouse, padding, touch};
+use remuxkit_core::bulk::DvGoal;
 use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
@@ -49,8 +50,8 @@ pub(crate) use processing::encode_on_label;
 pub use processing::{
     AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
     Luminance, ManyTrack, PickFacts, Side, Subject, SyncDrafts, SyncField, Typed, VideoEdit,
-    decode_on_picker, extracts_metadata, peak_hint, processing, processing_of_many,
-    takes_dolby_vision_edit, takes_encode, target_hint,
+    extracts_metadata, first_goal, processing, processing_of_many, takes_dolby_vision_edit,
+    takes_encode,
 };
 pub(crate) use processing::{
     LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker, standing_of_all,
@@ -432,6 +433,12 @@ pub enum Message {
     PickEncodeOn(TrackRef, EncodeOnPick, Option<u8>),
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
+    /// What becomes of the Dolby Vision of many tracks. `None` leaves each
+    /// as it came. Only the pane of many files sends it
+    Goal(Option<DvGoal>),
+    /// The same goal, made in other ways too. A track that does not go
+    /// toward it any more stays as it is
+    GoalWays(DvGoal),
     /// What was typed into the field of a value that many tracks do not
     /// share is no value. Nothing changes
     NotTaken,

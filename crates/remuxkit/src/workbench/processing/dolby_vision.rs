@@ -267,7 +267,7 @@ impl std::fmt::Display for Area {
 
 /// The stop of the section's extract pill
 pub(super) const EXTRACT: Id = Id::new("processing.dolby_vision.extract");
-const SWITCH: Id = Id::new("processing.dolby_vision");
+pub(super) const SWITCH: Id = Id::new("processing.dolby_vision");
 const SOURCE: Id = Id::new("processing.dolby_vision.source");
 const PEAK: Id = Id::new("processing.dolby_vision.peak");
 const TARGET: Id = Id::new("processing.dolby_vision.target");
@@ -574,9 +574,19 @@ fn or_none(value: Option<String>) -> String {
 /// the track, such as `P8.1 → P10.1`. Without that line, the track reads
 /// as it is. A track without Dolby Vision reads `none`
 pub(super) fn summary(facts: &Facts) -> String {
-    let Some(change) = &facts.change else {
+    summary_of(facts.from, facts.enhancement, facts.change.as_ref())
+}
+
+/// The same, of a track that came with the profile `from` and the layer
+/// `enhancement`
+pub(super) fn summary_of(
+    from: Option<DvProfile>,
+    enhancement: Option<Enhancement>,
+    change: Option<&TransformChange>,
+) -> String {
+    let Some(change) = change else {
         let none = || "none".to_owned();
-        return (facts.from).map_or_else(none, |p| profile_and_layer(p, facts.enhancement));
+        return from.map_or_else(none, |profile| profile_and_layer(profile, enhancement));
     };
 
     (change.spans().into_iter())

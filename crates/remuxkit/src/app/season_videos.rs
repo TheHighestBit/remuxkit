@@ -16,7 +16,7 @@ use remuxkit_core::spec::{
 use remuxkit_core::testing::{audio, brighter_fel, dolby_vision_7, hdr10, video};
 use remuxkit_core::tools::Tools;
 
-use super::seasons::{TO_81, press, season, send, session, target, will_change};
+use super::seasons::{TO_81, press, season, send, session, set_goal, target, will_change};
 use super::{App, Message};
 use crate::bulk::{self, RowEdit};
 use crate::files::{Container, CropDetection, FileId, JobState, LineTrial, LineTrialState};
@@ -132,7 +132,7 @@ fn a_size_makes_no_picture_larger() {
 #[test]
 fn the_goal_stands_beside_an_encode() {
     let (mut app, ids) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
-    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    set_goal(&mut app, Some(DvGoal::of(TO_81)));
     edit_videos(&mut app, VideoEdit::Encode(true));
     assert_eq!(
         [target(&app, ids[0]), target(&app, ids[1])],
@@ -553,7 +553,7 @@ fn an_edit_of_the_rpus_reaches_the_files_that_have_them() {
     assert_eq!(will_change(&app), [ids[0], ids[2]]);
 
     // the goal and the edit stand beside each other, in either order
-    send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+    set_goal(&mut app, Some(DvGoal::of(TO_81)));
     let both = Some(DolbyVision {
         active_area: Some(ActiveArea::Crop),
         target: TO_81,
@@ -564,8 +564,46 @@ fn an_edit_of_the_rpus_reaches_the_files_that_have_them() {
     assert_eq!(target(&app, ids[0]), Some(TO_81));
 
     // without a goal and an edit there is nothing left to do
-    send(&mut app, bulk::Message::Goal(None));
+    set_goal(&mut app, None);
     assert_eq!(dolby_vision_sets(&app, &ids), [None, None, None]);
+    assert!(will_change(&app).is_empty());
+}
+
+#[test]
+fn the_switch_of_dolby_vision_does_what_that_of_one_file_does() {
+    let p7 = || vec![dolby_vision_7(0)];
+    let (mut app, ids) = season(&[p7(), p7(), p7()]);
+    let track = TrackRef::input(0);
+    let switch = |on| VideoEdit::DolbyVision(on);
+    let alone_sent = |app: &mut App, edits: Vec<VideoEdit>| {
+        let messages = edits
+            .into_iter()
+            .map(|edit| workbench::Message::VideoEdit(track, edit));
+        alone(app, ids[2], messages);
+    };
+
+    // the last file is edited alone, and the others together. It is left out
+    send(
+        &mut app,
+        bulk::Message::LeaveOut(vec![(ids[2], track)], true),
+    );
+    for edits in [
+        vec![switch(true)],
+        vec![VideoEdit::Area(ActiveAreaPick::Crop)],
+        vec![VideoEdit::Encode(true)],
+        vec![switch(false)],
+        vec![VideoEdit::Encode(false)],
+        vec![switch(true), switch(false)],
+    ] {
+        for edit in &edits {
+            edit_videos(&mut app, edit.clone());
+        }
+        alone_sent(&mut app, edits.clone());
+        let [first, second, alone] = &dolby_vision_sets(&app, &ids)[..] else {
+            unreachable!("three files")
+        };
+        assert_eq!([first, second], [alone, alone], "{edits:?}");
+    }
     assert!(will_change(&app).is_empty());
 }
 
@@ -603,7 +641,7 @@ fn an_encode_converts_no_profile_for_good_after_an_edit_of_the_rpus() {
     // a goal that is taken back while the encode is on leaves the same
     edit_videos(&mut app, VideoEdit::Encode(true));
     for goal in [Some(DvGoal::of(TO_81)), None] {
-        send(&mut app, bulk::Message::Goal(goal));
+        set_goal(&mut app, goal);
     }
     edit_videos(&mut app, VideoEdit::Encode(false));
     assert_eq!(dolby_vision_sets(&app, &ids), edited);
@@ -617,7 +655,7 @@ fn the_cm_version_beside_a_goal_is_there_again_after_webm() {
     for encodes in [&[][..], &[false], &[false, true]] {
         let (mut app, ids) = season(&[file(), file()]);
         edit_videos(&mut app, VideoEdit::Encode(true));
-        send(&mut app, bulk::Message::Goal(Some(DvGoal::of(TO_81))));
+        set_goal(&mut app, Some(DvGoal::of(TO_81)));
         edit_videos(&mut app, VideoEdit::CmVersion(true));
         let edited = dolby_vision_sets(&app, &ids);
         assert!(edited.iter().flatten().all(|set| set.cm_version.is_some()));

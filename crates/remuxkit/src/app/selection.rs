@@ -5,7 +5,6 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, container, row, text};
 use iced::{Center, Fill, Task};
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::spec::TrackRef;
 
 use super::dialogs::{pick_attachment, pick_folder};
 use super::{App, Message, Shown};
@@ -14,7 +13,7 @@ use crate::files::{Edits, FileEntry, FileId, Probe};
 use crate::focus::Area;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::{self, SIDE, TableKey, goal};
+use crate::workbench::{self, SIDE, TableKey};
 
 /// The stop of the button that selects every file
 const SELECT_ALL: Id = Id::new("rail.select_all");
@@ -129,19 +128,6 @@ impl App {
     fn on_bulk_message(&mut self, message: bulk::Message) -> Task<Message> {
         match message {
             bulk::Message::Open(file) => self.handle(Message::Select(file)),
-            bulk::Message::Goal(goal) => {
-                self.edit_selection(|context, edits| goal::ask(edits, context, goal, |_| true));
-                Task::none()
-            }
-            bulk::Message::GoalWays(goal) => {
-                self.edit_selection(|context, edits| {
-                    let asked = edits.asked.iter();
-                    let same = asked.filter(|asked| asked.goal.target == goal.target);
-                    let same: Vec<TrackRef> = same.map(|asked| asked.track).collect();
-                    goal::ask(edits, context, Some(goal), |track| same.contains(&track));
-                });
-                Task::none()
-            }
             bulk::Message::Unfold(track, open) => {
                 self.bulk.unfold(track, open);
                 Task::none()
@@ -288,7 +274,6 @@ impl App {
                 bulk::answer(&mut self.files, &selected, &files, about, yes);
                 Task::none()
             }
-            bulk::Message::DecodeOn(message) => self.handle(Message::Workbench(message)),
             bulk::Message::Apply => self.apply_to_selection(),
             bulk::Message::RemuxUnchanged(files, set) => {
                 for file in files {
