@@ -913,3 +913,30 @@ fn a_peak_that_is_cleared_to_type_another_leaves_the_goal() {
         assert_eq!(left(&app), before, "{typed}");
     }
 }
+
+#[test]
+fn a_pick_of_the_gpu_that_is_in_use_keeps_the_quality_of_each_file() {
+    let (mut app, ids) = season(&[vec![video(0)], vec![video(0)]]);
+    let nvenc = EncodeOnPick {
+        encoder: VideoEncoder::Nvenc,
+        gpu: Some("GPU".to_owned()),
+        codecs: vec![(VideoCodec::Hevc, 24), (VideoCodec::Av1, 30)],
+    };
+    let any = TrackRef::input(0);
+    let pick = |before| workbench::Message::PickEncodeOn(any, nvenc.clone(), before);
+    edit_videos(&mut app, VideoEdit::Encode(true));
+    in_pane(&mut app, pick(None));
+    // each file has a codec and a quality of its own
+    for (id, codec, quality) in [
+        (ids[0], VideoCodec::Hevc, 19),
+        (ids[1], VideoCodec::Av1, 40),
+    ] {
+        let edits = [VideoEdit::Codec(codec, None), VideoEdit::Quality(quality)];
+        let edits = edits.map(|edit| workbench::Message::VideoEdit(any, edit));
+        alone(&mut app, id, edits);
+    }
+    let before = specs(&app, &ids);
+
+    in_pane(&mut app, pick(Some(nvenc.clone())));
+    assert_eq!(specs(&app, &ids), before);
+}

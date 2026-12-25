@@ -69,7 +69,7 @@ pub enum VideoEdit {
     Encode(bool),
     /// An `Encode on` pick, with the quality start of the encode's codec on
     /// the entry the picker showed before the pick
-    EncodeOn(EncodeOnPick, Option<u8>),
+    EncodeOn(EncodeOnPick, Option<EncodeOnPick>),
     /// The codec picker, with the codec's quality start on the GPU the
     /// encode runs on. `None` for the encoder's own start
     Codec(VideoCodec, Option<u8>),
@@ -257,11 +257,12 @@ pub(super) fn edited<'p>(
         VideoEdit::Encode(on) => {
             video.encode = on.then(|| video_encode::starting_encode(starts_on));
         }
-        VideoEdit::EncodeOn(pick, shown_start) => with_encode(&mut video, |encode| {
+        VideoEdit::EncodeOn(pick, before) => with_encode(&mut video, |encode| {
+            let start_before = before.and_then(|before| before.quality_start(encode.codec));
             if encode.encoder != pick.encoder || !pick.encodes(encode.codec) {
                 *encode = video_encode::restart_at_encoder(encode, &pick);
             } else if let Some(start) = pick.quality_start(encode.codec)
-                && Some(start) != shown_start
+                && Some(start) != start_before
             {
                 // a GPU with another start reads the quality on another
                 // scale. VA-API on an Intel GPU reads it as Quick Sync's ICQ
@@ -3130,10 +3131,10 @@ mod tests {
         // a GPU on the same scale keeps the typed quality
         let same_scale = apply(
             Some(typed.clone()),
-            VideoEdit::EncodeOn(vaapi(14), Some(14)),
+            VideoEdit::EncodeOn(vaapi(14), Some(vaapi(14))),
         );
         assert_eq!(quality(&same_scale), Some(24));
-        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(14)));
+        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(vaapi(14))));
         assert_eq!(quality(&amd), Some(17));
     }
 
@@ -3162,8 +3163,14 @@ mod tests {
 
         // the same GPU picked again keeps the typed quality. A GPU of the same
         // encoder without AV1 takes the encode back to HEVC, at its start
-        let repick = |pick| apply(Some(typed.clone()), VideoEdit::EncodeOn(pick, Some(30)));
-        assert_eq!(encode(&repick(blackwell)), Some((VideoCodec::Av1, 33)));
+        let repick = |pick| {
+            let before = Some(blackwell.clone());
+            apply(Some(typed.clone()), VideoEdit::EncodeOn(pick, before))
+        };
+        assert_eq!(
+            encode(&repick(blackwell.clone())),
+            Some((VideoCodec::Av1, 33))
+        );
         assert_eq!(encode(&repick(ampere)), Some((VideoCodec::Hevc, 23)));
     }
 

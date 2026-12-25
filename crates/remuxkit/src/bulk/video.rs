@@ -141,8 +141,8 @@ pub fn edit(
             }
             encode(files, tracks, start, &edit);
         }
-        workbench::Message::PickEncodeOn(_, pick, shown_start) => {
-            let edit = VideoEdit::EncodeOn(pick, shown_start);
+        workbench::Message::PickEncodeOn(_, pick, before) => {
+            let edit = VideoEdit::EncodeOn(pick, before);
             encode(files, tracks, start, &edit);
         }
         workbench::Message::EncoderLine(_, action) => {

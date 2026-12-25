@@ -606,9 +606,9 @@ fn apply(
     }
 
     let message = match message {
-        Message::PickEncodeOn(track, pick, shown_start) => {
+        Message::PickEncodeOn(track, pick, before) => {
             state.encode_start.on = pick.clone();
-            Message::VideoEdit(track, VideoEdit::EncodeOn(pick, shown_start))
+            Message::VideoEdit(track, VideoEdit::EncodeOn(pick, before))
         }
         other => other,
     };

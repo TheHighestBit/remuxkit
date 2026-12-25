@@ -431,9 +431,8 @@ pub enum Message {
     /// The app holds the GPU. Every job queued after the pick runs the
     /// encoder there. A pick switches no encode on. An encode switched on
     /// after the pick starts on the encoder, at the pick's start of HEVC.
-    /// The third value is the quality start of the encode's codec on the
-    /// entry the picker showed before the pick
-    PickEncodeOn(TrackRef, EncodeOnPick, Option<u8>),
+    /// The third value is the entry that the encoder ran on before the pick
+    PickEncodeOn(TrackRef, EncodeOnPick, Option<EncodeOnPick>),
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
     /// What becomes of the Dolby Vision of many tracks. `None` leaves each
