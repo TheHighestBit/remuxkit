@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::iter;
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, Path};
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, scrollable, text};
@@ -10,8 +10,8 @@ use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::probe::display::format_size;
-use remuxkit_core::spec::{Destination, TrackSelection, same_path};
+use remuxkit_core::probe::display::{codec_label, format_size};
+use remuxkit_core::spec::{Destination, SpecError, TrackSelection, same_path};
 
 use super::summary::summary;
 use super::table::sessions;
@@ -169,7 +169,7 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
                 let reason = "No video would be left. Keep a video row";
                 (Group::CannotRun, vec![reason.to_owned()])
             }
-            Standing::Refused(reasons) => (Group::CannotRun, reasons),
+            Standing::Refused(reasons) => (Group::CannotRun, refusals(session, reasons)),
             Standing::Ready | Standing::Held | Standing::Unread => {
                 (Group::WillChange, unmet(session))
             }
@@ -181,6 +181,37 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
         group,
         reasons,
     }
+}
+
+/// `reasons`, what holds the job of `session`, with one for all that a WebM
+/// file cannot hold. The table of many files has no numbers of tracks to find
+/// them by
+fn refusals(session: &Session, reasons: Vec<String>) -> Vec<String> {
+    let mut not_in_webm: Vec<String> = Vec::new();
+    let mut others = Vec::new();
+    let errors = session.plan().errors.iter().map(Some);
+    for (reason, error) in reasons.into_iter().zip(errors.chain(iter::repeat(None))) {
+        let held = match error {
+            Some(SpecError::NotInWebm { codec, .. }) => codec_label(codec).to_string(),
+            Some(SpecError::EncodeHevcInWebm { .. }) => "HEVC".to_owned(),
+            Some(SpecError::DolbyVisionInWebm { .. }) => "Dolby Vision".to_owned(),
+            _ => {
+                others.push(reason);
+                continue;
+            }
+        };
+        if !not_in_webm.contains(&held) {
+            not_in_webm.push(held);
+        }
+    }
+
+    let last = not_in_webm.pop();
+    let in_webm = last.map(|last| match not_in_webm.is_empty() {
+        true => format!("WebM cannot hold {last}"),
+        false => format!("WebM cannot hold {} or {last}", not_in_webm.join(", ")),
+    });
+
+    in_webm.into_iter().chain(others).collect()
 }
 
 /// What the Dolby Vision goal does not do for the file's tracks, and why
@@ -505,11 +536,11 @@ pub fn view<'a>(
             }
             _ => Vec::new(),
         };
-        let files = alike(files).into_iter().map(|files| lines(&files, focus));
+        let files = alike(files).into_iter().map(|alike| lines(alike, focus));
 
         column![title]
             .extend(together)
-            .push(column(files))
+            .push(column(files).spacing(6))
             .spacing(SECTION_GAP)
             .into()
     });
@@ -633,7 +664,7 @@ fn sizes(file: &FileEntry) -> Option<String> {
 
     Some(match input {
         Some(input) => format!("{} → {}", format_size(input), format_size(output)),
-        None => format_size(output),
+        None => format!("{} · in place", format_size(output)),
     })
 }
 
@@ -678,47 +709,79 @@ fn whole_parts(line: &str) -> String {
     parts.collect::<Vec<_>>().join(" · ")
 }
 
-/// `files` by the reasons they share, each set of them where its first file
-/// is. A season that cannot run for one reason is told it once. A file without
-/// a reason stands alone
-fn alike(files: Vec<Placed<'_>>) -> Vec<Vec<Placed<'_>>> {
-    let mut alike: Vec<Vec<Placed<'_>>> = Vec::new();
+/// The reasons of `placed` as they are of other files too: the names that
+/// start as the file's own does say `*` for that
+fn reasons_of_all(placed: &Placed<'_>) -> Vec<String> {
+    let stem = placed.file.path.file_stem().unwrap_or_default();
+    let own = format!("{MAIN_SEPARATOR}{}.", stem.to_string_lossy());
+    let of_all = format!("{MAIN_SEPARATOR}*.");
+    let reasons = placed.reasons.iter();
+
+    reasons
+        .map(|reason| reason.replace(&own, &of_all))
+        .collect()
+}
+
+/// Files that the review says the same of
+struct Alike<'a> {
+    files: Vec<Placed<'a>>,
+    reasons: Vec<String>,
+    /// What their jobs do
+    job: Option<String>,
+}
+
+/// `files` by what is said of them, each set of them where its first file is.
+/// A season is told once what becomes of it, and why it cannot run
+fn alike(files: Vec<Placed<'_>>) -> Vec<Alike<'_>> {
+    let mut alike: Vec<Alike<'_>> = Vec::new();
     for file in files {
-        let same = alike
-            .iter_mut()
-            .find(|of| !file.reasons.is_empty() && of[0].reasons == file.reasons);
-        match same {
-            Some(of) => of.push(file),
-            None => alike.push(vec![file]),
+        let (reasons, job) = (reasons_of_all(&file), job_line(&file));
+        let same = |of: &&mut Alike<'_>| of.reasons == reasons && of.job == job;
+        match alike.iter_mut().find(same) {
+            Some(of) => of.files.push(file),
+            None => alike.push(Alike {
+                files: vec![file],
+                reasons,
+                job,
+            }),
         }
     }
 
     alike
 }
 
-/// The lines of `files`, over the reasons that they are in their group
-fn lines<'a>(files: &[Placed<'a>], focus: &Focus) -> Element<'a, Message> {
-    let reasons = files.iter().take(1).flat_map(|first| {
-        let tone = match first.group {
-            Group::CannotRun | Group::Failed => Tone::Danger,
-            _ => Tone::Warning,
-        };
-
-        (first.reasons.iter()).map(move |reason| strip(reason.clone(), tone))
-    });
+/// The lines of files that are alike, over what their jobs do and the reasons
+/// that they are in their group
+fn lines<'a>(alike: Alike<'a>, focus: &Focus) -> Element<'a, Message> {
+    let Alike {
+        files,
+        reasons,
+        job,
+    } = alike;
+    // a reason of one file names that file
+    let reasons = match &files[..] {
+        [only] => only.reasons.clone(),
+        _ => reasons,
+    };
+    let tone = match files[0].group {
+        Group::CannotRun | Group::Failed => Tone::Danger,
+        _ => Tone::Warning,
+    };
+    let reasons = reasons.into_iter().map(|reason| strip(reason, tone));
     let lines = files.iter().map(|file| file_line(file, focus));
+    let job = job.map(|line| dim_line(whole_parts(&line)).into());
+    let lines = column![column(lines)].extend(job).spacing(1);
 
-    column![column(lines)].extend(reasons).spacing(4).into()
+    column![lines].extend(reasons).spacing(4).into()
 }
 
-/// The file's name, which opens the file alone, over what its job does
+/// The file's name, which opens the file alone
 fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let file = placed.file.id;
     let name = text(placed.file.name())
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph);
-    let job = job_line(placed).map(|line| dim_line(whole_parts(&line)).into());
-    let open = button(column![name].extend(job).spacing(2))
+    let open = button(name)
         .on_press(Message::Open(file))
         .width(Fill)
         .padding([3, 0])
@@ -740,7 +803,7 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use remuxkit_core::job::JobError;
@@ -914,18 +977,61 @@ mod tests {
         for name in ["1.mkv", "2.mkv", "3.mkv", "4.mkv", "5.mkv"] {
             read_file(&mut files, name);
         }
-        let reasons = [&["a", "b"][..], &["a"], &["a", "b"], &[], &[]];
+        // the output of each file is called after it
+        let out = |name: &str| format!("cannot write {}", Path::new("out").join(name).display());
+        let (four, five) = (out("4.remux.mkv"), out("5.remux.mkv"));
+        let reasons = [
+            &["a", "b"][..],
+            &["a"],
+            &["a", "b"],
+            &[four.as_str()],
+            &[five.as_str()],
+        ];
         let placed = files.iter().zip(reasons).map(|(file, reasons)| Placed {
             file,
             group: Group::CannotRun,
             reasons: reasons.iter().map(|why| (*why).to_owned()).collect(),
         });
-        let listed: Vec<Vec<String>> = alike(placed.collect())
+        let alike = alike(placed.collect());
+        let listed: Vec<Vec<String>> = alike
             .iter()
-            .map(|files| files.iter().map(|placed| placed.file.name()).collect())
+            .map(|of| of.files.iter().map(|placed| placed.file.name()).collect())
             .collect();
-        let together: [&[&str]; 4] = [&["1.mkv", "3.mkv"], &["2.mkv"], &["4.mkv"], &["5.mkv"]];
+        let together: [&[&str]; 3] = [&["1.mkv", "3.mkv"], &["2.mkv"], &["4.mkv", "5.mkv"]];
         assert_eq!(listed, together);
+        assert_eq!(alike[2].reasons, [out("*.remux.mkv")]);
+    }
+
+    #[test]
+    fn what_a_webm_cannot_hold_is_one_reason() {
+        use remuxkit_core::probe::Track;
+        use remuxkit_core::testing::{hdr10, subtitle};
+
+        let mut files = Files::default();
+        let id = read_file(&mut files, "in.mkv");
+        let file = files.get_mut(id).unwrap();
+        let path = file.path.clone();
+        let sound = |id| {
+            let mut track = audio(id);
+            if let Track::Audio(audio) = &mut track {
+                audio.common.codec = "ac3".to_owned();
+            }
+            track
+        };
+        let mut image = subtitle(3);
+        if let Track::Subtitle(subtitle) = &mut image {
+            subtitle.common.codec = "hdmv_pgs_subtitle".to_owned();
+        }
+        let probe = numbered_matroska_info(vec![hdr10(0), sound(1), sound(2), image]);
+        file.probe = Probe::ready(probe, &path);
+        edit(file, |edits| {
+            edits.set_output_path(PathBuf::from("m/in.webm"));
+        });
+        retitle(file);
+
+        let placed = place(file);
+        assert_eq!(placed.group, Group::CannotRun);
+        assert_eq!(placed.reasons, ["WebM cannot hold HEVC, AC-3 or PGS"]);
     }
 
     #[test]

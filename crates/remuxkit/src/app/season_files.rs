@@ -372,9 +372,8 @@ fn a_file_with_a_track_that_no_webm_holds_cannot_run_and_says_so() {
     assert_eq!(will_change(&app), ids[..1]);
     let (group, reasons) = placed(&app, ids[1]);
     assert_eq!(group, Group::CannotRun);
-    let own = session(&app, ids[1]).plan().errors[0].to_string();
-    assert_eq!(reasons, [own]);
-    assert!(reasons[0].contains("WebM"), "{reasons:?}");
+    // the codec of a test track is called this
+    assert_eq!(reasons, ["WebM cannot hold test"]);
 }
 
 #[test]
