@@ -487,9 +487,8 @@ fn video_encode_section<'a>(
         // it shows one line
         has_page: !field.differs(),
     });
-    let pictures = tracks.iter().zip(&encoded).map(|(of, (source, encode))| {
+    let pictures = tracks.iter().zip(&encoded).map(|(of, (_, encode))| {
         Some(video_encode::Cropped {
-            source,
             crop: encode.as_ref()?.crop,
             detection: of.crop_detection,
             file: of.file.clone(),

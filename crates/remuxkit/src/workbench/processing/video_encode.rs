@@ -16,7 +16,6 @@ use super::{
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineSubject, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
-use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::widgets::{self, Picker, Tone};
 use crate::workbench::Message;
@@ -766,7 +765,6 @@ fn shared<T: PartialEq>(
 
 /// The picture of a track that is encoded, as its crop is shown
 pub(super) struct Cropped<'a> {
-    pub source: &'a VideoTrack,
     pub crop: Option<PictureCrop>,
     pub detection: Option<&'a CropDetection>,
     /// The name of its file
@@ -774,34 +772,13 @@ pub(super) struct Cropped<'a> {
 }
 
 /// The crop's fields and the button that detects it, as lines of the body.
-/// Pictures of several sizes have fields for each size, since a crop typed
-/// for one cuts another wrong. A detection gives each picture its own crop
+/// What is typed is cut off every picture, and a detection gives each its
+/// own crop
 pub(super) fn crop_controls<'a>(
     track: TrackRef,
     pictures: &[Cropped<'_>],
     focus: &Focus,
 ) -> Vec<Element<'a, Message>> {
-    let mut sizes: Vec<((u32, u32), Vec<&Cropped<'_>>)> = Vec::new();
-    for picture in pictures {
-        let size = picture.source.shown_size();
-        match sizes.iter_mut().find(|(of, _)| *of == size) {
-            Some((_, alike)) => alike.push(picture),
-            None => sizes.push((size, vec![picture])),
-        }
-    }
-
-    let several = sizes.len() > 1;
-    let sides = sizes.into_iter().enumerate().map(|(at, (size, alike))| {
-        let (width, height) = size;
-        let name = several.then(|| {
-            let count = plural(alike.len(), "track");
-            fact(format!("{width}×{height} · {count}"))
-        });
-
-        let of_size = several.then_some(size);
-        let fields = column(name).push(crop_fields(track, &alike, of_size, at, focus));
-        fields.spacing(4).into()
-    });
     let hint = Some("Cuts pixels off each side, even numbers only");
     let detection = super::labelled("Crop", hint, crop_detection(focus, track, pictures));
     let failures = (pictures.iter())
@@ -810,19 +787,16 @@ pub(super) fn crop_controls<'a>(
     let failures = (said_of(failures, pictures.len()).into_iter())
         .map(|reason| widgets::strip(reason, Tone::Danger));
 
-    std::iter::once(detection)
-        .chain(sides)
+    [detection, crop_fields(track, pictures, focus)]
+        .into_iter()
         .chain(failures)
         .collect()
 }
 
-/// The four fields of the crop of `pictures`, which are the `at`th set of
-/// fields. `of_size` is their size where others have another
+/// The four fields of the crop of `pictures`
 fn crop_fields<'a>(
     track: TrackRef,
-    pictures: &[&Cropped<'_>],
-    of_size: Option<(u32, u32)>,
-    at: usize,
+    pictures: &[Cropped<'_>],
     focus: &Focus,
 ) -> Element<'a, Message> {
     let fields = [
@@ -832,22 +806,11 @@ fn crop_fields<'a>(
         (Side::Bottom, BOTTOM, "B", "Bottom"),
     ];
     let fields = fields.into_iter().map(|(side, id, label, hint)| {
-        let offset = |of: &&Cropped<'_>| {
+        let offset = |of: &Cropped<'_>| {
             let offsets = of.crop.map_or([0; 4], PictureCrop::offsets);
             offsets[side as usize]
         };
-        // the first set has the ids that the one of a single file has
-        let id = match at {
-            0 => id,
-            _ => Id::from(format!("processing.video_encode.crop.{at}.{label}")),
-        };
-        let on = move |pixels| {
-            let edit = match of_size {
-                Some(size) => VideoEdit::CropSideOf(size, side, pixels),
-                None => VideoEdit::CropSide(side, pixels),
-            };
-            Message::VideoEdit(track, edit)
-        };
+        let on = move |pixels| Message::VideoEdit(track, VideoEdit::CropSide(side, pixels));
 
         number(
             focus,

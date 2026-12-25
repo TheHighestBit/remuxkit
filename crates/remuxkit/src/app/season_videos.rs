@@ -502,23 +502,16 @@ fn undo_takes_back_that_a_picture_has_no_bars() {
 }
 
 #[test]
-fn a_typed_crop_is_that_of_the_pictures_of_its_size() {
+fn a_typed_crop_is_cut_off_every_picture_whatever_its_size() {
     let (mut app, ids) = season(&[
         vec![picture(0, 3840, 2160)],
         vec![picture(0, 1920, 1080)],
         vec![picture(0, 3840, 2160)],
     ]);
     edit_videos(&mut app, VideoEdit::Encode(true));
-    let uhd = (3840, 2160);
-    edit_videos(&mut app, VideoEdit::CropSideOf(uhd, Side::Top, 276));
-    edit_videos(&mut app, VideoEdit::CropSideOf(uhd, Side::Bottom, 276));
-    let of_uhd = [Some([276; 2]), None, Some([276; 2])];
-    assert_eq!(bars(&app, &ids), of_uhd);
-
-    let full_hd = (1920, 1080);
-    edit_videos(&mut app, VideoEdit::CropSideOf(full_hd, Side::Top, 138));
-    let of_each = [Some([276; 2]), Some([138, 0]), Some([276; 2])];
-    assert_eq!(bars(&app, &ids), of_each);
+    edit_videos(&mut app, VideoEdit::CropSide(Side::Top, 138));
+    edit_videos(&mut app, VideoEdit::CropSide(Side::Bottom, 138));
+    assert_eq!(bars(&app, &ids), [Some([138; 2]); 3]);
 }
 
 /// The Dolby Vision set of the first track of each of `files`

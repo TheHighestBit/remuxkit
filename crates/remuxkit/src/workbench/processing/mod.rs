@@ -87,9 +87,6 @@ pub enum VideoEdit {
     Expert(bool, Option<u8>),
     /// One field of the encode's crop
     CropSide(Side, u16),
-    /// The same, of a picture of this width and height. Any other keeps its
-    /// crop
-    CropSideOf((u32, u32), Side, u16),
     /// What a crop detection found. `None` is a picture without bars
     Crop(Option<PictureCrop>),
     /// The size picker. `None` is the cropped picture's own size
@@ -305,12 +302,6 @@ pub(super) fn edited<'p>(
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
             let crop = video_encode::with_crop_side(encode.crop, side, pixels);
             video_encode::set_crop(encode, crop, probed);
-        }),
-        VideoEdit::CropSideOf(size, side, pixels) => with_encode(&mut video, |encode| {
-            if probed.shown_size() == size {
-                let crop = video_encode::with_crop_side(encode.crop, side, pixels);
-                video_encode::set_crop(encode, crop, probed);
-            }
         }),
         VideoEdit::Crop(crop) => with_encode(&mut video, |encode| {
             video_encode::set_crop(encode, crop, probed);
@@ -1528,7 +1519,6 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             });
             let crop = encode.as_ref().map_or_else(Vec::new, |encode| {
                 let picture = video_encode::Cropped {
-                    source: probed,
                     crop: encode.crop,
                     detection,
                     file: String::new(),

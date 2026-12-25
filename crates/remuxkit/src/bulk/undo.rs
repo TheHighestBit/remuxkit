@@ -43,8 +43,7 @@ pub enum TypedIn {
     Quality,
     Width,
     Height,
-    /// Of the pictures of this size, or of all of them
-    Crop(Option<(u32, u32)>, Side),
+    Crop(Side),
     ActiveArea(Side),
     Luminance(Luminance),
 }
@@ -63,8 +62,7 @@ impl TypedIn {
                 VideoEdit::Quality(_) => Some(TypedIn::Quality),
                 VideoEdit::ScaleWidth(_) => Some(TypedIn::Width),
                 VideoEdit::ScaleHeight(_) => Some(TypedIn::Height),
-                VideoEdit::CropSide(side, _) => Some(TypedIn::Crop(None, *side)),
-                VideoEdit::CropSideOf(size, side, _) => Some(TypedIn::Crop(Some(*size), *side)),
+                VideoEdit::CropSide(side, _) => Some(TypedIn::Crop(*side)),
                 VideoEdit::Offset(side, _) => Some(TypedIn::ActiveArea(*side)),
                 VideoEdit::Luminance(of, _) => Some(TypedIn::Luminance(*of)),
                 _ => None,

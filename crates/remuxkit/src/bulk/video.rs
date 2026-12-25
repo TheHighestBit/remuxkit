@@ -144,17 +144,9 @@ pub fn edit(
         workbench::Message::VideoEdit(_, edit) => {
             // as in the pane of one file, an edit of the crop is newer than
             // the last detection
-            let of_size = match &edit {
-                VideoEdit::CropSideOf(size, ..) => Some(Some(*size)),
-                VideoEdit::CropSide(..) | VideoEdit::Encode(_) => Some(None),
-                _ => None,
-            };
-            if let Some(of_size) = of_size {
+            if matches!(edit, VideoEdit::CropSide(..) | VideoEdit::Encode(_)) {
                 for (file, track) in tracks {
-                    let Some(file) = files.get_mut(*file) else {
-                        continue;
-                    };
-                    if of_size.is_none_or(|size| shown_size(file, *track) == Some(size)) {
+                    if let Some(file) = files.get_mut(*file) {
                         file.set_crop_detection(*track, None);
                     }
                 }
@@ -208,13 +200,6 @@ fn extract(files: &mut Files, tracks: &[(FileId, TrackRef)], subject: fn(TrackRe
             extract_metadata_of(edits, subject(track), on);
         }
     });
-}
-
-/// The width and height of the picture of `track`, before a crop
-fn shown_size(file: &FileEntry, track: TrackRef) -> Option<(u32, u32)> {
-    let source = session(file)?.context().sources.get(track.source)?;
-
-    Some(source.video(track.id)?.shown_size())
 }
 
 fn encode(files: &mut Files, tracks: &[(FileId, TrackRef)], start: &EncodeStart, edit: &VideoEdit) {
