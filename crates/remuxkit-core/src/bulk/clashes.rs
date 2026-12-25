@@ -18,7 +18,7 @@ pub struct Job<'a> {
 impl Job<'_> {
     /// The container, or the input edited in place, and the files of the
     /// extractions
-    fn files_written(&self) -> impl Iterator<Item = PathBuf> {
+    pub fn files_written(&self) -> impl Iterator<Item = PathBuf> {
         let Job { spec, context } = *self;
         let container = (spec.destination.writes_container()).then(|| spec.target().to_owned());
         let extracted = (spec.extracts.iter()).flat_map(|e| e.files(spec, &context.sources));

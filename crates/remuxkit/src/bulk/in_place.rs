@@ -82,6 +82,27 @@ fn session(files: &mut Files, file: FileId) -> Option<&mut Session> {
 }
 
 impl State {
+    /// Forgets that the selected files were to be edited in place, where some
+    /// of them need new files. For files that go to the queue: those that
+    /// stay back would be edited in place once the ones that need new files
+    /// have their jobs, and the season would be so by halves
+    pub fn give_up_in_place(&mut self, files: &mut Files) {
+        if !matches!(self.in_place.stands, Stands::Held { .. }) {
+            return;
+        }
+
+        for file in self.files(files) {
+            let session = files.get_mut(file).and_then(|file| match &mut file.probe {
+                Probe::Ready(session) => Some(session),
+                _ => None,
+            });
+            if let Some(session) = session.filter(|of| of.edits().in_place_with_others) {
+                session.edit(|_, edits| edits.in_place_with_others = false);
+            }
+        }
+        self.settle_in_place(files);
+    }
+
     /// Has the selected files edited in place when that was asked for in each
     /// of them and every one that changes can be, and otherwise written anew.
     /// A file that a job holds stays as its job has it. One that is not

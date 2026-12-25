@@ -1366,6 +1366,11 @@ pub struct Files {
 }
 
 impl Files {
+    /// The file that is open at `path`, compared as `same_path` does
+    pub fn at(&self, path: &Path) -> Option<&FileEntry> {
+        self.get(*self.by_path.get(&path_key(path))?)
+    }
+
     /// Open `path`, or find it if it is already open. `true` when the file
     /// needs probing: it is new, or its previous probe failed
     pub fn open(&mut self, path: PathBuf) -> (FileId, bool) {

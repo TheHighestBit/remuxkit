@@ -5,13 +5,13 @@ use std::path::Path;
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, scrollable, text};
 use iced::{Center, Fill};
-use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, clashes};
+use remuxkit_core::bulk::{Clash, DvOutcome, FileUse, Job, WhyNothing, clashes};
 use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobOutcome, JobReport, Verification};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::probe::display::format_size;
-use remuxkit_core::spec::{Destination, TrackSelection};
+use remuxkit_core::spec::{Destination, TrackSelection, same_path};
 
 use super::summary::summary;
 use super::table::sessions;
@@ -203,6 +203,22 @@ fn met_already(session: &Session) -> Vec<String> {
     nothing.collect()
 }
 
+/// Why the Dolby Vision goal leaves tracks as they are that are not what it
+/// asks for
+fn left_by_goal(session: &Session) -> Vec<String> {
+    let left = goal_outcomes(session).filter_map(|outcome| match outcome {
+        DvOutcome::Nothing(
+            why @ (WhyNothing::CannotBecome { .. }
+            | WhyNothing::Hdr10Plus(Some(_))
+            | WhyNothing::Hdr10(Some(_))
+            | WhyNothing::LeftOutByEncode),
+        ) => Some(why.to_string()),
+        _ => None,
+    });
+
+    left.collect()
+}
+
 fn goal_outcomes(session: &Session) -> impl Iterator<Item = &DvOutcome> {
     let asked = session.edits().asked.iter();
 
@@ -254,10 +270,29 @@ fn job_of(file: &FileEntry) -> Option<Job<'_>> {
     }
 }
 
+/// Why the job of `file` would write over a file that is open on `rail`. The
+/// switch that lets it replace files is no word on one of these: it may be a
+/// source of the same batch. What a dialog asked for by name is
+fn over_an_open_file(file: &FileEntry, rail: &Files) -> Option<String> {
+    let job = job_of(file)?;
+    let spec = job.spec;
+    let over = (job.files_written().filter(|_| spec.overwrite)).find(|path| {
+        let open = rail.at(path);
+        let open = open.is_some_and(|open| open.id != file.id && !open.held_by_job());
+
+        open && !spec.replace.iter().any(|asked| same_path(asked, path))
+    })?;
+    let over = over.display();
+
+    Some(format!(
+        "This writes over {over}, which is open here. Remove that file from the list to replace it"
+    ))
+}
+
 /// Why the jobs of `files`, which are to be queued in this order, cannot run:
 /// one would write over a file of a job that waits or runs, or of one before
-/// it here, or that one over a file of its own. A file that can run is not
-/// in it
+/// it here, or that one over a file of its own, or over one that is open. A
+/// file that can run is not in it
 pub fn clashes_in_queue(files: &[FileId], rail: &Files) -> HashMap<FileId, String> {
     let held = rail.iter().filter(|file| file.held_by_job());
     let held = held.filter(|file| !files.contains(&file.id));
@@ -277,13 +312,19 @@ pub fn clashes_in_queue(files: &[FileId], rail: &Files) -> HashMap<FileId, Strin
             reasons.entry(file).or_insert(reason);
         }
     }
+    for file in files.iter().filter_map(|file| rail.get(*file)) {
+        if let Some(reason) = over_an_open_file(file, rail) {
+            reasons.entry(file.id).or_insert(reason);
+        }
+    }
 
     reasons
 }
 
 /// Puts each of `selected`, files of `rail`, in its group. Files that would
 /// write over each other's cannot run. They are compared with every job
-/// that waits or runs, whether its file is selected or not
+/// that waits or runs, and with every file that is open, whether the file is
+/// selected or not
 pub fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<'a>> {
     let mut placed: Vec<Placed<'a>> = selected.iter().map(|file| place(file)).collect();
     let changing: Vec<usize> = (0..placed.len())
@@ -320,6 +361,13 @@ pub fn place_all<'a>(selected: &[&'a FileEntry], rail: &'a Files) -> Vec<Placed<
         if let Some(&at) = changing.get(this) {
             placed[at].group = Group::CannotRun;
             placed[at].reasons.push(clash_reason(clash, this, &others));
+        }
+    }
+    for at in changing {
+        let runs = placed[at].group == Group::WillChange;
+        if let Some(reason) = over_an_open_file(placed[at].file, rail).filter(|_| runs) {
+            placed[at].group = Group::CannotRun;
+            placed[at].reasons.push(reason);
         }
     }
 
@@ -617,6 +665,7 @@ fn job_line(placed: &Placed<'_>) -> Option<String> {
     let told: Vec<String> = (changes.into_iter())
         .chain(container)
         .chain(in_place)
+        .chain(left_by_goal(session))
         .collect();
 
     (!told.is_empty()).then(|| told.join(" · "))
@@ -807,6 +856,30 @@ mod tests {
         let (group, _, reasons) = placed_with("compressed.mkv", dolby_vision_7(0), true);
         assert_eq!(group, Group::NothingToDo);
         assert!(reasons[0].starts_with("P7 not converted"), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_file_that_changes_still_says_what_the_goal_cannot_do_in_it() {
+        use remuxkit_core::bulk::DvGoal;
+        use remuxkit_core::spec::DvTarget;
+        use remuxkit_core::testing::dolby_vision_7;
+
+        let mut files = Files::default();
+        let id = read_file(&mut files, "p7.mkv");
+        let file = files.get_mut(id).unwrap();
+        let path = file.path.clone();
+        file.probe = Probe::ready(numbered_matroska_info(vec![dolby_vision_7(0)]), &path);
+        retitle(file);
+        let Probe::Ready(session) = &mut file.probe else {
+            unreachable!()
+        };
+        session.edit(|context, edits| {
+            let goal = DvGoal::of(DvTarget::Profile84);
+            crate::workbench::goal::ask(edits, context, Some(goal), |_| true);
+        });
+
+        let line = job_line(&place(file));
+        assert_eq!(line.as_deref(), Some("new title · P7 cannot become P8.4"));
     }
 
     #[test]

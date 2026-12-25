@@ -246,6 +246,39 @@ fn files_of_one_name_from_two_folders_cannot_go_to_one_folder() {
     assert_eq!(will_change(&app).len(), 3);
 }
 
+#[test]
+fn no_output_goes_over_a_file_that_is_open() {
+    let (mut app, ids) = files(2);
+    name_videos(&mut app, ids[0]);
+    // on a disk that knows no case it is the output of the first file
+    let path = match cfg!(any(windows, target_os = "macos")) {
+        true => PathBuf::from("m/0.REMUX.mkv"),
+        false => PathBuf::from("m/0.remux.mkv"),
+    };
+    let (open, _) = app.files.open(path.clone());
+    let probe = Probe::ready(numbered_matroska_info(vec![video(0), audio(1)]), &path);
+    app.files.get_mut(open).unwrap().probe = probe;
+    assert_eq!(will_change(&app), ids);
+
+    // the file is no part of the batch, and has nothing to do
+    edit(&mut app, FileEdit::Overwrite(true));
+    assert_eq!(will_change(&app), ids[1..]);
+    let (group, reasons) = placed(&app, ids[0]);
+    assert_eq!(group, Group::CannotRun);
+    assert!(reasons[0].contains("0.remux.mkv, which is open here"));
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue, ids[1..].to_vec());
+
+    // nor does the file alone go over it
+    let _ = app.update(Message::Select(ids[0]));
+    let _ = app.update(Message::Jobs(jobs::Message::Remux));
+    assert_eq!(app.queue, ids[1..].to_vec());
+
+    let _ = app.update(Message::Remove(open));
+    let _ = app.update(Message::Jobs(jobs::Message::Remux));
+    assert_eq!(app.queue, [ids[1], ids[0]]);
+}
+
 const TO_WEBM: FileEdit = FileEdit::Container(Container::Webm);
 const TO_MKV: FileEdit = FileEdit::Container(Container::Mkv);
 
@@ -450,6 +483,28 @@ fn one_file_that_needs_a_new_one_keeps_the_others_from_it_until_it_does_not() {
 
     toggle_audio(&mut app, ids[1]);
     assert_eq!(in_place(&app, &ids), [true; 3]);
+}
+
+#[test]
+fn files_that_stay_back_are_not_edited_in_place_once_the_others_are_queued() {
+    let (mut app, ids) = files(3);
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, IN_PLACE);
+    toggle_audio(&mut app, ids[0]);
+    back(&mut app);
+    // what keeps the last file back is gone after the others are queued
+    alone(&mut app, ids[2], |edits| edits.ignored.clear());
+    app.files.get_mut(ids[2]).unwrap().job = Some(failed_job());
+    assert_eq!(held_by(&app), ids[..1]);
+
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue, ids[..2].to_vec());
+    send(&mut app, bulk::Message::EditAgain(vec![ids[2]]));
+    assert_eq!(*app.bulk.in_place(), Stands::Off);
+    assert_eq!(in_place(&app, &ids), [false; 3]);
+    // it takes a new press
+    edit(&mut app, IN_PLACE);
+    assert_eq!(in_place(&app, &ids), [false, false, true]);
 }
 
 #[test]
