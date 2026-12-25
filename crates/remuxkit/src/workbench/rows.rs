@@ -23,7 +23,7 @@ use super::labels::{
     short_layout, spatial_tip,
 };
 use super::languages::Entry;
-use super::{Message, RowField, Scope, State};
+use super::row_press::{RowPress, RowState};
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
@@ -366,12 +366,12 @@ fn common_row<'a>(
 }
 
 /// One track. Pressing the row flips keep/exclude. A derived row flips
-/// only while it is extracted
+/// only while it is extracted. `state` is what is open of the row
 pub(super) fn track_row<'a>(
     r: TrackRow<'a>,
-    state: &'a State,
+    state: RowState<'a>,
     columns: OptionalColumns,
-) -> Element<'a, Message> {
+) -> Element<'a, RowPress> {
     let compact = columns.compact;
     let TrackRow {
         id,
@@ -430,17 +430,16 @@ pub(super) fn track_row<'a>(
     };
     let out = tipped(out.into(), out_tip);
 
-    let name: Element<'_, Message> = match editable {
-        Some(id) if state.typing_in == Some(RowField::TrackName(id)) => {
-            let field = RowField::TrackName(id).id();
+    let name: Element<'_, RowPress> = match state.name_field.filter(|_| editable.is_some()) {
+        Some(field) => {
             let typed = title.as_deref().unwrap_or("");
 
-            name_field(field, typed, move |name| Message::Name(id, name))
+            name_field(field, typed, RowPress::Name, RowPress::NameDone)
         }
-        _ => {
-            let pencil = editable.map(|id| name_glyph(theme::icon::PENCIL, Message::EditName(id)));
-            let undo = (editable.zip(reset))
-                .map(|(id, original)| name_glyph(theme::icon::RESET, Message::Name(id, original)));
+        None => {
+            let pencil = editable.map(|_| name_glyph(theme::icon::PENCIL, RowPress::EditName));
+            let undo = (editable.and(reset))
+                .map(|original| name_glyph(theme::icon::RESET, RowPress::Name(original)));
             let size = size
                 .filter(|_| compact && !kept && id.is_some())
                 .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
@@ -457,11 +456,11 @@ pub(super) fn track_row<'a>(
         }
     };
 
-    let info: Element<'_, Message> = match id.filter(|_| details) {
-        Some(id) => hinted(
+    let info: Element<'_, RowPress> = match id.filter(|_| details) {
+        Some(_) => hinted(
             widgets::glyph_button(theme::icon::INFO)
                 .padding(0)
-                .on_press(Message::Details(id)),
+                .on_press(RowPress::Details),
             "Details",
         ),
         None => space().into(),
@@ -481,18 +480,16 @@ pub(super) fn track_row<'a>(
             .push(size_cell(size, ink));
     }
 
-    let lang: Element<'_, Message> = match (editable, language) {
+    let lang: Element<'_, RowPress> = match (editable, language) {
         // the tag is the box's selection, which shows while the box is not
         // focused: the typed text lives in the state every row shares, so
         // a closed box must never display it
-        (Some(id), Some(language)) => widgets::press_when(
-            state.language_open == Some(id),
-            language_box(&state.language_picker, language, move |l| {
-                Message::Language(id, l)
-            })
-            .on_input(Message::LanguageTyped)
-            .on_open(Message::LanguagePickerOpened)
-            .on_close(Message::LanguagePickerClosed),
+        (Some(_), Some(language)) => widgets::press_when(
+            state.language_open,
+            language_box(state.languages, language, RowPress::Language)
+                .on_input(RowPress::LanguageTyped)
+                .on_open(RowPress::LanguageOpened)
+                .on_close(RowPress::LanguageClosed),
         ),
         // where the box shows its tag
         (None, Some(language)) => container(mono(language.to_owned()).style(ink))
@@ -510,17 +507,17 @@ pub(super) fn track_row<'a>(
         )
     };
     let mut more = None;
-    if let Some(id) = editable {
+    if editable.is_some() {
         let lit = flags.iter().any(|(f, set)| *set && is_rare_flag(f));
-        line = line.push(container(flag_field(id, &flags, lit)).width(FLAGS));
+        line = line.push(container(flag_field(&flags, lit)).width(FLAGS));
 
-        if state.flags_open == Some(id) {
+        if state.flags_open {
             let pills = flags
                 .iter()
                 .filter(|(f, _)| is_rare_flag(f))
                 .map(|&(flag, set)| {
                     flag_pill(flag)
-                        .on_press(Message::Flag(id, flag))
+                        .on_press(RowPress::Flag(flag))
                         .style(theme::button::pill(set))
                         .into()
                 });
@@ -536,24 +533,16 @@ pub(super) fn track_row<'a>(
 
     // extract is an operation of its own, in the last column,
     // regardless if the track is kept or not
-    let pill: Element<'_, Message> = match id.filter(|_| extractable) {
-        Some(id) => extract_pill(
-            Section::Tracks(kind),
-            extract.is_some(),
-            Message::Extract(id),
-        ),
+    let pill: Element<'_, RowPress> = match id.filter(|_| extractable) {
+        Some(_) => extract_pill(Section::Tracks(kind), extract.is_some(), RowPress::Extract),
         None => space().into(),
     };
     line = line.push(extract_cell(pill));
-    let gear = id.filter(|_| transformable).map(|id| {
-        let scope = Scope::Track(id);
+    let gear = id.filter(|_| transformable).map(|_| {
         hinted(
             widgets::glyph_square(theme::icon::SETTINGS)
-                .on_press(Message::Processing(Some(scope)))
-                .style(theme::button::gear(
-                    state.processing() == Some(scope),
-                    transformed,
-                )),
+                .on_press(RowPress::Processing)
+                .style(theme::button::gear(state.in_pane, transformed)),
             "Processing",
         )
     });
@@ -561,18 +550,20 @@ pub(super) fn track_row<'a>(
 
     // past every column, so the width of nothing else can hide it
     match id.filter(|_| removable) {
-        Some(id) => line = line.push(widgets::close().width(CLOSE).on_press(Message::Remove(id))),
+        Some(_) => line = line.push(widgets::close().width(CLOSE).on_press(RowPress::Remove)),
         None if columns.close => line = line.push(space().width(CLOSE)),
         None => {}
     }
 
     let strips = extract
-        .map(|path| extract_strip(path, id.map(ExtractRef::Track), columns))
+        .map(|path| {
+            let choose = id.map(ExtractRef::Track).map(RowPress::ChooseExtract);
+            extract_strip(path, choose, columns)
+        })
         .into_iter()
-        .chain(
-            (hdr_metadata_extracts.into_iter())
-                .map(|(subject, path)| extract_strip(path, Some(subject), columns)),
-        )
+        .chain((hdr_metadata_extracts.into_iter()).map(|(subject, path)| {
+            extract_strip(path, Some(RowPress::ChooseExtract(subject)), columns)
+        }))
         .chain(warnings.into_iter().map(|w| row_strip(w, |t| t.warning)))
         .collect();
 
@@ -580,19 +571,19 @@ pub(super) fn track_row<'a>(
         column([line.into()].into_iter().chain(more.map(Into::into)))
             .spacing(8)
             .into(),
-        id.filter(|_| toggles).map(Message::Toggle),
+        id.filter(|_| toggles).map(|_| RowPress::Toggle),
         kept,
         borrowed,
-        id.is_some() && state.hovered == id,
+        state.lit,
         id.map(|id| (CursorRow::Track(id).id(), cursor)),
         strips,
     );
 
     // the row and its block on the output map light up together
     match id {
-        Some(id) => mouse_area(row)
-            .on_enter(Message::Hover(id, true))
-            .on_exit(Message::Hover(id, false))
+        Some(_) => mouse_area(row)
+            .on_enter(RowPress::Hover(true))
+            .on_exit(RowPress::Hover(false))
             .into(),
         None => row,
     }
@@ -602,17 +593,17 @@ pub(super) fn track_row<'a>(
 /// `lit` raises the row as a hover does. `cursor` holds the row's id and
 /// whether the table's cursor is on the row. The keys scroll the row into
 /// view by the id. The cursor rings the row
-pub(super) fn table_row<'a>(
-    cells: Element<'a, Message>,
-    on_press: Option<Message>,
+pub(super) fn table_row<'a, M: Clone + 'a>(
+    cells: Element<'a, M>,
+    on_press: Option<M>,
     kept: bool,
     borrowed: bool,
     lit: bool,
     cursor: Option<(Id, bool)>,
-    strips: Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
+    strips: Vec<Element<'a, M>>,
+) -> Element<'a, M> {
     let (id, ringed) = cursor.map_or((None, false), |(id, ringed)| (Some(id), ringed));
-    let body: Element<'_, Message> = if borrowed {
+    let body: Element<'_, M> = if borrowed {
         // the rule takes its width out of the padding, so the cells stay
         // on the table's columns
         let padding = Padding {
@@ -630,7 +621,7 @@ pub(super) fn table_row<'a>(
     } else {
         container(cells).width(Fill).padding(ROW_PAD).into()
     };
-    let card: Element<'_, Message> = match on_press {
+    let card: Element<'_, M> = match on_press {
         Some(message) => button(body)
             .on_press(message)
             .width(Fill)
@@ -660,7 +651,7 @@ pub(super) fn table_row<'a>(
 
 /// The name in the row's ink, by whether the row is kept or not. A name
 /// longer than its cell ends in an ellipsis, and shows whole on hover
-pub(super) fn name_text<'a>(title: Option<&str>, kept: bool) -> Element<'a, Message> {
+pub(super) fn name_text<'a, M: 'a>(title: Option<&str>, kept: bool) -> Element<'a, M> {
     let (label, font) = name_face(title, kept);
     let ink: fn(&Theme) -> Color = match (title, kept) {
         (Some(_), true) => |t| t.text,
@@ -687,11 +678,11 @@ fn name_face(title: Option<&str>, kept: bool) -> (&str, Font) {
 
 /// The FORMAT cell, `width` wide: the mono line cut with an ellipsis where
 /// the column ends, the whole of it on hover
-pub(super) fn format_cell<'a>(
+pub(super) fn format_cell<'a, M: 'a>(
     format: String,
     ink: fn(&Theme) -> text::Style,
     width: f32,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     let (shown, tip) = match widgets::cut_mono(&format, width, theme::text::MONO) {
         Some(cut) => (cut, Some(format)),
         None => (format, None),
@@ -708,10 +699,10 @@ pub(super) fn format_cell<'a>(
 
 /// The SIZE cell: the size right-aligned, so the units line up down the
 /// column. `None` is a dash
-pub(super) fn size_cell<'a>(
+pub(super) fn size_cell<'a, M: 'a>(
     size: Option<u64>,
     ink: fn(&Theme) -> text::Style,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     container(mono(size.map_or("—".to_owned(), format_size)).style(ink))
         .width(SIZE)
         .padding(Padding::ZERO.right(SIZE_INSET))
@@ -720,12 +711,12 @@ pub(super) fn size_cell<'a>(
 }
 
 /// The EXTRACT cell, with its pill or `Choose…` in the middle
-pub(super) fn extract_cell<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+pub(super) fn extract_cell<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     container(content).center_x(EXTRACT).into()
 }
 
 /// The OP cell, with its gear in the middle
-pub(super) fn op_cell<'a>(gear: Option<Element<'a, Message>>) -> Element<'a, Message> {
+pub(super) fn op_cell<'a, M: 'a>(gear: Option<Element<'a, M>>) -> Element<'a, M> {
     match gear {
         Some(gear) => container(gear).center_x(OP).into(),
         None => space().width(OP).into(),
@@ -733,22 +724,23 @@ pub(super) fn op_cell<'a>(gear: Option<Element<'a, Message>>) -> Element<'a, Mes
 }
 
 /// A warning under a row, its text in line with the names
-pub(super) fn row_strip<'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
+pub(super) fn row_strip<'a, M: 'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, M> {
     let line = widgets::strip_text(line).style(theme::text::color(color));
 
     widgets::strip_with(line.into(), color, STRIP_PADDING)
 }
 
-/// The field a name is typed in, in its row. Enter ends the typing
-pub(super) fn name_field<'a>(
+/// The field a name is typed in, in its row. Enter sends `done`
+pub(super) fn name_field<'a, M: Clone + 'a>(
     id: Id,
     name: &str,
-    on_input: impl Fn(String) -> Message + 'a,
-) -> Element<'a, Message> {
+    on_input: impl Fn(String) -> M + 'a,
+    done: M,
+) -> Element<'a, M> {
     text_input("unnamed", name)
         .id(id)
         .on_input(on_input)
-        .on_submit(Message::TypingDone)
+        .on_submit(done)
         .font(theme::font::UI_MEDIUM)
         .size(theme::text::BODY)
         .padding([2, 8])
@@ -756,7 +748,7 @@ pub(super) fn name_field<'a>(
 }
 
 /// A glyph's button after a name: its `✎` or its `↺`
-pub(super) fn name_glyph<'a>(glyph: char, on_press: Message) -> Element<'a, Message> {
+pub(super) fn name_glyph<'a, M: Clone + 'a>(glyph: char, on_press: M) -> Element<'a, M> {
     button(theme::icon::glyph(glyph).size(theme::text::SMALL))
         .on_press(on_press)
         .padding(NAME_GLYPH_PADDING)
@@ -765,11 +757,11 @@ pub(super) fn name_glyph<'a>(glyph: char, on_press: Message) -> Element<'a, Mess
 }
 
 /// `D | F | S  ⋯`: the three main flags, then the rest
-fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Element<'a, Message> {
+fn flag_field<'a>(flags: &[(TrackFlag, bool)], lit: bool) -> Element<'a, RowPress> {
     let slot = |flag: TrackFlag, letter: &'static str| {
         let set = flags.iter().any(|(f, set)| *f == flag && *set);
         let slot = button(mono(letter.to_owned()).width(Fill).height(Fill).center())
-            .on_press(Message::Flag(id, flag))
+            .on_press(RowPress::Flag(flag))
             .width(theme::CONTROL_HEIGHT)
             .height(theme::CONTROL_HEIGHT)
             .padding(0)
@@ -777,7 +769,7 @@ fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Eleme
         hinted(slot, flag_label(flag))
     };
     let more = button(theme::icon::glyph(theme::icon::MORE).size(theme::text::SMALL))
-        .on_press(Message::Flags(id))
+        .on_press(RowPress::Flags)
         .padding([0, 2])
         .style(theme::button::more(lit));
 
@@ -793,30 +785,30 @@ fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Eleme
 }
 
 /// The extract toggle of a row, in its section's colour
-pub(super) fn extract_pill<'a>(
+pub(super) fn extract_pill<'a, M: Clone + 'a>(
     section: Section,
     set: bool,
-    message: Message,
-) -> Element<'a, Message> {
+    message: M,
+) -> Element<'a, M> {
     widgets::small_button("Extract")
         .on_press(message)
         .style(theme::button::extract(section, set))
         .into()
 }
 
-/// Where the row's extracted file goes. It keeps the row's columns past
-/// EXTRACT
-pub(super) fn extract_strip<'a>(
+/// Where the row's extracted file goes, and `choose`, which picks another
+/// path. It keeps the row's columns past EXTRACT
+pub(super) fn extract_strip<'a, M: Clone + 'a>(
     path: &Path,
-    subject: Option<ExtractRef>,
+    choose: Option<M>,
     columns: OptionalColumns,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     let line = widgets::strip_text(format!("→ {}", path.display()))
         .style(theme::text::soft)
         .width(Fill);
-    let choose: Element<'_, Message> = match subject {
-        Some(subject) => widgets::small_button("Choose…")
-            .on_press(Message::ChooseExtract(subject))
+    let choose: Element<'_, M> = match choose {
+        Some(choose) => widgets::small_button("Choose…")
+            .on_press(choose)
             .style(theme::button::secondary)
             .into(),
         None => space().into(),

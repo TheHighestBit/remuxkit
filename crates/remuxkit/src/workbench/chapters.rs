@@ -151,7 +151,11 @@ fn section_top<'a>(
         (state.refused_chapter_file.as_ref()).map(|(path, reason)| refused_file(path, reason));
     let extracted_to = extraction.map(|extraction| {
         let path = Extraction::path(extraction);
-        let strip = extract_strip(path, Some(ExtractRef::Chapters), columns);
+        let strip = extract_strip(
+            path,
+            Some(Message::ChooseExtract(ExtractRef::Chapters)),
+            columns,
+        );
 
         column![strip, widgets::hairline(|t| t.border_subtle)].into()
     });
@@ -348,9 +352,8 @@ fn edited_name<'a>(row: &EditedRow, state: &State) -> Element<'a, Message> {
     let index = row.index;
     let field = RowField::ChapterName(index);
     if state.typing_in == Some(field) {
-        let typed = name_field(field.id(), &row.name, move |name| {
-            Message::ChapterName(index, name)
-        });
+        let name = move |name| Message::ChapterName(index, name);
+        let typed = name_field(field.id(), &row.name, name, Message::TypingDone);
 
         return container(typed).max_width(NAME_FIELD).into();
     }

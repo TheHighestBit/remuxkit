@@ -26,6 +26,7 @@ mod labels;
 pub mod languages;
 mod output_map;
 mod processing;
+mod row_press;
 mod rows;
 pub mod set;
 mod skeleton;

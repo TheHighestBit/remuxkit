@@ -207,7 +207,10 @@ fn attachment_row<'a>(
         cells
     };
     let strips = extract
-        .map(|path| extract_strip(path, Some(ExtractRef::Attachment(a.id)), columns))
+        .map(|path| {
+            let choose = Message::ChooseExtract(ExtractRef::Attachment(a.id));
+            extract_strip(path, Some(choose), columns)
+        })
         .into_iter()
         .chain(
             warnings

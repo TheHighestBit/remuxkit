@@ -428,7 +428,7 @@ fn section<'a>(
             sortable(
                 rows.keyed
                     .into_iter()
-                    .map(|(key, row)| (key, track_row(row, state, columns))),
+                    .map(|(key, row)| (key, row_of_file(row, state, columns))),
                 Message::Move,
             )
             .on_scroll(Message::Scroll)
@@ -436,8 +436,23 @@ fn section<'a>(
         );
     }
 
-    body.extend(rows.rest.into_iter().map(|r| track_row(r, state, columns)))
+    body.extend((rows.rest.into_iter()).map(|r| row_of_file(r, state, columns)))
         .into()
+}
+
+/// The row `r` of the open file
+fn row_of_file<'a>(
+    r: TrackRow<'a>,
+    state: &'a State,
+    columns: OptionalColumns,
+) -> Element<'a, Message> {
+    let track = r.id;
+
+    track_row(r, state.of_row(track), columns).map(move |press| match track {
+        Some(track) => press.on(track),
+        // the row of a track a job cannot select has no control
+        None => Message::NotTaken,
+    })
 }
 
 /// A section's heading row, in the table's grid: the class and count and
