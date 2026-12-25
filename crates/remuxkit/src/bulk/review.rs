@@ -26,6 +26,7 @@ use crate::widgets::{Tone, action, glyph_button, hinted, small_button, strip};
 
 const APPLY: Id = Id::new("review.apply");
 const RESET_ALL: Id = Id::new("review.reset_all");
+const OPEN_FOLDER: Id = Id::new("review.open_folder");
 
 /// What will happen to a selected file, in the order the review lists the
 /// groups
@@ -165,7 +166,7 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
                 (Group::NothingToDo, unmet(session))
             }
             _ if loses_all_video(session) => {
-                let reason = "It would be left without video. Open it to keep a track";
+                let reason = "No video would be left. Keep a video row";
                 (Group::CannotRun, vec![reason.to_owned()])
             }
             Standing::Refused(reasons) => (Group::CannotRun, reasons),
@@ -477,10 +478,20 @@ pub fn view<'a>(
         count => format!("Apply to {}", plural(count, "file")),
     };
     let applies = count > 0 && !waits;
-    let apply = action(label)
-        .on_press_maybe(applies.then_some(Message::Apply))
-        .style(theme::button::primary);
-    let apply = focus.control_if(applies, Area::Right, APPLY, apply);
+    let last = match all_done(files) {
+        Some(first) => {
+            let open = action("Open folder")
+                .on_press(Message::OpenFolder(first))
+                .style(theme::button::secondary);
+            focus.control(Area::Right, OPEN_FOLDER, open)
+        }
+        None => {
+            let apply = action(label)
+                .on_press_maybe(applies.then_some(Message::Apply))
+                .style(theme::button::primary);
+            focus.control_if(applies, Area::Right, APPLY, apply)
+        }
+    };
     let waits = waits.then(|| {
         let words = "An edit waits for your answer in the table";
         strip(words.to_owned(), Tone::Warning)
@@ -489,9 +500,22 @@ pub fn view<'a>(
     column(output::view(files, state.in_place.stands(), focus))
         .push(groups)
         .extend(waits)
-        .push(apply)
+        .push(last)
         .spacing(18)
         .into()
+}
+
+/// The first of `files` whose job ran to its end, once no other file takes
+/// edits or has a job to come
+fn all_done(files: &[&FileEntry]) -> Option<FileId> {
+    let ended = |file: &&FileEntry| file.job.is_some() && !file.held_by_job();
+    let mut done = files
+        .iter()
+        .filter(|file| matches!(file.job, Some(JobState::Done { .. })));
+
+    done.next()
+        .filter(|_| files.iter().all(ended))
+        .map(|file| file.id)
 }
 
 /// The button in the heading of `group` that does `action`, the group's
@@ -547,14 +571,33 @@ fn estimated_size(files: &[Placed<'_>]) -> Option<String> {
     Some(format!("≈ {}", format_size(bytes)))
 }
 
-/// What a line says under the file's name: what its job does, or why there
-/// is nothing to do
+/// `57.4 MiB → 41.0 MiB`: how big the file was and what its job wrote. An
+/// edit in place leaves one file, so it has one size
+fn sizes(file: &FileEntry) -> Option<String> {
+    let (Some(JobState::Done { run, report, .. }), Probe::Ready(session)) =
+        (&file.job, &file.probe)
+    else {
+        return None;
+    };
+    let output = report.output.as_ref()?.container.size_bytes?;
+    let input = session.context().sources[0].container.size_bytes;
+    let input = input.filter(|_| !run.spec.in_place());
+
+    Some(match input {
+        Some(input) => format!("{} → {}", format_size(input), format_size(output)),
+        None => format_size(output),
+    })
+}
+
+/// What a line says under the file's name: what its job does or did, or why
+/// there is nothing to do
 fn job_line(placed: &Placed<'_>) -> Option<String> {
     let session = match (placed.group, &placed.file.probe) {
         (Group::NothingToDo, Probe::Ready(session)) => {
             let why = met_already(session);
             return (!why.is_empty()).then(|| why.join(" · "));
         }
+        (Group::Done | Group::CheckThese, _) => return sizes(placed.file),
         (Group::WillChange | Group::Queued | Group::Waiting, Probe::Ready(session)) => session,
         _ => return None,
     };

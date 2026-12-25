@@ -9,8 +9,9 @@ use super::presses::{edit_files, extract_all, keep_all, process_all};
 use super::rows::{Common, TableRow, table_rows};
 use super::shown::{Drawn, heading_id};
 use super::{Message, State, attachments, header, opened, sections};
-use crate::files::{FileEntry, FileId, Probe, Session};
+use crate::files::{FileEntry, FileId, JobState, Probe, Session};
 use crate::focus::{Area, Focus, TABLE};
+use crate::jobs::plural;
 use crate::theme::{self, Element, Section};
 use crate::widgets;
 use crate::workbench::TrackRow;
@@ -128,13 +129,35 @@ pub fn view<'a>(
     });
 
     let table = match none_left {
-        true => widgets::nothing_here(theme::icon::CHECK, "Nothing left to edit", None),
+        true => nothing_to_edit(files),
         false => table.into(),
     };
     let table = focus.region(Area::Workbench, TABLE, none_left, table);
     let head = header::view(files, map, can_undo, focus);
 
     column![head, table].into()
+}
+
+/// What stands in the place of the table once no file of `files` takes edits:
+/// how their jobs stand
+fn nothing_to_edit<'a>(files: &[&FileEntry]) -> Element<'a, Message> {
+    let held = files.iter().filter(|file| file.held_by_job()).count();
+    let failed = (files.iter()).filter(|file| matches!(file.job, Some(JobState::Failed { .. })));
+    let failed = failed.count();
+    let (glyph, words) = match (held, failed) {
+        (0, 0) => (theme::icon::CHECK, "All files are done".to_owned()),
+        (0, failed) if failed == files.len() => {
+            (theme::icon::REFUSED, "All files failed".to_owned())
+        }
+        (0, failed) => (
+            theme::icon::REFUSED,
+            format!("{} failed", plural(failed, "file")),
+        ),
+        (1, _) => (theme::icon::PLAY, "1 file is in the queue".to_owned()),
+        (held, _) => (theme::icon::PLAY, format!("{held} files are in the queue")),
+    };
+
+    widgets::nothing_here(glyph, words, None)
 }
 
 /// The outputs of the files of `read` drawn to scale, with a block for each

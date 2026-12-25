@@ -303,6 +303,10 @@ impl App {
                 }
                 Task::none()
             }
+            bulk::Message::OpenFolder(file) => {
+                self.open_folder(file);
+                Task::none()
+            }
             bulk::Message::Cancel(files) => {
                 files.into_iter().for_each(|file| self.cancel(file));
                 Task::none()

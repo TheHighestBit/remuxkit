@@ -630,11 +630,8 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::OpenFolder) => {
-                if let Some(file) = self.active_file()
-                    && let Some(JobState::Done { run, .. } | JobState::Failed { run, .. }) =
-                        &file.job
-                {
-                    reveal(open_target(run));
+                if let Some(file) = self.shown.file() {
+                    self.open_folder(file);
                 }
 
                 Task::none()
@@ -967,6 +964,14 @@ impl App {
         }
     }
 
+    /// Shows what the file's job wrote in the file manager
+    pub(super) fn open_folder(&self, id: FileId) {
+        let job = self.files.get(id).and_then(|file| file.job.as_ref());
+        if let Some(JobState::Done { run, .. } | JobState::Failed { run, .. }) = job {
+            reveal(open_target(run));
+        }
+    }
+
     /// Stops the file's job, if it runs
     pub(super) fn cancel(&mut self, id: FileId) {
         if let Some(file) = self.files.get_mut(id) {
@@ -1100,7 +1105,7 @@ fn end_run(
     }
 }
 
-/// The Open folder button in the job report
+/// What the Open folder button of the job of `run` shows
 fn open_target(run: &Run) -> &Path {
     if run.spec.destination.writes_container() {
         return run.spec.target();

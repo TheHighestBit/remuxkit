@@ -131,6 +131,8 @@ pub enum Message {
     Retry(Vec<FileId>),
     /// Take the reports of these files away, so that edits reach them again
     EditAgain(Vec<FileId>),
+    /// Show what the job of this file wrote in the file manager
+    OpenFolder(FileId),
 }
 
 impl Message {
@@ -168,7 +170,8 @@ impl Message {
             | Message::Dequeue(_)
             | Message::Cancel(_)
             | Message::Retry(_)
-            | Message::EditAgain(_) => false,
+            | Message::EditAgain(_)
+            | Message::OpenFolder(_) => false,
         }
     }
 }

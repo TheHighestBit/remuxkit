@@ -4,17 +4,17 @@
 use iced::widget::Id;
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, row, text};
-use iced::{Center, Fill, Right, padding};
+use iced::{Center, Color, Fill, Right, padding};
 use remuxkit_core::probe::display::{format_duration, format_size};
 
 use super::Message;
 use super::file_edits::FileEdit;
 use super::presses::edit_files;
 use super::table::sessions;
-use crate::files::{FileEntry, Session};
+use crate::files::{FileEntry, JobState, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
-use crate::theme::{self, Element};
+use crate::theme::{self, Element, Theme};
 use crate::widgets::{Chip, hinted, mono, small_button};
 use crate::workbench::{MAP_GAP, SIDE, header};
 
@@ -111,15 +111,24 @@ fn facts(files: &[&FileEntry], read: &[&Session]) -> Vec<Chip> {
         .filter(|_| !read.is_empty())
         .collect();
     let held = files.iter().filter(|file| file.held_by_job()).count();
-    let finished = files.iter();
-    let finished = finished.filter(|file| file.job.is_some() && !file.held_by_job());
-    let jobs = [(held, "in the queue"), (finished.count(), "finished")];
-    let jobs = jobs.into_iter().filter(|(count, _)| *count > 0);
+    let count = |job: fn(&JobState) -> bool| {
+        let jobs = files.iter().filter_map(|file| file.job.as_ref());
+        jobs.filter(|of| job(of)).count()
+    };
+    let done = count(|job| matches!(job, JobState::Done { .. }));
+    let failed = count(|job| matches!(job, JobState::Failed { .. }));
+    let dim: fn(&Theme) -> Color = |t| t.text_dim;
+    let jobs = [
+        (held, "in the queue", dim),
+        (done, "done", dim),
+        (failed, "failed", |t| t.danger),
+    ];
+    let jobs = jobs.into_iter().filter(|(count, ..)| *count > 0);
 
     std::iter::once(Chip::new(plural(counted, "file"), |t| t.text))
         .chain(shared)
         .chain((!together.is_empty()).then(|| Chip::new(together.join(" · "), |t| t.text_dim)))
-        .chain(jobs.map(|(count, words)| Chip::new(format!("{count} {words}"), |t| t.text_dim)))
+        .chain(jobs.map(|(count, words, color)| Chip::new(format!("{count} {words}"), color)))
         .collect()
 }
 
@@ -130,7 +139,7 @@ mod tests {
 
     use super::*;
     use crate::bulk::testing::rail;
-    use crate::files::Files;
+    use crate::files::{Files, failed_job};
 
     /// What the header says of the files of `rail`
     fn said(rail: &Files) -> Vec<String> {
@@ -153,5 +162,17 @@ mod tests {
 
         let differ = of(&[vec![hdr10(0)], vec![dolby_vision_7(0)]]);
         assert!(!differ.contains(&"HDR10".to_owned()), "{differ:?}");
+    }
+
+    #[test]
+    fn jobs_that_failed_are_not_told_as_done() {
+        let mut rail = rail(&[vec![hdr10(0)], vec![hdr10(0)], vec![hdr10(0)]]);
+        for file in rail.iter_mut().take(2) {
+            file.job = Some(failed_job());
+        }
+
+        let said = said(&rail);
+        assert!(said.contains(&"2 failed".to_owned()), "{said:?}");
+        assert!(!said.iter().any(|fact| fact.ends_with("done")), "{said:?}");
     }
 }
