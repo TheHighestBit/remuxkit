@@ -7,7 +7,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use crate::dovi::Progress;
+use crate::MATROSKA_READ_BUFFER;
+use crate::dovi::{PROGRESS_STEPS, Progress};
 
 /// How often the watcher of a step's children looks at the cancel
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -178,6 +179,16 @@ impl<'w, 'a> Watched<'w, 'a> {
     }
 }
 
+/// The read buffer of a watched Matroska file of `len` bytes. Each read
+/// tells the progress once, so a read takes one step of the progress at
+/// most. Else the progress of a slow encode of a small file would stand
+/// still and jump
+pub(crate) fn watched_read_buffer(len: u64) -> usize {
+    let step = usize::try_from(len / u64::from(PROGRESS_STEPS));
+
+    step.map_or(MATROSKA_READ_BUFFER, |step| step.min(MATROSKA_READ_BUFFER))
+}
+
 impl Read for Watched<'_, '_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.watch.hear()?;
@@ -229,6 +240,12 @@ mod tests {
         assert!(heard_a_cancel(&stopped));
         let stopped = watched.read(&mut byte).unwrap_err();
         assert!(heard_a_cancel(&stopped));
+    }
+
+    #[test]
+    fn a_read_of_a_small_file_takes_one_step_of_the_progress_at_most() {
+        assert_eq!(watched_read_buffer(200 << 20), 1 << 20);
+        assert_eq!(watched_read_buffer(80 << 30), MATROSKA_READ_BUFFER);
     }
 
     /// Each file tells how much further its read came, and the watch adds

@@ -240,7 +240,10 @@ fn clock_text(time: u64) -> String {
     format!("{hours}:{minutes:02}:{seconds:02}.{thousandths:03}")
 }
 
-/// Progress as the share of the bytes, reported in half-percent steps
+/// How many steps the progress of a pass or a mux is reported in
+pub(crate) const PROGRESS_STEPS: u8 = 200;
+
+/// Progress as the share of the bytes, reported in `PROGRESS_STEPS` steps
 pub(crate) struct Progress<'a> {
     len: u64,
     reported: u32,
@@ -268,7 +271,7 @@ impl<'a> Progress<'a> {
         } else {
             (bytes as f64 / self.len as f64).min(1.0) as f32
         };
-        let step = (share * 200.0) as u32;
+        let step = (share * f32::from(PROGRESS_STEPS)) as u32;
         if step != self.reported {
             self.reported = step;
             (self.sink)(share);

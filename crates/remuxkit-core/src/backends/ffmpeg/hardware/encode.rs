@@ -8,7 +8,8 @@ use super::platform_devices::{
     missing_libva_reason, render_node_paths,
 };
 use super::{
-    ListedGpu, Platform, ProbeRun, VulkanProbe, default_gpu, list_gpus, read_gpu_probe, run_probe,
+    ListedGpu, Platform, ProbeRun, VulkanProbe, default_gpu, list_gpus, read_gpu_probe,
+    run_at_once, run_probe,
 };
 use crate::backends::ffmpeg::log::LogLine;
 use crate::backends::ffmpeg::video_encoder_args::{
@@ -121,12 +122,12 @@ struct PassedEncoder {
 /// space. It then runs a one-frame trial of each encoder on each GPU, of
 /// HEVC, then of AV1 where `av1_trial_allowed` allows it. A GPU whose
 /// Vulkan has a decode extension also decodes a short 10-bit trial clip of
-/// each codec, each on its own. Each GPU is tried on a thread of its
-/// own. The encoders of one GPU are tried in turn. The platform's own
-/// decoder decodes the trial clip of each codec that the GPU that decodes
-/// by default does not decode. On macOS the survey lists no GPU. It runs
-/// VideoToolbox's trials alone. Once `cancel` is set, a running probe
-/// stops and counts as failed
+/// each codec, each on its own. The GPUs are tried at the same time, and
+/// so are the encoders and the codecs of one GPU. The platform's own
+/// decoder then decodes the trial clip of each codec that the GPU that
+/// decodes by default does not decode. On macOS the survey lists no GPU.
+/// It runs VideoToolbox's trials alone. Once `cancel` is set, a running
+/// probe stops and counts as failed
 pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devices {
     let platform = Platform::current();
     if platform == Platform::MacOs {
@@ -138,18 +139,10 @@ pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devic
     }
 
     let listing = list_gpus(platform, ffmpeg, cancel);
-    let tried_gpus = thread::scope(|scope| {
-        let listing = &listing;
-        let running: Vec<_> = (listing.gpus.iter().zip(&listing.devices))
-            .map(|(gpu, device)| {
-                let (vulkan, device) = (listing.vulkan_probe_of(gpu), device.as_ref());
-                scope.spawn(move || tried_gpu(platform, ffmpeg, vulkan, gpu, device, cancel))
-            })
-            .collect();
-
-        (running.into_iter())
-            .map(|thread| thread.join().expect("a GPU's trials do not panic"))
-            .collect()
+    let to_try = listing.gpus.iter().zip(&listing.devices);
+    let tried_gpus = run_at_once(to_try, |(gpu, device)| {
+        let vulkan = listing.vulkan_probe_of(gpu);
+        tried_gpu(platform, ffmpeg, vulkan, gpu, device.as_ref(), cancel)
     });
 
     let mut devices = devices_of(&listing.gpus, tried_gpus);
@@ -191,14 +184,19 @@ fn tried_gpu(
         }
         None => (Vec::new(), VulkanEncode::Unlisted),
     };
-    let (decoded_codecs, refused_decode_codecs) = match vulkan {
-        Some(vulkan) => vulkan_decodes(ffmpeg, vulkan, gpu, &decode_codecs, cancel),
-        None => (Vec::new(), Vec::new()),
-    };
     let vendor_id = gpu_vendor_id(gpu, device);
     let to_try = candidates(platform, gpu, vulkan_encode, device, missing_libva_reason());
     let run_trial = |encoder, codec, init: &[String]| trial(ffmpeg, encoder, codec, init, cancel);
-    let (passed, refused) = tried_encoders(platform, vendor_id, to_try, run_trial);
+    let (decodes, (passed, refused)) = thread::scope(|scope| {
+        let decodes = scope.spawn(|| match vulkan {
+            Some(vulkan) => vulkan_decodes(ffmpeg, vulkan, gpu, &decode_codecs, cancel),
+            None => (Vec::new(), Vec::new()),
+        });
+        let encodes = tried_encoders(platform, vendor_id, to_try, run_trial);
+
+        (decodes.join().expect("a probe does not panic"), encodes)
+    });
+    let (decoded_codecs, refused_decode_codecs) = decodes;
 
     TriedGpu {
         index: gpu.index,
@@ -212,26 +210,19 @@ fn tried_gpu(
 
 /// The encoders of `to_try`, the candidates of one GPU of `vendor_id` on
 /// `platform`, that passed, then those refused, each with the reason.
-/// `run_trial` runs each trial. An encoder whose trial of HEVC passes is
-/// tried with AV1 where `av1_trial_allowed` allows it. One whose device
-/// does not open, or whose HEVC fails, is refused whole, with no other
-/// trial
+/// `run_trial` runs each trial. The encoders are tried at the same time.
+/// An encoder whose trial of HEVC passes is then tried with AV1, where
+/// `av1_trial_allowed` allows it. One whose device does not open, or whose
+/// HEVC fails, is refused whole, with no other trial
 fn tried_encoders(
     platform: Platform,
     vendor_id: Option<u16>,
     to_try: Vec<Candidate>,
-    mut run_trial: impl FnMut(VideoEncoder, VideoCodec, &[String]) -> Result<PassedTrial, String>,
+    run_trial: impl Fn(VideoEncoder, VideoCodec, &[String]) -> Result<PassedTrial, String> + Sync,
 ) -> (Vec<PassedEncoder>, Vec<(VideoEncoder, String)>) {
-    let (mut passed, mut refused) = (Vec::new(), Vec::new());
-    for Candidate { encoder, init } in to_try {
+    let tried = run_at_once(to_try, |Candidate { encoder, init }| {
         let hevc = init.and_then(|init| run_trial(encoder, VideoCodec::Hevc, &init).map(|_| init));
-        let init = match hevc {
-            Ok(init) => init,
-            Err(reason) => {
-                refused.push((encoder, reason));
-                continue;
-            }
-        };
+        let init = hevc.map_err(|reason| (encoder, reason))?;
 
         let mut entry = PassedEncoder {
             encoder,
@@ -247,7 +238,16 @@ fn tried_encoders(
                 }),
             }
         }
-        passed.push(entry);
+
+        Ok(entry)
+    });
+
+    let (mut passed, mut refused) = (Vec::new(), Vec::new());
+    for outcome in tried {
+        match outcome {
+            Ok(entry) => passed.push(entry),
+            Err(refusal) => refused.push(refusal),
+        }
     }
 
     (passed, refused)
@@ -694,6 +694,9 @@ pub(super) fn encoder_fits_vendor(encoder: VideoEncoder, vendor_id: Option<u16>)
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use super::super::HardwareApi;
     use super::super::platform_devices::tests::{
         adapter, cuda, intel_node, intel_node_without_vulkan,
@@ -1192,10 +1195,10 @@ pub(super) mod tests {
         candidate: Candidate,
         refusing: &[(VideoEncoder, VideoCodec)],
     ) -> Tried {
-        let mut ran = Vec::new();
+        let ran = Mutex::new(Vec::new());
         let (passed, refused) =
             tried_encoders(platform, vendor_id, vec![candidate], |encoder, codec, _| {
-                ran.push((encoder, codec));
+                ran.lock().unwrap().push((encoder, codec));
                 match refusing.contains(&(encoder, codec)) {
                     true => Err(format!("no {codec} here")),
                     false => Ok(PassedTrial::default()),
@@ -1205,7 +1208,7 @@ pub(super) mod tests {
         Tried {
             passed,
             refused,
-            ran,
+            ran: ran.into_inner().unwrap(),
         }
     }
 
@@ -1247,6 +1250,37 @@ pub(super) mod tests {
         let tried = tried_one(Platform::Windows, intel, unopened, &[]);
         assert!(tried.ran.is_empty());
         assert_eq!(tried.refused, [(qsv, "no adapter".to_owned())]);
+    }
+
+    #[test]
+    fn encoders_tried_at_once_are_listed_in_the_order_given() {
+        let nvidia = Some(NVIDIA_VENDOR_ID);
+        let to_try = [
+            VideoEncoder::Nvenc,
+            VideoEncoder::Qsv,
+            VideoEncoder::Amf,
+            VideoEncoder::Vulkan,
+        ];
+        // the first of the encoders that pass, and of those refused, ends
+        // last
+        let run_trial = |encoder, codec, _: &[String]| {
+            if [VideoEncoder::Nvenc, VideoEncoder::Qsv].contains(&encoder) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            match (encoder, codec) {
+                (VideoEncoder::Nvenc | VideoEncoder::Vulkan, VideoCodec::Hevc) => {
+                    Ok(PassedTrial::default())
+                }
+                _ => Err(format!("no {codec} here")),
+            }
+        };
+        let candidates = to_try.map(opening).to_vec();
+        let (passed, refused) = tried_encoders(Platform::Windows, nvidia, candidates, run_trial);
+
+        let passed: Vec<VideoEncoder> = passed.iter().map(|entry| entry.encoder).collect();
+        assert_eq!(passed, [VideoEncoder::Nvenc, VideoEncoder::Vulkan]);
+        let refused: Vec<VideoEncoder> = refused.iter().map(|(encoder, _)| *encoder).collect();
+        assert_eq!(refused, [VideoEncoder::Qsv, VideoEncoder::Amf]);
     }
 
     #[test]

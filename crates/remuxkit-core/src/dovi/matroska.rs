@@ -13,6 +13,7 @@ use super::obu::SequenceHeader;
 use super::source::{Av1Source, PickedFrame, Source};
 use super::writer::{UnitTime, UnitWriter};
 use super::{Failure, Nal, NalBuf, Progress, TemporalUnitBuf, sps};
+use crate::MATROSKA_READ_BUFFER;
 use crate::gpu_stream::SpsColour;
 use crate::spec::VideoCodec;
 
@@ -23,12 +24,6 @@ const MOST_FIRST_BLOCK_LEAD_NANOS: u64 = 60_000_000_000;
 
 /// The TrackType of a video track (RFC 9559, 5.1.4.1.3)
 const VIDEO_TRACK_TYPE: u64 = 1;
-
-/// The reader's buffer. The video track holds most of a film's bytes, so
-/// its read passes over little, and asks the disk for a MiB at a time. A
-/// film of 69 GB on a SATA disk reads 10 % slower through the reader's own
-/// 64 KiB [measured]
-const READ_BUFFER: usize = 1 << 20;
 
 /// The blocks of one track of a Matroska file, in file order. The reader
 /// passes over the blocks of the other tracks
@@ -53,7 +48,7 @@ impl MatroskaBlocks {
         track: Option<u64>,
         codec: VideoCodec,
     ) -> Result<MatroskaBlocks, Failure> {
-        let file = MatroskaFile::open_with_read_buffer(File::open(input)?, READ_BUFFER)?;
+        let file = MatroskaFile::open_with_read_buffer(File::open(input)?, MATROSKA_READ_BUFFER)?;
         let number = picked_track(file.tracks(), track, codec)?;
 
         MatroskaBlocks::of_track(file, number)
@@ -66,7 +61,7 @@ impl MatroskaBlocks {
         input: &Path,
         track: Option<u64>,
     ) -> Result<(MatroskaBlocks, VideoCodec), Failure> {
-        let file = MatroskaFile::open_with_read_buffer(File::open(input)?, READ_BUFFER)?;
+        let file = MatroskaFile::open_with_read_buffer(File::open(input)?, MATROSKA_READ_BUFFER)?;
         let (number, codec) = picked_video_track(file.tracks(), track)?;
 
         Ok((MatroskaBlocks::of_track(file, number)?, codec))

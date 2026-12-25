@@ -366,9 +366,9 @@ async fn read_h264_first_sps(input: &Path, container: &ContainerInfo) -> Option<
 
 /// The crop that cuts the black bars off `video`, a track of `input`.
 /// `None` when its picture has no bars. `duration_secs` is how long the
-/// track runs. ffmpeg reads frames at 12 places of the track. That takes
-/// about ten seconds on a film. Without `duration_secs`, ffmpeg reads the
-/// start of the track alone.
+/// track runs. ffmpeg reads frames at 12 places of the track, several at
+/// once. That takes about five seconds on a film. Without `duration_secs`,
+/// ffmpeg reads the start of the track alone.
 ///
 /// The crop leaves the area that holds every picture found. A film with
 /// scenes of a taller picture keeps them whole.

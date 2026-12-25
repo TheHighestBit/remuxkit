@@ -1,6 +1,9 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use tokio::process::Command;
+use tokio::task::JoinSet;
+
 use super::{GLOBAL, file};
 use crate::backends::{TOOL_TIMEOUT, output_within};
 use crate::error::Error;
@@ -10,6 +13,16 @@ use crate::tools::Tools;
 /// How many places of a track the detection reads. A film can have scenes
 /// with a taller picture, and one place may show only the smaller one
 const PLACES: u32 = 12;
+
+/// How many places the detection reads at once. On a 4K film on a SATA SSD,
+/// 4 at once took 4.3 s, and one at a time 10.5 s. 12 at once were no faster
+/// than 4 [measured]
+const PLACES_AT_ONCE: usize = 4;
+
+/// How many threads the decoder of one place runs. Each thread holds frames
+/// of its own. On a 4K film, the decoders of 4 places took 1.7 GB so, and
+/// 3.2 GB with ffmpeg's own count on 12 logical cores [measured]
+const DECODER_THREADS: &str = "4";
 
 /// How many frames the detection reads at each place. `cropdetect` prints
 /// no line for the first two frames it reads
@@ -43,27 +56,44 @@ pub(crate) async fn detect_crop(
         reason,
     };
 
+    let mut left = places(duration_secs).into_iter();
+    // a failure drops the set, which kills the runs still in it
+    let mut running = JoinSet::new();
     let mut areas = Vec::new();
-    for place_secs in places(duration_secs) {
-        let mut cmd = tools.ffmpeg.command();
-        cmd.args(GLOBAL).args(place_args(input, stream, place_secs));
-        let output = output_within(TOOL_TIMEOUT, &mut cmd)
-            .await
-            .map_err(|_| {
-                let secs = TOOL_TIMEOUT.as_secs();
-                failed(format!("ffmpeg did not answer in {secs} seconds"))
-            })?
-            .map_err(|error| failed(format!("ffmpeg could not be started: {error}")))?;
-        let log = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
-            let last_line = log.lines().last().unwrap_or("ffmpeg failed");
-            return Err(failed(last_line.trim().to_owned()));
+    loop {
+        for place_secs in left.by_ref().take(PLACES_AT_ONCE - running.len()) {
+            let mut cmd = tools.ffmpeg.command();
+            cmd.args(GLOBAL).args(place_args(input, stream, place_secs));
+            running.spawn(picture_areas(cmd));
         }
+        let Some(ended) = running.join_next().await else {
+            break;
+        };
 
-        areas.extend(log.lines().filter_map(picture_area));
+        let found = ended.expect("the read of a place does not panic");
+        areas.extend(found.map_err(failed)?);
     }
 
     Ok(covering_crop(&areas, shown_size))
+}
+
+/// The picture area of each frame that `cmd` reads, ffmpeg's run at one
+/// place. `Err` holds why the run failed
+async fn picture_areas(mut cmd: Command) -> Result<Vec<PictureArea>, String> {
+    let output = output_within(TOOL_TIMEOUT, &mut cmd)
+        .await
+        .map_err(|_| {
+            let secs = TOOL_TIMEOUT.as_secs();
+            format!("ffmpeg did not answer in {secs} seconds")
+        })?
+        .map_err(|error| format!("ffmpeg could not be started: {error}"))?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let last_line = log.lines().last().unwrap_or("ffmpeg failed");
+        return Err(last_line.trim().to_owned());
+    }
+
+    Ok(log.lines().filter_map(picture_area).collect())
 }
 
 /// The seconds into the track of each place the detection reads. Without
@@ -82,7 +112,8 @@ fn places(duration_secs: Option<f64>) -> Vec<f64> {
 /// so ffmpeg jumps to the place without decoding what lies before it
 fn place_args(input: &Path, stream: u32, place_secs: f64) -> Vec<OsString> {
     let seek = format!("{place_secs:.3}");
-    let mut args: Vec<OsString> = vec!["-ss".into(), seek.into(), "-i".into(), file(input)];
+    let mut args: Vec<OsString> = vec!["-threads".into(), DECODER_THREADS.into()];
+    args.extend(["-ss".into(), seek.into(), "-i".into(), file(input)]);
     args.extend(["-map".into(), format!("0:{stream}").into()]);
     let detection = ["-frames:v", FRAMES_AT_A_PLACE, "-vf", "cropdetect=round=2"];
     args.extend(detection.map(OsString::from));

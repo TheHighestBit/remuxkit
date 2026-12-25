@@ -168,9 +168,22 @@ struct ProbeRun {
 /// listing and `platform`'s own devices. Once `cancel` is set, a running
 /// probe stops and counts as failed
 fn list_gpus(platform: Platform, ffmpeg: &ToolProgram, cancel: &AtomicBool) -> GpuListing {
-    let vulkan = run_vulkan_probe(ffmpeg, None, cancel);
-    let derive_vulkan = vulkan.as_ref().is_some_and(|probe| !probe.gpus.is_empty());
-    let devices = platform_devices(platform, ffmpeg, derive_vulkan, cancel);
+    let list_vulkan = || run_vulkan_probe(ffmpeg, None, cancel);
+    let list_devices = |derive_vulkan| platform_devices(platform, ffmpeg, derive_vulkan, cancel);
+    let (vulkan, devices) = match platform {
+        Platform::Linux => {
+            let vulkan = list_vulkan();
+            let derive_vulkan = vulkan.as_ref().is_some_and(|probe| !probe.gpus.is_empty());
+            (vulkan, list_devices(derive_vulkan))
+        }
+        // no device of these platforms derives a Vulkan device, so neither
+        // listing waits for the other
+        Platform::Windows | Platform::MacOs => thread::scope(|scope| {
+            let devices = scope.spawn(|| list_devices(false));
+            let vulkan = list_vulkan();
+            (vulkan, devices.join().expect("a probe does not panic"))
+        }),
+    };
 
     listing_of(vulkan, devices)
 }
@@ -421,6 +434,25 @@ fn run_fed_probe(
         succeeded: status.success(),
         crashed: ended_by_crash(status),
         log: String::from_utf8_lossy(&log).into_owned(),
+    })
+}
+
+/// What `run` gives for each of `items`, in their order. Each item runs on
+/// a thread of its own, at the same time as the others
+fn run_at_once<T: Send, R: Send>(
+    items: impl IntoIterator<Item = T>,
+    run: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    let run = &run;
+
+    thread::scope(|scope| {
+        let running: Vec<_> = (items.into_iter())
+            .map(|item| scope.spawn(move || run(item)))
+            .collect();
+
+        (running.into_iter())
+            .map(|thread| thread.join().expect("a probe does not panic"))
+            .collect()
     })
 }
 

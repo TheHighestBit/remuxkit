@@ -325,7 +325,7 @@ use crate::local::Sink;
 use crate::mp4::Movie;
 use crate::spec::{CodecEncoder, VideoCodec};
 use crate::tools::{ToolProgram, Tools};
-use crate::watched::{KilledAtCancel, Watch, Watched};
+use crate::watched::{KilledAtCancel, Watch, Watched, watched_read_buffer};
 
 /// The write buffer of the output
 const WRITE_BUFFER: usize = 1 << 20;
@@ -787,7 +787,9 @@ fn written(
                     Reading::OneTrack(Box::new(opened))
                 }
                 _ => {
-                    let opened = MatroskaFile::open(Watched::new(file, &watch));
+                    let input = Watched::new(file, &watch);
+                    let buffer = watched_read_buffer(file_len);
+                    let opened = MatroskaFile::open_with_read_buffer(input, buffer);
                     let opened = opened.map_err(|error| of_source(job, source, error))?;
                     Reading::Matroska(Box::new(opened))
                 }

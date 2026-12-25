@@ -27,27 +27,60 @@ const MOST_HEAD_BYTES: u64 = 64 << 20;
 /// for 4 KiB, on a SATA SSD that is slow at random reads
 const LANDING_READ: usize = 4 << 10;
 
+/// The least that a jump over a large block passes over. A shorter pass
+/// lies among small blocks, where a drive gives the bytes between them
+/// about as fast as it jumps
+const FAR_PASS: usize = 128 << 10;
+
+/// How many full reads without a far pass come before the reads double. A
+/// walk for one small track of a film with large video frames makes one or
+/// two between its jumps, and larger ones there would be left half read
+const FULL_READS_TO_GROW: u32 = 3;
+
 /// The input under a file's buffer. The buffer asks it for as much as it
-/// holds, and `next_at_most` keeps one read shorter, where the reader
-/// knows that it needs little of what lies there
+/// holds. A read gives as much of that as pays where the reader stands
 struct Capped<R> {
     input: R,
-    /// The most bytes the next read takes. That read sets it back to no
-    /// bound
+    /// The most bytes the next read takes, where the reader knows that it
+    /// needs little of what lies there. That read sets it back to no bound
     next_at_most: usize,
+    /// The most bytes any read takes. It starts at `READ_BUFFER`, and
+    /// doubles after each `FULL_READS_TO_GROW` reads that took as much, up
+    /// to what the buffer holds. A pass of `FAR_PASS` or more sets it back
+    at_most: usize,
+    /// How many reads took `at_most` bytes since that last changed
+    full_reads: u32,
 }
 
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let most = std::mem::replace(&mut self.next_at_most, usize::MAX);
-        let most = most.min(bytes.len());
+        let most = most.min(self.at_most).min(bytes.len());
+        let read = self.input.read(&mut bytes[..most])?;
 
-        self.input.read(&mut bytes[..most])
+        if most == self.at_most && most < bytes.len() {
+            self.full_reads += 1;
+            if self.full_reads == FULL_READS_TO_GROW {
+                self.at_most *= 2;
+                self.full_reads = 0;
+            }
+        }
+
+        Ok(read)
     }
 }
 
 impl<R: Seek> Seek for Capped<R> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let is_near = match to {
+            SeekFrom::Current(ahead) => (0..FAR_PASS as i64).contains(&ahead),
+            SeekFrom::Start(_) | SeekFrom::End(_) => false,
+        };
+        if !is_near {
+            self.at_most = READ_BUFFER;
+            self.full_reads = 0;
+        }
+
         self.input.seek(to)
     }
 }
@@ -77,14 +110,14 @@ impl<R: Read> Read for Seeking<R> {
 
 impl<R: Read + Seek> Input for Seeking<R> {
     fn pass_over(&mut self, count: u64) -> io::Result<()> {
-        // a pass that lands a buffer or more past what is held went over a
-        // large block, a video frame of a track nobody reads. Often the
-        // next thing there is the head of another one. So the first read
-        // is short, and a whole buffer follows only where blocks to walk
-        // do. On a film read for one audio track, 38 % of the buffers
-        // filled at such a place were left after a block's head
+        // a pass that lands far past what is held went over a large block,
+        // a video frame of a track nobody reads. Often the next thing there
+        // is the head of another one. So the first read is short, and
+        // longer ones follow only where blocks to walk do. On a film read
+        // for one audio track, 38 % of the reads of 64 KiB at such a place
+        // were left after a block's head
         let held = self.0.buffer().len() as u64;
-        if count.saturating_sub(held) >= self.0.capacity() as u64 {
+        if count.saturating_sub(held) >= FAR_PASS as u64 {
             self.0.get_mut().next_at_most = LANDING_READ;
         }
         let count = i64::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -213,15 +246,20 @@ impl<R: Read + Seek> MatroskaFile<R> {
         MatroskaFile::open_with_read_buffer(input, READ_BUFFER)
     }
 
-    /// `open`, with a read buffer of `bytes`, and of 64 KiB at the least. A
-    /// read of the track that holds most of the file's bytes passes over
-    /// little. Through a buffer of a MiB it asks the disk for a MiB at a
-    /// time. A SATA disk gives a film of 69 GB 10 % faster so than in reads
-    /// of 64 KiB [measured]
+    /// `open`, with a read buffer of `bytes`, and of 64 KiB at the least.
+    ///
+    /// The first reads take 64 KiB. They grow to the whole buffer while the
+    /// reader goes on without a jump over a large block, and start from
+    /// 64 KiB again behind such a jump. So a reader that keeps most of a
+    /// file gets it in large reads, and a reader of a small track still
+    /// leaves out the large blocks around it. A SATA SSD gives 242 MB/s in
+    /// reads of 64 KiB and 419 MB/s in reads of 4 MiB [measured]
     pub fn open_with_read_buffer(input: R, bytes: usize) -> Result<MatroskaFile<R>, Error> {
         let input = Capped {
             input,
             next_at_most: usize::MAX,
+            at_most: READ_BUFFER,
+            full_reads: 0,
         };
         let mut input = BufReader::with_capacity(bytes.max(READ_BUFFER), input);
         let (layout, mut warnings) = Layout::read_mending(&mut input)?;

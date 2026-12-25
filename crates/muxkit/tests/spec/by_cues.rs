@@ -5,7 +5,7 @@
 //! reader goes by them only where a count the caller trusts says they do.
 //! What it then gives is held to what the walk of the clusters gives
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::time::Duration;
@@ -36,6 +36,27 @@ impl<R: Read> Read for Counted<R> {
 }
 
 impl<R: Seek> Seek for Counted<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// Notes the bytes that each read of what it wraps gives
+struct ReadSizes<R> {
+    inner: R,
+    reads: Rc<RefCell<Vec<usize>>>,
+}
+
+impl<R: Read> Read for ReadSizes<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(bytes)?;
+        self.reads.borrow_mut().push(read);
+
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for ReadSizes<R> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.inner.seek(to)
     }
@@ -192,20 +213,17 @@ fn a_read_by_cue_points_reads_nothing_between_its_blocks() {
     );
 }
 
-/// A walk for one track passes over the blocks of the others by a seek.
-/// Where it lands behind a large block, the next thing is often the head
-/// of another one, so it asks for little there, and for a whole buffer
-/// only where it goes on reading. A film's video frames are larger than
-/// the buffer, and a walk for its audio lands behind each
-#[test]
-fn a_walk_reads_little_where_it_lands_behind_a_large_block() {
+/// A film of 24 MB: 120 video frames of 200 KB, and an audio frame of
+/// `sound` bytes behind every third one. The video track is number 1, and
+/// the audio track number 2
+fn film_of_large_frames(sound: usize) -> Vec<u8> {
     let mut head = Head::new(MuxerOptions::new("an app 1.0"));
     let video = head
         .add_track(entry_of_kind(1, "V_MPEG4/ISO/AVC", 101))
         .unwrap();
     let audio = head.add_track(entry_of_kind(2, "A_AC3", 102)).unwrap();
     let mut muxer = Muxer::start(Cursor::new(Vec::new()), head).unwrap();
-    let picture = vec![7u8; 200_000];
+    let (picture, sound) = (vec![7u8; 200_000], vec![8u8; sound]);
     for frame in 0..120u64 {
         let at = Duration::from_millis(frame * 40);
         let mut packet = Packet::new(at, &picture);
@@ -213,28 +231,110 @@ fn a_walk_reads_little_where_it_lands_behind_a_large_block() {
         muxer.write(video, &packet).unwrap();
         // three video frames lie between two audio frames
         if frame % 3 == 0 {
-            let mut packet = Packet::new(at, b"some audio");
+            let mut packet = Packet::new(at, &sound);
             packet.keyframe = true;
             muxer.write(audio, &packet).unwrap();
         }
     }
-    let file = muxer.finish().unwrap().output.into_inner();
 
-    let read = Rc::new(Cell::new(0));
-    let counted = Counted {
-        inner: Cursor::new(&file[..]),
-        read: Rc::clone(&read),
+    muxer.finish().unwrap().output.into_inner()
+}
+
+/// A walk for one track passes over the blocks of the others by a seek.
+/// Where it lands behind a large block, the next thing is often the head
+/// of another one, so it asks for little there, and for more only where it
+/// goes on reading. A film's video frames are large blocks, and a walk for
+/// its audio lands behind each. A larger buffer changes nothing of it
+#[test]
+fn a_walk_reads_little_where_it_lands_behind_a_large_block() {
+    let file = film_of_large_frames(10);
+    for buffer in [64 << 10, 4 << 20] {
+        let read = Rc::new(Cell::new(0));
+        let counted = Counted {
+            inner: Cursor::new(&file[..]),
+            read: Rc::clone(&read),
+        };
+        let mut reader = MatroskaFile::open_with_read_buffer(counted, buffer).unwrap();
+        reader.read_tracks(&[2]);
+        reader.look_as_blocks_are_read();
+        let opened = read.get();
+        assert_eq!(packets(&mut reader).len(), 40);
+
+        // 160 blocks, at 4 KiB each and 64 KiB more here and there. 64 KiB
+        // at each would be 10 MiB
+        let walked = read.get() - opened;
+        assert!(walked < 160 * (8 << 10), "{walked} bytes read of 24 MB");
+    }
+}
+
+/// The reads of a reader that jumps over no large block grow to the whole
+/// buffer, since a drive gives large reads faster. It is a reader that
+/// keeps most of a file, or one of a file whose blocks are all small. The
+/// packets are those of the small buffer
+#[test]
+fn a_reader_that_makes_no_far_jump_comes_to_reads_of_a_whole_buffer() {
+    const BUFFER: usize = 4 << 20;
+    let read_through = |file: &[u8], buffer: usize, tracks: &[u64]| {
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        let input = ReadSizes {
+            inner: Cursor::new(file),
+            reads: Rc::clone(&reads),
+        };
+        let mut reader = MatroskaFile::open_with_read_buffer(input, buffer).unwrap();
+        reader.read_tracks(tracks);
+        reader.look_as_blocks_are_read();
+        let packets = packets(&mut reader);
+
+        (packets, reads.take())
     };
-    let mut reader = MatroskaFile::open(counted).unwrap();
-    reader.read_tracks(&[2]);
-    reader.look_as_blocks_are_read();
-    let opened = read.get();
-    assert_eq!(packets(&mut reader).len(), 40);
 
-    // 160 blocks, at 4 KiB each and a buffer more here and there. A whole
-    // buffer at each would be 10 MiB
-    let walked = read.get() - opened;
-    assert!(walked < 160 * (8 << 10), "{walked} bytes read of 24 MB");
+    // the video frames of `film` take 20 KB, and its audio alone passes
+    // over each
+    let (large_frames, (small_frames, _)) = (film_of_large_frames(6_000), film());
+    let kept: [(&[u8], &[u64]); 3] = [
+        (&large_frames, &[1, 2]),
+        (&large_frames, &[1]),
+        (&small_frames, &[2]),
+    ];
+    for (file, tracks) in kept {
+        let (small, _) = read_through(file, 64 << 10, tracks);
+        let (large, reads) = read_through(file, BUFFER, tracks);
+        assert!(
+            small == large,
+            "the buffer changed the packets of {tracks:?}"
+        );
+
+        // the files take 24 and 30 MB, up to 8 buffers. Three reads of each
+        // smaller size come before those, and a few that open the file
+        assert_eq!(reads.iter().max(), Some(&BUFFER), "{reads:?}");
+        assert!(reads.len() < 40, "{} reads: {reads:?}", reads.len());
+    }
+}
+
+/// A reader whose reads have grown to its whole buffer passes over a large
+/// block, and its next reads are small again. Else each block it lands
+/// behind would cost a read of the whole buffer
+#[test]
+fn a_reader_that_passes_over_large_blocks_comes_back_to_small_reads() {
+    let file = film_of_large_frames(6_000);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let input = ReadSizes {
+        inner: Cursor::new(&file[..]),
+        reads: Rc::clone(&reads),
+    };
+    let mut reader = MatroskaFile::open_with_read_buffer(input, 4 << 20).unwrap();
+    reader.look_as_blocks_are_read();
+    for _ in 0..100 {
+        assert!(reader.next_packet().unwrap().is_some());
+    }
+    assert_eq!(reads.take().into_iter().max(), Some(4 << 20));
+
+    reader.read_tracks(&[2]);
+    packets(&mut reader);
+    let reads = reads.take();
+    assert!(!reads.is_empty(), "the buffer held the rest of the file");
+    // 4 KiB behind each block, and one read of 64 KiB for an audio frame
+    assert_eq!(reads.iter().max(), Some(&(64 << 10)), "{reads:?}");
 }
 
 /// The count the caller trusts decides. Cue points that list another

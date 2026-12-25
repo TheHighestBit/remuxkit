@@ -50,7 +50,7 @@ use crate::dovi::job_outcome;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::spec::same_path;
-use crate::watched::{Watch, Watched, heard_a_cancel};
+use crate::watched::{Watch, Watched, heard_a_cancel, watched_read_buffer};
 
 pub(crate) use self::mp4_source::read_mp4_cover;
 pub use self::output_formats::{
@@ -258,7 +258,8 @@ fn extract_matroska_by(
     let file = File::open(&extraction.source)?;
     let len = file.metadata()?.len();
     let watch = Watch::new(cancel, len, progress);
-    let mut reader = MatroskaFile::open(Watched::new(file, &watch))?;
+    let input = Watched::new(file, &watch);
+    let mut reader = MatroskaFile::open_with_read_buffer(input, watched_read_buffer(len))?;
     // what the reader left out beside the clusters, such as Chapters that
     // do not read, is no part of what an extraction writes. What it left
     // out of Info or Tracks is
