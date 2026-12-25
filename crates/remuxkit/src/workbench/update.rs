@@ -545,7 +545,7 @@ fn channels_of(context: &PlanContext, track: TrackRef) -> Option<u32> {
 
 /// Adds a copy of the audio track `track`, encoded as a new copy is once
 /// `set` is done to it. A copy with that codec and those channels takes the
-/// bitrate instead
+/// bitrate instead, unless it is ignored
 pub fn add_copy(edits: &mut Edits, context: &PlanContext, track: TrackRef, set: &[AudioEdit]) {
     let Some(encode) = copy_encode(&context.sources, track, set) else {
         return;
@@ -553,7 +553,8 @@ pub fn add_copy(edits: &mut Edits, context: &PlanContext, track: TrackRef, set: 
 
     match copy_like(edits, context, track, set) {
         Some(copy) => {
-            if let Some(kbps) = encode.bitrate_kbps {
+            let kbps = encode.bitrate_kbps;
+            if let Some(kbps) = kbps.filter(|_| !edits.ignored.contains(&copy)) {
                 edit_audio(edits, context, copy, AudioEdit::Bitrate(kbps));
             }
         }

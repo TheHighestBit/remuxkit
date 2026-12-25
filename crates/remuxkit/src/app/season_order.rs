@@ -139,6 +139,34 @@ fn a_file_that_is_skipped_is_not_asked_about_again_for_its_copies() {
 }
 
 #[test]
+fn a_copy_that_is_ignored_keeps_its_bitrate_when_one_is_added_again() {
+    let one = || vec![video(0), truehd(1, 1000)];
+    let (mut app, ids) = season(&[one(), one()]);
+    let source = TrackRef::input(1);
+    let copy = source.nth_derived(1);
+    let add = || bulk::Message::Pane(workbench::Message::AddDerived(source));
+    let bitrate = |app: &App, id: FileId| {
+        let intents = session(app, id).edits().spec.transform(copy);
+        intents
+            .and_then(Intents::audio_encode)
+            .unwrap()
+            .bitrate_kbps
+    };
+    open_audio(&mut app, ids[0], source);
+    send(&mut app, add());
+    let new = bitrate(&app, ids[0]);
+    open_audio(&mut app, ids[0], copy);
+    edit_audio(&mut app, copy, AudioEdit::Bitrate(448));
+    assert_ne!(new, Some(448));
+    send(&mut app, bulk::Message::Ignore(vec![(ids[0], copy)], true));
+
+    open_audio(&mut app, ids[0], source);
+    send(&mut app, add());
+    assert_eq!(bitrate(&app, ids[0]), Some(448));
+    assert_eq!(bitrate(&app, ids[1]), new);
+}
+
+#[test]
 fn the_page_of_every_parameter_opens_once_the_order_holds() {
     let one = || vec![video(0), video(1)];
     let (mut app, ids) = season(&[one(), one()]);
