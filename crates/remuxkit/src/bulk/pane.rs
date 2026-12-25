@@ -327,7 +327,7 @@ impl State {
 
     /// Has `message` wait where it edits video tracks that only their order
     /// matches, unless that was said to hold. What waited before is given up
-    fn asks_of_videos(&mut self, files: &Files, message: &workbench::Message) -> bool {
+    pub fn asks_of_videos(&mut self, files: &Files, message: &workbench::Message) -> bool {
         let is_of_video = |scope: &Scope| scope.kind == TrackKind::Video;
         if !self.in_pane().is_some_and(is_of_video) || !edits_videos(message) {
             return false;
@@ -419,15 +419,16 @@ impl State {
 }
 
 /// Whether `message`, from a pane of video tracks, edits them or what is
-/// extracted from them
+/// extracted from them. The page of every parameter is there to edit them
 fn edits_videos(message: &workbench::Message) -> bool {
     use workbench::Message::{
-        EncoderLine, ExtractHdr10Plus, ExtractRpu, Goal, GoalWays, PickEncodeOn, TakeSet, VideoEdit,
+        EncoderLine, ExtractHdr10Plus, ExtractRpu, Goal, GoalWays, OpenParameterEditor,
+        PickEncodeOn, TakeSet, VideoEdit,
     };
 
     match message {
         VideoEdit(..) | Goal(_) | GoalWays(_) | PickEncodeOn(..) | TakeSet(..) => true,
-        ExtractRpu(_) | ExtractHdr10Plus(_) => true,
+        ExtractRpu(_) | ExtractHdr10Plus(_) | OpenParameterEditor(_) => true,
         EncoderLine(_, action) => action.is_edit(),
         _ => false,
     }

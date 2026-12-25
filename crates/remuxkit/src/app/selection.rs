@@ -111,7 +111,7 @@ impl App {
             }
             _ => {}
         }
-        // it is newer than the last edit that was made
+        // what is typed or waits is not made yet, so it goes first
         if matches!(message, bulk::Message::Undo) && self.bulk.give_up_unmade() {
             return self.leave_field();
         }
@@ -263,8 +263,11 @@ impl App {
             bulk::Message::Pane(message @ workbench::Message::PickDecodeOn(_)) => {
                 self.handle(Message::Workbench(message))
             }
-            bulk::Message::Pane(workbench::Message::OpenParameterEditor(_)) => {
-                self.open_shared_parameter_editor()
+            bulk::Message::Pane(message @ workbench::Message::OpenParameterEditor(_)) => {
+                match self.bulk.asks_of_videos(&self.files, &message) {
+                    true => Task::none(),
+                    false => self.open_shared_parameter_editor(),
+                }
             }
             bulk::Message::Pane(message) => {
                 let kept = self.keep_pick(&message);
@@ -290,9 +293,13 @@ impl App {
                 Task::none()
             }
             bulk::Message::Order(answer) => {
+                let opens_page = answer != bulk::OrderAnswer::Cancel && self.bulk.page_waits();
                 let start = self.workbench.encode_start();
                 self.bulk.answer_order(&mut self.files, start, answer);
-                self.leave_field()
+                match opens_page && !self.bulk.waits() {
+                    true => self.open_shared_parameter_editor(),
+                    false => self.leave_field(),
+                }
             }
             bulk::Message::EditAll(kind, edit) => {
                 self.bulk.give_up_waiting();

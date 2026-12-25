@@ -1,22 +1,33 @@
 //! Tests of edits that wait for whether the order of a season's tracks holds
 
 use remuxkit_core::probe::{Track, TrackKind};
-use remuxkit_core::spec::{AudioCodec, Edit, TrackFlag, TrackRef};
+use remuxkit_core::spec::{AudioCodec, Edit, Intents, TrackFlag, TrackRef};
 use remuxkit_core::testing::{subtitle, video};
 
 use super::seasons::{press, row_of, season, send, session, sound};
 use super::{App, Message};
 use crate::bulk::{self, OrderAnswer, RowEdit};
 use crate::files::FileId;
-use crate::workbench::{self, AudioEdit};
+use crate::workbench::{self, AudioEdit, VideoEdit};
 
-/// Opens the pane on the row that has `track` of `file`, an audio track
+/// Opens the pane on the row that has `track` of `file`
+fn open_pane(app: &mut App, file: FileId, track: TrackRef, kind: TrackKind) {
+    let row = Some(vec![(file, track)]);
+    send(app, bulk::Message::Processing(bulk::Scope { kind, row }));
+}
+
 fn open_audio(app: &mut App, file: FileId, track: TrackRef) {
-    let scope = bulk::Scope {
-        kind: TrackKind::Audio,
-        row: Some(vec![(file, track)]),
-    };
-    send(app, bulk::Message::Processing(scope));
+    open_pane(app, file, track, TrackKind::Audio);
+}
+
+/// A TrueHD track of this size
+fn truehd(id: u32, bytes: u64) -> Track {
+    let mut track = sound(id, "truehd", "en");
+    if let Track::Audio(audio) = &mut track {
+        audio.common.size_bytes = Some(bytes);
+    }
+
+    track
 }
 
 fn edit_audio(app: &mut App, track: TrackRef, edit: AudioEdit) {
@@ -65,14 +76,7 @@ fn a_name_that_waits_is_not_lost_to_a_press_in_the_pane() {
 
 #[test]
 fn the_order_is_asked_about_once_for_the_copies_of_a_track() {
-    let of_size = |id: u32| {
-        let mut track = sound(id, "truehd", "en");
-        if let Track::Audio(audio) = &mut track {
-            audio.common.size_bytes = Some(1000 * u64::from(id));
-        }
-        track
-    };
-    let one = || vec![video(0), of_size(1), of_size(2)];
+    let one = || vec![video(0), truehd(1, 1000), truehd(2, 2000)];
     let (mut app, ids) = season(&[one(), one(), one()]);
     let source = TrackRef::input(1);
     open_audio(&mut app, ids[0], source);
@@ -102,4 +106,63 @@ fn the_pane_closes_once_its_files_are_queued() {
     let _ = app.update(Message::Bulk(bulk::Message::Apply));
     assert_eq!(app.queue.len(), 2);
     assert!(!app.bulk.has_pane());
+}
+
+#[test]
+fn a_file_that_is_skipped_is_not_asked_about_again_for_its_copies() {
+    let one = |sizes: [u64; 2]| vec![video(0), truehd(1, sizes[0]), truehd(2, sizes[1])];
+    let usual = || one([1000, 2000]);
+    let (mut app, ids) = season(&[usual(), usual(), usual(), one([2000, 1000])]);
+    // each file got its copies alone
+    for id in &ids {
+        let _ = app.update(Message::Select(*id));
+        for track in [1, 2] {
+            let add = workbench::Message::AddDerived(TrackRef::input(track));
+            let _ = app.update(Message::Workbench(add));
+        }
+    }
+    let _ = app.update(Message::BackToSelection);
+
+    let copy = TrackRef::input(1).nth_derived(1);
+    open_audio(&mut app, ids[0], copy);
+    edit_audio(&mut app, copy, AudioEdit::Codec(AudioCodec::Opus));
+    assert!(app.bulk.waits());
+    send(&mut app, bulk::Message::Order(OrderAnswer::Skip));
+    assert!(!app.bulk.waits());
+    let is_opus = |id: &FileId| {
+        let intents = session(&app, *id).edits().spec.transform(copy);
+        let encode = intents.and_then(Intents::audio_encode);
+        encode.is_some_and(|encode| encode.codec == AudioCodec::Opus)
+    };
+    let opus: Vec<bool> = ids.iter().map(is_opus).collect();
+    assert_eq!(opus, [true, true, true, false]);
+}
+
+#[test]
+fn the_page_of_every_parameter_opens_once_the_order_holds() {
+    let one = || vec![video(0), video(1)];
+    let (mut app, ids) = season(&[one(), one()]);
+    let first = TrackRef::input(0);
+    let edit = |edit| bulk::Message::Pane(workbench::Message::VideoEdit(first, edit));
+    let every = bulk::Scope::every(TrackKind::Video);
+    send(&mut app, bulk::Message::Processing(every));
+    send(&mut app, edit(VideoEdit::Encode(true)));
+    send(&mut app, edit(VideoEdit::Expert(true, None)));
+    assert!(!app.bulk.waits(), "it is of every video");
+
+    open_pane(&mut app, ids[0], first, TrackKind::Video);
+    let page = workbench::Message::OpenParameterEditor(first);
+    send(&mut app, bulk::Message::Pane(page));
+    assert!(app.bulk.waits() && app.page.is_none());
+    send(&mut app, bulk::Message::Order(OrderAnswer::All));
+    assert!(app.page.is_some());
+}
+
+#[test]
+fn undo_is_offered_while_an_edit_waits() {
+    let one = || vec![video(0), subtitle(1), subtitle(2)];
+    let (mut app, ids) = season(&[one(), one()]);
+    assert!(!app.bulk.can_undo(&app.files));
+    press(&mut app, ids[0], 1, RowEdit::Flag(TrackFlag::Forced, true));
+    assert!(app.bulk.can_undo(&app.files));
 }

@@ -416,6 +416,22 @@ impl State {
         self.waiting = None;
     }
 
+    /// Whether the page of every parameter waits for whether the order holds,
+    /// since each edit in it is one of the row
+    pub fn page_waits(&self) -> bool {
+        let waiting = self.waiting.as_ref().map(|waiting| &waiting.edit);
+
+        matches!(
+            waiting,
+            Some(Held::Pane(workbench::Message::OpenParameterEditor(_)))
+        )
+    }
+
+    /// Whether Undo has something to give up or to take back
+    pub fn can_undo(&self, files: &Files) -> bool {
+        self.waits() || self.undo.is_ready(files, &self.files(files))
+    }
+
     /// Gives up the name that is being typed, or the edit that waits for
     /// whether the order holds. The answer is whether there was one
     pub fn give_up_unmade(&mut self) -> bool {
@@ -466,7 +482,12 @@ impl State {
             if answer == OrderAnswer::All || !ordered.skip.contains(&file) {
                 holds.push(file);
             } else if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
-                session.edit(|_, edits| edits.ignored.extend(tracks));
+                // a copy goes by the order of its source
+                session.edit(|_, edits| {
+                    let copies = edits.order.iter();
+                    let copies = copies.filter(|of| of.is_derived() && tracks.contains(&of.base()));
+                    edits.ignored.extend(tracks.iter().chain(copies));
+                });
             }
         }
         self.ordered.push((row.of_order(), holds));
