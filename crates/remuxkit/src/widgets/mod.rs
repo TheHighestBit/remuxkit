@@ -324,8 +324,8 @@ pub fn action<'a, Message>(label: impl text::IntoFragment<'a>) -> Button<'a, Mes
         .padding([8, 12])
 }
 
-/// A short text button at the small controls' height: Keep all, Choose…,
-/// a flag pill
+/// A short text button in the table of the tracks, at the small controls'
+/// height: Keep all, a flag pill
 pub fn small_button<'a, Message>(label: impl text::IntoFragment<'a>) -> Button<'a, Message, Theme> {
     button(
         text(label)
@@ -346,8 +346,8 @@ pub const CARD_PADDING: [f32; 2] = [9.0, 10.0];
 /// The height of a button with one line of text in that padding
 pub const CARD_HEIGHT: f32 = theme::text::SMALL * 1.3 + 2.0 * CARD_PADDING[0];
 
-/// A button that looks as the add-files card does, and is as high as one
-/// line of it: Bulk edit, Use file name
+/// A text button outside the table of the tracks: Bulk edit, Choose…. It
+/// looks as the add-files card does, and is as high as one line of it
 pub fn card_button<'a, Message: 'a>(
     label: impl text::IntoFragment<'a>,
 ) -> Button<'a, Message, Theme> {
@@ -356,8 +356,15 @@ pub fn card_button<'a, Message: 'a>(
             .size(theme::text::SMALL)
             .wrapping(Wrapping::None),
     )
-    .padding(CARD_PADDING)
+    .padding([CARD_PADDING[0], 8.0])
     .style(theme::button::card)
+}
+
+/// A [`card_button`] in a line of small fields, as high as they are
+pub fn field_button<'a, Message: 'a>(
+    label: impl text::IntoFragment<'a>,
+) -> Button<'a, Message, Theme> {
+    card_button(label).padding(theme::PICKER_PADDING)
 }
 
 /// A square button at the small controls' height with `glyph` in its

@@ -16,9 +16,9 @@ use super::rows::Common;
 use super::table::sessions;
 use crate::files::{Container, FileEntry, Session};
 use crate::focus::{Area, Focus};
-use crate::jobs::{SECTION_GAP, dim_line, heading};
+use crate::jobs::{SECTION_GAP, dim_line, heading_of_buttons};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, glyph_button, hinted, selectable_mono, small_button, strip};
+use crate::widgets::{Tone, card_button, glyph_button, hinted, selectable_mono, strip};
 
 const IN_PLACE: Id = Id::new("review.in_place");
 const OVERWRITE: Id = Id::new("review.overwrite");
@@ -112,7 +112,7 @@ pub fn view<'a>(
     let overwrite = replaces.then(|| overwrite_switch(&overwrite, focus));
     let writes = |file: &&Session| spec(file).destination.writes_container();
     let writes = !edits_in_place && read.iter().any(writes);
-    let head = heading("OUTPUT".to_owned())
+    let head = heading_of_buttons("OUTPUT".to_owned())
         .push(space().width(Fill))
         .extend(in_place_switch)
         .extend(overwrite)
@@ -143,9 +143,7 @@ pub fn view<'a>(
 
 /// The button that sends every output to one folder
 fn choose_folder<'a>(focus: &Focus) -> Element<'a, Message> {
-    let choose = small_button("Choose…")
-        .on_press(Message::ChooseFolder)
-        .style(theme::button::secondary);
+    let choose = card_button("Choose…").on_press(Message::ChooseFolder);
     let choose = hinted(choose, "Puts every output in one folder");
 
     focus.control(Area::Right, FOLDER, choose)
@@ -154,7 +152,7 @@ fn choose_folder<'a>(focus: &Focus) -> Element<'a, Message> {
 /// A press withdraws what was asked for, also while some of the files need
 /// a new one
 fn in_place_switch<'a>(stands: &Stands, focus: &Focus) -> Element<'a, Message> {
-    let button = small_button("In place")
+    let button = card_button("In place")
         .on_press(Message::EditFiles(FileEdit::InPlace(
             *stands == Stands::Off,
         )))
@@ -170,14 +168,14 @@ fn in_place_switch<'a>(stands: &Stands, focus: &Focus) -> Element<'a, Message> {
 fn overwrite_switch<'a>(overwrite: &Common<bool>, focus: &Focus) -> Element<'a, Message> {
     // a press where only some have it gives it to the others
     let set = !overwrite.is(&true);
-    let button = small_button("Overwrite").on_press(Message::EditFiles(FileEdit::Overwrite(set)));
+    let button = card_button("Overwrite").on_press(Message::EditFiles(FileEdit::Overwrite(set)));
     let (button, hint) = match overwrite {
         Common::Same(set) => (
-            button.style(theme::button::pill(*set)),
+            button.style(theme::button::card_toggle(Some(*set))),
             "Replaces outputs that are there already",
         ),
         Common::Mixed => (
-            button.style(theme::button::pill_of_some),
+            button.style(theme::button::card_toggle(None)),
             "Replaces outputs that are there already. Only some of the files have it on",
         ),
     };

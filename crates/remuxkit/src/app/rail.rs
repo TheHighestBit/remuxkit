@@ -199,11 +199,7 @@ impl App {
             None | Some(Ok(())) => line(&version_lines()).into(),
             Some(Err(e)) => widgets::strip(describe(e), Tone::Warning),
         };
-        let page = |label, message| {
-            widgets::small_button(label)
-                .on_press(message)
-                .style(theme::button::secondary)
-        };
+        let page = |label, message| widgets::card_button(label).on_press(message);
         let keybinds = page("Keybinds", Message::OpenKeybinds);
         let licences = page("Licences", Message::OpenLicences);
         let pages = row![

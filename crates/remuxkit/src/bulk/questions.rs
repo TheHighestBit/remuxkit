@@ -13,7 +13,7 @@ use crate::files::{FileEntry, FileId, Probe};
 use crate::focus::{Area, Focus};
 use crate::jobs::dim_line;
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, small_button, strip, strip_text, strip_with};
+use crate::widgets::{Tone, card_button, small_button, strip, strip_text, strip_with};
 use crate::workbench::AudioEdit;
 
 /// The questions that edits of many files left in `file`, while it is open
@@ -44,7 +44,8 @@ pub fn in_file<'a>(file: &'a FileEntry, focus: &Focus) -> Option<Element<'a, Mes
     Some(column(strips).spacing(4).into())
 }
 
-/// The two answers to `question` for `files`. `stop` names the stop of each
+/// The two answers to `question` for `files`. `stop` names the stop of each.
+/// They are small in the table, as its other buttons are
 fn answers<'a>(
     question: &Question,
     files: Vec<FileId>,
@@ -57,9 +58,11 @@ fn answers<'a>(
     let answers = answers.filter_map(|(words, yes)| Some((words?, yes)));
     let answers = answers.map(|(words, yes)| {
         let about = (question.about.clone(), question.edit.clone());
-        let answer = small_button(words)
-            .on_press(Message::Answer(files.clone(), about, yes))
-            .style(theme::button::secondary);
+        let answer = match area {
+            Area::Workbench => small_button(words).style(theme::button::secondary),
+            _ => card_button(words),
+        };
+        let answer = answer.on_press(Message::Answer(files.clone(), about, yes));
 
         focus.control(area, Id::from(stop(yes)), answer)
     });

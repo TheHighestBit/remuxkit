@@ -826,9 +826,8 @@ fn crop_detection<'a>(
     detection: Option<&CropDetection>,
 ) -> Element<'a, Message> {
     let running = detection.is_some_and(CropDetection::is_running);
-    let detect = widgets::small_button("Detect")
-        .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
-        .style(theme::button::secondary);
+    let detect = widgets::field_button("Detect")
+        .on_press_maybe((!running).then_some(Message::DetectCrop(track)));
     let detect = widgets::hinted(detect, "Finds the black bars");
     let detect = focus.control_if(!running, FocusArea::Right, DETECT, detect);
     let spinner = running.then(|| widgets::spinner(10.0, true));

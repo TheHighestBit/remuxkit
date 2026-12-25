@@ -20,9 +20,9 @@ use crate::files::{
     Container, FileEntry, FileId, Files, JobState, Probe, Run, Session, Standing, describe,
 };
 use crate::focus::{Area, Focus};
-use crate::jobs::{SECTION_GAP, dim_line, heading, plural};
+use crate::jobs::{SECTION_GAP, dim_line, heading, heading_of_buttons, plural};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, action, glyph_button, hinted, small_button, strip};
+use crate::widgets::{Tone, action, card_button, glyph_button, hinted, strip};
 
 const APPLY: Id = Id::new("review.apply");
 const RESET_ALL: Id = Id::new("review.reset_all");
@@ -511,9 +511,7 @@ pub fn view<'a>(
     let count = ids_of_changing(&placed).len();
     let edited = sessions(files).any(|(_, session)| takes_reset(session));
     let mut reset_all = edited.then(|| {
-        let reset = small_button("Reset all")
-            .on_press(Message::ResetAll)
-            .style(theme::button::secondary);
+        let reset = card_button("Reset all").on_press(Message::ResetAll);
 
         focus.control(Area::Right, RESET_ALL, reset)
     });
@@ -521,10 +519,14 @@ pub fn view<'a>(
         let size = (group == Group::WillChange).then(|| estimated_size(&files));
         let count = iter::once(files.len().to_string());
         let facts: Vec<String> = count.chain(size.flatten()).collect();
-        let title = heading(format!("{} · {}", group.title(), facts.join(" · ")));
         let actions: Vec<_> = (group.actions().into_iter().enumerate())
             .filter_map(|(at, action)| group_button(group, at, &action, &files, focus))
             .collect();
+        let title = format!("{} · {}", group.title(), facts.join(" · "));
+        let title = match actions.is_empty() && reset_all.is_none() {
+            true => heading(title),
+            false => heading_of_buttons(title),
+        };
         // the buttons go under the title where the pane is too narrow
         let title = row![title, row(actions).spacing(6)]
             .spacing(10)
@@ -571,7 +573,7 @@ pub fn view<'a>(
         Some(first) => {
             let open = action("Open folder")
                 .on_press(Message::OpenFolder(first))
-                .style(theme::button::secondary);
+                .style(theme::button::card);
             focus.control(Area::Right, OPEN_FOLDER, open)
         }
         None => {
@@ -622,9 +624,7 @@ fn group_button<'a>(
         return None;
     }
 
-    let act = small_button((action.words)(ids.len()))
-        .on_press((action.message)(ids))
-        .style(theme::button::secondary);
+    let act = card_button((action.words)(ids.len())).on_press((action.message)(ids));
     let id = Id::from(format!("review.group.{at}.{group:?}"));
 
     Some(focus.control(Area::Right, id, act))

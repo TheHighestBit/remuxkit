@@ -238,7 +238,7 @@ fn queued<'a>(
 ) -> Element<'a, Message> {
     let dequeue = widgets::action("Remove from queue")
         .on_press(Message::Dequeue)
-        .style(theme::button::secondary);
+        .style(theme::button::card);
     let runs_on = queued_on(spec, tools)
         .into_iter()
         .map(|s| dim_line(s).into());
@@ -404,13 +404,13 @@ fn finished<'a>(
     let retry = result.is_err() && edits.spec == run.spec;
     let open_folder = widgets::action("Open folder")
         .on_press(Message::OpenFolder)
-        .style(theme::button::secondary);
+        .style(theme::button::card);
     let mut actions = row![focus.control(Area::Right, OPEN_FOLDER, open_folder)].spacing(6);
     if retry {
         let ready = plan.errors.is_empty() && refusals.is_empty() && !waiting;
         let retry = widgets::action("Retry")
             .on_press_maybe(ready.then_some(Message::Remux))
-            .style(theme::button::secondary);
+            .style(theme::button::card);
         actions = actions.push(focus.control_if(ready, Area::Right, RETRY, retry));
     }
 
@@ -679,7 +679,7 @@ fn cancel_section<'a>(
         "Cancel"
     })
     .on_press_maybe(can_cancel.then_some(Message::Cancel))
-    .style(theme::button::secondary);
+    .style(theme::button::card);
 
     column![
         focus.control_if(can_cancel, Area::Right, CANCEL, cancel),
@@ -729,10 +729,10 @@ fn output_section<'a>(
     focus: &Focus,
 ) -> Element<'a, Message> {
     let writes_container = spec.destination.writes_container();
-    let mut header = heading("OUTPUT".to_owned()).push(space().width(Fill));
+    let mut header = heading_of_buttons("OUTPUT".to_owned()).push(space().width(Fill));
     if controls && writes_container && (can_in_place || spec.in_place()) {
         let in_place = hinted(
-            widgets::small_button("In place")
+            widgets::card_button("In place")
                 .on_press(Message::InPlace(!spec.in_place()))
                 .style(theme::button::in_place(spec.in_place())),
             "Edits the source file in place",
@@ -743,17 +743,15 @@ fn output_section<'a>(
     // Show the appropriate buttons depending on what the spec does
     if controls && (!spec.in_place() || !spec.extracts.is_empty()) {
         let overwrite = hinted(
-            widgets::small_button("Overwrite")
+            widgets::card_button("Overwrite")
                 .on_press(Message::Overwrite(!spec.overwrite))
-                .style(theme::button::pill(spec.overwrite)),
+                .style(theme::button::card_toggle(Some(spec.overwrite))),
             "Replaces an output that is there already",
         );
         header = header.push(focus.control(Area::Right, OVERWRITE, overwrite));
     }
     if controls && writes_container && !spec.in_place() {
-        let choose = widgets::small_button("Choose…")
-            .on_press(Message::ChooseOutput)
-            .style(theme::button::secondary);
+        let choose = widgets::card_button("Choose…").on_press(Message::ChooseOutput);
         header = header.push(focus.control(Area::Right, CHOOSE_OUTPUT, choose));
     }
 
@@ -816,11 +814,9 @@ fn changes_section<'a>(
         return column![none];
     }
 
-    let mut header = heading(format!("CHANGES · {}", changes.len()));
+    let mut header = heading_of_buttons(format!("CHANGES · {}", changes.len()));
     if editable {
-        let reset_all = widgets::small_button("Reset all")
-            .on_press(Message::ResetAll)
-            .style(theme::button::secondary);
+        let reset_all = widgets::card_button("Reset all").on_press(Message::ResetAll);
         header =
             header
                 .push(space().width(Fill))
@@ -1011,8 +1007,14 @@ pub fn heading<'a, Message: 'a>(s: String) -> Row<'a, Message, Theme> {
     heading_of(title(s))
 }
 
-/// A heading line around `title`. It is as high as a small button whether
-/// it holds buttons or not
+/// The [`heading`] of a section that can have text buttons. It is as high as
+/// they are without them too, so that nothing moves as they come and go
+pub fn heading_of_buttons<'a, Message: 'a>(s: String) -> Row<'a, Message, Theme> {
+    heading(s).height(widgets::CARD_HEIGHT)
+}
+
+/// A heading line around `title`, as high as a small control whether it
+/// holds one or not
 fn heading_of<'a, Message: 'a>(title: text::Text<'a, Theme>) -> Row<'a, Message, Theme> {
     row![title]
         .height(theme::CONTROL_HEIGHT)

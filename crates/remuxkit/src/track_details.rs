@@ -137,9 +137,8 @@ pub fn scroll<T: Send + 'static>(key: TextKey) -> Task<T> {
 }
 
 pub fn view<'a>(page: &'a Page, focus: &Focus) -> Element<'a, Message> {
-    let copy = widgets::small_button(if page.copied { "Copied" } else { "Copy" })
-        .on_press(Message::Copy)
-        .style(theme::button::secondary);
+    let copy =
+        widgets::card_button(if page.copied { "Copied" } else { "Copy" }).on_press(Message::Copy);
     let close = widgets::close().on_press(Message::Close);
     let heading = column![
         widgets::pane_title(page.title.clone()),

@@ -1100,9 +1100,7 @@ fn set_naming<'a>(page: &'a Page, typed: &'a str, focus: &Focus) -> Vec<Element<
         .padding([4, 6])
         .style(theme::text_input::field);
     let field = focus.field(Area::Workbench, SET_NAME, field);
-    let save = widgets::small_button("Save")
-        .on_press_maybe(save)
-        .style(theme::button::secondary);
+    let save = widgets::field_button("Save").on_press_maybe(save);
     let leave = widgets::close().on_press(Message::LeaveSets);
 
     vec![
@@ -1131,7 +1129,7 @@ fn set_question<'a>(
         .padding(theme::PICKER_PADDING)
         .width(ASKED_NAME_WIDTH);
     let goes_ahead = go_ahead.is_some();
-    let go_ahead = widgets::small_button(word)
+    let go_ahead = widgets::field_button(word)
         .on_press_maybe(go_ahead)
         .style(theme::button::destructive);
     let leave = widgets::close().on_press(Message::LeaveSets);

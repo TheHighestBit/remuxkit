@@ -67,9 +67,9 @@ pub fn queue<'a>(
             focus.control(
                 Area::Queue,
                 PAUSED,
-                widgets::small_button(if paused { "Paused" } else { "Pause" })
+                widgets::card_button(if paused { "Paused" } else { "Pause" })
                     .on_press(Message::Pause(!paused))
-                    .style(theme::button::pill(paused)),
+                    .style(theme::button::card_toggle(Some(paused))),
             ),
         ]
         .spacing(6)

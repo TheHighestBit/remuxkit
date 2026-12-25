@@ -67,20 +67,20 @@ pub fn primary(theme: &Theme, status: Status) -> Style {
         Status::Hovered => mix(theme.accent, theme.text, 0.15),
         Status::Pressed => mix(theme.accent, theme.bg, 0.15),
         // without a press it looks as every other action does
-        Status::Disabled => return secondary(theme, status),
+        Status::Disabled => return card(theme, status),
     };
 
     Style {
         background: Some(background.into()),
         text_color: theme.on_accent,
-        border: border::rounded(CONTROL_RADIUS),
+        border: border::rounded(SURFACE_RADIUS),
         ..Style::default()
     }
 }
 
-/// Every action but the main one, eg. Keep all, Choose…, Cancel. It is
-/// raised as the way in use of a `segment` is. It lightens under the
-/// pointer and sinks while pressed. One that takes no press is an outline
+/// An action in the table of the tracks, eg. Keep all. It is raised as the
+/// way in use of a `segment` is. It lightens under the pointer and sinks
+/// while pressed. One that takes no press is an outline
 pub fn secondary(theme: &Theme, status: Status) -> Style {
     let (background, text_color, border_color) = match status {
         Status::Active => (Some(theme.surface_raised), theme.text, theme.outline),
@@ -104,11 +104,17 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
 /// the removal of a saved set, a save over one. Its word is in the danger
 /// colour while it takes a press
 pub fn destructive(theme: &Theme, status: Status) -> Style {
-    let action = secondary(theme, status);
+    let action = card(theme, status);
     match status {
         Status::Disabled => action,
-        _ => Style {
+        Status::Active => Style {
             text_color: theme.danger_text,
+            ..action
+        },
+        Status::Hovered | Status::Pressed => Style {
+            background: Some(theme.danger.scale_alpha(0.08).into()),
+            text_color: theme.danger_text,
+            border: action.border.color(theme.danger),
             ..action
         },
     }
@@ -158,8 +164,9 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
-/// An outline as high as a field, in the accent under the pointer: the
-/// add-files card and what stands beside it or beside the title's box
+/// Every action outside the table of the tracks but the main one, eg. Bulk
+/// edit, Choose…, Cancel, and the add-files card. It is an outline, in the
+/// accent under the pointer
 pub fn card(theme: &Theme, status: Status) -> Style {
     let (background, text_color, border_color) = match status {
         Status::Active => (None, theme.text_dim, theme.outline),
@@ -345,30 +352,42 @@ pub fn pill_of_some(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// A toggle that looks as `card` does while it is not set, and is solid
+/// accent while it is. `None` is one that only some of many files have
+pub fn card_toggle(set: Option<bool>) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let action = card(theme, status);
+        match set {
+            Some(false) => action,
+            Some(true) => Style {
+                border: border::rounded(SURFACE_RADIUS),
+                ..pill(true)(theme, status)
+            },
+            None => Style {
+                border: action.border.color(theme.accent),
+                ..pill_of_some(theme, status)
+            },
+        }
+    }
+}
+
 /// The `In place` toggle, solid accent while set
 ///
 /// It shows only when the job can run in place. Unset, it is lit in the
 /// accent, since a grey outline beside `Overwrite` is easy to miss.
 pub fn in_place(set: bool) -> impl Fn(&Theme, Status) -> Style {
-    let solid = pill(true);
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         if set {
-            solid(theme, status)
-        } else {
-            Style {
-                background: Some(
-                    theme
-                        .accent
-                        .scale_alpha(if hovered { 0.16 } else { 0.08 })
-                        .into(),
-                ),
-                text_color: theme.accent,
-                border: border::rounded(CONTROL_RADIUS)
-                    .width(1)
-                    .color(theme.accent.scale_alpha(if hovered { 1.0 } else { 0.6 })),
-                ..Style::default()
-            }
+            return card_toggle(Some(true))(theme, status);
+        }
+
+        let (tint, outline) = if hovered { (0.16, 1.0) } else { (0.08, 0.6) };
+        let lit = card(theme, Status::Hovered);
+        Style {
+            background: Some(theme.accent.scale_alpha(tint).into()),
+            border: lit.border.color(theme.accent.scale_alpha(outline)),
+            ..lit
         }
     }
 }
