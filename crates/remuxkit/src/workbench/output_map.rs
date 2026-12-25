@@ -176,7 +176,10 @@ pub fn map_of_many<'a, M: Clone + 'a>(
     let shed = blocks_of_many(files, rows, |map| &map.shed, keep);
 
     let written = || files.iter().filter(|map| map.look == Look::Written);
-    let total = match written().any(|map| map.is_new_file) {
+    // the map also draws the files that are only extracted from, and no
+    // output of theirs adds to a total
+    let all_written = written().count() == files.len();
+    let total = match all_written && files.iter().any(|map| map.is_new_file) {
         true => {
             let outputs = written().map(|map| map.output);
             let output = outputs.reduce(|one, other| Some(one?.and(other?)));

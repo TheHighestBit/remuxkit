@@ -153,7 +153,7 @@ impl<'a> TableRow<'a> {
             .warnings()
             .into_iter()
             .map(|(line, files)| match files[..] {
-                [only] if self.members.len() > 1 => format!("{line} · {}", only.name()),
+                [only] => format!("{line} · {}", only.name()),
                 _ => format!("{line} · {}", plural(files.len(), "file")),
             });
 

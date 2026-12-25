@@ -121,12 +121,12 @@ const CHAPTERS: Group = (
 /// What the table of several files does with a key that is not what the table
 /// of one file does with it
 const SEVERAL_FILES: Group = (
-    "TABLE OF SEVERAL FILES",
+    "BULK EDIT",
     &[
         (&["→", "←"], "Open or close a row"),
         (&["tab"], "Files of an open row, or the answers under a row"),
         (&["A"], "Attach a file to each (group row)"),
-        (&["alt ↑", "alt ↓", "I", "N"], "Only with one file open"),
+        (&["alt ↑", "alt ↓", "I", "N"], "Not in bulk edit"),
     ],
 );
 

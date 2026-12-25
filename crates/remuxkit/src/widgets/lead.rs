@@ -3,12 +3,14 @@ use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
 use iced::{Event, Fill, Length, Point, Rectangle, Renderer, Shrink, Size, Vector};
 
-use crate::theme::{Element, Theme};
+use crate::theme::{self, Element, Theme};
 
 const SPACING: f32 = 7.0;
 /// The room the first item keeps from the items that can be left out. A
 /// first item that is narrower keeps its own width
 const FIRST_LEAST: f32 = 80.0;
+/// How far the focus ring of an item reaches out of it
+const RING: f32 = theme::FOCUS_RING_GAP + theme::FOCUS_RING_WIDTH;
 
 /// A row filling its cell where the first item gives way to the rest
 pub fn lead<'a, Message: 'a>(first: impl Into<Element<'a, Message>>) -> Lead<'a, Message> {
@@ -214,7 +216,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let bounds = layout.bounds();
+        // the ring of a focused item goes around it
+        let bounds = layout.bounds().expand(RING);
         let Some(viewport) = bounds.intersection(viewport) else {
             return;
         };
@@ -227,7 +230,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
         renderer.with_layer(viewport, |renderer| {
             // the first is cut at its own box
             if let Some(((first, tree), layout)) = children.next()
-                && let Some(clip) = layout.bounds().intersection(&viewport)
+                && let Some(clip) = layout.bounds().expand(RING).intersection(&viewport)
             {
                 renderer.with_layer(clip, |renderer| {
                     first
