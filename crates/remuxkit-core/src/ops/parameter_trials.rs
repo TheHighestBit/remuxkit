@@ -78,16 +78,20 @@ impl TriedParameters {
     }
 
     /// Whether a trial of `other` tells what one of these would: the same
-    /// lines of the same encoders, for tracks of the same codec, size class
-    /// and HDR format. What a trial finds is mostly about the parameters,
-    /// and hardly about the one picture
+    /// lines of the same encoders, for tracks of the same codec, size class,
+    /// HDR format and pixel format. What a trial finds is mostly about the
+    /// parameters, and hardly about the one picture. A profile takes some
+    /// pixel formats and no others
     pub fn is_like(&self, other: &TriedParameters) -> bool {
         let is_like = |(tried, other): (&TriedEncode, &TriedEncode)| {
             let any_crop = VideoEncode {
                 crop: None,
                 ..tried.encode.clone()
             };
-            let picture = |tried: &TriedEncode| RowFormat::of_video(&tried.source);
+            let picture = |tried: &TriedEncode| {
+                let source = &tried.source;
+                (RowFormat::of_video(source), source.pix_fmt.clone())
+            };
 
             any_crop
                 == VideoEncode {

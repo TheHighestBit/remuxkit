@@ -8,7 +8,7 @@ use super::tests::{run_clean, whole_job_tools};
 use super::{ParameterTrial, TriedParameters, TriedTrack, try_parameters};
 use crate::error::Error;
 use crate::job::{self, JobError, JobEvent};
-use crate::probe::{self, MediaInfo, Rational};
+use crate::probe::{self, MediaInfo, Rational, Track};
 use crate::spec::{FelUse, ScaleToFit, VideoCodec, VideoEncode, VideoEncoder};
 use crate::testing::{
     dev_tools, expert_encode, ffmpeg_to_file, gpu_encoders, gpu_lock, hevc_source, plan_context,
@@ -94,6 +94,17 @@ async fn what_a_trial_tries_changes_with_the_line_the_picture_and_the_gpu_alone(
     });
     let scaled = spec_of(VideoEncode { scale, ..line });
     assert_ne!(TriedParameters::of(&tools, &scaled, &context), tried);
+
+    // a trial of one picture speaks for others of its kind, and `main` takes
+    // no picture of 10 bits
+    let mut of_8_bits = probe.clone();
+    let Track::Video(video) = &mut of_8_bits.tracks[0] else {
+        unreachable!("track 0 is the video");
+    };
+    assert_eq!(video.pix_fmt.as_deref(), Some("yuv420p10le"));
+    video.pix_fmt = Some("yuv420p".to_owned());
+    let of_8_bits = TriedParameters::of(&tools, &spec, &plan_context(&of_8_bits));
+    assert!(tried.is_like(&tried) && !tried.is_like(&of_8_bits));
 
     // the GPU picked for an encoder matters to that encoder's lines alone
     let nvenc = VideoEncode {
