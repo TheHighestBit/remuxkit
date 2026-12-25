@@ -21,7 +21,11 @@ enum Counted {
     SetLanguage,
     DropAttachment,
     Attach,
+    ExtractRpus,
+    ExtractHdr10Plus,
     Extract,
+    /// Chapters or an attachment
+    ExtractOther,
 }
 
 impl Counted {
@@ -36,7 +40,10 @@ impl Counted {
             Counted::SetLanguage => ("sets", "language"),
             Counted::DropAttachment => ("drops", "attachment"),
             Counted::Attach => ("adds", "attachment"),
-            Counted::Extract => ("extracts", "file"),
+            Counted::Extract => ("extracts", "track"),
+            Counted::ExtractOther => ("extracts", "file"),
+            Counted::ExtractRpus => return "extracts RPUs".to_owned(),
+            Counted::ExtractHdr10Plus => return "extracts HDR10+".to_owned(),
         };
 
         format!("{verb} {}", plural(count, noun))
@@ -66,7 +73,10 @@ pub fn summary(changes: &[Change]) -> String {
                         Change::Attach { .. } => Counted::Attach,
                         Change::Name { .. } => Counted::Rename,
                         Change::Language { .. } => Counted::SetLanguage,
-                        _ => Counted::Extract,
+                        Change::Extract { .. } => Counted::Extract,
+                        Change::ExtractRpu { .. } => Counted::ExtractRpus,
+                        Change::ExtractHdr10Plus { .. } => Counted::ExtractHdr10Plus,
+                        _ => Counted::ExtractOther,
                     };
                     *counts.entry(counted).or_default() += 1;
                     continue;

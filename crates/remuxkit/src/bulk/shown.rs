@@ -141,8 +141,8 @@ impl<'a> TableRow<'a> {
         (unclear.into_iter())
             .chain(some_kept)
             .chain(ignored)
-            .chain(self.chips())
             .chain(self.extracts())
+            .chain(self.chips())
             .chain(self.told_by())
             .collect()
     }
