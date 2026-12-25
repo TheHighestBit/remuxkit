@@ -73,7 +73,7 @@ pub use update::{
 /// The parts of the table of tracks. The table of many files is drawn with
 /// them too
 pub mod table {
-    pub use super::attachments::attached_row;
+    pub use super::attachments::{AttachmentOfMany, attached_row};
     pub use super::row_press::{FieldStops, RowPress, RowState};
     pub use super::rows::{
         CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, InMany, LANG, OP, OUT, OptionalColumns, ROW_PAD,

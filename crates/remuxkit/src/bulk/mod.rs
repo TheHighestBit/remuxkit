@@ -44,6 +44,7 @@ use order::Waiting;
 use pane::Pane;
 use undo::Undo;
 
+pub use attachments::AttachmentKey;
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 #[cfg(test)]
 pub use fields::name_field;
@@ -70,6 +71,8 @@ pub enum Message {
     Open(FileId),
     /// Show the files under the row of this track, or hide them
     Unfold((FileId, TrackRef), bool),
+    /// Show the files that hold this attachment under its row, or hide them
+    UnfoldAttachment(AttachmentKey, bool),
     /// The pointer came over a row or its block of the map, or left it
     Hover(RowKey, bool),
     PointerLeftMap,
@@ -153,6 +156,7 @@ impl Message {
             | Message::Flags(_)
             | Message::NotTaken
             | Message::Unfold(..)
+            | Message::UnfoldAttachment(..)
             | Message::ChooseFolder
             | Message::ChooseAttachment
             | Message::Processing(_)
@@ -182,6 +186,8 @@ pub struct State {
     /// A track of each row that is open. The key of a copy's row changes
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
+    /// The attachments whose rows are open
+    open_attachments: Vec<AttachmentKey>,
     cursor: Cursor,
     /// The row that the pointer is over, or whose block it is over
     hovered: Option<RowKey>,
@@ -261,6 +267,14 @@ impl State {
         self.open.retain(|of| *of != track);
         if open {
             self.open.push(track);
+        }
+    }
+
+    /// Opens the row of the attachment of `key`, or closes it
+    pub fn unfold_attachment(&mut self, key: AttachmentKey, open: bool) {
+        self.open_attachments.retain(|of| *of != key);
+        if open {
+            self.open_attachments.push(key);
         }
     }
 

@@ -4,26 +4,30 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, container, row, text};
 
+use super::attachments::AttachmentKey;
 use super::file_edits::FileEdit;
 use super::keys::Heading;
 use super::presses::edit_files;
 use super::shown::heading_id;
 use super::{Message, attachments, chapters};
-use crate::files::Session;
+use crate::files::{FileEntry, Session};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Section};
 use crate::widgets::{STRIP_RULE, hairline, hinted};
 use crate::workbench::table::{OptionalColumns, STRIP_PADDING, group_row, section_heading};
 
 /// The sections of `files` with their headings, in the order of the view of
-/// one file. `focus` has the focus that each is drawn with
+/// one file. `open` are the attachments whose files show. `focus` has the
+/// focus that each is drawn with
 pub fn view<'a, 'f>(
-    files: &[&'a Session],
+    files: &[(&'a FileEntry, &'a Session)],
+    open: &[AttachmentKey],
     columns: OptionalColumns,
     focus: impl Fn(Heading) -> &'f Focus,
 ) -> impl Iterator<Item = (Heading, Element<'a, Message>)> {
-    let chapters = chapters::view(files, columns, focus(Heading::Chapters));
-    let attachments = attachments::view(files, columns, focus(Heading::Attachments));
+    let read: Vec<&Session> = files.iter().map(|(_, session)| *session).collect();
+    let chapters = chapters::view(&read, columns, focus(Heading::Chapters));
+    let attachments = attachments::view(files, open, columns, focus(Heading::Attachments));
     let sections = [
         (Heading::Chapters, chapters),
         (Heading::Attachments, attachments),

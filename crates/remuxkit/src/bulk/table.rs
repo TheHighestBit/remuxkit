@@ -116,7 +116,7 @@ pub fn view<'a>(
         }
 
         let focus_at = |heading| focus_at(Line::Heading(heading));
-        let of_files = sections::view(&read_sessions, columns, focus_at)
+        let of_files = sections::view(&read, &state.open_attachments, columns, focus_at)
             .map(|(heading, section)| block(Line::Heading(heading), section));
         let list = scrollable(column(sections).extend(of_files).width(Fill))
             .direction(scrollable::Direction::Vertical(

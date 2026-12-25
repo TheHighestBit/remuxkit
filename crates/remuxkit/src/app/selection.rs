@@ -143,6 +143,10 @@ impl App {
                 self.bulk.unfold(track, open);
                 Task::none()
             }
+            bulk::Message::UnfoldAttachment(key, open) => {
+                self.bulk.unfold_attachment(key, open);
+                Task::none()
+            }
             bulk::Message::EditName(row) => {
                 let field = self.bulk.edit_name(row);
                 self.enter_field(field)

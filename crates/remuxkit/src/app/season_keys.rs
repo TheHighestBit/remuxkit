@@ -492,6 +492,25 @@ fn the_chapters_heading_takes_the_keys_of_its_buttons() {
 }
 
 #[test]
+fn the_row_of_an_attachment_opens_to_the_files_that_hold_it() {
+    let (app, ids) = with_attachments();
+    let font = session(&app, ids[0]).context().sources[0].attachments[0].clone();
+    let arrow = bulk::AttachmentKey::of(&font).stop();
+    let mut window = at_line(app, 4);
+    for _ in 0..8 {
+        if window.app.focus.at != arrow {
+            window.press(Named::Tab);
+        }
+    }
+    assert_eq!(window.app.focus.at, arrow);
+
+    window.press(Named::Enter);
+    window.press(Named::Tab);
+    window.press(Named::Enter);
+    assert_eq!(window.app.shown.file(), Some(ids[0]));
+}
+
+#[test]
 fn the_attachments_heading_takes_the_keys_of_its_buttons() {
     let (app, ids) = with_attachments();
     let mut window = at_line(app, 4);

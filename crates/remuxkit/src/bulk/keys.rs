@@ -179,7 +179,7 @@ impl<'a> Drawn<'a> {
             }
             Message::Processing(of) => Heading::Tracks(of.kind),
             Message::EditFiles(edit) => heading_of(edit)?,
-            Message::ChooseAttachment => Heading::Attachments,
+            Message::ChooseAttachment | Message::UnfoldAttachment(..) => Heading::Attachments,
             _ => return None,
         };
 

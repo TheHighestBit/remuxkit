@@ -207,6 +207,7 @@ fn attachment_row<'a>(
         space().into()
     };
     let cells = cells(
+        space().into(),
         mono(format!("#{}", a.id)).style(theme::text::color(out)),
         name.into(),
         (!columns.compact).then(|| {
@@ -262,6 +263,7 @@ pub fn attached_row<'a, M: Clone + 'a>(
         .spare(iter::once(chip(source, NAME_CHIP_PADDING)).chain(cover));
 
     let cells = cells(
+        space().into(),
         mono(out.unwrap_or_default()).style(theme::text::color(|t| t.accent)),
         name.into(),
         (!columns.compact).then(|| {
@@ -275,10 +277,65 @@ pub fn attached_row<'a, M: Clone + 'a>(
     table_row(cells.into(), None, true, true, false, cursor, Vec::new())
 }
 
+/// What many files that hold the same attachment show of it
+pub struct AttachmentOfMany<'a, M> {
+    /// The control before the number, which shows the files
+    pub info: Element<'a, M>,
+    /// A press on the row does what that control does
+    pub on_press: M,
+    /// How many of the files hold it: `2/170`
+    pub count: String,
+    pub name: Option<String>,
+    pub mimetype: String,
+    pub size: Option<u64>,
+    /// An output keeps it
+    pub kept: bool,
+    pub chips: Vec<Chip>,
+}
+
+impl<'a, M: Clone + 'a> AttachmentOfMany<'a, M> {
+    pub fn view(self, columns: OptionalColumns) -> Element<'a, M> {
+        let ink: fn(&Theme) -> iced::widget::text::Style = match self.kept {
+            true => theme::text::dim,
+            false => theme::text::faint,
+        };
+        let out: fn(&Theme) -> iced::Color = match self.kept {
+            true => |t| t.accent,
+            false => |t| t.text_faint,
+        };
+        let chips = self.chips.into_iter();
+        let name = lead(name_text(self.name.as_deref(), UNNAMED, self.kept))
+            .spare(chips.map(|of| chip(of, NAME_CHIP_PADDING)));
+
+        let cells = cells(
+            self.info,
+            mono(self.count).style(theme::text::color(out)),
+            name.into(),
+            (!columns.compact).then(|| {
+                let format = format_cell(self.mimetype, ink, columns.format);
+                (format, size_cell(self.size, ink))
+            }),
+            space().into(),
+        );
+        let close = columns.close.then(|| space().width(CLOSE).into());
+
+        table_row(
+            cells.extend(close).into(),
+            Some(self.on_press),
+            self.kept,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+    }
+}
+
 /// The cells on the table's columns; LANG and FLAGS stay empty, and so
 /// does OP. `facts` is the FORMAT and SIZE cells, unless the table is
 /// compact
 fn cells<'a, M: 'a>(
+    info: Element<'a, M>,
     out: iced::widget::Text<'a, Theme>,
     name: Element<'a, M>,
     facts: Option<(Element<'a, M>, Element<'a, M>)>,
@@ -286,7 +343,7 @@ fn cells<'a, M: 'a>(
 ) -> Row<'a, M, Theme> {
     let mut line = row![
         space().width(HANDLE),
-        space().width(INFO),
+        container(info).center_x(INFO),
         out.width(OUT).center(),
         name
     ]

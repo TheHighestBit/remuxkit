@@ -50,8 +50,14 @@ pub fn view<'a>(
         edited: unclear.edited,
         ignored: unclear.ignored,
     });
-    let lines = members.chain(unclear).map(|line| line.view(columns, focus));
 
+    under_a_row(members.chain(unclear).map(|line| line.view(columns, focus)))
+}
+
+/// `lines`, one for each file, under the row that is open
+pub fn under_a_row<'a>(
+    lines: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
     let lines = widgets::strip_with(
         column(lines).spacing(6).into(),
         |t| t.border,
@@ -70,6 +76,25 @@ pub fn view<'a>(
 /// row that is open
 pub fn file_stop(file: FileId, track: TrackRef) -> Id {
     Id::from(format!("bulk.file.{file:?}.{track}"))
+}
+
+/// The name of `file`, as the button that opens it alone. `id` is its stop
+pub fn open_alone<'a>(
+    file: &FileEntry,
+    id: Id,
+    ink: fn(&Theme) -> text::Style,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let name = cut_text(file.name(), theme::font::UI, theme::text::SMALL, ink);
+    let open = button(name)
+        .on_press(Message::Open(file.id))
+        .padding(0)
+        .style(theme::button::ghost);
+
+    hinted(
+        focus.control(Area::Workbench, id, open),
+        "Open the file alone",
+    )
 }
 
 /// A file under its row
@@ -104,21 +129,11 @@ impl FileLine<'_> {
         let numbers: Vec<String> = numbers.collect();
         let numbers = mono(numbers.join(" ")).size(theme::text::SMALL).style(ink);
 
-        let name = cut_text(
-            self.file.name(),
-            theme::font::UI,
-            theme::text::SMALL,
-            if self.ignored {
-                theme::text::faint
-            } else {
-                theme::text::soft
-            },
-        );
-        let open = button(name)
-            .on_press(Message::Open(file))
-            .padding(0)
-            .style(theme::button::ghost);
-        let open = focus.control(Area::Workbench, file_stop(file, self.tracks[0]), open);
+        let of_name = match self.ignored {
+            true => theme::text::faint,
+            false => theme::text::soft,
+        };
+        let open = open_alone(self.file, file_stop(file, self.tracks[0]), of_name, focus);
         let put_back = self.edited.then(|| {
             let put_back = widgets::glyph_button(theme::icon::RESET)
                 .padding(0)
@@ -129,7 +144,7 @@ impl FileLine<'_> {
         });
         let ignored = (self.ignored).then(|| Chip::new("ignored", |t| t.text_dim));
         let chips = ignored.into_iter().chain(self.chips);
-        let name = lead(hinted(open, "Open the file alone"))
+        let name = lead(open)
             .extend(put_back)
             .spare(chips.map(|of| chip(of, CHIP_PADDING)));
 
@@ -174,7 +189,7 @@ impl FileLine<'_> {
 }
 
 /// Around a chip after the name of a file
-const CHIP_PADDING: [u16; 2] = [0, 6];
+pub const CHIP_PADDING: [u16; 2] = [0, 6];
 
 /// The letters of those of `flags` that have one, each under its button in
 /// the row
