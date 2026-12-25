@@ -17,7 +17,6 @@ use super::{
 };
 use crate::files::Edits;
 use crate::focus::Focus;
-use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::Message;
@@ -242,7 +241,7 @@ pub(super) fn rows<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Vec<Element<'
     std::iter::once(profile).chain(made).collect()
 }
 
-/// `Also from HDR10+ · 2 tracks` with its switch, and the peak once it is on
+/// `HDR10+ videos · 2` with its switch, and the peak once it is on
 fn made_rows<'a>(
     way: MadeFrom,
     count: usize,
@@ -251,13 +250,13 @@ fn made_rows<'a>(
 ) -> Vec<Element<'a, Message>> {
     let (words, hint, switch_id, peak_id) = match way {
         MadeFrom::Hdr10Plus => (
-            "Also from HDR10+",
+            "HDR10+ videos",
             "Makes P8.1 for tracks that have HDR10+ and no Dolby Vision",
             FROM_HDR10PLUS,
             HDR10PLUS_PEAK,
         ),
         MadeFrom::Measuring => (
-            "Also by measuring",
+            "HDR10 videos",
             "Makes P8.1 for HDR10 tracks. It decodes the whole picture of each (slow)",
             BY_MEASURING,
             MEASURED_PEAK,
@@ -268,7 +267,7 @@ fn made_rows<'a>(
         let peak = on.then(|| way.first_peak());
         Message::GoalWays(way.with_peak(goal, peak))
     });
-    let words = text(format!("{words} · {}", plural(count, "track")));
+    let words = text(format!("{words} · {count}"));
     let words = widgets::hinted(words.size(theme::text::SMALL), hint);
     let line = row![switch, words].spacing(8).align_y(Center).into();
 
