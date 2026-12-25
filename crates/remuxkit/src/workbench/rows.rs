@@ -497,13 +497,24 @@ pub fn track_row<'a>(
                 .filter(|_| compact && !kept && id.is_some())
                 .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
 
+            let mut chips = chips.into_iter().map(|c| chip(c, NAME_CHIP_PADDING));
+            let called = called.map(Into::into);
+            // the videos of many files are told apart by what they are of
+            // HDR, so that stays where the codec has no room
+            let by_hdr = many.is_some() && kind == Some(TrackKind::Video);
+            let first = by_hdr.then(|| chips.next()).flatten();
+            let (stays, gives_way) = match first {
+                Some(first) => (Some(first), called),
+                None => (called, None),
+            };
+
             lead(name_text(title.as_deref(), without_name, kept))
-                .extend(called.map(Into::into))
                 .extend(pencil)
                 .extend(undo)
+                .extend(stays)
                 .spare(
-                    (chips.into_iter())
-                        .map(|c| chip(c, NAME_CHIP_PADDING))
+                    (gives_way.into_iter())
+                        .chain(chips)
                         .chain(size.map(Into::into)),
                 )
                 .into()
