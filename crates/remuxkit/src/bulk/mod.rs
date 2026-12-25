@@ -60,7 +60,7 @@ pub use questions::in_file as questions_of;
 pub use reset::{ignore, put_back};
 #[cfg(test)]
 pub use review::{Group, place_all};
-pub use review::{changing, clashes_in_queue, view as review};
+pub use review::{changing, clashes_in_queue, over_an_open_file, view as review};
 pub use table::reached;
 pub use undo::TypedIn;
 

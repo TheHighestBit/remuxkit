@@ -507,6 +507,26 @@ fn files_that_stay_back_are_not_edited_in_place_once_the_others_are_queued() {
 }
 
 #[test]
+fn a_waiting_job_does_not_write_over_a_file_that_is_opened_since() {
+    let (mut app, ids) = files(2);
+    app.paused = true;
+    name_videos(&mut app, ids[0]);
+    edit(&mut app, FileEdit::Overwrite(true));
+    send(&mut app, bulk::Message::Apply);
+    assert_eq!(app.queue, ids);
+
+    let output = session(&app, ids[0]).edits().spec.target().to_owned();
+    app.files.open(output);
+    app.paused = false;
+    let _ = app.pump();
+    let (group, reasons) = placed(&app, ids[0]);
+    assert_eq!(group, Group::CannotRun);
+    assert!(reasons[0].contains("which is open here"), "{reasons:?}");
+    let next = &app.files.get(ids[1]).unwrap().job;
+    assert!(matches!(next, Some(JobState::Running { .. })));
+}
+
+#[test]
 fn undo_puts_the_files_back_in_place_that_the_edit_of_another_took_out() {
     let mut tracks = vec![vec![video(0), audio(1)]; 3];
     tracks[2].push(sound(2, "dts", "de"));
@@ -549,6 +569,10 @@ fn a_file_counts_only_while_it_is_selected_and_no_job_holds_it() {
     let _ = app.update(Message::Select(ids[0]));
     let _ = app.update(Message::Jobs(jobs::Message::Remux));
     assert!(session(&app, ids[0]).edits().spec.target() != Path::new("m/0.mkv"));
+    // the others take a new press, as after Apply
+    assert_eq!(in_place(&app, &ids), [false; 4]);
+    back(&mut app);
+    edit(&mut app, IN_PLACE);
     assert_eq!(in_place(&app, &ids), [false, true, true, true]);
     // and a queued one stays as its job was made
     toggle_audio(&mut app, ids[1]);

@@ -421,7 +421,6 @@ impl App {
         let changing = bulk::changing(&self.selected_files(), &self.files);
         if !changing.is_empty() {
             self.bulk.undo.clear();
-            self.bulk.give_up_in_place(&mut self.files);
         }
         for file in changing {
             self.enqueue(file);

@@ -952,10 +952,15 @@ impl App {
     /// Puts the job of the file at the end of the queue, if the file is
     /// ready for it
     pub(super) fn enqueue(&mut self, id: FileId) {
-        let Some(file) = self.files.get_mut(id) else {
+        let ready = |file: &FileEntry| file.standing() == Standing::Ready;
+        if !self.files.get(id).is_some_and(ready) {
             return;
-        };
-        if file.standing() == Standing::Ready {
+        }
+
+        if self.bulk.holds(id) {
+            self.bulk.give_up_in_place(&mut self.files);
+        }
+        if let Some(file) = self.files.get_mut(id) {
             file.job = Some(JobState::Queued(self.tools.clone()));
             self.queue.push_back(id);
         }
@@ -1002,6 +1007,13 @@ impl App {
         }
 
         while let Some(id) = self.queue.pop_front() {
+            // a file that was opened since is not written over. Without its
+            // job, this one stands in the review with the reason
+            let file = self.files.get(id);
+            if file.is_some_and(|file| bulk::over_an_open_file(file, &self.files).is_some()) {
+                self.dequeue(id);
+                continue;
+            }
             if let Some(file) = self.files.get_mut(id)
                 && let Some(JobState::Queued(tools)) = &file.job
                 && let Probe::Ready(session) = &file.probe

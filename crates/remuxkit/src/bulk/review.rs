@@ -314,7 +314,7 @@ fn job_of(file: &FileEntry) -> Option<Job<'_>> {
 /// Why the job of `file` would write over a file that is open on `rail`. The
 /// switch that lets it replace files is no word on one of these: it may be a
 /// source of the same batch. What a dialog asked for by name is
-fn over_an_open_file(file: &FileEntry, rail: &Files) -> Option<String> {
+pub fn over_an_open_file(file: &FileEntry, rail: &Files) -> Option<String> {
     let job = job_of(file)?;
     let spec = job.spec;
     let over = (job.files_written().filter(|_| spec.overwrite)).find(|path| {
