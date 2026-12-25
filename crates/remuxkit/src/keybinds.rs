@@ -97,6 +97,7 @@ const TABLE: Group = (
             "Visual impaired, commentary, original, text descriptions",
         ),
         (&["E"], "Extract a track"),
+        (&["space", "E"], "Keep or extract every track (group row)"),
         (&["L"], "Language"),
         (&["A"], "Add tracks or files"),
         (&["delete"], "Remove an added track or file"),
@@ -123,9 +124,8 @@ const SEVERAL_FILES: Group = (
     "TABLE OF SEVERAL FILES",
     &[
         (&["→", "←"], "Open or close a row"),
-        (&["tab"], "Next control of the row"),
-        (&["space", "E"], "Keep or extract every track (group row)"),
-        (&["A"], "Attach a file (group row)"),
+        (&["tab"], "Files of an open row, or the answers under a row"),
+        (&["A"], "Attach a file to each (group row)"),
         (&["alt ↑", "alt ↓", "I", "N"], "Only with one file open"),
     ],
 );
