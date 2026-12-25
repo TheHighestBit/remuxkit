@@ -253,7 +253,7 @@ fn class_gear<'a>(
 ) -> Option<Element<'a, Message>> {
     let open = (state.pane.as_ref()).is_some_and(|pane| pane.edits_every(kind));
     let mut kept = (rows.iter()).filter(|row| row.kind() == kind && row.is_kept());
-    let transformed = kept.all(|row| row.members.iter().all(|member| member.transformed));
+    let transformed = kept.all(|row| row.seen().all(|member| member.transformed));
 
     process_all(rows, kind).map(|press| gear_of_all(kind, press, open, transformed))
 }

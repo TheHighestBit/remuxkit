@@ -74,6 +74,7 @@ pub struct Unclear<'a> {
     pub ignored: bool,
     /// One of them is not as the file has it
     pub edited: bool,
+    each: Vec<Member<'a>>,
 }
 
 /// The question of whether the order holds, and the place of the row that it
@@ -105,8 +106,8 @@ pub fn table_rows<'a>(
 }
 
 fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'a> {
-    let members = row.members.into_iter().filter_map(|(place, track)| {
-        let (file, session) = files[place];
+    let member = |place: usize, track: TrackRef| {
+        let (file, session): (&'a FileEntry, &'a Session) = files[place];
 
         Some(Member {
             file,
@@ -125,7 +126,9 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
                 })
                 .collect(),
         })
-    });
+    };
+    let members = row.members.into_iter();
+    let members = members.filter_map(|(place, track)| member(place, track));
     let members = members.collect();
     let unclear = row.unclear.into_iter().map(|(place, tracks)| {
         let (file, session) = files[place];
@@ -137,6 +140,9 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
                 .iter()
                 .any(|track| session.edits().ignored.contains(track)),
             edited: tracks.iter().any(edited),
+            each: (tracks.iter())
+                .filter_map(|track| member(place, *track))
+                .collect(),
             tracks,
         }
     });
@@ -230,6 +236,14 @@ impl<'a> TableRow<'a> {
         members.chain(unclear)
     }
 
+    /// The tracks that tell what the row is: those that an edit reaches.
+    /// Where it reaches none before a question is answered, all of them
+    pub fn seen(&self) -> impl Iterator<Item = &Member<'a>> {
+        let unclear = self.unclear.iter().filter(|_| self.members.is_empty());
+
+        (self.members.iter()).chain(unclear.flat_map(|unclear| &unclear.each))
+    }
+
     pub fn kind(&self) -> TrackKind {
         self.key.kind()
     }
@@ -267,7 +281,9 @@ impl<'a> TableRow<'a> {
             let tip = "The files have several tracks like this one. Only their order \
                        tells them apart";
 
-            Chip::new(ordinal(place), |t| t.text_dim).tip(Some(tip.to_owned()))
+            Chip::new(ordinal(place), |t| t.text_dim)
+                .tip(Some(tip.to_owned()))
+                .stay()
         });
 
         (roles.chain(source))
@@ -280,21 +296,26 @@ impl<'a> TableRow<'a> {
     /// do: `Atmos 9 of 10`
     pub fn chips(&self) -> Vec<Chip> {
         let mut found: Vec<(&Chip, usize)> = Vec::new();
-        for chip in self.members.iter().flat_map(|member| &member.shown.chips) {
+        for chip in self.seen().flat_map(|member| &member.shown.chips) {
             match found.iter_mut().find(|(of, _)| of.label() == chip.label()) {
                 Some((_, count)) => *count += 1,
                 None => found.push((chip, 1)),
             }
         }
 
-        let all = self.members.len();
-        let chip = |(chip, count): (&Chip, usize)| match count == all {
-            true => chip.clone(),
-            false => chip
-                .clone()
-                .said(format!("{} {count} of {all}", chip.label())),
+        let all = self.seen().count();
+        let chip = |(at, (chip, count)): (usize, (&Chip, usize))| {
+            let chip = match count == all {
+                true => chip.clone(),
+                false => (chip.clone()).said(format!("{} {count} of {all}", chip.label())),
+            };
+            // videos are told apart by what they are of HDR
+            match at == 0 && self.kind() == TrackKind::Video {
+                true => chip.stay(),
+                false => chip,
+            }
         };
-        found.into_iter().map(chip).collect()
+        found.into_iter().enumerate().map(chip).collect()
     }
 
     /// The tracks that are not as their files have them. The files that are
@@ -312,7 +333,7 @@ impl<'a> TableRow<'a> {
     }
 
     pub fn kept(&self) -> Option<Common<bool>> {
-        Common::of(self.members.iter().map(|member| member.shown.kept))
+        Common::of(self.seen().map(|member| member.shown.kept))
     }
 
     /// Whether any of the tracks is kept
@@ -323,14 +344,14 @@ impl<'a> TableRow<'a> {
     /// Whether the tracks are written to files of their own. `None` where
     /// none of them can be
     pub fn extracted(&self) -> Option<Common<bool>> {
-        Common::of(self.members.iter().filter_map(|member| member.extracted))
+        Common::of(self.seen().filter_map(|member| member.extracted))
     }
 
     /// What is written to files of their own and has no button in the row, as
     /// chips. One that not all of the tracks have says how many do:
     /// `extracted 9 of 10`
     pub fn extracts(&self) -> Vec<Chip> {
-        let all = self.members.len();
+        let all = self.seen().count();
         let told = |words: &str, count: usize| {
             let words = match count {
                 0 => return None,
@@ -340,7 +361,7 @@ impl<'a> TableRow<'a> {
             Some(Chip::new(words, |t| t.accent))
         };
         let count = |is: &dyn Fn(&Member<'_>) -> bool| {
-            let members = self.members.iter();
+            let members = self.seen();
             members.filter(|member| is(member)).count()
         };
         let tracks = count(&|member| member.extracted == Some(true));
@@ -358,18 +379,18 @@ impl<'a> TableRow<'a> {
     }
 
     pub fn language(&self) -> Option<Common<&'a str>> {
-        Common::of((self.members.iter()).filter_map(|member| member.shown.language))
+        Common::of(self.seen().filter_map(|member| member.shown.language))
     }
 
     /// The name of the tracks, `None` for tracks without one
     pub fn name(&self) -> Option<Common<Option<&str>>> {
-        Common::of((self.members.iter()).map(|member| member.shown.title.as_deref()))
+        Common::of(self.seen().map(|member| member.shown.title.as_deref()))
     }
 
     /// Every flag's state in the output, in [`TrackFlag::ALL`] order
     pub fn flags(&self) -> Vec<(TrackFlag, Common<bool>)> {
         let state = |flag: TrackFlag| {
-            let states = self.members.iter().flat_map(|member| &member.shown.flags);
+            let states = self.seen().flat_map(|member| &member.shown.flags);
             Common::of(states.filter(|(of, _)| *of == flag).map(|(_, set)| *set))
         };
 

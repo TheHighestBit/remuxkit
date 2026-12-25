@@ -34,7 +34,7 @@ impl<'a> TableRow<'a> {
     /// What the tracks have in common, as a row of the table of one file
     /// shows it
     pub fn shown(&self, drawn: Drawn<'_>, fields: &Fields) -> TrackRow<'a> {
-        let first = self.members.first().map(|member| &member.shown);
+        let first = self.seen().next().map(|member| &member.shown);
         let name = self.name();
         let typed = fields.typed(&self.key);
         let own = match name {
@@ -69,12 +69,12 @@ impl<'a> TableRow<'a> {
             // the row knows what to put back
             reset: self.put_back().map(|_| String::new()),
             facts: self.facts(),
-            size: (self.members.iter()).map(|member| member.shown.size).sum(),
+            size: self.seen().map(|member| member.shown.size).sum(),
             chips: self.all_chips(),
             derived_from: first.and_then(|shown| shown.derived_from),
             extractable: self.extracted().is_some(),
             transformable: self.processing().is_some(),
-            transformed: self.members.iter().all(|member| member.transformed),
+            transformed: self.seen().all(|member| member.transformed),
             language: self.language().map(|language| match language {
                 Common::Same(language) => language,
                 Common::Mixed => "mixed",
@@ -112,7 +112,7 @@ impl<'a> TableRow<'a> {
 
     /// The facts of the format that all the tracks have
     fn facts(&self) -> Vec<String> {
-        let mut members = self.members.iter().map(|member| &member.shown.facts);
+        let mut members = self.seen().map(|member| &member.shown.facts);
         let first = members.next().cloned().unwrap_or_default();
 
         members.fold(first, |mut common, facts| {
@@ -124,12 +124,12 @@ impl<'a> TableRow<'a> {
     /// The chips after the name: what needs a look, what the tracks are, and
     /// what tells the row from others
     fn all_chips(&self) -> Vec<Chip> {
-        let of_all = self.members.len();
+        let of_all = self.seen().count();
         let asked = self.unclear.iter().filter(|unclear| !unclear.ignored);
         let asked = asked.count();
         let ignored = self.members.iter().filter(|member| member.ignored);
         let ignored = ignored.count() + self.unclear.len() - asked;
-        let kept = self.members.iter().filter(|member| member.shown.kept);
+        let kept = self.seen().filter(|member| member.shown.kept);
         let some_kept = self.kept() == Some(Common::Mixed);
         let some_kept = some_kept.then(|| format!("kept in {} of {of_all}", kept.count()));
 

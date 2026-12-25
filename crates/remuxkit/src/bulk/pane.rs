@@ -45,7 +45,13 @@ impl Scope {
         let mut rows: Vec<Row> = rows.collect();
         let at = tracks.iter().find_map(|(file, track)| {
             let holds = |(place, of): &(usize, TrackRef)| read[*place].0 == *file && of == track;
-            rows.iter().position(|row| row.members.iter().any(holds))
+            let is_unclear = |(place, of): &(usize, Vec<TrackRef>)| {
+                read[*place].0 == *file && of.contains(track)
+            };
+            let has_it =
+                |row: &Row| row.members.iter().any(holds) || row.unclear.iter().any(is_unclear);
+
+            rows.iter().position(has_it)
         })?;
 
         Some(rows.swap_remove(at))

@@ -56,6 +56,7 @@ pub struct Chip {
     label: String,
     color: fn(&Theme) -> Color,
     tip: Option<String>,
+    stays: bool,
 }
 
 impl Chip {
@@ -64,7 +65,21 @@ impl Chip {
             label: label.into(),
             color,
             tip: None,
+            stays: false,
         }
+    }
+
+    /// Has it stay where the others have no room, ahead of them. It tells
+    /// its row from the others
+    pub fn stay(self) -> Chip {
+        Chip {
+            stays: true,
+            ..self
+        }
+    }
+
+    pub fn stays(&self) -> bool {
+        self.stays
     }
 
     pub fn tip(mut self, tip: Option<String>) -> Chip {

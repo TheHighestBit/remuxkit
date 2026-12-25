@@ -19,7 +19,7 @@ impl TableRow<'_> {
     /// tells. A track that is ignored keeps what it has, and must not have
     /// a button do the same over again
     fn reached<T: PartialEq>(&self, of: impl Fn(&Member<'_>) -> Option<T>) -> Option<Common<T>> {
-        let reached = self.members.iter().filter(|member| !member.ignored);
+        let reached = self.seen().filter(|member| !member.ignored);
 
         Common::of(reached.filter_map(of))
     }
@@ -45,7 +45,7 @@ impl TableRow<'_> {
             let mut flags = member.shown.flags.iter();
             flags.find(|(of, _)| *of == flag).map(|(_, set)| *set)
         };
-        let has_it = self.members.iter().any(|member| set_on(member).is_some());
+        let has_it = self.seen().any(|member| set_on(member).is_some());
         let set = !self.reached(set_on).is_some_and(|set| set.is(&true));
 
         has_it.then(|| self.edit(RowEdit::Flag(flag, set)))
@@ -75,7 +75,7 @@ impl TableRow<'_> {
 
     /// Opens the pane of the row
     pub fn processing(&self) -> Option<Message> {
-        let mut members = self.members.iter();
+        let mut members = self.seen();
         let takes = members.any(|member| member.shown.transformable);
 
         takes.then(|| {
@@ -102,7 +102,7 @@ impl TableRow<'_> {
 /// The tracks of `rows` that an edit of every track of `kind` reaches
 fn of_kind<'a>(rows: &'a [TableRow<'_>], kind: TrackKind) -> impl Iterator<Item = &'a Member<'a>> {
     let rows = rows.iter().filter(move |row| row.kind() == kind);
-    let members = rows.flat_map(|row| &row.members);
+    let members = rows.flat_map(TableRow::seen);
 
     members.filter(|member| !member.track.is_derived() && !member.ignored)
 }
@@ -160,6 +160,48 @@ mod tests {
         }
 
         track
+    }
+
+    #[test]
+    fn a_row_that_is_unclear_in_every_file_shows_its_tracks_and_takes_presses() {
+        // two alike in one file, and three in the other
+        let mut files = rail(&[
+            vec![video(0), srt(1), srt(2)],
+            vec![video(0), srt(1), srt(2), srt(3)],
+        ]);
+        let ids: Vec<_> = files.iter().map(|file| file.id).collect();
+        let press = |files: &crate::files::Files| {
+            let read: Vec<&FileEntry> = files.iter().collect();
+            let read: Vec<_> = sessions(&read).collect();
+            let rows = table_rows(&read, None).0;
+            assert!(rows[1].members.is_empty());
+            assert!(rows[1].toggle_flag(TrackFlag::Forced).is_some());
+            assert!(rows[1].toggle_extract().is_some());
+
+            (rows[1].is_kept(), rows[1].toggle())
+        };
+        let (kept, toggle) = press(&files);
+        assert!(kept);
+        assert!(matches!(
+            toggle,
+            Some(Message::Edit(_, RowEdit::Keep(false)))
+        ));
+
+        for id in ids {
+            let session = files.get_mut(id).and_then(FileEntry::editable).unwrap();
+            session.edit(|_, edits| {
+                let (gone, left) = std::mem::take(&mut edits.spec.tracks)
+                    .into_iter()
+                    .partition(|track| track.kind == TrackKind::Subtitle);
+                (edits.spec.tracks, edits.parked) = (left, gone);
+            });
+        }
+        let (kept, toggle) = press(&files);
+        assert!(!kept);
+        assert!(matches!(
+            toggle,
+            Some(Message::Edit(_, RowEdit::Keep(true)))
+        ));
     }
 
     #[test]
