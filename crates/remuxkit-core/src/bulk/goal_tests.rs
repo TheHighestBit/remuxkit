@@ -5,7 +5,7 @@ use crate::probe::{
     VideoTrack,
 };
 use crate::spec::{
-    ActiveArea, CmVersion, Destination, DolbyVision, DvTarget, Intents, Level6, PeakSource,
+    ActiveArea, CmVersion, Destination, DolbyVision, DvTarget, FelUse, Intents, Level6, PeakSource,
     RemuxSpec, RpuSource, TrackRef, TrackTransform, VideoEncode, VideoIntents,
 };
 use crate::testing::{
@@ -561,6 +561,22 @@ fn another_target_leaves_the_tracks_that_have_it_or_cannot_take_it() {
     ] {
         assert_eq!(said(remuxed(DvGoal::of(target), probe)), why, "{target:?}");
     }
+}
+
+/// The view of one file offers P8.1 alone with a bake
+#[test]
+fn an_encode_that_bakes_the_enhancement_layer_makes_p8_1_of_p8_1_mapped() {
+    let mapped = DvGoal::of(DvTarget::Profile81Mapped);
+    let probe = matroska_info(vec![brighter_fel(0)]);
+    let bakes = |fel| VideoEncode {
+        fel: Some(fel),
+        ..x265_encode()
+    };
+
+    let baked = encoded(mapped, &probe, "out.mkv", bakes(FelUse::Composed));
+    assert_eq!(baked, set_to(DvTarget::Profile81));
+    let left_out = encoded(mapped, &probe, "out.mkv", bakes(FelUse::BaseLayer));
+    assert_eq!(left_out, set_to(DvTarget::Profile81Mapped));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::plan::PlanContext;
 use crate::probe::{ContainerInfo, DvProfile, Enhancement, MediaInfo, RpuInfo, VideoTrack};
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, Intents, PeakSource, RemuxSpec, RpuSource,
-    SpecError, TrackRef, TrackTransform, VideoIntents, carries_rpu, has_dolby_vision,
+    SpecError, TrackRef, TrackTransform, VideoIntents, bakes_fel, carries_rpu, has_dolby_vision,
     has_hdr10plus, ipt_picture, is_hlg, is_pq, output_codec, rpus_without_record, starting_rpu,
     webm_rules_out, written_stream_targets,
 };
@@ -222,6 +222,13 @@ impl<'a> Subject<'a> {
     /// Any other target goes to the tracks whose own RPUs offer it. A track
     /// whose record says the target has it already
     fn converted_where_offered(&self, target: DvTarget) -> DvOutcome {
+        // a bake writes the picture that P8.1 is of, and no other
+        let encode = self.set.and_then(|set| set.encode.as_ref());
+        let bakes = encode.is_some_and(|encode| bakes_fel(encode, self.video, self.container));
+        if bakes && target == DvTarget::Profile81Mapped {
+            return self.converted_to_81();
+        }
+
         let (rpu, profile) = self.own();
         let (Some(rpu), Some(profile)) = (rpu, profile) else {
             return self.converted(target);
@@ -234,7 +241,6 @@ impl<'a> Subject<'a> {
             _ => target.rpu_profile(profile) == Some(profile.said_by_rpus()),
         };
         // an encode writes one layer
-        let encode = self.set.and_then(|set| set.encode.as_ref());
         if target == DvTarget::Mel && profile == DvProfile::P7 && encode.is_some() {
             let refused = match has_it {
                 true => Refused::Keeping,
