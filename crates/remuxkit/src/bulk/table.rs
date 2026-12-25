@@ -8,7 +8,7 @@ use super::order;
 use super::presses::{edit_files, extract_all, keep_all, process_all};
 use super::rows::{Common, TableRow, table_rows};
 use super::shown::{Drawn, heading_id};
-use super::{Message, State, attachments, header, languages, opened, sections};
+use super::{Message, State, attachments, header, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
 use crate::focus::{Area, Focus, TABLE};
 use crate::theme::{self, Element, Section};
@@ -109,17 +109,9 @@ pub fn view<'a>(
 
             let line = Line::Heading(Heading::Tracks(kind));
             let focus = focus_at(line);
-            let filter = state.filter.as_ref().filter(|filter| filter.kind == kind);
-            // the language of video tells no one from another
-            let opener = (kind != TrackKind::Video).then(|| {
-                let several = languages::differ(&read_sessions, kind);
-                languages::opener(kind, filter.is_some(), several, focus)
-            });
-            let filter = filter.map(|filter| languages::view(filter, &read_sessions, focus));
             let gear = class_gear(state, &rows, kind);
-            let heading = heading(name, kind, &rows, opener, gear, columns, focus);
-            let heading = column![heading].extend(filter);
-            sections.push(block(line, heading.into()));
+            let heading = heading(name, kind, &rows, gear, columns, focus);
+            sections.push(block(line, heading));
             sections.extend(of_kind);
         }
 
@@ -195,13 +187,11 @@ fn map<'a>(
     mouse_area(map).on_exit(Message::PointerLeftMap).into()
 }
 
-/// The heading of the tracks of `kind`, with what `rows` hold of them.
-/// `opener` opens the choice of the languages that go
+/// The heading of the tracks of `kind`, with what `rows` hold of them
 fn heading<'a>(
     name: &'static str,
     kind: TrackKind,
     rows: &[TableRow<'_>],
-    opener: Option<Element<'a, Message>>,
     gear: Option<Element<'a, Message>>,
     columns: OptionalColumns,
     focus: &Focus,
@@ -228,7 +218,7 @@ fn heading<'a>(
     );
     let cursor = Some((heading_id(Heading::Tracks(kind)), focus.rings_row()));
 
-    group_row(title, opener, false, Some(actions), gear, columns, cursor)
+    group_row(title, None, false, Some(actions), gear, columns, cursor)
 }
 
 /// The gear of every kept track of `kind`. `None` where the gears of the rows

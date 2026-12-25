@@ -118,7 +118,7 @@ impl<'a> Tracks<'a> {
 
 /// The language tag that the output's track of `selection` has, `und` for
 /// none
-pub fn language_of(selection: &TrackSelection, sources: &[MediaInfo]) -> Option<String> {
+fn language_of(selection: &TrackSelection, sources: &[MediaInfo]) -> Option<String> {
     let source = source_track(sources, selection.track_ref())?;
     let own = own_language(source).unwrap_or("und");
 

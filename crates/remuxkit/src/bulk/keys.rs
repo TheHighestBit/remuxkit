@@ -173,7 +173,7 @@ impl<'a> Drawn<'a> {
             Message::PutBack(tracks) | Message::LeaveOut(tracks, _) => {
                 return with_one_of(tracks).map(Line::Row);
             }
-            Message::EditAll(kind, _) | Message::Languages(Some(kind)) => Heading::Tracks(*kind),
+            Message::EditAll(kind, _) => Heading::Tracks(*kind),
             Message::Processing(Scope { row: Some(of), .. }) => {
                 return with_one_of(of).map(Line::Row);
             }

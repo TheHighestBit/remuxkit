@@ -6,7 +6,6 @@ mod file_edits;
 mod header;
 mod in_place;
 mod keys;
-mod languages;
 mod opened;
 mod order;
 mod output;
@@ -41,7 +40,6 @@ use crate::workbench;
 use fields::Fields;
 use in_place::InPlace;
 use keys::Cursor;
-use languages::Filter;
 use order::Waiting;
 use pane::Pane;
 use undo::Undo;
@@ -104,12 +102,6 @@ pub enum Message {
     Processing(Scope),
     /// From a control of the open pane
     Pane(workbench::Message),
-    /// Choose which languages of this kind of track go, or stop choosing
-    Languages(Option<TrackKind>),
-    /// Clear the language of this tag, or take it back
-    ToggleLanguage(String),
-    /// Exclude the tracks in the languages that were cleared
-    ExcludeLanguages,
     /// From a control that does nothing in a row of many files
     NotTaken,
     /// Take the last edit back
@@ -150,7 +142,6 @@ impl Message {
             | Message::Picked(..)
             | Message::Pane(_)
             | Message::ResetAll
-            | Message::ExcludeLanguages
             | Message::PutBack(_)
             | Message::LeaveOut(..)
             | Message::Order(_)
@@ -168,8 +159,6 @@ impl Message {
             | Message::ChooseFolder
             | Message::ChooseAttachment
             | Message::Processing(_)
-            | Message::Languages(_)
-            | Message::ToggleLanguage(_)
             | Message::NameTyped(..)
             | Message::TitleTyped(_)
             | Message::LanguageTyped(_)
@@ -205,8 +194,6 @@ pub struct State {
     /// What the pane edited that the page of every parameter took the place
     /// of
     behind: Option<Scope>,
-    /// The languages being chosen from
-    filter: Option<Filter>,
     pub undo: Undo,
     /// The files where the order of these tracks was said to hold
     ordered: Vec<(RowKey, FileId)>,
@@ -262,7 +249,6 @@ impl State {
     /// no selection, and comes back to be opened alone
     pub fn select(&mut self, files: Vec<FileId>) -> Option<FileId> {
         self.waiting = None;
-        self.filter = None;
         self.pane = None;
         if let [] | [_] = files[..] {
             self.selected.clear();
@@ -280,31 +266,6 @@ impl State {
         if open {
             self.open.push(track);
         }
-    }
-
-    /// Starts to choose which languages of `kind` go, or stops
-    pub fn choose_languages(&mut self, kind: Option<TrackKind>) {
-        self.filter = kind.map(|kind| Filter {
-            kind,
-            cleared: Vec::new(),
-        });
-    }
-
-    pub fn toggle_language(&mut self, tag: &str) {
-        if let Some(filter) = &mut self.filter {
-            filter.toggle(tag);
-        }
-    }
-
-    /// Excludes the tracks in the languages that were cleared
-    pub fn exclude_languages(&mut self, files: &mut Files) {
-        let Some(filter) = self.filter.take() else {
-            return;
-        };
-        let selected = self.files(files);
-        let reach = languages::reach(files, &selected, &filter);
-
-        edits::make(files, &selected, &reach, &RowEdit::Keep(false));
     }
 
     /// The language boxes offer the tags of `files` beside the others

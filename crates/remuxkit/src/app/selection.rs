@@ -167,18 +167,6 @@ impl App {
                 self.bulk.end_name(&mut self.files, true);
                 self.leave_field()
             }
-            bulk::Message::Languages(kind) => {
-                self.bulk.choose_languages(kind);
-                Task::none()
-            }
-            bulk::Message::ToggleLanguage(tag) => {
-                self.bulk.toggle_language(&tag);
-                Task::none()
-            }
-            bulk::Message::ExcludeLanguages => {
-                self.bulk.exclude_languages(&mut self.files);
-                Task::none()
-            }
             bulk::Message::Undo => {
                 let selected = self.bulk.files(&self.files);
                 self.bulk.undo.take_back(&mut self.files, &selected);

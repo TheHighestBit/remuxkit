@@ -202,26 +202,20 @@ fn a_track_that_is_left_out_is_asked_about_no_more() {
 
 #[test]
 fn a_row_that_is_kept_again_leaves_the_question_about_the_other_tracks() {
-    let english = || {
-        vec![
-            video(0),
-            sound(1, "ac3", "en"),
-            sound(2, "ac3", "fr"),
-            sound(3, "dts", "fr"),
-        ]
-    };
-    let french = vec![video(0), sound(1, "ac3", "fr"), sound(2, "dts", "fr")];
-    let (mut app, ids) = season(&[english(), english(), french]);
-    send(&mut app, bulk::Message::Languages(Some(TrackKind::Audio)));
-    send(&mut app, bulk::Message::ToggleLanguage("fr".to_owned()));
-    send(&mut app, bulk::Message::ExcludeLanguages);
+    let tracks = || vec![video(0), sound(1, "ac3", "en"), sound(2, "dts", "en")];
+    let (mut app, ids) = season(&[tracks(), tracks()]);
+    // the first file keeps its AC-3, so the other is asked about both of its
+    let left_out = vec![(ids[0], TrackRef::input(1))];
+    send(&mut app, bulk::Message::LeaveOut(left_out, true));
+    send(&mut app, bulk::Message::EditAll(TrackKind::Audio, EXCLUDE));
     assert_eq!(kept(&app, ids[0]), [0, 1]);
-    assert_eq!(asks(&app, ids[2]).len(), 1);
+    assert_eq!(kept(&app, ids[1]), [0, 1, 2]);
+    assert_eq!(asks(&app, ids[1]).len(), 1);
 
-    // with the AC-3 kept, the DTS is no loss, so it goes as in the others
-    press(&mut app, ids[0], 2, RowEdit::Keep(true));
-    assert_eq!(kept(&app, ids[0]), [0, 1, 2]);
-    assert_eq!(kept(&app, ids[2]), [0, 1]);
+    // with the AC-3 kept, the DTS is no loss, so it goes as in the other
+    press(&mut app, ids[1], 1, RowEdit::Keep(true));
+    assert_eq!(kept(&app, ids[1]), [0, 1]);
+    assert_eq!(asks(&app, ids[1]).len(), 0);
 }
 
 #[test]
