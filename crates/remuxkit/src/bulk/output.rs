@@ -75,6 +75,18 @@ fn name_pattern(file: &Session) -> Option<String> {
     after.starts_with('.').then(|| format!("*{after}"))
 }
 
+/// How all the outputs of `files` are named after their inputs. `None`
+/// where they are not all named alike
+fn names_of(files: &[&Session]) -> Option<String> {
+    let written = files.iter();
+    let written = written.filter(|file| spec(file).destination.writes_container());
+
+    match Common::of(written.map(|file| name_pattern(file)))? {
+        Common::Same(names) => names,
+        Common::Mixed => None,
+    }
+}
+
 fn spec(file: &Session) -> &RemuxSpec {
     &file.edits().spec
 }
@@ -116,12 +128,7 @@ pub fn view<'a>(
         return Some(section.push(only).extend(in_place).into());
     }
 
-    let names = Common::of(read.iter().filter_map(|file| name_pattern(file)));
-    let names = names.and_then(|names| match names {
-        Common::Same(names) => Some(names),
-        Common::Mixed => None,
-    });
-    let place = Place::of(&read).map(|place| place_line(&place, names, focus));
+    let place = Place::of(&read).map(|place| place_line(&place, names_of(&read), focus));
     let container = Common::of(read.iter().map(|file| container_of(file)));
     let container = container.map(|container| container_bar(&container, focus));
 
@@ -316,6 +323,22 @@ mod tests {
         write_to(&mut files, ids[1], "out/1.mkv");
         assert_eq!(place(&files), Some(Place::Folder("out".into())));
         assert_eq!(place(&Files::default()), None);
+    }
+
+    #[test]
+    fn the_outputs_are_named_only_where_all_are_named_alike() {
+        let mut files = rail(&[vec![audio(1)], vec![audio(1)]]);
+        let names = |files: &Files| {
+            let files: Vec<&FileEntry> = files.iter().collect();
+            let read: Vec<&Session> = sessions(&files).map(|(_, session)| session).collect();
+            names_of(&read)
+        };
+        assert_eq!(names(&files).as_deref(), Some("*.remux.mkv"));
+
+        let first = files.iter().next().unwrap().id;
+        let session = files.get_mut(first).and_then(FileEntry::editable).unwrap();
+        session.edit(|_, edits| edits.set_output_path("m/Film.mkv".into()));
+        assert_eq!(names(&files), None);
     }
 
     #[test]
