@@ -1,100 +1,69 @@
-//! What stands over the table of the selected files: the title that their
-//! outputs get, and what the files are
+//! What stands over the table of the selected files: the edits of their
+//! titles, and what the files are
 
 use iced::widget::Id;
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, row};
+use iced::widget::{column, container, row, text};
 use iced::{Center, Fill, Right, padding};
 use remuxkit_core::probe::display::{format_duration, format_size};
 
 use super::Message;
-use super::fields::{Fields, TITLE, Typed};
 use super::file_edits::FileEdit;
 use super::presses::edit_files;
-use super::rows::Common;
 use super::table::sessions;
-use crate::files::{FileEntry, FileId, Files, Probe, Session};
+use crate::files::{FileEntry, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::widgets::{Chip, hinted, mono, small_button};
-use crate::workbench::{MAP_GAP, SIDE, header, shown_title};
+use crate::workbench::{MAP_GAP, SIDE, header};
 
-/// The title that the outputs of `files` have in common. `None` without a
-/// file
-fn title<'a>(files: &[&'a Session]) -> Option<Common<&'a str>> {
-    let titles = files.iter().map(|file| {
-        let (edits, context) = (file.edits(), file.context());
-        shown_title(&context.sources[0], &edits.spec)
+/// The buttons that set the titles of the files in `read`. A title belongs
+/// to one file, so none is typed for them all
+fn titles<'a>(read: &[&Session], focus: &Focus) -> Vec<Element<'a, Message>> {
+    let button = |words: &'static str, edit| {
+        let press = edit_files(edit, read);
+        let enabled = press.is_some();
+        let button = small_button(words)
+            .on_press_maybe(press)
+            .style(theme::button::secondary);
+        let id = Id::from(format!("bulk.titles.{words}"));
+
+        focus.control_if(enabled, Area::Workbench, id, button)
+    };
+    let own = edit_files(FileEdit::OwnTitle, read).map(|press| {
+        let own = header::own_title().on_press(press);
+        let own = focus.control(Area::Workbench, Id::new("bulk.titles.own"), own);
+
+        hinted(own, "Give each file the title it came with")
     });
 
-    Common::of(titles)
-}
-
-/// Whether those of `selected` that edits reach have different titles
-pub fn titles_differ(files: &Files, selected: &[FileId]) -> bool {
-    let selected: Vec<&FileEntry> = selected.iter().filter_map(|id| files.get(*id)).collect();
-    let read: Vec<&Session> = sessions(&selected).map(|(_, session)| session).collect();
-
-    title(&read) == Some(Common::Mixed)
+    [
+        button("Use file names", FileEdit::TitleFromFileName),
+        button("Clear titles", FileEdit::ClearTitle),
+    ]
+    .into_iter()
+    .chain(own)
+    .collect()
 }
 
 /// The header of `files`, as that of one file, with the `map` of their
 /// outputs. `can_undo` says that an edit can be taken back
 pub fn view<'a>(
     files: &[&'a FileEntry],
-    fields: &'a Fields,
     map: Option<Element<'a, Message>>,
     can_undo: bool,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let reached: Vec<(&FileEntry, &Session)> = sessions(files).collect();
     let read: Vec<&Session> = reached.iter().map(|(_, session)| *session).collect();
+    // a job holds or has finished them all, and their titles stay
     let locked = read.is_empty();
-    // those that a job holds or has finished show the title they have
-    let titled = match locked {
-        true => files.iter().filter_map(|file| session(file)).collect(),
-        false => read.clone(),
+    let (label, titles) = match locked {
+        true => ("", Vec::new()),
+        false => ("Titles", titles(&read, focus)),
     };
-    let (shown, hint) = match title(&titled) {
-        Some(Common::Same(title)) => (title, "untitled"),
-        Some(Common::Mixed) => ("", "mixed"),
-        None => ("", "untitled"),
-    };
-    let shown = fields.typed(&Typed::Title).unwrap_or(shown);
-    let field = header::title_box(hint, shown);
-    let field = match locked {
-        true => field.into(),
-        false => focus.field(
-            Area::Workbench,
-            TITLE,
-            field
-                .on_input(Message::TitleTyped)
-                .on_submit(Message::NameDone(Typed::Title)),
-        ),
-    };
-
-    let button = |words: &'static str, edit| {
-        let press = edit_files(edit, &read);
-        let enabled = press.is_some();
-        let button = small_button(words)
-            .on_press_maybe(press)
-            .style(theme::button::secondary);
-        let id = Id::from(format!("bulk.title.{words}"));
-
-        focus.control_if(enabled, Area::Workbench, id, button)
-    };
-    let own = edit_files(FileEdit::OwnTitle, &read).map(|press| {
-        let own = header::own_title().on_press(press);
-        let own = focus.control(Area::Workbench, Id::new("bulk.title.own"), own);
-
-        hinted(own, "Give each file the title it came with")
-    });
-    let empty = shown.is_empty() && !locked;
-    let differ = empty && hint == "mixed";
-    let actions = (own.into_iter())
-        .chain(empty.then(|| button("Use file names", FileEdit::TitleFromFileName)))
-        .chain(differ.then(|| button("Clear titles", FileEdit::Title(String::new()))));
+    let label = text(label).font(theme::font::UI_MEDIUM);
 
     let names = match files {
         [first, .., last] => format!("{} … {}", first.name(), last.name()),
@@ -111,18 +80,11 @@ pub fn view<'a>(
     let end = row![container(names).width(Fill).align_x(Right), undo]
         .spacing(9)
         .align_y(Center);
-    let lines = header::lines(field, actions.collect(), end.into(), facts(files, &read));
+    let lines = header::lines(label.into(), titles, end.into(), facts(files, &read));
 
     container(column![lines].extend(map).spacing(MAP_GAP))
         .padding(padding::bottom(14).left(SIDE).right(SIDE))
         .into()
-}
-
-fn session(file: &FileEntry) -> Option<&Session> {
-    match &file.probe {
-        Probe::Ready(session) => Some(session),
-        _ => None,
-    }
 }
 
 /// `11 files` · `4K HEVC 10-bit` · `1:02:03 · 148.2 GiB` · `1 in the queue`:
@@ -168,6 +130,7 @@ mod tests {
 
     use super::*;
     use crate::bulk::testing::rail;
+    use crate::files::Files;
 
     /// What the header says of the files of `rail`
     fn said(rail: &Files) -> Vec<String> {

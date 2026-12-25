@@ -24,8 +24,8 @@ pub enum FileEdit {
     Container(Container),
     /// Whether the files are edited in place once each of them can be
     InPlace(bool),
-    /// The title of every file. Empty for none
-    Title(String),
+    /// No file has a title
+    ClearTitle,
     /// Each file's own name as its title
     TitleFromFileName,
     /// Each file has the title that it came with
@@ -78,8 +78,8 @@ impl FileEdit {
                     edits.set_in_place(false);
                 }
             }
-            FileEdit::Title(title) => {
-                set_title(&mut edits.spec, &context.sources, title.clone());
+            FileEdit::ClearTitle => {
+                set_title(&mut edits.spec, &context.sources, String::new());
             }
             FileEdit::TitleFromFileName => {
                 if let Some(name) = name_as_title(&edits.spec.input) {

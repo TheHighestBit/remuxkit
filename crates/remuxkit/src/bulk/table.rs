@@ -132,7 +132,7 @@ pub fn view<'a>(
         false => table.into(),
     };
     let table = focus.region(Area::Workbench, TABLE, none_left, table);
-    let head = header::view(files, &state.fields, map, can_undo, focus);
+    let head = header::view(files, map, can_undo, focus);
 
     column![head, table].into()
 }

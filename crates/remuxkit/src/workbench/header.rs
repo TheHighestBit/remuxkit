@@ -83,11 +83,15 @@ pub(super) fn header<'a>(
         .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::dim);
 
-    lines(title, actions, path.into(), facts(info))
+    let title = container(title)
+        .width(FillPortion(2))
+        .max_width(TITLE_WIDTH);
+
+    lines(title.into(), actions, path.into(), facts(info))
 }
 
 /// The box of a title, which says `hint` while it is empty
-pub fn title_box<'a, M: Clone + 'a>(hint: &str, title: &str) -> TextInput<'a, M, Theme> {
+fn title_box<'a, M: Clone + 'a>(hint: &str, title: &str) -> TextInput<'a, M, Theme> {
     let empty = title.is_empty();
 
     text_input(hint, title)
@@ -107,17 +111,14 @@ pub fn own_title<'a, M: 'a>() -> Button<'a, M, Theme> {
         .style(theme::button::ghost)
 }
 
-/// The lines of a header: the box of the title with `actions` after it and
-/// `end` at the right end, then `facts`
+/// The lines of a header: `title` with `actions` after it and `end` at the
+/// right end, then `facts`
 pub fn lines<'a, M: 'a>(
     title: Element<'a, M>,
     actions: Vec<Element<'a, M>>,
     end: Element<'a, M>,
     facts: Vec<Chip>,
 ) -> Element<'a, M> {
-    let title = container(title)
-        .width(FillPortion(2))
-        .max_width(TITLE_WIDTH);
     let end = container(end).width(FillPortion(3)).align_x(Right);
     let line = row![title]
         .extend(actions)

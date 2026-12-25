@@ -36,7 +36,9 @@ mod update;
 
 pub use chapters::chapters_in_output;
 use header::header;
-pub use header::{name_as_title, shown_title};
+pub use header::name_as_title;
+#[cfg(test)]
+pub use header::shown_title;
 pub use keys::{
     CursorRow, TableKey, add_for_cursor, details_for_cursor, move_cursor, only_moves_cursor,
     pressed_row, table_key,

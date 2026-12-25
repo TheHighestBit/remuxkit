@@ -6,7 +6,7 @@ use iced::widget::Id;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
-use super::fields::{Typed, language_field};
+use super::fields::language_field;
 use super::file_edits::FileEdit;
 use super::presses::{edit_files, extract_all, keep_all, process_all};
 use super::rows::{TableRow, table_rows};
@@ -166,7 +166,7 @@ impl<'a> Drawn<'a> {
             | Message::EditName(key)
             | Message::Flags(key)
             | Message::NameTyped(key, _)
-            | Message::NameDone(Typed::Name(key)) => {
+            | Message::NameDone(key) => {
                 return row(&|row| row.key == *key).map(Line::Row);
             }
             Message::Unfold(track, _) => return with_one_of(&[*track]).map(Line::Row),
@@ -254,7 +254,7 @@ fn heading_of(edit: &FileEdit) -> Option<Heading> {
         | FileEdit::Attach(_)
         | FileEdit::Detach(_)
         | FileEdit::ExtractAttachments(_) => Some(Heading::Attachments),
-        FileEdit::Title(_)
+        FileEdit::ClearTitle
         | FileEdit::TitleFromFileName
         | FileEdit::OwnTitle
         | FileEdit::Overwrite(_)

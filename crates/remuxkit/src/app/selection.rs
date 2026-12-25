@@ -93,7 +93,6 @@ impl App {
         let types = matches!(
             message,
             bulk::Message::NameTyped(..)
-                | bulk::Message::TitleTyped(_)
                 | bulk::Message::NameDone(_)
                 | bulk::Message::LanguageTyped(_)
         );
@@ -128,7 +127,7 @@ impl App {
         task
     }
 
-    /// Ends the typing of a name in a row, or of the title
+    /// Ends the typing of a name in a row
     /// (`bulk::State::end_name`). It is an edit of its own
     pub(super) fn end_name(&mut self, entered: bool) {
         let selected = self.bulk.files(&self.files);
@@ -157,10 +156,6 @@ impl App {
             }
             bulk::Message::NameTyped(row, name) => {
                 self.bulk.type_name(row, name);
-                Task::none()
-            }
-            bulk::Message::TitleTyped(title) => {
-                self.bulk.type_title(title);
                 Task::none()
             }
             bulk::Message::NameDone(_) => {

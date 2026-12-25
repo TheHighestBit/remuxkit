@@ -579,21 +579,33 @@ fn f2_names_the_tracks_of_the_row_and_enter_goes_back_to_it() {
 }
 
 #[test]
-fn the_title_of_every_file_is_typed_above_the_table() {
+fn the_titles_of_the_files_are_set_above_the_table() {
     let (mut window, ids) = that_differ();
-    let on_title = |window: &Window| window.app.focus.at == bulk::TITLE;
-    for _ in 0..5 {
-        if !on_title(&window) {
-            window.key(Key::Named(Named::Tab), Modifiers::SHIFT);
-        }
-    }
-    assert!(on_title(&window));
-    type_text(&mut window, "a cat");
-    window.press(Named::Enter);
-    assert_eq!(titles(&window.app, &ids), ["a cat", "a cat", "a cat", ""]);
-    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+    let clear = Id::new("bulk.titles.Clear titles");
+    let has = |window: &mut Window, stop: &Id| {
+        let stops = window.stops().stops;
+        stops.iter().any(|of| of.id == *stop)
+    };
+    assert!(!has(&mut window, &clear), "no file has a title");
 
-    // a heading has no field
+    let press = |window: &mut Window, button: &Id| {
+        for _ in 0..6 {
+            if window.app.focus.at != *button {
+                window.key(Key::Named(Named::Tab), Modifiers::SHIFT);
+            }
+        }
+        assert_eq!(window.app.focus.at, *button);
+        window.press(Named::Enter);
+    };
+    press(&mut window, &Id::new("bulk.titles.Use file names"));
+    assert_eq!(titles(&window.app, &ids), ["0", "1", "2", ""]);
+    press(&mut window, &clear);
+    assert_eq!(titles(&window.app, &ids), [""; 4]);
+}
+
+#[test]
+fn a_heading_has_no_field_to_type_in() {
+    let (mut window, _) = that_differ();
     window.press(Named::Home);
     window.press(Named::F2);
     letter(&mut window, "l");

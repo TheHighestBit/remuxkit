@@ -694,87 +694,53 @@ fn titled(second: &str, third: &str) -> (App, Vec<FileId>) {
     (app, ids)
 }
 
-fn type_title(app: &mut App, title: &str) {
-    send(app, bulk::Message::TitleTyped(title.to_owned()));
+/// The names of the video tracks of the outputs of `ids`
+fn video_names(app: &App, ids: &[FileId]) -> Vec<String> {
+    let name = |id: &FileId| {
+        let video = workbench::shown_track(TrackRef::input(0), session(app, *id));
+        video.and_then(|video| video.title).unwrap_or_default()
+    };
+
+    ids.iter().map(name).collect()
 }
 
-#[test]
-fn a_title_is_given_to_every_file_once_its_typing_ends() {
-    let (mut app, ids) = titled("One", "Two");
-    hold(&mut app, ids[2]);
-    type_title(&mut app, "Sh");
-    type_title(&mut app, "Show");
-    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
-    assert_eq!(will_change(&app), []);
-
-    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
-    assert_eq!(titles(&app, &ids), ["Show", "Show", "Two"]);
-    type_title(&mut app, "Show");
-    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
-    undo(&mut app);
-    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+/// Types `name` for the video of every file, and does not end the typing
+fn type_name(app: &mut App, first: FileId, name: &str) {
+    let row = row_of(app, first, TrackRef::input(0));
+    send(app, bulk::Message::NameTyped(row, name.to_owned()));
 }
 
 #[test]
 fn the_pointer_over_a_row_ends_no_typing() {
-    let (mut app, ids) = titled("One", "Two");
+    let (mut app, ids) = files(3);
     let row = row_of(&app, ids[0], TrackRef::input(0));
-    type_title(&mut app, "Show");
+    type_name(&mut app, ids[0], "Film");
     for over in [true, false] {
         send(&mut app, bulk::Message::Hover(row.clone(), over));
     }
     send(&mut app, bulk::Message::PointerLeftMap);
-    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
-    type_title(&mut app, "Shows");
-    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
-    assert_eq!(titles(&app, &ids), ["Shows"; 3]);
+    assert_eq!(video_names(&app, &ids), [""; 3]);
+    type_name(&mut app, ids[0], "Films");
+    send(&mut app, bulk::Message::NameDone(row));
+    assert_eq!(video_names(&app, &ids), ["Films"; 3]);
 }
 
 #[test]
-fn a_file_that_has_the_title_already_does_not_change() {
-    let (mut app, ids) = titled("Show", "Two");
-    type_title(&mut app, "Show");
-    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
-    assert_eq!(will_change(&app), [ids[0], ids[2]]);
-}
-
-#[test]
-fn a_title_that_was_typed_is_there_before_what_is_pressed_next() {
-    let (mut app, ids) = titled("One", "Two");
-    type_title(&mut app, "Show");
+fn a_name_that_was_typed_is_there_before_what_is_pressed_next() {
+    let (mut app, ids) = files(3);
+    type_name(&mut app, ids[0], "Film");
     edit(&mut app, FileEdit::Overwrite(true));
-    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+    assert_eq!(video_names(&app, &ids), ["Film"; 3]);
     // each is an edit of its own
     undo(&mut app);
-    assert_eq!(titles(&app, &ids), ["Show"; 3]);
+    assert_eq!(video_names(&app, &ids), ["Film"; 3]);
     undo(&mut app);
-    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+    assert_eq!(video_names(&app, &ids), [""; 3]);
 
-    type_title(&mut app, "Show");
-    send(&mut app, bulk::Message::Apply);
-    assert_eq!(app.queue, ids);
-    assert_eq!(titles(&app, &ids), ["Show"; 3]);
-
-    // another file is opened, or other files are selected
-    let (mut app, ids) = titled("One", "Two");
-    type_title(&mut app, "Show");
-    send(&mut app, bulk::Message::Open(ids[1]));
-    assert_eq!(titles(&app, &ids), ["Show"; 3]);
-    let (mut app, ids) = titled("One", "Two");
-    type_title(&mut app, "Show");
+    // other files are selected
+    type_name(&mut app, ids[0], "Film");
     add_to_selection(&mut app, ids[2]);
-    assert_eq!(titles(&app, &ids), ["Show"; 3]);
-}
-
-#[test]
-fn an_emptied_title_clears_titles_that_differ_only_by_enter() {
-    let (mut app, ids) = titled("One", "Two");
-    type_title(&mut app, "");
-    edit(&mut app, FileEdit::Overwrite(true));
-    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
-    type_title(&mut app, "");
-    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
-    assert_eq!(titles(&app, &ids), ["", "", ""]);
+    assert_eq!(video_names(&app, &ids), ["Film"; 3]);
 }
 
 #[test]
@@ -787,7 +753,7 @@ fn every_file_takes_its_own_name_as_its_title_or_none_or_its_own() {
     undo(&mut app);
     assert_eq!(titles(&app, &ids), ["", "One", "2"]);
 
-    edit(&mut app, FileEdit::Title(String::new()));
+    edit(&mut app, FileEdit::ClearTitle);
     assert_eq!(titles(&app, &ids), ["", "One", ""]);
     assert_eq!(will_change(&app), ids[2..]);
     edit(&mut app, FileEdit::OwnTitle);
@@ -1078,21 +1044,21 @@ fn the_attachments_of_every_file_are_extracted() {
 }
 
 #[test]
-fn a_title_typed_for_all_is_in_the_files_before_one_is_opened() {
+fn a_name_typed_for_all_is_in_the_files_before_one_is_opened() {
     let ways: [fn(FileId) -> Message; 3] = [Message::Select, Message::RailRow, |file| {
         Message::Bulk(bulk::Message::Open(file))
     }];
     for way in ways {
         let (mut app, ids) = files(2);
-        send(&mut app, bulk::Message::TitleTyped("Show".to_owned()));
+        type_name(&mut app, ids[0], "Film");
         let _ = app.update(way(ids[0]));
-        assert_eq!(titles(&app, &ids), ["Show", "Show"]);
+        assert_eq!(video_names(&app, &ids), ["Film", "Film"]);
 
-        // a title typed in the file since then stays
-        let typed = workbench::Message::Title("Pilot".to_owned());
+        // a name typed in the file since then stays
+        let typed = workbench::Message::Name(TrackRef::input(0), "Pilot".to_owned());
         let _ = app.update(Message::Workbench(typed));
         let _ = app.update(Message::BackToSelection);
         send(&mut app, bulk::Message::Apply);
-        assert_eq!(titles(&app, &ids), ["Pilot", "Show"]);
+        assert_eq!(video_names(&app, &ids), ["Pilot", "Film"]);
     }
 }

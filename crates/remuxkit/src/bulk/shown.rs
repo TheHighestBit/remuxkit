@@ -5,7 +5,7 @@ use remuxkit_core::spec::{TrackFlag, TrackRef};
 
 use super::Message;
 use super::edits::RowEdit;
-use super::fields::{Fields, Typed, language_field, name_field};
+use super::fields::{Fields, language_field, name_field};
 use super::keys::Heading;
 use super::rows::{Common, TableRow};
 use crate::files::FileId;
@@ -36,7 +36,7 @@ impl<'a> TableRow<'a> {
     pub fn shown(&self, drawn: Drawn<'_>, fields: &Fields) -> TrackRow<'a> {
         let first = self.members.first().map(|member| &member.shown);
         let name = self.name();
-        let typed = fields.typed(&Typed::Name(self.key.clone()));
+        let typed = fields.typed(&self.key);
         let own = match name {
             Some(Common::Same(name)) => name,
             Some(Common::Mixed) | None => None,
@@ -181,7 +181,7 @@ impl<'a> TableRow<'a> {
                 RowPress::Details => unfold.clone(),
                 RowPress::EditName => Some(Message::EditName(key.clone())),
                 RowPress::Name(name) => Some(Message::NameTyped(key.clone(), name)),
-                RowPress::NameDone => Some(Message::NameDone(Typed::Name(key.clone()))),
+                RowPress::NameDone => Some(Message::NameDone(key.clone())),
                 RowPress::Reset(_) => put_back.clone(),
                 RowPress::Language(entry) => {
                     Some(Message::Edit(key.clone(), RowEdit::Language(entry.tag)))
