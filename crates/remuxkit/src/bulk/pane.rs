@@ -349,6 +349,22 @@ impl State {
         true
     }
 
+    /// Has the sections of the open pane that nothing is set in be off again,
+    /// after what they were opened with was taken back
+    pub fn close_unset_sections(&mut self) {
+        if let Some(pane) = &mut self.pane {
+            (pane.dolby_vision, pane.hdr10plus) = (false, false);
+        }
+    }
+
+    /// Whether a section of the open pane was switched on by a press
+    #[cfg(test)]
+    pub fn has_open_section(&self) -> bool {
+        let pane = self.pane.as_ref();
+
+        pane.is_some_and(|pane| pane.dolby_vision || pane.hdr10plus)
+    }
+
     /// Closes the open pane once no track is left that it edits. The answer
     /// is whether it did
     pub fn close_empty_pane(&mut self, files: &Files) -> bool {

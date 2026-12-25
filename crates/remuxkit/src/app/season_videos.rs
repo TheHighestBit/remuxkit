@@ -915,6 +915,15 @@ fn a_peak_that_is_cleared_to_type_another_leaves_the_goal() {
 }
 
 #[test]
+fn undo_switches_a_section_off_that_the_press_switched_on() {
+    let (mut app, _) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
+    edit_videos(&mut app, VideoEdit::DolbyVision(true));
+    assert!(app.bulk.has_open_section());
+    send(&mut app, bulk::Message::Undo);
+    assert!(!app.bulk.has_open_section());
+}
+
+#[test]
 fn a_pick_of_the_gpu_that_is_in_use_keeps_the_quality_of_each_file() {
     let (mut app, ids) = season(&[vec![video(0)], vec![video(0)]]);
     let nvenc = EncodeOnPick {

@@ -125,10 +125,13 @@ impl App {
             self.end_name(false);
         }
         // the press left the field of a name that has to be asked about first
-        let is_edit_of_rows = matches!(
-            message,
-            bulk::Message::Edit(..) | bulk::Message::EditAll(..)
-        );
+        let is_edit_of_rows = match &message {
+            bulk::Message::Edit(..) | bulk::Message::EditAll(..) => true,
+            bulk::Message::Pane(message) => {
+                !matches!(message, workbench::Message::Processing(None))
+            }
+            _ => false,
+        };
         if is_edit_of_rows && self.bulk.name_waits() {
             return Task::none();
         }
@@ -196,6 +199,8 @@ impl App {
                 Task::none()
             }
             bulk::Message::ResetAll => {
+                self.bulk.give_up_waiting();
+                self.bulk.close_unset_sections();
                 self.bulk.forget_orders();
                 self.edit_selection(|context, edits| {
                     let mut state = workbench::State::default();
@@ -290,6 +295,7 @@ impl App {
                 self.leave_field()
             }
             bulk::Message::EditAll(kind, edit) => {
+                self.bulk.give_up_waiting();
                 let selected = self.bulk.files(&self.files);
                 let reach = bulk::class_reach(&self.files, &selected, kind);
                 bulk::make(&mut self.files, &selected, &reach, &edit);

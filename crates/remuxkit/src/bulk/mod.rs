@@ -410,6 +410,12 @@ impl State {
         Before::of(files, selected, sources, self.ordered.len())
     }
 
+    /// Gives up the edit that waits for whether the order holds, as another
+    /// edit takes its place
+    pub fn give_up_waiting(&mut self) {
+        self.waiting = None;
+    }
+
     /// Gives up the name that is being typed, or the edit that waits for
     /// whether the order holds. The answer is whether there was one
     pub fn give_up_unmade(&mut self) -> bool {
@@ -423,6 +429,7 @@ impl State {
         let selected = self.files(files);
         if let Some(answers) = self.undo.take_back(files, &selected) {
             self.ordered.truncate(answers);
+            self.close_unset_sections();
         }
     }
 

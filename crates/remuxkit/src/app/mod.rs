@@ -45,6 +45,8 @@ mod season_files;
 #[cfg(test)]
 mod season_keys;
 #[cfg(test)]
+mod season_order;
+#[cfg(test)]
 mod season_runs;
 #[cfg(test)]
 mod season_videos;
