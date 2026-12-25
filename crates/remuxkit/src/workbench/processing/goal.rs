@@ -320,7 +320,6 @@ mod tests {
                 context: session.context(),
                 edits: session.edits(),
                 line_trial: None,
-                crop_detection: None,
             }
         });
 

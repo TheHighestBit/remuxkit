@@ -166,8 +166,6 @@ pub struct FileEntry {
     /// The crop detections of the file's video tracks that have yet to give
     /// a crop, or that ended without one
     pub crop_detections: HashMap<TrackRef, CropDetection>,
-    /// The press of `Detect` that they are of, the last one if several are
-    pub detect_press: DetectPress,
     /// The trial of the parameters of the file's encodes that a line
     /// gives. `None` while no encode has a line to try, while the plan has
     /// an error, and while the file has a job
@@ -274,38 +272,19 @@ impl LineTrial {
     }
 }
 
-/// One press of `Detect`
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DetectPress {
-    number: u64,
-    /// Whether it was pressed for many files together
-    pub for_many: bool,
-}
-
-/// A crop detection of a video track, until the track gets what it found. A
+/// A crop detection of a video track, until one finds a crop. A found
 /// crop goes into the track's encode, and the detection is forgotten
 #[derive(Debug)]
 pub enum CropDetection {
-    /// It starts once those before it have ended
-    Waiting,
     Running,
-    /// It ended with this crop, or with no black bars. The track gets it
-    /// once every detection of the same press has ended
-    Found(Option<PictureCrop>),
     /// The picture has no black bars
     NoBars,
     Failed(Arc<Error>),
 }
 
 impl CropDetection {
-    /// Whether the track has yet to get what the detection finds
-    pub fn is_awaited(&self) -> bool {
-        self.is_reading() || matches!(self, CropDetection::Found(_))
-    }
-
-    /// Whether the detection itself has yet to end
-    pub fn is_reading(&self) -> bool {
-        matches!(self, CropDetection::Waiting | CropDetection::Running)
+    pub fn is_running(&self) -> bool {
+        matches!(self, CropDetection::Running)
     }
 
     /// Why the detection failed. The crop section names the track above it,
@@ -1349,13 +1328,7 @@ impl FileEntry {
 
     /// Whether a crop detection of one of the file's tracks has yet to end
     pub fn detecting_crop(&self) -> bool {
-        self.crop_detections.values().any(CropDetection::is_awaited)
-    }
-
-    /// Has the crop of `track` be detected, for `press`
-    pub fn detect_crop(&mut self, track: TrackRef, press: DetectPress) {
-        self.detect_press = press;
-        self.set_crop_detection(track, Some(CropDetection::Waiting));
+        self.crop_detections.values().any(CropDetection::is_running)
     }
 
     /// The crop that `track` is encoded with. The outer `None` is for a
@@ -1390,21 +1363,9 @@ pub struct Files {
     entries: Vec<FileEntry>,
     by_path: HashMap<PathBuf, FileId>,
     next_id: u64,
-    /// How often `Detect` was pressed
-    detect_presses: u64,
 }
 
 impl Files {
-    /// Another press of `Detect`
-    pub fn next_detect_press(&mut self, for_many: bool) -> DetectPress {
-        self.detect_presses += 1;
-
-        DetectPress {
-            number: self.detect_presses,
-            for_many,
-        }
-    }
-
     /// Open `path`, or find it if it is already open. `true` when the file
     /// needs probing: it is new, or its previous probe failed
     pub fn open(&mut self, path: PathBuf) -> (FileId, bool) {
@@ -1428,7 +1389,6 @@ impl Files {
             job: None,
             picks: Vec::new(),
             crop_detections: HashMap::new(),
-            detect_press: DetectPress::default(),
             line_trial: None,
             line_trial_turns: 0,
         });

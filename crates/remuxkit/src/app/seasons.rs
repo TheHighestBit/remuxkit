@@ -742,7 +742,7 @@ fn an_apply_that_queues_nothing_leaves_the_edits_to_take_back() {
             .get_mut(*id)
             .unwrap()
             .crop_detections
-            .insert(TrackRef::input(0), crate::files::CropDetection::Waiting);
+            .insert(TrackRef::input(0), crate::files::CropDetection::Running);
     }
     send(&mut app, bulk::Message::Apply);
     assert!(app.queue.is_empty());

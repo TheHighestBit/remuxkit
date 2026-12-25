@@ -364,18 +364,12 @@ impl App {
         let processing = self.in_processing();
         self.before_message(&message);
         let task = self.handle(message);
-        self.give_found_crops();
         self.bulk.settle_waiting(&self.files);
         self.bulk.settle_in_place(&mut self.files);
         self.sync_saved_set_names();
         self.sync_starting_line();
         self.bulk.follow_line(&self.files);
-        let task = Task::batch([
-            task,
-            self.sync_crop_detections(),
-            self.sync_line_trials(),
-            self.sync_parameter_editor(),
-        ]);
+        let task = Task::batch([task, self.sync_line_trials(), self.sync_parameter_editor()]);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {

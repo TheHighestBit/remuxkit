@@ -1518,12 +1518,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
                 has_page: true,
             });
             let crop = encode.as_ref().map_or_else(Vec::new, |encode| {
-                let picture = video_encode::Cropped {
-                    crop: encode.crop,
-                    detection,
-                    file: String::new(),
-                };
-                video_encode::crop_controls(track, &[picture], focus)
+                video_encode::crop_controls(track, encode.crop, detection, focus)
             });
             video_encode::view(track, &[(probed, encode)], device, crop, expert, focus)
         }

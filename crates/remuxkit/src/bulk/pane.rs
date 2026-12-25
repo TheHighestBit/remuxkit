@@ -239,10 +239,6 @@ impl State {
         };
         if pane.scope.kind == TrackKind::Video {
             match message {
-                workbench::Message::DetectCrop(_) => {
-                    let press = video::detect_crops(files, tracks);
-                    self.undo.note_detect(press);
-                }
                 workbench::Message::VideoEdit(_, VideoEdit::DolbyVision(on)) => {
                     pane.dolby_vision = on;
                     let goal = first_goal(&many(files, &tracks));
@@ -364,7 +360,6 @@ fn many<'a>(files: &'a Files, tracks: &[(FileId, TrackRef)]) -> Vec<ManyTrack<'a
             context: session.context(),
             edits: session.edits(),
             line_trial: file.line_trial.as_ref(),
-            crop_detection: file.crop_detections.get(track),
         })
     });
 

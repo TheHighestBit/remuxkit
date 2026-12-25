@@ -10,7 +10,6 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::EncodeDevice;
 
-use super::many::said_of;
 use super::{
     EncodeOnPick, MIXED, Side, VideoEdit, alike, fact, number, number_input, offered_to_all,
 };
@@ -763,40 +762,42 @@ fn shared<T: PartialEq>(
     alike(encodes.iter().map(|(_, encode)| of(encode)))
 }
 
-/// The picture of a track that is encoded, as its crop is shown
-pub(super) struct Cropped<'a> {
-    pub crop: Option<PictureCrop>,
-    pub detection: Option<&'a CropDetection>,
-    /// The name of its file
-    pub file: String,
-}
+const CROP_HINT: Option<&str> = Some("Cuts pixels off each side, even numbers only");
 
-/// The crop's fields and the button that detects it, as lines of the body.
-/// What is typed is cut off every picture, and a detection gives each its
-/// own crop
+/// The fields of the crop of one track and the button that detects it, as
+/// lines of the body
 pub(super) fn crop_controls<'a>(
     track: TrackRef,
-    pictures: &[Cropped<'_>],
+    crop: Option<PictureCrop>,
+    detection: Option<&CropDetection>,
     focus: &Focus,
 ) -> Vec<Element<'a, Message>> {
-    let hint = Some("Cuts pixels off each side, even numbers only");
-    let detection = super::labelled("Crop", hint, crop_detection(focus, track, pictures));
-    let failures = (pictures.iter())
-        .filter_map(|of| Some((of.detection?.failure()?, of.file.as_str())))
-        .collect();
-    let failures = (said_of(failures, pictures.len()).into_iter())
-        .map(|reason| widgets::strip(reason, Tone::Danger));
+    let detect = super::labelled("Crop", CROP_HINT, crop_detection(focus, track, detection));
+    let failure = detection.and_then(CropDetection::failure);
+    let failure = failure.map(|reason| widgets::strip(reason, Tone::Danger));
 
-    [detection, crop_fields(track, pictures, focus)]
+    [detect, crop_fields(track, &[crop], focus)]
         .into_iter()
-        .chain(failures)
+        .chain(failure)
         .collect()
 }
 
-/// The four fields of the crop of `pictures`
+/// The fields of the crop that is cut off every picture of many files,
+/// which have `crops`
+pub(super) fn crop_of_many<'a>(
+    track: TrackRef,
+    crops: &[Option<PictureCrop>],
+    focus: &Focus,
+) -> Vec<Element<'a, Message>> {
+    let label = super::labelled("Crop", CROP_HINT, iced::widget::space());
+
+    vec![label, crop_fields(track, crops, focus)]
+}
+
+/// The four fields of `crops`, the crop of each picture
 fn crop_fields<'a>(
     track: TrackRef,
-    pictures: &[Cropped<'_>],
+    crops: &[Option<PictureCrop>],
     focus: &Focus,
 ) -> Element<'a, Message> {
     let fields = [
@@ -806,50 +807,33 @@ fn crop_fields<'a>(
         (Side::Bottom, BOTTOM, "B", "Bottom"),
     ];
     let fields = fields.into_iter().map(|(side, id, label, hint)| {
-        let offset = |of: &Cropped<'_>| {
-            let offsets = of.crop.map_or([0; 4], PictureCrop::offsets);
+        let offset = |crop: &Option<PictureCrop>| {
+            let offsets = crop.map_or([0; 4], PictureCrop::offsets);
             offsets[side as usize]
         };
         let on = move |pixels| Message::VideoEdit(track, VideoEdit::CropSide(side, pixels));
 
-        number(
-            focus,
-            id,
-            label,
-            hint,
-            alike(pictures.iter().map(offset)),
-            on,
-        )
+        number(focus, id, label, hint, alike(crops.iter().map(offset)), on)
     });
 
     row(fields).spacing(8).into()
 }
 
-/// The button that detects the crops, and how the detections stand
+/// The button that detects the crop, and how the detection stands
 fn crop_detection<'a>(
     focus: &Focus,
     track: TrackRef,
-    pictures: &[Cropped<'_>],
+    detection: Option<&CropDetection>,
 ) -> Element<'a, Message> {
-    let detections = || pictures.iter().filter_map(|picture| picture.detection);
-    let awaited = detections().filter(|of| of.is_awaited()).count();
-    let without_bars = detections().filter(|of| matches!(of, CropDetection::NoBars));
-    let without_bars = without_bars.count();
+    let running = detection.is_some_and(CropDetection::is_running);
     let detect = widgets::small_button("Detect")
-        .on_press_maybe((awaited == 0).then_some(Message::DetectCrop(track)))
+        .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
         .style(theme::button::secondary);
     let detect = widgets::hinted(detect, "Finds the black bars");
-    let detect = focus.control_if(awaited == 0, FocusArea::Right, DETECT, detect);
-    let left = detections().filter(|of| of.is_reading()).count();
-    let spinner = (awaited > 0).then(|| widgets::spinner(10.0, true));
-    let state = match (awaited, without_bars) {
-        (0, 0) => None,
-        (0, none) if none == pictures.len() => Some("none".to_owned()),
-        (0, none) => Some(format!("none in {none}")),
-        _ if pictures.len() == 1 || left == 0 => None,
-        _ => Some(format!("{left} left")),
-    };
-    let line = row![detect].extend(spinner).extend(state.map(fact));
+    let detect = focus.control_if(!running, FocusArea::Right, DETECT, detect);
+    let spinner = running.then(|| widgets::spinner(10.0, true));
+    let none = matches!(detection, Some(CropDetection::NoBars)).then(|| fact("none".to_owned()));
+    let line = row![detect].extend(spinner).extend(none);
 
     line.spacing(6).align_y(Center).into()
 }

@@ -4,7 +4,7 @@ use remuxkit_core::spec::{PictureCrop, TrackRef};
 
 use super::Message;
 use super::edits::settle;
-use crate::files::{DetectPress, FileEntry, FileId, Files, Probe, Session, Snapshot};
+use crate::files::{FileEntry, FileId, Files, Probe, Session, Snapshot};
 use crate::workbench::{self, Luminance, Side, SyncField, VideoEdit};
 
 /// How many edits can be taken back
@@ -14,9 +14,6 @@ const KEPT: usize = 20;
 #[derive(Debug, Default)]
 pub struct Undo {
     edits: Vec<Edit>,
-    /// The press of `Detect` that came after the last edit. While its
-    /// detections go on, it is what is taken back first
-    detects: Option<DetectPress>,
 }
 
 /// One edit of many files
@@ -28,8 +25,6 @@ struct Edit {
     after: Vec<u64>,
     /// The field that it was typed in
     typed: Option<TypedIn>,
-    /// The press of `Detect` between the edit before it and this one
-    detects: Option<DetectPress>,
 }
 
 /// A field of a pane that edits the files with each key
@@ -80,7 +75,6 @@ impl Edit {
             files: Vec::new(),
             after: Vec::new(),
             typed: None,
-            detects: None,
         };
         for (file, before) in before.0 {
             let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
@@ -131,7 +125,7 @@ fn restore(file: &mut FileEntry, before: Snapshot) {
 
     for (track, crop) in crops {
         let now = file.crop_of(track);
-        let awaited = file.crop_detections[&track].is_awaited();
+        let awaited = file.crop_detections[&track].is_running();
         if now.is_none() || (!awaited && now != crop) {
             file.set_crop_detection(track, None);
         }
@@ -169,8 +163,7 @@ impl Undo {
         };
         let last = self.edits.last_mut();
         let is_typed_on = |last: &&mut Edit| last.is_typed_on(&edit, field);
-        let last = last.filter(|_| self.detects.is_none()).filter(is_typed_on);
-        let Some(last) = last else {
+        let Some(last) = last.filter(is_typed_on) else {
             self.push(Edit {
                 typed: Some(field),
                 ..edit
@@ -189,14 +182,8 @@ impl Undo {
         }
     }
 
-    /// Notes that `Detect` was pressed
-    pub fn note_detect(&mut self, press: DetectPress) {
-        self.detects = Some(press);
-    }
-
     fn push(&mut self, edit: Edit) {
-        let detects = self.detects.take();
-        self.edits.push(Edit { detects, ..edit });
+        self.edits.push(edit);
         let over = self.edits.len().saturating_sub(KEPT);
         self.edits.drain(..over);
     }
@@ -206,11 +193,6 @@ impl Undo {
     /// that edit would go with it, nor while one is not selected, where no
     /// one would see it. Files that left the rail do not count
     pub fn is_ready(&self, files: &Files, selected: &[FileId]) -> bool {
-        let detecting = self.detecting(files);
-        if !detecting.is_empty() {
-            return detecting.iter().all(|file| selected.contains(file));
-        }
-
         self.last_there(files).is_some_and(|at| {
             let edit = &self.edits[at];
             let noted = edit.files.iter().zip(&edit.after);
@@ -221,16 +203,6 @@ impl Undo {
                 selected.contains(file) && now == Some(*after)
             })
         })
-    }
-
-    /// The files whose crops are still awaited of a press of `Detect` that
-    /// came after the last edit
-    fn detecting(&self, files: &Files) -> Vec<FileId> {
-        let of_press = files
-            .iter()
-            .filter(|file| Some(file.detect_press) == self.detects && file.detecting_crop());
-
-        of_press.map(|file| file.id).collect()
     }
 
     /// The place of the last edit that has a file on the rail. Of one whose
@@ -245,20 +217,9 @@ impl Undo {
         self.edits.iter().rposition(is_there)
     }
 
-    /// Takes the last edit back, or stops the detections that were asked for
-    /// since
+    /// Takes the last edit back
     pub fn take_back(&mut self, files: &mut Files, selected: &[FileId]) {
         if !self.is_ready(files, selected) {
-            return;
-        }
-        let detecting = self.detecting(files);
-        if !detecting.is_empty() {
-            for file in detecting {
-                if let Some(file) = files.get_mut(file) {
-                    let detections = &mut file.crop_detections;
-                    detections.retain(|_, detection| !detection.is_awaited());
-                }
-            }
             return;
         }
 
@@ -267,7 +228,6 @@ impl Undo {
         let Some(edit) = self.edits.pop() else {
             return;
         };
-        self.detects = edit.detects;
         for (file, before) in edit.files {
             if let Some(file) = files.get_mut(file) {
                 restore(file, before);
@@ -288,7 +248,6 @@ impl Undo {
     /// Forgets the edits, since their jobs were queued
     pub fn clear(&mut self) {
         self.edits.clear();
-        self.detects = None;
     }
 }
 

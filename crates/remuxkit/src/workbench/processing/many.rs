@@ -19,7 +19,7 @@ use super::{
     hdr10plus_measurable, hdr10plus_present, panel, picked_device, section, sections_panel,
     shown_rpus, switchless_header, sync, video_encode,
 };
-use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
+use crate::files::{Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element, Section};
 use crate::widgets;
@@ -35,7 +35,6 @@ pub struct ManyTrack<'a> {
     pub edits: &'a Edits,
     /// The trial of the file's lines of parameters
     pub line_trial: Option<&'a LineTrial>,
-    pub crop_detection: Option<&'a CropDetection>,
 }
 
 impl<'a> ManyTrack<'a> {
@@ -487,16 +486,10 @@ fn video_encode_section<'a>(
         // it shows one line
         has_page: !field.differs(),
     });
-    let pictures = tracks.iter().zip(&encoded).map(|(of, (_, encode))| {
-        Some(video_encode::Cropped {
-            crop: encode.as_ref()?.crop,
-            detection: of.crop_detection,
-            file: of.file.clone(),
-        })
-    });
-    let pictures: Option<Vec<_>> = pictures.collect();
-    let crop = pictures.map_or_else(Vec::new, |pictures| {
-        video_encode::crop_controls(first, &pictures, focus)
+    let crops = encodes.iter().map(|encode| Some(encode.as_ref()?.crop));
+    let crops: Option<Vec<_>> = crops.collect();
+    let crop = crops.map_or_else(Vec::new, |crops| {
+        video_encode::crop_of_many(first, &crops, focus)
     });
 
     Some(video_encode::view(
@@ -536,7 +529,7 @@ pub(crate) fn standing_of_all(field: &LineField, tracks: &[ManyTrack<'_>]) -> Li
 
 /// Each line of `said` once, with the file it is said of, or how many they
 /// are. A line of each of `all` tracks stands alone
-pub(super) fn said_of(said: Vec<(String, &str)>, all: usize) -> Vec<String> {
+fn said_of(said: Vec<(String, &str)>, all: usize) -> Vec<String> {
     let mut lines: Vec<(String, Vec<&str>)> = Vec::new();
     for (line, file) in said {
         match lines.iter_mut().find(|(of, _)| *of == line) {

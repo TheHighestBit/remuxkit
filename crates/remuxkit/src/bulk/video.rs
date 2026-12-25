@@ -5,7 +5,7 @@ use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::spec::{ExtractRef, TrackRef};
 
-use crate::files::{DetectPress, Edits, FileEntry, FileId, Files, Probe, Session};
+use crate::files::{Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::goal::{self, Asked};
 use crate::workbench::{
     self, EncodeStart, LineField, VideoEdit, edit_rpus, edit_video, extract_metadata_of,
@@ -97,18 +97,6 @@ pub fn switch_dolby_vision_off(
             edit_video(start, edits, context, track, VideoEdit::DolbyVision(false));
         }
     });
-}
-
-/// Has the crop be detected in each of `tracks`
-pub fn detect_crops(files: &mut Files, tracks: Vec<(FileId, TrackRef)>) -> DetectPress {
-    let press = files.next_detect_press(true);
-    for (file, track) in encodable(files, tracks) {
-        if let Some(file) = files.get_mut(file) {
-            file.detect_crop(track, press);
-        }
-    }
-
-    press
 }
 
 /// Does what a control of the pane says to `tracks`, which are video tracks.

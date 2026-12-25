@@ -347,17 +347,7 @@ impl App {
 
                 self.keep_decode_on(decode_on)
             }
-            Message::Workbench(workbench::Message::DetectCrop(track)) => {
-                let Some(id) = self.shown.file() else {
-                    return Task::none();
-                };
-                let press = self.files.next_detect_press(false);
-                if let Some(file) = self.files.get_mut(id).filter(|file| !file.held_by_job()) {
-                    file.detect_crop(track, press);
-                }
-
-                Task::none()
-            }
+            Message::Workbench(workbench::Message::DetectCrop(track)) => self.detect_crop(track),
             Message::CropDetected(id, track, path, found) => {
                 self.crop_detected(id, track, &path, found);
                 Task::none()
