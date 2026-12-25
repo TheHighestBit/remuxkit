@@ -3055,6 +3055,7 @@ dependencies = [
  "iced_selection",
  "iced_tiny_skia",
  "image",
+ "objc2 0.6.5",
  "remuxkit-core",
  "remuxkit-ffmpeg",
  "rfd",

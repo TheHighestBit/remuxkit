@@ -9,6 +9,8 @@ mod focus;
 mod jobs;
 mod keybinds;
 mod licences;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod parameter_editor;
 mod saved_sets;
 mod theme;

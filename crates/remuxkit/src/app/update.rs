@@ -187,7 +187,7 @@ impl App {
             Message::WindowOpened(id, width) => {
                 self.width = width;
                 self.clamp_panes();
-                file_drags(id)
+                Task::batch([file_drags(id), quit_requests(id)])
             }
             Message::WindowResized(width) => {
                 self.width = width;
@@ -748,8 +748,7 @@ impl App {
                 window::latest().and_then(|id| window::request_user_attention(id, None))
             }
             Message::CloseRequested => {
-                let busy = self.files.iter().any(FileEntry::held_by_job);
-                if busy {
+                if self.is_busy() {
                     return self.dialog(confirm_quit, Message::QuitConfirmed);
                 }
 
@@ -989,6 +988,11 @@ impl App {
         if let Some(file) = self.files.get_mut(id) {
             cancel(file);
         }
+    }
+
+    /// Whether a job runs or waits, which quitting would stop
+    pub(super) fn is_busy(&self) -> bool {
+        self.files.iter().any(FileEntry::held_by_job)
     }
 
     /// Start the queue's head once the single job slot is free; with the
@@ -1242,9 +1246,6 @@ async fn read_hdr_file(
     .unwrap_or_else(|e| Err(probe::HdrMetadataFileError::Invalid(e.to_string())))
 }
 
-/// Walk `dirs` on a blocking thread, streaming each directory's videos as
-/// they are found. Dropping the stream (e.g. the app exiting) ends the
-/// walk at the next directory
 /// The drags of files at the window `id`, from this crate's own drop
 /// target. It also reads a dropped path of more than 260 characters, which
 /// winit's target on Windows does not
@@ -1270,6 +1271,30 @@ fn file_drags(_: window::Id) -> Task<Message> {
     Task::none()
 }
 
+/// The requests to end the process that come while a job runs or waits. The
+/// window `id` is brought up for the question, which stands on it
+#[cfg(target_os = "macos")]
+fn quit_requests(id: window::Id) -> Task<Message> {
+    let (asked, received) = iced::futures::channel::mpsc::unbounded();
+    let asks = window::run(id, move |_| crate::macos_quit::ask_first(asked));
+    let requests = Task::stream(received).then(move |()| {
+        window::minimize(id, false)
+            .chain(window::gain_focus(id))
+            .chain(Task::done(Message::CloseRequested))
+    });
+
+    Task::batch([asks.discard(), requests])
+}
+
+/// Elsewhere the window is closed, which is asked about
+#[cfg(not(target_os = "macos"))]
+fn quit_requests(_: window::Id) -> Task<Message> {
+    Task::none()
+}
+
+/// Walk `dirs` on a blocking thread, streaming each directory's videos as
+/// they are found. Dropping the stream (e.g. the app exiting) ends the
+/// walk at the next directory
 fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {

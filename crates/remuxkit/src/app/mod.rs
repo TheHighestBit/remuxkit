@@ -391,6 +391,8 @@ impl App {
         let task = self.after_processing_changed(processing, task);
         self.workbench
             .ring_cursor(self.focus.on_table() && self.focus.seen == Seen::Shown);
+        #[cfg(target_os = "macos")]
+        crate::macos_quit::set_busy(self.is_busy());
 
         task
     }
