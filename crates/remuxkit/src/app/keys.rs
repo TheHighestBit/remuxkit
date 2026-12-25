@@ -521,12 +521,18 @@ impl App {
     /// the focus
     pub(super) fn on_press(&mut self) -> Task<Message> {
         self.focus.seen = Seen::Hidden;
+        self.entered = false;
         operate(pressed()).map(Message::Placed)
     }
 
     /// The press landed on `drawn`. On a control, keys act there at once.
-    /// On a region, they act at once only where the press moved its cursor
+    /// On a region, they act at once only where the press moved its cursor. A
+    /// short press can be over and have opened a field before this is known,
+    /// and then the field keeps the keys
     pub(super) fn on_placed(&mut self, drawn: Option<DrawnStop>) -> Task<Message> {
+        if self.entered {
+            return Task::none();
+        }
         if !(drawn.as_ref()).is_some_and(|drawn| self.bulk.types_in(&drawn.id)) {
             self.end_name(false);
         }

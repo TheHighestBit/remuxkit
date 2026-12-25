@@ -96,6 +96,26 @@ fn tab_goes_to_the_files_of_the_row_under_the_cursor_alone() {
 }
 
 #[test]
+fn a_name_stays_open_when_its_press_is_over_before_it_is_placed() {
+    let (mut window, ids) = episodes();
+    let on = window.stops().stops[0].clone();
+    let row = row_of(&window.app, ids[0], TrackRef::input(2));
+    let field = bulk::name_field(&row);
+    for late in [Some(on), None] {
+        let _ = window.app.on_press();
+        send(&mut window.app, bulk::Message::EditName(row.clone()));
+        let _ = window.app.on_placed(late.clone());
+        assert!(window.app.bulk.types_in(&field));
+        assert_eq!(window.app.focus.at, field);
+
+        // the next press ends it
+        let _ = window.app.on_press();
+        let _ = window.app.on_placed(late);
+        assert!(!window.app.bulk.types_in(&field));
+    }
+}
+
+#[test]
 fn the_keys_carry_on_from_a_row_that_was_pressed() {
     let (mut window, ids) = episodes();
     window.press(Named::End);

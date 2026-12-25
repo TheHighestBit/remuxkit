@@ -45,6 +45,7 @@ impl App {
 
     /// Gives the typing to `field` of the line under the cursor
     pub(super) fn enter_field(&mut self, field: Id) -> Task<Message> {
+        self.entered = true;
         // the next key finds its place among the stops
         self.focus = Focus {
             at: field.clone(),

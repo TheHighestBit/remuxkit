@@ -123,6 +123,9 @@ pub struct App {
     page: Option<Page>,
     covers: Covers,
     focus: Focus,
+    /// A field was entered since the pointer went down, so where that press
+    /// landed no longer matters
+    entered: bool,
     /// The saved sets as the store last gave them
     saved_sets: SavedSets,
     /// Why the store's saved sets could not be read or changed, the last
@@ -355,6 +358,7 @@ impl App {
             page: None,
             covers: Covers::default(),
             focus: Focus::default(),
+            entered: false,
             saved_sets: SavedSets::default(),
             saved_sets_problem: None,
         }
