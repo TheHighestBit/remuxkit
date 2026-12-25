@@ -519,8 +519,59 @@ fn what_stands(files: &Files, selected: &[FileId]) -> Vec<(FileId, Vec<(Question
         }
         found.push((*file, stand));
     }
+    hold_with_most(&mut found, &read, &asked, &unclear);
 
     found
+}
+
+/// Has a question stand in the files where nothing would be lost, once it
+/// stands in at least half of those that wait for the same exclusion. These
+/// may well keep the track, and the file would then be the one that lost it
+/// unasked. Where few of them ask, the exclusion holds for the others.
+/// `found` is of `read`, and has the files that have a question
+fn hold_with_most(
+    found: &mut [(FileId, Vec<(Question, bool)>)],
+    read: &[(FileId, &Session)],
+    asked: &Placed,
+    unclear: &Placed,
+) {
+    let same = |a: &Question, b: &Question| a.about == b.about && a.edit == b.edit;
+    let mut waiting: Vec<Question> = Vec::new();
+    for (question, _) in found.iter().flat_map(|(_, stand)| stand) {
+        if question.why != Why::Alike && !waiting.iter().any(|of| same(of, question)) {
+            waiting.push(question.clone());
+        }
+    }
+
+    for question in waiting {
+        let of_it = |(of, _): &&mut (Question, bool)| of.why != Why::Alike && same(of, &question);
+        let mut stands: Vec<(usize, &mut (Question, bool))> = Vec::new();
+        for (file, stand) in found.iter_mut() {
+            let Some(place) = read.iter().position(|(of, _)| of == file) else {
+                continue;
+            };
+            stands.extend(stand.iter_mut().filter(of_it).map(|of| (place, of)));
+        }
+        let (refused, made): (Vec<_>, Vec<_>) = stands.into_iter().partition(|(_, of)| of.1);
+        if made.is_empty() || refused.len() < made.len() {
+            continue;
+        }
+
+        // what is lost if the files that ask say no
+        let is_kept = |(place, track): &(usize, TrackRef)| {
+            let mut refused = refused.iter();
+            refused.any(|(at, (of, _))| at == place && of.tracks.contains(track))
+        };
+        let gone: Placed = asked.iter().filter(|of| !is_kept(of)).copied().collect();
+        let mut losing = Losing::of(&bulk_files(read), &gone, unclear);
+        for (place, (question, stands)) in made {
+            let loses = losing.lost_by(place, &question.tracks, &[]);
+            if !loses.is_empty() {
+                question.why = Why::Loses(loses);
+                *stands = true;
+            }
+        }
+    }
 }
 
 /// What files lose while some of them do not yet know which of their tracks
@@ -729,6 +780,41 @@ mod tests {
         let one = vec![video(0), sound(1, "ac3", "en"), subtitle(2)];
         let two = vec![video(0), sound(1, "ac3", "en"), subtitle(2), subtitle(3)];
         rail(&[one.clone(), one.clone(), one, two])
+    }
+
+    /// Files whose two English sounds are both excluded, one row after the
+    /// other. `more` has German sound too, and `only` nothing else
+    fn without_english(only: usize, more: usize) -> Files {
+        let english = [video(0), sound(1, "ac3", "en"), sound(2, "truehd", "en")];
+        let mut tracks = vec![english.to_vec(); only];
+        tracks.extend(vec![
+            [&english[..], &[sound(3, "ac3", "de")]].concat();
+            more
+        ]);
+        let mut files = rail(&tracks);
+        press(&mut files, (0, 1), &EXCLUDE);
+        press(&mut files, (0, 2), &EXCLUDE);
+
+        files
+    }
+
+    #[test]
+    fn a_file_is_asked_with_most_of_the_others_before_it_loses_what_they_may_keep() {
+        let mut files = without_english(2, 1);
+        assert_eq!(questions(&files), [1; 3]);
+        let selected = ids(&files);
+        let Probe::Ready(session) = &files.iter().next().unwrap().probe else {
+            unreachable!()
+        };
+        let about = session.edits().questions[0].about.clone();
+        answer(&mut files, &selected, &selected, (&about, &EXCLUDE), false);
+        assert_eq!(kept(&files), [vec![0, 2], vec![0, 2], vec![0, 2, 3]]);
+        assert_eq!(questions(&files), [0; 3]);
+
+        // one odd file does not have the whole season ask
+        let files = without_english(1, 3);
+        assert_eq!(questions(&files), [1, 0, 0, 0]);
+        assert_eq!(kept(&files)[1..], vec![vec![0, 3]; 3]);
     }
 
     #[test]
