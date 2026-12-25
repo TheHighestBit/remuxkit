@@ -99,24 +99,35 @@ impl TableRow<'_> {
     }
 }
 
-/// The tracks of `rows` that an edit of every track of `kind` reaches
-fn of_kind<'a>(rows: &'a [TableRow<'_>], kind: TrackKind) -> impl Iterator<Item = &'a Member<'a>> {
+/// The tracks of `rows` that an edit of every track of `kind` reaches, those
+/// that a row cannot tell apart too. A copy is among them where it is
+/// `extracted`, since it goes with its source otherwise
+fn of_kind<'a>(
+    rows: &'a [TableRow<'_>],
+    kind: TrackKind,
+    extracted: bool,
+) -> impl Iterator<Item = &'a Member<'a>> {
     let rows = rows.iter().filter(move |row| row.kind() == kind);
-    let members = rows.flat_map(TableRow::seen);
+    let members = rows.flat_map(TableRow::every);
 
-    members.filter(|member| !member.track.is_derived() && !member.ignored)
+    members.filter(move |member| {
+        let copy = member.track.is_derived();
+        let reached = !copy || extracted || member.extracted == Some(true);
+
+        reached && !member.ignored
+    })
 }
 
 /// Keeps every track of `kind`, or excludes them all
 pub fn keep_all(rows: &[TableRow<'_>], kind: TrackKind, keep: bool) -> Option<Message> {
-    let changes = of_kind(rows, kind).any(|member| member.shown.kept != keep);
+    let changes = of_kind(rows, kind, false).any(|member| member.shown.kept != keep);
 
     changes.then_some(Message::EditAll(kind, RowEdit::Keep(keep)))
 }
 
 /// Extracts every track of `kind`, or none
 pub fn extract_all(rows: &[TableRow<'_>], kind: TrackKind, extract: bool) -> Option<Message> {
-    let changes = of_kind(rows, kind).any(|member| member.extracted == Some(!extract));
+    let changes = of_kind(rows, kind, true).any(|member| member.extracted == Some(!extract));
 
     changes.then_some(Message::EditAll(kind, RowEdit::Extract(extract)))
 }
@@ -150,7 +161,7 @@ mod tests {
     use crate::bulk::rows::table_rows;
     use crate::bulk::table::sessions;
     use crate::bulk::testing::rail;
-    use crate::files::FileEntry;
+    use crate::files::{FileEntry, Files};
 
     /// Subtitles that can be extracted
     fn srt(id: u32) -> Track {
@@ -223,7 +234,7 @@ mod tests {
             ),
             (RowEdit::Keep(false), RowEdit::Keep(true)),
         ] {
-            let reach = crate::bulk::class_reach(&files, &selected, kind);
+            let reach = crate::bulk::class_reach(&files, &selected, kind, &edit);
             crate::bulk::make(&mut files, &selected, &reach, &edit);
             let read: Vec<&FileEntry> = files.iter().collect();
             let read: Vec<_> = sessions(&read).collect();
@@ -246,5 +257,29 @@ mod tests {
                 assert!(extract_all(&rows, kind, false).is_some());
             }
         }
+    }
+
+    #[test]
+    fn an_edit_of_every_track_is_offered_for_files_that_a_row_is_unclear_in() {
+        let of = |files: &Files, keep| {
+            let read: Vec<&FileEntry> = files.iter().collect();
+            let read: Vec<_> = sessions(&read).collect();
+            let rows = table_rows(&read, None).0;
+            keep_all(&rows, TrackKind::Subtitle, keep).is_some()
+        };
+        let one = || vec![video(0), srt(1)];
+        let two = || vec![video(0), srt(1), srt(2)];
+        // no file is clear
+        let files = rail(&[one(), two()]);
+        assert!(of(&files, false));
+        assert!(!of(&files, true));
+
+        // the clear ones are excluded, and the last one was left alone
+        let mut files = rail(&[one(), one(), one(), two()]);
+        for id in files.iter().map(|file| file.id).take(3).collect::<Vec<_>>() {
+            let session = files.get_mut(id).and_then(FileEntry::editable).unwrap();
+            session.edit(|_, edits| edits.parked.extend(edits.spec.tracks.pop()));
+        }
+        assert!(of(&files, false));
     }
 }

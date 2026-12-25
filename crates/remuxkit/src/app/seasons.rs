@@ -576,6 +576,32 @@ fn copies_are_removed_with_the_same_care_as_other_edits() {
 }
 
 #[test]
+fn an_edit_of_every_track_reaches_the_copies_that_are_extracted() {
+    let one = || {
+        let mut track = sound(1, "truehd", "en");
+        if let Track::Audio(audio) = &mut track {
+            audio.common.codec_id = Some("A_TRUEHD".to_owned());
+        }
+        vec![video(0), track]
+    };
+    let (mut app, ids) = season(&[one(), one()]);
+    add_copies(&mut app, &ids, 1);
+    let of = |app: &App| {
+        let spec = &session(app, ids[0]).edits().spec;
+        (spec.tracks.len(), spec.extracts.len())
+    };
+    let all = |edit| bulk::Message::EditAll(TrackKind::Audio, edit);
+    send(&mut app, all(RowEdit::Extract(true)));
+    assert_eq!(of(&app), (3, 2));
+
+    // as in one file, both leave the output and are written beside it
+    send(&mut app, all(EXCLUDE));
+    assert_eq!(of(&app), (1, 2));
+    send(&mut app, all(RowEdit::Extract(false)));
+    assert_eq!(of(&app).1, 0);
+}
+
+#[test]
 fn a_row_that_is_put_back_leaves_the_defaults_of_the_other_rows() {
     let of = |id, codec, default| {
         let mut track = sound(id, codec, "en");

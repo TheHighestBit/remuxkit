@@ -73,12 +73,23 @@ fn sync_of(spec: &RemuxSpec, track: TrackRef) -> Option<TrackSync> {
     spec.transform(track).and_then(Intents::sync)
 }
 
+/// Whether `track` is written to a file of its own
+fn is_extracted(spec: &RemuxSpec, track: TrackRef) -> bool {
+    let mut extracts = spec.extracts.iter();
+
+    extracts.any(|extract| extract.subject() == ExtractRef::Track(track))
+}
+
 impl RowEdit {
     fn make(&self, edits: &mut Edits, context: &PlanContext, track: TrackRef) {
+        let is_extracted = is_extracted(&edits.spec, track);
         let mut tracks = Tracks::of(edits, context);
         match self {
-            // a copy that is left out of the output is of no use
-            RowEdit::Keep(false) if track.is_derived() => workbench::remove_track(edits, track),
+            // a copy that is left out of the output is of no use, unless it
+            // is written to a file of its own
+            RowEdit::Keep(false) if track.is_derived() && !is_extracted => {
+                workbench::remove_track(edits, track);
+            }
             RowEdit::Remove => workbench::remove_track(edits, track),
             RowEdit::Keep(keep) => tracks.keep(track, *keep),
             RowEdit::Flag(flag, set) => tracks.set_flag(track, *flag, *set),
@@ -115,10 +126,7 @@ impl RowEdit {
                 let copies = copies.filter(|of| of.is_derived() && of.base() == track);
                 RowEdit::Copy(copies.flat_map(|copy| edits_of(encode(*copy))).collect())
             }
-            RowEdit::Extract(_) => {
-                let subject = ExtractRef::Track(track);
-                RowEdit::Extract(tracks.spec.extracts.iter().any(|e| e.subject() == subject))
-            }
+            RowEdit::Extract(_) => RowEdit::Extract(is_extracted(tracks.spec, track)),
             RowEdit::Sync(_) => RowEdit::Sync(SyncEdit::of(sync_of(tracks.spec, track))),
         })
     }
@@ -281,17 +289,20 @@ pub fn names_differ(files: &Files, selected: &[FileId], key: &RowKey) -> bool {
     Common::of(names) == Some(Common::Mixed)
 }
 
-/// Every track of `kind` in `selected` that is not ignored. No file is
-/// unclear, since the edit is of all its tracks. A derived track goes with
-/// the track it is made from
-pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach {
+/// Every track of `kind` in `selected` that is not ignored, for `edit`. No
+/// file is unclear, since the edit is of all its tracks. A derived track goes
+/// with the track it is made from, unless it is extracted: it is then of use
+/// without that one
+pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind, edit: &RowEdit) -> Reach {
     let tracks = compared(files, selected).into_iter();
     let tracks = tracks.flat_map(|(file, session)| {
         let edits = session.edits();
         let all = edits.spec.tracks.iter().chain(&edits.parked);
         let of_kind = all.filter(|track| {
-            let passed_by = edits.ignored.contains(&track.track_ref());
-            track.kind == kind && !track.track_ref().is_derived() && !passed_by
+            let r = track.track_ref();
+            let passed_by = edits.ignored.contains(&r);
+            let extracts = matches!(edit, RowEdit::Extract(_)) || is_extracted(&edits.spec, r);
+            track.kind == kind && (!r.is_derived() || extracts) && !passed_by
         });
 
         of_kind.map(move |track| (file, track.track_ref()))
@@ -917,7 +928,7 @@ mod tests {
     fn to_exclude_every_track_of_a_kind_asks_nothing() {
         let mut files = with_an_unclear_file();
         let selected = ids(&files);
-        let reach = class_reach(&files, &selected, TrackKind::Subtitle);
+        let reach = class_reach(&files, &selected, TrackKind::Subtitle, &EXCLUDE);
         make(&mut files, &selected, &reach, &EXCLUDE);
 
         assert_eq!(kept(&files), vec![vec![0, 1]; 4]);

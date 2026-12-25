@@ -244,6 +244,13 @@ impl<'a> TableRow<'a> {
         (self.members.iter()).chain(unclear.flat_map(|unclear| &unclear.each))
     }
 
+    /// Every track of the row, those of an unclear file too
+    pub fn every(&self) -> impl Iterator<Item = &Member<'a>> {
+        let unclear = self.unclear.iter().flat_map(|unclear| &unclear.each);
+
+        self.members.iter().chain(unclear)
+    }
+
     pub fn kind(&self) -> TrackKind {
         self.key.kind()
     }

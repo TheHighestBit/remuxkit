@@ -297,7 +297,7 @@ impl App {
             bulk::Message::EditAll(kind, edit) => {
                 self.bulk.give_up_waiting();
                 let selected = self.bulk.files(&self.files);
-                let reach = bulk::class_reach(&self.files, &selected, kind);
+                let reach = bulk::class_reach(&self.files, &selected, kind, &edit);
                 bulk::make(&mut self.files, &selected, &reach, &edit);
                 Task::none()
             }
