@@ -73,6 +73,9 @@ pub enum Message {
     Open(FileId),
     /// Show the files under the row of this track, or hide them
     Unfold((FileId, TrackRef), bool),
+    /// The pointer came over a row or its block of the map, or left it
+    Hover(RowKey, bool),
+    PointerLeftMap,
     /// The pencil of a row: its name becomes a field
     EditName(RowKey),
     /// Show the rarer flags of a row, or hide them
@@ -156,6 +159,8 @@ impl Message {
             | Message::RemuxUnchanged(..)
             | Message::NameDone(_) => true,
             Message::Open(_)
+            | Message::Hover(..)
+            | Message::PointerLeftMap
             | Message::EditName(_)
             | Message::Flags(_)
             | Message::NotTaken
@@ -193,6 +198,8 @@ pub struct State {
     /// with its encode, so a row is held by its track
     open: Vec<(FileId, TrackRef)>,
     cursor: Cursor,
+    /// The row that the pointer is over, or whose block it is over
+    hovered: Option<RowKey>,
     fields: Fields,
     pane: Option<Pane>,
     /// What the pane edited that the page of every parameter took the place
@@ -217,6 +224,21 @@ impl State {
         let ids = files.iter().map(|file| file.id);
 
         ids.filter(|id| self.holds(*id)).collect()
+    }
+
+    /// The pointer came over `row` or its block of the map, or left it
+    pub fn hover(&mut self, row: RowKey, over: bool) {
+        // the pointer may be over another row before it says that it left
+        // this one
+        if over {
+            self.hovered = Some(row);
+        } else if self.hovered == Some(row) {
+            self.hovered = None;
+        }
+    }
+
+    pub fn leave_map(&mut self) {
+        self.hovered = None;
     }
 
     /// Has the next range start at `file`

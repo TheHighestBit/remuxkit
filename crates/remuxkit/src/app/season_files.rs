@@ -716,6 +716,21 @@ fn a_title_is_given_to_every_file_once_its_typing_ends() {
 }
 
 #[test]
+fn the_pointer_over_a_row_ends_no_typing() {
+    let (mut app, ids) = titled("One", "Two");
+    let row = row_of(&app, ids[0], TrackRef::input(0));
+    type_title(&mut app, "Show");
+    for over in [true, false] {
+        send(&mut app, bulk::Message::Hover(row.clone(), over));
+    }
+    send(&mut app, bulk::Message::PointerLeftMap);
+    assert_eq!(titles(&app, &ids), ["", "One", "Two"]);
+    type_title(&mut app, "Shows");
+    send(&mut app, bulk::Message::NameDone(bulk::Typed::Title));
+    assert_eq!(titles(&app, &ids), ["Shows"; 3]);
+}
+
+#[test]
 fn a_file_that_has_the_title_already_does_not_change() {
     let (mut app, ids) = titled("Show", "Two");
     type_title(&mut app, "Show");

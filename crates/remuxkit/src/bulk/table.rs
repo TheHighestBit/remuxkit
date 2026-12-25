@@ -1,11 +1,12 @@
 use iced::Fill;
-use iced::widget::{column, container, responsive, scrollable};
+use iced::widget::{column, container, mouse_area, responsive, scrollable};
 use remuxkit_core::probe::TrackKind;
 
+use super::file_edits::FileEdit;
 use super::keys::{CURSOR, Heading, Line, lines};
 use super::order;
-use super::presses::{extract_all, keep_all, process_all};
-use super::rows::{TableRow, table_rows};
+use super::presses::{edit_files, extract_all, keep_all, process_all};
+use super::rows::{Common, TableRow, table_rows};
 use super::shown::{Drawn, heading_id};
 use super::{Message, State, attachments, header, languages, opened, sections};
 use crate::files::{FileEntry, FileId, Probe, Session};
@@ -13,6 +14,7 @@ use crate::focus::{Area, Focus, TABLE};
 use crate::theme::{self, Element, Section};
 use crate::widgets;
 use crate::workbench::TrackRow;
+use crate::workbench::output_map::{FileMap, RowOfMany, map_of_many};
 use crate::workbench::table::{
     OptionalColumns, Widest, all_or_none, column_labels, extract_pair, gear_of_all, group_row,
     kept_count, section_heading, track_row,
@@ -47,6 +49,7 @@ pub fn view<'a>(
     let lines = lines(&rows, &read_sessions);
     let cursor = state.cursor.line(&lines, &rows);
     let passing = focus.passing();
+    let map = (!none_left).then(|| map(state, &rows, &read, cursor, focus));
     let table = responsive(move |size| {
         // Tab goes to the controls of the line under the cursor, and to a
         // question, wherever that stands
@@ -62,6 +65,7 @@ pub fn view<'a>(
             .map(|(at, row)| Drawn {
                 files: read.len(),
                 open: row.open_by(&state.open),
+                lit: state.hovered.as_ref() == Some(&row.key),
                 in_pane: (state.pane.as_ref()).is_some_and(|pane| pane.edits(row.tracks())),
                 focus: focus_at(Line::Row(at)),
             })
@@ -136,9 +140,59 @@ pub fn view<'a>(
         false => table.into(),
     };
     let table = focus.region(Area::Workbench, TABLE, none_left, table);
-    let head = header::view(files, &state.fields, can_undo, focus);
+    let head = header::view(files, &state.fields, map, can_undo, focus);
 
     column![head, table].into()
+}
+
+/// The outputs of the files of `read` drawn to scale, with a block for each
+/// of `rows`. A press on it is one on the row
+fn map<'a>(
+    state: &State,
+    rows: &[TableRow<'_>],
+    read: &[(&FileEntry, &Session)],
+    cursor: Option<Line>,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
+    let place = |file: &FileEntry| read.iter().position(|(of, _)| of.id == file.id);
+    let rows = rows.iter().enumerate().map(|(at, row)| {
+        let clear = (row.members.iter()).map(|member| (member.file, member.track));
+        let unclear = (row.unclear.iter())
+            .flat_map(|unclear| unclear.tracks.iter().map(|track| (unclear.file, *track)));
+        let name = match row.name() {
+            Some(Common::Same(name)) => name.map(str::to_owned),
+            Some(Common::Mixed) | None => None,
+        };
+
+        RowOfMany {
+            tracks: (clear.chain(unclear))
+                .filter_map(|(file, track)| Some((place(file)?, track)))
+                .collect(),
+            name,
+            codec: row.title(),
+            lit: state.hovered.as_ref() == Some(&row.key),
+            ringed: cursor == Some(Line::Row(at)) && focus.rings_row(),
+            on_hover: [true, false].map(|over| Message::Hover(row.key.clone(), over)),
+            on_press: row.toggle(),
+        }
+    });
+    let rows: Vec<RowOfMany<Message>> = rows.collect();
+    let maps = sessions.iter().map(|session| {
+        let sources = &session.context().sources;
+
+        FileMap::of(sources, session.edits(), &session.plan().estimate, true)
+    });
+    let maps: Vec<FileMap> = maps.collect();
+
+    let map = map_of_many(
+        &maps,
+        &rows,
+        edit_files(FileEdit::KeepAttachments, &sessions),
+        edit_files(FileEdit::ExcludeAttachments, &sessions),
+    );
+
+    mouse_area(map).on_exit(Message::PointerLeftMap).into()
 }
 
 /// The heading of the tracks of `kind`, with what `rows` hold of them.

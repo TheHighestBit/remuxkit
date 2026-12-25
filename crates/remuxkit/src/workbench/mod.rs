@@ -25,7 +25,7 @@ pub mod header;
 mod keys;
 mod labels;
 pub mod languages;
-mod output_map;
+pub mod output_map;
 mod processing;
 mod row_press;
 mod rows;
@@ -540,7 +540,7 @@ pub const SIDE: f32 = 18.0;
 pub const TITLE_PADDING: [f32; 2] = [4.0, 9.0];
 
 /// Between the line of facts and the output map under it
-const MAP_GAP: f32 = 14.0;
+pub const MAP_GAP: f32 = 14.0;
 
 pub fn scroll(dy: f32) -> Task<Message> {
     operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy })

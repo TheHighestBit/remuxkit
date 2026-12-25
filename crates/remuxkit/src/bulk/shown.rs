@@ -23,6 +23,8 @@ pub struct Drawn<'f> {
     pub files: usize,
     /// The track that holds the files of the row open
     pub open: Option<(FileId, TrackRef)>,
+    /// The pointer is over it, or over its block of the map
+    pub lit: bool,
     /// The open pane edits it
     pub in_pane: bool,
     pub focus: &'f Focus,
@@ -97,7 +99,7 @@ impl<'a> TableRow<'a> {
             language_open: false,
             name_field: Some(name).filter(|name| fields.types_in(name)),
             flags_open: fields.flags_open.as_ref() == Some(&self.key),
-            lit: false,
+            lit: drawn.lit,
             in_pane: drawn.in_pane,
             // the keys of the table press the controls of its rows, so Tab
             // passes them by
@@ -196,8 +198,9 @@ impl<'a> TableRow<'a> {
                 RowPress::Extract => extract.clone(),
                 RowPress::Processing => processing.clone(),
                 RowPress::Remove => remove.clone(),
+                RowPress::Hover(over) => Some(Message::Hover(key.clone(), over)),
                 // no row of many files has these
-                RowPress::LanguageOpened | RowPress::ChooseExtract(_) | RowPress::Hover(_) => None,
+                RowPress::LanguageOpened | RowPress::ChooseExtract(_) => None,
             };
 
             message.unwrap_or(Message::NotTaken)

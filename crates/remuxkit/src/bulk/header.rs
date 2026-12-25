@@ -3,7 +3,7 @@
 
 use iced::widget::Id;
 use iced::widget::text::Wrapping;
-use iced::widget::{container, row};
+use iced::widget::{column, container, row};
 use iced::{Center, Fill, Right, padding};
 use remuxkit_core::probe::display::{format_duration, format_size};
 
@@ -18,7 +18,7 @@ use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::widgets::{Chip, hinted, mono, small_button};
-use crate::workbench::{SIDE, header, shown_title};
+use crate::workbench::{MAP_GAP, SIDE, header, shown_title};
 
 /// The title that the outputs of `files` have in common. `None` without a
 /// file
@@ -39,11 +39,12 @@ pub fn titles_differ(files: &Files, selected: &[FileId]) -> bool {
     title(&read) == Some(Common::Mixed)
 }
 
-/// The header of `files`, as that of one file. `can_undo` says that an edit
-/// can be taken back
+/// The header of `files`, as that of one file, with the `map` of their
+/// outputs. `can_undo` says that an edit can be taken back
 pub fn view<'a>(
     files: &[&'a FileEntry],
     fields: &'a Fields,
+    map: Option<Element<'a, Message>>,
     can_undo: bool,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -112,7 +113,7 @@ pub fn view<'a>(
         .align_y(Center);
     let lines = header::lines(field, actions.collect(), end.into(), facts(files, &read));
 
-    container(lines)
+    container(column![lines].extend(map).spacing(MAP_GAP))
         .padding(padding::bottom(14).left(SIDE).right(SIDE))
         .into()
 }

@@ -668,7 +668,7 @@ pub fn track_row<'a>(
     );
 
     // the row and its block on the output map light up together
-    match id.filter(|_| many.is_none()) {
+    match id {
         Some(_) => mouse_area(row)
             .on_enter(RowPress::Hover(true))
             .on_exit(RowPress::Hover(false))

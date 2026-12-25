@@ -78,6 +78,18 @@ impl App {
 
     /// A message of the panes of the selected files
     pub(super) fn on_bulk(&mut self, message: bulk::Message) -> Task<Message> {
+        // the pointer passes over rows while a name is typed
+        match message {
+            bulk::Message::Hover(row, over) => {
+                self.bulk.hover(row, over);
+                return Task::none();
+            }
+            bulk::Message::PointerLeftMap => {
+                self.bulk.leave_map();
+                return Task::none();
+            }
+            _ => {}
+        }
         let types = matches!(
             message,
             bulk::Message::NameTyped(..)
@@ -140,7 +152,9 @@ impl App {
                 self.bulk.toggle_flags(row);
                 Task::none()
             }
-            bulk::Message::NotTaken => Task::none(),
+            bulk::Message::NotTaken | bulk::Message::Hover(..) | bulk::Message::PointerLeftMap => {
+                Task::none()
+            }
             bulk::Message::NameTyped(row, name) => {
                 self.bulk.type_name(row, name);
                 Task::none()

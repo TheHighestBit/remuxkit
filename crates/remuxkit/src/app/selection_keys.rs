@@ -96,6 +96,12 @@ impl App {
     /// there at once, unless the press put the focus on that control. A
     /// control of the pane beside the table moves no cursor
     pub(super) fn point_cursor(&mut self, message: &bulk::Message) {
+        if matches!(
+            message,
+            bulk::Message::Hover(..) | bulk::Message::PointerLeftMap
+        ) {
+            return;
+        }
         let pressed = self.focus.seen == Seen::Hidden;
         let by_key = self.focus.on_table() && !pressed;
         if self.shown != Shown::Selection || self.focus.area != Area::Workbench || by_key {
