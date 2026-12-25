@@ -80,17 +80,17 @@ fn drop_questions_about(edits: &mut Edits, track: TrackRef) {
     });
 }
 
-/// Leaves `tracks` out of the later edits of their rows, or takes them back
-/// in. The edits that wait for an answer there pass them by too
-pub fn leave_out(files: &mut Files, tracks: &[(FileId, TrackRef)], out: bool) {
+/// Has the later edits of their rows pass `tracks` by, or reach them again.
+/// The edits that wait for an answer there pass them by too
+pub fn ignore(files: &mut Files, tracks: &[(FileId, TrackRef)], on: bool) {
     for (file, track) in tracks {
         let Some(session) = files.get_mut(*file).and_then(FileEntry::editable) else {
             continue;
         };
         session.edit(|_, edits| {
-            edits.left_out.retain(|of| of != track);
-            if out {
-                edits.left_out.push(*track);
+            edits.ignored.retain(|of| of != track);
+            if on {
+                edits.ignored.push(*track);
                 drop_questions_about(edits, *track);
             }
         });

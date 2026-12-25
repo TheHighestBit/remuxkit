@@ -166,7 +166,7 @@ fn that_differ() -> (Window, Vec<FileId>) {
     let toggle = crate::workbench::Message::Toggle(AC3);
     let _ = app.update(Message::Workbench(toggle));
     let _ = app.update(Message::BackToSelection);
-    send(&mut app, bulk::Message::LeaveOut(vec![(ids[2], AC3)], true));
+    send(&mut app, bulk::Message::Ignore(vec![(ids[2], AC3)], true));
     hold(&mut app, ids[3]);
 
     (at_line(app, 4), ids)
@@ -248,7 +248,7 @@ fn a_heading_keeps_excludes_and_extracts_every_track_of_its_kind() {
     window.press(Named::Space);
     assert_eq!(keep_ac3(&window, &ids), [true; 4], "one was excluded");
     letter(&mut window, "e");
-    assert_eq!(extractions(&window.app, &ids), [2, 2, 1, 0], "not left out");
+    assert_eq!(extractions(&window.app, &ids), [2, 2, 1, 0], "not ignored");
     letter(&mut window, "e");
     assert_eq!(extractions(&window.app, &ids), [0; 4]);
 

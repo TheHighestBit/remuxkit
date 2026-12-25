@@ -256,8 +256,8 @@ impl App {
                 }
                 Task::none()
             }
-            bulk::Message::LeaveOut(tracks, out) => {
-                bulk::leave_out(&mut self.files, &tracks, out);
+            bulk::Message::Ignore(tracks, on) => {
+                bulk::ignore(&mut self.files, &tracks, on);
                 Task::none()
             }
             bulk::Message::Order(answer) => {

@@ -16,10 +16,10 @@ impl TableRow<'_> {
     }
 
     /// What the tracks that an edit reaches have in common of what `of`
-    /// tells. A track that is left out keeps what it has, and must not have
+    /// tells. A track that is ignored keeps what it has, and must not have
     /// a button do the same over again
     fn reached<T: PartialEq>(&self, of: impl Fn(&Member<'_>) -> Option<T>) -> Option<Common<T>> {
-        let reached = self.members.iter().filter(|member| !member.left_out);
+        let reached = self.members.iter().filter(|member| !member.ignored);
 
         Common::of(reached.filter_map(of))
     }
@@ -104,7 +104,7 @@ fn of_kind<'a>(rows: &'a [TableRow<'_>], kind: TrackKind) -> impl Iterator<Item 
     let rows = rows.iter().filter(move |row| row.kind() == kind);
     let members = rows.flat_map(|row| &row.members);
 
-    members.filter(|member| !member.track.is_derived() && !member.left_out)
+    members.filter(|member| !member.track.is_derived() && !member.ignored)
 }
 
 /// Keeps every track of `kind`, or excludes them all
@@ -163,12 +163,12 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_left_out_has_no_say_in_what_a_button_does() {
+    fn a_file_that_is_ignored_has_no_say_in_what_a_button_does() {
         let mut files = rail(&[vec![video(0), srt(1)], vec![video(0), srt(1)]]);
-        let left_out = TrackRef::input(1);
+        let ignored = TrackRef::input(1);
         let first = files.iter().next().unwrap().id;
         let session = files.get_mut(first).and_then(FileEntry::editable).unwrap();
-        session.edit(|_, edits| edits.left_out.push(left_out));
+        session.edit(|_, edits| edits.ignored.push(ignored));
 
         // every other file has it already, so a press takes it back
         let selected: Vec<_> = files.iter().map(|file| file.id).collect();

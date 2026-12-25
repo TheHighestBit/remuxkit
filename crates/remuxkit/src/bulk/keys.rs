@@ -170,7 +170,7 @@ impl<'a> Drawn<'a> {
                 return row(&|row| row.key == *key).map(Line::Row);
             }
             Message::Unfold(track, _) => return with_one_of(&[*track]).map(Line::Row),
-            Message::PutBack(tracks) | Message::LeaveOut(tracks, _) => {
+            Message::PutBack(tracks) | Message::Ignore(tracks, _) => {
                 return with_one_of(tracks).map(Line::Row);
             }
             Message::EditAll(kind, _) => Heading::Tracks(*kind),

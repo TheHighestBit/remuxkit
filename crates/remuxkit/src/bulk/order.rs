@@ -30,7 +30,7 @@ pub enum OrderAnswer {
     /// The order holds in every file
     All,
     /// It holds in all but those whose sizes fall the other way. They are
-    /// left out of the rows
+    /// ignored in the rows
     Skip,
     Cancel,
 }
@@ -100,7 +100,7 @@ pub fn strip<'a>(
             _ => plural(skip.len(), "file"),
         };
         let words = format!(
-            "{} in {}, skip {names}",
+            "{} in {}, ignore {names}",
             waiting.edit.done(),
             all - skip.len()
         );
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skipped_file_is_left_out_of_both_rows_and_not_asked_about_again() {
+    fn a_skipped_file_is_ignored_in_both_rows_and_not_asked_about_again() {
         let (mut files, mut state) = season();
         press(&mut files, &mut state, 2, EXCLUDE);
         state.answer_order(&mut files, OrderAnswer::Skip);

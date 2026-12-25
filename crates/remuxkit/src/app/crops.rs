@@ -138,7 +138,7 @@ impl App {
     }
 
     /// Gives `track` of the file what its detection of `press` found. A
-    /// track that was left out of the edits of many files since gets
+    /// track that the edits of many files were told to ignore since gets
     /// nothing, nor does one that is no longer encoded
     fn give_found_crop(&mut self, id: FileId, track: TrackRef, press: DetectPress) {
         let Some(file) = self.files.get_mut(id) else {
@@ -152,7 +152,7 @@ impl App {
         let Some(session) = file.editable().filter(|_| is_encoded) else {
             return;
         };
-        if press.for_many && session.edits().left_out.contains(&track) {
+        if press.for_many && session.edits().ignored.contains(&track) {
             return;
         }
 

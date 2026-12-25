@@ -14,7 +14,7 @@ use crate::files::Edits;
 pub struct Asked {
     pub track: TrackRef,
     pub goal: DvGoal,
-    /// As of the last refresh. `None` while the track is excluded or left out
+    /// As of the last refresh. `None` while the track is excluded or ignored
     pub outcome: Option<DvOutcome>,
 }
 
@@ -22,8 +22,8 @@ pub struct Asked {
 /// the Dolby Vision edits they have. `None` gives each track its own Dolby
 /// Vision back. An excluded track is reached too, since it can be kept
 /// again. The active area, the level 6 and the CM version stay as they are.
-/// A track that is left out stays as it is, and goes toward the goal once it
-/// is taken back in
+/// A track that is ignored stays as it is, and goes toward the goal once it
+/// is ignored no more
 pub fn ask(
     edits: &mut Edits,
     context: &PlanContext,
@@ -37,7 +37,7 @@ pub fn ask(
     edits.asked.retain(|asked| !tracks.contains(&asked.track));
 
     let changes = tracks.iter().copied();
-    let changes = changes.filter(|track| !edits.left_out.contains(track));
+    let changes = changes.filter(|track| !edits.ignored.contains(track));
     let changes: Vec<TrackRef> = changes.collect();
     // a set parked for WebM is of an edit that the goal takes the place of
     edits
@@ -73,7 +73,7 @@ pub fn follow(edits: &mut Edits, context: &PlanContext) {
             continue;
         }
 
-        let reached = kept && !edits.left_out.contains(&asked.track);
+        let reached = kept && !edits.ignored.contains(&asked.track);
         asked.outcome = reached.then(|| go_toward(edits, context, asked.track, &asked.goal));
         edits.asked.push(asked);
     }

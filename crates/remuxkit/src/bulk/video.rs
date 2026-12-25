@@ -83,7 +83,7 @@ pub fn ask_ways(files: &mut Files, tracks: &[(FileId, TrackRef)], goal: DvGoal) 
 }
 
 /// Switches the Dolby Vision edits of `tracks` off, as the pane of one file
-/// does. A track that is left out keeps those it has, and goes toward the
+/// does. A track that is ignored keeps those it has, and goes toward the
 /// goal no more
 pub fn switch_dolby_vision_off(
     files: &mut Files,
@@ -91,7 +91,7 @@ pub fn switch_dolby_vision_off(
     start: &EncodeStart,
 ) {
     each(files, tracks, |edits, context, track| {
-        if edits.left_out.contains(&track) {
+        if edits.ignored.contains(&track) {
             edits.asked.retain(|asked| asked.track != track);
         } else {
             edit_video(start, edits, context, track, VideoEdit::DolbyVision(false));

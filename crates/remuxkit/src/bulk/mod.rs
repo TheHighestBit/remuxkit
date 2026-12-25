@@ -57,7 +57,7 @@ pub use opened::file_stop;
 pub use order::{OrderAnswer, answer_stop};
 pub use pane::{Scope, line_of_videos, view as pane};
 pub use questions::in_file as questions_of;
-pub use reset::{leave_out, put_back};
+pub use reset::{ignore, put_back};
 #[cfg(test)]
 pub use review::{Group, place_all};
 pub use review::{changing, clashes_in_queue, view as review};
@@ -111,7 +111,7 @@ pub enum Message {
     /// Put these tracks back as their files have them
     PutBack(Vec<(FileId, TrackRef)>),
     /// Have later edits of its row pass this file by, or reach it again
-    LeaveOut(Vec<(FileId, TrackRef)>, bool),
+    Ignore(Vec<(FileId, TrackRef)>, bool),
     /// The answer to whether the tracks of a row go by their order
     Order(OrderAnswer),
     /// Make this edit on every track of a kind
@@ -143,7 +143,7 @@ impl Message {
             | Message::Pane(_)
             | Message::ResetAll
             | Message::PutBack(_)
-            | Message::LeaveOut(..)
+            | Message::Ignore(..)
             | Message::Order(_)
             | Message::EditAll(..)
             | Message::Answer(..)
@@ -417,11 +417,11 @@ impl State {
         let twins = row.without_place();
         for (file, tracks) in ordered.files {
             // the order does not hold in a file that is skipped, so it is
-            // asked about again once it is taken back in
+            // asked about again once it is ignored no more
             if answer == OrderAnswer::All || !ordered.skip.contains(&file) {
                 self.ordered.push((twins.clone(), file));
             } else if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
-                session.edit(|_, edits| edits.left_out.extend(tracks));
+                session.edit(|_, edits| edits.ignored.extend(tracks));
             }
         }
         self.edit_row(files, row, edit);

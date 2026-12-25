@@ -36,7 +36,7 @@ pub fn view<'a>(
         chips: differing.chips_of(member),
         kept: member.shown.kept,
         edited: member.edited,
-        left_out: member.left_out,
+        ignored: member.ignored,
     });
     let unclear = of.unclear.iter().map(|unclear| FileLine {
         file: unclear.file,
@@ -48,7 +48,7 @@ pub fn view<'a>(
         chips: vec![Chip::new("cannot tell which one", |t| t.warning)],
         kept: true,
         edited: unclear.edited,
-        left_out: unclear.left_out,
+        ignored: unclear.ignored,
     });
     let lines = members.chain(unclear).map(|line| line.view(columns, focus));
 
@@ -85,7 +85,7 @@ struct FileLine<'a> {
     chips: Vec<Chip>,
     kept: bool,
     edited: bool,
-    left_out: bool,
+    ignored: bool,
 }
 
 impl FileLine<'_> {
@@ -95,7 +95,7 @@ impl FileLine<'_> {
         let tracks: Vec<(FileId, TrackRef)> =
             (self.tracks.iter().map(|track| (file, *track))).collect();
         let stop = |of: &str| Id::from(format!("bulk.{of}.{file:?}.{}", self.tracks[0]));
-        let ink: fn(&Theme) -> text::Style = match self.kept && !self.left_out {
+        let ink: fn(&Theme) -> text::Style = match self.kept && !self.ignored {
             true => theme::text::dim,
             false => theme::text::faint,
         };
@@ -108,7 +108,7 @@ impl FileLine<'_> {
             self.file.name(),
             theme::font::UI,
             theme::text::SMALL,
-            if self.left_out {
+            if self.ignored {
                 theme::text::faint
             } else {
                 theme::text::soft
@@ -127,8 +127,8 @@ impl FileLine<'_> {
 
             hinted(put_back, "Put the track back as the file has it")
         });
-        let left_out = (self.left_out).then(|| Chip::new("left out", |t| t.text_dim));
-        let chips = left_out.into_iter().chain(self.chips);
+        let ignored = (self.ignored).then(|| Chip::new("ignored", |t| t.text_dim));
+        let chips = ignored.into_iter().chain(self.chips);
         let name = lead(hinted(open, "Open the file alone"))
             .extend(put_back)
             .spare(chips.map(|of| chip(of, CHIP_PADDING)));
@@ -147,17 +147,16 @@ impl FileLine<'_> {
                 .push(size_cell(self.size, ink));
         }
 
-        let words = if self.left_out {
-            "Take back in"
-        } else {
-            "Leave out"
+        let (words, hint) = match self.ignored {
+            true => ("Stop ignoring", "Edits of the row reach this file again"),
+            false => ("Ignore", "Edits of the row pass this file by"),
         };
-        let leave = button(text(words).size(theme::text::SMALL))
-            .on_press(Message::LeaveOut(tracks, !self.left_out))
+        let ignore = button(text(words).size(theme::text::SMALL))
+            .on_press(Message::Ignore(tracks, !self.ignored))
             .padding(0)
             .style(theme::button::ghost);
-        let leave = focus.control(Area::Workbench, stop("leave"), leave);
-        let leave = hinted(leave, "Edits of the row pass over a file that is left out");
+        let ignore = focus.control(Area::Workbench, stop("ignore"), ignore);
+        let ignore = hinted(ignore, hint);
         line = line
             .push(
                 container(mono(self.language).style(ink))
@@ -165,7 +164,7 @@ impl FileLine<'_> {
                     .padding([0, 8]),
             )
             .push(letters(&self.flags, ink))
-            .push(container(leave).width(EXTRACT + GAP + OP).align_x(Right));
+            .push(container(ignore).width(EXTRACT + GAP + OP).align_x(Right));
         if columns.close {
             line = line.push(space().width(CLOSE));
         }

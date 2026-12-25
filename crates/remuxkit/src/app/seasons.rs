@@ -185,13 +185,13 @@ fn a_question_stays_until_it_is_answered_whatever_becomes_of_the_other_files() {
 }
 
 #[test]
-fn a_track_that_is_left_out_is_asked_about_no_more() {
+fn a_track_that_is_ignored_is_asked_about_no_more() {
     let german = |codec| vec![video(0), sound(1, "ac3", "en"), sound(2, codec, "de")];
     let (mut app, ids) = season(&[german("ac3"), german("dts"), german("dts")]);
     press(&mut app, ids[0], 2, EXCLUDE);
     assert_eq!(asks(&app, ids[0]).len(), 1);
-    let left_out = vec![(ids[0], TrackRef::input(2))];
-    send(&mut app, bulk::Message::LeaveOut(left_out, true));
+    let ignored = vec![(ids[0], TrackRef::input(2))];
+    send(&mut app, bulk::Message::Ignore(ignored, true));
     assert_eq!(asks(&app, ids[0]).len(), 0);
 
     press(&mut app, ids[1], 2, EXCLUDE);
@@ -205,8 +205,8 @@ fn a_row_that_is_kept_again_leaves_the_question_about_the_other_tracks() {
     let tracks = || vec![video(0), sound(1, "ac3", "en"), sound(2, "dts", "en")];
     let (mut app, ids) = season(&[tracks(), tracks()]);
     // the first file keeps its AC-3, so the other is asked about both of its
-    let left_out = vec![(ids[0], TrackRef::input(1))];
-    send(&mut app, bulk::Message::LeaveOut(left_out, true));
+    let ignored = vec![(ids[0], TrackRef::input(1))];
+    send(&mut app, bulk::Message::Ignore(ignored, true));
     send(&mut app, bulk::Message::EditAll(TrackKind::Audio, EXCLUDE));
     assert_eq!(kept(&app, ids[0]), [0, 1]);
     assert_eq!(kept(&app, ids[1]), [0, 1, 2]);
@@ -327,20 +327,20 @@ fn no_job_is_queued_and_no_row_edited_while_a_name_waits_for_an_answer() {
 pub(super) const TO_81: DvTarget = DvTarget::Profile81;
 
 #[test]
-fn the_goal_passes_a_track_by_that_is_left_out() {
+fn the_goal_passes_a_track_by_that_is_ignored() {
     let (mut app, ids) = season(&[vec![dolby_vision_7(0)], vec![dolby_vision_7(0)]]);
-    let left_out = vec![(ids[1], TrackRef::input(0))];
-    send(&mut app, bulk::Message::LeaveOut(left_out.clone(), true));
+    let ignored = vec![(ids[1], TrackRef::input(0))];
+    send(&mut app, bulk::Message::Ignore(ignored.clone(), true));
     set_goal(&mut app, Some(DvGoal::of(TO_81)));
     assert_eq!(
         [target(&app, ids[0]), target(&app, ids[1])],
         [Some(TO_81), None]
     );
 
-    // left out later, it keeps what it was given
-    send(&mut app, bulk::Message::LeaveOut(left_out.clone(), false));
+    // ignored later, it keeps what it was given
+    send(&mut app, bulk::Message::Ignore(ignored.clone(), false));
     assert_eq!(target(&app, ids[1]), Some(TO_81), "the goal still stands");
-    send(&mut app, bulk::Message::LeaveOut(left_out, true));
+    send(&mut app, bulk::Message::Ignore(ignored, true));
     set_goal(&mut app, None);
     assert_eq!(
         [target(&app, ids[0]), target(&app, ids[1])],

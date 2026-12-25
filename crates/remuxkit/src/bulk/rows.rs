@@ -45,7 +45,7 @@ pub struct Member<'a> {
     pub track: TrackRef,
     pub shown: TrackRow<'a>,
     /// Edits of the row pass it by
-    pub left_out: bool,
+    pub ignored: bool,
     /// It is not as its file has it
     pub edited: bool,
     /// Its stream is not written as it is
@@ -70,7 +70,7 @@ pub struct TableRow<'a> {
 pub struct Unclear<'a> {
     pub file: &'a FileEntry,
     pub tracks: Vec<TrackRef>,
-    pub left_out: bool,
+    pub ignored: bool,
     /// One of them is not as the file has it
     pub edited: bool,
 }
@@ -109,7 +109,7 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
         Some(Member {
             file,
             track,
-            left_out: session.edits().left_out.contains(&track),
+            ignored: session.edits().ignored.contains(&track),
             edited: is_edited(session.plan(), session.edits(), track),
             transformed: session.edits().spec.transform(track).is_some(),
             shown: shown_track(track, session)?,
@@ -131,9 +131,9 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
 
         Unclear {
             file,
-            left_out: tracks
+            ignored: tracks
                 .iter()
-                .any(|track| session.edits().left_out.contains(track)),
+                .any(|track| session.edits().ignored.contains(track)),
             edited: tracks.iter().any(edited),
             tracks,
         }
@@ -296,12 +296,12 @@ impl<'a> TableRow<'a> {
     }
 
     /// The tracks that are not as their files have them. The files that are
-    /// left out keep theirs
+    /// ignored keep theirs
     pub fn edited_tracks(&self) -> impl Iterator<Item = (FileId, TrackRef)> {
         let members = self.members.iter();
-        let members = members.filter(|member| member.edited && !member.left_out);
+        let members = members.filter(|member| member.edited && !member.ignored);
         let unclear = self.unclear.iter();
-        let unclear = unclear.filter(|unclear| unclear.edited && !unclear.left_out);
+        let unclear = unclear.filter(|unclear| unclear.edited && !unclear.ignored);
 
         (members.map(|member| (member.file.id, member.track))).chain(unclear.flat_map(|unclear| {
             let tracks = unclear.tracks.iter();

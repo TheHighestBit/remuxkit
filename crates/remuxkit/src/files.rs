@@ -801,7 +801,7 @@ pub struct Edits {
     /// The edits of many files that this one takes only with an answer
     pub questions: Vec<Question>,
     /// The tracks that edits of many files pass by
-    pub left_out: Vec<TrackRef>,
+    pub ignored: Vec<TrackRef>,
     /// The user asked for this file to be edited in place together with
     /// others. It is once each of them can be (`bulk::State::settle_in_place`).
     /// The consent that the user gives for the file alone ends it
@@ -831,7 +831,7 @@ impl Edits {
             remux_unchanged: false,
             asked: Vec::new(),
             questions: Vec::new(),
-            left_out: Vec::new(),
+            ignored: Vec::new(),
             in_place_with_others: false,
         }
     }

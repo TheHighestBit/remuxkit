@@ -77,7 +77,7 @@ fn every_kept_video_track_is_encoded_in_each_file() {
     ]);
     send(
         &mut app,
-        bulk::Message::LeaveOut(vec![(ids[2], TrackRef::input(2))], true),
+        bulk::Message::Ignore(vec![(ids[2], TrackRef::input(2))], true),
     );
     let exclude = workbench::Message::Toggle(TrackRef::input(1));
     alone(&mut app, ids[2], [exclude]);
@@ -476,12 +476,12 @@ fn an_edit_while_crops_are_detected_leaves_no_file_apart() {
 }
 
 #[test]
-fn a_track_that_is_left_out_at_the_end_gets_no_crop() {
+fn a_track_that_is_ignored_at_the_end_gets_no_crop() {
     let (mut app, ids) = detecting();
     let first = |file: usize| vec![(ids[file], TrackRef::input(0))];
-    send(&mut app, bulk::Message::LeaveOut(first(0), true));
-    send(&mut app, bulk::Message::LeaveOut(first(2), true));
-    send(&mut app, bulk::Message::LeaveOut(first(2), false));
+    send(&mut app, bulk::Message::Ignore(first(0), true));
+    send(&mut app, bulk::Message::Ignore(first(2), true));
+    send(&mut app, bulk::Message::Ignore(first(2), false));
     let found = Some([276; 2]);
     assert_eq!(bars_at_the_end(&mut app, &ids), [None, found, found]);
 }
@@ -582,11 +582,8 @@ fn the_switch_of_dolby_vision_does_what_that_of_one_file_does() {
         alone(app, ids[2], messages);
     };
 
-    // the last file is edited alone, and the others together. It is left out
-    send(
-        &mut app,
-        bulk::Message::LeaveOut(vec![(ids[2], track)], true),
-    );
+    // the last file is edited alone, and the others together. It is ignored
+    send(&mut app, bulk::Message::Ignore(vec![(ids[2], track)], true));
     for edits in [
         vec![switch(true)],
         vec![VideoEdit::Area(ActiveAreaPick::Crop)],

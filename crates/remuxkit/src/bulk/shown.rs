@@ -43,10 +43,10 @@ impl<'a> TableRow<'a> {
         };
         let states = self.flags();
         let is_mixed = |state: &Common<bool>| *state == Common::Mixed;
-        let left_out = self.members.iter().filter(|member| member.left_out);
+        let ignored = self.members.iter().filter(|member| member.ignored);
         let many = InMany {
             // how many files the next edit changes
-            count: format!("{}/{}", self.members.len() - left_out.count(), drawn.files),
+            count: format!("{}/{}", self.members.len() - ignored.count(), drawn.files),
             called: self.title(),
             open: drawn.open.is_some(),
             names_differ: name == Some(Common::Mixed),
@@ -125,10 +125,10 @@ impl<'a> TableRow<'a> {
     /// what tells the row from others
     fn all_chips(&self) -> Vec<Chip> {
         let of_all = self.members.len();
-        let asked = self.unclear.iter().filter(|unclear| !unclear.left_out);
+        let asked = self.unclear.iter().filter(|unclear| !unclear.ignored);
         let asked = asked.count();
-        let left_out = self.members.iter().filter(|member| member.left_out);
-        let left_out = left_out.count() + self.unclear.len() - asked;
+        let ignored = self.members.iter().filter(|member| member.ignored);
+        let ignored = ignored.count() + self.unclear.len() - asked;
         let kept = self.members.iter().filter(|member| member.shown.kept);
         let some_kept = self.kept() == Some(Common::Mixed);
         let some_kept = some_kept.then(|| format!("kept in {} of {of_all}", kept.count()));
@@ -136,11 +136,11 @@ impl<'a> TableRow<'a> {
         let dim: fn(&Theme) -> iced::Color = |t| t.text_dim;
         let unclear = (asked > 0).then(|| Chip::new(format!("{asked} unclear"), |t| t.warning));
         let some_kept = some_kept.map(|words| Chip::new(words, |t| t.accent));
-        let left_out = (left_out > 0).then(|| Chip::new(format!("{left_out} left out"), dim));
+        let ignored = (ignored > 0).then(|| Chip::new(format!("{ignored} ignored"), dim));
 
         (unclear.into_iter())
             .chain(some_kept)
-            .chain(left_out)
+            .chain(ignored)
             .chain(self.chips())
             .chain(self.extracts())
             .chain(self.told_by())

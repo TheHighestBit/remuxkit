@@ -247,20 +247,20 @@ pub fn bulk_files<'a>(read: &[(FileId, &'a Session)]) -> Vec<BulkFile<'a>> {
 pub fn row_reach(files: &Files, selected: &[FileId], key: &RowKey) -> Option<Reach> {
     let read = compared(files, selected);
     let row = (rows(&bulk_files(&read)).into_iter()).find(|row| row.key == *key)?;
-    let left_out = |place: usize, track: &TrackRef| {
+    let ignored = |place: usize, track: &TrackRef| {
         let (_, session) = read[place];
-        session.edits().left_out.contains(track)
+        session.edits().ignored.contains(track)
     };
 
     Some(Reach {
         about: key.without_place().to_string(),
         by_order: row.by_order(),
         tracks: (row.members.iter())
-            .filter(|(place, track)| !left_out(*place, track))
+            .filter(|(place, track)| !ignored(*place, track))
             .map(|(place, track)| (read[*place].0, vec![*track]))
             .collect(),
         unclear: (row.unclear.into_iter())
-            .filter(|(place, tracks)| !tracks.iter().any(|track| left_out(*place, track)))
+            .filter(|(place, tracks)| !tracks.iter().any(|track| ignored(*place, track)))
             .map(|(place, tracks)| (read[place].0, tracks))
             .collect(),
     })
@@ -281,7 +281,7 @@ pub fn names_differ(files: &Files, selected: &[FileId], key: &RowKey) -> bool {
     Common::of(names) == Some(Common::Mixed)
 }
 
-/// Every track of `kind` in `selected` that is not left out. No file is
+/// Every track of `kind` in `selected` that is not ignored. No file is
 /// unclear, since the edit is of all its tracks. A derived track goes with
 /// the track it is made from
 pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach {
@@ -290,7 +290,7 @@ pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach
         let edits = session.edits();
         let all = edits.spec.tracks.iter().chain(&edits.parked);
         let of_kind = all.filter(|track| {
-            let passed_by = edits.left_out.contains(&track.track_ref());
+            let passed_by = edits.ignored.contains(&track.track_ref());
             track.kind == kind && !track.track_ref().is_derived() && !passed_by
         });
 

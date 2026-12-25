@@ -73,7 +73,7 @@ impl Scope {
         of_row.chain(every).collect()
     }
 
-    /// The tracks that an edit reaches: none that is left out. A track of a
+    /// The tracks that an edit reaches: none that is ignored. A track of a
     /// row is reached while it is excluded too
     fn tracks(&self, row: Option<&Row>, read: &[(FileId, &Session)]) -> Vec<(FileId, TrackRef)> {
         let all = self.all(row, read).into_iter();
@@ -81,7 +81,7 @@ impl Scope {
             let edits = session.edits();
             let kept = self.row.is_some() || edits.spec.track(*track).is_some();
 
-            kept && !edits.left_out.contains(track)
+            kept && !edits.ignored.contains(track)
         });
 
         reached.map(|(file, _, track)| (file, track)).collect()
