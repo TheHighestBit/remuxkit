@@ -31,6 +31,16 @@ pub(super) fn tell_of_nothing(
     folders: &[PathBuf],
     wanted: &str,
 ) -> impl Future<Output = ()> + Send + use<> {
+    let told = rfd::AsyncMessageDialog::new().set_parent(parent);
+
+    tell_in(told, folders, wanted)
+}
+
+fn tell_in(
+    dialog: rfd::AsyncMessageDialog,
+    folders: &[PathBuf],
+    wanted: &str,
+) -> impl Future<Output = ()> + Send + use<> {
     let place = match folders {
         [folder] => {
             let name = folder.file_name().unwrap_or(folder.as_os_str());
@@ -38,10 +48,9 @@ pub(super) fn tell_of_nothing(
         }
         _ => "the picked folders".to_owned(),
     };
-    let told = rfd::AsyncMessageDialog::new()
+    let told = dialog
         .set_title("Nothing to add")
         .set_description(format!("There are no {wanted} in {place}."))
-        .set_parent(parent)
         .show();
 
     async move {
@@ -92,10 +101,11 @@ fn files_or_folders(
     dialog.pick_files()
 }
 
-/// A section's `+` dialog, owned by `parent`
+/// The dialog of a section's `+` for the file at `input`, owned by `parent`
 pub(super) fn pick_extra(
     parent: &dyn Window,
     kind: probe::TrackKind,
+    input: PathBuf,
 ) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
     let mut label = kind.to_string();
     label[..1].make_ascii_uppercase();
@@ -103,10 +113,45 @@ pub(super) fn pick_extra(
         .set_title(format!("Add {kind} tracks"))
         .add_filter(format!("{label} files"), &files::extensions(kind))
         .add_filter("All files", &["*"])
-        .set_parent(parent)
-        .pick_files();
+        .set_parent(parent);
+    let wanted = match kind {
+        probe::TrackKind::Video => "other video files",
+        probe::TrackKind::Audio => "audio files or other videos",
+        probe::TrackKind::Subtitle => "subtitle files or other videos",
+    };
 
-    paths(picked)
+    files_in_picked(parent, files_or_folders(picked), wanted, move |folder| {
+        files::tracks_in(folder, kind, &input)
+    })
+}
+
+/// The files among what was `picked`, and those that `held` finds in the
+/// folders among it. Where that is none, a dialog owned by `parent` says
+/// that the folders have no `wanted`
+fn files_in_picked<P, H>(
+    parent: &dyn Window,
+    picked: P,
+    wanted: &'static str,
+    held: H,
+) -> impl Future<Output = Vec<PathBuf>> + Send + use<P, H>
+where
+    P: Future<Output = Option<Vec<FileHandle>>> + Send,
+    H: Fn(&Path) -> Vec<PathBuf> + Send + 'static,
+{
+    let told = rfd::AsyncMessageDialog::new().set_parent(parent);
+
+    async move {
+        let picked = paths(picked).await;
+        let folders = picked.clone();
+        let read = move || files::in_place_of_folders(picked, held);
+        let found = tokio::task::spawn_blocking(read).await.unwrap_or_default();
+        if found.is_empty() && !folders.is_empty() {
+            // the folders in a folder are not looked at
+            tell_in(told, &folders, &format!("{wanted} directly")).await;
+        }
+
+        found
+    }
 }
 
 /// The dialog of the folder that outputs go to, owned by `parent` and
@@ -128,7 +173,9 @@ pub(super) fn pick_folder(
 pub(super) fn pick_attachments(
     parent: &dyn Window,
 ) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
-    paths(of_attachments(parent, "Attach files").pick_files())
+    let picked = files_or_folders(of_attachments(parent, "Attach files"));
+
+    files_in_picked(parent, picked, "images or fonts", files::attachments_in)
 }
 
 /// The dialog of a file to attach to many, owned by `parent`

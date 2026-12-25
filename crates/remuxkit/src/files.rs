@@ -16,7 +16,7 @@ use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
     Destination, DolbyVision, EncoderParameters, EncoderSettings, ExtractRef, Intents, PictureCrop,
     RemuxSpec, SpecError, TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoEncoder,
-    wants_webm,
+    same_path, wants_webm,
 };
 use remuxkit_core::tools::Tools;
 
@@ -100,6 +100,67 @@ pub fn media_extensions() -> Vec<&'static str> {
         .chain(streams(TrackKind::Subtitle))
         .copied()
         .collect()
+}
+
+/// The files directly in `folder` that a section's `+` adds from it: the
+/// bare streams of `kind`, or the videos where it has none. `input`, the
+/// file that they are added to, is not one of them
+pub fn tracks_in(folder: &Path, kind: TrackKind, input: &Path) -> Vec<PathBuf> {
+    let held = files_in(folder, &extensions(kind));
+    let (bare, mut others): (Vec<_>, Vec<_>) = held
+        .into_iter()
+        .filter(|path| !same_path(path, input))
+        .partition(|path| has_extension(path, streams(kind)));
+    if !bare.is_empty() {
+        others = bare;
+    }
+
+    others
+}
+
+/// The cover art and the fonts directly in `folder`
+pub fn attachments_in(folder: &Path) -> Vec<PathBuf> {
+    files_in(folder, ATTACHMENT_EXTENSIONS)
+}
+
+/// The files directly in `folder` with one of `extensions`, sorted. A name
+/// that starts with a dot is hidden. macOS makes such a file beside each one
+/// on a drive that is not its own
+fn files_in(folder: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+    let hidden = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.as_encoded_bytes().starts_with(b".")
+    };
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut files: Vec<PathBuf> = entries
+        .map(|entry| entry.path())
+        .filter(|path| has_extension(path, extensions) && !hidden(path) && path.is_file())
+        .collect();
+    files.sort();
+
+    files
+}
+
+/// `picked` with what `held` finds in each folder in the folder's place. A
+/// file is there once
+pub fn in_place_of_folders(
+    picked: Vec<PathBuf>,
+    held: impl Fn(&Path) -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in picked {
+        let of_path = match path.is_dir() {
+            true => held(&path),
+            false => vec![path],
+        };
+        for file in of_path {
+            if !files.iter().any(|of| same_path(of, &file)) {
+                files.push(file);
+            }
+        }
+    }
+
+    files
 }
 
 /// Walk `dirs` depth-first in sorted order, handing each directory's video
@@ -1900,6 +1961,43 @@ mod tests {
             vec![vec![s1e1, s1e2], vec![deep], vec![s2e1]],
             "empty and video-less directories emit nothing"
         );
+    }
+
+    #[test]
+    fn a_folder_at_a_plus_stands_for_the_files_that_the_section_takes() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        for dir in ["subs", "dubs", "subs/deeper"] {
+            std::fs::create_dir(at(dir)).unwrap();
+        }
+        for file in [
+            "movie.mkv",
+            "subs/fi.srt",
+            "subs/EN.SRT",
+            "subs/._en.srt",
+            "subs/movie.mkv",
+            "subs/cover.jpg",
+            "subs/deeper/sv.srt",
+            "dubs/movie.mkv",
+            "dubs/fr.mkv",
+            "dubs/a.ttf",
+            "dubs/readme.txt",
+        ] {
+            std::fs::write(at(file), b"").unwrap();
+        }
+
+        let input = at("dubs/movie.mkv");
+        let subtitles = |folder: &str| tracks_in(&at(folder), TrackKind::Subtitle, &input);
+        assert_eq!(subtitles("subs"), [at("subs/EN.SRT"), at("subs/fi.srt")]);
+        assert_eq!(subtitles("dubs"), [at("dubs/fr.mkv")], "no bare stream");
+        assert!(subtitles("gone").is_empty());
+        assert_eq!(attachments_in(&at("subs")), [at("subs/cover.jpg")]);
+
+        // a file picked with its folder is added once
+        let picked = vec![at("subs/fi.srt"), at("subs"), at("other.srt")];
+        let files = in_place_of_folders(picked, |_| subtitles("subs"));
+        let once = [at("subs/fi.srt"), at("subs/EN.SRT"), at("other.srt")];
+        assert_eq!(files, once);
     }
 
     #[test]

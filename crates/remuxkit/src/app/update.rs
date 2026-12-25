@@ -203,10 +203,16 @@ impl App {
                 self.clamp_panes();
                 Task::none()
             }
-            Message::Workbench(workbench::Message::Add(kind)) => self.pick_for_active(
-                move |parent| pick_extra(parent, kind),
-                move |id, paths| Message::ExtraPicked(id, kind, paths),
-            ),
+            Message::Workbench(workbench::Message::Add(kind)) => {
+                let Some(input) = self.active_file().map(|file| file.path.clone()) else {
+                    return Task::none();
+                };
+
+                self.pick_for_active(
+                    move |parent| pick_extra(parent, kind, input.clone()),
+                    move |id, paths| Message::ExtraPicked(id, kind, paths),
+                )
+            }
             Message::Workbench(workbench::Message::Details(track)) => {
                 // the cursor goes to the row, as a press on its other
                 // controls takes it there
