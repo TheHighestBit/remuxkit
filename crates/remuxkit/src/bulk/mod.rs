@@ -36,13 +36,13 @@ use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench;
+use crate::workbench::{self, EncodeStart};
 use fields::Fields;
 use in_place::InPlace;
 use keys::Cursor;
-use order::Waiting;
+use order::{Held, Waiting};
 use pane::Pane;
-use undo::Undo;
+use undo::{Before, Undo};
 
 pub use attachments::AttachmentKey;
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
@@ -62,7 +62,7 @@ pub use reset::{ignore, put_back};
 pub use review::{Group, place_all};
 pub use review::{changing, clashes_in_queue, view as review};
 pub use table::reached;
-pub use undo::{Before, TypedIn};
+pub use undo::TypedIn;
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]
@@ -200,8 +200,10 @@ pub struct State {
     /// of
     behind: Option<Scope>,
     pub undo: Undo,
-    /// The files where the order of these tracks was said to hold
-    ordered: Vec<(RowKey, FileId)>,
+    /// The files among which the order of these tracks was said to hold. It
+    /// says nothing of files that two answers were given for: each half of a
+    /// season can have an order of its own
+    ordered: Vec<(RowKey, Vec<FileId>)>,
     /// Whether the files are edited in place, as last settled
     in_place: InPlace,
 }
@@ -336,7 +338,8 @@ impl State {
     /// Whether that edit is a name, which was typed before the field was
     /// left
     pub fn name_waits(&self) -> bool {
-        (self.waiting.as_ref()).is_some_and(|waiting| matches!(waiting.edit, RowEdit::Name(_)))
+        (self.waiting.as_ref())
+            .is_some_and(|waiting| matches!(waiting.edit, Held::Row(RowEdit::Name(_))))
     }
 
     /// Whether a name is being typed in `field`
@@ -374,15 +377,11 @@ impl State {
         let Some(reach) = edits::row_reach(files, &selected, &row) else {
             return;
         };
-        let twins = row.without_place();
-        let holds = |file: FileId| {
-            self.ordered
-                .iter()
-                .any(|(of, at)| *of == twins && *at == file)
-        };
-
-        if reach.by_order && !reach.tracks.iter().all(|(file, _)| holds(*file)) {
-            self.waiting = Some(Waiting { row, edit });
+        if !self.order_holds(&row, &reach) {
+            self.waiting = Some(Waiting {
+                row,
+                edit: Held::Row(edit),
+            });
             return;
         }
 
@@ -394,6 +393,36 @@ impl State {
         }
     }
 
+    /// Whether the tracks of `reach`, those of `row`, need no order to be
+    /// matched, or theirs was said to hold in all of its files together
+    fn order_holds(&self, row: &RowKey, reach: &edits::Reach) -> bool {
+        let twins = row.of_order();
+        let among_all = |(of, files): &(RowKey, Vec<FileId>)| {
+            *of == twins && reach.tracks.iter().all(|(file, _)| files.contains(file))
+        };
+
+        !reach.by_order || self.ordered.iter().any(among_all)
+    }
+
+    /// How `selected` are ahead of an edit. `sources` is for an edit that can
+    /// take the files' sources away
+    pub fn before(&self, files: &Files, selected: &[FileId], sources: bool) -> Before {
+        Before::of(files, selected, sources, self.ordered.len())
+    }
+
+    /// Takes the last edit back, and what was said of the order since
+    pub fn take_back(&mut self, files: &mut Files) {
+        let selected = self.files(files);
+        if let Some(answers) = self.undo.take_back(files, &selected) {
+            self.ordered.truncate(answers);
+        }
+    }
+
+    /// Forgets what was said of the order of tracks
+    pub fn forget_orders(&mut self) {
+        self.ordered.clear();
+    }
+
     /// Drops an edit that waits for whether the order holds, once no file is
     /// left that this is asked about: the files left the rail, or a job holds
     /// them. Nothing would show the question any more
@@ -403,8 +432,9 @@ impl State {
             .take_if(|waiting| order::ordered(files, &selected, &waiting.row).is_none());
     }
 
-    /// Does what the user says of the edit that waits for the order
-    pub fn answer_order(&mut self, files: &mut Files, answer: OrderAnswer) {
+    /// Does what the user says of the edit that waits for the order. An
+    /// encode that this switches on starts as `start` says
+    pub fn answer_order(&mut self, files: &mut Files, start: &EncodeStart, answer: OrderAnswer) {
         let Some(Waiting { row, edit }) = self.waiting.take() else {
             return;
         };
@@ -414,17 +444,21 @@ impl State {
             return;
         };
 
-        let twins = row.without_place();
+        let mut holds = Vec::new();
         for (file, tracks) in ordered.files {
             // the order does not hold in a file that is skipped, so it is
             // asked about again once it is ignored no more
             if answer == OrderAnswer::All || !ordered.skip.contains(&file) {
-                self.ordered.push((twins.clone(), file));
+                holds.push(file);
             } else if let Some(session) = files.get_mut(file).and_then(FileEntry::editable) {
                 session.edit(|_, edits| edits.ignored.extend(tracks));
             }
         }
-        self.edit_row(files, row, edit);
+        self.ordered.push((row.of_order(), holds));
+        match edit {
+            Held::Row(edit) => self.edit_row(files, row, edit),
+            Held::Pane(message) => self.edit_in_pane(files, start, message),
+        }
     }
 
     /// Takes `file` out of the selected ones. A file that is left alone is

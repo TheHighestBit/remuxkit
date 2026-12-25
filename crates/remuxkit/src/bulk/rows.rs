@@ -1,7 +1,7 @@
 //! What the tracks of a row of the table have in common
 
 use remuxkit_core::bulk::{
-    BulkFile, DvOutcome, OrderEvidence, Row, RowFormat, RowKey, order_evidence, ordinal, rows,
+    BulkFile, DvOutcome, OrderEvidence, Row, RowFormat, RowKey, ordinal, rows,
 };
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
@@ -10,6 +10,7 @@ use remuxkit_core::spec::{
     AudioEncode, ExtractRef, Hdr10Plus, Intents, TrackFlag, TrackRef, kbps_label,
 };
 
+use super::order;
 use super::reset::is_edited;
 use crate::files::{FileEntry, FileId, Session};
 use crate::widgets::Chip;
@@ -95,7 +96,8 @@ pub fn table_rows<'a>(
 
     let rows = rows(&compared);
     let at = asked.and_then(|key| rows.iter().position(|row| row.key == *key));
-    let evidence = at.and_then(|at| order_evidence(at, &rows, &compared));
+    let sessions: Vec<&Session> = files.iter().map(|(_, session)| *session).collect();
+    let evidence = at.and_then(|at| order::evidence(at, &rows, &compared, &sessions));
     let question = evidence.and_then(|evidence| Some((*evidence.rows.iter().max()?, evidence)));
     let rows = rows.into_iter().map(|row| table_row(row, files)).collect();
 

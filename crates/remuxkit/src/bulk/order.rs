@@ -4,7 +4,7 @@
 use iced::widget::{Id, column, container, row, space, text};
 use iced::{Fill, Right};
 use remuxkit_core::bulk::{
-    OrderEvidence, RowKey, SizeLine, SizeOrder, order_evidence, ordinal, rows,
+    BulkFile, OrderEvidence, Row, RowKey, SizeLine, SizeOrder, order_evidence, ordinal, rows,
 };
 use remuxkit_core::probe::display::format_size_range;
 use remuxkit_core::spec::TrackRef;
@@ -16,12 +16,38 @@ use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::widgets::{mono, small_button, strip_with};
+use crate::workbench;
 
 /// An edit of a row that waits until the user says that the order holds
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Waiting {
     pub row: RowKey,
-    pub edit: RowEdit,
+    pub edit: Held,
+}
+
+#[derive(Debug)]
+pub enum Held {
+    Row(RowEdit),
+    /// What a control of the open pane says to the video tracks of the row
+    Pane(workbench::Message),
+}
+
+impl Held {
+    /// The edit without its tracks: `Exclude`
+    fn done(&self) -> String {
+        match self {
+            Held::Row(edit) => edit.done(),
+            Held::Pane(_) => "Edit".to_owned(),
+        }
+    }
+
+    /// The edit as a question asks for it: `Exclude the 2nd PGS en`
+    fn done_to(&self, them: &str) -> String {
+        match self {
+            Held::Row(edit) => edit.done_to(them),
+            Held::Pane(_) => format!("Edit {them}"),
+        }
+    }
 }
 
 /// What to do with the edit that waits
@@ -46,12 +72,18 @@ pub struct Ordered {
 pub fn ordered(files: &Files, selected: &[FileId], row: &RowKey) -> Option<Ordered> {
     let read = compared(files, selected);
     let compared = bulk_files(&read);
+    let sessions: Vec<&Session> = read.iter().map(|(_, session)| *session).collect();
     let rows = rows(&compared);
     let at = rows.iter().position(|of| of.key == *row)?;
-    let evidence = order_evidence(at, &rows, &compared)?;
+    let evidence = evidence(at, &rows, &compared, &sessions)?;
     let mut tracks: Vec<(FileId, Vec<TrackRef>)> = Vec::new();
+    let asked = |place: usize| {
+        let mut lines = evidence.lines.iter();
+        lines.any(|line| line.files.contains(&place))
+    };
     for row in &evidence.rows {
-        for (place, track) in &rows[*row].members {
+        let members = rows[*row].members.iter();
+        for (place, track) in members.filter(|(place, _)| asked(*place)) {
             let file = read[*place].0;
             match tracks.iter_mut().find(|(of, _)| *of == file) {
                 Some((_, tracks)) => tracks.push(*track),
@@ -71,6 +103,29 @@ pub fn answer_stop(answer: OrderAnswer) -> Id {
     Id::from(format!("bulk.order.{answer:?}"))
 }
 
+/// What the sizes say of the order of the row at place `at` of `rows`, the
+/// rows of `files`, which `sessions` hold. An edit of the row passes the
+/// files by that are ignored in it, so they have no say
+pub fn evidence(
+    at: usize,
+    rows: &[Row],
+    files: &[BulkFile<'_>],
+    sessions: &[&Session],
+) -> Option<OrderEvidence> {
+    let row = rows.get(at)?;
+    let ignored = row.members.iter().filter(|(place, track)| {
+        let ignored = &sessions[*place].edits().ignored;
+        ignored.contains(track)
+    });
+    let ignored: Vec<usize> = ignored.map(|(place, _)| *place).collect();
+    let mut rows = rows.to_vec();
+    for row in &mut rows {
+        row.members.retain(|(place, _)| !ignored.contains(place));
+    }
+
+    order_evidence(at, &rows, files)
+}
+
 /// The strip under the rows of `evidence`, whose edit waits. `files` are
 /// those the table compares
 pub fn strip<'a>(
@@ -81,12 +136,20 @@ pub fn strip<'a>(
 ) -> Element<'a, Message> {
     let of_rows = evidence.rows.len();
     let about = waiting.row.without_place();
-    let named = match about.twin.name {
-        Some(_) => "with the same name",
-        None => "without a name",
+    let nth = waiting.row.place().map(ordinal).unwrap_or_default();
+    let named = match evidence.name {
+        Some(_) => "the same name",
+        None => "no name",
+    };
+    let says_something =
+        |line: &SizeLine| !matches!(line.order, SizeOrder::Alike | SizeOrder::Unknown);
+    let check = match evidence.lines.iter().any(says_something) {
+        true => ", so check the sizes",
+        false => "",
     };
     let words = format!(
-        "{of_rows} {about} tracks {named}. Only their order tells them apart, so check the sizes."
+        "{}? The tracks have {named}. Only their order tells them apart{check}.",
+        waiting.edit.done_to(&format!("the {nth} {about}"))
     );
     let heads = (1..=of_rows as u16).map(|nth| cell(ordinal(nth)).into());
     let head = row![space().width(LABEL)].extend(heads).spacing(GAP);
@@ -234,11 +297,19 @@ mod tests {
         let (mut files, mut state) = season();
         press(&mut files, &mut state, 2, EXCLUDE);
         assert_eq!(kept(&files), [3; 5]);
-        state.answer_order(&mut files, OrderAnswer::Cancel);
+        state.answer_order(
+            &mut files,
+            workbench::State::default().encode_start(),
+            OrderAnswer::Cancel,
+        );
         assert_eq!(kept(&files), [3; 5]);
 
         press(&mut files, &mut state, 2, EXCLUDE);
-        state.answer_order(&mut files, OrderAnswer::All);
+        state.answer_order(
+            &mut files,
+            workbench::State::default().encode_start(),
+            OrderAnswer::All,
+        );
         assert_eq!(kept(&files), [2, 2, 2, 2, 3]);
     }
 
@@ -246,7 +317,11 @@ mod tests {
     fn a_skipped_file_is_ignored_in_both_rows_and_not_asked_about_again() {
         let (mut files, mut state) = season();
         press(&mut files, &mut state, 2, EXCLUDE);
-        state.answer_order(&mut files, OrderAnswer::Skip);
+        state.answer_order(
+            &mut files,
+            workbench::State::default().encode_start(),
+            OrderAnswer::Skip,
+        );
         assert_eq!(kept(&files), [2, 2, 2, 3, 3]);
 
         let forced = RowEdit::Flag(remuxkit_core::spec::TrackFlag::Forced, true);
@@ -260,7 +335,11 @@ mod tests {
     fn a_file_that_joins_the_selection_is_asked_about() {
         let (mut files, mut state) = season();
         press(&mut files, &mut state, 2, EXCLUDE);
-        state.answer_order(&mut files, OrderAnswer::All);
+        state.answer_order(
+            &mut files,
+            workbench::State::default().encode_start(),
+            OrderAnswer::All,
+        );
         state.select(files.iter().map(|file| file.id).collect());
 
         press(&mut files, &mut state, 2, RowEdit::Keep(true));

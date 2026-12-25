@@ -329,6 +329,55 @@ fn bars(app: &App, files: &[FileId]) -> Vec<Option<[u16; 2]>> {
 }
 
 #[test]
+fn an_encode_of_videos_that_go_by_order_waits_for_an_answer() {
+    let file = || vec![picture(0, 1280, 720), picture(1, 1280, 720)];
+    let (mut app, ids) = season(&[file(), file(), file()]);
+    let second = |file: &FileId| (*file, TrackRef::input(1));
+    let row = Some(ids.iter().map(second).collect());
+    let kind = TrackKind::Video;
+    let encode_on = || {
+        let edit = VideoEdit::Encode(true);
+        bulk::Message::Pane(workbench::Message::VideoEdit(TrackRef::input(1), edit))
+    };
+    let encoded = |app: &App| -> Vec<bool> {
+        (ids.iter())
+            .map(|file| encode(app, *file, 1).is_some())
+            .collect()
+    };
+
+    send(
+        &mut app,
+        bulk::Message::Processing(bulk::Scope { kind, row }),
+    );
+    send(&mut app, encode_on());
+    assert!(app.bulk.waits());
+    assert_eq!(encoded(&app), [false; 3]);
+    // what the pane said is given up with the pane
+    in_pane(&mut app, workbench::Message::Processing(None));
+    assert!(!app.bulk.waits());
+
+    let row = Some(ids.iter().map(second).collect());
+    send(
+        &mut app,
+        bulk::Message::Processing(bulk::Scope { kind, row }),
+    );
+    send(&mut app, encode_on());
+    send(&mut app, bulk::Message::Order(bulk::OrderAnswer::All));
+    assert_eq!(encoded(&app), [true; 3]);
+    assert!(encode(&app, ids[0], 0).is_none());
+    // one answer is enough
+    let cropped = VideoEdit::CropSide(Side::Top, 20);
+    in_pane(
+        &mut app,
+        workbench::Message::VideoEdit(TrackRef::input(1), cropped),
+    );
+    assert!(!app.bulk.waits());
+    send(&mut app, bulk::Message::Undo);
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(encoded(&app), [false; 3]);
+}
+
+#[test]
 fn the_detection_of_one_file_ends_with_the_encode_that_undo_takes_back() {
     let uhd = || vec![picture(0, 3840, 2160)];
     let (mut app, ids) = season(&[uhd(), uhd()]);

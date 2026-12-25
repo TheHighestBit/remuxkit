@@ -8,7 +8,7 @@ use remuxkit_core::plan::PlanContext;
 
 use super::dialogs::{pick_attachment, pick_folder};
 use super::{App, Message, Shown};
-use crate::bulk::{self, Before, FileEdit, RowEdit, TypedIn};
+use crate::bulk::{self, FileEdit, RowEdit, TypedIn};
 use crate::files::{Edits, FileEntry, FileId, Probe};
 use crate::focus::Area;
 use crate::theme::{self, Element};
@@ -116,7 +116,7 @@ impl App {
             _ => self.bulk.files(&self.files),
         };
         let takes_sources = matches!(message, bulk::Message::ResetAll);
-        let before = Before::of(&self.files, &selected, takes_sources);
+        let before = self.bulk.before(&self.files, &selected, takes_sources);
         let typed = TypedIn::of(&message);
         let task = self.on_bulk_message(message);
         match typed {
@@ -131,7 +131,7 @@ impl App {
     /// (`bulk::State::end_name`). It is an edit of its own
     pub(super) fn end_name(&mut self, entered: bool) {
         let selected = self.bulk.files(&self.files);
-        let before = Before::of(&self.files, &selected, false);
+        let before = self.bulk.before(&self.files, &selected, false);
         self.bulk.end_name(&mut self.files, entered);
         self.bulk.undo.note(&mut self.files, before);
     }
@@ -167,11 +167,11 @@ impl App {
                 self.leave_field()
             }
             bulk::Message::Undo => {
-                let selected = self.bulk.files(&self.files);
-                self.bulk.undo.take_back(&mut self.files, &selected);
+                self.bulk.take_back(&mut self.files);
                 Task::none()
             }
             bulk::Message::ResetAll => {
+                self.bulk.forget_orders();
                 self.edit_selection(|context, edits| {
                     let mut state = workbench::State::default();
                     bulk::reset_container(edits);
@@ -260,7 +260,8 @@ impl App {
                 Task::none()
             }
             bulk::Message::Order(answer) => {
-                self.bulk.answer_order(&mut self.files, answer);
+                let start = self.workbench.encode_start();
+                self.bulk.answer_order(&mut self.files, start, answer);
                 self.leave_field()
             }
             bulk::Message::EditAll(kind, edit) => {

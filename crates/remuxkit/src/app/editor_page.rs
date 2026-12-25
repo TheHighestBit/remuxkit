@@ -4,7 +4,7 @@ use remuxkit_core::spec::TrackRef;
 use super::keys::enter_set_name;
 use super::update::editing;
 use super::{App, Message, Page, Shown};
-use crate::bulk::{Before, TypedIn};
+use crate::bulk::TypedIn;
 use crate::files::{Edits, FileEntry, Probe};
 use crate::focus::Area;
 use crate::parameter_editor;
@@ -68,7 +68,7 @@ impl App {
         let together = (self.shown == Shown::Selection).then(|| {
             let selected = self.bulk.files(&self.files);
 
-            Before::of(&self.files, &selected, false)
+            self.bulk.before(&self.files, &selected, false)
         });
         let typed = match &message {
             parameter_editor::Message::Line(_) => Some(TypedIn::Line),

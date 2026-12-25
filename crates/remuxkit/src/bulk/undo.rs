@@ -25,6 +25,8 @@ struct Edit {
     after: Vec<u64>,
     /// The field that it was typed in
     typed: Option<TypedIn>,
+    /// How many answers about the order of tracks were given before it
+    answers: usize,
 }
 
 /// A field of a pane that edits the files with each key
@@ -75,8 +77,9 @@ impl Edit {
             files: Vec::new(),
             after: Vec::new(),
             typed: None,
+            answers: before.answers,
         };
-        for (file, before) in before.0 {
+        for (file, before) in before.files {
             let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
                 continue;
             };
@@ -133,17 +136,24 @@ fn restore(file: &mut FileEntry, before: Snapshot) {
 }
 
 /// How files are ahead of an edit
-pub struct Before(Vec<(FileId, Snapshot)>);
+pub struct Before {
+    files: Vec<(FileId, Snapshot)>,
+    answers: usize,
+}
 
 impl Before {
-    /// `sources` is for an edit that can take the files' sources away
-    pub fn of(files: &Files, selected: &[FileId], sources: bool) -> Before {
+    /// `sources` is for an edit that can take the files' sources away.
+    /// `answers` is how many were given about the order of tracks
+    pub fn of(files: &Files, selected: &[FileId], sources: bool, answers: usize) -> Before {
         let before = selected.iter().filter_map(|&file| {
             let session = session(files, file)?;
             Some((file, session.snapshot(sources)))
         });
 
-        Before(before.collect())
+        Before {
+            files: before.collect(),
+            answers,
+        }
     }
 }
 
@@ -217,17 +227,16 @@ impl Undo {
         self.edits.iter().rposition(is_there)
     }
 
-    /// Takes the last edit back
-    pub fn take_back(&mut self, files: &mut Files, selected: &[FileId]) {
+    /// Takes the last edit back, and gives how many answers about the order
+    /// of tracks were given before it. `None` where nothing is taken back
+    pub fn take_back(&mut self, files: &mut Files, selected: &[FileId]) -> Option<usize> {
         if !self.is_ready(files, selected) {
-            return;
+            return None;
         }
 
         let last = self.last_there(files).map_or(0, |at| at + 1);
         self.edits.truncate(last);
-        let Some(edit) = self.edits.pop() else {
-            return;
-        };
+        let edit = self.edits.pop()?;
         for (file, before) in edit.files {
             if let Some(file) = files.get_mut(file) {
                 restore(file, before);
@@ -235,6 +244,8 @@ impl Undo {
         }
 
         settle(files, selected);
+
+        Some(edit.answers)
     }
 
     /// What is typed from now on is another edit, since it is typed for
@@ -281,7 +292,7 @@ mod tests {
         selected: &[FileId],
         edit: impl FnOnce(&mut Files),
     ) {
-        let before = Before::of(files, selected, false);
+        let before = Before::of(files, selected, false, 0);
         edit(files);
         undo.note(files, before);
     }

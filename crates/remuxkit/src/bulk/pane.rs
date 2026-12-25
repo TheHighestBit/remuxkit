@@ -9,6 +9,7 @@ use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
 use super::edits::{self, Reach, RowEdit, bulk_files, compared, row_reach};
+use super::order::{Held, Waiting};
 use super::sync::SyncEdit;
 use super::{Message, State, video};
 use crate::files::{FileId, Files, LineStanding, Probe, Session};
@@ -133,13 +134,16 @@ impl State {
     pub fn open_pane(&mut self, scope: Scope) {
         self.undo.end_typing();
         self.behind = None;
+        self.close_pane();
         self.pane = Some(Pane::new(scope));
     }
 
     /// Closes the open pane, and holds what it edits for the page of every
     /// parameter that takes its place
     pub fn leave_pane(&mut self) {
-        self.behind = self.pane.take().map(|pane| pane.scope);
+        let left = self.pane.take().map(|pane| pane.scope);
+        self.close_pane();
+        self.behind = left;
     }
 
     /// Opens the pane that the page took the place of
@@ -230,7 +234,10 @@ impl State {
         message: workbench::Message,
     ) {
         if matches!(message, workbench::Message::Processing(None)) {
-            self.pane = None;
+            self.close_pane();
+            return;
+        }
+        if self.asks_of_videos(files, &message) {
             return;
         }
         let tracks = self.tracks_in_pane(files);
@@ -312,6 +319,38 @@ impl State {
         }
     }
 
+    /// Has `message` wait where it edits video tracks that only their order
+    /// matches, unless that was said to hold. What waited before is given up
+    fn asks_of_videos(&mut self, files: &Files, message: &workbench::Message) -> bool {
+        let is_of_video = |scope: &Scope| scope.kind == TrackKind::Video;
+        if !self.in_pane().is_some_and(is_of_video) || !edits_videos(message) {
+            return false;
+        }
+        self.waiting = None;
+        let Some(row) = self.row_in_pane(files) else {
+            return false;
+        };
+        let reach = row_reach(files, &self.files(files), &row);
+        if reach.is_none_or(|reach| self.order_holds(&row, &reach)) {
+            return false;
+        }
+
+        self.waiting = Some(Waiting {
+            row,
+            edit: Held::Pane(message.clone()),
+        });
+
+        true
+    }
+
+    /// Closes the open pane. What one of its controls said, and what waits
+    /// for an answer, goes with it
+    fn close_pane(&mut self) {
+        self.pane = None;
+        self.waiting
+            .take_if(|waiting| matches!(waiting.edit, Held::Pane(_)));
+    }
+
     /// Gives each track of the pane's row an encoded copy, and opens the
     /// pane on the copies. An edit that asks about the order first leaves
     /// the pane as it is
@@ -343,6 +382,21 @@ impl State {
                 row: Some(copies),
             }));
         }
+    }
+}
+
+/// Whether `message`, from a pane of video tracks, edits them or what is
+/// extracted from them
+fn edits_videos(message: &workbench::Message) -> bool {
+    use workbench::Message::{
+        EncoderLine, ExtractHdr10Plus, ExtractRpu, Goal, GoalWays, PickEncodeOn, TakeSet, VideoEdit,
+    };
+
+    match message {
+        VideoEdit(..) | Goal(_) | GoalWays(_) | PickEncodeOn(..) | TakeSet(..) => true,
+        ExtractRpu(_) | ExtractHdr10Plus(_) => true,
+        EncoderLine(_, action) => action.is_edit(),
+        _ => false,
     }
 }
 

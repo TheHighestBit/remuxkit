@@ -290,6 +290,59 @@ fn a_file_that_was_skipped_is_asked_about_again_once_it_is_back() {
 }
 
 #[test]
+fn an_order_that_held_in_all_files_is_asked_about_again_after_undo() {
+    for back in [bulk::Message::Undo, bulk::Message::ResetAll] {
+        let (mut app, ids) = by_order(4);
+        press(&mut app, ids[0], 2, EXCLUDE);
+        send(&mut app, bulk::Message::Order(OrderAnswer::All));
+        assert_eq!(kept(&app, ids[3]), [0, 1]);
+
+        send(&mut app, back);
+        press(&mut app, ids[0], 2, EXCLUDE);
+        assert!(app.bulk.waits());
+        assert_eq!(kept(&app, ids[3]), [0, 1, 2]);
+    }
+
+    // the answer of an earlier edit stands
+    let (mut app, ids) = by_order(3);
+    press(&mut app, ids[0], 2, EXCLUDE);
+    send(&mut app, bulk::Message::Order(OrderAnswer::All));
+    press(&mut app, ids[0], 1, RowEdit::Name("Full".to_owned()));
+    send(&mut app, bulk::Message::Undo);
+    press(&mut app, ids[0], 1, RowEdit::Name("English".to_owned()));
+    assert!(!app.bulk.waits());
+}
+
+#[test]
+fn an_order_that_held_in_each_half_of_a_season_is_asked_about_for_the_whole() {
+    let usual = || vec![video(0), sized(1, 1000), sized(2, 2000)];
+    let swapped = || vec![video(0), sized(1, 2000), sized(2, 1000)];
+    let (mut app, ids) = season(&[usual(), usual(), swapped(), swapped()]);
+    for half in ids.chunks(2) {
+        app.bulk.select(half.to_vec());
+        press(
+            &mut app,
+            half[0],
+            1,
+            RowEdit::Flag(TrackFlag::Original, true),
+        );
+        send(&mut app, bulk::Message::Order(OrderAnswer::All));
+        press(
+            &mut app,
+            half[0],
+            2,
+            RowEdit::Flag(TrackFlag::Original, true),
+        );
+        assert!(!app.bulk.waits(), "one answer is for the half");
+    }
+
+    let _ = app.update(Message::SelectAll);
+    press(&mut app, ids[0], 2, EXCLUDE);
+    assert!(app.bulk.waits());
+    assert_eq!(kept(&app, ids[2]), [0, 1, 2]);
+}
+
+#[test]
 fn a_name_that_is_typed_takes_the_place_of_an_edit_that_waits() {
     let (mut app, ids) = by_order(2);
     press(&mut app, ids[0], 2, EXCLUDE);
