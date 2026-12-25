@@ -73,10 +73,11 @@ impl TableRow<'_> {
         (!self.is_added() && !edited.is_empty()).then_some(Message::PutBack(edited))
     }
 
-    /// Opens the pane of the row
+    /// Opens the pane of the row, which shows the tracks that an edit
+    /// reaches. There is none where each file is unclear or ignored
     pub fn processing(&self) -> Option<Message> {
-        let mut members = self.seen();
-        let takes = members.any(|member| member.shown.transformable);
+        let mut reached = self.members.iter().filter(|member| !member.ignored);
+        let takes = reached.any(|member| member.shown.transformable);
 
         takes.then(|| {
             Message::Processing(Scope {
@@ -140,7 +141,11 @@ pub fn process_all(rows: &[TableRow<'_>], kind: TrackKind) -> Option<Message> {
         .filter(|row| row.kind() == kind && row.is_kept());
     let kept: Vec<&TableRow<'_>> = kept.collect();
     let several = kept.len() > 1 || kept.iter().any(|row| !row.unclear.is_empty());
-    let takes = kept.iter().any(|row| row.processing().is_some());
+    let mut reached = kept.iter().flat_map(|row| row.every());
+    let takes = reached.any(|member| {
+        let shown = &member.shown;
+        shown.transformable && shown.kept && !member.ignored
+    });
 
     (several && takes).then(|| Message::Processing(Scope::every(kind)))
 }
@@ -155,7 +160,7 @@ pub fn edit_files(edit: FileEdit, files: &[&Session]) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Track;
-    use remuxkit_core::testing::{subtitle, video};
+    use remuxkit_core::testing::{audio, subtitle, video};
 
     use super::*;
     use crate::bulk::rows::table_rows;
@@ -281,5 +286,30 @@ mod tests {
             session.edit(|_, edits| edits.parked.extend(edits.spec.tracks.pop()));
         }
         assert!(of(&files, false));
+    }
+
+    #[test]
+    fn a_row_has_no_pane_where_an_edit_reaches_no_track() {
+        let takes = |files: &Files| {
+            let read: Vec<&FileEntry> = files.iter().collect();
+            let read: Vec<_> = sessions(&read).collect();
+            let rows = table_rows(&read, None).0;
+            let row = rows.iter().find(|row| row.kind() == TrackKind::Audio);
+            let of_all = process_all(&rows, TrackKind::Audio);
+
+            (row.unwrap().processing().is_some(), of_all.is_some())
+        };
+        let one = || vec![video(0), audio(1)];
+        let two = || vec![video(0), audio(1), audio(2)];
+        assert_eq!(takes(&rail(&[one(), one(), two()])), (true, true));
+        // no file is clear. The heading has the pane of them all
+        assert_eq!(takes(&rail(&[one(), two()])), (false, true));
+
+        let mut files = rail(&[one(), one()]);
+        for id in files.iter().map(|file| file.id).collect::<Vec<_>>() {
+            let session = files.get_mut(id).and_then(FileEntry::editable).unwrap();
+            session.edit(|_, edits| edits.ignored.push(TrackRef::input(1)));
+        }
+        assert_eq!(takes(&files), (false, false));
     }
 }
