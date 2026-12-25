@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::iter;
 use std::path::{MAIN_SEPARATOR, Path};
 
@@ -185,26 +185,36 @@ pub fn place(file: &FileEntry) -> Placed<'_> {
 
 /// `reasons`, what holds the job of `session`, with one for all that a WebM
 /// file cannot hold. The table of many files has no numbers of tracks to find
-/// them by
+/// them by. Two files with the same formats say the same, in whatever order
+/// their tracks come
 fn refusals(session: &Session, reasons: Vec<String>) -> Vec<String> {
-    let mut not_in_webm: Vec<String> = Vec::new();
+    let class = |track| {
+        let mut tracks = session.edits().spec.tracks.iter();
+        tracks
+            .find(|kept| kept.track_ref() == track)
+            .map(|kept| kept.kind as u8)
+    };
+    let mut not_in_webm = BTreeSet::new();
     let mut others = Vec::new();
     let errors = session.plan().errors.iter().map(Some);
     for (reason, error) in reasons.into_iter().zip(errors.chain(iter::repeat(None))) {
         let held = match error {
-            Some(SpecError::NotInWebm { codec, .. }) => codec_label(codec).to_string(),
-            Some(SpecError::EncodeHevcInWebm { .. }) => "HEVC".to_owned(),
-            Some(SpecError::DolbyVisionInWebm { .. }) => "Dolby Vision".to_owned(),
+            Some(SpecError::NotInWebm { track, codec }) => {
+                (class(*track), codec_label(codec).to_string())
+            }
+            Some(SpecError::EncodeHevcInWebm { track }) => (class(*track), "HEVC".to_owned()),
+            Some(SpecError::DolbyVisionInWebm { track }) => {
+                (class(*track), "Dolby Vision".to_owned())
+            }
             _ => {
                 others.push(reason);
                 continue;
             }
         };
-        if !not_in_webm.contains(&held) {
-            not_in_webm.push(held);
-        }
+        not_in_webm.insert(held);
     }
 
+    let mut not_in_webm: Vec<String> = not_in_webm.into_iter().map(|(_, held)| held).collect();
     let last = not_in_webm.pop();
     let in_webm = last.map(|last| match not_in_webm.is_empty() {
         true => format!("WebM cannot hold {last}"),
@@ -1011,27 +1021,34 @@ mod tests {
         let id = read_file(&mut files, "in.mkv");
         let file = files.get_mut(id).unwrap();
         let path = file.path.clone();
-        let sound = |id| {
+        let sound = |id, codec: &str| {
             let mut track = audio(id);
             if let Track::Audio(audio) = &mut track {
-                audio.common.codec = "ac3".to_owned();
+                audio.common.codec = codec.to_owned();
             }
             track
         };
-        let mut image = subtitle(3);
+        let mut image = subtitle(4);
         if let Track::Subtitle(subtitle) = &mut image {
             subtitle.common.codec = "hdmv_pgs_subtitle".to_owned();
         }
-        let probe = numbered_matroska_info(vec![hdr10(0), sound(1), sound(2), image]);
-        file.probe = Probe::ready(probe, &path);
-        edit(file, |edits| {
-            edits.set_output_path(PathBuf::from("m/in.webm"));
-        });
-        retitle(file);
+        // the same, in whatever order the tracks come
+        for [a, b, c] in [["ac3", "truehd", "ac3"], ["truehd", "ac3", "ac3"]] {
+            let sounds = [sound(1, a), sound(2, b), sound(3, c)];
+            let mut tracks = vec![hdr10(0)];
+            tracks.extend(sounds);
+            tracks.push(image.clone());
+            file.probe = Probe::ready(numbered_matroska_info(tracks), &path);
+            edit(file, |edits| {
+                edits.set_output_path(PathBuf::from("m/in.webm"));
+            });
+            retitle(file);
 
-        let placed = place(file);
-        assert_eq!(placed.group, Group::CannotRun);
-        assert_eq!(placed.reasons, ["WebM cannot hold HEVC, AC-3 or PGS"]);
+            let placed = place(file);
+            assert_eq!(placed.group, Group::CannotRun);
+            let expected = ["WebM cannot hold HEVC, AC-3, TrueHD or PGS"];
+            assert_eq!(placed.reasons, expected);
+        }
     }
 
     #[test]
