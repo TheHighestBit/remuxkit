@@ -80,7 +80,7 @@ pub fn view<'a>(
         });
         let close = rows.iter().any(|row| row.remove().is_some())
             || attachments::have_a_close(&read_sessions);
-        let columns = OptionalColumns::new(size.width, close, Some(widest));
+        let columns = OptionalColumns::new(size.width, close, Some(widest)).of_many();
 
         let mut of_kinds: Vec<(TrackKind, Element<'a, Message>)> = Vec::new();
         for (at, shown) in shown.into_iter().enumerate() {

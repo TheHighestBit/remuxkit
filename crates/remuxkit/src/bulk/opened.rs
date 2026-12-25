@@ -12,7 +12,7 @@ use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, cut_text, hinted, lead, mono};
 use crate::workbench::table::{
-    CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, LANG, OP, OUT, OptionalColumns, ROW_PAD, format_cell,
+    CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, OP, OUT, OptionalColumns, ROW_PAD, format_cell,
     size_cell,
 };
 
@@ -175,7 +175,7 @@ impl FileLine<'_> {
         line = line
             .push(
                 container(mono(self.language).style(ink))
-                    .width(LANG)
+                    .width(columns.lang)
                     .padding([0, 8]),
             )
             .push(letters(&self.flags, ink))
@@ -218,27 +218,28 @@ struct Differing {
     kept: bool,
     name: bool,
     language: bool,
-    flags: bool,
+    flags: Vec<TrackFlag>,
     extracted: bool,
 }
 
 impl Differing {
     fn of(row: &TableRow<'_>) -> Differing {
-        let flags = row.flags();
+        let flags = row.flags().into_iter();
+        let flags = flags.filter(|(_, state)| *state == Common::Mixed);
 
         Differing {
             kept: row.kept() == Some(Common::Mixed),
             name: row.name() == Some(Common::Mixed),
             language: row.language() == Some(Common::Mixed),
-            flags: flags.iter().any(|(_, state)| *state == Common::Mixed),
+            flags: flags.map(|(flag, _)| flag).collect(),
             extracted: row.extracted() == Some(Common::Mixed),
         }
     }
 
-    /// The flags of `member`, where those of the row differ
+    /// The flags of `member` that not every track of the row has
     fn flags_of(&self, member: &Member<'_>) -> Vec<TrackFlag> {
         let flags = member.shown.flags.iter();
-        let set = flags.filter(|(_, set)| self.flags && *set);
+        let set = flags.filter(|(flag, set)| *set && self.flags.contains(flag));
 
         set.map(|(flag, _)| *flag).collect()
     }

@@ -76,7 +76,7 @@ pub mod table {
     pub use super::attachments::{AttachmentOfMany, attached_row};
     pub use super::row_press::{FieldStops, RowPress, RowState};
     pub use super::rows::{
-        CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, InMany, LANG, OP, OUT, OptionalColumns, ROW_PAD,
+        CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, InMany, OP, OUT, OptionalColumns, ROW_PAD,
         STRIP_PADDING, Widest, extract_cell, extract_pill, format_cell, size_cell, track_row,
     };
     pub use super::tracks::{

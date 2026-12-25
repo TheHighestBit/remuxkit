@@ -42,7 +42,9 @@ pub const SIZE: f32 = 112.0;
 pub const SIZE_INSET: f32 = 14.0;
 /// The picker's menu is exactly as wide as its box,
 /// so it must be wide enough to read every lang tag in full
-pub const LANG: f32 = 150.0;
+pub(super) const LANG: f32 = 150.0;
+/// The least width of LANG, for a tag like `zh-Hant`
+const LANG_NARROW: f32 = 100.0;
 pub const FLAGS: f32 = 96.0;
 /// Wide enough for a strip's `Choose…`, which stands in this column
 pub const EXTRACT: f32 = 70.0;
@@ -113,6 +115,7 @@ pub struct OptionalColumns {
     /// A row can be taken away, so every row keeps the slot of its ×
     pub close: bool,
     pub format: f32,
+    pub lang: f32,
 }
 
 /// How wide the widest cells of NAME and FORMAT are, whole
@@ -141,6 +144,17 @@ impl OptionalColumns {
             short_labels: pane < SHORT_LABELS_BELOW,
             close,
             format,
+            lang: LANG,
+        }
+    }
+
+    /// The columns of the table of many files. The names of its rows stand
+    /// beside what tells the rows apart, so in a narrow pane LANG makes
+    /// room for them
+    pub fn of_many(self) -> OptionalColumns {
+        OptionalColumns {
+            lang: if self.compact { LANG_NARROW } else { LANG },
+            ..self
         }
     }
 }
@@ -490,9 +504,14 @@ pub fn track_row<'a>(
                     None => undo,
                 }
             });
-            let called = (many.as_ref())
-                .filter(|_| compact)
-                .map(|many| mono(many.called.clone()).style(fact_ink));
+            let called = many.as_ref().filter(|_| compact);
+            let called = called.map(|many| many.called.clone());
+            // without a name, what the tracks are says more than `unnamed`
+            let (without_name, called) = match (&title, called) {
+                (None, Some(called)) => (called, None),
+                (_, called) => (without_name.to_owned(), called),
+            };
+            let called = called.map(|called| mono(called).style(fact_ink));
             let size = size
                 .filter(|_| compact && !kept && id.is_some())
                 .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
@@ -503,17 +522,13 @@ pub fn track_row<'a>(
             // HDR, so that stays where the codec has no room
             let by_hdr = many.is_some() && kind == Some(TrackKind::Video);
             let first = by_hdr.then(|| chips.next()).flatten();
-            let (stays, gives_way) = match first {
-                Some(first) => (Some(first), called),
-                None => (called, None),
-            };
 
-            lead(name_text(title.as_deref(), without_name, kept))
+            lead(name_text(title.as_deref(), &without_name, kept))
                 .extend(pencil)
                 .extend(undo)
-                .extend(stays)
+                .extend(first)
                 .spare(
-                    (gives_way.into_iter())
+                    (called.into_iter())
                         .chain(chips)
                         .chain(size.map(Into::into)),
                 )
@@ -573,7 +588,7 @@ pub fn track_row<'a>(
             .into(),
         (_, None) => space().into(),
     };
-    line = line.push(container(lang).width(LANG));
+    line = line.push(container(lang).width(columns.lang));
 
     // the four rarer flags open on a second line
     let is_rare_flag = |flag: &TrackFlag| {
@@ -741,7 +756,7 @@ pub(super) fn table_row<'a, M: Clone + 'a>(
 /// longer than its cell ends in an ellipsis, and shows whole on hover
 pub(super) fn name_text<'a, M: 'a>(
     title: Option<&str>,
-    without: &'static str,
+    without: &str,
     kept: bool,
 ) -> Element<'a, M> {
     let (label, font) = name_face(title, without, kept);

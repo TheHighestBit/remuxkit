@@ -10,7 +10,7 @@ use remuxkit_core::warnings::Warning;
 
 use super::keys::CursorRow;
 use super::rows::{
-    CLOSE, FLAGS, GAP, HANDLE, INFO, LANG, NAME_CHIP_PADDING, OUT, OptionalColumns, SIZE, UNNAMED,
+    CLOSE, FLAGS, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, SIZE, UNNAMED,
     extract_cell, extract_pill, extract_strip, format_cell, name_text, op_cell, row_strip,
     size_cell, table_row,
 };
@@ -215,6 +215,7 @@ fn attachment_row<'a>(
             (format, size_cell(a.size, ink))
         }),
         pill,
+        columns,
     );
     let cells = if columns.close {
         cells.push(space().width(CLOSE))
@@ -271,6 +272,7 @@ pub fn attached_row<'a, M: Clone + 'a>(
             (format, space().width(SIZE).into())
         }),
         space().into(),
+        columns,
     )
     .push(remove);
 
@@ -316,6 +318,7 @@ impl<'a, M: Clone + 'a> AttachmentOfMany<'a, M> {
                 (format, size_cell(self.size, ink))
             }),
             space().into(),
+            columns,
         );
         let close = columns.close.then(|| space().width(CLOSE).into());
 
@@ -340,6 +343,7 @@ fn cells<'a, M: 'a>(
     name: Element<'a, M>,
     facts: Option<(Element<'a, M>, Element<'a, M>)>,
     pill: Element<'a, M>,
+    columns: OptionalColumns,
 ) -> Row<'a, M, Theme> {
     let mut line = row![
         space().width(HANDLE),
@@ -353,7 +357,7 @@ fn cells<'a, M: 'a>(
         line = line.push(format).push(size);
     }
 
-    line.push(space().width(LANG + GAP + FLAGS))
+    line.push(space().width(columns.lang + GAP + FLAGS))
         .push(extract_cell(pill))
         .push(op_cell(None))
 }

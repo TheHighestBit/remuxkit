@@ -19,7 +19,7 @@ use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Section};
 use crate::widgets::{self, Chip, chip, close, hinted, lead, mono};
 use crate::workbench::table::{
-    AttachmentOfMany, CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, LANG, OP, OUT, OptionalColumns,
+    AttachmentOfMany, CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, OP, OUT, OptionalColumns,
     add_button, all_or_none, attached_row, extract_pair, format_cell, size_cell,
 };
 
@@ -274,7 +274,7 @@ impl<'a> InFile<'a> {
                 .push(format_cell(String::new(), ink, columns.format))
                 .push(size_cell(size, ink));
         }
-        let rest = LANG + GAP + FLAGS + GAP + EXTRACT + GAP + OP;
+        let rest = columns.lang + GAP + FLAGS + GAP + EXTRACT + GAP + OP;
         let close = columns.close.then(|| space().width(CLOSE).into());
 
         line.push(space().width(rest)).extend(close).into()

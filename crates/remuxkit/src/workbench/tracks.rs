@@ -13,7 +13,7 @@ use super::attachments::attachments_section;
 use super::chapters::chapters_section;
 use super::processing::{Scope, class_wide};
 use super::rows::{
-    CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, INFO, LANG, NAME_X, OP, OUT, OptionalColumns,
+    CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, INFO, NAME_X, OP, OUT, OptionalColumns,
     ROW_PAD, SIZE, SIZE_INSET, STRIP_PADDING, TrackRow, Widest, audio_row, derived_row, op_cell,
     row_strip, subtitle_row, track_row, video_row,
 };
@@ -267,7 +267,7 @@ pub fn column_labels<'a, M: 'a>(out: &'static str, columns: OptionalColumns) -> 
     }
 
     line = line
-        .push(label("LANG").width(LANG))
+        .push(label("LANG").width(columns.lang))
         .push(label("FLAGS").width(FLAGS))
         .push(label("EXTRACT").width(EXTRACT).center())
         .push(label("OP").width(OP).center());
