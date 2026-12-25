@@ -58,8 +58,8 @@ fn alone(app: &mut App, file: FileId, edit: impl FnOnce(&mut Edits)) {
 }
 
 /// Where the outputs of `ids` go
-fn outputs(app: &App, ids: &[FileId]) -> Vec<String> {
-    each(app, ids, |spec| spec.target().display().to_string())
+fn outputs(app: &App, ids: &[FileId]) -> Vec<PathBuf> {
+    each(app, ids, |spec| spec.target().to_owned())
 }
 
 /// The group of `file` in the review, and the reasons it is there
@@ -187,7 +187,8 @@ fn every_output_goes_to_the_folder_under_its_own_name_and_back() {
         "out/Second.mkv",
         "out/2.mkv",
         "m/3.remux.mkv",
-    ];
+    ]
+    .map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), moved);
     edit(&mut app, to_folder("out"));
     undo(&mut app);
@@ -199,7 +200,8 @@ fn every_output_goes_to_the_folder_under_its_own_name_and_back() {
         "m/Second.mkv",
         "m/2.remux.mkv",
         "m/3.remux.mkv",
-    ];
+    ]
+    .map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), beside);
 }
 
@@ -220,7 +222,8 @@ fn a_picked_folder_is_for_the_files_that_were_selected_when_the_dialog_opened() 
         "m/1.remux.mkv",
         "m/2.remux.mkv",
         "m/3.remux.mkv",
-    ];
+    ]
+    .map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), moved);
 
     // a dialog that was closed without a pick
@@ -334,13 +337,13 @@ fn every_file_in_another_container_is_remuxed_to_the_chosen_one() {
     assert_eq!(will_change(&app), []);
 
     edit(&mut app, TO_WEBM);
-    let webm = ["m/0.remux.webm", "m/1.remux.webm", "m/2.remux.webm"];
+    let webm = ["m/0.remux.webm", "m/1.remux.webm", "m/2.remux.webm"].map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), webm);
     assert_eq!(will_change(&app), ids[..2], "the third is a WebM already");
     edit(&mut app, TO_WEBM);
     undo(&mut app);
     assert_eq!(will_change(&app), []);
-    let mkv = ["m/0.remux.mkv", "m/1.remux.mkv", "m/2.remux.mkv"];
+    let mkv = ["m/0.remux.mkv", "m/1.remux.mkv", "m/2.remux.mkv"].map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), mkv);
 
     edit(&mut app, TO_WEBM);
@@ -358,10 +361,10 @@ fn the_container_changes_in_no_file_that_a_job_holds() {
     });
 
     edit(&mut app, TO_WEBM);
-    let expected = ["m/0.remux.webm", "m/1.remux.mkv", "other/2.webm"];
+    let expected = ["m/0.remux.webm", "m/1.remux.mkv", "other/2.webm"].map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), expected);
     undo(&mut app);
-    let before = ["m/0.remux.mkv", "m/1.remux.mkv", "other/2.webm"];
+    let before = ["m/0.remux.mkv", "m/1.remux.mkv", "other/2.webm"].map(PathBuf::from);
     assert_eq!(outputs(&app, &ids), before);
 }
 
