@@ -9,7 +9,7 @@ use super::fields::Fields;
 use super::file_edits::FileEdit;
 use super::keys::Heading;
 use super::presses::edit_files;
-use super::table::{ROW_PADDING, section_heading};
+use super::table::{ROW_PADDING, file_heading};
 use super::{Message, attachments, chapters, title};
 use crate::files::Session;
 use crate::focus::{Area, Focus};
@@ -51,7 +51,7 @@ pub fn section<'a>(
         .align_y(Center);
 
     column![
-        section_heading(name, ink, buttons, focus),
+        file_heading(name, ink, buttons, focus),
         hairline(|t| t.border_subtle),
         container(line).padding(ROW_PADDING),
     ]

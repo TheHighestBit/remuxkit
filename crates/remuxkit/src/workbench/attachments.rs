@@ -10,7 +10,7 @@ use remuxkit_core::warnings::Warning;
 
 use super::keys::CursorRow;
 use super::rows::{
-    CLOSE, FLAGS, GAP, HANDLE, INFO, LANG, NAME_CHIP_PADDING, OUT, OptionalColumns, SIZE,
+    CLOSE, FLAGS, GAP, HANDLE, INFO, LANG, NAME_CHIP_PADDING, OUT, OptionalColumns, SIZE, UNNAMED,
     extract_cell, extract_pill, extract_strip, format_cell, name_text, op_cell, row_strip,
     size_cell, table_row,
 };
@@ -178,7 +178,7 @@ fn attachment_row<'a>(
     } else {
         theme::text::faint
     };
-    let name = lead(name_text(a.filename.as_deref(), kept)).extend(cover);
+    let name = lead(name_text(a.filename.as_deref(), UNNAMED, kept)).extend(cover);
 
     let mut facts = Vec::new();
     facts.extend(a.mimetype.clone());
@@ -245,7 +245,7 @@ fn attached_row<'a>(
         .width(CLOSE)
         .on_press_with(|| Message::RemoveAttachment(path.to_owned()));
     let cover = covers::attached_key(path, name).map(|key| cover_slot(covers.get(&key), true));
-    let name = lead(name_text(Some(&attachment_name(path, name)), true))
+    let name = lead(name_text(Some(&attachment_name(path, name)), UNNAMED, true))
         .spare(iter::once(chip(source, NAME_CHIP_PADDING)).chain(cover));
 
     let cells = cells(

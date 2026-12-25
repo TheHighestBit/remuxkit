@@ -66,15 +66,21 @@ fn the_cursor_goes_over_every_heading_and_row_and_stops_at_the_ends() {
 }
 
 #[test]
-fn tab_goes_to_the_controls_of_the_line_under_the_cursor_alone() {
+fn tab_goes_to_the_files_of_the_row_under_the_cursor_alone() {
     let (mut window, ids) = episodes();
+    // the first key only shows the cursor, which is on VIDEO
+    window.press(Named::ArrowDown);
+    window.press(Named::ArrowDown);
+    assert_eq!(window.tabs(), [], "the keys press the controls of a row");
+
     // a press of the pointer takes the cursor to the row that it opens
+    window.app.focus = Focus::table(Seen::Hidden);
     let row = (ids[0], TrackRef::input(1));
     send(&mut window.app, bulk::Message::Unfold(row, true));
     let all = window.stops().stops;
     let on_row = window.tabs();
-    let name = bulk::name_field(&row_of(&window.app, ids[0], TrackRef::input(1)));
-    assert!(on_row.contains(&name), "{on_row:?}");
+    assert_eq!(on_row.len(), 2 * ids.len(), "{on_row:?}");
+    let first = on_row[0].clone();
 
     window.app.focus = Focus::table(Seen::Shown);
     window.press(Named::Home);
@@ -83,10 +89,10 @@ fn tab_goes_to_the_controls_of_the_line_under_the_cursor_alone() {
     assert!(on_video.iter().all(|id| !on_row.contains(id)));
 
     // a press goes to any other control too
-    let other = all.iter().find(|stop| stop.id == name).unwrap();
+    let other = all.iter().find(|stop| stop.id == first).unwrap();
     let _ = window.app.on_press();
     let _ = window.app.on_placed(Some(other.clone()));
-    assert_eq!(window.app.focus.at, name);
+    assert_eq!(window.app.focus.at, first);
     window.press(Named::Tab);
     assert_ne!(window.app.focus.area, Area::Workbench);
 }
@@ -332,10 +338,10 @@ fn the_focus_goes_back_to_the_row_as_its_pane_closes() {
 #[test]
 fn the_arrows_to_the_sides_open_and_close_the_row() {
     let (mut window, ids) = episodes();
-    let field = bulk::name_field(&row_of(&window.app, ids[0], AC3));
+    let file = bulk::file_stop(ids[0], AC3);
     let is_open = |window: &mut Window| {
         let stops = window.stops().stops;
-        stops.iter().any(|stop| stop.id == field)
+        stops.iter().any(|stop| stop.id == file)
     };
     window.press(Named::ArrowRight);
     for _ in 0..4 {
@@ -555,7 +561,7 @@ fn f2_names_the_tracks_of_the_row_and_enter_goes_back_to_it() {
     undo(&mut window);
     assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
 
-    // the second time the row is open already
+    // Escape gives up what was typed
     window.press(Named::F2);
     type_text(&mut window, "x");
     window.press(Named::Escape);
@@ -612,33 +618,40 @@ fn l_picks_the_language_of_the_tracks_of_the_row() {
 }
 
 #[test]
-fn tab_reaches_the_language_box_and_enter_opens_it() {
-    let (mut window, ids) = that_differ();
-    window.press(Named::ArrowRight);
-    let row = row_of(&window.app, ids[0], AC3);
-    let tabs = window.tabs();
-    let place = |of: Id| tabs.iter().position(|id| *id == of).expect("a stop");
-    let language = place(bulk::language_field(&row));
-    assert_eq!(language, place(bulk::name_field(&row)) + 1);
-
-    window.app.focus = Focus::table(Seen::Shown);
-    for _ in 0..=language {
-        window.press(Named::Tab);
+fn a_row_that_is_excluded_takes_no_name_no_language_and_no_flag() {
+    let (window, ids) = that_differ();
+    let mut window = at_line(window.app, 6);
+    window.press(Named::Space);
+    let before = will_change(&window.app);
+    let kept_now: Vec<_> = ids.iter().map(|id| kept(&window.app, *id)).collect();
+    window.press(Named::F2);
+    for key in ["l", "f", "s", "c"] {
+        letter(&mut window, key);
     }
-    assert_eq!(window.app.focus.at, bulk::language_field(&row));
-    // a closed box takes no typing, and Tab goes on from it
-    letter(&mut window, "d");
-    window.press(Named::Tab);
-    assert_eq!(window.app.focus.at, tabs[language + 1]);
-    window.key(Key::Named(Named::Tab), Modifiers::SHIFT);
-
-    window.press(Named::Enter);
-    type_text(&mut window, "de");
-    window.press(Named::Enter);
-    let german = ["de", "de", "en", "en"];
-    assert_eq!(named(&window, &ids), as_named(NO_NAMES, german));
+    assert!(window.app.focus.on_table());
     undo(&mut window);
-    assert_eq!(named(&window, &ids), as_named(NO_NAMES, ENGLISH));
+    let kept_then: Vec<_> = ids.iter().map(|id| kept(&window.app, *id)).collect();
+    assert_ne!(kept_then, kept_now, "it was the only edit");
+    assert_ne!(will_change(&window.app), before);
+}
+
+#[test]
+fn a_name_that_no_key_changed_is_no_edit() {
+    let (mut window, ids) = that_differ();
+    let before = will_change(&window.app);
+    window.press(Named::F2);
+    let row = row_of(&window.app, ids[0], AC3);
+    assert_eq!(window.app.focus.at, bulk::name_field(&row));
+    window.press(Named::Enter);
+    assert_eq!(will_change(&window.app), before);
+    assert_eq!(window.app.focus, Focus::table(Seen::Shown));
+
+    // and the field closes, so the keys act on the row
+    window.press(Named::F2);
+    window.press(Named::Escape);
+    assert!(window.app.focus.on_table());
+    letter(&mut window, "e");
+    assert_eq!(extractions(&window.app, &ids), [1, 1, 0, 0]);
 }
 
 /// Six files, the third and the fourth of which ask which of their AC-3

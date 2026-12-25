@@ -341,6 +341,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // the app gives and takes the typing between two events
+        if matches!(self.kind, StopKind::Field) {
+            let typing = self.typing(tree, layout, renderer);
+            tree.state.downcast_mut::<State>().typing = typing;
+        }
         let state = tree.state.downcast_mut::<State>();
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
             state.modifiers = *modifiers;

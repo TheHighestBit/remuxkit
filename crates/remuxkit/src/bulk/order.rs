@@ -129,7 +129,11 @@ pub fn strip<'a>(
         .push(row(answers).spacing(6).wrap())
         .spacing(6);
 
-    strip_with(content.into(), |t| t.accent, super::table::STRIP_PADDING)
+    strip_with(
+        content.into(),
+        |t| t.accent,
+        crate::workbench::table::STRIP_PADDING,
+    )
 }
 
 const LABEL: f32 = 170.0;

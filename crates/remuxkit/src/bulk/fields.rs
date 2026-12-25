@@ -36,9 +36,11 @@ pub struct Fields {
     tags: Vec<String>,
     /// The search of the language boxes. Only one of them can be open
     pub languages: combo_box::State<Entry>,
-    /// The text being typed. Every file is planned again once the typing
-    /// ends, and not at each key
-    typed: Option<(Typed, String)>,
+    /// The row whose rarer flags show
+    pub flags_open: Option<RowKey>,
+    /// The field being typed in, with its text once a key changed that.
+    /// Every file is planned again once the typing ends, and not at each key
+    typed: Option<(Typed, Option<String>)>,
 }
 
 impl Default for Fields {
@@ -46,6 +48,7 @@ impl Default for Fields {
         Fields {
             tags: Vec::new(),
             languages: combo_box::State::new(entries(&[])),
+            flags_open: None,
             typed: None,
         }
     }
@@ -70,28 +73,40 @@ impl Fields {
         self.languages = combo_box::State::with_selection(entries, Some(&typed));
     }
 
+    /// Shows the rarer flags of `row`, or hides them
+    pub fn toggle_flags(&mut self, row: RowKey) {
+        let open = self.flags_open.take();
+        self.flags_open = (open.as_ref() != Some(&row)).then_some(row);
+    }
+
+    /// Makes the name of `row` a field. It holds the name that shows until
+    /// a key changes that
+    pub fn begin_name(&mut self, row: RowKey) {
+        self.typed = Some((Typed::Name(row), None));
+    }
+
     pub fn type_text(&mut self, of: Typed, text: String) {
-        self.typed = Some((of, text));
+        self.typed = Some((of, Some(text)));
     }
 
+    /// Ends the typing. `None` when no key changed the text
     pub fn take_typed(&mut self) -> Option<(Typed, String)> {
-        self.typed.take()
+        let (of, text) = self.typed.take()?;
+
+        Some((of, text?))
     }
 
-    /// What is typed as the name of `row`
-    pub fn name_of(&self, row: &RowKey) -> Option<&str> {
-        match &self.typed {
-            Some((Typed::Name(of), name)) if of == row => Some(name),
-            _ => None,
-        }
+    /// Ends the typing without its text. The answer is whether it was of a
+    /// name, whose field goes with it
+    pub fn drop_typed(&mut self) -> bool {
+        matches!(self.typed.take(), Some((Typed::Name(_), _)))
     }
 
-    /// What is typed as the title
-    pub fn title(&self) -> Option<&str> {
-        match &self.typed {
-            Some((Typed::Title, title)) => Some(title),
-            _ => None,
-        }
+    /// What is typed for `of`
+    pub fn typed(&self, of: &Typed) -> Option<&str> {
+        let (typed, text) = self.typed.as_ref()?;
+
+        text.as_deref().filter(|_| typed == of)
     }
 
     /// Whether `field` is the one that is being typed in

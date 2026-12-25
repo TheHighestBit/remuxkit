@@ -44,7 +44,7 @@ pub fn view<'a>(
         Common::Same(title) => (title, "untitled"),
         Common::Mixed => ("", "mixed"),
     };
-    let shown = fields.title().unwrap_or(shown);
+    let shown = fields.typed(&Typed::Title).unwrap_or(shown);
     let empty = shown.is_empty();
     let field = text_input(hint, shown)
         .on_input(Message::TitleTyped)

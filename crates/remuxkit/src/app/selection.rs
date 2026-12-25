@@ -13,7 +13,7 @@ use crate::files::{Edits, FileEntry, FileId, Probe};
 use crate::focus::Area;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::{self, SIDE, goal};
+use crate::workbench::{self, SIDE, TableKey, goal};
 
 /// The stop of the button that selects every file
 const SELECT_ALL: Id = Id::new("rail.select_all");
@@ -145,6 +145,15 @@ impl App {
                 self.bulk.unfold(track, open);
                 Task::none()
             }
+            bulk::Message::EditName(row) => {
+                let field = self.bulk.edit_name(row);
+                self.enter_field(field)
+            }
+            bulk::Message::Flags(row) => {
+                self.bulk.toggle_flags(row);
+                Task::none()
+            }
+            bulk::Message::NotTaken => Task::none(),
             bulk::Message::NameTyped(row, name) => {
                 self.bulk.type_name(row, name);
                 Task::none()
@@ -193,7 +202,12 @@ impl App {
             }
             bulk::Message::LanguageClosed => {
                 self.bulk.end_language_search();
-                Task::none()
+                // the keys act on the row again, unless they went elsewhere
+                let of_row = self.bulk.field_of(&self.files, TableKey::Language);
+                match of_row.is_some_and(|field| self.focus.holds(&field)) {
+                    true => self.leave_field(),
+                    false => Task::none(),
+                }
             }
             bulk::Message::Edit(row, edit @ RowEdit::Language(_)) => {
                 self.bulk.edit_row(&mut self.files, row, edit);

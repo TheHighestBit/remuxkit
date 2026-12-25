@@ -55,7 +55,7 @@ pub use processing::{
 pub(crate) use processing::{
     LineField, ShownLine, line_field, line_field_of_many, line_view, saved_picker, standing_of_all,
 };
-pub use rows::{TrackRow, flag_pill, language_box};
+pub use rows::TrackRow;
 use skeleton::skeleton;
 pub use tracks::shown_track;
 use tracks::tracks;
@@ -66,6 +66,19 @@ pub use update::{
     keep_attachments, match_dolby_vision_to_webm, offers, probed_track, remove_track, reset,
     reset_all, set_sync, take_set, type_line, type_set, update,
 };
+
+/// The parts of the table of tracks. The table of many files is drawn with
+/// them too
+pub mod table {
+    pub use super::row_press::{FieldStops, RowPress, RowState};
+    pub use super::rows::{
+        CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, InMany, LANG, OP, OUT, OptionalColumns, ROW_PAD,
+        STRIP_PADDING, Widest, format_cell, size_cell, track_row,
+    };
+    pub use super::tracks::{
+        all_or_none, column_labels, extract_pair, group_row, kept_count, section_heading,
+    };
+}
 
 /// A field of a row that takes typing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

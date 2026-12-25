@@ -6,7 +6,7 @@ use iced::widget::Id;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
-use super::fields::{TITLE, Typed, language_field, name_field};
+use super::fields::{TITLE, Typed, language_field};
 use super::file_edits::FileEdit;
 use super::presses::{edit_files, extract_all, keep_all, video_processing};
 use super::rows::{TableRow, table_rows};
@@ -165,6 +165,8 @@ impl<'a> Drawn<'a> {
 
         let heading = match message {
             Message::Edit(key, _)
+            | Message::EditName(key)
+            | Message::Flags(key)
             | Message::NameTyped(key, _)
             | Message::NameDone(Typed::Name(key)) => {
                 return row(&|row| row.key == *key).map(Line::Row);
@@ -201,7 +203,11 @@ impl Drawn<'_> {
                 row.unfold(held, to).filter(|_| held.is_some() != to)
             }
             BulkKey::Table(TableKey::Keep) => row.toggle(),
-            BulkKey::Table(TableKey::Flag(flag)) => row.toggle_flag(flag),
+            // the name and the flags only show on a row that is kept
+            BulkKey::Table(TableKey::Rename) => {
+                (row.is_kept()).then(|| Message::EditName(row.key.clone()))
+            }
+            BulkKey::Table(TableKey::Flag(flag)) if row.is_kept() => row.toggle_flag(flag),
             BulkKey::Table(TableKey::Extract) => row.toggle_extract(),
             // the video tracks have their pane together
             BulkKey::Table(TableKey::Processing) => {
@@ -225,7 +231,7 @@ impl Drawn<'_> {
                 keep_all(&self.rows, kind, true).or_else(|| keep_all(&self.rows, kind, false))
             }
             (Heading::Tracks(kind), TableKey::Extract) => {
-                extract_all(&self.rows, kind).map(|(_, press)| press)
+                extract_all(&self.rows, kind, true).or_else(|| extract_all(&self.rows, kind, false))
             }
             (Heading::Chapters, TableKey::Extract) => {
                 chapters::extraction(&self.files).and_then(edit)
@@ -293,15 +299,14 @@ impl State {
         }
     }
 
-    /// The field that `key` goes to on the line under the cursor. A row that
-    /// is closed has none until it opens
+    /// The field that `key` goes to on the line under the cursor
     pub fn field_of(&self, files: &Files, key: TableKey) -> Option<Id> {
         let table = Drawn::of(self, files);
         match (self.cursor.line(&table.lines, &table.rows)?, key) {
-            (Line::Row(at), TableKey::Rename) => Some(name_field(&table.rows[at].key)),
             (Line::Row(at), TableKey::Language) => {
                 let row = &table.rows[at];
-                row.language().map(|_| language_field(&row.key))
+                let language = row.language().filter(|_| row.is_kept());
+                language.map(|_| language_field(&row.key))
             }
             (Line::Heading(Heading::Title), TableKey::Rename) => Some(TITLE),
             _ => None,

@@ -6,13 +6,13 @@ use remuxkit_core::spec::TrackRef;
 
 use super::Message;
 use super::edits::{Reach, compared};
-use super::table::STRIP_PADDING;
 use crate::files::{FileId, Files, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element};
 use crate::widgets::{self, small_button};
 use crate::workbench::set::language_of;
+use crate::workbench::table::STRIP_PADDING;
 
 /// The languages the user is choosing from, while the strip is open
 #[derive(Debug, Clone, PartialEq, Eq)]

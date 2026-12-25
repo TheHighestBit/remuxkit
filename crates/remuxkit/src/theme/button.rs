@@ -313,6 +313,14 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     toggle(|t| t.accent, set)
 }
 
+/// The toggle of a flag of many tracks. `None` is one that only some have
+pub fn pill_of_many(set: Option<bool>) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| match set {
+        Some(set) => pill(set)(theme, status),
+        None => pill_of_some(theme, status),
+    }
+}
+
 /// The toggle of a flag that some of the tracks of a row have
 pub fn pill_of_some(theme: &Theme, status: Status) -> Style {
     let hovered = matches!(status, Status::Hovered | Status::Pressed);

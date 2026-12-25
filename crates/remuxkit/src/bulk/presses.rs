@@ -109,13 +109,11 @@ pub fn keep_all(rows: &[TableRow<'_>], kind: TrackKind, keep: bool) -> Option<Me
     changes.then_some(Message::EditAll(kind, RowEdit::Keep(keep)))
 }
 
-/// Extracts every track of `kind`, or none once all are. The flag says that
-/// it extracts them
-pub fn extract_all(rows: &[TableRow<'_>], kind: TrackKind) -> Option<(bool, Message)> {
-    let extracted = Common::of(of_kind(rows, kind).filter_map(|member| member.extracted))?;
-    let extract = !extracted.is(&true);
+/// Extracts every track of `kind`, or none
+pub fn extract_all(rows: &[TableRow<'_>], kind: TrackKind, extract: bool) -> Option<Message> {
+    let changes = of_kind(rows, kind).any(|member| member.extracted == Some(!extract));
 
-    Some((extract, Message::EditAll(kind, RowEdit::Extract(extract))))
+    changes.then_some(Message::EditAll(kind, RowEdit::Extract(extract)))
 }
 
 /// Opens the pane of every kept video track of `files`
@@ -195,7 +193,8 @@ mod tests {
                 assert!(keep_all(&rows, kind, false).is_none(), "nothing is left");
             }
             if let RowEdit::Extract(_) = edit {
-                assert!(matches!(extract_all(&rows, kind), Some((false, _))));
+                assert!(extract_all(&rows, kind, true).is_none(), "all are");
+                assert!(extract_all(&rows, kind, false).is_some());
             }
         }
     }

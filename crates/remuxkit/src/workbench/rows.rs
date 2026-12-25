@@ -2,8 +2,8 @@ use std::path::Path;
 
 use iced::widget::text::LineHeight;
 use iced::widget::{
-    Button, ComboBox, Id, button, column, combo_box, container, mouse_area, row, space, text,
-    text_input,
+    Button, ComboBox, Id, TextInput, button, column, combo_box, container, mouse_area, row, space,
+    text, text_input,
 };
 use iced::{Center, Color, Fill, Font, Padding, Right};
 use remuxkit_core::languages::tag_for;
@@ -24,35 +24,36 @@ use super::labels::{
 };
 use super::languages::Entry;
 use super::row_press::{RowPress, RowState};
+use crate::focus::Area;
 use crate::theme::{self, Element, Section, Theme};
 use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
 /// The drag grip's gutter
-pub(super) const HANDLE: f32 = 18.0;
+pub const HANDLE: f32 = 18.0;
 /// The ⓘ that opens a track's details, before its id
-pub(super) const INFO: f32 = 16.0;
+pub const INFO: f32 = 16.0;
 /// Wide enough for a derived track of an extra, `#A0.1`
-pub(super) const OUT: f32 = 46.0;
+pub const OUT: f32 = 46.0;
 /// The least FORMAT gets while the table shows it
 pub(super) const FORMAT_LEAST: f32 = 200.0;
-pub(super) const SIZE: f32 = 112.0;
+pub const SIZE: f32 = 112.0;
 /// What SIZE keeps clear on its right, so the right-aligned sizes stand
 /// apart from LANG
-pub(super) const SIZE_INSET: f32 = 14.0;
+pub const SIZE_INSET: f32 = 14.0;
 /// The picker's menu is exactly as wide as its box,
 /// so it must be wide enough to read every lang tag in full
-pub(super) const LANG: f32 = 150.0;
-pub(super) const FLAGS: f32 = 96.0;
+pub const LANG: f32 = 150.0;
+pub const FLAGS: f32 = 96.0;
 /// Wide enough for a strip's `Choose…`, which stands in this column
-pub(super) const EXTRACT: f32 = 70.0;
+pub const EXTRACT: f32 = 70.0;
 /// The gear that opens a track's PROCESSING
-pub(super) const OP: f32 = 26.0;
+pub const OP: f32 = 26.0;
 /// The × of a borrowed row or a derived row, past every column. Every
 /// row and strip keeps the slot while one row has it
-pub(super) const CLOSE: f32 = 22.0;
-pub(super) const GAP: f32 = 10.0;
+pub const CLOSE: f32 = 22.0;
+pub const GAP: f32 = 10.0;
 /// Around a row's cells. A row of the small controls comes to 40 high
-pub(super) const ROW_PAD: Padding = Padding {
+pub const ROW_PAD: Padding = Padding {
     top: 10.0,
     right: 18.0,
     bottom: 10.0,
@@ -62,10 +63,10 @@ pub(super) const ROW_PAD: Padding = Padding {
 /// without the row's buttons
 pub(super) const GROUP_HEIGHT: f32 = 36.0;
 /// Where NAME, the only flexible column, starts
-pub(super) const NAME_X: f32 = ROW_PAD.left + HANDLE + GAP + INFO + GAP + OUT + GAP;
+pub const NAME_X: f32 = ROW_PAD.left + HANDLE + GAP + INFO + GAP + OUT + GAP;
 /// Around a strip's line under a row. The line starts where the names do,
 /// past the strip's rule
-pub(super) const STRIP_PADDING: Padding = Padding {
+pub const STRIP_PADDING: Padding = Padding {
     top: 6.0,
     right: ROW_PAD.right,
     bottom: 6.0,
@@ -104,28 +105,28 @@ pub(super) const NAME_CHIP_PADDING: [u16; 2] = [1, 6];
 /// The columns that come and go, and FORMAT's width. Every row of the
 /// table shows the same ones, so the columns line up
 #[derive(Debug, Clone, Copy)]
-pub(super) struct OptionalColumns {
+pub struct OptionalColumns {
     /// FORMAT and SIZE are dropped in a narrow pane
-    pub(super) compact: bool,
+    pub compact: bool,
     /// The group rows' buttons have no room for their long labels
     pub(super) short_labels: bool,
     /// A row can be taken away, so every row keeps the slot of its ×
-    pub(super) close: bool,
-    pub(super) format: f32,
+    pub close: bool,
+    pub format: f32,
 }
 
 /// How wide the widest cells of NAME and FORMAT are, whole
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Widest {
-    pub(super) name: f32,
-    pub(super) format: f32,
+pub struct Widest {
+    pub name: f32,
+    pub format: f32,
 }
 
 impl OptionalColumns {
     /// FORMAT takes what the widest NAME leaves of the room the two share,
     /// up to the width of its own widest value. It never takes less than
     /// [`FORMAT_LEAST`]. Without `widest`, it takes that least
-    pub(super) fn new(pane: f32, close: bool, widest: Option<Widest>) -> OptionalColumns {
+    pub fn new(pane: f32, close: bool, widest: Option<Widest>) -> OptionalColumns {
         let format = match widest {
             Some(widest) => {
                 let close = if close { CLOSE + GAP } else { 0.0 };
@@ -191,20 +192,39 @@ pub struct TrackRow<'a> {
     /// The row's ⓘ opens what the probe knows of its track. A derived
     /// track has no probe of its own
     pub details: bool,
+    /// The row stands for a track in each of many files
+    pub many: Option<InMany>,
+}
+
+/// What a row shows of its tracks in many files, beside what these have in
+/// common
+#[derive(Debug, Default)]
+pub struct InMany {
+    /// How many of the files it is in, where its number would be: `9/10`
+    pub count: String,
+    /// What the tracks are, for a table without FORMAT: `AC-3 5.1`
+    pub called: String,
+    /// The files show under the row
+    pub open: bool,
+    pub names_differ: bool,
+    /// The flags that only some of the tracks have
+    pub some_flags: Vec<TrackFlag>,
+    /// Whether the tracks are extracted. `None` while only some are
+    pub extracted: Option<bool>,
 }
 
 impl TrackRow<'_> {
     /// How wide NAME must be to show this row's name whole, as
     /// [`track_row`] draws it. The `· size` shows only in a compact table,
     /// which has no FORMAT to make room for
-    pub(super) fn name_width(&self) -> f32 {
+    pub fn name_width(&self) -> f32 {
         let editable = self.id.is_some() && self.kept;
         let glyph = |c: char| {
             let padding = f32::from(NAME_GLYPH_PADDING[1]);
             widgets::text_width(&c.to_string(), theme::font::ICON, theme::text::SMALL)
                 + 2.0 * padding
         };
-        let (label, font) = name_face(self.title.as_deref(), self.kept);
+        let (label, font) = name_face(self.title.as_deref(), self.without_name(), self.kept);
         let widths = [widgets::text_width(label, font, theme::text::BODY)]
             .into_iter()
             .chain(editable.then(|| glyph(theme::icon::PENCIL)))
@@ -214,6 +234,14 @@ impl TrackRow<'_> {
         widgets::lead_width(widths)
     }
 
+    /// What stands for the name while there is none to show
+    fn without_name(&self) -> &'static str {
+        match &self.many {
+            Some(many) if many.names_differ => "names differ",
+            _ => UNNAMED,
+        }
+    }
+
     /// What FORMAT shows: `HEVC · 3840×2160 · 10-bit`
     pub fn format(&self) -> String {
         self.facts.join(" · ")
@@ -221,7 +249,7 @@ impl TrackRow<'_> {
 
     /// How wide FORMAT must be to show this row's format whole. The pixel
     /// over keeps the last glyph from the cell's clip
-    pub(super) fn format_width(&self) -> f32 {
+    pub fn format_width(&self) -> f32 {
         widgets::mono_width(&self.format()).ceil() + 1.0
     }
 }
@@ -372,13 +400,14 @@ fn common_row<'a>(
 
 /// One track. Pressing the row flips keep/exclude. A derived row flips
 /// only while it is extracted. `state` is what is open of the row
-pub(super) fn track_row<'a>(
+pub fn track_row<'a>(
     r: TrackRow<'a>,
     state: RowState<'a>,
     columns: OptionalColumns,
 ) -> Element<'a, RowPress> {
     let compact = columns.compact;
     let format = r.format();
+    let without_name = r.without_name();
     let TrackRow {
         id,
         kind,
@@ -400,6 +429,7 @@ pub(super) fn track_row<'a>(
         warnings,
         cursor,
         details,
+        many,
     } = r;
     let borrowed = id.is_some_and(|r| r.source != 0);
     // a borrowed row and a derived row leave through their ×
@@ -423,34 +453,52 @@ pub(super) fn track_row<'a>(
     };
 
     let out: fn(&Theme) -> Color = if kept { |t| t.accent } else { |t| t.text_faint };
-    let out = mono(match editable {
-        Some(id) => format!("#{id}"),
-        None => "#·".to_owned(),
-    })
-    .style(theme::text::color(out))
-    .width(OUT)
-    .center();
-    let out_tip = match derived_from {
-        Some(from) => Some(format!("from #{from}")),
-        None => source.map(|p| p.display().to_string()),
+    let shown = match (&many, editable) {
+        (Some(many), _) => many.count.clone(),
+        (None, Some(id)) => format!("#{id}"),
+        (None, None) => "#·".to_owned(),
+    };
+    let fits = (OUT / widgets::mono_width(&shown)).min(1.0);
+    let out = mono(shown)
+        .size((theme::text::MONO * fits).floor())
+        .style(theme::text::color(out))
+        .width(OUT)
+        .center();
+    let out_tip = match (&many, derived_from) {
+        (Some(_), _) => Some("How many of the files have the track".to_owned()),
+        (None, Some(from)) => Some(format!("from #{from}")),
+        (None, None) => source.map(|p| p.display().to_string()),
     };
     let out = tipped(out.into(), out_tip);
 
     let name: Element<'_, RowPress> = match state.name_field.filter(|_| editable.is_some()) {
         Some(field) => {
             let typed = title.as_deref().unwrap_or("");
+            let input = name_field(typed, without_name, RowPress::Name, RowPress::NameDone);
 
-            name_field(field, typed, RowPress::Name, RowPress::NameDone)
+            match &state.stops {
+                Some(stops) => stops.focus.field(Area::Workbench, field, input),
+                None => input.id(field).into(),
+            }
         }
         None => {
             let pencil = editable.map(|_| name_glyph(theme::icon::PENCIL, RowPress::EditName));
-            let undo = (editable.and(reset))
-                .map(|original| name_glyph(theme::icon::RESET, RowPress::Name(original)));
+            let undo = editable.and(reset).map(|original| {
+                let undo = name_glyph(theme::icon::RESET, RowPress::Reset(original));
+                match many {
+                    Some(_) => hinted(undo, "Put the tracks back as the files have them"),
+                    None => undo,
+                }
+            });
+            let called = (many.as_ref())
+                .filter(|_| compact)
+                .map(|many| mono(many.called.clone()).style(fact_ink));
             let size = size
                 .filter(|_| compact && !kept && id.is_some())
                 .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
 
-            lead(name_text(title.as_deref(), kept))
+            lead(name_text(title.as_deref(), without_name, kept))
+                .extend(called.map(Into::into))
                 .extend(pencil)
                 .extend(undo)
                 .spare(
@@ -462,12 +510,19 @@ pub(super) fn track_row<'a>(
         }
     };
 
-    let info: Element<'_, RowPress> = match id.filter(|_| details) {
-        Some(_) => hinted(
-            widgets::glyph_button(theme::icon::INFO)
+    let info = match &many {
+        Some(many) if many.open => Some((theme::icon::CHEVRON, "Hide the files")),
+        Some(_) => Some((theme::icon::CHEVRON_RIGHT, "Show the files")),
+        None => id
+            .filter(|_| details)
+            .map(|_| (theme::icon::INFO, "Details")),
+    };
+    let info: Element<'_, RowPress> = match info {
+        Some((glyph, hint)) => hinted(
+            widgets::glyph_button(glyph)
                 .padding(0)
                 .on_press(RowPress::Details),
-            "Details",
+            hint,
         ),
         None => space().into(),
     };
@@ -490,13 +545,17 @@ pub(super) fn track_row<'a>(
         // the tag is the box's selection, which shows while the box is not
         // focused: the typed text lives in the state every row shares, so
         // a closed box must never display it
-        (Some(_), Some(language)) => widgets::press_when(
-            state.language_open,
-            language_box(state.languages, language, RowPress::Language)
+        (Some(_), Some(language)) => {
+            let picker = language_box(state.languages, language, RowPress::Language)
                 .on_input(RowPress::LanguageTyped)
                 .on_open(RowPress::LanguageOpened)
-                .on_close(RowPress::LanguageClosed),
-        ),
+                .on_close(RowPress::LanguageClosed);
+
+            match state.stops {
+                Some(stops) => (stops.focus).search(Area::Workbench, stops.language, picker),
+                None => widgets::press_when(state.language_open, picker),
+            }
+        }
         // where the box shows its tag
         (None, Some(language)) => container(mono(language.to_owned()).style(ink))
             .padding([0, 8])
@@ -515,7 +574,11 @@ pub(super) fn track_row<'a>(
     let mut more = None;
     if editable.is_some() {
         let lit = flags.iter().any(|(f, set)| *set && is_rare_flag(f));
-        line = line.push(container(flag_field(&flags, lit)).width(FLAGS));
+        let of_some =
+            |flag: TrackFlag| (many.as_ref()).is_some_and(|many| many.some_flags.contains(&flag));
+        let lit = lit || flags.iter().any(|(f, _)| is_rare_flag(f) && of_some(*f));
+        let state_of = |flag, set| (!of_some(flag)).then_some(set);
+        line = line.push(container(flag_field(&flags, lit, state_of)).width(FLAGS));
 
         if state.flags_open {
             let pills = flags
@@ -524,7 +587,7 @@ pub(super) fn track_row<'a>(
                 .map(|&(flag, set)| {
                     flag_pill(flag)
                         .on_press(RowPress::Flag(flag))
-                        .style(theme::button::pill(set))
+                        .style(theme::button::pill_of_many(state_of(flag, set)))
                         .into()
                 });
             more = Some(
@@ -539,9 +602,17 @@ pub(super) fn track_row<'a>(
 
     // extract is an operation of its own, in the last column,
     // regardless if the track is kept or not
-    let pill: Element<'_, RowPress> = match id.filter(|_| extractable) {
-        Some(_) => extract_pill(Section::Tracks(kind), extract.is_some(), RowPress::Extract),
-        None => space().into(),
+    let extracted = match &many {
+        Some(many) => many.extracted,
+        None => Some(extract.is_some()),
+    };
+    let pill: Element<'_, RowPress> = match (id.filter(|_| extractable), extracted) {
+        (Some(_), Some(set)) => extract_pill(Section::Tracks(kind), set, RowPress::Extract),
+        (Some(_), None) => widgets::small_button("Extract")
+            .on_press(RowPress::Extract)
+            .style(theme::button::pill_of_some)
+            .into(),
+        (None, _) => space().into(),
     };
     line = line.push(extract_cell(pill));
     let gear = id.filter(|_| transformable).map(|_| {
@@ -586,7 +657,7 @@ pub(super) fn track_row<'a>(
     );
 
     // the row and its block on the output map light up together
-    match id {
+    match id.filter(|_| many.is_none()) {
         Some(_) => mouse_area(row)
             .on_enter(RowPress::Hover(true))
             .on_exit(RowPress::Hover(false))
@@ -657,8 +728,12 @@ pub(super) fn table_row<'a, M: Clone + 'a>(
 
 /// The name in the row's ink, by whether the row is kept or not. A name
 /// longer than its cell ends in an ellipsis, and shows whole on hover
-pub(super) fn name_text<'a, M: 'a>(title: Option<&str>, kept: bool) -> Element<'a, M> {
-    let (label, font) = name_face(title, kept);
+pub(super) fn name_text<'a, M: 'a>(
+    title: Option<&str>,
+    without: &'static str,
+    kept: bool,
+) -> Element<'a, M> {
+    let (label, font) = name_face(title, without, kept);
     let ink: fn(&Theme) -> Color = match (title, kept) {
         (Some(_), true) => |t| t.text,
         (None, true) => |t| t.text_dim,
@@ -673,18 +748,21 @@ pub(super) fn name_text<'a, M: 'a>(title: Option<&str>, kept: bool) -> Element<'
     )
 }
 
-/// What a name shows, and in which font
-fn name_face(title: Option<&str>, kept: bool) -> (&str, Font) {
+/// What a track without a name shows for it
+pub(super) const UNNAMED: &str = "unnamed";
+
+/// What a name shows, and in which font. `without` stands for none
+fn name_face<'a>(title: Option<&'a str>, without: &'a str, kept: bool) -> (&'a str, Font) {
     match title {
         Some(name) if kept => (name, theme::font::UI_MEDIUM),
         Some(name) => (name, theme::font::UI),
-        None => ("unnamed", theme::font::UI_ITALIC),
+        None => (without, theme::font::UI_ITALIC),
     }
 }
 
 /// The FORMAT cell, `width` wide: the mono line cut with an ellipsis where
 /// the column ends, the whole of it on hover
-pub(super) fn format_cell<'a, M: 'a>(
+pub fn format_cell<'a, M: 'a>(
     format: String,
     ink: fn(&Theme) -> text::Style,
     width: f32,
@@ -705,10 +783,7 @@ pub(super) fn format_cell<'a, M: 'a>(
 
 /// The SIZE cell: the size right-aligned, so the units line up down the
 /// column. `None` is a dash
-pub(super) fn size_cell<'a, M: 'a>(
-    size: Option<u64>,
-    ink: fn(&Theme) -> text::Style,
-) -> Element<'a, M> {
+pub fn size_cell<'a, M: 'a>(size: Option<u64>, ink: fn(&Theme) -> text::Style) -> Element<'a, M> {
     container(mono(size.map_or("—".to_owned(), format_size)).style(ink))
         .width(SIZE)
         .padding(Padding::ZERO.right(SIZE_INSET))
@@ -736,21 +811,20 @@ pub(super) fn row_strip<'a, M: 'a>(line: String, color: fn(&Theme) -> Color) -> 
     widgets::strip_with(line.into(), color, STRIP_PADDING)
 }
 
-/// The field a name is typed in, in its row. Enter sends `done`
+/// The field a name is typed in, in its row. It shows `without` while it is
+/// empty. Enter sends `done`
 pub(super) fn name_field<'a, M: Clone + 'a>(
-    id: Id,
     name: &str,
+    without: &'static str,
     on_input: impl Fn(String) -> M + 'a,
     done: M,
-) -> Element<'a, M> {
-    text_input("unnamed", name)
-        .id(id)
+) -> TextInput<'a, M, Theme> {
+    text_input(without, name)
         .on_input(on_input)
         .on_submit(done)
         .font(theme::font::UI_MEDIUM)
         .size(theme::text::BODY)
         .padding([2, 8])
-        .into()
 }
 
 /// A glyph's button after a name: its `✎` or its `↺`
@@ -762,8 +836,13 @@ pub(super) fn name_glyph<'a, M: Clone + 'a>(glyph: char, on_press: M) -> Element
         .into()
 }
 
-/// `D | F | S  ⋯`: the three main flags, then the rest
-fn flag_field<'a>(flags: &[(TrackFlag, bool)], lit: bool) -> Element<'a, RowPress> {
+/// `D | F | S  ⋯`: the three main flags, then the rest. `state_of` tells
+/// whether a flag is set, and `None` for one that only some tracks have
+fn flag_field<'a>(
+    flags: &[(TrackFlag, bool)],
+    lit: bool,
+    state_of: impl Fn(TrackFlag, bool) -> Option<bool>,
+) -> Element<'a, RowPress> {
     let slot = |flag: TrackFlag, letter: &'static str| {
         let set = flags.iter().any(|(f, set)| *f == flag && *set);
         let slot = button(mono(letter.to_owned()).width(Fill).height(Fill).center())
@@ -771,7 +850,7 @@ fn flag_field<'a>(flags: &[(TrackFlag, bool)], lit: bool) -> Element<'a, RowPres
             .width(theme::CONTROL_HEIGHT)
             .height(theme::CONTROL_HEIGHT)
             .padding(0)
-            .style(theme::button::pill(set));
+            .style(theme::button::pill_of_many(state_of(flag, set)));
         hinted(slot, flag_label(flag))
     };
     let more = button(theme::icon::glyph(theme::icon::MORE).size(theme::text::SMALL))

@@ -1,7 +1,7 @@
 //! What the tracks of a row of the table have in common
 
 use remuxkit_core::bulk::{
-    BulkFile, DvOutcome, OrderEvidence, Row, RowFormat, RowKey, order_evidence, rows,
+    BulkFile, DvOutcome, OrderEvidence, Row, RowFormat, RowKey, order_evidence, ordinal, rows,
 };
 use remuxkit_core::changes::{Change, TransformChange, profile_and_layer};
 use remuxkit_core::probe::TrackKind;
@@ -62,9 +62,6 @@ pub struct Member<'a> {
 pub struct TableRow<'a> {
     pub key: RowKey,
     pub members: Vec<Member<'a>>,
-    /// Whether an edit has to ask first, since only their order matches the
-    /// tracks
-    pub by_order: bool,
     /// The files whose tracks of this row cannot be told apart
     pub unclear: Vec<Unclear<'a>>,
 }
@@ -106,7 +103,6 @@ pub fn table_rows<'a>(
 }
 
 fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'a> {
-    let by_order = row.by_order();
     let members = row.members.into_iter().filter_map(|(place, track)| {
         let (file, session) = files[place];
 
@@ -146,7 +142,6 @@ fn table_row<'a>(row: Row, files: &[(&'a FileEntry, &'a Session)]) -> TableRow<'
     TableRow {
         key: row.key,
         members,
-        by_order,
         unclear: unclear.collect(),
     }
 }
@@ -222,7 +217,7 @@ fn result(track: TrackRef, session: &Session) -> Option<String> {
     })
 }
 
-impl TableRow<'_> {
+impl<'a> TableRow<'a> {
     /// The tracks of the row in every file, those of an unclear one too
     pub fn tracks(&self) -> impl Iterator<Item = (FileId, TrackRef)> {
         let members = self
@@ -250,15 +245,37 @@ impl TableRow<'_> {
         }
     }
 
-    /// What tells the row from others beside its title and its language. The
-    /// name does too, and shows with those of the other rows
-    pub fn told_by(&self) -> Vec<String> {
-        let mut key = self.key.clone();
-        key.twin.name = None;
-        let roles = self.key.roles.iter().map(ToString::to_string);
-        let by_order = self.by_order.then(|| "by order".to_owned());
+    /// What tells the row from others beside what its columns show, as
+    /// chips: what its tracks are for, and their place among those alike
+    pub fn told_by(&self) -> Vec<Chip> {
+        let name = match self.name() {
+            Some(Common::Same(Some(name))) => name.to_lowercase(),
+            _ => String::new(),
+        };
+        // a flag has its own letter while the row is kept
+        let kept = self.is_kept();
+        let has_letter = |role: &TrackFlag| {
+            kept && matches!(role, TrackFlag::Forced | TrackFlag::HearingImpaired)
+        };
+        let roles = self.key.roles.iter().filter(|role| !has_letter(role));
+        let hinted = (self.key.hinted.iter()).filter(|role| {
+            let role = role.to_string().to_lowercase();
+            !name.contains(&role)
+        });
+        let roles = roles.chain(hinted).map(ToString::to_string);
+        let source = self.key.copy.map(|_| self.key.without_copy().title());
+        let source = source.map(|title| format!("from {title}"));
+        let place = self.key.place().map(|place| {
+            let tip = "The files have several tracks like this one. Only their order \
+                       tells them apart";
 
-        roles.chain(key.told_by()).chain(by_order).collect()
+            Chip::new(ordinal(place), |t| t.text_dim).tip(Some(tip.to_owned()))
+        });
+
+        (roles.chain(source))
+            .map(|words| Chip::new(words, |t| t.text_dim))
+            .chain(place)
+            .collect()
     }
 
     /// The chips of the tracks. One that not all of them have says how many
@@ -300,14 +317,20 @@ impl TableRow<'_> {
         Common::of(self.members.iter().map(|member| member.shown.kept))
     }
 
+    /// Whether any of the tracks is kept
+    pub fn is_kept(&self) -> bool {
+        !self.kept().is_some_and(|kept| kept.is(&false))
+    }
+
     /// Whether the tracks are written to files of their own. `None` where
     /// none of them can be
     pub fn extracted(&self) -> Option<Common<bool>> {
         Common::of(self.members.iter().filter_map(|member| member.extracted))
     }
 
-    /// What is written to files of their own, as chips. One that not all of
-    /// the tracks have says how many do: `extracted 9 of 10`
+    /// What is written to files of their own and has no button in the row, as
+    /// chips. One that not all of the tracks have says how many do:
+    /// `extracted 9 of 10`
     pub fn extracts(&self) -> Vec<Chip> {
         let all = self.members.len();
         let told = |words: &str, count: usize| {
@@ -328,14 +351,15 @@ impl TableRow<'_> {
             told(&format!("{of} extracted"), count)
         });
 
-        let tracks = told("extracted", tracks);
+        // the button shows that all of them are
+        let tracks = told("extracted", tracks).filter(|_| tracks < all);
         tracks
             .into_iter()
             .chain(metadata.into_iter().flatten())
             .collect()
     }
 
-    pub fn language(&self) -> Option<Common<&str>> {
+    pub fn language(&self) -> Option<Common<&'a str>> {
         Common::of((self.members.iter()).filter_map(|member| member.shown.language))
     }
 
@@ -354,16 +378,6 @@ impl TableRow<'_> {
         (TrackFlag::ALL.into_iter())
             .filter_map(|flag| Some((flag, state(flag)?)))
             .collect()
-    }
-
-    pub fn result(&self) -> Option<Common<&str>> {
-        let results = Common::of(self.members.iter().map(|member| member.result.as_deref()))?;
-
-        match results {
-            Common::Same(None) => None,
-            Common::Same(Some(result)) => Some(Common::Same(result)),
-            Common::Mixed => Some(Common::Mixed),
-        }
     }
 
     /// The warnings of the tracks, each with the files it is of
@@ -466,13 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn a_video_row_says_what_the_goal_comes_to() {
+    fn each_video_track_says_what_the_goal_comes_to() {
         use remuxkit_core::bulk::DvGoal;
         use remuxkit_core::spec::DvTarget;
 
         let mut files = rail(&[vec![dolby_vision_7(0)], vec![hdr10(0)]]);
         with_rows(&files, |rows| {
-            assert!(rows.iter().all(|row| row.result().is_none()));
+            let mut members = rows.iter().flat_map(|row| &row.members);
+            assert!(members.all(|member| member.result.is_none()));
         });
 
         for file in files.iter_mut() {
@@ -481,9 +496,9 @@ mod tests {
             session.edit(|context, edits| crate::workbench::goal::ask(edits, context, goal));
         }
         with_rows(&files, |rows| {
-            let results: Vec<_> = rows.iter().map(TableRow::result).collect();
-            let expected = [Common::Same("→ P8.1"), Common::Same("HDR10 only")];
-            assert_eq!(results, expected.map(Some));
+            let members = rows.iter().flat_map(|row| &row.members);
+            let results: Vec<_> = members.map(|member| member.result.as_deref()).collect();
+            assert_eq!(results, [Some("→ P8.1"), Some("HDR10 only")]);
         });
     }
 }

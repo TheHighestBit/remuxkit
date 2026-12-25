@@ -6,18 +6,21 @@ use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef};
 use super::languages::Entry;
 use super::processing::Scope;
 use super::{Message, RowField, State};
+use crate::focus::Focus;
 
 /// What a control of a row asks for. The table says which track it is about
 #[derive(Debug, Clone)]
 pub enum RowPress {
     /// The row itself: keeps the track, or excludes it
     Toggle,
-    /// The ⓘ
+    /// The ⓘ, or the arrow of a row of many files
     Details,
     /// The pencil: the name becomes a field
     EditName,
-    /// The name as typed, or the one that `↺` gives back
+    /// The name as typed
     Name(String),
+    /// The `↺`, with the name that it gives back
+    Reset(String),
     /// Enter in the field of the name
     NameDone,
     Language(Entry),
@@ -52,6 +55,16 @@ pub struct RowState<'a> {
     pub lit: bool,
     /// The open PROCESSING pane edits it
     pub in_pane: bool,
+    /// The stops of the fields of a row of many files. The table of one file
+    /// is a single stop, and has none
+    pub stops: Option<FieldStops>,
+}
+
+/// How the keys give the typing to the fields of a row
+pub struct FieldStops {
+    pub focus: Focus,
+    /// The id of the language box
+    pub language: Id,
 }
 
 impl State {
@@ -67,6 +80,7 @@ impl State {
             name_field: name.filter(|_| self.typing_in == name).map(RowField::id),
             flags_open: is(self.flags_open),
             lit: is(self.hovered),
+            stops: None,
             in_pane: track.is_some_and(|track| self.processing() == Some(Scope::Track(track))),
         }
     }
@@ -79,7 +93,7 @@ impl RowPress {
             RowPress::Toggle => Message::Toggle(track),
             RowPress::Details => Message::Details(track),
             RowPress::EditName => Message::EditName(track),
-            RowPress::Name(name) => Message::Name(track, name),
+            RowPress::Name(name) | RowPress::Reset(name) => Message::Name(track, name),
             RowPress::NameDone => Message::TypingDone,
             RowPress::Language(entry) => Message::Language(track, entry),
             RowPress::LanguageTyped(typed) => Message::LanguageTyped(typed),

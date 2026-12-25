@@ -48,7 +48,7 @@ pub(super) fn skeleton<'a>(busy: bool) -> Element<'a, Message> {
     responsive(move |size| {
         let columns = OptionalColumns::new(size.width, false, None);
         column![
-            column_labels(columns),
+            column_labels("OUT", columns),
             Canvas::new(Skeleton {
                 busy,
                 compact: columns.compact

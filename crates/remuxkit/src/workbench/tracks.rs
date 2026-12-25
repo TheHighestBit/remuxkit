@@ -126,7 +126,7 @@ pub(super) fn tracks<'a>(
         ))
         .height(Fill);
 
-    column![column_labels(columns), list].into()
+    column![column_labels("OUT", columns), list].into()
 }
 
 /// What the row of `track` shows in its own file. `None` when the file has
@@ -239,8 +239,9 @@ pub(super) fn output_bytes(
 }
 
 /// The column labels, outside the scrollable so they never scroll away.
-/// Each sits over its column's values as they are aligned
-pub(super) fn column_labels<'a, M: 'a>(columns: OptionalColumns) -> Element<'a, M> {
+/// Each sits over its column's values as they are aligned. `out` is over
+/// what stands before the names
+pub fn column_labels<'a, M: 'a>(out: &'static str, columns: OptionalColumns) -> Element<'a, M> {
     let label = |s: &'static str| {
         text(s)
             .size(theme::text::MICRO)
@@ -250,7 +251,7 @@ pub(super) fn column_labels<'a, M: 'a>(columns: OptionalColumns) -> Element<'a, 
     let mut line = row![
         space().width(HANDLE),
         space().width(INFO),
-        label("OUT").width(OUT).center(),
+        label(out).width(OUT).center(),
         label("NAME").width(Fill),
     ]
     .spacing(GAP)
@@ -461,7 +462,7 @@ fn row_of_file<'a>(
 /// rest of a narrow row. `cursor` holds the row's id and whether the
 /// table's cursor is on the row
 #[allow(clippy::too_many_arguments)]
-pub(super) fn group_row<'a, M: 'a>(
+pub fn group_row<'a, M: 'a>(
     heading: Element<'a, M>,
     add: Option<Element<'a, M>>,
     probing: bool,
@@ -537,7 +538,7 @@ pub(super) fn add_button<'a, M: Clone + 'a>(
 
 /// `n`, or `k of n kept` once a selectable row is excluded. It is `k of n`
 /// in a table that gives its group rows short labels
-pub(super) fn kept_count(
+pub fn kept_count(
     kept: usize,
     selectable: usize,
     total: usize,
@@ -551,11 +552,7 @@ pub(super) fn kept_count(
     }
 }
 
-pub(super) fn section_heading<'a, M: 'a>(
-    name: &str,
-    count: String,
-    section: Section,
-) -> Element<'a, M> {
+pub fn section_heading<'a, M: 'a>(name: &str, count: String, section: Section) -> Element<'a, M> {
     widgets::cut_text(
         format!("{} · {count}", name.to_uppercase()),
         theme::font::UI_SEMIBOLD,
@@ -565,7 +562,7 @@ pub(super) fn section_heading<'a, M: 'a>(
 }
 
 /// The header's keep-all and exclude-all buttons
-pub(super) fn all_or_none<'a, M: Clone + 'a>(
+pub fn all_or_none<'a, M: Clone + 'a>(
     keep_all: Option<M>,
     exclude_all: Option<M>,
     columns: OptionalColumns,
@@ -584,7 +581,7 @@ pub(super) fn all_or_none<'a, M: Clone + 'a>(
 }
 
 /// The extract-none and extract-all buttons after `actions`, when `shown`
-pub(super) fn extract_pair<'a, M: Clone + 'a>(
+pub fn extract_pair<'a, M: Clone + 'a>(
     actions: Row<'a, M, Theme>,
     shown: bool,
     all: Option<M>,

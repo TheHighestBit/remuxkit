@@ -234,7 +234,9 @@ impl App {
             // a name field took Escape, and the typing of the name ends
             if key.as_ref() == Key::Named(Named::Escape) {
                 self.workbench.end_typing();
-                self.bulk.drop_name();
+                if self.bulk.drop_name() {
+                    self.focus = Focus::table(self.focus.seen);
+                }
             }
 
             return Task::none();

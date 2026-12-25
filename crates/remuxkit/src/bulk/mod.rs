@@ -18,6 +18,7 @@ mod reset;
 mod review;
 mod rows;
 mod sections;
+mod shown;
 mod summary;
 mod sync;
 mod table;
@@ -49,11 +50,13 @@ use undo::Undo;
 pub use edits::{Question, RowEdit, answer, class_reach, follow, make, settle};
 pub use fields::Typed;
 #[cfg(test)]
-pub use fields::{TITLE, language_field, name_field};
+pub use fields::{TITLE, name_field};
 pub use file_edits::{FileEdit, edit_files, reset_container};
 #[cfg(test)]
 pub use in_place::Stands;
 pub use keys::{BulkKey, CURSOR, bulk_key};
+#[cfg(test)]
+pub use opened::file_stop;
 pub use order::{OrderAnswer, answer_stop};
 pub use pane::{line_of_videos, view as pane};
 pub use questions::in_file as questions_of;
@@ -78,6 +81,10 @@ pub enum Message {
     GoalWays(DvGoal),
     /// Show the files under the row of this track, or hide them
     Unfold((FileId, TrackRef), bool),
+    /// The pencil of a row: its name becomes a field
+    EditName(RowKey),
+    /// Show the rarer flags of a row, or hide them
+    Flags(RowKey),
     /// The name of a row was typed as this
     NameTyped(RowKey, String),
     /// The title of every file was typed as this
@@ -110,6 +117,8 @@ pub enum Message {
     ToggleLanguage(String),
     /// Exclude the tracks in the languages that were cleared
     ExcludeLanguages,
+    /// From a control that does nothing in a row of many files
+    NotTaken,
     /// Take the last edit back
     Undo,
     /// Put every file back as it came
@@ -161,6 +170,9 @@ impl Message {
             | Message::RemuxUnchanged(..)
             | Message::NameDone(_) => true,
             Message::Open(_)
+            | Message::EditName(_)
+            | Message::Flags(_)
+            | Message::NotTaken
             | Message::Unfold(..)
             | Message::ChooseFolder
             | Message::ChooseAttachment
@@ -355,6 +367,19 @@ impl State {
         self.fields.reset_languages();
     }
 
+    /// Makes the name of `row` a field, and gives the id of that
+    pub fn edit_name(&mut self, row: RowKey) -> Id {
+        let field = fields::name_field(&row);
+        self.fields.begin_name(row);
+
+        field
+    }
+
+    /// Shows the rarer flags of `row`, or hides them
+    pub fn toggle_flags(&mut self, row: RowKey) {
+        self.fields.toggle_flags(row);
+    }
+
     /// Notes `name` as the one being typed for `row`. An edit that waited is
     /// given up, as by any other edit
     pub fn type_name(&mut self, row: RowKey, name: String) {
@@ -389,9 +414,10 @@ impl State {
         self.fields.types_in(field)
     }
 
-    /// Ends the typing of a name or of the title without an edit
-    pub fn drop_name(&mut self) {
-        self.fields.take_typed();
+    /// Ends the typing of a name or of the title without an edit. The answer
+    /// is whether the field went with it, as that of a name does
+    pub fn drop_name(&mut self) -> bool {
+        self.fields.drop_typed()
     }
 
     /// Ends the typing of a name or of the title, and gives it to the tracks

@@ -14,7 +14,8 @@ use remuxkit_core::warnings::Warning;
 
 use super::rows::{
     CLOSE, GAP, HANDLE, INFO, NAME_CHIP_PADDING, OUT, OptionalColumns, ROW_PAD, STRIP_PADDING,
-    extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text, row_strip,
+    UNNAMED, extract_cell, extract_pill, extract_strip, name_field, name_glyph, name_text,
+    row_strip,
 };
 use super::tracks::{add_button, group_button, group_row, section_heading};
 use super::{CursorRow, Message, RowField, State};
@@ -92,7 +93,11 @@ pub(super) fn chapters_section<'a>(
     let width = time_width(&times);
     let rows = (chapters.iter().zip(times).enumerate()).map(|(place, ((_, name), time))| {
         let time = time_cell(time_text(time, width), None);
-        let name = name_text(Some(name.as_str()).filter(|name| !name.is_empty()), true);
+        let name = name_text(
+            Some(name.as_str()).filter(|name| !name.is_empty()),
+            UNNAMED,
+            true,
+        );
         let strips = warning_strips(warnings, place + 1);
 
         chapter_row(place + 1, time, name, None, None, strips)
@@ -353,13 +358,14 @@ fn edited_name<'a>(row: &EditedRow, state: &State) -> Element<'a, Message> {
     let field = RowField::ChapterName(index);
     if state.typing_in == Some(field) {
         let name = move |name| Message::ChapterName(index, name);
-        let typed = name_field(field.id(), &row.name, name, Message::TypingDone);
+        let typed = name_field(&row.name, UNNAMED, name, Message::TypingDone).id(field.id());
 
         return container(typed).max_width(NAME_FIELD).into();
     }
 
     let shown = name_text(
         Some(row.name.as_str()).filter(|name| !name.is_empty()),
+        UNNAMED,
         true,
     );
     let pencil = name_glyph(theme::icon::PENCIL, Message::EditChapterName(index));

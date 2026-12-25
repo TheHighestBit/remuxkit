@@ -1,138 +1,73 @@
 //! What stands under a row of the table that is open: each file that the
 //! edits of the row reach, and those they do not
 
-use iced::widget::{Id, button, column, container, row, space, text, text_input};
-use iced::{Center, Fill, FillPortion, Right};
-use remuxkit_core::probe::display::format_size;
-use remuxkit_core::spec::TrackRef;
+use iced::widget::{Id, button, container, row, space, text};
+use iced::{Center, Fill, Padding, Right};
+use remuxkit_core::spec::{TrackFlag, TrackRef};
 
 use super::Message;
-use super::edits::RowEdit;
-use super::fields::{Fields, Typed, language_field, name_field};
 use super::rows::{Common, Member, TableRow};
-use super::table::STRIP_PADDING;
 use crate::files::{FileEntry, FileId};
 use crate::focus::{Area, Focus};
-use crate::theme::{self, Element, Section};
-use crate::widgets::{self, cut_text, hinted, mono};
-use crate::workbench::languages::Entry;
-use crate::workbench::{flag_pill, language_box};
+use crate::theme::{self, Element, Theme};
+use crate::widgets::{self, Chip, chip, cut_text, hinted, lead, mono};
+use crate::workbench::table::{
+    CLOSE, EXTRACT, FLAGS, GAP, HANDLE, INFO, LANG, OP, OUT, OptionalColumns, ROW_PAD, format_cell,
+    size_cell,
+};
 
-/// What stands under `of` while it is open
+/// The lines under `of` while it is open, in the columns of the table
 pub fn view<'a>(
     of: &TableRow<'_>,
-    fields: &'a Fields,
-    wide: bool,
+    columns: OptionalColumns,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let facts = Differing::of(of);
+    let differing = Differing::of(of);
     let members = of.members.iter().map(|member| FileLine {
         file: member.file,
         tracks: vec![member.track],
-        facts: facts.of_member(member).join(" · "),
-        ink: theme::text::dim,
+        format: member.shown.format(),
+        size: member.shown.size,
+        language: (member.shown.language)
+            .filter(|_| differing.language)
+            .unwrap_or_default()
+            .to_owned(),
+        flags: differing.flags_of(member),
+        chips: differing.chips_of(member),
+        kept: member.shown.kept,
         edited: member.edited,
         left_out: member.left_out,
     });
-    let unclear = of.unclear.iter().map(|unclear| {
-        let numbers = unclear.tracks.iter().map(|track| format!("#{track}"));
-        let numbers: Vec<String> = numbers.collect();
-
-        FileLine {
-            file: unclear.file,
-            tracks: unclear.tracks.clone(),
-            facts: format!("cannot tell which one: {}", numbers.join(", ")),
-            ink: theme::text::warning,
-            edited: unclear.edited,
-            left_out: unclear.left_out,
-        }
+    let unclear = of.unclear.iter().map(|unclear| FileLine {
+        file: unclear.file,
+        tracks: unclear.tracks.clone(),
+        format: String::new(),
+        size: None,
+        language: String::new(),
+        flags: Vec::new(),
+        chips: vec![Chip::new("cannot tell which one", |t| t.warning)],
+        kept: true,
+        edited: unclear.edited,
+        left_out: unclear.left_out,
     });
-    let lines = members.chain(unclear);
-    let lines = lines.map(|line| line.view(wide, focus));
-    let lines = column![controls(of, fields, focus), column(lines).spacing(6)].spacing(12);
+    let lines = members.chain(unclear).map(|line| line.view(columns, focus));
 
-    widgets::strip_with(lines.into(), |t| t.border, STRIP_PADDING)
+    widgets::strip_with(
+        iced::widget::column(lines).spacing(6).into(),
+        |t| t.border,
+        Padding {
+            top: 8.0,
+            bottom: 8.0,
+            left: ROW_PAD.left - widgets::STRIP_RULE,
+            ..ROW_PAD
+        },
+    )
 }
 
-/// What an open row sets on its tracks: their name, their language and
-/// their flags
-fn controls<'a>(of: &TableRow<'_>, fields: &'a Fields, focus: &Focus) -> Element<'a, Message> {
-    let key = &of.key;
-    let (own, hint) = match of.name() {
-        Some(Common::Same(name)) => (name.unwrap_or_default(), "unnamed"),
-        Some(Common::Mixed) | None => ("", "names differ"),
-    };
-    let typed = key.clone();
-    let name = text_input(hint, fields.name_of(key).unwrap_or(own))
-        .on_input(move |name| Message::NameTyped(typed.clone(), name))
-        .on_submit(Message::NameDone(Typed::Name(key.clone())))
-        .font(theme::font::UI)
-        .size(theme::text::BODY)
-        .padding([2, 8]);
-    let name = focus.field(Area::Workbench, name_field(key), name);
-
-    let language = of.language().map(|language| {
-        let shown = match language {
-            Common::Same(language) => language,
-            Common::Mixed => "mixed",
-        };
-        let of = key.clone();
-        let set = move |entry: Entry| Message::Edit(of.clone(), RowEdit::Language(entry.tag));
-        let picker = language_box(&fields.languages, shown, set)
-            .on_input(Message::LanguageTyped)
-            .on_close(Message::LanguageClosed);
-        let picker = focus.search(Area::Workbench, language_field(key), picker);
-
-        labelled("Language", picker)
-    });
-
-    let flags = of.flags().into_iter().map(|(flag, state)| {
-        let pill = flag_pill(flag).on_press_maybe(of.toggle_flag(flag));
-        let pill = match state {
-            Common::Same(set) => pill.style(theme::button::pill(set)),
-            Common::Mixed => pill.style(theme::button::pill_of_some),
-        };
-        let id = Id::from(format!("bulk.flag.{flag}.{key}"));
-
-        focus.control(Area::Workbench, id, pill)
-    });
-    let flags = labelled("Flags", row(flags).spacing(4).wrap().into());
-
-    let extract = of.extracted().map(|state| {
-        let pill = widgets::small_button("Extract").on_press_maybe(of.toggle_extract());
-        let section = Section::Tracks(Some(of.kind()));
-        let pill = match state {
-            Common::Same(set) => pill.style(theme::button::extract(section, set)),
-            Common::Mixed => pill.style(theme::button::pill_of_some),
-        };
-        let id = Id::from(format!("bulk.extract.{key}"));
-        let pill = focus.control(Area::Workbench, id, pill);
-        let hint = "Also writes each track to a file of its own, beside its input";
-
-        labelled("File", container(hinted(pill, hint)).into())
-    });
-
-    column![labelled("Name", name)]
-        .extend(language)
-        .push(flags)
-        .extend(extract)
-        .spacing(6)
-        .into()
-}
-
-/// How wide the words before the controls are
-const LABEL: f32 = 64.0;
-
-fn labelled<'a>(label: &'static str, control: Element<'a, Message>) -> Element<'a, Message> {
-    let label = text(label)
-        .size(theme::text::SMALL)
-        .style(theme::text::dim)
-        .width(LABEL);
-
-    row![label, container(control).width(Fill)]
-        .spacing(8)
-        .align_y(Center)
-        .into()
+/// The stop of `file` under the row of `track`. A file stands under every
+/// row that is open
+pub fn file_stop(file: FileId, track: TrackRef) -> Id {
+    Id::from(format!("bulk.file.{file:?}.{track}"))
 }
 
 /// A file under its row
@@ -140,49 +75,48 @@ struct FileLine<'a> {
     file: &'a FileEntry,
     /// Several where nothing tells which one the row is about
     tracks: Vec<TrackRef>,
-    facts: String,
-    ink: fn(&theme::Theme) -> text::Style,
+    format: String,
+    size: Option<u64>,
+    language: String,
+    /// The flags that are set
+    flags: Vec<TrackFlag>,
+    chips: Vec<Chip>,
+    kept: bool,
     edited: bool,
     left_out: bool,
 }
 
 impl FileLine<'_> {
-    /// A press on the name opens the file alone. The facts stand beside the
-    /// name in a wide table, and under it in a narrow one
-    fn view<'a>(self, wide: bool, focus: &Focus) -> Element<'a, Message> {
+    /// A press on the name opens the file alone
+    fn view<'a>(self, columns: OptionalColumns, focus: &Focus) -> Element<'a, Message> {
         let file = self.file.id;
         let tracks: Vec<(FileId, TrackRef)> =
             (self.tracks.iter().map(|track| (file, *track))).collect();
-        // a file stands under every row that is open
         let stop = |of: &str| Id::from(format!("bulk.{of}.{file:?}.{}", self.tracks[0]));
+        let ink: fn(&Theme) -> text::Style = match self.kept && !self.left_out {
+            true => theme::text::dim,
+            false => theme::text::faint,
+        };
+
+        let numbers = self.tracks.iter().map(|track| format!("#{track}"));
+        let numbers: Vec<String> = numbers.collect();
+        let numbers = mono(numbers.join(" ")).size(theme::text::SMALL).style(ink);
 
         let name = cut_text(
             self.file.name(),
             theme::font::UI,
             theme::text::SMALL,
-            theme::text::soft,
+            if self.left_out {
+                theme::text::faint
+            } else {
+                theme::text::soft
+            },
         );
         let open = button(name)
             .on_press(Message::Open(file))
             .padding(0)
             .style(theme::button::ghost);
-        let open = focus.control(Area::Workbench, stop("file"), open);
-        let facts = match self.left_out {
-            true => format!("left out · {}", self.facts),
-            false => self.facts,
-        };
-        let facts = mono(facts)
-            .size(theme::text::SMALL)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .style(self.ink);
-        let facts: Element<'_, Message> = match wide {
-            true => row![container(open).width(Fill), facts.width(FillPortion(2))]
-                .spacing(10)
-                .align_y(Center)
-                .into(),
-            false => column![open, facts].spacing(2).width(Fill).into(),
-        };
-
+        let open = focus.control(Area::Workbench, file_stop(file, self.tracks[0]), open);
         let put_back = self.edited.then(|| {
             let put_back = widgets::glyph_button(theme::icon::RESET)
                 .padding(0)
@@ -191,6 +125,26 @@ impl FileLine<'_> {
 
             hinted(put_back, "Put the track back as the file has it")
         });
+        let left_out = (self.left_out).then(|| Chip::new("left out", |t| t.text_dim));
+        let chips = left_out.into_iter().chain(self.chips);
+        let name = lead(hinted(open, "Open the file alone"))
+            .extend(put_back)
+            .spare(chips.map(|of| chip(of, CHIP_PADDING)));
+
+        let mut line = row![
+            space().width(HANDLE),
+            space().width(INFO),
+            container(numbers).center_x(OUT),
+            name
+        ]
+        .spacing(GAP)
+        .align_y(Center);
+        if !columns.compact {
+            line = line
+                .push(format_cell(self.format, ink, columns.format))
+                .push(size_cell(self.size, ink));
+        }
+
         let words = if self.left_out {
             "Take back in"
         } else {
@@ -201,22 +155,46 @@ impl FileLine<'_> {
             .padding(0)
             .style(theme::button::ghost);
         let leave = focus.control(Area::Workbench, stop("leave"), leave);
+        let leave = hinted(leave, "Edits of the row pass over a file that is left out");
+        line = line
+            .push(
+                container(mono(self.language).style(ink))
+                    .width(LANG)
+                    .padding([0, 8]),
+            )
+            .push(letters(&self.flags, ink))
+            .push(container(leave).width(EXTRACT + GAP + OP).align_x(Right));
+        if columns.close {
+            line = line.push(space().width(CLOSE));
+        }
 
-        row![
-            container(facts).width(Fill),
-            container(put_back.unwrap_or_else(|| space().into())).width(PUT_BACK),
-            container(leave).width(LEAVE).align_x(Right)
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .into()
+        container(line).width(Fill).into()
     }
 }
 
-/// How wide the `↺` of a file is
-const PUT_BACK: f32 = 14.0;
-/// Fits `Take back in`
-const LEAVE: f32 = 76.0;
+/// Around a chip after the name of a file
+const CHIP_PADDING: [u16; 2] = [0, 6];
+
+/// The letters of those of `flags` that have one, each under its button in
+/// the row
+fn letters<'a>(flags: &[TrackFlag], ink: fn(&Theme) -> text::Style) -> Element<'a, Message> {
+    let slots = [
+        (TrackFlag::Default, "D"),
+        (TrackFlag::Forced, "F"),
+        (TrackFlag::HearingImpaired, "S"),
+    ];
+    let slots = slots.map(|(flag, letter)| {
+        let letter = if flags.contains(&flag) { letter } else { "" };
+
+        mono(letter.to_owned())
+            .style(ink)
+            .width(theme::CONTROL_HEIGHT)
+            .center()
+            .into()
+    });
+
+    container(row(slots).spacing(3)).width(FLAGS).into()
+}
 
 /// Which facts of the tracks of a row are not the same in every file. The
 /// row itself shows those that are
@@ -241,31 +219,40 @@ impl Differing {
         }
     }
 
-    /// The number of the track in its file, what differs, its format and
-    /// its size
-    fn of_member(&self, member: &Member<'_>) -> Vec<String> {
-        let shown = &member.shown;
-        let mut facts = vec![format!("#{}", member.track)];
-        if self.kept {
-            facts.push(if shown.kept { "kept" } else { "excluded" }.to_owned());
-        }
-        if self.name {
-            facts.push(shown.title.as_deref().unwrap_or("unnamed").to_owned());
-        }
-        if self.language {
-            facts.extend(shown.language.map(str::to_owned));
-        }
-        if self.flags {
-            let set = shown.flags.iter().filter(|(_, set)| *set);
-            facts.extend(set.map(|(flag, _)| flag.to_string()));
-        }
-        facts.push(shown.format());
-        facts.extend(shown.size.map(format_size));
-        if self.extracted {
-            let is = member.extracted == Some(true);
-            facts.push(if is { "extracted" } else { "not extracted" }.to_owned());
-        }
+    /// The flags of `member`, where those of the row differ
+    fn flags_of(&self, member: &Member<'_>) -> Vec<TrackFlag> {
+        let flags = member.shown.flags.iter();
+        let set = flags.filter(|(_, set)| self.flags && *set);
 
-        facts
+        set.map(|(flag, _)| *flag).collect()
+    }
+
+    /// What becomes of the stream of `member`, and what of it is not the
+    /// same in every file and has no column
+    fn chips_of(&self, member: &Member<'_>) -> Vec<Chip> {
+        let shown = &member.shown;
+        let dim = |words: String| Chip::new(words, |t| t.text_dim);
+        let result = member
+            .result
+            .clone()
+            .map(|result| Chip::new(result, |t| t.accent));
+        let excluded = (self.kept && !shown.kept).then(|| dim("excluded".to_owned()));
+        let name = shown.title.as_deref().unwrap_or("unnamed");
+        let name = self.name.then(|| dim(name.to_owned()));
+        let extracted = self.extracted && member.extracted == Some(true);
+        let extracted = extracted.then(|| Chip::new("extracted", |t| t.accent));
+        let rarer = self.flags_of(member).into_iter().filter(|flag| {
+            !matches!(
+                flag,
+                TrackFlag::Default | TrackFlag::Forced | TrackFlag::HearingImpaired
+            )
+        });
+
+        (excluded.into_iter())
+            .chain(name)
+            .chain(result)
+            .chain(extracted)
+            .chain(rarer.map(|flag| dim(flag.to_string())))
+            .collect()
     }
 }

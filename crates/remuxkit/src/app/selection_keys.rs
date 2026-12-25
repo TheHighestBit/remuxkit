@@ -46,21 +46,18 @@ impl App {
         Task::batch([task, then])
     }
 
-    /// Gives the typing to `field` of the line under the cursor. A row opens
-    /// for it
-    fn enter_field(&mut self, field: Id) -> Task<Message> {
-        let opens = BulkKey::Unfold(true);
-        let opened = match self.bulk.message_of(&self.files, opens) {
-            Some(open) => self.handle(Message::Bulk(open)),
-            None => Task::none(),
-        };
+    /// Gives the typing to `field` of the line under the cursor
+    pub(super) fn enter_field(&mut self, field: Id) -> Task<Message> {
         // the next key finds its place among the stops
         self.focus = Focus {
             at: field.clone(),
-            ..Focus::table(Seen::Shown)
+            ..Focus::table(match self.focus.seen {
+                Seen::Shown => Seen::Shown,
+                Seen::Placed | Seen::Hidden => Seen::Placed,
+            })
         };
 
-        Task::batch([opened, operation::focus(field.clone()), reveal(field)])
+        Task::batch([operation::focus(field.clone()), reveal(field)])
     }
 
     /// Goes back to the line of a field that Enter or a pick is done with, or
