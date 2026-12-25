@@ -1,13 +1,16 @@
 use std::iter;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, progress_bar, row, scrollable, space, text};
+use iced::widget::{
+    Id, button, column, container, progress_bar, row, scrollable, space, stack, text,
+};
 use iced::{Center, Fill};
 use remuxkit_core::job::{JobOutcome, Verification};
 use remuxkit_core::plan::StepKind;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 
+use super::dialogs::TAKES_BOTH;
 use super::{App, Message, RAIL_PADDING, Shown, rail_row_id};
 use crate::files::{FileEntry, JobState, Probe, describe};
 use crate::focus::{Area, RAIL};
@@ -17,6 +20,9 @@ use crate::widgets::{self, Tone, mono};
 
 /// The stop of the card that adds files
 pub(super) const ADD_FILES: Id = Id::new("rail.add_files");
+/// The stop of the button that adds folders
+const ADD_FOLDERS: Id = Id::new("rail.add_folders");
+const FOLDERS_WIDTH: f32 = 34.0;
 /// The stop of the footer's `Keybinds`
 const KEYBINDS: Id = Id::new("rail.keybinds");
 /// The stop of the footer's `Licences`
@@ -25,7 +31,11 @@ const LICENCES: Id = Id::new("rail.licences");
 impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
         let invite = row![
-            theme::icon::glyph(theme::icon::FOLDER_PLUS).size(theme::text::SMALL),
+            theme::icon::glyph(match TAKES_BOTH {
+                true => theme::icon::FOLDER_PLUS,
+                false => theme::icon::PLUS,
+            })
+            .size(theme::text::SMALL),
             text("Drop files or folders here or click to add")
                 .size(theme::text::SMALL)
                 .wrapping(Wrapping::WordOrGlyph),
@@ -39,6 +49,10 @@ impl App {
             .padding([9, 10])
             .style(theme::button::drop_zone(self.drag_over));
         let drop_zone = self.focus.control(Area::Rail, ADD_FILES, drop_zone);
+        let drop_zone = match TAKES_BOTH {
+            true => drop_zone,
+            false => self.beside_folders_button(drop_zone),
+        };
 
         // the open file, or the first of the selected ones, is where the
         // rail's keys go on from
@@ -68,6 +82,25 @@ impl App {
             .padding(RAIL_PADDING)
             .style(theme::container::rail)
             .into()
+    }
+
+    /// The card with a button for folders beside it, for a system whose
+    /// dialog of files takes none
+    fn beside_folders_button<'a>(&'a self, card: Element<'a, Message>) -> Element<'a, Message> {
+        let glyph = theme::icon::glyph(theme::icon::FOLDER_PLUS).size(theme::text::SMALL);
+        let folders = button(container(glyph).center(Fill))
+            .on_press(Message::AddFolders)
+            .width(FOLDERS_WIDTH)
+            .height(Fill)
+            .padding(0)
+            .style(theme::button::drop_zone(false));
+        let folders = widgets::hinted(folders, "Add folders");
+        let folders = self.focus.control(Area::Rail, ADD_FOLDERS, folders);
+
+        // a row does not know the card's height before it lays the button
+        // out, so the button lies over the room that the row leaves
+        let beside = row![card, space().width(FOLDERS_WIDTH)].spacing(8);
+        stack![beside, container(folders).align_right(Fill).height(Fill)].into()
     }
 
     /// `ringed` is the row that the rail's keys are at

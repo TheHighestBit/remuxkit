@@ -17,10 +17,10 @@ use tokio::sync::mpsc;
 
 use super::dialogs::{
     confirm_quit, pick_attachments, pick_chapter_file, pick_extra, pick_extract, pick_files,
-    pick_hdr_file, pick_output,
+    pick_folders, pick_hdr_file, pick_output, tell_of_nothing,
 };
 use super::rail::ADD_FILES;
-use super::{App, JobUpdate, Message, Page, Shown};
+use super::{App, JobUpdate, Message, Origin, Page, Shown};
 use crate::bulk;
 use crate::covers;
 use crate::files::{
@@ -79,18 +79,27 @@ impl App {
                 Task::none()
             }
             Message::AddFiles => self.dialog(pick_files, Message::FilesPicked),
+            Message::AddFolders => self.dialog(pick_folders, Message::FilesPicked),
             Message::FilesPicked(paths) => {
                 self.dialog_open = false;
-                self.open_all(paths)
+                self.open_all(paths, Origin::Picked)
             }
             Message::Found(paths) => self.open_files(paths, false),
+            Message::FoundNothing(folders) => self.dialog(
+                move |parent| tell_of_nothing(parent, &folders, "video files"),
+                |()| Message::ToldOfNothing,
+            ),
+            Message::ToldOfNothing => {
+                self.dialog_open = false;
+                Task::none()
+            }
             Message::DragOver(over) => {
                 self.drag_over = over;
                 Task::none()
             }
             Message::FileDropped(path) => {
                 self.drag_over = false;
-                self.open_all(vec![path])
+                self.open_all(vec![path], Origin::Other)
             }
             Message::Probing(id) => {
                 if let Some(file) = self.files.get_mut(id)
@@ -1046,16 +1055,17 @@ impl App {
     /// Open user-given paths: files are opened, directories are walked in
     /// the background and stream back as [`Message::Found`] batches.
     /// The first of the given files is selected
-    pub(super) fn open_all(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+    pub(super) fn open_all(&mut self, paths: Vec<PathBuf>, from: Origin) -> Task<Message> {
         let (dirs, files): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .map(files::under_own_names)
             .map(|p| std::path::absolute(&p).unwrap_or(p))
             .partition(|p| p.is_dir());
 
+        let tells = from == Origin::Picked && files.is_empty();
         let mut tasks = vec![self.open_files(files, true)];
         if !dirs.is_empty() {
-            tasks.push(walk(dirs));
+            tasks.push(walk(dirs, tells));
         }
         Task::batch(tasks)
     }
@@ -1294,21 +1304,36 @@ fn quit_requests(_: window::Id) -> Task<Message> {
 
 /// Walk `dirs` on a blocking thread, streaming each directory's videos as
 /// they are found. Dropping the stream (e.g. the app exiting) ends the
-/// walk at the next directory
-fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
+/// walk at the next directory. `tells` has it say when it found none
+fn walk(dirs: Vec<PathBuf>, tells: bool) -> Task<Message> {
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {
-        files::find_videos(
-            &dirs,
-            |batch| tx.blocking_send(batch).is_ok(),
-            || tx.is_closed(),
-        );
+        let send = |message| tx.blocking_send(message).is_ok();
+        send_found(dirs, tells, send, || tx.is_closed());
     });
 
     Task::stream(stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|batch| (batch, rx))
+        rx.recv().await.map(|message| (message, rx))
     }))
-    .map(Message::Found)
+}
+
+/// Hands what [`walk`] finds in `dirs` to `send`, until that says no
+fn send_found(
+    dirs: Vec<PathBuf>,
+    tells: bool,
+    send: impl Fn(Message) -> bool,
+    cancelled: impl Fn() -> bool,
+) {
+    let mut found = false;
+    let emit = |batch| {
+        found = true;
+        send(Message::Found(batch))
+    };
+    files::find_videos(&dirs, emit, cancelled);
+
+    if tells && !found {
+        send(Message::FoundNothing(dirs));
+    }
 }
 
 #[cfg(test)]
@@ -2042,6 +2067,38 @@ mod tests {
         let _ = app.update(Message::Jobs(jobs::Message::Dequeue));
         assert!(app.pane_of(Pane::Queue).is_none());
         assert!(app.pane_of(Pane::Jobs).is_some());
+    }
+
+    #[test]
+    fn only_picked_folders_without_a_video_are_told_of() {
+        let root = tempfile::tempdir().unwrap();
+        let (season, songs) = (root.path().join("season"), root.path().join("songs"));
+        for dir in [&season, &songs] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let episode = season.join("e01.mkv");
+        std::fs::write(&episode, b"").unwrap();
+        std::fs::write(songs.join("a.flac"), b"").unwrap();
+
+        let sent = |dirs: &[&PathBuf], tells: bool| {
+            let sent = std::cell::RefCell::new(Vec::new());
+            let send = |message| {
+                sent.borrow_mut().push(match message {
+                    Message::Found(files) => ("found", files),
+                    Message::FoundNothing(folders) => ("nothing in", folders),
+                    other => panic!("{other:?}"),
+                });
+                true
+            };
+            send_found(dirs.iter().copied().cloned().collect(), tells, send, || {
+                false
+            });
+            sent.into_inner()
+        };
+        let found = [("found", vec![episode])];
+        assert_eq!(sent(&[&songs, &season], true), found, "one has a video");
+        assert_eq!(sent(&[&songs], true), [("nothing in", vec![songs.clone()])]);
+        assert_eq!(sent(&[&songs], false), []);
     }
 
     #[test]

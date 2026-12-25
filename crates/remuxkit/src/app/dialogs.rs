@@ -7,6 +7,10 @@ use rfd::FileHandle;
 use crate::files;
 use crate::workbench::HdrFilePurpose;
 
+/// Whether one dialog of the system takes files and folders. The dialogs of
+/// Windows and Linux take either the one or the other
+pub(super) const TAKES_BOTH: bool = cfg!(target_os = "macos");
+
 /// Whether the user quits though a job runs or waits, asked in a dialog
 /// owned by `parent`. Quitting stops the job and drops the queue
 pub(super) fn confirm_quit(parent: &dyn Window) -> impl Future<Output = bool> + Send + use<> {
@@ -21,17 +25,71 @@ pub(super) fn confirm_quit(parent: &dyn Window) -> impl Future<Output = bool> + 
     async move { asked.await == rfd::MessageDialogResult::Yes }
 }
 
-/// The add-files dialog, owned by `parent`
+/// Says in a dialog owned by `parent` that `folders` have no `wanted`
+pub(super) fn tell_of_nothing(
+    parent: &dyn Window,
+    folders: &[PathBuf],
+    wanted: &str,
+) -> impl Future<Output = ()> + Send + use<> {
+    let place = match folders {
+        [folder] => {
+            let name = folder.file_name().unwrap_or(folder.as_os_str());
+            format!("“{}”", name.to_string_lossy())
+        }
+        _ => "the picked folders".to_owned(),
+    };
+    let told = rfd::AsyncMessageDialog::new()
+        .set_title("Nothing to add")
+        .set_description(format!("There are no {wanted} in {place}."))
+        .set_parent(parent)
+        .show();
+
+    async move {
+        told.await;
+    }
+}
+
+/// The add-files dialog, owned by `parent`. It takes folders too where the
+/// system's dialog can
 pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
     let picked = rfd::AsyncFileDialog::new()
-        .set_title("Add files")
+        .set_title(match TAKES_BOTH {
+            true => "Add files or folders",
+            false => "Add files",
+        })
         .add_filter("Media files", &files::media_extensions())
         .add_filter("Video files", files::VIDEO_EXTENSIONS)
         .add_filter("All files", &["*"])
+        .set_parent(parent);
+
+    paths(files_or_folders(picked))
+}
+
+/// The dialog of folders whose videos are opened, owned by `parent`
+pub(super) fn pick_folders(
+    parent: &dyn Window,
+) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Add folders")
         .set_parent(parent)
-        .pick_files();
+        .pick_folders();
 
     paths(picked)
+}
+
+/// Opens `dialog` for files, and for folders where one dialog takes both
+#[cfg(target_os = "macos")]
+fn files_or_folders(
+    dialog: rfd::AsyncFileDialog,
+) -> impl Future<Output = Option<Vec<FileHandle>>> + Send {
+    dialog.pick_files_or_folders()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn files_or_folders(
+    dialog: rfd::AsyncFileDialog,
+) -> impl Future<Output = Option<Vec<FileHandle>>> + Send {
+    dialog.pick_files()
 }
 
 /// A section's `+` dialog, owned by `parent`

@@ -166,6 +166,16 @@ enum Page {
     Parameters(parameter_editor::Page),
 }
 
+/// Where paths to open come from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A dialog. The user is told when the picked folders have no video
+    Picked,
+    /// The command line or a drop. Each path of a drop comes on its own, so
+    /// a folder without a video may be one of many
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     ToolsChecked(Result<(), Arc<Error>>),
@@ -176,10 +186,16 @@ pub enum Message {
     /// started
     DevicesSurveyed(Devices, LastPicks),
     AddFiles,
+    /// Opens the dialog of folders, where that of files takes none
+    AddFolders,
     /// The dialog closed with these paths, or none if the user cancelled
     FilesPicked(Vec<PathBuf>),
     /// One directory's worth of files from a walk
     Found(Vec<PathBuf>),
+    /// These folders were picked, and a walk found no file in them
+    FoundNothing(Vec<PathBuf>),
+    /// The dialog that says so was closed
+    ToldOfNothing,
     DragOver(bool),
     FileDropped(PathBuf),
     Probing(FileId),
@@ -317,7 +333,10 @@ impl App {
 
         // files given on the command line ("Open with…")
         // does not work on mac when launced via finder
-        let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
+        let open = app.open_all(
+            std::env::args_os().skip(1).map(PathBuf::from).collect(),
+            Origin::Other,
+        );
         let sets = Task::perform(saved_sets::read(), Message::SavedSets);
         (app, Task::batch([check, survey, open, sets]))
     }
