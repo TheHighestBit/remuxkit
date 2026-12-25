@@ -258,7 +258,7 @@ impl BulkFile<'_> {
     }
 
     /// The name the track has in its file
-    fn name(&self, track: TrackRef) -> Option<&str> {
+    pub(super) fn name(&self, track: TrackRef) -> Option<&str> {
         let (_, common) = self.context.sources.get(track.source)?.track(track.id)?;
 
         common.title.as_deref().filter(|name| !name.is_empty())

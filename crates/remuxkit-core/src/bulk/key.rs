@@ -140,6 +140,17 @@ impl RowKey {
         key
     }
 
+    /// The key of all the tracks that one order is about. A copy goes by the
+    /// order of the tracks that the copies are made from
+    pub fn of_order(&self) -> RowKey {
+        let ordered = match self.twin.nth {
+            Some(_) => self.without_copy(),
+            None => self.clone(),
+        };
+
+        ordered.without_place()
+    }
+
     /// The key of the track a copy is made from
     pub fn without_copy(&self) -> RowKey {
         RowKey {

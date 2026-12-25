@@ -58,11 +58,26 @@ fn a_file_with_its_sizes_the_other_way_round_is_named_and_can_be_skipped() {
             line(&[6], &[(24, 24), (16, 16)], SizeOrder::OtherWay),
         ],
         skip: vec![6],
+        name: None,
     };
     assert_eq!(evidence(&season, 1), Some(expected.clone()));
     // an answer on either row is one for both
     assert_eq!(evidence(&season, 2), Some(expected));
     assert_eq!(evidence(&season, 0), None, "the video needs no order");
+}
+
+#[test]
+fn a_file_with_forced_subtitles_in_the_place_of_full_ones_is_named() {
+    let mut season: Vec<Episode> = (0..5).map(|n| subtitles(&[20 + n, 28 + n])).collect();
+    // twice as long as the others, with the same subtitles
+    season.push(subtitles(&[40, 57]));
+    season.push(subtitles(&[1, 21]));
+
+    let evidence = evidence(&season, 1).expect("rows by order");
+    let usual = line(&[0, 1, 2, 3, 4, 5], &[(20, 40), (28, 57)], SizeOrder::Usual);
+    let unlike = line(&[6], &[(1, 1), (21, 21)], SizeOrder::Unlike);
+    assert_eq!(evidence.lines, [usual, unlike]);
+    assert_eq!(evidence.skip, [6]);
 }
 
 #[test]
