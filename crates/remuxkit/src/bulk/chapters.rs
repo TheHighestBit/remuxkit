@@ -60,7 +60,8 @@ pub fn view<'a>(
     let edited = count(files, |file| {
         has_some(file) && file.edits().spec.chapters != ChapterPlan::Keep
     });
-    let facts = (not_edited(files).into_iter())
+    let facts = (without_any(files).into_iter())
+        .chain(not_edited(files))
         .chain(fact_of("edited in", edited))
         .chain(fact_of("removed from", count(files, is_removed)))
         .chain(fact_of("extracted from", count(files, is_extracted)));
@@ -115,12 +116,41 @@ pub fn view<'a>(
 /// The most files that a hint names
 const NAMED: usize = 10;
 
+/// The files that came without chapters, once others have some
+fn without_any(files: &[&Session]) -> Option<Fact> {
+    let none = |file: &&&Session| !has_some(file) && !is_removed(file);
+    let names = names_of(files.iter().filter(none));
+
+    let words = match &names[..] {
+        [] => return None,
+        [name] => format!("{name} has none"),
+        names => format!("{} have none", plural(names.len(), "file")),
+    };
+    let hint = (names.len() > 1).then(|| listed(&names).join("\n"));
+
+    Some(Fact { words, hint })
+}
+
+fn names_of<'a>(files: impl Iterator<Item = &'a &'a Session>) -> Vec<String> {
+    let names = files.filter_map(|file| file.edits().spec.input.file_name());
+
+    names
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The first of `names`, and how many more there are
+fn listed(names: &[String]) -> Vec<String> {
+    let more = names.len().saturating_sub(NAMED);
+    let more = (more > 0).then(|| format!("and {more} more"));
+
+    names.iter().take(NAMED).cloned().chain(more).collect()
+}
+
 /// The files whose chapters cannot be edited, which `Number names` and
 /// `Clear names` pass by. `None` without one
 fn not_edited(files: &[&Session]) -> Option<Fact> {
-    let files = files.iter().filter(|file| has_some(file) && !is_list(file));
-    let names = files.filter_map(|file| file.edits().spec.input.file_name());
-    let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
+    let names = names_of(files.iter().filter(|file| has_some(file) && !is_list(file)));
     let (words, hint) = match &names[..] {
         [] => return None,
         [name] => (
@@ -128,11 +158,8 @@ fn not_edited(files: &[&Session]) -> Option<Fact> {
             "Its chapters can only be kept or removed as a whole".to_owned(),
         ),
         names => {
-            let named = names.iter().take(NAMED).map(ToString::to_string);
-            let more = names.len().saturating_sub(NAMED);
-            let more = (more > 0).then(|| format!("and {more} more"));
             let whole = "Their chapters can only be kept or removed as a whole".to_owned();
-            let lines: Vec<String> = [whole].into_iter().chain(named).chain(more).collect();
+            let lines = [vec![whole], listed(names)].concat();
 
             (
                 format!("{} cannot be edited", plural(names.len(), "file")),

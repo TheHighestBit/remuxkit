@@ -64,6 +64,17 @@ fn container_of(file: &Session) -> Option<Container> {
     known.then(|| Container::of(&edits.output_path()))
 }
 
+/// `*.remux.mkv`: the name of the output of `file`, with `*` for that of its
+/// input. `None` for one that was given another name
+fn name_pattern(file: &Session) -> Option<String> {
+    let output = file.edits().output_path();
+    let output = output.file_name()?.to_string_lossy().into_owned();
+    let input = spec(file).input.file_stem()?.to_string_lossy();
+    let after = output.strip_prefix(&*input)?;
+
+    after.starts_with('.').then(|| format!("*{after}"))
+}
+
 fn spec(file: &Session) -> &RemuxSpec {
     &file.edits().spec
 }
@@ -105,7 +116,12 @@ pub fn view<'a>(
         return Some(section.push(only).extend(in_place).into());
     }
 
-    let place = Place::of(&read).map(|place| place_line(&place, focus));
+    let names = Common::of(read.iter().filter_map(|file| name_pattern(file)));
+    let names = names.and_then(|names| match names {
+        Common::Same(names) => Some(names),
+        Common::Mixed => None,
+    });
+    let place = Place::of(&read).map(|place| place_line(&place, names, focus));
     let container = Common::of(read.iter().map(|file| container_of(file)));
     let container = container.map(|container| container_bar(&container, focus));
 
@@ -151,11 +167,11 @@ fn overwrite_switch<'a>(overwrite: &Common<bool>, focus: &Focus) -> Element<'a, 
     let (button, hint) = match overwrite {
         Common::Same(set) => (
             button.style(theme::button::pill(*set)),
-            "Replaces existing files",
+            "Replaces outputs that are there already",
         ),
         Common::Mixed => (
             button.style(theme::button::pill_of_some),
-            "Replaces existing files. Only some of the files have it on",
+            "Replaces outputs that are there already. Only some of the files have it on",
         ),
     };
 
@@ -233,17 +249,24 @@ fn container_bar<'a>(shown: &Common<Option<Container>>, focus: &Focus) -> Elemen
         .into()
 }
 
-/// Where the outputs go, and the `↺` that puts each beside its file again
-fn place_line<'a>(place: &Place, focus: &Focus) -> Element<'a, Message> {
+/// Where the outputs go and what they are called, by the pattern `names`, and
+/// the `↺` that puts each beside its file again
+fn place_line<'a>(place: &Place, names: Option<String>, focus: &Focus) -> Element<'a, Message> {
     let line: Element<'a, Message> = match place {
-        Place::BesideInput => text("Beside each file")
-            .font(theme::font::UI_MEDIUM)
-            .wrapping(Wrapping::WordOrGlyph)
-            .into(),
-        Place::Folder(folder) => selectable_mono(folder.display().to_string())
-            .style(theme::text::dim)
-            .wrapping(Wrapping::WordOrGlyph)
-            .into(),
+        Place::BesideInput => text(match names {
+            Some(names) => format!("Beside each file, as {names}"),
+            None => "Beside each file".to_owned(),
+        })
+        .font(theme::font::UI_MEDIUM)
+        .wrapping(Wrapping::WordOrGlyph)
+        .into(),
+        Place::Folder(folder) => selectable_mono(match names {
+            Some(names) => folder.join(names).display().to_string(),
+            None => folder.display().to_string(),
+        })
+        .style(theme::text::dim)
+        .wrapping(Wrapping::WordOrGlyph)
+        .into(),
         Place::Mixed => dim_line("mixed folders".to_owned()).into(),
     };
     let back = (*place != Place::BesideInput).then(|| {

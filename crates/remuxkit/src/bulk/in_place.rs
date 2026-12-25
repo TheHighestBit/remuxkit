@@ -58,7 +58,13 @@ fn fit(session: &Session) -> Fit {
             SpecError::InPlaceNothingToDo => None,
             SpecError::InPlaceNotMatroska => Some("it is not an MKV".to_owned()),
             SpecError::ReadOnly { .. } => Some("it is read-only".to_owned()),
-            SpecError::InPlaceNeedsRemux { change } => Some(change.clone()),
+            // the change tells in brackets what it saves
+            SpecError::InPlaceNeedsRemux { change } => {
+                let change = change
+                    .split_once(" (")
+                    .map_or(&**change, |(change, _)| change);
+                Some(change.to_owned())
+            }
             other => Some(other.to_string()),
         })
         .or_else(|| container.map(|container| format!("it becomes {container}")));

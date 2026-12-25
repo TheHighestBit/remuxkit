@@ -746,7 +746,7 @@ fn output_section<'a>(
             widgets::small_button("Overwrite")
                 .on_press(Message::Overwrite(!spec.overwrite))
                 .style(theme::button::pill(spec.overwrite)),
-            "Replaces existing files",
+            "Replaces an output that is there already",
         );
         header = header.push(focus.control(Area::Right, OVERWRITE, overwrite));
     }

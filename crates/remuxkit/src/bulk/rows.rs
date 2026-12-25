@@ -274,7 +274,12 @@ impl<'a> TableRow<'a> {
             let role = role.to_string().to_lowercase();
             !name.contains(&role)
         });
-        let roles = roles.chain(hinted).map(ToString::to_string);
+        let roles = roles.map(|role| Chip::new(role.to_string(), |t| t.text_dim));
+        let hinted = hinted.map(|role| {
+            let tip = format!("Their name says so. They do not have the {role} flag");
+
+            Chip::new(format!("{role} by name"), |t| t.text_dim).tip(Some(tip))
+        });
         let source = self.key.copy.map(|_| self.key.without_copy().title());
         let source = source.map(|title| format!("from {title}"));
         let place = self.key.place().map(|place| {
@@ -286,8 +291,8 @@ impl<'a> TableRow<'a> {
                 .stay()
         });
 
-        (roles.chain(source))
-            .map(|words| Chip::new(words, |t| t.text_dim))
+        (roles.chain(hinted))
+            .chain(source.map(|words| Chip::new(words, |t| t.text_dim)))
             .chain(place)
             .collect()
     }
