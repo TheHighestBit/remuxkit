@@ -9,7 +9,7 @@ use super::Message;
 use crate::files::{FileEntry, Probe, Session};
 use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, strip};
+use crate::widgets::{Tone, strip, tipped};
 
 /// How many files a line names before it counts the rest
 const NAMED: usize = 3;
@@ -98,19 +98,26 @@ fn come_out<'a>(files: &[&FileEntry]) -> Option<Element<'a, Message>> {
         true => format!("all {}", plural(read.len(), "file")),
         false => plural(most.files.len(), "file"),
     };
-    let line = |files: String, holds: String| {
+    let line = |files: String, named: Option<String>, holds: String| {
         let files = text(files)
             .size(theme::text::SMALL)
             .wrapping(Wrapping::WordOrGlyph);
+        let files = tipped(files.into(), named);
         column![files, dim_line(holds)].spacing(2).into()
+    };
+    // the names that a count stands for
+    let counted = |files: &[&FileEntry]| {
+        let names = files.iter().map(|file| file.name());
+        (files.len() > NAMED).then(|| names.collect::<Vec<_>>().join("\n"))
     };
     let others = others.iter().map(|group| {
         let holds = group.differs().unwrap_or_else(|| group.shape.to_string());
-        line(named(&of(group)), holds)
+        let files = of(group);
+        line(named(&files), counted(&files), holds)
     });
 
     Some(
-        column![title, line(count, most.shape.to_string())]
+        column![title, line(count, None, most.shape.to_string())]
             .extend(others)
             .spacing(6)
             .into(),

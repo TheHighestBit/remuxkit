@@ -22,14 +22,14 @@ pub enum Loss {
     SubtitlesIn(String),
 }
 
-/// `its last main audio in en`
+/// `no main audio in en`: what the file is left with
 impl fmt::Display for Loss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Loss::Audio => f.write_str("its last audio"),
-            Loss::MainAudio => f.write_str("its last main audio"),
-            Loss::MainAudioIn(language) => write!(f, "its last main audio in {language}"),
-            Loss::SubtitlesIn(language) => write!(f, "its last full subtitles in {language}"),
+            Loss::Audio => f.write_str("no audio"),
+            Loss::MainAudio => f.write_str("no main audio"),
+            Loss::MainAudioIn(language) => write!(f, "no main audio in {language}"),
+            Loss::SubtitlesIn(language) => write!(f, "no full subtitles in {language}"),
         }
     }
 }

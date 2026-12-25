@@ -105,7 +105,7 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
             let name = text(file.name())
                 .size(theme::text::SMALL)
                 .wrapping(Wrapping::WordOrGlyph);
-            let lost = differ.then(|| dim_line(question.lost()).into());
+            let lost = differ.then(|| dim_line(format!("{} left", question.lost())).into());
             let open = button(column![name].extend(lost).spacing(2))
                 .on_press(Message::Open(file.id))
                 .width(Fill)
@@ -120,7 +120,10 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
         let answers = answers(question, of, Area::Right, stop, focus);
 
         let words = match differ {
-            true => format!("{} takes what other files keep", question.taking()),
+            true => format!(
+                "{} leaves these files without what others keep",
+                question.taking()
+            ),
             false => question.words(),
         };
 
@@ -135,8 +138,8 @@ pub fn view<'a>(files: &[&'a FileEntry], focus: &Focus) -> Vec<Element<'a, Messa
 }
 
 impl Question {
-    /// `2 tracks match PGS en`, or `Excluding AC-3 5.1 en takes its last
-    /// main audio`
+    /// `2 tracks match PGS en`, or `Excluding AC-3 5.1 en leaves no main
+    /// audio`
     pub fn words(&self) -> String {
         match &self.why {
             Why::Alike => match self.tracks.len() {
@@ -146,7 +149,7 @@ impl Question {
                 ),
                 count => format!("{count} tracks match {}", self.about),
             },
-            Why::Loses(_) => format!("{} takes {}", self.taking(), self.lost()),
+            Why::Loses(_) => format!("{} leaves {}", self.taking(), self.lost()),
         }
     }
 
@@ -160,7 +163,7 @@ impl Question {
         format!("{taking} {}", self.about)
     }
 
-    /// `its last main audio`. Empty for a question that is not about a loss
+    /// `no main audio`. Empty for a question that is not about a loss
     fn lost(&self) -> String {
         let lost: Vec<String> = match &self.why {
             Why::Alike => Vec::new(),
@@ -372,10 +375,7 @@ mod tests {
 
         question.why = Why::Loses(vec![Loss::MainAudio]);
         question.tracks.pop();
-        assert_eq!(
-            question.words(),
-            "Excluding PGS en takes its last main audio"
-        );
+        assert_eq!(question.words(), "Excluding PGS en leaves no main audio");
         let (yes, no) = question.answers(3);
         assert_eq!(
             (yes.as_deref(), &*no),

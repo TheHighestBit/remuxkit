@@ -110,7 +110,7 @@ fn an_episode_with_another_sound_stands_apart_and_says_how() {
             (
                 vec![6],
                 format!("{video} · AC-3 5.1 en · DTS-HD MA 5.1 en · 2 PGS en"),
-                Some("without TrueHD 7.1 en, with DTS-HD MA 5.1 en".to_owned()),
+                Some("no TrueHD 7.1 en · also DTS-HD MA 5.1 en".to_owned()),
             ),
         ]
     );
@@ -148,7 +148,7 @@ fn a_file_that_keeps_its_enhancement_layer_stands_apart() {
     assert_eq!(groups[1].0, [1]);
     let differs = groups[1].2.as_deref().expect("a difference");
     assert!(
-        differs.contains("without") && differs.ends_with("DV P7 FEL"),
+        differs.starts_with("no ") && differs.ends_with("DV P7 FEL"),
         "{differs}"
     );
 }
@@ -303,7 +303,7 @@ fn another_number_of_the_same_track_is_a_difference() {
             (
                 vec![2],
                 "AC-3 5.1 en · 3 PGS en".to_owned(),
-                Some("with 2 PGS en".to_owned()),
+                Some("also 2 PGS en".to_owned()),
             ),
         ]
     );

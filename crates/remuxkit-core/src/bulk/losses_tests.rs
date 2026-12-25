@@ -4,7 +4,7 @@ use crate::probe::Track;
 use crate::spec::{AudioCodec, Edit, TrackFlag, TrackRef};
 
 /// What each file of `season` loses when `excluded` go, each the file and
-/// the track: `1: its last audio`
+/// the track: `1: no audio`
 fn lost(season: &[Episode], excluded: &[(usize, u64)]) -> Vec<String> {
     let excluded: Vec<(usize, TrackRef)> = (excluded.iter())
         .map(|(file, track)| (*file, TrackRef::input(*track)))
@@ -48,7 +48,7 @@ fn files_left_with_a_dub_are_told_though_most_are() {
         .collect();
 
     let expected: Vec<String> = (0..12)
-        .map(|file| format!("{file}: its last main audio in en"))
+        .map(|file| format!("{file}: no main audio in en"))
         .collect();
     assert_eq!(lost(&season, &in_first(20, 0)), expected);
 }
@@ -60,7 +60,7 @@ fn a_file_that_loses_its_only_audio_is_told_while_another_keeps_some() {
         episode(vec![hevc(), ac3("en"), truehd("en")]),
     ];
 
-    assert_eq!(lost(&season, &in_first(2, 1)), ["0: its last audio"]);
+    assert_eq!(lost(&season, &in_first(2, 1)), ["0: no audio"]);
 }
 
 #[test]
@@ -74,11 +74,7 @@ fn a_file_left_with_a_commentary_loses_its_main_audio() {
 
     assert_eq!(
         lost(&season, &in_first(4, 0)),
-        [
-            "0: its last main audio",
-            "1: its last main audio",
-            "2: its last main audio",
-        ]
+        ["0: no main audio", "1: no main audio", "2: no main audio",]
     );
 }
 
@@ -105,7 +101,7 @@ fn a_loss_ends_once_the_other_files_lose_it_too() {
         episode(vec![ac3("en"), truehd("de")]),
     ];
 
-    assert_eq!(lost(&season, &[(0, 1)]), ["0: its last main audio in de"]);
+    assert_eq!(lost(&season, &[(0, 1)]), ["0: no main audio in de"]);
     assert_eq!(lost(&season, &[(0, 1), (1, 1)]), [""; 0]);
 }
 
@@ -131,10 +127,7 @@ fn the_last_full_subtitles_in_a_language_are_told() {
 
     assert_eq!(
         lost(&season, &in_first(3, 1)),
-        [
-            "0: its last full subtitles in en",
-            "2: its last full subtitles in en",
-        ]
+        ["0: no full subtitles in en", "2: no full subtitles in en",]
     );
     // forced subtitles are not missed
     assert_eq!(lost(&season, &[(0, 2)]), [""; 0]);
@@ -153,10 +146,7 @@ fn a_subtitle_that_only_its_name_calls_forced_counts_when_it_is_the_last() {
 
     assert_eq!(
         lost(&season, &[(0, 1), (1, 1)]),
-        [
-            "0: its last full subtitles in en",
-            "1: its last full subtitles in en",
-        ]
+        ["0: no full subtitles in en", "1: no full subtitles in en",]
     );
 }
 
@@ -176,11 +166,7 @@ fn edits_made_before_count() {
 
     assert_eq!(
         lost(&season, &[(1, 0), (2, 0), (3, 0)]),
-        [
-            "1: its last main audio",
-            "2: its last audio",
-            "3: its last main audio",
-        ]
+        ["1: no main audio", "2: no audio", "3: no main audio",]
     );
 }
 

@@ -136,8 +136,8 @@ impl fmt::Display for Shape {
 }
 
 impl ShapeGroup {
-    /// How these files differ from most: `without TrueHD 7.1 en, with
-    /// DTS-HD MA 5.1 en`. `None` for the most common shape
+    /// How these files differ from most: `no TrueHD 7.1 en · also DTS-HD MA
+    /// 5.1 en`. `None` for the most common shape
     pub fn differs(&self) -> Option<String> {
         let list = |word: &str, tracks: &[(OutputTrack, usize)]| {
             let tracks: Vec<_> = tracks
@@ -146,10 +146,10 @@ impl ShapeGroup {
                 .collect();
             (!tracks.is_empty()).then(|| format!("{word} {}", counted(&tracks, " and ")))
         };
-        let parts = [list("without", &self.lacks), list("with", &self.adds)];
+        let parts = [list("no", &self.lacks), list("also", &self.adds)];
         let parts: Vec<String> = parts.into_iter().flatten().collect();
 
-        (!parts.is_empty()).then(|| parts.join(", "))
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 

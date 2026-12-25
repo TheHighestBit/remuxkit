@@ -170,10 +170,7 @@ fn a_question_stays_until_it_is_answered_whatever_becomes_of_the_other_files() {
     let (mut app, ids) = two_with_only_the_ac3();
     let _ = app.update(Message::Select(ids[2]));
     add_to_selection(&mut app, ids[3]);
-    assert_eq!(
-        asks(&app, ids[2]),
-        ["Excluding AC-3 en takes its last audio"]
-    );
+    assert_eq!(asks(&app, ids[2]), ["Excluding AC-3 en leaves no audio"]);
     assert_eq!(kept(&app, ids[2]), [0, 1]);
 
     // they are not on the rail
@@ -554,7 +551,7 @@ fn a_copy_that_is_the_last_audio_of_a_file_is_not_removed_unasked() {
     assert_eq!(kept(&app, ids[1]), [0, 1]);
     assert_eq!(
         asks(&app, ids[1]),
-        ["Removing AC-3 from TrueHD en takes its last audio"]
+        ["Removing AC-3 from TrueHD en leaves no audio"]
     );
 }
 
