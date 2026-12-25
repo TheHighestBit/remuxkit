@@ -430,10 +430,7 @@ impl App {
                     Some(format!("Add {} more", all - selected)),
                 ),
             },
-            _ => (
-                format!("{files} files"),
-                Some("Edit all together".to_owned()),
-            ),
+            _ => (format!("{files} files"), Some("Bulk edit".to_owned())),
         };
         let count = text(count)
             .size(theme::text::SMALL)

@@ -162,7 +162,7 @@ const RAIL_AND_QUEUE: Group = (
         (&["↑", "↓"], "Switch file"),
         (&["home", "end"], "First or last file"),
         (&["delete"], "Close a file"),
-        (&[EVERY_FILE], "Edit every file together"),
+        (&[EVERY_FILE], "Bulk edit every file"),
         (
             &[ADD_FILE, "shift click"],
             "Add a file, or every file up to it",
