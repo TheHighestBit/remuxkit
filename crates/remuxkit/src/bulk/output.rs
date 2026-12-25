@@ -1,9 +1,10 @@
-//! The output settings of the selected files, which stand above Apply
+//! The output settings of the selected files, which stand over what will
+//! happen to them, as those of one file do
 
 use std::path::{Path, PathBuf};
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Id, button, column, container, row, text};
+use iced::widget::{Id, button, column, container, row, space, text};
 use iced::{Center, Fill};
 use remuxkit_core::spec::{Destination, RemuxSpec};
 
@@ -17,7 +18,7 @@ use crate::files::{Container, FileEntry, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::{SECTION_GAP, dim_line, heading};
 use crate::theme::{self, Element};
-use crate::widgets::{Tone, hinted, selectable_mono, small_button, strip};
+use crate::widgets::{Tone, glyph_button, hinted, selectable_mono, small_button, strip};
 
 const IN_PLACE: Id = Id::new("review.in_place");
 const OVERWRITE: Id = Id::new("review.overwrite");
@@ -86,29 +87,45 @@ pub fn view<'a>(
     let replaces = |file: &&Session| !spec(file).extracts.is_empty();
     let replaces = !edits_in_place || read.iter().any(replaces);
     let overwrite = replaces.then(|| overwrite_switch(&overwrite, focus));
-    let switches = in_place_switch.into_iter().chain(overwrite);
-    let head = column![
-        heading("OUTPUT".to_owned()),
-        row(switches).spacing(6).wrap(),
-    ]
-    .extend(in_place_line(&files, &read, in_place))
-    .spacing(SECTION_GAP);
+    let writes = |file: &&Session| spec(file).destination.writes_container();
+    let writes = !edits_in_place && read.iter().any(writes);
+    let head = heading("OUTPUT".to_owned())
+        .push(space().width(Fill))
+        .extend(in_place_switch)
+        .extend(overwrite)
+        .extend(writes.then(|| choose_folder(focus)));
+    let section = column![head].spacing(SECTION_GAP);
+    let in_place = in_place_line(&files, &read, in_place);
 
     if edits_in_place {
-        return Some(head.into());
+        return Some(section.extend(in_place).into());
     }
-    if !read
-        .iter()
-        .any(|file| spec(file).destination.writes_container())
-    {
-        return Some(head.push(dim_line("Extractions only".to_owned())).into());
+    if !writes {
+        let only = dim_line("Extractions only".to_owned());
+        return Some(section.push(only).extend(in_place).into());
     }
 
-    let place = Place::of(&read).map(|place| place_lines(&place, focus));
+    let place = Place::of(&read).map(|place| place_line(&place, focus));
     let container = Common::of(read.iter().map(|file| container_of(file)));
     let container = container.map(|container| container_bar(&container, focus));
 
-    Some(head.extend(place).extend(container).into())
+    Some(
+        section
+            .extend(place)
+            .extend(container)
+            .extend(in_place)
+            .into(),
+    )
+}
+
+/// The button that sends every output to one folder
+fn choose_folder<'a>(focus: &Focus) -> Element<'a, Message> {
+    let choose = small_button("Choose…")
+        .on_press(Message::ChooseFolder)
+        .style(theme::button::secondary);
+    let choose = hinted(choose, "Puts every output in one folder");
+
+    focus.control(Area::Right, FOLDER, choose)
 }
 
 /// A press withdraws what was asked for, also while some of the files need
@@ -216,33 +233,31 @@ fn container_bar<'a>(shown: &Common<Option<Container>>, focus: &Focus) -> Elemen
         .into()
 }
 
-/// Where the outputs go, and the buttons that send them all elsewhere
-fn place_lines<'a>(place: &Place, focus: &Focus) -> Element<'a, Message> {
+/// Where the outputs go, and the `↺` that puts each beside its file again
+fn place_line<'a>(place: &Place, focus: &Focus) -> Element<'a, Message> {
     let line: Element<'a, Message> = match place {
         Place::BesideInput => text("Beside each file")
-            .size(theme::text::SMALL)
+            .font(theme::font::UI_MEDIUM)
             .wrapping(Wrapping::WordOrGlyph)
             .into(),
         Place::Folder(folder) => selectable_mono(folder.display().to_string())
+            .style(theme::text::dim)
             .wrapping(Wrapping::WordOrGlyph)
             .into(),
         Place::Mixed => dim_line("mixed folders".to_owned()).into(),
     };
-    let choose = small_button("Folder…")
-        .on_press(Message::ChooseFolder)
-        .style(theme::button::secondary);
-    let choose = hinted(choose, "Puts every output in one folder");
-    let choose = focus.control(Area::Right, FOLDER, choose);
     let back = (*place != Place::BesideInput).then(|| {
-        let back = small_button("Beside each file")
-            .on_press(Message::EditFiles(FileEdit::BesideInput))
-            .style(theme::button::secondary);
+        let back =
+            glyph_button(theme::icon::RESET).on_press(Message::EditFiles(FileEdit::BesideInput));
+        let back = hinted(back, "Puts each output beside its file");
 
         focus.control(Area::Right, BESIDE_INPUT, back)
     });
 
-    column![line, row![choose].extend(back).spacing(6).wrap()]
-        .spacing(SECTION_GAP)
+    row![container(line).width(Fill)]
+        .extend(back)
+        .spacing(6)
+        .align_y(Center)
         .into()
 }
 

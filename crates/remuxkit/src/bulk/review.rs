@@ -411,8 +411,8 @@ fn takes_reset(session: &Session) -> bool {
         || edits.spec.overwrite
 }
 
-/// The right pane while `files` are selected: what will happen to each, where
-/// the outputs go, and Apply. Nothing can be applied while an edit of
+/// The right pane while `files` are selected: where the outputs go, what will
+/// happen to each, and Apply. Nothing can be applied while an edit of
 /// `state` waits for an answer in the table
 pub fn view<'a>(
     state: &State,
@@ -490,8 +490,8 @@ pub fn view<'a>(
         strip(words.to_owned(), Tone::Warning)
     });
 
-    column![groups]
-        .extend(output::view(files, state.in_place.stands(), focus))
+    column(output::view(files, state.in_place.stands(), focus))
+        .push(groups)
         .extend(waits)
         .push(apply)
         .spacing(18)
